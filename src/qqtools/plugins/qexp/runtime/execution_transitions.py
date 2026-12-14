@@ -10,7 +10,9 @@ from typing import Any, NoReturn
 from ..config_types import RootConfig
 from .admission_factories import open_locked_mutation_context, open_write_handle
 from .claims import archive_claim
+from .gather import unlink_gather_slot_if_matches
 from .group_discovery.task_change_journal import record_task_change
+from .locks import gather_slot_lock
 from .mutation_contracts import MutationFenceCapability, PublicationOutcome, TaskTransitionKind, TruthOutcome
 from .mutation_coordinator import (
     MutationCoordinator,
@@ -21,8 +23,43 @@ from .mutation_coordinator import (
 )
 from .ready_v3.store import read_ready_v3_state
 from .records import AttemptRecord, TaskRecord, utc_now
+from .scheduling_mutations import clear_gather_overlay, retire_task_scheduling
 from .store import atomic_replace
 from .tasks import save_task
+
+
+def _retire_gather_sidecar_if_cleared(
+    cfg: RootConfig,
+    before_task: TaskRecord,
+    after_task: TaskRecord,
+    *,
+    slot_lock_held: bool = False,
+) -> None:
+    """Conditionally unlink the Gather sidecar after authoritative Task retirement."""
+    before_gather = before_task.gather_state
+    if not isinstance(before_gather, dict) or after_task.gather_state is not None:
+        return
+    target_machine = before_gather.get("target_machine")
+    gather_id = before_gather.get("gather_id")
+    generation = before_gather.get("generation")
+    if isinstance(target_machine, str) and isinstance(gather_id, str) and type(generation) is int and generation >= 1:
+        if slot_lock_held:
+            unlink_gather_slot_if_matches(
+                cfg.shared_root,
+                target_machine,
+                gather_id=gather_id,
+                generation=generation,
+                task_id=after_task.task_id,
+            )
+            return
+        with gather_slot_lock(cfg.shared_root, target_machine):
+            unlink_gather_slot_if_matches(
+                cfg.shared_root,
+                target_machine,
+                gather_id=gather_id,
+                generation=generation,
+                task_id=after_task.task_id,
+            )
 
 
 class CallableMutationFence:
@@ -95,6 +132,7 @@ def execute_claim_transition(
     change_details: Mapping[str, Any] | None = None,
     lock_scope: tuple[str, ...] = ("authority",),
     task_writer: Callable[[RootConfig, TaskRecord], None] = save_task,
+    slot_lock_held: bool = False,
 ) -> ExecutionTransitionResult:
     """Execute a Claim transition via MutationCoordinator under EXISTING ready_generation."""
     if before_task.task_id != after_task.task_id:
@@ -104,6 +142,8 @@ def execute_claim_transition(
             "Claim transition must not bump ready_generation "
             f"({before_task.ready_generation} -> {after_task.ready_generation})."
         )
+    if after_task.is_ranked_queue and after_task.gather_state is not None:
+        clear_gather_overlay(after_task, bump_ready_generation=False)
 
     fence_cap = coerce_mutation_fence(fence)
     fence_fn = fence_cap.before_write if fence_cap is not None else None
@@ -140,6 +180,8 @@ def execute_claim_transition(
         expected_ready_gen={before_task.task_id: int(before_task.ready_generation)},
         commit_fn=_commit_claim,
     )
+    if tx.truth_outcome is TruthOutcome.COMMITTED:
+        _retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
     return _result_from_transaction(tx)
 
 
@@ -154,6 +196,7 @@ def execute_prelaunch_requeue_transition(
     change_details: Mapping[str, Any] | None = None,
     lock_scope: tuple[str, ...] = ("authority",),
     task_writer: Callable[[RootConfig, TaskRecord], None] = save_task,
+    slot_lock_held: bool = False,
 ) -> ExecutionTransitionResult:
     """Execute a PrelaunchRequeue transition, bypassing subset caps (degraded allowed)."""
     if before_task.task_id != after_task.task_id:
@@ -163,6 +206,8 @@ def execute_prelaunch_requeue_transition(
             "PrelaunchRequeue must bump ready_generation by 1 "
             f"({before_task.ready_generation} -> {after_task.ready_generation})."
         )
+    if after_task.is_ranked_queue and after_task.gather_state is not None:
+        clear_gather_overlay(after_task, bump_ready_generation=False)
 
     fence_cap = coerce_mutation_fence(fence)
     fence_fn = fence_cap.before_write if fence_cap is not None else None
@@ -205,6 +250,8 @@ def execute_prelaunch_requeue_transition(
             expected_ready_gen={after_task.task_id: int(after_task.ready_generation)},
             commit_fn=_commit_requeue,
         )
+        if tx.truth_outcome is TruthOutcome.COMMITTED:
+            _retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
         return _result_from_transaction(tx)
 
     plan = coordinator.plan_transition(
@@ -234,6 +281,7 @@ def execute_prelaunch_requeue_transition(
     )
     if truth_result.outcome is TruthOutcome.COMMITTED:
         pub_outcome = PublicationOutcome.PUBLISHED
+        _retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
     return ExecutionTransitionResult(
         transition_kind=TaskTransitionKind.PRELAUNCH_REQUEUE,
         truth_outcome=truth_result.outcome,
@@ -261,6 +309,7 @@ def execute_attempt_terminal_transition(
     lock_scope: tuple[str, ...] = ("authority",),
     task_writer: Callable[[RootConfig, TaskRecord], None] = save_task,
     attempt_writer: Callable[..., Any] = atomic_replace,
+    slot_lock_held: bool = False,
 ) -> ExecutionTransitionResult:
     """Execute ordered AttemptTerminal: Attempt result -> claim archive -> Task terminal projection."""
     if before_task.task_id != after_task.task_id:
@@ -270,6 +319,8 @@ def execute_attempt_terminal_transition(
             "AttemptTerminal must not rewrite ready_generation "
             f"({before_task.ready_generation} -> {after_task.ready_generation})."
         )
+    if after_task.is_ranked_queue and after_task.gather_state is not None:
+        retire_task_scheduling(after_task, clear_gather=True)
 
     fence_cap = coerce_mutation_fence(fence)
     fence_fn = fence_cap.before_write if fence_cap is not None else None
@@ -332,6 +383,8 @@ def execute_attempt_terminal_transition(
             expected_ready_gen={before_task.task_id: int(before_task.ready_generation)},
             commit_fn=_commit_terminal,
         )
+        if tx.truth_outcome is TruthOutcome.COMMITTED:
+            _retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
         return _result_from_transaction(tx)
 
     plan = coordinator.plan_transition(
@@ -361,6 +414,7 @@ def execute_attempt_terminal_transition(
     )
     if truth_result.outcome is TruthOutcome.COMMITTED:
         pub_outcome = PublicationOutcome.PUBLISHED
+        _retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
     return ExecutionTransitionResult(
         transition_kind=TaskTransitionKind.ATTEMPT_TERMINAL,
         truth_outcome=truth_result.outcome,

@@ -492,11 +492,12 @@ schema_lock (exclusive for schema/capability activation and rank-authority repai
   -> dependency_lock (dependency writers and Task cleanup only)
   -> sorted Group locks, ordered lexicographically by Group name
        -> sorted Task locks, ordered lexicographically by task_id
-            -> rank_authority.lock (leaf lock; never held while acquiring Group or Task locks)
-            -> ready_v3_catalog.lock
-                 -> sorted ready_v3_owner.<owner_key>.lock
-                      -> sorted ready_v3_bucket.<bucket_hash>.lock
-                           -> task-observation.lock
+            -> sorted Gather slot locks (locks/gathers/<machine>.lock), ordered lexicographically by machine_name
+                 -> rank_authority.lock (leaf lock; never held while acquiring Group, Task, or Gather locks)
+                 -> ready_v3_catalog.lock
+                      -> sorted ready_v3_owner.<owner_key>.lock
+                           -> sorted ready_v3_bucket.<bucket_hash>.lock
+                                -> task-observation.lock
 ```
 
 Rules:
@@ -508,7 +509,8 @@ Rules:
 - operations that cover several Groups acquire each non-null Group lock in stable lexicographical name order; an ungrouped Task contributes no Group lock
 - a multi-Task operation acquires Task locks in sorted `task_id` order
 - no code path may acquire `dependency_lock` or a Group lock while holding a Task lock
-- `rank_authority.lock` and the `ready_v3` locks (`ready_v3_catalog.lock -> sorted ready_v3_owner -> sorted ready_v3_bucket`) are leaf locks: no holder of `rank_authority.lock` or any `ready_v3` lock may wait on a Group or Task lock
+- `rank_authority.lock` and the `ready_v3` locks (`ready_v3_catalog.lock -> sorted ready_v3_owner -> sorted ready_v3_bucket`) are leaf locks: no holder of `rank_authority.lock` or any `ready_v3` lock may wait on a Group, Task, or Gather slot lock
+- Gather slot locks (`locks/gathers/<machine>.lock`) sit strictly between `sorted Task locks` and `rank_authority.lock` / `ready_v3` locks. No code path may acquire an old occupant Task's lock while holding a new Task's lock or a Gather slot lock; slot reconciliation must pre-read `scheduling/gathers/<machine>.json` unlocked to discover any prior occupant `T_old`, compute the full sorted affected Group and Task lock set (`{T_new, T_old}`), acquire locks in global order, and re-read under lock (retrying up to a bounded limit if the occupant changed)
 - Task cleanup holds `schema_writer_lock -> [dependency_lock ->] [group_lock ->] task_lock` and
   must never acquire `registrations.lock` or `machine_lock` (which pre-launch recovery and machine
   retirement acquire outside Group/Task or schema locks); cleanup waiver checks read peer
@@ -544,6 +546,10 @@ The canonical `ranked-queue-v1` shared layout is:
       <attempt-number>.json
   scheduling/
     rank-authority.json
+    gathers/
+      <machine-name>.json
+      generations/
+        <machine-name>.json
   ready_v3/
     state.json
     owners.json
@@ -602,6 +608,8 @@ The canonical `ranked-queue-v1` shared layout is:
       <group-name>.lock
     tasks/
       <task-id>.lock
+    gathers/
+      <machine-name>.lock
     idempotency/
       <key-digest>.lock
   events/
@@ -793,7 +801,7 @@ task:
     queue_rank: int
     paused: bool
     paused_at: str | null
-    gather: {gather_id: str, target_machine: str, generation: int} | null
+    gather: {gather_id: str, target_machine: str, generation: int} | null  # authoritative Gather overlay (§8.3.2)
   state:
     projection: queued | running | succeeded | failed | cancelled | blocked
     reason: str | null
@@ -940,6 +948,13 @@ build or rebuild, while rollback requires restoring a pre-activation root snapsh
 process set.
 - `ready_generation` is non-negative and monotonic; additive schema-6 records without the field
   read as generation zero until a ready-producing transition or the ready builder assigns one
+
+### 8.3.2 Gather Overlay, Slot Lifecycle, Claim Evidence, and Fenced Recovery
+
+- **Authoritative vs derived state:** `task.scheduling.gather` (`{gather_id, target_machine, generation}` or `null`) is the sole authoritative Gather binding. `<project>/.qexp/scheduling/gathers/<machine>.json` (`schema_version: 1`, `state: "arming" | "active"`, `project_id`, `machine_name`, `registration_generation`, `task_id`, `group_name`, `requested_gpus`, `gather_id`, `generation`, `created_at`, `created_by_machine`) is a bounded derived lookup, paired with `<project>/.qexp/scheduling/gathers/generations/<machine>.json` which allocates strictly increasing slot `generation >= 1` under `locks/gathers/<machine>.lock` alongside unique `gather_id` (`gth_<uuid4_hex>`).
+- **Lookup-ahead arming & authority-first release:** Arming allocates `(generation, gather_id)`, atomically writes `gathers/<machine>.json` with `state: "arming"`, commits `task.scheduling.gather` through `mutation_coordinator` (dirty `ready_v3` intent -> Task truth -> `ready_v3` publish -> clear intent), and flips `gathers/<machine>.json` to `state: "active"`. Release always clears `task.scheduling.gather` via `mutation_coordinator` first (combined into a single transition when paired with claim, cancel, pause, or placement update), then conditionally unlinks `gathers/<machine>.json` only when `(gather_id, generation, task_id)` matches exactly (ABA-safe). Group-level mutations inspect only the bounded set of `gathers/<machine>.json` files for affected Workers.
+- **Claim evidence & competing-claim serialization:** Target GPU claims for an actively gathered Task require `kind: "active_gather_target"` wire evidence carrying matching `(gather_id, gather_generation)`; ordinary `ready_v3_bucket_entry` evidence cannot bypass an active Gather binding. Competing GPU claims on `(Project, Machine)` revalidate the active Gather slot under authoritative locks (`Group -> Task -> Gather slot`) and reject with `held_by_gather` (or `gather_unresolved` when Gather/capacity evidence is unreadable/incomplete). Non-target Machines reject with `gather_non_target`.
+- **Read-only observation vs fenced maintenance:** Read-only paths (`observe`, `primary_demand`, `quiescence`, `queue`, `why`, `--dry-run`) never create, release, repair, or reconcile Gather state. Bounded fenced maintenance on upgraded peers reconciles abandoned `"arming"` records, stale sidecars, permanent structural infeasibility (`gather_released_infeasible`), and confirmed offline/retired/expired target registrations (`gather_released_target_offline`)—clearing Task authority first and conditionally unlinking the matching slot.
 
 ### 8.4 Attempt Truth
 
@@ -1865,7 +1880,9 @@ including a final revalidation of both routes (or bounded `ready_v3` emptiness w
 revalidation on `ranked-queue-v1` Projects). On legacy `cursor_v1` Projects, resource
 aggregation remains demand; on `ranked-queue-v1` Projects, un-gathered wide Primary Tasks
 return `"skip"` and accumulate `min_aggregation_needed` on both GPU and CPU lanes without
-blocking borrow (Invariant 2). Structurally impossible work uses the existing
+blocking borrow (Invariant 2), whereas an actively gathered GPU Primary Task on its target
+Machine returns `waiting_for_aggregation` (`active_gather_target`) to block `borrow` and `Idle Job`
+locally while non-target Machines exclude it (`gather_non_target`). Structurally impossible work uses the existing
 primary-candidate policy. Every enabled exact binding must
 contribute a successful verification to the same admission round. Missing,
 changed, unvalidated, dormant, or upgrade-blocked participants deny admission.

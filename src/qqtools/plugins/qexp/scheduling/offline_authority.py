@@ -258,6 +258,28 @@ def cancel_task(
                         raise clear_error
                 else:
                     save_task(cfg, task)
+            pre_gather = pre_cancel.gather_state
+            if isinstance(pre_gather, dict) and task.gather_state is None:
+                from ..runtime.gather import unlink_gather_slot_if_matches
+                from ..runtime.locks import gather_slot_lock
+
+                target_machine = pre_gather.get("target_machine")
+                gather_id = pre_gather.get("gather_id")
+                generation = pre_gather.get("generation")
+                if (
+                    isinstance(target_machine, str)
+                    and isinstance(gather_id, str)
+                    and type(generation) is int
+                    and generation >= 1
+                ):
+                    with gather_slot_lock(cfg.shared_root, target_machine):
+                        unlink_gather_slot_if_matches(
+                            cfg.shared_root,
+                            target_machine,
+                            gather_id=gather_id,
+                            generation=generation,
+                            task_id=task.task_id,
+                        )
     if cancel_result is not None:
         if cancel_result.reservation_id and cancel_result.reservation_machine_name == cfg.machine_name:
             _release_task_reservation(

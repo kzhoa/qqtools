@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import time
 from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
@@ -133,7 +134,16 @@ class IdleJobDemandCoordinator:
         self._requests: dict[str, _RequestAssociation] = {}
         self._capacity_key: str | None = None
         self._capacity_values: tuple[int, int] | None = None
+        self._capacity_evidence: dict[str, Any] | None = None
         self._selection_cursor: tuple[str, str, str] | None = None
+
+    def set_capacity_evidence(self, capacity_evidence: Mapping[str, Any] | None) -> None:
+        """Store the latest local capacity evidence for subsequent idle-job probes."""
+        normalized = _json_copy(dict(capacity_evidence)) if capacity_evidence is not None else None
+        if normalized != self._capacity_evidence:
+            self._rounds.clear()
+            self._selection_cursor = None
+            self._capacity_evidence = normalized
 
     def advance(
         self,
@@ -144,6 +154,7 @@ class IdleJobDemandCoordinator:
         gpu_capacity: int,
         cpu_capacity: int,
         capacity_key: str,
+        capacity_evidence: Mapping[str, Any] | None = None,
     ) -> str:
         """Advance demand proofs and return ``idle``, ``busy``, or ``unknown``."""
         self.validate_inputs(
@@ -168,6 +179,11 @@ class IdleJobDemandCoordinator:
             gpu_capacity,
             cpu_capacity,
         )
+        if capacity_evidence is not None:
+            normalized_evidence = _json_copy(dict(capacity_evidence))
+            if normalized_evidence != self._capacity_evidence:
+                capacity_changed = True
+            self._capacity_evidence = normalized_evidence
         if capacity_changed:
             # Existing workers are still fenced through their exact requests;
             # their old associations remain long enough to stale-resolve them.
@@ -544,12 +560,32 @@ class IdleJobDemandCoordinator:
                 return
             round_state = _IdleJobRound(turn, _json_copy(state))
         try:
-            request = controller.executor.prepare_idle_job_probe(
+            probe_kwargs: dict[str, Any] = {
+                "probe_state": state,
+                "gpu_capacity": gpu_capacity,
+                "cpu_capacity": cpu_capacity,
+            }
+            prepare_fn = controller.executor.prepare_idle_job_probe
+            try:
+                params = inspect.signature(prepare_fn).parameters
+                supports_cap = "capacity_evidence" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                supports_cap = False
+            if supports_cap:
+                if self._capacity_evidence is not None:
+                    probe_kwargs["capacity_evidence"] = _json_copy(self._capacity_evidence)
+                else:
+                    probe_kwargs["capacity_evidence"] = {
+                        "visible_gpus": list(range(gpu_capacity)),
+                        "capacity_known": True,
+                        "group_usage_known": True,
+                    }
+            request = prepare_fn(
                 binding,
                 registry_revision,
-                probe_state=state,
-                gpu_capacity=gpu_capacity,
-                cpu_capacity=cpu_capacity,
+                **probe_kwargs,
             )
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             self._record_failure(controller, service_key)

@@ -2,7 +2,7 @@
 
 from typing import Any, Mapping
 
-from .fields import _require_exact_keys, _require_identifier, _require_nonnegative_int
+from .fields import _require_exact_keys, _require_identifier, _require_nonnegative_int, _require_text
 
 _OPERATION_LABELS = {
     "scheduler_quiescence_probe": "scheduler quiescence probe",
@@ -11,6 +11,58 @@ _OPERATION_LABELS = {
 OPERATIONS = frozenset(_OPERATION_LABELS)
 _PROBE_FIELDS = frozenset({"machine_name", "probe_state"})
 _IDLE_JOB_FIELDS = _PROBE_FIELDS | {"gpu_capacity", "cpu_capacity"}
+OPTIONAL_CAPACITY_FIELDS = frozenset(
+    {
+        "visible_gpus",
+        "draining_gpus",
+        "external_busy_gpus",
+        "reserved_gpus",
+        "external_vram_policy",
+        "capacity_known",
+        "group_usage_known",
+        "provisional_offer_deducted",
+        "provisional_offer_gpus",
+        "provisional_offer_task_id",
+        "is_stale",
+        "snapshot_generation",
+    }
+)
+
+
+def validate_optional_capacity_params(parameters: dict[str, Any]) -> None:
+    """Validate optional machine-wide capacity evidence fields when present."""
+    for field in ("visible_gpus", "draining_gpus", "external_busy_gpus", "reserved_gpus"):
+        if field in parameters and parameters[field] is not None:
+            gpu_ids = parameters[field]
+            if (
+                not isinstance(gpu_ids, list | tuple)
+                or len(gpu_ids) > 4096
+                or any(type(gid) is not int or gid < 0 for gid in gpu_ids)
+                or len(set(gpu_ids)) != len(gpu_ids)
+            ):
+                raise ValueError(f"{field} is invalid.")
+            parameters[field] = sorted(gpu_ids)
+    for field in ("capacity_known", "group_usage_known", "provisional_offer_deducted", "is_stale"):
+        if field in parameters and type(parameters[field]) is not bool:
+            raise ValueError(f"{field} must be a boolean.")
+    if "provisional_offer_gpus" in parameters and parameters["provisional_offer_gpus"] is not None:
+        if _require_nonnegative_int(parameters["provisional_offer_gpus"], "provisional_offer_gpus") > 4096:
+            raise ValueError("provisional_offer_gpus exceeds its bound.")
+    if "external_vram_policy" in parameters and parameters["external_vram_policy"] is not None:
+        policy = _require_text(parameters["external_vram_policy"], "external_vram_policy", maximum=32)
+        if policy not in {"ignore", "prefer-clean", "skip-busy"}:
+            raise ValueError("external_vram_policy is invalid.")
+        parameters["external_vram_policy"] = policy
+    if "provisional_offer_task_id" in parameters and parameters["provisional_offer_task_id"] is not None:
+        parameters["provisional_offer_task_id"] = _require_identifier(
+            parameters["provisional_offer_task_id"], "provisional_offer_task_id"
+        )
+    if "snapshot_generation" in parameters and parameters["snapshot_generation"] is not None:
+        gen = parameters["snapshot_generation"]
+        if type(gen) is int:
+            _require_nonnegative_int(gen, "snapshot_generation")
+        else:
+            parameters["snapshot_generation"] = _require_text(gen, "snapshot_generation", maximum=128)
 
 
 def _copy_json(value: Any) -> Any:
@@ -69,7 +121,10 @@ def _probe_state(value: object, recheck_error: str) -> dict[str, Any]:
 
 def validate_parameters(kind: str, parameters: dict[str, Any]) -> None:
     is_idle_job = kind == "idle_job_probe"
-    _require_exact_keys(parameters, _IDLE_JOB_FIELDS if is_idle_job else _PROBE_FIELDS, f"{kind} parameters")
+    required = _IDLE_JOB_FIELDS if is_idle_job else _PROBE_FIELDS
+    allowed = required | OPTIONAL_CAPACITY_FIELDS
+    if not required.issubset(parameters) or not set(parameters).issubset(allowed):
+        raise ValueError(f"{kind} parameters have missing or unknown fields.")
     parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
     parameters["probe_state"] = _probe_state(
         parameters["probe_state"], f"{_OPERATION_LABELS[kind]} cannot carry primary dependency rechecks."
@@ -77,6 +132,7 @@ def validate_parameters(kind: str, parameters: dict[str, Any]) -> None:
     if is_idle_job:
         for field in ("gpu_capacity", "cpu_capacity"):
             parameters[field] = _require_nonnegative_int(parameters[field], field)
+    validate_optional_capacity_params(parameters)
 
 
 def validate_source(kind: str, revisions: Mapping[str, Any], offer_id: str | None) -> None:

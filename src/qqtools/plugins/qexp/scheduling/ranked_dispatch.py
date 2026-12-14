@@ -14,6 +14,7 @@ from ..queue_providers.ranked_v1.provider import (
 )
 from ..runtime.group_namespace import read_group
 from ..runtime.operation_store import operation_exists
+from ..runtime.queue_contracts import MachineView
 from ..runtime.ready_v3 import RankedContinuation, bounded_first_fit_scan
 from ..runtime.tasks import load_task
 
@@ -34,6 +35,8 @@ def observe_ranked_candidate(
     mutation_fence: Callable[[], None] | None = None,
     budget: Any | None = None,
     binding_generation: str | None = None,
+    max_continuation_bytes: int | None = 16384,
+    machine_view: MachineView | None = None,
 ) -> dict[str, Any]:
     """Select the lowest-ranked fitting runnable candidate from ready_v3 in O(sum E_{g,M} * W_populated)."""
     res = observe_ranked_candidate_raw(
@@ -51,6 +54,8 @@ def observe_ranked_candidate(
         mutation_fence=mutation_fence,
         budget=budget,
         binding_generation=binding_generation,
+        max_continuation_bytes=max_continuation_bytes,
+        machine_view=machine_view,
         scan_fn=bounded_first_fit_scan,
         load_task_fn=load_task,
         read_group_fn=read_group,
@@ -71,6 +76,8 @@ def probe_ranked_primary_demand(
     probe_state: dict[str, Any] | None = None,
     max_evaluations: int = 64,
     budget: Any | None = None,
+    max_continuation_bytes: int | None = 16384,
+    machine_view: MachineView | None = None,
 ) -> dict[str, Any]:
     """Dual-lane (GPU/CPU) primary demand probe for ranked-queue-v1 enforcing Invariant 2."""
     return probe_ranked_primary_demand_raw(
@@ -83,6 +90,8 @@ def probe_ranked_primary_demand(
         probe_state=probe_state,
         max_evaluations=max_evaluations,
         budget=budget,
+        max_continuation_bytes=max_continuation_bytes,
+        machine_view=machine_view,
         scan_fn=bounded_first_fit_scan,
         load_task_fn=load_task,
         read_group_fn=read_group,
@@ -114,6 +123,8 @@ def probe_ranked_quiescence(
     max_evaluations: int = 64,
     max_page_reads: int = 64,
     budget: Any | None = None,
+    max_continuation_bytes: int | None = 16384,
+    machine_view: MachineView | None = None,
 ) -> dict[str, Any]:
     """Caller-preserving quiescence / idle_job_probe / scheduling_readiness_publish for ranked-queue-v1."""
     return probe_ranked_quiescence_raw(
@@ -129,6 +140,8 @@ def probe_ranked_quiescence(
         max_evaluations=max_evaluations,
         max_page_reads=max_page_reads,
         budget=budget,
+        max_continuation_bytes=max_continuation_bytes,
+        machine_view=machine_view,
         scan_fn=bounded_first_fit_scan,
         load_task_fn=load_task,
         read_group_fn=read_group,

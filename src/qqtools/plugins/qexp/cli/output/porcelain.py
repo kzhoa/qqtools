@@ -647,6 +647,9 @@ def _validate_task_why(result: Any) -> None:
         _required(value, key, "why payload")
     _required_mapping(value, "task", "why payload")
     _required_sequence(value, "next_actions", "why payload")
+    gather_diag = value.get("gather_diagnostics")
+    if gather_diag is not None and not isinstance(gather_diag, Mapping):
+        raise ValueError("why payload.gather_diagnostics must be a mapping")
 
 
 def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
@@ -749,6 +752,44 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
             for gid in (hold.get("blocked_gpu_ids") or ())
         )
         lines.append(f"VRAM Hold: machine {m_name} policy {policy} skipped {gpu_desc} (threshold {thr} MiB)")
+
+    gather_diag = result.get("gather_diagnostics")
+    if isinstance(gather_diag, Mapping):
+        role = gather_diag.get("role")
+        if role == "target":
+            g_status = _sanitize(gather_diag.get("status"))
+            g_machine = _sanitize(gather_diag.get("target_machine"))
+            g_detail = _sanitize(gather_diag.get("detail"), empty="")
+            if g_detail:
+                lines.append(f"Gather:   {g_status} ({g_detail})")
+            else:
+                lines.append(f"Gather:   {g_status} on {g_machine}")
+            if gather_diag.get("non_target_excluded"):
+                lines.append(f"Non-target exclusion: eligible only on {g_machine}")
+        else:
+            for held in gather_diag.get("held_by_gather") or ():
+                if not isinstance(held, Mapping):
+                    continue
+                h_machine = _sanitize(held.get("machine_name"))
+                h_target = _sanitize(held.get("held_by_task_id"))
+                h_need = held.get("target_requested_gpus")
+                h_usable = held.get("usable_gpus")
+                if h_need is not None and h_usable is not None:
+                    lines.append(
+                        f"Gather Hold: machine {h_machine} held by gather target {h_target} "
+                        f"(needs {h_need} GPUs, {h_usable} usable)"
+                    )
+                else:
+                    lines.append(f"Gather Hold: machine {h_machine} held by gather target {h_target}")
+            for wait in gather_diag.get("machine_waits") or ():
+                if not isinstance(wait, Mapping):
+                    continue
+                w_reason = wait.get("reason")
+                if w_reason in {"held_by_gather", "external_vram_hold"}:
+                    continue
+                w_machine = _sanitize(wait.get("machine_name"))
+                w_detail = _sanitize(wait.get("detail"), empty="")
+                lines.append(f"Wait ({w_machine}): {_sanitize(w_reason)}" + (f" ({w_detail})" if w_detail else ""))
 
     blocks = [style_lines("\n".join(lines), color=color)]
 

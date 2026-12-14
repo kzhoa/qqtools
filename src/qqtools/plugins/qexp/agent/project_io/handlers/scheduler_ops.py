@@ -19,6 +19,54 @@ from ..protocol import ProjectIOEpoch, ProjectIOProcess, ProjectIORequest
 from ..scheduling import execution as scheduler_execution
 from ..transport import ProjectIOProtocolError
 
+_CLAIM_CAPACITY_KEYS = frozenset(
+    {
+        "visible_gpus",
+        "visible_gpu_ids",
+        "draining_gpus",
+        "draining_gpu_ids",
+        "external_busy_gpus",
+        "busy_gpu_ids",
+        "reserved_gpus",
+        "reserved_gpu_ids",
+        "capacity_known",
+        "group_usage_known",
+        "group_gpu_usage",
+        "provisional_offer_deducted",
+        "provisional_offer_gpus",
+        "provisional_offer_task_id",
+        "snapshot_generation",
+        "is_stale",
+        "external_vram_policy",
+        "free_capacity",
+    }
+)
+
+
+def _claim_machine_view(request: ProjectIORequest) -> Any:
+    """Build a MachineView from scheduler_claim parameters when capacity fields are supplied."""
+    parameters = request.parameters
+    if not any(key in parameters for key in _CLAIM_CAPACITY_KEYS):
+        return None
+    visible_gpus = _int_tuple_param(parameters, "visible_gpus", "visible_gpu_ids")
+    draining_gpus = _int_tuple_param(parameters, "draining_gpus", "draining_gpu_ids") or ()
+    reserved_gpus = _int_tuple_param(parameters, "reserved_gpus", "reserved_gpu_ids") or ()
+    external_busy_gpus = _int_tuple_param(parameters, "external_busy_gpus", "busy_gpu_ids") or ()
+    ext_policy = parameters.get("external_vram_policy")
+    effective_busy = set(external_busy_gpus) if ext_policy in (None, "skip-busy") else set()
+    if "free_capacity" in parameters and parameters["free_capacity"] is not None:
+        free_gpu_cap = int(parameters["free_capacity"])
+    elif visible_gpus is not None:
+        free_gpu_cap = len(set(visible_gpus) - set(draining_gpus) - set(reserved_gpus) - effective_busy)
+    else:
+        free_gpu_cap = 0
+    return _build_machine_view_from_request(
+        request,
+        machine_name=parameters["machine_name"],
+        free_gpu_cap=free_gpu_cap,
+        free_cpu_cap=0,
+    )
+
 
 def _committed_claim_evidence(cfg: object, candidate: dict[str, Any], offer: dict[str, Any]) -> dict[str, Any] | None:
     """Recover only an exact claim that still owns current execution authority."""
@@ -77,6 +125,7 @@ def _scheduler_claim(
             return {"outcome": "no_claim", "reason": "candidate_stale"}
 
         fence.binding_checker = lambda: claim_binding_is_current(request, runtime_root, cfg)
+        machine_view = _claim_machine_view(request)
         return claim_project_io_candidate(
             cfg,
             candidate,
@@ -88,6 +137,7 @@ def _scheduler_claim(
             mutation_fence=fence.require_current,
             initial_task=initial,
             checked_under_lock=checked_under_lock,
+            machine_view=machine_view,
         )
 
 
@@ -103,7 +153,13 @@ def _scheduler_claim_op(
     fence.check_epoch()
     fence.mark_substage("claim_committed")
     claim_evidence = _scheduler_claim(request, runtime_root, fence)
-    if claim_evidence.get("outcome") in {"claimed", "no_claim"}:
+    outcome = claim_evidence.get("outcome")
+    if outcome in {"claimed", "no_claim"}:
+        # QQTOOLS-COMPAT-0037: v1.4.6 controllers send cursor=None and do not accept
+        # new Gather claim rejection reasons (held_by_gather, gather_unresolved).
+        if outcome == "no_claim" and "cursor" in request.parameters:
+            if claim_evidence.get("reason") in {"held_by_gather", "gather_unresolved"}:
+                claim_evidence = {**claim_evidence, "reason": "gather_changed"}
         return {**claim_evidence, "cursor_routes": None}
     raise ProjectIOProtocolError("scheduler_claim returned an unsupported outcome.")
 
@@ -292,6 +348,52 @@ def _budget_record_limit(work_budget: Any) -> int:
     return int(getattr(getattr(work_budget, "policy", None), "record_hard_limit", 64) or 64)
 
 
+def _int_tuple_param(params: Mapping[str, Any], *keys: str) -> tuple[int, ...] | None:
+    for key in keys:
+        if key in params and params[key] is not None:
+            return tuple(int(item) for item in params[key])
+    return None
+
+
+def _build_machine_view_from_request(
+    request: ProjectIORequest,
+    *,
+    machine_name: str,
+    free_gpu_cap: int,
+    free_cpu_cap: int,
+    explicit_group_usage: Mapping[str, int] | None = None,
+) -> Any:
+    """Build a conservative MachineView from request.parameters without fabricating capacity."""
+    from ....runtime.queue_contracts import MachineView
+
+    params = request.parameters
+    visible_gpus = _int_tuple_param(params, "visible_gpus", "visible_gpu_ids")
+    draining_gpus = _int_tuple_param(params, "draining_gpus", "draining_gpu_ids") or ()
+    external_busy_gpus = _int_tuple_param(params, "external_busy_gpus", "busy_gpu_ids") or ()
+    reserved_gpus = _int_tuple_param(params, "reserved_gpus", "reserved_gpu_ids") or ()
+    capacity_known = bool(params["capacity_known"]) if "capacity_known" in params else (visible_gpus is not None)
+    raw_usage = explicit_group_usage if explicit_group_usage is not None else params.get("group_gpu_usage")
+    group_usage_known = bool(params["group_usage_known"]) if "group_usage_known" in params else (raw_usage is not None)
+    return MachineView(
+        machine_name=machine_name,
+        visible_gpus=visible_gpus or (),
+        draining_gpus=draining_gpus,
+        external_busy_gpus=external_busy_gpus,
+        unreserved_gpu_capacity=free_gpu_cap,
+        unreserved_cpu_capacity=free_cpu_cap,
+        provisional_offer_deducted=bool(params.get("provisional_offer_deducted", False)),
+        group_gpu_usage=raw_usage or {},
+        snapshot_generation=params.get("snapshot_generation"),
+        is_stale=bool(params.get("is_stale", False)),
+        external_vram_policy=params.get("external_vram_policy"),
+        capacity_known=capacity_known,
+        group_usage_known=group_usage_known,
+        reserved_gpus=reserved_gpus,
+        provisional_offer_gpus=int(params.get("provisional_offer_gpus") or 0),
+        provisional_offer_task_id=params.get("provisional_offer_task_id"),
+    )
+
+
 def _generic_selection_result_to_wire(provider_name: str, result: Any) -> dict[str, Any]:
     from ....runtime.queue_contracts import (
         BudgetExhausted,
@@ -394,10 +496,11 @@ def _scheduler_quiescence_probe(
     gpu_cap = request.parameters.get("gpu_capacity") if is_idle else None
     cpu_cap = request.parameters.get("cpu_capacity") if is_idle else None
     free_cap = int(gpu_cap) if gpu_cap is not None else 0
-    machine_view = MachineView(
+    machine_view = _build_machine_view_from_request(
+        request,
         machine_name=cfg.machine_name,
-        unreserved_gpu_capacity=free_cap,
-        unreserved_cpu_capacity=int(cpu_cap) if cpu_cap is not None else 0,
+        free_gpu_cap=free_cap,
+        free_cpu_cap=int(cpu_cap) if cpu_cap is not None else 0,
     )
     if provider.provider_name == "ranked_v1":
         from ....queue_providers.ranked_v1 import provider as ranked_provider_mod
@@ -414,11 +517,14 @@ def _scheduler_quiescence_probe(
                 operation_kind=request.operation_kind,
                 gpu_capacity=gpu_cap,
                 cpu_capacity=cpu_cap,
+                group_gpu_usage=machine_view.group_gpu_usage,
                 continuation=continuation.get("cursor") if isinstance(continuation, Mapping) else continuation,
                 continuation_lane=continuation.get("lane") if isinstance(continuation, Mapping) else None,
                 pinned_witness=continuation.get("pinned_witness") if isinstance(continuation, Mapping) else None,
                 max_evaluations=int(getattr(getattr(budget, "policy", None), "record_hard_limit", 64) or 64),
                 budget=budget,
+                max_continuation_bytes=16384,
+                machine_view=machine_view,
             )
             return {
                 "state": ranked_res["state"],
@@ -485,11 +591,12 @@ def _scheduler_primary_probe(request: ProjectIORequest, _runtime_root: Path) -> 
         if "free_capacity" in parameters
         else (len(parameters.get("free_gpu_ids", [])) if lane == "gpu" else int(parameters.get("free_cpu_slots", 0)))
     )
-    machine_view = MachineView(
+    machine_view = _build_machine_view_from_request(
+        request,
         machine_name=cfg.machine_name,
-        unreserved_gpu_capacity=visible_cap if lane == "gpu" else 0,
-        unreserved_cpu_capacity=visible_cap if lane == "cpu" else 0,
-        group_gpu_usage=parameters.get("group_gpu_usage") or {},
+        free_gpu_cap=free_cap if lane == "gpu" else 0,
+        free_cpu_cap=free_cap if lane == "cpu" else 0,
+        explicit_group_usage=parameters.get("group_gpu_usage") or {},
     )
     if provider.provider_name == "ranked_v1":
         from ....queue_providers.ranked_v1 import provider as ranked_provider_mod
@@ -511,6 +618,8 @@ def _scheduler_primary_probe(request: ProjectIORequest, _runtime_root: Path) -> 
                 probe_state=ranked_probe_state if isinstance(ranked_probe_state, Mapping) else None,
                 max_evaluations=_budget_record_limit(budget),
                 budget=budget,
+                max_continuation_bytes=16384,
+                machine_view=machine_view,
             )
             emptiness_witness = ranked_res.get("emptiness_witness")
             return {
@@ -526,6 +635,8 @@ def _scheduler_primary_probe(request: ProjectIORequest, _runtime_root: Path) -> 
     }
     if _supports_kwarg(provider.probe_primary_demand, "work_budget"):
         primary_kwargs["work_budget"] = budget
+    if _supports_kwarg(provider.probe_primary_demand, "visible_capacity"):
+        primary_kwargs["visible_capacity"] = visible_cap
     demand_res = provider.probe_primary_demand(
         read_ctx,
         machine_view,
@@ -565,12 +676,18 @@ def _scheduler_verify_primary_emptiness(request: ProjectIORequest) -> dict[str, 
     from ....queue_providers import get_queue_provider
     from ....runtime.admission_factories import open_read_context
     from ....runtime.project_format import project_id as compute_project_id
+    from ....runtime.project_format import validate_project_format
+    from ....runtime.queue_contracts import SliceBudget as ContractSliceBudget
+    from ....runtime.ready_v3 import verify_ready_v3_witness_step
 
     provider = get_queue_provider()
     budget = _probe_slice_budget()
+    max_continuation_bytes = ContractSliceBudget().max_bytes
+    targets = request.parameters["targets"]
+    single_target = len(targets) == 1
     verified: list[str] = []
     stale: list[str] = []
-    for target in request.parameters["targets"]:
+    for target in targets:
         project_id = target["project_id"]
         if not budget.can_start_operation():
             stale.append(project_id)
@@ -583,9 +700,30 @@ def _scheduler_verify_primary_emptiness(request: ProjectIORequest) -> dict[str, 
                 stale.append(project_id)
                 continue
             if provider.provider_name == "ranked_v1":
-                from ....queue_providers.ranked_v1 import verify_ranked_primary_emptiness_raw
-
-                is_valid = verify_ranked_primary_emptiness_raw(read_ctx.config, target, budget=budget)
+                validate_project_format(read_ctx.config)
+                wcont = None
+                is_valid = False
+                step_budget = budget
+                max_steps = 1024 if single_target else 1
+                for step_idx in range(max_steps):
+                    res = verify_ready_v3_witness_step(
+                        read_ctx.config,
+                        target,
+                        budget=step_budget,
+                        continuation=wcont,
+                        max_continuation_bytes=max_continuation_bytes,
+                    )
+                    status = res.get("status")
+                    if status == "verified":
+                        is_valid = True
+                        break
+                    if status != "budget_reached":
+                        break
+                    next_cont = res.get("continuation")
+                    if next_cont is None or (step_idx > 0 and next_cont == wcont):
+                        break
+                    wcont = next_cont
+                    step_budget = _probe_slice_budget()
             else:
                 is_valid = provider.verify_witness(read_ctx, target).valid
             if is_valid:
@@ -625,6 +763,13 @@ def _scheduler_observe(request: ProjectIORequest, runtime_root: Path) -> dict[st
         request_to_selection_context(request, free_capacity=free_capacity, slice_budget=budget),
         work_budget=work_budget,
     )
+    machine_view = _build_machine_view_from_request(
+        request,
+        machine_name=machine_name,
+        free_gpu_cap=free_capacity if lane == "gpu" else 0,
+        free_cpu_cap=free_capacity if lane == "cpu" else 0,
+        explicit_group_usage=selection_ctx.group_gpu_usage,
+    )
     continuation = request_continuation(request)
     result = None
     if provider.provider_name == "ranked_v1":
@@ -654,19 +799,13 @@ def _scheduler_observe(request: ProjectIORequest, runtime_root: Path) -> dict[st
                 budget=work_budget,
                 binding_generation=selection_ctx.binding_generation,
                 max_continuation_bytes=budget.max_bytes,
+                machine_view=machine_view,
                 scan_fn=ranked_dispatch.bounded_first_fit_scan,
                 load_task_fn=ranked_dispatch.load_task,
                 read_group_fn=ranked_dispatch.read_group,
                 operation_exists_fn=ranked_dispatch.operation_exists,
             )
             result = ranked_provider_mod._selection_result_from_raw(raw_obs)
-
-    machine_view = MachineView(
-        machine_name=machine_name,
-        unreserved_gpu_capacity=free_capacity if lane == "gpu" else 0,
-        unreserved_cpu_capacity=free_capacity if lane == "cpu" else 0,
-        group_gpu_usage=selection_ctx.group_gpu_usage,
-    )
 
     if result is None:
         result = provider.select_next(read_ctx, selection_ctx, machine_view, continuation)

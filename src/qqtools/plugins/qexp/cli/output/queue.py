@@ -184,6 +184,8 @@ def _can_use_approach_a(
             m = machine_map[name]
             if m.get("freshness") != "fresh" or m.get("resource_freshness") != "fresh":
                 return False
+            if m.get("gather") is not None:
+                return False
             gpu_cands = [c for c in m.get("waiting_candidates") or () if c.get("lane") == "gpu"]
             # Collapsing shared tasks to the bottom is only rank-faithful when no uncollapsed
             # machine-pinned GPU task sits AFTER a collapsed shared task on that machine.
@@ -276,6 +278,9 @@ def _human_reason(
         return "group paused"
     if reason == "borrow_waiting_primary":
         return f"borrow{sep}waiting primary" if compact else f"borrow{sep}waiting for primary work"
+    if reason == "held_by_gather":
+        holder = _sanitize(cand.get("held_by_task_id"), empty="")
+        return f"held_by_gather ({holder})" if holder else "held_by_gather"
     if reason == "machine_unavailable":
         if machine.get("freshness") != "fresh":
             state = _sanitize(machine.get("freshness"), empty="unavailable")
@@ -403,6 +408,7 @@ def _format_carriage(
     req_cpus = int(cand.get("requested_cpus") or 0)
     width_tok = f"{req_gpus}G" if req_gpus > 0 else f"{req_cpus}C"
     shared_mark = (" <-> " if ascii_mode else " ↔ ") if show_shared_marker and cand.get("shared") else ""
+    gather_mark = ("[*] " if ascii_mode else "◆ ") if cand.get("is_gather_target") else ""
     parts = [tid]
     if name and name != tid:
         parts.append(name)
@@ -411,8 +417,46 @@ def _format_carriage(
         parts.append("paused")
     body = " ".join(parts)
     if shared_mark:
-        return f"[ {body}{shared_mark.rstrip()} ]"
-    return f"[ {body} ]"
+        return f"[ {gather_mark}{body}{shared_mark.rstrip()} ]"
+    return f"[ {gather_mark}{body} ]"
+
+
+def _visible_gpu_waiting(gpu_waiting: Sequence[Mapping[str, Any]], limit: int) -> tuple[list[Mapping[str, Any]], int]:
+    if len(gpu_waiting) <= limit:
+        return list(gpu_waiting), 0
+    shown = list(gpu_waiting[:limit])
+    if not any(c.get("is_gather_target") for c in shown):
+        for cand in gpu_waiting[limit:]:
+            if cand.get("is_gather_target"):
+                shown.append(cand)
+                break
+    return shown, max(0, len(gpu_waiting) - len(shown))
+
+
+def _render_gather_lines(
+    machine: Mapping[str, Any],
+    *,
+    indent: str,
+    sep: str,
+    group_filter: object,
+    color: bool,
+) -> list[str]:
+    gather = machine.get("gather")
+    if not isinstance(gather, Mapping):
+        return []
+    req = int(gather.get("requested_gpus") or 0)
+    usable = int(gather.get("usable_unreserved_gpus") or 0)
+    g_group = gather.get("group_name")
+    if group_filter is not None and g_group != group_filter:
+        grp_label = _sanitize(g_group, empty="other group")
+        line = f"Gathering (this Project{sep}group {grp_label}){sep}needs {req} GPUs{sep}{usable} usable"
+    else:
+        line = f"Gathering (this Project){sep}needs {req} GPUs{sep}{usable} usable"
+    out = [f"{indent}{style_warning(line, color=color)}"]
+    if gather.get("has_other_project_reservations"):
+        note = "Other Projects' primary work may still use unreserved capacity."
+        out.append(f"{indent}{style_dim(note, color=color)}")
+    return out
 
 
 def _max_age_text(machines: Sequence[Mapping[str, Any]]) -> str:
@@ -502,6 +546,7 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
             lines.append(f"Project: {proj_path}")
 
     completeness = payload.get("completeness")
+    group_filter = (payload.get("filters") or {}).get("group")
     summary = payload.get("summary") or {}
     machines: list[Mapping[str, Any]] = list(payload.get("machines") or ())
     shared_pools: list[Mapping[str, Any]] = list(payload.get("shared_pools") or ())
@@ -626,7 +671,8 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                 bar_pad = " " * max(0, bar_pad_w - actual_bar_w)
                 prefix = _pad_cells(m_name, name_col)
                 if gpu_waiting:
-                    head = gpu_waiting[0]
+                    shown_waiting, more_waiting = _visible_gpu_waiting(gpu_waiting, 3)
+                    head = shown_waiting[0]
                     car = _format_carriage(head, ascii_mode=ascii_mode, show_shared_marker=not use_approach_a)
                     lines.append(f"{style_bold(prefix, color=color)}{bar}{bar_pad}  {arrow} {car}")
                     sub_indent = " " * (name_col + bar_pad_w + 2 + _cell_width(arrow) + 1)
@@ -634,7 +680,7 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                     reason_txt = _human_reason(head, machine, compact=False, ascii_mode=ascii_mode)
                     sub_txt = f"{meta}{sep}{reason_txt}" if meta else reason_txt
                     lines.append(f"{sub_indent}{style_dim(sub_txt, color=color)}")
-                    for extra_cand in gpu_waiting[1:3]:
+                    for extra_cand in shown_waiting[1:]:
                         ecar = _format_carriage(
                             extra_cand, ascii_mode=ascii_mode, show_shared_marker=not use_approach_a
                         )
@@ -642,8 +688,8 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                         emeta = _candidate_meta_label(extra_cand, sep=sep)
                         esub = f"{emeta}{sep}{ereason}" if emeta else ereason
                         lines.append(f"{sub_indent}{arrow} {ecar}  {style_dim(esub, color=color)}")
-                    if len(gpu_waiting) > 3:
-                        lines.append(style_dim(f"{sub_indent}+{len(gpu_waiting) - 3} more queued", color=color))
+                    if more_waiting > 0:
+                        lines.append(style_dim(f"{sub_indent}+{more_waiting} more queued", color=color))
                 else:
                     ratio = _reserved_ratio_text(machine)
                     lines.append(f"{style_bold(prefix, color=color)}{bar}{bar_pad}  {style_dim(ratio, color=color)}")
@@ -663,16 +709,18 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                 prefix = _pad_cells(m_name, name_col)
                 lines.append(f"{style_bold(prefix, color=color)}{bar}  {style_dim(ratio, color=color)}")
                 indent = " " * name_col
-                for cand in gpu_waiting[:4]:
+                shown_waiting, more_waiting = _visible_gpu_waiting(gpu_waiting, 4)
+                for cand in shown_waiting:
                     car = _format_carriage(cand, ascii_mode=ascii_mode, show_shared_marker=not use_approach_a)
                     meta = _candidate_meta_label(cand, sep=sep)
                     reason_txt = _human_reason(cand, machine, compact=False, ascii_mode=ascii_mode)
                     sub_txt = f"{meta}{sep}{reason_txt}" if meta else reason_txt
                     lines.append(f"{indent}{arrow} {car}  {style_dim(sub_txt, color=color)}")
-                if len(gpu_waiting) > 4:
-                    lines.append(style_dim(f"{indent}+{len(gpu_waiting) - 4} more queued", color=color))
+                if more_waiting > 0:
+                    lines.append(style_dim(f"{indent}+{more_waiting} more queued", color=color))
 
             indent = " " * name_col
+            lines.extend(_render_gather_lines(machine, indent=indent, sep=sep, group_filter=group_filter, color=color))
             if badge:
                 lines.append(f"{indent}{style_warning(badge, color=color)}")
             for blk in ext_blockers[:2]:
@@ -712,7 +760,8 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                 for c in machine.get("waiting_candidates") or ()
                 if c.get("lane") == "gpu" and str(c.get("task_id")) not in collapsed_shared_ids
             ]
-            for cand in gpu_waiting[:3]:
+            shown_waiting, more_waiting = _visible_gpu_waiting(gpu_waiting, 3)
+            for cand in shown_waiting:
                 car = _format_carriage(
                     cand, ascii_mode=ascii_mode, show_shared_marker=not use_approach_a, max_name_cells=16
                 )
@@ -720,8 +769,9 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                 reason_txt = _human_reason(cand, machine, compact=True, ascii_mode=ascii_mode)
                 sub_txt = f"{meta}{sep}{reason_txt}" if meta else reason_txt
                 lines.append(f"    {arrow} {car}  {style_dim(sub_txt, color=color)}")
-            if len(gpu_waiting) > 3:
-                lines.append(style_dim(f"    +{len(gpu_waiting) - 3} more queued", color=color))
+            if more_waiting > 0:
+                lines.append(style_dim(f"    +{more_waiting} more queued", color=color))
+            lines.extend(_render_gather_lines(machine, indent="    ", sep=sep, group_filter=group_filter, color=color))
             badge = _idle_job_badge(machine)
             if badge:
                 lines.append(f"    {style_warning(badge, color=color)}")
@@ -766,11 +816,13 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                     f" {_truncate_cells(raw_name, 16, ascii_mode=ascii_mode)}" if raw_name and raw_name != tid else ""
                 )
                 shared_tag = (" <-> " if ascii_mode else " ↔ ") if not use_approach_a and cand.get("shared") else ""
+                gather_tag = ("[*] " if ascii_mode else "◆ ") if cand.get("is_gather_target") else ""
                 meta = _candidate_meta_label(cand, sep=sep)
                 reason_txt = _human_reason(cand, machine, compact=True, ascii_mode=ascii_mode)
                 sub_txt = f"{meta}{sep}{reason_txt}" if meta else reason_txt
-                lines.append(f"  {num}. {tid}{name_part} {req_g}G{shared_tag.rstrip()}")
+                lines.append(f"  {num}. {gather_tag}{tid}{name_part} {req_g}G{shared_tag.rstrip()}")
                 lines.append(f"     {style_dim(sub_txt, color=color)}")
+            lines.extend(_render_gather_lines(machine, indent="  ", sep=sep, group_filter=group_filter, color=color))
             badge = _idle_job_badge(machine)
             if badge:
                 lines.append(f"  {style_warning(badge, color=color)}")

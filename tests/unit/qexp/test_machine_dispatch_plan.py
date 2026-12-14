@@ -110,7 +110,21 @@ def test_machine_dispatch_snapshot_rejects_ambiguous_project_ids() -> None:
             "exceeds_machine_capacity",
         ),
         (PrimaryCandidateObservation(True, True, None, 1, 2, 2), "runnable_now", None),
-        (PrimaryCandidateObservation(True, True, None, 2, 2, 1), "waiting_for_aggregation", None),
+        (
+            PrimaryCandidateObservation(True, True, None, 2, 2, 1, scheduling_model="cursor_v1"),
+            "waiting_for_aggregation",
+            None,
+        ),
+        (
+            PrimaryCandidateObservation(True, True, None, 2, 2, 1),
+            "skip",
+            "needs_aggregation",
+        ),
+        (
+            PrimaryCandidateObservation(True, True, None, 2, 2, 1, is_active_gather_target=True),
+            "waiting_for_aggregation",
+            "active_gather_target",
+        ),
     ],
 )
 def test_evaluate_primary_candidate_reduces_admission_observations(

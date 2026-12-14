@@ -211,7 +211,7 @@ def test_qexp_integration_gate_adapts_phase_workers(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(test_workers.os, "sched_getaffinity", lambda _pid: set(range(64)))
     monkeypatch.setattr(test_workers, "_cgroup_quota_cpus", lambda **_kw: None)
     capped = dict(qexp_integration_gate._phase_commands([], tmp_path))
-    assert capped["ordinary"][capped["ordinary"].index("-n") + 1] == "8"
+    assert capped["ordinary"][capped["ordinary"].index("-n") + 1] == "4"
     assert capped["lifecycle"][capped["lifecycle"].index("-n") + 1] == "4"
 
 

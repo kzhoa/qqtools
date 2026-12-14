@@ -144,8 +144,12 @@ class RankedContinuation:
     witness_phase: str | None = None
     witness_after_owner: str | None = None
     witness_parts: tuple[str, ...] = ()
+    witness_digest: str | None = None
     witness_owners_digest: str | None = None
     cursor_active: bool = True
+    discovery_truncated_rank: int | None = None
+    discovery_truncated_task_id: str | None = None
+    gather_dep_progress: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -185,10 +189,17 @@ class RankedContinuation:
             out["witness_after_owner"] = self.witness_after_owner
         if self.witness_parts:
             out["witness_parts"] = list(self.witness_parts)
+        if self.witness_digest is not None:
+            out["witness_digest"] = self.witness_digest
         if self.witness_owners_digest is not None:
             out["witness_owners_digest"] = self.witness_owners_digest
         if not self.cursor_active:
             out["cursor_active"] = False
+        if self.discovery_truncated_rank is not None:
+            out["discovery_truncated_rank"] = int(self.discovery_truncated_rank)
+            out["discovery_truncated_task_id"] = self.discovery_truncated_task_id or ""
+        if self.gather_dep_progress is not None:
+            out["gather_dep_progress"] = dict(self.gather_dep_progress)
         return out
 
     @classmethod
@@ -220,8 +231,12 @@ class RankedContinuation:
             "witness_phase",
             "witness_after_owner",
             "witness_parts",
+            "witness_digest",
             "witness_owners_digest",
             "cursor_active",
+            "discovery_truncated_rank",
+            "discovery_truncated_task_id",
+            "gather_dep_progress",
         }
         if (
             not required.issubset(data)
@@ -298,12 +313,47 @@ class RankedContinuation:
         if not isinstance(raw_parts, (list, tuple)) or not all(isinstance(x, str) for x in raw_parts):
             raise ValueError("ranked continuation witness_parts must be a list of strings.")
         witness_parts = tuple(raw_parts)
+        witness_digest = data.get("witness_digest")
+        if witness_digest is not None and not isinstance(witness_digest, str):
+            raise ValueError("ranked continuation witness_digest must be a string or null.")
         witness_owners_digest = data.get("witness_owners_digest")
         if witness_owners_digest is not None and not isinstance(witness_owners_digest, str):
             raise ValueError("ranked continuation witness_owners_digest must be a string or null.")
         cursor_active = data.get("cursor_active", True)
         if type(cursor_active) is not bool:
             raise ValueError("ranked continuation cursor_active must be a boolean.")
+        trunc_rank = data.get("discovery_truncated_rank")
+        if trunc_rank is not None and type(trunc_rank) is not int:
+            raise ValueError("ranked continuation discovery_truncated_rank must be an integer or null.")
+        trunc_tid = data.get("discovery_truncated_task_id")
+        if trunc_tid is not None and not isinstance(trunc_tid, str):
+            raise ValueError("ranked continuation discovery_truncated_task_id must be a string or null.")
+        raw_gdp = data.get("gather_dep_progress")
+        gather_dep_progress: dict[str, Any] | None = None
+        if raw_gdp is not None:
+            if not isinstance(raw_gdp, Mapping):
+                raise ValueError("ranked continuation gather_dep_progress must be an object or null.")
+            required_gdp = {
+                "task_id",
+                "task_revision",
+                "ready_generation",
+                "gather_id",
+                "gather_generation",
+                "dep_index",
+            }
+            if set(raw_gdp) != required_gdp:
+                raise ValueError("ranked continuation gather_dep_progress has invalid fields.")
+            if (
+                not isinstance(raw_gdp["task_id"], str)
+                or type(raw_gdp["task_revision"]) is not int
+                or type(raw_gdp["ready_generation"]) is not int
+                or not isinstance(raw_gdp["gather_id"], str)
+                or type(raw_gdp["gather_generation"]) is not int
+                or type(raw_gdp["dep_index"]) is not int
+                or raw_gdp["dep_index"] < 0
+            ):
+                raise ValueError("ranked continuation gather_dep_progress field types are invalid.")
+            gather_dep_progress = dict(raw_gdp)
         return cls(
             index_revision=data["index_revision"],
             rebuild_generation=data["rebuild_generation"],
@@ -326,8 +376,12 @@ class RankedContinuation:
             witness_phase=witness_phase,
             witness_after_owner=witness_after_owner,
             witness_parts=witness_parts,
+            witness_digest=witness_digest,
             witness_owners_digest=witness_owners_digest,
             cursor_active=cursor_active,
+            discovery_truncated_rank=trunc_rank,
+            discovery_truncated_task_id=trunc_tid,
+            gather_dep_progress=gather_dep_progress,
         )
 
 
@@ -339,23 +393,29 @@ def compute_group_usage_digest(group_gpu_usage: Mapping[str, int] | None) -> str
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
+def advance_groups_digest(running_digest: str | None, group_part: str) -> str:
+    """Fold one Group metadata part into a fixed-size 16-hex-char running digest."""
+    prefix = "" if running_digest is None else f"{running_digest}|"
+    return hashlib.sha256(f"{prefix}{group_part}".encode("utf-8")).hexdigest()[:16]
+
+
 def _compute_groups_digest(
     cfg: object,
     owners_entries: dict[str, Any],
     *,
     budget: Any | None = None,
     after_owner: str | None = None,
-    initial_parts: tuple[str, ...] = (),
+    initial_digest: str | None = None,
     progress_out: dict[str, Any] | None = None,
 ) -> str | None:
     """Compute bounded sha256 digest of eligibility-changing Group metadata for all active group owners."""
     from ..group_namespace import read_group
 
-    parts: list[str] = list(initial_parts)
+    running_digest: str | None = initial_digest
     last_owner: str | None = after_owner
     if progress_out is not None:
         progress_out["last_owner"] = last_owner
-        progress_out["parts"] = list(parts)
+        progress_out["digest"] = running_digest
     for owner_key, meta in sorted(owners_entries.items()):
         if not isinstance(meta, dict) or meta.get("owner_type") != "group":
             continue
@@ -366,7 +426,7 @@ def _compute_groups_digest(
             continue
         _charge_operation(budget)
         try:
-            gdoc = read_group(cfg.shared_root, group_name)
+            gdoc = read_group(cfg.shared_root, group_name, should_request_repair=False)
         except (FileNotFoundError, OSError, ValueError, RuntimeError):
             # Missing or unreadable referenced Group fails closed (P0-8)
             return None
@@ -374,15 +434,18 @@ def _compute_groups_digest(
         gmeta = gdoc.get("meta") if isinstance(gdoc, dict) else None
         if not isinstance(group, dict) or not isinstance(gmeta, dict):
             return None
-        parts.append(
+        part = (
             f"{group_name}:{gmeta.get('revision', 0)}:{group.get('dispatch_state')}:"
             f"{group.get('dispatch_epoch', 0)}:{group.get('worker_set_epoch', 0)}"
         )
+        running_digest = advance_groups_digest(running_digest, part)
         last_owner = owner_key
         if progress_out is not None:
             progress_out["last_owner"] = last_owner
-            progress_out["parts"] = list(parts)
-    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+            progress_out["digest"] = running_digest
+    if running_digest is None:
+        return hashlib.sha256(b"").hexdigest()[:16]
+    return running_digest
 
 
 def _compute_owners_digest(entries: Mapping[str, Any]) -> str:
@@ -587,23 +650,315 @@ def _continuation_encoded_size(cont: RankedContinuation) -> int:
     return len(json.dumps(cont.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
 
+def _bucket_lower_bound(
+    bucket: MatchedBucket,
+    effective_after: tuple[int, str] | None,
+    resolved_heads: Mapping[str, tuple[int, int, int | None, str | None]] | None = None,
+) -> tuple[int, str] | None:
+    """Return the lowest possible (queue_rank, task_id) > effective_after in *bucket*, or None if exhausted."""
+    if resolved_heads is not None and bucket.bucket_key in resolved_heads:
+        _, _, h_rank, h_tid = resolved_heads[bucket.bucket_key]
+        if h_rank is None or h_tid is None:
+            return None
+        return (int(h_rank), h_tid)
+    if len(bucket.page_bounds) == bucket.page_count and bucket.page_count > 0:
+        if effective_after is None:
+            pb0 = bucket.page_bounds[0]
+            return (int(pb0[0]), pb0[1])
+        lo, hi = 0, bucket.page_count
+        while lo < hi:
+            mid = (lo + hi) // 2
+            max_key = (int(bucket.page_bounds[mid][2]), bucket.page_bounds[mid][3])
+            if max_key <= effective_after:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo >= bucket.page_count:
+            return None
+        pb = bucket.page_bounds[lo]
+        page_min = (int(pb[0]), pb[1])
+        return page_min if page_min > effective_after else effective_after
+    if effective_after is not None:
+        return effective_after
+    return (-(2**62), "")
+
+
 def _trim_continuation_to_budget(cont: RankedContinuation, *, max_bytes: int) -> RankedContinuation:
-    """Drop optional caches from *cont* so its serialized JSON stays within *max_bytes*."""
+    """Compact optional caches in *cont* so serialized JSON stays within *max_bytes* without resetting cursor."""
     if _continuation_encoded_size(cont) <= max_bytes:
         return cont
+
+    effective_after = (int(cont.after_rank), cont.after_task_id) if cont.cursor_active else None
+    bucket_lbs: dict[str, tuple[int, str] | None] = {
+        b.bucket_key: _bucket_lower_bound(b, effective_after, cont.resolved_heads) for b in cont.discovered_buckets
+    }
+
     trimmed = cont
+    # Preserve lower-bound heads in resolved_heads when stripping page_bounds so
+    # subsequent compaction rounds still know each bucket's rank ordering.
+    lb_heads: dict[str, tuple[int, int, int | None, str | None]] = dict(cont.resolved_heads or {})
+    for b in cont.discovered_buckets:
+        if b.bucket_key not in lb_heads:
+            lb = bucket_lbs.get(b.bucket_key)
+            if lb is None:
+                lb_heads[b.bucket_key] = (b.page_count, 0, None, None)
+            elif lb[0] > -(2**62):
+                lb_heads[b.bucket_key] = (0, 0, int(lb[0]), lb[1])
+
     if trimmed.discovered_buckets:
         stripped_buckets = tuple(replace(bucket, page_bounds=()) for bucket in trimmed.discovered_buckets)
-        trimmed = replace(trimmed, discovered_buckets=stripped_buckets)
+        trimmed = replace(
+            trimmed,
+            discovered_buckets=stripped_buckets,
+            resolved_heads=lb_heads or trimmed.resolved_heads,
+        )
         if _continuation_encoded_size(trimmed) <= max_bytes:
             return trimmed
-    if trimmed.resolved_heads is not None:
+    if cont.discovered_buckets:
+        active_buckets = [b for b in trimmed.discovered_buckets if bucket_lbs.get(b.bucket_key) is not None]
+        active_buckets.sort(key=lambda b: (bucket_lbs[b.bucket_key] or (-(2**62), ""), b.bucket_key))
+
+        prior_tb: tuple[int, str] | None = None
+        if cont.discovery_truncated_rank is not None and cont.discovery_truncated_task_id is not None:
+            prior_tb = (int(cont.discovery_truncated_rank), cont.discovery_truncated_task_id)
+
+        def _candidate_with_k(k: int, *, include_heads: bool = True) -> RankedContinuation:
+            kept = tuple(active_buckets[:k])
+            if k < len(active_buckets):
+                evicted_lb = bucket_lbs[active_buckets[k].bucket_key]
+                if prior_tb is not None and evicted_lb is not None:
+                    tb = min(prior_tb, evicted_lb)
+                else:
+                    tb = evicted_lb or prior_tb
+            else:
+                tb = prior_tb
+            kept_heads: dict[str, tuple[int, int, int | None, str | None]] | None = None
+            if include_heads and kept and lb_heads:
+                kept_heads = {b.bucket_key: lb_heads[b.bucket_key] for b in kept if b.bucket_key in lb_heads} or None
+            return replace(
+                trimmed,
+                discovered_buckets=kept,
+                resolved_heads=kept_heads,
+                discovery_done=trimmed.discovery_done if k > 0 else False,
+                discovery_after_owner=trimmed.discovery_after_owner,
+                discovery_truncated_rank=tb[0] if tb is not None else None,
+                discovery_truncated_task_id=tb[1] if tb is not None else None,
+            )
+
+        best_cont = _candidate_with_k(0, include_heads=False)
+        if _continuation_encoded_size(best_cont) <= max_bytes:
+            lo, hi = 0, len(active_buckets)
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = _candidate_with_k(mid, include_heads=True)
+                if _continuation_encoded_size(cand) <= max_bytes:
+                    best_cont = cand
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if len(best_cont.discovered_buckets) == 0 and active_buckets:
+                # If 0 buckets fit with resolved_heads, try without resolved_heads.
+                cand_no_heads = _candidate_with_k(1, include_heads=False)
+                if _continuation_encoded_size(cand_no_heads) <= max_bytes:
+                    best_cont = cand_no_heads
+        trimmed = best_cont
+        if _continuation_encoded_size(trimmed) <= max_bytes:
+            return trimmed
+    elif trimmed.resolved_heads is not None:
         trimmed = replace(trimmed, resolved_heads=None)
         if _continuation_encoded_size(trimmed) <= max_bytes:
             return trimmed
-    if trimmed.discovered_buckets:
-        trimmed = replace(trimmed, discovered_buckets=(), discovery_done=False, discovery_after_owner=None)
+    if trimmed.witness_parts:
+        trimmed = replace(trimmed, witness_parts=())
     return trimmed
+
+
+@dataclass(frozen=True, slots=True)
+class WitnessVerificationContinuation:
+    """Resumable cursor for verifying a cached ready_v3 + Group witness under SliceBudget."""
+
+    index_revision: int
+    rebuild_generation: int
+    owners_revision: int
+    owners_digest: str
+    activation_epoch: str
+    activation_sequence: int
+    target_groups_digest: str
+    after_owner: str | None = None
+    parts: tuple[str, ...] = ()
+    digest: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "scheduling_model": "ranked_queue_v1",
+            "index_revision": int(self.index_revision),
+            "rebuild_generation": int(self.rebuild_generation),
+            "owners_revision": int(self.owners_revision),
+            "owners_digest": self.owners_digest,
+            "activation_epoch": self.activation_epoch,
+            "activation_sequence": int(self.activation_sequence),
+            "target_groups_digest": self.target_groups_digest,
+            "after_owner": self.after_owner,
+            "parts": list(self.parts),
+        }
+        if self.digest is not None:
+            out["digest"] = self.digest
+        return out
+
+    @classmethod
+    def from_dict(cls, data: object) -> "WitnessVerificationContinuation":
+        if not isinstance(data, Mapping):
+            raise ValueError("witness verification continuation must be a JSON object.")
+        if data.get("scheduling_model") != "ranked_queue_v1":
+            raise ValueError("witness verification continuation has invalid scheduling_model.")
+        parts = data.get("parts", ())
+        if not isinstance(parts, (list, tuple)) or not all(isinstance(x, str) for x in parts):
+            raise ValueError("witness verification continuation parts must be strings.")
+        after_owner = data.get("after_owner")
+        if after_owner is not None and not isinstance(after_owner, str):
+            raise ValueError("witness verification continuation after_owner must be string or null.")
+        digest = data.get("digest")
+        if digest is not None and not isinstance(digest, str):
+            raise ValueError("witness verification continuation digest must be string or null.")
+        return cls(
+            index_revision=int(data["index_revision"]),
+            rebuild_generation=int(data["rebuild_generation"]),
+            owners_revision=int(data["owners_revision"]),
+            owners_digest=str(data["owners_digest"]),
+            activation_epoch=str(data["activation_epoch"]),
+            activation_sequence=int(data["activation_sequence"]),
+            target_groups_digest=str(data["target_groups_digest"]),
+            after_owner=after_owner,
+            parts=tuple(parts),
+            digest=digest,
+        )
+
+
+def verify_ready_v3_witness_step(
+    cfg: object,
+    target_witness: Mapping[str, Any],
+    *,
+    budget: Any | None = None,
+    continuation: WitnessVerificationContinuation | None = None,
+    max_continuation_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Incrementally verify a cached ready_v3 witness, distinguishing budget exhaustion from staleness."""
+    if target_witness.get("scheduling_model") != "ranked_queue_v1":
+        return {"status": "stale", "continuation": None, "witness": None}
+    state = read_ready_v3_state(cfg)
+    if state is None or state.get("state") != "active" or has_dirty_markers(cfg):
+        return {"status": "stale", "continuation": None, "witness": None}
+    watermark = read_activation_watermark(cfg.shared_root)
+    if watermark is None:
+        return {"status": "stale", "continuation": None, "witness": None}
+    activation_epoch, activation_sequence = watermark
+    index_rev = int(state["index_revision"])
+    rebuild_gen = int(state["rebuild_generation"])
+    if (
+        index_rev != target_witness.get("index_revision")
+        or rebuild_gen != target_witness.get("rebuild_generation")
+        or activation_epoch != target_witness.get("activation_epoch")
+        or activation_sequence != target_witness.get("activation_sequence")
+    ):
+        return {"status": "stale", "continuation": None, "witness": None}
+
+    def _bound_wcont(wcont: WitnessVerificationContinuation) -> WitnessVerificationContinuation:
+        if max_continuation_bytes is None or max_continuation_bytes <= 0:
+            return wcont
+        encoded = json.dumps(wcont.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(encoded) <= max_continuation_bytes:
+            return wcont
+        if wcont.parts:
+            return replace(wcont, parts=())
+        return wcont
+
+    try:
+        _charge_operation(budget)
+        owners_doc = read_ready_v3_owners(cfg, require_present=True)
+    except _ScanBudgetExceeded:
+        fallback = continuation
+        if (
+            fallback is None
+            or fallback.index_revision != index_rev
+            or fallback.rebuild_generation != rebuild_gen
+            or fallback.activation_epoch != activation_epoch
+            or fallback.activation_sequence != activation_sequence
+        ):
+            fallback = WitnessVerificationContinuation(
+                index_revision=index_rev,
+                rebuild_generation=rebuild_gen,
+                owners_revision=int(target_witness.get("owners_revision", 0)),
+                owners_digest=str(target_witness.get("owners_digest", "")),
+                activation_epoch=activation_epoch,
+                activation_sequence=activation_sequence,
+                target_groups_digest=str(target_witness.get("groups_digest", "")),
+            )
+        return {"status": "budget_reached", "continuation": _bound_wcont(fallback), "witness": None}
+    except (ReadyV3StorageError, OSError, ValueError):
+        return {"status": "stale", "continuation": None, "witness": None}
+
+    owners_entries = owners_doc.get("entries", {})
+    owners_rev = int(owners_doc["revision"])
+    owners_digest = _compute_owners_digest(owners_entries)
+    if owners_rev != target_witness.get("owners_revision") or owners_digest != target_witness.get("owners_digest"):
+        return {"status": "stale", "continuation": None, "witness": None}
+
+    target_groups_digest = str(target_witness.get("groups_digest", ""))
+    after_owner: str | None = None
+    initial_digest: str | None = None
+    if (
+        continuation is not None
+        and continuation.index_revision == index_rev
+        and continuation.rebuild_generation == rebuild_gen
+        and continuation.owners_revision == owners_rev
+        and continuation.owners_digest == owners_digest
+        and continuation.activation_epoch == activation_epoch
+        and continuation.activation_sequence == activation_sequence
+        and continuation.target_groups_digest == target_groups_digest
+    ):
+        after_owner = continuation.after_owner
+        initial_digest = continuation.digest
+
+    w_prog: dict[str, Any] = {}
+    try:
+        groups_digest = _compute_groups_digest(
+            cfg,
+            owners_entries,
+            budget=budget,
+            after_owner=after_owner,
+            initial_digest=initial_digest,
+            progress_out=w_prog,
+        )
+    except _ScanBudgetExceeded:
+        next_wcont = WitnessVerificationContinuation(
+            index_revision=index_rev,
+            rebuild_generation=rebuild_gen,
+            owners_revision=owners_rev,
+            owners_digest=owners_digest,
+            activation_epoch=activation_epoch,
+            activation_sequence=activation_sequence,
+            target_groups_digest=target_groups_digest,
+            after_owner=w_prog.get("last_owner"),
+            digest=w_prog.get("digest"),
+        )
+        return {"status": "budget_reached", "continuation": _bound_wcont(next_wcont), "witness": None}
+
+    if groups_digest is None or groups_digest != target_groups_digest:
+        return {"status": "stale", "continuation": None, "witness": None}
+    return {
+        "status": "verified",
+        "continuation": None,
+        "witness": {
+            "scheduling_model": "ranked_queue_v1",
+            "index_revision": index_rev,
+            "rebuild_generation": rebuild_gen,
+            "owners_revision": owners_rev,
+            "owners_digest": owners_digest,
+            "groups_digest": groups_digest,
+            "activation_epoch": activation_epoch,
+            "activation_sequence": activation_sequence,
+        },
+    }
 
 
 @dataclass(slots=True)
@@ -655,6 +1010,11 @@ def bounded_first_fit_scan(
             "exhausted": False,
         }
 
+    def _finalize_continuation(cont: RankedContinuation) -> RankedContinuation:
+        if max_continuation_bytes is not None and max_continuation_bytes > 0:
+            return _trim_continuation_to_budget(cont, max_bytes=max_continuation_bytes)
+        return cont
+
     root = cfg.shared_root
     state = read_ready_v3_state(cfg)
     if state is None or state.get("state") != "active" or has_dirty_markers(cfg):
@@ -667,10 +1027,23 @@ def bounded_first_fit_scan(
         _charge_operation(budget)
         owners_doc = read_ready_v3_owners(cfg, require_present=True)
     except _ScanBudgetExceeded:
+        fallback_cont = (
+            continuation
+            if continuation is not None
+            else RankedContinuation(
+                index_revision=int(state["index_revision"]),
+                rebuild_generation=int(state["rebuild_generation"]),
+                activation_epoch=activation_epoch,
+                activation_sequence=activation_sequence,
+                after_rank=0,
+                after_task_id="",
+                cursor_active=False,
+            )
+        )
         return {
             "status": "budget_reached",
             "selected": None,
-            "continuation": continuation,
+            "continuation": _finalize_continuation(fallback_cont),
             "witness": None,
             "evaluated": 0,
             "exhausted": False,
@@ -718,26 +1091,28 @@ def bounded_first_fit_scan(
                 owners_entries,
                 budget=budget,
                 after_owner=valid_continuation.witness_after_owner,
-                initial_parts=valid_continuation.witness_parts,
+                initial_digest=valid_continuation.witness_digest,
                 progress_out=w_prog,
             )
         except _ScanBudgetExceeded:
             return {
                 "status": "budget_reached",
                 "selected": None,
-                "continuation": RankedContinuation(
-                    index_revision=index_rev,
-                    rebuild_generation=rebuild_gen,
-                    activation_epoch=activation_epoch,
-                    activation_sequence=activation_sequence,
-                    groups_digest=valid_continuation.groups_digest,
-                    after_rank=valid_continuation.after_rank,
-                    after_task_id=valid_continuation.after_task_id,
-                    witness_phase="post",
-                    witness_after_owner=w_prog.get("last_owner"),
-                    witness_parts=tuple(w_prog.get("parts", ())),
-                    witness_owners_digest=owners_digest,
-                    cursor_active=valid_continuation.cursor_active,
+                "continuation": _finalize_continuation(
+                    RankedContinuation(
+                        index_revision=index_rev,
+                        rebuild_generation=rebuild_gen,
+                        activation_epoch=activation_epoch,
+                        activation_sequence=activation_sequence,
+                        groups_digest=valid_continuation.groups_digest,
+                        after_rank=valid_continuation.after_rank,
+                        after_task_id=valid_continuation.after_task_id,
+                        witness_phase="post",
+                        witness_after_owner=w_prog.get("last_owner"),
+                        witness_digest=w_prog.get("digest"),
+                        witness_owners_digest=owners_digest,
+                        cursor_active=valid_continuation.cursor_active,
+                    )
                 ),
                 "witness": {**base_witness, "groups_digest": valid_continuation.groups_digest},
                 "evaluated": 0,
@@ -768,7 +1143,7 @@ def bounded_first_fit_scan(
         and (
             valid_continuation.discovery_after_owner is not None
             or valid_continuation.discovery_done
-            or (budget is not None and num_group_owners > max(64, remaining_ops // 2))
+            or (budget is not None and num_group_owners >= max(1, remaining_ops // 2))
         )
     )
     if defer_group_reverify:
@@ -780,10 +1155,10 @@ def bounded_first_fit_scan(
             if valid_continuation is not None and valid_continuation.witness_phase == "pre"
             else None
         )
-        w_parts = (
-            valid_continuation.witness_parts
+        w_digest = (
+            valid_continuation.witness_digest
             if valid_continuation is not None and valid_continuation.witness_phase == "pre"
-            else ()
+            else None
         )
         w_prog = {}
         try:
@@ -792,7 +1167,7 @@ def bounded_first_fit_scan(
                 owners_entries,
                 budget=budget,
                 after_owner=w_after,
-                initial_parts=w_parts,
+                initial_digest=w_digest,
                 progress_out=w_prog,
             )
         except _ScanBudgetExceeded:
@@ -800,19 +1175,21 @@ def bounded_first_fit_scan(
             return {
                 "status": "budget_reached",
                 "selected": None,
-                "continuation": RankedContinuation(
-                    index_revision=index_rev,
-                    rebuild_generation=rebuild_gen,
-                    activation_epoch=activation_epoch,
-                    activation_sequence=activation_sequence,
-                    groups_digest="",
-                    after_rank=valid_continuation.after_rank if valid_continuation else 0,
-                    after_task_id=valid_continuation.after_task_id if valid_continuation else "",
-                    witness_phase="pre",
-                    witness_after_owner=w_prog.get("last_owner"),
-                    witness_parts=tuple(w_prog.get("parts", ())),
-                    witness_owners_digest=owners_digest,
-                    cursor_active=prior_cursor_active,
+                "continuation": _finalize_continuation(
+                    RankedContinuation(
+                        index_revision=index_rev,
+                        rebuild_generation=rebuild_gen,
+                        activation_epoch=activation_epoch,
+                        activation_sequence=activation_sequence,
+                        groups_digest="",
+                        after_rank=valid_continuation.after_rank if valid_continuation else 0,
+                        after_task_id=valid_continuation.after_task_id if valid_continuation else "",
+                        witness_phase="pre",
+                        witness_after_owner=w_prog.get("last_owner"),
+                        witness_digest=w_prog.get("digest"),
+                        witness_owners_digest=owners_digest,
+                        cursor_active=prior_cursor_active,
+                    )
                 ),
                 "witness": None,
                 "evaluated": 0,
@@ -879,13 +1256,17 @@ def bounded_first_fit_scan(
                 resolved_heads=valid_continuation.resolved_heads if valid_continuation else None,
                 witness_owners_digest=owners_digest,
                 cursor_active=prior_cursor_active,
+                discovery_truncated_rank=(
+                    valid_continuation.discovery_truncated_rank if valid_continuation is not None else None
+                ),
+                discovery_truncated_task_id=(
+                    valid_continuation.discovery_truncated_task_id if valid_continuation is not None else None
+                ),
             )
-            if max_continuation_bytes is not None and max_continuation_bytes > 0:
-                mid_cont = _trim_continuation_to_budget(mid_cont, max_bytes=max_continuation_bytes)
             return {
                 "status": "budget_reached",
                 "selected": None,
-                "continuation": mid_cont,
+                "continuation": _finalize_continuation(mid_cont),
                 "witness": pre_witness,
                 "evaluated": 0,
                 "exhausted": False,
@@ -1047,9 +1428,24 @@ def bounded_first_fit_scan(
     dep_paused_entry: BucketEntry | None = None
     stale_by_bucket: dict[str, list[tuple[str, int]]] = {}
     unresolved = False
+    truncated_bound: tuple[int, str] | None = None
+    if (
+        valid_continuation is not None
+        and valid_continuation.discovery_truncated_rank is not None
+        and valid_continuation.discovery_truncated_task_id is not None
+    ):
+        truncated_bound = (
+            int(valid_continuation.discovery_truncated_rank),
+            valid_continuation.discovery_truncated_task_id,
+        )
+    truncated_exhausted = False
 
     while heap and not page_budget_hit and not record_budget_hit and not storage_error:
         rank, tid, is_loaded, idx = heapq.heappop(heap)
+        if truncated_bound is not None and (rank, tid) > truncated_bound:
+            heapq.heappush(heap, (rank, tid, is_loaded, idx))
+            truncated_exhausted = True
+            break
         cur = cursors[idx]
         if not is_loaded:
             saved_offset = cur.offset
@@ -1130,6 +1526,8 @@ def bounded_first_fit_scan(
         and not heap
         and not page_budget_hit
         and not record_budget_hit
+        and not truncated_exhausted
+        and truncated_bound is None
     )
 
     # Phase 4: Post-scan witness revalidation BEFORE compaction so compaction's index_revision bump
@@ -1156,19 +1554,21 @@ def bounded_first_fit_scan(
             return {
                 "status": "budget_reached",
                 "selected": None,
-                "continuation": RankedContinuation(
-                    index_revision=index_rev,
-                    rebuild_generation=rebuild_gen,
-                    activation_epoch=activation_epoch,
-                    activation_sequence=activation_sequence,
-                    groups_digest=pre_groups_digest,
-                    after_rank=int(last_entry.queue_rank) if last_entry else 0,
-                    after_task_id=last_entry.task_id if last_entry else "",
-                    witness_phase="post",
-                    witness_after_owner=None,
-                    witness_parts=(),
-                    witness_owners_digest=owners_digest,
-                    cursor_active=bool(last_entry is not None),
+                "continuation": _finalize_continuation(
+                    RankedContinuation(
+                        index_revision=index_rev,
+                        rebuild_generation=rebuild_gen,
+                        activation_epoch=activation_epoch,
+                        activation_sequence=activation_sequence,
+                        groups_digest=pre_groups_digest,
+                        after_rank=int(last_entry.queue_rank) if last_entry else 0,
+                        after_task_id=last_entry.task_id if last_entry else "",
+                        witness_phase="post",
+                        witness_after_owner=None,
+                        witness_parts=(),
+                        witness_owners_digest=owners_digest,
+                        cursor_active=bool(last_entry is not None),
+                    )
                 ),
                 "witness": pre_witness,
                 "evaluated": evaluated,
@@ -1193,19 +1593,21 @@ def bounded_first_fit_scan(
             return {
                 "status": "budget_reached",
                 "selected": None,
-                "continuation": RankedContinuation(
-                    index_revision=index_rev,
-                    rebuild_generation=rebuild_gen,
-                    activation_epoch=activation_epoch,
-                    activation_sequence=activation_sequence,
-                    groups_digest=pre_groups_digest,
-                    after_rank=int(last_entry.queue_rank) if last_entry else 0,
-                    after_task_id=last_entry.task_id if last_entry else "",
-                    witness_phase="post",
-                    witness_after_owner=w_prog.get("last_owner"),
-                    witness_parts=tuple(w_prog.get("parts", ())),
-                    witness_owners_digest=owners_digest,
-                    cursor_active=bool(last_entry is not None),
+                "continuation": _finalize_continuation(
+                    RankedContinuation(
+                        index_revision=index_rev,
+                        rebuild_generation=rebuild_gen,
+                        activation_epoch=activation_epoch,
+                        activation_sequence=activation_sequence,
+                        groups_digest=pre_groups_digest,
+                        after_rank=int(last_entry.queue_rank) if last_entry else 0,
+                        after_task_id=last_entry.task_id if last_entry else "",
+                        witness_phase="post",
+                        witness_after_owner=w_prog.get("last_owner"),
+                        witness_digest=w_prog.get("digest"),
+                        witness_owners_digest=owners_digest,
+                        cursor_active=bool(last_entry is not None),
+                    )
                 ),
                 "witness": pre_witness,
                 "evaluated": evaluated,
@@ -1277,8 +1679,25 @@ def bounded_first_fit_scan(
         elif cur.has_exact_head and cur.head_key is not None:
             next_resolved_heads[bkey] = (cur.page_index, cur.offset, int(cur.head_key[0]), cur.head_key[1])
 
-    cache_buckets = tuple(buckets) if (multi_slice_discovery or page_budget_hit or num_group_owners > 64) else ()
-    cache_done = bool(cache_buckets)
+    # If truncated discovery finished its kept prefix, start a fresh discovery pass past the advanced cursor.
+    reset_for_next_truncated_pass = bool(
+        (
+            truncated_exhausted
+            or (truncated_bound is not None and not heap and not page_budget_hit and not record_budget_hit)
+        )
+        and dep_paused_entry is None
+    )
+    if reset_for_next_truncated_pass:
+        cache_buckets = ()
+        cache_done = False
+        next_resolved_heads = {}
+        next_trunc_rank: int | None = None
+        next_trunc_tid: str | None = None
+    else:
+        cache_buckets = tuple(buckets) if (multi_slice_discovery or page_budget_hit or num_group_owners > 64) else ()
+        cache_done = bool(cache_buckets)
+        next_trunc_rank = truncated_bound[0] if (truncated_bound is not None and cache_done) else None
+        next_trunc_tid = truncated_bound[1] if (truncated_bound is not None and cache_done) else None
 
     if dep_paused_entry is not None and dep_state is not None:
         next_cont: RankedContinuation | None = RankedContinuation(
@@ -1296,6 +1715,8 @@ def bounded_first_fit_scan(
             resolved_heads=next_resolved_heads or None,
             witness_owners_digest=owners_digest,
             cursor_active=True,
+            discovery_truncated_rank=next_trunc_rank,
+            discovery_truncated_task_id=next_trunc_tid,
         )
     elif last_entry is not None:
         next_cont = RankedContinuation(
@@ -1311,6 +1732,8 @@ def bounded_first_fit_scan(
             resolved_heads=next_resolved_heads or None,
             witness_owners_digest=owners_digest,
             cursor_active=True,
+            discovery_truncated_rank=next_trunc_rank,
+            discovery_truncated_task_id=next_trunc_tid,
         )
     else:
         prior_cursor_active = bool(valid_continuation.cursor_active) if valid_continuation else False
@@ -1329,9 +1752,10 @@ def bounded_first_fit_scan(
             resolved_heads=next_resolved_heads or None,
             witness_owners_digest=owners_digest,
             cursor_active=prior_cursor_active,
+            discovery_truncated_rank=next_trunc_rank,
+            discovery_truncated_task_id=next_trunc_tid,
         )
-    if max_continuation_bytes is not None and max_continuation_bytes > 0:
-        next_cont = _trim_continuation_to_budget(next_cont, max_bytes=max_continuation_bytes)
+    next_cont = _finalize_continuation(next_cont)
     return {
         "status": "budget_reached",
         "selected": None,

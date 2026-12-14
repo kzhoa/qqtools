@@ -154,6 +154,25 @@ class SliceBudget:
         started_ns = self._deadline_ns - self.policy.soft_deadline_ms * 1_000_000
         return max(0, (self.clock_ns() - started_ns) // 1_000_000)
 
+    @property
+    def remaining_operations(self) -> int:
+        return max(0, self.policy.operation_hard_limit - self.operations_used)
+
+    @property
+    def remaining_records(self) -> int:
+        return max(0, self.policy.record_hard_limit - self.records_used)
+
+    @property
+    def exhaustion_reason(self) -> str | None:
+        """Return the first active budget boundary, if any."""
+        if self.operations_used >= self.policy.operation_hard_limit:
+            return "operations"
+        if self.records_used >= self.policy.record_hard_limit:
+            return "records"
+        if self.clock_ns() >= self._deadline_ns:
+            return "deadline"
+        return None
+
     def can_start_record(self, *, operations: int = 1, check_deadline: bool = True) -> bool:
         if type(operations) is not int or operations <= 0:
             raise ValueError("record operations must be a positive integer.")

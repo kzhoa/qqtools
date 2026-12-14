@@ -53,7 +53,7 @@ RELEASE_SLOW_INTEGRATION_NODES = (
 
 
 def _common_commands() -> tuple[tuple[str, ...], ...]:
-    unit_workers = resolve_worker_count(cap=8)
+    unit_workers = resolve_worker_count(cap=4)
     integration_workers = resolve_worker_count(cap=6)
     return (
         (PYTHON, "-m", "ruff", "check", "src", "tests", "scripts"),

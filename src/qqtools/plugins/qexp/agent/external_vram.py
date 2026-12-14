@@ -11,8 +11,9 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..runtime.records import utc_now
 from ..runtime.resources.idle_job import read_idle_job_ownership
@@ -252,6 +253,146 @@ def snapshot_external_vram_summary(observation: Mapping[str, Any] | None) -> dic
     }
 
 
+@dataclass(frozen=True, slots=True)
+class ExternalVramEvidence:
+    """Structured external VRAM availability and busy-GPU evidence (PITCH-14)."""
+
+    policy: str | None
+    status: str
+    telemetry_available: bool
+    reason: str | None
+    disposition: Literal[
+        "skip_busy_active",
+        "ignore",
+        "prefer_clean",
+        "telemetry_unavailable",
+        "observation_missing",
+    ]
+    busy_gpu_ids: tuple[int, ...]
+    excluded_busy_gpu_ids: tuple[int, ...]
+    preferred_clean_gpu_ids: tuple[int, ...] = ()
+
+
+def summarize_external_vram_evidence(
+    observation: Mapping[str, Any] | None,
+    *,
+    free_gpu_ids: Sequence[int] | None = None,
+) -> ExternalVramEvidence:
+    """Summarize external VRAM evidence, distinguishing policy modes from unavailable telemetry."""
+    candidates = [gid for gid in free_gpu_ids if type(gid) is int and gid >= 0] if free_gpu_ids is not None else None
+    if not isinstance(observation, Mapping):
+        return ExternalVramEvidence(
+            policy=None,
+            status="unknown",
+            telemetry_available=False,
+            reason=None,
+            disposition="observation_missing",
+            busy_gpu_ids=(),
+            excluded_busy_gpu_ids=(),
+            preferred_clean_gpu_ids=tuple(candidates) if candidates is not None else (),
+        )
+
+    raw_policy = observation.get("policy")
+    policy = raw_policy if isinstance(raw_policy, str) and raw_policy in EXTERNAL_VRAM_POLICIES else None
+    raw_status = observation.get("status")
+    status = raw_status if isinstance(raw_status, str) and raw_status else "unknown"
+    raw_reason = observation.get("reason")
+    reason = raw_reason if isinstance(raw_reason, str) and raw_reason else None
+    gpus_map = observation.get("gpus")
+    telemetry_available = status == "available" and isinstance(gpus_map, Mapping)
+
+    if policy is None:
+        return ExternalVramEvidence(
+            policy=None,
+            status=status,
+            telemetry_available=telemetry_available,
+            reason=reason,
+            disposition="observation_missing",
+            busy_gpu_ids=(),
+            excluded_busy_gpu_ids=(),
+            preferred_clean_gpu_ids=tuple(candidates) if candidates is not None else (),
+        )
+
+    if policy == "ignore":
+        return ExternalVramEvidence(
+            policy=policy,
+            status=status,
+            telemetry_available=telemetry_available,
+            reason=reason,
+            disposition="ignore",
+            busy_gpu_ids=(),
+            excluded_busy_gpu_ids=(),
+            preferred_clean_gpu_ids=tuple(candidates) if candidates is not None else (),
+        )
+
+    if not telemetry_available:
+        return ExternalVramEvidence(
+            policy=policy,
+            status=status,
+            telemetry_available=False,
+            reason=reason,
+            disposition="telemetry_unavailable",
+            busy_gpu_ids=(),
+            excluded_busy_gpu_ids=(),
+            preferred_clean_gpu_ids=tuple(candidates) if candidates is not None else (),
+        )
+
+    busy_set: set[int] = set()
+    for entry in gpus_map.values():
+        if isinstance(entry, Mapping) and bool(entry.get("busy")):
+            gid = entry.get("gpu_id")
+            if type(gid) is int and gid >= 0:
+                busy_set.add(gid)
+
+    if candidates is not None:
+        clean = [gid for gid in candidates if gid not in busy_set]
+        busy = [gid for gid in candidates if gid in busy_set]
+        if policy == "skip-busy":
+            return ExternalVramEvidence(
+                policy=policy,
+                status=status,
+                telemetry_available=True,
+                reason=reason,
+                disposition="skip_busy_active",
+                busy_gpu_ids=tuple(sorted(set(busy))),
+                excluded_busy_gpu_ids=tuple(sorted(set(busy))),
+                preferred_clean_gpu_ids=tuple(clean),
+            )
+        return ExternalVramEvidence(
+            policy=policy,
+            status=status,
+            telemetry_available=True,
+            reason=reason,
+            disposition="prefer_clean",
+            busy_gpu_ids=tuple(sorted(set(busy))),
+            excluded_busy_gpu_ids=(),
+            preferred_clean_gpu_ids=tuple(clean + busy),
+        )
+
+    sorted_busy = tuple(sorted(busy_set))
+    if policy == "skip-busy":
+        return ExternalVramEvidence(
+            policy=policy,
+            status=status,
+            telemetry_available=True,
+            reason=reason,
+            disposition="skip_busy_active",
+            busy_gpu_ids=sorted_busy,
+            excluded_busy_gpu_ids=sorted_busy,
+            preferred_clean_gpu_ids=(),
+        )
+    return ExternalVramEvidence(
+        policy=policy,
+        status=status,
+        telemetry_available=True,
+        reason=reason,
+        disposition="prefer_clean",
+        busy_gpu_ids=sorted_busy,
+        excluded_busy_gpu_ids=(),
+        preferred_clean_gpu_ids=(),
+    )
+
+
 def order_free_gpus_by_external_vram(
     free_gpu_ids: Sequence[int],
     observation: Mapping[str, Any] | None,
@@ -286,6 +427,7 @@ def order_free_gpus_by_external_vram(
 
 
 __all__ = [
+    "ExternalVramEvidence",
     "active_idle_job_gpu_ids",
     "external_vram_cache_path",
     "load_cached_external_vram",
@@ -293,4 +435,5 @@ __all__ = [
     "order_free_gpus_by_external_vram",
     "probe_nvml_external_vram",
     "snapshot_external_vram_summary",
+    "summarize_external_vram_evidence",
 ]

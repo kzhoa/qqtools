@@ -415,3 +415,23 @@ def sorted_ready_v3_bucket_locks(root: Path, bucket_keys: Iterable[str], *, bloc
                 yield False
                 return
         yield True
+
+
+@contextmanager
+def gather_slot_lock(root: Path, machine_name: str, *, blocking: bool = True) -> Iterator[bool]:
+    """Acquire one Machine's Gather slot lock after Group/Task locks and before ready_v3 locks."""
+    with exclusive(lock_path(root, "gathers", machine_name), blocking=blocking) as acquired:
+        yield acquired
+
+
+@contextmanager
+def gather_slot_locks(root: Path, machines: Iterable[str], *, blocking: bool = True) -> Iterator[bool]:
+    """Acquire distinct Gather slot locks in global machine-name order."""
+    ordered = sorted({name for name in machines if name})
+    with ExitStack() as stack:
+        for name in ordered:
+            acquired = stack.enter_context(gather_slot_lock(root, name, blocking=blocking))
+            if not acquired:
+                yield False
+                return
+        yield True

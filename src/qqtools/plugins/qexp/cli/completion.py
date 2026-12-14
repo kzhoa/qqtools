@@ -35,6 +35,8 @@ _TASK_HANDLE_SETS: dict[str, tuple[str, ...]] = {
     "task_pause": ("@last", "@queued"),
     "task_resume": ("@last", "@queued"),
     "task_placement_set": ("@last", "@queued"),
+    "task_gather": ("@last",),
+    "task_ungather": ("@last",),
 }
 
 _TASK_TARGET_HANDLERS = frozenset(
@@ -50,6 +52,8 @@ _TASK_TARGET_HANDLERS = frozenset(
         "task_pause",
         "task_resume",
         "task_placement_set",
+        "task_gather",
+        "task_ungather",
         "task_dependencies_show",
         "task_dependencies_replace",
         "task_dependencies_add",

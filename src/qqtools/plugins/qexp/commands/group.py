@@ -14,7 +14,7 @@ from typing import Any
 from ..config_types import RootConfig
 from ..lifecycle import dispatch_task_lifecycle_hooks_noexcept
 from ..runtime.group_activity import record_group_activity, require_activity_writer, wake_group
-from ..runtime.group_cancellation import advance_indexed_cancel, initialize_cancel_discovery
+from ..runtime.group_cancellation import advance_indexed_cancel, has_active_cancellation, initialize_cancel_discovery
 from ..runtime.group_cancellation import reconcile_group_cancel_operations as _reconcile_group_cancel_operations
 from ..runtime.group_discovery.changes import record_task_change
 from ..runtime.group_discovery.coverage import GroupCoverage
@@ -38,6 +38,7 @@ from ..runtime.records import (
 )
 from ..runtime.store import atomic_replace, iter_json, read_json
 from ..runtime.submission import reconcile_submission
+from ..runtime.task_queue_controls import release_group_gathers_locked
 from ..runtime.worker_removal import WORKER_REMOVE_TYPE, begin_worker_removal_locked
 from .task import _GroupRetrySelection, retry
 
@@ -169,12 +170,26 @@ def group_control(
         data["meta"]["updated_at"] = utc_now()
         if action == "cancel":
             atomic_replace(path, data)
+            worker_machines = (
+                sorted(group.get("worker_set", {}).keys()) if isinstance(group.get("worker_set"), dict) else []
+            )
+            release_group_gathers_locked(
+                cfg,
+                name,
+                machines=worker_machines,
+                task_predicate=lambda task, _slot: has_active_cancellation(cfg, task, data),
+            )
         else:
             with (
                 project_activation_transaction(cfg, "group_dispatch_change"),
                 record_group_activity(cfg, data, is_dispatch_change=True),
             ):
                 atomic_replace(path, data)
+            if action == "pause":
+                worker_machines = (
+                    sorted(group.get("worker_set", {}).keys()) if isinstance(group.get("worker_set"), dict) else []
+                )
+                release_group_gathers_locked(cfg, name, machines=worker_machines)
         result_data = data
     if action == "cancel":
         advance_indexed_cancel(
@@ -362,6 +377,20 @@ def change_worker(
             record_group_activity(cfg, data, worker=machine),
         ):
             atomic_replace(path, data)
+        if action == "drain":
+            release_group_gathers_locked(cfg, group_name, machines=[machine])
+        elif action == "set":
+            if selected_role == "borrow":
+                release_group_gathers_locked(cfg, group_name, machines=[machine])
+            elif selected_limit is not None:
+                release_group_gathers_locked(
+                    cfg,
+                    group_name,
+                    machines=[machine],
+                    task_predicate=lambda task, _slot: (
+                        task.spec.lane == "gpu" and task.spec.requested_gpus > int(selected_limit)
+                    ),
+                )
         return data
 
 

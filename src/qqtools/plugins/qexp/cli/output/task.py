@@ -807,7 +807,69 @@ def _validate_task_queue_control(value: object) -> None:
         _required(value, key, "task queue control payload")
 
 
+def _render_task_gather_control(value: Mapping[str, Any]) -> str:
+    import shlex
+
+    action = value.get("action")
+    prefix = "[dry-run] " if value.get("dry_run") else ""
+    lines: list[str] = []
+    if action == "task_gather":
+        for item in value["accepted"]:
+            tid = item["task_id"]
+            name = item.get("task_name")
+            label = f"{tid} ({name})" if name else tid
+            gpus = item.get("requested_gpus", "?")
+            machine = item.get("machine_name", "?")
+            placement_summary = item.get("placement_summary") or "preserved"
+            next_cmd = item.get("next_command") or f"qexp queue --worker {shlex.quote(str(machine))}"
+            lines.append(f"{prefix}Gathering {gpus} GPUs on {machine} for {label}.")
+            lines.append(
+                f"Scope: protects GPU capacity in this Project and may block new borrow work on {machine}; "
+                "other Projects' primary work may still use GPUs."
+            )
+            lines.append(f"Placement preserved: {placement_summary} — restored automatically on ungather.")
+            lines.append(f"Next: {next_cmd}")
+        for item in value["skipped"]:
+            tid = item["task_id"]
+            name = item.get("task_name")
+            label = f"{tid} ({name})" if name else tid
+            machine = item.get("machine_name", "?")
+            reason = item.get("reason", "already_gathered")
+            lines.append(f"{prefix}Unchanged: {label} is already gathered on {machine} ({reason}).")
+            if item.get("next_command"):
+                lines.append(f"Next: {item['next_command']}")
+        for item in value["failed"]:
+            tid = item.get("task_id", "?")
+            reason = item.get("reason", "failed")
+            message = item.get("message", "")
+            lines.append(f"{prefix}Rejected {tid} ({reason}): {message}")
+    else:
+        for item in value["accepted"]:
+            tid = item["task_id"]
+            name = item.get("task_name")
+            label = f"{tid} ({name})" if name else tid
+            machine = item.get("machine_name", "?")
+            placement_summary = item.get("placement_summary")
+            lines.append(f"{prefix}Ungathered {label} from {machine}.")
+            if placement_summary:
+                lines.append(f"Placement restored: {placement_summary}.")
+        for item in value["skipped"]:
+            tid = item["task_id"]
+            name = item.get("task_name")
+            label = f"{tid} ({name})" if name else tid
+            reason = item.get("reason", "not_gathered")
+            lines.append(f"{prefix}Unchanged: {label} has no active Gather ({reason}).")
+        for item in value["failed"]:
+            tid = item.get("task_id", "?")
+            reason = item.get("reason", "failed")
+            message = item.get("message", "")
+            lines.append(f"{prefix}Rejected {tid} ({reason}): {message}")
+    return "\n".join(lines)
+
+
 def _render_task_queue_control(value: Mapping[str, Any], *_args: Any, **_kwargs: Any) -> str:
+    if value.get("action") in {"task_gather", "task_ungather"}:
+        return _render_task_gather_control(value)
     counts = value["counts"]
     prefix = "[dry-run] " if value.get("dry_run") else ""
     lines = [

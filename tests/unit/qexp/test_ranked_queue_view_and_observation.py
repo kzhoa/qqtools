@@ -635,3 +635,344 @@ def test_ranked_queue_view_dependencies_cpu_lane_group_filter_and_approach_a_ran
     assert rc_watch == 130
     watch_out = capsys.readouterr().out
     assert t_alpha in watch_out
+
+
+def test_queue_view_dev_22_25_26_27_28_30_fixes(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    from qqtools.plugins.qexp.commands.group import change_worker
+    from qqtools.plugins.qexp.runtime.paths import shared_paths
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    cfg, runtime, cfgs, _runtimes = _setup_ranked_cluster(tmp_path, machines=("m1", "m2"))
+    now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    now_iso = now_dt.isoformat().replace("+00:00", "Z")
+    future_iso = (now_dt + timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+
+    create_group(cfg, "g_primary", workers=["m1", "m2"])
+    create_group(cfg, "g_borrow", workers=["m1"])
+    change_worker(cfg, "g_borrow", "m1", "set", role="borrow")
+
+    # DEV-22 & DEV-28: 4G primary task cannot fit on m1 (2G limit, 2 visible) -> waiting_gpus/infeasible_width;
+    # 1G borrow task on m1 must NOT be blocked by non-fitting primary demand!
+    t_wide = submit_specs(
+        cfg,
+        [{"name": "wide", "command": ["echo", "w"], "working_directory": str(tmp_path), "requested_gpus": 4}],
+        group_name="g_primary",
+    )[0].task_id
+    set_task_placement(cfg, [t_wide], mode="group")
+    change_worker(cfg, "g_primary", "m1", "set", gpu_limit_gpus=2, has_gpu_limit=True)
+    change_worker(cfg, "g_primary", "m2", "set", gpu_limit_gpus=4, has_gpu_limit=True)
+    t_borrow = submit_specs(
+        cfg,
+        [{"name": "borrow-1g", "command": ["echo", "b"], "working_directory": str(tmp_path), "requested_gpus": 1}],
+        group_name="g_borrow",
+    )[0].task_id
+
+    # DEV-30: dependency-waiting queued and paused tasks must be counted in summary totals.
+    t_dep_q = submit_specs(
+        cfg,
+        [
+            {
+                "name": "dep-q",
+                "command": ["echo", "dq"],
+                "working_directory": str(tmp_path),
+                "requested_gpus": 1,
+                "depends_on_task_ids": [t_wide],
+            }
+        ],
+        group_name="g_primary",
+    )[0].task_id
+    t_dep_p = submit_specs(
+        cfg,
+        [
+            {
+                "name": "dep-p",
+                "command": ["echo", "dp"],
+                "working_directory": str(tmp_path),
+                "requested_gpus": 1,
+                "depends_on_task_ids": [t_wide],
+            }
+        ],
+        group_name="g_primary",
+    )[0].task_id
+    pause_tasks(cfg, [t_dep_p])
+
+    _publish_machine(
+        cfgs["m1"],
+        visible=[0, 1],
+        reserved=[0],
+        reservations=[
+            {
+                "reservation_id": "res_01",
+                "task_id": "task_running_01",
+                "attempt_id": "att_01",
+                "group_name": "g_other",
+                "gpu_ids": [0],
+                "state": "active",
+            }
+        ],
+        observed_at=now_iso,
+    )
+    # DEV-27: differ summary.json observed_at from gpu.json observed_at while keeping matching occupancy_signature.
+    sum_path = shared_paths(cfgs["m1"].shared_root)["machines"] / "m1" / "state" / "summary.json"
+    sum_doc = read_json(sum_path)
+    sum_doc["summary"]["observed_at"] = (now_dt - timedelta(seconds=2)).isoformat().replace("+00:00", "Z")
+    atomic_replace(sum_path, sum_doc)
+
+    # DEV-25: m2 has future-skewed heartbeat (+60s) -> unavailable.
+    _publish_machine(cfgs["m2"], visible=[0, 1, 2, 3], reserved=[], observed_at=future_iso)
+
+    payload = build_queue_view(cfg, local_machine_name="m1", local_runtime_root=runtime.root, now=now_dt)
+    validate_queue(payload)
+    by_m = {m["machine_name"]: m for m in payload["machines"]}
+
+    # DEV-25: future heartbeat rejected.
+    assert by_m["m2"]["freshness"] == "unavailable"
+
+    # DEV-27: occupancy_signature keeps reservation attribution accurate despite observed_at skew.
+    assert by_m["m1"]["gpu_slots"][0]["state"] == "reserved_this_project"
+    assert "snapshot_timestamp_mismatch" not in by_m["m1"]["warnings"]
+
+    # DEV-22: borrow task is NOT blocked by infeasible/non-fitting primary task.
+    m1_cands = {c["task_id"]: c for c in by_m["m1"]["waiting_candidates"]}
+    assert m1_cands[t_borrow]["reason"] == "first_observed_candidate"
+
+    # DEV-28: t_wide (4G) excludes m1 (gpu_limit_gpus=2) from eligible_machines.
+    assert m1_cands[t_wide]["eligible_machines"] == ["m2"]
+
+    # DEV-30: dependency-waiting queued + paused tasks included in queued_tasks & paused_tasks.
+    assert {d["task_id"] for d in payload["dependency_waiting"]} == {t_dep_q, t_dep_p}
+    assert payload["summary"]["dependency_waiting_tasks"] == 2
+    assert payload["summary"]["queued_tasks"] == 4
+    assert payload["summary"]["paused_tasks"] == 1
+
+    # DEV-26: capacity_known=False on m2 (with fresh heartbeat) -> unknown/unresolved, NEVER infeasible_width.
+    _publish_machine(cfgs["m2"], visible=[], reserved=[], observed_at=now_iso)
+    gpu_path = shared_paths(cfgs["m2"].shared_root)["machines"] / "m2" / "state" / "gpu.json"
+    gpu_doc = read_json(gpu_path)
+    gpu_doc["gpu"]["capacity_known"] = False
+    gpu_doc["gpu"]["visible_status"] = "pending"
+    atomic_replace(gpu_path, gpu_doc)
+
+    payload_cap = build_queue_view(cfg, local_machine_name="m1", local_runtime_root=runtime.root, now=now_dt)
+    m2_cap = {m["machine_name"]: m for m in payload_cap["machines"]}["m2"]
+    m2_wide = {c["task_id"]: c for c in m2_cap["waiting_candidates"]}[t_wide]
+    assert m2_wide["fit"] == "unknown"
+    assert m2_wide["reason"] == "unresolved"
+    assert "gpu_capacity_unknown" in m2_cap["warnings"]
+    assert payload_cap["machines"]
+    assert not any(m.get("gather") for m in payload_cap["machines"])
+
+
+def test_queue_view_dev_23_24_incomplete_index_and_corrupt_records(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.runtime.ready_v3 import ready_v3_owners_path, ready_v3_state_path
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    cfg, runtime, cfgs, _runtimes = _setup_ranked_cluster(tmp_path, machines=("m1",))
+    now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    now_iso = now_dt.isoformat().replace("+00:00", "Z")
+    _publish_machine(cfgs["m1"], visible=[0, 1], reserved=[], observed_at=now_iso)
+
+    create_group(cfg, "g1", workers=["m1"])
+    t_corrupt = submit_specs(
+        cfg,
+        [{"name": "corrupt-me", "command": ["echo", "c"], "working_directory": str(tmp_path), "requested_gpus": 1}],
+        group_name="g1",
+    )[0].task_id
+    t_bad_dep = submit_specs(
+        cfg,
+        [
+            {
+                "name": "bad-dep",
+                "command": ["echo", "bd"],
+                "working_directory": str(tmp_path),
+                "requested_gpus": 1,
+                "depends_on_task_ids": [t_corrupt],
+            }
+        ],
+        group_name="g1",
+    )[0].task_id
+
+    # DEV-24: corrupt Task JSON surfaces unreadable_task_record + invalid_dependency_gate and marks partial.
+    task_path(cfg.shared_root, t_corrupt).write_text("{corrupt-json", encoding="utf-8")
+    p_corrupt = build_queue_view(cfg, local_machine_name="m1", local_runtime_root=runtime.root, now=now_dt)
+    assert p_corrupt["completeness"] == "partial"
+    assert "unreadable_task_record" in p_corrupt["machines"][0]["warnings"]
+    assert "invalid_dependency_gate" in p_corrupt["machines"][0]["warnings"]
+    assert any(
+        d["task_id"] == t_bad_dep and d.get("dependency_state") == "invalid" for d in p_corrupt["dependency_waiting"]
+    )
+
+    # DEV-23: building ready_v3 state or missing owners.json marks completeness == "partial".
+    state_p = ready_v3_state_path(cfg.shared_root)
+    state_doc = read_json(state_p)
+    state_doc["ready_v3"]["state"] = "building"
+    atomic_replace(state_p, state_doc)
+    p_building = build_queue_view(cfg, local_machine_name="m1", local_runtime_root=runtime.root, now=now_dt)
+    assert p_building["completeness"] == "partial"
+    assert "ready_index_inactive" in p_building["machines"][0]["warnings"]
+
+    state_doc["ready_v3"]["state"] = "active"
+    atomic_replace(state_p, state_doc)
+    ready_v3_owners_path(cfg.shared_root).unlink()
+    p_no_owners = build_queue_view(cfg, local_machine_name="m1", local_runtime_root=runtime.root, now=now_dt)
+    assert p_no_owners["completeness"] == "partial"
+    assert "ready_index_unavailable" in p_no_owners["machines"][0]["warnings"]
+
+
+def test_queue_view_gather_hints_gating_and_preconditions(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.commands.group import change_worker
+    from qqtools.plugins.qexp.runtime.paths import machine_registration_path, shared_paths
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    cfg, runtime, cfgs, _runtimes = _setup_ranked_cluster(tmp_path, machines=("m1",))
+    now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    now_iso = now_dt.isoformat().replace("+00:00", "Z")
+
+    create_group(cfg, "g1", workers=["m1"])
+    change_worker(cfg, "g1", "m1", "set", gpu_limit_gpus=4, has_gpu_limit=True)
+    t_need4 = submit_specs(
+        cfg,
+        [{"name": "need-4g", "command": ["echo", "4g"], "working_directory": str(tmp_path), "requested_gpus": 4}],
+        group_name="g1",
+    )[0].task_id
+
+    # Publish m1 with 4 visible GPUs, 2 reserved (so 2 unreserved < 4 -> waiting_gpus), gather-v1 capable.
+    reg_gen = read_json(machine_registration_path(cfg.shared_root, "m1"))["registration"]["generation"]
+    _write_machine_snapshots_locked(
+        cfgs["m1"],
+        instance_id="inst-m1",
+        pid=1234,
+        agent_mode="daemon",
+        observed_state="active",
+        active_attempt_ids=[],
+        visible_gpu_ids=[0, 1, 2, 3],
+        reserved_gpu_ids=[0, 1],
+        heartbeat_interval_seconds=60.0,
+        started_at=now_iso,
+        idle_since_at=None,
+        reservation_summaries=[
+            {
+                "reservation_id": "res_01",
+                "task_id": "task_run_01",
+                "attempt_id": "att_01",
+                "group_name": "g1",
+                "gpu_ids": [0, 1],
+                "state": "active",
+            }
+        ],
+        gpu_policy={"visible_status": "available", "discovery_status": "available", "draining_gpu_ids": []},
+        observed_at=now_iso,
+        registration_generation=reg_gen,
+    )
+
+    p_ok = build_queue_view(cfg, local_machine_name="m1", local_runtime_root=runtime.root, now=now_dt)
+    assert p_ok["completeness"] == "complete"
+    assert p_ok["next_actions"][0] == f"qexp task gather {t_need4} --worker m1"
+
+    # Suppress hint when skip-busy external VRAM leaves C_ext < W.
+    gpu_path = shared_paths(cfgs["m1"].shared_root)["machines"] / "m1" / "state" / "gpu.json"
+    gpu_doc = read_json(gpu_path)
+    gpu_doc["gpu"]["external_vram"] = {
+        "policy": "skip-busy",
+        "status": "available",
+        "gpus": {"2": {"busy": True}},
+    }
+    atomic_replace(gpu_path, gpu_doc)
+    p_ext = build_queue_view(cfg, local_machine_name="m1", local_runtime_root=runtime.root, now=now_dt)
+    assert not any(a.startswith("qexp task gather") for a in p_ext["next_actions"])
+
+    # Restore clean external_vram, but remove gather-v1 capability from agent.json -> suppressed.
+    gpu_doc["gpu"].pop("external_vram", None)
+    atomic_replace(gpu_path, gpu_doc)
+    agent_path = shared_paths(cfgs["m1"].shared_root)["machines"] / "m1" / "state" / "agent.json"
+    agent_doc = read_json(agent_path)
+    agent_doc["agent"]["writer_capabilities"] = ["ranked-queue-v1"]
+    atomic_replace(agent_path, agent_doc)
+    p_nocap = build_queue_view(cfg, local_machine_name="m1", local_runtime_root=runtime.root, now=now_dt)
+    assert not any(a.startswith("qexp task gather") for a in p_nocap["next_actions"])
+
+    # Restore gather-v1 capability, but add dirty ready_v3 marker -> partial -> suppressed.
+    agent_doc["agent"]["writer_capabilities"] = ["ranked-queue-v1", "gather-v1"]
+    atomic_replace(agent_path, agent_doc)
+    write_dirty_marker(
+        cfg,
+        task_ids=[t_need4],
+        old_bucket_keys=[],
+        new_bucket_keys=[],
+        expected_ready_gen={t_need4: 1},
+    )
+    p_dirty = build_queue_view(cfg, local_machine_name="m1", local_runtime_root=runtime.root, now=now_dt)
+    assert p_dirty["completeness"] == "partial"
+    assert not any(a.startswith("qexp task gather") for a in p_dirty["next_actions"])
+
+
+def test_f15_queue_view_suppresses_gather_hint_under_cleanup_or_group_cancel(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.commands.group import change_worker, create_group
+    from qqtools.plugins.qexp.runtime.paths import group_path, machine_registration_path
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    cfg, runtime, cfgs, _runtimes = _setup_ranked_cluster(tmp_path, machines=("m1",))
+    now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    now_iso = now_dt.isoformat().replace("+00:00", "Z")
+
+    create_group(cfg, "g1", workers=["m1"])
+    change_worker(cfg, "g1", "m1", "set", gpu_limit_gpus=4, has_gpu_limit=True)
+    t_need4 = submit_specs(
+        cfg,
+        [{"name": "need-4g", "command": ["echo", "4g"], "working_directory": str(tmp_path), "requested_gpus": 4}],
+        group_name="g1",
+    )[0].task_id
+
+    reg_gen = read_json(machine_registration_path(cfg.shared_root, "m1"))["registration"]["generation"]
+    _write_machine_snapshots_locked(
+        cfgs["m1"],
+        instance_id="inst-m1",
+        pid=1234,
+        agent_mode="daemon",
+        observed_state="active",
+        active_attempt_ids=[],
+        visible_gpu_ids=[0, 1, 2, 3],
+        reserved_gpu_ids=[0, 1],
+        heartbeat_interval_seconds=60.0,
+        started_at=now_iso,
+        idle_since_at=None,
+        reservation_summaries=[
+            {
+                "reservation_id": "res_01",
+                "task_id": "task_run_01",
+                "attempt_id": "att_01",
+                "group_name": "g1",
+                "gpu_ids": [0, 1],
+                "state": "active",
+            }
+        ],
+        gpu_policy={"visible_status": "available", "discovery_status": "available", "draining_gpu_ids": []},
+        observed_at=now_iso,
+        registration_generation=reg_gen,
+    )
+
+    p_ok = build_queue_view(cfg, local_machine_name="m1", local_runtime_root=runtime.root, now=now_dt)
+    assert p_ok["next_actions"][0] == f"qexp task gather {t_need4} --worker m1"
+
+    # 1. Pending Task cleanup suppresses the gather hint.
+    from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
+
+    t_rec = load_task(cfg, t_need4)
+    t_rec.control["cleanup_state"] = "pending"
+    save_task(cfg, t_rec)
+    p_cleanup = build_queue_view(cfg, local_machine_name="m1", local_runtime_root=runtime.root, now=now_dt)
+    assert not any(a.startswith("qexp task gather") for a in p_cleanup["next_actions"])
+
+    # Restore cleanup_state; 2. Applicable Group cancellation barrier suppresses the gather hint.
+    t_rec.control["cleanup_state"] = None
+    save_task(cfg, t_rec)
+    g_path = group_path(cfg.shared_root, "g1")
+    g_doc = read_json(g_path)
+    g_doc["group"]["cancellation_barriers"] = [
+        {"operation_id": "cancel-1", "max_membership_sequence": 999999, "state": "active"}
+    ]
+    atomic_replace(g_path, g_doc)
+    p_cancel = build_queue_view(cfg, local_machine_name="m1", local_runtime_root=runtime.root, now=now_dt)
+    assert not any(a.startswith("qexp task gather") for a in p_cancel["next_actions"])

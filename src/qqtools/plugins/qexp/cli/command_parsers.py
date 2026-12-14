@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from typing import Any
 
 from .command_spec import CommandAudience, ContextKind, OutputMode, bind_command
 from .output import OutputKind
@@ -28,6 +29,21 @@ def _nonnegative_int(raw: str) -> int:
     if value < 0:
         raise argparse.ArgumentTypeError("value must be >= 0")
     return value
+
+
+class _SingleValueAction(argparse.Action):
+    """Reject repeated occurrences of a single-valued option."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"option {option_string or self.dest} cannot be repeated")
+        setattr(namespace, self.dest, values)
 
 
 def _add_project_parser(commands: argparse._SubParsersAction) -> None:
@@ -1141,6 +1157,59 @@ def _add_task_parser(commands: argparse._SubParsersAction) -> None:
     bind_command(
         task_placement_set,
         handler="task_placement_set",
+        context=ContextKind.PROJECT_WRITE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.TASK_QUEUE_CONTROL,
+    )
+    task_gather = task_sub.add_parser(
+        "gather",
+        help="Reserve a single-Machine GPU Gather overlay for an unclaimed queued Task.",
+    )
+    task_gather.add_argument(
+        "target",
+        metavar="TASK_ID",
+        help="Target unclaimed queued Task ID, unique prefix, or @last.",
+    )
+    task_gather.add_argument(
+        "--worker",
+        dest="worker",
+        required=True,
+        action=_SingleValueAction,
+        default=None,
+        metavar="MACHINE",
+        help="Target primary Worker Machine name to gather GPUs on.",
+    )
+    task_gather.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview Gather eligibility and capacity without mutating Task or slot records.",
+    )
+    _add_output_format(task_gather)
+    bind_command(
+        task_gather,
+        handler="task_gather",
+        context=ContextKind.PROJECT_WRITE,
+        modes=OutputMode.FINITE,
+        output_kinds=OutputKind.TASK_QUEUE_CONTROL,
+    )
+    task_ungather = task_sub.add_parser(
+        "ungather",
+        help="Release an active Gather overlay from an unclaimed queued Task.",
+    )
+    task_ungather.add_argument(
+        "target",
+        metavar="TASK_ID",
+        help="Target unclaimed queued Task ID, unique prefix, or @last.",
+    )
+    task_ungather.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview Ungather without mutating Task or slot records.",
+    )
+    _add_output_format(task_ungather)
+    bind_command(
+        task_ungather,
+        handler="task_ungather",
         context=ContextKind.PROJECT_WRITE,
         modes=OutputMode.FINITE,
         output_kinds=OutputKind.TASK_QUEUE_CONTROL,

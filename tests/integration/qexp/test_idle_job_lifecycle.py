@@ -689,6 +689,7 @@ def test_prepared_recovery_retains_mismatched_evidence(tmp_path, monkeypatch, co
     from qqtools.plugins.qexp.agent import idle_job
     from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
+    monkeypatch.setattr(idle_job, "IDLE_DECISION_SECONDS", 5.0)
     runtime = _runtime(tmp_path)
     supervisor = IdleJobSupervisor(runtime)
 

@@ -34,6 +34,7 @@ def _shared_paths(root: Path) -> dict[str, Path]:
         "upgrade_repairs": root / "operations" / "upgrades" / "repairs",
         "ranked_queue_activation": root / "operations" / "upgrades" / "ranked-queue-activation.json",
         "scheduling": root / "scheduling",
+        "gathers": root / "scheduling" / "gathers",
         "rank_authority": root / "scheduling" / "rank-authority.json",
         "ready_v3": root / "ready_v3",
         "ready_v3_state": root / "ready_v3" / "state.json",
@@ -152,6 +153,16 @@ def machine_registration_path(root: Path, machine: str) -> Path:
     return shared_paths(root)["machines"] / machine / "registration.json"
 
 
+def gather_slot_path(root: Path, machine: str) -> Path:
+    """Return the derived per-Machine Gather slot lookup path."""
+    return shared_paths(root)["gathers"] / f"{machine}.json"
+
+
+def gather_generation_path(root: Path, machine: str) -> Path:
+    """Return the monotonic per-Machine Gather slot generation counter path."""
+    return shared_paths(root)["gathers"] / "generations" / f"{machine}.json"
+
+
 def lock_path(root: Path, kind: str, identifier: str | None = None) -> Path:
     base = shared_paths(root)["locks"]
     if kind == "schema":
@@ -173,8 +184,10 @@ def lock_path(root: Path, kind: str, identifier: str | None = None) -> Path:
             raise ValueError(f"{kind} lock requires an identifier.")
         subdir = "ready_v3_owners" if kind == "ready_v3_owner" else "ready_v3_buckets"
         return base / subdir / f"{identifier}.lock"
-    if kind not in {"groups", "tasks", "machines", "idempotency"} or identifier is None:
-        raise ValueError("kind must be schema, dependency, groups, tasks, machines, or idempotency with an identifier.")
+    if kind not in {"groups", "tasks", "machines", "gathers", "idempotency"} or identifier is None:
+        raise ValueError(
+            "kind must be schema, dependency, groups, tasks, machines, gathers, or idempotency with an identifier."
+        )
     return base / kind / f"{identifier}.lock"
 
 

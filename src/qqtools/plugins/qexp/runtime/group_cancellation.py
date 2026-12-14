@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1437,11 +1438,16 @@ def _apply_group_cancel_locked(
     claim = task.claim_control.get("active_claim") or {}
     if task.state["projection"] == "queued" and not claim:
         from .admission_contexts import LockedMutationContext, WriteHandle
+        from .gather import unlink_gather_slot_if_matches
+        from .locks import gather_slot_lock
         from .mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
         from .mutation_coordinator import MutationCoordinator, TruthWriteStep
-        from .scheduling_mutations import retire_task_scheduling
+        from .scheduling_mutations import GatherOverlay, retire_task_scheduling
 
         pre_cancel = TaskRecord.from_dict(task.to_dict())
+        released_overlay = (
+            GatherOverlay.from_dict(pre_cancel.gather_state) if pre_cancel.gather_state is not None else None
+        )
         with record_task_change(
             cfg,
             task,
@@ -1474,41 +1480,54 @@ def _apply_group_cancel_locked(
             publication_result = None
             clear_error = None
             commit_started = False
-            try:
-                commit_started = True
-                truth_result = coordinator.commit_truth(
-                    locked_ctx,
-                    prepared,
-                    write_steps=[TruthWriteStep("save_task", lambda: save_task(cfg, task))],
-                )
-                publication_result = coordinator.publish_locked(locked_ctx, prepared, truth_result)
-            finally:
-                if truth_result is None:
-                    coordinator.clear_intent(
+            with (
+                gather_slot_lock(cfg.shared_root, released_overlay.target_machine)
+                if released_overlay is not None
+                else nullcontext()
+            ):
+                try:
+                    commit_started = True
+                    truth_result = coordinator.commit_truth(
                         locked_ctx,
-                        prepared.op_id,
-                        TruthOutcome.OUTCOME_UNKNOWN if commit_started else TruthOutcome.DEFINITELY_NOT_COMMITTED,
-                        PublicationOutcome.UNKNOWN if commit_started else PublicationOutcome.NOT_PUBLISHED,
+                        prepared,
+                        write_steps=[TruthWriteStep("save_task", lambda: save_task(cfg, task))],
                     )
-                else:
-                    if publication_result is not None:
-                        pub_outcome = publication_result.outcome
-                    elif truth_result.outcome is TruthOutcome.DEFINITELY_NOT_COMMITTED:
-                        pub_outcome = PublicationOutcome.NOT_PUBLISHED
+                    publication_result = coordinator.publish_locked(locked_ctx, prepared, truth_result)
+                finally:
+                    if truth_result is None:
+                        coordinator.clear_intent(
+                            locked_ctx,
+                            prepared.op_id,
+                            TruthOutcome.OUTCOME_UNKNOWN if commit_started else TruthOutcome.DEFINITELY_NOT_COMMITTED,
+                            PublicationOutcome.UNKNOWN if commit_started else PublicationOutcome.NOT_PUBLISHED,
+                        )
                     else:
-                        pub_outcome = PublicationOutcome.UNKNOWN
-                    _cleared, clear_error = coordinator.clear_intent(
-                        locked_ctx,
-                        prepared.op_id,
-                        truth_result.outcome,
-                        pub_outcome,
+                        if publication_result is not None:
+                            pub_outcome = publication_result.outcome
+                        elif truth_result.outcome is TruthOutcome.DEFINITELY_NOT_COMMITTED:
+                            pub_outcome = PublicationOutcome.NOT_PUBLISHED
+                        else:
+                            pub_outcome = PublicationOutcome.UNKNOWN
+                        _cleared, clear_error = coordinator.clear_intent(
+                            locked_ctx,
+                            prepared.op_id,
+                            truth_result.outcome,
+                            pub_outcome,
+                        )
+                if truth_result.error is not None:
+                    raise truth_result.error
+                if publication_result is not None and publication_result.error is not None:
+                    raise publication_result.error
+                if clear_error is not None:
+                    raise clear_error
+                if released_overlay is not None:
+                    unlink_gather_slot_if_matches(
+                        cfg.shared_root,
+                        released_overlay.target_machine,
+                        gather_id=released_overlay.gather_id,
+                        generation=released_overlay.generation,
+                        task_id=task.task_id,
                     )
-            if truth_result.error is not None:
-                raise truth_result.error
-            if publication_result is not None and publication_result.error is not None:
-                raise publication_result.error
-            if clear_error is not None:
-                raise clear_error
         return "queued_cancelled", None
     if claim.get("launch_state") == "claimed":
         _set_group_cancel_request(cfg, task, control)

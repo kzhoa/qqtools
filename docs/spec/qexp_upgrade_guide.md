@@ -70,6 +70,38 @@ fleet stop or workload drain:
      `operations/submissions/*.json` records remain replay-compatible with `--idempotency-key` and
      in-flight recovery in `1.5.0`.
 
+## L1 Machine-Rolling `gather-v1` Rollout
+
+`qexp task gather` / `ungather` (`gather-v1`) rolls out as an **L1 machine-rolling** capability
+on `ranked-queue-v1` Projects without bumping `schema/version.json::required_capabilities`:
+
+1. **No Project capability bump & `1.4.6` 3-layer non-target readers:**
+   - `required_capabilities` stays unchanged, so `1.4.6` peers continue reading and operating on
+     the Project without migration, and `QQTOOLS-COMPAT-0037` single-host wire-envelope
+     compatibility remains intact (missing Gather capacity fields default conservatively, never
+     fabricating permissive admission).
+   - `1.4.6+` ranked peers already exclude `task.scheduling.gather.target_machine not in (None, self)`
+     across `observe`, `primary_demand`, `quiescence`, and authoritative `claim`.
+2. **Target `gather-v1` capability & registration gate:**
+   - `qexp task gather <TASK_ID> --worker <MACHINE>` fails closed unless the target Machine passes
+     current Project identity and canonical shared root checks, active non-expired registration
+     with matching `registration_generation`, active agent state with bounded heartbeat age and
+     future clock skew, `"ranked-queue-v1"` + `"gather-v1"` in `agent.json::writer_capabilities`,
+     and valid GPU policy evidence.
+3. **Upgraded-peer automatic offline recovery:**
+   - Bounded maintenance on upgraded peers reconciles abandoned `"arming"` records in
+     `scheduling/gathers/<machine>.json`, stale sidecars after old-CLI mutations or claims,
+     retired registrations, and confirmed lease expiries (`gather_released_target_offline`), even
+     when the target Machine is offline or has 0 free GPUs.
+4. **Operational boundaries (sole-upgraded-offline & rollback):**
+   - **Sole upgraded Machine offline:** Automatic offline target release requires at least one
+     online upgraded peer. If the sole upgraded Machine goes permanently offline while all
+     remaining peers are on `1.4.6`, recover by running `qexp task ungather <TASK_ID>` from an
+     upgraded CLI.
+   - **Downgrade / rollback:** Before downgrading a target Machine `g1` to `1.4.6`, run
+     `qexp task ungather <TASK_ID>` for any active Gather targeting `g1`. A `1.4.6` agent cannot
+     enforce the `U - w >= W` capacity barrier on itself (though execution authority remains safe).
+
 ## Check each machine after an upgrade
 
 Run `qexp status --check` on each host. Exit 0 means the machine can accept

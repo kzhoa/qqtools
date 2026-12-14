@@ -407,6 +407,7 @@ class ProjectIOController:
         admission_role: str,
         free_capacity: int | None = None,
         group_gpu_usage: Mapping[str, Mapping[str, int]] | None = None,
+        capacity_evidence: Mapping[str, Any] | None = None,
     ) -> dict[str, Mapping[str, Any]]:
         return self._scheduler_driver.advance_scheduler_observations(
             bindings,
@@ -415,6 +416,7 @@ class ProjectIOController:
             admission_role=admission_role,
             free_capacity=free_capacity,
             group_gpu_usage=group_gpu_usage,
+            capacity_evidence=capacity_evidence,
         )
 
     def scheduler_is_quiescent(self, binding: ProjectBinding, registry_revision: int) -> bool:
@@ -516,8 +518,16 @@ class ProjectIOController:
             yield granted
 
     @_admission_operation
-    def advance_scheduler_quiescence(self, bindings: Sequence[ProjectBinding], registry_revision: int) -> None:
-        self._scheduler_driver.advance_scheduler_quiescence(bindings, registry_revision)
+    def advance_scheduler_quiescence(
+        self,
+        bindings: Sequence[ProjectBinding],
+        registry_revision: int,
+        *,
+        capacity_evidence: Mapping[str, Any] | None = None,
+    ) -> None:
+        self._scheduler_driver.advance_scheduler_quiescence(
+            bindings, registry_revision, capacity_evidence=capacity_evidence
+        )
 
     def inspect_dormant_emptiness_proofs(
         self,
@@ -562,9 +572,15 @@ class ProjectIOController:
         lane: str,
         visible_capacity: int,
         free_capacity: int,
+        capacity_evidence: Mapping[str, Any] | None = None,
     ) -> BorrowAdmissionGrant | None:
         return self._scheduler_driver.issue_borrow_admission(
-            bindings, registry_revision, lane=lane, visible_capacity=visible_capacity, free_capacity=free_capacity
+            bindings,
+            registry_revision,
+            lane=lane,
+            visible_capacity=visible_capacity,
+            free_capacity=free_capacity,
+            capacity_evidence=capacity_evidence,
         )
 
     @_admission_operation

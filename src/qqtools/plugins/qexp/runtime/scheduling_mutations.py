@@ -149,14 +149,14 @@ def build_scheduling(
 
 
 def pause_task_scheduling(task: TaskRecord, *, paused_at: str | None = None) -> int:
-    """Pause a ranked Task in-place, preserving queue_rank and bumping ready_generation."""
+    """Pause a ranked Task in-place, preserving queue_rank, clearing gather, and bumping ready_generation."""
     current = _require_ranked_scheduling(task)
     timestamp = paused_at or utc_now()
     task.scheduling = RankedSchedulingState(
         queue_rank=current.queue_rank,
         paused=True,
         paused_at=timestamp,
-        gather=current.gather,
+        gather=None,
     ).to_dict()
     task.state["reason"] = "task_paused"
     task.ready_generation += 1

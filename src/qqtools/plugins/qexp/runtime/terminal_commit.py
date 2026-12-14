@@ -265,6 +265,7 @@ def _commit_terminal_transition_locked(
             attempt.termination["project_io_publication_id"] = transition.project_io_publication_id
     from .execution_transitions import execute_attempt_terminal_transition, raise_transition_error
     from .mutation_contracts import TruthOutcome
+    from .scheduling_mutations import retire_task_scheduling
 
     before_task = TaskRecord.from_dict(task.to_dict())
     details = _terminal_change_details(task, transition)
@@ -274,6 +275,7 @@ def _commit_terminal_transition_locked(
     task.attempt_control["current_attempt_id"] = None
     task.attempt_control["current_attempt_number"] = transition.attempt_number
     task.state.update({"projection": transition.phase, "reason": transition.reason})
+    retire_task_scheduling(task, clear_gather=True)
     if transition.termination_result is not None:
         task.control.update(
             {"termination_acknowledged_at": finished_at, "termination_result": transition.termination_result}
@@ -330,6 +332,7 @@ def _commit_missing_attempt_transition(
 ) -> TerminalCommitResult:
     from .execution_transitions import execute_attempt_terminal_transition, raise_transition_error
     from .mutation_contracts import TruthOutcome
+    from .scheduling_mutations import retire_task_scheduling
 
     finished_at = utc_now()
     before_task = TaskRecord.from_dict(task.to_dict())
@@ -340,6 +343,7 @@ def _commit_missing_attempt_transition(
     task.attempt_control["current_attempt_id"] = None
     task.attempt_control["current_attempt_number"] = transition.attempt_number
     task.state.update({"projection": transition.phase, "reason": transition.reason})
+    retire_task_scheduling(task, clear_gather=True)
     task.meta["revision"] += 1
     task.meta["updated_at"] = finished_at
 

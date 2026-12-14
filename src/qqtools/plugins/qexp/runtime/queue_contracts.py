@@ -70,11 +70,18 @@ class MachineView:
     group_gpu_usage: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
     snapshot_generation: str | None = None
     is_stale: bool = False
+    external_vram_policy: str | None = None
+    capacity_known: bool = True
+    group_usage_known: bool = True
+    reserved_gpus: tuple[int, ...] = ()
+    provisional_offer_gpus: int = 0
+    provisional_offer_task_id: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "visible_gpus", tuple(self.visible_gpus))
         object.__setattr__(self, "draining_gpus", tuple(self.draining_gpus))
         object.__setattr__(self, "external_busy_gpus", tuple(self.external_busy_gpus))
+        object.__setattr__(self, "reserved_gpus", tuple(self.reserved_gpus))
         object.__setattr__(self, "group_gpu_usage", _freeze_int_mapping(self.group_gpu_usage))
 
 

@@ -518,7 +518,7 @@ def test_dependency_recheck_retains_aggregation_demand(
             requested_cpus=2 if lane == "cpu" else None,
         )
         child_rec = load_task(cfg, child.task_id)
-        child_rec.scheduling["gather"] = {"gather_id": f"g-{index}", "target_machine": "gpu-1", "generation": 1}
+        child_rec.scheduling["gather"] = {"gather_id": f"gth_{index:032x}", "target_machine": "gpu-1", "generation": 1}
         save_task(cfg, child_rec)
     cancel(cfg, parent.task_id)
 

@@ -152,6 +152,7 @@ def _machine_snapshot_publish(
     else:
         published = publish_shared_machine_stop_snapshot(
             cfg,
+            registration_generation=request.registration_generation,
             instance_id=parameters["instance_id"],
             pid=parameters["pid"],
             agent_mode=load_machine_policy(cfg).agent_mode,
@@ -162,6 +163,7 @@ def _machine_snapshot_publish(
             idle_since_at=None if reserved_gpu_ids else parameters["snapshot_at"],
             stop_reason=stop_reason,
             gpu_policy=gpu_policy,
+            observed_at=parameters["snapshot_at"],
             shared_write_guard=shared_write_guard,
         )
     if not published:

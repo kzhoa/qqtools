@@ -27,7 +27,7 @@ class PrimaryCandidateObservation:
     free_gpu_count: int
     group_gpu_limit: int | None = None
     group_gpu_usage: int = 0
-    scheduling_model: str = "cursor_v1"
+    scheduling_model: str = "ranked_queue_v1"
     is_active_gather_target: bool = False
 
     def __post_init__(self) -> None:

@@ -5,12 +5,14 @@ from __future__ import annotations
 import errno
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from ..config_types import RootConfig
 from .attempt_recovery import finalize_orphaned_attempt, recover_running_attempt
 from .directory_capture import read_directory_entry
+from .gather_recovery import DEFAULT_GATHER_RECOVERY_MAX_SLOTS, GatherRecoveryStepResult, reconcile_gather_slots
 from .locks import schema_lock
 from .observation.maintenance import ObservationMaintenance, request_rebuild
 from .observation.projection import inspect_observation
@@ -780,4 +782,69 @@ def advance_submission_control_step(
         failure=None,
         meaningful_progress=(current_cursor if updated.get("state") != "active" else {}) != initial_cursor
         or updated.get("state") == "active",
+    )
+
+
+@dataclass(frozen=True)
+class GatherRecoveryMaintenanceResult:
+    """Bounded maintenance wrapper around Gather sidecar reconciliation."""
+
+    cursor: dict[str, Any]
+    completed: bool
+    more: bool
+    next_check_at: datetime | None
+    recovery: GatherRecoveryStepResult | None
+    failure: dict[str, str] | None
+    meaningful_progress: bool
+
+
+def advance_gather_recovery_step(
+    cfg: RootConfig,
+    *,
+    cursor: dict[str, Any] | None = None,
+    max_slots: int = DEFAULT_GATHER_RECOVERY_MAX_SLOTS,
+    now_utc: datetime | None = None,
+) -> GatherRecoveryMaintenanceResult:
+    """Run one bounded, fenced Gather sidecar reconciliation slice."""
+    current_cursor = dict(cursor or {})
+    start_after = current_cursor.get("last_machine")
+    if not isinstance(start_after, str) or not start_after:
+        start_after = None
+    try:
+        recovery = reconcile_gather_slots(
+            cfg,
+            max_slots=max_slots,
+            start_after_machine=start_after,
+            now_utc=now_utc,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        if is_transient_failure(exc):
+            raise
+        return GatherRecoveryMaintenanceResult(
+            cursor=current_cursor,
+            completed=False,
+            more=False,
+            next_check_at=None,
+            recovery=None,
+            failure={
+                "code": "gather_recovery_failed",
+                "phase": "gather_recovery",
+                "type": type(exc).__name__,
+            },
+            meaningful_progress=False,
+        )
+
+    next_cursor_machine = recovery.next_cursor_machine
+    wrapped = bool(start_after is not None and next_cursor_machine is not None and next_cursor_machine <= start_after)
+    concurrent_skipped = any(o.action == "skipped_concurrent_change" for o in recovery.outcomes)
+    rotation_incomplete = (recovery.more and not wrapped) or concurrent_skipped
+    next_cursor = {"last_machine": next_cursor_machine} if rotation_incomplete and next_cursor_machine else {}
+    return GatherRecoveryMaintenanceResult(
+        cursor=next_cursor,
+        completed=not rotation_incomplete,
+        more=rotation_incomplete,
+        next_check_at=recovery.next_check_at,
+        recovery=recovery,
+        failure=None,
+        meaningful_progress=recovery.mutated > 0 or next_cursor != current_cursor,
     )

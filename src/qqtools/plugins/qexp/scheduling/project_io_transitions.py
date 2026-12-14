@@ -28,6 +28,7 @@ from ..domain.attempt_invariants import (
 )
 from ..domain.policies import group_allows, task_machine_matches
 from ..infrastructure.clock import clock_evidence as _clock_evidence
+from ..infrastructure.clock import parse_utc
 from ..launch_policy import validate_launch_handoff_timeout_seconds
 from ..layout import load_machine_registration
 from ..runtime.attempt_logs import claim_log_admission, log_admission_status
@@ -36,17 +37,274 @@ from ..runtime.authority_lock import authority_locks
 from ..runtime.claims import archive_claim
 from ..runtime.dependencies import dependency_gate
 from ..runtime.durable_ownership import OwnershipTransitionConflict, transition_attempt_ownership
+from ..runtime.gather import GatherSlotRecord, read_gather_slot
+from ..runtime.gather_policy import evaluate_gather_competitor_admission, evaluate_gather_policy
 from ..runtime.group_cancellation import has_active_cancellation
 from ..runtime.group_discovery.changes import record_task_change
 from ..runtime.group_namespace import read_group
 from ..runtime.lease import clock_capability, load_lease_policy, persist_clock_observation
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import attempt_path, shared_paths, task_path
+from ..runtime.queue_contracts import MachineView
 from ..runtime.records import AttemptRecord, TaskRecord, normalize_group_record, utc_now
 from ..runtime.registration_protocol import validate_registration
+from ..runtime.scheduling_mutations import clear_gather_overlay
 from ..runtime.store import atomic_replace, read_json
 from ..runtime.submission_control import SubmissionControlUnavailable, read_submission_state
 from ..runtime.tasks import load_task, save_task
+
+_GATHER_SNAPSHOT_MAX_AGE_SECONDS = 300.0
+_GATHER_SNAPSHOT_FUTURE_SKEW_SECONDS = 5.0
+_MAX_GATHER_LOCK_RETRIES = 4
+
+
+def _read_gather_slot_safe(root: Path, machine: str) -> tuple[GatherSlotRecord | None, bool]:
+    """Return ``(slot, readable)`` without raising on corrupt or missing slots."""
+    try:
+        return read_gather_slot(root, machine), True
+    except (OSError, ValueError, TypeError):
+        return None, False
+
+
+def _load_task_authority(cfg: RootConfig, task_id: str) -> tuple[TaskRecord | None, bool]:
+    """Return ``(task, readable)`` distinguishing verified absence from read/parse errors."""
+    try:
+        return load_task(cfg, task_id), True
+    except FileNotFoundError:
+        return None, True
+    except (OSError, KeyError, ValueError, TypeError):
+        return None, False
+
+
+def _parse_fresh_utc(value: object, *, now: datetime) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        parsed = parse_utc(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return False
+    age = (now - parsed.astimezone(timezone.utc)).total_seconds()
+    return -_GATHER_SNAPSHOT_FUTURE_SKEW_SECONDS <= age <= _GATHER_SNAPSHOT_MAX_AGE_SECONDS
+
+
+def _valid_gpu_id_list(value: object) -> tuple[int, ...] | None:
+    if not isinstance(value, list) or any(type(gid) is not int or gid < 0 for gid in value):
+        return None
+    return tuple(sorted(set(value)))
+
+
+def _build_claim_gather_machine_view(
+    cfg: RootConfig,
+    *,
+    project_id: str,
+    gather_group_name: str | None,
+    competitor_task_id: str,
+    offer: Mapping[str, Any],
+    now: datetime,
+) -> tuple[MachineView, int]:
+    """Build a conservative MachineView from shared ``gpu.json`` and ``summary.json`` snapshots."""
+    state_dir = shared_paths(cfg.shared_root)["machines"] / cfg.machine_name / "state"
+    unresolved = MachineView(
+        machine_name=cfg.machine_name,
+        is_stale=True,
+        capacity_known=False,
+        group_usage_known=False,
+    )
+    try:
+        gpu_doc = read_json(state_dir / "gpu.json")
+        summary_doc = read_json(state_dir / "summary.json")
+    except (FileNotFoundError, OSError, ValueError, TypeError):
+        return unresolved, 0
+
+    if not isinstance(gpu_doc, Mapping) or not isinstance(gpu_doc.get("gpu"), Mapping):
+        return unresolved, 0
+    if not isinstance(summary_doc, Mapping) or not isinstance(summary_doc.get("summary"), Mapping):
+        return unresolved, 0
+
+    gpu_sec = gpu_doc["gpu"]
+    summary_sec = summary_doc["summary"]
+    if not _parse_fresh_utc(gpu_sec.get("observed_at"), now=now) or not _parse_fresh_utc(
+        summary_sec.get("observed_at"), now=now
+    ):
+        return unresolved, 0
+
+    gpu_sig = gpu_sec.get("occupancy_signature")
+    sum_sig = summary_sec.get("occupancy_signature")
+    if isinstance(gpu_sig, str) and isinstance(sum_sig, str) and gpu_sig != sum_sig:
+        return unresolved, 0
+
+    if gpu_sec.get("capacity_known") is False:
+        return unresolved, 0
+
+    gpu_policy = gpu_sec.get("gpu_policy")
+    if isinstance(gpu_policy, Mapping):
+        visible_status = gpu_policy.get("visible_status")
+        if visible_status is not None and visible_status not in {"available", "empty"}:
+            return unresolved, 0
+        discovery_status = gpu_policy.get("discovery_status")
+        if discovery_status in {"invalid", "unavailable"}:
+            return unresolved, 0
+
+    raw_visible = gpu_sec.get("visible_gpus")
+    if raw_visible is None:
+        raw_visible = gpu_sec.get("visible_gpu_ids")
+    if raw_visible is None and isinstance(gpu_policy, Mapping):
+        raw_visible = gpu_policy.get("visible_gpu_ids")
+    visible_gpus = _valid_gpu_id_list(raw_visible)
+    if visible_gpus is None:
+        return unresolved, 0
+
+    raw_draining = gpu_sec.get("draining_gpus")
+    if raw_draining is None:
+        raw_draining = gpu_sec.get("draining_gpu_ids")
+    if raw_draining is None and isinstance(gpu_policy, Mapping):
+        raw_draining = gpu_policy.get("draining_gpu_ids")
+    draining_gpus = _valid_gpu_id_list([] if raw_draining is None else raw_draining)
+    if draining_gpus is None:
+        return unresolved, 0
+
+    raw_reserved = gpu_sec.get("reserved_gpu_ids")
+    reserved_gpus = _valid_gpu_id_list([] if raw_reserved is None else raw_reserved)
+    if reserved_gpus is None:
+        return unresolved, 0
+
+    raw_busy = gpu_sec.get("external_busy_gpus")
+    external_busy_gpus = _valid_gpu_id_list([] if raw_busy is None else raw_busy)
+    if external_busy_gpus is None:
+        return unresolved, 0
+
+    raw_ext_policy = gpu_sec.get("external_vram_policy")
+    external_vram_policy = raw_ext_policy if isinstance(raw_ext_policy, str) else None
+
+    reservations = summary_sec.get("machine_reservations")
+    if not isinstance(reservations, list):
+        return unresolved, 0
+
+    offer_res_id = offer.get("reservation_id")
+    offer_gpus = len(offer.get("gpu_ids") or ())
+    offer_deducted = any(
+        isinstance(item, Mapping)
+        and item.get("reservation_id") == offer_res_id
+        and item.get("state") in {"provisional", "active"}
+        for item in reservations
+    )
+
+    group_gpu_usage = 0
+    if gather_group_name is not None:
+        for item in reservations:
+            if (
+                isinstance(item, Mapping)
+                and item.get("project_id") == project_id
+                and item.get("group_name") == gather_group_name
+                and item.get("state") in {"provisional", "active"}
+                and not (offer_deducted and item.get("reservation_id") == offer_res_id)
+            ):
+                res_gpus = item.get("gpu_ids")
+                if isinstance(res_gpus, list):
+                    group_gpu_usage += len(res_gpus)
+
+    effective_busy = set(external_busy_gpus) if external_vram_policy in (None, "skip-busy") else set()
+    unreserved_gpu_capacity = len(set(visible_gpus) - set(draining_gpus) - set(reserved_gpus) - effective_busy)
+
+    return (
+        MachineView(
+            machine_name=cfg.machine_name,
+            visible_gpus=visible_gpus,
+            draining_gpus=draining_gpus,
+            external_busy_gpus=external_busy_gpus,
+            reserved_gpus=reserved_gpus,
+            unreserved_gpu_capacity=unreserved_gpu_capacity,
+            provisional_offer_deducted=offer_deducted,
+            external_vram_policy=external_vram_policy,
+            capacity_known=True,
+            group_usage_known=True,
+            provisional_offer_gpus=offer_gpus if offer_deducted else 0,
+            provisional_offer_task_id=competitor_task_id if offer_deducted else None,
+        ),
+        group_gpu_usage,
+    )
+
+
+def _evaluate_active_gather_competitor_barrier(
+    cfg: RootConfig,
+    *,
+    gather_target: TaskRecord,
+    competitor_task: TaskRecord,
+    offer: Mapping[str, Any],
+    project_id: str,
+    provided_machine_view: MachineView | None = None,
+) -> str | None:
+    """Return a ``no_claim`` reason if an active Gather barrier blocks ``competitor_task``."""
+    target_structurally_infeasible = False
+    group_gpu_limit: int | None = None
+
+    if (
+        gather_target.spec.lane != "gpu"
+        or int(gather_target.spec.requested_gpus or 0) < 1
+        or gather_target.is_paused
+        or not is_task_claim_eligible(cfg, gather_target)
+        or not dependency_gate(cfg, gather_target).is_ready
+    ):
+        target_structurally_infeasible = True
+    elif gather_target.group_name is not None:
+        try:
+            t_group_doc = normalize_group_record(read_group(cfg.shared_root, gather_target.group_name))
+        except FileNotFoundError:
+            target_structurally_infeasible = True
+        else:
+            t_group = t_group_doc["group"]
+            t_worker = t_group["worker_set"].get(cfg.machine_name)
+            if (
+                has_active_cancellation(cfg, gather_target, t_group_doc)
+                or t_group.get("dispatch_state") != "active"
+                or t_worker is None
+                or t_worker.get("state") != "active"
+                or t_worker.get("scheduling_role") == "borrow"
+            ):
+                target_structurally_infeasible = True
+            else:
+                group_gpu_limit = t_worker.get("gpu_limit_gpus")
+
+    if provided_machine_view is not None:
+        machine_view = provided_machine_view
+        group_gpu_usage = (
+            int(machine_view.group_gpu_usage.get(gather_target.group_name, 0))
+            if gather_target.group_name is not None
+            else 0
+        )
+    else:
+        machine_view, group_gpu_usage = _build_claim_gather_machine_view(
+            cfg,
+            project_id=project_id,
+            gather_group_name=gather_target.group_name,
+            competitor_task_id=competitor_task.task_id,
+            offer=offer,
+            now=datetime.now(timezone.utc),
+        )
+
+    decision = evaluate_gather_policy(
+        machine_view,
+        requested_gpus=max(1, int(gather_target.spec.requested_gpus or 1)),
+        group_gpu_usage=group_gpu_usage,
+        group_gpu_limit=group_gpu_limit,
+        target_task_id=gather_target.task_id,
+        target_structurally_infeasible=target_structurally_infeasible,
+        authority_known=True,
+    )
+    competitor = evaluate_gather_competitor_admission(
+        decision,
+        competitor_gpus=int(competitor_task.spec.requested_gpus or 0),
+        same_group=(competitor_task.group_name is not None and competitor_task.group_name == gather_target.group_name),
+        machine_view=machine_view,
+        competitor_task_id=competitor_task.task_id,
+    )
+    if competitor.allowed:
+        return None
+    if competitor.reason in {"held_by_gather", "gather_unresolved"}:
+        return competitor.reason
+    return "held_by_gather"
 
 
 def is_task_claim_eligible(cfg: RootConfig, task: TaskRecord) -> bool:
@@ -205,6 +463,7 @@ def claim_project_io_candidate(
     mutation_fence: Callable[[], None],
     initial_task: TaskRecord | None = None,
     checked_under_lock: bool = False,
+    machine_view: MachineView | None = None,
 ) -> dict[str, Any]:
     """Commit one observed candidate using its already-owned local resource offer.
 
@@ -273,255 +532,325 @@ def claim_project_io_candidate(
     initial = initial_task if initial_task is not None else load_task(cfg, task_id)
     if initial.group_name != candidate.get("group_name"):
         return pre_lock_no_claim("group_changed")
-    with authority_locks(cfg, initial):
-        task = load_task(cfg, task_id)
-        if not checked_under_lock:
-            committed = committed_claim_evidence_locked(cfg, candidate, offer, task)
-            if committed is not None:
-                return committed
-        with claim_log_admission(cfg.shared_root) as ready:
-            if not ready:
-                return no_claim("attempt_logs_unverified")
-            registration_envelope = load_machine_registration(cfg) or {}
-            registration = registration_envelope.get("registration")
-            if (
-                not isinstance(registration, dict)
-                or registration.get("project_id") != project_id
-                or registration.get("shared_root") != str(cfg.shared_root)
-                or registration.get("machine_name") != cfg.machine_name
-                or registration.get("generation") != registration_generation
-                or not _registration_is_current(registration, project_id, cfg)
-            ):
-                return no_claim("candidate_stale")
-            fence_owner = getattr(mutation_fence, "__self__", None)
-            if hasattr(fence_owner, "try_cache_registration") and hasattr(fence_owner, "invalidate_registration_cache"):
-                if authority_mode == "bounded_lease":
-                    fence_owner.try_cache_registration(cfg, registration, require_eligible=True, policy=policy)
-                else:
-                    fence_owner.invalidate_registration_cache()
-            if task.group_name != initial.group_name:
-                return no_claim("group_changed")
-            if task.meta.get("revision") != candidate.get("task_revision"):
-                return no_claim("task_changed")
-            if task.ready_generation != candidate.get("ready_generation"):
-                return no_claim("ready_changed")
-            if (
-                task.attempt_control.get("next_attempt_number") != candidate.get("attempt_number")
-                or task.claim_control.get("fencing_epoch", -1) + 1 != candidate.get("fencing_token")
-                or candidate.get("attempt_id") != f"{task_id}-attempt-{candidate.get('attempt_number')}"
-            ):
-                return no_claim("task_changed")
-            if (
-                (candidate.get("lane") == "cpu") != task.spec.is_cpu_only
-                or (candidate.get("lane") == "gpu" and task.spec.requested_gpus != candidate.get("requested_gpus"))
-                or (
-                    candidate.get("lane") == "cpu"
-                    and (task.spec.requested_cpus or 0) != candidate.get("requested_cpus")
-                )
-            ):
-                return no_claim("task_changed")
-            if not is_task_claim_eligible(cfg, task):
-                return no_claim("candidate_stale")
-            if not dependency_gate(cfg, task).is_ready:
-                return no_claim("dependency_not_ready")
+    is_gpu_claim = candidate.get("lane") == "gpu" or not initial.spec.is_cpu_only
+    gather_machines = (cfg.machine_name,) if is_gpu_claim else ()
+    max_attempts = _MAX_GATHER_LOCK_RETRIES if is_gpu_claim else 1
 
-            from ..runtime.execution_transitions import execute_claim_transition, raise_transition_error
-            from ..runtime.mutation_contracts import TruthOutcome
-            from ..runtime.placement import task_gather_blocks_machine
-            from ..runtime.ready_v3 import (
-                bucket_address_for_task,
-                has_dirty_markers,
-                read_ready_v3_state,
-                task_is_ready_v3_indexable,
-                verify_ranked_bucket_membership,
-            )
+    for _lock_attempt in range(max_attempts):
+        extra_task_ids: tuple[str, ...] = ()
+        extra_group_names: tuple[str, ...] = ()
+        if is_gpu_claim:
+            pre_slot, _ = _read_gather_slot_safe(cfg.shared_root, cfg.machine_name)
+            if pre_slot is not None and pre_slot.task_id != task_id:
+                extra_task_ids = (pre_slot.task_id,)
+                pre_target, _ = _load_task_authority(cfg, pre_slot.task_id)
+                if pre_target is not None and pre_target.group_name is not None:
+                    extra_group_names = (pre_target.group_name,)
 
-            if candidate.get("scheduling_model") != "ranked_queue_v1":
-                return no_claim("scheduling_model_mismatch")
+        lock_kwargs: dict[str, tuple[str, ...]] = {}
+        if extra_task_ids:
+            lock_kwargs["extra_task_ids"] = extra_task_ids
+        if extra_group_names:
+            lock_kwargs["extra_group_names"] = extra_group_names
+        if gather_machines:
+            lock_kwargs["gather_machines"] = gather_machines
 
-            pre_claim_bucket_key: str | None = None
-            if not task.is_ranked_queue:
-                return no_claim("scheduling_model_mismatch")
-            if task.is_paused:
-                return no_claim("candidate_stale")
-            # Phase 3 Gather non-target skip enforcement (Layer 3 under authoritative locks)
-            if task_gather_blocks_machine(task, cfg.machine_name):
-                return no_claim("gather_non_target")
-            rv3_state = read_ready_v3_state(cfg)
-            if rv3_state is None or rv3_state.get("state") != "active" or has_dirty_markers(cfg):
-                return no_claim("ready_changed")
-            cand_kind = candidate.get("kind")
-            if cand_kind == "ready_v3_bucket_entry":
-                if not task_is_ready_v3_indexable(task):
+        with authority_locks(cfg, initial, **lock_kwargs):
+            task = load_task(cfg, task_id)
+            if not checked_under_lock:
+                committed = committed_claim_evidence_locked(cfg, candidate, offer, task)
+                if committed is not None:
+                    return committed
+            with claim_log_admission(cfg.shared_root) as ready:
+                if not ready:
+                    return no_claim("attempt_logs_unverified")
+                registration_envelope = load_machine_registration(cfg) or {}
+                registration = registration_envelope.get("registration")
+                if (
+                    not isinstance(registration, dict)
+                    or registration.get("project_id") != project_id
+                    or registration.get("shared_root") != str(cfg.shared_root)
+                    or registration.get("machine_name") != cfg.machine_name
+                    or registration.get("generation") != registration_generation
+                    or not _registration_is_current(registration, project_id, cfg)
+                ):
                     return no_claim("candidate_stale")
-                pre_claim_bucket_key = bucket_address_for_task(task).bucket_key
-                expected_bucket_key = candidate.get("bucket_key")
-                if expected_bucket_key is None or pre_claim_bucket_key != expected_bucket_key:
-                    return no_claim("ready_changed")
-                if task.queue_rank != candidate.get("queue_rank") or task.ready_generation != candidate.get(
-                    "ready_generation"
+                fence_owner = getattr(mutation_fence, "__self__", None)
+                if hasattr(fence_owner, "try_cache_registration") and hasattr(
+                    fence_owner, "invalidate_registration_cache"
                 ):
+                    if authority_mode == "bounded_lease":
+                        fence_owner.try_cache_registration(cfg, registration, require_eligible=True, policy=policy)
+                    else:
+                        fence_owner.invalidate_registration_cache()
+                if task.group_name != initial.group_name:
+                    return no_claim("group_changed")
+                if task.meta.get("revision") != candidate.get("task_revision"):
+                    return no_claim("task_changed")
+                if task.ready_generation != candidate.get("ready_generation"):
                     return no_claim("ready_changed")
-                if not verify_ranked_bucket_membership(
-                    cfg,
-                    pre_claim_bucket_key,
-                    task_id=task_id,
-                    queue_rank=int(candidate["queue_rank"]),
-                    ready_gen=int(candidate["ready_generation"]),
-                ):
-                    return no_claim("ready_changed")
-            elif cand_kind == "active_gather_target":
-                gather = task.gather_state
                 if (
-                    not isinstance(gather, dict)
-                    or gather.get("target_machine") != cfg.machine_name
-                    or gather.get("gather_id") != candidate.get("gather_id")
-                    or gather.get("generation") != candidate.get("gather_generation")
+                    task.attempt_control.get("next_attempt_number") != candidate.get("attempt_number")
+                    or task.claim_control.get("fencing_epoch", -1) + 1 != candidate.get("fencing_token")
+                    or candidate.get("attempt_id") != f"{task_id}-attempt-{candidate.get('attempt_number')}"
                 ):
-                    return no_claim("gather_changed")
-                if task_is_ready_v3_indexable(task):
+                    return no_claim("task_changed")
+                if (
+                    (candidate.get("lane") == "cpu") != task.spec.is_cpu_only
+                    or (candidate.get("lane") == "gpu" and task.spec.requested_gpus != candidate.get("requested_gpus"))
+                    or (
+                        candidate.get("lane") == "cpu"
+                        and (task.spec.requested_cpus or 0) != candidate.get("requested_cpus")
+                    )
+                ):
+                    return no_claim("task_changed")
+
+                from ..runtime.execution_transitions import execute_claim_transition, raise_transition_error
+                from ..runtime.mutation_contracts import TruthOutcome
+                from ..runtime.placement import task_gather_blocks_machine
+                from ..runtime.ready_v3 import (
+                    bucket_address_for_task,
+                    has_dirty_markers,
+                    read_ready_v3_state,
+                    task_is_ready_v3_indexable,
+                    verify_ranked_bucket_membership,
+                )
+
+                # DEV-14: Non-target Gather rejection precedes generic is_task_claim_eligible()
+                # so non-target peers reliably report 'gather_non_target' instead of 'candidate_stale'.
+                if task_gather_blocks_machine(task, cfg.machine_name):
+                    return no_claim("gather_non_target")
+                if not is_task_claim_eligible(cfg, task):
+                    return no_claim("candidate_stale")
+                if not dependency_gate(cfg, task).is_ready:
+                    return no_claim("dependency_not_ready")
+
+                if candidate.get("scheduling_model") != "ranked_queue_v1":
+                    return no_claim("scheduling_model_mismatch")
+
+                pre_claim_bucket_key: str | None = None
+                if not task.is_ranked_queue:
+                    return no_claim("scheduling_model_mismatch")
+                if task.is_paused:
+                    return no_claim("candidate_stale")
+                rv3_state = read_ready_v3_state(cfg)
+                if rv3_state is None or rv3_state.get("state") != "active" or has_dirty_markers(cfg):
+                    return no_claim("ready_changed")
+                cand_kind = candidate.get("kind")
+                if cand_kind == "ready_v3_bucket_entry":
+                    # DEV-15: An actively gathered Task cannot be claimed via ordinary bucket evidence.
+                    if task.gather_state is not None:
+                        return no_claim("gather_changed")
+                    if not task_is_ready_v3_indexable(task):
+                        return no_claim("candidate_stale")
                     pre_claim_bucket_key = bucket_address_for_task(task).bucket_key
-            else:
-                return no_claim("candidate_invalid")
+                    expected_bucket_key = candidate.get("bucket_key")
+                    if expected_bucket_key is None or pre_claim_bucket_key != expected_bucket_key:
+                        return no_claim("ready_changed")
+                    if task.queue_rank != candidate.get("queue_rank") or task.ready_generation != candidate.get(
+                        "ready_generation"
+                    ):
+                        return no_claim("ready_changed")
+                    if not verify_ranked_bucket_membership(
+                        cfg,
+                        pre_claim_bucket_key,
+                        task_id=task_id,
+                        queue_rank=int(candidate["queue_rank"]),
+                        ready_gen=int(candidate["ready_generation"]),
+                    ):
+                        return no_claim("ready_changed")
+                elif cand_kind == "active_gather_target":
+                    gather = task.gather_state
+                    if (
+                        not isinstance(gather, dict)
+                        or gather.get("target_machine") != cfg.machine_name
+                        or gather.get("gather_id") != candidate.get("gather_id")
+                        or gather.get("generation") != candidate.get("gather_generation")
+                    ):
+                        return no_claim("gather_changed")
+                    if task_is_ready_v3_indexable(task):
+                        pre_claim_bucket_key = bucket_address_for_task(task).bucket_key
+                else:
+                    return no_claim("candidate_invalid")
 
-            group: dict[str, Any] | None = None
-            worker: dict[str, Any] | None = None
-            if task.group_name:
-                try:
-                    group_value = normalize_group_record(read_group(cfg.shared_root, task.group_name))
-                except FileNotFoundError:
-                    return no_claim("group_changed")
-                group = group_value["group"]
-                group_meta = group_value.get("meta")
-                worker = group["worker_set"].get(cfg.machine_name)
-                if (
-                    not isinstance(group_meta, dict)
-                    or group_meta.get("revision") != candidate.get("group_revision")
-                    or group.get("dispatch_epoch") != candidate.get("group_dispatch_epoch")
-                    or group.get("worker_set_epoch") != candidate.get("group_worker_set_epoch")
-                ):
-                    return no_claim("group_changed")
-                if worker is None or worker.get("state") != "active" or worker.get("scheduling_role") != admission_role:
-                    return no_claim("admission_role_changed")
-                if (
-                    worker.get("state_epoch", 0) != candidate.get("worker_state_epoch")
-                    or worker.get("scheduling_role") != candidate.get("worker_scheduling_role")
-                    or worker.get("gpu_limit_gpus") != candidate.get("gpu_limit_gpus")
-                ):
-                    return no_claim("group_changed")
-                if task.spec.is_cpu_only is False and worker.get("gpu_limit_gpus") is not None:
-                    if task.spec.requested_gpus > worker["gpu_limit_gpus"]:
+                # PITCH-03 / PITCH-04: Revalidate active Gather slot under gather_slot_lock for GPU claims.
+                if is_gpu_claim:
+                    slot, slot_readable = _read_gather_slot_safe(cfg.shared_root, cfg.machine_name)
+                    if not slot_readable:
+                        return no_claim("gather_unresolved")
+                    if slot is not None and slot.task_id != task_id:
+                        if slot.task_id not in extra_task_ids:
+                            continue
+                        gather_target, target_readable = _load_task_authority(cfg, slot.task_id)
+                        if not target_readable:
+                            return no_claim("gather_unresolved")
+                        if (
+                            gather_target is not None
+                            and slot.matches_overlay(gather_target.gather_state)
+                            and gather_target.state.get("projection") == "queued"
+                        ):
+                            barrier_reason = _evaluate_active_gather_competitor_barrier(
+                                cfg,
+                                gather_target=gather_target,
+                                competitor_task=task,
+                                offer=offer,
+                                project_id=project_id,
+                                provided_machine_view=machine_view,
+                            )
+                            if barrier_reason is not None:
+                                return no_claim(barrier_reason)
+
+                group: dict[str, Any] | None = None
+                worker: dict[str, Any] | None = None
+                if task.group_name:
+                    try:
+                        group_value = normalize_group_record(read_group(cfg.shared_root, task.group_name))
+                    except FileNotFoundError:
                         return no_claim("group_changed")
-            elif admission_role != "primary" or candidate.get("admission_role") != "primary":
-                return no_claim("admission_role_changed")
-            if not task_machine_matches(task, cfg.machine_name):
-                return no_claim("candidate_stale")
-            if task.group_name and group is not None and has_active_cancellation(cfg, task, group_value):
-                return no_claim("candidate_stale")
+                    group = group_value["group"]
+                    group_meta = group_value.get("meta")
+                    worker = group["worker_set"].get(cfg.machine_name)
+                    if (
+                        not isinstance(group_meta, dict)
+                        or group_meta.get("revision") != candidate.get("group_revision")
+                        or group.get("dispatch_epoch") != candidate.get("group_dispatch_epoch")
+                        or group.get("worker_set_epoch") != candidate.get("group_worker_set_epoch")
+                    ):
+                        return no_claim("group_changed")
+                    if (
+                        worker is None
+                        or worker.get("state") != "active"
+                        or worker.get("scheduling_role") != admission_role
+                    ):
+                        return no_claim("admission_role_changed")
+                    if (
+                        worker.get("state_epoch", 0) != candidate.get("worker_state_epoch")
+                        or worker.get("scheduling_role") != candidate.get("worker_scheduling_role")
+                        or worker.get("gpu_limit_gpus") != candidate.get("gpu_limit_gpus")
+                    ):
+                        return no_claim("group_changed")
+                    if task.spec.is_cpu_only is False and worker.get("gpu_limit_gpus") is not None:
+                        if task.spec.requested_gpus > worker["gpu_limit_gpus"]:
+                            return no_claim("group_changed")
+                elif admission_role != "primary" or candidate.get("admission_role") != "primary":
+                    return no_claim("admission_role_changed")
+                if not task_machine_matches(task, cfg.machine_name):
+                    return no_claim("candidate_stale")
+                if task.group_name and group is not None and has_active_cancellation(cfg, task, group_value):
+                    return no_claim("candidate_stale")
 
-            gpu_ids = list(offer["gpu_ids"])
-            if (task.spec.is_cpu_only and (gpu_ids or offer.get("cpu_slots") != (task.spec.requested_cpus or 0))) or (
-                not task.spec.is_cpu_only and (len(gpu_ids) != task.spec.requested_gpus or offer.get("cpu_slots") != 0)
-            ):
-                return no_claim("offer_mismatch")
-            attempt_number = candidate["attempt_number"]
-            attempt_file = attempt_path(cfg.shared_root, task_id, attempt_number)
-            if attempt_file.exists():
-                return no_claim("task_changed")
-            token = candidate["fencing_token"]
-            attempt = AttemptRecord.claimed(
-                task,
-                cfg.machine_name,
-                gpu_ids,
-                offer["reservation_id"],
-                token,
-                authority_mode=authority_mode,
-                clock_evidence=clock_evidence,
-                lease_seconds=policy.ttl_seconds,
-                attempt_id=candidate["attempt_id"],
-            )
-            claim = {
-                "claim_id": attempt.attempt_id,
-                "attempt_id": attempt.attempt_id,
-                "attempt_number": attempt_number,
-                "machine_name": cfg.machine_name,
-                "reservation_id": offer["reservation_id"],
-                "queue_origin": "ranked_v3",
-                "fencing_token": token,
-                "claimed_at": utc_now(),
-                "authority_mode": authority_mode,
-                "clock_error_bound_seconds": (clock_evidence or {}).get("clock_error_bound_seconds"),
-                "clock_provider": (clock_evidence or {}).get("provider"),
-                "clock_observation_id": (clock_evidence or {}).get("observation_id"),
-                "lease_expires_at": attempt.lease["expires_at"],
-                "launch_state": "claimed",
-                "launch_authorized_at": None,
-                "group_dispatch_epoch": None,
-                "group_worker_set_epoch": None,
-            }
-            if task.group_name and group is not None and worker is not None:
-                claim.update(
-                    {
-                        "group_dispatch_epoch": group["dispatch_epoch"],
-                        "group_worker_set_epoch": group["worker_set_epoch"],
-                        "worker_state_epoch": worker["state_epoch"],
-                        "worker_scheduling_role": worker["scheduling_role"],
-                        "gpu_limit_gpus": worker["gpu_limit_gpus"],
-                        "admitted_as_borrow": admission_role == "borrow",
-                    }
+                gpu_ids = list(offer["gpu_ids"])
+                if (
+                    task.spec.is_cpu_only and (gpu_ids or offer.get("cpu_slots") != (task.spec.requested_cpus or 0))
+                ) or (
+                    not task.spec.is_cpu_only
+                    and (len(gpu_ids) != task.spec.requested_gpus or offer.get("cpu_slots") != 0)
+                ):
+                    return no_claim("offer_mismatch")
+                attempt_number = candidate["attempt_number"]
+                attempt_file = attempt_path(cfg.shared_root, task_id, attempt_number)
+                if attempt_file.exists():
+                    return no_claim("task_changed")
+                token = candidate["fencing_token"]
+                attempt = AttemptRecord.claimed(
+                    task,
+                    cfg.machine_name,
+                    gpu_ids,
+                    offer["reservation_id"],
+                    token,
+                    authority_mode=authority_mode,
+                    clock_evidence=clock_evidence,
+                    lease_seconds=policy.ttl_seconds,
+                    attempt_id=candidate["attempt_id"],
                 )
-                attempt.authorization.update(
-                    {
-                        "group_dispatch_epoch": group["dispatch_epoch"],
-                        "group_worker_set_epoch": group["worker_set_epoch"],
-                        "worker_state_epoch": worker["state_epoch"],
-                        "worker_scheduling_role": worker["scheduling_role"],
-                        "gpu_limit_gpus": worker["gpu_limit_gpus"],
-                        "admitted_as_borrow": admission_role == "borrow",
-                    }
-                )
-            pre_claim_snapshot = TaskRecord.from_dict(task.to_dict())
-            mutation_fence()
-            task.claim_control.update({"fencing_epoch": token, "active_claim": claim})
-            task.attempt_control.update(
-                {
-                    "current_attempt_id": attempt.attempt_id,
-                    "current_attempt_number": attempt_number,
-                    "next_attempt_number": attempt_number + 1,
+                claim = {
+                    "claim_id": attempt.attempt_id,
+                    "attempt_id": attempt.attempt_id,
+                    "attempt_number": attempt_number,
+                    "machine_name": cfg.machine_name,
+                    "reservation_id": offer["reservation_id"],
+                    "queue_origin": "ranked_v3",
+                    "fencing_token": token,
+                    "claimed_at": utc_now(),
+                    "authority_mode": authority_mode,
+                    "clock_error_bound_seconds": (clock_evidence or {}).get("clock_error_bound_seconds"),
+                    "clock_provider": (clock_evidence or {}).get("provider"),
+                    "clock_observation_id": (clock_evidence or {}).get("observation_id"),
+                    "lease_expires_at": attempt.lease["expires_at"],
+                    "launch_state": "claimed",
+                    "launch_authorized_at": None,
+                    "group_dispatch_epoch": None,
+                    "group_worker_set_epoch": None,
                 }
-            )
-            task.state["projection"] = "running"
-            task.meta["revision"] += 1
-            task.meta["updated_at"] = utc_now()
+                if task.group_name and group is not None and worker is not None:
+                    claim.update(
+                        {
+                            "group_dispatch_epoch": group["dispatch_epoch"],
+                            "group_worker_set_epoch": group["worker_set_epoch"],
+                            "worker_state_epoch": worker["state_epoch"],
+                            "worker_scheduling_role": worker["scheduling_role"],
+                            "gpu_limit_gpus": worker["gpu_limit_gpus"],
+                            "admitted_as_borrow": admission_role == "borrow",
+                        }
+                    )
+                    attempt.authorization.update(
+                        {
+                            "group_dispatch_epoch": group["dispatch_epoch"],
+                            "group_worker_set_epoch": group["worker_set_epoch"],
+                            "worker_state_epoch": worker["state_epoch"],
+                            "worker_scheduling_role": worker["scheduling_role"],
+                            "gpu_limit_gpus": worker["gpu_limit_gpus"],
+                            "admitted_as_borrow": admission_role == "borrow",
+                        }
+                    )
+                pre_claim_snapshot = TaskRecord.from_dict(task.to_dict())
+                mutation_fence()
+                task.claim_control.update({"fencing_epoch": token, "active_claim": claim})
+                task.attempt_control.update(
+                    {
+                        "current_attempt_id": attempt.attempt_id,
+                        "current_attempt_number": attempt_number,
+                        "next_attempt_number": attempt_number + 1,
+                    }
+                )
+                task.state["projection"] = "running"
+                # DEV-16: Retire any active Gather overlay in the same authoritative claim write.
+                if task.is_ranked_queue and task.gather_state is not None:
+                    clear_gather_overlay(task, bump_ready_generation=False)
+                task.meta["revision"] += 1
+                task.meta["updated_at"] = utc_now()
 
-            claim_tx = execute_claim_transition(
-                cfg,
-                before_task=pre_claim_snapshot,
-                after_task=task,
-                attempt=attempt,
-                attempt_file=attempt_file,
-                fence=mutation_fence,
-                change_details={
+                claim_tx = execute_claim_transition(
+                    cfg,
+                    before_task=pre_claim_snapshot,
+                    after_task=task,
+                    attempt=attempt,
+                    attempt_file=attempt_file,
+                    fence=mutation_fence,
+                    change_details={
+                        "attempt_id": attempt.attempt_id,
+                        "attempt_number": attempt_number,
+                        "fencing_token": token,
+                    },
+                    task_writer=lambda c, t: save_task(c, t, mutation_fence=mutation_fence),
+                    slot_lock_held=is_gpu_claim,
+                )
+                if claim_tx.truth_outcome is not TruthOutcome.COMMITTED:
+                    box = [claim_tx]
+                    outcome = claim_tx.truth_outcome
+                    claim_tx = None
+                    raise_transition_error(box, f"Claim transition failed with truth_outcome={outcome!r}")
+                return {
+                    "outcome": "claimed",
                     "attempt_id": attempt.attempt_id,
                     "attempt_number": attempt_number,
                     "fencing_token": token,
-                },
-                task_writer=lambda c, t: save_task(c, t, mutation_fence=mutation_fence),
-            )
-            if claim_tx.truth_outcome is not TruthOutcome.COMMITTED:
-                box = [claim_tx]
-                outcome = claim_tx.truth_outcome
-                claim_tx = None
-                raise_transition_error(box, f"Claim transition failed with truth_outcome={outcome!r}")
-            return {
-                "outcome": "claimed",
-                "attempt_id": attempt.attempt_id,
-                "attempt_number": attempt_number,
-                "fencing_token": token,
-                "reservation_id": offer["reservation_id"],
-                "gpu_ids": gpu_ids,
-                "cpu_slots": offer["cpu_slots"],
-            }
+                    "reservation_id": offer["reservation_id"],
+                    "gpu_ids": gpu_ids,
+                    "cpu_slots": offer["cpu_slots"],
+                }
+
+    return no_claim("gather_changed")
 
 
 def _rollback_project_io_claim_locked(

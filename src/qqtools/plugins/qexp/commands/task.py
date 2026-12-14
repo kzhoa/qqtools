@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -12,14 +13,16 @@ from ..layout import ensure_machine_layout, ensure_shared_layout, validate_root_
 from ..runtime.admission_contexts import LockedMutationContext, WriteHandle
 from ..runtime.claims import archive_claim
 from ..runtime.dependencies import (
+    dependency_gate,
     is_committed_submission_task,
     normalize_dependency_ids,
     resolve_affected_dependency_locks,
     validate_group_dependencies,
 )
 from ..runtime.dependency_projection import begin_mutation, complete_mutation, synchronize_task_edges
+from ..runtime.gather import unlink_gather_slot_if_matches
 from ..runtime.group_discovery.changes import record_task_change
-from ..runtime.locks import dependency_lock, schema_writer_lock, sorted_group_locks, task_locks
+from ..runtime.locks import dependency_lock, gather_slot_lock, schema_writer_lock, sorted_group_locks, task_locks
 from ..runtime.mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
 from ..runtime.mutation_coordinator import MutationCoordinator, PreparedTransition, TruthCommitSession
 from ..runtime.operation_store import has_cleanup_operation as has_cleanup_operation
@@ -28,7 +31,7 @@ from ..runtime.paths import attempt_path
 from ..runtime.placement import base_placement
 from ..runtime.rank_authority import allocate_back
 from ..runtime.records import AttemptRecord, TaskRecord, utc_now, validate_group_name, validate_identifier
-from ..runtime.scheduling_mutations import build_placement, reset_task_for_retry
+from ..runtime.scheduling_mutations import GatherOverlay, build_placement, clear_gather_overlay, reset_task_for_retry
 from ..runtime.store import atomic_replace, read_json
 from ..runtime.submission import RuntimeSubmissionResult, submit_specs
 from ..runtime.supersession import (
@@ -955,14 +958,103 @@ def edit_dependencies(
         updated = edited.depends_on_task_ids
         validate_group_dependencies(cfg, task.group_name, [edited])
         before = TaskRecord.from_dict(task.to_dict())
-        begin_mutation(cfg)
-        with record_task_change(cfg, task, "dependency_edit", details={"action": action}):
-            task.depends_on_task_ids = updated
-            task.meta["revision"] += 1
-            task.meta["updated_at"] = utc_now()
-            save_task(cfg, task)
-        synchronize_task_edges(cfg, before, task)
-        complete_mutation(cfg)
+        released_overlay: GatherOverlay | None = None
+        if action in {"add", "replace"} and task.gather_state is not None and not dependency_gate(cfg, edited).is_ready:
+            released_overlay = GatherOverlay.from_dict(task.gather_state)
+
+        if released_overlay is None:
+            begin_mutation(cfg)
+            with record_task_change(cfg, task, "dependency_edit", details={"action": action}):
+                task.depends_on_task_ids = updated
+                task.meta["revision"] += 1
+                task.meta["updated_at"] = utc_now()
+                save_task(cfg, task)
+            synchronize_task_edges(cfg, before, task)
+            complete_mutation(cfg)
+            return task
+
+        task.depends_on_task_ids = updated
+        clear_gather_overlay(task)
+        task.meta["revision"] += 1
+        task.meta["updated_at"] = utc_now()
+
+        with gather_slot_lock(cfg.shared_root, released_overlay.target_machine):
+            if task.is_ranked_queue and task.state.get("projection") == "queued":
+                handle = WriteHandle(cfg)
+                locked_ctx = LockedMutationContext(cfg, lock_scope=(f"task:{task.task_id}",))
+                coordinator = MutationCoordinator(cfg)
+                plan = coordinator.plan_transition(
+                    handle,
+                    TaskTransitionKind.ORDINARY_QUEUE_CONTROL,
+                    previous_tasks=[before],
+                    current_tasks=[task],
+                )
+                prepared = coordinator.prepare_locked(
+                    locked_ctx,
+                    plan,
+                    before_tasks=[before],
+                    planned_after_tasks=[task],
+                )
+
+                def _commit_dep_and_gather(session: TruthCommitSession) -> None:
+                    def _write() -> None:
+                        begin_mutation(cfg)
+                        with record_task_change(cfg, task, "dependency_edit", details={"action": action}):
+                            save_task(cfg, task)
+                        synchronize_task_edges(cfg, before, task)
+                        complete_mutation(cfg)
+
+                    session.perform_write("save_task", _write)
+
+                truth_result = None
+                publication_result = None
+                clear_error: BaseException | None = None
+                commit_started = False
+                try:
+                    commit_started = True
+                    truth_result = coordinator.commit_truth(locked_ctx, prepared, commit_fn=_commit_dep_and_gather)
+                    if truth_result.error is not None:
+                        raise truth_result.error
+                    publication_result = coordinator.publish_locked(locked_ctx, prepared, truth_result)
+                    if publication_result.error is not None:
+                        raise publication_result.error
+                finally:
+                    if truth_result is None:
+                        coordinator.clear_intent(
+                            locked_ctx,
+                            prepared.op_id,
+                            TruthOutcome.OUTCOME_UNKNOWN if commit_started else TruthOutcome.DEFINITELY_NOT_COMMITTED,
+                            PublicationOutcome.UNKNOWN if commit_started else PublicationOutcome.NOT_PUBLISHED,
+                        )
+                    else:
+                        if publication_result is not None:
+                            pub_outcome = publication_result.outcome
+                        elif truth_result.outcome is TruthOutcome.DEFINITELY_NOT_COMMITTED:
+                            pub_outcome = PublicationOutcome.NOT_PUBLISHED
+                        else:
+                            pub_outcome = PublicationOutcome.UNKNOWN
+                        _cleared, clear_error = coordinator.clear_intent(
+                            locked_ctx,
+                            prepared.op_id,
+                            truth_result.outcome,
+                            pub_outcome,
+                        )
+                if clear_error is not None:
+                    raise clear_error
+            else:
+                begin_mutation(cfg)
+                with record_task_change(cfg, task, "dependency_edit", details={"action": action}):
+                    save_task(cfg, task)
+                synchronize_task_edges(cfg, before, task)
+                complete_mutation(cfg)
+
+            unlink_gather_slot_if_matches(
+                cfg.shared_root,
+                released_overlay.target_machine,
+                gather_id=released_overlay.gather_id,
+                generation=released_overlay.generation,
+                task_id=task.task_id,
+            )
         return task
 
     with schema_writer_lock(cfg, require_narrow=True):

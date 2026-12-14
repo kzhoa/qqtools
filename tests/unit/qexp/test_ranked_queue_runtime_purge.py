@@ -18,6 +18,7 @@ from qqtools.plugins.qexp.prelaunch_recovery import reconcile_prelaunch
 from qqtools.plugins.qexp.project_maintenance import maintain_project
 from qqtools.plugins.qexp.runtime.attempt_logs import initialize_empty_log_inventory
 from qqtools.plugins.qexp.runtime.dependency_projection import initialize_empty_projection
+from qqtools.plugins.qexp.runtime.gather import GATHER_WRITER_CAPABILITY
 from qqtools.plugins.qexp.runtime.group_cancellation import _apply_group_cancel_locked
 from qqtools.plugins.qexp.runtime.group_discovery.activation import initialize_empty_group_service
 from qqtools.plugins.qexp.runtime.group_namespace import initialize_group_authority
@@ -491,7 +492,7 @@ def test_task_scheduling_observer_machine_state_and_prelaunch_migrated_claim(tmp
     )
     agent_doc = read_json(shared_paths(cfg.shared_root)["machines"] / "g1" / "state" / "agent.json")["agent"]
     assert agent_doc["writer_capability"] == RANKED_QUEUE_CAPABILITY
-    assert agent_doc["writer_capabilities"] == [RANKED_QUEUE_CAPABILITY]
+    assert agent_doc["writer_capabilities"] == [RANKED_QUEUE_CAPABILITY, GATHER_WRITER_CAPABILITY]
 
     spec = TaskSpec(command=["echo", "obs"], working_directory=str(cfg.project_root), requested_gpus=1, lane="gpu")
     res = submit_specs(

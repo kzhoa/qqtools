@@ -440,8 +440,9 @@ def test_trim_continuation_to_budget_preserves_cursor_under_byte_limit() -> None
     assert trimmed.after_rank == 42
     assert trimmed.after_task_id == "task-42"
     assert trimmed.cursor_active is True
-    assert trimmed.discovery_done is False
-    assert trimmed.discovered_buckets == ()
+    assert trimmed.discovery_done is True
+    assert 0 < len(trimmed.discovered_buckets) < len(buckets)
+    assert trimmed.discovery_truncated_rank is not None
 
 
 def test_trim_continuation_to_budget_bounds_mid_discovery_continuation() -> None:
@@ -483,8 +484,9 @@ def test_trim_continuation_to_budget_bounds_mid_discovery_continuation() -> None
     assert trimmed.after_task_id == "task-42"
     assert trimmed.cursor_active is True
     assert trimmed.discovery_done is False
-    assert trimmed.discovery_after_owner is None
-    assert trimmed.discovered_buckets == ()
+    assert trimmed.discovery_after_owner == "group.grp-039"
+    assert 0 < len(trimmed.discovered_buckets) < len(buckets)
+    assert trimmed.discovery_truncated_rank is not None
 
 
 def test_scheduler_ops_forward_work_budget_and_64_entry_observe_default(

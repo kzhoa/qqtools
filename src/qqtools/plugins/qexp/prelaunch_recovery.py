@@ -372,11 +372,14 @@ def _commit_expiry(
             return False
     from .runtime.execution_transitions import execute_prelaunch_requeue_transition
     from .runtime.mutation_contracts import TruthOutcome
+    from .runtime.scheduling_mutations import clear_gather_overlay
 
     before_task = TaskRecord.from_dict(task.to_dict())
     task.state.update(projection="queued", reason=_EXPIRY)
     task.claim_control["active_claim"] = None
     task.attempt_control["current_attempt_id"] = None
+    if task.is_ranked_queue and task.gather_state is not None:
+        clear_gather_overlay(task, bump_ready_generation=False)
     task.ready_generation += 1
     task.meta["revision"] += 1
     task.meta["updated_at"] = utc_now()

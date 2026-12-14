@@ -538,6 +538,16 @@ class ProjectIOExecutor:
             source_revisions=source_revisions,
         )
 
+    @staticmethod
+    def _merge_capacity_evidence(params: dict[str, Any], capacity_evidence: Mapping[str, Any] | None) -> None:
+        if not capacity_evidence:
+            return
+        from .protocol.quiescence import OPTIONAL_CAPACITY_FIELDS
+
+        for key, value in capacity_evidence.items():
+            if key in OPTIONAL_CAPACITY_FIELDS and value is not None:
+                params[key] = list(value) if isinstance(value, (list, tuple, set, frozenset)) else value
+
     def prepare_scheduler_observe(
         self,
         binding: object,
@@ -550,6 +560,7 @@ class ProjectIOExecutor:
         free_capacity: int | None = None,
         group_gpu_usage: Mapping[str, int] | None = None,
         ranked_continuation: Mapping[str, Any] | None = None,
+        capacity_evidence: Mapping[str, Any] | None = None,
     ) -> ProjectIORequest:
         """Persist one bounded read-only scheduling observation request."""
         params: dict[str, Any] = {
@@ -565,6 +576,7 @@ class ProjectIOExecutor:
             params["group_gpu_usage"] = dict(group_gpu_usage)
         if ranked_continuation is not None:
             params["ranked_continuation"] = dict(ranked_continuation)
+        self._merge_capacity_evidence(params, capacity_evidence)
         return self._prepare_request(
             binding,
             registry_revision,
@@ -579,13 +591,16 @@ class ProjectIOExecutor:
         registry_revision: int,
         *,
         probe_state: Mapping[str, Any],
+        capacity_evidence: Mapping[str, Any] | None = None,
     ) -> ProjectIORequest:
         """Persist a read-only full-route scheduler retirement continuation."""
+        params: dict[str, Any] = {"machine_name": getattr(binding, "machine_name", None), "probe_state": probe_state}
+        self._merge_capacity_evidence(params, capacity_evidence)
         return self._prepare_request(
             binding,
             registry_revision,
             "scheduler_quiescence_probe",
-            {"machine_name": getattr(binding, "machine_name", None), "probe_state": probe_state},
+            params,
             source_revisions=None,
         )
 
@@ -597,18 +612,21 @@ class ProjectIOExecutor:
         probe_state: Mapping[str, Any],
         gpu_capacity: int,
         cpu_capacity: int,
+        capacity_evidence: Mapping[str, Any] | None = None,
     ) -> ProjectIORequest:
         """Persist one read-only demand census continuation for Idle Job admission."""
+        params: dict[str, Any] = {
+            "machine_name": getattr(binding, "machine_name", None),
+            "probe_state": probe_state,
+            "gpu_capacity": gpu_capacity,
+            "cpu_capacity": cpu_capacity,
+        }
+        self._merge_capacity_evidence(params, capacity_evidence)
         return self._prepare_request(
             binding,
             registry_revision,
             "idle_job_probe",
-            {
-                "machine_name": getattr(binding, "machine_name", None),
-                "probe_state": probe_state,
-                "gpu_capacity": gpu_capacity,
-                "cpu_capacity": cpu_capacity,
-            },
+            params,
             source_revisions=None,
         )
 
@@ -651,23 +669,26 @@ class ProjectIOExecutor:
         free_capacity: int,
         group_gpu_usage: Mapping[str, int],
         probe_state: Mapping[str, Any] | None = None,
+        capacity_evidence: Mapping[str, Any] | None = None,
     ) -> ProjectIORequest:
         """Persist an independent read-only primary-demand continuation."""
+        params: dict[str, Any] = {
+            "machine_name": getattr(binding, "machine_name", None),
+            "lane": lane,
+            "round_id": round_id,
+            "phase": phase,
+            "capacity_digest": capacity_digest,
+            "visible_capacity": visible_capacity,
+            "free_capacity": free_capacity,
+            "group_gpu_usage": group_gpu_usage,
+            "probe_state": probe_state,
+        }
+        self._merge_capacity_evidence(params, capacity_evidence)
         return self._prepare_request(
             binding,
             registry_revision,
             "scheduler_primary_probe",
-            {
-                "machine_name": getattr(binding, "machine_name", None),
-                "lane": lane,
-                "round_id": round_id,
-                "phase": phase,
-                "capacity_digest": capacity_digest,
-                "visible_capacity": visible_capacity,
-                "free_capacity": free_capacity,
-                "group_gpu_usage": group_gpu_usage,
-                "probe_state": probe_state,
-            },
+            params,
             source_revisions=None,
         )
 
@@ -683,6 +704,8 @@ class ProjectIOExecutor:
         cursor: Mapping[str, Any] | None = None,
         request_id: str,
         source_revisions: Mapping[str, object] | None = None,
+        group_gpu_usage: Mapping[str, int] | None = None,
+        capacity_evidence: Mapping[str, Any] | None = None,
     ) -> ProjectIORequest:
         """Persist one exact shared claim request for a preallocated local offer."""
         if cursor is not None:
@@ -708,17 +731,21 @@ class ProjectIOExecutor:
             raise ProjectIOProtocolError("claim offer ID differs from its reservation identity.")
         if classify_executor_offer(self.runtime.root, identity) != "matching_provisional":
             raise ProjectIOProtocolError("claim offer is not the exact live provisional reservation.")
+        params: dict[str, Any] = {
+            "machine_name": getattr(binding, "machine_name", None),
+            "lane": lane,
+            "admission_role": admission_role,
+            "candidate": candidate,
+            "offer": offer,
+        }
+        if group_gpu_usage is not None:
+            params["group_gpu_usage"] = dict(group_gpu_usage)
+        self._merge_capacity_evidence(params, capacity_evidence)
         return self._prepare_request(
             binding,
             registry_revision,
             "scheduler_claim",
-            {
-                "machine_name": getattr(binding, "machine_name", None),
-                "lane": lane,
-                "admission_role": admission_role,
-                "candidate": candidate,
-                "offer": offer,
-            },
+            params,
             source_revisions=source_revisions,
             request_id=request_id,
             provisional_offer_id=offer.get("offer_id"),

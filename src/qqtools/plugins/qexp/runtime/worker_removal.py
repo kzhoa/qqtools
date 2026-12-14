@@ -285,6 +285,9 @@ def _reconcile_locked(
         previous[machine] = dict(control["worker_before"])
         _publish_group(cfg, data, previous)
         _persist_operation(cfg, operation)
+        from .task_queue_controls import release_group_gathers_locked
+
+        release_group_gathers_locked(cfg, data["group"]["name"], machines=[machine])
         return []
     if has_binding and control["state"] == "preparing":
         # A crash may have published draining but not repaired ready projections.
@@ -328,6 +331,9 @@ def _reconcile_locked(
     # The authoritative removing state must be durable before retiring recovery.
     _publish_group(cfg, data, previous, activity_worker=machine)
     _persist_operation(cfg, operation)
+    from .task_queue_controls import release_group_gathers_locked
+
+    release_group_gathers_locked(cfg, data["group"]["name"], machines=[machine])
     return discovery.terminal_results
 
 

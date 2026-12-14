@@ -278,7 +278,7 @@ def dispatch_project(
         return CommandOutcome(0, CliOutput(OutputKind.CONFIG, result))
 
     if handler.startswith("task_"):
-        if hasattr(args, "task_id") and handler != "task_recover_prelaunch":
+        if hasattr(args, "task_id") and handler not in {"task_recover_prelaunch", "task_gather", "task_ungather"}:
             from .target_resolver import resolve_target
 
             args.task_id = resolve_target(cfg, execution_context.machine_runtime.root, args.task_id, mode="plumbing")
@@ -429,6 +429,104 @@ def dispatch_project(
                 raise
             except (ValueError, RuntimeError) as exc:
                 raise CliOperationalError(str(exc), code=handler) from exc
+            exit_code = (
+                1
+                if (
+                    result["counts"]["failed"] > 0
+                    or result["counts"]["skipped"] > 0
+                    or result["counts"]["accepted"] == 0
+                )
+                else 0
+            )
+            return CommandOutcome(exit_code, CliOutput(OutputKind.TASK_QUEUE_CONTROL, result))
+        elif handler in {"task_gather", "task_ungather"}:
+            from ..runtime.records import validate_identifier
+            from ..runtime.task_queue_controls import arm_task_gather, inspect_task_submission_visibility, ungather_task
+            from ..runtime.tasks import load_task
+            from .target_resolver import resolve_target
+
+            machine_name: str | None = None
+            if handler == "task_gather":
+                try:
+                    machine_name = validate_identifier(args.worker, "machine_name")
+                except ValueError as exc:
+                    raise CliUsageError(str(exc)) from exc
+
+            resolved_id = resolve_target(
+                cfg,
+                execution_context.machine_runtime.root,
+                args.target,
+                mode="write",
+            )
+            expected_states: dict[str, tuple[int, int, int] | None] = {}
+            loaded_task = None
+            try:
+                loaded_task = load_task(cfg, resolved_id)
+            except FileNotFoundError:
+                expected_states[resolved_id] = None
+            except (OSError, ValueError) as exc:
+                raise ObservationError(
+                    "task_unavailable",
+                    f"Failed to observe Task {resolved_id!r}: {exc}",
+                    6,
+                ) from exc
+            else:
+                inspect_task_submission_visibility(cfg, loaded_task, require_operation_id=True)
+                expected_states[resolved_id] = (
+                    int(loaded_task.meta["revision"]),
+                    int(loaded_task.attempt_control["next_attempt_number"]),
+                    int(loaded_task.claim_control["fencing_epoch"]),
+                )
+
+            try:
+                if handler == "task_gather":
+                    assert machine_name is not None
+                    result = arm_task_gather(
+                        cfg,
+                        resolved_id,
+                        machine_name,
+                        dry_run=bool(args.dry_run),
+                        expected_states=expected_states,
+                        require_submission_id=True,
+                    )
+                else:
+                    result = ungather_task(
+                        cfg,
+                        resolved_id,
+                        dry_run=bool(args.dry_run),
+                        expected_states=expected_states,
+                        require_submission_id=True,
+                    )
+            except ObservationError:
+                raise
+            except (ValueError, RuntimeError) as exc:
+                raise CliOperationalError(str(exc), code=handler) from exc
+
+            task_name = loaded_task.name if loaded_task is not None and loaded_task.name else None
+            placement = dict(loaded_task.placement) if loaded_task is not None and loaded_task.placement else None
+            placement_summary: str | None = None
+            if isinstance(placement, dict):
+                if placement.get("mode") == "group":
+                    placement_summary = "group-pool"
+                elif placement.get("mode") == "machines":
+                    machines = placement.get("machines")
+                    if isinstance(machines, list) and machines:
+                        placement_summary = ",".join(str(m) for m in machines)
+            explicit_project = getattr(args, "project", None)
+            for bucket in ("accepted", "skipped"):
+                for item in result.get(bucket, ()):
+                    if isinstance(item, dict):
+                        if task_name:
+                            item.setdefault("task_name", task_name)
+                        if placement_summary:
+                            item.setdefault("placement_summary", placement_summary)
+                        item_machine = item.get("machine_name")
+                        if handler == "task_gather" and isinstance(item_machine, str) and item_machine:
+                            next_cmd = f"qexp queue --worker {shlex.quote(item_machine)}"
+                            if explicit_project is not None:
+                                next_cmd += f" -p {shlex.quote(str(explicit_project))}"
+                            item.setdefault("next_command", next_cmd)
+
             exit_code = (
                 1
                 if (

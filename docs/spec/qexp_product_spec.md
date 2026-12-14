@@ -1091,13 +1091,59 @@ Every live ranked Task carries `scheduling: {queue_rank: int, paused: bool, paus
 
 Post-submission queue controls mutate only committed, unclaimed `queued` Tasks in place without changing Task ID, Attempt history, or dependency edges (and never migrate or stop a running Attempt):
 
-- `qexp task move <targets...> --front [--dry-run]` allocates a contiguous front rank block (`min_rank - k .. min_rank - 1`), preserving the existing `(queue_rank, task_id)` relative order among moved Tasks.
-- `qexp task move <targets...> --back [--dry-run]` allocates a contiguous back rank block (`max_rank + 1 .. max_rank + k`), preserving relative order among moved Tasks.
+- `qexp task move <targets...> --front [--dry-run]` allocates a contiguous front rank block (`min_rank - k .. min_rank - 1`). Explicit Task targets preserve their explicit argument order in the allocated block, whereas `@queued` bulk selection sorts matched Tasks by existing `(queue_rank, task_id)` order first.
+- `qexp task move <targets...> --back [--dry-run]` allocates a contiguous back rank block (`max_rank + 1 .. max_rank + k`), preserving explicit argument order for explicit targets and `(queue_rank, task_id)` order for `@queued`.
 - `qexp task pause <targets...> [--dry-run]` marks unclaimed queued Tasks paused and retires their `ready_v3` entries.
 - `qexp task resume <targets...> [--dry-run]` clears single-Task pause and restores `ready_v3` membership at the unchanged `queue_rank`.
 - `qexp task placement set <targets...> (--group-pool | --worker MACHINE...) [--dry-run]` updates `placement` in place while preserving `queue_rank` and `paused`, moving `ready_v3` bucket membership atomically when indexable (`--group-pool` requires grouped Tasks).
+- `qexp task gather <TASK_ID> --worker <MACHINE> [--dry-run]` and `qexp task ungather <TASK_ID> [--dry-run]` attach or release a Project-scoped single-Machine Gather overlay without modifying durable `placement` or `queue_rank` (§9.3.1).
 
-All four commands support `@queued` bulk selection (filtered to unclaimed queued Tasks), `--dry-run` preview, and `--format json` (`OutputKind.TASK_QUEUE_CONTROL`).
+All four queue-rank/placement controls support `@queued` bulk selection (filtered to unclaimed queued Tasks), `--dry-run` preview, and `--format json` (`OutputKind.TASK_QUEUE_CONTROL`). `task gather` and `task ungather` use single-target write resolution (`mode="write"`: exact ID, proven-unique prefix, or `@last`; no names, globs, or `@queued`).
+
+### 9.3.1 Project-Scoped Single-Machine `Gather` Overlay
+
+Under First-Fit in Queue Order (§9.2), a wide GPU Task (`requested_gpus = W > 1`) can wait indefinitely behind a continuous stream of narrower GPU Tasks. `qexp task gather <TASK_ID> --worker <MACHINE>` closes that gap with a **Project-scoped, single-Machine, non-preemptive, non-destructive overlay** (`task.scheduling.gather = {gather_id, target_machine, generation}`).
+
+**Explicit v1 scope boundaries:**
+- **Project-scoped single-Machine only:** no cross-Project remote Gather, no host-local `qexp agent gather` / `qexp gpus gather`, no virtual GPU pre-reservations occupying `gpu_ids`, and no `qexp run --gather` flag.
+- **Cardinality & `borrow` restrictions:** at most 1 Gather per Task (`G-01`) and at most 1 active/arming Gather per `(Project, Machine)` (`G-02`; a second Gather fails closed naming the active `task_id`). Forbidden on `borrow` workers (`scheduling_role == "borrow"` on the target Machine).
+
+**Normative invariants (`G-01`..`G-18`):**
+- **G-01:** A Task has at most one authoritative Gather binding (`task.scheduling.gather`).
+- **G-02:** A `(Project, Machine)` has at most one active or valid `arming` Gather slot.
+- **G-03:** Gather never modifies durable `task.placement` (structural worker-removal analysis continues to inspect base placement).
+- **G-04:** Arm and release preserve `queue_rank`; explicit `task move` preserves an active Gather and its latest rank.
+- **G-05:** Non-target Machines cannot observe, claim, or count a gathered Task as local primary demand or Idle Job activity.
+- **G-06:** Target GPU claim for an actively gathered Task requires exact `active_gather_target` evidence (`gather_id`, `gather_generation`); ordinary `ready_v3_bucket_entry` evidence cannot bypass it.
+- **G-07:** Competing GPU claims on `(Project, Machine)` revalidate the active Gather slot under authoritative locks so a pre-observed competitor cannot bypass a newly armed Gather.
+- **G-08:** Existing running Attempts and valid execution authority remain untouched (strictly non-preemptive).
+- **G-09:** GPU Gather never constrains CPU-only (`requested_gpus == 0`) scheduling.
+- **G-10:** Machine-wide capacity counts active and valid provisional reservations across all Projects without double-counting the current provisional offer.
+- **G-11:** Group GPU limits remain strictly per-Worker `(Project, Group, Machine)`.
+- **G-12:** Other Projects' `primary` work remains eligible under ordinary scheduling.
+- **G-13:** Gather affects `borrow` and `Idle Job` solely on the target Machine through existing machine-local primary-demand and quiescence protocols (`waiting_for_aggregation` for primary demand; `active` for quiescence).
+- **G-14:** Read-only paths (`observe`, `primary_demand`, `quiescence`, `queue`, `why`, `--dry-run`) never create, release, repair, or reconcile Gather state; recovery runs only through fenced mutation/maintenance paths.
+- **G-15:** Release always clears authoritative `task.scheduling.gather` first, then conditionally unlinks the matching Machine lookup (`gather_id`, `generation`, `task_id`).
+- **G-16:** Delayed cleanup/recovery cannot unlink or overwrite a newer Gather generation (ABA-safe via unique `gather_id` + monotonic slot `generation`).
+- **G-17:** Unknown/unreadable capacity, Group usage, or registration evidence cannot fabricate `no_primary_demand`, permanent infeasibility, or a safe Gather recommendation.
+- **G-18:** Interrupted Gather mutations and offline/retired target Gather slots converge via bounded, fenced maintenance independent of target Machine dispatch capacity.
+
+**Set-subtraction capacity arithmetic & admission barrier on target Machine `g1`:**
+Over exact GPU ID sets on `g1` (set subtraction avoids double-counting):
+- $V$: policy-visible GPU IDs; $D$: `draining_gpu_ids`; $R$: GPU IDs occupied by active + valid unexpired provisional reservations across **all** Projects (deducting the current provisional offer when already accounted for); $B$: GPU IDs excluded by fresh `skip-busy` `external_vram` evidence (empty under `ignore` or preference-only policies).
+- $C = |V - D|$ (structural GPU ceiling), $C_{\text{ext}} = |V - D - B|$ (usable ceiling after `skip-busy` external VRAM), $U = |V - D - R - B|$ (currently usable unreserved GPUs).
+- $W$: Gather target `T`'s `requested_gpus` ($W \ge 1$); $L$: target Group Worker's finite `gpu_limit_gpus` on `(Project, Group, g1)` (or $\infty$ if unlimited / standalone); $A$: current active + provisional GPU usage by that Group on `(Project, Group, g1)`.
+
+| Target Gather state | Gather target `T` | Other GPU Task `S` (width $w$) in same Project | GPU `borrow` on `g1` | Idle Job (`quiescence`) | CPU lane |
+| --- | --- | --- | --- | --- | --- |
+| **Permanently infeasible** ($C < W$ or $W > L$, or `T` paused/not queued/not ready, Group paused, worker draining/removing/borrow, or target excluded by placement) | Ineligible; emit maintenance hint for fenced auto-release (`gather_released_infeasible`) | Ordinary First-Fit after release | Ordinary demand | Ordinary activity | Unchanged |
+| **Unresolved evidence** (unknown visibility, unknown Group usage, unreadable authority/slot) | Conservative unresolved | Conservative blocked/unresolved for affected Project | Deny (`unresolved`) | `pending` | Unchanged |
+| **External VRAM suspended** ($C \ge W$ and $C_{\text{ext}} < W$ under fresh `skip-busy`) | Preserve overlay, suspend barrier | Ordinary First-Fit for fitting $w \le U$ | Ordinary primary-demand rules | Ordinary activity | Unchanged |
+| **Local Worker quota draining** ($W \le L$ and $A + W > L$, $C_{\text{ext}} \ge W$) | Preserve overlay, wait for local Group usage $A$ to drain | Block same-Group GPU Tasks; allow other-Group GPU Task `S` only if $U - w \ge W$ | Block (`waiting_for_aggregation`) | `active` | Unchanged |
+| **Accumulating** ($A + W \le L$, $C_{\text{ext}} \ge W$, $U < W$) | Accumulate | Block all positive-width competing GPU Tasks ($U - w < W$) | Block (`waiting_for_aggregation`) | `active` | Unchanged |
+| **Runnable** ($A + W \le L$, $C_{\text{ext}} \ge W$, $U \ge W$) | **Target-first** via `active_gather_target` claim evidence | Surplus GPU Task `S` permitted only if $U - w \ge W$ **and** (if same Group) $A + w + W \le L$ | Block (`runnable_now`) while target demand exists | `active` | Unchanged |
+
+**Automatic release:** Gather is automatically released authority-first when `T` is claimed (`running`), cancelled, terminal, paused, or retargeted away from `g1` via `task placement set`; when Group/Worker/dependency mutations (`group pause|cancel`, `group worker drain|remove|set --role borrow|--gpu-limit-gpus < W`, `task dependencies add|replace` making `T` unready) invalidate eligibility; or when fenced maintenance observes permanent structural infeasibility (`gather_released_infeasible`) or confirmed target offline/retired/expired registration (`gather_released_target_offline`). On release, `T` immediately resumes its original durable `placement` and `queue_rank`.
 
 ### 9.4 Claims
 
@@ -2468,6 +2514,8 @@ they never rewrite policies frozen into existing Attempts.
 - `qexp task pause <targets...> [--dry-run]`
 - `qexp task resume <targets...> [--dry-run]`
 - `qexp task placement set <targets...> (--group-pool | --worker MACHINE...) [--dry-run]`
+- `qexp task gather <TASK_ID> --worker <MACHINE> [--dry-run]`
+- `qexp task ungather <TASK_ID> [--dry-run]`
 - `qexp admin attempts TASK_ID [--limit N] [--cursor TOKEN]`
 - `qexp admin attempts TASK_ID NUMBER`
 - `qexp admin log TASK_ID [--offset N] [--bytes N] [--attempt NUMBER]`
@@ -2733,6 +2781,7 @@ validation-failed and admission-blocked states retain precedence and next action
       mutate unclaimed queued Tasks in place without altering Task ID or breaking Invariants 1–3.
 - [ ] Unclaimed standalone Tasks pinned to non-current machine(s) require valid current-generation Project machine records and remain claimable only by those machine(s).
 - [ ] First-Fit candidate selection (Invariant 1) allows narrower fitting queued Tasks to bypass un-gathered wide head-of-line Tasks (`width > free_capacity`), and Invariant 2 (`primary_demand`) withholds `borrow`/`Idle Job` capacity only for `runnable_now` or explicitly `Gather`ed Primary Tasks.
+- [ ] `qexp task gather` / `ungather` enforce Project-scoped single-Machine non-preemptive Gather semantics (`G-01`..`G-18`): durable `placement` and `queue_rank` preserved, `U - w >= W` and `A + w + W <= L` admission barriers, external VRAM suspension, CPU lane independence, and authority-first + fenced maintenance auto-release.
 - [ ] `--group` overrides manifest `group.name`; omission of both produces an ungrouped standalone submission.
 - [ ] Submission never implicitly adds its origin machine to a Group Worker Set; `qexp run --workers`
       rejects mismatched Worker Sets on existing Groups and rejects `--workers` on ungrouped Tasks,

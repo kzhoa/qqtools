@@ -39,11 +39,11 @@ def _invalidate_while_claim_waits(monkeypatch, cfg, task, claim):
     authority_locks = _authority_locks
 
     @contextmanager
-    def observe_authority_wait(cfg, task):
+    def observe_authority_wait(cfg, task, **kwargs):
         entered.set()
         assert start_acquisition.wait(5), "test did not permit authority acquisition"
         acquiring.set()
-        with authority_locks(cfg, task):
+        with authority_locks(cfg, task, **kwargs):
             yield
 
     before = task_path(cfg.shared_root, task.task_id).read_bytes()

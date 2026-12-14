@@ -25,6 +25,7 @@ from ..scheduling.rotation import BindingRotation
 from .common import TERMINAL_CLEANUP_MAX_PROBE_SECONDS, TERMINAL_CLEANUP_PROBE_SECONDS, DriverServices, ServiceKey
 
 _EVENT_FILENAME = re.compile(r"(?:[0-9a-f]{16}|[0-9a-f]{32})\.json\Z")
+_SETTLED_GATHER_RECHECK_SECONDS = 30.0
 
 
 class MaintenanceAndUpgradeDriver:
@@ -41,6 +42,7 @@ class MaintenanceAndUpgradeDriver:
 
         self.maintenance_descriptor_rotation = BindingRotation(services.max_retained_intents)
         self.maintenance_descriptor_settled: dict[ValidationIdentity, BindingTurn] = {}
+        self.maintenance_settled_recheck_due: dict[ValidationIdentity, float] = {}
         self.maintenance_descriptor_dirty: set[ValidationIdentity] = set()
         self.maintenance_descriptor_turns: dict[str, BindingTurn] = {}
 
@@ -81,6 +83,7 @@ class MaintenanceAndUpgradeDriver:
 
     def on_activation_replay_advanced(self, identity: ValidationIdentity, *, descriptor_unresolved: bool) -> None:
         self.maintenance_descriptor_settled.pop(identity, None)
+        self.maintenance_settled_recheck_due.pop(identity, None)
         self._services.clear_service_failure(self.maintenance_descriptor_service_key(identity))
         if descriptor_unresolved:
             self.maintenance_descriptor_dirty.add(identity)
@@ -314,6 +317,17 @@ class MaintenanceAndUpgradeDriver:
             if identity in current
             and (working_set.is_current_turn(turn) or working_set.is_turn_observation_pending(turn))
         }
+        now_mono = self._services.monotonic()
+        for identity in list(self.maintenance_descriptor_settled):
+            due = self.maintenance_settled_recheck_due.get(identity)
+            if due is not None and due <= now_mono:
+                self.maintenance_descriptor_settled.pop(identity, None)
+                self.maintenance_settled_recheck_due.pop(identity, None)
+        self.maintenance_settled_recheck_due = {
+            identity: due
+            for identity, due in self.maintenance_settled_recheck_due.items()
+            if identity in self.maintenance_descriptor_settled
+        }
         self.maintenance_descriptor_dirty.intersection_update(current)
 
         unresolved_by_id = {request.request_id: request for request in unresolved}
@@ -400,8 +414,13 @@ class MaintenanceAndUpgradeDriver:
                 ):
                     self.maintenance_descriptor_settled.pop(identity, None)
                     self.maintenance_descriptor_settled[identity] = turn
+                    self.maintenance_settled_recheck_due[identity] = (
+                        self._services.monotonic() + _SETTLED_GATHER_RECHECK_SECONDS
+                    )
                     while len(self.maintenance_descriptor_settled) > self._services.max_retained_intents:
-                        del self.maintenance_descriptor_settled[next(iter(self.maintenance_descriptor_settled))]
+                        evicted = next(iter(self.maintenance_descriptor_settled))
+                        del self.maintenance_descriptor_settled[evicted]
+                        self.maintenance_settled_recheck_due.pop(evicted, None)
                     self._services.clear_service_failure(key)
                     self._services.runtime.maintenance_retry_deadlines.pop(binding.project_id, None)
                     self._services.runtime.maintenance_retry_idle_blocked_projects.discard(binding.project_id)

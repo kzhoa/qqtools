@@ -139,6 +139,11 @@ def _add_ranked_task(
         if cpus is not None
         else TaskSpec(command=["echo", task_id], working_directory=str(workdir), requested_gpus=gpus, lane="gpu")
     )
+    sub_op_id = f"sub_{task_id}"
+    atomic_replace(
+        submission_path(cfg.shared_root, sub_op_id),
+        {"submission": {"operation_id": sub_op_id, "state": "committed", "resolved_context": {"task_ids": [task_id]}}},
+    )
     task = TaskRecord.new_ranked(
         task_id=task_id,
         machine=cfg.machine_name,
@@ -151,6 +156,7 @@ def _add_ranked_task(
         paused=paused,
         gather=gather,
     )
+    task.submission_operation_id = sub_op_id
     task.ready_generation = 1
     task.state["projection"] = phase
     atomic_replace(task_path(cfg.shared_root, task_id), task.to_dict())

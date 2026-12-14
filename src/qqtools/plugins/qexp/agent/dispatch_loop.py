@@ -840,10 +840,12 @@ def _dispatch_isolated_machine_cycle(
     primary_unknown = False
 
     idle_capacity_inputs: tuple[int, tuple[int, ...], int, int] | None = None
+    last_gpu_capacity_evidence: dict[str, Any] | None = None
 
     def local_capacity() -> tuple[list[int], int, int, int]:
-        nonlocal idle_capacity_inputs
+        nonlocal idle_capacity_inputs, last_gpu_capacity_evidence
         idle_capacity_inputs = None
+        last_gpu_capacity_evidence = None
         snapshot = reservation_snapshot(runtime.root)
         _gpu_policy, policy_view = _observe_gpu_policy(
             runtime,
@@ -853,12 +855,31 @@ def _dispatch_isolated_machine_cycle(
         )
         visible = list(policy_view.visible_gpu_ids or ())
         raw_free_gpu_ids = [gpu_id for gpu_id in visible if gpu_id not in snapshot.reserved_gpu_ids]
-        from .external_vram import order_free_gpus_by_external_vram
+        from .external_vram import summarize_external_vram_evidence
 
-        free_gpu_ids, _skipped_busy_gpu_ids = order_free_gpus_by_external_vram(
-            raw_free_gpu_ids,
-            getattr(runtime, "cycle_external_vram_observation", None),
+        external_vram_obs = getattr(runtime, "cycle_external_vram_observation", None)
+        ext_free = summarize_external_vram_evidence(external_vram_obs, free_gpu_ids=raw_free_gpu_ids)
+        ext_visible = summarize_external_vram_evidence(external_vram_obs, free_gpu_ids=visible)
+        free_gpu_ids = list(ext_free.preferred_clean_gpu_ids)
+        usable_visible_gpu_count = (
+            max(len(free_gpu_ids), len(visible) - len(ext_visible.excluded_busy_gpu_ids))
+            if ext_visible.disposition == "skip_busy_active"
+            else len(visible)
         )
+        visible_known = policy_view.visible_gpu_ids is not None and policy_view.visible_status not in {
+            "pending",
+            "unavailable",
+            "invalid",
+        }
+        last_gpu_capacity_evidence = {
+            "visible_gpus": visible,
+            "draining_gpus": sorted(getattr(policy_view, "draining_gpu_ids", None) or ()),
+            "external_busy_gpus": list(ext_visible.excluded_busy_gpu_ids),
+            "reserved_gpus": sorted(snapshot.reserved_gpu_ids),
+            "external_vram_policy": ext_visible.policy,
+            "capacity_known": visible_known,
+            "snapshot_generation": str(policy_view.revision) if policy_view.revision is not None else None,
+        }
         # CPU occupancy can change while GPU policy is observed outside the lane locks.
         cpu_policy, cpu_reservations = cpu_reservation_snapshot(runtime.root)
         if policy_view.visible_gpu_ids is not None and policy_view.visible_status not in {
@@ -876,7 +897,7 @@ def _dispatch_isolated_machine_cycle(
                 break
             reserved_cpu_slots += slots
         free_cpu_slots = max(0, cpu_policy.capacity - reserved_cpu_slots) if cpu_valid else 0
-        return free_gpu_ids, free_cpu_slots, len(visible), cpu_policy.capacity
+        return free_gpu_ids, free_cpu_slots, usable_visible_gpu_count, cpu_policy.capacity
 
     try:
         initial_free_gpu_ids, initial_free_cpu_slots, _visible_gpu_count, _cpu_capacity = local_capacity()
@@ -912,6 +933,7 @@ def _dispatch_isolated_machine_cycle(
                 primary_unknown = True
         lane_free = len(free_gpu_ids) if lane == "gpu" else free_cpu_slots
         lane_has_capacity = lane_free > 0
+        lane_cap_evidence = last_gpu_capacity_evidence if lane == "gpu" else {"capacity_known": True}
         try:
             observations = dict(
                 controller.advance_scheduler_observations(
@@ -926,6 +948,7 @@ def _dispatch_isolated_machine_cycle(
                     lane=lane,
                     admission_role="primary",
                     free_capacity=lane_free,
+                    capacity_evidence=lane_cap_evidence,
                 )
             )
             if any(
@@ -984,6 +1007,7 @@ def _dispatch_isolated_machine_cycle(
                     lane=lane,
                     admission_role="borrow",
                     free_capacity=lane_free,
+                    capacity_evidence=lane_cap_evidence,
                 )
             )
             borrow_candidates = {
@@ -1026,6 +1050,7 @@ def _dispatch_isolated_machine_cycle(
                     lane=lane,
                     visible_capacity=lane_visible,
                     free_capacity=lane_free,
+                    capacity_evidence=lane_cap_evidence,
                 )
             else:
                 controller.invalidate_borrow_admission(lane)
@@ -1214,6 +1239,7 @@ def _dispatch_isolated_machine_cycle(
                     if binding.project_id not in blocked_projects and binding.project_id not in occupied_projects
                 ],
                 registry_revision,
+                capacity_evidence=last_gpu_capacity_evidence,
             )
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             runtime.last_cycle_had_demand = True
@@ -1231,6 +1257,7 @@ def _dispatch_isolated_machine_cycle(
     if getattr(runtime, "pending_launch_handoffs", {}):
         runtime.last_cycle_had_demand = True
     idle_capacity = None
+    idle_capacity_evidence: dict[str, Any] | None = None
     if (
         idle_capacity_inputs is not None
         and final_snapshot is not None
@@ -1244,6 +1271,18 @@ def _dispatch_isolated_machine_cycle(
             cpu_capacity,
             idle_job_capacity_key(gpu_revision, visible_gpu_ids, cpu_revision=cpu_revision, cpu_capacity=cpu_capacity),
         )
+        if last_gpu_capacity_evidence is not None:
+            idle_capacity_evidence = {
+                **last_gpu_capacity_evidence,
+                "reserved_gpus": sorted(final_snapshot.reserved_gpu_ids),
+                "group_usage_known": True,
+            }
+        else:
+            idle_capacity_evidence = {"capacity_known": False, "group_usage_known": False}
+    scheduler_driver = getattr(controller, "_scheduler_driver", None)
+    demand_coord = getattr(scheduler_driver, "idle_job_demand", None)
+    if demand_coord is not None and hasattr(demand_coord, "set_capacity_evidence"):
+        demand_coord.set_capacity_evidence(idle_capacity_evidence)
     try:
         controller.service_queued_idle_job_demand(registered_bindings, registry_revision, capacity=idle_capacity)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):

@@ -177,7 +177,7 @@ def _terminate_process_group(process: subprocess.Popen[str]) -> None:
 
 
 def _phase_commands(extra: list[str], report_dir: Path) -> list[tuple[str, list[str]]]:
-    ordinary_workers = resolve_worker_count(cap=8)
+    ordinary_workers = resolve_worker_count(cap=4)
     lifecycle_workers = resolve_worker_count(cap=4)
     ordinary = [
         sys.executable,

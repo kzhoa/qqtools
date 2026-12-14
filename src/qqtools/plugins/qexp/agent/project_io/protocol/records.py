@@ -176,6 +176,8 @@ _CLAIM_REASONS = frozenset(
         "scheduling_model_mismatch",
         "gather_non_target",
         "gather_changed",
+        "held_by_gather",
+        "gather_unresolved",
         "candidate_invalid",
     }
 )
@@ -562,8 +564,39 @@ def _validate_ranked_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("candidate attempt identity is inconsistent.")
     if candidate["group_name"] is not None:
         candidate["group_name"] = _require_identifier(candidate["group_name"], "candidate.group_name")
-    elif candidate["admission_role"] != "primary":
-        raise ValueError("ungrouped candidate must use primary admission role.")
+        if "group_revision" in candidate:
+            candidate["group_revision"] = _require_nonnegative_int(
+                candidate["group_revision"], "candidate.group_revision"
+            )
+        epoch_fields = (
+            "group_dispatch_epoch",
+            "group_worker_set_epoch",
+            "worker_state_epoch",
+            "worker_scheduling_role",
+        )
+        present_epochs = [field for field in epoch_fields if field in candidate]
+        if present_epochs and len(present_epochs) != len(epoch_fields):
+            raise ValueError("grouped candidate must include complete group and worker epoch evidence.")
+        if present_epochs:
+            for int_field in ("group_dispatch_epoch", "group_worker_set_epoch", "worker_state_epoch"):
+                candidate[int_field] = _require_nonnegative_int(candidate[int_field], f"candidate.{int_field}")
+            role = candidate["worker_scheduling_role"]
+            if role not in {"primary", "borrow"}:
+                raise ValueError("candidate.worker_scheduling_role is invalid.")
+            if candidate["admission_role"] == "borrow" and role != "borrow":
+                raise ValueError("borrow candidate requires worker_scheduling_role='borrow'.")
+            if candidate["admission_role"] == "primary" and role != "primary":
+                raise ValueError("primary candidate requires worker_scheduling_role='primary'.")
+        if "gpu_limit_gpus" in candidate and candidate["gpu_limit_gpus"] is not None:
+            candidate["gpu_limit_gpus"] = _require_nonnegative_int(
+                candidate["gpu_limit_gpus"], "candidate.gpu_limit_gpus"
+            )
+    else:
+        if candidate["admission_role"] != "primary":
+            raise ValueError("ungrouped candidate must use primary admission role.")
+        unexpected = [field for field in optional_group if candidate.get(field) is not None]
+        if unexpected:
+            raise ValueError(f"ungrouped candidate must not include non-null group fields: {sorted(unexpected)}.")
     return candidate
 
 
@@ -1154,23 +1187,22 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
             validated_targets.append(entry)
         parameters["targets"] = validated_targets
     elif operation_kind == "scheduler_primary_probe":
-        _require_exact_keys(
-            parameters,
-            frozenset(
-                {
-                    "machine_name",
-                    "lane",
-                    "round_id",
-                    "phase",
-                    "capacity_digest",
-                    "visible_capacity",
-                    "free_capacity",
-                    "group_gpu_usage",
-                    "probe_state",
-                }
-            ),
-            "scheduler_primary_probe parameters",
+        required_primary = frozenset(
+            {
+                "machine_name",
+                "lane",
+                "round_id",
+                "phase",
+                "capacity_digest",
+                "visible_capacity",
+                "free_capacity",
+                "group_gpu_usage",
+                "probe_state",
+            }
         )
+        allowed_primary = required_primary | quiescence.OPTIONAL_CAPACITY_FIELDS
+        if not required_primary.issubset(parameters) or not set(parameters).issubset(allowed_primary):
+            raise ValueError("scheduler_primary_probe parameters have missing or unknown fields.")
         parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
         if parameters["lane"] not in {"gpu", "cpu"} or parameters["phase"] not in {"scan", "verify"}:
             raise ValueError("primary probe lane or phase is invalid.")
@@ -1203,10 +1235,14 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
             parameters["probe_state"] = _json_copy(raw_ps)
         elif raw_ps is not None:
             raise ValueError("scheduler_primary_probe probe_state must use ranked_queue_v1.")
+        quiescence.validate_optional_capacity_params(parameters)
     elif operation_kind == "scheduler_observe":
         required_obs = frozenset({"machine_name", "lane", "admission_role"})
         # QQTOOLS-COMPAT-0037: Optional cursor_namespace accepted from v1.4.6 controller.
-        optional_obs = frozenset({"free_capacity", "group_gpu_usage", "ranked_continuation", "cursor_namespace"})
+        optional_obs = (
+            frozenset({"free_capacity", "group_gpu_usage", "ranked_continuation", "cursor_namespace"})
+            | quiescence.OPTIONAL_CAPACITY_FIELDS
+        )
         if not required_obs.issubset(parameters) or not set(parameters).issubset(required_obs | optional_obs):
             raise ValueError("scheduler_observe parameters have missing or unknown fields.")
         parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
@@ -1218,10 +1254,11 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
             parameters["cursor_namespace"] = _require_identifier(parameters["cursor_namespace"], "cursor_namespace")
         if "free_capacity" in parameters and parameters["free_capacity"] is not None:
             parameters["free_capacity"] = _require_nonnegative_int(parameters["free_capacity"], "free_capacity")
+        quiescence.validate_optional_capacity_params(parameters)
     elif operation_kind == "scheduler_claim":
         required_claim = frozenset({"machine_name", "lane", "admission_role", "candidate", "offer"})
         # QQTOOLS-COMPAT-0037: Optional "cursor": None accepted from v1.4.6 controller.
-        optional_claim = frozenset({"cursor"})
+        optional_claim = frozenset({"cursor", "group_gpu_usage"}) | quiescence.OPTIONAL_CAPACITY_FIELDS
         if not required_claim.issubset(parameters) or not set(parameters).issubset(required_claim | optional_claim):
             raise ValueError("scheduler_claim parameters have missing or unknown fields.")
         parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
@@ -1229,6 +1266,16 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
             raise ValueError("scheduler_claim lane is invalid.")
         if parameters["admission_role"] not in {"primary", "borrow"}:
             raise ValueError("scheduler_claim admission_role is invalid.")
+        if "group_gpu_usage" in parameters and parameters["group_gpu_usage"] is not None:
+            usage = dict(_require_mapping(parameters["group_gpu_usage"], "group_gpu_usage"))
+            if len(usage) > 256:
+                raise ValueError("scheduler_claim group usage exceeds its bound.")
+            for key, count in usage.items():
+                _require_identifier(key, "group_gpu_usage group")
+                if _require_nonnegative_int(count, "group_gpu_usage count") > 4096:
+                    raise ValueError("scheduler_claim group usage count exceeds its bound.")
+            parameters["group_gpu_usage"] = usage
+        quiescence.validate_optional_capacity_params(parameters)
         parameters["candidate"] = _validate_candidate(parameters["candidate"])
         parameters["offer"] = _validate_offer(parameters["offer"])
         candidate = parameters["candidate"]
@@ -1947,6 +1994,10 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                         "ranked primary probe probe_state must declare scheduling_model='ranked_queue_v1'."
                     )
                 evidence["probe_state"] = _json_copy(ps)
+            if evidence["demand"] == "no_primary_demand" and (
+                "emptiness_witness" not in evidence or evidence["emptiness_witness"] is None
+            ):
+                raise ValueError("ranked no_primary_demand primary probe requires an emptiness_witness.")
             if "emptiness_witness" in evidence:
                 if evidence["demand"] != "no_primary_demand":
                     raise ValueError("non-absence primary probe cannot supply an emptiness_witness.")

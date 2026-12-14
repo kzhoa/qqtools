@@ -29,10 +29,12 @@ class PrimaryEmptinessProof:
         *,
         visible_capacity: int,
         free_capacity: int,
-        group_gpu_usage: Mapping[str, int],
+        group_gpu_usage: Mapping[str, int] | None,
         now_utc: datetime | None = None,
     ) -> bool:
         del now_utc
+        if group_gpu_usage is None:
+            return False
         if self.min_aggregation_needed is not None and free_capacity >= self.min_aggregation_needed:
             return False
         if self.min_exceeded_visible_needed is not None and visible_capacity >= self.min_exceeded_visible_needed:

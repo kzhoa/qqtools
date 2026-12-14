@@ -54,10 +54,12 @@ from .store import (
 from .traversal import (
     MatchedBucket,
     RankedContinuation,
+    WitnessVerificationContinuation,
     bounded_first_fit_scan,
     capture_ready_v3_witness,
     compute_group_usage_digest,
     list_matching_buckets,
+    verify_ready_v3_witness_step,
 )
 
 __all__ = [
@@ -74,6 +76,7 @@ __all__ = [
     "ReadyV3StorageError",
     "MatchedBucket",
     "RankedContinuation",
+    "WitnessVerificationContinuation",
     "advance_ranked_ready_index_build",
     "apply_batch_ready_v3_mutations",
     "apply_task_ready_v3_update",
@@ -114,5 +117,6 @@ __all__ = [
     "validate_batch_subset_capacity",
     "validate_subset_capacity",
     "verify_ranked_bucket_membership",
+    "verify_ready_v3_witness_step",
     "write_dirty_marker",
 ]

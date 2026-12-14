@@ -21,7 +21,15 @@ from ..agent.identity import _effective_runtime_id
 from ..agent.idle_job_status import observe_idle_job_status
 from ..config_types import RootConfig
 from ..infrastructure.filesystem import read_regular_bytes_limited, read_regular_bytes_limited_at
-from ..runtime.dependencies import DependencyGate
+from ..runtime.dependencies import DependencyGate, _cleanup_pending
+from ..runtime.gather import GatherSlotRecord, read_gather_slot, validate_gather_target_capability
+from ..runtime.gather_policy import (
+    GatherPolicyDecision,
+    evaluate_gather_competitor_admission,
+    evaluate_gather_policy,
+    gather_primary_demand_state,
+)
+from ..runtime.group_cancellation import has_active_cancellation
 from ..runtime.group_namespace import (
     GroupNotPublished,
     GroupPublicationUnavailable,
@@ -29,6 +37,7 @@ from ..runtime.group_namespace import (
     group_directory,
     read_group,
 )
+from ..runtime.lease import decode_lease_policy
 from ..runtime.observation.event_log import EventLogCorruptionError, decode_frames, events_root
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import local_paths, shared_paths, task_path
@@ -40,6 +49,7 @@ from ..runtime.project_format import (
     schema_version_path,
 )
 from ..runtime.project_format import project_id as compute_project_id
+from ..runtime.queue_contracts import MachineView
 from ..runtime.ready_v3 import (
     READY_V3_SCHEMA_VERSION,
     BucketEntry,
@@ -65,6 +75,7 @@ DEFAULT_MAX_TASK_HYDRATIONS = 128
 DEFAULT_MAX_TOTAL_BYTES = 2 * 1024 * 1024  # 2 MiB
 DEFAULT_WALL_BUDGET_MS = 1500
 _DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 10.0
+_MAX_HEARTBEAT_FUTURE_SKEW_SECONDS = 5.0
 _SEQ_FILE_RE = re.compile(r"^([0-9]{8})\.(json|jsonl)$")
 
 
@@ -106,6 +117,7 @@ class QueueObservationBudget:
     _json_cache: dict[Path, dict[str, Any]] = field(default_factory=dict, init=False)
     _missing_cache: set[Path] = field(default_factory=set, init=False)
     _task_cache: dict[str, TaskRecord | None] = field(default_factory=dict, init=False)
+    _corrupt_tasks: dict[str, str] = field(default_factory=dict, init=False)
     _group_cache: dict[str, dict[str, Any] | Exception] = field(default_factory=dict, init=False)
     _submission_cache: dict[str, str | Exception] = field(default_factory=dict, init=False)
 
@@ -183,7 +195,11 @@ class QueueObservationBudget:
         path = task_path(shared_root, task_id)
         try:
             record = TaskRecord.from_dict(self.read_json_cached(path, record_type="Task"))
-        except (FileNotFoundError, KeyError, OSError, TypeError, ValueError):
+        except FileNotFoundError:
+            self._task_cache[task_id] = None
+            return None
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            self._corrupt_tasks[task_id] = str(exc)
             self._task_cache[task_id] = None
             return None
         self._task_cache[task_id] = record
@@ -781,15 +797,35 @@ def _resolve_local_machine_binding_budgeted(
     return None
 
 
+def _read_skew_allowance_budgeted(shared_root: Path, budget: QueueObservationBudget) -> float:
+    skew_allowance = _MAX_HEARTBEAT_FUTURE_SKEW_SECONDS
+    lease_policy_file = shared_paths(shared_root)["lease_policy"]
+    try:
+        raw_policy = budget.read_json_cached(lease_policy_file, max_single_bytes=65536, record_type="lease_policy")
+        policy = decode_lease_policy(raw_policy)
+        skew_allowance = max(skew_allowance, float(policy.max_clock_skew_seconds))
+    except FileNotFoundError:
+        pass
+    except QueueBudgetExhausted:
+        raise
+    except (OSError, TypeError, ValueError):
+        pass
+    return skew_allowance
+
+
 def _freshness_for_timestamp(
     timestamp_raw: object,
     interval_seconds: float,
     now_dt: datetime,
+    *,
+    skew_allowance: float = _MAX_HEARTBEAT_FUTURE_SKEW_SECONDS,
 ) -> tuple[str, int | None]:
     ts = _parse_iso_utc(timestamp_raw)
     if ts is None:
         return "unavailable", None
     elapsed = (now_dt - ts).total_seconds()
+    if elapsed < -skew_allowance:
+        return "unavailable", None
     age_seconds = max(0, int(round(elapsed)))
     if elapsed > interval_seconds * 3.0:
         return "stale", age_seconds
@@ -804,6 +840,7 @@ def _observe_machine_state(
     runtime_root: Path | None,
     budget: QueueObservationBudget,
     now_dt: datetime,
+    skew_allowance: float = _MAX_HEARTBEAT_FUTURE_SKEW_SECONDS,
 ) -> tuple[dict[str, Any], dict[str, int], bool]:
     """Observe one Machine's snapshots and GPU/CPU slot states.
 
@@ -885,7 +922,9 @@ def _observe_machine_state(
     else:
         assert agent is not None
         observed_at_str = agent.get("heartbeat_at") if isinstance(agent.get("heartbeat_at"), str) else None
-        freshness, age_seconds = _freshness_for_timestamp(observed_at_str, interval, now_dt)
+        freshness, age_seconds = _freshness_for_timestamp(
+            observed_at_str, interval, now_dt, skew_allowance=skew_allowance
+        )
 
     # Resource evidence freshness: machine_state.py only rewrites gpu.json/summary.json
     # when non-timestamp fields change (max_refresh_interval_seconds=None), while agent.json
@@ -905,12 +944,14 @@ def _observe_machine_state(
     elif freshness == "fresh":
         agent_gen = agent.get("registration_generation") if agent is not None else None
         gpu_gen = gpu.get("registration_generation") if gpu is not None else None
-        if isinstance(agent_gen, str) and isinstance(gpu_gen, str) and agent_gen != gpu_gen:
+        if (agent_gen is not None or gpu_gen is not None) and agent_gen != gpu_gen:
             resource_freshness = "stale"
         else:
             resource_freshness = "fresh"
     else:
-        resource_freshness, gpu_age = _freshness_for_timestamp(gpu_observed_at, interval, now_dt)
+        resource_freshness, gpu_age = _freshness_for_timestamp(
+            gpu_observed_at, interval, now_dt, skew_allowance=skew_allowance
+        )
         if freshness == "stale":
             resource_freshness = "stale"
         if age_seconds is None:
@@ -921,33 +962,61 @@ def _observe_machine_state(
     draining_gpu_ids: list[int] = []
     unreserved_gpu_ids: list[int] = []
     usable_unreserved_gpu_ids: list[int] = []
+    skipped_busy_gpu_ids: list[int] = []
     gpu_slots: list[dict[str, Any]] = []
     group_gpu_usage: dict[str, int] = {}
     group_gpu_usage_known = False
     external_vram_summary: dict[str, Any] | None = None
+    capacity_known = False
 
     if gpu is not None:
+        capacity_known = True
+        if "capacity_known" in gpu and gpu.get("capacity_known") is not True:
+            capacity_known = False
+        policy_raw = gpu.get("gpu_policy") if isinstance(gpu.get("gpu_policy"), Mapping) else {}
+        vis_status = gpu.get("visible_status") if "visible_status" in gpu else policy_raw.get("visible_status")
+        if vis_status is not None and vis_status not in {"available", "empty"}:
+            capacity_known = False
+        disc_status = gpu.get("discovery_status") if "discovery_status" in gpu else policy_raw.get("discovery_status")
+        if disc_status in {"invalid", "unavailable"}:
+            capacity_known = False
+
         raw_visible = gpu.get("visible_gpu_ids")
-        if isinstance(raw_visible, list):
-            visible_gpu_ids = sorted({g for g in raw_visible if type(g) is int and g >= 0})
-        raw_reserved = gpu.get("reserved_gpu_ids")
-        if isinstance(raw_reserved, list):
-            reserved_gpu_ids = sorted({g for g in raw_reserved if type(g) is int and g >= 0})
-        raw_draining = gpu.get("draining_gpu_ids")
-        if isinstance(raw_draining, list):
-            draining_gpu_ids = sorted({g for g in raw_draining if type(g) is int and g >= 0})
+        if not isinstance(raw_visible, list) or any(type(g) is not int or g < 0 for g in raw_visible):
+            capacity_known = False
+        else:
+            visible_gpu_ids = sorted(set(raw_visible))
+
+        if "reserved_gpu_ids" in gpu:
+            raw_reserved = gpu.get("reserved_gpu_ids")
+            if not isinstance(raw_reserved, list) or any(type(g) is not int or g < 0 for g in raw_reserved):
+                capacity_known = False
+            else:
+                reserved_gpu_ids = sorted(set(raw_reserved))
+
+        if "draining_gpu_ids" in gpu:
+            raw_draining = gpu.get("draining_gpu_ids")
+            if not isinstance(raw_draining, list) or any(type(g) is not int or g < 0 for g in raw_draining):
+                capacity_known = False
+            else:
+                draining_gpu_ids = sorted(set(raw_draining))
+
         ext_raw = gpu.get("external_vram")
-        if not isinstance(ext_raw, Mapping):
-            policy_raw = gpu.get("gpu_policy")
-            if isinstance(policy_raw, Mapping) and isinstance(policy_raw.get("external_vram"), Mapping):
-                ext_raw = policy_raw["external_vram"]
+        if not isinstance(ext_raw, Mapping) and isinstance(policy_raw.get("external_vram"), Mapping):
+            ext_raw = policy_raw["external_vram"]
         if isinstance(ext_raw, Mapping):
             external_vram_summary = dict(ext_raw)
 
     all_gpu_ids = sorted(set(visible_gpu_ids) | set(reserved_gpu_ids))
 
-    if resource_freshness != "fresh" or freshness in {"missing", "unavailable", "stale", "stopped"} or gpu is None:
-        # Stale/offline/missing machines render unknown slots and never inflate unreserved_gpus.
+    if (
+        resource_freshness != "fresh"
+        or freshness in {"missing", "unavailable", "stale", "stopped"}
+        or gpu is None
+        or not capacity_known
+    ):
+        capacity_known = False
+        # Stale/offline/missing/unknown-capacity machines render unknown slots and never inflate unreserved_gpus.
         for gid in all_gpu_ids:
             gpu_slots.append(
                 {
@@ -964,6 +1033,8 @@ def _observe_machine_state(
             warnings.append(f"agent_{freshness}")
         if resource_freshness != "fresh" and f"resource_{resource_freshness}" not in warnings:
             warnings.append(f"resource_{resource_freshness}")
+        if freshness == "fresh" and resource_freshness == "fresh":
+            warnings.append("gpu_capacity_unknown")
     else:
         visible_set = set(visible_gpu_ids)
         reserved_set = set(reserved_gpu_ids)
@@ -990,11 +1061,31 @@ def _observe_machine_state(
             if summary is not None and isinstance(summary.get("reserved_gpu_ids"), list)
             else None
         )
-        snapshots_consistent = (
-            summary is not None
-            and summary.get("observed_at") == gpu.get("observed_at")
-            and summary_reserved == reserved_gpu_ids
+        gpu_sig = gpu.get("occupancy_signature")
+        summary_sig = summary.get("occupancy_signature") if summary is not None else None
+        using_signature = (
+            isinstance(gpu_sig, str) and bool(gpu_sig) and isinstance(summary_sig, str) and bool(summary_sig)
         )
+        gpu_ts = _parse_iso_utc(gpu.get("observed_at"))
+        summary_ts = _parse_iso_utc(summary.get("observed_at")) if summary is not None else None
+        timestamps_close = (
+            gpu_ts is not None
+            and summary_ts is not None
+            and abs((summary_ts - gpu_ts).total_seconds()) <= skew_allowance
+        )
+        if using_signature:
+            snapshots_consistent = (
+                summary is not None
+                and timestamps_close
+                and gpu_sig == summary_sig
+                and summary_reserved == reserved_gpu_ids
+            )
+        else:
+            snapshots_consistent = (
+                summary is not None
+                and summary.get("observed_at") == gpu.get("observed_at")
+                and summary_reserved == reserved_gpu_ids
+            )
         raw_reservations = summary.get("machine_reservations") if summary is not None else None
         reservations_structurally_valid = isinstance(raw_reservations, list) and all(
             isinstance(res, Mapping)
@@ -1007,7 +1098,10 @@ def _observe_machine_state(
         attribution_trustworthy = snapshots_consistent and reservations_structurally_valid
         group_gpu_usage_known = len(reserved_gpu_ids) == 0 or attribution_trustworthy
         if not snapshots_consistent and reserved_gpu_ids:
-            warnings.append("snapshot_timestamp_mismatch")
+            if using_signature and summary is not None and timestamps_close:
+                warnings.append("snapshot_occupancy_mismatch")
+            else:
+                warnings.append("snapshot_timestamp_mismatch")
         elif snapshots_consistent and not reservations_structurally_valid and reserved_gpu_ids:
             warnings.append("malformed_machine_reservations")
 
@@ -1124,6 +1218,8 @@ def _observe_machine_state(
         "unreserved_gpu_ids": unreserved_gpu_ids,
         "usable_unreserved_gpu_ids": usable_unreserved_gpu_ids,
         "draining_gpu_ids": draining_gpu_ids,
+        "external_busy_gpu_ids": skipped_busy_gpu_ids,
+        "capacity_known": capacity_known,
         "gpu_slots": gpu_slots,
         "external_vram": external_vram_summary,
         "cpu_lane": cpu_lane,
@@ -1147,7 +1243,17 @@ def _eligible_machines_for_task(
     if group_record is not None:
         worker_set = group_record.get("worker_set")
         if isinstance(worker_set, Mapping):
-            pool = sorted(m for m, w in worker_set.items() if isinstance(w, Mapping) and w.get("state") == "active")
+            req_gpus = task.spec.requested_gpus if not task.spec.is_cpu_only else 0
+            pool = []
+            for m, w in worker_set.items():
+                if not isinstance(w, Mapping) or w.get("state") != "active":
+                    continue
+                if req_gpus > 0:
+                    limit = w.get("gpu_limit_gpus")
+                    if type(limit) is int and req_gpus > limit:
+                        continue
+                pool.append(m)
+            pool.sort()
         else:
             pool = all_machines
     elif placement.mode == "machines":
@@ -1172,6 +1278,8 @@ def _classify_gpu_fit_and_reason(
     """Return ``(fit, reason)`` for one First-Fit ranked GPU Task."""
     if machine_view["freshness"] != "fresh" or machine_view["resource_freshness"] != "fresh":
         return "unknown", "machine_unavailable"
+    if not machine_view.get("capacity_known", True):
+        return "unknown", "unresolved"
 
     req = task.spec.requested_gpus
     visible_count = len(machine_view["visible_gpu_ids"])
@@ -1282,7 +1390,7 @@ def _read_ready_v3_header_budgeted(
     try:
         raw_state = budget.read_json_cached(state_path, max_single_bytes=65536, record_type="ready_v3_state")
     except FileNotFoundError:
-        return None, False, {}, False
+        return None, False, {}, True
     except QueueBudgetExhausted:
         raise
     except (OSError, TypeError, ValueError):
@@ -1313,7 +1421,7 @@ def _read_ready_v3_header_budgeted(
     try:
         owners_doc = budget.read_json_cached(owners_path, max_single_bytes=262144, record_type="ready_v3_owners")
     except FileNotFoundError:
-        return body, has_dirty, {}, False
+        return body, has_dirty, {}, True
     except QueueBudgetExhausted:
         raise
     except (OSError, TypeError, ValueError):
@@ -1810,6 +1918,183 @@ def _iter_ranked_lane_items_budgeted(
     return merged, incomplete
 
 
+def _observe_gather_for_machine(
+    cfg: RootConfig,
+    machine_view: dict[str, Any],
+    group_gpu_usage: Mapping[str, int],
+    *,
+    group_gpu_usage_known: bool,
+    budget: QueueObservationBudget,
+) -> tuple[
+    GatherSlotRecord | None,
+    GatherPolicyDecision | None,
+    MachineView | None,
+    TaskRecord | None,
+    int | None,
+    Mapping[str, Any] | None,
+    bool,
+]:
+    """Strictly read-only Gather slot observation and policy evaluation for one Machine."""
+    machine_name = machine_view["machine_name"]
+    target_cfg = RootConfig.from_canonical_paths(cfg.shared_root, cfg.project_root, machine_name, cfg.runtime_root)
+    try:
+        gather_slot = read_gather_slot(cfg.shared_root, machine_name)
+    except (OSError, ValueError, TypeError, KeyError):
+        if "gather_slot_corrupt" not in machine_view["warnings"]:
+            machine_view["warnings"].append("gather_slot_corrupt")
+        return None, None, None, None, None, None, True
+
+    if gather_slot is None:
+        return None, None, None, None, None, None, False
+
+    ext = machine_view.get("external_vram")
+    ext_policy = ext.get("policy") if isinstance(ext, Mapping) else None
+    mv = MachineView(
+        machine_name=machine_name,
+        visible_gpus=tuple(machine_view["visible_gpu_ids"]),
+        draining_gpus=tuple(machine_view["draining_gpu_ids"]),
+        external_busy_gpus=tuple(machine_view.get("external_busy_gpu_ids") or ()),
+        unreserved_gpu_capacity=len(machine_view["unreserved_gpu_ids"]),
+        provisional_offer_deducted=False,
+        group_gpu_usage=dict(group_gpu_usage),
+        is_stale=(machine_view["freshness"] != "fresh" or machine_view["resource_freshness"] != "fresh"),
+        external_vram_policy=ext_policy if isinstance(ext_policy, str) else None,
+        capacity_known=bool(machine_view.get("capacity_known", True)),
+        group_usage_known=group_gpu_usage_known,
+        reserved_gpus=tuple(machine_view["reserved_gpu_ids"]),
+    )
+
+    authority_known = True
+    target_structurally_infeasible = False
+    incomplete = False
+    target_task: TaskRecord | None = None
+    target_group_record: Mapping[str, Any] | None = None
+    target_gpu_limit: int | None = None
+
+    if isinstance(ext, Mapping) and ext.get("policy") == "skip-busy" and ext.get("status") != "available":
+        authority_known = False
+        incomplete = True
+
+    try:
+        target_task = budget.hydrate_task(cfg.shared_root, gather_slot.task_id)
+    except QueueBudgetExhausted:
+        authority_known = False
+        incomplete = True
+
+    if target_task is None:
+        authority_known = False
+        incomplete = True
+        if gather_slot.task_id in budget._corrupt_tasks and "unreadable_task_record" not in machine_view["warnings"]:
+            machine_view["warnings"].append("unreadable_task_record")
+    else:
+        gather_overlay = target_task.gather_state
+        if not isinstance(gather_overlay, Mapping) or not gather_slot.matches_overlay(gather_overlay):
+            authority_known = False
+            incomplete = True
+            if "gather_overlay_mismatch" not in machine_view["warnings"]:
+                machine_view["warnings"].append("gather_overlay_mismatch")
+        if (
+            target_task.state.get("projection") != "queued"
+            or target_task.is_paused
+            or target_task.control.get("cancellation_requested_at") is not None
+            or target_task.control.get("cleanup_operation_id") is not None
+            or target_task.control.get("cleanup_state") is not None
+            or target_task.claim_control.get("active_claim") is not None
+            or target_task.spec.is_cpu_only
+            or not task_machine_matches(target_task, machine_name)
+        ):
+            target_structurally_infeasible = True
+
+        try:
+            sub_ok, sub_unres = _is_submission_committed_budgeted(target_cfg, target_task, budget)
+        except QueueBudgetExhausted:
+            sub_ok, sub_unres = False, True
+        if sub_unres:
+            authority_known = False
+            incomplete = True
+        elif not sub_ok:
+            target_structurally_infeasible = True
+
+        try:
+            target_group_record, target_gpu_limit, role_match, group_paused, group_unres = _check_group_for_machine(
+                cfg.shared_root, target_task, machine_name, "primary", budget
+            )
+        except QueueBudgetExhausted:
+            target_group_record, target_gpu_limit, role_match, group_paused, group_unres = (
+                None,
+                None,
+                False,
+                False,
+                True,
+            )
+        if group_unres:
+            authority_known = False
+            incomplete = True
+        elif not role_match or group_paused:
+            target_structurally_infeasible = True
+
+        try:
+            gate = budget.dependency_gate_cached(target_cfg, target_task)
+        except QueueBudgetExhausted:
+            gate = DependencyGate("pending", ())
+        if gate.state == "pending":
+            authority_known = False
+            incomplete = True
+        elif gate.state == "invalid":
+            authority_known = False
+            incomplete = True
+            if "invalid_dependency_gate" not in machine_view["warnings"]:
+                machine_view["warnings"].append("invalid_dependency_gate")
+        elif gate.state != "ready":
+            target_structurally_infeasible = True
+
+    grp_used = group_gpu_usage.get(gather_slot.group_name, 0) if gather_slot.group_name else 0
+    decision = evaluate_gather_policy(
+        mv,
+        requested_gpus=gather_slot.requested_gpus,
+        group_gpu_usage=grp_used,
+        group_gpu_limit=target_gpu_limit,
+        target_task_id=gather_slot.task_id,
+        target_structurally_infeasible=target_structurally_infeasible,
+        authority_known=authority_known,
+    )
+    machine_view["gather"] = {
+        "target_machine": gather_slot.machine_name,
+        "task_id": gather_slot.task_id,
+        "gather_id": gather_slot.gather_id,
+        "generation": gather_slot.generation,
+        "slot_state": gather_slot.state,
+        "state": decision.state,
+        "requested_gpus": decision.requested_gpus,
+        "usable_unreserved_gpus": decision.u_usable,
+        "group_name": gather_slot.group_name,
+        "task_name": target_task.name if target_task is not None else None,
+        "queue_rank": target_task.queue_rank if target_task is not None else None,
+        "has_other_project_reservations": any(
+            s.get("state") in {"reserved_other_project", "reserved_unattributed"} for s in machine_view["gpu_slots"]
+        ),
+    }
+    return gather_slot, decision, mv, target_task, target_gpu_limit, target_group_record, incomplete
+
+
+def _gather_target_fit_and_reason(
+    decision: GatherPolicyDecision,
+    *,
+    can_be_first_obs: bool,
+) -> tuple[str, str]:
+    if decision.state == "runnable":
+        return "fits", ("first_observed_candidate" if can_be_first_obs else "queued")
+    if decision.state == "accumulating":
+        return "needs_more_gpus", "waiting_gpus"
+    if decision.state == "local_quota_draining":
+        return "needs_more_gpus", "group_gpu_limit"
+    if decision.state == "external_vram_suspended":
+        return "external_vram_hold", "external_vram_hold"
+    if decision.state == "permanently_infeasible":
+        return "infeasible_width", "infeasible_width"
+    return "unknown", "unresolved"
+
+
 def _scan_machine_queues(
     cfg: RootConfig,
     machine_view: dict[str, Any],
@@ -1831,11 +2116,10 @@ def _scan_machine_queues(
     machine_name = machine_view["machine_name"]
     target_cfg = RootConfig.from_canonical_paths(cfg.shared_root, cfg.project_root, machine_name, cfg.runtime_root)
 
-    if ready_v3_corrupt:
-        machine_view["warnings"].append("ready_index_unavailable")
+    if ready_v3_corrupt or ready_v3_state is None:
+        if "ready_index_unavailable" not in machine_view["warnings"]:
+            machine_view["warnings"].append("ready_index_unavailable")
         return True
-    if ready_v3_state is None:
-        return False
 
     incomplete = False
     if ready_v3_has_dirty:
@@ -1843,10 +2127,35 @@ def _scan_machine_queues(
         if "ready_v3_dirty" not in machine_view["warnings"]:
             machine_view["warnings"].append("ready_v3_dirty")
     if ready_v3_state.get("state") != "active":
-        machine_view["warnings"].append("ready_index_inactive")
-        return ready_v3_state.get("state") == "degraded"
+        if "ready_index_inactive" not in machine_view["warnings"]:
+            machine_view["warnings"].append("ready_index_inactive")
+        return True
+
+    (
+        gather_slot,
+        gather_decision,
+        gather_mv,
+        gather_target_task,
+        gather_target_gpu_limit,
+        gather_target_group_record,
+        gather_incomplete,
+    ) = _observe_gather_for_machine(
+        cfg,
+        machine_view,
+        group_gpu_usage,
+        group_gpu_usage_known=group_gpu_usage_known,
+        budget=budget,
+    )
+    if gather_incomplete:
+        incomplete = True
 
     primary_demand_by_lane: dict[str, bool] = {"gpu": False, "cpu": False}
+    if gather_decision is not None and gather_primary_demand_state(gather_decision) in {
+        "runnable_now",
+        "waiting_for_aggregation",
+        "unresolved",
+    }:
+        primary_demand_by_lane["gpu"] = True
     seen_waiting_task_ids: set[str] = set()
     seen_external_blocker_ids: set[str] = set()
     found_filtered_group_candidate: dict[str, bool] = {"gpu": False, "cpu": False}
@@ -1909,6 +2218,10 @@ def _scan_machine_queues(
                         incomplete = True
                         break
                     if hydrated is None:
+                        if bucket_entry.task_id in budget._corrupt_tasks:
+                            incomplete = True
+                            if "unreadable_task_record" not in machine_view["warnings"]:
+                                machine_view["warnings"].append("unreadable_task_record")
                         continue
                     if not hydrated.is_ranked_queue or hydrated.ready_generation != bucket_entry.ready_gen:
                         continue
@@ -1965,12 +2278,33 @@ def _scan_machine_queues(
                             }
                     continue
                 if gate.state == "invalid":
+                    incomplete = True
+                    if "invalid_dependency_gate" not in machine_view["warnings"]:
+                        machine_view["warnings"].append("invalid_dependency_gate")
+                    if group_filter is None or task.group_name == group_filter:
+                        if task.task_id not in dependency_waiting_map:
+                            unmet = [item["task_id"] for item in gate.reasons if "task_id" in item]
+                            dependency_waiting_map[task.task_id] = {
+                                "task_id": task.task_id,
+                                "name": task.name,
+                                "group_name": task.group_name,
+                                "queue_rank": task.queue_rank,
+                                "paused": task.is_paused,
+                                "placement": base_placement(task).to_dict(),
+                                "requested_gpus": task.spec.requested_gpus if not task.spec.is_cpu_only else 0,
+                                "requested_cpus": (task.spec.requested_cpus or 1) if task.spec.is_cpu_only else 0,
+                                "unmet_dependency_ids": unmet or list(task.depends_on_task_ids),
+                                "dependency_state": "invalid",
+                                "invalid_reasons": list(gate.reasons),
+                            }
                     continue
 
                 if task.task_id in seen_waiting_task_ids:
                     continue
 
                 grp_used = group_gpu_usage.get(task.group_name, 0) if task.group_name else 0
+                held_by_task_id: str | None = None
+                is_gather_target = False
                 if task.is_paused:
                     fit = "unknown"
                     reason = "task_paused"
@@ -1988,23 +2322,48 @@ def _scan_machine_queues(
                     fit = "unknown"
                     reason = "unresolved"
                 elif lane == "gpu":
-                    can_be_first_obs = machine_view["observed_candidates"]["gpu"] is None
-                    fit, reason = _classify_gpu_fit_and_reason(
-                        task=task,
-                        machine_view=machine_view,
-                        admission_role=admission_role,
-                        gpu_limit_gpus=gpu_limit,
-                        group_used_gpus=grp_used,
-                        group_gpu_usage_known=group_gpu_usage_known,
-                        has_primary_demand=primary_demand_by_lane["gpu"],
-                        is_observed_candidate=can_be_first_obs,
+                    is_gather_target = (
+                        gather_slot is not None and admission_role == "primary" and task.task_id == gather_slot.task_id
                     )
-                    if admission_role == "primary" and reason not in {
-                        "infeasible_width",
-                        "group_gpu_limit",
-                        "group_paused",
-                        "task_paused",
-                    }:
+                    if is_gather_target and gather_decision is not None:
+                        can_be_first_obs = machine_view["observed_candidates"]["gpu"] is None
+                        fit, reason = _gather_target_fit_and_reason(gather_decision, can_be_first_obs=can_be_first_obs)
+                    else:
+                        can_be_first_obs = machine_view["observed_candidates"]["gpu"] is None and not (
+                            gather_decision is not None and gather_decision.target_runnable
+                        )
+                        fit, reason = _classify_gpu_fit_and_reason(
+                            task=task,
+                            machine_view=machine_view,
+                            admission_role=admission_role,
+                            gpu_limit_gpus=gpu_limit,
+                            group_used_gpus=grp_used,
+                            group_gpu_usage_known=group_gpu_usage_known,
+                            has_primary_demand=primary_demand_by_lane["gpu"],
+                            is_observed_candidate=can_be_first_obs,
+                        )
+                        if (
+                            gather_decision is not None
+                            and fit == "fits"
+                            and reason in {"first_observed_candidate", "queued"}
+                        ):
+                            comp = evaluate_gather_competitor_admission(
+                                gather_decision,
+                                competitor_gpus=task.spec.requested_gpus,
+                                same_group=(gather_slot is not None and task.group_name == gather_slot.group_name),
+                                machine_view=gather_mv,
+                                competitor_task_id=task.task_id,
+                            )
+                            if not comp.allowed:
+                                if comp.reason == "held_by_gather":
+                                    reason = "held_by_gather"
+                                    held_by_task_id = comp.held_by_task_id
+                                else:
+                                    fit = "unknown"
+                                    reason = "unresolved"
+                    if admission_role == "primary" and (
+                        (fit == "fits" and reason in {"first_observed_candidate", "queued"}) or reason == "unresolved"
+                    ):
                         primary_demand_by_lane["gpu"] = True
                     if reason == "first_observed_candidate":
                         machine_view["observed_candidates"]["gpu"] = {
@@ -2024,11 +2383,9 @@ def _scan_machine_queues(
                         has_primary_demand=primary_demand_by_lane["cpu"],
                         is_observed_candidate=can_be_first_obs,
                     )
-                    if admission_role == "primary" and reason not in {
-                        "infeasible_width",
-                        "group_paused",
-                        "task_paused",
-                    }:
+                    if admission_role == "primary" and (
+                        (fit == "fits" and reason in {"first_observed_candidate", "queued"}) or reason == "unresolved"
+                    ):
                         primary_demand_by_lane["cpu"] = True
                     if reason == "first_observed_candidate":
                         machine_view["observed_candidates"]["cpu"] = {
@@ -2099,6 +2456,64 @@ def _scan_machine_queues(
                 if reason == "group_gpu_limit" and gpu_limit is not None:
                     entry["group_used_gpus"] = grp_used
                     entry["gpu_limit_gpus"] = gpu_limit
+                if held_by_task_id is not None:
+                    entry["held_by_task_id"] = held_by_task_id
+                if is_gather_target:
+                    entry["is_gather_target"] = True
+                if (
+                    lane == "gpu"
+                    and admission_role == "primary"
+                    and reason in {"waiting_gpus", "group_gpu_limit"}
+                    and gather_slot is None
+                    and "gather_slot_corrupt" not in machine_view["warnings"]
+                    and task.gather_state is None
+                    and task.gather_target is None
+                    and not task.is_paused
+                    and not group_paused
+                    and gate.state == "ready"
+                    and bool(task.submission_operation_id)
+                    and sub_committed
+                    and not sub_unresolved
+                    and not group_unresolved
+                    and machine_view["freshness"] == "fresh"
+                    and machine_view["resource_freshness"] == "fresh"
+                    and machine_view.get("capacity_known", True)
+                ):
+                    try:
+                        cleanup_pending = _cleanup_pending(cfg, task)
+                    except (OSError, ValueError, TypeError):
+                        cleanup_pending = True
+                    try:
+                        group_cancelled = group_record is not None and has_active_cancellation(
+                            cfg, task, {"group": dict(group_record)}
+                        )
+                    except (OSError, ValueError, TypeError):
+                        group_cancelled = True
+                    ext_info = machine_view.get("external_vram")
+                    ext_ok = (
+                        not cleanup_pending
+                        and not group_cancelled
+                        and not (
+                            isinstance(ext_info, Mapping)
+                            and ext_info.get("policy") == "skip-busy"
+                            and ext_info.get("status") != "available"
+                        )
+                    )
+                    if ext_ok:
+                        vis_set = set(machine_view["visible_gpu_ids"])
+                        drn_set = set(machine_view["draining_gpu_ids"])
+                        busy_set = (
+                            set(machine_view.get("external_busy_gpu_ids") or ())
+                            if isinstance(ext_info, Mapping) and ext_info.get("policy") in (None, "skip-busy")
+                            else set()
+                        )
+                        req_g = task.spec.requested_gpus
+                        if (
+                            req_g <= len(vis_set - drn_set)
+                            and req_g <= len(vis_set - drn_set - busy_set)
+                            and (gpu_limit is None or req_g <= gpu_limit)
+                        ):
+                            entry["gather_hint_eligible"] = True
                 machine_view["waiting_candidates"].append(entry)
 
                 if lane == "cpu":
@@ -2117,6 +2532,51 @@ def _scan_machine_queues(
                             "eligible_machines": eligible or [machine_name],
                             "reason": reason,
                         }
+
+    if (
+        gather_slot is not None
+        and gather_decision is not None
+        and gather_target_task is not None
+        and not gather_target_task.spec.is_cpu_only
+        and gather_slot.task_id not in seen_waiting_task_ids
+        and (group_filter is None or gather_target_task.group_name == group_filter)
+    ):
+        can_be_first_obs = machine_view["observed_candidates"]["gpu"] is None
+        g_fit, g_reason = _gather_target_fit_and_reason(gather_decision, can_be_first_obs=can_be_first_obs)
+        if g_reason == "first_observed_candidate":
+            machine_view["observed_candidates"]["gpu"] = {
+                "task_id": gather_target_task.task_id,
+                "queue_rank": gather_target_task.queue_rank,
+                "selection_scope": "project",
+                "fit": g_fit,
+                "admission": "unverified",
+                "reason": g_reason,
+            }
+        eligible = _eligible_machines_for_task(gather_target_task, gather_target_group_record, all_machines)
+        g_entry: dict[str, Any] = {
+            "task_id": gather_target_task.task_id,
+            "name": gather_target_task.name,
+            "group_name": gather_target_task.group_name,
+            "lane": "gpu",
+            "requested_gpus": gather_target_task.spec.requested_gpus,
+            "requested_cpus": 0,
+            "queue_rank": gather_target_task.queue_rank,
+            "paused": gather_target_task.is_paused,
+            "placement": base_placement(gather_target_task).to_dict(),
+            "admission_role": "primary",
+            "shared": len(eligible) > 1,
+            "eligible_machines": eligible or [machine_name],
+            "selection_scope": "project",
+            "fit": g_fit,
+            "admission": "unverified",
+            "reason": g_reason,
+            "blocked_by_task_id": None,
+            "is_gather_target": True,
+        }
+        if g_reason == "group_gpu_limit" and gather_target_gpu_limit is not None:
+            g_entry["group_used_gpus"] = gather_decision.group_gpu_usage
+            g_entry["gpu_limit_gpus"] = gather_target_gpu_limit
+        machine_view["waiting_candidates"].append(g_entry)
 
     machine_view["waiting_candidates"].sort(
         key=lambda item: (
@@ -2216,25 +2676,55 @@ def _build_next_actions(
     dependency_waiting: list[dict[str, Any]],
     *,
     explicit_project: str | None,
+    cfg: RootConfig | None = None,
+    now_dt: datetime | None = None,
+    allow_gather_hint: bool = False,
 ) -> list[str]:
     project_args = f" -p {shlex.quote(explicit_project)}" if explicit_project else ""
     actions: list[str] = []
 
-    # Prioritize obstructed or paused candidates for `qexp why`.
-    for machine in machines:
-        for cand in machine["waiting_candidates"]:
-            if cand.get("reason") in {
-                "waiting_gpus",
-                "external_vram_hold",
-                "infeasible_width",
-                "group_gpu_limit",
-                "group_paused",
-                "task_paused",
-            }:
-                actions.append(f"qexp why {cand['task_id']}{project_args}")
+    if allow_gather_hint and cfg is not None:
+        active_gather_task_ids = {
+            str(m["gather"]["task_id"])
+            for m in machines
+            if isinstance(m.get("gather"), Mapping) and m["gather"].get("task_id")
+        }
+        cap_cache: dict[str, bool] = {}
+        for machine in machines:
+            m_name = str(machine.get("machine_name") or "")
+            if not m_name or machine.get("gather") is not None:
+                continue
+            for cand in machine["waiting_candidates"]:
+                if not cand.get("gather_hint_eligible"):
+                    continue
+                tid = str(cand.get("task_id") or "")
+                if not tid or tid in active_gather_task_ids:
+                    continue
+                if m_name not in cap_cache:
+                    cap_cache[m_name] = validate_gather_target_capability(cfg, m_name, now_utc=now_dt).eligible
+                if cap_cache[m_name]:
+                    actions.append(f"qexp task gather {shlex.quote(tid)} --worker {shlex.quote(m_name)}{project_args}")
+                    break
+            if actions:
                 break
-        if actions:
-            break
+
+    # Prioritize obstructed or paused candidates for `qexp why`.
+    if not actions:
+        for machine in machines:
+            for cand in machine["waiting_candidates"]:
+                if cand.get("reason") in {
+                    "waiting_gpus",
+                    "held_by_gather",
+                    "external_vram_hold",
+                    "infeasible_width",
+                    "group_gpu_limit",
+                    "group_paused",
+                    "task_paused",
+                }:
+                    actions.append(f"qexp why {cand['task_id']}{project_args}")
+                    break
+            if actions:
+                break
 
     if not actions:
         for machine in machines:
@@ -2305,6 +2795,12 @@ def build_queue_view(
         except QueueBudgetExhausted:
             partial = True
 
+    try:
+        skew_allowance = _read_skew_allowance_budgeted(cfg.shared_root, active_budget)
+    except QueueBudgetExhausted:
+        skew_allowance = _MAX_HEARTBEAT_FUTURE_SKEW_SECONDS
+        partial = True
+
     ready_v3_state: Mapping[str, Any] | None = None
     ready_v3_has_dirty = False
     ready_v3_owners: Mapping[str, Any] = {}
@@ -2314,6 +2810,9 @@ def build_queue_view(
             cfg.shared_root, active_budget
         )
     except QueueBudgetExhausted:
+        partial = True
+
+    if ready_v3_state is None or ready_v3_corrupt or ready_v3_has_dirty or ready_v3_state.get("state") != "active":
         partial = True
 
     paused_tasks: list[TaskRecord] = []
@@ -2336,6 +2835,7 @@ def build_queue_view(
                 runtime_root=local_runtime_root if is_local else None,
                 budget=active_budget,
                 now_dt=now_dt,
+                skew_allowance=skew_allowance,
             )
             scan_partial = _scan_machine_queues(
                 cfg,
@@ -2405,6 +2905,11 @@ def build_queue_view(
         if cpu_item.get("paused") is True:
             unique_paused_task_ids.add(cpu_item["task_id"])
 
+    for dep_item in dependency_waiting:
+        unique_queued_task_ids.add(dep_item["task_id"])
+        if dep_item.get("paused") is True:
+            unique_paused_task_ids.add(dep_item["task_id"])
+
     summary = {
         "machine_count": len(machines),
         "stale_machine_count": stale_machine_count,
@@ -2418,7 +2923,21 @@ def build_queue_view(
         "dependency_waiting_tasks": len(dependency_waiting),
     }
 
-    next_actions = _build_next_actions(machines, dependency_waiting, explicit_project=explicit_project)
+    allow_gather_hint = (
+        not partial
+        and ready_v3_state is not None
+        and not ready_v3_corrupt
+        and not ready_v3_has_dirty
+        and ready_v3_state.get("state") == "active"
+    )
+    next_actions = _build_next_actions(
+        machines,
+        dependency_waiting,
+        explicit_project=explicit_project,
+        cfg=cfg,
+        now_dt=now_dt,
+        allow_gather_hint=allow_gather_hint,
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,

@@ -751,3 +751,59 @@ def test_queue_renderer_works_without_rich_installed(monkeypatch: pytest.MonkeyP
     assert "Stale view: refresh failed" in human_ascii
     assert "wt70v0tg7w1c" in human_ascii
     assert "rich" not in sys.modules
+
+
+def test_gather_rendering_unicode_ascii_narrow_and_cross_group_disclosure() -> None:
+    payload = _sample_payload(shared_divergent=False, wide_host=False)
+    g1 = payload["machines"][0]
+    g1["gather"] = {
+        "target_machine": "g1",
+        "task_id": "wt70v0tg7w1c",
+        "gather_id": "gth_01",
+        "generation": 17,
+        "slot_state": "active",
+        "state": "accumulating",
+        "requested_gpus": 4,
+        "usable_unreserved_gpus": 2,
+        "group_name": "alpha",
+        "has_other_project_reservations": True,
+    }
+    g1["waiting_candidates"][0]["is_gather_target"] = True
+    g1["waiting_candidates"][1]["fit"] = "fits"
+    g1["waiting_candidates"][1]["reason"] = "held_by_gather"
+    g1["waiting_candidates"][1]["held_by_task_id"] = "wt70v0tg7w1c"
+
+    # Gather disables Approach A collapse on shared tracks.
+    assert _can_use_approach_a(payload, details=False) is False
+
+    rendered_unicode = render(
+        CliOutput(OutputKind.QUEUE, payload, {"terminal_width": 120, "color": False, "ascii": False}),
+        "human",
+    )
+    assert "◆ wt70v0tg7w1c" in rendered_unicode
+    assert "Gathering (this Project) · needs 4 GPUs · 2 usable" in rendered_unicode
+    assert "Other Projects' primary work may still use unreserved capacity." in rendered_unicode
+    assert "held_by_gather (wt70v0tg7w1c)" in rendered_unicode
+
+    rendered_ascii = render(
+        CliOutput(OutputKind.QUEUE, payload, {"terminal_width": 80, "color": False, "ascii": True}),
+        "human",
+    )
+    assert "[*] wt70v0tg7w1c" in rendered_ascii
+    assert "Gathering (this Project) - needs 4 GPUs - 2 usable" in rendered_ascii
+    assert "held_by_gather (wt70v0tg7w1c)" in rendered_ascii
+
+    rendered_narrow = render(
+        CliOutput(OutputKind.QUEUE, payload, {"terminal_width": 60, "color": False, "ascii": False}),
+        "human",
+    )
+    assert "◆ wt70v0tg7w1c" in rendered_narrow
+    assert "held_by_gather (wt70v0tg7w1c)" in rendered_narrow
+
+    # Honest --group disclosure when Gather belongs to another Group.
+    payload["filters"] = {"worker": None, "group": "beta"}
+    rendered_other_group = render(
+        CliOutput(OutputKind.QUEUE, payload, {"terminal_width": 120, "color": False, "ascii": False}),
+        "human",
+    )
+    assert "Gathering (this Project · group alpha) · needs 4 GPUs · 2 usable" in rendered_other_group

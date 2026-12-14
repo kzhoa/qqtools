@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,9 +25,9 @@ from ..runtime.maintenance_outbox import (
 )
 from ..runtime.observation.projection import inspect_observation
 from ..runtime.operation_store import locate_operation_path
-from ..runtime.paths import shared_paths, submission_path, task_path
+from ..runtime.paths import local_paths, shared_paths, submission_path, task_path
 from ..runtime.records import AttemptRecord, TaskRecord, utc_now
-from ..runtime.store import read_json_limited
+from ..runtime.store import atomic_replace, read_json, read_json_limited
 from ..runtime.submission_control import inspect_submission_control
 from . import maintenance_full_audit, maintenance_steps
 
@@ -430,21 +431,75 @@ def advance_maintenance_work(
     reservation_runtime_root: Path | None,
     max_scan: int = 1,
 ) -> dict[str, Any]:
-    """Advance both the Group working-set check and Project maintenance outbox."""
+    """Advance Group working-set expiry, Gather sidecar reconciliation, and Project maintenance outbox."""
     group_check_at = _advance_group_working_set(cfg)
+    gather_check_at, gather_more = _advance_gather_recovery(cfg)
     progress = _advance_outbox(cfg, reservation_runtime_root=reservation_runtime_root, max_scan=max_scan)
-    if group_check_at is None or progress["maintenance_state"] not in {"idle", "waiting"}:
+    if gather_more and progress["maintenance_state"] == "idle":
+        return {
+            **progress,
+            "maintenance_state": "pending",
+            "more": True,
+            "idle_blocking": False,
+        }
+    periodic_check_at = group_check_at
+    if gather_check_at is not None:
+        periodic_check_at = gather_check_at if periodic_check_at is None else min(periodic_check_at, gather_check_at)
+    if periodic_check_at is None or progress["maintenance_state"] not in {"idle", "waiting"}:
         return progress
     existing_due = progress.get("next_due_at")
     if isinstance(existing_due, str):
         existing_due = datetime.fromisoformat(existing_due.replace("Z", "+00:00"))
-        group_check_at = min(group_check_at, existing_due)
+        periodic_check_at = min(periodic_check_at, existing_due)
     return {
         **progress,
         "maintenance_state": "waiting",
-        "next_due_at": group_check_at.isoformat(),
-        "idle_blocking": progress.get("idle_blocking", progress["maintenance_state"] == "waiting"),
+        "next_due_at": periodic_check_at.isoformat(),
+        "idle_blocking": progress.get("idle_blocking", False),
     }
+
+
+def _gather_recovery_cursor_path(cfg: RootConfig) -> Path | None:
+    runtime_root = getattr(cfg, "runtime_root", None)
+    if runtime_root is None:
+        return None
+    project_key = hashlib.sha256(str(Path(cfg.shared_root).resolve()).encode("utf-8")).hexdigest()[:16]
+    return local_paths(Path(runtime_root))["maintenance_cursors"] / f"gather-recovery-{project_key}.json"
+
+
+def _load_gather_recovery_cursor(cfg: RootConfig) -> dict[str, Any]:
+    cursor_path = _gather_recovery_cursor_path(cfg)
+    if cursor_path is None:
+        return {}
+    try:
+        doc = read_json(cursor_path)
+    except (FileNotFoundError, OSError, ValueError, TypeError):
+        return {}
+    cursor = doc.get("gather_recovery_cursor") if isinstance(doc, dict) else None
+    return dict(cursor) if isinstance(cursor, dict) else {}
+
+
+def _save_gather_recovery_cursor(cfg: RootConfig, cursor: dict[str, Any]) -> None:
+    cursor_path = _gather_recovery_cursor_path(cfg)
+    if cursor_path is None:
+        return
+    try:
+        atomic_replace(cursor_path, {"gather_recovery_cursor": dict(cursor)})
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _advance_gather_recovery(cfg: RootConfig) -> tuple[datetime | None, bool]:
+    if cfg is None or not hasattr(cfg, "shared_root"):
+        return None, False
+    cursor = _load_gather_recovery_cursor(cfg)
+    try:
+        result = maintenance_steps.advance_gather_recovery_step(cfg, cursor=cursor)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return datetime.fromtimestamp(time.time() + 5.0, timezone.utc), False
+    if result.failure is None and result.cursor != cursor:
+        _save_gather_recovery_cursor(cfg, result.cursor)
+    return result.next_check_at, result.more
 
 
 def _advance_group_working_set(cfg: RootConfig) -> datetime | None:
