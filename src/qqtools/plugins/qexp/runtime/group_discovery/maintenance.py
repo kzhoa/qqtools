@@ -303,7 +303,6 @@ class GroupMaintenance:
         self._last_diagnostic: tuple[str, str, str] | None = None
         self._last_errors: dict[str, str] = {}
         self._capture_complete: bool | None = None
-        self._capture_turn = True
         self._capture_scan: _DirectoryScanner | None = None
         self._capture_operation_scan: _DirectoryScanner | None = None
         self._capture_root_revision: _DirectoryRevision | None = None
@@ -970,15 +969,13 @@ class GroupMaintenance:
         if not self._canonical_ready():
             return _LaneResult("waiting", "canonical_namespace_required")
         if self._capture_complete is not True:
-            self._capture_turn = not self._capture_turn
-            if self._capture_complete is None or self._capture_turn:
-                try:
-                    capture = self._advance_source_capture()
-                except Exception:
-                    self._close_source_capture()
-                    raise
-                if self._capture_complete is not True or capture.state != "waiting":
-                    return capture
+            try:
+                capture = self._advance_source_capture()
+            except Exception:
+                self._close_source_capture()
+                raise
+            if self._capture_complete is not True or capture.state != "waiting":
+                return capture
         job = self._source_job
         if job is not None:
             _check_directory_path(job.scratch, self._coverage_directory_required())
@@ -1031,9 +1028,25 @@ class GroupMaintenance:
                 return _LaneResult("waiting", "source_capture_already_complete")
 
         sources = directory / "sources"
+        cursor_path = directory / "maintenance" / "source-capture-cursor.json"
         if self._capture_scan is None:
             self._capture_root_revision = _directory_revision(sources, allow_missing=True)
-            self._capture_scan = _DirectoryScanner(sources)
+            resume_offset = 0
+            if self._capture_root_revision is not None:
+                try:
+                    saved = json.loads(_read_bounded_file(cursor_path, _MAX_RECORD_BYTES))
+                except (FileNotFoundError, OSError, ValueError):
+                    saved = None
+                if (
+                    isinstance(saved, dict)
+                    and saved.get("version") == 1
+                    and saved.get("identity") == identity
+                    and saved.get("root_revision") == self._revision_value(self._capture_root_revision)
+                    and type(saved.get("offset")) is int
+                    and saved["offset"] >= 0
+                ):
+                    resume_offset = saved["offset"]
+            self._capture_scan = _DirectoryScanner(sources, offset=resume_offset)
             self._capture_changed = False
             return _LaneResult("progressed", "source_capture_started")
 
@@ -1044,6 +1057,17 @@ class GroupMaintenance:
                 if _directory_revision(operation_scan.path, allow_missing=True) != self._capture_operation_revision:
                     self._capture_changed = True
                 self._capture_operation_scan = None
+                if not self._capture_changed and self._capture_root_revision is not None:
+                    _ensure_directory_chain(cursor_path.parent, directory)
+                    atomic_replace(
+                        cursor_path,
+                        {
+                            "version": 1,
+                            "identity": identity,
+                            "root_revision": self._revision_value(self._capture_root_revision),
+                            "offset": self._capture_scan.offset,
+                        },
+                    )
                 return _LaneResult("progressed", "source_capture_operation_complete")
             scratch = operation_scan.path / _entry_name(entry)
             if not _is_digest_name(scratch.name):
@@ -1069,7 +1093,9 @@ class GroupMaintenance:
                 )
                 if receipt["status"] not in {"qualified", "irrelevant"}:
                     return _LaneResult("waiting", "source_capture_ambiguous_retained")
-                enqueue_source_cleanup(self._root, self._group, operation_id, revision)
+                if not any((scratch / rel).exists() or (scratch / rel).is_symlink() for rel in _SOURCE_TARGETS):
+                    return _LaneResult("progressed", "source_capture_already_clean")
+                _record_source_cleanup_debt(self._root, self._group, operation_id, revision)
             except Exception as exc:
                 return _LaneResult("error", f"source_capture_receipt:{type(exc).__name__}: {exc}", diagnostic=True)
             return _LaneResult("progressed", "source_cleanup_captured")
@@ -1087,10 +1113,12 @@ class GroupMaintenance:
             return _LaneResult("progressed", "source_capture_operation_selected")
 
         if self._capture_changed or _directory_revision(sources, allow_missing=True) != self._capture_root_revision:
+            _remove_file(cursor_path)
             self._close_source_capture()
             return _LaneResult("waiting", "source_capture_namespace_changed")
         _ensure_directory_chain(marker.parent, directory)
         atomic_replace(marker, {"version": 1, "identity": identity, "complete": True})
+        _remove_file(cursor_path)
         self._close_source_capture()
         self._capture_complete = True
         return _LaneResult("progressed", "source_capture_complete")
@@ -1188,6 +1216,9 @@ class GroupMaintenance:
             return _LaneResult("waiting", "source_cleanup_debt_missing")
         _remove_file(job.debt_path)
         self._source_job = None
+        if self._source_scan is not None:
+            self._source_scan.close()
+            self._source_scan = None
         return _LaneResult("progressed", "source_cleanup_debt_deleted", deleted=True)
 
     def _advance_generations(self) -> _LaneResult:
@@ -1427,14 +1458,26 @@ def enqueue_source_cleanup(root: Path, group: str, operation_id: str, revision: 
         enqueue_source_cleanup_locked(root, group, operation_id, revision)
 
 
-def enqueue_source_cleanup_locked(root: Path, group: str, operation_id: str, revision: SourceRevision) -> None:
-    """Publish cleanup while holding the Group writer lock or the exclusive schema lock."""
-    cfg = SimpleNamespace(shared_root=root)
-    from .discovery import publish_group_locator_for_transition
+def _record_source_cleanup_debt(root: Path, group: str, operation_id: str, revision: SourceRevision) -> None:
+    """Record source cleanup debt from inside an active maintenance pass without re-publishing a locator."""
 
-    # create the maintenance wake-up before adding
-    # source cleanup debt or clearing the active membership source owner.
-    publish_group_locator_for_transition(cfg, group, "maintenance", "source_cleanup")
+    if not isinstance(root, (Path, str)):
+        raise TypeError("root must be a path")
+    root = Path(os.path.abspath(os.fspath(root)))
+    validate_group_name(group)
+    validate_identifier(operation_id, "operation_id")
+    if not isinstance(revision, SourceRevision):
+        raise TypeError("revision must be a SourceRevision")
+    if not is_group_authority_isolated(root):
+        return
+    cfg = SimpleNamespace(shared_root=root)
+    with group_writer_lock(cfg, group):
+        _record_source_cleanup_debt_locked(root, group, operation_id, revision)
+
+
+def _record_source_cleanup_debt_locked(root: Path, group: str, operation_id: str, revision: SourceRevision) -> None:
+    """Write one source cleanup debt record while holding the Group writer lock."""
+
     coverage = GroupCoverage(root, group)
     directory = coverage.directory
     record = {
@@ -1445,11 +1488,27 @@ def enqueue_source_cleanup_locked(root: Path, group: str, operation_id: str, rev
     }
     require_json_size(record, max_bytes=_MAX_RECORD_BYTES, record_type="source_cleanup_debt")
     sources = directory / "maintenance" / "sources"
-    _ensure_directory_chain(sources, directory)
     path = sources / f"{_source_debt_digest(operation_id, revision)}.json"
+    try:
+        if json.loads(_read_bounded_file(path, _MAX_RECORD_BYTES)) == record:
+            return
+    except (FileNotFoundError, OSError, ValueError):
+        pass
+    _ensure_directory_chain(sources, directory)
     atomic_replace(path, record)
     _sync_directory(directory / "maintenance")
     _sync_directory(directory)
+
+
+def enqueue_source_cleanup_locked(root: Path, group: str, operation_id: str, revision: SourceRevision) -> None:
+    """Publish cleanup while holding the Group writer lock or the exclusive schema lock."""
+    cfg = SimpleNamespace(shared_root=root)
+    from .discovery import publish_group_locator_for_transition
+
+    # create the maintenance wake-up before adding
+    # source cleanup debt or clearing the active membership source owner.
+    publish_group_locator_for_transition(cfg, group, "maintenance", "source_cleanup")
+    _record_source_cleanup_debt_locked(root, group, operation_id, revision)
 
 
 def _entry_name(entry: os.DirEntry[str]) -> str:

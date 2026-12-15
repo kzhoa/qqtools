@@ -664,3 +664,118 @@ def test_unpublished_generation_is_reclaimable_and_invalidation_recreates_it(tmp
     current = journal.begin("after-recovery", "batch", 1, "retry", {})
     journal.resolve(current)
     assert journal.read(journal.snapshot(), current.sequence)["state"] == "committed"
+
+
+def test_source_capture_via_advance_slices_converges_without_bumping_activation_or_locator(tmp_path):
+    from qqtools.plugins.qexp.runtime.group_discovery import locator as group_locator
+    from qqtools.plugins.qexp.runtime.group_discovery.advance import advance_group_service
+    from qqtools.plugins.qexp.runtime.group_discovery.probe import initial_group_service_probe_state
+    from qqtools.plugins.qexp.runtime.project_activation import read_project_activation
+
+    cfg = isolated_group(tmp_path, tail=6)
+    for idx in range(6):
+        op = f"batch-{idx}"
+        source_file(
+            submission_path(cfg.shared_root, op),
+            operation=op,
+            tasks=[f"task-{idx}"],
+            sequences=[idx + 1],
+        )
+    discover_group(cfg)
+    coverage = GroupCoverage(cfg.shared_root, "experiment")
+    for debt in (coverage.directory / "maintenance/sources").glob("*.json"):
+        debt.unlink()
+    for lock_file in (coverage.directory / "sources").glob("*/*.lock"):
+        lock_file.unlink()
+    capture_marker = coverage.directory / "maintenance/source-capture.json"
+    if capture_marker.exists():
+        capture_marker.unlink()
+
+    loc = group_locator.read_group_locator(cfg.shared_root, "experiment", "maintenance")
+    assert loc is not None
+    before_generation = loc["generation"]
+    before_activation = read_project_activation(cfg.shared_root)["project_activation"]["sequence"]
+
+    candidate = {"group": "experiment", "lane": "maintenance", "generation": before_generation}
+    probe = initial_group_service_probe_state()
+    result = None
+    for _ in range(30):
+        result = advance_group_service(cfg, candidate, None, probe)
+        if result["state"] == "quiescent":
+            break
+    assert result is not None and result["state"] == "quiescent", result
+    assert capture_marker.exists() and read_json(capture_marker)["complete"] is True
+    assert not (coverage.directory / "maintenance/source-capture-cursor.json").exists()
+    assert not list((coverage.directory / "maintenance/sources").glob("*.json"))
+    assert not list((coverage.directory / "sources").glob("*/*/qualification/task.digests"))
+    assert group_locator.read_group_locator(cfg.shared_root, "experiment", "maintenance") is None
+    assert read_project_activation(cfg.shared_root)["project_activation"]["sequence"] == before_activation
+
+
+def test_source_capture_persists_cursor_across_small_slices_and_skips_clean_sources(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.group_discovery import advance as advance_module
+    from qqtools.plugins.qexp.runtime.group_discovery import locator as group_locator
+    from qqtools.plugins.qexp.runtime.group_discovery.advance import advance_group_service
+    from qqtools.plugins.qexp.runtime.group_discovery.probe import initial_group_service_probe_state
+    from qqtools.plugins.qexp.runtime.project_activation import read_project_activation
+
+    cfg = isolated_group(tmp_path, tail=10)
+    for idx in range(10):
+        op = f"batch-{idx}"
+        source_file(
+            submission_path(cfg.shared_root, op),
+            operation=op,
+            tasks=[f"task-{idx}"],
+            sequences=[idx + 1],
+        )
+    discover_group(cfg)
+    coverage = GroupCoverage(cfg.shared_root, "experiment")
+    for debt in (coverage.directory / "maintenance/sources").glob("*.json"):
+        debt.unlink()
+    scratches = sorted(p.parent for p in (coverage.directory / "sources").glob("*/*/receipt.json"))
+    assert len(scratches) == 10
+    # Pre-clean the first 5 sources so only receipt.json remains (matching historical field state).
+    for scratch in scratches[:5]:
+        for rel in (
+            "qualification/task.digests",
+            "qualification/sequence.digests",
+            "qualification/task-audit",
+            "qualification/sequence-audit",
+        ):
+            target = scratch / rel
+            if target.is_dir():
+                for child in sorted(target.rglob("*"), reverse=True):
+                    if child.is_dir():
+                        child.rmdir()
+                    else:
+                        child.unlink()
+                target.rmdir()
+            elif target.exists() or target.is_symlink():
+                target.unlink()
+
+    loc = group_locator.read_group_locator(cfg.shared_root, "experiment", "maintenance")
+    assert loc is not None
+    before_activation = read_project_activation(cfg.shared_root)["project_activation"]["sequence"]
+    candidate = {"group": "experiment", "lane": "maintenance", "generation": loc["generation"]}
+    probe = initial_group_service_probe_state()
+    cursor_path = coverage.directory / "maintenance/source-capture-cursor.json"
+    capture_marker = coverage.directory / "maintenance/source-capture.json"
+
+    # Force small per-slice budgets so capture must span multiple fresh GroupMaintenance instances.
+    monkeypatch.setattr(advance_module, "_MAINTENANCE_ADVANCES_PER_SLICE", 40)
+    saw_cursor = False
+    result = None
+    for _ in range(80):
+        result = advance_group_service(cfg, candidate, None, probe)
+        if cursor_path.exists():
+            saw_cursor = True
+        if result["state"] == "quiescent":
+            break
+    assert saw_cursor is True
+    assert result is not None and result["state"] == "quiescent", result
+    assert capture_marker.exists() and read_json(capture_marker)["complete"] is True
+    assert not cursor_path.exists()
+    assert not list((coverage.directory / "maintenance/sources").glob("*.json"))
+    assert not list((coverage.directory / "sources").glob("*/*/qualification/task.digests"))
+    assert group_locator.read_group_locator(cfg.shared_root, "experiment", "maintenance") is None
+    assert read_project_activation(cfg.shared_root)["project_activation"]["sequence"] == before_activation
