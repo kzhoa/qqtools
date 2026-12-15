@@ -7,6 +7,7 @@ from typing import Any
 
 from .core import OutputContract, OutputKind
 from .primitives import (
+    _display_width,
     _format_bounded_list,
     _mapping,
     _operation,
@@ -21,6 +22,7 @@ from .primitives import (
     _value,
     format_continuation,
 )
+from .style import style_bold, style_continuation, style_dim, style_lines, style_padded_state, style_state
 
 _MAX_GROUP_PROGRESS_POLICY_REVISION = (1 << 63) - 1
 _GROUP_PROGRESS_POLICY_FIELDS = frozenset({"live_progress", "revision", "source", "applies_to", "group_identity"})
@@ -133,6 +135,8 @@ def _group_fields(result: Mapping[str, Any], presentation: Mapping[str, object])
 
 
 def _render_group_list(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    color = bool(presentation.get("color", False))
+    width = int(presentation.get("terminal_width") or 120)
     has_more = result["next_cursor"] is not None
     rows = []
     for item in result["items"]:
@@ -144,17 +148,24 @@ def _render_group_list(result: Mapping[str, Any], presentation: Mapping[str, obj
         prune_empty=True,
         value_formatter=lambda v: "—" if v is None or v == "-" else _value(v),
         empty_message="No Groups matched in this slice." if has_more else "No Groups.",
+        cell_styler=(
+            lambda idx, val, padded: (
+                style_padded_state(val, _display_width(padded), color=color) if idx == 1 else padded
+            )
+        ),
+        divider_styler=(lambda line: style_dim(line, color=color)),
     )
     lines = [rendered]
     if has_more:
-        lines.append(f"Stop reason: {result['stop_reason']}")
+        lines.append(style_dim(f"Stop reason: {result['stop_reason']}", color=color))
     command = presentation.get("continuation_command")
     if command is not None:
-        lines.append(format_continuation(command))
+        lines.append(style_continuation(format_continuation(command, width=width), color=color))
     return "\n".join(lines)
 
 
 def _render_group_show(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    color = bool(presentation.get("color", False))
     group = result.get("group", {})
     group = group if isinstance(group, Mapping) else {}
     worker_set = group.get("worker_set", {})
@@ -168,8 +179,9 @@ def _render_group_show(result: Mapping[str, Any], presentation: Mapping[str, obj
         else []
     )
     dispatch = group.get("dispatch_state")
+    styled_dispatch = style_state(str(dispatch), color=color) if dispatch is not None else None
     attention = (
-        ("Dispatch", dispatch if dispatch not in {None, "active"} else None),
+        ("Dispatch", styled_dispatch if dispatch not in {None, "active"} else None),
         ("Workers", abnormal_workers),
         ("Reason", group.get("reason") or result.get("reason")),
     )
@@ -194,10 +206,10 @@ def _render_group_show(result: Mapping[str, Any], presentation: Mapping[str, obj
     )
     values = dict(_group_fields(result, presentation))
     sections = [
-        _section("Group", (("Name", values["Group"]), ("Dispatch", dispatch))),
-        _section("Attention required", attention),
+        _section(style_bold("Group", color=color), (("Name", values["Group"]), ("Dispatch", styled_dispatch))),
+        _section(style_bold("Attention required", color=color), attention),
         _section(
-            "Current workload",
+            style_bold("Current workload", color=color),
             (
                 ("Workers", values["Workers"]),
                 ("Task summary", values["Task summary"]),
@@ -205,42 +217,47 @@ def _render_group_show(result: Mapping[str, Any], presentation: Mapping[str, obj
                 ("Control operation", values["Control operation"]),
             ),
         ),
-        _section("Recent operations", operations),
+        _section(style_bold("Recent operations", color=color), operations),
     ]
     return "\n\n".join(section for section in sections if section)
 
 
 def _render_group_operation(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    color = bool(presentation.get("color", False))
     group_value = result.get("group", {})
     group = group_value if isinstance(group_value, Mapping) else {}
     action = result.get("action", presentation.get("action", "group"))
     status = result.get("outcome", result.get("status", group.get("dispatch_state")))
-    return _operation(
-        str(action).replace("_", " "),
-        str(status).replace("_", " ") if status is not None else None,
-        (
-            ("Group", group.get("name") or result.get("name") or presentation.get("name")),
-            ("Worker machine", result.get("worker_machine")),
-            ("Worker state", result.get("worker_state")),
-            ("Scheduling role", result.get("scheduling_role")),
+    return style_lines(
+        _operation(
+            str(action).replace("_", " "),
+            str(status).replace("_", " ") if status is not None else None,
             (
-                "GPU limit",
-                "unlimited"
-                if "gpu_limit_gpus" in result and result.get("gpu_limit_gpus") is None
-                else result.get("gpu_limit_gpus"),
+                ("Group", group.get("name") or result.get("name") or presentation.get("name")),
+                ("Worker machine", result.get("worker_machine")),
+                ("Worker state", result.get("worker_state")),
+                ("Scheduling role", result.get("scheduling_role")),
+                (
+                    "GPU limit",
+                    "unlimited"
+                    if "gpu_limit_gpus" in result and result.get("gpu_limit_gpus") is None
+                    else result.get("gpu_limit_gpus"),
+                ),
+                ("Operation state", result.get("status")),
+                ("Task IDs", result.get("task_ids")),
+                ("Pending machines", result.get("pending_machines")),
+                ("Blockers", result.get("blockers")),
+                ("Reason", result.get("reason")),
+                ("Operation reference", result.get("operation_reference")),
+                ("Next", result.get("follow_up_command")),
             ),
-            ("Operation state", result.get("status")),
-            ("Task IDs", result.get("task_ids")),
-            ("Pending machines", result.get("pending_machines")),
-            ("Blockers", result.get("blockers")),
-            ("Reason", result.get("reason")),
-            ("Operation reference", result.get("operation_reference")),
-            ("Next", result.get("follow_up_command")),
         ),
+        color=color,
     )
 
 
-def _render_group_retry(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+def _render_group_retry(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    color = bool(presentation.get("color", False))
     count = result["retried_count"]
     if count == 0 and not any(result["skipped"].values()):
         return f"Group retry: no change\nGroup: {result['group']}\nNo eligible failed Tasks."
@@ -256,10 +273,11 @@ def _render_group_retry(result: Mapping[str, Any], _presentation: Mapping[str, o
     ]
     if result.get("follow_up_command"):
         lines.append(f"Next: {result['follow_up_command']}")
-    return "\n".join(lines)
+    return style_lines("\n".join(lines), color=color)
 
 
-def _render_group_machines(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+def _render_group_machines(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    color = bool(presentation.get("color", False))
     return _table(
         ("Machine", "Role", "GPU usage", "GPU limit", "State", "Agent"),
         [
@@ -274,6 +292,12 @@ def _render_group_machines(result: Mapping[str, Any], _presentation: Mapping[str
             for item in result["machines"]
         ],
         empty_message="No Workers.",
+        cell_styler=(
+            lambda idx, val, padded: (
+                style_padded_state(val, _display_width(padded), color=color) if idx == 4 else padded
+            )
+        ),
+        divider_styler=(lambda line: style_dim(line, color=color)),
     )
 
 

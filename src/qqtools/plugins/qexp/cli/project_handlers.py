@@ -890,6 +890,8 @@ def dispatch_project(
                 "project_path": str(cfg.project_root),
                 "machine_runtime_root": str(execution_context.machine_runtime.root),
             }
+            if project_line is not None:
+                presentation["project_line"] = project_line
             return CommandOutcome(0, CliOutput(OutputKind.MACHINES, result, presentation))
         else:
             result = status_commands.machine_detail(cfg, args.name)

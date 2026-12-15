@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import socket
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
@@ -24,6 +25,8 @@ from ..commands import context as context_commands
 from ..layout import load_root_config, project_id, validate_root_contract
 from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no, read_prompt
+from .output.primitives import is_ascii_mode
+from .output.style import format_path_prompt_block, should_use_color, style_bold
 
 _PROJECT_MARKER = ".qexp"
 _LEGACY_PROJECT_MARKERS = (".qexp-legacy", ".qexp_v1", ".qqexp", "qexp.db")
@@ -206,12 +209,25 @@ def maybe_bootstrap_for_porcelain(
                 ) from exc
         if not interactive:
             raise CliUsageError(msg) from exc
-        prompt = (
-            f"No qexp project found in {invocation_cwd} (enclosing git root: {git_root}). "
-            f"Initialize and register {git_root} on {machine_name}? [y/N] "
-            if git_root is not None
-            else f"No qexp project found in {invocation_cwd}. Initialize and register it on {machine_name}? [y/N] "
-        )
+        target_stream = sys.stderr if stderr is None else stderr
+        color = should_use_color(stream=target_stream, output_format="human")
+        ascii_mode = is_ascii_mode({"color": color} if color else {}, stream=target_stream)
+        if git_root is not None:
+            prompt = format_path_prompt_block(
+                "No qexp project found in:",
+                [(None, str(invocation_cwd)), ("enclosing git root", str(git_root))],
+                f"Initialize and register the git root on {style_bold(machine_name, color=color)}? [y/N] ",
+                color=color,
+                ascii_mode=ascii_mode,
+            )
+        else:
+            prompt = format_path_prompt_block(
+                "No qexp project found in:",
+                [(None, str(invocation_cwd))],
+                f"Initialize and register it on {style_bold(machine_name, color=color)}? [y/N] ",
+                color=color,
+                ascii_mode=ascii_mode,
+            )
         confirmed = ask_yes_no(
             prompt,
             default_yes=False,
@@ -278,8 +294,18 @@ def maybe_bootstrap_for_porcelain(
             code="project_not_writable",
         )
     require_project_log_readiness(shared_root, runtime.root)
+    target_stream = sys.stderr if stderr is None else stderr
+    color = should_use_color(stream=target_stream, output_format="human")
+    ascii_mode = is_ascii_mode({"color": color} if color else {}, stream=target_stream)
+    prompt = format_path_prompt_block(
+        f"Project is not registered on {style_bold(machine_name, color=color)}:",
+        [(None, str(shared_root.parent))],
+        "Register it now? [Y/n] ",
+        color=color,
+        ascii_mode=ascii_mode,
+    )
     confirmed = ask_yes_no(
-        f"Project at {shared_root.parent} is not registered on {machine_name}. Register it now? [Y/n] ",
+        prompt,
         default_yes=True,
         prompt_fn=prompt_fn,
         stderr=stderr,

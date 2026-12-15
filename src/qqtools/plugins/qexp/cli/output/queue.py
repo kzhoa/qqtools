@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -19,8 +17,9 @@ from .primitives import (
     _required_mapping,
     _required_sequence,
     _sanitize,
+    is_ascii_mode,
 )
-from .style import CYAN, GREEN, YELLOW, style_bold, style_dim, style_text, style_warning
+from .style import CYAN, GREEN, YELLOW, format_project_header, style_bold, style_dim, style_text, style_warning
 
 _DIM_MAGENTA = "\x1b[2;35m"
 
@@ -90,17 +89,7 @@ def _center_cells(text: str, width: int, fill: str = " ") -> str:
 
 
 def _is_ascii_mode(presentation: Mapping[str, object]) -> bool:
-    if "ascii" in presentation:
-        return bool(presentation["ascii"])
-    if os.environ.get("TERM") == "dumb":
-        return True
-    isatty = getattr(sys.stdout, "isatty", None)
-    if not callable(isatty) or not isatty():
-        return True
-    encoding = getattr(sys.stdout, "encoding", None) or ""
-    if encoding and "utf" not in encoding.lower():
-        return True
-    return False
+    return is_ascii_mode(presentation)
 
 
 def validate_queue(payload: Any) -> None:
@@ -539,11 +528,11 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
         lines.append(style_warning(stale_banner, color=color))
 
     if isinstance(project_line, str) and project_line:
-        lines.append(project_line)
+        lines.append(format_project_header(project_line, width=width, color=color, wrap=color))
     else:
         proj_path = _sanitize((payload.get("project") or {}).get("path"), empty="")
         if proj_path:
-            lines.append(f"Project: {proj_path}")
+            lines.append(format_project_header(f"Project: {proj_path}", width=width, color=color, wrap=color))
 
     completeness = payload.get("completeness")
     group_filter = (payload.get("filters") or {}).get("group")
@@ -599,7 +588,7 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
         lines.append("No registered machines in this Project.")
         if next_actions:
             lines.append("")
-            lines.append(f"Next:  {next_actions[0]}")
+            lines.append(style_dim(f"Next:  {next_actions[0]}", color=color))
         return "\n".join(lines)
 
     use_approach_a = _can_use_approach_a(payload, details=details)
@@ -913,7 +902,7 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
 
     if next_actions:
         lines.append("")
-        lines.append(f"Next:  {next_actions[0]}")
+        lines.append(style_dim(f"Next:  {next_actions[0]}", color=color))
 
     if watch_interval is not None:
         sec_str = f"{watch_interval:g}s"

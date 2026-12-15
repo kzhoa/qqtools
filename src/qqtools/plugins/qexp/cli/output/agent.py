@@ -17,6 +17,7 @@ from .admin import _validate_upgrade_registry
 from .core import OutputContract, OutputKind
 from .primitives import (
     _details,
+    _display_width,
     _mapping,
     _operation,
     _required,
@@ -562,16 +563,21 @@ def _render_maintenance_blockers(
             parts.append(encode_display_text(failure_code))
         elif isinstance(failure_type, str) and failure_type:
             parts.append(encode_display_text(failure_type))
-        entry = f"  {project_label}: {kind} target={target_id} ({', '.join(parts)})"
-        lines.extend(
-            textwrap.wrap(
-                entry,
-                width=terminal_width,
-                subsequent_indent="    ",
-                break_long_words=False,
-                break_on_hyphens=False,
+        detail = f"{kind} target={target_id} ({', '.join(parts)})"
+        entry = f"  {project_label}: {detail}"
+        if _display_width(entry) >= terminal_width:
+            lines.append(f"  {project_label}:")
+            lines.extend(
+                textwrap.wrap(
+                    f"    {detail}",
+                    width=terminal_width,
+                    subsequent_indent="    ",
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
             )
-        )
+        else:
+            lines.append(entry)
         shown += 1
     if shown == 0:
         return []
@@ -603,6 +609,7 @@ def _name_mismatch_lines(result: Mapping[str, Any]) -> list[str]:
 def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     details = bool(_presentation.get("details"))
     color = bool(_presentation.get("color", False))
+    width = int(_presentation.get("terminal_width") or 120)
     projects = result.get("projects") or ()
     names = {
         p["project_id"]: encode_display_text(str(p["shared_root"]).removesuffix("/.qexp") or "/")
@@ -637,15 +644,23 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
         eligibility = (project.get("eligibility") or {}).get("state")
         binding_name = project.get("machine_name")
         fields = []
+        plain_fields = []
         if binding_name and state != "inventory_only" and project.get("registration_generation"):
-            fields.append(f"bound as {encode_display_text(binding_name)}")
+            bound_text = f"bound as {encode_display_text(binding_name)}"
+            fields.append(bound_text)
+            plain_fields.append(bound_text)
         if state in {"disabled", "draining"} or project.get("effective_enabled") is False:
             label = "disabled for new work" + (" (draining)" if state == "draining" else "")
             fields.append(style_warning(label, color=color))
+            plain_fields.append(label)
         if eligibility in {"expired", "invalid", "revoked"}:
-            fields.append(style_error(f"registration {eligibility}", color=color))
+            elig_text = f"registration {eligibility}"
+            fields.append(style_error(elig_text, color=color))
+            plain_fields.append(elig_text)
         elif state in {"unavailable", "conflicting", "superseded", "retired", "inventory_only"}:
-            fields.append(style_warning(f"binding {state.replace('_', ' ')}", color=color))
+            bind_text = f"binding {state.replace('_', ' ')}"
+            fields.append(style_warning(bind_text, color=color))
+            plain_fields.append(bind_text)
         elif state == "enabled":
             status_label = (
                 "ready"
@@ -653,7 +668,13 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
                 else "enabled"
             )
             fields.append(style_state(status_label, color=color))
-        lines.append(f"  {path}" + (f" · {' · '.join(fields)}" if fields else ""))
+            plain_fields.append(status_label)
+        plain_line = f"  {path}" + (f" · {' · '.join(plain_fields)}" if plain_fields else "")
+        if fields and _display_width(plain_line) >= width:
+            lines.append(f"  {path}")
+            lines.append(f"    {' · '.join(fields)}")
+        else:
+            lines.append(f"  {path}" + (f" · {' · '.join(fields)}" if fields else ""))
     gpu = result.get("gpu_policy")
     if isinstance(gpu, Mapping):
         reserved, unreserved = gpu.get("reserved_gpu_ids"), gpu.get("unreserved_gpu_ids")
@@ -769,7 +790,7 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
         result.get("maintenance_blockers"),
         names,
         details=details,
-        terminal_width=int(_presentation.get("terminal_width", 80)),
+        terminal_width=width,
     )
     if maintenance_lines:
         lines.extend(maintenance_lines)

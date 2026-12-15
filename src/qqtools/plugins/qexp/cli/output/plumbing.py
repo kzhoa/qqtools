@@ -442,6 +442,7 @@ def _validate_project_binding(result: Any) -> None:
 
 
 def _render_project_binding(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    color = bool(presentation.get("color", False))
     project = result["project_root"]
     reg = result["local_registry"]
     shared = result["shared_registration"]
@@ -490,7 +491,7 @@ def _render_project_binding(result: Mapping[str, Any], presentation: Mapping[str
         lines.append("  Compare the binding records and resolve the conflict before making changes.")
     inspect = format_runtime_action(("admin", "binding", project, "--json"), scope)
     lines.append(f"Next: {inspect}")
-    return "\n".join(lines)
+    return style_lines("\n".join(lines), color=color)
 
 
 CONTRACTS = {

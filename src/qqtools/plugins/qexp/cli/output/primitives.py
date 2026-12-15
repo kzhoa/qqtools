@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import shlex
+import sys
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -348,6 +349,44 @@ def format_continuation(command: object, width: int = 120) -> str:
     return "Continue with:\n  " + text
 
 
+def is_ascii_mode(presentation: Mapping[str, object], *, stream: Any = None) -> bool:
+    """Return whether human output should avoid Unicode box/bar glyphs."""
+    if "ascii" in presentation:
+        return bool(presentation["ascii"])
+    if os.environ.get("TERM") == "dumb":
+        return True
+    target_stream = sys.stdout if stream is None else stream
+    encoding = getattr(target_stream, "encoding", None) or ""
+    if encoding and "utf" not in encoding.lower():
+        return True
+    if presentation.get("color") is True:
+        return False
+    isatty = getattr(target_stream, "isatty", None)
+    if not callable(isatty) or not isatty():
+        return True
+    return False
+
+
+def format_progress_bar(
+    percent: float,
+    *,
+    width: int = 10,
+    color: bool = False,
+    ascii_mode: bool = False,
+    pct_text: str | None = None,
+) -> str:
+    """Render a framed progress bar with an aligned percentage column."""
+    from .style import format_progress_bar as _format_progress_bar
+
+    return _format_progress_bar(
+        percent,
+        width=width,
+        color=color,
+        ascii_mode=ascii_mode,
+        pct_text=pct_text,
+    )
+
+
 def format_task_chip(task_id: object) -> str:
     text = _sanitize(task_id)
     return "…" + text[-10:] if len(text) > 11 else text
@@ -529,4 +568,6 @@ __all__ = [
     "_truncate_text",
     "_value",
     "_wrap_text",
+    "format_progress_bar",
+    "is_ascii_mode",
 ]

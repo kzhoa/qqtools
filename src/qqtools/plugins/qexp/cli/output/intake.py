@@ -16,7 +16,9 @@ from .primitives import (
     _required_mapping,
     _required_sequence,
     _sanitize,
+    is_ascii_mode,
 )
+from .style import GREEN, RED, state_ansi, style_bold, style_dim, style_lines, style_state, style_text, style_warning
 
 _CAPABILITY_STATUSES = frozenset({"disabled", "healthy", "degraded", "blocked", "unknown"})
 _ALLOWED_DETAIL_KEYS = frozenset(
@@ -147,6 +149,12 @@ def idle_job_healthy_label(idle_cap: Mapping[str, Any]) -> str:
     return _HEALTHY_LABELS.get(str(idle_cap.get("code") or ""), "waiting")
 
 
+def _status_dot(state: str, *, color: bool, ascii_mode: bool) -> str:
+    if not color or ascii_mode:
+        return ""
+    return style_text("● ", state_ansi(state), color=True)
+
+
 def idle_job_unhealthy_lines(
     idle_cap: Mapping[str, Any],
     *,
@@ -155,6 +163,8 @@ def idle_job_unhealthy_lines(
     suppressed_next_actions: Collection[str] = (),
     include_next_action: bool = True,
     project_names: Mapping[str, str] | None = None,
+    color: bool = False,
+    ascii_mode: bool = True,
 ) -> list[str]:
     """Format Tier-1/2 human lines for degraded, blocked, or unknown Idle Job health."""
     status = str(idle_cap.get("status") or "unknown")
@@ -163,13 +173,15 @@ def idle_job_unhealthy_lines(
     reason = _sanitize(idle_cap.get("reason"))
     names_map = project_names or {}
     lines: list[str] = []
+    dot = _status_dot(status, color=color, ascii_mode=ascii_mode)
+    bold_prefix = style_bold(prefix, color=color)
     if status == "blocked":
-        lines.append(f"{prefix} Blocked · {reason}")
+        lines.append(f"{bold_prefix} {dot}{style_state('Blocked', color=color)} · {reason}")
     elif status == "degraded":
         suffix = ""
         if code == "backoff" and isinstance(detail.get("last_exit_reason"), str) and detail["last_exit_reason"]:
             suffix = f" ({_sanitize(detail['last_exit_reason'].replace('_', ' '))})"
-        lines.append(f"{prefix} Degraded · {reason}{suffix}")
+        lines.append(f"{bold_prefix} {dot}{style_state('Degraded', color=color)} · {reason}{suffix}")
         if code == "unknown_demand" and isinstance(detail.get("demand_code"), str):
             msg = _DEMAND_MESSAGES.get(detail["demand_code"], "Waiting to confirm whether training is idle.")
             if isinstance(detail.get("demand_reason"), str) and detail["demand_reason"]:
@@ -196,7 +208,7 @@ def idle_job_unhealthy_lines(
             else:
                 lines.append(f"  Last idle reset: {reset_text}")
     else:
-        lines.append(f"{prefix} Unknown · {reason}")
+        lines.append(f"{bold_prefix} {dot}{style_state('Unknown', color=color)} · {reason}")
     if detail.get("training_admission_impact") == "may_block":
         lines.append("Warning: training admission may be blocked until idle job cleanup is resolved.")
     cap_next = idle_cap.get("next_action")
@@ -236,6 +248,8 @@ def _validate(value):
 
 
 def _render(report, presentation):
+    color = bool(presentation.get("color", False))
+    ascii_mode = is_ascii_mode(presentation)
     machine = _sanitize(report["machine"] or "Local machine")
     current = report.get("project")
     check = report.get("check")
@@ -257,26 +271,41 @@ def _render(report, presentation):
     lines = []
     if check:
         check_target = f"{name(current)} on {machine}" if report["scope"] == "project" else machine
+        verdict = (
+            style_text("PASSED", GREEN, color=color) if check["passed"] else style_text("FAILED", RED, color=color)
+        )
+        scope_label = f"{report['scope'].capitalize()} check:"
         lines.extend(
             [
-                f"{report['scope'].capitalize()} check: {'PASSED' if check['passed'] else 'FAILED'} · {check_target}",
+                f"{style_bold(scope_label, color=color)} {verdict} · {check_target}",
                 check["reason"],
             ]
         )
     else:
-        lines.append(f"Machine  {machine} · {report['reason']}")
+        machine_dot = _status_dot(report["intake"], color=color, ascii_mode=ascii_mode)
+        machine_reason = style_text(report["reason"], state_ansi(report["intake"]), color=color)
+        lines.append(f"{style_bold('Machine', color=color)}  {machine} · {machine_dot}{machine_reason}")
         if current:
-            lines.append(f"Project  {name(current)} · {current['reason']}")
+            proj_dot = _status_dot(current["intake"], color=color, ascii_mode=ascii_mode)
+            proj_reason = style_text(current["reason"], state_ansi(current["intake"]), color=color)
+            lines.append(f"{style_bold('Project', color=color)}  {name(current)} · {proj_dot}{proj_reason}")
         if ready_with_action:
-            lines.append("Action required")
-        lines.append(f"Agent    {report['agent'].capitalize()}")
+            lines.append(style_warning("Action required", color=color))
+        agent_state = str(report["agent"])
+        agent_dot = _status_dot(agent_state, color=color, ascii_mode=ascii_mode)
+        agent_line = (
+            f"{style_bold('Agent', color=color)}    {agent_dot}{style_state(agent_state.capitalize(), color=color)}"
+        )
         if report.get("heartbeat_age_seconds") is not None:
-            lines[-1] += f" · heartbeat {report['heartbeat_age_seconds']}s ago"
+            agent_line += style_dim(f" · heartbeat {report['heartbeat_age_seconds']}s ago", color=color)
+        lines.append(agent_line)
         if report.get("gpus"):
-            lines.append(f"GPUs     {report['gpus']['visible']} visible to the agent (not a free GPU count)")
+            lines.append(
+                f"{style_bold('GPUs', color=color)}     {report['gpus']['visible']} visible to the agent (not a free GPU count)"
+            )
         if report["roster_known"]:
             lines.append(
-                f"Projects {sum(p['intake'] == 'ready' for p in enabled)} ready · {len(enabled)} enabled · {len(projects) - len(enabled)} disabled"
+                f"{style_bold('Projects', color=color)} {sum(p['intake'] == 'ready' for p in enabled)} ready · {len(enabled)} enabled · {len(projects) - len(enabled)} disabled"
             )
         if report["scope"] == "machine" and idle_status == "healthy":
             healthy_label = idle_job_healthy_label(idle_cap)
@@ -287,9 +316,12 @@ def _render(report, presentation):
             ):
                 reset_text = _sanitize(idle_detail["last_reset_check"].replace("_", " "))
                 healthy_label = f"{healthy_label} · last reset: {reset_text}"
-            lines.append(f"Idle job Healthy ({healthy_label})")
+            idle_dot = _status_dot("healthy", color=color, ascii_mode=ascii_mode)
+            lines.append(
+                f"{style_bold('Idle job', color=color)} {idle_dot}{style_state('Healthy', color=color)} ({healthy_label})"
+            )
     if target["requires_action"] and not check and not ready_with_action:
-        lines.append("Action required")
+        lines.append(style_warning("Action required", color=color))
     for issue in report["issues"]:
         lines.append(_sanitize(issue["message"]))
         if issue.get("path"):
@@ -340,6 +372,8 @@ def _render(report, presentation):
                     top_level_next_action=report.get("next_action"),
                     include_next_action=not check,
                     project_names=project_names,
+                    color=color,
+                    ascii_mode=ascii_mode,
                 )
             )
     if presentation.get("details"):
@@ -354,7 +388,7 @@ def _render(report, presentation):
     if report.get("next_action"):
         label = _sanitize(str(presentation.get("next_action_label") or "Next"))
         lines.append(f"{label}: {_sanitize(report['next_action'])}")
-    return "\n".join(lines)
+    return style_lines("\n".join(lines), color=color)
 
 
 CONTRACTS = {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -15,6 +16,7 @@ from .primitives import (
     _format_bounded_list,
     _format_duration,
     _mapping,
+    _pad,
     _parse_iso_timestamp,
     _present,
     _required,
@@ -31,14 +33,18 @@ from .primitives import (
     format_continuation,
     format_next,
     format_task_chip,
+    is_ascii_mode,
     name_mismatch_repair_lines,
     task_action,
 )
 from .style import (
     CYAN,
     GREEN,
+    format_progress_bar,
+    format_project_header,
     style_bold,
     style_bold_state,
+    style_continuation,
     style_dim,
     style_error,
     style_key_value_line,
@@ -72,12 +78,8 @@ def _row_elapsed(row: Mapping[str, Any], *, now: datetime | None = None) -> str:
     return _format_duration(delta if delta >= 0 else None)
 
 
-def _style_project_header(header: str, *, color: bool) -> str:
-    if not color:
-        return header
-    if header.startswith("Project: "):
-        return f"{style_bold('Project:', color=True)} {header[len('Project: ') :]}"
-    return style_bold(header, color=True)
+def _style_project_header(header: str, *, color: bool, width: int = 120) -> str:
+    return format_project_header(header, width=width, color=color, wrap=color)
 
 
 def _gpu_slot_lines(
@@ -85,6 +87,7 @@ def _gpu_slot_lines(
     *,
     color: bool = False,
     width: int = 120,
+    ascii_mode: bool = False,
 ) -> list[str]:
     if not slots:
         return [f"  GPUs: {style_dim('none', color=color)}"]
@@ -98,6 +101,9 @@ def _gpu_slot_lines(
         summary = f"{busy_count}/{total} in use"
     lines = [f"  GPUs ({summary}):"]
     id_width = max(_display_width(_sanitize(slot.get("gpu_id"))) for slot in slots)
+    busy_label = "busy" if ascii_mode else "● busy"
+    free_label = "free" if ascii_mode else "○ free"
+    busy_width = _display_width(busy_label)
     for slot in slots:
         gid = _sanitize(slot.get("gpu_id"))
         gid_col = f"GPU {gid:<{id_width}}"
@@ -110,16 +116,16 @@ def _gpu_slot_lines(
         elif ext_mib is not None and isinstance(ext_mib, int) and ext_mib > 0:
             ext_tag = f"  {style_dim(f'(external VRAM {ext_mib} MiB)', color=color)}"
         if _present(tid):
-            status = style_text("busy", CYAN, color=color)
+            status = style_text(busy_label, CYAN, color=color)
             full_tid = _sanitize(tid)
-            prefix_width = 4 + _display_width(gid_col) + 2 + 4 + 2
-            available = width - prefix_width
+            prefix_width = 4 + _display_width(gid_col) + 2 + busy_width + 2
+            available = width - 1 - prefix_width
             display_tid = (
                 full_tid if available <= 0 or _display_width(full_tid) <= available else format_task_chip(full_tid)
             )
             lines.append(f"    {gid_col}  {status}  {display_tid}")
         else:
-            status = style_text("free", GREEN, color=color)
+            status = style_text(free_label, GREEN, color=color)
             lines.append(f"    {gid_col}  {status}{ext_tag}")
     return lines
 
@@ -130,6 +136,7 @@ def _machine_header_lines(
     color: bool,
     bound_name: str | None = None,
     width: int = 120,
+    ascii_mode: bool = False,
 ) -> list[str]:
     host_name = machine.get("machine_name")
     m_name = _sanitize(bound_name or host_name, empty="uninitialized")
@@ -153,7 +160,7 @@ def _machine_header_lines(
     )
     lines = [
         header,
-        *_gpu_slot_lines(machine.get("gpu_slots") or (), color=color, width=width),
+        *_gpu_slot_lines(machine.get("gpu_slots") or (), color=color, width=width, ascii_mode=ascii_mode),
         f"  CPUs: {cpus_text}",
     ]
     ext = machine.get("external_vram")
@@ -177,7 +184,76 @@ def _placement_label(placement: object) -> str:
     return ""
 
 
-def _style_task_note(note: str, *, phase: str, task: Mapping[str, Any], color: bool) -> str:
+_V3_PROGRESS_RE = re.compile(r"^(.+?) · (<100%|\d+%) · (.+?)(?: · (.+))?$")
+_V12_PROGRESS_RE = re.compile(r"^(.+?) · (.+?) \((\d+(?:\.\d+)?)%\)(?: · (.+))?$")
+_LEGACY_PROGRESS_RE = re.compile(r"^(.+?) \((\d+(?:\.\d+)?)%\)$")
+_SECTION_GLYPHS = {
+    "running": "● ",
+    "queued": "◌ ",
+    "blocked": "◇ ",
+    "failed": "✕ ",
+}
+
+
+def _parse_progress_note(
+    note: str,
+) -> tuple[str, str, float | None, str | None, str | None, str | None]:
+    """Parse a summary progress note into (kind, head, percent, pct_text, count_or_rest, rest)."""
+    match = _V3_PROGRESS_RE.match(note)
+    if match:
+        stage, pct_text, count, rest = match.groups()
+        percent = 99.9 if pct_text == "<100%" else float(pct_text[:-1])
+        return ("bar", stage, percent, pct_text, count, rest)
+    match = _V12_PROGRESS_RE.match(note)
+    if match:
+        stage, count, pct_raw, rest = match.groups()
+        pct_text = "100%" if pct_raw == "100.0" else f"{pct_raw}%"
+        return ("bar", stage, float(pct_raw), pct_text, count, rest)
+    match = _LEGACY_PROGRESS_RE.match(note)
+    if match:
+        label, pct_raw = match.groups()
+        pct_text = "100%" if pct_raw == "100.0" else f"{pct_raw}%"
+        return ("bar_legacy", label, float(pct_raw), pct_text, None, None)
+    if note == "unavailable" or note.startswith("unavailable ("):
+        return ("unavailable", note, None, None, None, None)
+    if " · " in note:
+        stage, _, rest = note.partition(" · ")
+        return ("stage_only", stage, None, None, rest, None)
+    return ("plain", note, None, None, None, None)
+
+
+def _cap_group_label(group_raw: str, *, width: int) -> str:
+    if not group_raw:
+        return ""
+    label = f"[{group_raw}]"
+    if width >= 100:
+        return label
+    cap = min(24, max(12, width // 4))
+    if _display_width(label) <= cap:
+        return label
+    inner_cap = max(1, cap - 2)
+    return f"[{_truncate_text(group_raw, inner_cap)[0]}]"
+
+
+def _extract_task_note(task: Mapping[str, Any], *, phase: str) -> str:
+    raw_note = _sanitize(task.get("note"), empty="")
+    if phase == "failed":
+        code = task.get("exit_code")
+        prefix = f"exit {code}" if code is not None else "failed"
+        reason = _sanitize(task.get("reason") or task.get("note"), empty="")
+        return f"{prefix}: {reason}" if reason and reason != prefix else prefix
+    if phase == "blocked" and task.get("depends_on_task_ids"):
+        return f"waiting on {task['depends_on_task_ids'][0]}"
+    if phase == "queued" and task.get("paused") is True:
+        return "paused"
+    if phase == "queued" and task.get("group_dispatch_paused") is True:
+        return "group dispatch paused"
+    if phase == "queued" and not raw_note:
+        return "waiting for capacity"
+    return raw_note
+
+
+def _style_plain_note(note: str, *, phase: str, task: Mapping[str, Any], color: bool) -> str:
     if not color or not note:
         return note
     if phase == "failed":
@@ -185,103 +261,272 @@ def _style_task_note(note: str, *, phase: str, task: Mapping[str, Any], color: b
     if phase == "queued":
         if task.get("paused") is True or task.get("group_dispatch_paused") is True:
             return style_warning(note, color=True)
-        if note == "waiting for capacity":
+        if note in {"waiting for capacity", "pending (not started)"}:
             return style_dim(note, color=True)
     if phase == "blocked" and note.startswith("waiting on "):
         return f"{style_dim('waiting on ', color=True)}{note[len('waiting on ') :]}"
     return note
 
 
-def _format_task_row(
+def _format_note_line2(
+    note: str,
+    *,
+    phase: str,
     task: Mapping[str, Any],
+    color: bool,
+    ascii_mode: bool,
+    width: int,
+) -> str:
+    conn = "->" if ascii_mode else "↳"
+    styled_conn = style_dim(conn, color=color)
+    budget = max(1, width - 5 - _display_width(conn) - 1)
+    if phase in {"failed", "blocked", "queued"}:
+        kind, head, percent, pct_text, count_or_rest, rest = ("plain", note, None, None, None, None)
+    else:
+        kind, head, percent, pct_text, count_or_rest, rest = _parse_progress_note(note)
+
+    if kind == "bar" and percent is not None:
+        bar = format_progress_bar(percent, color=color, ascii_mode=ascii_mode, pct_text=pct_text)
+        norm_pct = "100%" if pct_text == "100.0%" else (pct_text or "")
+        bar_plain_w = 10 + 2 + 1 + max(5, _display_width(norm_pct))
+        stage_w = _display_width(head)
+        count = count_or_rest or ""
+        fixed_w = stage_w + 2 + bar_plain_w + 2 + _display_width(count)
+        if fixed_w <= budget:
+            styled_stage = style_text(head, CYAN, color=color)
+            base = f"{styled_stage}  {bar}  {count}"
+            if rest:
+                rem = budget - fixed_w
+                if rem >= 5:
+                    rest_trunc = _truncate_text(rest, rem - 4)[0]
+                    base += f"  {style_dim(f'· {rest_trunc}', color=color)}"
+            return f"    {styled_conn} {base}"
+        if stage_w + 2 + bar_plain_w <= budget:
+            rem = budget - (stage_w + 2 + bar_plain_w + 2)
+            count_trunc = _truncate_text(count, rem)[0] if rem >= 1 else ""
+            styled_stage = style_text(head, CYAN, color=color)
+            base = f"{styled_stage}  {bar}" + (f"  {count_trunc}" if count_trunc else "")
+            return f"    {styled_conn} {base}"
+        if bar_plain_w <= budget:
+            return f"    {styled_conn} {bar}"
+        return f"    {styled_conn} {_truncate_text(note, budget)[0]}"
+
+    if kind == "bar_legacy" and percent is not None:
+        bar = format_progress_bar(percent, color=color, ascii_mode=ascii_mode, pct_text=pct_text)
+        norm_pct = "100%" if pct_text == "100.0%" else (pct_text or "")
+        bar_plain_w = 10 + 2 + 1 + max(5, _display_width(norm_pct))
+        if bar_plain_w + 2 + _display_width(head) <= budget:
+            return f"    {styled_conn} {bar}  {head}"
+        if bar_plain_w + 3 <= budget:
+            label_trunc = _truncate_text(head, budget - bar_plain_w - 2)[0]
+            return f"    {styled_conn} {bar}  {label_trunc}"
+        if bar_plain_w <= budget:
+            return f"    {styled_conn} {bar}"
+        return f"    {styled_conn} {_truncate_text(note, budget)[0]}"
+
+    if kind == "stage_only" and count_or_rest is not None:
+        stage_w = _display_width(head)
+        if stage_w + 2 < budget:
+            rest_trunc = _truncate_text(count_or_rest, budget - stage_w - 2)[0]
+            return f"    {styled_conn} {style_text(head, CYAN, color=color)}  {rest_trunc}"
+        return f"    {styled_conn} {style_text(_truncate_text(head, budget)[0], CYAN, color=color)}"
+
+    if kind == "unavailable":
+        return f"    {styled_conn} {style_dim(_truncate_text(note, budget)[0], color=color)}"
+
+    if phase == "blocked" and task.get("depends_on_task_ids"):
+        return f"    {styled_conn} {_style_plain_note(note, phase=phase, task=task, color=color)}"
+    truncated = _truncate_text(note, budget)[0]
+    return f"    {styled_conn} {_style_plain_note(truncated, phase=phase, task=task, color=color)}"
+
+
+def _render_metadata_block(
+    *,
+    res: str,
+    res_w: int,
+    machine: str,
+    machine_w: int,
+    group: str,
+    group_w: int,
+    elapsed: str,
+    elapsed_w: int,
+    color: bool,
+    pad_trailing_elapsed: bool,
+) -> str:
+    parts: list[str] = [f"{res:<{res_w}}"]
+    if machine_w > 0:
+        parts.append(f"{machine:<{machine_w}}")
+    if group_w > 0:
+        padded_group = _pad(group, group_w)
+        parts.append(style_dim(padded_group, color=color) if group else padded_group)
+    if elapsed_w > 0:
+        if elapsed:
+            parts.append(style_dim(f"{elapsed:>{elapsed_w}}", color=color))
+        elif pad_trailing_elapsed:
+            parts.append(" " * elapsed_w)
+    if not elapsed and not pad_trailing_elapsed:
+        while parts and not parts[-1].strip():
+            parts.pop()
+    return "  ".join(parts)
+
+
+def _render_task_section(
+    tasks: Sequence[Mapping[str, Any]],
     *,
     now: datetime,
     color: bool,
+    ascii_mode: bool,
     show_state: bool = False,
     width: int = 120,
-    id_width: int = 0,
-) -> str:
-    tid = _sanitize(task.get("task_id"))
-    name = _sanitize(task.get("name"), empty="")
-    res = _resource_label(task.get("lane"), task.get("requested_gpus"), task.get("requested_cpus"))
-    elapsed = _row_elapsed(task, now=now)
-    phase = _sanitize(task.get("phase"))
-    note = _truncate_text(_sanitize(task.get("note"), empty=""), 60)[0]
-    if phase == "failed":
-        code = task.get("exit_code")
-        prefix = f"exit {code}" if code is not None else "failed"
-        reason = _truncate_text(_sanitize(task.get("reason") or task.get("note"), empty=""), 56)[0]
-        note = f"{prefix}: {reason}" if reason and reason != prefix else prefix
-    elif phase == "blocked" and task.get("depends_on_task_ids"):
-        note = f"waiting on {task['depends_on_task_ids'][0]}"
-    elif phase == "queued" and task.get("paused") is True:
-        note = "paused"
-    elif phase == "queued" and task.get("group_dispatch_paused") is True:
-        note = "group dispatch paused"
-    elif phase == "queued" and not note:
-        note = "waiting for capacity"
-    machine_label = _sanitize(task.get("claim_machine") or _placement_label(task.get("placement")), empty="")
-    group_label = f"[{_sanitize(task.get('group'))}]" if _present(task.get("group")) else ""
-    state_width = max(10, _display_width(phase)) + 2 if show_state else 0
-    extra_cols_width = (_display_width(machine_label) + 2 if machine_label else 0) + (
-        _display_width(group_label) + 2 if group_label else 0
-    )
-    metadata_width = state_width + _display_width(res) + extra_cols_width
-    if elapsed != _EM_DASH:
-        metadata_width = state_width + max(6, _display_width(res)) + _display_width(elapsed) + 2 + extra_cols_width
-    note_budget = min(25, _display_width(note) + 2) if note else 0
-    name_budget = width - _display_width(tid) - metadata_width - note_budget - 5
-    display_id = tid
-    if name and name != tid and not tid.endswith(name) and name_budget > 1:
-        display_id += f" ({_truncate_text(name, name_budget)[0]})"
-    cols: list[str] = []
-    if show_state:
-        cols.append(style_padded_state(phase, 10, color=color))
-    cols.append(f"{res:<6}")
-    if machine_label:
-        cols.append(machine_label)
-    if group_label:
-        cols.append(group_label)
-    cols.append(f"{elapsed:<7}" if elapsed != _EM_DASH else "       ")
-    metadata = "  ".join(cols).rstrip()
-    effective_id_width = max(_display_width(display_id), id_width)
-    padded_id = display_id + (" " * max(0, effective_id_width - _display_width(display_id)))
-    main_width = effective_id_width + metadata_width + 4
-    main = f"  {padded_id}  {metadata}"
-    if main_width > width:
-        main_unpadded_width = _display_width(display_id) + metadata_width + 4
-        if main_unpadded_width <= width:
-            main = f"  {display_id}  {metadata}"
-            main_width = main_unpadded_width
-        else:
-            main = f"  {display_id}\n    {metadata}"
-            main_width = 4 + metadata_width
-    if not note:
-        return main
-    available = width - main_width - 2
-    if phase == "blocked" and task.get("depends_on_task_ids") and available < _display_width(note):
-        return f"{main}\n    {_style_task_note(note, phase=phase, task=task, color=color)}"
-    if available < 10:
-        truncated = _truncate_text(note, width - 4)[0]
-        return f"{main}\n    {_style_task_note(truncated, phase=phase, task=task, color=color)}"
-    truncated = _truncate_text(note, available)[0]
-    return f"{main}  {_style_task_note(truncated, phase=phase, task=task, color=color)}"
-
-
-def _aligned_id_width(tasks: Sequence[Mapping[str, Any]], *, show_state: bool, width: int) -> int:
-    if len(tasks) <= 1:
-        return 0
-    max_width = 0
+) -> list[str]:
+    if not tasks:
+        return []
+    prepared: list[dict[str, Any]] = []
     for task in tasks:
         tid = _sanitize(task.get("task_id"))
         name = _sanitize(task.get("name"), empty="")
-        display_id = tid
-        if name and name != tid and not tid.endswith(name):
-            display_id = f"{tid} ({name})"
-        max_width = max(max_width, _display_width(display_id))
-    reserved = (12 if show_state else 0) + 28
-    cap = max(20, width - reserved)
-    return min(max_width, cap)
+        has_distinct_name = bool(name and name != tid and not tid.endswith(name))
+        phase = _sanitize(task.get("phase"))
+        res = _resource_label(task.get("lane"), task.get("requested_gpus"), task.get("requested_cpus"))
+        raw_elapsed = _row_elapsed(task, now=now)
+        elapsed = "" if raw_elapsed == _EM_DASH else raw_elapsed
+        machine_label = _sanitize(task.get("claim_machine") or _placement_label(task.get("placement")), empty="")
+        group_raw = _sanitize(task.get("group"), empty="") if _present(task.get("group")) else ""
+        group_label = _cap_group_label(group_raw, width=width)
+        note = _extract_task_note(task, phase=phase)
+        parsed_kind = (
+            ("plain" if phase in {"failed", "blocked", "queued"} else _parse_progress_note(note)[0]) if note else "none"
+        )
+        prepared.append(
+            {
+                "task": task,
+                "tid": tid,
+                "name": name,
+                "has_distinct_name": has_distinct_name,
+                "phase": phase,
+                "res": res,
+                "elapsed": elapsed,
+                "machine": machine_label,
+                "group": group_label,
+                "note": note,
+                "parsed_kind": parsed_kind,
+            }
+        )
+
+    res_w = max(5, max(_display_width(r["res"]) for r in prepared))
+    machine_w = max((_display_width(r["machine"]) for r in prepared), default=0)
+    group_w = max((_display_width(r["group"]) for r in prepared), default=0)
+    elapsed_w = max((_display_width(r["elapsed"]) for r in prepared), default=0)
+    state_w = max((_display_width(r["phase"]) for r in prepared), default=0) if show_state else 0
+
+    col_widths = [w for w in (res_w, machine_w, group_w, elapsed_w) if w > 0]
+    meta_w = sum(col_widths) + 2 * (len(col_widths) - 1)
+    max_tid_w = max(_display_width(r["tid"]) for r in prepared)
+    prefix_w = max_tid_w + (2 + state_w if show_state else 0)
+    max_line1_id_w = (width - 1) - 4 - meta_w
+    name_budget = max_line1_id_w - prefix_w - 2
+    meta_on_line2 = name_budget < 16
+
+    if meta_on_line2:
+        rendered_rows: list[str] = []
+        for r in prepared:
+            row_prefix_w = _display_width(r["tid"]) + (2 + state_w if show_state else 0)
+            id_parts = [style_bold(r["tid"], color=color)]
+            if show_state:
+                id_parts.append(style_padded_state(r["phase"], state_w, color=color))
+            if r["has_distinct_name"]:
+                line1_name_budget = max(1, (width - 1) - 2 - row_prefix_w - 2)
+                trunc_name, _ = _truncate_text(r["name"], line1_name_budget)
+                id_parts.append(trunc_name)
+            row_lines = ["  " + "  ".join(id_parts)]
+            meta_str = _render_metadata_block(
+                res=r["res"],
+                res_w=res_w,
+                machine=r["machine"],
+                machine_w=machine_w,
+                group=r["group"],
+                group_w=group_w,
+                elapsed=r["elapsed"],
+                elapsed_w=elapsed_w,
+                color=color,
+                pad_trailing_elapsed=False,
+            )
+            row_lines.append(f"    {meta_str}")
+            if r["note"]:
+                row_lines.append(
+                    _format_note_line2(
+                        r["note"],
+                        phase=r["phase"],
+                        task=r["task"],
+                        color=color,
+                        ascii_mode=ascii_mode,
+                        width=width,
+                    )
+                )
+            rendered_rows.append("\n".join(row_lines))
+        return rendered_rows
+
+    for r in prepared:
+        row_prefix_w = _display_width(r["tid"]) + (2 + state_w if show_state else 0)
+        if r["has_distinct_name"]:
+            row_name_budget = max(1, max_line1_id_w - row_prefix_w - 2)
+            trunc_name, name_truncated = _truncate_text(r["name"], row_name_budget)
+            r["trunc_name"] = trunc_name
+            r["name_truncated"] = name_truncated
+            r["actual_id_w"] = row_prefix_w + 2 + _display_width(trunc_name)
+        else:
+            r["trunc_name"] = ""
+            r["name_truncated"] = False
+            r["actual_id_w"] = row_prefix_w
+
+    id_col_width = max(r["actual_id_w"] for r in prepared)
+    can_one_line = all(
+        r["parsed_kind"] in {"none", "plain"}
+        and not r["name_truncated"]
+        and (not r["note"] or 2 + id_col_width + 2 + meta_w + 2 + _display_width(r["note"]) <= width - 1)
+        for r in prepared
+    )
+
+    rendered_rows = []
+    for r in prepared:
+        id_parts = [style_bold(r["tid"], color=color)]
+        if show_state:
+            id_parts.append(style_padded_state(r["phase"], state_w, color=color))
+        if r["trunc_name"]:
+            id_parts.append(r["trunc_name"])
+        id_str = "  ".join(id_parts)
+        pad_spaces = " " * max(0, id_col_width - r["actual_id_w"])
+        padded_id = f"{id_str}{pad_spaces}"
+        has_inline_note = bool(can_one_line and r["note"])
+        meta_str = _render_metadata_block(
+            res=r["res"],
+            res_w=res_w,
+            machine=r["machine"],
+            machine_w=machine_w,
+            group=r["group"],
+            group_w=group_w,
+            elapsed=r["elapsed"],
+            elapsed_w=elapsed_w,
+            color=color,
+            pad_trailing_elapsed=has_inline_note,
+        )
+        line1 = f"  {padded_id}  {meta_str}"
+        if has_inline_note:
+            styled_note = _style_plain_note(r["note"], phase=r["phase"], task=r["task"], color=color)
+            rendered_rows.append(f"{line1}  {styled_note}")
+        elif r["note"]:
+            line2 = _format_note_line2(
+                r["note"],
+                phase=r["phase"],
+                task=r["task"],
+                color=color,
+                ascii_mode=ascii_mode,
+                width=width,
+            )
+            rendered_rows.append(f"{line1}\n{line2}")
+        else:
+            rendered_rows.append(line1)
+    return rendered_rows
 
 
 def _settled_counts_summary(counts: Mapping[str, Any], *, include_failed: bool = True) -> str:
@@ -331,13 +576,18 @@ def _render_project_summary(
     presentation: Mapping[str, object],
 ) -> str:
     width = int(presentation.get("terminal_width") or 120)
+    ascii_mode = is_ascii_mode(presentation)
     proj_root = _sanitize(proj.get("project_root"))
     project_header = str(presentation.get("project_line") or f"Project: {proj_root}")
-    blocks: list[str] = [_style_project_header(project_header, color=color)]
+    blocks: list[str] = [_style_project_header(project_header, color=color, width=width)]
 
     bound_name = proj.get("bound_machine_name")
     if show_machine_header:
-        blocks.append("\n".join(_machine_header_lines(machine, color=color, bound_name=bound_name, width=width)))
+        blocks.append(
+            "\n".join(
+                _machine_header_lines(machine, color=color, bound_name=bound_name, width=width, ascii_mode=ascii_mode)
+            )
+        )
     elif bound_name:
         blocks.append(f"{style_bold('Machine:', color=color)} {style_bold(_sanitize(bound_name), color=color)}")
     if _present(proj.get("group_filter")):
@@ -472,10 +722,19 @@ def _render_project_summary(
             else:
                 count = counts.get(phase, len(items))
                 heading_text = f"{heading} ({count})"
+            if not ascii_mode:
+                heading_text = f"{_SECTION_GLYPHS.get(phase, '')}{heading_text}"
             sec_lines = [style_bold_state(heading_text, phase, color=color)]
-            id_width = _aligned_id_width(items, show_state=False, width=width)
-            for item in items:
-                sec_lines.append(_format_task_row(item, now=obs_now, color=color, width=width, id_width=id_width))
+            rendered_rows = _render_task_section(
+                items,
+                now=obs_now,
+                color=color,
+                ascii_mode=ascii_mode,
+                show_state=False,
+                width=width,
+            )
+            for item, row_text in zip(items, rendered_rows, strict=True):
+                sec_lines.append(row_text)
                 if item is first_failed and not details:
                     tid = str(item.get("task_id") or "")
                     sec_lines.extend(_failed_task_hints(tid, proj["project_root"], presentation, color=color))
@@ -505,11 +764,16 @@ def _render_project_summary(
         )
         show_idle_failed_hints = first_recent_failed is not None
         recent_lines = [style_bold(f"No active tasks. Recent completed ({len(tasks)}):", color=color)]
-        id_width = _aligned_id_width(tasks, show_state=True, width=width)
-        for item in tasks:
-            recent_lines.append(
-                _format_task_row(item, now=obs_now, color=color, show_state=True, width=width, id_width=id_width)
-            )
+        rendered_rows = _render_task_section(
+            tasks,
+            now=obs_now,
+            color=color,
+            ascii_mode=ascii_mode,
+            show_state=True,
+            width=width,
+        )
+        for item, row_text in zip(tasks, rendered_rows, strict=True):
+            recent_lines.append(row_text)
             if item is first_recent_failed and not details:
                 recent_lines.extend(
                     _failed_task_hints(str(item["task_id"]), proj["project_root"], presentation, color=color)
@@ -522,7 +786,7 @@ def _render_project_summary(
             blocks.append(style_dim(f"Next: {history_cmd}", color=color))
 
     if proj.get("continuation_command"):
-        blocks.append(style_key_value_line(format_continuation(proj["continuation_command"]), color=color))
+        blocks.append(style_continuation(format_continuation(proj["continuation_command"], width=width), color=color))
     if details:
         blocks.append(
             style_lines(
@@ -559,9 +823,10 @@ def _validate_history(result: Any) -> None:
 def _render_history(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
     color = bool(presentation.get("color", False))
     width = int(presentation.get("terminal_width") or 120)
+    ascii_mode = is_ascii_mode(presentation)
     proj_root = presentation.get("project_root")
     project_header = str(presentation.get("project_line") or f"Project: {_sanitize(proj_root)}")
-    lines = [_style_project_header(project_header, color=color)]
+    lines = [_style_project_header(project_header, color=color, width=width)]
     items = list(result.get("items") or ())
     if not items:
         if presentation.get("continuation_command"):
@@ -577,10 +842,17 @@ def _render_history(result: Mapping[str, Any], presentation: Mapping[str, object
         )
         return "\n".join(lines)
     obs_now = datetime.now(timezone.utc)
-    body = [style_bold("Recent completed tasks (newest first):", color=color)]
-    id_width = _aligned_id_width(items, show_state=True, width=width)
-    for item in items:
-        body.append(_format_task_row(item, now=obs_now, color=color, show_state=True, width=width, id_width=id_width))
+    body = [
+        style_bold("Recent completed tasks (newest first):", color=color),
+        *_render_task_section(
+            items,
+            now=obs_now,
+            color=color,
+            ascii_mode=ascii_mode,
+            show_state=True,
+            width=width,
+        ),
+    ]
     blocks = ["\n".join(lines), "\n".join(body)]
     if presentation.get("continuation_command"):
         blocks.append(style_dim(f"More: {presentation['continuation_command']}", color=color))
@@ -608,11 +880,12 @@ def _render_summary(result: Mapping[str, Any], presentation: Mapping[str, object
     color = bool(presentation.get("color", False))
     details = bool(presentation.get("details", False))
     width = int(presentation.get("terminal_width") or 120)
+    ascii_mode = is_ascii_mode(presentation)
     machine = result["machine"]
     projects = list(result["projects"])
     if not projects:
         blocks = [
-            "\n".join(_machine_header_lines(machine, color=color, width=width)),
+            "\n".join(_machine_header_lines(machine, color=color, width=width, ascii_mode=ascii_mode)),
             "\n".join(
                 (
                     "No registered Projects found.",
@@ -635,7 +908,9 @@ def _render_summary(result: Mapping[str, Any], presentation: Mapping[str, object
         for idx, proj in enumerate(projects)
     ]
     if result.get("next_cursor") and presentation.get("continuation_command"):
-        rendered.append(style_key_value_line(format_continuation(presentation["continuation_command"]), color=color))
+        rendered.append(
+            style_continuation(format_continuation(presentation["continuation_command"], width=width), color=color)
+        )
     return "\n\n".join(rendered)
 
 

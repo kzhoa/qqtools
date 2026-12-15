@@ -330,11 +330,13 @@ def test_ps_machine_header_indents_one_gpu_per_line_and_highlights_notices() -> 
     ]
     assert "\n\nLocal binding is draining.\n\nObservation partial (index degraded; task counts unavailable)." in plain
 
-    colored = render(CliOutput(OutputKind.SUMMARY, payload, {"color": True, "terminal_width": 120}), "human")
+    colored = render(
+        CliOutput(OutputKind.SUMMARY, payload, {"color": True, "ascii": False, "terminal_width": 120}), "human"
+    )
     assert "\x1b[1mProject:\x1b[0m /shared/lieformer" in colored
     assert "\x1b[1mMachine:\x1b[0m \x1b[1mg2\x1b[0m (agent \x1b[36mrunning\x1b[0m)" in colored
-    assert "\x1b[36mbusy\x1b[0m  lf-run-5p4afpq942" in colored
-    assert "GPU 3  \x1b[32mfree\x1b[0m" in colored
+    assert "\x1b[36m● busy\x1b[0m  lf-run-5p4afpq942" in colored
+    assert "GPU 3  \x1b[32m○ free\x1b[0m" in colored
     assert "\x1b[33mLocal binding is draining.\x1b[0m" in colored
     assert "\x1b[33mObservation partial\x1b[0m (index \x1b[31mdegraded\x1b[0m; task counts unavailable)." in colored
 
@@ -389,9 +391,11 @@ def test_ps_aligns_task_columns_and_styles_section_headings_and_why_state() -> N
     assert "    Next: qexp why t-fail" in plain
     assert "    To retry: qexp retry t-fail" in plain
 
-    colored = render(CliOutput(OutputKind.SUMMARY, payload, {"color": True, "terminal_width": 120}), "human")
-    assert "\x1b[1m\x1b[36mRunning (2)\x1b[0m" in colored
-    assert "\x1b[1m\x1b[31mFailed (1)\x1b[0m" in colored
+    colored = render(
+        CliOutput(OutputKind.SUMMARY, payload, {"color": True, "ascii": False, "terminal_width": 120}), "human"
+    )
+    assert "\x1b[1m\x1b[36m● Running (2)\x1b[0m" in colored
+    assert "\x1b[1m\x1b[31m✕ Failed (1)\x1b[0m" in colored
     assert "\x1b[31mexit 1: OOM\x1b[0m" in colored
 
     why_payload = {

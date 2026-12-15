@@ -506,7 +506,13 @@ def _finalize_outcome(
                     presentation["implicit_directory"] = implicit_project_directory()
             if hasattr(args, "details"):
                 presentation["details"] = args.details
-            if output.kind in {OutputKind.SUMMARY, OutputKind.HISTORY}:
+            if output.kind in {
+                OutputKind.SUMMARY,
+                OutputKind.HISTORY,
+                OutputKind.GROUP_LIST,
+                OutputKind.SUBMISSION,
+                OutputKind.QUEUE,
+            }:
                 presentation["terminal_width"] = shutil.get_terminal_size(fallback=(120, 24)).columns
             elif output.kind in {OutputKind.TASK_LIST, OutputKind.TASK_PAGE} and sys.stdout.isatty():
                 presentation["terminal_width"] = shutil.get_terminal_size().columns
@@ -731,11 +737,15 @@ def _resolve_cfg(
 
 def _defer_project_presentation(args: argparse.Namespace) -> bool:
     """Return whether successful output must carry Project identity itself."""
-    return (
-        args.command_spec.handler in {"status", "porcelain_ps", "porcelain_queue", "porcelain_history"}
-        and not getattr(args, "all", False)
-        and getattr(args, "format", "human") == "human"
-    )
+    handler = args.command_spec.handler
+    is_deferred_handler = handler in {
+        "status",
+        "porcelain_ps",
+        "porcelain_queue",
+        "porcelain_history",
+        "machine_list",
+    } or (handler == "porcelain_run" and bool(getattr(args, "dry_run", False)))
+    return is_deferred_handler and not getattr(args, "all", False) and getattr(args, "format", "human") == "human"
 
 
 def _present_selection(
@@ -1000,8 +1010,19 @@ def dispatch_command(args: argparse.Namespace, raw_argv: list[str]) -> int:
                     )
                 except (sub_input_err, sub_op_err, SubmissionTargetInvalid, TaskEnvError) as exc:
                     raise sub_cmd_err(exc) from exc
+            is_implicit = selection.source not in {"explicit", "cli"}
+            if project_presentation is not None and presentation_deferred and is_implicit:
+                args._deferred_project_line = project_presentation.line
+            on_finite_presented = (
+                project_presentation.mark_presented
+                if project_presentation is not None and presentation_deferred
+                else None
+            )
             with notif_runtime(execution_context.machine_runtime.root):
-                return _finalize_outcome(args, _lazy("dispatch_porcelain_project")(args, cfg, execution_context))
+                outcome = _lazy("dispatch_porcelain_project")(args, cfg, execution_context)
+                if on_finite_presented is not None:
+                    return _finalize_outcome(args, outcome, on_presented=on_finite_presented)
+                return _finalize_outcome(args, outcome)
         is_watch = handler == "porcelain_show" and args.watch
         is_implicit = selection.source not in {"explicit", "cli"}
         project_line = (

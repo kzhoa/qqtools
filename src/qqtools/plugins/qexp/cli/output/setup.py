@@ -26,7 +26,7 @@ from .primitives import (
     format_runtime_action,
     name_mismatch_repair_lines,
 )
-from .style import GREEN, style_bold, style_dim, style_state, style_text, style_warning
+from .style import GREEN, style_bold, style_dim, style_lines, style_state, style_text, style_warning
 
 _RECOVERY_SUMMARIES = {
     "preview": "Review the retired binding before authorizing a replacement.",
@@ -59,6 +59,7 @@ def _normalize_project_root_for_compare(value: object) -> str | None:
 
 
 def _render_machine_init(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    color = bool(presentation.get("color", False))
     root = str(result["machine_runtime_root"])
     name = encode_display_text(str(result["agent_name"]))
     mode = result["agent_mode"].replace("_", " ")
@@ -77,7 +78,7 @@ def _render_machine_init(result: Mapping[str, Any], presentation: Mapping[str, o
             lines.append(f"  Unresolved obligation: {encode_display_text(obligation)}")
         if details:
             lines.append(f"MachineRuntime root: {encode_display_text(root)}")
-        return "\n".join(lines)
+        return style_lines("\n".join(lines), color=color)
     lines = [
         f"Initialized machine {name} (agent mode: {mode}).",
         "No project is registered yet and the agent is not running.",
@@ -99,10 +100,11 @@ def _render_machine_init(result: Mapping[str, Any], presentation: Mapping[str, o
                 f"Next: {reg_cmd}",
             )
         )
-    return "\n".join(lines)
+    return style_lines("\n".join(lines), color=color)
 
 
 def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+    color = bool(_presentation.get("color", False))
     action = str(result.get("action") or "project operation")
     details = bool(_presentation.get("details", False))
     if action == "project_drain":
@@ -166,26 +168,30 @@ def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[
     ):
         if action == "project_initialized":
             reg_cmd = format_action(("project", "register", proj_path), _presentation)
-            return f"Initialized project at {proj_dir}.\nNext: {reg_cmd}"
+            return style_lines(f"Initialized project at {proj_dir}.\nNext: {reg_cmd}", color=color)
         if action == "project_already_initialized":
             reg_cmd = format_action(("project", "register", proj_path), _presentation)
-            return f"Project at {proj_dir} is already initialized.\nNext: {reg_cmd}"
+            return style_lines(f"Project at {proj_dir} is already initialized.\nNext: {reg_cmd}", color=color)
         if action == "project_enabled":
             on_mach = f" on {machine}" if machine else ""
             ps_cmd = format_action(("ps", "-p", proj_path), _presentation)
-            return f"Enabled {proj_dir}{on_mach}.\nNext: {ps_cmd}"
+            return style_lines(f"Enabled {proj_dir}{on_mach}.\nNext: {ps_cmd}", color=color)
         if action == "project_disabled":
             on_mach = f" on {machine}" if machine else ""
             en_cmd = format_action(("project", "enable", proj_path), _presentation)
             list_cmd = format_action(("project", "list"), _presentation)
-            return (
+            return style_lines(
                 f"Disabled {proj_dir}{on_mach}. New tasks will not be scheduled here until re-enabled.\n"
-                f"Next: {en_cmd}\nNext: {list_cmd}"
+                f"Next: {en_cmd}\nNext: {list_cmd}",
+                color=color,
             )
         if action == "project_removed":
             on_mach = f" from {machine}" if machine else ""
             list_cmd = format_action(("project", "list"), _presentation)
-            return f"Removed {proj_dir}{on_mach} (shared project files were kept).\nNext: {list_cmd}"
+            return style_lines(
+                f"Removed {proj_dir}{on_mach} (shared project files were kept).\nNext: {list_cmd}",
+                color=color,
+            )
 
     lines = [
         _operation(
@@ -223,7 +229,7 @@ def _render_project_operation(result: Mapping[str, Any], _presentation: Mapping[
         lines.append("This binding requires explicit confirmation through Project recovery.")
         lines.append(_details((("Recovery operation", result.get("operation_id")), ("Phase", result.get("phase")))))
         lines.extend(_project_recovery_next_actions(result))
-    return "\n".join(lines)
+    return style_lines("\n".join(lines), color=color)
 
 
 def _project_recovery_next_actions(result: Mapping[str, Any]) -> list[str]:
@@ -259,6 +265,7 @@ def _render_project_recovery(result: Mapping[str, Any]) -> str:
 
 
 def _render_project_register(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+    color = bool(_presentation.get("color", False))
     projects = result.get("projects", ())
     successful = [project for project in projects if project.get("status") in {"registered", "disabled"}]
     failed = [project for project in projects if project not in successful]
@@ -270,7 +277,12 @@ def _render_project_register(result: Mapping[str, Any], _presentation: Mapping[s
         state_word = "disabled" if item.get("status") == "disabled" else "enabled"
         ps_cmd = format_action(("ps", "-p", proj_path), _presentation)
         use_cmd = format_action(("use", proj_path), _presentation)
-        return f"Registered {proj_dir} on {machine} ({state_word}).\nNext: {ps_cmd}\nNext: {use_cmd}"
+        return (
+            f"Registered on {style_bold(machine, color=color)} ({style_state(state_word, color=color)}):\n"
+            f"  {proj_dir}\n"
+            f"{style_dim(f'Next: {ps_cmd}', color=color)}\n"
+            f"{style_dim(f'Next: {use_cmd}', color=color)}"
+        )
     summary = f"Project enrollment finished with {len(successful)} registered and {len(failed)} failed."
     if not projects:
         return summary
@@ -298,7 +310,7 @@ def _render_project_register(result: Mapping[str, Any], _presentation: Mapping[s
     elif len(projects) == 1 and projects[0].get("status") == "registered":
         command = format_action(("ps", "--project", str(projects[0]["shared_root"])), _presentation)
         lines.append(f"Next: {command}")
-    return "\n".join(lines)
+    return style_lines("\n".join(lines), color=color)
 
 
 def _registration_state(state: Any) -> Any:
@@ -322,10 +334,14 @@ def _append_name_mismatch(lines: list[str], project: Mapping[str, Any]) -> None:
 
 
 def _render_project_list(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+    color = bool(_presentation.get("color", False))
     projects = result.get("projects", ())
     if not projects:
         command = format_action(("project", "register", "."), _presentation)
-        return f"No enrolled Projects.\nTo enroll an existing project from its directory:\nNext: {command}"
+        return style_lines(
+            f"No enrolled Projects.\nTo enroll an existing project from its directory:\nNext: {command}",
+            color=color,
+        )
     if _presentation.get("details"):
         rows = [
             (

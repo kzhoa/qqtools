@@ -14,8 +14,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 
 def _failed_exit_pattern(task_id: str, exit_code: int) -> str:
-    """Match a failed task row by its exit code, not transient '(read failed)' notes."""
-    return rf"{re.escape(task_id)}[^\n]*\bexit {exit_code}\b"
+    """Match a failed task row (or its indented detail line) by exit code, not transient '(read failed)' notes."""
+    return rf"{re.escape(task_id)}[^\n]*(?:\n    [^\n]*)?\bexit {exit_code}\b"
 
 
 def _observe(journey, command, pattern):

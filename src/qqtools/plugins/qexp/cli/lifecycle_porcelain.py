@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import shlex
 import socket
+import sys
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -40,6 +41,8 @@ from .bootstrap import _has_legacy_project_markers
 from .command_format import lifecycle_command
 from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no, is_interactive_session
+from .output.primitives import is_ascii_mode
+from .output.style import format_path_prompt_block, should_use_color
 from .project_presentation import encode_display_text
 
 _OBSERVATION_ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, RecursionError)
@@ -593,7 +596,19 @@ def dispatch_up(args: argparse.Namespace, *, invocation_cwd: Path) -> CommandOut
         steps = "\n".join(f"  {encode_display_text(step)}" for step in plan.steps)
         default_yes = plan.foreign_generation is None
         choice = "[Y/n]" if default_yes else "[y/N]"
-        if not ask_yes_no(f"Bring Project {project} up?\n{steps}\nProceed {choice} ", default_yes=default_yes):
+        color = should_use_color(stream=sys.stderr, output_format="human")
+        ascii_mode = is_ascii_mode({"color": color} if color else {}, stream=sys.stderr)
+        prompt_block = format_path_prompt_block(
+            "Bring Project up?",
+            [(None, project)],
+            f"Proceed {choice} ",
+            color=color,
+            ascii_mode=ascii_mode,
+        )
+        if steps:
+            heading_line, _, rest = prompt_block.partition("\n")
+            prompt_block = f"{heading_line}\n{steps}\n{rest}"
+        if not ask_yes_no(prompt_block, default_yes=default_yes):
             raise CliUsageError("Project activation cancelled.")
         adopt = plan.foreign_generation is not None
     result = apply_up_plan(plan, adopt_existing=adopt)

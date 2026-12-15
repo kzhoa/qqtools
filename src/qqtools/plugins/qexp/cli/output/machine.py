@@ -27,7 +27,15 @@ from .primitives import (
     format_shell_command,
 )
 from .readiness import project_readiness_fields
-from .style import style_bold, style_dim, style_lines, style_padded_state, style_state, style_warning
+from .style import (
+    format_project_header,
+    style_bold,
+    style_dim,
+    style_lines,
+    style_padded_state,
+    style_state,
+    style_warning,
+)
 
 _STATUS_FINDING_SAMPLE_LIMIT = 16
 _STATUS_WARNING_LIMIT = 16
@@ -121,12 +129,18 @@ def _render_machines(result: Any, presentation: Mapping[str, object]) -> str:
         listing = _table(headers, rows, card_width=80, **table_options)
     else:
         listing = _table(headers, rows, **table_options)
+    width = int(presentation.get("terminal_width") or 120)
     project = presentation.get("project_path")
-    lines = (
-        [f"{style_bold('Project:', color=color)} {encode_display_text(project)}", ""]
-        if isinstance(project, str)
-        else []
-    )
+    project_line = presentation.get("project_line")
+    if isinstance(project_line, str) and project_line:
+        lines = [format_project_header(project_line, width=width, color=color, wrap=color), ""]
+    elif isinstance(project, str):
+        lines = [
+            format_project_header(f"Project: {encode_display_text(project)}", width=width, color=color, wrap=color),
+            "",
+        ]
+    else:
+        lines = []
     lines.append(listing)
     if attention:
         name, state = attention[0]
@@ -317,6 +331,7 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
     primary = result.get("primary_action")
     primary_command = primary["command"] if primary is not None else None
 
+    width = int(presentation.get("terminal_width") or 120)
     project_line = presentation.get("project_line")
     implicit = presentation.get("implicit_project") is True and isinstance(project_line, str)
     if implicit:
@@ -330,7 +345,10 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
         "unregistered": "not registered",
         "unavailable": "unknown (check the local registry and inventory)",
     }.get(participation_state, participation_state)
-    lines = [project_header, f"Local enrollment: {enrollment}"]
+    lines = [
+        format_project_header(project_header, width=width, color=color, wrap=color),
+        f"Local enrollment: {enrollment}",
+    ]
     binding_impact = None
     binding = participation.get("binding") if isinstance(participation, Mapping) else None
     if participation_state == "registered" and isinstance(participation, Mapping) and "binding" in participation:
@@ -649,6 +667,7 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
 
 
 def _render_machine_show(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+    color = bool(_presentation.get("color", False))
     declaration = result.get("declaration")
     agent = result.get("agent")
     gpu = result.get("gpu")
@@ -673,18 +692,21 @@ def _render_machine_show(result: Mapping[str, Any], _presentation: Mapping[str, 
             *((key.replace("_", " ").capitalize(), value.get(key)) for key in keys),
         )
 
-    return _details(
-        (
-            ("Machine", result.get("machine_name")),
-            ("Project", result.get("project")),
-            ("Complete", result.get("complete")),
+    return style_lines(
+        _details(
+            (
+                ("Machine", result.get("machine_name")),
+                ("Project", result.get("project")),
+                ("Complete", result.get("complete")),
+            ),
+            section("Declaration", declaration, ("machine_name", "agent_mode", "runtime_id"), "declared"),
+            intake,
+            section("Agent", agent, ("observed_state", "heartbeat_at", "heartbeat_interval_seconds"), "observed"),
+            section("GPU", gpu, ("visible_gpu_ids", "reserved_gpu_ids", "free_gpu_ids"), "observed"),
+            section("Summary", summary, ("agent_state", "task_count", "machine_reservations"), "observed"),
+            (("Warnings", result.get("warnings")),),
         ),
-        section("Declaration", declaration, ("machine_name", "agent_mode", "runtime_id"), "declared"),
-        intake,
-        section("Agent", agent, ("observed_state", "heartbeat_at", "heartbeat_interval_seconds"), "observed"),
-        section("GPU", gpu, ("visible_gpu_ids", "reserved_gpu_ids", "free_gpu_ids"), "observed"),
-        section("Summary", summary, ("agent_state", "task_count", "machine_reservations"), "observed"),
-        (("Warnings", result.get("warnings")),),
+        color=color,
     )
 
 

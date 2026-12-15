@@ -21,7 +21,7 @@ from .primitives import (
     task_action,
 )
 from .readiness import task_confirmation_fields, task_readiness_fields
-from .style import GREEN, style_bold, style_dim, style_text, style_warning
+from .style import GREEN, style_bold, style_dim, style_lines, style_text, style_warning
 
 
 def _format_preview_placement(task: Mapping[str, Any]) -> str:
@@ -52,14 +52,15 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
     if outcome == "preview":
         preview = result.get("preview") or {}
         tasks = preview.get("tasks", ()) if isinstance(preview, Mapping) else ()
-        proj_display = encode_display_text(str(project_path)) if project_path else None
+        project_line = presentation.get("project_line")
+        if isinstance(project_line, str) and project_line:
+            proj_display = encode_display_text(project_line.removeprefix("Project: "))
+        else:
+            proj_display = encode_display_text(str(project_path)) if project_path else None
         unit = "task" if len(tasks) == 1 else "tasks"
-        header = (
-            f"Dry run — {len(tasks)} {unit} would be submitted to {proj_display} (nothing written):"
-            if proj_display
-            else f"Dry run — {len(tasks)} {unit} would be submitted (nothing written):"
-        )
-        lines = [style_bold(header, color=color)]
+        lines = [style_bold(f"Dry run — {len(tasks)} {unit} would be submitted (nothing written):", color=color)]
+        if proj_display:
+            lines.append(f"  {style_dim('Project:', color=color)} {proj_display}")
         group_action = preview.get("group_action") if isinstance(preview, Mapping) else None
         if group_action and group_action != "none":
             lines.append(f"  group action: {group_action}")
@@ -110,7 +111,7 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             lines.append(
                 encode_display_text(f"Note: Group '{group_name}' is paused (task will stay queued until resumed).")
             )
-        return "\n".join(lines)
+        return style_lines("\n".join(lines), color=color)
     if outcome == "committed":
         task_ids = list(result.get("task_ids", ()))
         activation = result.get("activation")
@@ -207,7 +208,7 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                         color=color,
                     )
                 )
-            return "\n".join(lines)
+            return style_lines("\n".join(lines), color=color)
         heading = f"Submitted {len(task_ids)} Task{'s' if len(task_ids) != 1 else ''}."
         if mode == "command" and len(task_ids) == 1 and not error and activation_outcome != "failed":
             heading = f"Submitted Task {task_ids[0]}."
@@ -330,7 +331,7 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                     f"Read-only preview: {recovery['next_action']}",
                 )
             )
-        return "\n".join(lines)
+        return style_lines("\n".join(lines), color=color)
     error = result.get("error") or {}
     message = error.get("message") if isinstance(error, Mapping) else None
     return f"Submission {outcome}: {_value(message)}"

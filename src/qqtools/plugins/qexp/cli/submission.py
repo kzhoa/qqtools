@@ -562,6 +562,9 @@ def dispatch_submission(
             )
 
     presentation["manifest_keys"] = [item.get("key") for item in request.normalized_specs]
+    deferred_project_line = getattr(args, "_deferred_project_line", None)
+    if isinstance(deferred_project_line, str) and deferred_project_line:
+        presentation["project_line"] = deferred_project_line
     cloned_from = getattr(args, "_clone_source_task_id", None)
     if isinstance(cloned_from, str) and cloned_from:
         presentation["cloned_from"] = cloned_from

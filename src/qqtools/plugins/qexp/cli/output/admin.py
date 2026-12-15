@@ -26,6 +26,7 @@ from .primitives import (
     format_action,
     format_runtime_action,
 )
+from .style import style_lines
 
 
 def _render_named_operation(result: Mapping[str, Any], default_action: str) -> str:
@@ -391,6 +392,7 @@ def _admin_work_options(presentation: Mapping[str, object]) -> tuple[str, ...]:
 
 
 def _render_doctor(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    color = bool(presentation.get("color", False))
     project = presentation.get("project_path")
     if project is None and (command := result.get("repair_command") or result.get("next_action")):
         argv = shlex.split(command)
@@ -420,7 +422,7 @@ def _render_doctor(result: Mapping[str, Any], presentation: Mapping[str, object]
             next_action = ("project", "status", "-p", project) if locator else ()
         if locator and next_action:
             lines.append(f"Next: {format_runtime_action(next_action, presentation)}")
-        return "\n".join(lines)
+        return style_lines("\n".join(lines), color=color)
     if "healthy" not in result and "complete" not in result:
         return _render_named_operation(result, "doctor")
 
@@ -463,10 +465,11 @@ def _render_doctor(result: Mapping[str, Any], presentation: Mapping[str, object]
     if not result.get("healthy") and locator:
         check = ("admin", "check", *locator, *work, *strict, "--json")
         lines.extend(f"Next: {format_runtime_action(action, presentation)}" for action in (repair, check))
-    return "\n".join(lines)
+    return style_lines("\n".join(lines), color=color)
 
 
 def _render_clean(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    color = bool(presentation.get("color", False))
     candidates = result["candidates"]
     skipped = result["skipped"]
     blockers = set(result.get("blocked_task_ids", ())) | set(skipped)
@@ -518,7 +521,7 @@ def _render_clean(result: Mapping[str, Any], presentation: Mapping[str, object])
         options = presentation.get("clean_options", ())
         apply = ("admin", "clean", "--project", project, *options, *_admin_work_options(presentation))
         lines.append(f"Next: {format_runtime_action(apply, presentation)}")
-    return "\n".join(lines)
+    return style_lines("\n".join(lines), color=color)
 
 
 def _render_operation(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:

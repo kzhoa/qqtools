@@ -18,7 +18,7 @@ from .primitives import (
     format_continuation,
 )
 from .readiness import task_readiness_fields
-from .style import state_ansi, style_dim, style_key_value_line, style_padded_state, style_text
+from .style import state_ansi, style_continuation, style_dim, style_key_value_line, style_padded_state, style_text
 
 try:
     from ...progress_selection import selected_progress_observation as _select_progress_observation
@@ -664,7 +664,8 @@ def render_task_page(page: Mapping[str, object], presentation: Mapping[str, obje
         lines.append("End of results.")
     command = presentation.get("continuation_command")
     if command is not None:
-        lines.append(style_key_value_line(format_continuation(command), color=color))
+        width = int(presentation.get("terminal_width") or 120)
+        lines.append(style_continuation(format_continuation(command, width=width), color=color))
     return "\n".join(lines)
 
 

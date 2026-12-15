@@ -32,10 +32,20 @@ from .primitives import (
     _value,
     format_continuation,
     format_next,
+    is_ascii_mode,
     task_action,
 )
 from .readiness import candidate_readiness_fields, task_confirmation_fields, task_readiness_fields
-from .style import style_dim, style_key_value_line, style_lines, style_padded_state
+from .style import (
+    CYAN,
+    format_progress_bar,
+    style_continuation,
+    style_dim,
+    style_key_value_line,
+    style_lines,
+    style_padded_state,
+    style_text,
+)
 from .task_list import _prelaunch_summary
 from .task_list import render_task_list as _render_selected_task_list
 from .task_list import render_task_page as _render_selected_task_page
@@ -179,6 +189,7 @@ def _render_task_page(result: Mapping[str, Any], presentation: Mapping[str, obje
     if isinstance(presentation.get("fields"), tuple):
         return _render_selected_task_page(result, presentation)
     color = bool(presentation.get("color", False))
+    width = int(presentation.get("terminal_width") or 120)
     if not result["items"] and result.get("next_cursor") is not None:
         rendered = "No matches in this page; more candidates remain."
     else:
@@ -191,7 +202,7 @@ def _render_task_page(result: Mapping[str, Any], presentation: Mapping[str, obje
         lines.append("End of results.")
     command = presentation.get("continuation_command")
     if command is not None:
-        lines.append(style_key_value_line(format_continuation(command), color=color))
+        lines.append(style_continuation(format_continuation(command, width=width), color=color))
     return "\n".join(lines)
 
 
@@ -306,6 +317,73 @@ def _progress_diagnostics(result: Mapping[str, Any]) -> tuple[tuple[str, object]
     return tuple(fields)
 
 
+def _format_structured_bar_field(
+    counter: Mapping[str, Any] | None,
+    *,
+    is_scoped: bool,
+    stage: str | None = None,
+    label: str | None = None,
+    color: bool,
+    ascii_mode: bool,
+) -> str | None:
+    if not isinstance(counter, Mapping):
+        return None
+    current = counter.get("current")
+    total = counter.get("total")
+    if (
+        not isinstance(current, (int, float))
+        or isinstance(current, bool)
+        or not isinstance(total, (int, float))
+        or isinstance(total, bool)
+        or current < 0
+        or total <= 0
+    ):
+        return None
+    percent = 100.0 * float(current) / float(total)
+    if is_scoped and type(current) is int and type(total) is int:
+        rounded = (100 * current + total // 2) // total
+        pct_text = "100%" if current == total else "<100%" if rounded >= 100 else f"{rounded}%"
+    else:
+        pct_text = f"{percent:.1f}%"
+    bar = format_progress_bar(percent, color=color, ascii_mode=ascii_mode, pct_text=pct_text)
+    current_str = f"{current:,}" if type(current) is int else f"{current:g}"
+    total_str = f"{total:,}" if type(total) is int else f"{total:g}"
+    count_str = f"{current_str}/{total_str}"
+    unit = _sanitize(counter.get("unit"), empty="")
+    if unit:
+        count_str = f"{count_str} {unit}"
+    if label and not stage:
+        return f"{label}: {bar}  {count_str}"
+    parts: list[str] = []
+    if label:
+        parts.append(f"{label}:")
+    if stage:
+        parts.append(style_text(stage, CYAN, color=color))
+    parts.append(bar)
+    parts.append(count_str)
+    return "  ".join(parts)
+
+
+def _extract_progress_counters(
+    progress_observation: Mapping[str, Any] | None,
+    *,
+    progress_version: int | None,
+) -> tuple[bool, Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    if not isinstance(progress_observation, Mapping) or progress_observation.get("status") != "available":
+        return False, None, None
+    payload = progress_observation.get("progress")
+    if not isinstance(payload, Mapping):
+        return False, None, None
+    is_scoped = progress_version == 3 or isinstance(payload.get("activity"), Mapping)
+    activity = payload.get("activity") if is_scoped else payload
+    overall = payload.get("overall") if is_scoped else None
+    return (
+        is_scoped,
+        activity if isinstance(activity, Mapping) else None,
+        overall if isinstance(overall, Mapping) else None,
+    )
+
+
 def _task_resource_field(spec: Mapping[str, Any]) -> tuple[str, str]:
     if spec.get("lane") == "cpu":
         return "requested_cpus", "CPU"
@@ -369,6 +447,12 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
     env_keys_full = _format_bounded_list(raw_env_keys, limit=len(raw_env_keys)) if has_env_keys else None
     terminal = state.get("projection") in {"succeeded", "failed", "cancelled"}
     progress_observation, progress_version = _task_progress(result)
+    ascii_mode = is_ascii_mode(presentation)
+    use_bar = color or not ascii_mode
+    is_scoped, activity_counter, overall_counter = _extract_progress_counters(
+        progress_observation,
+        progress_version=progress_version,
+    )
     raw_queue_pos = result.get("ranked_queue_position")
     if type(raw_queue_pos) is int:
         queue_pos_text: str | None = f"#{raw_queue_pos}"
@@ -384,6 +468,40 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
         updated = progress.get("Progress reported")
         advanced = progress.get("Progress advanced")
         phase = state.get("projection")
+        stage_text = _sanitize(activity_counter.get("stage"), empty="") if activity_counter is not None else ""
+        progress_bar = (
+            _format_structured_bar_field(
+                activity_counter,
+                is_scoped=is_scoped,
+                stage=stage_text or None,
+                color=color,
+                ascii_mode=ascii_mode,
+            )
+            if use_bar
+            else None
+        )
+        progress_value = (
+            progress_bar
+            if progress_bar is not None
+            else " · ".join(str(progress[k]) for k in ("Stage", "Progress") if progress.get(k))
+        )
+        overall_label = _sanitize(overall_counter.get("label"), empty="") if overall_counter is not None else ""
+        overall_bar = (
+            _format_structured_bar_field(
+                overall_counter,
+                is_scoped=True,
+                label=overall_label or None,
+                color=color,
+                ascii_mode=ascii_mode,
+            )
+            if use_bar
+            else None
+        )
+        overall_value = (
+            overall_bar
+            if overall_bar is not None
+            else (progress.get("Overall") if progress.get("Overall") != "not provided" else None)
+        )
         compact_lines = [
             ("Task", header_title),
             ("State", _sanitize_optional(state.get("projection"))),
@@ -396,8 +514,8 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
             ("Dependencies", deps_text),
             ("Group", task.get("group_name")),
             ("Env keys", env_keys_compact),
-            ("Progress", " · ".join(str(progress[k]) for k in ("Stage", "Progress") if progress.get(k))),
-            ("Overall", progress.get("Overall") if progress.get("Overall") != "not provided" else None),
+            ("Progress", progress_value),
+            ("Overall", overall_value),
             ("Message", _truncate_text(_sanitize(progress["Message"]), 68)[0] if progress.get("Message") else None),
             ("Updated", updated),
             ("Advanced", advanced if advanced != updated else None),
@@ -431,6 +549,40 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
         progress_version=progress_version,
         eta_seconds=eta_seconds,
     )
+    progress_bar = (
+        _format_structured_bar_field(
+            activity_counter,
+            is_scoped=is_scoped,
+            color=color,
+            ascii_mode=ascii_mode,
+        )
+        if use_bar
+        else None
+    )
+    overall_label = _sanitize(overall_counter.get("label"), empty="") if overall_counter is not None else ""
+    overall_bar = (
+        _format_structured_bar_field(
+            overall_counter,
+            is_scoped=True,
+            label=overall_label or None,
+            color=color,
+            ascii_mode=ascii_mode,
+        )
+        if use_bar
+        else None
+    )
+    if progress_bar is not None or overall_bar is not None:
+        progress_fields = tuple(
+            (
+                label,
+                progress_bar
+                if label == "Progress" and progress_bar is not None
+                else overall_bar
+                if label == "Overall" and overall_bar is not None
+                else val,
+            )
+            for label, val in progress_fields
+        )
     diagnostics = _progress_diagnostics(result)
     sections = [
         _section(
@@ -807,7 +959,7 @@ def _validate_task_queue_control(value: object) -> None:
         _required(value, key, "task queue control payload")
 
 
-def _render_task_gather_control(value: Mapping[str, Any]) -> str:
+def _render_task_gather_control(value: Mapping[str, Any], *, color: bool = False) -> str:
     import shlex
 
     action = value.get("action")
@@ -828,7 +980,7 @@ def _render_task_gather_control(value: Mapping[str, Any]) -> str:
                 "other Projects' primary work may still use GPUs."
             )
             lines.append(f"Placement preserved: {placement_summary} — restored automatically on ungather.")
-            lines.append(f"Next: {next_cmd}")
+            lines.append(style_dim(f"Next: {next_cmd}", color=color))
         for item in value["skipped"]:
             tid = item["task_id"]
             name = item.get("task_name")
@@ -837,7 +989,7 @@ def _render_task_gather_control(value: Mapping[str, Any]) -> str:
             reason = item.get("reason", "already_gathered")
             lines.append(f"{prefix}Unchanged: {label} is already gathered on {machine} ({reason}).")
             if item.get("next_command"):
-                lines.append(f"Next: {item['next_command']}")
+                lines.append(style_dim(f"Next: {item['next_command']}", color=color))
         for item in value["failed"]:
             tid = item.get("task_id", "?")
             reason = item.get("reason", "failed")
@@ -867,9 +1019,15 @@ def _render_task_gather_control(value: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _render_task_queue_control(value: Mapping[str, Any], *_args: Any, **_kwargs: Any) -> str:
+def _render_task_queue_control(
+    value: Mapping[str, Any],
+    presentation: Mapping[str, object] | None = None,
+    *_args: Any,
+    **_kwargs: Any,
+) -> str:
+    color = bool((presentation or {}).get("color", False))
     if value.get("action") in {"task_gather", "task_ungather"}:
-        return _render_task_gather_control(value)
+        return _render_task_gather_control(value, color=color)
     counts = value["counts"]
     prefix = "[dry-run] " if value.get("dry_run") else ""
     lines = [

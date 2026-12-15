@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .primitives import _display_width
@@ -90,6 +91,11 @@ _DIM_PREFIXES = (
     "Diagnostics:",
     "Stop reason:",
     "Report age:",
+    "Show:",
+    "Logs:",
+    "Inspect:",
+    "Read-only preview:",
+    "If you still want to cancel it, run:",
 )
 
 
@@ -212,15 +218,124 @@ def style_key_value_line(line: str, *, color: bool) -> str:
     return "".join(parts)
 
 
+def style_continuation(text: str, *, color: bool) -> str:
+    """Style a 1-line or 2-line continuation hint with dim ANSI attributes."""
+    if not color or not text:
+        return text
+    return "\n".join(style_dim(line, color=True) for line in text.split("\n"))
+
+
+def format_progress_bar(
+    percent: float,
+    *,
+    width: int = 10,
+    color: bool = False,
+    ascii_mode: bool = False,
+    pct_text: str | None = None,
+) -> str:
+    """Render a framed progress bar with an aligned percentage column."""
+    if not isinstance(percent, (int, float)) or isinstance(percent, bool) or not math.isfinite(percent):
+        clamped = 0.0
+    else:
+        clamped = max(0.0, min(100.0, float(percent)))
+    raw_label = pct_text if pct_text is not None else f"{int(round(clamped))}%"
+    if raw_label == "100.0%":
+        raw_label = "100%"
+    pct_col = f"{raw_label:>5}"
+    is_complete = clamped >= 100.0 and raw_label != "<100%"
+
+    if not ascii_mode:
+        half_steps = round((clamped / 100.0) * width * 2)
+        if raw_label == "<100%":
+            half_steps = min(half_steps, width * 2 - 1)
+        full_cells, has_half = divmod(max(0, min(width * 2, half_steps)), 2)
+        filled = ("█" * full_cells) + ("▌" if has_half else "")
+        empty = "░" * (width - full_cells - has_half)
+    else:
+        full_cells = round((clamped / 100.0) * width)
+        if raw_label == "<100%":
+            full_cells = min(full_cells, width - 1)
+        full_cells = max(0, min(width, full_cells))
+        filled = "#" * full_cells
+        empty = "-" * (width - full_cells)
+
+    fill_ansi = GREEN if is_complete else CYAN
+    pct_ansi = f"{BOLD}{fill_ansi}"
+    bar = (
+        f"{style_dim('[', color=color)}"
+        f"{style_text(filled, fill_ansi, color=color)}"
+        f"{style_dim(empty, color=color)}"
+        f"{style_dim(']', color=color)}"
+    )
+    styled_pct_col = style_text(pct_col, pct_ansi, color=color)
+    return f"{bar} {styled_pct_col}"
+
+
+def format_project_header(
+    header: str,
+    *,
+    width: int = 120,
+    color: bool = False,
+    wrap: bool = False,
+) -> str:
+    """Format a `Project:` header line, optionally wrapping long headers."""
+    if header.startswith("Project: "):
+        rest = header[len("Project: ") :]
+        if wrap and width > 0 and _display_width(header) >= width:
+            return f"{style_bold('Project:', color=color)}\n  {rest}"
+        return f"{style_bold('Project:', color=color)} {rest}"
+    return style_bold(header, color=color)
+
+
+def format_path_prompt_block(
+    heading: str,
+    paths: Sequence[tuple[str | None, str]],
+    question: str,
+    *,
+    color: bool = False,
+    ascii_mode: bool = False,
+) -> str:
+    """Render an interactive confirmation block with tree-rail path connectors."""
+    top = "+- " if ascii_mode else "┌─ "
+    mid = "|- " if ascii_mode else "├─ "
+    bot = "`- " if ascii_mode else "└─ "
+    lines = [heading]
+    for idx, (label, path) in enumerate(paths):
+        conn = style_dim(top if idx == 0 else mid, color=color)
+        lbl = style_dim(f"{label}: ", color=color) if label else ""
+        p = style_text(path, CYAN, color=color)
+        lines.append(f"  {conn}{lbl}{p}")
+
+    bot_conn = style_dim(bot, color=color)
+    styled_question = question
+    for suffix in ("[y/N] ", "[Y/n] ", "[y/N]", "[Y/n]"):
+        if question.endswith(suffix):
+            prefix = question[: -len(suffix)]
+            styled_question = f"{prefix}{style_dim(suffix, color=color)}"
+            break
+    lines.append(f"  {bot_conn}{styled_question}")
+    return "\n".join(lines)
+
+
 def style_lines(text: str, *, color: bool) -> str:
     if not color or not text:
         return text
-    return "\n".join(style_key_value_line(line, color=True) for line in text.splitlines())
+    styled: list[str] = []
+    dim_continuation = False
+    for line in text.splitlines():
+        if dim_continuation and line.startswith("  "):
+            styled.append(style_dim(line, color=True))
+            dim_continuation = False
+            continue
+        dim_continuation = line.strip() == "Continue with:"
+        styled.append(style_key_value_line(line, color=True))
+    return "\n".join(styled)
 
 
 __all__ = [
     "style_bold",
     "style_bold_state",
+    "style_continuation",
     "style_dim",
     "style_error",
     "style_lines",
@@ -233,6 +348,9 @@ __all__ = [
     "RED",
     "RESET",
     "YELLOW",
+    "format_path_prompt_block",
+    "format_progress_bar",
+    "format_project_header",
     "should_use_color",
     "split_styled_segments",
     "state_ansi",
