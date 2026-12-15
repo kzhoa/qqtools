@@ -6,7 +6,6 @@ import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from functools import wraps
-from pathlib import Path
 from typing import Any
 
 from ...config_types import RootConfig
@@ -30,7 +29,7 @@ from .drivers import (
 from .drivers.common import MAX_RETAINED_SCHEDULER_INTENTS, ServiceKey
 from .executor import ProjectIOExecutor
 from .ledger import FailureBackoff, OperationLedger
-from .protocol import IDLE_DECISION_GUARD_PROJECT_ID, PROJECT_IO_OVERDUE_SECONDS, ProjectIORequest, ValidationIdentity
+from .protocol import ProjectIORequest, ValidationIdentity
 from .turn_tracker import WriteThroughTurnTracker
 
 # Preserved module-level bound for test subprocess tuning (`test_agent_lifecycle_independence.py`).
@@ -91,14 +90,10 @@ class ProjectIOController:
         self._services.mark_ready_index_needed_hook = self._mark_ready_index_needed
         self._services.on_activation_replay_advanced_hook = self._on_activation_replay_advanced
         self._services.scheduler_is_quiescent_hook = lambda binding, rev: self.scheduler_is_quiescent(binding, rev)
-        self._services.advance_pending_idle_probes_hook = lambda unresolved, identities: (
-            self._scheduler_driver.idle_job_demand.advance_pending_probes(self, unresolved, identities)
-        )
         self._services.service_retry_is_due_hook = lambda key: self._service_retry_is_due(key)
         self.turn_tracker.set_callbacks(
             on_first_healthy_poll=self._on_first_healthy_poll,
             on_active_poll=self._on_active_poll,
-            on_commit_boundary=self._scheduler_driver.service_idle_job_guard,
             on_turn_exit=self._on_turn_exit,
         )
 
@@ -131,9 +126,6 @@ class ProjectIOController:
         owners.extend(
             (request.runtime_id, request.project_id, request.registration_generation) for request in unresolved
         )
-        idle_guard_request = self._scheduler_driver.idle_guard_request
-        if idle_guard_request is not None and idle_guard_request[0] == registry_revision:
-            owners.append((self.executor.runtime_id, IDLE_DECISION_GUARD_PROJECT_ID, self.executor.runtime_id))
         owners.extend(
             (self.executor.runtime_id, binding.project_id, binding.registration_generation)
             for binding in self.runtime.activation_consumer_retirements.select_pending(bindings, limit=64)
@@ -210,16 +202,12 @@ class ProjectIOController:
         return self._scheduler_driver.borrow_grants
 
     @property
-    def _pending_claim_offers(self):
-        return self._scheduler_driver.pending_claim_offers
+    def has_pending_claim_offers(self) -> bool:
+        return bool(self._scheduler_driver.pending_claim_offers)
 
     @property
     def _ready_index_build_policy(self):
         return self._scheduler_driver.ready_index_build_policy
-
-    @property
-    def _idle_job_guard(self):
-        return self._scheduler_driver.idle_job_guard
 
     @property
     def _group_service(self):
@@ -283,20 +271,14 @@ class ProjectIOController:
     def _request_identity(self, request: ProjectIORequest) -> ValidationIdentity:
         return self._services.request_identity(request)
 
-    def _binding_identity_is_validated(self, identity: ValidationIdentity) -> bool:
-        return identity in self._services.validated
-
     def _service_retry_is_due(self, key: ServiceKey) -> bool:
         return self._service_ledger.retry_is_due(key)
 
     def _record_service_failure(self, key: ServiceKey) -> None:
         self._services.record_service_failure(key)
 
-    def _start_observation_request(self, request: ProjectIORequest, service_key: ServiceKey) -> None:
-        self._services.start_request(request, service_key)
-
-    def _scheduler_quiescence_is_current(self, identity: ValidationIdentity | None, *, blocking: bool = True) -> bool:
-        return self._scheduler_driver.scheduler_quiescence_is_current(identity, blocking=blocking)
+    def _scheduler_quiescence_is_current(self, identity: ValidationIdentity | None) -> bool:
+        return self._scheduler_driver.scheduler_quiescence_is_current(identity)
 
     def _observe_upgrade_idle(self, identity: ValidationIdentity, idle: bool | None) -> None:
         self._maintenance_driver.observe_upgrade_idle(identity, idle)
@@ -338,35 +320,27 @@ class ProjectIOController:
     @property
     def has_pending_admission(self) -> bool:
         """Return whether discovery or result consumption needs another service turn."""
-        return self.turn_tracker.has_pending_admission or bool(self._scheduler_driver.pending_claim_offers)
+        return self.turn_tracker.has_pending_admission or self.has_pending_claim_offers
 
     def pending_wait_seconds(self, default: float) -> float:
         """Bound idle waits while admitted work or responsive workers need polling."""
         from ...runtime.project_readiness import READINESS_INTERVAL_SECONDS
 
         default = min(default, READINESS_INTERVAL_SECONDS)
-        if self.turn_tracker.admission.pending_count or self._scheduler_driver.pending_claim_offers:
+        if self.turn_tracker.admission.pending_count or self.has_pending_claim_offers:
             return min(default, 0.1)
         if self.turn_tracker.admission.has_deferred_work or self.turn_tracker.needs_successor_turn:
             return min(default, 0.1)
         if self.executor.has_ready_result():
             return min(default, 0.1)
         status = self.executor.status_view()
-        request = self._scheduler_driver.idle_guard_request
-        epoch = status.get("executor_epoch")
-        ready_guard = (
-            request is not None
-            and isinstance(epoch, str)
-            and status.get("envelope") == "healthy"
-            and self._scheduler_driver.idle_job_guard.ready(request[0], epoch)
-        )
         responsive = (
             status["active_worker_count"] - status["overdue_worker_count"] - status["exit_unverified_worker_count"]
         )
-        free_slots = status["free_slot_count"] + ready_guard
-        if responsive > ready_guard or (free_slots < status["capacity"] and status["overdue_worker_count"] == 0):
+        free_slots = status["free_slot_count"]
+        if responsive > 0 or (free_slots < status["capacity"] and status["overdue_worker_count"] == 0):
             return min(default, 0.1)
-        return min(default, PROJECT_IO_OVERDUE_SECONDS / 2) if ready_guard else default
+        return default
 
     @contextmanager
     def admission_turn(self) -> Iterator[None]:
@@ -393,9 +367,6 @@ class ProjectIOController:
         self._maintenance_driver.advance_upgrade_work(
             bindings, registry_revision, await_health_observation=await_health_observation
         )
-
-    def upgrade_wait_detail(self, binding: ProjectBinding, revision: int) -> dict[str, Any] | None:
-        return self._maintenance_driver.upgrade_wait_detail(binding, revision)
 
     @_admission_operation
     def advance_scheduler_observations(
@@ -433,89 +404,6 @@ class ProjectIOController:
     @_admission_operation
     def advance_group_service_probes(self, bindings: Sequence[ProjectBinding], registry_revision: int) -> None:
         self._activation_driver.advance_group_service_probes(bindings, registry_revision)
-
-    def observe_idle_job_demand(
-        self,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        *,
-        gpu_capacity: int,
-        cpu_capacity: int,
-        capacity_key: str,
-        deadline: float,
-    ) -> tuple[str, str | None]:
-        return self._scheduler_driver.observe_idle_job_demand(
-            self,
-            bindings,
-            registry_revision,
-            gpu_capacity=gpu_capacity,
-            cpu_capacity=cpu_capacity,
-            capacity_key=capacity_key,
-            deadline=deadline,
-        )
-
-    @contextmanager
-    def idle_executor_guard(
-        self,
-        expected_epoch: str,
-        *,
-        deadline: float,
-        registry_lock_path: Path,
-        pre_executor_check: Callable[[], bool],
-    ) -> Iterator[bool]:
-        with self._scheduler_driver.idle_executor_guard(
-            expected_epoch,
-            deadline=deadline,
-            registry_lock_path=registry_lock_path,
-            pre_executor_check=pre_executor_check,
-        ) as granted:
-            yield granted
-
-    def close_idle_job_observation(self) -> None:
-        self._scheduler_driver.close_idle_job_observation()
-
-    def service_queued_idle_job_demand(
-        self, bindings: Sequence[ProjectBinding], registry_revision: int, *, capacity: tuple[int, int, str] | None
-    ) -> None:
-        self._scheduler_driver.service_queued_idle_job_demand(self, bindings, registry_revision, capacity=capacity)
-
-    def advance_idle_job_demand(
-        self,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        *,
-        gpu_capacity: int,
-        cpu_capacity: int,
-        capacity_key: str,
-    ) -> str:
-        return self._scheduler_driver.advance_idle_job_demand(
-            self,
-            bindings,
-            registry_revision,
-            gpu_capacity=gpu_capacity,
-            cpu_capacity=cpu_capacity,
-            capacity_key=capacity_key,
-        )
-
-    def request_idle_job_guard(self, bindings: tuple[ProjectBinding, ...], registry_revision: int) -> None:
-        self._scheduler_driver.request_idle_job_guard(bindings, registry_revision)
-
-    def disarm_idle_job_guard(self, *, clear_census: bool = True) -> None:
-        self._scheduler_driver.disarm_idle_job_guard(clear_census=clear_census)
-
-    def register_idle_job_guard_service(
-        self, bindings: tuple[ProjectBinding, ...], registry_revision: int, *, can_start: bool
-    ) -> None:
-        self._scheduler_driver.register_idle_job_guard_service(bindings, registry_revision, can_start=can_start)
-
-    @contextmanager
-    def authorize_idle_job_guard(
-        self, revision: int, epoch: str, digest: str, project_count: int, deadline: float
-    ) -> Iterator[bool]:
-        with self._scheduler_driver.authorize_idle_job_guard(
-            revision, epoch, digest, project_count, deadline
-        ) as granted:
-            yield granted
 
     @_admission_operation
     def advance_scheduler_quiescence(

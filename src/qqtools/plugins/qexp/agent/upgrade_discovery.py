@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from bisect import bisect_left, insort
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import Event, Thread
@@ -12,18 +12,13 @@ from typing import Any
 
 from ..runtime.project_format import UnsupportedFormatError
 from ..runtime.store import atomic_replace, read_json
-from ..runtime.upgrade.framework import (
-    UpgradeCoordinator,
-    pending_upgrade_requires_completion,
-    upgrade_blocks_idle_census,
-)
+from ..runtime.upgrade.framework import UpgradeCoordinator, pending_upgrade_requires_completion
 from .context import MachineRuntime, ProjectBinding
 
 
 def _idle_blocked_project_ids(
     projects: list[dict[str, Any]],
     pending_ids: set[str],
-    blocks: Callable[[dict[str, Any]], bool] = pending_upgrade_requires_completion,
 ) -> set[str]:
     """Unknown evidence retains the obligation for the selected decision."""
 
@@ -31,7 +26,7 @@ def _idle_blocked_project_ids(
     by_id = {item.get("project_id"): item for item in projects}
     for project_id in pending_ids:
         status = by_id.get(project_id)
-        if not isinstance(status, dict) or blocks(status):
+        if not isinstance(status, dict) or pending_upgrade_requires_completion(status):
             blocked.add(project_id)
     return blocked
 
@@ -214,10 +209,6 @@ def _update_discovery_summary_project(
             runtime.upgrade_admission_blocked_projects.discard(project_id)
 
     if update_runtime_sets:
-        if pending and upgrade_blocks_idle_census(status):
-            runtime.upgrade_census_blocked_projects.add(project_id)
-        else:
-            runtime.upgrade_census_blocked_projects.discard(project_id)
         if pending and pending_upgrade_requires_completion(status):
             runtime.upgrade_idle_blocked_projects.add(project_id)
         else:
@@ -275,9 +266,6 @@ def _rebuild_discovery_cache(
 
     runtime.upgrade_pending_projects = pending_ids
     runtime.upgrade_idle_blocked_projects = _idle_blocked_project_ids(ordered_projects, pending_ids)
-    runtime.upgrade_census_blocked_projects = _idle_blocked_project_ids(
-        ordered_projects, pending_ids, upgrade_blocks_idle_census
-    )
     runtime.upgrade_runnable_projects = runnable_ids
     runtime.upgrade_admission_blocked_projects = admission_blocked_ids
     runtime.upgrade_discovery_project_ids = project_ids
@@ -736,7 +724,6 @@ def _advance_registered_upgrades_locked(
     if not pending_ids:
         runtime.upgrade_pending_projects = set()
         runtime.upgrade_idle_blocked_projects = set()
-        runtime.upgrade_census_blocked_projects = set()
         return {
             "projects": [],
             "slices": 0,
@@ -900,9 +887,6 @@ def _advance_registered_upgrades_locked(
     }
     current_projects.update({item["project_id"]: item for item in results if isinstance(item.get("project_id"), str)})
     runtime.upgrade_idle_blocked_projects = _idle_blocked_project_ids(list(current_projects.values()), pending_ids)
-    runtime.upgrade_census_blocked_projects = _idle_blocked_project_ids(
-        list(current_projects.values()), pending_ids, upgrade_blocks_idle_census
-    )
     next_runnable = set(runnable_ids)
     for item in results:
         if item.get("pending") and item.get("can_run"):

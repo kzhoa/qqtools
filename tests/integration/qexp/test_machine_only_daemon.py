@@ -441,3 +441,20 @@ def test_daemon_startup_retries_quickly_after_lifecycle_lock_contention(tmp_path
         assert elapsed < 4.5, f"startup readiness slept too long after lock contention: {elapsed:.2f}s"
     finally:
         stop_machine_agent(runtime)
+
+
+def test_default_on_demand_loop_exits_with_dormant_project(tmp_path):
+    from qqtools.plugins.qexp import init_shared_root
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1", agent_mode="on_demand")
+    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy")
+    runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    process = lifecycle.start_machine_agent(runtime, available_gpus=[0])
+    try:
+        assert process.wait(timeout=30) == 0
+        assert not get_machine_agent_status(runtime)["is_running"]
+    finally:
+        if process.poll() is None:
+            stop_machine_agent(runtime)
+            process.wait(timeout=5)

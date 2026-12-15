@@ -204,6 +204,12 @@ writer fence:
 - no `pending_submission_commit` or unresolved Group creation operation can extend that tail;
 - no gap, ambiguity or unavailable coverage diagnostic remains.
 
+The retirement check obtains the published Group projection even in a provisional
+reader context. Submission control owns the creation proof and its receipt
+validation. The 16 KiB debt record limit does not apply to Submission sources.
+A failed proof or busy writer fence returns `blocked`, while a replaced locator
+returns `stale`. Neither result records progress or authorizes deletion.
+
 An aborted producer is acknowledged only after its Submission recovery owner is terminal and no
 membership effect remains. A large source, replaced source, corrupt receipt or missing Task locator
 keeps the generation pending with bounded retry and diagnostics.
@@ -306,8 +312,12 @@ outside this worker and retain their current capacity reservation.
 One failing locator receives exponential retry delays of 1, 2, 4, 8, 16, 32 and at most 60 seconds.
 Retry state exists only for resident entries; eviction discards that cache, while durable diagnostic
 and locator state remain. A reloaded failure starts at one second and cannot prevent traversal of
-later locators. Diagnostic text is capped by the existing 2 KiB reason bound and replaces the prior
-reason rather than appending unbounded history.
+later locators. The controller resumes the census after a blocked locator and
+retains retry state by binding, lane, Group and generation. Reaching the end of
+a scan that skipped work never acknowledges quiescence. A fresh scan from the
+beginning must prove absence before the lane can settle. Diagnostic text is
+capped by the existing 2 KiB reason bound and replaces the prior reason rather
+than appending unbounded history.
 
 The implementation must expose per lane: pending locators encountered, resident entries, oldest
 observed pending age, completions, retries, evictions, bytes, reads, writes, descriptor high-water,

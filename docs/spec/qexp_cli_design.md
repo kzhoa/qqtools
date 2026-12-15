@@ -284,7 +284,7 @@ or `blocked`.
 
 Run `qexp up [PATH]` from the Project or supply its directory, symlink, registered ID or unique local basename. On a fresh runtime, `--machine NAME` chooses the Project registration name. Up previews changes before interactive confirmation. A script can replay the scoped `--yes` command shown in the error. Adopting another runtime's inactive registration requires explicit authorization. A write-eligible foreign registration retains its owner.
 
-An unreachable enabled sibling is reported separately during `up`. A healthy selected Project can continue dispatching tasks. The machine Idle Job waits until every enabled Project's demand can be verified. A disabled, drained sibling with a missing mount does not prevent the Idle Job from running.
+An unreachable enabled sibling is reported separately during `up`. A healthy selected Project can continue dispatching tasks. Machine Idle Job follows ordinary local training dispatch. An unreachable sibling alone does not prevent it from running.
 
 ### S8c. Drain for maintenance
 

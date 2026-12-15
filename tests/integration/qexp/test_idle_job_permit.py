@@ -12,7 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from qqtools.plugins.qexp.agent.idle_job_process import current_boot_id, idle_job_processes_exited, spawn_idle_job
+from qqtools.plugins.qexp.agent.idle_job_process import (
+    current_boot_id,
+    idle_job_processes_exited,
+    read_idle_job_process,
+    spawn_idle_job,
+)
 from qqtools.plugins.qexp.infrastructure.process import process_start_time_ticks
 from qqtools.plugins.qexp.runtime.resources.cpu_lane import reserve_cpu, set_cpu_lane_capacity
 from qqtools.plugins.qexp.runtime.resources.idle_job import (
@@ -68,6 +73,7 @@ def prepared(tmp_path):
         try:
             sender.settimeout(8)
             assert sender.recv(32) == b"ready"
+            assert read_idle_job_process(directory).get("command_started") is not True
             assert not marker.exists()
             yield sender, owner, helper, directory, marker
         finally:
@@ -104,10 +110,12 @@ def test_delivered_permit_cannot_overtake_effective_stop(tmp_path, prepared, lan
         helper.send_signal(signal.SIGCONT)
     helper.wait(timeout=8)
     assert idle_job_processes_exited(directory)
+    assert read_idle_job_ownership(tmp_path) == {**owner, "phase": "stopping"}
+    assert read_idle_job_process(directory).get("command_started") is not True
     assert not marker.exists()
 
 
-@pytest.mark.parametrize("mode", ["allow", "expired", "foreign", "eof"])
+@pytest.mark.parametrize("mode", ["allow", "replay", "expired", "foreign", "eof"])
 def test_prepared_instance_obeys_exact_permit(tmp_path, prepared, mode):
     channel, owner, helper, directory, marker = prepared
     if mode == "eof":
@@ -115,20 +123,58 @@ def test_prepared_instance_obeys_exact_permit(tmp_path, prepared, mode):
     else:
         ident = uuid.uuid4().hex if mode == "foreign" else owner["instance_id"]
         expiry = time.monotonic() + (-1 if mode == "expired" else 10)
-        channel.send(f"{ident} {expiry} {read_idle_job_demand(tmp_path)}".encode())
-    if mode == "allow":
+        packet = f"{ident} {expiry} {read_idle_job_demand(tmp_path)}".encode()
+        if mode == "replay":
+            helper.send_signal(signal.SIGSTOP)
+            _, status = os.waitpid(helper.pid, os.WUNTRACED)
+            assert os.WIFSTOPPED(status)
+            try:
+                channel.send(packet)
+                channel.send(packet)
+            finally:
+                helper.send_signal(signal.SIGCONT)
+        else:
+            channel.send(packet)
+    allowed = mode in {"allow", "replay"}
+    if allowed:
         deadline = time.monotonic() + 5
-        while not marker.is_file() and time.monotonic() < deadline:
+        while not (marker.is_file() and read_idle_job_process(directory).get("command_started") is True):
+            assert time.monotonic() < deadline
             time.sleep(0.01)
         assert marker.read_text().splitlines() == ["ran"]
         with pytest.raises(IdleJobAdmissionBlocked):
             reserve(tmp_path, "training", [0])
     helper.wait(timeout=8)
     assert idle_job_processes_exited(directory)
-    assert marker.exists() == (mode == "allow")
+    assert (read_idle_job_process(directory).get("command_started") is True) == allowed
+    assert read_idle_job_ownership(tmp_path) == ({**owner, "phase": "stopping"} if allowed else owner)
+    assert marker.exists() == allowed
+    if allowed:
+        assert marker.read_text().splitlines() == ["ran"]
 
 
-def test_go_before_training_with_guardian_paused_before_command(tmp_path, prepared):
+def test_permit_can_expire_between_delivery_and_go(tmp_path, prepared):
+    channel, owner, helper, directory, marker = prepared
+    helper.send_signal(signal.SIGSTOP)
+    _, status = os.waitpid(helper.pid, os.WUNTRACED)
+    assert os.WIFSTOPPED(status)
+    try:
+        expiry = time.monotonic() + 0.5
+        channel.send(f"{owner['instance_id']} {expiry} {read_idle_job_demand(tmp_path)}".encode())
+        assert time.monotonic() < expiry
+        time.sleep(max(0, expiry - time.monotonic()))
+        assert time.monotonic() >= expiry
+    finally:
+        helper.send_signal(signal.SIGCONT)
+    helper.wait(timeout=8)
+    assert idle_job_processes_exited(directory)
+    assert read_idle_job_ownership(tmp_path) == owner
+    assert read_idle_job_process(directory).get("command_started") is not True
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("training_before_witness", [False, True], ids=["witness-after-expiry", "stop-before-witness"])
+def test_go_before_training_with_guardian_paused_before_command(tmp_path, prepared, training_before_witness):
     channel, owner, helper, directory, marker = prepared
     # The supervisor accepts GO under the admission lock. Pause the registered
     # guardian to separate that decision from creation of the user process.
@@ -140,17 +186,34 @@ def test_go_before_training_with_guardian_paused_before_command(tmp_path, prepar
         while "T" not in Path(f"/proc/{guardian}/status").read_text().split("State:", 1)[1].splitlines()[0]:
             assert time.monotonic() < end
             time.sleep(0.005)
-        channel.send(f"{owner['instance_id']} {end} {read_idle_job_demand(tmp_path)}".encode())
-        while read_idle_job_ownership(tmp_path)["phase"] != "launching":
-            assert time.monotonic() < end
+        expiry = time.monotonic() + 1
+        channel.send(f"{owner['instance_id']} {expiry} {read_idle_job_demand(tmp_path)}".encode())
+        while True:
+            with idle_job_guard(tmp_path, blocking=False) as acquired:
+                if acquired and read_idle_job_ownership(tmp_path)["phase"] == "launching":
+                    assert time.monotonic() < expiry
+                    break
+            assert time.monotonic() < expiry
             time.sleep(0.005)
+        time.sleep(max(0, expiry - time.monotonic()))
+        assert time.monotonic() >= expiry
         assert not marker.exists()
-        with pytest.raises(IdleJobAdmissionBlocked):
-            reserve(tmp_path, "training", [0])
-        assert read_idle_job_ownership(tmp_path)["phase"] == "stopping"
-        assert not idle_job_processes_exited(directory)
+        assert read_idle_job_process(directory).get("command_started") is not True
+        if training_before_witness:
+            with pytest.raises(IdleJobAdmissionBlocked):
+                reserve(tmp_path, "training", [0])
+            assert read_idle_job_ownership(tmp_path)["phase"] == "stopping"
+            assert not idle_job_processes_exited(directory)
     finally:
         os.kill(guardian, signal.SIGCONT)
+    if not training_before_witness:
+        end = time.monotonic() + 5
+        while not (marker.is_file() and read_idle_job_process(directory).get("command_started") is True):
+            assert time.monotonic() < end
+            time.sleep(0.01)
+        assert marker.read_text().splitlines() == ["ran"]
+        with pytest.raises(IdleJobAdmissionBlocked):
+            reserve(tmp_path, "training", [0])
     helper.wait(timeout=8)
     assert idle_job_processes_exited(directory)
 

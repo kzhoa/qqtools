@@ -26,8 +26,9 @@ from ....version import __version__
 from ..infrastructure.filesystem import open_directory_nofollow
 from ..infrastructure.host import host_instance_id
 from ..infrastructure.process import read_process_identity
+from ..runtime.directory_capture import directory_stream
 from ..runtime.paths import machine_project_paths, machine_runtime_paths
-from ..runtime.store import atomic_replace, read_regular_json_limited_at
+from ..runtime.store import atomic_replace, read_regular_json_limited, read_regular_json_limited_at
 
 DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024
 MIN_LOG_MAX_BYTES = 64 * 1024
@@ -1711,10 +1712,10 @@ def _extract_maintenance_item(
     work_generation = _bounded_text(identity.get("work_generation"), limit=160)
     phase = _bounded_text(record.get("phase"), limit=64)
     failure_code = _bounded_text(failure.get("code"), limit=96) if failure is not None else None
-    if failure_code is None and state == "intervention" and proof is not None:
-        failure_code = _bounded_text(proof.get("code"), limit=96)
+    if state == "intervention" and proof is not None:
+        failure_code = _bounded_text(proof.get("code"), limit=96) or failure_code
     failure_type = _bounded_text(failure.get("type"), limit=64) if failure is not None else None
-    if failure_type is None and state == "intervention":
+    if state == "intervention":
         failure_type = "Intervention"
     due_at = _safe_timestamp(record.get("due_at"))
     updated_at = _safe_timestamp(record.get("updated_at"))
@@ -1735,53 +1736,143 @@ def _extract_maintenance_item(
     return item
 
 
+def _completed_cleanup(record: Mapping[str, Any], shared_root: Path, project_id: str) -> bool:
+    identity = record.get("identity")
+    cursor = record.get("cursor")
+    if not isinstance(identity, Mapping) or not isinstance(cursor, Mapping):
+        return False
+    task = cursor.get("operation_key")
+    target = identity.get("target_id")
+    if (
+        record.get("state") != "intervention"
+        or identity.get("kind") != "cleanup"
+        or identity.get("project_id") != project_id
+        or not isinstance(task, str)
+        or not _COMPONENT_RE.fullmatch(task)
+        or not isinstance(target, str)
+        or not target
+        or identity.get("work_generation") != target
+    ):
+        return False
+    root = shared_root / "operations" / "cleanup"
+    for directory in (root / "active", root):
+        try:
+            with open_directory_nofollow(directory) as fd:
+                operation = read_regular_json_limited_at(
+                    fd, f"{task}.json", max_bytes=1_048_576, record_type="maintenance_cleanup"
+                )
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError, RecursionError):
+            return False
+        cleanup = operation.get("cleanup")
+        return (
+            isinstance(cleanup, Mapping)
+            and cleanup.get("task_id") == task
+            and cleanup.get("operation_id") == target
+            and cleanup.get("state") == "completed"
+        )
+    return False
+
+
+def _directory_stamp(fd: int) -> list[int]:
+    meta = os.fstat(fd)
+    return [meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns]
+
+
 def _scan_maintenance_dir(
     directory: Path,
+    shared_root: Path,
     *,
     default_project_id: str,
-    allowed_states: Collection[str] | None = None,
+    retired_scan: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool, bool, int]:
-    """Scan one maintenance descriptor directory; return (items, truncated, dir_unavailable, skipped_entries)."""
+    """Read one bounded page and recheck previously discovered interventions."""
     items: list[dict[str, Any]] = []
-    truncated = False
     skipped = 0
-    scanned = 0
+    retired = retired_scan is not None
     try:
         with open_directory_nofollow(directory) as dir_fd:
-            with os.scandir(dir_fd) as it:
-                for entry in it:
-                    name = entry.name
-                    if not isinstance(name, str) or not name.endswith(".json"):
-                        continue
-                    if scanned >= _MAINTENANCE_SCAN_LIMIT:
-                        truncated = True
-                        break
-                    scanned += 1
-                    try:
-                        meta = os.lstat(name, dir_fd=dir_fd)
-                        if not stat.S_ISREG(meta.st_mode) or stat.S_ISLNK(meta.st_mode):
-                            skipped += 1
-                            continue
-                        record = read_regular_json_limited_at(
-                            dir_fd,
-                            name,
-                            max_bytes=_MAINTENANCE_DESCRIPTOR_MAX_BYTES,
-                            record_type="maintenance_descriptor",
-                            display_path=directory / name,
-                        )
-                    except (OSError, RuntimeError, TypeError, ValueError, KeyError, RecursionError):
-                        skipped += 1
-                        continue
-                    extracted = _extract_maintenance_item(
-                        record,
-                        default_project_id=default_project_id,
-                        allowed_states=allowed_states,
+            stamp = _directory_stamp(dir_fd)
+            offset = 0
+            names: set[str] = set()
+            # Keep moving through a changing directory, but only certify a
+            # complete pass when the directory stayed stable throughout.
+            partial_pass = False
+            if retired_scan:
+                saved = retired_scan.get("offset")
+                known = retired_scan.get("names")
+                if (
+                    type(saved) is int
+                    and 0 <= saved < 2**63
+                    and isinstance(known, list)
+                    and len(known) <= _MAINTENANCE_PROJECT_MAX_ITEMS
+                    and all(
+                        isinstance(n, str) and n.endswith(".json") and "/" not in n and "\x00" not in n for n in known
                     )
-                    if extracted is not None:
-                        items.append(extracted)
+                ):
+                    previous_stamp = retired_scan.get("stamp")
+                    if previous_stamp == stamp:
+                        offset = saved
+                        partial_pass = bool(retired_scan.get("partial_pass"))
+                    elif (
+                        isinstance(previous_stamp, list)
+                        and previous_stamp[:2] == stamp[:2]
+                        and retired_scan.get("more")
+                    ):
+                        offset = saved
+                        partial_pass = True
+                    names.update(known)
+            truncated = False
+            with directory_stream(directory, offset) as next_entry:
+                for _ in range(_MAINTENANCE_SCAN_LIMIT):
+                    name, offset = next_entry()
+                    if name is None:
+                        break
+                    if name.endswith(".json"):
+                        names.add(name)
+                else:
+                    truncated = next_entry()[0] is not None
+            keep = []
+            for name in sorted(names):
+                try:
+                    record = read_regular_json_limited_at(
+                        dir_fd,
+                        name,
+                        max_bytes=_MAINTENANCE_DESCRIPTOR_MAX_BYTES,
+                        record_type="maintenance_descriptor",
+                        display_path=directory / name,
+                    )
+                except (OSError, RuntimeError, TypeError, ValueError, KeyError, RecursionError):
+                    skipped += 1
+                    continue
+                extracted = _extract_maintenance_item(
+                    record,
+                    default_project_id=default_project_id,
+                    allowed_states={"intervention"} if retired else None,
+                )
+                if extracted is not None and not _completed_cleanup(record, shared_root, default_project_id):
+                    items.append(extracted)
+                    keep.append(name)
+            if retired_scan is not None:
+                limit = _MAINTENANCE_PROJECT_MAX_ITEMS
+                partial_pass |= bool(skipped) or len(keep) > limit or _directory_stamp(dir_fd) != stamp
+                # Recheck the highest-priority items on every page. A partial
+                # pass retries from the beginning only after reaching EOF.
+                ranked = sorted(zip(items, keep), key=lambda pair: _maintenance_sort_key(pair[0]))
+                retry = partial_pass and not truncated
+                retired_scan.clear()
+                retired_scan.update(
+                    stamp=stamp,
+                    offset=0 if retry else offset,
+                    more=truncated,
+                    partial_pass=partial_pass and truncated,
+                    names=[name for _, name in ranked[:limit]],
+                )
+                truncated |= partial_pass
     except FileNotFoundError:
         return [], False, False, 0
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return [], False, True, 0
     return items, truncated, False, skipped
 
@@ -1846,12 +1937,26 @@ def publish_project_maintenance_blockers(
     maint_root = Path(shared_root) / "operations" / "maintenance-v1"
     active_items, active_truncated, active_unavailable, active_skipped = _scan_maintenance_dir(
         maint_root / "active",
+        shared_root,
         default_project_id=project_id,
     )
+    project_dir = machine_project_paths(Path(runtime_root), project_id)["root"]
+    try:
+        previous = read_regular_json_limited(
+            project_dir / MAINTENANCE_BLOCKERS_FILENAME,
+            max_bytes=_MAINTENANCE_SNAPSHOT_MAX_BYTES,
+            record_type="maintenance_blockers",
+        )
+        scan = previous.get("retired_scan")
+    except (OSError, RuntimeError, TypeError, ValueError, RecursionError):
+        scan = {}
+    if not isinstance(scan, dict):
+        scan = {}
     retired_items, retired_truncated, retired_unavailable, retired_skipped = _scan_maintenance_dir(
         maint_root / "retired",
+        shared_root,
         default_project_id=project_id,
-        allowed_states={"intervention"},
+        retired_scan=scan,
     )
     by_key: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for item in active_items:
@@ -1866,7 +1971,7 @@ def publish_project_maintenance_blockers(
         by_key[key] = item
     if isinstance(progress, Mapping) and isinstance(progress.get("descriptor"), Mapping):
         extracted = _extract_maintenance_item(progress["descriptor"], default_project_id=project_id)
-        if extracted is not None:
+        if extracted is not None and not _completed_cleanup(progress["descriptor"], shared_root, project_id):
             by_key[_maintenance_dedup_key(extracted)] = extracted
     matched = sorted(by_key.values(), key=_maintenance_sort_key)
     shown = matched[:_MAINTENANCE_PROJECT_MAX_ITEMS]
@@ -1887,9 +1992,10 @@ def publish_project_maintenance_blockers(
         "omitted_count": max(0, len(matched) - len(shown)),
         "items": shown,
     }
-    project_dir = machine_project_paths(Path(runtime_root), project_id)["root"]
     project_dir.mkdir(parents=True, exist_ok=True)
-    atomic_replace(project_dir / MAINTENANCE_BLOCKERS_FILENAME, {"maintenance_blockers": snapshot})
+    atomic_replace(
+        project_dir / MAINTENANCE_BLOCKERS_FILENAME, {"maintenance_blockers": snapshot, "retired_scan": scan}
+    )
     return snapshot
 
 

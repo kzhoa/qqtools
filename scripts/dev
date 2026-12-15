@@ -11,12 +11,14 @@ import argparse
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.ci.run_preflight import check_prerequisites  # noqa: E402
+from scripts.ci.run_preflight import THREAD_BOUNDED_ENV, check_prerequisites  # noqa: E402
 from scripts.ci.test_workers import resolve_worker_count  # noqa: E402
 
 REQUIRED_RELEASE_STAGES = ("release-source", "qexp-integration")
@@ -28,7 +30,29 @@ class ReleasePreflightError(RuntimeError):
 
 
 def run(command: list[str]) -> int:
-    return subprocess.run(command, cwd=ROOT, check=False).returncode
+    python = unit_python()
+    if command[0] != str(python):
+        return subprocess.run(command, cwd=ROOT, check=False).returncode
+    if not valid_environment(python):
+        return 1
+    env = {
+        **os.environ,
+        **THREAD_BOUNDED_ENV,
+        "PYTHONPATH": str(ROOT / "src"),
+        "VIRTUAL_ENV": str(python.parent.parent),
+        "PATH": str(python.parent) + os.pathsep + os.environ.get("PATH", ""),
+    }
+    for key in (
+        "PYTHONHOME",
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+        "PYTEST_XDIST_AUTO_NUM_WORKERS",
+    ):
+        env.pop(key, None)
+    if command[1] == "scripts/ci/run_preflight.py" and not full_dependencies_ready(python):
+        return 1
+    return subprocess.run(command, cwd=ROOT, env=env, check=False).returncode
 
 
 def tox_work_dir() -> Path:
@@ -41,26 +65,102 @@ def tox_work_dir() -> Path:
     return Path.home() / ".local" / "share" / "qqtools" / "tox"
 
 
+def unit_python() -> Path:
+    return tox_work_dir().absolute() / "unit" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+
+
+def valid_environment(python: Path) -> bool:
+    if not python.is_file():
+        print(f"Missing {python}. Run ./scripts/dev env.", file=sys.stderr)
+        return False
+    probe = """
+import sys
+from pathlib import Path
+sys.exit(
+    sys.version_info[:2] != (3, 13)
+    or sys.prefix == sys.base_prefix
+    or Path(sys.prefix).resolve() != Path(sys.argv[1]).resolve()
+)
+"""
+    try:
+        if not subprocess.run(
+            [str(python), "-I", "-B", "-c", probe, str(python.parent.parent)], check=False
+        ).returncode:
+            return True
+    except OSError as exc:
+        print(exc, file=sys.stderr)
+    print(f"Expected a Python 3.13 virtual environment at {python}. Existing files preserved.", file=sys.stderr)
+    return False
+
+
+def full_dependencies_ready(python: Path) -> bool:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    extras = project["optional-dependencies"]
+    requirements = [*project["dependencies"], "pytest-xdist"]
+    for group in extras["full"]:
+        if group.startswith("qqtools[") and group.endswith("]"):
+            requirements.extend(extras[group.removeprefix("qqtools[").removesuffix("]")])
+        else:
+            requirements.append(group)
+    probe = """
+import sys
+from importlib.metadata import PackageNotFoundError, version
+from packaging.requirements import Requirement
+missing = []
+for req in map(Requirement, dict.fromkeys(sys.argv[1:])):
+    if req.marker and not req.marker.evaluate():
+        continue
+    try:
+        if version(req.name) in req.specifier:
+            continue
+    except PackageNotFoundError:
+        pass
+    missing.append(str(req))
+if missing:
+    sys.exit("Missing or incompatible dependencies: " + ", ".join(missing))
+"""
+    if subprocess.run([str(python), "-I", "-B", "-c", probe, *requirements], check=False).returncode:
+        print("Run ./scripts/dev env before preflight.", file=sys.stderr)
+        return False
+    return run(["uv", "pip", "check", "--python", str(python), "--offline"]) == 0
+
+
 def prepare_env() -> int:
-    venv = ROOT / ".venv"
-    python = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-    if venv.exists():
-        if not python.is_file():
-            print(".venv is not a usable environment. Remove it and rerun ./scripts/dev env.", file=sys.stderr)
-            return 1
-        result = subprocess.run(
-            [str(python), "-c", "import sys; raise SystemExit(sys.version_info[:2] != (3, 13))"],
-            cwd=ROOT,
-            check=False,
-        )
-        if result.returncode:
-            print(".venv requires Python 3.13. Remove it and rerun ./scripts/dev env.", file=sys.stderr)
-            return 1
-    else:
-        result = run(["uv", "venv", "--python", sys.executable, str(venv)])
+    python = unit_python()
+    venv = python.parent.parent
+    if not venv.exists() and not venv.is_symlink():
+        result = run(["uv", "venv", "--no-project", "--allow-existing", "--python", sys.executable, str(venv)])
         if result:
             return result
-    return run(["uv", "pip", "install", "--python", str(python), "-e", ".[full]", "pytest-xdist"])
+    if not valid_environment(python):
+        return 1
+    print(f"Development interpreter: {python}", flush=True)
+    # Constrain existing packages before resolving new requirements. In particular,
+    # never replace a working Torch/CUDA stack to satisfy another dependency.
+    with TemporaryDirectory() as directory:
+        constraints = Path(directory) / "installed.txt"
+        with constraints.open("wb") as output:
+            result = subprocess.run(
+                ["uv", "pip", "freeze", "--python", str(python), "--exclude-editable", "--exclude", "qqtools"],
+                stdout=output,
+                check=False,
+            )
+        if result.returncode:
+            return result.returncode
+        return run(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                str(python),
+                "--constraints",
+                str(constraints),
+                "-e",
+                ".[full]",
+                "pytest-xdist",
+            ]
+        )
 
 
 def _resolve_git_commit(ref: str, *, label: str, repo_root: Path) -> str:
@@ -181,17 +281,8 @@ def _qexp_integration_stage_command(workdir: Path) -> list[str]:
 def _feature_full_stage_commands(workdir: Path) -> tuple[list[str], list[str]]:
     return (
         [
-            sys.executable,
-            "-m",
-            "tox",
-            "run",
-            "--workdir",
-            str(workdir),
-            "-e",
-            "unit",
-            "--override",
-            "testenv:unit.commands=python scripts/ci/run_preflight.py {posargs}",
-            "--",
+            str(unit_python()),
+            "scripts/ci/run_preflight.py",
             "--profile",
             "feature",
             "--include-slow-integration",
@@ -218,17 +309,8 @@ def _release_stage_commands(
         (
             "release-source",
             [
-                sys.executable,
-                "-m",
-                "tox",
-                "run",
-                "--workdir",
-                str(workdir),
-                "-e",
-                "unit",
-                "--override",
-                "testenv:unit.commands=python scripts/ci/run_preflight.py {posargs}",
-                "--",
+                str(unit_python()),
+                "scripts/ci/run_preflight.py",
                 "--profile",
                 "release-source",
                 "--release-base",
@@ -310,21 +392,7 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(f"test worker error: {exc}", file=sys.stderr)
             return 2
-        return run(
-            [
-                sys.executable,
-                "-m",
-                "tox",
-                "run",
-                "--workdir",
-                str(tox_work_dir()),
-                "-e",
-                "unit",
-                "--",
-                *xdist,
-                *args,
-            ]
-        )
+        return run([str(unit_python()), "-m", "pytest", "-o", "testpaths=tests/unit", *xdist, *(args or ["-q"])])
     if "--" in raw_argv:
         _preflight_parser(parser.prog).error("preflight does not accept passthrough or pytest selection arguments")
     preflight_args = _parse_preflight_args(options.args, prog=parser.prog)
@@ -336,20 +404,7 @@ def main(argv: list[str] | None = None) -> int:
     if preflight_args.profile == "feature":
         if preflight_args.full:
             return _run_feature_full_preflight(workdir)
-        return run(
-            [
-                sys.executable,
-                "-m",
-                "tox",
-                "run",
-                "--workdir",
-                str(workdir),
-                "-e",
-                "unit",
-                "--override",
-                "testenv:unit.commands=python scripts/ci/run_preflight.py",
-            ]
-        )
+        return run([str(unit_python()), "scripts/ci/run_preflight.py"])
     try:
         release_base, release_head, release_actor = resolve_release_identity(
             preflight_args.release_base,

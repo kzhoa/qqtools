@@ -92,7 +92,10 @@ _ALLOWS_DISABLED_BINDING_KINDS = frozenset(
 class ActivationWorkingSetDriver:
     """Own binding validation, activation working-set I/O, group service, submission, observation, and authority."""
 
-    def __init__(self, services: DriverServices) -> None:
+    def __init__(
+        self,
+        services: DriverServices,
+    ) -> None:
         self._services = services
         self.validation_backoff: OperationLedger[ValidationIdentity, Any] = OperationLedger(
             monotonic=services.monotonic
@@ -176,10 +179,6 @@ class ActivationWorkingSetDriver:
             for identity in tuple(self._services.validated)
             if identity.registry_revision == registry_revision and identity.executor_epoch == executor_epoch
         )
-        if self._services.advance_pending_idle_probes_hook is not None:
-            unresolved = self._services.advance_pending_idle_probes_hook(
-                unresolved, self._services.validated | current_bindings.keys()
-            )
         unresolved_request_ids = {request.request_id for request in unresolved}
         self._services.started_requests.intersection_update(unresolved_request_ids)
         self.advance_prevalidation_requests(

@@ -1678,7 +1678,7 @@ def test_borrow_offer_survives_missed_request_grant_without_reusing_proof(
             "requests": [(request.operation_kind, request.project_id) for request in executor.unresolved_requests()],
         }
         assert not controller._borrow_grants
-        assert len(controller._pending_claim_offers) == 1
+        assert len(controller._scheduler_driver.pending_claim_offers) == 1
         assert not any(request.operation_kind == "scheduler_claim" for request in executor.unresolved_requests())
         assert load_task(cfg, task.task_id).claim_control.get("active_claim") is None
         offers = reservation_snapshot(runtime.root).provisional
@@ -1712,7 +1712,7 @@ def test_borrow_offer_survives_missed_request_grant_without_reusing_proof(
             time.sleep(0.02)
         else:
             raise AssertionError("deferred borrow offer did not converge")
-        assert not controller._pending_claim_offers
+        assert not controller._scheduler_driver.pending_claim_offers
         claim = load_task(cfg, task.task_id).claim_control.get("active_claim")
         if transition == "resume":
             assert isinstance(claim, dict)
@@ -7036,157 +7036,6 @@ def test_deferred_snapshot_keeps_original_admission_deadline_and_then_publishes(
     assert read_json(machine_state_path(cfg, "agent.json"))["agent"]["instance_id"] == "agent-1"
 
 
-@pytest.mark.parametrize("fault", ["exit_lock"])
-def test_idle_demand_requires_same_healthy_executor_at_both_turn_boundaries(tmp_path, monkeypatch, fault):
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-    snapshot = executor.admission_snapshot
-    reads = 0
-
-    def inject(*, replay_archives):
-        nonlocal reads
-        reads += 1
-        if reads == 2 and fault == "exit_lock":
-            with exclusive(executor.paths["project_io_lock"]):
-                return snapshot(replay_archives=replay_archives)
-        if reads == 2 and fault == "exit_epoch":
-            executor.begin_epoch()
-        status, unresolved = snapshot(replay_archives=replay_archives)
-        if (reads == 1 and fault == "initial_degraded") or (reads == 2 and fault == "exit_degraded"):
-            status = {**status, "envelope": "degraded"}
-        return status, unresolved
-
-    def demand():
-        return controller.advance_idle_job_demand([], 0, gpu_capacity=1, cpu_capacity=1, capacity_key="test")
-
-    try:
-        assert demand() == "idle"
-        with monkeypatch.context() as patch:
-            patch.setattr(executor, "admission_snapshot", inject)
-            assert demand() == "unknown"
-        assert demand() == "idle"
-        with controller.admission_turn():
-            assert demand() == "unknown"
-    finally:
-        executor.shutdown()
-
-
-def test_idle_job_census_is_activation_scoped_and_does_not_retire_scheduler(tmp_path, monkeypatch):
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-
-    def advance_until(expected, capacity=1):
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            dispatch_loop._advance_activation_working_set(runtime, controller, revision, bindings)
-            demand = controller.advance_idle_job_demand(
-                bindings, revision, gpu_capacity=capacity, cpu_capacity=1, capacity_key=str(capacity)
-            )
-            if demand == expected:
-                return
-            time.sleep(0.02)
-        raise AssertionError(f"Idle Job census stayed {demand}, expected {expected}")
-
-    try:
-        _advance_until_validated(controller, bindings, revision, binding.project_id)
-        _observe_working_set_activation(runtime, controller, bindings, revision)
-        advance_until("idle")
-        state = runtime.working_set._states[runtime.working_set._identity(binding)]
-        assert "scheduler" not in state.acknowledged_lanes
-        assert not controller.scheduler_is_quiescent(binding, revision)
-        scheduler_turn = runtime.working_set.begin_turn(binding, "scheduler")
-        runtime.working_set.acknowledge(scheduler_turn, quiescent=True)
-        advance_until("idle", capacity=2)
-        assert runtime.working_set.is_lane_quiescent(binding, "scheduler")
-        submit(cfg, ["echo", "requires-two"], requested_gpus=2, working_dir=tmp_path)
-        runtime.working_set.activate(binding, "new_local_work")
-        assert (
-            controller.advance_idle_job_demand(bindings, revision, gpu_capacity=1, cpu_capacity=1, capacity_key="1")
-            != "idle"
-        )
-        advance_until("idle")
-        advance_until("busy", capacity=2)
-        project_status = executor._status_from_records
-        monkeypatch.setattr(
-            executor, "_status_from_records", lambda *a, **kw: {**project_status(*a, **kw), "envelope": "degraded"}
-        )
-        assert (
-            controller.advance_idle_job_demand(bindings, revision, gpu_capacity=2, cpu_capacity=1, capacity_key="2")
-            == "busy"
-        )
-        assert "scheduler" not in state.acknowledged_lanes
-    finally:
-        executor.shutdown()
-
-
-def test_idle_job_probe_releases_owner_while_idle_admission_is_suspended(tmp_path):
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-    try:
-        _advance_until_validated(controller, bindings, revision, binding.project_id)
-        _observe_working_set_activation(runtime, controller, bindings, revision)
-        assert (
-            controller.advance_idle_job_demand(
-                bindings, revision, gpu_capacity=1, cpu_capacity=1, capacity_key="one-gpu"
-            )
-            == "unknown"
-        )
-        assert any(request.operation_kind == "idle_job_probe" for request in executor.unresolved_requests())
-
-        # A busy machine suspends new Idle Job probes. The regular dispatch
-        # turn must still free the slot needed by training on this binding.
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and executor.unresolved_requests():
-            controller.advance_binding_validation(bindings, revision)
-            time.sleep(0.02)
-        assert not executor.unresolved_requests()
-    finally:
-        executor.shutdown()
-
-
-def test_idle_job_census_waits_for_every_enabled_project(tmp_path):
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    _first_cfg, first, _, _ = _registered(tmp_path, "first", runtime)
-    _second_cfg, second, revision, bindings = _registered(tmp_path, "second", runtime)
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    controller = ProjectIOController(runtime, executor)
-    try:
-        _advance_until_validated(controller, bindings, revision, first.project_id)
-        _advance_until_validated(controller, bindings, revision, second.project_id)
-        _observe_working_set_activation(runtime, controller, bindings, revision)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            demand = controller.advance_idle_job_demand(
-                bindings, revision, gpu_capacity=1, cpu_capacity=1, capacity_key="one-gpu"
-            )
-            if demand == "idle":
-                break
-            time.sleep(0.02)
-        assert demand == "idle"
-        runtime.working_set.activate(second, "new_local_work")
-        assert (
-            controller.advance_idle_job_demand(
-                bindings, revision, gpu_capacity=1, cpu_capacity=1, capacity_key="one-gpu"
-            )
-            == "unknown"
-        )
-    finally:
-        executor.shutdown()
-
-
 def test_trusted_prelaunch_reservation_is_revisited_after_healthy_discovery_interval(tmp_path, monkeypatch):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -7774,4 +7623,86 @@ def test_dormant_binding_woken_mid_cycle_enters_refreshed_resident_bindings_same
     finally:
         if coordinator := getattr(runtime, "attempt_supervision_coordinator", None):
             coordinator.close()
+        executor.shutdown()
+
+
+@pytest.mark.parametrize("role", ["primary", "borrow"])
+def test_claim_waiting_for_placeholder_retains_exact_candidate(tmp_path, monkeypatch, role):
+    from qqtools.plugins.qexp.runtime.resources.idle_job import IdleJobAdmissionBlocked
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
+    create_group(cfg, "training")
+    change_worker(cfg, "training", "gpu-1", "set", role=role)
+    submit(cfg, ["true"], group="training", placement={"mode": "group", "machines": []}, working_dir=tmp_path)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    controller = ProjectIOController(runtime, executor)
+    attempts = []
+
+    def waiting(*args):
+        attempts.append(args[2]["task_id"])
+        raise IdleJobAdmissionBlocked("cleanup pending")
+
+    monkeypatch.setattr(controller._scheduler_driver, "_reserve_claim_offer", waiting)
+    try:
+        _advance_until_validated(controller, bindings, revision, binding.project_id)
+        observations = _advance_until_observed(
+            controller, bindings, revision, binding.project_id, lane="gpu", admission_role=role
+        )
+        candidate = observations[binding.project_id]["candidate"]
+        deadline = time.monotonic() + 5
+        while not attempts:
+            with controller.admission_turn():
+                grant = None
+                if role == "borrow":
+                    grant = controller.issue_borrow_admission(
+                        bindings, revision, lane="gpu", visible_capacity=1, free_capacity=1
+                    )
+                controller.advance_scheduler_claims(
+                    bindings,
+                    revision,
+                    lane="gpu",
+                    admission_role=role,
+                    observations=observations,
+                    available_gpu_ids=[0],
+                    available_cpu_slots=0,
+                    borrow_admission=grant,
+                )
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert attempts == [candidate["task_id"]]
+        retained = controller.advance_scheduler_observations(bindings, revision, lane="gpu", admission_role=role)
+        assert retained == observations
+        assert not reservation_snapshot(runtime.root).reservations
+        if role == "borrow":
+            with controller.admission_turn():
+                assert (
+                    controller.issue_borrow_admission(
+                        bindings, revision, lane="gpu", visible_capacity=1, free_capacity=1
+                    )
+                    is None
+                )
+
+                def retry():
+                    return controller.advance_scheduler_claims(
+                        bindings,
+                        revision,
+                        lane="gpu",
+                        admission_role="borrow",
+                        observations=retained,
+                        available_gpu_ids=[0],
+                        available_cpu_slots=0,
+                        borrow_admission=None,
+                    )
+
+                assert retry() == {binding.project_id: {"outcome": "retrying_admission"}}
+                # A fresh observation with identical wire contents is not the blocked offer.
+                driver = controller._scheduler_driver
+                key = next(key for key in driver.observations if key[1:] == ("scheduler_observe", "gpu", "borrow"))
+                driver.observations[key] = dict(driver.observations[key])
+                assert retry() == {}
+                assert attempts == [candidate["task_id"]]
+    finally:
         executor.shutdown()

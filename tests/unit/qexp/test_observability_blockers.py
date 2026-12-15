@@ -1030,3 +1030,113 @@ def test_maintenance_blockers_missing_snapshot_empty_partial_and_malformed_cover
     malformed = read_machine_maintenance_blockers(runtime, [binding_b])
     assert malformed is not None
     assert malformed["coverage"] == "partial"
+
+
+def test_retired_cleanup_blocker_tracks_exact_operation(tmp_path: Path) -> None:
+    shared = tmp_path / "shared"
+    path = _write_maintenance_descriptor(
+        shared,
+        "old.json",
+        project_id="proj",
+        bucket="retired",
+        kind="cleanup",
+        target_id="op",
+        work_generation="op",
+        state="intervention",
+        failure={"type": "TransientWait", "code": "cleanup_acknowledgement_pending"},
+        retirement_proof={"code": "cleanup_local_stage_invalid"},
+    )
+    record = json.loads(path.read_text())
+    record["cursor"] = {"operation_key": "task"}
+    atomic_replace(path, record)
+
+    def publish():
+        return publish_project_maintenance_blockers(
+            tmp_path / "runtime", "proj", shared, progress={"descriptor": record}
+        )
+
+    archived = shared / "operations/cleanup/task.json"
+    archived.parent.mkdir(parents=True)
+    for task, op, state in [
+        ("task", "other", "completed"),
+        ("other", "op", "completed"),
+        ("task", "op", "waiting_ack"),
+    ]:
+        atomic_replace(archived, {"cleanup": {"operation_id": op, "task_id": task, "state": state}})
+        (item,) = publish()["items"]
+        assert item["failure_code"] == "cleanup_local_stage_invalid"
+        assert item["failure_type"] == "Intervention"
+    atomic_replace(archived, {"cleanup": {"operation_id": "op", "task_id": "task", "state": "completed"}})
+    assert publish()["items"] == []
+    assert path.exists()
+
+
+def test_retired_scan_reaches_intervention_past_completed_history(tmp_path: Path) -> None:
+    shared = tmp_path / "shared"
+    for i in range(70):
+        path = _write_maintenance_descriptor(
+            shared, f"{i}.json", project_id="proj", bucket="retired", state="completed"
+        )
+    last = list(path.parent.iterdir())[-1]
+    # Keep the directory entry in place when setting up the final record.
+    record = json.loads(last.read_text())
+    record["state"] = "intervention"
+    last.write_text(json.dumps(record))
+    first = publish_project_maintenance_blockers(tmp_path / "runtime", "proj", shared)
+    assert first["coverage"] == "partial"
+    assert first["total"] == 0
+    for _ in range(4):
+        snapshot = publish_project_maintenance_blockers(tmp_path / "runtime", "proj", shared)
+        if snapshot["coverage"] == "complete":
+            break
+    assert snapshot["coverage"] == "complete"
+    assert snapshot["total"] == 1
+    # A new retirement invalidates the directory offset. Known interventions
+    # stay visible until the rescan reaches the end.
+    _write_maintenance_descriptor(
+        shared, "new.json", project_id="proj", bucket="retired", state="intervention", target_id="other"
+    )
+    for _ in range(4):
+        snapshot = publish_project_maintenance_blockers(tmp_path / "runtime", "proj", shared)
+        assert "grp-stuck-1" in {item["target_id"] for item in snapshot["items"]}
+        if snapshot["coverage"] == "complete":
+            break
+    assert snapshot["coverage"] == "complete"
+    assert snapshot["total"] == 2
+
+
+@pytest.mark.parametrize("obstacle", ["damaged", "overflow", "growing"])
+def test_retired_scan_keeps_advancing_despite_partial_coverage(tmp_path: Path, obstacle: str) -> None:
+    shared = tmp_path / "shared"
+    for i in range(70):
+        path = _write_maintenance_descriptor(
+            shared, f"{i}.json", project_id="proj", target_id=str(i), bucket="retired", state="completed"
+        )
+    files = list(path.parent.iterdir())
+
+    def intervene(path, retries):
+        record = json.loads(path.read_text())
+        record.update(state="intervention", retry_count=retries)
+        path.write_text(json.dumps(record))
+
+    intervene(files[-1], 100)
+    if obstacle == "damaged":
+        files[0].write_text("{")
+    if obstacle == "overflow":
+        for path in files[:17]:
+            intervene(path, 1)
+    for turn in range(3):
+        if obstacle == "growing":
+            _write_maintenance_descriptor(
+                shared, f"new{turn}.json", project_id="proj", bucket="retired", state="completed"
+            )
+        snapshot = publish_project_maintenance_blockers(tmp_path / "runtime", "proj", shared)
+        assert snapshot["coverage"] == "partial"
+    assert snapshot["items"][0]["target_id"] == files[-1].stem
+    if obstacle == "damaged":
+        intervene(files[1], 1)
+        files[0].write_text(files[1].read_text())
+    if obstacle != "overflow":
+        for _ in range(3):
+            snapshot = publish_project_maintenance_blockers(tmp_path / "runtime", "proj", shared)
+        assert snapshot["coverage"] == "complete"

@@ -1,25 +1,22 @@
-"""Scheduler observation, quiescence, borrow admission, idle guard, and claim driver."""
+"""Scheduler observation, quiescence, borrow admission, and claim driver."""
 
 from __future__ import annotations
 
 import hashlib
 import inspect
 import json
-import time
 import uuid
 from bisect import bisect_right
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
-from pathlib import Path
-from typing import Any, Iterator
-from weakref import finalize
+from typing import Any
 
 from ....runtime.authority_scan import validate_evidence_path
 from ....runtime.paths import machine_project_paths
 from ....runtime.resources.cpu_lane import reserve_cpu, retag_cpu_if_matches
+from ....runtime.resources.idle_job import IdleJobAdmissionBlocked
 from ....runtime.resources.reservations import (
     ReservationIdentity,
     attach_executor_offer,
@@ -36,20 +33,10 @@ from ....runtime.resources.reservations import (
 from ....runtime.store import read_json_limited
 from ....scheduling.grants import BorrowAdmissionGrant, PrimaryEmptinessProof
 from ...bindings import ProjectBinding
-from ...idle_executor_observation import IdleExecutorObservation
-from ...idle_guard_client import IdleGuardClient
-from ...idle_job_config import load_idle_job_config
-from ...idle_job_demand import IdleJobCensus, IdleJobDemandCoordinator
 from ...process_reservation_recovery import registration_reservation
 from ..executor import ProjectIOProtocolError
 from ..ledger import OperationLedger
-from ..protocol import (
-    IDLE_DECISION_GUARD_PROJECT_ID,
-    RESERVATION_RECONCILE_RELEASE_REASONS,
-    ProjectIORequest,
-    ValidationIdentity,
-    copy_json_data,
-)
+from ..protocol import RESERVATION_RECONCILE_RELEASE_REASONS, ProjectIORequest, ValidationIdentity, copy_json_data
 from ..scheduling.quiescence import SchedulerQuiescenceRound, SchedulerQuiescenceRounds
 from ..scheduling.ready_index import ReadyIndexBuildPolicy
 from .claim_planning import (
@@ -96,8 +83,16 @@ class PendingClaimOffer:
     group_gpu_usage: Mapping[str, int] | None = None
 
 
+class _BlockedBorrow(dict[str, Any]):
+    """A retained candidate that already yielded its grant to local cleanup.
+
+    The tag expires with the observation. It is never serialized or accepted
+    as admission evidence.
+    """
+
+
 class SchedulerDispatchDriver:
-    """Own scheduler observations, quiescence, borrow probes, idle guard, claims, and launch gates."""
+    """Own scheduler observations, quiescence, borrow probes, claims, and launch gates."""
 
     def __init__(self, services: DriverServices) -> None:
         self._services = services
@@ -113,12 +108,6 @@ class SchedulerDispatchDriver:
         self._primary_verify_single_target_round: dict[str, str] = {}
         self.borrow_grants: dict[str, BorrowAdmissionGrant] = {}
         self.scheduler_quiescence = SchedulerQuiescenceRounds()
-        self.idle_job_demand = IdleJobDemandCoordinator(monotonic=services.monotonic)
-        self.idle_job_guard = IdleGuardClient(services.executor)
-        self.idle_guard_request: tuple[int, tuple[ProjectBinding, ...]] | None = None
-        self.idle_guard_dispatch: tuple[int, tuple[ProjectBinding, ...], bool] | None = None
-        self.idle_job_census_input: IdleJobCensus | None = None
-        self.idle_executor_observation: IdleExecutorObservation | None = None
         self._last_gpu_capacity_evidence: dict[str, Any] | None = None
         self.pending_claim_offers: dict[str, PendingClaimOffer] = {}
         self.offer_recovery_cursor: str | None = None
@@ -140,7 +129,6 @@ class SchedulerDispatchDriver:
             if round_state is not None:
                 round_state.verified.clear()
         self.borrow_grants.clear()
-        self.idle_guard_dispatch = None
 
     def mark_ready_index_needed(self, identity: ValidationIdentity) -> None:
         self.ready_index_build_policy.mark_needed(
@@ -593,216 +581,8 @@ class SchedulerDispatchDriver:
         identity = self._services.binding_identity(binding, registry_revision, self._services.observed_executor_epoch)
         return self.scheduler_quiescence_is_current(identity)
 
-    def scheduler_quiescence_is_current(self, identity: ValidationIdentity | None, *, blocking: bool = True) -> bool:
-        return self.scheduler_quiescence.is_quiescent(identity, self._services.runtime.working_set, blocking=blocking)
-
-    def observe_idle_job_demand(
-        self,
-        controller: Any,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        *,
-        gpu_capacity: int,
-        cpu_capacity: int,
-        capacity_key: str,
-        deadline: float,
-    ) -> tuple[str, str | None]:
-        self.idle_job_demand.validate_inputs(
-            bindings, registry_revision, gpu_capacity=gpu_capacity, cpu_capacity=cpu_capacity, capacity_key=capacity_key
-        )
-        census = IdleJobCensus(tuple(bindings), registry_revision, gpu_capacity, cpu_capacity, capacity_key)
-        self.idle_job_census_input = census
-        if time.monotonic() >= deadline:
-            return "unknown", None
-        observer = self.idle_executor_observation
-        if observer is None:
-            observer = IdleExecutorObservation()
-            self.idle_executor_observation = observer
-            finalize(controller, observer.close)
-        evidence = observer.observe(self._services.executor, deadline=deadline)
-        if evidence is None or self._services.observed_executor_epoch not in {None, evidence.epoch}:
-            return "unknown", None
-        demand = self.idle_job_demand.cached_demand(controller, census, evidence.epoch, evidence.unresolved)
-        if time.monotonic() >= deadline:
-            return "unknown", None
-        if demand == "busy":
-            return demand, None
-        if evidence.envelope != "healthy":
-            return "unknown", None
-        return demand, evidence.epoch
-
-    @contextmanager
-    def idle_executor_guard(
-        self,
-        expected_epoch: str,
-        *,
-        deadline: float,
-        registry_lock_path: Path,
-        pre_executor_check: Callable[[], bool],
-    ) -> Iterator[bool]:
-        observer = self.idle_executor_observation
-        if observer is None:
-            yield False
-            return
-        with observer.guard(
-            self._services.executor,
-            deadline=deadline,
-            registry_lock_path=registry_lock_path,
-            pre_executor_check=pre_executor_check,
-        ) as evidence:
-            yield evidence is not None and evidence.epoch == expected_epoch and evidence.envelope == "healthy"
-
-    def close_idle_job_observation(self) -> None:
-        self.disarm_idle_job_guard()
-        if self.idle_executor_observation is not None:
-            self.idle_executor_observation.close()
-
-    def service_queued_idle_job_demand(
-        self,
-        controller: Any,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        *,
-        capacity: tuple[int, int, str] | None,
-    ) -> None:
-        census = self.idle_job_census_input
-        self.idle_job_census_input = None
-        epoch = self._services.observed_executor_epoch
-        if (
-            census is None
-            or not census.bindings
-            or epoch is None
-            or census.registry_revision != registry_revision
-            or capacity != (census.gpu_capacity, census.cpu_capacity, census.capacity_key)
-            or frozenset(census.bindings) != frozenset(binding for binding in bindings if binding.enabled)
-            or not self.idle_job_demand.needs_probe_service(controller, census, epoch)
-        ):
-            return
-        self.advance_idle_job_demand(
-            controller,
-            census.bindings,
-            census.registry_revision,
-            gpu_capacity=census.gpu_capacity,
-            cpu_capacity=census.cpu_capacity,
-            capacity_key=census.capacity_key,
-        )
-
-    def advance_idle_job_demand(
-        self,
-        controller: Any,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        *,
-        gpu_capacity: int,
-        cpu_capacity: int,
-        capacity_key: str,
-        capacity_evidence: Mapping[str, Any] | None = None,
-    ) -> str:
-        with self._services.turn_tracker.admission_turn():
-            demand = self.idle_job_demand.advance(
-                controller,
-                bindings,
-                registry_revision,
-                gpu_capacity=gpu_capacity,
-                cpu_capacity=cpu_capacity,
-                capacity_key=capacity_key,
-                capacity_evidence=capacity_evidence,
-            )
-            demand_epoch = self._services.observed_executor_epoch
-
-        if demand == "idle" and (
-            demand_epoch is None or demand_epoch != self._services.turn_tracker.final_healthy_executor_epoch
-        ):
-            return "unknown"
-        return demand
-
-    def request_idle_job_guard(self, bindings: tuple[ProjectBinding, ...], registry_revision: int) -> None:
-        self.idle_guard_request = (registry_revision, bindings) if bindings else None
-
-    def disarm_idle_job_guard(self, *, clear_census: bool = True) -> None:
-        self.idle_guard_request = None
-        if clear_census:
-            self.idle_job_census_input = None
-        self.idle_job_guard.close()
-
-    def register_idle_job_guard_service(
-        self, bindings: tuple[ProjectBinding, ...], registry_revision: int, *, can_start: bool
-    ) -> None:
-        self.idle_guard_dispatch = (registry_revision, bindings, can_start)
-
-    def service_idle_job_guard(self, status: Mapping[str, Any], unresolved: tuple[ProjectIORequest, ...]) -> None:
-        dispatch = self.idle_guard_dispatch
-        if dispatch is None:
-            return
-        revision, bindings, can_start = dispatch
-        request = self.idle_guard_request
-        try:
-            enabled = (
-                can_start
-                and request is not None
-                and request == (revision, tuple(binding for binding in bindings if binding.enabled))
-                and load_idle_job_config(self._services.runtime).enabled
-            )
-        except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-            enabled = False
-        epoch = status.get("executor_epoch")
-        guard = self.idle_job_guard
-        if guard.checkpoint_mismatch_revision is not None:
-            if guard.checkpoint_mismatch_revision == revision:
-                self._services.runtime.working_set.request_activation_observations(bindings)
-            guard.checkpoint_mismatch_revision = None
-        occupied = isinstance(epoch, str) and guard.live(revision, epoch)
-        has_capacity = self._services.turn_tracker.admission.has_idle_guard_capacity(already_occupied=occupied)
-        if not enabled or not has_capacity:
-            guard.close()
-        try:
-            guard.service(revision, epoch, unresolved)
-        except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-            guard.close()
-            return
-        if not enabled or not has_capacity or status.get("envelope") != "healthy" or not guard.needs_start:
-            return
-        if not isinstance(epoch, str):
-            return
-        owner = self._services.executor.runtime_id
-        root = str(self._services.runtime.root)
-        self._services.offer_new_request(
-            ValidationIdentity(
-                owner,
-                epoch,
-                IDLE_DECISION_GUARD_PROJECT_ID,
-                root,
-                IDLE_DECISION_GUARD_PROJECT_ID,
-                owner,
-                root,
-                revision,
-            ),
-            "idle_decision_guard",
-            partial(self._start_idle_job_guard, request, revision),
-        )
-
-    def _start_idle_job_guard(self, request: tuple[int, tuple[ProjectBinding, ...]] | None, revision: int) -> None:
-        try:
-            if (
-                request is not None
-                and request == self.idle_guard_request
-                and load_idle_job_config(self._services.runtime).enabled
-            ):
-                self.idle_job_guard.start(revision)
-        except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-            self.idle_job_guard.close()
-
-    @contextmanager
-    def authorize_idle_job_guard(
-        self, revision: int, epoch: str, digest: str, project_count: int, deadline: float
-    ) -> Iterator[bool]:
-        if project_count == 0:
-            yield True
-            return
-        with self.idle_job_guard.authorize(
-            revision, epoch, digest, project_count, deadline, report_rejection=True
-        ) as granted:
-            yield granted
+    def scheduler_quiescence_is_current(self, identity: ValidationIdentity | None) -> bool:
+        return self.scheduler_quiescence.is_quiescent(identity, self._services.runtime.working_set)
 
     def advance_scheduler_quiescence(
         self,
@@ -836,6 +616,8 @@ class SchedulerDispatchDriver:
             and identity not in census_dependencies
         }
         rounds = self.scheduler_quiescence
+        for identity in census_dependencies:
+            rounds.forget_idle_demand(identity)
         rounds.reconcile(current, self._services.validated, {request.request_id for request in unresolved}, working_set)
         for request in unresolved:
             if request.operation_kind != "scheduler_quiescence_probe":
@@ -865,6 +647,7 @@ class SchedulerDispatchDriver:
                 continue
             self._services.clear_service_failure(key)
             round_state.apply_evidence(result.evidence, request, working_set, self._services.monotonic)
+            rounds.record_result(identity, round_state, working_set)
         for identity, binding in current.items():
             round_state = rounds.round_for(identity)
             key = (identity, "scheduler_quiescence_probe", "scheduler", "quiescence")
@@ -1715,9 +1498,14 @@ class SchedulerDispatchDriver:
             if not isinstance(evidence, Mapping) or evidence["outcome"] != "candidate":
                 continue
             observation_key = self.observation_service_key(identity, lane, admission_role)
-            if self.observations.get(observation_key) != evidence:
+            retained = self.observations.get(observation_key)
+            if retained != evidence:
                 continue
             if admission_role == "borrow" and not borrow_admission_valid:
+                # Yield the machine through asynchronous revalidation of this
+                # exact candidate. This cannot reserve or launch without a grant.
+                if lane in self.primary_verify_round_ids and isinstance(retained, _BlockedBorrow):
+                    completions[binding.project_id] = {"outcome": "retrying_admission"}
                 continue
             candidate = evidence["candidate"]
             if candidate["lane"] != lane or candidate["admission_role"] != admission_role:
@@ -1966,6 +1754,10 @@ class SchedulerDispatchDriver:
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError, ProjectIOProtocolError):
                     pass
                 self._services.record_service_failure(service_key)
+                return
+            if isinstance(exc, IdleJobAdmissionBlocked):
+                if admission_role == "borrow":
+                    self.observations[observation_key] = _BlockedBorrow(self.observations[observation_key])
                 return
             self.observations.pop(observation_key, None)
             if not isinstance(exc, ValueError):

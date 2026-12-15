@@ -16,7 +16,6 @@ from ..runtime.project_activation_consumers import ACTIVATION_CONSUMER_GENERATIO
 from ..runtime.records import utc_now
 from ..runtime.store import atomic_replace
 from .bindings import ProjectBinding
-from .idle_guard_digest import IdleGuardCheckpoint, idle_guard_digest
 
 if TYPE_CHECKING:
     from .context import MachineRuntime
@@ -97,6 +96,7 @@ class _BindingState:
     next_readiness_check_at: float = 0.0
     replay_proposal: tuple[str, int, int | None, bool] | None = None
     acknowledgement_intent: ActivationAcknowledgementIntent | None = None
+    demand_generation: int = 0
     lane_revision: int = 0
     next_observation_at: float = 0.0
     observation_due: bool = True
@@ -414,14 +414,6 @@ class BindingWorkingSet:
                 state.updated_at = utc_now()
                 self._persist_locked(identity, state)
 
-    def request_activation_observations(self, bindings: Sequence[ProjectBinding]) -> None:
-        """Queue fresh isolated observations after the shared roster digest changes."""
-        with self._lock:
-            for binding in bindings:
-                state = self._states.get(self._identity(binding))
-                if state is not None and state.binding == binding and binding.enabled:
-                    state.observation_due = True
-
     def select_activation_observations(self, *, limit: int = 64) -> tuple[ActivationObservationIntent, ...]:
         """Select due observation cursors fairly without touching Project storage."""
         now = _monotonic()
@@ -544,7 +536,15 @@ class BindingWorkingSet:
                         checkpoint=checkpoint,
                     )
                 elif was_dormant and now >= state.next_cold_reconcile_at:
-                    self._wake_locked(identity, state, reason="cold_reconciliation", unknown=False)
+                    self._wake_locked(
+                        identity, state, reason="cold_reconciliation", unknown=False, demand_changed=False
+                    )
+                elif was_dormant:
+                    # An unchanged checkpoint needs no new ack. Keep the original
+                    # deadline for the periodic full reconciliation.
+                    state.observation_due = False
+                    state.next_observation_at = now + _OBSERVATION_INTERVAL_SECONDS
+                    continue
                 if checkpoint is not None and state.replay_epoch is not None and state.replay_epoch != checkpoint[0]:
                     # register_consumer is the mutation that deliberately clears
                     # a durable acknowledgement from an obsolete epoch.  Do not
@@ -753,32 +753,9 @@ class BindingWorkingSet:
                 self._wake_generations.get(identity, 0),
             )
 
-    def observed_scheduler_turn(self, binding: ProjectBinding) -> BindingTurn | None:
-        """Capture a demand probe's activation identity without claiming a scheduler turn."""
-        identity = self._identity(binding)
-        with self._lock:
-            state = self._states.get(identity)
-            if (
-                state is None
-                or state.binding != binding
-                or state.unknown
-                or not state.consumer_registered
-                or not state.activation_observed
-            ):
-                return None
-            return BindingTurn(
-                *identity,
-                binding.shared_root,
-                "scheduler",
-                state.checkpoint,
-                wake_generation=self._wake_generations.get(identity, 0),
-            )
-
-    def is_current_turn(self, turn: BindingTurn, *, blocking: bool = True) -> bool:
+    def is_current_turn(self, turn: BindingTurn) -> bool:
         """Check local proof identity without waking a binding or advancing a lane."""
-        if not self._lock.acquire(blocking=blocking):
-            return False
-        try:
+        with self._lock:
             state = self._states.get(turn.identity)
             return bool(
                 state is not None
@@ -790,8 +767,22 @@ class BindingWorkingSet:
                 and not state.unknown
                 and state.consumer_registered
             )
-        finally:
-            self._lock.release()
+
+    def covers_idle_demand(self, turn: BindingTurn) -> bool:
+        """Only a completed empty scan can span unchanged periodic service sweeps."""
+        with self._lock:
+            state = self._states.get(turn.identity)
+            return bool(
+                state is not None
+                and turn.lane == "scheduler"
+                and state.binding.shared_root == turn.shared_root
+                and state.demand_generation <= turn.wake_generation <= self._wake_generations.get(turn.identity, 0)
+                and turn.checkpoint == state.checkpoint
+                and not turn.unknown
+                and not state.unknown
+                and state.consumer_registered
+                and state.activation_observed
+            )
 
     def has_current_activation(self, binding: ProjectBinding) -> bool:
         """Return whether service turns can bind to a fully observed activation."""
@@ -893,33 +884,6 @@ class BindingWorkingSet:
                 and self._all_lanes_acknowledged(state)
             )
 
-    def idle_guard_checkpoint_digest(self, bindings: Sequence[ProjectBinding]) -> str | None:
-        """Capture the exact roster's observed checkpoints without waiting or accessing storage."""
-        if not self._lock.acquire(blocking=False):
-            return None
-        try:
-            checkpoints: list[IdleGuardCheckpoint] = []
-            runtime_id = self._runtime_id
-            for binding in bindings:
-                if runtime_id is None:
-                    return None
-                state = self._states.get((runtime_id, binding.project_id, binding.registration_generation))
-                if (
-                    state is None
-                    or state.binding != binding
-                    or state.unknown
-                    or not state.consumer_registered
-                    or not state.activation_observed
-                ):
-                    return None
-                epoch, sequence = state.checkpoint if state.checkpoint is not None else (None, None)
-                checkpoints.append(
-                    (binding.project_id, binding.registration_generation, str(binding.shared_root), epoch, sequence)
-                )
-        finally:
-            self._lock.release()
-        return idle_guard_digest(checkpoints)
-
     def is_lane_quiescent(self, binding: ProjectBinding, lane: str) -> bool:
         """Recognize a settled lane without certifying final activation replay."""
         if lane not in SERVICE_LANES:
@@ -1008,8 +972,9 @@ class BindingWorkingSet:
         bindings: Sequence[ProjectBinding] | None = None,
         *,
         limit: int = 4,
+        poll_checkpoints: bool = False,
     ) -> list[ProjectBinding]:
-        """Queue a bounded fair dormant slice for isolated observation."""
+        """Queue due reconciliation and, for daemons, earlier checkpoint checks."""
         if type(limit) is not int or limit < 1:
             raise ValueError("limit must be a positive integer.")
         if bindings is not None and not bindings:
@@ -1032,7 +997,7 @@ class BindingWorkingSet:
                 state = self._states.get(identity)
                 if state is None or state.state != "dormant":
                     continue
-                if now < state.next_cold_reconcile_at:
+                if now < state.next_cold_reconcile_at and (not poll_checkpoints or now < state.next_observation_at):
                     continue
                 roots = eligibility.get(identity) if eligibility is not None else None
                 binding = (
@@ -1170,8 +1135,9 @@ class BindingWorkingSet:
         reason: str,
         unknown: bool,
         checkpoint: _CheckpointSignature | object = ...,
+        demand_changed: bool = True,
     ) -> None:
-        self._advance_wake_generation_locked(identity)
+        self._advance_wake_generation_locked(identity, demand_changed=demand_changed)
         was_dormant = state.state == "dormant"
         state.state = "resident"
         state.acknowledgements = dict.fromkeys(SERVICE_LANES)
@@ -1190,8 +1156,10 @@ class BindingWorkingSet:
         self._add_resident_locked(identity)
         self._persist_locked(identity, state)
 
-    def _advance_wake_generation_locked(self, identity: _Identity) -> None:
+    def _advance_wake_generation_locked(self, identity: _Identity, *, demand_changed: bool = True) -> None:
         self._wake_generations[identity] = self._wake_generations.get(identity, 0) + 1
+        if demand_changed:
+            self._states[identity].demand_generation = self._wake_generations[identity]
 
     def _add_dormant_locked(self, identity: _Identity) -> None:
         self._resident_members.pop(identity, None)

@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from functools import cached_property
 from pathlib import Path
 from threading import Lock, RLock
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator, Literal
 
 from ..runtime.locks import exclusive, shared
 from ..runtime.paths import local_paths, machine_project_paths, machine_runtime_paths, shared_paths
@@ -31,6 +31,8 @@ from .identity import (
     load_identity_record,
     require_fresh_runtime,
 )
+
+TrainingSignal = Literal["busy", "quiet", "unknown"]
 
 if TYPE_CHECKING:
     from ..config_types import RootConfig
@@ -192,6 +194,7 @@ class MachineRuntime:
         # Set by the most recent bounded dispatch cycle for on-demand idle exit.
         self.cycle_gpu_observation = None
         self.cycle_external_vram_observation: dict[str, Any] | None = None
+        self.last_cycle_training: TrainingSignal = "unknown"
         self.last_cycle_had_demand = True
         # Set when the current process validates and consumes a current binding.
         self.last_cycle_consumed_binding = False
@@ -207,7 +210,6 @@ class MachineRuntime:
         # classifies pending upgrades that still carry an idle-exit obligation
         # into this separate set.
         self.upgrade_idle_blocked_projects: set[str] = set()
-        self.upgrade_census_blocked_projects: set[str] = set()
         self.recovery_enrollment_pending_projects: set[str] = set()
         self.upgrade_runnable_projects: set[str] = set()
         self.upgrade_probe_deadlines: dict[str, float] = {}

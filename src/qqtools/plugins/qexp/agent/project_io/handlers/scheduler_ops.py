@@ -472,6 +472,7 @@ def _scheduler_quiescence_probe(
     budget = _probe_slice_budget()
     cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
     read_ctx = open_read_context(cfg)
+    # QQTOOLS-COMPAT-0038: an old daemon may launch this worker before its restart.
     is_idle = request.operation_kind == "idle_job_probe"
     raw_ps = probe_state if probe_state is not None else request.parameters.get("probe_state")
     continuation: Mapping[str, Any] | None = None

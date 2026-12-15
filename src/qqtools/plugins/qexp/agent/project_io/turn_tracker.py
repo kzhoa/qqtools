@@ -14,6 +14,12 @@ from .executor import ProjectIOExecutor
 from .protocol import PROJECT_IO_CAPACITY, ProjectIORequest
 
 
+@dataclass(frozen=True, slots=True)
+class HealthyTurnClose:
+    executor_epoch: str
+    has_unresolved: bool
+
+
 @dataclass(slots=True)
 class TurnSnapshot:
     """In-memory indexed occupancy and unresolved requests for an active turn."""
@@ -52,7 +58,6 @@ class WriteThroughTurnTracker:
         on_first_healthy_poll: Callable[[dict[str, Any], tuple[ProjectIORequest, ...], set[BindingOwner], int], None]
         | None = None,
         on_active_poll: Callable[[str, set[BindingOwner]], None] | None = None,
-        on_commit_boundary: Callable[[dict[str, Any], tuple[ProjectIORequest, ...]], None] | None = None,
         on_turn_exit: Callable[[dict[str, Any] | None], None] | None = None,
     ) -> None:
         self.runtime = runtime
@@ -60,11 +65,10 @@ class WriteThroughTurnTracker:
         self.admission = admission or ProjectIOAdmission(monotonic=monotonic)
         self._on_first_healthy_poll = on_first_healthy_poll
         self._on_active_poll = on_active_poll
-        self._on_commit_boundary = on_commit_boundary
         self._on_turn_exit = on_turn_exit
 
         self._admission_scope_active = False
-        self._final_healthy_executor_epoch: str | None = None
+        self._healthy_close: HealthyTurnClose | None = None
         self._initial_request_ids: set[str] = set()
         self._needs_successor_turn = False
         self._observed_executor_epoch: str | None = None
@@ -94,7 +98,11 @@ class WriteThroughTurnTracker:
 
     @property
     def final_healthy_executor_epoch(self) -> str | None:
-        return self._final_healthy_executor_epoch
+        return self._healthy_close.executor_epoch if self._healthy_close else None
+
+    @property
+    def healthy_close(self) -> HealthyTurnClose | None:
+        return self._healthy_close
 
     @property
     def needs_successor_turn(self) -> bool:
@@ -114,12 +122,10 @@ class WriteThroughTurnTracker:
         on_first_healthy_poll: Callable[[dict[str, Any], tuple[ProjectIORequest, ...], set[BindingOwner], int], None]
         | None = None,
         on_active_poll: Callable[[str, set[BindingOwner]], None] | None = None,
-        on_commit_boundary: Callable[[dict[str, Any], tuple[ProjectIORequest, ...]], None] | None = None,
         on_turn_exit: Callable[[dict[str, Any] | None], None] | None = None,
     ) -> None:
         self._on_first_healthy_poll = on_first_healthy_poll
         self._on_active_poll = on_active_poll
-        self._on_commit_boundary = on_commit_boundary
         self._on_turn_exit = on_turn_exit
 
     @contextmanager
@@ -130,24 +136,22 @@ class WriteThroughTurnTracker:
             return
 
         self._admission_scope_active = True
-        self._final_healthy_executor_epoch = None
+        self._healthy_close = None
         self._needs_successor_turn = False
         self._snapshot = None
-        final_healthy_epoch = None
+        healthy_close = None
         snapshot_admission_status: dict[str, Any] | None = None
         try:
             try:
                 yield
                 if self.admission.active:
                     status, unresolved = self.poll(force_poll=True)
-                    if self._on_commit_boundary is not None:
-                        self._on_commit_boundary(status, unresolved)
                     epoch = status["executor_epoch"]
                     if epoch is not None:
                         current_request_ids = {request.request_id for request in unresolved}
                         self._needs_successor_turn = bool(self._initial_request_ids - current_request_ids)
                     if isinstance(epoch, str) and epoch and status["envelope"] == "healthy":
-                        final_healthy_epoch = epoch
+                        healthy_close = HealthyTurnClose(epoch, bool(unresolved))
             except BaseException:
                 if self.admission.active:
                     self.admission.finish(failed=True)
@@ -156,7 +160,7 @@ class WriteThroughTurnTracker:
                 if self.admission.active:
                     self.admission.finish()
                     snapshot_admission_status = status
-                    self._final_healthy_executor_epoch = final_healthy_epoch
+                    self._healthy_close = healthy_close
         finally:
             if self._on_turn_exit is not None:
                 self._on_turn_exit(snapshot_admission_status)
@@ -290,8 +294,11 @@ class WriteThroughTurnTracker:
 
     def on_resolved(self, request_id: str, request: ProjectIORequest) -> None:
         """Write through a consumed or stale-resolved request, freeing its slot in memory."""
-        self._started_requests.discard(request_id)
         snapshot = self._snapshot
+        if snapshot is not None and request_id in snapshot.unresolved_by_id:
+            if snapshot.unresolved_by_id[request_id] != request:
+                return
+        self._started_requests.discard(request_id)
         if snapshot is None or snapshot.invalidated:
             return
         removed = snapshot.unresolved_by_id.pop(request_id, None)

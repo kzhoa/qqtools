@@ -183,7 +183,7 @@ def _execution_evidence_blockers(paths: dict[str, Path], *, prefix: str = "") ->
     return blockers
 
 
-def _local_obligations(runtime: MachineRuntime) -> tuple[list[str], bool]:
+def _local_obligations(runtime: MachineRuntime, runtime_id: str) -> tuple[list[str], bool]:
     """Return durable local obligations and whether local execution is excluded."""
     obligations: list[str] = []
     active = _active_identity(runtime)
@@ -202,13 +202,16 @@ def _local_obligations(runtime: MachineRuntime) -> tuple[list[str], bool]:
     # Retain this obligation through replacement, including a dead agent whose
     # guardian has not yet confirmed cleanup.
     from ..runtime.resources.idle_job import idle_job_instance_path, read_idle_job_ownership
-    from .idle_job_process import idle_job_processes_exited
+    from .idle_job_process import observe_idle_job_process
 
     try:
         idle_owner = read_idle_job_ownership(runtime.root)
         if idle_owner is not None:
             obligations.append("idle_job:ownership")
-            if not idle_job_processes_exited(idle_job_instance_path(runtime.root, idle_owner["instance_id"])):
+            instance_dir = idle_job_instance_path(runtime.root, idle_owner["instance_id"])
+            if idle_owner["runtime_id"] != runtime_id or (
+                observe_idle_job_process(instance_dir, owner=idle_owner).presence != "absent"
+            ):
                 execution_blockers.append("idle_job:cleanup_unconfirmed")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         execution_blockers.append("idle_job:ownership_unavailable")
@@ -270,7 +273,7 @@ def machine_init_facts(runtime: MachineRuntime | str | Path | None) -> dict[str,
         config = load_agent_config(machine_runtime, require_initialized=False)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         config = None
-    obligations, execution_excluded = _local_obligations(machine_runtime) if old_id else ([], True)
+    obligations, execution_excluded = _local_obligations(machine_runtime, old_id) if old_id else ([], True)
     return {
         "old_runtime_id": old_id,
         "current_name": config.name if config else None,

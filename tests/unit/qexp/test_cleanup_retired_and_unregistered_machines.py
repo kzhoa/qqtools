@@ -1005,3 +1005,35 @@ def test_bulk_clean_older_than_zero_cleans_historical_peer_attempts_on_active_ho
     assert (
         f"  {sample_unreconciled} · preparing\n    Waived acknowledgement from g3 ({WAIVED_REASON_MACHINE_RETIRED})"
     ) in rendered_human
+
+
+@pytest.mark.parametrize("legacy_wait", [False, True])
+def test_acknowledged_peer_preserves_pending_machine_cursor(tmp_path: Path, legacy_wait: bool) -> None:
+    _, runtime, g1, peers = _setup_multi_machine_project(tmp_path, peer_names=("g2",))
+    g2 = RootConfig.from_canonical_paths(g1.shared_root, g1.project_root, "g2", peers["g2"].root)
+    task_id, _ = _create_failed_task_on_machine(g1, "g1", reservation_root=runtime.root, working_dir=tmp_path)
+    clean(g2, task_id=task_id, reservation_runtime_root=peers["g2"].root)
+    operation = read_json(locate_operation_path(g1, "cleanup", task_id))["cleanup"]
+    assert operation["pending_machines"] == ["g1"]
+
+    def advance(cfg, cursor):
+        return advance_cleanup_maintenance_step(cfg, task_id, operation["operation_id"], cursor)
+
+    with maintenance_hooks(capture_roots_resolver=cleanup_capture_roots):
+        first = advance(g1, {})
+        assert first["state"] == "in_progress"
+        cursor = first["cursor"]
+        if legacy_wait:
+            cursor["stage"] = "await_ack"
+        else:
+            waiting = advance(g2, cursor)
+            assert waiting["state"] == "waiting"
+            assert waiting["cursor"] == cursor
+        for _ in range(128):
+            step = advance(g1, cursor)
+            if step["state"] == "completed":
+                break
+            assert step["state"] == "in_progress", step
+            cursor = step["cursor"]
+        else:
+            pytest.fail("cleanup did not finish")

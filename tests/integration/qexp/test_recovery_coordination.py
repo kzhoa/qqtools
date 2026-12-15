@@ -39,7 +39,7 @@ def test_dispatch_allows_registration_but_excludes_migration_and_rollback(tmp_pa
     def dispatch(*args, **kwargs):
         entered.set()
         assert release.wait(5)
-        return []
+        return [], "quiet"
 
     monkeypatch.setattr(dispatch_loop, "_dispatch_machine_cycle_locked", dispatch)
     with attached_project_io_executor(runtime), ThreadPoolExecutor(max_workers=1) as pool:
@@ -54,6 +54,7 @@ def test_dispatch_allows_registration_but_excludes_migration_and_rollback(tmp_pa
         finally:
             release.set()
         assert future.result(timeout=5) == []
+        assert runtime.last_cycle_training == "quiet"
     with runtime.scheduler_authority() as acquired:
         assert acquired
         assert runtime.prepare_recovery_registration(binding)

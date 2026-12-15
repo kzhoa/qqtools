@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-13
+updated_at: 2026-12-15
 archived_at:
 ---
 
@@ -372,7 +372,7 @@ The running agent may make an idle registered binding dormant after every servic
 lane proves quiescence against the same durable Project activation checkpoint.
 Dormancy only evicts hot machine-local service context. New shared work advances
 the checkpoint and is found by a fair cold poll with a budget of four dormant
-bindings per scheduler cycle; the fallback revisit envelope is
+bindings per scheduler cycle. After the observation interval (five seconds for daemons, 60 seconds for on-demand agents), the fallback revisit envelope is
 `ceil(dormant_bindings / 4)` cycles plus filesystem latency. A stopped agent is
 not remotely awakened. New borrow claims remain blocked whenever an enabled
 binding is omitted from primary-demand inspection. See the
@@ -1113,7 +1113,7 @@ Under First-Fit in Queue Order (§9.2), a wide GPU Task (`requested_gpus = W > 1
 - **G-02:** A `(Project, Machine)` has at most one active or valid `arming` Gather slot.
 - **G-03:** Gather never modifies durable `task.placement` (structural worker-removal analysis continues to inspect base placement).
 - **G-04:** Arm and release preserve `queue_rank`; explicit `task move` preserves an active Gather and its latest rank.
-- **G-05:** Non-target Machines cannot observe, claim, or count a gathered Task as local primary demand or Idle Job activity.
+- **G-05:** Non-target Machines cannot observe, claim, or count a gathered Task as local primary demand or a local training candidate for Idle Job.
 - **G-06:** Target GPU claim for an actively gathered Task requires exact `active_gather_target` evidence (`gather_id`, `gather_generation`); ordinary `ready_v3_bucket_entry` evidence cannot bypass it.
 - **G-07:** Competing GPU claims on `(Project, Machine)` revalidate the active Gather slot under authoritative locks so a pre-observed competitor cannot bypass a newly armed Gather.
 - **G-08:** Existing running Attempts and valid execution authority remain untouched (strictly non-preemptive).
@@ -1121,7 +1121,7 @@ Under First-Fit in Queue Order (§9.2), a wide GPU Task (`requested_gpus = W > 1
 - **G-10:** Machine-wide capacity counts active and valid provisional reservations across all Projects without double-counting the current provisional offer.
 - **G-11:** Group GPU limits remain strictly per-Worker `(Project, Group, Machine)`.
 - **G-12:** Other Projects' `primary` work remains eligible under ordinary scheduling.
-- **G-13:** Gather affects `borrow` and `Idle Job` solely on the target Machine through existing machine-local primary-demand and quiescence protocols (`waiting_for_aggregation` for primary demand; `active` for quiescence).
+- **G-13:** On the target Machine a pending Gather can block `borrow` (`waiting_for_aggregation`) and keep quiescence `active`. Gather alone never suppresses Idle Job. Ordinary dispatch must observe local training work.
 - **G-14:** Read-only paths (`observe`, `primary_demand`, `quiescence`, `queue`, `why`, `--dry-run`) never create, release, repair, or reconcile Gather state; recovery runs only through fenced mutation/maintenance paths.
 - **G-15:** Release always clears authoritative `task.scheduling.gather` first, then conditionally unlinks the matching Machine lookup (`gather_id`, `generation`, `task_id`).
 - **G-16:** Delayed cleanup/recovery cannot unlink or overwrite a newer Gather generation (ABA-safe via unique `gather_id` + monotonic slot `generation`).
@@ -1134,7 +1134,7 @@ Over exact GPU ID sets on `g1` (set subtraction avoids double-counting):
 - $C = |V - D|$ (structural GPU ceiling), $C_{\text{ext}} = |V - D - B|$ (usable ceiling after `skip-busy` external VRAM), $U = |V - D - R - B|$ (currently usable unreserved GPUs).
 - $W$: Gather target `T`'s `requested_gpus` ($W \ge 1$); $L$: target Group Worker's finite `gpu_limit_gpus` on `(Project, Group, g1)` (or $\infty$ if unlimited / standalone); $A$: current active + provisional GPU usage by that Group on `(Project, Group, g1)`.
 
-| Target Gather state | Gather target `T` | Other GPU Task `S` (width $w$) in same Project | GPU `borrow` on `g1` | Idle Job (`quiescence`) | CPU lane |
+| Target Gather state | Gather target `T` | Other GPU Task `S` (width $w$) in same Project | GPU `borrow` on `g1` | Scheduler `quiescence` | CPU lane |
 | --- | --- | --- | --- | --- | --- |
 | **Permanently infeasible** ($C < W$ or $W > L$, or `T` paused/not queued/not ready, Group paused, worker draining/removing/borrow, or target excluded by placement) | Ineligible; emit maintenance hint for fenced auto-release (`gather_released_infeasible`) | Ordinary First-Fit after release | Ordinary demand | Ordinary activity | Unchanged |
 | **Unresolved evidence** (unknown visibility, unknown Group usage, unreadable authority/slot) | Conservative unresolved | Conservative blocked/unresolved for affected Project | Deny (`unresolved`) | `pending` | Unchanged |
@@ -1193,8 +1193,8 @@ Each active Group Worker has one scheduling role:
 Worker role is a local admission ordering rule after Task placement authorization. It does not
 broaden `placement.machines`, reserve capacity, or preempt an existing Attempt. Under Fork B+
 **Invariant 2** (`primary_demand`), only currently fitting (`runnable_now`) Primary Tasks—and, when
-enabled, explicitly `Gather`ed Primary Tasks—block `borrow` and `Idle Job` on both GPU and CPU
-lanes; un-gathered wide Primary Tasks that do not fit currently unreserved capacity never withhold
+enabled, explicitly `Gather`ed Primary Tasks—block `borrow` on the affected lane. GPU Gather leaves CPU scheduling unchanged.
+Un-gathered wide Primary Tasks that do not fit currently unreserved capacity never withhold
 capacity from fitting `primary` or `borrow` work, while recording `min_aggregation_needed` so cached
 `ready_v3` emptiness witnesses invalidate as soon as free capacity reaches that width. Existing
 borrow Attempts continue after primary demand appears; only later borrow claims stop.
@@ -2780,7 +2780,7 @@ validation-failed and admission-blocked states retain precedence and next action
       `placement: {mode: group | machines, machines: [...]}`, and `qexp task move|pause|resume|placement set`
       mutate unclaimed queued Tasks in place without altering Task ID or breaking Invariants 1–3.
 - [ ] Unclaimed standalone Tasks pinned to non-current machine(s) require valid current-generation Project machine records and remain claimable only by those machine(s).
-- [ ] First-Fit candidate selection (Invariant 1) allows narrower fitting queued Tasks to bypass un-gathered wide head-of-line Tasks (`width > free_capacity`), and Invariant 2 (`primary_demand`) withholds `borrow`/`Idle Job` capacity only for `runnable_now` or explicitly `Gather`ed Primary Tasks.
+- [ ] First-Fit candidate selection (Invariant 1) allows narrower fitting queued Tasks to bypass un-gathered wide head-of-line Tasks (`width > free_capacity`), and Invariant 2 (`primary_demand`) withholds `borrow` capacity only for `runnable_now` or explicitly `Gather`ed Primary Tasks. Pending Gather alone leaves the [Idle Job](#machine-idle-job) delay unchanged.
 - [ ] `qexp task gather` / `ungather` enforce Project-scoped single-Machine non-preemptive Gather semantics (`G-01`..`G-18`): durable `placement` and `queue_rank` preserved, `U - w >= W` and `A + w + W <= L` admission barriers, external VRAM suspension, CPU lane independence, and authority-first + fenced maintenance auto-release.
 - [ ] `--group` overrides manifest `group.name`; omission of both produces an ungrouped standalone submission.
 - [ ] Submission never implicitly adds its origin machine to a Group Worker Set; `qexp run --workers`
@@ -3022,10 +3022,17 @@ Every schema 7 Project uses activation-aware writers. When introducing this
 guarantee, the offline cutover advances the Project checkpoint to invalidate
 cached Idle Job decisions made by older writers.
 
-A continuous idle interval (default 60 seconds) requires no qexp training
-reservations and no training eligible for local admission across every enabled
-Project. Known locally ineligible queued work does not suppress the Idle Job.
-Unresolved ownership, recovery, or scheduling evidence interrupts idleness.
+The idle delay (default 60 seconds) starts when ordinary CPU and GPU dispatch
+observes no training candidate offered for a local claim, pending claim or
+launch, or provisional or active training occupancy. A borrow candidate counts
+only with a grant. Quiet cycles can include background maintenance, pending
+Project I/O, and paused, disabled, ineligible, dormant or undiscovered work.
+Idle Job performs no additional Project checks. Failed dispatch or unavailable
+local occupancy evidence resets the delay and requires cleanup.
+
+A remote submission can commit after observation and before command startup.
+Idle Job may start or continue until dispatch observes work or local admission
+intervenes. There is no fixed deadline from remote submission to preemption.
 Eligible GPU or CPU work stops the entire instance, including when it requests
 other GPUs. Training admission waits for confirmed process cleanup. Idle Job
 occupancy must not hide eligible training from this preemption decision.
@@ -3059,14 +3066,12 @@ it does not wait for the idle delay or guarantee a successful command launch.
 Unexpected exits back off exponentially up to 60 seconds, normal exits also
 wait before relaunch, and every retry rechecks training demand.
 
-For `unknown_demand`, optional `idle_job.demand_detail` explains the first
-returning unknown check without changing its decision or short-circuit order.
-Upgrade discovery, upgrade blockers, and unready scheduling authority remain
-distinct. Blocker sets supply a total count and at most three sampled Projects;
-unknown attribution is a null count and empty sample. Repair wording requires
-matching cached binding and migration evidence. More specific supervisor outcomes
-supersede this diagnostic. `idle_delay` explicitly means confirmed idle training
-while the configured start delay runs.
+For `unknown_demand`, optional `idle_job.demand_detail` describes uncertainty.
+Current agents do not attribute dispatch uncertainty to individual Projects.
+Retained diagnostics from earlier agents can include upgrade, guard and
+scheduling checks with a total count and up to three sampled Projects.
+More specific supervisor outcomes supersede this diagnostic. `idle_delay`
+means the configured delay is running after a quiet local observation.
 
 Machine status also shows the last observed idle interval and its most recent
 reset. The check, elapsed seconds before reset, and UTC reset time remain

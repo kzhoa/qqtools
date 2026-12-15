@@ -409,7 +409,12 @@ def test_outbox_admits_one_step_before_slow_selection(monkeypatch, delay_stage, 
     )
     monkeypatch.setattr(maintenance_service, "_advance_operation_work", advance)
     monkeypatch.setattr(maintenance_service, "read_work", lambda *args, **kwargs: descriptor)
-    monkeypatch.setattr(maintenance_service, "update_work", lambda *args, **kwargs: updates.append(kwargs))
+
+    def update(cfg, **kwargs):
+        updates.append(kwargs)
+        return {**descriptor, **kwargs}
+
+    monkeypatch.setattr(maintenance_service, "update_work", update)
 
     result = maintenance_service._advance_outbox(None, reservation_runtime_root=None, max_scan=1)
 
@@ -439,6 +444,8 @@ def test_outbox_releases_unused_admission_without_running_uncommitted_work(monke
         "identity": {"kind": "group_cancel", "target_id": "operation", "work_generation": "operation"},
         "progress_revision": 1,
         "state": "prepared",
+        "phase": "operation",
+        "cursor": {},
     }
     monkeypatch.setattr(maintenance_full_audit, "create_invocation_ledger", lambda _: ledger)
     monkeypatch.setattr(
@@ -447,7 +454,7 @@ def test_outbox_releases_unused_admission_without_running_uncommitted_work(monke
         lambda *args, **kwargs: {"descriptor": descriptor if has_descriptor else None},
     )
     monkeypatch.setattr(maintenance_service, "_prepared_truth_committed", lambda *args: False)
-    monkeypatch.setattr(maintenance_service, "update_work", lambda *args, **kwargs: None)
+    monkeypatch.setattr(maintenance_service, "update_work", lambda *args, **kwargs: {**descriptor, **kwargs})
 
     result = maintenance_service._advance_outbox(None, reservation_runtime_root=None, max_scan=1)
 
@@ -511,3 +518,56 @@ def test_cleanup_capture_roots_requires_bound_resolver_for_managed_cleanup(tmp_p
             assert cleanup_maintenance._cleanup_capture_roots(cfg, tmp_path / "machine-runtime") == expected
     finally:
         _CURRENT_HOOKS.reset(token)
+
+
+@pytest.mark.parametrize("outcome", ["waiting", "running", "intervention", "completed", "handoff", "no_budget"])
+@pytest.mark.parametrize("winner", ["running", "waiting", "completed"])
+def test_cleanup_slice_cannot_overwrite_peer_revision(monkeypatch, outcome, winner):
+    from qqtools.plugins.qexp.runtime import maintenance_full_audit, maintenance_service
+    from qqtools.plugins.qexp.runtime.work_budget import InvocationLedger
+
+    if outcome == "no_budget":
+        monkeypatch.setattr(
+            maintenance_full_audit,
+            "create_invocation_ledger",
+            lambda _: InvocationLedger(semantic_item_limit=1, operation_limit=32),
+        )
+    if outcome == "handoff":
+        monkeypatch.setattr(maintenance_service, "_prepared_truth_committed", lambda *args: False)
+
+    descriptor = {
+        "identity": {"kind": "cleanup", "target_id": "op", "work_generation": "op"},
+        "progress_revision": 7,
+        "state": "prepared" if outcome == "handoff" else "running",
+        "phase": "operation",
+        "cursor": {"operation_key": "task"},
+        "retry_count": 0,
+    }
+    monkeypatch.setattr(maintenance_service, "select_due_work", lambda *a, **kw: {"descriptor": descriptor})
+    monkeypatch.setattr(
+        maintenance_service,
+        "_advance_operation_work",
+        lambda *a, **kw: {"state": outcome, "reason": "cleanup_acknowledgement_pending"},
+    )
+    monkeypatch.setattr(maintenance_service, "read_work", lambda *a, **kw: descriptor)
+    writes = []
+
+    def peer_advanced(cfg, **kwargs):
+        writes.append(kwargs["expected_revision"])
+        return {
+            **descriptor,
+            "progress_revision": 8,
+            "state": winner,
+            "cursor": {"peer": 8},
+            "due_at": "2030-01-01T00:00:00Z",
+        }
+
+    monkeypatch.setattr(maintenance_service, "update_work", peer_advanced)
+    monkeypatch.setattr(maintenance_service, "retire_work", peer_advanced)
+    result = maintenance_service._advance_outbox(None, reservation_runtime_root=None, max_scan=1)
+    assert writes == [7]
+    assert result["maintenance_state"] == winner
+    assert result["cursor"] == {"peer": 8}
+    assert result["idle_blocking"] is (winner == "waiting")
+    if winner == "waiting":
+        assert result["next_due_at"] == "2030-01-01T00:00:00Z"

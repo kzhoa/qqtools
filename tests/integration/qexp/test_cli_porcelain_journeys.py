@@ -388,14 +388,11 @@ def test_f6_broken_sibling_preserves_healthy_project_service(machine, tmp_path, 
     result = journey("up", str(alias), "--yes")
     assert result.code == 0, result.out + result.err
     if sibling_enabled:
-        assert str(broken) in result.out and "Idle Job" in result.out, result
+        assert str(broken) in result.out and "Idle Job follows local training dispatch" in result.out, result
     wait_until(
         "healthy task succeeds", lambda: load_task(cfg, task.task_id).state["projection"] == "succeeded", timeout=90
     )
-    if sibling_enabled:
-        assert not marker.exists()
-    else:
-        wait_until("healthy idle worker with disabled unmounted sibling", marker.exists, timeout=90)
+    wait_until("idle worker despite unmounted sibling", marker.exists, timeout=90)
     doctor = journey("doctor", str(alias))
     assert str(broken) in doctor.out, doctor
 

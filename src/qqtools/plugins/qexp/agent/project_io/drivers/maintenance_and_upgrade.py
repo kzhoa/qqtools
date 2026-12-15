@@ -203,16 +203,6 @@ class MaintenanceAndUpgradeDriver:
         runtime.upgrade_idle_blocked_projects = unknown | {
             identity.project_id for identity, evidence in upgrade_status.items() if evidence["idle_blocking"]
         }
-        unknown_enabled = {
-            identity.project_id
-            for identity, binding in current.items()
-            if binding.enabled and identity.project_id in unknown
-        }
-        runtime.upgrade_census_blocked_projects = unknown_enabled | {
-            identity.project_id
-            for identity, evidence in upgrade_status.items()
-            if evidence.get("census_blocking", evidence["idle_blocking"])
-        }
         runtime.upgrade_admission_blocked_projects = unknown | {
             identity.project_id for identity, evidence in upgrade_status.items() if evidence["admission_blocked"]
         }
@@ -261,17 +251,6 @@ class MaintenanceAndUpgradeDriver:
                 "upgrade",
                 is_settled_recheck=is_settled,
             )
-
-    def upgrade_wait_detail(self, binding: ProjectBinding, revision: int) -> dict[str, Any] | None:
-        identity = self._services.binding_identity(binding, revision, self._services.observed_executor_epoch)
-        summary = self.upgrade_ledger.get(identity, {}).get("migration") if identity is not None else None
-        if summary is None:
-            return None
-        return {
-            "project_id": binding.project_id,
-            "shared_root": str(binding.shared_root),
-            "migrations": [dict(summary, detail={"machines": list(summary.get("machines", []))})],
-        }
 
     def _prepare_upgrade_request(
         self,

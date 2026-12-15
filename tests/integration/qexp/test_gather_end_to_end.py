@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -39,6 +40,7 @@ from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
 from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 from tests.helpers.qexp.resources import track_and_shutdown_project_io_executors
+from tests.helpers.qexp.scheduling import attached_project_io_executor
 from tests.helpers.qexp.worker_diagnostics import describe_project_io_workers
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -226,6 +228,71 @@ def _observe_once(
                 return dict(batch[binding.project_id])
         time.sleep(0.02)
     raise AssertionError(f"observe timed out for {binding.project_id} lane={lane}")
+
+
+def _training_from_observation(runtime, binding, observation, free_gpus):
+    """Replay the completed GPU observation without claiming the Task under test."""
+
+    def observe(*args, lane, admission_role, **kwargs):
+        if lane == "gpu" and admission_role == "primary":
+            return {binding.project_id: observation}
+        return {}
+
+    replay = MachineRuntime(runtime.root.with_name(runtime.root.name + "-replay"))
+    initialize_machine(replay, binding.machine_name, agent_mode="daemon")
+    with attached_project_io_executor(replay):
+        controller = dispatch_loop._project_io_controller(replay)
+        with (
+            patch.object(controller, "advance_scheduler_observations", side_effect=observe),
+            patch.object(controller, "advance_scheduler_claims", return_value={}) as claims,
+            patch.object(controller, "issue_borrow_admission", return_value=None),
+        ):
+            dispatch_loop.dispatch_machine_cycle_locked(
+                replay, available_gpus=free_gpus, supervise=False, publish_snapshots=False
+            )
+    (primary,) = [
+        call.kwargs
+        for call in claims.call_args_list
+        if call.kwargs["lane"] == "gpu" and call.kwargs["admission_role"] == "primary"
+    ]
+    assert primary["observations"] == (
+        {binding.project_id: observation} if observation["outcome"] == "candidate" else {}
+    )
+    return replay.last_cycle_training
+
+
+def _assert_borrow_blocked(controller, bindings, revision, capacity, expected):
+    deadline = time.monotonic() + 5.0
+    visible = len(capacity["visible_gpus"])
+    consume = controller.executor.consume
+    demands = []
+
+    def record_probe(request_id, request):
+        result = consume(request_id, request)
+        if request.operation_kind == "scheduler_primary_probe" and result and result.status == "completed":
+            demands.append(result.evidence["demand"])
+        return result
+
+    with patch.object(controller.executor, "consume", record_probe):
+        while time.monotonic() < deadline:
+            with controller.admission_turn():
+                assert (
+                    controller.issue_borrow_admission(
+                        bindings,
+                        revision,
+                        lane="gpu",
+                        visible_capacity=visible,
+                        free_capacity=visible - len(capacity["reserved_gpus"]),
+                        capacity_evidence=capacity,
+                    )
+                    is None
+                )
+            if demands and demands[-1] != "unresolved":
+                assert demands[-1] == expected
+                assert not controller._primary_rounds["gpu"].scanned
+                return
+            time.sleep(0.02)
+    raise AssertionError(f"Primary demand probe did not complete: {demands}")
 
 
 def _claim_via_scheduler_op(
@@ -672,7 +739,7 @@ def test_gather_e2e_worker_group_quota_matrix(
     change_worker(cfg, "alpha", "g1", "set", gpu_limit_gpus=4, has_gpu_limit=True)
     create_group(cfg, "beta", workers=["g1"])
 
-    # 1. W=4 <= L=4 with A=2 (A+W > L): local quota drain blocks same-Group 1G and borrow/Idle Job,
+    # 1. W=4 <= L=4 with A=2 (A+W > L): local quota drain blocks same-Group 1G and borrow,
     #    allows other-Group beta 2G when U - w = 6 - 2 >= 4.
     t_gather = submit(cfg, ["echo", "t-alpha"], name="t-alpha", group="alpha", requested_gpus=4)
     s_alpha = submit(cfg, ["echo", "s-alpha"], name="s-alpha", group="alpha", requested_gpus=1)
@@ -710,22 +777,9 @@ def test_gather_e2e_worker_group_quota_matrix(
     assert obs_drain["candidate"]["task_id"] == s_beta_2g.task_id
     assert s_alpha.task_id != obs_drain["candidate"]["task_id"]
 
-    # Idle Job demand is busy and borrow is blocked during local quota drain.
-    idle_deadline = time.monotonic() + 5.0
-    idle_demand = "unknown"
-    while time.monotonic() < idle_deadline:
-        idle_demand = ctrl_g1.advance_idle_job_demand(
-            tuple(bindings_g1), rev_g1, gpu_capacity=8, cpu_capacity=4, capacity_key="cap-drain"
-        )
-        with ctrl_g1.admission_turn():
-            grant = ctrl_g1.issue_borrow_admission(
-                bindings_g1, rev_g1, lane="gpu", visible_capacity=8, free_capacity=6, capacity_evidence=cap_6u
-            )
-            assert grant is None
-        if idle_demand != "unknown":
-            break
-        time.sleep(0.02)
-    assert idle_demand == "busy"
+    # The other Group supplies real work during the drain. Borrow remains blocked.
+    _assert_borrow_blocked(ctrl_g1, bindings_g1, rev_g1, cap_6u, "runnable_now")
+    assert _training_from_observation(rt_g1, b_g1, obs_drain, list(range(2, 8))) == "busy"
 
     # 2. Remote g2 usage (A_g2 = 4) does not affect g1's Worker limit (L=4, A_g1=0 -> t_gather runnable on g1!).
     _exec_g1.shutdown()
@@ -848,7 +902,7 @@ def test_gather_e2e_non_destructive_overlay_borrow_and_idle_job(
     assert gathered_rec.placement == orig_placement
     assert gathered_rec.queue_rank == orig_rank
 
-    # g2 (non-target) skips pooled, sees idle demand, and rejects direct claim with gather_non_target.
+    # g2 (non-target) skips pooled, stays quiet, and rejects direct claim with gather_non_target.
     cap_g2 = {
         "visible_gpus": [0, 1, 2, 3],
         "draining_gpus": [],
@@ -860,31 +914,14 @@ def test_gather_e2e_non_destructive_overlay_borrow_and_idle_job(
     obs_g2 = _observe_once(rt_g2, ctrl_g2, b_g2, rev_g2, lane="gpu", free_capacity=4, capacity_evidence=cap_g2)
     assert obs_g2["outcome"] == "none"
 
-    idle_g2 = "unknown"
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        idle_g2 = ctrl_g2.advance_idle_job_demand(
-            tuple(bindings_g2), rev_g2, gpu_capacity=4, cpu_capacity=4, capacity_key="cap-g2"
-        )
-        if idle_g2 != "unknown":
-            break
-        time.sleep(0.02)
-    assert idle_g2 == "idle"
+    assert _training_from_observation(rt_g2, b_g2, obs_g2, [0, 1, 2, 3]) == "quiet"
 
-    # g1 (target) reports busy Idle Job demand and denies borrow.
-    idle_g1 = "unknown"
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        idle_g1 = ctrl_g1.advance_idle_job_demand(
-            tuple(bindings_g1), rev_g1, gpu_capacity=4, cpu_capacity=4, capacity_key="cap-g1"
-        )
-        with ctrl_g1.admission_turn():
-            grant = ctrl_g1.issue_borrow_admission(bindings_g1, rev_g1, lane="gpu", visible_capacity=4, free_capacity=2)
-            assert grant is None
-        if idle_g1 != "unknown":
-            break
-        time.sleep(0.02)
-    assert idle_g1 == "busy"
+    # The target still blocks borrow while gathering, without a local candidate.
+    cap_g1 = {**cap_g2, "reserved_gpus": [0, 1]}
+    obs_g1 = _observe_once(rt_g1, ctrl_g1, b_g1, rev_g1, lane="gpu", free_capacity=2, capacity_evidence=cap_g1)
+    assert obs_g1["outcome"] == "none"
+    _assert_borrow_blocked(ctrl_g1, bindings_g1, rev_g1, cap_g1, "waiting_for_aggregation")
+    assert _training_from_observation(rt_g1, b_g1, obs_g1, [2, 3]) == "quiet"
 
     cfg_g2 = RootConfig.from_canonical_paths(
         cfg.shared_root, cfg.project_root, "g2", rt_g2.project_paths(b_g2.project_id)["root"]

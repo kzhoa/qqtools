@@ -11,6 +11,7 @@ import pytest
 from qqtools.plugins.qexp.agent.idle_job_process import (
     current_boot_id,
     idle_job_processes_exited,
+    observe_idle_job_process,
     read_idle_job_process,
     request_idle_job_stop,
     spawn_idle_job,
@@ -30,8 +31,8 @@ def _wait(predicate, description, seconds=10):
     pytest.fail(description)
 
 
-def _spawn(root, command, timeout=0.2):
-    instance = uuid.uuid4().hex
+def _spawn(root, command, timeout=0.2, *, instance=None):
+    instance = instance or uuid.uuid4().hex
     directory = root / instance
     directory.mkdir(parents=True)
     values = {
@@ -70,6 +71,14 @@ def test_command_receives_resolved_gpus_explicit_cwd_and_separate_log(tmp_path):
     ]
     directory, process = _spawn(tmp_path, command)
     try:
+        assert process.args == [
+            sys.executable,
+            "-m",
+            "qqtools.plugins.qexp.agent.idle_job_process",
+            "--supervisor",
+            "--instance-dir",
+            str(directory),
+        ]
         log = directory / "command.log"
         _wait(lambda: log.exists() and "1,3" in log.read_text(), "command did not start with resolved GPU visibility")
         assert str(tmp_path) in log.read_text()
@@ -77,9 +86,26 @@ def test_command_receives_resolved_gpus_explicit_cwd_and_separate_log(tmp_path):
         assert record["runtime_id"] == "test-runtime"
         assert record["process_group_id"] == record["pid"]
         assert record["start_time_ticks"] == process_start_time_ticks(record["pid"])
+        observation = observe_idle_job_process(directory)
+        assert observation.presence == "present"
+        assert observation.command_started
+        assert "command_started" not in record  # v1 registration is the start evidence.
         assert not list(tmp_path.rglob("task.json"))
     finally:
         _cleanup(directory, process)
+
+
+def test_v1_helper_accepts_matching_text_id_after_exit(tmp_path):
+    directory, process = _spawn(tmp_path, [sys.executable, "-c", "pass"], instance="legacy-job-1")
+    try:
+        process.wait(timeout=10)
+        observation = observe_idle_job_process(directory)
+        assert observation.presence == "absent"
+        assert observation.exit_record["instance_id"] == "legacy-job-1"
+        assert observation.exit_record["returncode"] == 0
+    finally:
+        if process.poll() is None:
+            _cleanup(directory, process)
 
 
 def test_forced_stop_reclaims_term_ignoring_child(tmp_path):
@@ -115,6 +141,24 @@ def test_supervisor_death_reclaims_command_group(tmp_path):
         _wait(lambda: idle_job_processes_exited(directory), "guardian did not reclaim group after supervisor death")
     finally:
         _cleanup(directory, process)
+
+
+def test_guardian_detects_non_ascii_group_member():
+    from qqtools.plugins.qexp.agent.idle_job_guardian import _proc_group_members
+
+    script = """
+from pathlib import Path
+import time
+Path('/proc/self/comm').write_bytes('任务) worker'.encode())
+print('ready', flush=True)
+time.sleep(15)
+"""
+    with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, start_new_session=True) as child:
+        try:
+            assert child.stdout.readline() == b"ready\n"
+            assert _proc_group_members(child.pid, os.getpid()) == {child.pid}
+        finally:
+            child.kill()
 
 
 def test_normal_command_exit_reclaims_remaining_children(tmp_path):
@@ -182,9 +226,10 @@ def test_log_write_failure_stops_owned_processes(tmp_path, monkeypatch):
     bootstrap = """
 import sys
 from qqtools.plugins.qexp.agent import idle_job_process as module
+from qqtools.plugins.qexp.agent import idle_job_supervisor as supervisor
 def fail_write(self, value):
     raise OSError('injected disk full')
-module._BoundedCommandLog.write = fail_write
+supervisor._BoundedCommandLog.write = fail_write
 raise SystemExit(module.main(sys.argv[1:]))
 """
 

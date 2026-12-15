@@ -119,7 +119,7 @@ To drain a registered Project on the local machine, run `qexp project disable PA
 
 `agent restart` returns after process replacement and reports the Project evidence available at that time. Follow the scoped inspection command if readiness is still unverified. Use `qexp project status` from a Project to see its verified local binding, snapshot freshness, and diagnostic coverage. `qexp agent status` shows the machine-level summary and any mode mismatch.
 
-Daemon mode also supports `agent start` before any Project is registered. Optional [Idle Job commands](../qexp-idle-job.md) can use selected GPUs during proven `qexp` training idleness; eligible training stops the Idle Job before admission. Configure them with `qexp agent config idle-job` and inspect their independent state in `qexp agent status`.
+Daemon mode also supports `agent start` before any Project is registered. Optional [Idle Job commands](../qexp-idle-job.md) can use selected GPUs when ordinary dispatch observes no local training. Local training admission waits for Idle Job cleanup. Configure them with `qexp agent config idle-job` and inspect their independent state in `qexp agent status`.
 
 ### Agent Diagnostic Logs
 

@@ -326,28 +326,7 @@ def advance_cleanup_maintenance_step(
         return {"state": "intervention", "reason": "cleanup_acknowledgement_state_invalid"}
     local_required = cfg.machine_name in required
     if cursor.get("operation_id") != operation_id:
-        cursor = {
-            "operation_id": operation_id,
-            "stage": "attempts" if local_required and cfg.machine_name not in acknowledgements else "await_ack",
-            "offset": 0,
-        }
-    if local_required and cfg.machine_name not in acknowledgements and cursor.get("machine_scope") != scope:
-        cursor = {"operation_id": operation_id, "stage": "attempts", "offset": 0, "machine_scope": scope}
-    elif cfg.machine_name in acknowledgements and cursor.get("stage") not in {
-        "await_ack",
-        "dependency_scan",
-        "claim_archives",
-        "group_snapshot_task",
-        "group_snapshot_attempt",
-        "attempts_delete",
-        "logs_delete",
-        "progress_delete",
-        "progress_v2_delete",
-        "deadline_index",
-        "task_delete",
-    }:
-        cursor["stage"] = "await_ack"
-    cursor.setdefault("machine_scope", scope)
+        cursor = {"operation_id": operation_id, "stage": "await_ack", "offset": 0}
 
     with cleanup_runtime_guard(cfg.runtime_root):
         capture_roots = _cleanup_capture_roots(cfg, reservation_runtime_root)
@@ -381,7 +360,18 @@ def advance_cleanup_maintenance_step(
                     acknowledgements = cleanup.setdefault("acknowledgements", {})
                     required = cleanup.get("required_machines", [])
 
-                    if local_required and cfg.machine_name not in acknowledgements:
+                    # Only a pending machine may take over local progress. Recheck
+                    # under the locks, including an await_ack left by an older peer.
+                    if cfg.machine_name in required and cfg.machine_name not in acknowledgements:
+                        if not can_cleanup:
+                            return {"state": "waiting", "reason": "writer_capture_pending", "cursor": cursor}
+                        if cursor.get("machine_scope") != scope or cursor.get("stage") == "await_ack":
+                            cursor = {
+                                "operation_id": operation_id,
+                                "stage": "attempts",
+                                "offset": 0,
+                                "machine_scope": scope,
+                            }
                         outcome = _advance_cleanup_local_step(
                             cfg,
                             cleanup,
@@ -417,7 +407,6 @@ def advance_cleanup_maintenance_step(
                     pending = sorted(set(required) - set(acknowledgements))
                     cleanup["pending_machines"] = pending
                     if pending:
-                        cursor["stage"] = "await_ack"
                         _persist_cleanup_child_cursor(operation_path, operation, cleanup)
                         return {
                             "state": "waiting",
@@ -425,6 +414,21 @@ def advance_cleanup_maintenance_step(
                             "cursor": cursor,
                         }
 
+                    # A waiver or CLI acknowledgement can finish a local step externally.
+                    if cursor.get("stage") not in {
+                        "await_ack",
+                        "dependency_scan",
+                        "claim_archives",
+                        "group_snapshot_task",
+                        "group_snapshot_attempt",
+                        "attempts_delete",
+                        "logs_delete",
+                        "progress_delete",
+                        "progress_v2_delete",
+                        "deadline_index",
+                        "task_delete",
+                    }:
+                        cursor = {"operation_id": operation_id, "stage": "await_ack", "offset": 0}
                     outcome = _advance_cleanup_finalization_with_fence(cfg, operation_path, operation, cleanup, cursor)
                     if outcome.get("state") in {"waiting", "intervention", "completed"}:
                         if outcome.get("state") != "completed":

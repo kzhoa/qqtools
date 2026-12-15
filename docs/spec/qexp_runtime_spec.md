@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-13
+updated_at: 2026-12-15
 archived_at:
 ---
 
@@ -1799,16 +1799,21 @@ process-table inspection, resource-offer allocation, result consumption, diagnos
 lifecycle remain in the controller. Launch retains its asynchronous handoff; any shared Project
 validation before launch is isolated.
 
-The read-only `idle_decision_guard` operation covers the enabled roster at one exact
-machine registry revision. Its synthetic `@idle-decision` identity binds to the
-runtime and executor epoch. It occupies one of the same four worker slots and
-yields to training. Only a current live session can supply final admission evidence.
-A stored result records closure and cannot authorize a later decision. The
-worker exits on disconnect or after 15 seconds without a check. Independent
-status readers may use the last verified response timestamp for that exact
-request and active epoch to assess the existing 10-second overdue threshold.
-A missing diagnostic sample grants no additional time and has no effect on
-the live decision.
+During the L1 machine rolling upgrade, an outgoing daemon can still start a
+newly installed worker for `idle_job_probe` or `idle_decision_guard`. Retain
+the operation identities, request validation, probe handler and guard protocol
+(including the synthetic `@idle-decision` identity and digest) for this overlap.
+Only a live session can supply guard evidence to the outgoing daemon. A stored
+result cannot authorize launch. For the outgoing daemon, the guard binds the
+enabled roster to an exact registry revision, runtime and executor epoch.
+It yields to training within the four worker slots and exits on disconnect
+or after 15 seconds without a check. Only the verified response timestamp
+for this request and active epoch informs the 10-second overdue assessment.
+Missing diagnostics grant no extra time. Current daemons issue neither request.
+Ordinary epoch reconciliation retains live or unverifiable workers and retries
+after verified exit. Archive processless prior-epoch read-only requests as
+stale, replaying an existing archive after interruption before unlink.
+See the [compatibility registry](compatibility-registry.toml) for retirement.
 
 Each request runs in a persistent pooled worker via `python -m qqtools.plugins.qexp.agent.project_io_worker --pool-fd ... --slot-fd ...`.
 This module name is stable across package upgrades so the outgoing agent can publish its final
@@ -1881,7 +1886,7 @@ revalidation on `ranked-queue-v1` Projects). On legacy `cursor_v1` Projects, res
 aggregation remains demand; on `ranked-queue-v1` Projects, un-gathered wide Primary Tasks
 return `"skip"` and accumulate `min_aggregation_needed` on both GPU and CPU lanes without
 blocking borrow (Invariant 2), whereas an actively gathered GPU Primary Task on its target
-Machine returns `waiting_for_aggregation` (`active_gather_target`) to block `borrow` and `Idle Job`
+Machine returns `waiting_for_aggregation` (`active_gather_target`) to block `borrow`
 locally while non-target Machines exclude it (`gather_non_target`). Structurally impossible work uses the existing
 primary-candidate policy. Every enabled exact binding must
 contribute a successful verification to the same admission round. Missing,
@@ -5136,7 +5141,7 @@ outcome recovery separately from new-Attempt activation.
 Idle Job uses machine-local `idle-job/config.json`, with a versioned `idle_job`
 configuration envelope and revisioned updates under the existing config guard.
 Global agent-mode changes use the same guard and reject on-demand mode while
-Idle Job is enabled. There is no temporary compatibility adapter.
+Idle Job is enabled.
 
 `idle-job/status.json` permanently retains the strict v1 `idle_job_status`
 member. An optional sibling, `idle_job_demand_detail`, is published atomically
@@ -5149,13 +5154,10 @@ format adapter. Existing readers select the v1 member; new readers accept
 v1-only envelopes. Invalid or unencodable optional detail cannot invalidate or
 prevent publication of base status.
 
-The returning unknown-demand check supplies the detail using its existing
-same-cycle evidence, preserving short-circuit order. Project counts and samples
-reuse existing blockers; optional migration detail requires current binding-matched
-cached upgrade evidence. A progress timestamp requires evidence of migration
-progress, never a heartbeat, probe, or journal rewrite. Diagnostic collection
-adds no Project-root probes, sibling journal reads, full-set sorts, or additional
-status writes. It does not participate in scheduling, admission, or repair.
+Current supervision uses local observations only. It does not enumerate
+Project blockers or collect migration evidence. Readers retain earlier
+Project samples, migration progress and guard reasons during rolling upgrades.
+These diagnostics never participate in scheduling, admission or repair.
 
 Detail accompanies only `unknown_demand` waiting/stopping decisions and clears
 in the same publication as a superseding outcome. The per-start agent identity
@@ -5197,7 +5199,7 @@ request time, including when a restarted supervisor adopts a running instance.
 An established interval's clear or replacement captures one bounded check name,
 nonnegative monotonic `elapsed_seconds`, and UTC `reset_at` before replacing
 its start time. When training has already requested a stop, observing the
-stopping owner ends the interval even if the demand census still reports idle.
+stopping owner ends the interval even if dispatch last reported quiet.
 Elapsed time is sampled when supervision observes the invalidation. The external
 request does not create a supervisor-issued `last_stop` record.
 Repeated unknown observations with no active interval preserve
@@ -5231,37 +5233,44 @@ running and stopping records retain their original interpretation and version.
 GPU and CPU reservation locks are never nested. Idle Job consumes no Task
 reservation IDs, and its occupancy is not subtracted from training eligibility.
 
-A dedicated read-only Project I/O `idle_job_probe` performs bounded, resumable
-ready-route censuses using current GPU/CPU capacity. It scans past known
-ineligible candidates so they cannot hide feasible peers. Its coordinator binds
-proofs to runtime/Project generation, executor epoch, registry revision, capacity,
-and activation turn. Both the demand census and the closing admission snapshot
-must report a healthy executor in the same epoch before the controller can
-return an idle result. Unknown or incomplete proofs cannot establish idleness.
-These probes neither acknowledge nor retire the scheduler activation lane, and
-do not change protected on-demand exit semantics. Existing current full
-quiescence proofs may be reused. An omitted resident scheduling turn preserves
-exact generation-bound startup evidence within its registry revision and
-executor epoch. A dormant Project retains its completed scheduler proof only
-while its turn is current and all lanes acknowledge the same checkpoint.
+Ordinary dispatch resets the volatile `last_cycle_training` to `unknown`
+at entry and combines both lanes. No extra queue scan or scheduler call is
+permitted. The on-demand exit flag remains independent.
 
-After preparation, a positive census requires a fresh final check for both
-launch and continuation.
-The guard orders this decision with shared writers by taking each enabled Project's
-schema, registration and activation locks in canonical root order. It transfers each acquired
-lock to the controller over its local socket before reading further shared state.
-With all locks held, the worker verifies identities, pending activation and the
-activation checkpoints. The shared registration must match the runtime and
-generation and remain eligible through the decision deadline. The controller compares the roster and checkpoint digest
-to the census and retains matching locks through the local decision. An empty
-roster needs only the local fences. Changes to the roster, checkpoints, policy,
-executor epoch or launch handoff membership invalidate the continuous interval.
+* `busy` wins for provisional or active occupancy in the final combined
+  snapshot, pending launch handoffs, successful claims or launches, outstanding
+  claim offers, and candidates passed to primary claims or granted borrow
+  claims. If local placeholder cleanup blocks a granted borrow, the same
+  retained candidate stays busy during asynchronous primary-emptiness
+  revalidation. A retry always requires a fresh grant. A replacement candidate
+  cannot inherit this priority. A candidate that disappears can cost one fresh delay.
+* `unknown` covers unusable local capacity or missing final occupancy evidence
+  when no busy condition is established.
+* `quiet` covers other completed cycles, including an empty registry. Pending
+  asynchronous responses, maintenance retries and Gather quiescence alone do
+  not constitute training work.
 
-A nonempty roster requires schema 7 at every participating root. When the
-bridge lacked activation-aware Idle Job writers, the offline migrator advances
-the Project checkpoint before committing schema 7. Registration renewals
-require overlapping safe lease horizons because they can proceed under
-registration locks alone.
+Lifecycle delivers once after admission closes and before readiness publication.
+Skipped or failed dispatch, including observation, claim or admission-close
+exceptions, yields unknown regardless of the previous value. A later publication
+failure cannot repeat delivery. A failed tick invalidates credit, closes any
+permit and retains stop intent for reconciliation on the next turn.
+
+Busy or unknown clears the interval and requires exact owner cleanup. On quiet
+cycles, use the dispatch GPU view and machine policy. A changed configuration,
+device selection, policy, handoff membership revision or durable demand revision
+requires a fresh monotonic interval. Both delay and retry deadlines must pass
+before preparation. Uncertain ownership prevents replacement. Preserve the
+retry receipt across recovery so a natural exit is charged once.
+
+A periodic cold scan at an unchanged activation checkpoint reopens every
+service lane. Scheduler activation and quiescence retain their own evidence.
+Idle Job does not consume or acknowledge these lanes. The L1 change requires
+no Project migration. Preserve schema 7 activation transactions and registration
+lease rules for scheduling and for machines still running the previous daemon.
+Where the bridge lacked activation-aware writers, offline migration still
+advances the checkpoint before committing schema 7. The following guard
+requirements apply to the previous daemon during overlap.
 
 | Authoritative change | Writer exclusion and evidence before visibility | What the next guard requires |
 | --- | --- | --- |
@@ -5279,26 +5288,18 @@ failure between the two. After a failed or uncertain operation, a guard can
 accept only a recovered current checkpoint and a new complete census. An empty
 scan alone cannot reconstruct the previous interval.
 
-The controller reads the local intent, stop record, ownership, demand revision,
-configuration, capacity and reservation state before requesting Project locks.
-It holds the local config, handoff and admission fences through the decision.
-An ordinary provisional becoming active in either lane must pass training
-admission under the same fence. This prevents a late attachment from restoring
-occupancy using an expired idle proof. CPU and GPU reservation locks are
-released before the Project guard exchange. Legacy migration advances demand under the same
-admission fence before importing new occupancy into either local lane.
+Current supervision never orders launch against remote Project commits.
+A submission committed after a quiet observation may precede GO without
+preventing it. Discovery depends on ordinary scheduling with no fixed remote
+preemption deadline. Recheck local configuration, ownership, stop intent,
+handoff revision and both reservation lanes under the applicable local fences
+before preparation, continuation or permission. Provisional attachment and
+legacy occupancy import still pass through local admission and advance demand.
+Even a reserve/release pulse invalidates earlier permission.
 
-The controller decides at `T_auth` with those fences held and the original
-continuous interval still valid. A writer takes effect at its authoritative
-business commit. Eligible demand committed before this decision rejects the
-launch. Demand committed later must be addressed by the next due continuation
-check. An incomplete check at that point requires local stop even if no Project
-worker is available. Writers waiting to commit have no FIFO guarantee.
-
-Release the shared locks before delivering the permit, spawning helpers,
-publishing status, or cleaning up. The supervisor accepts the permit for the
-exact prepared instance and sends guardian GO under the same local admission
-guard used by training (`T_go`). The permit carries the durable machine demand
+The supervisor accepts the permit for the exact prepared instance and sends
+guardian GO under the same local admission guard used by training (`T_go`).
+The permit carries the durable machine demand
 revision observed at authorization. A changed or unreadable revision rejects
 GO, including when training published demand and then failed to write the stop
 record. Expiry applies through GO. Earlier effective
@@ -5308,15 +5309,9 @@ registration alone proves preparation. A v2 running report additionally
 requires a command-start witness. Closing the permit channel or restarting the
 controller cannot recreate launch authority from durable ownership.
 
-The executor observations, final guard exchange, physical registry check, and
-the bounded local ownership, configuration, demand revision, and CPU policy
-reads share one 50 ms monotonic deadline per idle decision. The controller fences
-registry writers through its deadline-bound local observer, which acquires the
-registry lock and checks the full revision and roster,
-then verifies the executor epoch under the executor lock. A stalled registry
-read leaves the executor lock available to training. Short executor lock contention
-can resolve within the same turn. A timeout releases received locks, rejects
-late results and ends the interval. The supervisor loads its initial
+Local decision reads share a 50 ms monotonic budget starting at tick entry.
+Timeout invalidates the interval. There is no Project lock pause or grace
+period. The supervisor loads its initial
 configuration outside the machine admission lock. It uses one background read
 slot for ownership and process evidence, final configuration and demand revision,
 and CPU lane policy. The decision thread holds the applicable local locks and
@@ -5326,7 +5321,6 @@ Reconciliation writes remain on the supervisor thread under the ownership fence.
 The supervisor attempts the admission lock without waiting when reconciling a stop.
 If it is occupied, the supervisor invalidates the interval immediately. On the
 next available turn it reconciles ownership before accepting fresh idle evidence.
-Probe scheduling runs after training admission in dispatch.
 
 On Linux a supervisor and a separate process-group guardian use parent-death
 signals and pidfds. The guardian persists its identity before a GO handshake,
@@ -5348,8 +5342,10 @@ the next complete clear sweep is required. Initial incomplete discovery cannot
 start the interval. Discovered evidence, scan errors, or changed registry/root
 identity invalidate it. When an instance exists, a local scan can use up to
 5 ms of additional inspection after its initial 64 entries, capped at 4096
-entries in the turn. It runs before shared guards. An incomplete sweep at a
-required continuation check leads to local stopping. Agent stop includes the configured Idle Job grace and
+entries in the turn. A pending scan cannot prepare a new helper. A prepared
+helper awaiting permission may wait only until expiry. An incomplete sweep
+requires stopping an instance with permission sent or a running command.
+Agent stop includes the configured Idle Job grace and
 bounded cleanup allowance, and reconciles retained ownership after agent exit.
 
 ## Retired generation scheduling readiness
@@ -5503,7 +5499,7 @@ A migration waiting at activation on `writer_floor` may declare `allows_idle_cen
 `allows_recovery_admission`, or `allows_agent_exit` independently in its phase result detail.
 Each declaration requires the sole pending migration, no local slice in flight, clear blocking
 flags and no error. The established standard Attempt log wait retains its existing permissions.
-Census permission still requires the full Idle Job proof. Recovery still verifies its manifest
+Only older agents consume census permission for Idle Job. Recovery still verifies its manifest
 and every participating machine. The on-demand agent stays resident for other pending probes.
 
 ### Project maintenance drain and local lock diagnostics

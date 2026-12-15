@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import array
 import fcntl
 import json
 import os
@@ -33,12 +32,9 @@ class ProjectIOWorker:
     def closed(self) -> bool:
         return self.channel.fileno() < 0
 
-    def dispatch(self, request_id: str, flags: list[str], guard: socket.socket | None) -> None:
+    def dispatch(self, request_id: str, flags: list[str]) -> None:
         packet = json.dumps({"request_id": request_id, "flags": flags}, separators=(",", ":")).encode("ascii")
-        ancillary = (
-            [] if guard is None else [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [guard.fileno()]))]
-        )
-        if self.channel.sendmsg([packet], ancillary) != len(packet):
+        if self.channel.send(packet) != len(packet):
             raise ProjectIOProtocolError("incomplete Project I/O worker dispatch packet.")
 
     def acknowledged(self, request_id: str, *, peek: bool = False) -> bool | None:

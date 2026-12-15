@@ -99,15 +99,15 @@ See the [qneighbor User Guide](docs/guides/qneighbor.md) for backend contracts, 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/); the repository manages Python and test dependencies automatically with no manual environment activation:
 
 ```bash
+# Prepare the shared Python 3.13 environment once for the IDE and local checks
+./scripts/dev env
+
 # Run unit tests (accepts standard pytest arguments)
 ./scripts/dev test
 ./scripts/dev test tests/unit/qexp -q
 
 # Full feature preflight gate (Linux)
 ./scripts/dev preflight
-
-# Optional: create/refresh .venv for IDE integration
-./scripts/dev env
 ```
 
 Engineering and governance guides:

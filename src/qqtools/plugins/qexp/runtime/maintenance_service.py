@@ -565,7 +565,7 @@ def _advance_outbox(
             descriptor = activate_work(cfg, descriptor, publish_activation=not has_business_wake)
         else:
             due_at = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
-            update_work(
+            committed = update_work(
                 cfg,
                 kind=kind,
                 target_id=identity["target_id"],
@@ -578,14 +578,7 @@ def _advance_outbox(
             )
             if reservation is not None:
                 reservation.release()
-            wait_state = _project_wait_state(cfg, descriptor, due_at=due_at)
-            return {
-                "maintenance_state": "waiting",
-                "next_due_at": wait_state["next_due_at"],
-                "more": wait_state["more"],
-                "idle_blocking": wait_state["idle_blocking"],
-                "budget": ledger.report(),
-            }
+            return _descriptor_progress(cfg, committed, ledger.report())
 
     if kind == "full_audit":
         progress = maintenance_full_audit.advance_full_audit(
@@ -625,7 +618,7 @@ def _advance_outbox(
         if kind == "group_cancel" and descriptor["state"] in {"pending", "running"}:
             return {"maintenance_state": "pending", "descriptor": descriptor, "budget": ledger.report()}
         due_at, retry_count, failure = next_descriptor_retry(descriptor, "maintenance_budget_unavailable")
-        update_work(
+        committed = update_work(
             cfg,
             kind=kind,
             target_id=identity["target_id"],
@@ -636,14 +629,7 @@ def _advance_outbox(
             expected_revision=descriptor["progress_revision"],
             failure=failure,
         )
-        wait_state = _project_wait_state(cfg, descriptor, due_at=due_at)
-        return {
-            "maintenance_state": "waiting",
-            "next_due_at": wait_state["next_due_at"],
-            "more": wait_state["more"],
-            "idle_blocking": wait_state["idle_blocking"],
-            "budget": ledger.report(),
-        }
+        return _descriptor_progress(cfg, committed, ledger.report())
     ledger.consume_semantic_item()
     try:
         if kind in {"cleanup", "group_cancel", "submission"}:
@@ -675,52 +661,36 @@ def _advance_outbox(
         target_id=identity["target_id"],
         work_generation=identity["work_generation"],
     )
-    if latest is not None and latest["state"] in {"completed", "intervention", "superseded"}:
-        return {"maintenance_state": latest["state"], "descriptor": latest}
     state = outcome.get("state")
+    expected_revision = descriptor["progress_revision"] if kind in {"cleanup", "group_cancel"} else None
     if latest is not None and (
-        state == "registered"
-        or (kind == "group_cancel" and latest["progress_revision"] != descriptor["progress_revision"])
+        latest["state"] in {"completed", "intervention", "superseded"}
+        or state == "registered"
+        or (expected_revision is not None and latest["progress_revision"] != expected_revision)
     ):
-        if latest["state"] == "waiting":
-            wait_state = _project_wait_state(cfg, latest, due_at=latest["due_at"])
-            return {
-                "maintenance_state": "waiting",
-                "descriptor": latest,
-                "next_due_at": wait_state["next_due_at"],
-                "more": wait_state["more"],
-                "idle_blocking": wait_state["idle_blocking"],
-                "budget": ledger.report(),
-            }
-        return {
-            "maintenance_state": latest["state"],
-            "descriptor": latest,
-            "next_due_at": latest["due_at"],
-            "idle_blocking": False,
-            "budget": ledger.report(),
-        }
+        return _descriptor_progress(cfg, latest, ledger.report())
     if state == "completed":
-        retire_work(
+        committed = retire_work(
             cfg,
             kind=kind,
             target_id=identity["target_id"],
             work_generation=identity["work_generation"],
-            expected_revision=descriptor["progress_revision"] if kind == "group_cancel" else None,
+            expected_revision=expected_revision,
             proof=outcome.get("proof") or {"source": "maintenance_completion_fence"},
         )
     elif state == "intervention":
-        retire_work(
+        committed = retire_work(
             cfg,
             kind=kind,
             target_id=identity["target_id"],
             work_generation=identity["work_generation"],
             state="intervention",
-            expected_revision=descriptor["progress_revision"] if kind == "group_cancel" else None,
+            expected_revision=expected_revision,
             proof={"code": outcome.get("reason") or "maintenance_intervention"},
         )
     elif state == "waiting":
         due_at, retry_count, failure = next_descriptor_retry(descriptor, outcome.get("reason"))
-        update_work(
+        committed = update_work(
             cfg,
             kind=kind,
             target_id=identity["target_id"],
@@ -731,11 +701,11 @@ def _advance_outbox(
             due_at=due_at,
             retry_count=None if kind == "group_cancel" and outcome.get("deferred") else retry_count,
             failure=failure,
-            expected_revision=descriptor["progress_revision"] if kind == "group_cancel" else None,
+            expected_revision=expected_revision,
             meaningful_progress=bool(outcome.get("meaningful_progress")),
         )
     else:
-        update_work(
+        committed = update_work(
             cfg,
             kind=kind,
             target_id=identity["target_id"],
@@ -746,27 +716,26 @@ def _advance_outbox(
             due_at=utc_now(),
             retry_count=0 if outcome.get("meaningful_progress") else descriptor["retry_count"],
             failure=None if outcome.get("meaningful_progress") else descriptor.get("failure"),
-            expected_revision=descriptor["progress_revision"] if kind == "group_cancel" else None,
+            expected_revision=expected_revision,
             meaningful_progress=bool(outcome.get("meaningful_progress")),
         )
-    if state == "waiting":
-        wait_state = _project_wait_state(cfg, descriptor, due_at=due_at)
-        return {
-            "maintenance_state": "waiting",
-            "descriptor_identity": identity,
-            "phase": outcome.get("phase") or descriptor["phase"],
-            "cursor": outcome.get("cursor", descriptor["cursor"]),
-            "next_due_at": wait_state["next_due_at"],
-            "more": wait_state["more"],
-            "idle_blocking": wait_state["idle_blocking"],
-            "budget": ledger.report(),
-        }
-    return {
-        "maintenance_state": state or "running",
-        "descriptor_identity": identity,
-        "phase": outcome.get("phase") or descriptor["phase"],
-        "cursor": outcome.get("cursor", descriptor["cursor"]),
+    # A peer may have won after read_work. Both writes return the durable
+    # descriptor even when the revision check rejects our proposed outcome.
+    return _descriptor_progress(cfg, committed, ledger.report())
+
+
+def _descriptor_progress(cfg: RootConfig, record: dict[str, Any], budget: dict[str, Any]) -> dict[str, Any]:
+    state = "waiting" if record["state"] == "prepared" else record["state"]
+    result = {
+        "maintenance_state": state,
+        "descriptor": record,
+        "descriptor_identity": record["identity"],
+        "phase": record["phase"],
+        "cursor": record["cursor"],
         "next_due_at": None,
         "idle_blocking": False,
-        "budget": ledger.report(),
+        "budget": budget,
     }
+    if state == "waiting":
+        result.update(_project_wait_state(cfg, record, due_at=record["due_at"]))
+    return result

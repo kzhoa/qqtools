@@ -1,8 +1,8 @@
 # Machine Idle Job
 
-Idle Job runs a user command when a machine has no running qexp training and no
-training currently eligible for admission. It belongs to the MachineRuntime,
-across all registered Projects, and creates no experiment Task or Attempt.
+Idle Job runs one disposable command when ordinary CPU and GPU dispatch
+observes no local training work. It belongs to the MachineRuntime across
+all registered Projects and creates no experiment Task or Attempt.
 External training processes are outside this feature's admission coordination.
 
 A daemon agent can start without registered Projects, with or without Idle Job.
@@ -51,22 +51,22 @@ Move those values to `--gpu-ids`. Static validation cannot detect changes hidden
 inside scripts; commands must honor the injected environment. GPU visibility and
 process groups are lifecycle mechanisms, not security or hardware isolation.
 
-## Diagnosing an unknown demand check
-
-`qexp agent status` identifies the Project when its activation writer capability is missing.
-After upgrading all writers for that Project, run
-`qexp admin upgrade advance --project PROJECT_ID --enable-idle-job-activation-writers`.
-Unreadable schema evidence keeps demand unknown. JSON status preserves `demand_detail.code`
-and includes an optional `reason` for a verified guard rejection. For an unregistered partition,
-inspect the reported evidence path under the MachineRuntime. For an upgrade wait, the status
-includes the migration blocker and named blocking peers when available.
-
 ## Training handoff and shutdown
 
-A continuous idle interval starts only after scheduling and recovery evidence
-prove idleness. Locally ineligible queued work does not prevent execution;
-unknown scheduling or ownership evidence requires a fresh idle interval when
-resolved. Idle Job occupancy does not reduce training's eligibility.
+The delay starts after a quiet dispatch cycle and a clear local ownership
+scan. A training candidate offered for a claim, a pending claim or launch,
+or a training reservation interrupts the delay and stops the command.
+Background maintenance, a pending Gather, and queued work that dispatch
+has yet to discover or cannot offer here can coexist with Idle Job.
+Failed dispatch or unavailable local occupancy evidence resets the delay.
+Even with zero delay, an incomplete local partition scan prevents startup.
+An incomplete continuation check stops a running command.
+
+A submission on another machine can commit between a quiet observation and
+command startup. The command may start or continue until ordinary dispatch
+discovers work or local admission intervenes. **There is no fixed preemption
+deadline from remote submission.** Check ordinary training dispatch if work
+remains undiscovered. Idle Job occupancy does not reduce training eligibility.
 
 Any eligible qexp training admission requests termination of the entire Idle Job,
 including CPU training and training on other GPUs. Admission waits until owned
@@ -95,13 +95,17 @@ Training submitted from another machine can commit during local ownership
 writes. Training admission on this machine may still wait for local storage
 and verified cleanup.
 
-On a Project created by an older version, upgrade the participating writers
-before opting that Project into the `idle-job-activation-writers-v1` schema
-capability. From the registered MachineRuntime, run
-`qexp admin upgrade advance --project PROJECT_ID --enable-idle-job-activation-writers`.
-Fresh Projects already require the capability. Until cutover, a machine with that Project enabled continues
-serving training and withholds Idle Job. After cutover older training writers
-will refuse the newer schema.
+## Rolling upgrade and rollback
+
+Restart agents one machine at a time (L1). This change needs no shared
+schema upgrade or training drain. Older agents still check all enabled
+Projects and may withhold Idle Job while activation writers are missing.
+Keep existing writer and migration safeguards in place. Current agents
+use ordinary dispatch and do not require a separate Idle Job writer check.
+
+To return to the previous release, restart the machine agent on that
+package with local records intact. The previous agent checks Projects
+again and starts a fresh idle interval.
 
 Before rolling back to an agent that reads only v1 ownership, disable Idle Job
 with the newer binary, wait for `disabled`, and verify that `idle-job/ownership.json`
@@ -116,7 +120,7 @@ Idle Job status is separate from experiment progress and completion rates.
 | State | Meaning |
 | --- | --- |
 | `disabled` | Disabled and owned processes cleaned up |
-| `waiting` | Waiting for training, proof of idleness, or idle delay |
+| `waiting` | Waiting for training, local checks, or idle delay |
 | `running` | Verified owned process active |
 | `stopping` | Termination or cleanup in progress |
 | `backoff` | Delayed retry after command exit or launch failure |
@@ -137,13 +141,11 @@ GPU or CPU training admission) when unhealthy. Compact `-p` project status and
 `training_admission_impact: "may_block"` warning applies, and `qexp status --check`
 and `qexp doctor --fix` remain strictly isolated from Idle Job capability status.
 
-When `reason=unknown_demand`, `demand_detail` identifies the first check that
-could not prove idleness. Upgrade discovery, upgrade blockers, scheduling
-authority, recovery, and the training-demand census have distinct explanations.
-With multiple blockers, the earlier check takes precedence; a more specific
-supervisor outcome, such as an ownership failure, supersedes demand diagnostics.
-`idle_delay` means training is confirmed idle and the configured start delay is
-still active.
+When `reason=unknown_demand`, check the latest dispatch errors and local
+ownership evidence. Inspect any reported unregistered partition path under
+the MachineRuntime. Current agents do not scan Projects to attribute this
+condition. `idle_delay` means the configured delay is running after a quiet
+observation. A more specific ownership failure takes precedence.
 
 Ordinary `qexp agent status` shows the idle time observed at publication.
 After an established interval restarts, the display keeps the latest reset's
@@ -153,21 +155,11 @@ waiting in `idle_delay` with `demand_revision_changed` as the last reset.
 Reading status does not advance the displayed interval. A new supervisor starts
 with a fresh interval and reset history.
 
-Upgrade blockers name at most three Projects and report the total count. “Needs
-repair” requires a matching cached migration observation; when only the blocker
-is known, the explanation says the upgrade prevents confirmation of idle demand.
-Missing migration fields are null. Inspection commands select the observed
-MachineRuntime and locally registered Project. For example:
-
-```sh
-qexp --machine-runtime-root /srv/qexp/machine admin upgrade status --project lieformer
-```
-
-`qexp project status` independently reports recorded repair for the selected Project,
-including while its agent is stopped, and explains that migration's effect on new
-training. A healthy selected Project can remain quiet while machine status names
-a different blocking Project. See the [upgrade guide](spec/qexp_upgrade_guide.md)
-for repair procedures; status does not perform repairs.
+Older agents and retained status files can still show Project guard reasons
+such as `lock_busy` or upgrade blockers with up to three sampled Projects.
+Check `qexp project status` and the [upgrade guide](spec/qexp_upgrade_guide.md)
+for migration issues. Project lock contention has no special timer grace
+on current agents.
 
 Demand observations carry the publishing agent's per-start identity and UTC
 `observed_at`. They are live only when that identity matches the verified running

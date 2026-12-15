@@ -865,6 +865,14 @@ def has_reservation(runtime_root: Path, reservation_id: str) -> bool:
     return False
 
 
+def gpu_occupied_locked(runtime_root: Path) -> bool:
+    """Read usage under the caller's GPU lock without reconciling expired offers."""
+    paths = local_paths(runtime_root)
+    return bool(_reservation_values(paths["active"])) or any(
+        not _is_expired(value) for value in _reservation_values(paths["provisional"])
+    )
+
+
 def _gpu_snapshot(runtime_root: Path, *, blocking: bool, reconcile_expired: bool) -> ReservationSnapshot:
     paths = local_paths(runtime_root)
     with exclusive(paths["locks"] / "gpu-reservations.lock", blocking=blocking) as acquired:

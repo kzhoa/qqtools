@@ -21,7 +21,7 @@ from qqtools.plugins.qexp.agent.dispatch_loop import _advance_activation_working
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.project_io.supervision import process_watch as project_io_process_watch
-from qqtools.plugins.qexp.agent.working_set import SERVICE_LANES, BindingWorkingSet
+from qqtools.plugins.qexp.agent.working_set import SERVICE_LANES, BindingTurn, BindingWorkingSet
 from qqtools.plugins.qexp.runtime.authority_scan import EvidenceScan
 from qqtools.plugins.qexp.runtime.lease import LeasePolicy
 from qqtools.plugins.qexp.runtime.project_activation import (
@@ -121,12 +121,15 @@ def _bindings(tmp_path: Path, count: int):
     return runtime, bindings
 
 
-def _retire(working_set: BindingWorkingSet, binding) -> None:
+def _retire(working_set: BindingWorkingSet, binding) -> BindingTurn:
     _drive_activation(working_set, lambda: _state(working_set, binding).activation_observed)
+    turns = {}
     for lane in SERVICE_LANES:
         turn = working_set.begin_turn(binding, lane)
+        turns[lane] = turn
         assert not working_set.acknowledge(turn, quiescent=True)
     _drive_activation(working_set, lambda: _state(working_set, binding).state == "dormant")
+    return turns["scheduler"]
 
 
 def _state(working_set: BindingWorkingSet, binding):
@@ -976,3 +979,95 @@ def test_dormant_binding_retains_only_its_current_completed_turn(tmp_path):
     finally:
         if getattr(runtime, "project_io_executor", None) is not None:
             runtime.project_io_executor.shutdown()
+
+
+@pytest.mark.parametrize("initial", ["startup", "resident", "dormant", "blocking"])
+def test_due_maintenance_retry_preserves_unrelated_turns(tmp_path, initial):
+    from qqtools.plugins.qexp.agent.dispatch_loop import _activate_due_maintenance_retries
+
+    runtime, configured = _bindings(tmp_path, 1)
+    binding = configured[0][1]
+    working_set = runtime.working_set
+    working_set.reconcile([binding])
+    turn = None
+    if initial != "startup":
+        turn = _retire(working_set, binding)
+        if initial == "resident":
+            working_set.activate(binding, "local_work")
+    state = _state(working_set, binding)
+    before = state.lane_revision
+    cold_due = state.next_cold_reconcile_at
+    if initial == "blocking":
+        runtime.maintenance_retry_idle_blocked_projects.add(binding.project_id)
+    runtime.maintenance_retry_deadlines[binding.project_id] = (binding, time.monotonic() - 1)
+    _activate_due_maintenance_retries(runtime, [binding])
+    assert not runtime.maintenance_retry_deadlines
+    assert not runtime.maintenance_retry_idle_blocked_projects
+    if initial == "blocking":
+        assert working_set.resident_bindings() == [binding]
+        assert turn is not None and not working_set.is_current_turn(turn)
+    elif initial == "dormant":
+        assert working_set.resident_bindings() == []
+        assert turn is not None and working_set.is_current_turn(turn)
+        assert state.lane_revision == before
+        assert state.next_cold_reconcile_at == cold_due
+    else:
+        assert working_set.resident_bindings() == [binding]
+        if initial == "startup":
+            assert state.lane_revision == before + 1
+        else:
+            assert state.lane_revision == before
+
+
+def test_empty_queue_survives_only_unchanged_cold_sweep(tmp_path):
+    from qqtools.plugins.qexp.agent.project_io.scheduling.quiescence import (
+        SchedulerQuiescenceRound,
+        SchedulerQuiescenceRounds,
+    )
+
+    runtime, configured = _bindings(tmp_path, 1)
+    binding = configured[0][1]
+    working_set = runtime.working_set
+    working_set.reconcile([binding])
+    turn = _retire(working_set, binding)
+    assert turn is not None
+    rounds = SchedulerQuiescenceRounds()
+    identity = binding.project_id
+    rounds.record_result(identity, SchedulerQuiescenceRound(turn, {}, is_quiescent=True), working_set)
+    _make_cold_poll_due(working_set, binding)
+    working_set.poll_dormant([binding], limit=1)
+    _drive_activation(working_set, lambda: bool(working_set.resident_bindings()))
+    rounds.reconcile([identity], {identity}, set(), working_set)
+    assert not working_set.is_current_turn(turn)
+    assert not working_set.is_lane_quiescent(binding, "scheduler")
+    assert rounds._completed[identity] == turn
+    working_set.activate(binding, "new_local_work")
+    rounds.reconcile([identity], {identity}, set(), working_set)
+    assert identity not in rounds._completed
+
+
+def test_dormant_checkpoint_poll_does_not_postpone_full_reconciliation(tmp_path, monkeypatch):
+    runtime, configured = _bindings(tmp_path, 1)
+    cfg, binding = configured[0]
+    now = [100.0]
+    monkeypatch.setattr(working_set_module, "_monotonic", lambda: now[0])
+    working_set = runtime.working_set
+    working_set.reconcile([binding])
+    publish_project_activation(cfg, "initial")
+    _retire(working_set, binding)
+    state = _state(working_set, binding)
+    assert state.next_cold_reconcile_at == 160.0
+    now[0] += 5
+    working_set.poll_dormant(limit=1)
+    assert not state.observation_due
+    working_set.poll_dormant(limit=1, poll_checkpoints=True)
+    assert state.observation_due
+    _drive_activation(working_set, lambda: not state.observation_due)
+    assert state.state == "dormant"
+    assert state.next_cold_reconcile_at == 160.0
+    assert not working_set.select_activation_acknowledgements()
+    publish_project_activation(cfg, "remote_submission")
+    now[0] += 5
+    working_set.poll_dormant(limit=1, poll_checkpoints=True)
+    _drive_activation(working_set, lambda: working_set.resident_bindings() == [binding])
+    assert state.reason == "checkpoint_changed"

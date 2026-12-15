@@ -19,7 +19,8 @@ from tests.fixtures.qexp_legacy_ownership import persist_legacy_orphan
 from tests.helpers.qexp.scheduling import authorize_launch, claim_task
 
 
-def _orphan(tmp_path, monkeypatch):
+@pytest.fixture
+def bounded_orphan(tmp_path, monkeypatch, qexp_healthy_clock):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     task = submit(cfg, ["echo", "recovery"])
     attempt = claim_task(cfg, task.task_id, [0])
@@ -46,8 +47,8 @@ def _orphan(tmp_path, monkeypatch):
     return cfg, task, attempt, process
 
 
-def test_recovery_pages_hold_lock_until_fenced_commit(tmp_path, monkeypatch):
-    cfg, task, attempt, _process = _orphan(tmp_path, monkeypatch)
+def test_recovery_pages_hold_lock_until_fenced_commit(bounded_orphan):
+    cfg, task, attempt, _process = bounded_orphan
     steps = recovery_steps(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     diagnostics = RuntimeDiagnostics()
     try:
@@ -72,8 +73,8 @@ def test_recovery_pages_hold_lock_until_fenced_commit(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("change", ["clock", "process", "manifest", "exit", "close"])
-def test_recovery_revalidates_after_yield_and_releases_lock(tmp_path, monkeypatch, change):
-    cfg, task, attempt, process = _orphan(tmp_path, monkeypatch)
+def test_recovery_revalidates_after_yield_and_releases_lock(bounded_orphan, monkeypatch, change):
+    cfg, task, attempt, process = bounded_orphan
     steps = recovery_steps(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     try:
         next(steps)
@@ -106,8 +107,8 @@ def test_recovery_revalidates_after_yield_and_releases_lock(tmp_path, monkeypatc
         assert acquired
 
 
-def test_busy_recovery_lock_does_not_wait(tmp_path, monkeypatch):
-    cfg, task, attempt, _process = _orphan(tmp_path, monkeypatch)
+def test_busy_recovery_lock_does_not_wait(bounded_orphan):
+    cfg, task, attempt, _process = bounded_orphan
     with attempt_control_lock(cfg, attempt.attempt_id):
         steps = recovery_steps(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
         with pytest.raises(StopIteration) as finished:
@@ -116,8 +117,8 @@ def test_busy_recovery_lock_does_not_wait(tmp_path, monkeypatch):
     assert load_task(cfg, task.task_id).state["projection"] == "blocked"
 
 
-def test_supervisor_services_other_lanes_and_cancels_pending_recovery(tmp_path, monkeypatch):
-    cfg, _task, attempt, process = _orphan(tmp_path, monkeypatch)
+def test_supervisor_services_other_lanes_and_cancels_pending_recovery(bounded_orphan, monkeypatch):
+    cfg, _task, attempt, process = bounded_orphan
     supervisor = AuthoritySupervisor(cfg, work_limit=64)
     supervisor.recover_startup()
     work = supervisor._work
@@ -151,8 +152,8 @@ def test_supervisor_services_other_lanes_and_cancels_pending_recovery(tmp_path, 
 
 
 @pytest.mark.parametrize("record", [[], {"process": []}, {"process": None}])
-def test_malformed_manifest_releases_pending_lock_and_retains_evidence(tmp_path, monkeypatch, record):
-    cfg, task, attempt, process = _orphan(tmp_path, monkeypatch)
+def test_malformed_manifest_releases_pending_lock_and_retains_evidence(bounded_orphan, record):
+    cfg, task, attempt, process = bounded_orphan
     supervisor = AuthoritySupervisor(cfg, work_limit=1)
     supervisor.recover_startup()
     work = supervisor._work
@@ -172,8 +173,8 @@ def test_malformed_manifest_releases_pending_lock_and_retains_evidence(tmp_path,
         supervisor.close()
 
 
-def test_alias_registration_cannot_reenter_pending_recovery_lock(tmp_path, monkeypatch):
-    cfg, _task, attempt, process = _orphan(tmp_path, monkeypatch)
+def test_alias_registration_cannot_reenter_pending_recovery_lock(bounded_orphan, monkeypatch):
+    cfg, _task, attempt, process = bounded_orphan
     supervisor = AuthoritySupervisor(cfg, work_limit=1)
     supervisor.recover_startup()
     work = supervisor._work

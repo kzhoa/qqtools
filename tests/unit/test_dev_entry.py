@@ -52,15 +52,11 @@ def test_entry_forwards_pytest_arguments_and_exit_code(entry, monkeypatch, args)
     assert entry.main(["test", *args]) == 5
     assert calls == [
         [
-            sys.executable,
+            str(entry.unit_python()),
             "-m",
-            "tox",
-            "run",
-            "--workdir",
-            str(entry.tox_work_dir()),
-            "-e",
-            "unit",
-            "--",
+            "pytest",
+            "-o",
+            "testpaths=tests/unit",
             "-n",
             "2",
             *args,
@@ -78,12 +74,12 @@ def test_entry_test_respects_worker_env_override_and_explicit_n_flag(entry, monk
 
     monkeypatch.setenv("QQTOOLS_TEST_WORKERS", "1")
     assert entry.main(["test", "-q"]) == 0
-    assert calls[-1][-2:] == ["--", "-q"]
+    assert calls[-1][-2:] == ["testpaths=tests/unit", "-q"]
 
     monkeypatch.setenv("QQTOOLS_TEST_WORKERS", "4")
     for explicit in (["-n", "2", "-q"], ["-n0", "-q"], ["--numprocesses=3", "-q"]):
         assert entry.main(["test", *explicit]) == 0
-        assert calls[-1][-len(explicit) - 1 :] == ["--", *explicit]
+        assert calls[-1][-len(explicit) - 1 :] == ["testpaths=tests/unit", *explicit]
 
     monkeypatch.setenv("QQTOOLS_TEST_WORKERS", "invalid")
     assert entry.main(["test", "-q"]) == 2
@@ -291,28 +287,57 @@ def test_release_source_profile_requires_complete_release_identity(monkeypatch):
     assert exc_info.value.code == 2
 
 
-def test_existing_incompatible_ide_environment_is_preserved(entry, monkeypatch, tmp_path, capsys):
+def test_existing_incompatible_shared_environment_is_preserved(entry, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(entry, "ROOT", tmp_path)
-    venv = tmp_path / ".venv"
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    venv = tmp_path / "unit"
     venv.mkdir()
     sentinel = venv / "keep.txt"
     sentinel.write_text("existing environment")
     assert entry.main(["env"]) == 1
     assert sentinel.read_text() == "existing environment"
-    assert "Remove it" in capsys.readouterr().err
+    assert "Missing" in capsys.readouterr().err
 
 
-def test_existing_ide_environment_is_reused_and_explicitly_targeted(entry, monkeypatch, tmp_path):
+def test_existing_shared_environment_is_reused_and_explicitly_targeted(entry, monkeypatch, tmp_path):
     monkeypatch.setattr(entry, "ROOT", tmp_path)
-    python = tmp_path / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    python = tmp_path / "unit" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     python.parent.mkdir(parents=True)
     python.touch()
     monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "unrelated"))
-    monkeypatch.setattr(entry.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0))
+
+    def probe_and_freeze(command, **kwargs):
+        if command[0] == "uv":
+            assert command == [
+                "uv",
+                "pip",
+                "freeze",
+                "--python",
+                str(python),
+                "--exclude-editable",
+                "--exclude",
+                "qqtools",
+            ]
+            kwargs["stdout"].write(b"torch==2.8.0+cu128\n")
+        else:
+            assert command[0] == str(python)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(entry.subprocess, "run", probe_and_freeze)
     calls = []
-    monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or 0)
+
+    def install(command):
+        assert Path(command[6]).read_text() == "torch==2.8.0+cu128\n"
+        calls.append(command)
+        return 0
+
+    monkeypatch.setattr(entry, "run", install)
     assert entry.main(["env"]) == 0
-    assert calls == [["uv", "pip", "install", "--python", str(python), "-e", ".[full]", "pytest-xdist"]]
+    (command,) = calls
+    assert command[:6] == ["uv", "pip", "install", "--python", str(python), "--constraints"]
+    assert command[7:] == ["-e", ".[full]", "pytest-xdist"]
+    assert not (tmp_path / ".venv").exists()
 
 
 @pytest.mark.parametrize("argv", [["preflight"], ["preflight", "--profile", "feature"]])
@@ -323,16 +348,8 @@ def test_preflight_reuses_unit_environment(entry, monkeypatch, argv):
     assert entry.main(argv) == 0
     assert commands == [
         [
-            sys.executable,
-            "-m",
-            "tox",
-            "run",
-            "--workdir",
-            str(entry.tox_work_dir()),
-            "-e",
-            "unit",
-            "--override",
-            "testenv:unit.commands=python scripts/ci/run_preflight.py",
+            str(entry.unit_python()),
+            "scripts/ci/run_preflight.py",
         ]
     ]
 
@@ -462,7 +479,7 @@ def test_release_preflight_fails_closed_on_unresolvable_or_zero_git_refs(entry, 
     assert "release preflight error:" in capsys.readouterr().err
 
 
-def test_release_preflight_runs_two_isolated_tox_stages_and_preserves_explicit_base(entry, monkeypatch):
+def test_release_preflight_runs_two_isolated_stages_and_preserves_explicit_base(entry, monkeypatch):
     monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
     refs = {
         "HEAD": "resolved_head_sha",
@@ -478,17 +495,8 @@ def test_release_preflight_runs_two_isolated_tox_stages_and_preserves_explicit_b
     workdir = str(entry.tox_work_dir())
     assert calls == [
         [
-            sys.executable,
-            "-m",
-            "tox",
-            "run",
-            "--workdir",
-            workdir,
-            "-e",
-            "unit",
-            "--override",
-            "testenv:unit.commands=python scripts/ci/run_preflight.py {posargs}",
-            "--",
+            str(entry.unit_python()),
+            "scripts/ci/run_preflight.py",
             "--profile",
             "release-source",
             "--release-base",
@@ -542,7 +550,7 @@ def test_release_preflight_stops_after_stage_one_failure_without_running_qexp_st
 
     assert entry.main(["preflight", "--profile", "release", "--release-actor", "kzhoa"]) == 3
     assert len(calls) == 1
-    assert "-e" in calls[0] and calls[0][calls[0].index("-e") + 1] == "unit"
+    assert calls[0][:2] == [str(entry.unit_python()), "scripts/ci/run_preflight.py"]
 
 
 def test_release_preflight_propagates_stage_two_failure(entry, monkeypatch):
@@ -617,7 +625,7 @@ def test_feature_qexp_checks_share_one_process_and_release_source_does_not_repea
 
 
 @pytest.mark.parametrize("argv", [["preflight", "--full"], ["preflight", "--profile", "feature", "--full"]])
-def test_feature_full_preflight_runs_two_isolated_tox_stages_without_release_identity(entry, monkeypatch, argv):
+def test_feature_full_preflight_runs_two_isolated_stages_without_release_identity(entry, monkeypatch, argv):
     monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
     calls = []
     monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or 0)
@@ -626,17 +634,8 @@ def test_feature_full_preflight_runs_two_isolated_tox_stages_without_release_ide
     workdir = str(entry.tox_work_dir())
     assert calls == [
         [
-            sys.executable,
-            "-m",
-            "tox",
-            "run",
-            "--workdir",
-            workdir,
-            "-e",
-            "unit",
-            "--override",
-            "testenv:unit.commands=python scripts/ci/run_preflight.py {posargs}",
-            "--",
+            str(entry.unit_python()),
+            "scripts/ci/run_preflight.py",
             "--profile",
             "feature",
             "--include-slow-integration",
@@ -664,7 +663,7 @@ def test_feature_full_preflight_stops_after_stage_one_failure_and_propagates_sta
 
     assert entry.main(["preflight", "--full"]) == 4
     assert len(calls) == 1
-    assert calls[0][calls[0].index("-e") + 1] == "unit"
+    assert calls[0][:2] == [str(entry.unit_python()), "scripts/ci/run_preflight.py"]
 
     calls.clear()
     results = iter((0, 7))
@@ -748,3 +747,43 @@ def test_include_slow_integration_rejects_invalid_combinations(monkeypatch, argv
     with pytest.raises(SystemExit) as exc_info:
         run_preflight.main(argv)
     assert exc_info.value.code == 2
+
+
+def test_test_and_preflight_never_provision_missing_environment(entry, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(entry.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected process"))
+    assert entry.main(["test"]) == 1
+    assert entry.main(["preflight"]) == 1
+    assert not (tmp_path / "unit").exists()
+    assert "./scripts/dev env" in capsys.readouterr().err
+
+
+def test_direct_run_selects_current_worktree_and_bounds_threads(entry, monkeypatch, tmp_path):
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k unrelated")
+    monkeypatch.setenv("PYTHONPATH", "elsewhere")
+    monkeypatch.setattr(entry, "valid_environment", lambda python: True)
+    calls = []
+
+    def capture(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(returncode=7)
+
+    monkeypatch.setattr(entry.subprocess, "run", capture)
+    assert entry.main(["test", "-n0", "tests/unit"]) == 7
+    ((command, kwargs),) = calls
+    assert command == [str(entry.unit_python()), "-m", "pytest", "-o", "testpaths=tests/unit", "-n0", "tests/unit"]
+    env = kwargs["env"]
+    assert env["PYTHONPATH"] == str(ROOT / "src")
+    assert env["VIRTUAL_ENV"] == str(tmp_path / "unit")
+    assert env["OMP_NUM_THREADS"] == "1"
+    assert "PYTEST_ADDOPTS" not in env
+
+
+def test_preflight_rejects_incomplete_environment_without_installing(entry, monkeypatch):
+    monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(entry, "valid_environment", lambda python: True)
+    monkeypatch.setattr(entry, "full_dependencies_ready", lambda python: False)
+    monkeypatch.setattr(entry.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected process"))
+    assert entry.main(["preflight", "--full"]) == 1

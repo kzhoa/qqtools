@@ -58,10 +58,10 @@ Every configurable field in `qexp` MUST bind to exactly one primary scope accord
 
 | Field | Type & Allowed Values | Default | Effect | Modify / Reset |
 | --- | --- | --- | --- | --- |
-| `enabled` | `bool` (requires valid `command` and `agent_mode == "daemon"`) | `false` | Enables running the optional Idle Job when GPUs stay idle. | `qexp agent config idle-job set --enabled\|--enable` / `--no-enabled\|--disable` |
+| `enabled` | `bool` (requires valid `command` and `agent_mode == "daemon"`) | `false` | Enables [Idle Job](../qexp-idle-job.md) when local CPU and GPU dispatch observes no training work. | `qexp agent config idle-job set --enabled\|--enable` / `--no-enabled\|--disable` |
 | `command` | `str`, single-line UTF-8 ≤ 16,384 bytes, valid POSIX `shlex.split`, no shell operators (`\|`, `\|\|`, `&&`, `;`, `>`, `<`), no leading `KEY=VAL`, no `env -S`, no `CUDA_VISIBLE_DEVICES=` | `""` | Direct shell-free (`shell=False`) argv executed for the Idle Job. | `qexp agent config idle-job set --command CMD` |
 | `gpu_ids` | `list[int]`, 1–256 ints, each `>= -1` (`-1` selects highest eligible GPU ID at runtime) | `[-1]` | GPU selector list resolved against effective visible GPU inventory. | `qexp agent config idle-job set --gpu-ids IDS` (comma-separated) |
-| `idle_delay_seconds` | `float`, finite `>= 0` (CLI accepts float or `s/m/h/d`) | `60.0` | Idle duration before launching the Idle Job. | `qexp agent config idle-job set --idle-delay DUR` |
+| `idle_delay_seconds` | `float`, finite `>= 0` (CLI accepts float or `s/m/h/d`) | `60.0` | Required quiet interval before launch, including on machines without registered Projects. | `qexp agent config idle-job set --idle-delay DUR` |
 | `stop_timeout_seconds` | `float`, finite `0 < x <= 300.0` (CLI accepts float or `s/m/h/d`) | `10.0` | Grace timeout before force-stopping the Idle Job upon preemption. | `qexp agent config idle-job set --stop-timeout DUR` |
 | `working_directory` | `str \| null`, absolute existing directory | `null` | Working directory for the Idle Job process. | Modify: `--working-directory PATH`<br>Clear: `--working-directory ""` |
 

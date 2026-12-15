@@ -9,11 +9,15 @@ from datetime import datetime, timezone
 import pytest
 
 from qqtools.plugins.qexp.agent import idle_job as module
+from qqtools.plugins.qexp.agent import idle_job_reporting
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.idle_job_config import set_idle_job_config
+from qqtools.plugins.qexp.agent.idle_job_observation import DemandObservation
 from qqtools.plugins.qexp.agent.idle_job_status import validate_status
 from qqtools.plugins.qexp.agent.setup import initialize_machine
+from qqtools.plugins.qexp.gpu_policy import GpuDiscovery, GpuReservationPolicy
 from qqtools.plugins.qexp.runtime.store import atomic_replace
+from tests.helpers.qexp.idle_supervision import supervised_tick
 
 STAMP = "2026-11-24T10:00:05Z"
 NOW = datetime(2026, 11, 24, 10, 0, 5, tzinfo=timezone.utc).timestamp()
@@ -55,10 +59,12 @@ def supervised(tmp_path):
     return runtime, supervisor, clock
 
 
-def _observe(supervisor, observation=None, *, instance="agent-a", demand="unknown"):
-    supervisor.set_demand_observation(
-        demand, observation if observation is not None else _observation(), agent_instance_id=instance
+def _observe(supervisor, observation=None, *, instance="agent-a"):
+    detail = observation if observation is not None else _observation()
+    status = supervisor.tick(
+        DemandObservation("unknown", detail["code"]), demand_detail=detail, agent_instance_id=instance
     )
+    assert status["reason"] == "unknown_demand"
 
 
 def _envelope(runtime):
@@ -68,26 +74,22 @@ def _envelope(runtime):
 def test_publication_continuity_changed_blocker_known_demand_and_restart(supervised):
     runtime, supervisor, clock = supervised
     _observe(supervisor)
-    supervisor._publish(state="waiting", reason="unknown_demand")
     first = _envelope(runtime)["idle_job_demand_detail"]
     assert first["observed_at"] == first["since"] == STAMP
     clock[0] += 5
     _observe(supervisor)
-    supervisor._publish(state="waiting", reason="unknown_demand")
     repeated = _envelope(runtime)["idle_job_demand_detail"]
     assert repeated["since"] == first["since"]
     assert repeated["observed_at"] != first["observed_at"]
     _observe(supervisor, _observation(code="authority_unready"))
-    supervisor._publish(state="waiting", reason="unknown_demand")
     changed = _envelope(runtime)["idle_job_demand_detail"]
     assert changed["since"] == changed["observed_at"]
-    _observe(supervisor, demand="idle")
-    supervisor._publish(state="waiting", reason="idle_delay")
+    policy = GpuReservationPolicy(GpuDiscovery((0,), "available"), None, "unset")
+    assert supervised_tick(supervisor, policy)["reason"] == "idle_delay"
     assert _envelope(runtime).get("idle_job_demand_detail") is None
     assert module.idle_job_status(runtime)["demand_detail"] is None
     clock[0] += 5
     _observe(supervisor)
-    supervisor._publish(state="waiting", reason="unknown_demand")
     restarted = module.IdleJobSupervisor(runtime, wall_clock=lambda: clock[0] + 2)
     # The retained old-instance observation is not adopted as a live interval.
     from qqtools.plugins.qexp.agent.idle_job_diagnostics import display_demand_detail
@@ -95,7 +97,6 @@ def test_publication_continuity_changed_blocker_known_demand_and_restart(supervi
     retained = module.idle_job_status(runtime)["demand_detail"]
     assert display_demand_detail(retained, agent_instance_id="agent-b", now=clock[0])["live"] is False
     _observe(restarted, instance="agent-b")
-    restarted._publish(state="waiting", reason="unknown_demand")
     fresh = _envelope(runtime)["idle_job_demand_detail"]
     assert fresh["agent_instance_id"] == "agent-b"
     assert fresh["since"] == fresh["observed_at"]
@@ -146,7 +147,7 @@ def test_since_after_observation_retains_detail_but_no_duration():
 )
 def test_malformed_optional_detail_is_null_without_losing_base(supervised, key, value):
     runtime, supervisor, _ = supervised
-    supervisor._publish(state="waiting", reason="unknown_demand")
+    supervisor._report(state="waiting", reason="unknown_demand")
     envelope = _envelope(runtime)
     envelope["idle_job_demand_detail"] = _detail(**{key: value})
     atomic_replace(runtime.root / "idle-job/status.json", envelope)
@@ -158,10 +159,9 @@ def test_malformed_optional_detail_is_null_without_losing_base(supervised, key, 
 
 def test_v1_reader_accepts_enriched_file_and_new_reader_accepts_base(supervised):
     runtime, supervisor, _ = supervised
-    supervisor._publish(state="waiting", reason="unknown_demand")
+    supervisor._report(state="waiting", reason="unknown_demand")
     assert module.idle_job_status(runtime)["demand_detail"] is None
     _observe(supervisor)
-    supervisor._publish(state="waiting", reason="unknown_demand")
     envelope = _envelope(runtime)
     # This is precisely the released v1 reader contract: select and validate the member.
     assert validate_status(envelope["idle_job_status"])["reason"] == "unknown_demand"
@@ -172,19 +172,21 @@ def test_v1_reader_accepts_enriched_file_and_new_reader_accepts_base(supervised)
 def test_supervisor_override_clears_optional_detail(supervised, reason):
     runtime, supervisor, _ = supervised
     _observe(supervisor)
-    supervisor._publish(state="waiting", reason="unknown_demand")
-    supervisor._publish(state="blocked" if reason != "idle_delay" else "waiting", reason=reason)
+    supervisor._report(state="blocked" if reason != "idle_delay" else "waiting", reason=reason)
     assert _envelope(runtime).get("idle_job_demand_detail") is None
     assert module.idle_job_status(runtime)["demand_detail"] is None
 
 
-def test_stopping_unknown_demand_retains_detail_and_config_override_clears(supervised):
+def test_stopping_unknown_demand_retains_detail_and_config_override_clears(supervised, monkeypatch):
     runtime, supervisor, _ = supervised
-    _observe(supervisor)
-    supervisor._publish(state="stopping", reason="unknown_demand")
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            supervisor, "_advance", lambda *args: supervisor._report(state="stopping", reason="unknown_demand")
+        )
+        _observe(supervisor)
     assert _envelope(runtime)["idle_job_demand_detail"]["code"] == "upgrade_blocks_idle"
     # Disabled configuration supersedes stale recorded waiting diagnostics.
-    supervisor._publish(state="waiting", reason="unknown_demand")
+    supervisor._report(state="waiting", reason="unknown_demand")
     set_idle_job_config(runtime, enabled=False)
     result = module.idle_job_status(runtime)
     assert result["state"] == "disabled"
@@ -194,21 +196,19 @@ def test_stopping_unknown_demand_retains_detail_and_config_override_clears(super
 def test_optional_failure_preserves_base_and_does_not_add_writes(supervised, monkeypatch):
     runtime, supervisor, _ = supervised
     writes = []
-    original = module.atomic_replace
+    original = idle_job_reporting.atomic_replace
 
     def write(path, value, *args, **kwargs):
         writes.append((path, deepcopy(value)))
         return original(path, value, *args, **kwargs)
 
-    monkeypatch.setattr(module, "atomic_replace", write)
+    monkeypatch.setattr(idle_job_reporting, "atomic_replace", write)
     invalid = _observation(projects=[{"unencodable": object()}])
     _observe(supervisor, invalid)
-    supervisor._publish(state="waiting", reason="unknown_demand")
     assert _envelope(runtime)["idle_job_status"]["reason"] == "unknown_demand"
     assert _envelope(runtime).get("idle_job_demand_detail") is None
     for _ in range(3):
         _observe(supervisor)
-        supervisor._publish(state="waiting", reason="unknown_demand")
     assert len(writes) == 4
     before = (runtime.root / "idle-job/status.json").read_bytes()
     for _ in range(3):
@@ -224,7 +224,6 @@ def test_truncated_scope_has_no_claimed_continuity(supervised):
     )
     for _ in range(2):
         _observe(supervisor, observation)
-        supervisor._publish(state="waiting", reason="unknown_demand")
         assert _envelope(runtime)["idle_job_demand_detail"]["since"] is None
         clock[0] += 2
 
@@ -235,7 +234,6 @@ def test_machine_status_uses_verified_agent_instance(supervised, monkeypatch, id
 
     runtime, supervisor, _ = supervised
     _observe(supervisor)
-    supervisor._publish(state="waiting", reason="unknown_demand")
     monkeypatch.setattr(lifecycle, "_active_machine_identity", lambda runtime: identity)
     original_display = idle_job_diagnostics.display_demand_detail
     monkeypatch.setattr(
@@ -302,31 +300,33 @@ def test_oversized_optional_encoding_preserves_small_base_status(supervised):
         {**_detail()["projects"][0], "project_id": f"project-{i}", "detail_command": "字" * 8000} for i in range(3)
     ]
     _observe(supervisor, _observation(project_count=3, projects=projects))
-    supervisor._publish(state="waiting", reason="unknown_demand")
     path = runtime.root / "idle-job/status.json"
     assert path.stat().st_size < 65536
     assert _envelope(runtime)["idle_job_status"]["reason"] == "unknown_demand"
     assert _envelope(runtime).get("idle_job_demand_detail") is None
 
 
-def test_failed_unknown_tick_cannot_leak_pending_observation_into_fallback(supervised, monkeypatch):
-    from qqtools.plugins.qexp.agent.idle_job_integration import _safe_tick
-
+def test_failed_unknown_tick_cannot_leak_pending_observation_into_next_publication(supervised, monkeypatch):
     runtime, supervisor, _ = supervised
 
-    def fail(**kwargs):
+    def fail(*args):
         raise OSError("tick failed before publication")
 
-    monkeypatch.setattr(supervisor, "tick", fail)
-    assert _safe_tick(supervisor, "unknown", demand_detail=_observation(), agent_instance_id="agent-a") == {}
-    supervisor._publish(state="waiting", reason="unknown_demand")
+    with monkeypatch.context() as patch:
+        patch.setattr(supervisor, "_advance", fail)
+        facts = DemandObservation("unknown", "upgrade_blocks_idle")
+        with pytest.raises(OSError, match="tick failed before publication"):
+            supervisor.tick(facts, demand_detail=_observation(), agent_instance_id="agent-a")
+    supervisor._report(state="waiting", reason="unknown_demand")
+    assert _envelope(runtime).get("idle_job_demand_detail") is None
+    assert supervisor.tick(DemandObservation("unknown"))["reason"] == "unknown_demand"
     assert _envelope(runtime).get("idle_job_demand_detail") is None
 
 
 @pytest.mark.parametrize(("field", "value"), [("phase", "not-a-phase"), ("state", "not-a-state")])
 def test_invalid_migration_semantics_cannot_produce_repair_warning(supervised, field, value):
     runtime, supervisor, _ = supervised
-    supervisor._publish(state="waiting", reason="unknown_demand")
+    supervisor._report(state="waiting", reason="unknown_demand")
     envelope = _envelope(runtime)
     detail = _detail()
     detail["projects"][0][field] = value
@@ -350,7 +350,6 @@ def test_invalid_migration_semantics_cannot_produce_repair_warning(supervised, f
 def test_invalid_interval_detail_preserves_current_check(supervised, corruption):
     runtime, supervisor, _ = supervised
     _observe(supervisor)
-    supervisor._publish(state="waiting", reason="unknown_demand")
     envelope = _envelope(runtime)
     envelope["idle_job_interval_detail"] = {
         "idle_elapsed_seconds": 0,
@@ -371,7 +370,7 @@ def test_observe_idle_job_status_liveness_and_preserved_ownership(supervised, mo
     from qqtools.plugins.qexp.runtime.resources.idle_job import write_idle_job_ownership
 
     runtime, supervisor, _ = supervised
-    supervisor._publish(state="running", reason="running")
+    supervisor._report(state="running", reason="running")
     crashed = observe_idle_job_status(runtime, agent_verified=False)
     assert crashed["state"] == "blocked"
     assert crashed["reason"] == "agent_unavailable"
@@ -392,7 +391,7 @@ def test_observe_idle_job_status_liveness_and_preserved_ownership(supervised, mo
             "created_at": STAMP,
         },
     )
-    supervisor._publish(state="stopping", reason="training_demand")
+    supervisor._report(state="stopping", reason="training_demand")
     stopping_crashed = observe_idle_job_status(runtime, agent_verified=False)
     assert stopping_crashed["state"] == "stopping"
     assert stopping_crashed["reason"] == "agent_unavailable"
@@ -942,7 +941,7 @@ def test_capability_output_contract_validation_and_non_duplicate_rendering():
 
 
 def test_bounded_host_and_boot_id_reads(tmp_path, monkeypatch):
-    from qqtools.plugins.qexp.agent import idle_job_process
+    from qqtools.plugins.qexp.agent import idle_job_linux
     from qqtools.plugins.qexp.infrastructure import host
 
     oversized_id = tmp_path / "machine-id"
@@ -954,6 +953,6 @@ def test_bounded_host_and_boot_id_reads(tmp_path, monkeypatch):
 
     oversized_boot = tmp_path / "boot_id"
     oversized_boot.write_text("x" * 300, encoding="ascii")
-    monkeypatch.setattr(idle_job_process, "_BOOT_ID_PATH", oversized_boot)
+    monkeypatch.setattr(idle_job_linux, "_BOOT_ID_PATH", oversized_boot)
     with pytest.raises(RuntimeError, match="size limit"):
-        idle_job_process.current_boot_id()
+        idle_job_linux.current_boot_id()

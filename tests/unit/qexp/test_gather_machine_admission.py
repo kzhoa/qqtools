@@ -177,10 +177,9 @@ def test_multi_project_gather_machine_admission_and_non_target_isolation(tmp_pat
     # 1. On g1 (4 GPUs free: [4, 5, 6, 7]):
     # - T (needs 6) is accumulating, so S (needs 2) is blocked by Gather.
     # - CPU lane is unaffected and observes C.
-    # - Idle Job demand on g1 is "busy" (active Gather) with zero synthetic reservations.
+    # - Only the CPU lane supplies a training candidate. Gather creates no reservation.
     obs_g1_gpu: dict = {}
     obs_g1_cpu: dict = {}
-    idle_demand_g1 = "unknown"
     deadline = time.monotonic() + 8.0
     for b in bindings_g1:
         rt_g1.working_set.begin_turn(b, "scheduler")
@@ -198,18 +197,13 @@ def test_multi_project_gather_machine_admission_and_non_target_isolation(tmp_pat
                 )
                 if b_gather_g1.project_id in batch_cpu:
                     obs_g1_cpu = dict(batch_cpu[b_gather_g1.project_id])
-            if idle_demand_g1 == "unknown":
-                idle_demand_g1 = ctrl_g1.advance_idle_job_demand(
-                    tuple(bindings_g1), rev_g1, gpu_capacity=8, cpu_capacity=4, capacity_key="cap-g1"
-                )
-        if obs_g1_gpu and obs_g1_cpu and idle_demand_g1 != "unknown":
+        if obs_g1_gpu and obs_g1_cpu:
             break
         time.sleep(0.02)
 
     assert obs_g1_gpu.get("outcome") == "none"
     assert obs_g1_cpu.get("outcome") == "candidate"
     assert obs_g1_cpu["candidate"]["task_id"] == c_id
-    assert idle_demand_g1 == "busy"
     # Verify no fake GPU reservation was created for Gather or Idle Job on g1.
     assert reservation_snapshot(rt_g1.root).reserved_gpu_ids == frozenset({0, 1, 2, 3})
 

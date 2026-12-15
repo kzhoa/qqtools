@@ -364,3 +364,127 @@ def test_control_transaction_carries_cursor_until_exact_retirement(tmp_path):
 
     assert result["state"] == "quiescent"
     assert locator.read_group_locator(cfg.shared_root, "experiment", "control") is None
+
+
+@pytest.mark.parametrize("size", [20_645, 65_537, 1_048_577])
+def test_membership_uses_publication_proof_for_large_creation_submission(tmp_path, size):
+    from qqtools.plugins.qexp.runtime.group_discovery.advance import initial_discovery_continuation
+    from qqtools.plugins.qexp.runtime.submission_control import publish_submission
+
+    cfg = isolated_group(tmp_path, tail=0)
+    publish_submission(cfg, {"submission": {"operation_id": "batch", "state": "committed", "padding": "x" * size}})
+    with group_writer_lock(cfg, "experiment"):
+        path = group_path(cfg.shared_root, "experiment")
+        record = read_json(path)
+        record["group"]["creation_operation_id"] = "batch"
+        atomic_replace(path, record)
+        generation = locator.publish_group_locator_locked(cfg, "experiment", "membership", "submission_finalize")[
+            "generation"
+        ]
+    candidate = {"group": "experiment", "lane": "membership", "generation": generation}
+    result = _advance_until_terminal(cfg, candidate, initial_discovery_continuation())
+    assert result["state"] == "quiescent"
+    assert locator.read_group_locator(cfg.shared_root, "experiment", "membership") is None
+
+
+def test_membership_rejects_unpublished_creation_even_for_provisional_reader(tmp_path, caplog):
+    from qqtools.plugins.qexp.runtime.group_discovery.advance import initial_discovery_continuation
+    from qqtools.plugins.qexp.runtime.group_namespace import provisional_group_reader
+    from qqtools.plugins.qexp.runtime.paths import submission_path
+
+    cfg = isolated_group(tmp_path, tail=0)
+    with group_writer_lock(cfg, "experiment"):
+        path = group_path(cfg.shared_root, "experiment")
+        record = read_json(path)
+        record["group"]["creation_operation_id"] = "batch"
+        atomic_replace(path, record)
+        generation = locator.publish_group_locator_locked(cfg, "experiment", "membership", "submission_finalize")[
+            "generation"
+        ]
+    candidate = {"group": "experiment", "lane": "membership", "generation": generation}
+    source = submission_path(cfg.shared_root, "batch")
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("{")
+    with provisional_group_reader():
+        result = _advance_until_terminal(cfg, candidate, initial_discovery_continuation())
+    assert result["state"] == "blocked"
+    assert "GroupPublicationUnavailable" in caplog.text
+    assert locator.read_group_locator(cfg.shared_root, "experiment", "membership")["generation"] == generation
+
+
+def test_blocked_membership_cursor_reaches_healthy_group_without_retiring_bad_locator(tmp_path):
+    from qqtools.plugins.qexp.commands.group import create_group
+    from qqtools.plugins.qexp.runtime.group_discovery.advance import initial_discovery_continuation
+    from qqtools.plugins.qexp.runtime.group_discovery.probe import (
+        initial_group_service_probe_state,
+        probe_group_service,
+    )
+    from qqtools.plugins.qexp.runtime.paths import submission_path
+
+    cfg = isolated_group(tmp_path, tail=0)
+    create_group(cfg, "other")
+    root = cfg.shared_root
+    for name in ("experiment", "other"):
+        with group_writer_lock(cfg, name):
+            locator.publish_group_locator_locked(cfg, name, "membership", "submission_finalize")
+    first = probe_group_service(root, initial_group_service_probe_state())
+    broken = first["candidate"]
+    assert broken["lane"] == "membership"
+    with group_writer_lock(cfg, broken["group"]):
+        path = group_path(root, broken["group"])
+        record = read_json(path)
+        record["group"]["creation_operation_id"] = "broken"
+        atomic_replace(path, record)
+        source = submission_path(root, "broken")
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("{")
+    assert _advance_until_terminal(cfg, broken, initial_discovery_continuation())["state"] == "blocked"
+    second = probe_group_service(root, first["probe_state"])["candidate"]
+    assert second["group"] != broken["group"]
+    assert _advance_until_terminal(cfg, second, initial_discovery_continuation())["state"] == "quiescent"
+    assert probe_group_service(root, initial_group_service_probe_state())["candidate"] == broken
+
+
+def test_membership_retirement_distinguishes_lock_contention_from_replacement(tmp_path):
+    from qqtools.plugins.qexp.runtime.group_discovery.discovery import GroupDiscoveryService
+
+    cfg = isolated_group(tmp_path, tail=0)
+    root = cfg.shared_root
+    with group_writer_lock(cfg, "experiment"):
+        observed = locator.publish_group_locator_locked(cfg, "experiment", "membership", "submission_finalize")
+    service = GroupDiscoveryService(root, "experiment", locator_generation=observed["generation"])
+    assert service.advance()["state"] == "waiting"
+    assert service.advance()["state"] == "complete"
+    with group_writer_lock(cfg, "experiment"):
+        result = service.retire_membership()
+        assert (result.state, result.reason) == ("blocked", "group_lock_busy")
+        replacement = locator.publish_group_locator_locked(cfg, "experiment", "membership", "submission_finalize")
+    assert service.retire_membership().state == "stale"
+    assert locator.read_group_locator(root, "experiment", "membership") == replacement
+
+
+def test_busy_membership_publication_yields_after_one_attempt(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.group_discovery import discovery
+    from qqtools.plugins.qexp.runtime.group_discovery.advance import initial_discovery_continuation
+    from qqtools.plugins.qexp.runtime.group_discovery.coverage import PublicationStep
+    from qqtools.plugins.qexp.runtime.paths import submission_path
+    from tests.helpers.qexp_discovery import source_file
+
+    cfg = isolated_group(tmp_path, tail=1)
+    source_file(submission_path(cfg.shared_root, "batch"), operation="batch")
+    discovery.publish_submission_debt(cfg.shared_root, "experiment", "batch")
+    with group_writer_lock(cfg, "experiment"):
+        record = locator.publish_group_locator_locked(cfg, "experiment", "membership", "submission_commit")
+    candidate = {"group": "experiment", "lane": "membership", "generation": record["generation"]}
+    attempts = 0
+
+    def busy(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        return PublicationStep("waiting", 0, "busy")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(GroupCoverage, "publish", busy)
+        result = _advance_until_terminal(cfg, candidate, initial_discovery_continuation())
+    assert attempts == 1 and result["state"] == "blocked"
+    assert _advance_until_terminal(cfg, candidate, result["continuation"])["state"] == "quiescent"

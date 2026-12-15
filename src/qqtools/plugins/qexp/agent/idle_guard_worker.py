@@ -62,6 +62,8 @@ def _send_project_locks(channel: socket.socket, root: Path) -> tuple[os.stat_res
                 lock_stat = os.fstat(descriptor)
                 if not stat.S_ISREG(lock_stat.st_mode):
                     raise ValueError("Idle Job guard lock must be a regular file.")
+                # Report contention within the caller's shared 50 ms decision budget.
+                # Sleeping here also pins earlier Projects' locks in the controller.
                 fcntl.flock(descriptor, flag | fcntl.LOCK_NB)
                 channel.sendmsg([b"fds"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [descriptor]))])
                 opened.append((path, lock_stat))

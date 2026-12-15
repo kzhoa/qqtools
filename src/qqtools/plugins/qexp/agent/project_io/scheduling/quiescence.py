@@ -39,27 +39,37 @@ class SchedulerQuiescenceRounds:
 
     def __init__(self) -> None:
         self._rounds: dict[ValidationIdentity, SchedulerQuiescenceRound] = {}
+        self._completed: dict[ValidationIdentity, BindingTurn] = {}
         self._requests: dict[str, SchedulerQuiescenceRound] = {}
 
     def round_for(self, identity: ValidationIdentity) -> SchedulerQuiescenceRound | None:
         return self._rounds.get(identity)
 
-    def is_quiescent(
-        self, identity: ValidationIdentity | None, working_set: BindingWorkingSet, *, blocking: bool
-    ) -> bool:
+    def is_quiescent(self, identity: ValidationIdentity | None, working_set: BindingWorkingSet) -> bool:
         round_state = self._rounds.get(identity) if identity is not None else None
         return bool(
-            round_state is not None
-            and round_state.is_quiescent
-            and working_set.is_current_turn(round_state.turn, blocking=blocking)
+            round_state is not None and round_state.is_quiescent and working_set.is_current_turn(round_state.turn)
         )
+
+    def record_result(
+        self, identity: ValidationIdentity, scan: SchedulerQuiescenceRound, working_set: BindingWorkingSet
+    ) -> None:
+        if scan.is_quiescent and working_set.is_current_turn(scan.turn):
+            self._completed[identity] = scan.turn
+        else:
+            self._completed.pop(identity, None)
+
+    def forget_idle_demand(self, identity: ValidationIdentity) -> None:
+        self._completed.pop(identity, None)
 
     def candidate_discovered(
         self, identity: ValidationIdentity, binding: ProjectBinding, working_set: BindingWorkingSet
     ) -> None:
+        completed = self._completed.pop(identity, None)
         previous = self._rounds.pop(identity, None)
-        if previous is not None and (
-            working_set.is_current_turn(previous.turn) or working_set.is_turn_observation_pending(previous.turn)
+        if completed is not None or (
+            previous is not None
+            and (working_set.is_current_turn(previous.turn) or working_set.is_turn_observation_pending(previous.turn))
         ):
             working_set.activate(binding, "scheduler_candidate")
 
@@ -70,6 +80,11 @@ class SchedulerQuiescenceRounds:
         unresolved_ids: set[str],
         working_set: BindingWorkingSet,
     ) -> None:
+        self._completed = {
+            identity: turn
+            for identity, turn in self._completed.items()
+            if identity in validated and working_set.covers_idle_demand(turn)
+        }
         self._rounds = {
             identity: scan
             for identity, scan in self._rounds.items()

@@ -134,15 +134,6 @@ def _policy(paths: dict[str, Path]) -> CpuLanePolicy:
     return CpuLanePolicy(value["capacity"], value["revision"])
 
 
-def read_cpu_lane_policy_locked(runtime_root: Path | Any) -> CpuLanePolicy:
-    """Read policy while the caller holds cpu-lane.lock; perform no writes.
-
-    A deadline-bound caller may release its lock before this read completes,
-    provided it discards the late result.
-    """
-    return _policy(local_paths(_runtime_root(runtime_root)))
-
-
 def get_cpu_lane_policy(runtime_root: Path | Any, *, blocking: bool = True) -> CpuLanePolicy:
     """Return the current machine-global CPU-only lane policy."""
     paths = local_paths(_runtime_root(runtime_root))
@@ -163,6 +154,12 @@ def _snapshot_locked(
     # Time can advance during the policy and active-directory reads.
     records.extend(value["reservation"] for value in retained if not _is_expired(value))
     return policy, tuple(records)
+
+
+def cpu_occupied_locked(runtime_root: Path) -> bool:
+    """Read usage under the caller's CPU lock without reconciling expired offers."""
+    _, records = _snapshot_locked(local_paths(runtime_root), reconcile_expired=False)
+    return bool(records)
 
 
 def set_cpu_lane_capacity(runtime_root: Path | Any, *, capacity: int) -> CpuLanePolicy:

@@ -56,7 +56,7 @@ def _render_up(result: Mapping[str, Any], _presentation: Mapping[str, object]) -
         reason = _sanitize(row["reason"]).replace("_", " ")
         lines.append(
             style_warning(
-                f"Other Project {path}: {reason}. The Idle Job waits until demand from every enabled Project is known.",
+                f"Other Project {path}: {reason}. Idle Job follows local training dispatch.",
                 color=color,
             )
         )

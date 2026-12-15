@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -56,6 +57,21 @@ class _GroupServiceRequestPreparer(Protocol):
     ) -> ProjectIORequest: ...
 
 
+_MAX_RETRIES = 64
+_RetryKey = tuple[Hashable, str, str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class _Retry:
+    due: float
+    delay: float
+    continuation: Mapping[str, Any] | None
+
+
+def _retry_key(identity: Hashable, candidate: Mapping[str, Any]) -> _RetryKey:
+    return identity, candidate["lane"], candidate["group"], candidate["generation"]
+
+
 @dataclass(slots=True)
 class GroupServiceRound:
     """State retained while advancing one captured Group-service turn."""
@@ -66,11 +82,24 @@ class GroupServiceRound:
     candidate: Mapping[str, Any] | None = None
     continuation: Mapping[str, Any] | None = None
     retry_at: float = 0.0
+    # A scan that passed a locator cannot certify absence, even after a new turn.
+    rescan_at: float | None = None
+
+    def skip_until_rescan(self, due: float) -> None:
+        self.rescan_at = due if self.rescan_at is None else min(self.rescan_at, due)
+        self.candidate = None
+        self.continuation = None
+        self.retry_at = 0.0
 
     def apply_probe(self, evidence: Mapping[str, Any]) -> GroupServiceTransition:
         """Apply validated probe evidence and return its acknowledgement intent."""
         self.probe_state = _json_copy(evidence["probe_state"])
         self.is_quiescent = evidence["state"] == "quiescent"
+        if self.is_quiescent and self.rescan_at is not None:
+            self.is_quiescent = False
+            self.probe_state = initial_group_service_probe_state()
+            self.retry_at, self.rescan_at = self.rescan_at, None
+            return GroupServiceTransition()
         candidate = _json_copy(evidence["candidate"])
         self.candidate = candidate
         self.continuation = None if candidate is None else initial_group_service_continuation(candidate)
@@ -115,6 +144,7 @@ class GroupServiceCoordinator:
 
     def __init__(self, monotonic: Callable[[], float]) -> None:
         self._monotonic = monotonic
+        self._retries: OrderedDict[_RetryKey, _Retry] = OrderedDict()
         self._rounds: dict[Hashable, GroupServiceRound] = {}
         self._requests: dict[str, GroupServiceRound] = {}
         self._current_identities: set[Hashable] | None = None
@@ -134,6 +164,9 @@ class GroupServiceCoordinator:
     ) -> None:
         """Prune Group rounds and request associations against current execution state."""
         self._current_identities = set(current)
+        for key in list(self._retries):
+            if key[0] not in current:
+                del self._retries[key]
         self._rounds = {
             identity: round_state
             for identity, round_state in self._rounds.items()
@@ -156,6 +189,30 @@ class GroupServiceCoordinator:
         """Return the round associated with one unresolved request, if retained."""
         return self._requests.get(request_id)
 
+    def _defer_locator(self, identity: Hashable, current: GroupServiceRound) -> None:
+        # Only a real locator cursor can safely skip to a subsequent candidate.
+        if current.candidate is None or current.probe_state["mode"] != "locator":
+            return
+        key = _retry_key(identity, current.candidate)
+        previous = self._retries.pop(key, None)
+        delay = 1.0 if previous is None else min(60.0, previous.delay * 2)
+        due = self._monotonic() + delay
+        if len(self._retries) >= _MAX_RETRIES:
+            self._retries.popitem(last=False)
+        self._retries[key] = _Retry(due, delay, current.continuation)
+        current.skip_until_rescan(due)
+
+    def _resume_locator(self, identity: Hashable, current: GroupServiceRound) -> None:
+        if current.candidate is None:
+            return
+        retry = self._retries.get(_retry_key(identity, current.candidate))
+        if retry is None:
+            return
+        if retry.due > self._monotonic():
+            current.skip_until_rescan(retry.due)
+        else:
+            current.continuation = retry.continuation
+
     def apply_failure(
         self,
         identity: Hashable,
@@ -170,6 +227,7 @@ class GroupServiceCoordinator:
         if round_state is None or self._rounds.get(identity) is not round_state:
             return False
         if operation_kind == "group_service_advance":
+            self._defer_locator(identity, round_state)
             self._restart(round_state, binding, working_set)
         return True
 
@@ -187,11 +245,16 @@ class GroupServiceCoordinator:
         round_state = self._requests.pop(request_id, None)
         if round_state is None or self._rounds.get(identity) is not round_state:
             return False
-        transition = (
-            round_state.apply_probe(evidence)
-            if operation_kind == "group_service_probe"
-            else round_state.apply_advance(evidence, monotonic_time=self._monotonic())
-        )
+        if operation_kind == "group_service_probe":
+            transition = round_state.apply_probe(evidence)
+            self._resume_locator(identity, round_state)
+        else:
+            candidate = round_state.candidate
+            transition = round_state.apply_advance(evidence, monotonic_time=self._monotonic())
+            if evidence["state"] == "blocked":
+                self._defer_locator(identity, round_state)
+            elif candidate is not None:
+                self._retries.pop(_retry_key(identity, candidate), None)
         if transition.acknowledge_quiescent and working_set.is_current_turn(round_state.turn):
             working_set.acknowledge(round_state.turn, quiescent=True)
         if transition.restart_turn:
@@ -273,7 +336,10 @@ class GroupServiceCoordinator:
         if working_set.is_current_turn(round_state.turn):
             working_set.acknowledge(round_state.turn, quiescent=False)
         turn = working_set.begin_turn(binding, "group")
-        round_state.restart(turn, initial_group_service_probe_state())
+        # Preserve the position across multi-slice advances and skipped locators.
+        # Only a fresh census may acknowledge the whole lane.
+        resume = round_state.rescan_at is not None or round_state.candidate is not None
+        round_state.restart(turn, round_state.probe_state if resume else initial_group_service_probe_state())
 
 
 __all__ = [

@@ -126,7 +126,7 @@ During steady state, an immutable registry tuple is reused while the file witnes
 and revision are unchanged. Working-set reconciliation then returns without
 walking registered bindings. Resident loops enumerate resident bindings only.
 The scheduler cold-polls at most four enabled dormant bindings per cycle using a
-fair rotating roster. At that budget, the lost-notification revisit envelope is
+fair rotating roster. In daemon mode, checkpoint observations become due every five seconds. On-demand agents keep the 60-second reconciliation schedule so a checkpoint poll does not interrupt idle exit. Once due, the revisit envelope is
 `ceil(dormant_enabled_bindings / 4)` scheduler cycles plus filesystem latency.
 An unchanged dormant binding is also reconciled after 60 seconds when selected,
 which covers compatible older writers and lost activation.

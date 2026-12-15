@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Any, Mapping
@@ -179,27 +180,40 @@ def advance_group_service(
             locator_generation=generation,
             continuation=state,
         )
-        result = {"state": "waiting"}
-        deadline = time.monotonic() + _DISCOVERY_SLICE_SECONDS
-        for _ in range(_DISCOVERY_ADVANCES_PER_SLICE):
-            result = service.advance()
-            if result.get("state") in {"complete", "error", "ambiguous", "closed"} or time.monotonic() >= deadline:
-                break
-        acknowledged = result.get("state") == "complete" and service.acknowledge_if_quiescent()
-        outcome = (
-            "quiescent"
-            if acknowledged
-            else "blocked"
-            if result.get("state")
-            in {
-                "error",
-                "ambiguous",
+        try:
+            outcome = "progress"
+            deadline = time.monotonic() + _DISCOVERY_SLICE_SECONDS
+            for _ in range(_DISCOVERY_ADVANCES_PER_SLICE):
+                result = service.advance()
+                if result["state"] == "complete":
+                    retirement = service.retire_membership()
+                    outcome = retirement.state
+                    if outcome == "blocked":
+                        logging.getLogger(__name__).warning(
+                            "Membership retirement blocked for %s generation %s: %s",
+                            group,
+                            generation,
+                            retirement.reason,
+                        )
+                    break
+                if result["state"] in {"blocked", "error", "ambiguous", "closed"}:
+                    outcome = "blocked"
+                    logging.getLogger(__name__).warning(
+                        "Membership discovery blocked for %s generation %s: %.2048s",
+                        group,
+                        generation,
+                        result.get("reason"),
+                    )
+                    break
+                if time.monotonic() >= deadline:
+                    break
+            return {
+                "state": outcome,
+                "continuation": None if outcome == "stale" else service.continuation,
+                "probe": None,
             }
-            else "progress"
-        )
-        state = service.continuation
-        _close_discovery_owner(service)
-        return {"state": outcome, "continuation": state, "probe": None}
+        finally:
+            _close_discovery_owner(service)
 
     if lane == "control":
         cursor = _control_cursor(continuation)

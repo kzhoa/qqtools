@@ -530,3 +530,54 @@ def test_superseded_advance_failure_preserves_the_replacement_round():
         working_set,
     )
     assert coordinator.is_quiescent(identity, working_set)
+
+
+def test_blocked_locator_yields_to_next_group_and_requires_fresh_census():
+    now = [10.0]
+    coordinator = GroupServiceCoordinator(monotonic=lambda: now[0])
+    working_set = _WorkingSet([_turn(wake_generation=i) for i in range(1, 8)])
+    preparer = _Preparer()
+    binding = _binding()
+    first = {"group": "first", "lane": "membership", "generation": 1}
+    second = {**first, "group": "second"}
+    cursor = {"mode": "locator", "revision": "a" * 64, "lane_index": 2, "shard": 7, "offset": 8}
+    continuation = {**initial_discovery_continuation(), "debt_offset": 31}
+
+    def step(kind, evidence):
+        offer = coordinator.next_offer("id", binding, working_set)
+        assert offer is not None and offer.operation_kind == kind
+        request = coordinator.prepare_request(offer, binding, 1, preparer, working_set)
+        assert coordinator.apply_result("id", request.request_id, binding, kind, evidence, working_set)
+        return preparer.calls[-1][1]
+
+    def probe(candidate):
+        return step(
+            "group_service_probe",
+            {
+                "state": "active" if candidate else "quiescent",
+                "candidate": candidate,
+                "probe_state": cursor,
+            },
+        )
+
+    def advance(state):
+        return step("group_service_advance", {"state": state, "continuation": continuation, "probe": None})
+
+    probe(first)
+    advance("blocked")
+    assert probe(second)["probe_state"] == cursor
+    assert advance("quiescent")["candidate"] == second
+    probe(None)
+    assert not coordinator.is_quiescent("id", working_set)
+    assert coordinator.next_offer("id", binding, working_set) is None
+    now[0] = 11.0
+    assert probe(first)["probe_state"] == initial_group_service_probe_state()
+    assert advance("blocked")["continuation"] == continuation
+    probe(None)
+    now[0] = 12.9
+    assert coordinator.next_offer("id", binding, working_set) is None
+    now[0] = 13.0
+    probe({**first, "generation": 2})
+    assert advance("quiescent")["continuation"] == initial_discovery_continuation()
+    assert probe(None)["probe_state"] == initial_group_service_probe_state()
+    assert coordinator.is_quiescent("id", working_set)

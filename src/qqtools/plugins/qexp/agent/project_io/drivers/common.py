@@ -166,8 +166,6 @@ SERVICE_CLASS_BY_OPERATION_KIND = {
     "scheduler_reservation_reconcile": "primary",
     "scheduler_due_offer": "background",  # QQTOOLS-COMPAT-0037
     "scheduler_quiescence_probe": "primary",
-    "idle_job_probe": "primary",
-    "idle_decision_guard": "background",
     "scheduler_ready_index_build": "background",
     "maintenance_descriptor_advance": "background",
     "maintenance_flush_event": "background",
@@ -197,9 +195,6 @@ class DriverServices:
     mark_ready_index_needed_hook: Callable[[ValidationIdentity], None] | None = None
     on_activation_replay_advanced_hook: Callable[[ValidationIdentity, str, bool], None] | None = None
     scheduler_is_quiescent_hook: Callable[[ProjectBinding, int], bool] | None = None
-    advance_pending_idle_probes_hook: (
-        Callable[[tuple[ProjectIORequest, ...], set[ValidationIdentity]], tuple[ProjectIORequest, ...]] | None
-    ) = None
     service_retry_is_due_hook: Callable[[ServiceKey], bool] | None = None
 
     @property

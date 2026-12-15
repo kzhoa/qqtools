@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import time
+from collections.abc import Mapping
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,8 +16,9 @@ from ....layout import load_root_config
 from ....runtime.admission_factories import PeersMissingCapabilityError, authorize_admin_recovery_context
 from ....runtime.paths import machine_project_paths
 from ....runtime.store import atomic_replace, authorized_migration_json_io
+from ....runtime.upgrade.contracts import PHASES
+from ....runtime.upgrade.framework import UPGRADE_STATES
 from ...context import MachineRuntime
-from ...idle_job_diagnostics import upgrade_blocker_detail
 from ..fence import (
     BindingAuthorityChanged,
     ExecutorEpochFenced,
@@ -28,6 +31,46 @@ from ..protocol import ProjectIORequest
 
 _UPGRADE_WINDOW_SECONDS = 2.0
 _UPGRADE_WINDOW_MAX_CALLS = 8
+
+
+def _safe_token(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value not in {".", ".."}
+        and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", value) is not None
+    )
+
+
+def _select_migration(status: Mapping[str, Any]) -> dict[str, Any] | None:
+    migrations = status.get("migrations")
+    if not isinstance(migrations, list):
+        return None
+    active = None
+    for item in migrations:
+        if not isinstance(item, dict) or not all(_safe_token(item.get(key)) for key in ("name", "phase", "state")):
+            continue
+        if item["phase"] not in PHASES or item["state"] not in UPGRADE_STATES:
+            continue
+        if item["state"] == "repair_required":
+            return item
+        if active is None and item["state"] not in {"completed", "idle"}:
+            active = item
+    return active
+
+
+def upgrade_blocker_detail(status: Mapping[str, Any]) -> dict[str, Any]:
+    migration = _select_migration(status)
+    if migration is None or not _safe_token(migration.get("blocker")):
+        return {}
+    result = {key: migration[key] for key in ("name", "phase", "state", "blocker")}
+    detail = migration.get("detail")
+    if isinstance(detail, Mapping):
+        names = detail.get("blocking_machines", detail.get("machines"))
+        if isinstance(names, list):
+            result["machines"] = [name for name in names[:3] if _safe_token(name)]
+        elif _safe_token(machine := detail.get("machine", detail.get("machine_name"))):
+            result["machines"] = [machine]
+    return result
 
 
 def _active_upgrade_migration(status: dict[str, Any]) -> dict[str, Any] | None:

@@ -12,12 +12,13 @@ import os
 import stat
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from ..directory_capture import read_directory_entry
-from ..group_namespace import is_group_authority_isolated, read_group
+from ..group_namespace import group_visibility, is_group_authority_isolated
 from ..locks import group_writer_lock
 from ..paths import submission_path
 from ..project_activation import project_activation_transaction
@@ -169,6 +170,12 @@ def publish_group_locator_for_transition(
         return locator.publish_group_locator_locked(cfg, group, lane, reason)
 
 
+@dataclass(frozen=True, slots=True)
+class MembershipRetirement:
+    state: Literal["quiescent", "blocked", "stale"]
+    reason: str | None = None
+
+
 class GroupDiscoveryService:
     """Advance one Group's source qualification and membership coverage."""
 
@@ -260,59 +267,61 @@ class GroupDiscoveryService:
             self._phase = "locator_debt"
 
     def acknowledge_if_quiescent(self) -> bool:
-        """Acknowledge this membership locator only after shared proof is complete."""
+        return self.retire_membership().state == "quiescent"
 
+    def retire_membership(self) -> MembershipRetirement:
+        """Only a successful generation-fenced unlink proves retirement."""
         from . import activation, locator
 
         cfg = SimpleNamespace(shared_root=self._root)
-        with group_writer_lock(cfg, self._group, blocking=False) as acquired:
-            if not acquired or not activation.is_group_service_active(self._root):
-                return False
+        reason = None
 
-            def retirement_ready() -> bool:
-                if (
-                    not self._initialized
-                    or self._active is not None
-                    or self._source is not None
-                    or self._pending_candidates
-                    or self._phase != "ready"
-                    or self._diagnostic_state in {"error", "ambiguous"}
+        def retirement_ready() -> bool:
+            nonlocal reason
+            reason = self._retirement_blocker()
+            return reason is None
+
+        try:
+            with group_writer_lock(cfg, self._group, blocking=False) as acquired:
+                if not acquired:
+                    return MembershipRetirement("blocked", "group_lock_busy")
+                if not activation.is_group_service_active(self._root):
+                    return MembershipRetirement("stale", "service_inactive")
+                if locator.acknowledge_group_locator_locked(
+                    cfg, self._group, "membership", self._locator_generation, retirement_ready=retirement_ready
                 ):
-                    return False
-                status = self._coverage_status()
-                if not bool(_status_field(status, "is_complete", False)) or _status_field(status, "reason") is not None:
-                    return False
-                debt_directory = _debt_directory(self._root, self._group)
-                try:
-                    name, _offset = read_directory_entry(debt_directory, 0)
-                except FileNotFoundError:
-                    name = None
-                if name is not None:
-                    return False
-                group = read_group(self._root, self._group)
-                pending = group.get("group", {}).get("pending_submission_commit")
-                if pending:
-                    return False
-                creation_owner = group.get("group", {}).get("creation_operation_id")
-                if creation_owner:
-                    operation = read_json_limited(
-                        submission_path(self._root, creation_owner), max_bytes=_MAX_RECORD_BYTES
-                    )
-                    submission = operation.get("submission")
-                    if not isinstance(submission, dict) or submission.get("state") not in {"committed", "aborted"}:
-                        return False
-                return True
+                    return MembershipRetirement("quiescent")
+                if reason is not None:
+                    return MembershipRetirement("blocked", reason)
+                return MembershipRetirement("stale", "locator_changed")
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            return MembershipRetirement("blocked", f"{type(exc).__name__}: {exc}"[:2048])
 
-            try:
-                return locator.acknowledge_group_locator_locked(
-                    cfg,
-                    self._group,
-                    "membership",
-                    self._locator_generation,
-                    retirement_ready=retirement_ready,
-                )
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-                return False
+    def _retirement_blocker(self) -> str | None:
+        if (
+            not self._initialized
+            or self._active is not None
+            or self._source is not None
+            or self._pending_candidates
+            or self._phase != "ready"
+            or self._diagnostic_state in {"error", "ambiguous"}
+        ):
+            return self._diagnostic_reason or "discovery_not_ready"
+        status = self._coverage_status()
+        if not _status_field(status, "is_complete", False) or _status_field(status, "reason") is not None:
+            return "coverage_incomplete"
+        try:
+            name, _offset = read_directory_entry(_debt_directory(self._root, self._group), 0)
+        except FileNotFoundError:
+            name = None
+        if name is not None:
+            return "membership_debt"
+        # Require the published projection even inside a provisional reader.
+        # It already verifies the creating Submission, including large receipts.
+        group = group_visibility(self._root, self._group)
+        if group["group"].get("pending_submission_commit") is not None:
+            return "pending_submission_commit"
+        return None
 
     def request_close(self) -> None:
         """Request cooperative cleanup; the next advances perform all I/O."""
@@ -668,7 +677,7 @@ class GroupDiscoveryService:
             step = self._coverage.publish(self._confirmed, max_members=_COVERAGE_PUBLISH_MEMBERS)
         except Exception as exc:
             if type(exc).__name__ == "_PendingPublication":
-                return self._remember_status("waiting", "pending_group_finalization")
+                return self._remember_status("blocked", "pending_group_finalization")
             return self._record_error(f"coverage publication failed: {type(exc).__name__}: {exc}")
         state = _status_field(step, "state")
         reason = _status_field(step, "reason")
@@ -679,7 +688,7 @@ class GroupDiscoveryService:
             self._phase = "close_source"
             return self._remember_status("waiting", "publication_complete")
         if state == "waiting":
-            return self._remember_status("waiting", reason or "coverage_waiting")
+            return self._remember_status("blocked", reason or "coverage_waiting")
         return self._remember_status("progressed", reason)
 
     def _coverage_status(self) -> object:

@@ -4,23 +4,28 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 
 import pytest
 
+from qqtools.plugins.qexp.agent import idle_job_authorization, idle_job_effects, idle_job_process, idle_job_reporting
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.idle_job import IdleJobSupervisor, idle_job_status
 from qqtools.plugins.qexp.agent.idle_job_config import set_idle_job_config
-from qqtools.plugins.qexp.agent.idle_job_process import idle_job_processes_exited
+from qqtools.plugins.qexp.agent.idle_job_observation import DemandObservation
+from qqtools.plugins.qexp.agent.idle_job_process import idle_job_processes_exited, observe_idle_job_process
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.gpu_policy import GpuDiscovery, GpuReservationPolicy, set_gpu_policy
 from qqtools.plugins.qexp.runtime.resources.cpu_lane import reserve_cpu, set_cpu_lane_capacity
 from qqtools.plugins.qexp.runtime.resources.idle_job import (
     IdleJobAdmissionBlocked,
+    idle_job_guard,
     idle_job_instance_path,
     read_idle_job_ownership,
 )
 from qqtools.plugins.qexp.runtime.resources.reservations import reservation_snapshot, reserve
+from tests.helpers.qexp.idle_supervision import supervised_tick
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
@@ -44,7 +49,7 @@ def _runtime(tmp_path, **changes):
 def _until(supervisor, predicate, *, demand="idle", policy=POLICY, seconds=10):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        status = supervisor.tick(demand=demand, gpu_policy=policy)
+        status = supervised_tick(supervisor, policy, demand=demand)
         if predicate(status):
             return status
         time.sleep(0.03)
@@ -66,8 +71,29 @@ def test_empty_machine_launch_disable_and_no_experiment_reservations(tmp_path):
         assert supervisor.shutdown()
 
 
-@pytest.mark.parametrize("lane", ["gpu", "different_gpu", "cpu"])
-def test_eligible_admission_waits_for_process_cleanup(tmp_path, lane):
+def test_disable_takes_precedence_over_simultaneous_unknown_demand(tmp_path):
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    runtime = _runtime(tmp_path)
+    supervisor = IdleJobSupervisor(runtime)
+    try:
+        _until(supervisor, lambda status: status["state"] == "running")
+        owner = read_idle_job_ownership(runtime.root)
+        directory = idle_job_instance_path(runtime.root, owner["instance_id"])
+        set_idle_job_config(runtime, enabled=False)
+        status = supervisor.tick(DemandObservation("unknown", "observation_failed"))
+        assert status["reason"] == "disabled"
+        assert read_json(directory / "stop.json")["reason"] == "disabled"
+        _until(supervisor, lambda value: value["state"] == "disabled")
+        assert idle_job_status(runtime)["interval_detail"]["last_stop"]["check"] == "disabled"
+    finally:
+        assert supervisor.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("lane", "late_exit"), [("gpu", False), ("different_gpu", False), ("cpu", False), ("cpu", True)]
+)
+def test_eligible_admission_waits_for_process_cleanup(tmp_path, lane, late_exit, monkeypatch):
     runtime = _runtime(tmp_path)
     set_cpu_lane_capacity(runtime.root, capacity=1)
     supervisor = IdleJobSupervisor(runtime)
@@ -82,9 +108,16 @@ def test_eligible_admission_waits_for_process_cleanup(tmp_path, lane):
         with pytest.raises(IdleJobAdmissionBlocked):
             admit()
         assert not reservation_snapshot(runtime.root).reservations
+        if late_exit:
+            # Keep real group disappearance and the durable stop, delay only the receipt.
+            monkeypatch.setattr(idle_job_process, "read_exit_record", lambda directory: None)
         _until(supervisor, lambda value: read_idle_job_ownership(runtime.root) is None, demand="busy")
         # The training participant issued this stop before the supervisor saw busy demand.
-        assert idle_job_status(runtime)["interval_detail"]["last_stop"] is None
+        stopped = idle_job_status(runtime)
+        assert stopped["interval_detail"]["last_stop"] is None
+        assert stopped["last_exit_reason"] == "training_demand"
+        assert stopped["next_retry_at"] is None
+        assert stopped["failure_count"] == 0
         assert admit()["reservation"]["task_id"] == "training"
     finally:
         assert supervisor.shutdown()
@@ -95,7 +128,7 @@ def test_eligible_admission_waits_for_process_cleanup(tmp_path, lane):
     [(False, False), (True, False), (True, True)],
     ids=["stable_config", "concurrent_config_edit", "concurrent_config_edit_and_exit"],
 )
-def test_training_stop_invalidates_interval_even_when_census_returns_idle(
+def test_training_stop_invalidates_interval_even_when_dispatch_is_quiet(
     tmp_path, monkeypatch, config_changes, cleanup_between_reads
 ):
     from qqtools.plugins.qexp.agent import idle_job
@@ -105,7 +138,7 @@ def test_training_stop_invalidates_interval_even_when_census_returns_idle(
     clock = [0]
     supervisor = IdleJobSupervisor(runtime, monotonic=lambda: clock[0])
     try:
-        assert supervisor.tick(gpu_policy=POLICY)["reason"] == "idle_delay"
+        assert supervised_tick(supervisor, POLICY)["reason"] == "idle_delay"
         clock[0] = 60
 
         def _started(value):
@@ -123,13 +156,16 @@ def test_training_stop_invalidates_interval_even_when_census_returns_idle(
             reserve(runtime.root, "training", [0])
         with monkeypatch.context() as patch:
             # Keep the first ownership observation in stopping until the chosen interleaving.
-            patch.setattr(idle_job, "idle_job_processes_exited", lambda directory: False)
+            def still_stopping(directory, *, owner):
+                return replace(observe_idle_job_process(directory, owner=owner), presence="present")
+
+            patch.setattr(idle_job, "observe_idle_job_process", still_stopping)
             clock[0] = 75
             with monkeypatch.context() as config_patch:
                 if config_changes:
-                    resolve_gpus = supervisor._resolve_gpus
+                    admit = supervisor._admit_idle
 
-                    def resolve_after_edit(config, policy):
+                    def admit_after_edit(*args, **kwargs):
                         set_idle_job_config(runtime, idle_delay_seconds=61)
                         if cleanup_between_reads:
                             owner = read_idle_job_ownership(runtime.root)
@@ -138,11 +174,12 @@ def test_training_stop_invalidates_interval_even_when_census_returns_idle(
                             while not idle_job_processes_exited(directory):
                                 assert time.monotonic() < deadline
                                 time.sleep(0.01)
-                            patch.setattr(idle_job, "idle_job_processes_exited", idle_job_processes_exited)
-                        return resolve_gpus(config, policy)
+                            patch.setattr(idle_job, "observe_idle_job_process", observe_idle_job_process)
+                        return admit(*args, **kwargs)
 
-                    config_patch.setattr(supervisor, "_resolve_gpus", resolve_after_edit)
-                status = supervisor.tick("idle", gpu_policy=POLICY)
+                    config_patch.setattr(supervisor, "_admit_idle", admit_after_edit)
+                # The controlled cleanup barrier may outlast a production decision.
+                status = supervised_tick(supervisor, POLICY, budget=6)
             assert status["reason"] == ("config_changed" if config_changes else "stopping")
             detail = idle_job_status(runtime)["interval_detail"]
             assert detail["idle_elapsed_seconds"] == 0
@@ -150,7 +187,7 @@ def test_training_stop_invalidates_interval_even_when_census_returns_idle(
             assert detail["last_reset"]["elapsed_seconds"] == 75
             assert detail["last_stop"] is None
             clock[0] += 15
-            status = supervisor.tick("idle", gpu_policy=POLICY)
+            status = supervised_tick(supervisor, POLICY)
             if cleanup_between_reads:
                 assert status["reason"] == "idle_delay"
             else:
@@ -182,7 +219,7 @@ def test_no_launch_without_proven_idle(tmp_path, demand):
     supervisor = IdleJobSupervisor(runtime)
     try:
         for _ in range(3):
-            status = supervisor.tick(demand=demand, gpu_policy=POLICY)
+            status = supervised_tick(supervisor, POLICY, demand=demand)
             assert status["state"] != "running"
             assert read_idle_job_ownership(runtime.root) is None
     finally:
@@ -198,7 +235,7 @@ def test_concurrent_launch_and_admission_share_exclusion(tmp_path, lane):
 
     def idle_launch():
         gate.wait(timeout=5)
-        return supervisor.tick(demand="idle", gpu_policy=POLICY)
+        return supervised_tick(supervisor, POLICY)
 
     def training_admission():
         gate.wait(timeout=5)
@@ -218,7 +255,7 @@ def test_concurrent_launch_and_admission_share_exclusion(tmp_path, lane):
         if admitted is not None:
             assert read_idle_job_ownership(runtime.root) is None
             for _ in range(3):
-                supervisor.tick(demand="idle", gpu_policy=POLICY)
+                supervised_tick(supervisor, POLICY)
                 assert read_idle_job_ownership(runtime.root) is None
         else:
             assert not reservation_snapshot(runtime.root).reservations
@@ -236,9 +273,122 @@ def test_command_exit_uses_backoff_and_training_supersedes_retry(tmp_path):
         assert status["last_exit_reason"] is not None
         assert status["failure_count"] >= 1
         for _ in range(3):
-            status = supervisor.tick(demand="busy", gpu_policy=POLICY)
+            status = supervisor.tick(DemandObservation("busy"), gpu_policy=POLICY)
             assert status["state"] == "waiting"
             assert read_idle_job_ownership(runtime.root) is None
+    finally:
+        assert supervisor.shutdown()
+
+
+@pytest.mark.parametrize("demand", ["busy", "unknown"])
+@pytest.mark.parametrize("deferred", [False, True], ids=["immediate", "contended"])
+def test_first_command_failure_preserves_same_key_backoff(tmp_path, demand, deferred):
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    runtime = _runtime(tmp_path)
+    trigger = tmp_path / "fail"
+    script = tmp_path / "fail_on_trigger.py"
+    script.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "while not Path(sys.argv[1]).exists():\n"
+        "    time.sleep(0.01)\n"
+        "raise SystemExit(7)\n"
+    )
+    set_idle_job_config(runtime, command=f'{sys.executable} "{script}" "{trigger}"')
+    wall = [100.0]
+    supervisor = IdleJobSupervisor(runtime, wall_clock=lambda: wall[0])
+    restarted = None
+    state_path = runtime.root / "idle-job" / "state.json"
+    try:
+        _until(supervisor, lambda status: status["state"] == "running")
+        owner = read_idle_job_ownership(runtime.root)
+        directory = idle_job_instance_path(runtime.root, owner["instance_id"])
+        initial = read_json(state_path)["idle_job_state"]
+        key = initial["observation_key"]
+        assert key is not None and initial["retry_at"] is None and initial["failure_count"] == 0
+
+        trigger.touch()
+        deadline = time.monotonic() + 5
+        while not idle_job_processes_exited(directory):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+        if deferred:
+            with idle_job_guard(runtime.root, blocking=False) as acquired:
+                assert acquired
+                status = supervised_tick(supervisor, POLICY, demand=demand)
+                assert status["reason"] == "ownership_reconciliation_failed"
+                assert supervisor._state.interval.since is None
+                assert read_idle_job_ownership(runtime.root) == owner
+                assert read_json(state_path)["idle_job_state"] == initial
+            status = _until(supervisor, lambda value: value["state"] == "backoff")
+        else:
+            status = _until(supervisor, lambda _: read_idle_job_ownership(runtime.root) is None, demand=demand)
+            assert status["reason"] == ("busy" if demand == "busy" else "unknown_demand")
+            assert supervisor._state.interval.since is None
+
+        assert status["next_retry_at"] == 101 and status["failure_count"] == 1
+        persisted = read_json(state_path)["idle_job_state"]
+        assert persisted["observation_key"] == key
+        assert persisted["retry_at"] == 101 and persisted["failure_count"] == 1
+        assert persisted["last_exit"]["instance_id"] == owner["instance_id"]
+        assert persisted["last_exit"]["returncode"] == 7
+
+        assert supervised_tick(supervisor, POLICY)["state"] == "backoff"
+        restarted = IdleJobSupervisor(runtime, wall_clock=lambda: wall[0])
+        assert supervised_tick(restarted, POLICY)["state"] == "backoff"
+        assert read_idle_job_ownership(runtime.root) is None
+        assert list(directory.parent.iterdir()) == [directory]
+
+        wall[0] = 101
+        assert supervised_tick(restarted, POLICY)["reason"] == "preparing"
+        assert read_idle_job_ownership(runtime.root)["instance_id"] != owner["instance_id"]
+    finally:
+        if restarted is not None:
+            assert restarted.shutdown()
+        assert supervisor.shutdown()
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_terminal_receipt_write_failure_retains_owner_until_retry(tmp_path, monkeypatch, replaced):
+    from qqtools.plugins.qexp.agent import idle_job
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    runtime = _runtime(tmp_path)
+    set_idle_job_config(runtime, command=f'{sys.executable} -c "raise SystemExit(7)"')
+    supervisor = IdleJobSupervisor(runtime, wall_clock=lambda: 100)
+    state_path = runtime.root / "idle-job" / "state.json"
+    write = idle_job.atomic_replace
+    failed = []
+
+    def fail_receipt(path, value, **kwargs):
+        if path == state_path and value["idle_job_state"]["last_exit"] is not None:
+            failed.append(value["idle_job_state"])
+            if replaced:
+                write(path, value, **kwargs)
+            raise OSError("terminal receipt write interrupted")
+        return write(path, value, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(idle_job, "atomic_replace", fail_receipt)
+            status = _until(supervisor, lambda _: bool(failed))
+        (receipt,) = failed
+        assert status["reason"] == "cleanup_uncertain"
+        assert status["next_retry_at"] == 101 and status["failure_count"] == 1
+        assert read_idle_job_ownership(runtime.root)["instance_id"] == receipt["last_exit"]["instance_id"]
+        persisted = read_json(state_path)["idle_job_state"]
+        assert persisted["last_exit"] == (receipt["last_exit"] if replaced else None)
+
+        status = _until(supervisor, lambda _: read_idle_job_ownership(runtime.root) is None, demand="busy")
+        assert status["next_retry_at"] == 101 and status["failure_count"] == 1
+        assert read_json(state_path)["idle_job_state"] == receipt
+        restarted = IdleJobSupervisor(runtime, wall_clock=lambda: 100)
+        try:
+            assert supervised_tick(restarted, POLICY)["state"] == "backoff"
+        finally:
+            assert restarted.shutdown()
     finally:
         assert supervisor.shutdown()
 
@@ -248,11 +398,11 @@ def test_unknown_evidence_requires_a_fresh_idle_interval(tmp_path):
     set_idle_job_config(runtime, idle_delay_seconds=0.3)
     supervisor = IdleJobSupervisor(runtime)
     try:
-        supervisor.tick(demand="idle", gpu_policy=POLICY)
+        supervised_tick(supervisor, POLICY)
         time.sleep(0.2)
-        supervisor.tick(demand="unknown", gpu_policy=POLICY)
+        supervisor.tick(DemandObservation("unknown"), gpu_policy=POLICY)
         time.sleep(0.15)
-        status = supervisor.tick(demand="idle", gpu_policy=POLICY)
+        status = supervised_tick(supervisor, POLICY)
         assert status["state"] == "waiting"
         assert read_idle_job_ownership(runtime.root) is None
         _until(supervisor, lambda value: value["state"] == "running")
@@ -286,12 +436,15 @@ def test_adopted_instance_records_stop_even_without_an_idle_interval(tmp_path):
         _until(first, lambda value: value["state"] == "running")
         owner = read_idle_job_ownership(runtime.root)
         adopted = IdleJobSupervisor(runtime)
-        assert adopted.tick(gpu_policy=POLICY)["state"] == "running"
-        adopted.set_demand_observation(
-            "unknown", build_demand_observation("authority_unready"), agent_instance_id="agent-b"
-        )
+        assert supervised_tick(adopted, POLICY)["state"] == "running"
         before = time.time()
-        assert adopted.tick("unknown", gpu_policy=POLICY)["state"] == "stopping"
+        status = adopted.tick(
+            DemandObservation("unknown", "authority_unready"),
+            gpu_policy=POLICY,
+            demand_detail=build_demand_observation("authority_unready"),
+            agent_instance_id="agent-b",
+        )
+        assert status["state"] == "stopping"
         after = time.time()
         detail = idle_job_status(runtime)["interval_detail"]
         assert detail["last_reset"] is None
@@ -331,11 +484,11 @@ def test_reservation_observation_requires_fresh_idle_interval_after_release(tmp_
     supervisor = IdleJobSupervisor(runtime)
     try:
         reservation = reserve(runtime.root, "training", [0])["reservation"]
-        supervisor.tick(demand="idle", gpu_policy=POLICY)
+        supervised_tick(supervisor, POLICY)
         time.sleep(0.35)
-        supervisor.tick(demand="idle", gpu_policy=POLICY)
+        supervised_tick(supervisor, POLICY)
         release(runtime.root, reservation["reservation_id"])
-        supervisor.tick(demand="idle", gpu_policy=POLICY)
+        supervised_tick(supervisor, POLICY)
         assert read_idle_job_ownership(runtime.root) is None
         _until(supervisor, lambda value: value["state"] == "running")
     finally:
@@ -352,11 +505,11 @@ def test_spawn_failure_retention_and_large_retry_count(tmp_path, monkeypatch):
     def fail_spawn(*args, **kwargs):
         raise OSError("injected spawn failure")
 
-    monkeypatch.setattr(module, "spawn_idle_job", fail_spawn)
+    monkeypatch.setattr(idle_job_process.subprocess, "Popen", fail_spawn)
     supervisor = IdleJobSupervisor(runtime, wall_clock=lambda: now[0])
     try:
         for _ in range(8):
-            status = supervisor.tick(demand="idle", gpu_policy=POLICY)
+            status = supervised_tick(supervisor, POLICY)
             assert status["state"] == "backoff"
             now[0] += 61
         instances = runtime.root / "idle-job" / "instances"
@@ -366,7 +519,7 @@ def test_spawn_failure_retention_and_large_retry_count(tmp_path, monkeypatch):
         state["idle_job_state"]["failure_count"] = 1025
         atomic_replace(state_path, state)
         restarted = IdleJobSupervisor(runtime, wall_clock=lambda: now[0])
-        status = restarted.tick(demand="idle", gpu_policy=POLICY)
+        status = supervised_tick(restarted, POLICY)
         assert status["state"] == "backoff"
         assert status["failure_count"] == 1026
         assert status["next_retry_at"] == now[0] + 60
@@ -375,7 +528,8 @@ def test_spawn_failure_retention_and_large_retry_count(tmp_path, monkeypatch):
         assert supervisor.shutdown()
 
 
-def test_crash_after_ownership_release_preserves_retry_accounting(tmp_path, monkeypatch):
+@pytest.mark.parametrize("released", [False, True])
+def test_crash_around_ownership_release_preserves_retry_accounting(tmp_path, monkeypatch, released):
     from qqtools.plugins.qexp.agent import idle_job as module
     from qqtools.plugins.qexp.runtime.store import read_json
 
@@ -385,23 +539,26 @@ def test_crash_after_ownership_release_preserves_retry_accounting(tmp_path, monk
     runtime = _runtime(tmp_path)
     set_idle_job_config(runtime, command=f'{sys.executable} -c "raise SystemExit(7)"')
     supervisor = IdleJobSupervisor(runtime)
-    original_clear = module.clear_idle_job_ownership
+    original_clear = idle_job_effects.clear_idle_job_ownership
 
-    def crash_after_release(*args, **kwargs):
-        original_clear(*args, **kwargs)
+    def crash_at_release(*args, **kwargs):
+        if released:
+            original_clear(*args, **kwargs)
         raise InjectedCrash
 
     try:
         with monkeypatch.context() as scoped:
-            scoped.setattr(module, "clear_idle_job_ownership", crash_after_release)
+            scoped.setattr(idle_job_effects, "clear_idle_job_ownership", crash_at_release)
             with pytest.raises(InjectedCrash):
                 _until(supervisor, lambda value: value["state"] == "backoff")
         state = read_json(runtime.root / "idle-job" / "state.json")["idle_job_state"]
+        assert (read_idle_job_ownership(runtime.root) is None) == released
         assert state["failure_count"] == 1
         assert state["retry_at"] > time.time()
-        assert module.idle_job_status(runtime)["state"] != "running"
+        if released:
+            assert module.idle_job_status(runtime)["state"] != "running"
         restarted = IdleJobSupervisor(runtime)
-        status = restarted.tick(demand="idle", gpu_policy=POLICY)
+        status = supervised_tick(restarted, POLICY)
         assert status["state"] == "backoff"
         assert status["failure_count"] == 1
         assert read_idle_job_ownership(runtime.root) is None
@@ -422,11 +579,11 @@ def test_terminal_instances_from_previous_boot_are_pruned(tmp_path, monkeypatch)
     def fail_spawn(*args, **kwargs):
         raise OSError("injected spawn failure")
 
-    monkeypatch.setattr(module, "spawn_idle_job", fail_spawn)
+    monkeypatch.setattr(idle_job_process.subprocess, "Popen", fail_spawn)
     supervisor = IdleJobSupervisor(runtime, wall_clock=lambda: now[0])
     try:
         for _ in range(5):
-            assert supervisor.tick(demand="idle", gpu_policy=POLICY)["state"] == "backoff"
+            assert supervised_tick(supervisor, POLICY)["state"] == "backoff"
             now[0] += 61
         instances = runtime.root / "idle-job" / "instances"
         previous = list(instances.iterdir())
@@ -439,7 +596,7 @@ def test_terminal_instances_from_previous_boot_are_pruned(tmp_path, monkeypatch)
                     value[envelope]["exited_at"] = "2000-01-01T00:00:00Z"
                 atomic_replace(instance / filename, value)
         for _ in range(5):
-            assert supervisor.tick(demand="idle", gpu_policy=POLICY)["state"] == "backoff"
+            assert supervised_tick(supervisor, POLICY)["state"] == "backoff"
             now[0] += 61
         assert len(list(instances.iterdir())) <= 5
         assert sum(path.exists() for path in previous) < len(previous)
@@ -453,19 +610,13 @@ def test_bounded_partition_progress_preserves_only_established_idle_interval(tmp
     clock = [0.0]
     supervisor = IdleJobSupervisor(runtime, monotonic=lambda: clock[0])
     try:
-        supervisor.tick(demand="idle", gpu_policy=POLICY, launch_allowed=False)
+        supervised_tick(supervisor, POLICY, launch_allowed=False)
         clock[0] = 100.0
-        assert supervisor.tick(demand="idle", gpu_policy=POLICY)["reason"] == "idle_delay"
+        assert supervised_tick(supervisor, POLICY)["reason"] == "idle_delay"
         clock[0] = 130.0
-        assert (
-            supervisor.tick(demand="idle", gpu_policy=POLICY, launch_allowed=False)["reason"]
-            == "partition_scan_pending"
-        )
+        assert supervised_tick(supervisor, POLICY, launch_allowed=False)["reason"] == "partition_scan_pending"
         clock[0] = 161.0
-        assert (
-            supervisor.tick(demand="idle", gpu_policy=POLICY, launch_allowed=False)["reason"]
-            == "partition_scan_pending"
-        )
+        assert supervised_tick(supervisor, POLICY, launch_allowed=False)["reason"] == "partition_scan_pending"
         assert read_idle_job_ownership(runtime.root) is None
         _until(supervisor, lambda status: status["state"] == "running")
     finally:
@@ -501,13 +652,13 @@ def test_reservation_pulse_is_visible_after_countdown_restarts(tmp_path):
     set_idle_job_config(runtime, idle_delay_seconds=60)
     clock = [0]
     supervisor = IdleJobSupervisor(runtime, monotonic=lambda: clock[0])
-    assert supervisor.tick(gpu_policy=POLICY)["reason"] == "idle_delay"
+    assert supervised_tick(supervisor, POLICY)["reason"] == "idle_delay"
     assert idle_job_status(runtime)["interval_detail"]["last_reset"] is None
     clock[0] = 59
     reservation = reserve(runtime.root, "training", [0])["reservation"]
     release(runtime.root, reservation["reservation_id"])
     before = time.time()
-    assert supervisor.tick(gpu_policy=POLICY)["reason"] == "idle_delay"
+    assert supervised_tick(supervisor, POLICY)["reason"] == "idle_delay"
     after = time.time()
     detail = idle_job_status(runtime)["interval_detail"]
     assert detail["idle_elapsed_seconds"] == 0
@@ -517,7 +668,7 @@ def test_reservation_pulse_is_visible_after_countdown_restarts(tmp_path):
     assert before <= datetime.fromisoformat(reset["reset_at"]).timestamp() <= after
 
     clock[0] += 1
-    assert supervisor.tick(gpu_policy=POLICY)["reason"] == "idle_delay"
+    assert supervised_tick(supervisor, POLICY)["reason"] == "idle_delay"
     assert idle_job_status(runtime)["interval_detail"]["idle_elapsed_seconds"] == 1
     # The process driving the supervisor publishes its real identity so the CLI
     # can distinguish a live idle_delay decision from a stopped agent snapshot.
@@ -560,7 +711,7 @@ def test_decisive_check_survives_optional_write_failure_and_recovery(tmp_path, m
     clock = [0]
     supervisor = IdleJobSupervisor(runtime, monotonic=lambda: clock[0])
     try:
-        supervisor.tick(gpu_policy=POLICY)
+        supervised_tick(supervisor, POLICY)
         clock[0] = 60 if running else 59
         if running:
 
@@ -570,31 +721,36 @@ def test_decisive_check_survives_optional_write_failure_and_recovery(tmp_path, m
                 return status["state"] == "running"
 
             _until(supervisor, reached_running)
-        supervisor.set_demand_observation(
-            "unknown", build_demand_observation("launch_handoff_pending"), agent_instance_id="agent-a"
-        )
-        write = module.atomic_replace
+        write = idle_job_reporting.atomic_replace
+        failed = []
         with monkeypatch.context() as patch:
 
             def fail_enriched(path, record, **kwargs):
                 if "idle_job_interval_detail" in record:
+                    failed.append(path)
                     raise OSError("optional status unavailable")
                 return write(path, record, **kwargs)
 
-            patch.setattr(module, "atomic_replace", fail_enriched)
-            status = supervisor.tick(demand="unknown", gpu_policy=POLICY)
+            patch.setattr(idle_job_reporting, "atomic_replace", fail_enriched)
+            status = supervisor.tick(
+                DemandObservation("unknown", "launch_handoff_pending"),
+                gpu_policy=POLICY,
+                demand_detail=build_demand_observation("launch_handoff_pending"),
+                agent_instance_id="agent-a",
+            )
             assert status["state"] == ("stopping" if running else "waiting")
             assert status["reason"] == "unknown_demand"
             assert module.idle_job_status(runtime)["interval_detail"] is None
+        assert failed == [runtime.root / "idle-job" / "status.json"]
         clock[0] += 10
-        supervisor.tick(demand="unknown", gpu_policy=POLICY)
+        supervisor.tick(DemandObservation("unknown"), gpu_policy=POLICY)
         reset = module.idle_job_status(runtime)["interval_detail"]["last_reset"]
         assert reset["check"] == "launch_handoff_pending"
         assert reset["elapsed_seconds"] == (60 if running else 59)
         _until(supervisor, lambda status: status["reason"] == "idle_delay")
         assert module.idle_job_status(runtime)["interval_detail"]["last_reset"] == reset
         restarted = IdleJobSupervisor(runtime, monotonic=lambda: clock[0])
-        assert restarted.tick(gpu_policy=POLICY)["reason"] == "idle_delay"
+        assert supervised_tick(restarted, POLICY)["reason"] == "idle_delay"
         assert module.idle_job_status(runtime)["interval_detail"]["last_reset"] is None
     finally:
         assert supervisor.shutdown()
@@ -607,10 +763,10 @@ def test_held_reservation_cannot_create_repeated_interval_resets(tmp_path, estab
     clock = [0]
     supervisor = IdleJobSupervisor(runtime, monotonic=lambda: clock[0], wall_clock=lambda: 1700000000 + clock[0])
     if established:
-        assert supervisor.tick(gpu_policy=POLICY)["reason"] == "idle_delay"
+        assert supervised_tick(supervisor, POLICY)["reason"] == "idle_delay"
     clock[0] = 59
     reserve(runtime.root, "training", [0])
-    assert supervisor.tick(gpu_policy=POLICY)["reason"] == "gpu_reserved"
+    assert supervised_tick(supervisor, POLICY)["reason"] == "gpu_reserved"
     detail = idle_job_status(runtime)["interval_detail"] or {}
     if established:
         assert detail["last_reset"]["elapsed_seconds"] == 59
@@ -618,11 +774,11 @@ def test_held_reservation_cannot_create_repeated_interval_resets(tmp_path, estab
     else:
         assert detail.get("last_reset") is None
     clock[0] += 2
-    assert supervisor.tick(gpu_policy=POLICY)["reason"] == "gpu_reserved"
+    assert supervised_tick(supervisor, POLICY)["reason"] == "gpu_reserved"
     assert (idle_job_status(runtime)["interval_detail"] or {}) == detail
 
 
-def _pause_controller_for_crash(root, stage, reached):
+def _pause_controller_for_crash(root, stage, reached, ready, resume):
     from qqtools.plugins.qexp.agent import idle_job as idle
 
     runtime = MachineRuntime(root)
@@ -635,13 +791,56 @@ def _pause_controller_for_crash(root, stage, reached):
         raise AssertionError("crash barrier timed out")
 
     if stage == "prepared":
-        supervisor._spawn_prepared = pause
+        idle.spawn_prepared_idle_job = pause
     elif stage == "intent":
-        idle.write_idle_job_ownership = pause
-    else:
-        idle.send_idle_launch_permit = pause
+        idle_job_effects.write_idle_job_ownership = pause
+    elif stage == "replace":
+        from qqtools.plugins.qexp.runtime.resources import idle_job as admission
+
+        write = admission.atomic_replace
+
+        def replace_owner(path, value):
+            def barrier(step):
+                if step == "directory_fsync" and path.name == "ownership.json":
+                    pause()
+
+            write(path, value, io_step_observer=barrier)
+
+        admission.atomic_replace = replace_owner
+    elif stage == "authorized":
+        idle_job_authorization.send_idle_launch_permit = pause
+    elif stage == "permit":
+        send = idle_job_authorization.send_idle_launch_permit
+
+        def pause_after_send(*args):
+            send(*args)
+            pause()
+
+        idle_job_authorization.send_idle_launch_permit = pause_after_send
+    elif stage == "go":
+        send = idle_job_authorization.send_idle_launch_permit
+
+        def wait_for_paused_guardian(*args):
+            ready.set()
+            assert resume.wait(5)
+            send(*args)
+
+        idle_job_authorization.send_idle_launch_permit = wait_for_paused_guardian
     while True:
-        status = supervisor.tick(gpu_policy=POLICY)
+        status = supervised_tick(supervisor, POLICY, budget=6 if stage == "go" else 1.0)
+        if stage == "go" and ready.is_set():
+            from qqtools.plugins.qexp.runtime.resources.idle_job import idle_job_guard
+
+            # The helper sends GO under admission after writing launching.
+            while True:
+                with idle_job_guard(root):
+                    if read_idle_job_ownership(root)["phase"] == "launching":
+                        pause()
+                time.sleep(0.005)
+        if status["state"] == "running" and stage in {"witness", "stop"}:
+            if stage == "stop":
+                assert supervised_tick(supervisor, POLICY, demand="busy")["state"] == "stopping"
+            pause()
         # A missed authorization deadline resets the interval. Allow a fresh
         # interval to mature so this test can still reach the crash boundary.
         if status["reason"] == "idle_delay":
@@ -649,28 +848,60 @@ def _pause_controller_for_crash(root, stage, reached):
         time.sleep(0.01)
 
 
-@pytest.mark.parametrize("stage", ["intent", "prepared", "authorized"])
+@pytest.mark.parametrize("stage", ["intent", "replace", "prepared", "authorized", "permit", "go", "witness", "stop"])
 def test_controller_crash_cannot_replay_a_launch(tmp_path, stage):
     import multiprocessing
+    import os
+    import signal
+    from pathlib import Path
 
     runtime = _runtime(tmp_path)
     marker = tmp_path / "ran"
-    set_idle_job_config(runtime, command=f"{sys.executable} -c \"from pathlib import Path; Path('{marker}').touch()\"")
+    set_idle_job_config(
+        runtime,
+        command=f"""{sys.executable} -c "import time; from pathlib import Path; Path('{marker}').open('a').write('x'); time.sleep(60)" """,
+    )
     set_idle_job_config(runtime, idle_delay_seconds=90)
     ctx = multiprocessing.get_context("spawn")
     reached = ctx.Event()
-    controller = ctx.Process(target=_pause_controller_for_crash, args=(runtime.root, stage, reached))
+    ready, resume = ctx.Event(), ctx.Event()
+    controller = ctx.Process(target=_pause_controller_for_crash, args=(runtime.root, stage, reached, ready, resume))
+    guardian_fd = None
     controller.start()
     try:
+        if stage == "go":
+            assert ready.wait(8)
+            owner = read_idle_job_ownership(runtime.root)
+            directory = idle_job_instance_path(runtime.root, owner["instance_id"])
+            pid = idle_job_process.read_idle_job_process(directory)["pid"]
+            guardian_fd = os.pidfd_open(pid)
+            signal.pidfd_send_signal(guardian_fd, signal.SIGSTOP)
+            end = time.monotonic() + 3
+            while "T" not in Path(f"/proc/{pid}/status").read_text().split("State:", 1)[1].splitlines()[0]:
+                assert time.monotonic() < end
+                time.sleep(0.005)
+            resume.set()
         assert reached.wait(8)
+        if stage == "go":
+            assert idle_job_process.read_idle_job_process(directory).get("command_started") is not True
         owner = read_idle_job_ownership(runtime.root)
         assert (owner is None) == (stage == "intent")
         if owner:
-            assert owner["phase"] == "prepared"
-        assert not marker.exists()
+            assert owner["phase"] == {"go": "launching", "witness": "running", "stop": "stopping"}.get(
+                stage, "prepared"
+            )
+        if stage not in {"witness", "stop"}:
+            assert not marker.exists()
     finally:
         controller.kill()
         controller.join(5)
+        if guardian_fd is not None:
+            try:
+                signal.pidfd_send_signal(guardian_fd, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+            finally:
+                os.close(guardian_fd)
         assert not controller.is_alive()
 
     recovered = IdleJobSupervisor(runtime)
@@ -678,7 +909,10 @@ def test_controller_crash_cannot_replay_a_launch(tmp_path, stage):
         # Give recovery idle demand, with a fresh long interval so a new
         # instance cannot obscure replay of the original.
         _until(recovered, lambda _: read_idle_job_ownership(runtime.root) is None)
-        assert not marker.exists()
+        starts = marker.read_text() if marker.exists() else ""
+        assert starts in ({"", "x"} if stage in {"go", "witness", "stop"} else {""})
+        if owner:
+            assert idle_job_processes_exited(idle_job_instance_path(runtime.root, owner["instance_id"]))
         assert reserve(runtime.root, "training", [0])["reservation"]["task_id"] == "training"
     finally:
         assert recovered.shutdown()
@@ -696,9 +930,9 @@ def test_prepared_recovery_retains_mismatched_evidence(tmp_path, monkeypatch, co
     def crash(_preparation):
         raise KeyboardInterrupt()
 
-    monkeypatch.setattr(supervisor, "_spawn_prepared", crash)
+    monkeypatch.setattr(idle_job, "spawn_prepared_idle_job", crash)
     with pytest.raises(KeyboardInterrupt):
-        supervisor.tick(gpu_policy=POLICY)
+        supervised_tick(supervisor, POLICY)
     owner = read_idle_job_ownership(runtime.root)
     directory = idle_job_instance_path(runtime.root, owner["instance_id"])
     path = directory / "intent.json"
@@ -724,10 +958,9 @@ def test_prepared_recovery_retains_mismatched_evidence(tmp_path, monkeypatch, co
                 }
             },
         )
-        monkeypatch.setattr(idle_job, "idle_job_processes_exited", lambda path: True)
     try:
         restarted = IdleJobSupervisor(runtime)
-        assert restarted.tick(gpu_policy=POLICY)["state"] == "blocked"
+        assert supervised_tick(restarted, POLICY)["state"] == "blocked"
         assert read_idle_job_ownership(runtime.root)["instance_id"] == owner["instance_id"]
         with pytest.raises(IdleJobAdmissionBlocked):
             reserve(runtime.root, "training", [0])
@@ -736,6 +969,60 @@ def test_prepared_recovery_retains_mismatched_evidence(tmp_path, monkeypatch, co
         # controller can seal its synchronously interrupted preparation.
         atomic_replace(path, original)
         (directory / "exit.json").unlink(missing_ok=True)
+        supervisor._preparation.spawn_failed = True
+        assert supervisor.shutdown()
+
+
+def test_expired_absence_observation_cannot_release_ownership(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.agent import idle_job
+    from qqtools.plugins.qexp.agent.idle_job_authorization import IdleDecisionRejected
+    from qqtools.plugins.qexp.agent.idle_job_process import IdleJobProcessObservation
+    from qqtools.plugins.qexp.runtime.resources.idle_job import idle_job_guard
+
+    runtime = _runtime(tmp_path)
+    supervisor = IdleJobSupervisor(runtime)
+    monkeypatch.setattr(idle_job, "spawn_prepared_idle_job", lambda _preparation: pytest.fail("unexpected spawn"))
+    with monkeypatch.context() as patch:
+
+        def interrupt(_preparation):
+            raise KeyboardInterrupt
+
+        patch.setattr(idle_job, "spawn_prepared_idle_job", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            supervised_tick(supervisor, POLICY)
+    owner = read_idle_job_ownership(runtime.root)
+    directory = idle_job_instance_path(runtime.root, owner["instance_id"])
+    restarted = IdleJobSupervisor(runtime)
+    started = threading.Event()
+    release = threading.Event()
+
+    def delayed_observation(instance_dir, *, owner):
+        assert instance_dir == directory
+        started.set()
+        assert release.wait(2)
+        return IdleJobProcessObservation("absent")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(idle_job, "observe_idle_job_process", delayed_observation)
+            with idle_job_guard(runtime.root), pytest.raises(IdleDecisionRejected):
+                restarted._reconcile_locked(deadline=time.monotonic() + 0.1)
+            assert started.is_set()
+            assert read_idle_job_ownership(runtime.root) == owner
+            release.set()
+        end = time.monotonic() + 2
+        while True:
+            try:
+                with idle_job_guard(runtime.root):
+                    result = restarted._reconcile_locked()
+                break
+            except IdleDecisionRejected:
+                assert time.monotonic() < end
+                time.sleep(0.01)
+        assert result.owner == owner == read_idle_job_ownership(runtime.root)
+        assert not (directory / "exit.json").exists()
+    finally:
+        release.set()
         supervisor._preparation.spawn_failed = True
         assert supervisor.shutdown()
 
@@ -749,7 +1036,7 @@ def test_instance_parent_directory_is_synced_before_prepared_owner(tmp_path, mon
     supervisor = IdleJobSupervisor(runtime)
     instances = runtime.root / "idle-job" / "instances"
     sync = os.fsync
-    write = idle_job.write_idle_job_ownership
+    write = idle_job_effects.write_idle_job_ownership
     observed = []
     owners = []
 
@@ -765,9 +1052,9 @@ def test_instance_parent_directory_is_synced_before_prepared_owner(tmp_path, mon
         return write(root, owner)
 
     monkeypatch.setattr(os, "fsync", capture)
-    monkeypatch.setattr(idle_job, "write_idle_job_ownership", publish)
+    monkeypatch.setattr(idle_job_effects, "write_idle_job_ownership", publish)
     try:
-        assert supervisor.tick(gpu_policy=POLICY)["reason"] == "preparing"
+        assert supervised_tick(supervisor, POLICY)["reason"] == "preparing"
         assert len(owners) == 1
     finally:
         assert supervisor.shutdown()
@@ -825,7 +1112,7 @@ def test_local_training_waits_for_slow_prepared_publication_and_cleanup(tmp_path
     try:
         with monkeypatch.context() as inject:
             inject.setattr(admission, "atomic_replace", publish)
-            supervisor.tick(gpu_policy=POLICY)
+            supervised_tick(supervisor, POLICY)
         assert client.poll(5)
         event, timeline["revoked"] = client.recv()
         assert event == "revoked"
@@ -874,9 +1161,11 @@ def test_ambiguous_owner_publication_retains_cleanup_until_verified(tmp_path, mo
     try:
         with monkeypatch.context() as delayed:
             delayed.setattr(admission, "atomic_replace", ambiguous)
-            delayed.setattr(idle_job, "spawn_idle_job", lambda *a, **kw: pytest.fail("spawn after unknown write"))
-            delayed.setattr(supervisor, "_seal_unstarted_locked", lambda prep: False)
-            assert supervisor.tick(gpu_policy=POLICY)["reason"] == "cleanup_uncertain"
+            delayed.setattr(
+                idle_job_effects, "spawn_idle_job", lambda *a, **kw: pytest.fail("spawn after unknown write")
+            )
+            delayed.setattr(idle_job, "seal_unstarted_idle_job", lambda prep: False)
+            assert supervised_tick(supervisor, POLICY)["reason"] == "cleanup_uncertain"
         assert seen == [read_idle_job_ownership(runtime.root)["instance_id"]]
         with pytest.raises(IdleJobAdmissionBlocked):
             reserve(runtime.root, "training", [0])
@@ -956,24 +1245,24 @@ def test_capability_classification_reflects_lifecycle_transitions(tmp_path, monk
     supervisor = IdleJobSupervisor(runtime)
     try:
         # 1. Daemon mode with no registered Projects: intake inactive, idle_job healthy (idle_delay)
-        supervisor.tick(demand="idle", gpu_policy=POLICY)
+        supervised_tick(supervisor, POLICY)
         report = assess_machine(runtime)
         assert report["intake"] == "inactive"
         assert report["capabilities"]["idle_job"]["status"] == "healthy"
         assert report["capabilities"]["idle_job"]["code"] == "idle_delay"
 
         # 2. Training preemption (busy) -> healthy
-        supervisor.tick(demand="busy", gpu_policy=POLICY)
+        supervisor.tick(DemandObservation("busy"), gpu_policy=POLICY)
         cap_busy = assess_machine(runtime)["capabilities"]["idle_job"]
         assert cap_busy["status"] == "healthy" and cap_busy["code"] == "busy"
 
         # 3. unknown_demand during waiting -> degraded
-        supervisor.set_demand_observation(
-            "unknown",
-            {"code": "authority_unready", "project_count": 0, "projects": []},
+        supervisor.tick(
+            DemandObservation("unknown", "authority_unready"),
+            gpu_policy=POLICY,
+            demand_detail={"code": "authority_unready", "project_count": 0, "projects": []},
             agent_instance_id="inst-live",
         )
-        supervisor.tick(demand="unknown", gpu_policy=POLICY)
         cap_wait_unk = assess_machine(runtime)["capabilities"]["idle_job"]
         assert cap_wait_unk["status"] == "degraded" and cap_wait_unk["code"] == "unknown_demand"
         assert cap_wait_unk["requires_action"] is False
@@ -1003,7 +1292,7 @@ def test_capability_classification_reflects_lifecycle_transitions(tmp_path, monk
                 },
             )
         try:
-            supervisor._publish(state="stopping", reason="unknown_demand")
+            supervisor._report(state="stopping", reason="unknown_demand")
             cap_stop_unk = assess_machine(runtime)["capabilities"]["idle_job"]
             assert cap_stop_unk["status"] == "degraded" and cap_stop_unk["code"] == "unknown_demand"
             assert cap_stop_unk["detail"]["state"] == "stopping"
@@ -1012,10 +1301,11 @@ def test_capability_classification_reflects_lifecycle_transitions(tmp_path, monk
                 clear_idle_job_ownership(runtime.root, "a" * 32)
 
         # 5. Backoff -> degraded with failure_count and last_exit_reason
-        supervisor._failure_count = 2
+        supervisor._state = replace(
+            supervisor._state, retry=replace(supervisor._state.retry, failures=2, at=time.time() + 30)
+        )
         supervisor._last_exit = {"reason": "nonzero_exit"}
-        supervisor._retry_at = time.time() + 30
-        supervisor._publish(state="backoff", reason="launch_failed")
+        supervisor._report(state="backoff", reason="launch_failed")
         cap_backoff = assess_machine(runtime)["capabilities"]["idle_job"]
         assert cap_backoff["status"] == "degraded" and cap_backoff["code"] == "backoff"
         assert cap_backoff["requires_action"] is False
@@ -1042,7 +1332,7 @@ def test_capability_classification_reflects_lifecycle_transitions(tmp_path, monk
                 )
             try:
                 for blocked_reason in ("cleanup_uncertain", "config_invalid"):
-                    supervisor._publish(state="blocked", reason=blocked_reason)
+                    supervisor._report(state="blocked", reason=blocked_reason)
                     cap_blocked = assess_machine_capabilities(
                         runtime,
                         runtime_id=runtime_id,
@@ -1068,5 +1358,68 @@ def test_capability_classification_reflects_lifecycle_transitions(tmp_path, monk
             finally:
                 with idle_job_guard(runtime.root):
                     clear_idle_job_ownership(runtime.root, "b" * 32)
+    finally:
+        assert supervisor.shutdown()
+
+
+def test_spawn_acknowledgement_lost_cannot_seal_or_duplicate_helper(tmp_path, monkeypatch):
+    runtime = _runtime(tmp_path)
+    supervisor = IdleJobSupervisor(runtime)
+    children = []
+    spawn = idle_job_effects.spawn_idle_job
+
+    def lose_result(*args, **kwargs):
+        children.append(spawn(*args, **kwargs))
+        raise OSError("lost return from spawn")
+
+    monkeypatch.setattr(idle_job_effects, "spawn_idle_job", lose_result)
+    try:
+        assert supervised_tick(supervisor, POLICY)["reason"] == "cleanup_uncertain"
+        assert len(children) == 1
+        preparation = supervisor._preparation
+        assert preparation.endpoint is None
+        assert not preparation.spawn_failed
+        assert read_idle_job_ownership(runtime.root) == preparation.owner
+        assert not idle_job_effects.seal_unstarted_idle_job(preparation)
+        assert idle_job_effects.spawn_prepared_idle_job(preparation).status is idle_job_effects.EffectStatus.REJECTED
+        assert len(children) == 1
+        # The caller lost the Popen return. Only the fault injector can reap it.
+        children[0].wait(timeout=8)
+        _until(supervisor, lambda _: read_idle_job_ownership(runtime.root) is None, demand="busy")
+    finally:
+        for child in children:
+            child.wait(timeout=8)
+        assert supervisor.shutdown()
+
+
+@pytest.mark.parametrize("unlinked", [False, True])
+def test_live_release_retry_never_bypasses_backoff(tmp_path, monkeypatch, unlinked):
+    runtime = _runtime(tmp_path)
+    set_idle_job_config(runtime, command=f'{sys.executable} -c "raise SystemExit(7)"')
+    wall = time.time()
+    supervisor = IdleJobSupervisor(runtime, wall_clock=lambda: wall)
+    clear = idle_job_effects.clear_idle_job_ownership
+    attempts = []
+
+    def fail_once(root, instance_id):
+        attempts.append(instance_id)
+        if len(attempts) == 1:
+            if unlinked:
+                clear(root, instance_id)
+            raise OSError("ownership removal interrupted")
+        clear(root, instance_id)
+
+    monkeypatch.setattr(idle_job_effects, "clear_idle_job_ownership", fail_once)
+    try:
+        _until(supervisor, lambda _: bool(attempts))
+        assert len(attempts) == 1
+        for _ in range(3):
+            status = supervised_tick(supervisor, POLICY)
+            assert status["reason"] != "preparing"
+            assert status["failure_count"] == 1
+            assert status["next_retry_at"] == wall + 1
+        assert status["state"] == "backoff"
+        assert read_idle_job_ownership(runtime.root) is None
+        assert len(list((runtime.root / "idle-job" / "instances").iterdir())) == 1
     finally:
         assert supervisor.shutdown()

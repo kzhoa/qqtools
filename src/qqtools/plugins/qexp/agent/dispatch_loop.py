@@ -30,10 +30,9 @@ from ..runtime.work_budget import (
     diagnostic_increment,
     diagnostic_span,
 )
-from .context import MachineRuntime, ProjectBinding
+from .context import MachineRuntime, ProjectBinding, TrainingSignal
 from .control_plane_health import snapshot_batch_error_code
 from .helpers import _read_pid
-from .idle_job_demand import idle_job_capacity_key
 from .launch_handoff import _LaunchHandoffBatch
 from .launch_handoff import _PendingLaunchHandoff as _PendingLaunchHandoff
 from .project_io.controller import ProjectIOController
@@ -200,13 +199,16 @@ def dispatch_machine_cycle_locked(
     supervisors: dict[str, Any] | None = None,
     supervise: bool = True,
     publish_snapshots: bool = True,
+    poll_dormant_checkpoints: bool = False,
 ) -> list[dict[str, Any]]:
     """Supervise bindings and fill capacity in fair one-claim-per-project rounds."""
+    runtime.last_cycle_training = "unknown"
     project_io_controller = _project_io_controller(runtime)
     diagnostics = RuntimeDiagnostics()
     with activate_diagnostics(diagnostics), diagnostic_span("dispatch_machine_cycle"):
         with project_io_controller.admission_turn():
-            results = _dispatch_machine_cycle_locked(
+            had_handoff = bool(runtime.pending_launch_handoffs)
+            results, training = _dispatch_machine_cycle_locked(
                 runtime,
                 available_gpus=available_gpus,
                 executor=executor,
@@ -216,6 +218,7 @@ def dispatch_machine_cycle_locked(
                 supervisors=supervisors,
                 supervise=supervise,
                 publish_snapshots=publish_snapshots,
+                poll_dormant_checkpoints=poll_dormant_checkpoints,
             )
     if project_io_controller.has_pending_admission:
         runtime.last_cycle_had_demand = True
@@ -252,21 +255,23 @@ def dispatch_machine_cycle_locked(
     should_publish_diagnostic = (
         runtime.last_diagnostic_publish_ns is None or now_ns - runtime.last_diagnostic_publish_ns >= publish_interval_ns
     )
-    if not should_publish_diagnostic:
-        return results
-    try:
-        atomic_replace(
-            runtime.paths["diagnostics"] / "scheduler-cycle.json",
-            {
-                "scheduler_diagnostic": {
-                    "recorded_at": utc_now(),
-                    **diagnostics.snapshot(),
-                }
-            },
-        )
-        runtime.last_diagnostic_publish_ns = now_ns
-    except OSError:
-        pass
+    if should_publish_diagnostic:
+        try:
+            atomic_replace(
+                runtime.paths["diagnostics"] / "scheduler-cycle.json",
+                {
+                    "scheduler_diagnostic": {
+                        "recorded_at": utc_now(),
+                        **diagnostics.snapshot(),
+                    }
+                },
+            )
+            runtime.last_diagnostic_publish_ns = now_ns
+        except OSError:
+            pass
+    if had_handoff or project_io_controller.has_pending_claim_offers:
+        training = "busy"
+    runtime.last_cycle_training = training
     return results
 
 
@@ -720,7 +725,7 @@ def _dispatch_isolated_machine_cycle(
     available_gpus: list[int] | None,
     instance_id: str,
     omitted_dormant_enabled: bool,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], TrainingSignal]:
     """Advance one bounded asynchronous scheduler pass using local snapshots."""
     runtime.last_cycle_consumed_binding = bool(validated_configs)
     results = [
@@ -838,13 +843,13 @@ def _dispatch_isolated_machine_cycle(
     ordered_bindings = [binding_by_project[project_id] for project_id in ordered_project_ids]
     primary_candidates: dict[str, Mapping[str, Any]] = {}
     primary_unknown = False
+    training_busy = False
+    training_unknown = False
 
-    idle_capacity_inputs: tuple[int, tuple[int, ...], int, int] | None = None
     last_gpu_capacity_evidence: dict[str, Any] | None = None
 
     def local_capacity() -> tuple[list[int], int, int, int]:
-        nonlocal idle_capacity_inputs, last_gpu_capacity_evidence
-        idle_capacity_inputs = None
+        nonlocal last_gpu_capacity_evidence, training_unknown
         last_gpu_capacity_evidence = None
         snapshot = reservation_snapshot(runtime.root)
         _gpu_policy, policy_view = _observe_gpu_policy(
@@ -871,6 +876,8 @@ def _dispatch_isolated_machine_cycle(
             "unavailable",
             "invalid",
         }
+        if not visible_known:
+            training_unknown = True
         last_gpu_capacity_evidence = {
             "visible_gpus": visible,
             "draining_gpus": sorted(getattr(policy_view, "draining_gpu_ids", None) or ()),
@@ -882,17 +889,12 @@ def _dispatch_isolated_machine_cycle(
         }
         # CPU occupancy can change while GPU policy is observed outside the lane locks.
         cpu_policy, cpu_reservations = cpu_reservation_snapshot(runtime.root)
-        if policy_view.visible_gpu_ids is not None and policy_view.visible_status not in {
-            "pending",
-            "unavailable",
-            "invalid",
-        }:
-            idle_capacity_inputs = (policy_view.revision, tuple(visible), cpu_policy.revision, cpu_policy.capacity)
         reserved_cpu_slots = 0
         cpu_valid = True
         for record in cpu_reservations:
             slots = record.get("cpu_slots") if isinstance(record, dict) else None
             if type(slots) is not int or slots < 0:
+                training_unknown = True
                 cpu_valid = False
                 break
             reserved_cpu_slots += slots
@@ -902,6 +904,7 @@ def _dispatch_isolated_machine_cycle(
     try:
         initial_free_gpu_ids, initial_free_cpu_slots, _visible_gpu_count, _cpu_capacity = local_capacity()
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        training_unknown = True
         initial_free_gpu_ids, initial_free_cpu_slots = [], 0
         primary_unknown = bool(ordered_bindings)
     if initial_free_gpu_ids or initial_free_cpu_slots:
@@ -926,6 +929,7 @@ def _dispatch_isolated_machine_cycle(
         try:
             free_gpu_ids, free_cpu_slots, visible_gpu_count, cpu_capacity = local_capacity()
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            training_unknown = True
             free_gpu_ids, free_cpu_slots = [], 0
             visible_gpu_count, cpu_capacity = 0, 0
             diagnostic_increment(f"scheduler.isolated.{lane}.capacity_unavailable")
@@ -970,6 +974,7 @@ def _dispatch_isolated_machine_cycle(
             ):
                 primary_unknown = True
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            training_unknown = True
             diagnostic_increment(f"scheduler.isolated.{lane}.observation_failed")
             primary_unknown = True
 
@@ -982,6 +987,7 @@ def _dispatch_isolated_machine_cycle(
                 and isinstance(evidence, Mapping)
                 and evidence.get("outcome") == "candidate"
             }
+            training_busy |= bool(candidates)
             claim_completions = controller.advance_scheduler_claims(
                 ordered_bindings,
                 registry_revision,
@@ -992,6 +998,7 @@ def _dispatch_isolated_machine_cycle(
                 available_cpu_slots=free_cpu_slots,
             )
             if any(evidence.get("outcome") == "claimed" for evidence in claim_completions.values()):
+                training_busy = True
                 runtime.last_cycle_had_demand = True
 
             borrow_observations = dict(
@@ -1054,6 +1061,7 @@ def _dispatch_isolated_machine_cycle(
                 )
             else:
                 controller.invalidate_borrow_admission(lane)
+            training_busy |= bool(borrow_candidates) and borrow_admission is not None
             borrow_completions = controller.advance_scheduler_claims(
                 ordered_bindings,
                 registry_revision,
@@ -1064,15 +1072,31 @@ def _dispatch_isolated_machine_cycle(
                 available_cpu_slots=free_cpu_slots,
                 borrow_admission=borrow_admission,
             )
+            training_busy |= any(
+                evidence.get("outcome") == "retrying_admission" for evidence in borrow_completions.values()
+            )
             if any(evidence.get("outcome") == "claimed" for evidence in borrow_completions.values()):
+                training_busy = True
                 runtime.last_cycle_had_demand = True
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            training_unknown = True
             diagnostic_increment(f"scheduler.isolated.{lane}.advance_failed")
             if ordered_bindings:
                 primary_unknown = True
 
+    def observe_reservations():
+        nonlocal training_busy, training_unknown
+        try:
+            snapshot = reservation_snapshot(runtime.root)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            training_unknown = True
+            raise
+        if snapshot.active or snapshot.provisional:
+            training_busy = True
+        return snapshot
+
     try:
-        final_snapshot = reservation_snapshot(runtime.root)
+        final_snapshot = observe_reservations()
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
         final_snapshot = None
 
@@ -1102,7 +1126,7 @@ def _dispatch_isolated_machine_cycle(
                     reservations=[item[0] for item in reconcilable_records.values()],
                 )
             )
-            reconciled_snapshot = reservation_snapshot(runtime.root)
+            reconciled_snapshot = observe_reservations()
             active_reservation_ids = {
                 record["reservation_id"]
                 for record in reconciled_snapshot.active
@@ -1145,7 +1169,7 @@ def _dispatch_isolated_machine_cycle(
 
     if completions and final_snapshot is not None:
         try:
-            latest_snapshot = reservation_snapshot(runtime.root)
+            latest_snapshot = observe_reservations()
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             latest_snapshot = None
             runtime.last_cycle_had_demand = True
@@ -1191,6 +1215,7 @@ def _dispatch_isolated_machine_cycle(
                 result_by_project[binding.project_id]["error"] = str(exc)
                 runtime.last_cycle_had_demand = True
                 continue
+            training_busy = True
             result_by_project[binding.project_id]["launched"].append(identity.task_id)
             runtime.save_cursor(binding.project_id)
             runtime.last_cycle_had_demand = True
@@ -1255,41 +1280,8 @@ def _dispatch_isolated_machine_cycle(
     ):
         runtime.last_cycle_had_demand = True
     if getattr(runtime, "pending_launch_handoffs", {}):
+        training_busy = True
         runtime.last_cycle_had_demand = True
-    idle_capacity = None
-    idle_capacity_evidence: dict[str, Any] | None = None
-    if (
-        idle_capacity_inputs is not None
-        and final_snapshot is not None
-        and not final_snapshot.active
-        and not final_snapshot.provisional
-        and not runtime.pending_launch_identities()
-    ):
-        gpu_revision, visible_gpu_ids, cpu_revision, cpu_capacity = idle_capacity_inputs
-        idle_capacity = (
-            len(visible_gpu_ids),
-            cpu_capacity,
-            idle_job_capacity_key(gpu_revision, visible_gpu_ids, cpu_revision=cpu_revision, cpu_capacity=cpu_capacity),
-        )
-        if last_gpu_capacity_evidence is not None:
-            idle_capacity_evidence = {
-                **last_gpu_capacity_evidence,
-                "reserved_gpus": sorted(final_snapshot.reserved_gpu_ids),
-                "group_usage_known": True,
-            }
-        else:
-            idle_capacity_evidence = {"capacity_known": False, "group_usage_known": False}
-    scheduler_driver = getattr(controller, "_scheduler_driver", None)
-    demand_coord = getattr(scheduler_driver, "idle_job_demand", None)
-    if demand_coord is not None and hasattr(demand_coord, "set_capacity_evidence"):
-        demand_coord.set_capacity_evidence(idle_capacity_evidence)
-    try:
-        controller.service_queued_idle_job_demand(registered_bindings, registry_revision, capacity=idle_capacity)
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
-        diagnostic_increment("scheduler.isolated.idle_job_census_failed")
-    controller.register_idle_job_guard_service(
-        tuple(registered_bindings), registry_revision, can_start=idle_capacity is not None
-    )
     runtime.last_cycle_validated_project_ids = _validated_enabled_project_ids(
         controller, registered_bindings, validated_configs, registry_revision
     )
@@ -1305,7 +1297,9 @@ def _dispatch_isolated_machine_cycle(
         )
     )
     runtime.last_scheduler_diagnostic_probes = tuple(diagnostic_probes)
-    return results
+    if training_busy:
+        return results, "busy"
+    return results, "unknown" if training_unknown else "quiet"
 
 
 def _dispatch_machine_cycle_locked(
@@ -1319,7 +1313,8 @@ def _dispatch_machine_cycle_locked(
     supervisors: dict[str, Any] | None = None,
     supervise: bool = True,
     publish_snapshots: bool = True,
-) -> list[dict[str, Any]]:
+    poll_dormant_checkpoints: bool = False,
+) -> tuple[list[dict[str, Any]], TrainingSignal]:
     del heartbeat_interval_seconds, started_at, supervisors, supervise, publish_snapshots
     executor = executor or Executor()
     launch_batch = _LaunchHandoffBatch(executor, runtime)
@@ -1337,7 +1332,7 @@ def _dispatch_machine_cycle_locked(
         runtime.activation_wake.capture(registry_revision, registered)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         runtime.last_cycle_had_demand = True
-    runtime.working_set.poll_dormant(limit=4)
+    runtime.working_set.poll_dormant(limit=4, poll_checkpoints=poll_dormant_checkpoints)
     _activate_due_maintenance_retries(runtime, registered)
     resident_bindings = runtime.working_set.resident_bindings()
     validated_configs = project_io_controller.advance_binding_validation(resident_bindings, registry_revision)
@@ -1390,6 +1385,11 @@ def _activate_due_maintenance_retries(
             runtime.maintenance_retry_idle_blocked_projects.discard(project_id)
             continue
         if now < due_at:
+            continue
+        is_idle_blocking = project_id in runtime.maintenance_retry_idle_blocked_projects
+        activation_observed = runtime.working_set.has_current_activation(binding)
+        if activation_observed and not is_idle_blocking:
+            runtime.maintenance_retry_deadlines.pop(project_id, None)
             continue
         try:
             runtime.working_set.activate(binding, "maintenance_retry_due")

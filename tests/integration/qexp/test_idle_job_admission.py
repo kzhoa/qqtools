@@ -1,5 +1,6 @@
 """Idle Job occupancy preempts before GPU or CPU reservation admission."""
 
+import errno
 import uuid
 
 import pytest
@@ -20,7 +21,7 @@ from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 
-def _occupy(root, version=1, phase="running"):
+def _occupy(root, version=1, phase="running", **identity):
     record = {
         "version": version,
         "runtime_id": "machine-runtime",
@@ -32,6 +33,7 @@ def _occupy(root, version=1, phase="running"):
         "parent_pid": 123,
         "parent_start_ticks": 1,
         "created_at": "2026-11-04T00:00:00Z",
+        **identity,
     }
     with idle_job_guard(root):
         write_idle_job_ownership(root, record)
@@ -97,6 +99,83 @@ def test_machine_replacement_cannot_discard_uncertain_idle_job(tmp_path):
         initialize_machine(runtime, "replacement", detach_old_runtime=True, confirmed=True)
     assert runtime.instance_id == before
     assert read_idle_job_ownership(runtime.root) == record
+
+
+@pytest.mark.parametrize(
+    ("evidence", "excluded"),
+    [
+        ("prior_boot", True),
+        ("absent_group", True),
+        ("foreign_intent", False),
+        ("permission_denied", False),
+        ("unsupported_group_probe", False),
+        ("reused_guardian_pid", False),
+    ],
+)
+def test_machine_replacement_requires_exit_proof_for_exact_owner(tmp_path, monkeypatch, evidence, excluded):
+    from qqtools.plugins.qexp.agent import idle_job_process
+    from qqtools.plugins.qexp.agent.context import MachineRuntime
+    from qqtools.plugins.qexp.agent.setup import SetupOperationalError, initialize_machine, machine_init_facts
+    from qqtools.plugins.qexp.infrastructure.process import ProcessIdentityRead
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "test-machine")
+    before = runtime.observe_instance_id()
+    boot_id = str(uuid.uuid4()) if evidence in {"prior_boot", "foreign_intent"} else idle_job_process.current_boot_id()
+    owner = _occupy(runtime.root, runtime_id=before, boot_id=boot_id)
+    directory = idle_job_instance_path(runtime.root, owner["instance_id"])
+    identity = {key: owner[key] for key in ("runtime_id", "instance_id", "boot_id")}
+    atomic_replace(
+        directory / "intent.json",
+        {
+            "idle_job_intent": {
+                **identity,
+                "version": owner["version"],
+                "parent_pid": owner["parent_pid"],
+                "parent_start_ticks": owner["parent_start_ticks"],
+                "gpu_ids": [1] if evidence == "foreign_intent" else owner["gpu_ids"],
+                "command": ["qexp-idle-test"],
+                "working_directory": str(tmp_path),
+                "stop_timeout_seconds": 1.0,
+            }
+        },
+    )
+    atomic_replace(
+        directory / "process.json",
+        {
+            "idle_job_process": {
+                **identity,
+                "version": 1,
+                "supervisor_pid": 123,
+                "supervisor_start_ticks": 10,
+                "pid": 456,
+                "process_group_id": 456,
+                "start_time_ticks": 20,
+                "started_at": "2026-12-15T00:00:00Z",
+            }
+        },
+    )
+    group_probes = []
+
+    def probe_group(pgid, signum):
+        group_probes.append((pgid, signum))
+        error = {
+            "absent_group": errno.ESRCH,
+            "permission_denied": errno.EPERM,
+            "unsupported_group_probe": errno.ENOSYS,
+        }.get(evidence)
+        if error is not None:
+            raise OSError(error, "injected group probe result")
+
+    monkeypatch.setattr(idle_job_process.os, "killpg", probe_group)
+    monkeypatch.setattr(idle_job_process, "read_process_identity", lambda _pid: ProcessIdentityRead("present", 21))
+    assert machine_init_facts(runtime)["local_execution_excluded"] is excluded
+    assert group_probes == ([] if evidence in {"prior_boot", "foreign_intent"} else [(456, 0)])
+    if not excluded:
+        with pytest.raises(SetupOperationalError, match="idle_job:cleanup_unconfirmed"):
+            initialize_machine(runtime, "replacement", detach_old_runtime=True, confirmed=True)
+    assert runtime.observe_instance_id() == before
+    assert read_idle_job_ownership(runtime.root) == owner
 
 
 @pytest.mark.parametrize(("version", "phase"), [(True, "running"), (1, "prepared"), (3, "running"), (2, "ready")])

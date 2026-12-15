@@ -48,6 +48,7 @@ from .helpers import (
     _publish_process_status,
     _read_pid,
 )
+from .idle_job_observation import DemandObservation
 from .inventory import BindingIndex, load_inventory, observe_live_bindings, reconcile_live_bindings_locked
 from .machine_naming import NAME_MISMATCH, name_mismatch_details
 from .project_io.executor import ProjectIOExecutor
@@ -638,6 +639,13 @@ def run_machine_agent_loop(
             observation_retry_log_at[stage] = now + 60
             write_managed_log(f"machine agent {stage} failed: {type(exc).__name__}\n")
 
+    def interrupt_idle_job() -> None:
+        if idle_job_supervisor is not None:
+            try:
+                idle_job_supervisor.tick(DemandObservation("unknown", "observation_failed"))
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError, KeyError):
+                pass
+
     def request_stop(signum: int, _frame: object) -> None:
         nonlocal stop, stop_reason, handled_signal
         stop = True
@@ -845,6 +853,7 @@ def run_machine_agent_loop(
                                 started_at=started_at,
                                 supervise=False,
                                 publish_snapshots=False,
+                                poll_dormant_checkpoints=observed_agent_mode == "daemon",
                             )
                             cycle_completed = True
                             if not has_consumed_binding:
@@ -880,6 +889,7 @@ def run_machine_agent_loop(
                 enablement_view_converged = False
                 ready = False
                 lifecycle_lock_missed = False
+                idle_delivered = False
                 partition_observation: str | None = None
                 try:
                     reconciliation = None
@@ -969,17 +979,15 @@ def run_machine_agent_loop(
                         else "blocked"
                     )
                     if idle_job_supervisor is not None:
+                        idle_delivered = True
+                        can_deliver = cycle_completed and not stop
                         advance_machine_idle_job(
-                            machine_runtime,
                             idle_job_supervisor,
-                            available_gpus=available_gpus,
+                            training=machine_runtime.last_cycle_training if can_deliver else "unknown",
+                            gpu_observation=machine_runtime.cycle_gpu_observation if can_deliver else None,
                             instance_id=instance_id,
-                            cycle_completed=cycle_completed,
-                            bindings=observed_bindings,
-                            registry_revision=registry_revision,
                             enablement_converged=enablement_view_converged,
                             partition_observation=partition_observation,
-                            use_dispatch_gpu_observation=True,
                         )
                     machine_only_ready = bool(
                         not enabled_project_ids
@@ -1037,11 +1045,8 @@ def run_machine_agent_loop(
                     machine_runtime.last_enablement_reconciliation_probe = _enablement_reconciliation_probe(
                         machine_runtime, None
                     )
-                    if idle_job_supervisor is not None:
-                        try:
-                            idle_job_supervisor.tick(demand="unknown")
-                        except (AttributeError, OSError, RuntimeError, ValueError, KeyError, TypeError):
-                            pass
+                    if not idle_delivered:
+                        interrupt_idle_job()
                     try:
                         _publish_process_status(
                             machine_runtime,
@@ -1125,11 +1130,7 @@ def run_machine_agent_loop(
             primary_traceback = exc.__traceback__
             stop = True
             stop_reason = "unhandled_exception"
-            if idle_job_supervisor is not None:
-                try:
-                    idle_job_supervisor.tick(demand="unknown")
-                except (AttributeError, OSError, RuntimeError, TypeError, ValueError, KeyError):
-                    pass
+            interrupt_idle_job()
             try:
                 exception_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
             except BaseException:
@@ -1193,13 +1194,6 @@ def run_machine_agent_loop(
                     controller.progress.close()
 
             run_cleanup_step("progress_observation_close", close_progress_observation)
-
-            def close_idle_job_observation() -> None:
-                controller = getattr(machine_runtime, "project_io_controller", None)
-                if controller is not None and isinstance(controller, ProjectIOController):
-                    controller.close_idle_job_observation()
-
-            run_cleanup_step("idle_job_observation_close", close_idle_job_observation)
 
             def close_machine_only_partition_scan() -> None:
                 previous_scan = getattr(machine_runtime, "_machine_only_partition_scan", None)

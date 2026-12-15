@@ -4,18 +4,14 @@ from __future__ import annotations
 
 import math
 import re
-import shlex
 import time
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping
 from datetime import datetime, timezone
-from itertools import islice
 from pathlib import Path
 from typing import Any
 
 from ..runtime.upgrade.contracts import PHASES
 from ..runtime.upgrade.framework import UPGRADE_STATES
-from ..upgrade_progress import validate_progress_evidence
-from .bindings import ProjectBinding
 from .idle_guard_digest import GUARD_REASONS
 
 DEMAND_DETAIL_MEMBER = "idle_job_demand_detail"
@@ -173,111 +169,9 @@ def validate_demand_detail(value: object) -> dict[str, Any] | None:
     return {**value, "projects": validated}
 
 
-def _select_migration(status: Mapping[str, Any]) -> dict[str, Any] | None:
-    migrations = status.get("migrations")
-    if not isinstance(migrations, list):
-        return None
-    active = None
-    for item in migrations:
-        if not isinstance(item, dict) or not all(_safe_token(item.get(key)) for key in ("name", "phase", "state")):
-            continue
-        if item["phase"] not in PHASES or item["state"] not in UPGRADE_STATES:
-            continue
-        if item["state"] == "repair_required":
-            return item
-        if active is None and item["state"] not in {"completed", "idle"}:
-            active = item
-    return active
-
-
-def upgrade_blocker_detail(status: Mapping[str, Any]) -> dict[str, Any]:
-    migration = _select_migration(status)
-    if migration is None or not _safe_token(migration.get("blocker")):
-        return {}
-    result = {key: migration[key] for key in ("name", "phase", "state", "blocker")}
-    detail = migration.get("detail")
-    if isinstance(detail, Mapping):
-        names = detail.get("blocking_machines", detail.get("machines"))
-        if isinstance(names, list):
-            result["machines"] = [name for name in names[:3] if _safe_token(name)]
-        elif _safe_token(machine := detail.get("machine", detail.get("machine_name"))):
-            result["machines"] = [machine]
-    return result
-
-
-def _last_progress_at(migration: dict[str, Any]) -> str | None:
-    if migration.get("in_flight"):
-        return None
-    try:
-        progress, _ = validate_progress_evidence(migration.get("progress"), migration.get("progress_evidence"))
-    except (TypeError, ValueError):
-        return None
-    timestamp = progress["last_progress_at"]
-    return timestamp if _utc_timestamp(timestamp) is not None else None
-
-
-def _project_detail(
-    project_id: str,
-    *,
-    binding: ProjectBinding | None,
-    runtime_root: Path | None,
-    cached_binding: object,
-    cached_status: object,
-) -> dict[str, Any]:
-    migration = None
-    command = None
-    if binding is not None and runtime_root is not None:
-        command = shlex.join(
-            ["qexp", "--machine-runtime-root", str(runtime_root), "admin", "upgrade", "status", "--project", project_id]
-        )
-        if (
-            cached_binding == binding
-            and isinstance(cached_status, Mapping)
-            and cached_status.get("project_id") == project_id
-            and cached_status.get("shared_root") == str(binding.shared_root)
-        ):
-            migration = _select_migration(cached_status)
-    blocker = upgrade_blocker_detail(cached_status) if migration is not None else {}
-    return {
-        **{key: blocker[key] for key in ("blocker", "machines") if key in blocker},
-        "project_id": project_id,
-        "migration": migration["name"] if migration is not None else None,
-        "phase": migration["phase"] if migration is not None else None,
-        "state": migration["state"] if migration is not None else None,
-        "last_progress_at": _last_progress_at(migration) if migration is not None else None,
-        "detail_command": command,
-    }
-
-
-def build_demand_observation(
-    code: str,
-    *,
-    project_ids: Collection[str] | None = None,
-    bindings: Sequence[ProjectBinding] = (),
-    runtime_root: Path | None = None,
-    upgrade_bindings: Mapping[str, ProjectBinding] | None = None,
-    upgrade_projects: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Sample the existing blocker collection without sorting or copying it."""
-    if project_ids is None:
-        return {"code": code, "project_count": None, "projects": []}
-    count = len(project_ids)
-    ids = tuple(islice(project_ids, _MAX_PROJECTS))
-    projects = []
-    for project_id in ids:
-        binding = None
-        if code == "upgrade_blocks_idle":
-            binding = next((item for item in bindings if item.project_id == project_id), None)
-        projects.append(
-            _project_detail(
-                project_id,
-                binding=binding,
-                runtime_root=runtime_root,
-                cached_binding=upgrade_bindings.get(project_id) if upgrade_bindings is not None else None,
-                cached_status=upgrade_projects.get(project_id) if upgrade_projects is not None else None,
-            )
-        )
-    return {"code": code, "project_count": count, "projects": projects}
+def build_demand_observation(code: str) -> dict[str, Any]:
+    """New observations are local. Old status files may still carry Projects."""
+    return {"code": code, "project_count": None, "projects": []}
 
 
 def _scope(detail: Mapping[str, Any]) -> frozenset[tuple]:

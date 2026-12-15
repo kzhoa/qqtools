@@ -1048,38 +1048,3 @@ def test_validation_uses_both_free_slots_when_supported_hang_limit_is_reached(tm
         first.project_id,
         second.project_id,
     }
-
-
-@pytest.mark.parametrize("fault", ["exit_epoch", "initial_degraded", "exit_degraded"])
-def test_idle_demand_requires_same_healthy_executor_at_both_turn_boundaries_policy(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    fault: str,
-) -> None:
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "gpu-1")
-    executor = _SnapshotStubExecutor("r" * 64)
-    controller = ProjectIOController(runtime, executor)  # type: ignore[arg-type]
-    snapshot = executor.admission_snapshot
-    reads = 0
-
-    def inject(*, replay_archives: bool = True) -> tuple[dict[str, Any], tuple[ProjectIORequest, ...]]:
-        nonlocal reads
-        reads += 1
-        if reads == 2 and fault == "exit_epoch":
-            executor.begin_epoch()
-        status, unresolved = snapshot(replay_archives=replay_archives)
-        if (reads == 1 and fault == "initial_degraded") or (reads == 2 and fault == "exit_degraded"):
-            status = {**status, "envelope": "degraded"}
-        return status, unresolved
-
-    def demand() -> str:
-        return controller.advance_idle_job_demand([], 0, gpu_capacity=1, cpu_capacity=1, capacity_key="test")
-
-    assert demand() == "idle"
-    with monkeypatch.context() as patch:
-        patch.setattr(executor, "admission_snapshot", inject)
-        assert demand() == "unknown"
-    assert demand() == "idle"
-    with controller.admission_turn():
-        assert demand() == "unknown"

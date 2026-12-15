@@ -100,6 +100,7 @@ def test_startup_and_each_slice_do_not_drain_retained_inventory(tmp_path, monkey
     supervisor.close()
 
 
+@pytest.mark.usefixtures("qexp_healthy_clock")
 @pytest.mark.parametrize("authority_mode", ["bounded_lease", "holder_bound"])
 def test_bounded_materialization_and_offline_completion_survive_restart(tmp_path, monkeypatch, authority_mode):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")

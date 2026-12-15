@@ -1,4 +1,4 @@
-"""Idle demand scans consider only work eligible for this machine's capacity."""
+"""QQTOOLS-COMPAT-0038: old daemon probe semantics on the upgraded worker."""
 
 import time
 
@@ -16,8 +16,17 @@ def _scan(executor, binding, revision, *, gpu_capacity=1, cpu_capacity=1):
     state = {"scheduling_model": "ranked_queue_v1", "continuation": None}
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        request = executor.prepare_idle_job_probe(
-            binding, revision, probe_state=state, gpu_capacity=gpu_capacity, cpu_capacity=cpu_capacity
+        request = executor._prepare_request(
+            binding,
+            revision,
+            "idle_job_probe",
+            {
+                "machine_name": binding.machine_name,
+                "probe_state": state,
+                "gpu_capacity": gpu_capacity,
+                "cpu_capacity": cpu_capacity,
+            },
+            source_revisions=None,
         )
         assert executor.start(request.request_id) is not None
         result = None

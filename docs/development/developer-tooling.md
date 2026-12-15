@@ -62,59 +62,40 @@ system Python installations are allowed. The Python range does not automatically
 upgrade an existing interpreter to the newest patch release; maintainers update
 uv/Python periodically. No `.python-version` or global default Python is needed.
 
-The script calls tox through `sys.executable` from the repository root. `unit`
-and `preflight` commands both execute in the `unit` tox environment at
-`~/.local/share/qqtools/tox/unit`. This keeps large dependencies on the user's home
-filesystem and reuses them across local worktrees. Run commands that may update
-the shared tox environment serially across worktrees. Direct tox commands still
-use the repository `.tox/` unless given `--workdir ~/.local/share/qqtools/tox`.
-Tox owns the environment lifecycle and commands; tox-uv delegates creation
-and dependency installation to uv. The backend's uv version is pinned, while the
-initial uv launcher is provided by the developer. The shared environment installs the full project extras so optional-feature unit tests
-have their dependencies. A cold run can download large PyTorch packages; “quick”
-describes the unit-test scope, not first-time dependency installation.
+Run `./scripts/dev env` once on a new machine. Select the printed interpreter
+in the IDE. The default is `~/.local/share/qqtools/tox/unit/bin/python`
+(`unit/Scripts/python.exe` on Windows). The parent directory can be set with
+`QQTOOLS_TOX_WORK_DIR`, otherwise it follows `XDG_DATA_HOME/qqtools/tox`
+when XDG_DATA_HOME is set. Existing repository `.venv` directories are untouched.
 
-`test` forwards pytest arguments unchanged (an optional leading `--` is removed).
-Its pytest default `testpaths` is `tests/unit`, even with options such as `-q` or
-`-k retry`. Explicit paths/node IDs override that default using pytest's own
-parser. Relative test paths are relative to the repository root. Maintainers may
-deliberately use pytest options to override this daily-test configuration.
+Only `env` provisions the shared interpreter. It reuses a compatible Python 3.13
+virtual environment, takes a temporary constraints snapshot of installed
+non-editable dependencies, and installs editable `.[full]` and pytest-xdist.
+The snapshot excludes qqtools itself. A version conflict requires deliberate
+resolution. To try incompatible versions, set `QQTOOLS_TOX_WORK_DIR` to a
+different directory for all commands. Run provisioning serially across worktrees.
+A fresh installation can download large PyTorch packages.
 
-### Reuse a compatible tox environment from an independent worktree
+`test` and the local source stage of `preflight` invoke that interpreter directly
+with the current checkout's `src` on PYTHONPATH and bounded numerical threads.
+They never install packages into it. Focused tests need only their actual
+dependencies plus pytest and pytest-xdist. Preflight checks full requirements
+and installed dependency consistency before running the gate. Rerun
+`./scripts/dev env` to add missing dependencies. For multiple worktrees,
+mark each checkout's `src` as a source root in its IDE. The shared editable
+installation points to the last checkout used for provisioning.
 
-All local worktrees use the same default user-cache tox path. For focused tests,
-run pytest from the feature worktree using the existing compatible interpreter
-and point `PYTHONPATH` at that worktree's `src/`:
-
-```bash
-cd /path/to/feature-worktree
-PYTHONPATH="$PWD/src" ~/.local/share/qqtools/tox/unit/bin/python -c \
-  'import qqtools; print(qqtools.__file__)'
-PYTHONPATH="$PWD/src" ~/.local/share/qqtools/tox/unit/bin/python -m pytest \
-  tests/unit/path/to/test_file.py -q
-```
-
-The printed module path must start with the feature worktree's `src/qqtools`.
-Use the corresponding existing lane interpreter for focused Integration tests.
-This reuses dependencies without reinstalling the shared tox environment. If
-its interpreter or dependencies are incompatible, run `./scripts/dev test`
-serially so tox can update the shared environment for that checkout.
-Complete preflight and configured promotion gates still use their standard
-entry points and exact candidate checkout.
-
-`env` creates `.venv` with the entry point's interpreter, or reuses an existing
-Python 3.13 environment. It installs editable `.[full]` and pytest-xdist explicitly
-into that environment, regardless of any activated environment. Rerun after
-dependency changes; installation is additive, not an exact dependency sync.
-An incompatible or broken `.venv` produces a rebuild instruction instead of
-silently deleting it. Select `.venv/bin/python` (Windows: `.venv/Scripts/python.exe`)
-in the IDE. IDE dependencies do not control either tox gate.
+`test` defaults to `tests/unit`. Explicit pytest paths, node IDs and options
+override the defaults. An optional leading `--` is removed.
+The isolated qexp integration stage still uses tox and can require network access.
+Direct tox commands default to the repository `.tox/`. Avoid pointing tox's
+unit provisioning at the shared interpreter because tox may recreate it.
 
 ## Shared validation and versions
 
 Local `preflight` and CI `preflight-ci` run `scripts/ci/run_preflight.py`, the sole
 gate manifest. The runner rejects non-3.13 Python and non-Linux hosts before
-running checks. The local entry point also checks prerequisites before tox setup.
+running checks. The local entry point also checks prerequisites before launching validation.
 No filtering or skip arguments are accepted by `preflight`.
 
 ### Automatic tmpfs acceleration (`/dev/shm`)
@@ -132,7 +113,7 @@ mkdir -p /dev/shm/qqtools-pytest
 TMPDIR=/dev/shm/qqtools-pytest ./scripts/dev preflight
 ```
 
-`tox.ini` forwards `TMPDIR` through `passenv`, so explicit overrides work for
+The local interpreter inherits `TMPDIR` and tox forwards it through `passenv`, so explicit overrides work for
 both `./scripts/dev test` and `./scripts/dev preflight`.
 
 CI continues to obtain Python 3.13 from setup-python, install CPU-only PyTorch
@@ -161,18 +142,10 @@ For initial provisioning only, maintainers can run:
 
 ```bash
 ./scripts/dev env
-uv run --no-project --python 3.13 --with 'tox==4.61.5' \
-  --with 'tox-uv==1.36.0' --with 'uv==0.12.16' \
-  python -m tox run --workdir ~/.local/share/qqtools/tox -e unit --notest
 ```
 
-This does not validate the repository; run the standard test/preflight commands
-after installation. Switching from virtualenv/pip may recreate old tox environments
-once. The standard entry point selects different commands in the same named tox
-environment; assigning two environment names the same directory would cause tox
-to rebuild on every switch. Direct `tox -e preflight` uses a small tool-only
-wrapper that delegates to `unit`, without another full dependency installation.
-Run commands serially. CI environments can reuse the uv cache.
+This prepares dependencies without running validation. Run the standard
+test and preflight commands separately. CI environments can reuse the uv cache.
 For a cache on a different filesystem from the environments, `UV_LINK_MODE=copy`
 explicitly accepts copying. For link-based reuse, place a personal `UV_CACHE_DIR`
 on the same filesystem as the environments, provided it supports linking. Neither

@@ -1,10 +1,7 @@
-"""Unit tests for Wave 3 Card D1: SchedulerDispatchDriver, capacity transport, and Idle Job Gather protection."""
+"""Unit tests for Wave 3 Card D1: SchedulerDispatchDriver, capacity transport, and Gather admission."""
 
 from __future__ import annotations
 
-import json
-import sys
-import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,20 +10,14 @@ from typing import Any
 import pytest
 
 from qqtools.plugins.qexp import init_shared_root
-from qqtools.plugins.qexp.agent import idle_job as idle_job_module
 from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.agent.idle_job import IdleJobSupervisor
-from qqtools.plugins.qexp.agent.idle_job_config import set_idle_job_config
-from qqtools.plugins.qexp.agent.idle_job_integration import advance_machine_idle_job
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.protocol import (
     PROJECT_IO_PROTOCOL_VERSION,
     ProjectIORequest,
     ProjectIOResult,
-    ValidationIdentity,
 )
 from qqtools.plugins.qexp.agent.setup import initialize_machine
-from qqtools.plugins.qexp.gpu_policy import GpuDiscovery, GpuReservationPolicy
 from qqtools.plugins.qexp.runtime.records import utc_now
 from qqtools.plugins.qexp.runtime.resources.reservations import reservation_snapshot, reserve_admitted
 from qqtools.plugins.qexp.scheduling.grants import BorrowAdmissionGrant, PrimaryEmptinessProof
@@ -230,36 +221,11 @@ class _StubExecutor:
             {"lane": lane, "round_id": round_id, "targets": targets},
         )
 
-    def prepare_idle_job_probe(
-        self,
-        binding: Any,
-        registry_revision: int,
-        *,
-        probe_state: dict[str, Any],
-        gpu_capacity: int,
-        cpu_capacity: int,
-    ) -> ProjectIORequest:
-        return self._make_request(
-            binding,
-            registry_revision,
-            "idle_job_probe",
-            {
-                "machine_name": binding.machine_name,
-                "probe_state": probe_state,
-                "gpu_capacity": gpu_capacity,
-                "cpu_capacity": cpu_capacity,
-            },
-        )
-
     def resolve_stale_primary_probe(self, request_id: str, _request: ProjectIORequest) -> bool:
         self._unresolved.pop(request_id, None)
         return True
 
     def resolve_stale_primary_emptiness_verify(self, request_id: str, _request: ProjectIORequest) -> bool:
-        self._unresolved.pop(request_id, None)
-        return True
-
-    def resolve_stale_idle_job_probe(self, request_id: str, _request: ProjectIORequest) -> bool:
         self._unresolved.pop(request_id, None)
         return True
 
@@ -629,51 +595,32 @@ def test_dev10_verify_primary_emptiness_budget_exhaustion_retries_without_false_
     assert grant.lane == "gpu"
 
 
-def test_idle_job_blocked_on_active_quiescence_without_synthetic_reservation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(idle_job_module, "IDLE_DECISION_SECONDS", 5.0)
-    runtime, controller, _driver, executor, bindings, revision = _setup_controller(tmp_path)
-    set_idle_job_config(
-        runtime,
-        enabled=True,
-        gpu_ids=(0, 1),
-        command=f'{sys.executable} -c "import time; time.sleep(10)"',
-        working_directory=str(tmp_path),
-        idle_delay_seconds=0.0,
-        stop_timeout_seconds=0.5,
-    )
-    supervisor = IdleJobSupervisor(runtime)
-    policy = GpuReservationPolicy(GpuDiscovery((0, 1), "available"), None, "unset")
-
-    # First call starts idle_job_probe via advance_idle_job_demand inside admission_turn.
+def test_waiting_for_aggregation_blocks_borrow_without_synthetic_reservations(tmp_path: Path):
+    runtime, controller, driver, executor, bindings, revision = _setup_controller(tmp_path)
     with controller.admission_turn():
-        demand1 = controller.advance_idle_job_demand(
-            tuple(bindings), revision, gpu_capacity=2, cpu_capacity=4, capacity_key="cap-1"
+        assert (
+            controller.issue_borrow_admission(bindings, revision, lane="gpu", visible_capacity=4, free_capacity=2)
+            is None
         )
-    assert demand1 == "unknown"
-    probe_req = next(req for req in executor.started_requests if req.operation_kind == "idle_job_probe")
-
-    # Simulate active Gather on g1 returning state="active".
+    (probe,) = executor.started_requests
+    assert probe.operation_kind == "scheduler_primary_probe"
     executor.push_result(
-        probe_req,
+        probe,
         {
-            "state": "active",
-            "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": None},
             "scheduling_model": "ranked_queue_v1",
+            "demand": "waiting_for_aggregation",
+            "probe_state": None,
+            "route_revisions": None,
         },
     )
     with controller.admission_turn():
-        demand2 = controller.advance_idle_job_demand(
-            tuple(bindings), revision, gpu_capacity=2, cpu_capacity=4, capacity_key="cap-1"
+        assert (
+            controller.issue_borrow_admission(bindings, revision, lane="gpu", visible_capacity=4, free_capacity=2)
+            is None
         )
-    assert demand2 == "busy"
-    status = supervisor.tick(demand=demand2, gpu_policy=policy)
-    assert status["state"] == "waiting"
-    assert status["reason"] == "busy"
-    # Zero synthetic GPU reservations created.
+    assert "gpu" not in driver.borrow_grants
+    assert {req.operation_kind for req in executor.started_requests} == {"scheduler_primary_probe"}
     snap = reservation_snapshot(runtime.root)
     assert snap.reserved_gpu_ids == frozenset()
     assert snap.active == ()
     assert snap.provisional == ()
-    assert supervisor.shutdown()

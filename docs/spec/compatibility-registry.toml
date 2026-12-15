@@ -1,4 +1,4 @@
-next_id = 38
+next_id = 39
 
 [[items]]
 id = "QQTOOLS-COMPAT-0033"
@@ -99,3 +99,30 @@ recovery_command = "qexp admin upgrade advance --project PATH --enable-ranked-qu
 workload_continuity = true
 interruption_budget_seconds = 30.0
 
+
+[[items]]
+id = "QQTOOLS-COMPAT-0038"
+component = "qexp.idle-job-worker"
+kind = "runtime_protocol"
+status = "compatibility_active"
+summary = "Accept legacy idle_job_probe and idle_decision_guard payloads from a running daemon after package replacement. Retain worker handlers, wire validation and old response timestamps through the L1 restart window. New controllers never issue either operation."
+introduced_in = "1.4.7"
+legacy_removed_in = "1.5.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0038"
+owner = "qexp"
+verification = [
+    "tests/integration/qexp/test_idle_queue_upgrade.py",
+    "tests/integration/qexp/test_idle_job_demand.py",
+]
+extensions = []
+normal_level = "L1"
+recovery_level = "L1"
+source_versions = ["1.4.7"]
+target_version = "1.4.8"
+mixed_version_range = ["1.4.7 controller with updated workers until local agent restart"]
+normal_commands = ["python -m pip install --upgrade qqtools", "qexp agent restart"]
+machine_status_command = "qexp status --json"
+recovery_command = "qexp agent restart"
+workload_continuity = true
+interruption_budget_seconds = 30.0
