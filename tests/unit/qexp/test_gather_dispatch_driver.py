@@ -12,6 +12,7 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
+from qqtools.plugins.qexp.agent.project_io.drivers.scheduler_dispatch import RetainedCandidate
 from qqtools.plugins.qexp.agent.project_io.protocol import (
     PROJECT_IO_PROTOCOL_VERSION,
     ProjectIORequest,
@@ -349,7 +350,7 @@ def test_dev02_quota_rejection_invalidates_retained_candidate_and_preserves_offe
         "continuation": None,
         "witness": {"index_revision": 1},
     }
-    driver.observations[obs_key] = evidence_a
+    driver.observations[obs_key] = RetainedCandidate(evidence_a)
 
     # Between observe and reservation, group-a consumes its 2-GPU quota (physical GPUs 2,3 remain free).
     reserve_admitted(
@@ -422,7 +423,7 @@ def test_dev02_quota_rejection_invalidates_retained_candidate_and_preserves_offe
     obs_key_b = driver.observation_service_key(ident, "gpu", "primary")
     cand_c = _candidate("t-group-c", "group-c", requested_gpus=1, gpu_limit_gpus=4)
     evidence_c = {**evidence_b, "candidate": cand_c}
-    driver.observations[obs_key_b] = evidence_c
+    driver.observations[obs_key_b] = RetainedCandidate(evidence_c)
     orig_prepare = executor.prepare_scheduler_claim
     executor.prepare_scheduler_claim = lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("boom"))
     try:
@@ -624,3 +625,167 @@ def test_waiting_for_aggregation_blocks_borrow_without_synthetic_reservations(tm
     assert snap.reserved_gpu_ids == frozenset()
     assert snap.active == ()
     assert snap.provisional == ()
+
+
+def _retain(driver, identity, role):
+    candidate = _candidate("waiting", "group")
+    candidate.update(admission_role=role, worker_scheduling_role=role)
+    evidence = {
+        "scheduling_model": "ranked_queue_v1",
+        "outcome": "candidate",
+        "reason": "candidate_ready",
+        "source_revisions": {"ready_v3_index": 1},
+        "candidate": candidate,
+        "cursor": None,
+        "continuation": None,
+        "witness": {"index_revision": 1},
+    }
+    key = driver.observation_service_key(identity, "gpu", role)
+    driver.observations[key] = RetainedCandidate(evidence)
+    return key, {identity.project_id: evidence}
+
+
+def test_replaced_candidate_cannot_allocate_from_deferred_primary_callback(tmp_path):
+    runtime, controller, driver, executor, bindings, revision = _setup_controller(tmp_path)
+    identity = controller._binding_identity(bindings[0], revision, executor.epoch)
+    key, observations = _retain(driver, identity, "primary")
+    with controller.admission_turn():
+        controller.advance_scheduler_claims(
+            bindings,
+            revision,
+            lane="gpu",
+            admission_role="primary",
+            observations=observations,
+            available_gpu_ids=[0, 1],
+            available_cpu_slots=0,
+        )
+        replacement = RetainedCandidate(dict(driver.observations[key].evidence))
+        driver.observations[key] = replacement
+    assert driver.observations[key] is replacement
+    assert not executor.started_requests
+    assert not reservation_snapshot(runtime.root).reservations
+
+
+@pytest.mark.parametrize("fence", ["limit", "owner", "membership", "guard", "insufficient", "eligible"])
+def test_borrow_reservation_with_dormant_peer(tmp_path, monkeypatch, fence):
+    from contextlib import contextmanager
+    from dataclasses import replace
+
+    runtime, controller, driver, executor, bindings, revision = _setup_controller(tmp_path, ("resident", "dormant"))
+    resident, dormant = bindings
+    identity, peer = (controller._binding_identity(b, revision, executor.epoch) for b in bindings)
+    controller._services.validated.remove(peer)
+    key, observations = _retain(driver, identity, "borrow")
+    for participant in (identity, peer):
+        driver.primary_emptiness_proofs[participant, "gpu"] = driver._proof_from_witness("gpu", _valid_witness())
+
+    def issue():
+        return controller.issue_borrow_admission(bindings, revision, lane="gpu", visible_capacity=2, free_capacity=2)
+
+    with controller.admission_turn():
+        assert issue() is None
+    verify = executor.started_requests.pop()
+    executor.push_result(
+        verify, {"verified_project_ids": sorted(b.project_id for b in bindings), "stale_project_ids": []}
+    )
+    with controller.admission_turn():
+        grant = issue()
+        assert grant is not None
+        if fence == "membership":
+            grant = replace(grant, identities=frozenset({identity}))
+            driver.borrow_grants["gpu"] = grant
+        elif fence in {"limit", "owner"}:
+            # Pending CPU offers also constrain a new GPU offer.
+            for i in range(4 if fence == "limit" else 1):
+                driver.pending_claim_offers[str(i)] = SimpleNamespace(
+                    identity=peer if fence == "limit" else identity, candidate={"lane": "cpu"}
+                )
+        elif fence == "guard":
+            guard = runtime.binding_commit_guard
+
+            @contextmanager
+            def disable_before_guard(binding, *, blocking):
+                runtime.set_enabled(dormant.project_id, False)
+                with guard(binding, blocking=blocking) as acquired:
+                    yield acquired
+
+            monkeypatch.setattr(runtime, "binding_commit_guard", disable_before_guard)
+        elif fence == "insufficient":
+            # Simulate a competing allocation between digest validation and resource selection.
+            from qqtools.plugins.qexp.agent.project_io.drivers import scheduler_dispatch
+
+            original = driver.primary_capacity_snapshot
+
+            def after_snapshot():
+                snapshot = original()
+                monkeypatch.setattr(
+                    scheduler_dispatch, "reservation_snapshot", lambda root: SimpleNamespace(reserved_gpu_ids=[1])
+                )
+                return snapshot
+
+            monkeypatch.setattr(driver, "primary_capacity_snapshot", after_snapshot)
+        controller.advance_scheduler_claims(
+            [resident],
+            revision,
+            lane="gpu",
+            admission_role="borrow",
+            observations=observations,
+            available_gpu_ids=[0, 1],
+            available_cpu_slots=0,
+            borrow_admission=grant,
+        )
+        if fence in {"limit", "owner", "membership"}:
+            assert driver.borrow_grants["gpu"] is grant
+            assert key in driver.observations
+        else:
+            assert "gpu" not in driver.borrow_grants
+            assert key not in driver.observations
+    assert len(reservation_snapshot(runtime.root).provisional) == int(fence == "eligible")
+    assert len(executor.started_requests) == int(fence == "eligible")
+    if fence == "membership":
+        del driver.primary_emptiness_proofs[peer, "gpu"]
+        with controller.admission_turn():
+            assert issue() is None
+        assert not executor.started_requests
+
+
+def test_cleanup_priority_through_verification_failure_and_stale_singleton(tmp_path):
+    runtime, controller, driver, executor, bindings, revision = _setup_controller(tmp_path)
+    binding = bindings[0]
+    identity = controller._binding_identity(binding, revision, executor.epoch)
+    key, observations = _retain(driver, identity, "borrow")
+    driver.observations[key].waiting_for_cleanup = True
+    driver.primary_emptiness_proofs[identity, "gpu"] = driver._proof_from_witness("gpu", _valid_witness())
+
+    def turn():
+        with controller.admission_turn():
+            assert (
+                controller.issue_borrow_admission(bindings, revision, lane="gpu", visible_capacity=2, free_capacity=2)
+                is None
+            )
+            return controller.advance_scheduler_claims(
+                bindings,
+                revision,
+                lane="gpu",
+                admission_role="borrow",
+                observations=observations,
+                available_gpu_ids=[0, 1],
+                available_cpu_slots=0,
+            )
+
+    waiting = {binding.project_id: {"outcome": "retrying_admission"}}
+    assert turn() == waiting
+    for _ in range(2):
+        request = executor.started_requests.pop()
+        executor.push_result(request, {}, status="failed", bypass_wire_validation=True)
+        assert turn() == waiting
+        assert not executor.started_requests
+        controller._services.clear_service_failure((identity, "scheduler_verify_primary_emptiness", "gpu", "primary"))
+        assert turn() == waiting
+    executor.push_result(
+        executor.started_requests.pop(), {"verified_project_ids": [], "stale_project_ids": [binding.project_id]}
+    )
+    assert turn() == {}
+    assert turn() == {}
+    assert executor.started_requests.pop().parameters["phase"] == "scan"
+    assert not reservation_snapshot(runtime.root).reservations

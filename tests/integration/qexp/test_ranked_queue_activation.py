@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from qqtools.plugins.qexp.agent.project_io.drivers.scheduler_dispatch import RetainedCandidate
 from qqtools.plugins.qexp.commands import task as task_commands
 from qqtools.plugins.qexp.config_types import RootConfig
 from qqtools.plugins.qexp.machine_state import publish_machine_snapshots
@@ -973,7 +974,7 @@ def test_scheduler_dispatch_driver_ranked_observe_claim_commit_mixed_and_replay(
         "continuation": None,
         "witness": None,
     }
-    driver.observations[ranked_obs_key] = ranked_cand_obs
+    driver.observations[ranked_obs_key] = RetainedCandidate(ranked_cand_obs)
     driver.advance_scheduler_claims(
         [b_ranked],
         1,

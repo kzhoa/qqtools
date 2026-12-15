@@ -26,6 +26,7 @@ from qqtools.plugins.qexp.agent.setup import (
 )
 from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.cli.parser import build_parser
+from qqtools.plugins.qexp.runtime.records import utc_now
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -1455,6 +1456,7 @@ def test_dormant_transition_waits_for_initial_snapshot_receipt_across_delayed_pu
     for proj in (p_alpha, p_beta, p_old):
         initialize_project(proj)
     register_projects(runtime, [p_alpha, p_beta, p_old])
+    started_at = utc_now()
     _seed_running_agent(runtime, projects=[p_alpha, p_beta, p_old], instance_id="inst-delayed")
     for proj_path in (p_alpha, p_beta, p_old):
         binding = next(b for b in runtime.load_registry()[1] if b.shared_root == proj_path / ".qexp")
@@ -1470,7 +1472,7 @@ def test_dormant_transition_waits_for_initial_snapshot_receipt_across_delayed_pu
         runtime,
         instance_id="inst-delayed",
         loop_interval=1.0,
-        started_at="2026-12-13T00:00:00Z",
+        started_at=started_at,
         available_gpus=[0],
     )
 
@@ -1534,7 +1536,15 @@ def test_dormant_transition_waits_for_initial_snapshot_receipt_across_delayed_pu
                 break
             time.sleep(0.02)
 
-        assert len(runtime.working_set.dormant_enabled_project_ids()) == 3
+        dormant = runtime.working_set.dormant_enabled_project_ids()
+        assert len(dormant) == 3
+        assert set(dormant) == {binding.project_id for binding in bindings}
+        # Manual dispatch omits the lifecycle loop's process status publication.
+        # Dormant receipts are valid for this agent instance after heartbeats stop.
+        status_path = runtime.paths["agent"] / "status.json"
+        status = read_json(status_path)
+        status["machine_agent"].update(started_at=started_at, dormant_project_ids=dormant)
+        atomic_replace(status_path, status)
         report = json.loads(_run(runtime, capsys, "status", "--json", code=0))
         assert report["intake"] == "ready"
         assert all(p["intake"] == "ready" and p["observation_error"] is None for p in report["projects"])

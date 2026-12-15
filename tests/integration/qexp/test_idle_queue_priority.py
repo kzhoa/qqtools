@@ -139,10 +139,12 @@ def test_restart_then_repeated_training_preempts_each_replacement(tmp_path):
         process.wait(timeout=5)
 
 
-def test_authorized_borrow_retries_after_placeholder_cleanup(tmp_path):
+@pytest.mark.parametrize("lane", ["cpu", "gpu"])
+def test_authorized_borrow_retries_after_placeholder_cleanup(tmp_path, lane):
     from qqtools.plugins.qexp.commands.group import change_worker, create_group
 
     runtime = _machine(tmp_path)
+    set_cpu_lane_capacity(runtime.root, capacity=1)
     project = tmp_path / "borrow"
     initialize_project(project)
     register_projects(runtime, [project])
@@ -157,7 +159,8 @@ def test_authorized_borrow_retries_after_placeholder_cleanup(tmp_path):
             [sys.executable, str(tmp_path / "command.py"), "borrow"],
             group="borrow-group",
             placement={"mode": "group", "machines": []},
-            requested_gpus=1,
+            requested_gpus=int(lane == "gpu"),
+            requested_cpus=1 if lane == "cpu" else None,
             working_dir=tmp_path,
         )
         _wait(runtime, lambda events: any(name == "borrow" for name, _ in events))

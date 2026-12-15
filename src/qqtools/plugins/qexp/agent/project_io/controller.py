@@ -27,6 +27,7 @@ from .drivers import (
     SchedulerDispatchDriver,
 )
 from .drivers.common import MAX_RETAINED_SCHEDULER_INTENTS, ServiceKey
+from .drivers.scheduler_dispatch import RetainedCandidate
 from .executor import ProjectIOExecutor
 from .ledger import FailureBackoff, OperationLedger
 from .protocol import ProjectIORequest, ValidationIdentity
@@ -186,12 +187,8 @@ class ProjectIOController:
         return self._scheduler_driver.reservation_reconcile_backoff
 
     @property
-    def _observations(self) -> dict[ServiceKey, Mapping[str, Any]]:
+    def _observations(self) -> dict[ServiceKey, RetainedCandidate]:
         return self._scheduler_driver.observations
-
-    @_observations.setter
-    def _observations(self, value: dict[ServiceKey, Mapping[str, Any]]) -> None:
-        self._scheduler_driver.observations = value
 
     @property
     def _primary_rounds(self):

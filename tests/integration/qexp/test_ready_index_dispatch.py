@@ -826,9 +826,8 @@ def test_unprobeable_enabled_project_blocks_borrow_admission(tmp_path: Path) -> 
             and key[1] == "scheduler_observe"
             and key[2] == "gpu"
             and key[3] == "borrow"
-            and isinstance(ev, Mapping)
-            and isinstance(ev.get("candidate"), Mapping)
-            and ev["candidate"].get("task_id") == task_id
+            and isinstance(ev.evidence.get("candidate"), Mapping)
+            and ev.evidence["candidate"].get("task_id") == task_id
             for key, ev in driver.observations.items()
         )
 

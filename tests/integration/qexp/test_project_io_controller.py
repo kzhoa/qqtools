@@ -24,6 +24,7 @@ from qqtools.plugins.qexp.agent.project_io import executor as project_io_executo
 from qqtools.plugins.qexp.agent.project_io import fence as project_io_fence_module
 from qqtools.plugins.qexp.agent.project_io import worker as project_io_worker_module
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
+from qqtools.plugins.qexp.agent.project_io.drivers.scheduler_dispatch import RetainedCandidate
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.project_io.handlers import maintenance_ops as project_io_maintenance_ops
 from qqtools.plugins.qexp.agent.project_io.handlers import scheduler_ops as project_io_scheduler_ops
@@ -1522,14 +1523,14 @@ def test_borrow_capability_is_exact_one_turn_and_rechecked_before_reservation(tm
         grant = None
         deadline = time.monotonic() + 5
 
-        def try_claim(capability):
+        def try_claim(capability, available=(0, 1)):
             controller.advance_scheduler_claims(
                 bindings,
                 revision,
                 lane="gpu",
                 admission_role="borrow",
                 observations=observations,
-                available_gpu_ids=[0, 1],
+                available_gpu_ids=available,
                 available_cpu_slots=0,
                 borrow_admission=capability,
             )
@@ -1542,6 +1543,13 @@ def test_borrow_capability_is_exact_one_turn_and_rechecked_before_reservation(tm
                 if grant is not None and fence != "expired":
                     if fence == "copied":
                         grant = replace(grant)
+                        try_claim(grant, ())
+                        assert (
+                            controller.advance_scheduler_observations(
+                                bindings, revision, lane="gpu", admission_role="borrow"
+                            )
+                            == observations
+                        )
                     elif fence == "capacity":
                         reserve(runtime.root, "other-task", [1])
                     else:
@@ -1552,6 +1560,11 @@ def test_borrow_capability_is_exact_one_turn_and_rechecked_before_reservation(tm
             time.sleep(0.02)
         assert grant is not None
         if fence == "expired":
+            try_claim(grant, ())
+            assert (
+                controller.advance_scheduler_observations(bindings, revision, lane="gpu", admission_role="borrow")
+                == observations
+            )
             try_claim(grant)
         assert not any(request.operation_kind == "scheduler_claim" for request in executor.unresolved_requests())
         assert load_task(cfg, task.task_id).claim_control.get("active_claim") is None
@@ -4645,8 +4658,7 @@ def test_full_scheduler_candidate_window_claims_every_owner_without_phase_lock(
             _driver,
             _identity,
             selected_binding,
-            _candidate,
-            _evidence,
+            _retained,
             _lane,
             _admission_role,
             _allowed_gpu_ids,
@@ -4654,11 +4666,8 @@ def test_full_scheduler_candidate_window_claims_every_owner_without_phase_lock(
             _registry_revision,
             observation_key,
             _service_key,
-            _borrow_admission,
-            *,
-            defer_request=False,
         ):
-            assert defer_request is False
+            assert _admission_role == "primary"
             selected_projects.add(selected_binding.project_id)
             controller._observations.pop(observation_key, None)
 
@@ -7701,7 +7710,7 @@ def test_claim_waiting_for_placeholder_retains_exact_candidate(tmp_path, monkeyp
                 # A fresh observation with identical wire contents is not the blocked offer.
                 driver = controller._scheduler_driver
                 key = next(key for key in driver.observations if key[1:] == ("scheduler_observe", "gpu", "borrow"))
-                driver.observations[key] = dict(driver.observations[key])
+                driver.observations[key] = RetainedCandidate(dict(driver.observations[key].evidence))
                 assert retry() == {}
                 assert attempts == [candidate["task_id"]]
     finally:

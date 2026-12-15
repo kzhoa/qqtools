@@ -39,14 +39,7 @@ from ..ledger import OperationLedger
 from ..protocol import RESERVATION_RECONCILE_RELEASE_REASONS, ProjectIORequest, ValidationIdentity, copy_json_data
 from ..scheduling.quiescence import SchedulerQuiescenceRound, SchedulerQuiescenceRounds
 from ..scheduling.ready_index import ReadyIndexBuildPolicy
-from .claim_planning import (
-    MAX_PENDING_CLAIM_OFFERS,
-    ClaimPlanFacts,
-    ClaimRejection,
-    PendingClaimFacts,
-    plan_claim,
-    plan_pending_claim,
-)
+from .claim_planning import ClaimPlanFacts, ClaimRejection, PendingClaimFacts, plan_claim, plan_pending_claim
 from .common import (
     MAX_RETAINED_RESERVATION_RECONCILIATIONS,
     PRELAUNCH_RESERVATION_RECHECK_SECONDS,
@@ -76,19 +69,43 @@ class PendingClaimOffer:
     identity: ValidationIdentity
     binding: ProjectBinding
     candidate: Mapping[str, Any]
-    evidence: Mapping[str, Any]
+    source_revisions: Mapping[str, Any]
     offer: Mapping[str, Any]
     service_key: ServiceKey
     capacity_evidence: Mapping[str, Any] | None = None
     group_gpu_usage: Mapping[str, int] | None = None
 
 
-class _BlockedBorrow(dict[str, Any]):
-    """A retained candidate that already yielded its grant to local cleanup.
+@dataclass(slots=True)
+class RetainedCandidate:
+    """One scheduler observation and its local priority until replacement."""
 
-    The tag expires with the observation. It is never serialized or accepted
-    as admission evidence.
-    """
+    evidence: Mapping[str, Any]
+    waiting_for_cleanup: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _BorrowCensus:
+    """Inputs shared by discovery and cached verification for one poll."""
+
+    executor_epoch: str
+    unresolved: tuple[ProjectIORequest, ...]
+    bindings: Mapping[ValidationIdentity, ProjectBinding]
+    proofs: Mapping[ValidationIdentity, PrimaryEmptinessProof]
+    capacity_digest: str
+    usage: Mapping[str, Mapping[str, int]]
+
+
+@dataclass(slots=True)
+class _VerificationRound:
+    round_id: str
+    identities: frozenset[ValidationIdentity]
+    capacity_digest: str
+    verified: set[str]
+    single_target: bool = False
+
+
+MAX_PENDING_CLAIM_OFFERS = 4
 
 
 class SchedulerDispatchDriver:
@@ -96,16 +113,14 @@ class SchedulerDispatchDriver:
 
     def __init__(self, services: DriverServices) -> None:
         self._services = services
-        self.observations: dict[ServiceKey, Mapping[str, Any]] = {}
+        self.observations: dict[ServiceKey, RetainedCandidate] = {}
         self.repair_needed_observations: dict[ServiceKey, Mapping[str, Any]] = {}
         self._ranked_continuations: dict[tuple[Any, str, str], dict[str, Any]] = {}
         self.observation_offsets: dict[tuple[str, str], int] = {}
         self.ready_index_build_policy = ReadyIndexBuildPolicy(services.max_retained_intents)
         self.primary_rounds: dict[str, PrimaryProbeRound] = {}
         self.primary_emptiness_proofs: dict[tuple[ValidationIdentity, str], PrimaryEmptinessProof] = {}
-        self.primary_verify_round_ids: dict[str, tuple[str, frozenset[ValidationIdentity], str]] = {}
-        self.primary_verify_round_verified: dict[str, tuple[str, set[str]]] = {}
-        self._primary_verify_single_target_round: dict[str, str] = {}
+        self._verification: dict[str, _VerificationRound] = {}
         self.borrow_grants: dict[str, BorrowAdmissionGrant] = {}
         self.scheduler_quiescence = SchedulerQuiescenceRounds()
         self._last_gpu_capacity_evidence: dict[str, Any] | None = None
@@ -321,7 +336,7 @@ class SchedulerDispatchDriver:
 
         self._services.started_requests.intersection_update(request.request_id for request in unresolved)
         observations: dict[str, Mapping[str, Any]] = {
-            binding.project_id: copy_json_data(self.observations[service_key])
+            binding.project_id: copy_json_data(self.observations[service_key].evidence)
             for identity, binding in current_bindings.items()
             if (service_key := self.observation_service_key(identity, lane, admission_role)) in self.observations
         }
@@ -407,7 +422,7 @@ class SchedulerDispatchDriver:
                     evicted_binding = current_bindings.get(evicted_key[0])
                     if evicted_binding is not None:
                         observations.pop(evicted_binding.project_id, None)
-                self.observations[service_key] = copy_json_data(evidence)
+                self.observations[service_key] = RetainedCandidate(copy_json_data(evidence))
                 observations[binding.project_id] = copy_json_data(evidence)
             else:
                 self.observations.pop(service_key, None)
@@ -602,9 +617,7 @@ class SchedulerDispatchDriver:
         if not isinstance(epoch, str) or status.get("envelope") == "unknown":
             return
         self._services.observed_executor_epoch = epoch
-        census_dependencies = set(self.ready_index_build_policy.needed) | {
-            key[0] for key, evidence in self.observations.items() if evidence.get("outcome") == "candidate"
-        }
+        census_dependencies = set(self.ready_index_build_policy.needed) | {key[0] for key in self.observations}
         working_set = self._services.runtime.working_set
         current = {
             identity: binding
@@ -824,8 +837,8 @@ class SchedulerDispatchDriver:
         targets: list[dict[str, Any]],
         service_key: ServiceKey,
     ) -> None:
-        current_verify = self.primary_verify_round_ids.get(lane)
-        if current_verify is None or current_verify[0] != round_id:
+        current_verify = self._verification.get(lane)
+        if current_verify is None or current_verify.round_id != round_id:
             return
         try:
             request = self._services.executor.prepare_scheduler_verify_primary_emptiness(
@@ -850,6 +863,7 @@ class SchedulerDispatchDriver:
         free_capacity: int,
         capacity_evidence: Mapping[str, Any] | None = None,
     ) -> BorrowAdmissionGrant | None:
+        """Issue one turn of authority. A pending candidate can outlive that authority."""
         if lane not in {"gpu", "cpu"}:
             raise ValueError("lane must be 'gpu' or 'cpu'.")
         if type(registry_revision) is not int or registry_revision < 0:
@@ -860,32 +874,74 @@ class SchedulerDispatchDriver:
             or not 0 <= free_capacity <= visible_capacity <= 4096
         ):
             raise ValueError("primary probe capacities are invalid.")
+        census = self._borrow_census(bindings, registry_revision, lane, visible_capacity, free_capacity)
+        if census is None:
+            self.invalidate_borrow_admission(lane)
+            return None
+
+        digest = hashlib.sha256(f"{census.capacity_digest}:{visible_capacity}:{free_capacity}".encode()).hexdigest()
+        cached = len(census.proofs) == len(census.bindings)
+        if cached:
+            complete = self._verify_cached_proofs(census, lane, registry_revision, digest)
+        else:
+            complete = self._advance_primary_probes(
+                census, lane, registry_revision, digest, visible_capacity, free_capacity, capacity_evidence
+            )
+        if not complete:
+            return None
+
+        try:
+            local_digest = self.primary_capacity_snapshot()[0]
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            if cached:
+                return None
+            raise
+        if not cached:
+            self.primary_rounds.pop(lane, None)
+        if local_digest != census.capacity_digest:
+            return None
+        grant = BorrowAdmissionGrant(
+            self._services.executor.runtime_id,
+            census.executor_epoch,
+            registry_revision,
+            lane,
+            frozenset(census.bindings),
+            local_digest,
+        )
+        self.borrow_grants[lane] = grant
+        return grant
+
+    def _borrow_census(
+        self,
+        bindings: Sequence[ProjectBinding],
+        registry_revision: int,
+        lane: str,
+        visible_capacity: int,
+        free_capacity: int,
+    ) -> _BorrowCensus | None:
         status, unresolved = self._services.poll_admission()
         executor_epoch = status.get("executor_epoch")
         if status.get("envelope") == "unknown" or not isinstance(executor_epoch, str):
-            self.invalidate_borrow_admission(lane)
             return None
         current_revision, registry_bindings = self._services.runtime.load_registry_snapshot()
-        if current_revision != registry_revision:
-            self.invalidate_borrow_admission(lane)
-            return None
         enabled = [binding for binding in registry_bindings if binding.enabled]
-        supplied = list(bindings)
-        if len(supplied) != len(enabled) or set(supplied) != set(enabled):
-            self.invalidate_borrow_admission(lane)
+        if (
+            current_revision != registry_revision
+            or not enabled
+            or len(bindings) != len(enabled)
+            or set(bindings) != set(enabled)
+        ):
             return None
         try:
             local_digest, usage = self.primary_capacity_snapshot()
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            self.invalidate_borrow_admission(lane)
             return None
         now_utc = self._utc_now_dt()
         current: dict[ValidationIdentity, ProjectBinding] = {}
         valid_proofs: dict[ValidationIdentity, PrimaryEmptinessProof] = {}
-        for binding in supplied:
+        for binding in bindings:
             identity = self._services.binding_identity(binding, registry_revision, executor_epoch)
             if identity is None:
-                self.invalidate_borrow_admission(lane)
                 return None
             proof = self.primary_emptiness_proofs.get((identity, lane))
             if proof is not None and proof.is_locally_valid(
@@ -898,169 +954,148 @@ class SchedulerDispatchDriver:
             else:
                 self.primary_emptiness_proofs.pop((identity, lane), None)
             if identity not in self._services.validated and identity not in valid_proofs:
-                self.invalidate_borrow_admission(lane)
                 return None
             current[identity] = binding
-        identities = frozenset(current)
-        if not identities:
-            self.invalidate_borrow_admission(lane)
-            return None
-        digest = hashlib.sha256(f"{local_digest}:{visible_capacity}:{free_capacity}".encode()).hexdigest()
+        return _BorrowCensus(executor_epoch, unresolved, current, valid_proofs, local_digest, usage)
 
-        if len(valid_proofs) == len(identities):
-            verify_entry = self.primary_verify_round_ids.get(lane)
-            if verify_entry is None or verify_entry[1] != identities or verify_entry[2] != digest:
-                verify_round_id = uuid.uuid4().hex
-                self.primary_verify_round_ids[lane] = (verify_round_id, identities, digest)
-                self.primary_verify_round_verified[lane] = (verify_round_id, set())
-                self._primary_verify_single_target_round.pop(lane, None)
-            else:
-                verify_round_id = verify_entry[0]
-            verified_entry = self.primary_verify_round_verified.get(lane)
-            if verified_entry is None or verified_entry[0] != verify_round_id:
-                verified_set: set[str] = set()
-                self.primary_verify_round_verified[lane] = (verify_round_id, verified_set)
-            else:
-                verified_set = verified_entry[1]
-            anchor_identity, anchor_binding = sorted(current.items(), key=lambda item: item[1].project_id)[0]
-            verify_key = (anchor_identity, "scheduler_verify_primary_emptiness", lane, "primary")
-            verify_in_flight = False
-            expected_ids = {binding.project_id for binding in current.values()}
-            for request in unresolved:
-                if request.operation_kind == "scheduler_primary_probe" and request.parameters["lane"] == lane:
-                    if self._services.executor.resolve_stale_primary_probe(request.request_id, request):
+    def _verify_cached_proofs(
+        self,
+        census: _BorrowCensus,
+        lane: str,
+        registry_revision: int,
+        digest: str,
+    ) -> bool:
+        identities = frozenset(census.bindings)
+        verification = self._verification.get(lane)
+        if verification is None or verification.identities != identities or verification.capacity_digest != digest:
+            verification = _VerificationRound(uuid.uuid4().hex, identities, digest, set())
+            self._verification[lane] = verification
+        verify_round_id = verification.round_id
+        ordered = sorted(census.bindings.items(), key=lambda item: item[1].project_id)
+        anchor_identity, anchor_binding = ordered[0]
+        verify_key = (anchor_identity, "scheduler_verify_primary_emptiness", lane, "primary")
+        verify_in_flight = False
+        expected_ids = {binding.project_id for binding in census.bindings.values()}
+        for request in census.unresolved:
+            if request.operation_kind == "scheduler_primary_probe" and request.parameters["lane"] == lane:
+                if self._services.executor.resolve_stale_primary_probe(request.request_id, request):
+                    self._services.started_requests.discard(request.request_id)
+                continue
+            if request.operation_kind != "scheduler_verify_primary_emptiness" or request.parameters["lane"] != lane:
+                continue
+            result = self._services.executor.consume(request.request_id, request)
+            if result is None:
+                if request.parameters["round_id"] == verify_round_id:
+                    verify_in_flight = True
+                    if (
+                        request.request_id not in self._services.started_requests
+                        and self._services.service_retry_is_due(verify_key)
+                    ):
+                        self._services.start_request(request, verify_key)
+                else:
+                    if self._services.executor.resolve_stale_primary_emptiness_verify(request.request_id, request):
                         self._services.started_requests.discard(request.request_id)
-                    continue
-                if request.operation_kind != "scheduler_verify_primary_emptiness" or request.parameters["lane"] != lane:
-                    continue
-                result = self._services.executor.consume(request.request_id, request)
-                if result is None:
-                    if request.parameters["round_id"] == verify_round_id:
+                    else:
                         verify_in_flight = True
-                        if (
-                            request.request_id not in self._services.started_requests
-                            and self._services.service_retry_is_due(verify_key)
-                        ):
-                            self._services.start_request(request, verify_key)
-                    else:
-                        if self._services.executor.resolve_stale_primary_emptiness_verify(request.request_id, request):
-                            self._services.started_requests.discard(request.request_id)
-                        else:
-                            verify_in_flight = True
+                continue
+            self._services.started_requests.discard(request.request_id)
+            if result.request != request:
+                raise ProjectIOProtocolError("primary emptiness verify result differs from its exact request.")
+            if request.parameters["round_id"] != verify_round_id:
+                continue
+            if result.status != "completed":
+                self._services.record_service_failure(verify_key)
+                continue
+            self._services.clear_service_failure(verify_key)
+            stale_ids = set(result.evidence["stale_project_ids"])
+            verified_ids = set(result.evidence["verified_project_ids"])
+            batch_targets = request.parameters["targets"]
+            verification.verified.update(verified_ids)
+            if stale_ids:
+                if len(batch_targets) == 1:
+                    for identity_item, binding_item in census.bindings.items():
+                        if binding_item.project_id in stale_ids:
+                            self.primary_emptiness_proofs.pop((identity_item, lane), None)
+                    self._verification.pop(lane, None)
+                    return False
+                # Budget exhaustion can mark tail targets stale in a multi-Project RPC;
+                # retry remaining unverified targets one-by-one before invalidating proofs.
+                verification.single_target = True
+                continue
+            if verification.verified != expected_ids:
+                continue
+            self._verification.pop(lane, None)
+            return True
+        if not verify_in_flight and self._services.service_retry_is_due(verify_key):
+            targets = []
+            for identity, binding in ordered:
+                if binding.project_id in verification.verified:
                     continue
-                self._services.started_requests.discard(request.request_id)
-                if result.request != request:
-                    raise ProjectIOProtocolError("primary emptiness verify result differs from its exact request.")
-                if request.parameters["round_id"] != verify_round_id:
-                    continue
-                if result.status != "completed":
-                    self._services.record_service_failure(verify_key)
-                    continue
-                self._services.clear_service_failure(verify_key)
-                stale_ids = set(result.evidence["stale_project_ids"])
-                verified_ids = set(result.evidence["verified_project_ids"])
-                batch_targets = request.parameters["targets"]
-                verified_set.update(verified_ids)
-                if stale_ids:
-                    if len(batch_targets) == 1:
-                        for identity_item, binding_item in current.items():
-                            if binding_item.project_id in stale_ids:
-                                self.primary_emptiness_proofs.pop((identity_item, lane), None)
-                        self.primary_verify_round_ids.pop(lane, None)
-                        self.primary_verify_round_verified.pop(lane, None)
-                        self._primary_verify_single_target_round.pop(lane, None)
-                        return None
-                    # Budget exhaustion can mark tail targets stale in a multi-Project RPC;
-                    # retry remaining unverified targets one-by-one before invalidating proofs.
-                    self._primary_verify_single_target_round[lane] = verify_round_id
-                    continue
-                if verified_set != expected_ids:
-                    continue
-                try:
-                    current_local_digest = self.primary_capacity_snapshot()[0]
-                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-                    current_local_digest = None
-                if current_local_digest != local_digest:
-                    self.primary_verify_round_ids.pop(lane, None)
-                    self.primary_verify_round_verified.pop(lane, None)
-                    self._primary_verify_single_target_round.pop(lane, None)
-                    return None
-                self.primary_verify_round_ids.pop(lane, None)
-                self.primary_verify_round_verified.pop(lane, None)
-                self._primary_verify_single_target_round.pop(lane, None)
-                grant = BorrowAdmissionGrant(
-                    runtime_id=self._services.executor.runtime_id,
-                    executor_epoch=executor_epoch,
-                    registry_revision=registry_revision,
-                    lane=lane,
-                    identities=identities,
-                    capacity_digest=local_digest,
-                )
-                self.borrow_grants[lane] = grant
-                return grant
-            if not verify_in_flight and self._services.service_retry_is_due(verify_key):
-                targets = []
-                for identity, binding in sorted(current.items(), key=lambda item: item[1].project_id):
-                    if binding.project_id in verified_set:
-                        continue
-                    proof = valid_proofs[identity]
-                    if proof.ranked_witness is not None:
-                        rw = dict(proof.ranked_witness)
-                        targets.append(
-                            {
-                                "scheduling_model": "ranked_queue_v1",
-                                "project_id": binding.project_id,
-                                "shared_root": str(binding.shared_root),
-                                "machine_name": binding.machine_name,
-                                "index_revision": rw["index_revision"],
-                                "rebuild_generation": rw["rebuild_generation"],
-                                "owners_revision": rw["owners_revision"],
-                                "owners_digest": rw["owners_digest"],
-                                "groups_digest": rw["groups_digest"],
-                                "activation_epoch": proof.activation_epoch,
-                                "activation_sequence": proof.activation_sequence,
-                            }
-                        )
-                    elif proof.provider_witness is not None:
-                        pw = dict(proof.provider_witness)
-                        targets.append(
-                            {
-                                **pw,
-                                "project_id": binding.project_id,
-                                "shared_root": str(binding.shared_root),
-                                "machine_name": binding.machine_name,
-                            }
-                        )
-                    else:
-                        self.primary_emptiness_proofs.pop((identity, lane), None)
-                        self.primary_verify_round_ids.pop(lane, None)
-                        self.primary_verify_round_verified.pop(lane, None)
-                        self._primary_verify_single_target_round.pop(lane, None)
-                        return None
-                if targets:
-                    if self._primary_verify_single_target_round.get(lane) == verify_round_id:
-                        targets = targets[:1]
-                    self._services.offer_new_request(
-                        anchor_identity,
-                        "scheduler_verify_primary_emptiness",
-                        partial(
-                            self._prepare_primary_emptiness_verify,
-                            anchor_binding,
-                            registry_revision,
-                            lane,
-                            verify_round_id,
-                            targets,
-                            verify_key,
-                        ),
-                        lane,
-                        "primary",
+                proof = census.proofs[identity]
+                if proof.ranked_witness is not None:
+                    rw = dict(proof.ranked_witness)
+                    targets.append(
+                        {
+                            "scheduling_model": "ranked_queue_v1",
+                            "project_id": binding.project_id,
+                            "shared_root": str(binding.shared_root),
+                            "machine_name": binding.machine_name,
+                            "index_revision": rw["index_revision"],
+                            "rebuild_generation": rw["rebuild_generation"],
+                            "owners_revision": rw["owners_revision"],
+                            "owners_digest": rw["owners_digest"],
+                            "groups_digest": rw["groups_digest"],
+                            "activation_epoch": proof.activation_epoch,
+                            "activation_sequence": proof.activation_sequence,
+                        }
                     )
-            return None
+                elif proof.provider_witness is not None:
+                    pw = dict(proof.provider_witness)
+                    targets.append(
+                        {
+                            **pw,
+                            "project_id": binding.project_id,
+                            "shared_root": str(binding.shared_root),
+                            "machine_name": binding.machine_name,
+                        }
+                    )
+                else:
+                    self.primary_emptiness_proofs.pop((identity, lane), None)
+                    self._verification.pop(lane, None)
+                    return False
+            if targets:
+                if verification.single_target:
+                    targets = targets[:1]
+                self._services.offer_new_request(
+                    anchor_identity,
+                    "scheduler_verify_primary_emptiness",
+                    partial(
+                        self._prepare_primary_emptiness_verify,
+                        anchor_binding,
+                        registry_revision,
+                        lane,
+                        verify_round_id,
+                        targets,
+                        verify_key,
+                    ),
+                    lane,
+                    "primary",
+                )
+        return False
 
-        self.primary_verify_round_ids.pop(lane, None)
-        self.primary_verify_round_verified.pop(lane, None)
-        self._primary_verify_single_target_round.pop(lane, None)
-        for request in unresolved:
+    def _advance_primary_probes(
+        self,
+        census: _BorrowCensus,
+        lane: str,
+        registry_revision: int,
+        digest: str,
+        visible_capacity: int,
+        free_capacity: int,
+        capacity_evidence: Mapping[str, Any] | None,
+    ) -> bool:
+        identities = frozenset(census.bindings)
+        self._verification.pop(lane, None)
+        for request in census.unresolved:
             if request.operation_kind == "scheduler_verify_primary_emptiness" and request.parameters["lane"] == lane:
                 if self._services.executor.resolve_stale_primary_emptiness_verify(request.request_id, request):
                     self._services.started_requests.discard(request.request_id)
@@ -1069,7 +1104,7 @@ class SchedulerDispatchDriver:
             round_state = PrimaryProbeRound(uuid.uuid4().hex, identities, digest, {}, set(), set())
             self.primary_rounds[lane] = round_state
 
-        for request in unresolved:
+        for request in census.unresolved:
             if request.operation_kind != "scheduler_primary_probe" or request.parameters["lane"] != lane:
                 continue
             result = self._services.executor.consume(request.request_id, request)
@@ -1085,7 +1120,7 @@ class SchedulerDispatchDriver:
             if result.request != request:
                 raise ProjectIOProtocolError("primary probe result differs from its exact request.")
             if (
-                identity not in current
+                identity not in identities
                 or request.parameters["round_id"] != round_state.round_id
                 or request.parameters["capacity_digest"] != digest
                 or request.parameters["phase"] != round_state.phase
@@ -1099,31 +1134,24 @@ class SchedulerDispatchDriver:
             if result.evidence["demand"] == "no_primary_demand":
                 witness = result.evidence.get("emptiness_witness")
                 parsed_proof = self._proof_from_witness(lane, witness) if isinstance(witness, Mapping) else None
-                if parsed_proof is None:
-                    self.primary_emptiness_proofs.pop((identity, lane), None)
-                    round_state.scanned.discard(identity)
-                    round_state.verified.discard(identity)
+                if parsed_proof is not None:
                     if round_state.phase == "verify":
-                        round_state.phase = "scan"
-                        round_state.verified.clear()
-                    self._services.record_service_failure(key)
+                        self.primary_emptiness_proofs[(identity, lane)] = parsed_proof
+                        round_state.verified.add(identity)
+                    else:
+                        round_state.scanned.add(identity)
                     continue
-                if round_state.phase == "verify":
-                    self.primary_emptiness_proofs[(identity, lane)] = parsed_proof
-                target = round_state.scanned if round_state.phase == "scan" else round_state.verified
-                target.add(identity)
-            else:
-                self.primary_emptiness_proofs.pop((identity, lane), None)
-                round_state.scanned.discard(identity)
-                round_state.verified.discard(identity)
-                if round_state.phase == "verify":
-                    round_state.phase = "scan"
-                    round_state.verified.clear()
+                self._services.record_service_failure(key)
+            # Demand and an unusable absence witness both invalidate the scan.
+            self.primary_emptiness_proofs.pop((identity, lane), None)
+            round_state.scanned.discard(identity)
+            round_state.phase = "scan"
+            round_state.verified.clear()
         if round_state.scanned == identities and round_state.phase == "scan":
             round_state.phase = "verify"
         if round_state.verified != identities:
             completed = round_state.scanned if round_state.phase == "scan" else round_state.verified
-            for identity, binding in current.items():
+            for identity, binding in census.bindings.items():
                 key = (identity, "scheduler_primary_probe", lane, "primary")
                 if identity in completed or not self._services.service_retry_is_due(key):
                     continue
@@ -1139,7 +1167,7 @@ class SchedulerDispatchDriver:
                         round_state,
                         visible_capacity,
                         free_capacity,
-                        usage.get(binding.project_id, {}),
+                        census.usage.get(binding.project_id, {}),
                         state,
                         key,
                         capacity_evidence,
@@ -1147,21 +1175,8 @@ class SchedulerDispatchDriver:
                     lane,
                     "primary",
                 )
-            return None
-        if self.primary_capacity_snapshot()[0] != local_digest:
-            self.primary_rounds.pop(lane, None)
-            return None
-        grant = BorrowAdmissionGrant(
-            runtime_id=self._services.executor.runtime_id,
-            executor_epoch=executor_epoch,
-            registry_revision=registry_revision,
-            lane=lane,
-            identities=identities,
-            capacity_digest=local_digest,
-        )
-        self.borrow_grants[lane] = grant
-        self.primary_rounds.pop(lane, None)
-        return grant
+            return False
+        return True
 
     def primary_capacity_snapshot(self) -> tuple[str, dict[str, dict[str, int]]]:
         snapshot, policy = snapshot_with_cpu_policy(self._services.runtime.root)
@@ -1181,9 +1196,7 @@ class SchedulerDispatchDriver:
         if lane not in {"gpu", "cpu"}:
             raise ValueError("lane must be 'gpu' or 'cpu'.")
         self.primary_rounds.pop(lane, None)
-        self.primary_verify_round_ids.pop(lane, None)
-        self.primary_verify_round_verified.pop(lane, None)
-        self._primary_verify_single_target_round.pop(lane, None)
+        self._verification.pop(lane, None)
         self.borrow_grants.pop(lane, None)
         _, unresolved = self._services.poll_admission()
         for request in unresolved:
@@ -1357,30 +1370,6 @@ class SchedulerDispatchDriver:
             current_bindings[identity] = binding
         current_identities = set(current_bindings)
         self._recover_unprepared_claim_offers()
-        borrow_admission_valid = admission_role != "borrow"
-        if admission_role == "borrow" and isinstance(borrow_admission, BorrowAdmissionGrant):
-            current_revision, registry_bindings = self._services.runtime.load_registry_snapshot()
-            enabled = {binding for binding in registry_bindings if binding.enabled}
-            enabled_identities_raw = [
-                self._services.binding_identity(binding, registry_revision, executor_epoch) for binding in enabled
-            ]
-            enabled_identities = (
-                frozenset(identity for identity in enabled_identities_raw if identity is not None)
-                if all(identity is not None for identity in enabled_identities_raw)
-                else frozenset()
-            )
-            borrow_admission_valid = (
-                self.borrow_grants.get(lane) is borrow_admission
-                and borrow_admission.runtime_id == self._services.executor.runtime_id
-                and borrow_admission.executor_epoch == executor_epoch
-                and borrow_admission.registry_revision == registry_revision == current_revision
-                and borrow_admission.lane == lane
-                and bool(enabled_identities)
-                and borrow_admission.identities == enabled_identities
-                and current_identities <= borrow_admission.identities
-                and set(bindings) <= enabled
-            )
-
         self._services.started_requests.intersection_update(request.request_id for request in unresolved)
         processed_projects: set[str] = set()
         completions: dict[str, Mapping[str, Any]] = {}
@@ -1499,79 +1488,92 @@ class SchedulerDispatchDriver:
                 continue
             observation_key = self.observation_service_key(identity, lane, admission_role)
             retained = self.observations.get(observation_key)
-            if retained != evidence:
+            if retained is None or retained.evidence != evidence:
                 continue
-            if admission_role == "borrow" and not borrow_admission_valid:
-                # Yield the machine through asynchronous revalidation of this
-                # exact candidate. This cannot reserve or launch without a grant.
-                if lane in self.primary_verify_round_ids and isinstance(retained, _BlockedBorrow):
+            # A stale caller cannot discard an observation or inherit its authority.
+            if admission_role == "borrow" and (
+                borrow_admission is None or self.borrow_grants.get(lane) is not borrow_admission
+            ):
+                if retained.waiting_for_cleanup and lane in self._verification:
                     completions[binding.project_id] = {"outcome": "retrying_admission"}
                 continue
-            candidate = evidence["candidate"]
-            if candidate["lane"] != lane or candidate["admission_role"] != admission_role:
+            candidate = retained.evidence["candidate"]
+            requested = candidate["requested_gpus"] if lane == "gpu" else candidate["requested_cpus"]
+            capacity = len(gpu_ids) if lane == "gpu" else available_cpu_slots
+            if not 1 <= requested <= capacity:
+                self.observations.pop(observation_key, None)
                 continue
-            requested_gpus = candidate["requested_gpus"]
-            requested_cpus = candidate["requested_cpus"]
-            if lane == "gpu":
-                if requested_gpus < 1 or len(gpu_ids) < requested_gpus:
-                    self.observations.pop(observation_key, None)
-                    continue
-            else:
-                if requested_cpus < 1 or available_cpu_slots < requested_cpus:
-                    self.observations.pop(observation_key, None)
-                    continue
 
             service_key = self.claim_service_key(identity, lane, admission_role)
             if not self._services.service_retry_is_due(service_key):
                 continue
-            if admission_role == "borrow":
-                self._prepare_scheduler_claim_request(
-                    identity,
-                    binding,
-                    candidate,
-                    evidence,
-                    lane,
-                    admission_role,
-                    list(gpu_ids),
-                    batch_budget,
-                    registry_revision,
-                    observation_key,
-                    service_key,
-                    borrow_admission,
-                    defer_request=True,
-                )
-                continue
-            self._services.offer_new_request(
+            prepare = partial(
+                self._prepare_scheduler_claim_request,
                 identity,
-                "scheduler_claim",
-                partial(
-                    self._prepare_scheduler_claim_request,
-                    identity,
-                    binding,
-                    candidate,
-                    evidence,
-                    lane,
-                    admission_role,
-                    list(gpu_ids),
-                    batch_budget,
-                    registry_revision,
-                    observation_key,
-                    service_key,
-                    borrow_admission,
-                ),
+                binding,
+                retained,
                 lane,
                 admission_role,
-                candidate["attempt_id"],
+                gpu_ids,
+                batch_budget,
+                registry_revision,
+                observation_key,
+                service_key,
+            )
+            if admission_role == "borrow":
+                if len(self.pending_claim_offers) >= MAX_PENDING_CLAIM_OFFERS or any(
+                    pending.identity.request_owner == identity.request_owner
+                    for pending in self.pending_claim_offers.values()
+                ):
+                    continue
+                if not self._consume_borrow_grant(
+                    borrow_admission, lane, executor_epoch, registry_revision, bindings, current_identities
+                ):
+                    break
+                prepare()
+                break
+            self._services.offer_new_request(
+                identity, "scheduler_claim", prepare, lane, admission_role, candidate["attempt_id"]
             )
 
         return completions
+
+    def _consume_borrow_grant(
+        self,
+        grant: BorrowAdmissionGrant | None,
+        lane: str,
+        executor_epoch: str,
+        registry_revision: int,
+        bindings: Sequence[ProjectBinding],
+        current_identities: set[ValidationIdentity],
+    ) -> bool:
+        if (
+            not isinstance(grant, BorrowAdmissionGrant)
+            or grant.runtime_id != self._services.executor.runtime_id
+            or grant.executor_epoch != executor_epoch
+            or grant.lane != lane
+            or grant.registry_revision != registry_revision
+            or not current_identities <= grant.identities
+        ):
+            return False
+        revision, registered = self._services.runtime.load_registry_snapshot()
+        enabled = {binding for binding in registered if binding.enabled}
+        if (
+            revision != registry_revision
+            or not set(bindings) <= enabled
+            or {self._services.binding_identity(item, revision, executor_epoch) for item in enabled} != grant.identities
+            or self.primary_capacity_snapshot()[0] != grant.capacity_digest
+        ):
+            return False
+        del self.borrow_grants[lane]
+        self.primary_rounds.pop(lane, None)
+        return True
 
     def _prepare_scheduler_claim_request(
         self,
         identity: ValidationIdentity,
         binding: ProjectBinding,
-        candidate: Mapping[str, Any],
-        evidence: Mapping[str, Any],
+        retained: RetainedCandidate,
         lane: str,
         admission_role: str,
         allowed_gpu_ids: list[int],
@@ -1579,51 +1581,11 @@ class SchedulerDispatchDriver:
         registry_revision: int,
         observation_key: ServiceKey,
         service_key: ServiceKey,
-        borrow_admission: BorrowAdmissionGrant | None,
-        *,
-        defer_request: bool = False,
     ) -> None:
-        pending_offer_count = len(self.pending_claim_offers)
-        owner_has_pending_offer = any(
-            pending.identity.request_owner == identity.request_owner for pending in self.pending_claim_offers.values()
-        )
-        if defer_request and (pending_offer_count >= MAX_PENDING_CLAIM_OFFERS or owner_has_pending_offer):
+        if self.observations.get(observation_key) is not retained:
             return
-        borrow_admission_present = False
-        borrow_grant_matches = False
-        borrow_capacity_digest_matches = False
-        borrow_registry_revision_matches = False
-        borrow_identities_match = False
-        if admission_role == "borrow":
-            current_revision, current_bindings = self._services.runtime.load_registry_snapshot()
-            borrow_admission_present = borrow_admission is not None
-            if borrow_admission is not None:
-                borrow_grant_matches = self.borrow_grants.get(lane) is borrow_admission
-                if borrow_grant_matches:
-                    borrow_capacity_digest_matches = (
-                        self.primary_capacity_snapshot()[0] == borrow_admission.capacity_digest
-                    )
-                if borrow_capacity_digest_matches:
-                    borrow_registry_revision_matches = current_revision == borrow_admission.registry_revision
-                if borrow_registry_revision_matches:
-                    borrow_identities_match = (
-                        frozenset(
-                            self._services.binding_identity(item, current_revision, borrow_admission.executor_epoch)
-                            for item in current_bindings
-                            if item.enabled
-                        )
-                        == borrow_admission.identities
-                    )
-            if not (
-                borrow_admission_present
-                and borrow_grant_matches
-                and borrow_capacity_digest_matches
-                and borrow_registry_revision_matches
-                and borrow_identities_match
-            ):
-                return
-            self.borrow_grants.pop(lane, None)
-            self.primary_rounds.pop(lane, None)
+        evidence = retained.evidence
+        candidate = evidence["candidate"]
         requested_gpus = candidate["requested_gpus"]
         requested_cpus = candidate["requested_cpus"]
         if lane == "gpu":
@@ -1637,25 +1599,15 @@ class SchedulerDispatchDriver:
         plan = plan_claim(
             ClaimPlanFacts(
                 lane=lane,
-                admission_role=admission_role,
                 requested_gpus=requested_gpus,
                 requested_cpus=requested_cpus,
                 allowed_gpu_ids=tuple(allowed_gpu_ids),
                 reserved_gpu_ids=reserved_gpu_ids,
                 remaining_cpu_slots=batch_budget.remaining_cpu_slots,
-                defer_request=defer_request,
-                pending_offer_count=pending_offer_count,
-                owner_has_pending_offer=owner_has_pending_offer,
-                borrow_admission_present=borrow_admission_present,
-                borrow_grant_matches=borrow_grant_matches,
-                borrow_capacity_digest_matches=borrow_capacity_digest_matches,
-                borrow_registry_revision_matches=borrow_registry_revision_matches,
-                borrow_identities_match=borrow_identities_match,
             )
         )
         if isinstance(plan, ClaimRejection):
-            if plan.drop_observation:
-                self.observations.pop(observation_key, None)
+            self.observations.pop(observation_key, None)
             return
         selected_gpu_ids = list(plan.selected_gpu_ids)
         cpu_slots = plan.cpu_slots
@@ -1711,12 +1663,12 @@ class SchedulerDispatchDriver:
                 task_id=candidate["task_id"],
                 offer_reservation_id=reservation_record["reservation_id"],
             )
-            if defer_request:
+            if admission_role == "borrow":
                 pending = PendingClaimOffer(
                     identity,
                     binding,
                     copy_json_data(candidate),
-                    copy_json_data(evidence),
+                    copy_json_data(evidence["source_revisions"]),
                     offer,
                     service_key,
                     capacity_evidence=claim_capacity_evidence,
@@ -1756,8 +1708,7 @@ class SchedulerDispatchDriver:
                 self._services.record_service_failure(service_key)
                 return
             if isinstance(exc, IdleJobAdmissionBlocked):
-                if admission_role == "borrow":
-                    self.observations[observation_key] = _BlockedBorrow(self.observations[observation_key])
+                retained.waiting_for_cleanup = True
                 return
             self.observations.pop(observation_key, None)
             if not isinstance(exc, ValueError):
@@ -1853,7 +1804,6 @@ class SchedulerDispatchDriver:
             current_revision, bindings = self._services.runtime.load_registry_snapshot()
             pending_decision = plan_pending_claim(
                 PendingClaimFacts(
-                    pending_offer_matches=True,
                     current_registry_revision=current_revision,
                     expected_registry_revision=pending.identity.registry_revision,
                     binding_present=pending.binding in bindings,
@@ -1861,10 +1811,8 @@ class SchedulerDispatchDriver:
                     observed_executor_epoch=self._services.observed_executor_epoch,
                 )
             )
-            if pending_decision.action != "prepare":
-                if pending_decision.action == "release_offer" and self._services.executor.release_unprepared_offer(
-                    self._pending_offer_identity(pending)
-                ):
+            if pending_decision.action == "release_offer":
+                if self._services.executor.release_unprepared_offer(self._pending_offer_identity(pending)):
                     self.pending_claim_offers.pop(request_id, None)
                 return
             claim_kwargs: dict[str, Any] = {
@@ -1873,7 +1821,7 @@ class SchedulerDispatchDriver:
                 "candidate": pending.candidate,
                 "offer": pending.offer,
                 "request_id": request_id,
-                "source_revisions": pending.evidence["source_revisions"],
+                "source_revisions": pending.source_revisions,
             }
             if self._supports_capacity_evidence(self._services.executor.prepare_scheduler_claim):
                 claim_kwargs["capacity_evidence"] = pending.capacity_evidence

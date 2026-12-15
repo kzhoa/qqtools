@@ -15,7 +15,7 @@ from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent import dispatch_loop
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
-from qqtools.plugins.qexp.agent.project_io.drivers.scheduler_dispatch import SchedulerDispatchDriver
+from qqtools.plugins.qexp.agent.project_io.drivers.scheduler_dispatch import RetainedCandidate, SchedulerDispatchDriver
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.project_io.handlers.scheduler_ops import (
     _scheduler_observe,
@@ -420,7 +420,9 @@ def test_alternate_provider_statically_bound_select_claim_and_verify_witness(tmp
                 binding, revision, controller._services.observed_executor_epoch
             )
             assert ident is not None
-            driver.observations[driver.observation_service_key(ident, "gpu", "primary")] = obs_evidence
+            driver.observations[driver.observation_service_key(ident, "gpu", "primary")] = RetainedCandidate(
+                obs_evidence
+            )
             for _ in range(5):
                 controller.advance_scheduler_claims(
                     bindings,

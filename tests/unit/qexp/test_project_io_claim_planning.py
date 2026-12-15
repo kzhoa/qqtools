@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from qqtools.plugins.qexp.agent.project_io.drivers.claim_planning import (
-    MAX_PENDING_CLAIM_OFFERS,
     ClaimPlan,
     ClaimPlanFacts,
     ClaimRejection,
@@ -41,7 +40,6 @@ FORBIDDEN_PURITY_MODULES = frozenset(
 def _gpu_facts(**overrides: object) -> ClaimPlanFacts:
     defaults: dict[str, object] = {
         "lane": "gpu",
-        "admission_role": "primary",
         "requested_gpus": 2,
         "requested_cpus": 0,
         "allowed_gpu_ids": (0, 1, 2, 3),
@@ -55,7 +53,6 @@ def _gpu_facts(**overrides: object) -> ClaimPlanFacts:
 def _cpu_facts(**overrides: object) -> ClaimPlanFacts:
     defaults: dict[str, object] = {
         "lane": "cpu",
-        "admission_role": "primary",
         "requested_gpus": 0,
         "requested_cpus": 2,
         "allowed_gpu_ids": (),
@@ -97,170 +94,37 @@ def test_claim_planning_dataclasses_are_frozen() -> None:
     with pytest.raises(FrozenInstanceError):
         plan.cpu_slots = 1  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
-        rejection.drop_observation = False  # type: ignore[misc]
-
-
-def test_plan_claim_defers_blocked_at_pending_limit_or_duplicate_owner() -> None:
-    at_limit = plan_claim(
-        _gpu_facts(
-            defer_request=True,
-            pending_offer_count=MAX_PENDING_CLAIM_OFFERS,
-            admission_role="borrow",
-        )
-    )
-    assert at_limit == ClaimRejection(
-        reason="pending_offer_limit_reached",
-        drop_observation=False,
-        consume_borrow_grant=False,
-    )
-
-    duplicate_owner = plan_claim(
-        _gpu_facts(
-            defer_request=True,
-            pending_offer_count=1,
-            owner_has_pending_offer=True,
-            admission_role="borrow",
-        )
-    )
-    assert duplicate_owner == ClaimRejection(
-        reason="owner_has_pending_offer",
-        drop_observation=False,
-        consume_borrow_grant=False,
-    )
-
-    non_deferred_ignores_pending_cap = plan_claim(
-        _gpu_facts(
-            defer_request=False,
-            pending_offer_count=10,
-            owner_has_pending_offer=True,
-        )
-    )
-    assert non_deferred_ignores_pending_cap == ClaimPlan(
-        lane="gpu",
-        selected_gpu_ids=(0, 2),
-        cpu_slots=0,
-        defer_request=False,
-        consume_borrow_grant=False,
-    )
-
-
-@pytest.mark.parametrize(
-    "missing_field",
-    [
-        "borrow_admission_present",
-        "borrow_grant_matches",
-        "borrow_capacity_digest_matches",
-        "borrow_registry_revision_matches",
-        "borrow_identities_match",
-    ],
-)
-def test_plan_claim_rejects_invalid_borrow_admission(missing_field: str) -> None:
-    borrow_flags = {
-        "borrow_admission_present": True,
-        "borrow_grant_matches": True,
-        "borrow_capacity_digest_matches": True,
-        "borrow_registry_revision_matches": True,
-        "borrow_identities_match": True,
-    }
-    borrow_flags[missing_field] = False
-
-    result = plan_claim(_gpu_facts(admission_role="borrow", **borrow_flags))
-    assert result == ClaimRejection(
-        reason="invalid_borrow_admission",
-        drop_observation=False,
-        consume_borrow_grant=False,
-    )
-
-
-def test_plan_claim_valid_borrow_consumes_grant_even_when_capacity_fails() -> None:
-    borrow_flags = {
-        "borrow_admission_present": True,
-        "borrow_grant_matches": True,
-        "borrow_capacity_digest_matches": True,
-        "borrow_registry_revision_matches": True,
-        "borrow_identities_match": True,
-    }
-
-    accepted = plan_claim(_gpu_facts(admission_role="borrow", defer_request=True, **borrow_flags))
-    assert accepted == ClaimPlan(
-        lane="gpu",
-        selected_gpu_ids=(0, 2),
-        cpu_slots=0,
-        defer_request=True,
-        consume_borrow_grant=True,
-    )
-
-    rejected = plan_claim(
-        _gpu_facts(
-            admission_role="borrow",
-            requested_gpus=4,
-            **borrow_flags,
-        )
-    )
-    assert rejected == ClaimRejection(
-        reason="insufficient_gpus",
-        drop_observation=True,
-        consume_borrow_grant=True,
-    )
+        rejection.reason = "changed"  # type: ignore[misc]
 
 
 def test_plan_claim_gpu_lane_selection_and_validation() -> None:
-    assert plan_claim(_gpu_facts(requested_gpus=0)) == ClaimRejection(
-        reason="invalid_requested_gpus",
-        drop_observation=True,
-        consume_borrow_grant=False,
-    )
-    assert plan_claim(_gpu_facts(requested_gpus=-1)) == ClaimRejection(
-        reason="invalid_requested_gpus",
-        drop_observation=True,
-        consume_borrow_grant=False,
-    )
+    assert plan_claim(_gpu_facts(requested_gpus=0)) == ClaimRejection(reason="invalid_requested_gpus")
+    assert plan_claim(_gpu_facts(requested_gpus=-1)) == ClaimRejection(reason="invalid_requested_gpus")
     assert plan_claim(
         _gpu_facts(allowed_gpu_ids=(3, 1, 2, 0), reserved_gpu_ids=frozenset({1, 0}), requested_gpus=2)
     ) == ClaimPlan(
-        lane="gpu",
         selected_gpu_ids=(3, 2),
         cpu_slots=0,
-        defer_request=False,
-        consume_borrow_grant=False,
     )
     assert plan_claim(
         _gpu_facts(allowed_gpu_ids=(0, 1), reserved_gpu_ids=frozenset({1}), requested_gpus=2)
-    ) == ClaimRejection(
-        reason="insufficient_gpus",
-        drop_observation=True,
-        consume_borrow_grant=False,
-    )
+    ) == ClaimRejection(reason="insufficient_gpus")
 
 
 def test_plan_claim_cpu_lane_budget_and_validation() -> None:
-    assert plan_claim(_cpu_facts(requested_cpus=0)) == ClaimRejection(
-        reason="insufficient_cpu_slots",
-        drop_observation=True,
-        consume_borrow_grant=False,
-    )
+    assert plan_claim(_cpu_facts(requested_cpus=0)) == ClaimRejection(reason="insufficient_cpu_slots")
     assert plan_claim(_cpu_facts(requested_cpus=5, remaining_cpu_slots=4)) == ClaimRejection(
-        reason="insufficient_cpu_slots",
-        drop_observation=True,
-        consume_borrow_grant=False,
+        reason="insufficient_cpu_slots"
     )
     assert plan_claim(_cpu_facts(requested_cpus=4, remaining_cpu_slots=4)) == ClaimPlan(
-        lane="cpu",
         selected_gpu_ids=(),
         cpu_slots=4,
-        defer_request=False,
-        consume_borrow_grant=False,
     )
 
 
 def test_plan_pending_claim_decisions() -> None:
-    assert plan_pending_claim(PendingClaimFacts(pending_offer_matches=False)) == PendingClaimDecision(
-        action="ignore",
-        reason="stale_pending_offer",
-    )
     assert plan_pending_claim(
         PendingClaimFacts(
-            pending_offer_matches=True,
             current_registry_revision=2,
             expected_registry_revision=1,
             binding_present=True,
@@ -273,7 +137,6 @@ def test_plan_pending_claim_decisions() -> None:
     )
     assert plan_pending_claim(
         PendingClaimFacts(
-            pending_offer_matches=True,
             current_registry_revision=1,
             expected_registry_revision=1,
             binding_present=False,
@@ -286,7 +149,6 @@ def test_plan_pending_claim_decisions() -> None:
     )
     assert plan_pending_claim(
         PendingClaimFacts(
-            pending_offer_matches=True,
             current_registry_revision=1,
             expected_registry_revision=1,
             binding_present=True,
@@ -299,7 +161,6 @@ def test_plan_pending_claim_decisions() -> None:
     )
     assert plan_pending_claim(
         PendingClaimFacts(
-            pending_offer_matches=True,
             current_registry_revision=1,
             expected_registry_revision=1,
             binding_present=True,
