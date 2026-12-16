@@ -11,13 +11,17 @@ from types import SimpleNamespace
 import pytest
 
 from scripts.ci import run_preflight
+from scripts.ci.dev_profiles import EnvironmentMetadata
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
-def entry(monkeypatch):
+def entry(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.delenv("QQTOOLS_DEV_PROFILE", raising=False)
+    monkeypatch.delenv("QQTOOLS_DEV_HELD_LOCKS", raising=False)
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path / "tox-work"))
     loader = importlib.machinery.SourceFileLoader("qqtools_dev_entry", str(ROOT / "scripts/dev"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
@@ -287,7 +291,44 @@ def test_release_source_profile_requires_complete_release_identity(monkeypatch):
     assert exc_info.value.code == 2
 
 
+def _write_synthetic_profiles(root: Path) -> None:
+    (root / "dev-profiles.toml").write_text(
+        """
+default_profile = "cu128"
+
+[profiles.cu128]
+description = "Synthetic cu128 profile"
+python = "3.13"
+platforms = ["linux-x86_64-gnu"]
+extras = ["full"]
+extra_deps = ["pytest-xdist"]
+cuda_family = "cu12"
+constraints = ["torch==2.9.1", "triton==3.5.1"]
+
+[profiles.cu132]
+description = "Synthetic cu132 profile"
+python = "3.13"
+platforms = ["linux-x86_64-gnu"]
+extras = ["full"]
+extra_deps = ["pytest-xdist"]
+cuda_family = "cu13"
+constraints = ["torch==2.15.0", "triton==3.9.0"]
+
+[profiles.qexp-minimal]
+description = "Minimal qexp gate"
+role = "qexp-minimal"
+python = "3.13"
+deps = ["pytest", "pytest-xdist", "PyYAML"]
+constraints = []
+forbid = ["qqtools", "rich", "torch", "triton"]
+forbid_prefixes = ["nvidia-", "cuda-"]
+""",
+        encoding="utf-8",
+    )
+
+
 def test_existing_incompatible_shared_environment_is_preserved(entry, monkeypatch, tmp_path, capsys):
+    _write_synthetic_profiles(tmp_path)
     monkeypatch.setattr(entry, "ROOT", tmp_path)
     monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
     venv = tmp_path / "unit"
@@ -299,36 +340,78 @@ def test_existing_incompatible_shared_environment_is_preserved(entry, monkeypatc
     assert "Missing" in capsys.readouterr().err
 
 
-def test_existing_shared_environment_is_reused_and_explicitly_targeted(entry, monkeypatch, tmp_path):
+def test_existing_shared_environment_is_reused_dependency_only_with_primary_constraints(entry, monkeypatch, tmp_path):
+    _write_synthetic_profiles(tmp_path)
+    (tmp_path / "pyproject.toml").write_text((ROOT / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8")
     monkeypatch.setattr(entry, "ROOT", tmp_path)
     monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    monkeypatch.setenv("UV_TORCH_BACKEND", "cpu")
+    monkeypatch.setattr(entry, "profile_matches_platform", lambda _profile: True)
     python = tmp_path / "unit" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     python.parent.mkdir(parents=True)
     python.touch()
     monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "unrelated"))
 
-    def probe_and_freeze(command, **kwargs):
-        if command[0] == "uv":
-            assert command == [
-                "uv",
-                "pip",
-                "freeze",
-                "--python",
-                str(python),
-                "--exclude-editable",
-                "--exclude",
-                "qqtools",
-            ]
-            kwargs["stdout"].write(b"torch==2.8.0+cu128\n")
-        else:
-            assert command[0] == str(python)
+    inspect_calls = 0
+
+    def fake_inspect(_py, reqs=()):
+        nonlocal inspect_calls
+        inspect_calls += 1
+        if inspect_calls == 1:
+            return EnvironmentMetadata(
+                installed={"torch": "2.9.1", "triton": "3.5.1", "nvidia-cuda-runtime-cu12": "12.8.90"},
+                markers={r: True for r in reqs},
+            )
+        installed = {
+            "torch": "2.9.1",
+            "triton": "3.5.1",
+            "nvidia-cuda-runtime-cu12": "12.8.90",
+            "pyyaml": "6.0.5",
+            "scipy": "1.18.1",
+            "rich": "15.0.0",
+            "matplotlib": "3.11.2",
+            "pandas": "3.1.2",
+            "lmdb": "3.0.0",
+            "tqdm": "4.70.2",
+            "requests": "2.34.2",
+            "scikit-learn": "1.10.0",
+            "prompt-toolkit": "3.0.53",
+            "psutil": "7.2.2",
+            "nvidia-ml-py": "13.620.70",
+            "tox": "4.61.5",
+            "tox-uv": "1.36.0",
+            "uv": "0.12.16",
+            "pytest": "9.2.0",
+            "pytest-xdist": "3.9.0",
+            "ruff": "0.17.7",
+            "build": "1.6.1",
+        }
+        return EnvironmentMetadata(installed=installed, markers={r: True for r in reqs})
+
+    monkeypatch.setattr(entry, "inspect_environment_metadata", fake_inspect)
+    monkeypatch.setattr(entry, "_prepare_qexp_minimal_venv", lambda _profile, *, no_wait=False: 0)
+
+    def fake_subprocess(command, **kwargs):
+        if command[:3] == ["uv", "pip", "freeze"]:
+            return SimpleNamespace(returncode=0, stdout=b"torch==2.9.1\ntriton==3.5.1\n", stderr=b"")
+        if "--dry-run" in command:
+            assert command[:5] == ["uv", "--color", "never", "pip", "install"]
+            assert "UV_TORCH_BACKEND" not in kwargs["env"]
+            assert kwargs["env"].get("NO_COLOR") == "1"
+            return SimpleNamespace(returncode=0, stdout="", stderr="Would install 1 package\n + rich==15.0.0\n")
+        if command[:3] == ["uv", "pip", "check"]:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        assert command[0] == str(python)
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(entry.subprocess, "run", probe_and_freeze)
+    monkeypatch.setattr(entry.subprocess, "run", fake_subprocess)
     calls = []
 
     def install(command):
-        assert Path(command[6]).read_text() == "torch==2.8.0+cu128\n"
+        assert "UV_TORCH_BACKEND" not in entry.os.environ
+        constraints_text = Path(command[6]).read_text(encoding="utf-8")
+        assert "torch==2.9.1" in constraints_text
+        assert "triton==3.5.1" in constraints_text
         calls.append(command)
         return 0
 
@@ -336,7 +419,9 @@ def test_existing_shared_environment_is_reused_and_explicitly_targeted(entry, mo
     assert entry.main(["env"]) == 0
     (command,) = calls
     assert command[:6] == ["uv", "pip", "install", "--python", str(python), "--constraints"]
-    assert command[7:] == ["-e", ".[full]", "pytest-xdist"]
+    assert command[7:] == ["-r", "pyproject.toml", "--extra", "full", "pytest-xdist"]
+    assert "-e" not in command
+    assert entry.os.environ.get("UV_TORCH_BACKEND") == "cpu"
     assert not (tmp_path / ".venv").exists()
 
 
@@ -479,8 +564,12 @@ def test_release_preflight_fails_closed_on_unresolvable_or_zero_git_refs(entry, 
     assert "release preflight error:" in capsys.readouterr().err
 
 
-def test_release_preflight_runs_two_isolated_stages_and_preserves_explicit_base(entry, monkeypatch):
+def test_release_preflight_runs_two_isolated_stages_and_preserves_explicit_base(entry, monkeypatch, tmp_path):
     monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(entry, "valid_environment", lambda _py, _exp=(3, 13): True)
+    monkeypatch.setattr(entry, "qexp_minimal_ready", lambda _py, _profile, **_kw: True)
+    report_dir = tmp_path / "qexp-run-1"
+    monkeypatch.setattr(entry, "_allocate_qexp_report_dir", lambda: report_dir)
     refs = {
         "HEAD": "resolved_head_sha",
         "resolved_head_sha^": "default_parent_sha",
@@ -492,7 +581,6 @@ def test_release_preflight_runs_two_isolated_stages_and_preserves_explicit_base(
     monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or 0)
 
     assert entry.main(["preflight", "--profile", "release", "--release-actor", "kzhoa"]) == 0
-    workdir = str(entry.tox_work_dir())
     assert calls == [
         [
             str(entry.unit_python()),
@@ -507,14 +595,17 @@ def test_release_preflight_runs_two_isolated_stages_and_preserves_explicit_base(
             "kzhoa",
         ],
         [
-            sys.executable,
-            "-m",
-            "tox",
-            "run",
-            "--workdir",
-            workdir,
-            "-e",
-            "qexp-integration",
+            str(entry.qexp_minimal_python()),
+            "scripts/qexp_integration_gate.py",
+            "--check-minimal-env",
+        ],
+        [
+            str(entry.qexp_minimal_python()),
+            "scripts/qexp_integration_gate.py",
+            "--budget-seconds",
+            "600",
+            "--report-dir",
+            str(report_dir),
         ],
     ]
 
@@ -535,7 +626,7 @@ def test_release_preflight_runs_two_isolated_stages_and_preserves_explicit_base(
     )
     assert "--release-base" in calls[0]
     assert calls[0][calls[0].index("--release-base") + 1] == "explicit_series_base_sha"
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 def test_release_preflight_stops_after_stage_one_failure_without_running_qexp_stage(entry, monkeypatch):
@@ -555,50 +646,58 @@ def test_release_preflight_stops_after_stage_one_failure_without_running_qexp_st
 
 def test_release_preflight_propagates_stage_two_failure(entry, monkeypatch):
     monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(entry, "valid_environment", lambda _py, _exp=(3, 13): True)
+    monkeypatch.setattr(entry, "qexp_minimal_ready", lambda _py, _profile, **_kw: True)
     monkeypatch.setattr(
         entry,
         "resolve_release_identity",
         lambda *_args, **_kwargs: ("base_sha", "head_sha", "kzhoa"),
     )
-    results = iter((0, 5))
+    results = iter((0, 0, 5))
     calls = []
     monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or next(results))
 
     assert entry.main(["preflight", "--profile", "release", "--release-actor", "kzhoa"]) == 5
-    assert len(calls) == 2
-    assert calls[1][calls[1].index("-e") + 1] == "qexp-integration"
+    assert len(calls) == 3
+    assert calls[1] == [str(entry.qexp_minimal_python()), "scripts/qexp_integration_gate.py", "--check-minimal-env"]
+    assert calls[2][:4] == [
+        str(entry.qexp_minimal_python()),
+        "scripts/qexp_integration_gate.py",
+        "--budget-seconds",
+        "600",
+    ]
 
 
 @pytest.mark.parametrize(
     "stages,return_value",
     [
-        ((("release-source", ["tox", "-e", "unit"]),), 0),
-        ((("qexp-integration", ["tox", "-e", "qexp-integration"]),), 0),
+        ((("release-source", (["python", "run_preflight.py"],)),), 0),
+        ((("qexp-integration", (["python", "scripts/qexp_integration_gate.py"],)),), 0),
         (
             (
-                ("qexp-integration", ["tox", "-e", "qexp-integration"]),
-                ("release-source", ["tox", "-e", "unit"]),
+                ("qexp-integration", (["python", "scripts/qexp_integration_gate.py"],)),
+                ("release-source", (["python", "run_preflight.py"],)),
             ),
             0,
         ),
         (
             (
-                ("release-source", []),
-                ("qexp-integration", ["tox", "-e", "qexp-integration"]),
+                ("release-source", ()),
+                ("qexp-integration", (["python", "scripts/qexp_integration_gate.py"],)),
             ),
             0,
         ),
         (
             (
-                ("release-source", ["tox", "-e", "unit"]),
-                ("qexp-integration", ["tox", "-e", "qexp-integration"]),
+                ("release-source", (["python", "run_preflight.py"],)),
+                ("qexp-integration", (["python", "scripts/qexp_integration_gate.py"],)),
             ),
             None,
         ),
         (
             (
-                ("release-source", ["tox", "-e", "unit"]),
-                ("qexp-integration", ["tox", "-e", "qexp-integration"]),
+                ("release-source", (["python", "run_preflight.py"],)),
+                ("qexp-integration", (["python", "scripts/qexp_integration_gate.py"],)),
             ),
             False,
         ),
@@ -625,13 +724,16 @@ def test_feature_qexp_checks_share_one_process_and_release_source_does_not_repea
 
 
 @pytest.mark.parametrize("argv", [["preflight", "--full"], ["preflight", "--profile", "feature", "--full"]])
-def test_feature_full_preflight_runs_two_isolated_stages_without_release_identity(entry, monkeypatch, argv):
+def test_feature_full_preflight_runs_two_isolated_stages_without_release_identity(entry, monkeypatch, tmp_path, argv):
     monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(entry, "valid_environment", lambda _py, _exp=(3, 13): True)
+    monkeypatch.setattr(entry, "qexp_minimal_ready", lambda _py, _profile, **_kw: True)
+    report_dir = tmp_path / "qexp-run-feature"
+    monkeypatch.setattr(entry, "_allocate_qexp_report_dir", lambda: report_dir)
     calls = []
     monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or 0)
 
     assert entry.main(argv) == 0
-    workdir = str(entry.tox_work_dir())
     assert calls == [
         [
             str(entry.unit_python()),
@@ -641,14 +743,17 @@ def test_feature_full_preflight_runs_two_isolated_stages_without_release_identit
             "--include-slow-integration",
         ],
         [
-            sys.executable,
-            "-m",
-            "tox",
-            "run",
-            "--workdir",
-            workdir,
-            "-e",
-            "qexp-integration",
+            str(entry.qexp_minimal_python()),
+            "scripts/qexp_integration_gate.py",
+            "--check-minimal-env",
+        ],
+        [
+            str(entry.qexp_minimal_python()),
+            "scripts/qexp_integration_gate.py",
+            "--budget-seconds",
+            "600",
+            "--report-dir",
+            str(report_dir),
         ],
     ]
     rendered = [" ".join(command) for command in calls]
@@ -658,6 +763,8 @@ def test_feature_full_preflight_runs_two_isolated_stages_without_release_identit
 
 def test_feature_full_preflight_stops_after_stage_one_failure_and_propagates_stage_two_failure(entry, monkeypatch):
     monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
+    monkeypatch.setattr(entry, "valid_environment", lambda _py, _exp=(3, 13): True)
+    monkeypatch.setattr(entry, "qexp_minimal_ready", lambda _py, _profile, **_kw: True)
     calls = []
     monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or 4)
 
@@ -666,11 +773,16 @@ def test_feature_full_preflight_stops_after_stage_one_failure_and_propagates_sta
     assert calls[0][:2] == [str(entry.unit_python()), "scripts/ci/run_preflight.py"]
 
     calls.clear()
-    results = iter((0, 7))
+    results = iter((0, 0, 7))
     monkeypatch.setattr(entry, "run", lambda command: calls.append(command) or next(results))
     assert entry.main(["preflight", "--full"]) == 7
-    assert len(calls) == 2
-    assert calls[1][calls[1].index("-e") + 1] == "qexp-integration"
+    assert len(calls) == 3
+    assert calls[2][:4] == [
+        str(entry.qexp_minimal_python()),
+        "scripts/qexp_integration_gate.py",
+        "--budget-seconds",
+        "600",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -763,7 +875,7 @@ def test_direct_run_selects_current_worktree_and_bounds_threads(entry, monkeypat
     monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
     monkeypatch.setenv("PYTEST_ADDOPTS", "-k unrelated")
     monkeypatch.setenv("PYTHONPATH", "elsewhere")
-    monkeypatch.setattr(entry, "valid_environment", lambda python: True)
+    monkeypatch.setattr(entry, "valid_environment", lambda python, expected=(3, 13): True)
     calls = []
 
     def capture(command, **kwargs):
@@ -781,9 +893,389 @@ def test_direct_run_selects_current_worktree_and_bounds_threads(entry, monkeypat
     assert "PYTEST_ADDOPTS" not in env
 
 
+def test_direct_run_sanitizes_qexp_minimal_environment(entry, monkeypatch, tmp_path):
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k filtered")
+    monkeypatch.setenv("PYTHONHOME", "/bad")
+    monkeypatch.setattr(entry, "valid_environment", lambda python, expected=(3, 13): True)
+    calls = []
+
+    def capture(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(entry.subprocess, "run", capture)
+    qexp_py = str(entry.qexp_minimal_python())
+    assert entry.run([qexp_py, "scripts/qexp_integration_gate.py", "--check-minimal-env"]) == 0
+    ((command, kwargs),) = calls
+    assert command[0] == qexp_py
+    env = kwargs["env"]
+    assert env["PYTHONPATH"] == str(ROOT / "src")
+    assert env["VIRTUAL_ENV"] == str(tmp_path / "qexp-minimal")
+    assert env["OMP_NUM_THREADS"] == "1"
+    assert "PYTEST_ADDOPTS" not in env
+    assert "PYTHONHOME" not in env
+
+
 def test_preflight_rejects_incomplete_environment_without_installing(entry, monkeypatch):
     monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
-    monkeypatch.setattr(entry, "valid_environment", lambda python: True)
-    monkeypatch.setattr(entry, "full_dependencies_ready", lambda python: False)
+    monkeypatch.setattr(entry, "valid_environment", lambda python, expected=(3, 13): True)
+    monkeypatch.setattr(entry, "full_dependencies_ready", lambda python, *a, **kw: False)
     monkeypatch.setattr(entry.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected process"))
     assert entry.main(["preflight", "--full"]) == 1
+
+
+def test_optional_profile_maps_to_profiles_dir_and_is_rejected_by_preflight(entry, monkeypatch, tmp_path, capsys):
+    _write_synthetic_profiles(tmp_path)
+    monkeypatch.setattr(entry, "ROOT", tmp_path)
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    monkeypatch.setenv("QQTOOLS_DEV_PROFILE", "cu132")
+    assert entry.unit_python().parent.parent == tmp_path / "profiles" / "cu132"
+    monkeypatch.setattr(entry, "run", lambda _: pytest.fail("preflight must not run for optional profile"))
+    assert entry.main(["preflight"]) == 1
+    assert "default profile ('cu128')" in capsys.readouterr().err
+
+    # Explicit default profile name maps to shared unit/
+    monkeypatch.setenv("QQTOOLS_DEV_PROFILE", "cu128")
+    assert entry.unit_python().parent.parent == tmp_path / "unit"
+
+
+def test_explicit_optional_profile_fails_closed_on_mismatched_platform(entry, monkeypatch, tmp_path, capsys):
+    _write_synthetic_profiles(tmp_path)
+    monkeypatch.setattr(entry, "ROOT", tmp_path)
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    monkeypatch.setenv("QQTOOLS_DEV_PROFILE", "cu132")
+    monkeypatch.setattr(entry, "profile_matches_platform", lambda _profile: False)
+    monkeypatch.setattr(entry, "detect_platform_tag", lambda: "darwin-aarch64")
+    monkeypatch.setattr(entry.subprocess, "run", lambda *a, **kw: pytest.fail("must not run on mismatched platform"))
+    assert entry.main(["env"]) == 1
+    assert "requires platform" in capsys.readouterr().err
+
+
+def test_env_fails_closed_on_incompatible_existing_torch_without_mutating(entry, monkeypatch, tmp_path, capsys):
+    _write_synthetic_profiles(tmp_path)
+    (tmp_path / "pyproject.toml").write_text((ROOT / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(entry, "ROOT", tmp_path)
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(entry, "profile_matches_platform", lambda _profile: True)
+    python = tmp_path / "unit" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+    monkeypatch.setattr(entry, "valid_environment", lambda _py, _exp=(3, 13): True)
+    monkeypatch.setattr(
+        entry,
+        "inspect_environment_metadata",
+        lambda _py, reqs=(): EnvironmentMetadata(
+            installed={"torch": "2.15.0", "triton": "3.9.0", "cuda-toolkit": "13.2.2"},
+            markers={r: True for r in reqs},
+        ),
+    )
+    monkeypatch.setattr(entry, "run", lambda _cmd: pytest.fail("must not install into incompatible environment"))
+    assert entry.main(["env"]) == 1
+    err = capsys.readouterr().err
+    assert "Existing environment was not modified" in err
+    assert "QQTOOLS_TOX_WORK_DIR" in err
+
+
+def test_env_rejects_incompatible_planned_cpu_torch_addition_before_install(entry, monkeypatch, tmp_path, capsys):
+    _write_synthetic_profiles(tmp_path)
+    (tmp_path / "pyproject.toml").write_text((ROOT / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(entry, "ROOT", tmp_path)
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(entry, "profile_matches_platform", lambda _profile: True)
+    python = tmp_path / "unit" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+    monkeypatch.setattr(entry, "valid_environment", lambda _py, _exp=(3, 13): True)
+    monkeypatch.setattr(
+        entry,
+        "inspect_environment_metadata",
+        lambda _py, reqs=(): EnvironmentMetadata(installed={}, markers={r: True for r in reqs}),
+    )
+
+    def fake_subprocess(command, **kwargs):
+        if command[:3] == ["uv", "pip", "freeze"]:
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        if "--dry-run" in command:
+            return SimpleNamespace(returncode=0, stdout="", stderr="Would install 1 package\n + torch==2.9.1+cpu\n")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(entry.subprocess, "run", fake_subprocess)
+    monkeypatch.setattr(entry, "run", lambda _cmd: pytest.fail("must not install incompatible dry-run addition"))
+    assert entry.main(["env"]) == 1
+    assert "incompatible planned additions" in capsys.readouterr().err
+
+
+def test_env_cleans_up_newly_created_partial_venv_on_install_failure_and_exception(entry, monkeypatch, tmp_path):
+    _write_synthetic_profiles(tmp_path)
+    (tmp_path / "pyproject.toml").write_text((ROOT / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(entry, "ROOT", tmp_path)
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(entry, "profile_matches_platform", lambda _profile: True)
+    venv = tmp_path / "unit"
+    python = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+
+    def fake_subprocess(command, **kwargs):
+        if command[:2] == ["uv", "venv"]:
+            python.parent.mkdir(parents=True, exist_ok=True)
+            python.touch()
+            return SimpleNamespace(returncode=0)
+        if command[:3] == ["uv", "pip", "freeze"]:
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        if "--dry-run" in command:
+            return SimpleNamespace(
+                returncode=0,
+                stdout="",
+                stderr="Would install 2 packages\n + torch==2.9.1\n + triton==3.5.1\n",
+            )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(entry.subprocess, "run", fake_subprocess)
+    monkeypatch.setattr(entry, "valid_environment", lambda _py, _exp=(3, 13): True)
+    monkeypatch.setattr(
+        entry,
+        "inspect_environment_metadata",
+        lambda _py, reqs=(): EnvironmentMetadata(installed={}, markers={r: True for r in reqs}),
+    )
+    monkeypatch.setattr(entry, "run", lambda _cmd: 9)
+
+    assert entry.main(["env"]) == 9
+    assert not venv.exists()
+
+    def raise_interrupt(_py, reqs=()):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(entry, "inspect_environment_metadata", raise_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        entry.main(["env"])
+    assert not venv.exists()
+
+
+def test_qexp_minimal_refuses_unmarked_venv_and_restores_managed_backup_on_failure_or_interrupt(
+    entry, monkeypatch, tmp_path, capsys
+):
+    _write_synthetic_profiles(tmp_path)
+    monkeypatch.setattr(entry, "ROOT", tmp_path)
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    venv = tmp_path / "qexp-minimal"
+    python = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+    sentinel = venv / "working.txt"
+    sentinel.write_text("previous minimal env", encoding="utf-8")
+
+    monkeypatch.setattr(entry, "valid_environment", lambda _py, _exp=(3, 13): True)
+    monkeypatch.setattr(entry, "qexp_minimal_ready", lambda _py, _profile, **_kw: False)
+    qexp_profile = entry.get_qexp_minimal_profile(entry.profile_catalog())
+
+    # Without ownership marker, refuse to replace or delete the unrelated venv.
+    monkeypatch.setattr(entry, "_install_fresh_qexp_minimal", lambda _venv, _profile: pytest.fail("must not replace"))
+    assert entry._prepare_qexp_minimal_venv(qexp_profile, no_wait=True) == 1
+    assert sentinel.read_text(encoding="utf-8") == "previous minimal env"
+    assert "unmanaged virtual environment" in capsys.readouterr().err
+
+    # With ownership marker, nonzero failure restores the backup cleanly.
+    (venv / entry._QEXP_MINIMAL_OWNER_MARKER).write_text("qexp-minimal\n", encoding="utf-8")
+    monkeypatch.setattr(entry, "_install_fresh_qexp_minimal", lambda _venv, _profile: 1)
+    assert entry._prepare_qexp_minimal_venv(qexp_profile, no_wait=True) == 1
+    assert sentinel.read_text(encoding="utf-8") == "previous minimal env"
+    assert "previous environment restored" in capsys.readouterr().err
+
+    # KeyboardInterrupt during managed recreation also restores the backup cleanly.
+    def interrupted_install(_venv, _profile):
+        (_venv / "partial.txt").parent.mkdir(parents=True, exist_ok=True)
+        (_venv / "partial.txt").write_text("partial", encoding="utf-8")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(entry, "_install_fresh_qexp_minimal", interrupted_install)
+    with pytest.raises(KeyboardInterrupt):
+        entry._prepare_qexp_minimal_venv(qexp_profile, no_wait=True)
+    assert sentinel.read_text(encoding="utf-8") == "previous minimal env"
+    assert not (venv / "partial.txt").exists()
+
+    # Even if shutil.rmtree fails to remove the partial replacement, it is moved aside so backup is still restored.
+    def partial_failure(_venv, _profile):
+        (_venv / "stubborn.txt").parent.mkdir(parents=True, exist_ok=True)
+        (_venv / "stubborn.txt").write_text("stuck", encoding="utf-8")
+        return 1
+
+    monkeypatch.setattr(entry, "_install_fresh_qexp_minimal", partial_failure)
+    monkeypatch.setattr(entry.shutil, "rmtree", lambda *_a, **_kw: None)
+    assert entry._prepare_qexp_minimal_venv(qexp_profile, no_wait=True) == 1
+    assert sentinel.read_text(encoding="utf-8") == "previous minimal env"
+    assert not (venv / "stubborn.txt").exists()
+    assert list(tmp_path.glob("qexp-minimal.failed-*"))
+
+
+def test_nested_env_is_rejected_before_acquiring_any_lock(entry, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    monkeypatch.setenv("QQTOOLS_DEV_HELD_LOCKS", str(tmp_path / "qexp-minimal.lock"))
+    monkeypatch.setattr(
+        entry,
+        "cooperative_environment_lock",
+        lambda *_a, **_kw: pytest.fail("nested env must reject before acquiring any lock"),
+    )
+    assert entry.main(["env"]) == 1
+    assert "refusing nested ./scripts/dev env" in capsys.readouterr().err
+
+
+def test_env_removes_only_confirmed_editable_qqtools_and_rejects_wheel_install(entry, monkeypatch, tmp_path, capsys):
+    _write_synthetic_profiles(tmp_path)
+    (tmp_path / "pyproject.toml").write_text((ROOT / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(entry, "ROOT", tmp_path)
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(entry, "profile_matches_platform", lambda _profile: True)
+    python = tmp_path / "unit" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+
+    installed = {
+        "qqtools": "1.4.7",
+        "torch": "2.9.1",
+        "triton": "3.5.1",
+        "nvidia-cuda-runtime-cu12": "12.8.90",
+        "pyyaml": "6.0.5",
+        "scipy": "1.18.1",
+        "rich": "15.0.0",
+        "matplotlib": "3.11.2",
+        "pandas": "3.1.2",
+        "lmdb": "3.0.0",
+        "tqdm": "4.70.2",
+        "requests": "2.34.2",
+        "scikit-learn": "1.10.0",
+        "prompt-toolkit": "3.0.53",
+        "psutil": "7.2.2",
+        "nvidia-ml-py": "13.620.70",
+        "tox": "4.61.5",
+        "tox-uv": "1.36.0",
+        "uv": "0.12.16",
+        "pytest": "9.2.0",
+        "pytest-xdist": "3.9.0",
+        "ruff": "0.17.7",
+        "build": "1.6.1",
+    }
+    monkeypatch.setattr(entry, "valid_environment", lambda _py, _exp=(3, 13): True)
+    monkeypatch.setattr(entry, "_prepare_qexp_minimal_venv", lambda _profile, *, no_wait=False: 0)
+
+    # 1. Non-editable wheel installation must NOT be automatically uninstalled.
+    monkeypatch.setattr(
+        entry,
+        "inspect_environment_metadata",
+        lambda _py, reqs=(): EnvironmentMetadata(
+            installed=installed, markers={r: True for r in reqs}, qqtools_install_kind="non-editable"
+        ),
+    )
+    commands = []
+
+    def fake_subprocess(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(entry.subprocess, "run", fake_subprocess)
+    assert entry.main(["env"]) == 1
+    assert ["uv", "pip", "uninstall", "--python", str(python), "qqtools"] not in commands
+    assert "non-editable qqtools installation" in capsys.readouterr().err
+
+    # 2. Confirmed legacy editable installation IS removed after post-install validation.
+    commands.clear()
+    monkeypatch.setattr(
+        entry,
+        "inspect_environment_metadata",
+        lambda _py, reqs=(): EnvironmentMetadata(
+            installed=installed, markers={r: True for r in reqs}, qqtools_install_kind="editable"
+        ),
+    )
+    assert entry.main(["env"]) == 0
+    assert ["uv", "pip", "uninstall", "--python", str(python), "qqtools"] in commands
+    uninstall_idx = commands.index(["uv", "pip", "uninstall", "--python", str(python), "qqtools"])
+    assert commands[uninstall_idx + 1] == ["uv", "pip", "check", "--python", str(python), "--offline"]
+
+
+def test_qexp_minimal_backup_rename_collision_preserves_original_venv(entry, monkeypatch, tmp_path):
+    _write_synthetic_profiles(tmp_path)
+    monkeypatch.setattr(entry, "ROOT", tmp_path)
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    venv = tmp_path / "qexp-minimal"
+    python = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+    (venv / entry._QEXP_MINIMAL_OWNER_MARKER).write_text("qexp-minimal\n", encoding="utf-8")
+    (venv / "working.txt").write_text("original env", encoding="utf-8")
+
+    colliding_backup = tmp_path / "qexp-minimal.bak-collision"
+    colliding_backup.mkdir()
+    (colliding_backup / "foreign.txt").write_text("do not touch", encoding="utf-8")
+
+    monkeypatch.setattr(entry, "valid_environment", lambda _py, _exp=(3, 13): True)
+    monkeypatch.setattr(entry, "qexp_minimal_ready", lambda _py, _profile, **_kw: False)
+    monkeypatch.setattr(entry, "_unique_backup_path", lambda _venv, *, suffix="bak": colliding_backup)
+    monkeypatch.setattr(entry, "_install_fresh_qexp_minimal", lambda _venv, _profile: pytest.fail("must not install"))
+    qexp_profile = entry.get_qexp_minimal_profile(entry.profile_catalog())
+
+    with pytest.raises(OSError):
+        entry._prepare_qexp_minimal_venv(qexp_profile, no_wait=True)
+
+    assert (venv / "working.txt").read_text(encoding="utf-8") == "original env"
+    assert (colliding_backup / "foreign.txt").read_text(encoding="utf-8") == "do not touch"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM shielding test")
+def test_qexp_minimal_rollback_is_shielded_from_repeated_sigterm(entry, monkeypatch, tmp_path):
+    import os
+    import signal
+
+    _write_synthetic_profiles(tmp_path)
+    monkeypatch.setattr(entry, "ROOT", tmp_path)
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    venv = tmp_path / "qexp-minimal"
+    python = venv / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    (venv / entry._QEXP_MINIMAL_OWNER_MARKER).write_text("qexp-minimal\n", encoding="utf-8")
+    (venv / "working.txt").write_text("original env", encoding="utf-8")
+
+    monkeypatch.setattr(entry, "valid_environment", lambda _py, _exp=(3, 13): True)
+    monkeypatch.setattr(entry, "qexp_minimal_ready", lambda _py, _profile, **_kw: False)
+
+    def interrupted_install(target_venv, _profile):
+        (target_venv / "partial.txt").parent.mkdir(parents=True, exist_ok=True)
+        (target_venv / "partial.txt").write_text("partial", encoding="utf-8")
+        raise SystemExit(143)
+
+    real_rmtree = entry.shutil.rmtree
+    sigterm_sent = False
+
+    def rmtree_with_second_sigterm(path, *args, **kwargs):
+        nonlocal sigterm_sent
+        if not sigterm_sent:
+            sigterm_sent = True
+            os.kill(os.getpid(), signal.SIGTERM)
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(entry, "_install_fresh_qexp_minimal", interrupted_install)
+    monkeypatch.setattr(entry.shutil, "rmtree", rmtree_with_second_sigterm)
+    qexp_profile = entry.get_qexp_minimal_profile(entry.profile_catalog())
+
+    with pytest.raises(SystemExit) as exc_info:
+        entry._prepare_qexp_minimal_venv(qexp_profile, no_wait=True)
+
+    assert exc_info.value.code == 143
+    assert sigterm_sent is True
+    assert (venv / "working.txt").read_text(encoding="utf-8") == "original env"
+    assert not (venv / "partial.txt").exists()
+
+
+def test_run_mutating_subprocess_delegates_to_graceful_interrupt_when_unpatched(entry, monkeypatch):
+    captured = []
+
+    def fake_graceful(command, *, env):
+        captured.append((command, env))
+        return 0
+
+    monkeypatch.setattr(entry, "_run_with_graceful_interrupt", fake_graceful)
+    assert entry._run_mutating_subprocess(["uv", "venv", "/tmp/example"]) == 0
+    assert entry.run(["uv", "pip", "install", "pytest"]) == 0
+    assert [cmd for cmd, _env in captured] == [
+        ["uv", "venv", "/tmp/example"],
+        ["uv", "pip", "install", "pytest"],
+    ]

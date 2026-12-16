@@ -28,6 +28,7 @@ QEXP_EXACT_TRIGGERS = frozenset(
         "tests/helpers/__init__.py",
         "scripts/qexp_integration_gate.py",
         "scripts/dev",
+        "dev-profiles.toml",
         "pytest.ini",
         "pyproject.toml",
         "tox.ini",

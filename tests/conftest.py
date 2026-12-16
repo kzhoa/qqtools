@@ -76,7 +76,19 @@ def pytest_addoption(parser):
     parser.addoption("--qexp-shard-directory", type=Path)
 
 
+def _ensure_checkout_pythonpath() -> None:
+    """Ensure child processes spawned during direct pytest runs import this checkout's src."""
+    src_str = str(SRC_ROOT)
+    existing = os.environ.get("PYTHONPATH", "")
+    raw_entries = existing.split(os.pathsep) if existing else []
+    if raw_entries and raw_entries[0] == src_str:
+        return
+    deduped = [src_str, *(entry for entry in raw_entries if entry and entry != src_str)]
+    os.environ["PYTHONPATH"] = os.pathsep.join(deduped)
+
+
 def pytest_configure(config):
+    _ensure_checkout_pythonpath()
     shard = config.getoption("--qexp-shard")
     if shard is not None:
         from tests.helpers.qexp.sharding import CollectionShard

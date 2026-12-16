@@ -60,6 +60,7 @@ def test_classification_result_is_frozen_dataclass() -> None:
         "scripts/ci/nested/helper.py",
         "scripts/qexp_integration_gate.py",
         "scripts/dev",
+        "dev-profiles.toml",
         ".github/workflows/preflight.yml",
         ".github/workflows/repository-governance.yml",
         "pytest.ini",

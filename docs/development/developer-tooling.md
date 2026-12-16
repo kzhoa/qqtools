@@ -62,34 +62,87 @@ system Python installations are allowed. The Python range does not automatically
 upgrade an existing interpreter to the newest patch release; maintainers update
 uv/Python periodically. No `.python-version` or global default Python is needed.
 
-Run `./scripts/dev env` once on a new machine. Select the printed interpreter
-in the IDE. The default is `~/.local/share/qqtools/tox/unit/bin/python`
-(`unit/Scripts/python.exe` on Windows). The parent directory can be set with
-`QQTOOLS_TOX_WORK_DIR`, otherwise it follows `XDG_DATA_HOME/qqtools/tox`
-when XDG_DATA_HOME is set. Existing repository `.venv` directories are untouched.
+Primary development constraints live in [`dev-profiles.toml`](../../dev-profiles.toml)
+while `pyproject.toml` stays unpinned for published package consumers.
+`default_profile` selects the active default development profile (for example
+`cu128`); optional named profiles (such as `cu132` or older research stacks)
+record maintainer-verified primary combinations without locking dozens of minor
+transitive packages.
 
-Only `env` provisions the shared interpreter. It reuses a compatible Python 3.13
-virtual environment, takes a temporary constraints snapshot of installed
-non-editable dependencies, and installs editable `.[full]` and pytest-xdist.
-The snapshot excludes qqtools itself. A version conflict requires deliberate
-resolution. To try incompatible versions, set `QQTOOLS_TOX_WORK_DIR` to a
-different directory for all commands. Run provisioning serially across worktrees.
-A fresh installation can download large PyTorch packages.
+Run `./scripts/dev env` once on a new machine (or whenever a shared environment
+is missing dependencies). Select the printed interpreter in the IDE. The default
+is `~/.local/share/qqtools/tox/unit/bin/python` (`unit/Scripts/python.exe` on
+Windows). The parent directory can be set with `QQTOOLS_TOX_WORK_DIR`, otherwise
+it follows `XDG_DATA_HOME/qqtools/tox` when `XDG_DATA_HOME` is set. Keep this
+directory on persistent local storage (never `/dev/shm`); keep `TMPDIR` and
+`QEXP_GATE_REPORT_DIR` independent. Existing repository `.venv` directories are
+untouched.
 
-`test` and the local source stage of `preflight` invoke that interpreter directly
-with the current checkout's `src` on PYTHONPATH and bounded numerical threads.
-They never install packages into it. Focused tests need only their actual
-dependencies plus pytest and pytest-xdist. Preflight checks full requirements
-and installed dependency consistency before running the gate. Rerun
-`./scripts/dev env` to add missing dependencies. For multiple worktrees,
-mark each checkout's `src` as a source root in its IDE. The shared editable
-installation points to the last checkout used for provisioning.
+**Worktree reuse policy:** New compatible worktrees must reuse the shared
+default `~/.local/share/qqtools/tox/unit` environment. Do not create a separate
+`QQTOOLS_TOX_WORK_DIR` per branch or agent for ordinary feature work.
+
+- Select a reviewed optional profile via `QQTOOLS_DEV_PROFILE=<name>` (stored
+  under `<tox_work_dir>/profiles/<name>`, isolated from `unit` and shared across
+  worktrees selecting `<name>`). Setting `QQTOOLS_DEV_PROFILE` to `default` or
+  the active `default_profile` name maps to `<tox_work_dir>/unit`. Optional
+  profiles support `./scripts/dev env` and `./scripts/dev test`; `./scripts/dev
+  preflight` always requires the active `default_profile` on Python 3.13 + Linux.
+- Use an explicit `QQTOOLS_TOX_WORK_DIR` override only when two branches define
+  incompatible constraints under the same profile name, when testing uncommitted
+  dependency changes, or when verifying clean provisioning/rollback in isolation.
+
+Only `env` provisions shared interpreters. It acquires a cooperative POSIX
+`flock` exclusive lock on a sibling `.lock` file (`unit.lock` or
+`profiles/<name>.lock`; pass `--no-wait` to fail immediately when busy),
+validates virtual environment integrity and primary/native CUDA stack
+compatibility with isolated `python -I -B`, constrains existing compatible
+packages together with the profile's primary constraints, dry-run checks for
+unexpected removals, and installs **dependencies only** (`-r pyproject.toml`
+plus profile extras and `extra_deps`, without installing editable `qqtools`).
+Any legacy editable `qqtools` distribution in the shared interpreter is removed
+only after post-install validation succeeds. If an existing environment has
+incompatible primary constraints or an incompatible CUDA native family, `env`
+fails closed before modifying disk and prints recovery options (never performing
+an additive in-place CUDA upgrade). On Linux when provisioning the default
+profile, `env` sequentially provisions `<tox_work_dir>/qexp-minimal` under its
+own sibling lock (`qexp-minimal.lock`).
+
+`test` and `preflight` acquire a shared `LOCK_SH` read lock (allowing parallel
+read-only worktrees) and invoke the managed interpreter directly with the
+current checkout's `src` on `PYTHONPATH`, bounded numerical threads, and
+sanitized pytest environment variables. They never install packages. Nested
+`./scripts/dev env` calls against an ancestor-locked environment fail fast
+instead of deadlocking. Cooperative locks coordinate participating `./scripts/dev`
+invocations; unmanaged IDE runs and long-lived detached `qexp` daemons rely on
+immutable/stable environments.
+
+Focused `test` runs need only their actual dependencies plus `pytest` and
+`pytest-xdist`, warning on stderr if an installed package violates the selected
+profile's constraints without blocking unrelated tests. `preflight` enforces
+full `pyproject.toml` requirements, exact/range primary constraints, and
+`uv pip check --offline`. For `--full` and `--profile release`, Stage 2 executes
+`<tox_work_dir>/qexp-minimal/bin/python` directly under `LOCK_SH` after
+verifying installed packages (`-I -B`) contain no forbidden distributions
+(`qqtools`, `rich`, `torch`, `triton`, `nvidia-*`, `cuda-*`), running
+`--check-minimal-env` first and writing gate reports to a unique per-invocation
+subdirectory under `QEXP_GATE_REPORT_DIR` (default `qexp-gate-reports/`).
+
+Because the shared interpreter installs dependencies only (no shared editable
+`.pth`), every checkout selects its own `src` explicitly: `./scripts/dev` sets
+`PYTHONPATH`, `pytest.ini` + `tests/conftest.py` propagate `src` for direct
+`pytest` runs and child processes, and IDEs configure both static analysis and
+runtime `PYTHONPATH` (mark `<worktree>/src` as Sources Root in PyCharm;
+`.vscode/settings.json` configures `python.analysis.extraPaths` and Linux
+integrated terminal `PYTHONPATH`). Unconfigured direct invocations fail fast
+with `ModuleNotFoundError` instead of silently importing another worktree.
 
 `test` defaults to `tests/unit`. Explicit pytest paths, node IDs and options
-override the defaults. An optional leading `--` is removed.
-The isolated qexp integration stage still uses tox and can require network access.
-Direct tox commands default to the repository `.tox/`. Avoid pointing tox's
-unit provisioning at the shared interpreter because tox may recreate it.
+override the defaults. An optional leading `--` is removed. Direct `tox`
+commands remain available in repository-local `.tox/` (direct `tox -e unit` is
+unconstrained unless `UV_CONSTRAINT` is set; CI shards continue to use
+`tox -e qexp-shard`). Avoid pointing tox's unit provisioning at the shared
+interpreter because tox may recreate it.
 
 ## Shared validation and versions
 

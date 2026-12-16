@@ -8,5 +8,11 @@
         "exit()": true,
     },
     "editor.fontSize": 16,
-    "chat.editor.fontSize": 16
+    "chat.editor.fontSize": 16,
+    "python.analysis.extraPaths": [
+        "${workspaceFolder}/src"
+    ],
+    "terminal.integrated.env.linux": {
+        "PYTHONPATH": "${workspaceFolder}/src"
+    }
 }

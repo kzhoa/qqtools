@@ -12,7 +12,11 @@ For protected-file approval and publication credentials, read
 
 1. Inspect the worktree and relevant code, tests, and specifications. Preserve
    unrelated local changes. Substantial work belongs on a disposable `feat/*` or
-   `feature/*` branch based on the latest `dev`.
+   `feature/*` branch based on the latest `dev`. Reuse the shared default
+   `~/.local/share/qqtools/tox/unit` environment across compatible worktrees;
+   do not set per-worktree `QQTOOLS_TOX_WORK_DIR` overrides unless testing an
+   incompatible dependency baseline (see
+   [developer tooling](developer-tooling.md#environment-ownership)).
 2. Identify the goal, scope, public contracts, and acceptance criteria. Follow
    [documentation guidance](documentation-guide.md) when behavior or contracts
    change. Read [compatibility governance](compatibility-governance.md) before

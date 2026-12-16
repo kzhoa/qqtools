@@ -8,51 +8,69 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tomllib
+import uuid
+from collections.abc import Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from scripts.ci.dev_profiles import (  # noqa: E402
+    DEV_PROFILE_ENV,
+    PROFILE_CATALOG_FILENAME,
+    CompatibilityReport,
+    EnvironmentLockError,
+    ProfileCatalog,
+    ProfileConfig,
+    ProfileConfigError,
+    cooperative_environment_lock,
+    detect_platform_tag,
+    evaluate_profile_compatibility,
+    get_qexp_minimal_profile,
+    has_ancestor_environment_lock,
+    inspect_environment_metadata,
+    load_profile_catalog,
+    profile_matches_platform,
+    select_dev_profile,
+    validate_dry_run_plan,
+)
 from scripts.ci.run_preflight import THREAD_BOUNDED_ENV, check_prerequisites  # noqa: E402
 from scripts.ci.test_workers import resolve_worker_count  # noqa: E402
 
 REQUIRED_RELEASE_STAGES = ("release-source", "qexp-integration")
 DEFAULT_TEST_WORKERS_CAP = 2
+_QEXP_MINIMAL_OWNER_MARKER = ".qqtools-managed-qexp-minimal"
+_SANITIZED_ENV_KEYS = (
+    "PYTHONHOME",
+    "PYTEST_ADDOPTS",
+    "PYTEST_PLUGINS",
+    "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    "PYTEST_XDIST_AUTO_NUM_WORKERS",
+)
+
+
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 
 class ReleasePreflightError(RuntimeError):
     """Raised when local release preflight identity or stage invariants fail."""
 
 
-def run(command: list[str]) -> int:
-    python = unit_python()
-    if command[0] != str(python):
-        return subprocess.run(command, cwd=ROOT, check=False).returncode
-    if not valid_environment(python):
-        return 1
-    env = {
-        **os.environ,
-        **THREAD_BOUNDED_ENV,
-        "PYTHONPATH": str(ROOT / "src"),
-        "VIRTUAL_ENV": str(python.parent.parent),
-        "PATH": str(python.parent) + os.pathsep + os.environ.get("PATH", ""),
-    }
-    for key in (
-        "PYTHONHOME",
-        "PYTEST_ADDOPTS",
-        "PYTEST_PLUGINS",
-        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
-        "PYTEST_XDIST_AUTO_NUM_WORKERS",
-    ):
-        env.pop(key, None)
-    if command[1] == "scripts/ci/run_preflight.py" and not full_dependencies_ready(python):
-        return 1
-    return subprocess.run(command, cwd=ROOT, env=env, check=False).returncode
+def _venv_python(venv_dir: Path) -> Path:
+    return venv_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+
+
+def _lock_path_for_venv(venv_dir: Path) -> Path:
+    return venv_dir.with_name(f"{venv_dir.name}.lock")
 
 
 def tox_work_dir() -> Path:
@@ -65,102 +83,793 @@ def tox_work_dir() -> Path:
     return Path.home() / ".local" / "share" / "qqtools" / "tox"
 
 
-def unit_python() -> Path:
-    return tox_work_dir().absolute() / "unit" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+def profile_catalog() -> ProfileCatalog:
+    return load_profile_catalog(ROOT / PROFILE_CATALOG_FILENAME)
 
 
-def valid_environment(python: Path) -> bool:
+def active_dev_profile() -> tuple[ProfileConfig, bool]:
+    return select_dev_profile(profile_catalog(), os.environ.get(DEV_PROFILE_ENV))
+
+
+def dev_venv_dir(profile: ProfileConfig, *, is_default: bool) -> Path:
+    root = tox_work_dir().absolute()
+    if is_default:
+        return root / "unit"
+    return root / "profiles" / profile.name
+
+
+def unit_python(profile: ProfileConfig | None = None, *, is_default: bool | None = None) -> Path:
+    if profile is None or is_default is None:
+        raw_selector = os.environ.get(DEV_PROFILE_ENV, "").strip()
+        catalog_path = ROOT / PROFILE_CATALOG_FILENAME
+        if catalog_path.is_file():
+            profile, is_default = active_dev_profile()
+        elif raw_selector and raw_selector != "default":
+            return _venv_python(tox_work_dir().absolute() / "profiles" / raw_selector)
+        else:
+            return _venv_python(tox_work_dir().absolute() / "unit")
+    return _venv_python(dev_venv_dir(profile, is_default=is_default))
+
+
+def qexp_minimal_venv_dir() -> Path:
+    return tox_work_dir().absolute() / "qexp-minimal"
+
+
+def qexp_minimal_python() -> Path:
+    return _venv_python(qexp_minimal_venv_dir())
+
+
+def _sanitized_env(python: Path) -> dict[str, str]:
+    env = {
+        **os.environ,
+        **THREAD_BOUNDED_ENV,
+        "PYTHONPATH": str(ROOT / "src"),
+        "VIRTUAL_ENV": str(python.parent.parent),
+        "PATH": str(python.parent) + os.pathsep + os.environ.get("PATH", ""),
+    }
+    for key in _SANITIZED_ENV_KEYS:
+        env.pop(key, None)
+    return env
+
+
+def _project_requirements(profile: ProfileConfig) -> list[str]:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    extras = project["optional-dependencies"]
+    requirements = [*project["dependencies"], *profile.extra_deps]
+    seen_extras: set[str] = set()
+    pending = list(profile.extras)
+    while pending:
+        extra_name = pending.pop(0)
+        if extra_name in seen_extras:
+            continue
+        seen_extras.add(extra_name)
+        for item in extras[extra_name]:
+            if item.startswith("qqtools[") and item.endswith("]"):
+                pending.append(item.removeprefix("qqtools[").removesuffix("]"))
+            else:
+                requirements.append(item)
+    return requirements
+
+
+def valid_environment(python: Path, expected_python: tuple[int, int] = (3, 13)) -> bool:
     if not python.is_file():
         print(f"Missing {python}. Run ./scripts/dev env.", file=sys.stderr)
         return False
     probe = """
 import sys
 from pathlib import Path
+expected = (int(sys.argv[2]), int(sys.argv[3]))
 sys.exit(
-    sys.version_info[:2] != (3, 13)
+    sys.version_info[:2] != expected
     or sys.prefix == sys.base_prefix
     or Path(sys.prefix).resolve() != Path(sys.argv[1]).resolve()
 )
 """
     try:
         if not subprocess.run(
-            [str(python), "-I", "-B", "-c", probe, str(python.parent.parent)], check=False
+            [
+                str(python),
+                "-I",
+                "-B",
+                "-c",
+                probe,
+                str(python.parent.parent),
+                str(expected_python[0]),
+                str(expected_python[1]),
+            ],
+            check=False,
         ).returncode:
             return True
     except OSError as exc:
         print(exc, file=sys.stderr)
-    print(f"Expected a Python 3.13 virtual environment at {python}. Existing files preserved.", file=sys.stderr)
+    expected_str = f"{expected_python[0]}.{expected_python[1]}"
+    print(
+        f"Expected a Python {expected_str} virtual environment at {python}. Existing files preserved.", file=sys.stderr
+    )
     return False
 
 
-def full_dependencies_ready(python: Path) -> bool:
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    extras = project["optional-dependencies"]
-    requirements = [*project["dependencies"], "pytest-xdist"]
-    for group in extras["full"]:
-        if group.startswith("qqtools[") and group.endswith("]"):
-            requirements.extend(extras[group.removeprefix("qqtools[").removesuffix("]")])
-        else:
-            requirements.append(group)
-    probe = """
-import sys
-from importlib.metadata import PackageNotFoundError, version
-from packaging.requirements import Requirement
-missing = []
-for req in map(Requirement, dict.fromkeys(sys.argv[1:])):
-    if req.marker and not req.marker.evaluate():
-        continue
-    try:
-        if version(req.name) in req.specifier:
-            continue
-    except PackageNotFoundError:
-        pass
-    missing.append(str(req))
-if missing:
-    sys.exit("Missing or incompatible dependencies: " + ", ".join(missing))
-"""
-    if subprocess.run([str(python), "-I", "-B", "-c", probe, *requirements], check=False).returncode:
-        print("Run ./scripts/dev env before preflight.", file=sys.stderr)
-        return False
-    return run(["uv", "pip", "check", "--python", str(python), "--offline"]) == 0
-
-
-def prepare_env() -> int:
-    python = unit_python()
-    venv = python.parent.parent
-    if not venv.exists() and not venv.is_symlink():
-        result = run(["uv", "venv", "--no-project", "--allow-existing", "--python", sys.executable, str(venv)])
-        if result:
-            return result
-    if not valid_environment(python):
-        return 1
-    print(f"Development interpreter: {python}", flush=True)
-    # Constrain existing packages before resolving new requirements. In particular,
-    # never replace a working Torch/CUDA stack to satisfy another dependency.
-    with TemporaryDirectory() as directory:
-        constraints = Path(directory) / "installed.txt"
-        with constraints.open("wb") as output:
-            result = subprocess.run(
-                ["uv", "pip", "freeze", "--python", str(python), "--exclude-editable", "--exclude", "qqtools"],
-                stdout=output,
-                check=False,
-            )
-        if result.returncode:
-            return result.returncode
-        return run(
-            [
-                "uv",
-                "pip",
-                "install",
-                "--python",
-                str(python),
-                "--constraints",
-                str(constraints),
-                "-e",
-                ".[full]",
-                "pytest-xdist",
-            ]
+def _print_compatibility_errors(profile: ProfileConfig, report: CompatibilityReport, *, recovery_hint: bool) -> None:
+    if report.forbidden:
+        print(f"Forbidden packages in profile '{profile.name}': {', '.join(report.forbidden)}", file=sys.stderr)
+    for err in report.stack_errors:
+        print(err, file=sys.stderr)
+    if report.incompatible:
+        print(f"Incompatible packages for profile '{profile.name}':", file=sys.stderr)
+        for item in report.incompatible:
+            print(f"  - {item}", file=sys.stderr)
+    if report.missing:
+        print(f"Missing dependencies for profile '{profile.name}': {', '.join(report.missing)}", file=sys.stderr)
+    if recovery_hint and report.has_conflicts:
+        print(
+            "Existing environment was not modified. Recovery options:\n"
+            f"  1. Select a matching profile with {DEV_PROFILE_ENV}=<name> ./scripts/dev env\n"
+            "  2. Isolate this branch with QQTOOLS_TOX_WORK_DIR=/path/to/dir ./scripts/dev env\n"
+            "  3. Remove the old environment directory once unused and rerun ./scripts/dev env",
+            file=sys.stderr,
         )
+
+
+def _check_platform_policy(profile: ProfileConfig, *, is_default: bool) -> tuple[bool, bool]:
+    """Return (allowed, apply_constraints)."""
+    if profile_matches_platform(profile):
+        return True, True
+    current = detect_platform_tag()
+    allowed_platforms = ", ".join(profile.platforms)
+    if not is_default:
+        print(
+            f"Profile '{profile.name}' requires platform [{allowed_platforms}], got {current!r}.",
+            file=sys.stderr,
+        )
+        return False, False
+    print(
+        f"Note: default profile '{profile.name}' constraints target [{allowed_platforms}] (current: {current}); "
+        "skipping platform-specific primary constraints.",
+        file=sys.stderr,
+    )
+    return True, False
+
+
+def full_dependencies_ready(
+    python: Path,
+    profile: ProfileConfig | None = None,
+    *,
+    is_default: bool = True,
+) -> bool:
+    if profile is None:
+        profile, is_default = active_dev_profile()
+    allowed, apply_constraints = _check_platform_policy(profile, is_default=is_default)
+    if not allowed:
+        return False
+    requirements = _project_requirements(profile)
+    meta = inspect_environment_metadata(python, [*requirements, *profile.constraints])
+    if meta is None:
+        print(f"Failed to inspect installed packages in {python}.", file=sys.stderr)
+        return False
+    report = evaluate_profile_compatibility(
+        meta.installed,
+        profile,
+        marker_results=meta.markers,
+        apply_constraints=apply_constraints,
+        required_packages=requirements,
+    )
+    if not report.is_ready:
+        _print_compatibility_errors(profile, report, recovery_hint=report.has_conflicts)
+        if not report.has_conflicts:
+            print("Run ./scripts/dev env before preflight.", file=sys.stderr)
+        return False
+    return (
+        subprocess.run(["uv", "pip", "check", "--python", str(python), "--offline"], cwd=ROOT, check=False).returncode
+        == 0
+    )
+
+
+def qexp_minimal_ready(python: Path, profile: ProfileConfig, *, quiet: bool = False) -> bool:
+    meta = inspect_environment_metadata(
+        python,
+        [*profile.deps, *profile.constraints],
+        check_importable=profile.forbid,
+    )
+    if meta is None:
+        if not quiet:
+            print(f"Failed to inspect installed packages in {python}.", file=sys.stderr)
+        return False
+    report = evaluate_profile_compatibility(
+        meta.installed,
+        profile,
+        marker_results=meta.markers,
+        apply_constraints=True,
+        required_packages=profile.deps,
+    )
+    extra_forbidden = [
+        f"{mod} (importable)"
+        for mod in meta.importable_forbidden
+        if not any(entry.startswith(f"{mod}==") for entry in report.forbidden)
+    ]
+    if extra_forbidden:
+        report = CompatibilityReport(
+            missing=report.missing,
+            incompatible=report.incompatible,
+            forbidden=(*report.forbidden, *extra_forbidden),
+            stack_errors=report.stack_errors,
+        )
+    if not report.is_ready:
+        if not quiet:
+            _print_compatibility_errors(profile, report, recovery_hint=False)
+            print("Run ./scripts/dev env to provision the minimal qexp environment.", file=sys.stderr)
+        return False
+    check = subprocess.run(
+        ["uv", "pip", "check", "--python", str(python), "--offline"],
+        cwd=ROOT,
+        capture_output=quiet,
+        check=False,
+    )
+    return check.returncode == 0
+
+
+def _warn_on_test_profile_drift(python: Path, profile: ProfileConfig, *, apply_constraints: bool) -> None:
+    if not apply_constraints:
+        return
+    meta = inspect_environment_metadata(python, profile.constraints)
+    if meta is None:
+        return
+    report = evaluate_profile_compatibility(
+        meta.installed,
+        profile,
+        marker_results=meta.markers,
+        apply_constraints=True,
+        required_packages=(),
+    )
+    if report.has_conflicts:
+        details = [*report.stack_errors, *report.incompatible, *report.forbidden]
+        print(
+            f"Warning: shared environment differs from profile '{profile.name}' ({'; '.join(details)}). "
+            "Preflight requires a matching default environment.",
+            file=sys.stderr,
+        )
+
+
+@contextlib.contextmanager
+def _shield_signals() -> Iterator[None]:
+    """Ignore SIGINT/SIGTERM during brief transactional cleanup and backup restoration."""
+    saved: dict[int, object] = {}
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            saved[sig] = signal.signal(sig, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        for sig, prev in saved.items():
+            signal.signal(sig, prev)
+
+
+@contextlib.contextmanager
+def _defer_signals() -> Iterator[None]:
+    """Defer SIGINT/SIGTERM across a brief atomic transition and replay them immediately afterward."""
+    saved: dict[int, object] = {}
+    pending: list[int] = []
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+
+            def _record(signum: int, _frame: object) -> None:
+                pending.append(signum)
+
+            saved[sig] = signal.signal(sig, _record)
+    try:
+        yield
+    finally:
+        for sig, prev in saved.items():
+            signal.signal(sig, prev)
+    if pending:
+        sig = pending[0]
+        if sig == getattr(signal, "SIGINT", -1):
+            raise KeyboardInterrupt
+        raise SystemExit(128 + sig)
+
+
+def _unique_backup_path(venv: Path, *, suffix: str = "bak") -> Path:
+    for _ in range(16):
+        candidate = venv.with_name(f"{venv.name}.{suffix}-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+        if not candidate.exists() and not candidate.is_symlink():
+            return candidate
+    raise OSError(f"Unable to allocate unique {suffix} path next to {venv}")
+
+
+def _run_mutating_subprocess(command: list[str], *, env: dict[str, str] | None = None) -> int:
+    """Run a mutating uv subprocess with signal-deferred Popen and guaranteed reaping on cancellation."""
+    if subprocess.run is not _REAL_SUBPROCESS_RUN:
+        return subprocess.run(command, cwd=ROOT, env=env, check=False).returncode
+    return _run_with_graceful_interrupt(command, env=os.environ.copy() if env is None else env)
+
+
+@contextlib.contextmanager
+def _sigterm_as_system_exit() -> Iterator[None]:
+    """Convert SIGTERM into SystemExit(143) so transactional finally blocks always run."""
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is None:
+        yield
+        return
+
+    def _handle_sigterm(_signum: int, _frame: object) -> None:
+        raise SystemExit(143)
+
+    previous = signal.signal(sigterm, _handle_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(sigterm, previous)
+
+
+def _run_with_graceful_interrupt(command: list[str], *, env: dict[str, str]) -> int:
+    """Coordinate SIGINT/SIGTERM cleanup and reap the gate process before releasing the shared lock."""
+    previous_handlers: dict[int, object] = {}
+    pending_signals: list[int] = []
+    raise_on_signal = False
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+
+            def _signal_handler(signum: int, _frame: object) -> None:
+                pending_signals.append(signum)
+                if raise_on_signal:
+                    if signum == getattr(signal, "SIGINT", -1):
+                        raise KeyboardInterrupt
+                    raise SystemExit(128 + signum)
+
+            previous_handlers[sig] = signal.signal(sig, _signal_handler)
+
+    try:
+        # Defer cancellation across Popen so a created child is always captured and reaped.
+        process = subprocess.Popen(command, cwd=ROOT, env=env)
+        try:
+            raise_on_signal = True
+            if pending_signals:
+                sig = pending_signals[0]
+                if sig == getattr(signal, "SIGINT", -1):
+                    raise KeyboardInterrupt
+                raise SystemExit(128 + sig)
+            return process.wait()
+        except BaseException as exc:
+            # Shield reaping from repeated SIGINT/SIGTERM so the child finishes cleanup before lock release.
+            with _shield_signals():
+                if process.poll() is None:
+                    if isinstance(exc, KeyboardInterrupt):
+                        try:
+                            process.wait(timeout=8)
+                        except subprocess.TimeoutExpired:
+                            if hasattr(signal, "SIGTERM"):
+                                process.send_signal(signal.SIGTERM)
+                            else:
+                                process.terminate()
+                            try:
+                                process.wait(timeout=7)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait()
+                    else:
+                        if hasattr(signal, "SIGTERM"):
+                            process.send_signal(signal.SIGTERM)
+                        else:
+                            process.terminate()
+                        try:
+                            process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+            raise
+    finally:
+        for sig, prev in previous_handlers.items():
+            signal.signal(sig, prev)
+
+
+def run(command: list[str]) -> int:
+    python = unit_python()
+    qexp_py = qexp_minimal_python()
+    if command[0] not in (str(python), str(qexp_py)):
+        if command[0] == "uv" and len(command) > 1 and command[1] in ("venv", "pip"):
+            return _run_mutating_subprocess(command)
+        return subprocess.run(command, cwd=ROOT, check=False).returncode
+    target_python = Path(command[0])
+    if target_python == python:
+        catalog_path = ROOT / PROFILE_CATALOG_FILENAME
+        if catalog_path.is_file():
+            profile, is_default = active_dev_profile()
+            expected_py = profile.python_tuple
+        else:
+            profile = None
+            is_default = True
+            expected_py = (3, 13)
+        if not valid_environment(python, expected_py):
+            return 1
+        if len(command) > 1 and command[1] == "scripts/ci/run_preflight.py":
+            if not full_dependencies_ready(python, profile, is_default=is_default):
+                return 1
+        return subprocess.run(command, cwd=ROOT, env=_sanitized_env(python), check=False).returncode
+
+    # Direct sanitized execution for qexp-minimal interpreter
+    if not valid_environment(qexp_py, (3, 13)):
+        return 1
+    env = _sanitized_env(qexp_py)
+    if "--budget-seconds" in command and subprocess.run is _REAL_SUBPROCESS_RUN:
+        return _run_with_graceful_interrupt(command, env=env)
+    return subprocess.run(command, cwd=ROOT, env=env, check=False).returncode
+
+
+def _write_combined_constraints(
+    python: Path,
+    constraints_path: Path,
+    profile_constraints: tuple[str, ...],
+) -> int:
+    frozen = subprocess.run(
+        ["uv", "pip", "freeze", "--python", str(python), "--exclude-editable", "--exclude", "qqtools"],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+    )
+    if frozen.returncode != 0:
+        if frozen.stderr:
+            sys.stderr.buffer.write(frozen.stderr)
+        return frozen.returncode
+    lines = [line.strip() for line in frozen.stdout.decode("utf-8").splitlines() if line.strip()]
+    existing = set(lines)
+    for item in profile_constraints:
+        if item not in existing:
+            lines.append(item)
+            existing.add(item)
+    constraints_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return 0
+
+
+def _uv_install_env(profile: ProfileConfig) -> dict[str, str]:
+    """Control UV_TORCH_BACKEND and disable ANSI colors for deterministic dry-run parsing."""
+    env = os.environ.copy()
+    env["NO_COLOR"] = "1"
+    if profile.torch_backend:
+        env["UV_TORCH_BACKEND"] = profile.torch_backend
+    else:
+        env.pop("UV_TORCH_BACKEND", None)
+    return env
+
+
+def _prepare_dev_profile_venv(profile: ProfileConfig, *, is_default: bool, no_wait: bool) -> int:
+    allowed, apply_constraints = _check_platform_policy(profile, is_default=is_default)
+    if not allowed:
+        return 1
+    venv = dev_venv_dir(profile, is_default=is_default)
+    python = _venv_python(venv)
+    lock_path = _lock_path_for_venv(venv)
+
+    try:
+        with _sigterm_as_system_exit(), cooperative_environment_lock(lock_path, exclusive=True, no_wait=no_wait):
+            if venv.is_symlink():
+                print(
+                    f"Refusing to manage symlinked environment path at {venv}. Existing symlink preserved.",
+                    file=sys.stderr,
+                )
+                return 1
+            created_new = not venv.exists()
+            succeeded = False
+            try:
+                if created_new:
+                    venv.parent.mkdir(parents=True, exist_ok=True)
+                    result = _run_mutating_subprocess(
+                        ["uv", "venv", "--no-project", "--allow-existing", "--python", profile.python, str(venv)],
+                    )
+                    if result:
+                        return result
+
+                if not valid_environment(python, profile.python_tuple):
+                    return 1
+
+                print(f"Development interpreter ({profile.name}): {python}", flush=True)
+                requirements = _project_requirements(profile)
+                meta = inspect_environment_metadata(python, [*requirements, *profile.constraints])
+                if meta is None:
+                    print(f"Failed to inspect installed packages in {python}.", file=sys.stderr)
+                    return 1
+                pre_report = evaluate_profile_compatibility(
+                    meta.installed,
+                    profile,
+                    marker_results=meta.markers,
+                    apply_constraints=apply_constraints,
+                    required_packages=requirements,
+                )
+                if pre_report.has_conflicts:
+                    _print_compatibility_errors(profile, pre_report, recovery_hint=True)
+                    return 1
+
+                need_install = bool(pre_report.missing) or (
+                    subprocess.run(
+                        ["uv", "pip", "check", "--python", str(python), "--offline"],
+                        cwd=ROOT,
+                        capture_output=True,
+                        check=False,
+                    ).returncode
+                    != 0
+                )
+                if need_install:
+                    uv_env = _uv_install_env(profile)
+                    with TemporaryDirectory() as directory:
+                        constraints_file = Path(directory) / "effective-constraints.txt"
+                        rc = _write_combined_constraints(
+                            python,
+                            constraints_file,
+                            profile.constraints if apply_constraints else (),
+                        )
+                        if rc:
+                            return rc
+                        install_cmd = [
+                            "uv",
+                            "pip",
+                            "install",
+                            "--python",
+                            str(python),
+                            "--constraints",
+                            str(constraints_file),
+                        ]
+                        if profile.torch_backend:
+                            install_cmd.extend(["--torch-backend", profile.torch_backend])
+                        install_cmd.extend(["-r", "pyproject.toml"])
+                        for extra in profile.extras:
+                            install_cmd.extend(["--extra", extra])
+                        install_cmd.extend(profile.extra_deps)
+
+                        dry_run = subprocess.run(
+                            ["uv", "--color", "never", *install_cmd[1:], "--dry-run"],
+                            cwd=ROOT,
+                            env=uv_env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if dry_run.returncode != 0:
+                            if dry_run.stdout:
+                                sys.stdout.write(dry_run.stdout)
+                            if dry_run.stderr:
+                                sys.stderr.write(dry_run.stderr)
+                            return dry_run.returncode
+
+                        plan_errors = validate_dry_run_plan(
+                            f"{dry_run.stdout}\n{dry_run.stderr}",
+                            meta.installed,
+                            profile,
+                            marker_results=meta.markers,
+                            apply_constraints=apply_constraints,
+                        )
+                        if plan_errors:
+                            print(
+                                "Refusing additive provisioning because uv planned unsafe changes: "
+                                f"{'; '.join(plan_errors)}. Existing environment was not modified.",
+                                file=sys.stderr,
+                            )
+                            return 1
+
+                        prev_backend = os.environ.get("UV_TORCH_BACKEND")
+                        if profile.torch_backend:
+                            os.environ["UV_TORCH_BACKEND"] = profile.torch_backend
+                        else:
+                            os.environ.pop("UV_TORCH_BACKEND", None)
+                        try:
+                            install_rc = run(install_cmd)
+                        finally:
+                            if prev_backend is None:
+                                os.environ.pop("UV_TORCH_BACKEND", None)
+                            else:
+                                os.environ["UV_TORCH_BACKEND"] = prev_backend
+                        if install_rc != 0:
+                            return install_rc
+
+                # Post-install consistency & inventory verification
+                check_rc = subprocess.run(
+                    ["uv", "pip", "check", "--python", str(python), "--offline"],
+                    cwd=ROOT,
+                    check=False,
+                ).returncode
+                if check_rc != 0:
+                    return check_rc
+
+                post_meta = inspect_environment_metadata(python, [*requirements, *profile.constraints])
+                if post_meta is None:
+                    print(f"Failed post-install verification for {python}.", file=sys.stderr)
+                    return 1
+                post_report = evaluate_profile_compatibility(
+                    post_meta.installed,
+                    profile,
+                    marker_results=post_meta.markers,
+                    apply_constraints=apply_constraints,
+                    required_packages=requirements,
+                )
+                if not post_report.is_ready:
+                    _print_compatibility_errors(profile, post_report, recovery_hint=False)
+                    return 1
+
+                # Separate post-validation migration step: remove confirmed legacy editable qqtools only
+                if post_meta.qqtools_install_kind == "editable":
+                    uninstall_rc = _run_mutating_subprocess(
+                        ["uv", "pip", "uninstall", "--python", str(python), "qqtools"],
+                    )
+                    if uninstall_rc != 0:
+                        return uninstall_rc
+                    recheck_rc = subprocess.run(
+                        ["uv", "pip", "check", "--python", str(python), "--offline"],
+                        cwd=ROOT,
+                        check=False,
+                    ).returncode
+                    if recheck_rc != 0:
+                        return recheck_rc
+                elif post_meta.qqtools_install_kind is not None:
+                    print(
+                        f"Shared environment at {venv} contains a non-editable qqtools installation "
+                        f"({post_meta.installed.get('qqtools')}). Refusing automatic removal; "
+                        f"uninstall it manually (`uv pip uninstall --python {python} qqtools`) "
+                        "or use an isolated QQTOOLS_TOX_WORK_DIR.",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+                succeeded = True
+                return 0
+            finally:
+                with _shield_signals():
+                    if created_new and not succeeded:
+                        shutil.rmtree(venv, ignore_errors=True)
+    except EnvironmentLockError as exc:
+        print(f"environment lock error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _install_fresh_qexp_minimal(venv: Path, profile: ProfileConfig) -> int:
+    python = _venv_python(venv)
+    venv.parent.mkdir(parents=True, exist_ok=True)
+    create_rc = _run_mutating_subprocess(
+        ["uv", "venv", "--no-project", "--allow-existing", "--python", profile.python, str(venv)],
+    )
+    if create_rc != 0:
+        return create_rc
+    if not valid_environment(python, profile.python_tuple):
+        return 1
+    (venv / _QEXP_MINIMAL_OWNER_MARKER).write_text("qexp-minimal\n", encoding="utf-8")
+    with TemporaryDirectory() as directory:
+        cmd = ["uv", "pip", "install", "--python", str(python)]
+        if profile.constraints:
+            cfile = Path(directory) / "qexp-constraints.txt"
+            cfile.write_text("\n".join(profile.constraints) + "\n", encoding="utf-8")
+            cmd.extend(["--constraints", str(cfile)])
+        cmd.extend(profile.deps)
+        install_rc = _run_mutating_subprocess(cmd)
+        if install_rc != 0:
+            return install_rc
+    if not qexp_minimal_ready(python, profile):
+        return 1
+    return 0
+
+
+def _prepare_qexp_minimal_venv(profile: ProfileConfig, *, no_wait: bool) -> int:
+    venv = qexp_minimal_venv_dir()
+    python = _venv_python(venv)
+    lock_path = _lock_path_for_venv(venv)
+
+    try:
+        with _sigterm_as_system_exit(), cooperative_environment_lock(lock_path, exclusive=True, no_wait=no_wait):
+            if venv.is_symlink():
+                print(
+                    f"Refusing to manage symlinked minimal qexp path at {venv}. Existing symlink preserved.",
+                    file=sys.stderr,
+                )
+                return 1
+
+            created_new = not venv.exists()
+            if created_new:
+                succeeded = False
+                try:
+                    rc = _install_fresh_qexp_minimal(venv, profile)
+                    if rc != 0:
+                        return rc
+                    succeeded = True
+                    print(f"Minimal qexp interpreter: {python}", flush=True)
+                    return 0
+                finally:
+                    with _shield_signals():
+                        if not succeeded:
+                            shutil.rmtree(venv, ignore_errors=True)
+
+            if not valid_environment(python, profile.python_tuple):
+                return 1
+
+            if qexp_minimal_ready(python, profile, quiet=True):
+                print(f"Minimal qexp interpreter: {python}", flush=True)
+                return 0
+
+            marker = venv / _QEXP_MINIMAL_OWNER_MARKER
+            if not marker.is_file():
+                print(
+                    f"Refusing to replace unmanaged virtual environment at {venv} (missing {_QEXP_MINIMAL_OWNER_MARKER}). "
+                    "Existing files preserved; remove it manually or set QQTOOLS_TOX_WORK_DIR.",
+                    file=sys.stderr,
+                )
+                return 1
+
+            # Managed qexp-minimal venv drifted or was contaminated: transactional backup & restore on any error/interrupt.
+            # Defer signals across rename + backup_owned assignment so no interruption window or name-collision clobber exists.
+            backup = _unique_backup_path(venv, suffix="bak")
+            backup_owned = False
+            succeeded = False
+            try:
+                with _defer_signals():
+                    venv.rename(backup)
+                    backup_owned = True
+                rc = _install_fresh_qexp_minimal(venv, profile)
+                if rc != 0:
+                    return rc
+                succeeded = True
+                print(f"Minimal qexp interpreter: {python}", flush=True)
+                return 0
+            finally:
+                with _shield_signals():
+                    if backup_owned:
+                        if succeeded:
+                            shutil.rmtree(backup, ignore_errors=True)
+                        else:
+                            if venv.exists():
+                                shutil.rmtree(venv, ignore_errors=True)
+                            if venv.exists():
+                                try:
+                                    failed_dir = _unique_backup_path(venv, suffix="failed")
+                                    venv.rename(failed_dir)
+                                except OSError as exc:
+                                    print(
+                                        f"Failed to move partial minimal qexp environment {venv} aside ({exc}); "
+                                        f"previous environment remains backed up at {backup}.",
+                                        file=sys.stderr,
+                                    )
+                            if backup.exists() and not venv.exists():
+                                try:
+                                    backup.rename(venv)
+                                except OSError as exc:
+                                    print(
+                                        f"Failed to restore minimal qexp backup from {backup} to {venv}: {exc}",
+                                        file=sys.stderr,
+                                    )
+                                else:
+                                    print(
+                                        f"Failed to recreate minimal qexp environment at {venv}; previous environment restored.",
+                                        file=sys.stderr,
+                                    )
+                            elif backup.exists():
+                                print(
+                                    f"Failed to restore minimal qexp environment at {venv}; backup preserved at {backup}.",
+                                    file=sys.stderr,
+                                )
+    except EnvironmentLockError as exc:
+        print(f"environment lock error: {exc}", file=sys.stderr)
+        return 1
+
+
+def prepare_env(*, no_wait: bool = False) -> int:
+    held_locks = has_ancestor_environment_lock()
+    if held_locks:
+        print(
+            f"environment lock error: refusing nested ./scripts/dev env while ancestor process holds "
+            f"{', '.join(held_locks)}.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        catalog = profile_catalog()
+        profile, is_default = select_dev_profile(catalog, os.environ.get(DEV_PROFILE_ENV))
+    except ProfileConfigError as exc:
+        print(f"profile error: {exc}", file=sys.stderr)
+        return 1
+
+    dev_rc = _prepare_dev_profile_venv(profile, is_default=is_default, no_wait=no_wait)
+    if dev_rc != 0:
+        return dev_rc
+
+    if is_default and sys.platform == "linux":
+        return _prepare_qexp_minimal_venv(get_qexp_minimal_profile(catalog), no_wait=no_wait)
+    return 0
 
 
 def _resolve_git_commit(ref: str, *, label: str, repo_root: Path) -> str:
@@ -231,10 +940,30 @@ def resolve_release_identity(
     return base_commit, head_commit, actor
 
 
+def _env_parser(prog: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} env",
+        description="Provision or verify the shared development environment.",
+    )
+    parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="Fail immediately if the exclusive environment lock is currently held.",
+    )
+    return parser
+
+
+def _parse_env_args(raw_args: list[str], *, prog: str) -> argparse.Namespace:
+    parser = _env_parser(prog)
+    if "--" in raw_args:
+        parser.error("env does not accept extra arguments")
+    return parser.parse_args(raw_args)
+
+
 def _preflight_parser(prog: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=f"{prog} preflight",
-        description="Run feature or release preflight in isolated tox environments.",
+        description="Run feature or release preflight against the shared default environment.",
     )
     parser.add_argument("--profile", choices=("feature", "release"), default="feature")
     parser.add_argument(
@@ -265,20 +994,63 @@ def _parse_preflight_args(raw_args: list[str], *, prog: str) -> argparse.Namespa
     return parsed
 
 
-def _qexp_integration_stage_command(workdir: Path) -> list[str]:
-    return [
-        sys.executable,
-        "-m",
-        "tox",
-        "run",
-        "--workdir",
-        str(workdir),
-        "-e",
-        "qexp-integration",
-    ]
+def _allocate_qexp_report_dir() -> Path:
+    raw_parent = os.environ.get("QEXP_GATE_REPORT_DIR", "").strip()
+    parent = Path(raw_parent).expanduser() if raw_parent else (ROOT / "qexp-gate-reports")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return parent / f"run-{stamp}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
 
-def _feature_full_stage_commands(workdir: Path) -> tuple[list[str], list[str]]:
+def _qexp_integration_stage_commands(report_dir: Path | None = None) -> tuple[list[str], list[str]]:
+    python = str(qexp_minimal_python())
+    target_report_dir = _allocate_qexp_report_dir() if report_dir is None else report_dir
+    return (
+        [python, "scripts/qexp_integration_gate.py", "--check-minimal-env"],
+        [
+            python,
+            "scripts/qexp_integration_gate.py",
+            "--budget-seconds",
+            "600",
+            "--report-dir",
+            str(target_report_dir),
+        ],
+    )
+
+
+def _run_qexp_integration_stage(qexp_profile: ProfileConfig) -> int:
+    qexp_venv = qexp_minimal_venv_dir()
+    qexp_py = _venv_python(qexp_venv)
+    lock_path = _lock_path_for_venv(qexp_venv)
+    try:
+        with cooperative_environment_lock(lock_path, exclusive=False):
+            if not valid_environment(qexp_py, qexp_profile.python_tuple):
+                return 1
+            if not qexp_minimal_ready(qexp_py, qexp_profile):
+                return 1
+            report_dir = _allocate_qexp_report_dir()
+            check_cmd, gate_cmd = _qexp_integration_stage_commands(report_dir)
+            print(f"qexp gate reports: {report_dir}", flush=True)
+            check_rc = run(check_cmd)
+            if check_rc != 0:
+                return check_rc
+            return run(gate_cmd)
+    except EnvironmentLockError as exc:
+        print(f"environment lock error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run_dev_stage(command: list[str], profile: ProfileConfig, *, is_default: bool) -> int:
+    venv = dev_venv_dir(profile, is_default=is_default)
+    lock_path = _lock_path_for_venv(venv)
+    try:
+        with cooperative_environment_lock(lock_path, exclusive=False):
+            return run(command)
+    except EnvironmentLockError as exc:
+        print(f"environment lock error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _feature_full_stage_commands(report_dir: Path | None = None) -> tuple[list[str], tuple[list[str], list[str]]]:
     return (
         [
             str(unit_python()),
@@ -287,45 +1059,59 @@ def _feature_full_stage_commands(workdir: Path) -> tuple[list[str], list[str]]:
             "feature",
             "--include-slow-integration",
         ],
-        _qexp_integration_stage_command(workdir),
+        _qexp_integration_stage_commands(report_dir),
     )
 
 
-def _run_feature_full_preflight(workdir: Path) -> int:
-    for command in _feature_full_stage_commands(workdir):
-        returncode = run(command)
-        if returncode != 0:
-            return returncode
-    return 0
+def _run_feature_full_preflight(dev_profile: ProfileConfig, qexp_profile: ProfileConfig) -> int:
+    source_cmd = [
+        str(unit_python(dev_profile, is_default=True)),
+        "scripts/ci/run_preflight.py",
+        "--profile",
+        "feature",
+        "--include-slow-integration",
+    ]
+    source_rc = _run_dev_stage(source_cmd, dev_profile, is_default=True)
+    if source_rc != 0:
+        return source_rc
+    return _run_qexp_integration_stage(qexp_profile)
 
 
 def _release_stage_commands(
-    workdir: Path,
     release_base: str,
     release_head: str,
     release_actor: str,
-) -> tuple[tuple[str, list[str]], ...]:
+    *,
+    report_dir: Path | None = None,
+) -> tuple[tuple[str, tuple[list[str], ...]], ...]:
     return (
         (
             "release-source",
-            [
-                str(unit_python()),
-                "scripts/ci/run_preflight.py",
-                "--profile",
-                "release-source",
-                "--release-base",
-                release_base,
-                "--release-head",
-                release_head,
-                "--release-actor",
-                release_actor,
-            ],
+            (
+                [
+                    str(unit_python()),
+                    "scripts/ci/run_preflight.py",
+                    "--profile",
+                    "release-source",
+                    "--release-base",
+                    release_base,
+                    "--release-head",
+                    release_head,
+                    "--release-actor",
+                    release_actor,
+                ],
+            ),
         ),
-        ("qexp-integration", _qexp_integration_stage_command(workdir)),
+        ("qexp-integration", _qexp_integration_stage_commands(report_dir)),
     )
 
 
-def _run_release_preflight(stages: tuple[tuple[str, list[str]], ...]) -> int:
+def _run_release_preflight(
+    stages: tuple[tuple[str, tuple[list[str], ...]], ...],
+    *,
+    dev_profile: ProfileConfig | None = None,
+    qexp_profile: ProfileConfig | None = None,
+) -> int:
     stage_names = tuple(name for name, _ in stages)
     if stage_names != REQUIRED_RELEASE_STAGES:
         print(
@@ -334,11 +1120,57 @@ def _run_release_preflight(stages: tuple[tuple[str, list[str]], ...]) -> int:
         )
         return 1
     executed: list[str] = []
-    for name, command in stages:
-        if not command:
+    for name, commands in stages:
+        if not commands or any(not cmd for cmd in commands):
             print(f"Release preflight stage {name!r} has an empty command.", file=sys.stderr)
             return 1
-        returncode = run(command)
+        if name == "release-source":
+            if dev_profile is not None:
+                venv = dev_venv_dir(dev_profile, is_default=True)
+                lock_path = _lock_path_for_venv(venv)
+                try:
+                    with cooperative_environment_lock(lock_path, exclusive=False):
+                        returncode = run(commands[0])
+                except EnvironmentLockError as exc:
+                    print(f"environment lock error: {exc}", file=sys.stderr)
+                    return 1
+            else:
+                returncode = run(commands[0])
+        elif name == "qexp-integration":
+            if qexp_profile is not None:
+                qexp_venv = qexp_minimal_venv_dir()
+                qexp_py = _venv_python(qexp_venv)
+                lock_path = _lock_path_for_venv(qexp_venv)
+                try:
+                    with cooperative_environment_lock(lock_path, exclusive=False):
+                        if not valid_environment(qexp_py, qexp_profile.python_tuple):
+                            return 1
+                        if not qexp_minimal_ready(qexp_py, qexp_profile):
+                            return 1
+                        returncode = 0
+                        for cmd in commands:
+                            if "--report-dir" in cmd:
+                                idx = cmd.index("--report-dir") + 1
+                                if idx < len(cmd):
+                                    print(f"qexp gate reports: {cmd[idx]}", flush=True)
+                            returncode = run(cmd)
+                            if not isinstance(returncode, int) or isinstance(returncode, bool):
+                                break
+                            if returncode != 0:
+                                break
+                except EnvironmentLockError as exc:
+                    print(f"environment lock error: {exc}", file=sys.stderr)
+                    return 1
+            else:
+                returncode = 0
+                for cmd in commands:
+                    returncode = run(cmd)
+                    if not isinstance(returncode, int) or isinstance(returncode, bool):
+                        break
+                    if returncode != 0:
+                        break
+        else:
+            return 1
         if not isinstance(returncode, int) or isinstance(returncode, bool):
             print(f"Release preflight stage {name!r} did not return an integer exit code.", file=sys.stderr)
             return 1
@@ -381,10 +1213,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("env", "test", "preflight"))
     parser.add_argument("args", nargs=argparse.REMAINDER, help="command arguments")
     options = parser.parse_args(raw_argv)
+
     if options.command == "env":
-        if options.args or "--" in raw_argv:
-            parser.error("env does not accept extra arguments")
-        return prepare_env()
+        if "--" in raw_argv:
+            _env_parser(parser.prog).error("env does not accept extra arguments")
+        env_args = _parse_env_args(options.args, prog=parser.prog)
+        return prepare_env(no_wait=env_args.no_wait)
+
     if options.command == "test":
         args = options.args[1:] if options.args[:1] == ["--"] else options.args
         try:
@@ -392,19 +1227,55 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(f"test worker error: {exc}", file=sys.stderr)
             return 2
-        return run([str(unit_python()), "-m", "pytest", "-o", "testpaths=tests/unit", *xdist, *(args or ["-q"])])
+        try:
+            profile, is_default = active_dev_profile()
+        except ProfileConfigError as exc:
+            print(f"profile error: {exc}", file=sys.stderr)
+            return 1
+        allowed, apply_constraints = _check_platform_policy(profile, is_default=is_default)
+        if not allowed:
+            return 1
+        venv = dev_venv_dir(profile, is_default=is_default)
+        python = _venv_python(venv)
+        lock_path = _lock_path_for_venv(venv)
+        try:
+            with cooperative_environment_lock(lock_path, exclusive=False):
+                if python.is_file():
+                    _warn_on_test_profile_drift(python, profile, apply_constraints=apply_constraints)
+                return run([str(python), "-m", "pytest", "-o", "testpaths=tests/unit", *xdist, *(args or ["-q"])])
+        except EnvironmentLockError as exc:
+            print(f"environment lock error: {exc}", file=sys.stderr)
+            return 1
+
     if "--" in raw_argv:
         _preflight_parser(parser.prog).error("preflight does not accept passthrough or pytest selection arguments")
     preflight_args = _parse_preflight_args(options.args, prog=parser.prog)
+    try:
+        catalog = profile_catalog()
+        dev_profile, is_default = select_dev_profile(catalog, os.environ.get(DEV_PROFILE_ENV))
+    except ProfileConfigError as exc:
+        print(f"profile error: {exc}", file=sys.stderr)
+        return 1
+    if not is_default:
+        print(
+            f"preflight requires the default profile ({catalog.default_profile!r}); "
+            f"optional profile {dev_profile.name!r} is only supported with ./scripts/dev env and test.",
+            file=sys.stderr,
+        )
+        return 1
     error = check_prerequisites()
     if error:
         print(error, file=sys.stderr)
         return 1
-    workdir = tox_work_dir()
+    qexp_profile = get_qexp_minimal_profile(catalog)
     if preflight_args.profile == "feature":
         if preflight_args.full:
-            return _run_feature_full_preflight(workdir)
-        return run([str(unit_python()), "scripts/ci/run_preflight.py"])
+            return _run_feature_full_preflight(dev_profile, qexp_profile)
+        return _run_dev_stage(
+            [str(unit_python(dev_profile, is_default=True)), "scripts/ci/run_preflight.py"],
+            dev_profile,
+            is_default=True,
+        )
     try:
         release_base, release_head, release_actor = resolve_release_identity(
             preflight_args.release_base,
@@ -414,8 +1285,8 @@ def main(argv: list[str] | None = None) -> int:
     except ReleasePreflightError as exc:
         print(f"release preflight error: {exc}", file=sys.stderr)
         return 1
-    stages = _release_stage_commands(workdir, release_base, release_head, release_actor)
-    return _run_release_preflight(stages)
+    stages = _release_stage_commands(release_base, release_head, release_actor)
+    return _run_release_preflight(stages, dev_profile=dev_profile, qexp_profile=qexp_profile)
 
 
 if __name__ == "__main__":

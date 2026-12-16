@@ -156,24 +156,36 @@ def _phase_evidence_errors(name: str, report_dir: Path) -> list[str]:
 
 
 def _terminate_process_group(process: subprocess.Popen[str]) -> None:
+    """Terminate and reap a detached process group while shielded from repeated SIGINT/SIGTERM."""
+    saved_handlers: dict[int, object] = {}
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            saved_handlers[sig] = signal.signal(sig, signal.SIG_IGN)
     try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(process.pid, 0)
-    except ProcessLookupError:
-        return
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
-    if process.poll() is None:
-        process.wait()
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            if process.poll() is None:
+                process.wait()
+            return
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if process.poll() is None:
+            process.wait()
+    finally:
+        for sig, prev in saved_handlers.items():
+            signal.signal(sig, prev)
 
 
 def _phase_commands(extra: list[str], report_dir: Path) -> list[tuple[str, list[str]]]:
@@ -218,11 +230,28 @@ def _run_phase(
     stdout_path = report_dir / f"{name}-stdout.log"
     stderr_path = report_dir / f"{name}-stderr.log"
     result: dict[str, object] = {"name": name, "command": command, "started_at": started}
+    previous_handlers: dict[int, object] = {}
+    pending_signals: list[int] = []
+    raise_on_signal = False
     try:
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+
+                def _signal_handler(signum: int, _frame: object) -> None:
+                    pending_signals.append(signum)
+                    if raise_on_signal:
+                        if signum == getattr(signal, "SIGINT", -1):
+                            raise KeyboardInterrupt
+                        raise SystemExit(128 + signum)
+
+                previous_handlers[sig] = signal.signal(sig, _signal_handler)
+
         with (
             stdout_path.open("w", encoding="utf-8") as stdout,
             stderr_path.open("w", encoding="utf-8") as stderr,
         ):
+            # Defer signal raising across Popen so a created child is always captured for group termination.
             process = subprocess.Popen(
                 command,
                 stdout=stdout,
@@ -231,12 +260,21 @@ def _run_phase(
                 text=True,
             )
             try:
+                raise_on_signal = True
+                if pending_signals:
+                    sig = pending_signals[0]
+                    if sig == getattr(signal, "SIGINT", -1):
+                        raise KeyboardInterrupt
+                    raise SystemExit(128 + sig)
                 return_code = process.wait(timeout=max(0.01, hard_deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 _terminate_process_group(process)
                 result["exit_code"] = 124
                 result["status"] = "hard_timeout"
                 return result
+            except BaseException:
+                _terminate_process_group(process)
+                raise
         result["exit_code"] = return_code
         evidence_errors = _phase_evidence_errors(name, report_dir)
         if evidence_errors:
@@ -254,6 +292,8 @@ def _run_phase(
         result["error"] = str(error)
         return result
     finally:
+        for sig, prev in previous_handlers.items():
+            signal.signal(sig, prev)
         result["finished_at"] = time.monotonic()
         result["duration_seconds"] = result["finished_at"] - started
 

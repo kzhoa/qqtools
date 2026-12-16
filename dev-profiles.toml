@@ -1,0 +1,38 @@
+# Verified development and compatibility environments (primary constraints only).
+# Minor transitive packages are intentionally left unpinned; keep pyproject.toml
+# unpinned for published package consumers.
+
+default_profile = "cu128"
+
+[profiles.cu128]
+description = "Linux x86_64 GNU Python 3.13 full dev environment (cu128)"
+python = "3.13"
+platforms = ["linux-x86_64-gnu"]
+extras = ["full"]
+extra_deps = ["pytest-xdist"]
+cuda_family = "cu12"
+constraints = [
+    "torch==2.9.1",
+    "triton==3.5.1",
+]
+
+[profiles.cu132]
+description = "Linux x86_64 GNU Python 3.13 full dev environment (cu132; requires CUDA 13.2+ NVIDIA driver for GPU)"
+python = "3.13"
+platforms = ["linux-x86_64-gnu"]
+extras = ["full"]
+extra_deps = ["pytest-xdist"]
+cuda_family = "cu13"
+constraints = [
+    "torch==2.15.0",
+    "triton==3.9.0",
+]
+
+[profiles.qexp-minimal]
+description = "Minimal qexp integration gate (no qqtools, rich, torch, or CUDA)"
+role = "qexp-minimal"
+python = "3.13"
+deps = ["pytest", "pytest-xdist", "PyYAML"]
+constraints = []
+forbid = ["qqtools", "rich", "torch", "triton"]
+forbid_prefixes = ["nvidia-", "cuda-"]
