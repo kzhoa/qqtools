@@ -139,6 +139,17 @@ def run_benchmarks(device: torch.device, dtype: torch.dtype, iters: int) -> None
     ew_comp = torch.compile(ew_fn)
     add_row("qF.edge_wigner_D lmax=4,mmax=2 (E=20k)", lambda: ew_fn(ev), lambda: ew_comp(ev))
 
+    # 6. JointNorm / SeparableNorm / DegreeNorm & DegreeMagnitude
+    x_n = torch.randn(10000, 16, 128, device=device, dtype=dtype)
+    for cls in (qnn.JointNorm, qnn.SeparableNorm, qnn.DegreeNorm):
+        norm_mod = cls(128, lmax=3, device=device, dtype=dtype)
+        norm_comp = torch.compile(norm_mod)
+        add_row(f"nn.{cls.__name__} C=128 lmax=3 (N=10k)", lambda m=norm_mod: m(x_n), lambda m=norm_comp: m(x_n))
+
+    dmag = qnn.DegreeMagnitude(3)
+    dmag_comp = torch.compile(dmag)
+    add_row("nn.DegreeMagnitude C=128 lmax=3 fwd (N=10k)", lambda: dmag(x_n), lambda: dmag_comp(x_n))
+
     # Print Markdown table
     dt_name = "FP32 (TF32=off)" if dtype == torch.float32 else "FP64"
     dev_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"

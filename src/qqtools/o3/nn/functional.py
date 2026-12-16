@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
 
 from ..core.layout import degree_slices
@@ -42,4 +44,67 @@ def split_by_degree(x: torch.Tensor, dim: int = -2) -> tuple[torch.Tensor, ...]:
     return torch.split(x, sizes, dim=dim)
 
 
-__all__ = ["scale_by_degree", "split_by_degree", "edge_wigner_D"]
+_MIN_EPS = 1e-24
+
+
+def _degree_magnitude_impl(
+    x: torch.Tensor,
+    *,
+    lmax: int,
+    reduction: Literal["l2", "rms"],
+    eps: float,
+    signed_scalar: bool,
+) -> torch.Tensor:
+    orig_dtype = x.dtype
+    x_work = x.float() if orig_dtype in (torch.float16, torch.bfloat16) else x
+
+    if lmax == 0:
+        if signed_scalar:
+            return x
+        return torch.sqrt(x_work.square() + eps).to(orig_dtype)
+
+    parts = []
+    for l, sl in enumerate(degree_slices(lmax)):
+        xl = x_work[..., sl, :]
+        if l == 0 and signed_scalar:
+            parts.append(xl)
+        else:
+            sq = xl.square().sum(dim=-2, keepdim=True)
+            if reduction == "rms":
+                sq = sq * (1.0 / (2 * l + 1))
+            parts.append(torch.sqrt(sq + eps))
+    return torch.cat(parts, dim=-2).to(orig_dtype)
+
+
+def degree_magnitude(
+    x: torch.Tensor,
+    *,
+    reduction: Literal["l2", "rms"] = "l2",
+    eps: float = 1e-6,
+    signed_scalar: bool = False,
+) -> torch.Tensor:
+    """Compute smooth, zero-gradient-safe per-degree invariant magnitudes for ``(..., (lmax + 1)**2, C)`` tensors.
+
+    Returns a tensor of shape ``(..., lmax + 1, C)`` where degree ``l`` is:
+    - ``sqrt(sum_m x_{l, m}^2 + eps)`` when ``reduction="l2"``,
+    - ``sqrt(mean_m x_{l, m}^2 + eps)`` when ``reduction="rms"``,
+    - ``x_{0, 0}`` unchanged for ``l = 0`` when ``signed_scalar=True``.
+
+    Placing ``eps > 0`` inside the square root keeps both first- and second-order derivatives
+    strictly finite at ``x_l == 0``. Dynamic ``lmax`` inference supports ``lmax <= 31``;
+    for higher degrees, use :class:`qqtools.o3.nn.DegreeMagnitude` with an explicit ``lmax``.
+    """
+    if x.ndim < 2:
+        raise ValueError(f"Expected tensor with ndim >= 2, got ndim={x.ndim}")
+    if reduction not in ("l2", "rms"):
+        raise ValueError(f"Expected reduction in ('l2', 'rms'), got {reduction!r}")
+    if isinstance(eps, bool) or not isinstance(eps, (int, float)) or not (_MIN_EPS <= eps < float("inf")):
+        raise ValueError(f"Expected finite eps >= {_MIN_EPS:g}, got {eps!r}")
+    if not isinstance(signed_scalar, bool):
+        raise ValueError(f"Expected bool signed_scalar, got {signed_scalar!r}")
+
+    lmax = _infer_lmax(x.shape[-2])
+    return _degree_magnitude_impl(x, lmax=lmax, reduction=reduction, eps=eps, signed_scalar=signed_scalar)
+
+
+__all__ = ["scale_by_degree", "split_by_degree", "degree_magnitude", "edge_wigner_D"]
