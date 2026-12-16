@@ -24,8 +24,6 @@ ACTIVATION_VERSION = 1
 MAX_RECORD_BYTES = 16 * 1024
 _MAX_SEQUENCE = (1 << 63) - 1
 _CHECKPOINT_FIELDS = frozenset({"version", "identity", "epoch", "sequence", "reason", "updated_at"})
-_EVENT_FIELDS = frozenset({"version", "identity", "epoch", "sequence", "reason", "updated_at"})
-_PENDING_FIELDS = frozenset({"version", "identity", "epoch", "sequence", "reason", "updated_at"})
 _SNAPSHOT_FIELDS = frozenset(
     {
         "version",
@@ -181,21 +179,11 @@ def _validate_event(
     if type(value) is not dict or set(value) != {"project_activation_event"}:
         raise ValueError("Project activation event has missing or unknown fields.")
     event = value["project_activation_event"]
-    if type(event) is not dict or set(event) != _EVENT_FIELDS:
-        raise ValueError("Project activation event record has missing or unknown fields.")
-    if type(event["version"]) is not int or event["version"] != ACTIVATION_VERSION:
-        raise ValueError("Project activation event version is unsupported.")
-    identity = event["identity"]
-    if type(identity) is not dict or set(identity) != {"project_id"}:
-        raise ValueError("Project activation event identity is invalid.")
-    if type(identity["project_id"]) is not str or identity["project_id"] != project_id:
-        raise ValueError("Project activation event identity does not match the current Project.")
-    if _validate_epoch(event["epoch"]) != epoch:
+    _validate_checkpoint({"project_activation": event}, project_id)
+    if event["epoch"] != epoch:
         raise ValueError("Project activation event epoch does not match the requested epoch.")
-    if type(event["sequence"]) is not int or event["sequence"] != sequence:
+    if event["sequence"] != sequence:
         raise ValueError("Project activation event sequence is not contiguous.")
-    _validate_reason(event["reason"])
-    _validate_timestamp(event["updated_at"])
     return value
 
 
@@ -258,10 +246,7 @@ def _validate_membership(value: object, project_id: str) -> int:
 def _validate_pending(value: object, project_id: str) -> dict[str, Any]:
     if type(value) is not dict or set(value) != {"project_activation_pending"}:
         raise ValueError("Project activation pending record has missing or unknown fields.")
-    activation = value["project_activation_pending"]
-    if type(activation) is not dict or set(activation) != _PENDING_FIELDS:
-        raise ValueError("Project activation pending record has missing or unknown fields.")
-    _validate_checkpoint({"project_activation": activation}, project_id)
+    _validate_checkpoint({"project_activation": value["project_activation_pending"]}, project_id)
     return value
 
 
@@ -619,9 +604,7 @@ def read_project_activation_events(
     return events
 
 
-def _read_pending(root: Path, project_id: str, *, validate_dirs: bool = True) -> dict[str, Any] | None:
-    if validate_dirs:
-        _validate_checkpoint_directories(root)
+def _read_pending(root: Path, project_id: str) -> dict[str, Any] | None:
     path = activation_pending_path(root)
     try:
         value = _read_regular_json(path)
@@ -822,11 +805,16 @@ def _recover_pending_locked(
     root: Path,
     project_id: str,
     *,
+    pending_only: bool = False,
     before_write: Callable[[], None] | None = None,
 ) -> dict[str, Any] | None:
     """Recover or validate activation state while holding the writer lock."""
     checkpoint = _read_checkpoint_record(root, project_id)
-    pending = _read_pending(root, project_id, validate_dirs=False)
+    pending = _read_pending(root, project_id)
+    if pending_only and pending is None:
+        return None
+    if checkpoint is None and _read_snapshot_record(root, project_id, validate_dirs=False) is not None:
+        raise RuntimeError("Project activation snapshot has no matching checkpoint.")
     if pending is None:
         if checkpoint is not None:
             try:
@@ -840,8 +828,6 @@ def _recover_pending_locked(
                     checkpoint,
                     before_write=before_write,
                 )
-        elif _read_snapshot_record(root, project_id, validate_dirs=False) is not None:
-            raise RuntimeError("Project activation snapshot has no matching checkpoint.")
         _assert_no_orphan_event(root, checkpoint)
         return checkpoint
 
@@ -857,18 +843,44 @@ def _recover_pending_locked(
         and activation["epoch"] != current_activation["epoch"]
         and activation["sequence"] == 1
     ):
-        pass
+        # Rotation starts only on a pre-journal root. A retry can see its own new epoch.
+        if _snapshot_covers_checkpoint(root, checkpoint):
+            raise RuntimeError("Project activation reconstruction conflicts with a covered checkpoint.")
+        if not _event_journal_is_absent(root):
+            with os.scandir(activation_event_path(root, activation["epoch"], 1).parent.parent) as epochs:
+                for entry in epochs:
+                    if entry.name != activation["epoch"] or not entry.is_dir(follow_symlinks=False):
+                        raise RuntimeError("Project activation reconstruction conflicts with an existing journal.")
     elif (
         activation["epoch"] == current_activation["epoch"]
-        and current_activation["sequence"] < _MAX_SEQUENCE
         and activation["sequence"] == current_activation["sequence"] + 1
     ):
-        pass
+        _assert_checkpoint_event(root, checkpoint)
     else:
         raise RuntimeError("Project activation pending record is not contiguous with the checkpoint.")
 
     _ensure_pending_event(root, activation, before_write=before_write)
+    # An interrupted rename can be readable before its directory entry is durable.
+    if before_write is not None:
+        before_write()
+    event = activation_event_path(root, activation["epoch"], activation["sequence"])
+    _sync_created_directories([event.parent], root)
     return _commit_pending_locked(root, activation, before_write=before_write, current_activation=current_activation)
+
+
+def recover_pending_activation(root: Path, project_id: str, *, require_current: Callable[[], None]) -> None:
+    """Finish an abandoned wake without waiting on an active producer."""
+    if not has_pending_project_activation(root):
+        return
+    # Validation must stay retryable. The worker's enclosing mutation scope
+    # marks possible writes only at the actual filesystem barriers.
+    require_current()
+    with exclusive(root / "locks" / "project-activation-v1.lock", blocking=False, create=False) as acquired:
+        if not acquired:
+            return
+        if read_project_id(root) != project_id:
+            raise RuntimeError("Project activation recovery identity changed.")
+        _recover_pending_locked(root, project_id, pending_only=True, before_write=require_current)
 
 
 def recover_project_activation(root: Path) -> dict[str, Any] | None:

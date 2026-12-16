@@ -12,6 +12,7 @@ from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.commands.task import submit
 from qqtools.plugins.qexp.runtime import maintenance_outbox as maintenance_outbox_module
 from qqtools.plugins.qexp.runtime import maintenance_service as maintenance_module
+from qqtools.plugins.qexp.runtime import project_activation as journal
 from qqtools.plugins.qexp.runtime.group_discovery import discovery as group_service
 from qqtools.plugins.qexp.runtime.group_discovery import locator
 from qqtools.plugins.qexp.runtime.locks import group_writer_lock
@@ -479,3 +480,208 @@ def test_activation_transaction_fences_before_recovery_or_publication(tmp_path: 
     assert {
         path.relative_to(activation_root): path.read_bytes() for path in activation_root.rglob("*") if path.is_file()
     } == before_files
+
+
+def _stage_activation(cfg, **changes):
+    previous = _activation(cfg)
+    activation = {**previous, "sequence": previous["sequence"] + 1, **changes}
+    atomic_replace(journal.activation_pending_path(cfg.shared_root), {"project_activation_pending": activation})
+    return activation
+
+
+def _repair(cfg, require_current=lambda: None):
+    journal.recover_pending_activation(
+        cfg.shared_root, journal.read_project_id(cfg.shared_root), require_current=require_current
+    )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("sequence", True),
+        ("version", True),
+        ("reason", ""),
+        ("extra", None),
+        ("identity", {"project_id": "wrong"}),
+        ("updated_at", "invalid"),
+    ],
+)
+def test_activation_envelopes_reject_the_same_malformed_body(tmp_path, field, value):
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    activation = _activation(cfg)
+    project = activation["identity"]["project_id"]
+    body = {**activation, field: value}
+    with pytest.raises(ValueError):
+        journal._validate_event(
+            {"project_activation_event": body},
+            project_id=project,
+            epoch=activation["epoch"],
+            sequence=activation["sequence"],
+        )
+    with pytest.raises(ValueError):
+        journal._validate_pending({"project_activation_pending": body}, project)
+    with pytest.raises(ValueError):
+        journal._validate_checkpoint({"project_activation": body}, project)
+
+
+@pytest.mark.parametrize("case", ["gap", "compacted", "snapshot_only", "conflict"])
+def test_pending_activation_requires_contiguous_evidence(tmp_path, case):
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    root = cfg.shared_root
+    previous = _activation(cfg)
+    if case in ("compacted", "snapshot_only"):
+        journal.compact_project_activation(root)
+    pending = _stage_activation(cfg)
+    if case == "gap":
+        activation_event_path(root, previous["epoch"], previous["sequence"]).unlink()
+    elif case == "snapshot_only":
+        _stage_activation(cfg, sequence=1)
+        activation_checkpoint_path(root).unlink()
+    elif case == "conflict":
+        atomic_replace(
+            activation_event_path(root, pending["epoch"], pending["sequence"]),
+            {"project_activation_event": {**pending, "reason": "wrong"}},
+        )
+    else:
+        _repair(cfg)
+        assert _activation(cfg) == pending
+        assert not journal.has_pending_project_activation(root)
+        return
+    evidence = journal.activation_pending_path(root).read_bytes()
+    with pytest.raises(RuntimeError, match="missing event|no matching checkpoint|conflicts"):
+        _repair(cfg)
+    assert journal.activation_pending_path(root).read_bytes() == evidence
+    if case == "snapshot_only":
+        assert not activation_checkpoint_path(root).exists()
+    else:
+        assert read_json(activation_checkpoint_path(root))["project_activation"] == previous
+
+
+@pytest.mark.parametrize("layout", ["absent", "empty", "new", "old", "snapshot"])
+def test_reconstruction_retry_requires_a_legacy_origin(tmp_path, layout):
+    import shutil
+    import uuid
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    root = cfg.shared_root
+    previous = _activation(cfg)
+    events = activation_event_path(root, previous["epoch"], previous["sequence"]).parent.parent
+    if layout == "snapshot":
+        journal.compact_project_activation(root)
+    pending = _stage_activation(cfg, reason="checkpoint_reconstruction", epoch=uuid.uuid4().hex, sequence=1)
+    if layout != "old":
+        shutil.rmtree(events)
+    if layout == "empty":
+        events.mkdir()
+    elif layout == "new":
+        atomic_replace(activation_event_path(root, pending["epoch"], 1), {"project_activation_event": pending})
+    if layout in ("old", "snapshot"):
+        with pytest.raises(RuntimeError, match="reconstruction conflicts"):
+            _repair(cfg)
+        assert journal.has_pending_project_activation(root)
+        assert _activation(cfg) == previous
+    else:
+        _repair(cfg)
+        assert _activation(cfg) == pending
+        assert recover_project_activation(root) == {"project_activation": pending}
+
+
+@pytest.mark.parametrize("already_visible", [False, True])
+def test_recovery_reestablishes_directory_barriers_before_retirement(tmp_path, monkeypatch, already_visible):
+    from qqtools.plugins.qexp.runtime import store
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    root = cfg.shared_root
+    previous = _activation(cfg)
+    pending = _stage_activation(cfg)
+    event = activation_event_path(root, pending["epoch"], pending["sequence"])
+    atomic_replace(event, {"project_activation_event": pending})
+    checkpoint = activation_checkpoint_path(root)
+    if already_visible:
+        atomic_replace(checkpoint, {"project_activation": pending})
+    inode = checkpoint.stat().st_ino
+    sync = store.sync_directory_fenced
+
+    def fail_barrier(path):
+        if path == (checkpoint.parent if already_visible else event.parent):
+            raise OSError("interrupted directory sync")
+        sync(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(store, "sync_directory_fenced", fail_barrier)
+        for _ in range(2):
+            with pytest.raises(store.AtomicReplaceError):
+                _repair(cfg)
+            assert journal.has_pending_project_activation(root)
+            assert _activation(cfg) == (pending if already_visible else previous)
+    _repair(cfg)
+    assert not journal.has_pending_project_activation(root)
+    assert _activation(cfg) == pending
+    if already_visible:
+        assert checkpoint.stat().st_ino == inode
+
+
+def test_activation_recovery_respects_writer_identity_and_fences(tmp_path):
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    root = cfg.shared_root
+    before = _activation(cfg)
+    with project_activation_transaction(cfg, "busy"):
+        _repair(cfg)
+        assert journal.has_pending_project_activation(root)
+        assert _activation(cfg) == before
+    previous = _activation(cfg)
+    pending = _stage_activation(cfg)
+    with pytest.raises(RuntimeError, match="identity changed"):
+        journal.recover_pending_activation(root, "wrong", require_current=lambda: None)
+
+    def fence():
+        if activation_event_path(root, pending["epoch"], pending["sequence"]).exists():
+            raise RuntimeError("lost authority")
+
+    with pytest.raises(RuntimeError, match="lost authority"):
+        _repair(cfg, fence)
+    assert _activation(cfg) == previous
+    assert journal.has_pending_project_activation(root)
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(_repair, [cfg, cfg]))
+    assert _activation(cfg) == pending
+    assert not journal.has_pending_project_activation(root)
+
+
+def test_group_truth_survives_interrupted_checkpoint(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.commands.group import group_control
+    from qqtools.plugins.qexp.runtime.paths import group_path
+
+    cfg = isolated_group(tmp_path, tail=0)
+    root = cfg.shared_root
+    previous = _activation(cfg)
+    replace = journal.atomic_replace
+
+    def cut(path, value):
+        if path == activation_checkpoint_path(root):
+            raise OSError("checkpoint interrupted")
+        return replace(path, value)
+
+    with monkeypatch.context() as m:
+        m.setattr(journal, "atomic_replace", cut)
+        with pytest.raises(OSError, match="checkpoint interrupted"):
+            group_control(cfg, "experiment", "pause", reservation_runtime_root=tmp_path / "runtime")
+    path = group_path(root, "experiment")
+    assert read_json(path)["group"]["dispatch_state"] == "paused"
+    committed = path.read_bytes()
+    assert _activation(cfg) == previous
+    _repair(cfg)
+    assert _activation(cfg)["reason"] == "group_dispatch_change"
+    assert path.read_bytes() == committed
+
+
+def test_pending_probe_does_not_recreate_a_missing_writer_lock(tmp_path):
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    previous = _activation(cfg)
+    _stage_activation(cfg)
+    lock = cfg.shared_root / "locks" / "project-activation-v1.lock"
+    lock.unlink()
+    _repair(cfg)
+    assert not lock.exists()
+    assert journal.has_pending_project_activation(cfg.shared_root)
+    assert _activation(cfg) == previous

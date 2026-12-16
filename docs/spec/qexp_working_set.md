@@ -56,6 +56,23 @@ reconstruction epoch only when the complete event directory is absent. Activatio
 selects work for reconciliation; claims still validate authoritative Task,
 registration, ownership, and eligibility state.
 
+The next admitted descriptor maintenance slice also checks for a pending
+activation, even when another service lane has already settled. The fenced
+worker tries the writer lock without waiting, rechecks the Project and pending
+record, and releases the lock before descriptor work. A busy writer keeps
+ownership. A vanished pending record requires no action. Recovery verifies
+the predecessor event or its snapshot coverage and restores directory
+durability before publishing the checkpoint or retiring pending evidence.
+An interrupted legacy rotation may resume with only its own new epoch
+present. Conflicting evidence stops the slice and leaves the journal for
+diagnosis. A recovered wake never proves the business mutation completed.
+
+Checkpoint observation stays read-only. The next observation of a changed
+checkpoint clears all six local lane acknowledgements. The existing maintenance
+schedule still applies, including the 30-second settled recheck, waiting
+deadlines and failure backoff. Long waits can delay recovery. Dormant and
+stopped bindings retain the guarantees below.
+
 Older writers that do not publish a compatible activation remain covered by the
 bounded periodic cold reconciliation described below. That fallback has a longer
 latency envelope and cannot authorize borrow admission while the binding is

@@ -9,6 +9,7 @@ from typing import Any
 from ....events import flush_local_event
 from ....layout import load_root_config
 from ....runtime.paths import machine_project_paths
+from ....runtime.project_activation import recover_pending_activation
 from ..fence import MutationFence, claim_binding_is_current
 from ..protocol import ProjectIORequest
 
@@ -38,6 +39,7 @@ def _maintenance_descriptor_advance(
             capture_roots_resolver=cleanup_capture_roots,
         ),
     ):
+        recover_pending_activation(cfg.shared_root, request.project_id, require_current=fence.require_current)
         progress = advance_maintenance_work(
             cfg,
             reservation_runtime_root=runtime_root,

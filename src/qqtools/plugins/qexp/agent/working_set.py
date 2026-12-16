@@ -77,17 +77,14 @@ class _BindingState:
     binding: ProjectBinding
     state: str = "resident"
     checkpoint: _CheckpointSignature = None
-    acknowledgements: dict[str, _CheckpointSignature] = field(default_factory=lambda: dict.fromkeys(SERVICE_LANES))
     acknowledged_lanes: set[str] = field(default_factory=set)
     reason: str = "startup"
     updated_at: str = field(default_factory=utc_now)
-    startup_pending: bool = True
     unknown: bool = False
     next_cold_reconcile_at: float = 0.0
     consumer_registered: bool = False
     replay_epoch: str | None = None
     replay_sequence: int = 0
-    reconstructed_floor: int | None = None
     activation_observed: bool = False
     is_replay_complete: bool = False
     consumer_retired_at: str | None = None
@@ -118,8 +115,6 @@ class BindingWorkingSet:
         self._readiness_roster: OrderedDict[_Identity, None] = OrderedDict()
         self._dormant_roster: OrderedDict[_Identity, None] = OrderedDict()
         self._dormant_renewal_roster: OrderedDict[_Identity, None] = OrderedDict()
-        self._dormant_members: set[_Identity] = set()
-        self._dormant_enabled: set[_Identity] = set()
         self._registry_revision: int | None = None
         self._reconcile_target_revision: int | None = None
         self._wake_generations: dict[_Identity, int] = {}
@@ -174,8 +169,6 @@ class BindingWorkingSet:
             self._resident_members.clear()
             self._dormant_roster.clear()
             self._dormant_renewal_roster.clear()
-            self._dormant_members.clear()
-            self._dormant_enabled.clear()
             revision_advanced = (
                 revision is not None and self._registry_revision is not None and revision > self._registry_revision
             )
@@ -247,12 +240,12 @@ class BindingWorkingSet:
     def has_dormant_enabled_binding(self) -> bool:
         """Return whether borrow proof omits any enabled dormant binding."""
         with self._lock:
-            return bool(self._dormant_enabled)
+            return bool(self._dormant_roster)
 
     def dormant_enabled_project_ids(self) -> list[str]:
         """Return sorted project IDs for enabled bindings currently dormant."""
         with self._lock:
-            return sorted({project_id for _, project_id, _ in self._dormant_enabled})
+            return sorted({project_id for _, project_id, _ in self._dormant_roster})
 
     def begin_snapshot_instance(self, instance_id: str) -> None:
         """Require a persisted snapshot receipt for this agent instance before dormancy."""
@@ -734,10 +727,8 @@ class BindingWorkingSet:
             if state.state == "dormant":
                 self._wake_locked(identity, state, reason="service_turn", unknown=state.unknown)
             state.state = "resident"
-            state.acknowledgements[lane] = None
             state.acknowledged_lanes.discard(lane)
             state.lane_revision += 1
-            state.startup_pending = True
             state.reason = "service_turn"
             state.updated_at = utc_now()
             self._add_resident_locked(identity)
@@ -896,7 +887,6 @@ class BindingWorkingSet:
                 and not state.unknown
                 and state.consumer_registered
                 and lane in state.acknowledged_lanes
-                and state.acknowledgements[lane] == state.checkpoint
             )
 
     def is_turn_observation_pending(self, turn: BindingTurn) -> bool:
@@ -934,29 +924,22 @@ class BindingWorkingSet:
                 self._persist_locked(identity, state)
                 return False
             if not quiescent:
-                state.acknowledgements[turn.lane] = None
                 state.acknowledged_lanes.discard(turn.lane)
                 state.lane_revision += 1
                 state.state = "resident"
-                state.startup_pending = True
                 state.reason = "lane_active"
                 state.updated_at = utc_now()
                 self._add_resident_locked(identity)
                 self._persist_locked(identity, state)
                 return False
 
-            state.acknowledgements[turn.lane] = state.checkpoint
             state.acknowledged_lanes.add(turn.lane)
             state.lane_revision += 1
             state.reason = "quiescent"
             state.updated_at = utc_now()
-            all_acknowledged = state.acknowledged_lanes == set(SERVICE_LANES) and all(
-                state.acknowledgements[lane] == state.checkpoint for lane in SERVICE_LANES
-            )
             state.state = "resident"
-            state.startup_pending = True
             self._add_resident_locked(identity)
-            if all_acknowledged:
+            if self._all_lanes_acknowledged(state):
                 state.reason = "activation_ack_pending"
                 if state.checkpoint is None:
                     # A final isolated observation must confirm that no
@@ -992,8 +975,6 @@ class BindingWorkingSet:
             for _ in range(min(limit, len(self._dormant_roster))):
                 identity, _marker = self._dormant_roster.popitem(last=False)
                 self._dormant_roster[identity] = None
-                if identity not in self._dormant_members:
-                    continue
                 state = self._states.get(identity)
                 if state is None or state.state != "dormant":
                     continue
@@ -1019,33 +1000,14 @@ class BindingWorkingSet:
             state = self._states.get(identity)
             if state is None or state.binding.shared_root != binding.shared_root:
                 raise ValueError("cannot activate a stale or mismatched project binding.")
-            self._advance_wake_generation_locked(identity)
-            is_discovery_failure = reason.startswith("discovery_")
-            was_dormant = state.state == "dormant"
-            state.state = "resident"
-            state.acknowledgements = dict.fromkeys(SERVICE_LANES)
-            state.acknowledged_lanes.clear()
-            state.lane_revision += 1
-            state.replay_proposal = None
-            state.observation_due = True
-            state.startup_pending = True
-            state.reason = reason
-            state.updated_at = utc_now()
-            if is_discovery_failure:
-                state.unknown = True
-            elif not state.unknown:
-                state.unknown = False
-            if was_dormant:
-                self._activations += 1
-            self._add_resident_locked(identity)
-            self._persist_locked(identity, state)
+            self._wake_locked(identity, state, reason=reason, unknown=state.unknown or reason.startswith("discovery_"))
 
     def snapshot(self) -> dict[str, int]:
         """Return bounded coordinator counters for diagnostics and tests."""
         with self._lock:
             return {
                 "dormant_bindings": sum(state.state == "dormant" for state in self._states.values()),
-                "startup_pending_bindings": sum(state.startup_pending for state in self._states.values()),
+                "startup_pending_bindings": sum(state.state == "resident" for state in self._states.values()),
                 "unknown_bindings": sum(state.unknown for state in self._states.values()),
                 "cold_probes": self._cold_probes,
                 "activations": self._activations,
@@ -1093,13 +1055,10 @@ class BindingWorkingSet:
 
     @staticmethod
     def _all_lanes_acknowledged(state: _BindingState) -> bool:
-        return state.acknowledged_lanes == set(SERVICE_LANES) and all(
-            state.acknowledgements[lane] == state.checkpoint for lane in SERVICE_LANES
-        )
+        return state.acknowledged_lanes == set(SERVICE_LANES)
 
     def _enter_dormant_locked(self, identity: _Identity, state: _BindingState) -> None:
         state.state = "dormant"
-        state.startup_pending = False
         state.unknown = False
         state.reason = "quiescent"
         state.updated_at = utc_now()
@@ -1140,10 +1099,8 @@ class BindingWorkingSet:
         self._advance_wake_generation_locked(identity, demand_changed=demand_changed)
         was_dormant = state.state == "dormant"
         state.state = "resident"
-        state.acknowledgements = dict.fromkeys(SERVICE_LANES)
         state.acknowledged_lanes.clear()
         state.lane_revision += 1
-        state.startup_pending = True
         state.reason = reason
         state.unknown = unknown
         state.updated_at = utc_now()
@@ -1163,15 +1120,11 @@ class BindingWorkingSet:
 
     def _add_dormant_locked(self, identity: _Identity) -> None:
         self._resident_members.pop(identity, None)
-        if identity not in self._dormant_members:
-            self._dormant_members.add(identity)
         state = self._states.get(identity)
         if state is not None and state.binding.enabled:
-            self._dormant_enabled.add(identity)
             self._dormant_roster.setdefault(identity, None)
             self._dormant_renewal_roster.setdefault(identity, None)
         else:
-            self._dormant_enabled.discard(identity)
             self._dormant_roster.pop(identity, None)
             self._dormant_renewal_roster.pop(identity, None)
 
@@ -1180,16 +1133,13 @@ class BindingWorkingSet:
         self._resident_members[identity] = None
 
     def _remove_dormant_locked(self, identity: _Identity) -> None:
-        self._dormant_enabled.discard(identity)
         self._dormant_roster.pop(identity, None)
         self._dormant_renewal_roster.pop(identity, None)
-        if identity in self._dormant_members:
-            self._dormant_members.remove(identity)
 
     def _persist_locked(self, identity: _Identity, state: _BindingState) -> bool:
         path = self._progress_path(state.binding)
         checkpoint = self._signature_record(state.checkpoint)
-        acknowledgements = {lane: self._signature_record(state.acknowledgements[lane]) for lane in SERVICE_LANES}
+        acknowledgements = {lane: checkpoint if lane in state.acknowledged_lanes else None for lane in SERVICE_LANES}
         try:
             atomic_replace(
                 path,
@@ -1213,9 +1163,7 @@ class BindingWorkingSet:
             )
         except (OSError, RuntimeError, ValueError, TypeError):
             state.state = "resident"
-            state.acknowledgements = dict.fromkeys(SERVICE_LANES)
             state.acknowledged_lanes.clear()
-            state.startup_pending = True
             state.reason = "local_progress_unavailable"
             state.unknown = True
             state.updated_at = utc_now()

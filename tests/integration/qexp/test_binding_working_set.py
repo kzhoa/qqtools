@@ -280,7 +280,6 @@ def test_activation_wiring_retains_rotated_unresolved_observation_and_ack(tmp_pa
         state.replay_proposal = (*checkpoint, None, True)
         state.observation_due = False
         state.next_observation_at = float("inf")
-        state.acknowledgements = dict.fromkeys(SERVICE_LANES, checkpoint)
         state.acknowledged_lanes = set(SERVICE_LANES)
     first_acks = working_set.select_activation_acknowledgements(limit=64)
     retained_ack = first_acks[-1]
@@ -366,7 +365,6 @@ def test_one_thousand_dormant_registrations_are_selected_with_safe_horizon(
     with working_set._lock:
         for identity, state in working_set._states.items():
             state.state = "dormant"
-            state.startup_pending = False
             working_set._add_dormant_locked(identity)
 
     selected = set()
@@ -1071,3 +1069,178 @@ def test_dormant_checkpoint_poll_does_not_postpone_full_reconciliation(tmp_path,
     working_set.poll_dormant(limit=1, poll_checkpoints=True)
     _drive_activation(working_set, lambda: working_set.resident_bindings() == [binding])
     assert state.reason == "checkpoint_changed"
+
+
+def _interrupt_dirty_publication(cfg):
+    import os
+
+    from qqtools.plugins.qexp.runtime.observation import projection
+
+    original = projection.write_state
+
+    def stop_after_dirty(config, state):
+        original(config, state)
+        os._exit(73)
+
+    projection.write_state = stop_after_dirty
+    projection._publish(cfg, lambda: os._exit(74), None)
+
+
+@pytest.mark.parametrize("caught_up", [False, True])
+def test_interrupted_activation_reopens_parked_observation(tmp_path, caught_up):
+    import multiprocessing
+
+    from qqtools.plugins.qexp.runtime import project_activation as journal
+    from tests.integration.qexp.test_observation_publication import assert_unavailable
+    from tests.integration.qexp.test_project_io_controller import _advance_until_validated
+
+    runtime, [(cfg, binding)] = _bindings(tmp_path, 1)
+    revision, bindings = runtime.load_registry_snapshot()
+    working_set = runtime.working_set
+    working_set.reconcile(bindings, revision=revision)
+    state = _state(working_set, binding)
+    _drive_activation(working_set, lambda: state.activation_observed)
+    if caught_up:
+        _retire(working_set, binding)
+        working_set.activate(binding, "local_work")
+        _drive_activation(working_set, lambda: not state.observation_due)
+        assert (state.replay_epoch, state.replay_sequence) == state.checkpoint
+    turn = working_set.begin_turn(binding, "observation")
+    working_set.acknowledge(turn, quiescent=True)
+    controller = runtime.project_io_controller
+    _advance_until_validated(controller, bindings, revision, binding.project_id)
+    child = multiprocessing.get_context("spawn").Process(target=_interrupt_dirty_publication, args=(cfg,))
+    child.start()
+    try:
+        child.join(20)
+        assert child.exitcode == 73
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join()
+        child.close()
+
+    for _ in range(3):
+        state.next_observation_at = 0
+        _drive_activation(working_set, lambda: state.next_observation_at > 0)
+        assert working_set.is_lane_quiescent(binding, "observation")
+        assert state.checkpoint == turn.checkpoint
+        assert journal.has_pending_project_activation(cfg.shared_root)
+    assert_unavailable(cfg)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if binding.project_id in controller.advance_maintenance_descriptor_work(bindings, revision):
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("no descriptor completion")
+    assert not journal.has_pending_project_activation(cfg.shared_root)
+    state.next_observation_at = 0
+    _drive_activation(working_set, lambda: state.next_observation_at > 0)
+    assert state.checkpoint == (turn.checkpoint[0], turn.checkpoint[1] + 1)
+    assert not working_set.is_current_turn(turn)
+    working_set.acknowledge(turn, quiescent=True)
+    assert not working_set.is_lane_quiescent(binding, "observation")
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        controller.advance_observation_maintenance(bindings, revision)
+        if working_set.is_lane_quiescent(binding, "observation"):
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("observation failed to settle after recovery")
+
+    from qqtools.plugins.qexp import observer
+    from qqtools.plugins.qexp.runtime.observation import projection
+
+    assert projection.inspect_observation(cfg)["dirty"] is False
+    assert observer.list_tasks_page(cfg)["items"] == []
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_lane_progress_preserves_checkpoint_evidence_on_disk(tmp_path, empty):
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    runtime, [(_, binding)] = _bindings(tmp_path, 1)
+    ws = runtime.working_set
+    ws.reconcile([binding])
+    state = _state(ws, binding)
+    state.consumer_registered = state.activation_observed = True
+    state.unknown = False
+    if not empty:
+        state.checkpoint = (uuid.uuid4().hex, 1)
+    ws.acknowledge(ws.begin_turn(binding, "group"), quiescent=True)
+    record = read_json(ws._progress_path(binding))["working_set"]
+    assert record["acknowledged_lanes"] == ["group"]
+    assert record["acknowledgements"] == {
+        lane: record["checkpoint"] if lane == "group" else None for lane in SERVICE_LANES
+    }
+    assert (record["checkpoint"] is None) == empty
+    ws.activate(binding, "discovery_failed")
+    assert ws.snapshot()["unknown_bindings"] == ws.snapshot()["startup_pending_bindings"] == 1
+    assert read_json(ws._progress_path(binding))["working_set"]["acknowledged_lanes"] == []
+
+
+def test_pending_wake_does_not_advance_an_existing_descriptor_deadline(tmp_path):
+    from qqtools.plugins.qexp.runtime import maintenance_outbox as outbox
+    from qqtools.plugins.qexp.runtime import project_activation as journal
+    from tests.integration.qexp.test_project_io_controller import (
+        _activate_missing_deadline_descriptor,
+        _advance_until_validated,
+    )
+
+    runtime, [(cfg, binding)] = _bindings(tmp_path, 1)
+    due = (datetime.now(timezone.utc) + timedelta(seconds=600)).isoformat()
+    for suffix in ("first", "second"):
+        identity = _activate_missing_deadline_descriptor(cfg, suffix=suffix)["identity"]
+        outbox.update_work(
+            cfg,
+            kind=identity["kind"],
+            target_id=identity["target_id"],
+            work_generation=identity["work_generation"],
+            state="waiting",
+            due_at=due,
+            publish_activation=False,
+        )
+
+    revision, bindings = runtime.load_registry_snapshot()
+    ws = runtime.working_set
+    ws.reconcile(bindings, revision=revision)
+    _retire(ws, binding)
+    ws.activate(binding, "local_work")
+    state = _state(ws, binding)
+    _drive_activation(ws, lambda: not state.observation_due)
+    assert (state.replay_epoch, state.replay_sequence) == state.checkpoint
+    controller = runtime.project_io_controller
+    _advance_until_validated(controller, bindings, revision, binding.project_id)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        results = controller.advance_maintenance_descriptor_work(bindings, revision)
+        if results.get(binding.project_id, {}).get("maintenance_state") == "waiting":
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("future work did not settle")
+    key = binding.project_id
+    timer = runtime.maintenance_retry_deadlines[key]
+    assert timer[1] > time.monotonic() + 500
+    queue = outbox._state_path(cfg)
+    witness = queue.stat()
+    previous = journal.read_project_activation(cfg.shared_root)["project_activation"]
+    pending = {**previous, "sequence": previous["sequence"] + 1}
+    atomic_replace(journal.activation_pending_path(cfg.shared_root), {"project_activation_pending": pending})
+    for remaining in (550, 300, 1):
+        controller._monotonic = lambda: timer[1] - remaining
+        state.next_observation_at = 0
+        _drive_activation(ws, lambda: state.next_observation_at > 0)
+        assert controller.advance_maintenance_descriptor_work(bindings, revision) == {}
+        assert not controller.executor.unresolved_requests()
+        assert runtime.maintenance_retry_deadlines[key] == timer
+        assert key in runtime.maintenance_retry_idle_blocked_projects
+        assert queue.stat() == witness
+        assert journal.has_pending_project_activation(cfg.shared_root)
+    controller._monotonic = lambda: timer[1] + 1
+    controller.advance_maintenance_descriptor_work(bindings, revision)
+    assert any(
+        req.operation_kind == "maintenance_descriptor_advance" for req in controller.executor.unresolved_requests()
+    )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -70,35 +70,18 @@ def _probe_narrow_protocol(cfg: object) -> bool:
     return _narrow_protocol_active(cfg, schema=schema)
 
 
-@contextmanager
-def exclusive(path: Path, *, blocking: bool = True) -> Iterator[bool]:
-    try:
-        handle = path.open("a+")
-    except FileNotFoundError:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = path.open("a+")
-    has_lock = False
-    try:
-        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
-        try:
-            with diagnostic_span("locks.acquire"):
-                acquire_observed_lock(path, handle.fileno(), flags)
-        except OSError as exc:
-            if not blocking and exc.errno in {errno.EACCES, errno.EAGAIN}:
-                yield False
-                return
-            raise
-        has_lock = True
-        yield True
-    finally:
-        if has_lock:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        handle.close()
+def exclusive(path: Path, *, blocking: bool = True, create: bool = True) -> AbstractContextManager[bool]:
+    """Acquire writer ownership, optionally requiring a pre-existing lock file."""
+    return _file_lock(path, fcntl.LOCK_EX, blocking, create)
 
 
-@contextmanager
-def shared(path: Path, *, blocking: bool = True, create: bool = True) -> Iterator[bool]:
+def shared(path: Path, *, blocking: bool = True, create: bool = True) -> AbstractContextManager[bool]:
     """Hold a shared filesystem lock, optionally observing an existing lock only."""
+    return _file_lock(path, fcntl.LOCK_SH, blocking, create)
+
+
+@contextmanager
+def _file_lock(path: Path, mode: int, blocking: bool, create: bool) -> Iterator[bool]:
     if create:
         try:
             handle = path.open("a+")
@@ -107,13 +90,13 @@ def shared(path: Path, *, blocking: bool = True, create: bool = True) -> Iterato
             handle = path.open("a+")
     else:
         try:
-            handle = path.open("r")
+            handle = path.open("r+" if mode == fcntl.LOCK_EX else "r")
         except FileNotFoundError:
             yield False
             return
     has_lock = False
     try:
-        flags = fcntl.LOCK_SH if blocking else fcntl.LOCK_SH | fcntl.LOCK_NB
+        flags = mode if blocking else mode | fcntl.LOCK_NB
         try:
             with diagnostic_span("locks.acquire"):
                 acquire_observed_lock(path, handle.fileno(), flags)

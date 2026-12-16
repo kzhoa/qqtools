@@ -7715,3 +7715,90 @@ def test_claim_waiting_for_placeholder_retains_exact_candidate(tmp_path, monkeyp
                 assert attempts == [candidate["task_id"]]
     finally:
         executor.shutdown()
+
+
+@pytest.mark.parametrize("corruption", ["malformed", "conflict", "missing_predecessor"])
+def test_activation_recovery_validation_releases_worker_for_renewal(tmp_path, corruption):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision, _ = _registered(tmp_path, "project", runtime)
+    root = cfg.shared_root
+    journal = project_activation_module
+    previous = journal.read_project_activation(root)["project_activation"]
+    pending = {**previous, "sequence": previous["sequence"] + 1}
+    path = journal.activation_pending_path(root)
+    atomic_replace(path, {"project_activation_pending": {} if corruption == "malformed" else pending})
+    if corruption == "conflict":
+        event = journal.activation_event_path(root, pending["epoch"], pending["sequence"])
+        atomic_replace(event, {"project_activation_event": {**pending, "reason": "different"}})
+    elif corruption == "missing_predecessor":
+        journal.activation_event_path(root, previous["epoch"], previous["sequence"]).unlink()
+    evidence = path.read_bytes()
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+
+    def run(request):
+        assert executor.start(request.request_id) is not None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            executor.poll()
+            result = executor.load_result(request.request_id)
+            if result is not None:
+                assert result.status != "outcome_unknown"
+                consumed = executor.consume(request.request_id, request)
+                if consumed is not None:
+                    return consumed
+            time.sleep(0.02)
+        pytest.fail("worker failed to release the binding")
+
+    try:
+        result = run(executor.prepare_maintenance_descriptor_advance(binding, revision))
+        assert result.status == "retryable_error"
+        assert not executor.unresolved_requests()
+        assert path.read_bytes() == evidence
+        assert read_json(journal.activation_checkpoint_path(root))["project_activation"] == previous
+        renewal = run(executor.prepare_registration_renew(binding, revision, renewal_horizon_seconds=300))
+        assert renewal.status == "completed"
+        assert renewal.evidence["outcome"] == "eligible"
+    finally:
+        executor.shutdown()
+
+
+def test_activation_recovery_interrupted_after_event_is_outcome_unknown(tmp_path, monkeypatch):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision, _ = _registered(tmp_path, "project", runtime)
+    root = cfg.shared_root
+    journal = project_activation_module
+    previous = journal.read_project_activation(root)["project_activation"]
+    pending = {**previous, "sequence": previous["sequence"] + 1}
+    atomic_replace(journal.activation_pending_path(root), {"project_activation_pending": pending})
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    request = executor.prepare_maintenance_descriptor_advance(binding, revision)
+    worker = project_io_worker_module
+    epoch = executor._load_epoch()
+    # Keep the real worker dispatch and mutation scope. Substitute only the
+    # transport so we can interrupt this process at a precise journal cut.
+    monkeypatch.setattr(worker, "_wait_for_handshake", lambda *_: (request, None, epoch))
+    observed = []
+
+    def capture(_root, _paths, _request, _process, status, _reason, _evidence, **kwargs):
+        observed.append((status, kwargs.get("shared_write_possible")))
+        return True
+
+    def cut(*args, **kwargs):
+        raise OSError("lost checkpoint")
+
+    monkeypatch.setattr(worker, "_publish_result", capture)
+    monkeypatch.setattr(journal, "_commit_pending_locked", cut)
+    try:
+        assert worker._run(runtime.root, request.request_id) == 0
+        assert observed == [("outcome_unknown", True)]
+        assert journal.has_pending_project_activation(root)
+        assert journal.read_project_activation(root)["project_activation"] == previous
+        assert read_json(journal.activation_event_path(root, pending["epoch"], pending["sequence"])) == {
+            "project_activation_event": pending
+        }
+    finally:
+        executor.shutdown()
