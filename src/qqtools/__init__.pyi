@@ -1,6 +1,7 @@
 from . import data as data
 from . import o3 as o3
 from . import plugins as plugins
+from . import q3g as q3g
 from .config.fetch.gdown import download_from_gdrive_sharelink as download_from_gdrive_sharelink
 from .config.qjson import load_json as load_json
 from .config.qjson import save_json as save_json

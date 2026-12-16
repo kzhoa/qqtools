@@ -2,12 +2,12 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="static/colorways/logo-cobalt-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="static/colorways/logo-cobalt-light.svg">
-    <img alt="qqtools" src="static/logo-light.svg" width="300">
+    <img alt="qqtools" src="static/colorways/logo-cobalt-light.svg" width="300">
   </picture>
 </p>
 
 <p align="center">
-  <strong>A lightweight PyTorch toolkit for deep learning.</strong>
+  <strong>A lightweight PyTorch toolkit for scientific machine learning.</strong>
 </p>
 
 <p align="center">
@@ -19,21 +19,24 @@
 
 ## Overview
 
-`qqtools` provides self-contained, pip-installable building blocks for deep learning and scientific ML workflows without fragile native extension chains. Major components are decoupled via optional extras so each can be adopted independently.
+`qqtools` provides self-contained, pip-installable building blocks for scientific ML and geometric deep learning without fragile native extension chains. Major components are decoupled via optional extras so each can be adopted independently.
 
-| Component | Description | Guide |
+> *Why `qq`? **Q**uantum (`/ˈkwɑːntəm/`) + **ch**emistry (`/ˈkemɪstri/`) — both start with a `/k/` sound, close enough.*
+
+| Component | Description | Guide / Spec |
 | --- | --- | --- |
-| **`qexp`** | Shared-filesystem experiment queue and GPU/CPU scheduler for single- and multi-host Linux clusters (no central database or Slurm required) | [qexp Guide](docs/guides/qexp.md) |
+| **`o3`** | Pure-PyTorch, `torch.compile`-friendly $O(3)/SO(3)$ equivariant geometry & neural operators (`Irreps`, `solid_harmonics`, `wigner_D`/`3j`/`6j`, `CGTP`, `S2Grid`, `JointNorm`/`SeparableNorm`/`DegreeNorm`, `DegreeMagnitude`) | [src/qqtools/o3](src/qqtools/o3/__init__.py) |
 | **`qneighbor`** | Batched 3D OBC/PBC neighbor-list search with pluggable CUDA (Warp, Triton) and CPU (SciPy) backends | [qneighbor Guide](docs/guides/qneighbor.md) |
-| **`qpipeline`** | Minimal config-driven PyTorch training scaffold with automatic `qexp` live-progress integration | [qpipeline Guide](docs/guides/qpipeline.md) |
-| **Core Utilities** | Containers, scoped context, config/serialization helpers, and auxiliary plugins | [qConfig Reference](docs/qConfig_en.md) |
+| **`qexp`** | Shared-filesystem experiment queue and GPU/CPU scheduler for single- and multi-host Linux clusters (no central database or Slurm required) | [qexp Guide](docs/guides/qexp.md) |
+| **`qpipeline`** | Minimal config-driven PyTorch training scaffold with automatic `qexp` live-progress integration | [qpipeline Guide](docs/guides/qpipeline.md) · [qConfig Spec](docs/qConfig_en.md) |
+| **Core & Data Utilities** | Pure-PyTorch `qscatter` / `qtriplets`, `qData` / `qSubView` / `qLmdbDataset`, `qDict`, scoped `qcontext`, and config/checkpoint helpers | [qSubView Spec](docs/spec/qsubview.md) |
 
 ## Installation
 
-Python 3.12+ is the tested baseline (`torch>=2.4` recommended; package metadata still permits installation on Python 3.11, though CI no longer verifies 3.11).
+Requires Python 3.12+ (`torch>=2.4` recommended; CI verifies on Python 3.13).
 
 ```bash
-# Core utilities (includes CPU SciPy backend for qneighbor)
+# Core utilities (includes o3, qscatter, and CPU SciPy backend for qneighbor)
 pip install qqtools
 
 # Multi-host Linux experiment queue (qexp CLI)
@@ -48,28 +51,29 @@ pip install "qqtools[full]"
 
 ## Quick Start
 
-### 1. Multi-Host Experiment Queue (`qexp`)
+### 1. O(3) Equivariant Operators (`o3`)
 
-Initialize a shared Project directory on Linux, queue runs, and monitor progress across one or multiple GPU hosts:
+Build `torch.compile`-friendly equivariant layers over uniform channel-last spherical tensors `(..., (lmax + 1)**2, C)` in pure PyTorch:
 
-```bash
-cd /mnt/share/myproject
-qexp up --init                 # create .qexp, register this machine, and start the global agent
-qexp run --name demo1 -- python train.py -c config1.yaml
-qexp run --name demo2 --depends-on @last -- python train.py -c config2.yaml
+```python
+from qqtools import o3 as qo3
+from qqtools.o3 import nn as qnn
 
-qexp ps                        # bounded queue summary (or: qexp ps --watch)
-qexp show @last --watch        # live status and progress
-qexp logs @last --follow       # raw stdout/stderr stream
-qexp gpus 0,2,3                # live GPU allowlist update (no agent restart required)
+ir_c = qo3.Irreps.from_lmax(2, channels=64)
+ir_1 = qo3.Irreps.from_lmax(2, channels=1)
+
+tp = qnn.CGTP(ir_c, ir_1, ir_c, mode="uvu", weighting="learned")
+norm = qnn.JointNorm(64, lmax=2)
+mag = qnn.DegreeMagnitude(2)
+
+sh = qo3.solid_harmonics(edge_vec, lmax=2).unsqueeze(-1)  # (E, 9, 1)
+out = norm(tp(edge_feat, sh))                             # (E, 9, 64)
+inv = mag(out)                                            # (E, 3, 64)
 ```
 
 Key capabilities:
-- **Zero-server coordination**: Multiple Linux machines share one `.qexp` Project root on a shared filesystem with lease-based claims, spillover, and crash recovery.
-- **One global agent per host**: A single `qexp agent` manages a host's GPU/CPU resource pool across all enrolled Projects.
-- **Structured & scriptable**: Supports YAML manifests (`qexp run -f runs.yaml`), `--format json`, idle-job policies, and optional Feishu terminal notifications.
-
-See the [qexp User Guide](docs/guides/qexp.md) (including architecture diagram, Schema 6 operation, and Python API).
+- **Core math & neural layers**: `Irreps`, `solid_harmonics`, `wigner_D` / `wigner_3j` / `wigner_6j`, `edge_wigner_D`, `CGTP`, `S2Grid`, `Linear`, `Dropout`, `JointNorm` / `SeparableNorm` / `DegreeNorm`, and `DegreeMagnitude`.
+- **`torch.compile(dynamic=True)` ready**: Vectorized pure-PyTorch implementations with FP32 AMP accumulation and smooth, zero-input-safe higher-order derivatives.
 
 ### 2. Batched 3D Neighbor Search (`qneighbor`)
 
@@ -94,6 +98,29 @@ Key capabilities:
 
 See the [qneighbor User Guide](docs/guides/qneighbor.md) for backend contracts, CPU/GPU behavior, and limits.
 
+### 3. Multi-Host Experiment Queue (`qexp`)
+
+Initialize a shared Project directory on Linux, queue runs, and monitor progress across one or multiple GPU hosts:
+
+```bash
+cd /mnt/share/myproject
+qexp up --init                 # create .qexp, register this machine, and start the global agent
+qexp run --name demo1 -- python train.py -c config1.yaml
+qexp run --name demo2 --depends-on @last -- python train.py -c config2.yaml
+
+qexp ps                        # bounded queue summary (or: qexp ps --watch)
+qexp show @last --watch        # live status and progress
+qexp logs @last --follow       # raw stdout/stderr stream
+qexp gpus 0,2,3                # live GPU allowlist update (no agent restart required)
+```
+
+Key capabilities:
+- **Zero-server coordination**: Multiple Linux machines share one `.qexp` Project root on a shared filesystem with lease-based claims, spillover, and crash recovery.
+- **One global agent per host**: A single `qexp agent` manages a host's GPU/CPU resource pool across all enrolled Projects.
+- **Structured & scriptable**: Supports YAML manifests (`qexp run -f runs.yaml`), `--format json`, idle-job policies, and optional Feishu terminal notifications.
+
+See the [qexp User Guide](docs/guides/qexp.md) (including architecture diagram, multi-host setup, and Python API).
+
 ## Development & Verification
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/); the repository manages Python and test dependencies automatically with no manual environment activation:
@@ -110,18 +137,15 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/); the repos
 ./scripts/dev preflight
 ```
 
-Engineering and governance guides:
-- [Development Workflow](docs/development/development-workflow.md) · [Code Style](docs/development/code-style.md) · [Developer Tooling](docs/development/developer-tooling.md)
-- [Documentation Guide](docs/development/documentation-guide.md) · [Test Governance](docs/development/test-governance.md)
-- [Repository Governance](docs/development/repository-governance.md) · [Compatibility Governance](docs/development/compatibility-governance.md)
+For contributor guidelines and tooling details, see [Development Workflow](docs/development/development-workflow.md) and [Developer Tooling](docs/development/developer-tooling.md).
 
 ## Citation
 
-If you use `qqtools` (or its `qexp` / `qneighbor` modules) in your research, please cite the software repository:
+If you use `qqtools` (or its `o3` / `qneighbor` / `qexp` modules) in your research, please cite the software repository:
 
 ```bibtex
 @software{qqtools,
-  title  = {qqtools: A Lightweight PyTorch Toolkit for Deep Learning},
+  title  = {qqtools: A Lightweight PyTorch Toolkit for Scientific Machine Learning},
   author = {qq},
   url    = {https://github.com/kzhoa/qqtools},
   license = {MIT}

@@ -43,7 +43,7 @@ lazy_export(".torch.qdataset", "qData", "qDictDataloader", "qDictDataset", "qLmd
 lazy_export(".torch.nn.donothing", "Donothing")
 
 # first-class module
-lazy_submodule("data", "o3", "plugins", qdist=".torch.qdist")
+lazy_submodule("data", "o3", "plugins", "q3g", qdist=".torch.qdist")
 
 # first-class function
 lazy_export(".qimport", "import_common")
