@@ -1,7 +1,8 @@
 """Operation permissions and exact Project I/O driver lifecycle effects."""
 
+import json
 from dataclasses import replace
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -10,7 +11,7 @@ from qqtools.plugins.qexp.agent.project_io.drivers.activation_working_set import
 from qqtools.plugins.qexp.agent.project_io.drivers.common import DriverServices
 from qqtools.plugins.qexp.agent.project_io.drivers.machine_heartbeat_renewal import MachineHeartbeatRenewalDriver
 from qqtools.plugins.qexp.agent.project_io.drivers.maintenance_and_upgrade import MaintenanceAndUpgradeDriver
-from qqtools.plugins.qexp.agent.project_io.drivers.request_decisions import RequestWait
+from qqtools.plugins.qexp.agent.project_io.drivers.request_decisions import BACKGROUND_FIELDS, RequestWait
 from qqtools.plugins.qexp.agent.project_io.drivers.scheduler_dispatch import SchedulerDispatchDriver
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor, ProjectIOProtocolError
 from qqtools.plugins.qexp.agent.project_io.ledger import OperationLedger
@@ -190,7 +191,7 @@ def test_waiting_recovery_is_not_a_failure(kind):
     driver.advance_activation_io(
         kind, [binding], 1, {"p": {"targets": request.parameters["targets"]}}, require_validated=False
     )
-    delay = services.service_ledger.backoffs[driver.activation_service_key(services.request_identity(request), kind)]
+    delay = services.service_ledger.backoffs[(services.request_identity(request), kind, "activation", "consumer")]
     assert (delay.consecutive_failures, delay.retry_at) == (0, 101.0)
 
 
@@ -274,7 +275,7 @@ def test_stale_mutation_retries_only_at_deadline_and_omitted_terminal_stays_pend
     executor.resolve_stale_authority_terminal_publish.return_value = False
     driver.advance_activation_io(kind, [], 1, {}, require_validated=False)
     assert not executor.method_calls and "id" in services.started_requests
-    key = driver.authority_service_key(services.request_identity(request), kind)
+    key = (services.request_identity(request), kind, "authority", "attempt")
     for now in (100, 104.99, 105):
         services.monotonic.return_value = now
         driver.advance_activation_io(kind, [], 1, {"p": {}}, require_validated=False)
@@ -329,9 +330,9 @@ def test_activation_candidate_requires_current_eligible_unprocessed_binding(kind
     services.offer_hook = Mock()
     identity = services.request_identity(request)
     key = (
-        driver.activation_service_key(identity, kind)
+        (identity, kind, "activation", "consumer")
         if kind == "activation_observe"
-        else driver.authority_service_key(identity, kind)
+        else (identity, kind, "authority", "attempt")
     )
 
     def collect():
@@ -482,3 +483,244 @@ def test_reset_error_boundaries_and_exact_retry(kind):
         executor.start.assert_not_called()
         assert services.service_ledger.backoffs[key].consecutive_failures == 2
     executor.consume.assert_not_called()
+
+
+def test_background_fields_are_unique_and_exclude_privileged_operations():
+    kinds = [kind for kind, _ in BACKGROUND_FIELDS]
+    assert len(kinds) == len(set(kinds))
+    assert set(kinds) == {kind for kind in ACTIVATION if not kind.startswith("authority_")}
+    for _, fields in BACKGROUND_FIELDS:
+        if fields is not None:
+            assert len(fields) == len(set(fields))
+            assert "machine_name" not in fields
+
+
+@pytest.mark.parametrize("reordered", [False, True])
+def test_background_json_identity_and_detached_completion(reordered):
+    kind = "observation_service"
+    services, request, binding = request_context(kind)
+    request.parameters = MappingProxyType({"machine_name": "gpu", "targets": ("a", "b")})
+    payload = MappingProxyType({"rows": (MappingProxyType({"name": "original"}),)})
+    executor = services.executor
+    executor.load_result.return_value = SimpleNamespace(request=request, status="completed", evidence={})
+    executor.consume.return_value = SimpleNamespace(request=request, status="completed", evidence=payload)
+    services.offer_hook = Mock()
+    result = ActivationWorkingSetDriver(services).advance_activation_io(
+        kind, [binding], 1, {"p": {"targets": ["b", "a"] if reordered else ["a", "b"]}}, require_validated=False
+    )
+    if reordered:
+        assert result == {}
+        executor.resolve_stale_request.assert_called_once_with("id", request)
+        executor.consume.assert_not_called()
+        services.offer_hook.assert_called_once()
+    else:
+        executor.consume.assert_called_once_with("id", request)
+        services.offer_hook.assert_not_called()
+        assert json.loads(json.dumps(result)) == {"p": {"rows": [{"name": "original"}]}}
+        result["p"]["rows"][0]["name"] = "changed"
+        assert payload["rows"][0]["name"] == "original"
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_background_grant_selects_exact_required_fields(missing):
+    kind = "recovery_capture_transition"
+    services, request, binding = request_context(kind)
+    status, _ = services.turn_tracker.poll.return_value
+    services.turn_tracker.poll.return_value = (status, ())
+    services.offer_hook = Mock()
+    prepare = services.executor.prepare_recovery_capture_transition
+    prepare.return_value = request
+    parameters = {"completion_digest": "digest", "ignored": True}
+    if not missing:
+        parameters["phase"] = "capture"
+    ActivationWorkingSetDriver(services).advance_activation_io(
+        kind, [binding], 1, {"p": parameters}, require_validated=False
+    )
+    services.offer_hook.assert_called_once()
+    prepare.assert_not_called()
+    grant = services.offer_hook.call_args.args[2]
+    if missing:
+        with pytest.raises(KeyError, match="phase"):
+            grant()
+        prepare.assert_not_called()
+    else:
+        grant()
+        prepare.assert_called_once_with(binding, 1, completion_digest="digest", phase="capture")
+
+
+class _PrepareLookup:
+    def __init__(self, target):
+        self.target = target
+        self.reads = []
+
+    def __getattr__(self, name):
+        if name.startswith("prepare_"):
+            self.reads.append(name)
+        return getattr(self.target, name)
+
+
+@pytest.mark.parametrize(
+    "kind,suffix",
+    [
+        ("maintenance_descriptor_advance", ("descriptor", "advance")),
+        ("maintenance_flush_event", ("events", "flush")),
+        ("scheduler_ready_index_build", ("ready_index", "advance")),
+        ("observation_service", ("activation", "consumer")),
+    ],
+)
+@pytest.mark.parametrize("failure", ["start", "loss", "capture", "success"])
+def test_ordinary_deferred_grant_loss_and_settlement(kind, suffix, failure):
+    services, req, binding = request_context(kind)
+    identity = services.request_identity(req)
+    services.validated.add(identity)
+    key = (identity, kind, *suffix)
+    executor = services.executor
+    services.executor = watch = _PrepareLookup(executor)
+    working = services.runtime.working_set = Mock()
+    if failure == "capture":
+        working.begin_turn.side_effect = RuntimeError("capture")
+    status, _ = services.turn_tracker.poll.return_value
+    services.turn_tracker.poll.return_value = (status, ())
+    services.observed_executor_epoch = "epoch"
+    services.offer_hook = Mock()
+    getattr(executor, "prepare_" + kind).return_value = req
+    if kind == "observation_service":
+        driver = ActivationWorkingSetDriver(services)
+
+        def advance():
+            return driver.advance_activation_io(
+                kind, [binding], 1, {"p": {"targets": req.parameters["targets"]}}, require_validated=True
+            )
+    elif kind == "scheduler_ready_index_build":
+        driver = SchedulerDispatchDriver(services)
+        driver.mark_ready_index_needed(identity)
+
+        def advance():
+            return driver.advance_scheduler_ready_index_builds([binding], 1)
+    else:
+        driver = MaintenanceAndUpgradeDriver(services)
+        driver._next_local_event = lambda _: ("bucket", "file", "id", "digest")
+        method = (
+            driver.advance_maintenance_event_flushes
+            if kind == "maintenance_flush_event"
+            else driver.advance_maintenance_descriptor_work
+        )
+
+        def advance():
+            return method([binding], 1)
+
+    advance()
+    assert watch.reads == [] and not executor.method_calls, (kind, watch.reads)
+    services.offer_hook.assert_called_once()
+    if failure == "start":
+        executor.start.side_effect = OSError("start")
+    raised = False
+    try:
+        services.offer_hook.call_args.args[2]()
+    except RuntimeError as exc:
+        assert str(exc) == "capture"
+        raised = True
+    assert watch.reads == ["prepare_" + kind]
+    assert raised == (kind == "maintenance_descriptor_advance" and failure == "capture")
+    if raised:
+        assert not services.service_ledger.backoffs and not executor.start.called
+    elif failure == "start" or failure == "capture" and kind == "observation_service":
+        assert set(services.service_ledger.backoffs) == {key}
+        assert services.service_ledger.backoffs[key].retry_at == 105.0
+    else:
+        assert services.started_requests == {"id"}
+        services.turn_tracker.poll.return_value = (status, (req,))
+        services.offer_hook.reset_mock()
+        if failure == "loss":
+            executor.load_result.return_value = None
+            advance()
+            if kind in {"scheduler_ready_index_build", "maintenance_descriptor_advance"}:
+                assert set(services.service_ledger.backoffs) == {key}
+                assert executor.start.call_count == 1
+                services.monotonic.return_value = 105.0
+                advance()
+            assert executor.start.call_count == 2
+            assert not services.service_ledger.backoffs
+        consumed = SimpleNamespace(
+            request=req,
+            status="completed",
+            evidence=dict(outcome="flushed", maintenance_state="completed", next_due_at=None, state="active"),
+        )
+        executor.load_result.return_value = SimpleNamespace(request=req, status="completed", evidence={})
+        executor.consume.return_value = consumed
+        services.record_service_failure(key)
+        assert advance() == {"p": consumed.evidence}
+        assert not services.service_ledger.backoffs
+        services.offer_hook.assert_not_called()
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+def test_descriptor_stale_turn_is_retired_only_after_resolution(resolved):
+    services, request, _ = request_context("maintenance_descriptor_advance")
+    services.runtime.working_set = Mock()
+    driver = MaintenanceAndUpgradeDriver(services)
+    turn = object()
+    driver.maintenance_descriptor_turns["id"] = turn
+    services.started_requests.add("id")
+    services.executor.resolve_stale_request.return_value = resolved
+    assert driver.advance_maintenance_descriptor_work([], 1) == {}
+    services.executor.resolve_stale_request.assert_called_once_with("id", request)
+    assert driver.maintenance_descriptor_turns == ({} if resolved else {"id": turn})
+    assert services.started_requests == (set() if resolved else {"id"})
+    services.runtime.working_set.acknowledge.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["scheduler_launch_authorize", "unknown"])
+def test_ordinary_pass_rejects_unregistered_or_proof_dependent_work(kind):
+    from qqtools.plugins.qexp.agent.project_io.drivers.ordinary import OrdinaryPass
+
+    services, _, _ = request_context(kind)
+    with pytest.raises(ValueError, match="ordinary"):
+        OrdinaryPass(services, kind, {})
+    assert not services.executor.method_calls
+
+
+def test_ready_index_stops_iterating_at_first_eligible_offer(monkeypatch):
+    services, request, binding = request_context("scheduler_ready_index_build")
+    identity = services.request_identity(request)
+    services.validated.add(identity)
+    status, _ = services.turn_tracker.poll.return_value
+    services.turn_tracker.poll.return_value = (status, ())
+    services.offer_hook = Mock()
+    driver = SchedulerDispatchDriver(services)
+
+    def candidates(current, *, can_start):
+        assert can_start and current == {identity: binding}
+        yield identity
+        pytest.fail("consumed another rotation position after the first offer")
+
+    monkeypatch.setattr(driver.ready_index_build_policy, "candidates", candidates)
+    driver.advance_scheduler_ready_index_builds([binding], 1)
+    services.offer_hook.assert_called_once()
+    assert services.offer_hook.call_args.args[:2] == (identity, request.operation_kind)
+    assert not services.executor.method_calls
+
+
+@pytest.mark.parametrize("kind", ["maintenance_flush_event", "maintenance_descriptor_advance"])
+def test_deferred_start_rechecks_epoch_except_for_event_flush(kind):
+    services, request, binding = request_context(kind)
+    identity = services.request_identity(request)
+    services.validated.add(identity)
+    status, _ = services.turn_tracker.poll.return_value
+    services.turn_tracker.poll.return_value = (status, ())
+    services.runtime.working_set = Mock()
+    services.offer_hook = Mock()
+    getattr(services.executor, f"prepare_{kind}").return_value = request
+    driver = MaintenanceAndUpgradeDriver(services)
+    if kind == "maintenance_flush_event":
+        driver._next_local_event = lambda _: ("bucket", "file", "event", "digest")
+        driver.advance_maintenance_event_flushes([binding], 1)
+    else:
+        driver.advance_maintenance_descriptor_work([binding], 1)
+    services.observed_executor_epoch = "replacement"
+    services.offer_hook.call_args.args[2]()
+    if kind == "maintenance_flush_event":
+        services.executor.start.assert_called_once_with("id")
+    else:
+        services.executor.start.assert_not_called()
+        assert set(services.service_ledger.backoffs) == {(identity, kind, "descriptor", "advance")}

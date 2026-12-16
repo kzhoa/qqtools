@@ -741,6 +741,9 @@ def test_resolved_history_evicts_to_record_and_byte_bounds(tmp_path: Path) -> No
         evidence={},
     )
 
+    # Only settled history is eligible for eviction.
+    atomic_replace(executor._record_path("results", request.request_id), result.to_dict())
+    assert executor.consume(request.request_id, request) == result
     for _ in range(PROJECT_IO_MAX_RESOLVED_RECORDS + 32):
         executor._commit_resolution(request.request_id, "consumed", request, result)
 
@@ -3997,3 +4000,226 @@ def test_service_reset_requires_child_exit_and_invalidates_before_unlink(tmp_pat
         assert controller.turn_tracker.poll()[1] == (request,)
     executor.begin_epoch()
     assert not reset()
+
+
+def test_snapshot_driver_retries_stale_cleanup_within_admission_turn(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.agent.dispatch_loop import _advance_machine_snapshot_publications
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    snapshot = dict(
+        instance_id="agent-1",
+        pid=123,
+        visible_gpu_ids=[0],
+        heartbeat_interval_seconds=5.0,
+        started_at=utc_now(),
+        gpu_policy={"mode": "all", "warnings": []},
+    )
+    request = executor.prepare_machine_snapshot_publish(
+        binding, revision, reserved_gpu_ids=[], reservation_summaries=[], **snapshot
+    )
+    runtime.publish_machine_snapshot_intent(bindings=[], registry_revision=revision, reservations=[], **snapshot)
+    key = request.request_id
+    result = ProjectIOResult(request, "retryable_error", "project_io_machine_snapshot_publish_failed", utc_now(), {})
+    atomic_replace(executor._record_path("results", key), result.to_dict())
+    controller = ProjectIOController(runtime, executor)
+    sync = project_io_executor_module._fsync_directory
+    scandir = os.scandir
+    history_scans = []
+
+    def count_scans(directory):
+        if directory == executor.paths["project_io_resolved"]:
+            history_scans.append(directory)
+        return scandir(directory)
+
+    def interrupt(directory):
+        if directory == executor.paths["project_io_results"]:
+            raise OSError("result directory fsync failed")
+        sync(directory)
+
+    with controller.admission_turn():
+        # The initial admission snapshot performs its own archive replay.
+        assert controller.turn_tracker.poll()[1] == (request,)
+        with monkeypatch.context() as context:
+            context.setattr(project_io_executor_module, "_fsync_directory", interrupt)
+            context.setattr(os, "scandir", count_scans)
+            assert controller.advance_binding_validation([], revision) == {}
+        assert not controller.turn_tracker.active
+        assert len(history_scans) == 1
+        assert executor.load_result(key) is None
+        assert executor._load_request(key) == request
+        assert executor._find_resolution(key, request) == ("stale", result)
+        sequence = executor._load_epoch().completion_sequence
+        _advance_machine_snapshot_publications(runtime, controller, (), registry_snapshot=(revision, ()))
+        assert executor._find_resolution(key, request) == ("stale", result)
+        assert executor._load_epoch().completion_sequence == sequence
+        assert not executor._record_path("requests", key).exists()
+        assert not controller.turn_tracker.unresolved_requests()
+
+
+@pytest.mark.parametrize(
+    "history", ["matching", "foreign", "consumed", "conflicting", "different_result", "missing_epoch"]
+)
+def test_stale_retry_respects_existing_resolution(tmp_path, history):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    request = executor.prepare_validate_binding(binding, revision)
+    key = request.request_id
+    result = ProjectIOResult(request, "retryable_error", "project_io_binding_validation_failed", utc_now(), {})
+    atomic_replace(executor._record_path("results", key), result.to_dict())
+    archived_request = replace(request, registry_revision=revision + 1) if history == "foreign" else request
+    archived_result = None if history == "different_result" else replace(result, request=archived_request)
+    with exclusive(executor.paths["project_io_lock"]):
+        executor._commit_resolution(
+            key, "consumed" if history == "consumed" else "stale", archived_request, archived_result
+        )
+        if history == "conflicting":
+            executor._commit_resolution(key, "stale", request, None)
+    directory = executor.paths["project_io_resolved"]
+    before = {path: path.read_bytes() for path in directory.iterdir()}
+    sequence = executor._load_epoch().completion_sequence
+    if history == "matching":
+        assert executor.resolve_stale_request(key, request)
+        assert not executor._record_path("requests", key).exists()
+        assert executor.load_result(key) is None
+    else:
+        if history == "consumed":
+            assert not executor.resolve_stale_request(key, request)
+        elif history == "missing_epoch":
+            epoch = executor._load_epoch()
+            executor.paths["project_io_epoch"].unlink()
+            with pytest.raises(ProjectIOProtocolError, match="epoch record is missing"):
+                executor.resolve_stale_request(key, request)
+            atomic_replace(executor.paths["project_io_epoch"], epoch.to_dict())
+        else:
+            with pytest.raises(ProjectIOProtocolError, match="conflict"):
+                executor.resolve_stale_request(key, request)
+        assert executor._load_request(key) == request
+        assert executor.load_result(key) == result
+    assert executor._load_epoch().completion_sequence == sequence
+    assert {path: path.read_bytes() for path in directory.iterdir()} == before
+    if history == "consumed":
+        assert executor.consume(key, request) == result
+
+
+def test_direct_stale_retry_after_interrupted_prior_epoch_reconciliation(tmp_path, monkeypatch):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    request = executor.prepare_validate_binding(binding, revision)
+    key = request.request_id
+    result = ProjectIOResult(request, "retryable_error", "project_io_binding_validation_failed", utc_now(), {})
+    atomic_replace(executor._record_path("results", key), result.to_dict())
+    unlink = project_io_executor_module._durable_unlink
+
+    def interrupt(path):
+        if path == executor._record_path("requests", key):
+            raise OSError("interrupted prior-epoch cleanup")
+        unlink(path)
+
+    with monkeypatch.context() as context:
+        context.setattr(project_io_executor_module, "_durable_unlink", interrupt)
+        assert executor.begin_epoch() != request.executor_epoch
+    assert executor._load_request(key) == request
+    assert executor.load_result(key) is None
+    assert executor._find_resolution(key, request) == ("stale", result)
+    sequence = executor._load_epoch().completion_sequence
+    assert executor.resolve_stale_request(key, request)
+    assert executor._find_resolution(key, request) == ("stale", result)
+    assert executor._load_epoch().completion_sequence == sequence
+    assert executor.consume(key, request) is None
+
+
+@pytest.mark.parametrize("limit", ["count", "bytes", "all_pinned", "interrupted_eviction"])
+def test_stale_retry_retains_unreconciled_receipt_under_pressure(tmp_path, monkeypatch, limit):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    bindings = []
+    for name in ("a", "b", "c", "d"):
+        _, binding, revision = _registered(tmp_path, name, runtime)
+        bindings.append(binding)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    first, second, third, fourth = [executor.prepare_validate_binding(binding, revision) for binding in bindings]
+    result = ProjectIOResult(first, "retryable_error", "project_io_binding_validation_failed", utc_now(), {})
+    atomic_replace(executor._record_path("results", first.request_id), result.to_dict())
+    unlink = project_io_executor_module._durable_unlink
+
+    def interrupt(path):
+        if path == executor._record_path("requests", first.request_id):
+            raise OSError("interrupted cleanup")
+        unlink(path)
+
+    with monkeypatch.context() as context:
+        context.setattr(project_io_executor_module, "_durable_unlink", interrupt)
+        with pytest.raises(OSError, match="interrupted cleanup"):
+            executor.resolve_stale_request(first.request_id, first)
+    directory = executor.paths["project_io_resolved"]
+    receipt = next(directory.iterdir())
+    original = receipt.read_bytes()
+    if limit == "all_pinned":
+        monkeypatch.setattr(project_io_executor_module, "PROJECT_IO_MAX_RESOLVED_RECORDS", 1)
+        with pytest.raises(ProjectIOProtocolError, match="unreconciled"):
+            executor.resolve_stale_request(second.request_id, second)
+        assert executor._load_request(second.request_id) == second
+        assert list(directory.iterdir()) == [receipt]
+    else:
+        assert executor.resolve_stale_request(second.request_id, second)
+        if limit == "bytes":
+            monkeypatch.setattr(
+                project_io_executor_module,
+                "PROJECT_IO_MAX_RESOLVED_BYTES",
+                sum(p.stat().st_size for p in directory.iterdir()),
+            )
+        else:
+            if limit == "interrupted_eviction":
+                assert executor.resolve_stale_request(fourth.request_id, fourth)
+            monkeypatch.setattr(project_io_executor_module, "PROJECT_IO_MAX_RESOLVED_RECORDS", 2)
+        assert executor.resolve_stale_request(third.request_id, third)
+        assert len(list(directory.iterdir())) == 2
+        assert executor._find_resolution(second.request_id, second) is None
+        assert executor._find_resolution(third.request_id, third) == ("stale", None)
+    assert receipt.read_bytes() == original
+    assert executor.resolve_stale_request(first.request_id, first)
+    assert executor._find_resolution(first.request_id, first) == ("stale", result)
+
+
+def test_stale_retry_syncs_interrupted_process_retirement(tmp_path, monkeypatch):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    request = executor.prepare_validate_binding(binding, revision)
+    key = request.request_id
+    controller = ProjectIOController(runtime, executor)
+    sync = project_io_executor_module._fsync_directory
+    synced = []
+
+    def interrupt_once(directory):
+        synced.append(directory)
+        if len(synced) == 1:
+            raise OSError("process directory fsync failed")
+        sync(directory)
+
+    with controller.admission_turn():
+        assert controller.turn_tracker.poll()[1] == (request,)
+        process = ProjectIOProcess(request, 2_000_000_000, 1, request.prepared_at, "running")
+        atomic_replace(executor._record_path("processes", key), process.to_dict())
+        with monkeypatch.context() as context:
+            context.setattr(project_io_executor_module, "_fsync_directory", interrupt_once)
+            with pytest.raises(OSError, match="process directory fsync failed"):
+                executor.resolve_stale_request(key, request)
+            assert not controller.turn_tracker.active
+            assert executor._find_resolution(key, request) is None
+            assert executor.resolve_stale_request(key, request)
+        assert synced == [executor.paths["project_io_processes"]] * 2 + [executor.paths["project_io_requests"]]
+        assert executor._find_resolution(key, request) == ("stale", None)

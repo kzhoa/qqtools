@@ -4,26 +4,25 @@ from __future__ import annotations
 
 from enum import Enum
 
-ORDINARY_ACTIVATION = frozenset(
-    {
-        "activation_consumer_ack",
-        "activation_consumer_register",
-        "activation_consumer_retire",
-        "activation_observe",
-        "authority_service",
-        "legacy_capture_read",
-        "legacy_capture_scan",
-        "observation_service",
-        "progress_projection",
-        "recovery_admission",
-        "recovery_capture_transition",
-        "recovery_group_authority",
-        "recovery_source_hold",
-        "recovery_source_release",
-        "scheduling_readiness_publish",
-        "submission_control_service",
-    }
+# Exact business arguments selected at grant. Legacy captures accept a variable shape.
+BACKGROUND_FIELDS = (
+    ("activation_consumer_ack", ("process_fence", "epoch", "sequence", "reconstructed_floor", "require_current")),
+    ("activation_consumer_register", ("process_fence",)),
+    ("activation_consumer_retire", ()),
+    ("activation_observe", ("replay_epoch", "replay_sequence")),
+    ("legacy_capture_read", None),
+    ("legacy_capture_scan", None),
+    ("observation_service", ()),
+    ("progress_projection", ("context", "projection")),
+    ("recovery_admission", ()),
+    ("recovery_capture_transition", ("completion_digest", "phase")),
+    ("recovery_group_authority", ("completion_digest",)),
+    ("recovery_source_hold", ("capture_id",)),
+    ("recovery_source_release", ("completion_digest",)),
+    ("scheduling_readiness_publish", None),
+    ("submission_control_service", ("continuation",)),
 )
+BACKGROUND_ACTIVATION = frozenset(kind for kind, _ in BACKGROUND_FIELDS)
 
 PREVALIDATION_ACTIVATION = frozenset(
     {
@@ -36,7 +35,7 @@ PREVALIDATION_ACTIVATION = frozenset(
     }
 )
 
-ACTIVATION_OPERATIONS = ORDINARY_ACTIVATION | PREVALIDATION_ACTIVATION
+ACTIVATION_OPERATIONS = BACKGROUND_ACTIVATION | PREVALIDATION_ACTIVATION | {"authority_service"}
 
 
 LOSS_BACKOFF_OPERATIONS = frozenset(

@@ -10,8 +10,6 @@ from .rotation import BindingRotation
 
 if TYPE_CHECKING:
     from ...bindings import ProjectBinding
-    from ..executor import ProjectIOExecutor
-    from ..protocol import ProjectIORequest
 
 
 class ReadyIndexBuildPolicy:
@@ -83,10 +81,6 @@ class ReadyIndexBuildPolicy:
         for identity in self._rotation.candidates(current, can_start=can_start):
             if identity not in self._settled:
                 yield identity
-
-    @staticmethod
-    def prepare(executor: ProjectIOExecutor, binding: ProjectBinding, revision: int) -> ProjectIORequest:
-        return executor.prepare_scheduler_ready_index_build(binding, revision)
 
     def on_completion(self, identity: ValidationIdentity, evidence: Mapping[str, Any]) -> None:
         if evidence.get("state") in {"active", "degraded"}:

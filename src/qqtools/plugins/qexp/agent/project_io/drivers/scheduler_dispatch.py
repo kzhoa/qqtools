@@ -46,6 +46,7 @@ from .common import (
     DriverServices,
     ServiceKey,
 )
+from .ordinary import OrdinaryPass, service_key
 from .request_decisions import RequestWait
 
 
@@ -161,8 +162,7 @@ class SchedulerDispatchDriver:
         self.ready_index_build_policy.mark_needed(
             identity,
             lambda retained: (
-                (retained, self.ready_index_build_policy.kind, self.ready_index_build_policy.service, "advance")
-                in self._services.service_ledger.backoffs
+                service_key(retained, self.ready_index_build_policy.kind) in self._services.service_ledger.backoffs
             ),
         )
 
@@ -170,8 +170,7 @@ class SchedulerDispatchDriver:
         self.ready_index_build_policy.mark_compaction_needed(
             identity,
             lambda retained: (
-                (retained, self.ready_index_build_policy.kind, self.ready_index_build_policy.service, "advance")
-                in self._services.service_ledger.backoffs
+                service_key(retained, self.ready_index_build_policy.kind) in self._services.service_ledger.backoffs
             ),
         )
 
@@ -2488,28 +2487,10 @@ class SchedulerDispatchDriver:
         candidates: Iterable[ValidationIdentity],
         registry_revision: int,
     ) -> dict[str, Mapping[str, Any]]:
-        self._services.started_requests.intersection_update(request.request_id for request in unresolved)
+        work = OrdinaryPass(self._services, policy.kind, current)
         completions: dict[str, Mapping[str, Any]] = {}
-        processed: set[str] = set()
-        for request in unresolved:
-            if request.operation_kind != policy.kind:
-                continue
-            identity = self._services.request_identity(request)
-            binding = current.get(identity)
-            if binding is None:
-                if self._services.executor.resolve_stale_scheduler_work(request):
-                    self._services.started_requests.discard(request.request_id)
-                continue
-            processed.add(binding.project_id)
-            key = (identity, policy.kind, policy.service, "advance")
-            result = self._services.result_for_consumption(
-                request, key, mismatch_message=f"{policy.kind} result changed request identity."
-            )
-            if result is None:
-                continue
-            consumed = self._services.executor.consume(request.request_id, request)
-            if consumed is None:
-                continue
+        for key, binding, _, consumed in work.completed(unresolved, f"{policy.kind} result changed request identity."):
+            identity = key[0]
             if consumed.status == "completed":
                 completions[binding.project_id] = dict(consumed.evidence)
                 policy.on_completion(identity, consumed.evidence)
@@ -2518,32 +2499,10 @@ class SchedulerDispatchDriver:
                 self._services.record_service_failure(key)
 
         for identity in candidates:
-            if identity.project_id in processed:
-                continue
-            key = (identity, policy.kind, policy.service, "advance")
-            if self._services.service_retry_is_due(key):
-                self._services.offer_new_request(
-                    identity,
-                    policy.kind,
-                    partial(self._prepare_scheduler_work, policy, current[identity], registry_revision, key),
-                    policy.service,
-                )
+            if work.due(identity):
+                work.offer(identity, registry_revision, policy.service)
                 break
         return completions
-
-    def _prepare_scheduler_work(
-        self,
-        policy: ReadyIndexBuildPolicy,
-        binding: ProjectBinding,
-        registry_revision: int,
-        key: ServiceKey,
-    ) -> None:
-        try:
-            request = policy.prepare(self._services.executor, binding, registry_revision)
-        except (OSError, RuntimeError, ValueError):
-            self._services.record_service_failure(key)
-            return
-        self._services.start_request(request, key, require_current_epoch=True)
 
     @staticmethod
     def _claim_identity_for_reservation(

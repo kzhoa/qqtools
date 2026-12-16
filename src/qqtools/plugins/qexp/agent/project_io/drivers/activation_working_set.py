@@ -17,7 +17,6 @@ from ..executor import ProjectIOProtocolError
 from ..ledger import OperationLedger
 from ..protocol import ProjectIORequest, ValidationIdentity, copy_json_data
 from .common import (
-    AUTHORITY_MUTATION_OPERATION_KINDS,
     AUTHORITY_OPERATION_KINDS,
     PREVALIDATION_RECONCILIATION_OPERATION_KINDS,
     PREVALIDATION_RESOLVER_NAMES,
@@ -25,7 +24,8 @@ from .common import (
     DriverServices,
     ServiceKey,
 )
-from .request_decisions import ACTIVATION_OPERATIONS, PREVALIDATION_ACTIVATION
+from .ordinary import OrdinaryPass
+from .request_decisions import ACTIVATION_OPERATIONS, BACKGROUND_ACTIVATION
 
 _ALLOWS_DISABLED_BINDING_KINDS = frozenset(
     {
@@ -86,14 +86,6 @@ class ActivationWorkingSetDriver:
     @property
     def observation_due(self) -> dict[ValidationIdentity, float]:
         return self.observation_ledger.due_at
-
-    @staticmethod
-    def activation_service_key(identity: ValidationIdentity, operation_kind: str) -> ServiceKey:
-        return (identity, operation_kind, "activation", "consumer")
-
-    @staticmethod
-    def authority_service_key(identity: ValidationIdentity, operation_kind: str = "authority_service") -> ServiceKey:
-        return (identity, operation_kind, "authority", "attempt")
 
     def validated_config(self, binding: ProjectBinding, registry_revision: int) -> RootConfig | None:
         return self._services.root_config(binding) if self.is_binding_validated(binding, registry_revision) else None
@@ -941,102 +933,25 @@ class ActivationWorkingSetDriver:
             current[identity] = binding
             parameters_for_identity[identity] = {
                 "machine_name": binding.machine_name,
-                **(dict(raw_parameters) if raw_parameters is not None else {}),
+                **raw_parameters,
             }
 
-        self._services.started_requests.intersection_update(request.request_id for request in unresolved)
+        work = OrdinaryPass(self._services, operation_kind, current)
         completions: dict[str, Mapping[str, Any]] = {}
-        processed_projects: set[str] = set()
-
-        for request in unresolved:
-            if request.operation_kind != operation_kind:
-                continue
-            if operation_kind == "authority_terminal_publish" and request.project_id not in parameters_by_project:
-                continue
-            identity = self._services.request_identity(request)
-            binding = current.get(identity)
-            expected_parameters = parameters_for_identity.get(identity)
-            request_matches = dict(request.parameters) == expected_parameters
-            if operation_kind in {"progress_projection", "legacy_capture_scan", "scheduling_readiness_publish"}:
-                request_matches = copy_json_data(request.parameters) == expected_parameters
-            if expected_parameters is not None and (
-                operation_kind == "authority_renewal" or operation_kind in AUTHORITY_MUTATION_OPERATION_KINDS
-            ):
-                observed_parameters = (
-                    copy_json_data(request.parameters)
-                    if operation_kind == "authority_termination_commit"
-                    else dict(request.parameters)
-                )
-                request_matches = observed_parameters == {
-                    key: value for key, value in expected_parameters.items() if key != "source_revisions"
-                } and dict(request.source_revisions) == expected_parameters.get("source_revisions")
-            if binding is None or not request_matches:
-                stale_service_key = (
-                    self.authority_service_key(identity, operation_kind)
-                    if operation_kind in AUTHORITY_OPERATION_KINDS
-                    else self.activation_service_key(identity, operation_kind)
-                )
-                stale_result = self._services.executor.load_result(request.request_id)
-                defer_retryable_stale = False
-                if (
-                    operation_kind in AUTHORITY_MUTATION_OPERATION_KINDS
-                    and stale_result is not None
-                    and stale_result.status == "retryable_error"
-                ):
-                    if stale_service_key not in self._services.service_ledger.backoffs:
-                        self._services.record_service_failure(stale_service_key)
-                        defer_retryable_stale = True
-                    elif not self._services.service_retry_is_due(stale_service_key):
-                        defer_retryable_stale = True
-                if defer_retryable_stale:
-                    continue
-                resolver_name = (
-                    PREVALIDATION_RESOLVER_NAMES[operation_kind]
-                    if operation_kind in PREVALIDATION_ACTIVATION
-                    else "resolve_stale_request"
-                )
-                try:
-                    resolved = getattr(self._services.executor, resolver_name)(request.request_id, request)
-                except (OSError, RuntimeError, ValueError):
-                    resolved = False
-                if resolved:
-                    self._services.started_requests.discard(request.request_id)
-                    self._services.clear_service_failure(stale_service_key)
-                elif (
-                    operation_kind in AUTHORITY_MUTATION_OPERATION_KINDS
-                    and stale_result is not None
-                    and stale_result.status == "retryable_error"
-                ):
-                    self._services.record_service_failure(stale_service_key)
-                continue
-
-            processed_projects.add(binding.project_id)
-            service_key = (
-                self.authority_service_key(identity, operation_kind)
-                if operation_kind in AUTHORITY_OPERATION_KINDS
-                else self.activation_service_key(identity, operation_kind)
-            )
-            result = self._services.result_for_consumption(
-                request, service_key, mismatch_message="activation I/O result changed request identity."
-            )
-            if result is None:
-                continue
-            consumed = self._services.executor.consume(request.request_id, request)
-            if consumed is None:
-                continue
+        for service_key, binding, _, consumed in work.completed(
+            unresolved,
+            "activation I/O result changed request identity.",
+            inputs=parameters_for_identity,
+            terminal_projects=parameters_by_project,
+        ):
+            identity = service_key[0]
             if consumed.status == "completed":
                 evidence = dict(consumed.evidence)
                 if evidence.get("retired_at") is not None:
                     current_revision, current_bindings = self._services.runtime.registration.load_registry_snapshot()
                     if current_revision != registry_revision or binding not in current_bindings:
                         continue
-                if operation_kind in {
-                    "progress_projection",
-                    "legacy_capture_read",
-                    "legacy_capture_scan",
-                    "recovery_source_hold",
-                    "authority_termination_commit",
-                }:
+                if operation_kind in BACKGROUND_ACTIVATION or operation_kind == "authority_termination_commit":
                     evidence = copy_json_data(consumed.evidence)
                 completions[binding.project_id] = evidence
                 if evidence.get("outcome") in {"stale", "observed_stale"}:
@@ -1076,14 +991,7 @@ class ActivationWorkingSetDriver:
         else:
             self.activation_offsets.pop(operation_kind, None)
         for identity, binding in ordered[:64]:
-            if binding.project_id in processed_projects:
-                continue
-            service_key = (
-                self.authority_service_key(identity, operation_kind)
-                if operation_kind in AUTHORITY_OPERATION_KINDS
-                else self.activation_service_key(identity, operation_kind)
-            )
-            if not self._services.service_retry_is_due(service_key):
+            if not work.due(identity):
                 continue
             parameters = parameters_for_identity[identity]
             parts: tuple[str, ...] = ()
@@ -1099,19 +1007,14 @@ class ActivationWorkingSetDriver:
                 parts = ("decision", parameters["decision_id"])
             elif operation_kind == "authority_terminal_publish":
                 parts = ("terminal", parameters["attempt_id"])
-            self._services.offer_new_request(
+            work.offer(
                 identity,
-                operation_kind,
-                partial(
-                    self._prepare_activation_io_request,
-                    operation_kind,
-                    identity,
-                    binding,
-                    registry_revision,
-                    parameters,
-                    service_key,
-                ),
+                registry_revision,
                 *parts,
+                parameters=parameters,
+                capture=self._capture_turn
+                if operation_kind in {"submission_control_service", "observation_service"}
+                else None,
                 is_settled_recheck=binding.project_id in settled_rechecks,
                 deadline=(
                     working_set.scheduling_readiness_deadline(binding)
@@ -1121,120 +1024,9 @@ class ActivationWorkingSetDriver:
             )
         return completions
 
-    def _prepare_activation_io_request(
-        self,
-        operation_kind: str,
-        identity: ValidationIdentity,
-        binding: ProjectBinding,
-        registry_revision: int,
-        parameters: Mapping[str, Any],
-        service_key: ServiceKey,
-    ) -> None:
+    def _capture_turn(self, request: ProjectIORequest, identity: ValidationIdentity, binding: ProjectBinding) -> None:
         working_set = self._services.runtime.working_set
-        if (
-            operation_kind in {"activation_consumer_register", "activation_consumer_ack"}
-            and working_set.activation_consumer_retired_at(binding) is not None
-        ):
-            return
-        if operation_kind == "activation_observe" and not working_set.is_activation_observation_due(
-            binding,
-            replay_epoch=parameters["replay_epoch"],
-            replay_sequence=parameters["replay_sequence"],
-        ):
-            return
-        executor = self._services.executor
-        try:
-            if operation_kind == "activation_observe":
-                request = executor.prepare_activation_observe(
-                    binding,
-                    registry_revision,
-                    replay_epoch=parameters["replay_epoch"],
-                    replay_sequence=parameters["replay_sequence"],
-                )
-            elif operation_kind == "submission_control_service":
-                request = executor.prepare_submission_control_service(
-                    binding,
-                    registry_revision,
-                    continuation=parameters["continuation"],
-                )
-                self.submission_turns[identity] = working_set.begin_turn(binding, "submission")
-            elif operation_kind == "observation_service":
-                request = executor.prepare_observation_service(binding, registry_revision)
-                self.observation_turns[identity] = working_set.begin_turn(binding, "observation")
-            elif operation_kind == "progress_projection":
-                request = executor.prepare_progress_projection(
-                    binding, registry_revision, context=parameters["context"], projection=parameters["projection"]
-                )
-            elif operation_kind == "recovery_admission":
-                request = executor.prepare_recovery_admission(binding, registry_revision)
-            elif operation_kind == "recovery_source_release":
-                request = executor.prepare_recovery_source_release(
-                    binding, registry_revision, completion_digest=parameters["completion_digest"]
-                )
-            elif operation_kind == "recovery_group_authority":
-                request = executor.prepare_recovery_group_authority(
-                    binding, registry_revision, completion_digest=parameters["completion_digest"]
-                )
-            elif operation_kind == "recovery_capture_transition":
-                request = executor.prepare_recovery_capture_transition(
-                    binding,
-                    registry_revision,
-                    completion_digest=parameters["completion_digest"],
-                    phase=parameters["phase"],
-                )
-            elif operation_kind == "recovery_source_hold":
-                request = executor.prepare_recovery_source_hold(
-                    binding, registry_revision, capture_id=parameters["capture_id"]
-                )
-            elif operation_kind in {"legacy_capture_read", "legacy_capture_scan"}:
-                prepare = (
-                    executor.prepare_legacy_capture_read
-                    if operation_kind == "legacy_capture_read"
-                    else executor.prepare_legacy_capture_scan
-                )
-                request = prepare(
-                    binding,
-                    registry_revision,
-                    **{key: value for key, value in parameters.items() if key != "machine_name"},
-                )
-            elif operation_kind in AUTHORITY_OPERATION_KINDS:
-                prepare_name = {
-                    "authority_service": "prepare_authority_service",
-                    "authority_renewal": "prepare_authority_renewal",
-                    "authority_orphan_recovery": "prepare_authority_orphan_recovery",
-                    "authority_terminal_observe": "prepare_authority_terminal_observe",
-                    "authority_termination_commit": "prepare_authority_termination_commit",
-                    "authority_terminal_publish": "prepare_authority_terminal_publish",
-                    "authority_running_publish": "prepare_authority_running_publish",
-                }[operation_kind]
-                excluded = (
-                    {"machine_name", "service_action"} if operation_kind == "authority_service" else {"machine_name"}
-                )
-                if operation_kind == "authority_running_publish":
-                    excluded = {"machine_name", "source_revisions"}
-                kwargs = {key: value for key, value in parameters.items() if key not in excluded}
-                request = getattr(executor, prepare_name)(binding, registry_revision, **kwargs)
-            elif operation_kind == "activation_consumer_register":
-                request = executor.prepare_activation_consumer_register(
-                    binding,
-                    registry_revision,
-                    process_fence=parameters["process_fence"],
-                )
-            elif operation_kind == "activation_consumer_retire":
-                request = executor.prepare_activation_consumer_retire(binding, registry_revision)
-            elif operation_kind == "scheduling_readiness_publish":
-                request = executor.prepare_scheduling_readiness_publish(binding, registry_revision, parameters)
-            else:
-                request = executor.prepare_activation_consumer_ack(
-                    binding,
-                    registry_revision,
-                    process_fence=parameters["process_fence"],
-                    epoch=parameters["epoch"],
-                    sequence=parameters["sequence"],
-                    reconstructed_floor=parameters["reconstructed_floor"],
-                    require_current=parameters["require_current"],
-                )
-        except (OSError, RuntimeError, ValueError):
-            self._services.record_service_failure(service_key)
-            return
-        self._services.start_request(request, service_key, require_current_epoch=True)
+        if request.operation_kind == "submission_control_service":
+            self.submission_turns[identity] = working_set.begin_turn(binding, "submission")
+        else:
+            self.observation_turns[identity] = working_set.begin_turn(binding, "observation")

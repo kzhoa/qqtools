@@ -26,7 +26,13 @@ from ...runtime.resources.reservations import (
     classify_executor_offer,
     release_executor_offer,
 )
-from ...runtime.store import atomic_replace, read_json_bytes_limited, read_json_limited, require_json_size
+from ...runtime.store import (
+    atomic_replace,
+    json_encoded_size,
+    read_json_bytes_limited,
+    read_json_limited,
+    require_json_size,
+)
 from ...runtime.work_budget import RuntimeDiagnostics
 from ..group_service_transport import GroupServiceRequestSpec
 from .execution import (
@@ -166,6 +172,7 @@ def _durable_unlink(path: Path) -> None:
     _fsync_directory(path.parent)
 
 
+_ResolutionHistory = list[tuple[int, Path, int]]
 _LiveRecord = TypeVar("_LiveRecord", ProjectIORequest, ProjectIOProcess, ProjectIOResult)
 
 
@@ -2595,17 +2602,42 @@ class ProjectIOExecutor:
                 return True
             if stored != current_request:
                 return False
-            if not self._settle_request_process_locked(request_id):
-                return False
             try:
-                result = self._load_result(request_id)
-            except FileNotFoundError:
-                result = None
-            if result is not None and result.request != stored:
-                return False
-            self._commit_resolution(request_id, "stale", stored, result)
-            for lane in ("processes", "results", "requests"):
-                _durable_unlink(self._record_path(lane, request_id))
+                if not self._settle_request_process_locked(request_id):
+                    return False
+                try:
+                    result = self._load_result(request_id)
+                except FileNotFoundError:
+                    result = None
+                if result is not None and result.request != stored:
+                    return False
+                # Reuse the eviction inventory under the same lock. A previous attempt
+                # may have committed the archive and already unlinked the live result.
+                history = self._resolved_history_entries()
+                matches = [path for _, path, _ in history if path.name.endswith(f"-{request_id}.json")]
+                archived = self._read_resolution_matches(request_id, stored, matches)
+                if archived is None:
+                    self._commit_resolution(request_id, "stale", stored, result, history=history)
+                else:
+                    kind, archived_result = archived
+                    if kind != "stale":
+                        return False
+                    # Scan telemetry is deliberately omitted from durable receipts.
+                    if result is not None and replace(result, scan_yield=None) != archived_result:
+                        raise ProjectIOProtocolError("stale archive conflicts with the live result.")
+                    self._load_epoch()
+                    # A failed directory sync may leave a visible but unsynced rename or unlink.
+                    _fsync_directory(self.paths["project_io_resolved"])
+                    self._evict_resolved_history(history)
+                    if result is None and archived_result is not None:
+                        _fsync_directory(self.paths["project_io_results"])
+                # Settlement can fail after unlinking a process, before any archive exists.
+                _fsync_directory(self.paths["project_io_processes"])
+                for lane in ("processes", "results", "requests"):
+                    _durable_unlink(self._record_path(lane, request_id))
+            except OSError:
+                self._notify_tracker_invalidated("stale_resolution_interrupted")
+                raise
             self._children.pop(request_id, None)
             self._notify_tracker_resolved(request_id, current_request)
             return True
@@ -2802,6 +2834,11 @@ class ProjectIOExecutor:
                     raise ProjectIOProtocolError("resolved history contains invalid local evidence.")
                 if match.group(2) == request_id:
                     matches.append(directory / entry.name)
+        return self._read_resolution_matches(request_id, expected_request, matches)
+
+    def _read_resolution_matches(
+        self, request_id: str, expected_request: ProjectIORequest, matches: list[Path]
+    ) -> tuple[str, ProjectIOResult | None] | None:
         found: tuple[str, ProjectIOResult | None] | None = None
         for path in matches:
             value = self._read_record(path, "project_io_resolution")
@@ -2858,11 +2895,12 @@ class ProjectIOExecutor:
         resolution: str,
         request: ProjectIORequest,
         result: ProjectIOResult | None,
+        *,
+        history: _ResolutionHistory | None = None,
     ) -> None:
         epoch = self._load_epoch()
         sequence = epoch.completion_sequence + 1
         next_epoch = replace(epoch, completion_sequence=sequence)
-        self._write_record(self.paths["project_io_epoch"], next_epoch.to_dict(), "project_io_epoch")
         result_payload = result.to_dict()["project_io_result"] if result is not None else None
         record = {
             "project_io_resolution": {
@@ -2887,16 +2925,23 @@ class ProjectIOExecutor:
             }
         }
         require_json_size(record, max_bytes=PROJECT_IO_MAX_RECORD_BYTES, record_type="project_io_resolution")
+        if history is None:
+            history = self._resolved_history_entries()
+        # Reserve space before publishing. Even an interrupted previous eviction
+        # must not allow the next commit to exceed the recoverable history bound.
+        self._evict_resolved_history(history, incoming_bytes=json_encoded_size(record))
+        self._write_record(self.paths["project_io_epoch"], next_epoch.to_dict(), "project_io_epoch")
         path = self.paths["project_io_resolved"] / f"{sequence:020d}-{request_id}.json"
         atomic_result = atomic_replace(path, record)
         if atomic_result is None:
             raise OSError("durability could not be established for project_io_resolution.")
-        self._evict_resolved_history()
 
-    def _evict_resolved_history(self) -> None:
+    def _resolved_history_entries(self) -> _ResolutionHistory:
         directory = self.paths["project_io_resolved"]
-        entries: list[tuple[int, Path, int]] = []
-        total_bytes = 0
+        metadata = directory.stat(follow_symlinks=False)
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid():
+            raise ProjectIOProtocolError("resolved history path is not a locally owned real directory.")
+        entries: _ResolutionHistory = []
         with os.scandir(directory) as scanned:
             for entry in scanned:
                 if self._skip_atomic_temporary(entry, _RESOLVED_NAME, discard=True):
@@ -2913,14 +2958,25 @@ class ProjectIOExecutor:
                 if size <= 0 or size > PROJECT_IO_MAX_RECORD_BYTES:
                     raise ProjectIOProtocolError("resolved history record has an invalid encoded size.")
                 entries.append((int(match.group(1)), directory / entry.name, size))
-                total_bytes += size
-        entries.sort(key=lambda item: item[0])
-        while entries and (
-            len(entries) > PROJECT_IO_MAX_RESOLVED_RECORDS or total_bytes > PROJECT_IO_MAX_RESOLVED_BYTES
-        ):
-            _sequence, path, size = entries.pop(0)
+        return entries
+
+    def _evict_resolved_history(self, entries: _ResolutionHistory, *, incoming_bytes: int = 0) -> None:
+        remaining = len(entries) + int(incoming_bytes > 0)
+        total_bytes = sum(size for _, _, size in entries) + incoming_bytes
+        if remaining <= PROJECT_IO_MAX_RESOLVED_RECORDS and total_bytes <= PROJECT_IO_MAX_RESOLVED_BYTES:
+            return
+        for _, path, size in sorted(entries):
+            # The request is reclaimed last. Its presence pins the receipt until
+            # interrupted cleanup can replay it, even after the result is gone.
+            request_id = path.stem.split("-", 1)[1]
+            if self._validate_local_path(self._record_path("requests", request_id), must_exist=False):
+                continue
             _durable_unlink(path)
+            remaining -= 1
             total_bytes -= size
+            if remaining <= PROJECT_IO_MAX_RESOLVED_RECORDS and total_bytes <= PROJECT_IO_MAX_RESOLVED_BYTES:
+                return
+        raise ProjectIOProtocolError("resolved history has no space without evicting unreconciled evidence.")
 
     def status_view(self) -> dict[str, Any]:
         """Return a read-only, bounded status projection without touching Project roots."""

@@ -748,7 +748,7 @@ def test_unknown_executor_poll_preserves_backoff_until_identity_change_is_observ
 
     identity = controller._binding_identity(binding, revision, executor.status_view()["executor_epoch"])
     assert identity is not None
-    key = controller._activation_service_key(identity, "recovery_admission")
+    key = (identity, "recovery_admission", "activation", "consumer")
     controller._record_service_failure(key)
     retained = dict(controller._service_backoff)
     if invalidation == "registry":

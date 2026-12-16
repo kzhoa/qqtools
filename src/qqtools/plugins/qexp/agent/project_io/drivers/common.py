@@ -14,7 +14,14 @@ from ..executor import ACTIVATION_RESET_OPERATIONS, ProjectIOExecutor, ProjectIO
 from ..ledger import OperationLedger
 from ..protocol import PROJECT_IO_OPERATIONS, ProjectIORequest, ProjectIOResult, ValidationIdentity
 from ..turn_tracker import WriteThroughTurnTracker
-from .request_decisions import ACTIVATION_OPERATIONS, LOSS_BACKOFF_OPERATIONS, SERVICE_OPERATIONS, RequestWait
+from .request_decisions import (
+    ACTIVATION_OPERATIONS,
+    BACKGROUND_ACTIVATION,
+    LOSS_BACKOFF_OPERATIONS,
+    PREVALIDATION_ACTIVATION,
+    SERVICE_OPERATIONS,
+    RequestWait,
+)
 
 ServiceKey = tuple[ValidationIdentity, str, str, str]
 
@@ -52,29 +59,15 @@ PREVALIDATION_RECONCILIATION_OPERATION_KINDS = frozenset(
         "scheduler_launch_authorize",
         "scheduler_reservation_reconcile",
         "machine_snapshot_publish",
-        "authority_terminal_observe",
-        "authority_renewal",
-        "authority_orphan_recovery",
-        "authority_termination_commit",
-        "authority_terminal_publish",
-        "authority_running_publish",
+        *PREVALIDATION_ACTIVATION,
     }
 )
 VALIDATION_INDEPENDENT_RECONCILIATION_OPERATION_KINDS = frozenset(
     {
+        *BACKGROUND_ACTIVATION,
         "upgrade_service",
-        "submission_control_service",
-        "observation_service",
         "group_service_probe",
         "group_service_advance",
-        "progress_projection",
-        "legacy_capture_read",
-        "legacy_capture_scan",
-        "recovery_source_hold",
-        "recovery_admission",
-        "recovery_source_release",
-        "recovery_group_authority",
-        "recovery_capture_transition",
         "scheduler_observe",
         "scheduler_primary_probe",
         "scheduler_verify_primary_emptiness",
@@ -87,11 +80,6 @@ VALIDATION_INDEPENDENT_RECONCILIATION_OPERATION_KINDS = frozenset(
         "maintenance_descriptor_advance",
         "maintenance_flush_event",
         "registration_renew",
-        "activation_observe",
-        "activation_consumer_register",
-        "activation_consumer_ack",
-        "activation_consumer_retire",
-        "scheduling_readiness_publish",
         "authority_service",
     }
 )
@@ -137,19 +125,10 @@ if frozenset(PREVALIDATION_RESOLVER_NAMES) != PREVALIDATION_RECONCILIATION_OPERA
     raise RuntimeError("Project I/O prevalidation resolver mapping does not cover its operation classification.")
 
 SERVICE_CLASS_BY_OPERATION_KIND = {
+    **dict.fromkeys(BACKGROUND_ACTIVATION, "background"),
     "upgrade_service": "background",
-    "submission_control_service": "background",
-    "observation_service": "background",
     "group_service_probe": "background",
     "group_service_advance": "background",
-    "progress_projection": "background",
-    "legacy_capture_read": "background",
-    "legacy_capture_scan": "background",
-    "recovery_source_hold": "background",
-    "recovery_admission": "background",
-    "recovery_source_release": "background",
-    "recovery_group_authority": "background",
-    "recovery_capture_transition": "background",
     "validate_binding": "authority",
     "registration_renew": "authority",
     "authority_service": "authority",
@@ -171,11 +150,6 @@ SERVICE_CLASS_BY_OPERATION_KIND = {
     "maintenance_descriptor_advance": "background",
     "maintenance_flush_event": "background",
     "machine_snapshot_publish": "background",
-    "activation_observe": "background",
-    "activation_consumer_register": "background",
-    "activation_consumer_ack": "background",
-    "activation_consumer_retire": "background",
-    "scheduling_readiness_publish": "background",
 }
 
 
@@ -399,8 +373,11 @@ class DriverServices:
                 return None
 
         if self.service_retry_is_due(key):
-            self.start_request(request, key, require_current_epoch=kind != "maintenance_flush_event")
+            self.start_service(request, key)
         return None
+
+    def start_service(self, request: ProjectIORequest, key: ServiceKey) -> None:
+        self.start_request(request, key, require_current_epoch=key[1] != "maintenance_flush_event")
 
     def resume_if_due(self, request: ProjectIORequest, key: ServiceKey) -> None:
         """Retry a consume-first request only if no pending start suppresses it."""

@@ -295,10 +295,6 @@ class ProjectIOController:
     def _maintenance_descriptor_service_key(identity: ValidationIdentity) -> ServiceKey:
         return MaintenanceAndUpgradeDriver.maintenance_descriptor_service_key(identity)
 
-    @staticmethod
-    def _activation_service_key(identity: ValidationIdentity, operation_kind: str) -> ServiceKey:
-        return ActivationWorkingSetDriver.activation_service_key(identity, operation_kind)
-
     def _reservation_has_registered_process(self, binding: ProjectBinding, reservation: ReservationIdentity) -> bool:
         return self._scheduler_driver.reservation_has_registered_process(binding, reservation)
 

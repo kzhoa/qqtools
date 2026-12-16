@@ -24,6 +24,7 @@ from ..ledger import OperationLedger
 from ..protocol import ProjectIORequest, ValidationIdentity
 from ..scheduling.rotation import BindingRotation
 from .common import TERMINAL_CLEANUP_MAX_PROBE_SECONDS, TERMINAL_CLEANUP_PROBE_SECONDS, DriverServices, ServiceKey
+from .ordinary import OrdinaryPass, service_key
 
 _EVENT_FILENAME = re.compile(r"(?:[0-9a-f]{16}|[0-9a-f]{32})\.json\Z")
 _SETTLED_GATHER_RECHECK_SECONDS = 30.0
@@ -55,7 +56,7 @@ class MaintenanceAndUpgradeDriver:
 
     @staticmethod
     def maintenance_descriptor_service_key(identity: ValidationIdentity) -> ServiceKey:
-        return (identity, "maintenance_descriptor_advance", "descriptor", "advance")
+        return service_key(identity, "maintenance_descriptor_advance")
 
     def observe_upgrade_idle(self, identity: ValidationIdentity, idle: bool | None) -> None:
         if idle is True:
@@ -298,31 +299,14 @@ class MaintenanceAndUpgradeDriver:
             for request_id, turn in self.maintenance_descriptor_turns.items()
             if request_id in unresolved_by_id
         }
-        self._services.started_requests.intersection_update(unresolved_by_id)
+        work = OrdinaryPass(self._services, "maintenance_descriptor_advance", current)
         completions: dict[str, Mapping[str, Any]] = {}
-        processed: set[str] = set()
-        for request in unresolved:
-            if request.operation_kind != "maintenance_descriptor_advance":
-                continue
-            identity = self._services.request_identity(request)
-            binding = current.get(identity)
-            if binding is None:
-                if self._services.executor.resolve_stale_request(request.request_id, request):
-                    unresolved_by_id.pop(request.request_id, None)
-                    self._services.started_requests.discard(request.request_id)
-                    self.maintenance_descriptor_turns.pop(request.request_id, None)
-                continue
-            processed.add(binding.project_id)
-            key = self.maintenance_descriptor_service_key(identity)
-            result = self._services.result_for_consumption(
-                request, key, mismatch_message="descriptor maintenance result changed request identity."
-            )
-            if result is None:
-                continue
-            consumed = self._services.executor.consume(request.request_id, request)
-            if consumed is None:
-                continue
-            unresolved_by_id.pop(request.request_id, None)
+        for key, binding, request, consumed in work.completed(
+            unresolved,
+            "descriptor maintenance result changed request identity.",
+            turns=self.maintenance_descriptor_turns,
+        ):
+            identity = key[0]
             turn = self.maintenance_descriptor_turns.pop(request.request_id, None)
             if consumed.status == "completed":
                 evidence = dict(consumed.evidence)
@@ -360,7 +344,7 @@ class MaintenanceAndUpgradeDriver:
         can_start = self._services.can_start(executor_status)
         for identity in self.maintenance_descriptor_rotation.candidates(current, can_start=can_start):
             binding = current[identity]
-            if identity in self.maintenance_descriptor_settled or binding.project_id in processed:
+            if identity in self.maintenance_descriptor_settled or binding.project_id in work.processed:
                 continue
             wait = waits.get(binding.project_id)
             # A producer handoff must not keep a newly woken binding resident
@@ -376,37 +360,17 @@ class MaintenanceAndUpgradeDriver:
                 )
             ):
                 continue
-            key = self.maintenance_descriptor_service_key(identity)
-            if not self._services.service_retry_is_due(key):
+            if not work.due(identity):
                 continue
-            self._services.offer_new_request(
-                identity,
-                "maintenance_descriptor_advance",
-                partial(
-                    self._prepare_maintenance_descriptor_request,
-                    binding,
-                    registry_revision,
-                    key,
-                ),
-                "descriptor",
-            )
+            work.offer(identity, registry_revision, "descriptor", capture=self._capture_descriptor_turn)
         return completions
 
-    def _prepare_maintenance_descriptor_request(
-        self,
-        binding: ProjectBinding,
-        registry_revision: int,
-        service_key: ServiceKey,
+    def _capture_descriptor_turn(
+        self, request: ProjectIORequest, _identity: ValidationIdentity, binding: ProjectBinding
     ) -> None:
-        try:
-            request = self._services.executor.prepare_maintenance_descriptor_advance(binding, registry_revision)
-        except (OSError, RuntimeError, ValueError):
-            self._services.record_service_failure(service_key)
-            return
         self.maintenance_descriptor_turns[request.request_id] = self._services.runtime.working_set.begin_turn(
             binding, "maintenance"
         )
-        self._services.start_request(request, service_key, require_current_epoch=True)
 
     def advance_maintenance_event_flushes(
         self,
@@ -425,28 +389,11 @@ class MaintenanceAndUpgradeDriver:
             if identity is not None and binding.enabled and identity in self._services.validated:
                 current[identity] = binding
 
-        self._services.started_requests.intersection_update(request.request_id for request in unresolved)
+        work = OrdinaryPass(self._services, "maintenance_flush_event", current)
         completions: dict[str, Mapping[str, Any]] = {}
-        processed: set[str] = set()
-        for request in unresolved:
-            if request.operation_kind != "maintenance_flush_event":
-                continue
-            identity = self._services.request_identity(request)
-            binding = current.get(identity)
-            if binding is None:
-                if self._services.executor.resolve_stale_request(request.request_id, request):
-                    self._services.started_requests.discard(request.request_id)
-                continue
-            processed.add(binding.project_id)
-            key = (identity, "maintenance_flush_event", "events", "flush")
-            result = self._services.result_for_consumption(
-                request, key, mismatch_message="maintenance event result changed request identity."
-            )
-            if result is None:
-                continue
-            consumed = self._services.executor.consume(request.request_id, request)
-            if consumed is None:
-                continue
+        for key, binding, request, consumed in work.completed(
+            unresolved, "maintenance event result changed request identity."
+        ):
             if consumed.status == "completed":
                 evidence = dict(consumed.evidence)
                 completions[binding.project_id] = evidence
@@ -466,58 +413,19 @@ class MaintenanceAndUpgradeDriver:
         if not self._services.can_start(executor_status):
             return completions
         for identity, binding in current.items():
-            if binding.project_id in processed:
-                continue
-            key = (identity, "maintenance_flush_event", "events", "flush")
-            if not self._services.service_retry_is_due(key):
+            if not work.due(identity):
                 continue
             candidate = self._next_local_event(binding.project_id)
             if candidate is None:
                 continue
             bucket, filename, event_id, digest = candidate
-            self._services.offer_new_request(
+            work.offer(
                 identity,
-                "maintenance_flush_event",
-                partial(
-                    self._prepare_maintenance_event_flush_request,
-                    binding,
-                    registry_revision,
-                    bucket,
-                    filename,
-                    event_id,
-                    digest,
-                    key,
-                ),
-                bucket,
-                filename,
-                event_id,
-                digest,
+                registry_revision,
+                *candidate,
+                parameters=dict(bucket=bucket, filename=filename, event_id=event_id, sha256=digest),
             )
         return completions
-
-    def _prepare_maintenance_event_flush_request(
-        self,
-        binding: ProjectBinding,
-        registry_revision: int,
-        bucket: str,
-        filename: str,
-        event_id: str,
-        digest: str,
-        service_key: ServiceKey,
-    ) -> None:
-        try:
-            request = self._services.executor.prepare_maintenance_flush_event(
-                binding,
-                registry_revision,
-                bucket=bucket,
-                filename=filename,
-                event_id=event_id,
-                sha256=digest,
-            )
-        except (OSError, RuntimeError, ValueError):
-            self._services.record_service_failure(service_key)
-            return
-        self._services.start_request(request, service_key)
 
     def _next_local_event(self, project_id: str) -> tuple[str, str, str, str] | None:
         root = local_paths(self._services.runtime.project_paths(project_id)["root"])["events"]
