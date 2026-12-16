@@ -391,3 +391,284 @@ lifecycle.run_machine_agent_loop(sys.argv[1], loop_interval=0.05, available_gpus
     finally:
         successor.terminate()
         successor.wait(timeout=15)
+
+
+def _exercise_scheduler_wait(root: Path, mode: str) -> None:
+    import threading
+
+    from qqtools.plugins.qexp.agent import lifecycle
+    from qqtools.plugins.qexp.agent.control_plane import _MachineControlPlane
+
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    original_wait = lifecycle._SchedulerWake.wait
+    turns = 0
+
+    def inject():
+        # Verify the main thread is actually asleep in socket timeout polling.
+        task = Path(f"/proc/self/task/{os.getpid()}")
+        _wait_for(
+            lambda: (
+                "poll" in (task / "wchan").read_text()
+                or (task / "syscall").read_text().split()[0] in {"7", "73", "271"}
+            ),
+            timeout=2,
+            description="blocked scheduler",
+        )
+        print("blocked", mode, flush=True)
+        if mode == "registry":
+            plane._registry_revision = object()
+            plane._supervised_bindings()
+        else:
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)
+
+    def wait(wake, seconds):
+        nonlocal turns
+        turns += 1
+        if turns == 2:
+            assert mode == "registry"
+            signal.raise_signal(signal.SIGTERM)
+            return
+        if mode == "entry":
+            print("inject entry", flush=True)
+            signal.raise_signal(signal.SIGTERM)
+        else:
+            threading.Thread(target=inject, daemon=True).start()
+        original_wait(wake, 0.2 if mode == "failed_send" else 60)
+        assert wake.reader.gettimeout() == (0.2 if mode == "failed_send" else 60)
+
+    def start(control):
+        nonlocal plane
+        plane = control
+        if mode == "failed_send":
+
+            def fail_send(data):
+                print("failed send", flush=True)
+                raise OSError("injected")
+
+            from unittest.mock import Mock
+
+            writer = plane._scheduler_wakeup.writer
+            plane._scheduler_wakeup.writer = Mock(wraps=writer, send=fail_send)
+
+    plane = None
+    _MachineControlPlane.start = start
+    lifecycle._SchedulerWake.wait = wait
+    lifecycle.run_machine_agent_loop(root, loop_interval=60, available_gpus=[])
+    assert turns == (2 if mode == "registry" else 1)
+    assert all(signal.getsignal(s) == handler for s, handler in handlers.items())
+
+
+@pytest.mark.parametrize("mode", ["entry", "signal", "registry", "failed_send"])
+def test_scheduler_wakes_before_long_timeout(tmp_path, checkout_subprocess_env, mode):
+    import inspect
+
+    runtime = MachineRuntime(tmp_path / "runtime")
+    initialize_machine(runtime, "gpu-1")
+    source = "import os, signal, time, sys\nfrom pathlib import Path\n"
+    source += inspect.getsource(_wait_for) + inspect.getsource(_exercise_scheduler_wait)
+    source += "\n_exercise_scheduler_wait(Path(sys.argv[1]), sys.argv[2])"
+    child = subprocess.run(
+        [sys.executable, "-c", source, str(runtime.root), mode],
+        env=_child_environment(checkout_subprocess_env),
+        timeout=5,
+        capture_output=True,
+        text=True,
+    )
+    assert child.returncode == 0, child.stderr
+    assert ("inject entry" if mode == "entry" else f"blocked {mode}") in child.stdout
+    if mode == "failed_send":
+        assert "failed send" in child.stdout
+    record = _latest_record(runtime)
+    summary = summarize_diagnostic_record(record)
+    assert summary["reason"] == "stopped_by_signal"
+    assert summary["handled_signal"] == signal.SIGTERM
+    assert summary["cleanup_outcome"] == "succeeded"
+    assert "stopped_by_signal (signal=15)" in Path(record["log_path"]).read_text()
+
+
+@pytest.mark.parametrize("endpoint", ["reader", "writer"])
+@pytest.mark.parametrize("primary", [True, False])
+def test_wake_close_failure_is_independent(tmp_path, monkeypatch, endpoint, primary):
+    from unittest.mock import Mock
+
+    from qqtools.plugins.qexp.agent import lifecycle
+    from qqtools.plugins.qexp.agent.control_plane import _MachineControlPlane
+
+    runtime = MachineRuntime(tmp_path / "runtime")
+    initialize_machine(runtime, "gpu-1")
+    closed = []
+
+    def start(plane):
+        wake = plane._scheduler_wakeup
+
+        def wrap(name):
+            sock = getattr(wake, name)
+
+            def close():
+                closed.append(name)
+                sock.close()
+                if endpoint == name:
+                    raise OSError(name)
+
+            return Mock(wraps=sock, close=close)
+
+        wake.reader = wrap("reader")
+        wake.writer = wrap("writer")
+        wake.writer.send.side_effect = OSError("failed wake")
+        signal.getsignal(signal.SIGTERM)(int(signal.SIGTERM), None)
+        if primary:
+            raise ValueError("primary")
+
+    monkeypatch.setattr(_MachineControlPlane, "start", start)
+    step = f"scheduler_wake_{endpoint}_close"
+    with pytest.raises(
+        ValueError if primary else lifecycle.MachineAgentStopError, match="primary" if primary else step
+    ):
+        lifecycle.run_machine_agent_loop(runtime, available_gpus=[])
+    assert closed == ["writer", "reader"]
+    record = _latest_record(runtime)
+    agent = record["writers"]["agent"]
+    assert agent["handled_signal"] == signal.SIGTERM
+    assert agent["stop_reason"] == ("unhandled_exception" if primary else "stopped_by_signal")
+    assert agent["cleanup_steps"][step]["outcome"] == "failed"
+    assert summarize_diagnostic_record(record)["cleanup_outcome"] == "failed"
+
+
+@pytest.mark.parametrize("failure", ["socket", "install", "restore"])
+def test_scheduler_startup_and_handler_unwind(tmp_path, monkeypatch, failure):
+    from qqtools.plugins.qexp.agent import lifecycle
+    from qqtools.plugins.qexp.agent.control_plane import _MachineControlPlane
+
+    runtime = MachineRuntime(tmp_path / "runtime")
+    initialize_machine(runtime, "gpu-1")
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    restores = []
+    install = signal.signal
+
+    def change(signum, handler):
+        if handler == handlers[signum]:
+            restores.append(signum)
+            if failure == "restore" and signum == signal.SIGINT:
+                raise OSError("restore")
+        elif failure == "install" and signum == signal.SIGHUP:
+            raise OSError("install")
+        return install(signum, handler)
+
+    def fail_pair():
+        raise OSError("socket")
+
+    if failure == "socket":
+        monkeypatch.setattr(lifecycle, "_SchedulerWake", fail_pair)
+    monkeypatch.setattr(signal, "signal", change)
+    monkeypatch.setattr(_MachineControlPlane, "start", lambda plane: signal.getsignal(signal.SIGTERM)(15, None))
+    try:
+        for _ in range(2):
+            before = len(os.listdir("/proc/self/fd"))
+            restores.clear()
+            with pytest.raises(lifecycle.MachineAgentStopError if failure == "restore" else OSError, match=failure):
+                lifecycle.run_machine_agent_loop(runtime.root, available_gpus=[])
+            assert restores == {"socket": [], "install": [2, 15], "restore": [1, 2, 15]}[failure]
+            assert len(os.listdir("/proc/self/fd")) <= before
+            if failure == "restore":
+                install(signal.SIGINT, handlers[signal.SIGINT])
+    finally:
+        for signum, handler in handlers.items():
+            install(signum, handler)
+
+
+@pytest.mark.parametrize(
+    ("timing", "nested", "winner"),
+    [
+        ("before", signal.SIGHUP, signal.SIGHUP),
+        ("after", signal.SIGHUP, signal.SIGTERM),
+        ("after", signal.SIGTERM, signal.SIGTERM),
+    ],
+)
+def test_nested_stop_claim_wakes_only_once(tmp_path, monkeypatch, timing, nested, winner):
+    from qqtools.plugins.qexp.agent import lifecycle
+    from qqtools.plugins.qexp.agent.control_plane import _MachineControlPlane
+
+    runtime = MachineRuntime(tmp_path / "runtime")
+    initialize_machine(runtime, "gpu-1")
+    actions = []
+    send = lifecycle._SchedulerWake.set
+
+    def wake(self):
+        actions.append("send")
+        send(self)
+
+    def start(plane):
+        handler = signal.getsignal(signal.SIGTERM)
+
+        def interrupt(frame, event, arg):
+            if frame.f_code is handler.__code__ and event == "line":
+                if timing == "before" or frame.f_locals["decision"]:
+                    sys.settrace(None)
+                    actions.append("interrupt")
+                    signal.raise_signal(nested)
+            return interrupt
+
+        previous = sys.gettrace()
+        try:
+            sys.settrace(interrupt)
+            signal.raise_signal(signal.SIGTERM)
+        finally:
+            sys.settrace(previous)
+
+    def stop(plane):
+        actions.append("cleanup")
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(lifecycle._SchedulerWake, "set", wake)
+    monkeypatch.setattr(_MachineControlPlane, "start", start)
+    monkeypatch.setattr(_MachineControlPlane, "stop", stop)
+    lifecycle.run_machine_agent_loop(runtime, available_gpus=[])
+    assert actions == ["interrupt", "send", "cleanup"]
+    record = _latest_record(runtime)
+    summary = summarize_diagnostic_record(record)
+    assert summary["reason"] == "stopped_by_signal"
+    assert summary["handled_signal"] == winner
+    assert summary["cleanup_outcome"] == "succeeded"
+    assert f"stopped_by_signal (signal={int(winner)})" in Path(record["log_path"]).read_text()
+
+
+@pytest.mark.parametrize("signal_during_confirm", [True, False])
+def test_idle_shutdown_guard_survives_signal_until_stopped_status(tmp_path, monkeypatch, signal_during_confirm):
+    from contextlib import contextmanager
+
+    from qqtools.plugins.qexp.agent import lifecycle
+    from qqtools.plugins.qexp.agent.control_plane import _MachineControlPlane
+
+    runtime = MachineRuntime(tmp_path / "runtime")
+    initialize_machine(runtime, "gpu-1")
+    releases = []
+
+    @contextmanager
+    def retain_guard():
+        with runtime.agent_lifecycle_guard(blocking=False) as acquired:
+            assert acquired
+            if signal_during_confirm:
+                signal.raise_signal(signal.SIGTERM)
+            yield
+            releases.append(read_json(runtime.paths["agent"] / "status.json")["machine_agent"]["state"])
+
+    def confirm(*args, **kwargs):
+        guard = retain_guard()
+        guard.__enter__()
+        return guard
+
+    def stop(plane):
+        with runtime.agent_lifecycle_guard(blocking=False) as acquired:
+            assert not acquired
+        signal.raise_signal(signal.SIGHUP)
+
+    monkeypatch.setattr(lifecycle.idle_exit, "can_exit_when_idle", lambda *args, **kwargs: True)
+    monkeypatch.setattr(lifecycle.idle_exit, "confirm_idle_shutdown", confirm)
+    monkeypatch.setattr(_MachineControlPlane, "start", lambda plane: None)
+    monkeypatch.setattr(_MachineControlPlane, "stop", stop)
+    lifecycle.run_machine_agent_loop(runtime, loop_interval=0.01, available_gpus=[])
+    assert releases == ["stopped"]
+    summary = summarize_diagnostic_record(_latest_record(runtime))
+    assert summary["reason"] == ("stopped_by_signal" if signal_during_confirm else "idle")
+    assert summary["handled_signal"] == (signal.SIGTERM if signal_during_confirm else None)
+    assert summary["cleanup_outcome"] == "succeeded"

@@ -9,7 +9,7 @@ import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Protocol
 
 from ..gpu_policy import (
     GpuDiscovery,
@@ -69,6 +69,10 @@ def _measure_authority_phase(sample: dict[str, Any], phase: str) -> Iterator[Non
         sample["phase_seconds"][phase] = max(0.0, time.monotonic() - started)
 
 
+class _SchedulerWake(Protocol):
+    def set(self) -> None: ...
+
+
 class _MachineControlPlane:
     """Run deadline-sensitive heartbeats and authority renewal outside dispatch scans."""
 
@@ -80,7 +84,7 @@ class _MachineControlPlane:
         loop_interval: float,
         started_at: str,
         available_gpus: list[int] | None,
-        scheduler_wakeup: threading.Event | None = None,
+        scheduler_wakeup: _SchedulerWake | None = None,
         private_log: Callable[[str], None] | None = None,
         publish_instance_evidence: Callable[[Mapping[str, object]], bool] | None = None,
     ) -> None:

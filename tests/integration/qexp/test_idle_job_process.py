@@ -247,3 +247,66 @@ raise SystemExit(module.main(sys.argv[1:]))
         _wait(lambda: idle_job_processes_exited(directory), "log failure stranded owned processes")
     finally:
         _cleanup(directory, process)
+
+
+def test_nested_supervisor_signals_preserve_durable_stop(tmp_path, checkout_subprocess_env):
+    source = """
+import signal, sys
+from pathlib import Path
+from qqtools.plugins.qexp.agent import idle_job_supervisor as supervisor
+
+root = Path(sys.argv[1])
+supervisor._supervisor_stop_requested = False
+for signum in (signal.SIGTERM, signal.SIGINT):
+    signal.signal(signum, supervisor._supervisor_stop_handler)
+
+def interrupt(frame, event, arg):
+    if frame.f_code is supervisor._supervisor_stop_handler.__code__ and event == "line":
+        sys.settrace(None)
+        print("nested INT", flush=True)
+        signal.raise_signal(signal.SIGINT)
+        assert supervisor._supervisor_stop_reason(root, {}, "") == "supervisor_signal"
+    return interrupt
+
+sys.settrace(interrupt)
+signal.raise_signal(signal.SIGTERM)
+supervisor.read_stop_reason = lambda directory: "preempted"
+assert supervisor._supervisor_stop_reason(root, {}, "") == "preempted"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", source, str(tmp_path)],
+        env=checkout_subprocess_env,
+        timeout=5,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "nested INT" in result.stdout
+
+
+@pytest.mark.parametrize("failure", ["install", "lock", "close"])
+def test_supervisor_deactivates_even_on_setup_or_teardown_failure(tmp_path, monkeypatch, failure):
+    from qqtools.plugins.qexp.agent import idle_job_supervisor as supervisor
+
+    def install(signum, handler):
+        assert supervisor._supervisor_stop_requested is False
+        if failure == "install" and signum == supervisor.signal.SIGINT:
+            raise OSError("install")
+
+    class Lock:
+        def __init__(self, path):
+            if failure == "lock":
+                raise OSError("lock")
+
+        def close(self):
+            raise OSError("close")
+
+    monkeypatch.setattr(supervisor, "read_intent", lambda path: {"boot_id": current_boot_id()})
+    monkeypatch.setattr(supervisor, "validate_intent_permit", lambda *_: None)
+    monkeypatch.setattr(supervisor.signal, "signal", install)
+    monkeypatch.setattr(supervisor, "_InstanceLock", Lock)
+    monkeypatch.setattr(supervisor, "_acquire_instance_lock", lambda *_: False)
+    with pytest.raises(OSError, match=failure):
+        supervisor.run_supervisor(tmp_path)
+    supervisor._supervisor_stop_handler(15, None)
+    assert supervisor._supervisor_stop_requested is None

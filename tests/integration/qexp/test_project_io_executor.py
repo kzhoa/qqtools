@@ -3881,3 +3881,119 @@ def test_worker_publishes_scan_telemetry_only_to_capable_executor(tmp_path, monk
         "witness",
     }
     assert executor.load_result(request.request_id).scan_yield == (sample if supports_yields else None)
+
+
+@pytest.mark.parametrize("cut", ["epoch", "archive", "processes", "results", "requests"])
+def test_stale_resolution_restarts_after_each_durable_step(tmp_path, monkeypatch, cut):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    request = executor.prepare_validate_binding(binding, revision)
+    key = request.request_id
+    result = ProjectIOResult(
+        request=request,
+        status="retryable_error",
+        reason_code="project_io_binding_validation_failed",
+        completed_at=utc_now(),
+        evidence={"exception_type": "SyntheticFailure"},
+    )
+    lanes = ("processes", "results", "requests")
+    paths = {executor._record_path(lane, key): lane for lane in lanes}
+    atomic_replace(executor._record_path("results", key), result.to_dict())
+    events = []
+    unlink = project_io_executor_module._durable_unlink
+
+    def checkpoint(step):
+        events.append(step)
+        if step == cut:
+            raise OSError(f"interrupted after {step}")
+
+    def write(path, value):
+        outcome = atomic_replace(path, value)
+        if path == executor.paths["project_io_epoch"]:
+            checkpoint("epoch")
+        elif path.parent == executor.paths["project_io_resolved"]:
+            checkpoint("archive")
+        return outcome
+
+    def remove(path):
+        unlink(path)
+        checkpoint(paths[path])
+
+    with monkeypatch.context() as context:
+        context.setattr(project_io_executor_module, "atomic_replace", write)
+        context.setattr(project_io_executor_module, "_durable_unlink", remove)
+        with pytest.raises(OSError, match=f"interrupted after {cut}"):
+            executor.resolve_stale_request(key, request)
+    order = ["epoch", "archive", *lanes]
+    assert events == order[: order.index(cut) + 1]
+    assert executor._find_resolution(key, request) == (None if cut == "epoch" else ("stale", result))
+    restarted = ProjectIOExecutor(runtime)
+    restarted.begin_epoch()
+    assert restarted.resolve_stale_request(key, request)
+    assert restarted._find_resolution(key, request) == ("stale", result)
+    assert not any(path.exists() for path in paths)
+
+
+def test_service_reset_requires_child_exit_and_invalidates_before_unlink(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.submission_control_continuation import submission_control_continuation
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    request = executor.prepare_submission_control_service(
+        binding, revision, continuation=submission_control_continuation()
+    )
+    key = request.request_id
+    process = ProjectIOProcess(request, 2_000_000_000, 1, request.prepared_at, "running")
+    atomic_replace(executor._record_path("processes", key), process.to_dict())
+    executor.poll()
+    unknown = executor.load_result(key)
+    assert unknown.status == "outcome_unknown"
+    assert not executor._record_path("processes", key).exists()
+
+    def reset():
+        return executor.reset_ambiguous_service_for_retry(key, request, expected_kind=request.operation_kind)
+
+    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+    try:
+        executor._children[key] = child
+        assert not reset()
+        assert not executor.resolve_stale_request(key, request)
+        assert executor._children[key] is child
+        assert executor.load_result(key) == unknown
+    finally:
+        child.stdin.close()
+        try:
+            child.wait(timeout=5)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+
+    unlink = project_io_executor_module._durable_unlink
+    controller = ProjectIOController(runtime, executor)
+
+    def interrupt(path):
+        assert not controller.turn_tracker.active
+        assert path == executor._record_path("results", key)
+        unlink(path)
+        raise OSError("after result unlink")
+
+    with controller.admission_turn():
+        controller.turn_tracker.poll()
+        assert controller.turn_tracker.active
+        with monkeypatch.context() as context:
+            context.setattr(project_io_executor_module, "_durable_unlink", interrupt)
+            with pytest.raises(OSError, match="after result unlink"):
+                reset()
+        assert key not in executor._children
+        assert executor.load_result(key) is None
+        assert reset()
+        assert controller.turn_tracker.poll()[1] == (request,)
+    executor.begin_epoch()
+    assert not reset()

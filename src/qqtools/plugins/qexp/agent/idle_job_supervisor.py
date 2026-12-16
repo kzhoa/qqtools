@@ -10,7 +10,6 @@ import signal
 import socket
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -162,19 +161,20 @@ class _SupervisorOutput:
             pass
 
 
-_supervisor_stop_event: threading.Event | None = None
+_supervisor_stop_requested: bool | None = None
 
 
 def _supervisor_stop_handler(_signum: int, _frame: Any) -> None:
-    if _supervisor_stop_event is not None:
-        _supervisor_stop_event.set()
+    global _supervisor_stop_requested
+    if _supervisor_stop_requested is not None:
+        _supervisor_stop_requested = True
 
 
 def _supervisor_stop_reason(instance_dir: Path, intent: dict[str, Any], boot_id: str) -> str | None:
     reason = read_stop_reason(instance_dir)
     if reason is not None:
         return reason
-    if _supervisor_stop_event is not None and _supervisor_stop_event.is_set():
+    if _supervisor_stop_requested:
         return "supervisor_signal"
     if not identity_matches(intent["parent_pid"], intent["parent_start_ticks"], boot_id):
         return "parent_exit"
@@ -287,7 +287,7 @@ def _await_launch_permit(
 
 
 def run_supervisor(instance_dir: Path, permit_socket: socket.socket | None = None) -> int:
-    global _supervisor_stop_event
+    global _supervisor_stop_requested
     require_linux()
     intent = read_intent(instance_dir)
     validate_intent_permit(intent, permit_socket)
@@ -296,177 +296,176 @@ def run_supervisor(instance_dir: Path, permit_socket: socket.socket | None = Non
         raise RuntimeError("idle job intent belongs to another boot")
     if not pidfd_available():
         raise RuntimeError("idle job supervision requires pidfd_open and pidfd_send_signal")
-    stop_event = threading.Event()
-    _supervisor_stop_event = stop_event
-    signal.signal(signal.SIGTERM, _supervisor_stop_handler)
-    signal.signal(signal.SIGINT, _supervisor_stop_handler)
-    lock = _InstanceLock(instance_dir / "instance.lock")
-    guardian: subprocess.Popen[bytes] | None = None
-    output: _SupervisorOutput | None = None
-    process_record: dict[str, Any] | None = None
-    guardian_identity: ProcessIdentityRead | None = None
-    stop_reason: str | None = None
     try:
-        if not _acquire_instance_lock(lock, intent, boot_id):
-            return 2
-        if (instance_dir / "exit.json").exists():
-            return 2
-        if not identity_matches(intent["parent_pid"], intent["parent_start_ticks"], boot_id):
-            return 2
-        set_parent_death_signal(signal.SIGTERM)
-        if not identity_matches(intent["parent_pid"], intent["parent_start_ticks"], boot_id):
-            return 2
-        supervisor_identity = read_process_identity(os.getpid())
-        if supervisor_identity.state != "present" or supervisor_identity.start_time_ticks is None:
-            raise RuntimeError("could not determine idle job supervisor identity")
-        supervisor_record = {
-            "version": IDLE_JOB_PROTOCOL_VERSION,
-            "runtime_id": intent["runtime_id"],
-            "instance_id": intent["instance_id"],
-            "boot_id": boot_id,
-            "pid": os.getpid(),
-            "start_time_ticks": supervisor_identity.start_time_ticks,
-        }
-        validate_supervisor_record(supervisor_record)
-        atomic_replace(instance_dir / "supervisor.json", {"idle_job_supervisor": supervisor_record})
-        if (instance_dir / "exit.json").exists() or _supervisor_stop_reason(instance_dir, intent, boot_id) is not None:
-            return 2
-        guardian = subprocess.Popen(
-            [sys.executable, "-m", IDLE_JOB_HELPER_MODULE, "--guardian", "--instance-dir", str(instance_dir)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        if guardian.stdout is None:
-            raise RuntimeError("idle job guardian did not expose stdout")
-        log = _BoundedCommandLog(instance_dir)
-        output = _SupervisorOutput(guardian.stdout, log)
-        registration_deadline = time.monotonic() + IDLE_JOB_REGISTRATION_TIMEOUT_SECONDS
-        while time.monotonic() < registration_deadline and guardian.poll() is None:
-            output.drain(IDLE_JOB_POLL_SECONDS)
-            try:
-                candidate = read_process_record(instance_dir)
-            except (OSError, ValueError, TypeError, KeyError):
-                candidate = None
-                if (instance_dir / "process.json").exists():
+        _supervisor_stop_requested = False
+        signal.signal(signal.SIGTERM, _supervisor_stop_handler)
+        signal.signal(signal.SIGINT, _supervisor_stop_handler)
+        lock = _InstanceLock(instance_dir / "instance.lock")
+        guardian: subprocess.Popen[bytes] | None = None
+        output: _SupervisorOutput | None = None
+        process_record: dict[str, Any] | None = None
+        try:
+            if not _acquire_instance_lock(lock, intent, boot_id):
+                return 2
+            exit_path = instance_dir / "exit.json"
+            if exit_path.exists():
+                return 2
+            if not identity_matches(intent["parent_pid"], intent["parent_start_ticks"], boot_id):
+                return 2
+            set_parent_death_signal(signal.SIGTERM)
+            if not identity_matches(intent["parent_pid"], intent["parent_start_ticks"], boot_id):
+                return 2
+            supervisor_identity = read_process_identity(os.getpid())
+            if supervisor_identity.state != "present" or supervisor_identity.start_time_ticks is None:
+                raise RuntimeError("could not determine idle job supervisor identity")
+            registration = {
+                "version": IDLE_JOB_PROTOCOL_VERSION,
+                "runtime_id": intent["runtime_id"],
+                "instance_id": intent["instance_id"],
+                "boot_id": boot_id,
+                "pid": os.getpid(),
+                "start_time_ticks": supervisor_identity.start_time_ticks,
+            }
+            validate_supervisor_record(registration)
+            atomic_replace(instance_dir / "supervisor.json", {"idle_job_supervisor": registration})
+            if exit_path.exists() or _supervisor_stop_reason(instance_dir, intent, boot_id) is not None:
+                return 2
+            guardian = subprocess.Popen(
+                [sys.executable, "-m", IDLE_JOB_HELPER_MODULE, "--guardian", "--instance-dir", str(instance_dir)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            if guardian.stdout is None:
+                raise RuntimeError("idle job guardian did not expose stdout")
+            log = _BoundedCommandLog(instance_dir)
+            output = _SupervisorOutput(guardian.stdout, log)
+            registration_deadline = time.monotonic() + IDLE_JOB_REGISTRATION_TIMEOUT_SECONDS
+            while time.monotonic() < registration_deadline and guardian.poll() is None:
+                output.drain(IDLE_JOB_POLL_SECONDS)
+                try:
+                    record = read_process_record(instance_dir)
+                except (OSError, ValueError, TypeError, KeyError):
+                    record = None
+                    if (instance_dir / "process.json").exists():
+                        break
+                if record is not None:
+                    if record["pid"] == guardian.pid and _validate_registration(record, intent, registration):
+                        process_record = record
                     break
-            if candidate is not None:
-                if candidate["pid"] == guardian.pid and _validate_registration(candidate, intent, supervisor_record):
-                    process_record = candidate
-                break
-            if _supervisor_stop_reason(instance_dir, intent, boot_id) is not None:
-                break
-        guardian_identity = read_process_identity(guardian.pid)
-        if process_record is not None and (
-            guardian_identity.state != "present"
-            or guardian_identity.start_time_ticks != process_record["start_time_ticks"]
-        ):
-            process_record = None
-        if process_record is not None:
-            stop_reason = _supervisor_stop_reason(instance_dir, intent, boot_id)
-            if stop_reason is None:
-                if permit_socket is None:
-                    stop_reason = _send_guardian_go(guardian)
-                else:
-                    stop_reason = _await_launch_permit(instance_dir, intent, boot_id, guardian, permit_socket)
-            if guardian.stdin is not None:
+                if _supervisor_stop_reason(instance_dir, intent, boot_id) is not None:
+                    break
+            guardian_id = read_process_identity(guardian.pid)
+            if process_record is not None and (
+                guardian_id.state != "present" or guardian_id.start_time_ticks != process_record["start_time_ticks"]
+            ):
+                process_record = None
+            if process_record is not None:
+                stop_reason = _supervisor_stop_reason(instance_dir, intent, boot_id)
+                if stop_reason is None:
+                    if permit_socket is None:
+                        stop_reason = _send_guardian_go(guardian)
+                    else:
+                        stop_reason = _await_launch_permit(instance_dir, intent, boot_id, guardian, permit_socket)
+                if guardian.stdin is not None:
+                    try:
+                        guardian.stdin.close()
+                    except OSError:
+                        pass
+                if stop_reason is not None:
+                    signal_exact_process(
+                        process_record["pid"],
+                        process_record["start_time_ticks"],
+                        process_record["boot_id"],
+                        signal.SIGTERM,
+                    )
+            else:
+                stop_reason = _supervisor_stop_reason(instance_dir, intent, boot_id) or "guardian_registration_failed"
+                if (
+                    guardian.poll() is None
+                    and guardian_id.state == "present"
+                    and guardian_id.start_time_ticks is not None
+                ):
+                    signal_exact_process(guardian.pid, guardian_id.start_time_ticks, boot_id, signal.SIGTERM)
+            stop_started = time.monotonic() if stop_reason is not None else None
+            escalation_sent = False
+            while guardian.poll() is None:
+                output.drain(IDLE_JOB_POLL_SECONDS)
+                if stop_reason is None:
+                    stop_reason = _supervisor_stop_reason(instance_dir, intent, boot_id)
+                    if stop_reason is not None:
+                        stop_started = time.monotonic()
+                        if process_record is not None:
+                            signal_exact_process(
+                                process_record["pid"],
+                                process_record["start_time_ticks"],
+                                process_record["boot_id"],
+                                signal.SIGTERM,
+                            )
+                elif stop_started is not None and not escalation_sent:
+                    if time.monotonic() - stop_started >= intent["stop_timeout_seconds"]:
+                        if process_record is not None:
+                            signal_exact_process(
+                                process_record["pid"],
+                                process_record["start_time_ticks"],
+                                process_record["boot_id"],
+                                signal.SIGUSR1,
+                            )
+                        elif guardian_id.state == "present" and guardian_id.start_time_ticks is not None:
+                            signal_exact_process(guardian.pid, guardian_id.start_time_ticks, boot_id, signal.SIGUSR1)
+                        escalation_sent = True
+                if guardian.poll() is None:
+                    continue
+            output.drain(0.0)
+            guardian_returncode = guardian.returncode
+            if process_record is None or guardian_returncode is None:
+                return 2
+            if process_record["boot_id"] != current_boot_id():
+                return 2
+            presence = read_process_presence(process_record["process_group_id"], is_group=True)
+            if presence.state != "absent":
+                return 2
+            exit_reason = stop_reason or "command_exit"
+            atomic_replace(
+                exit_path,
+                {
+                    "idle_job_exit": {
+                        "version": IDLE_JOB_PROTOCOL_VERSION,
+                        "runtime_id": intent["runtime_id"],
+                        "instance_id": intent["instance_id"],
+                        "boot_id": process_record["boot_id"],
+                        "returncode": guardian_returncode,
+                        "reason": exit_reason,
+                        "exited_at": helper_utc_now(),
+                    }
+                },
+            )
+            return 0
+        finally:
+            if guardian is not None and guardian.poll() is None:
+                # Log failures and unexpected exceptions must also stop the group.
+                # Popen still owns this unreaped child; verify its start identity
+                # and signal through a pidfd before bounded output teardown.
+                observed = read_process_identity(guardian.pid)
+                if observed.state == "present" and observed.start_time_ticks is not None:
+                    signal_exact_process(guardian.pid, observed.start_time_ticks, boot_id, signal.SIGUSR1)
+                try:
+                    guardian.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            if output is not None:
+                try:
+                    output.close()
+                finally:
+                    output.log.close()
+            elif guardian is not None and guardian.stdout is not None:
+                guardian.stdout.close()
+            if guardian is not None and guardian.stdin is not None:
                 try:
                     guardian.stdin.close()
                 except OSError:
                     pass
-            if stop_reason is not None:
-                signal_exact_process(
-                    process_record["pid"],
-                    process_record["start_time_ticks"],
-                    process_record["boot_id"],
-                    signal.SIGTERM,
-                )
-        else:
-            stop_reason = _supervisor_stop_reason(instance_dir, intent, boot_id) or "guardian_registration_failed"
-            if (
-                guardian.poll() is None
-                and guardian_identity.state == "present"
-                and guardian_identity.start_time_ticks is not None
-            ):
-                signal_exact_process(guardian.pid, guardian_identity.start_time_ticks, boot_id, signal.SIGTERM)
-        stop_started = time.monotonic() if stop_reason is not None else None
-        escalation_sent = False
-        while guardian.poll() is None:
-            output.drain(IDLE_JOB_POLL_SECONDS)
-            if stop_reason is None:
-                stop_reason = _supervisor_stop_reason(instance_dir, intent, boot_id)
-                if stop_reason is not None:
-                    stop_started = time.monotonic()
-                    if process_record is not None:
-                        signal_exact_process(
-                            process_record["pid"],
-                            process_record["start_time_ticks"],
-                            process_record["boot_id"],
-                            signal.SIGTERM,
-                        )
-            elif stop_started is not None and not escalation_sent:
-                if time.monotonic() - stop_started >= intent["stop_timeout_seconds"]:
-                    if process_record is not None:
-                        signal_exact_process(
-                            process_record["pid"],
-                            process_record["start_time_ticks"],
-                            process_record["boot_id"],
-                            signal.SIGUSR1,
-                        )
-                    elif guardian_identity.state == "present" and guardian_identity.start_time_ticks is not None:
-                        signal_exact_process(guardian.pid, guardian_identity.start_time_ticks, boot_id, signal.SIGUSR1)
-                    escalation_sent = True
-            if guardian.poll() is None:
-                continue
-        output.drain(0.0)
-        guardian_returncode = guardian.returncode
-        if process_record is None or guardian_returncode is None:
-            return 2
-        if process_record["boot_id"] != current_boot_id():
-            return 2
-        presence = read_process_presence(process_record["process_group_id"], is_group=True)
-        if presence.state != "absent":
-            return 2
-        exit_reason = stop_reason or "command_exit"
-        atomic_replace(
-            instance_dir / "exit.json",
-            {
-                "idle_job_exit": {
-                    "version": IDLE_JOB_PROTOCOL_VERSION,
-                    "runtime_id": intent["runtime_id"],
-                    "instance_id": intent["instance_id"],
-                    "boot_id": process_record["boot_id"],
-                    "returncode": guardian_returncode,
-                    "reason": exit_reason,
-                    "exited_at": helper_utc_now(),
-                }
-            },
-        )
-        return 0
+            lock.close()
     finally:
-        if guardian is not None and guardian.poll() is None:
-            # Log failures and unexpected exceptions must also stop the group.
-            # Popen still owns this unreaped child; verify its start identity
-            # and signal through a pidfd before bounded output teardown.
-            observed = read_process_identity(guardian.pid)
-            if observed.state == "present" and observed.start_time_ticks is not None:
-                signal_exact_process(guardian.pid, observed.start_time_ticks, boot_id, signal.SIGUSR1)
-            try:
-                guardian.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                pass
-        if output is not None:
-            try:
-                output.close()
-            finally:
-                output.log.close()
-        elif guardian is not None and guardian.stdout is not None:
-            guardian.stdout.close()
-        if guardian is not None and guardian.stdin is not None:
-            try:
-                guardian.stdin.close()
-            except OSError:
-                pass
-        lock.close()
-        _supervisor_stop_event = None
+        _supervisor_stop_requested = None

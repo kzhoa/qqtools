@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import signal
+import socket
 import sys
 import threading
 import time
@@ -470,6 +471,28 @@ def get_machine_agent_status(
     return result
 
 
+class _SchedulerWake:
+    """Coalesce registry and signal hints without acquiring a lock in a handler."""
+
+    def __init__(self) -> None:
+        self.reader, self.writer = socket.socketpair()
+
+    def set(self) -> None:
+        try:
+            self.writer.send(b"\0")
+        except OSError:
+            # A full buffer already carries a hint. Other failures leave the finite timer.
+            pass
+
+    def wait(self, seconds: float) -> None:
+        self.reader.settimeout(max(0.0, seconds))
+        try:
+            if not self.reader.recv(65536):
+                raise RuntimeError("scheduler wake socket closed")
+        except (BlockingIOError, TimeoutError):
+            pass
+
+
 def run_machine_agent_loop(
     runtime: MachineRuntime | str | Path | None = None,
     *,
@@ -548,12 +571,11 @@ def run_machine_agent_loop(
     control_plane: _MachineControlPlane | None = None
     project_io_executor: ProjectIOExecutor | None = None
     idle_job_supervisor: IdleJobSupervisor | None = None
-    scheduler_wakeup = threading.Event()
+    scheduler_wakeup: _SchedulerWake | None = None
     diagnostic_recovery_stop = threading.Event()
     diagnostic_recovery_thread: threading.Thread | None = None
-    stop = False
-    stop_reason: str | None = None
-    handled_signal: int | None = None
+    # Empty until the first signal, guarded idle exit or exception closes the slot.
+    decision: dict[str, tuple[int] | None] = {}
     has_consumed_binding = False
     policy_revision_requested = agent_config.revision
     policy_revision_acknowledged: int | None = None
@@ -647,12 +669,9 @@ def run_machine_agent_loop(
                 pass
 
     def request_stop(signum: int, _frame: object) -> None:
-        nonlocal stop, stop_reason, handled_signal
-        stop = True
-        if stop_reason is None:
-            stop_reason = "stopped_by_signal"
-            handled_signal = signum
-        scheduler_wakeup.set()
+        # A nested handler can run even before this handler reaches its first line.
+        if decision.setdefault("stop", candidate := (signum,)) is candidate:
+            scheduler_wakeup.set()
 
     @contextmanager
     def retain_idle_shutdown_guard():
@@ -675,9 +694,7 @@ def run_machine_agent_loop(
         start_ticks = _pid_start_time_ticks(os.getpid())
         if start_ticks is None:
             raise RuntimeError("could not determine machine agent process identity.")
-        previous_term = None
-        previous_int = None
-        previous_hup = None
+        previous_handlers = {signal.SIGTERM: None, signal.SIGINT: None, signal.SIGHUP: None}
         is_pid_published = False
         is_status_published = False
         primary_exception: BaseException | None = None
@@ -717,9 +734,10 @@ def run_machine_agent_loop(
             project_io_executor = ProjectIOExecutor(machine_runtime)
             project_io_executor.begin_epoch()
             machine_runtime.project_io_executor = project_io_executor
-            previous_term = signal.signal(signal.SIGTERM, request_stop)
-            previous_int = signal.signal(signal.SIGINT, request_stop)
-            previous_hup = signal.signal(signal.SIGHUP, request_stop)
+            scheduler_wakeup = _SchedulerWake()
+            scheduler_wakeup.writer.setblocking(False)
+            for signum in previous_handlers:
+                previous_handlers[signum] = signal.signal(signum, request_stop)
             pid_path.write_text(str(os.getpid()), encoding="utf-8")
             is_pid_published = True
             # A launcher can return as soon as active status is visible. Retain
@@ -809,10 +827,7 @@ def run_machine_agent_loop(
                 publish_instance_evidence=lambda evidence: publish_agent_evidence(**dict(evidence)),
             )
             control_plane.start()
-            while not stop:
-                scheduler_wakeup.clear()
-                if stop:
-                    break
+            while not decision:
                 try:
                     control_plane.monitor_health()
                 except Exception as exc:
@@ -980,7 +995,7 @@ def run_machine_agent_loop(
                     )
                     if idle_job_supervisor is not None:
                         idle_delivered = True
-                        can_deliver = cycle_completed and not stop
+                        can_deliver = cycle_completed and not decision
                         advance_machine_idle_job(
                             idle_job_supervisor,
                             training=machine_runtime.last_cycle_training if can_deliver else "unknown",
@@ -1093,10 +1108,8 @@ def run_machine_agent_loop(
                             started_at=started_at,
                         )
                         if idle_shutdown_guard is not None:
-                            stop = True
-                            if stop_reason is None:
-                                stop_reason = "idle"
-                            continue
+                            decision.setdefault("stop", None)
+                            break
                         idle_since = None
                 else:
                     idle_since = None
@@ -1126,10 +1139,9 @@ def run_machine_agent_loop(
                     wait_seconds = min(wait_seconds, 0.2)
                 scheduler_wakeup.wait(wait_seconds)
         except BaseException as exc:
+            decision.setdefault("stop", None)
             primary_exception = exc
             primary_traceback = exc.__traceback__
-            stop = True
-            stop_reason = "unhandled_exception"
             interrupt_idle_job()
             try:
                 exception_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
@@ -1138,8 +1150,15 @@ def run_machine_agent_loop(
             write_managed_log(exception_text)
         finally:
             diagnostic_recovery_stop.set()
-            frozen_stop_reason = stop_reason or "stopped"
-            stop_reason = frozen_stop_reason
+            claim = decision["stop"]
+            handled_signal = claim[0] if claim is not None else None
+            frozen_stop_reason = (
+                "unhandled_exception"
+                if primary_exception is not None
+                else "stopped_by_signal"
+                if handled_signal is not None
+                else "idle"
+            )
             primary_exception_evidence = safe_error_facts(primary_exception) if primary_exception is not None else None
 
             # Fence Project I/O authority before any cleanup that may itself
@@ -1303,19 +1322,16 @@ def run_machine_agent_loop(
 
             run_cleanup_step("idle_shutdown_guard_release", release_idle_shutdown_guard)
 
-            if previous_hup is None:
-                record_cleanup_step("restore_sighup_handler")
-            else:
-                run_cleanup_step("restore_sighup_handler", lambda: signal.signal(signal.SIGHUP, previous_hup))
+            for signum, previous in reversed(previous_handlers.items()):
+                step = f"restore_{signum.name.lower()}_handler"
+                if previous is None:
+                    record_cleanup_step(step)
+                else:
+                    run_cleanup_step(step, lambda: signal.signal(signum, previous))
 
-            if previous_int is None:
-                record_cleanup_step("restore_sigint_handler")
-            else:
-                run_cleanup_step("restore_sigint_handler", lambda: signal.signal(signal.SIGINT, previous_int))
-            if previous_term is None:
-                record_cleanup_step("restore_sigterm_handler")
-            else:
-                run_cleanup_step("restore_sigterm_handler", lambda: signal.signal(signal.SIGTERM, previous_term))
+            if scheduler_wakeup is not None:
+                run_cleanup_step("scheduler_wake_writer_close", scheduler_wakeup.writer.close)
+                run_cleanup_step("scheduler_wake_reader_close", scheduler_wakeup.reader.close)
 
             if log_service is None:
                 record_cleanup_step("log_service_final_check")

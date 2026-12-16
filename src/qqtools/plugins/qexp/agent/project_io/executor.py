@@ -2440,12 +2440,41 @@ class ProjectIOExecutor:
             release_executor_offer(self.runtime.root, identity, "claim_offer_not_prepared")
             return classify_executor_offer(self.runtime.root, identity) == "matching_released"
 
+    def _settle_request_process_locked(self, request_id: str) -> bool:
+        try:
+            process = self._load_process(request_id)
+        except FileNotFoundError:
+            process = None
+        if process is None:
+            child = self._children.get(request_id)
+            if child is not None:
+                if child.poll() is None:
+                    return False
+                self._children.pop(request_id, None)
+        elif not self._retire_process_if_settled(process):
+            return False
+        return True
+
+    def _reset_settled_result_locked(self, request_id: str, current_request: ProjectIORequest) -> bool:
+        if not self._settle_request_process_locked(request_id):
+            return False
+        try:
+            result = self._load_result(request_id)
+        except FileNotFoundError:
+            result = None
+        if result is not None:
+            if result.request != current_request or result.status != "outcome_unknown":
+                return False
+            self._notify_tracker_invalidated("ambiguous_result_reset")
+            _durable_unlink(self._record_path("results", request_id))
+        return True
+
     def reset_ambiguous_claim_for_retry(
         self,
         request_id: str,
         current_request: ProjectIORequest,
     ) -> bool:
-        """Make one exact current-epoch claim replayable after process absence."""
+        """Allow exact Claim replay across epochs after process settlement under an active executor."""
         if (
             not isinstance(current_request, ProjectIORequest)
             or current_request.request_id != request_id
@@ -2456,28 +2485,7 @@ class ProjectIOExecutor:
             epoch = self._load_epoch()
             if not epoch.active or self._load_request(request_id) != current_request:
                 return False
-            try:
-                process = self._load_process(request_id)
-            except FileNotFoundError:
-                process = None
-            if process is None:
-                child = self._children.get(request_id)
-                if child is not None:
-                    if child.poll() is None:
-                        return False
-                    self._children.pop(request_id, None)
-            elif not self._retire_process_if_settled(process):
-                return False
-            try:
-                result = self._load_result(request_id)
-            except FileNotFoundError:
-                result = None
-            if result is not None:
-                if result.request != current_request or result.status != "outcome_unknown":
-                    return False
-                self._notify_tracker_invalidated("ambiguous_result_reset")
-                _durable_unlink(self._record_path("results", request_id))
-            return True
+            return self._reset_settled_result_locked(request_id, current_request)
 
     def reset_ambiguous_service_for_retry(
         self, request_id: str, current_request: ProjectIORequest, *, expected_kind: str
@@ -2571,28 +2579,7 @@ class ProjectIOExecutor:
                 or self._load_request(request_id) != current_request
             ):
                 return False
-            try:
-                process = self._load_process(request_id)
-            except FileNotFoundError:
-                process = None
-            if process is None:
-                child = self._children.get(request_id)
-                if child is not None:
-                    if child.poll() is None:
-                        return False
-                    self._children.pop(request_id, None)
-            elif not self._retire_process_if_settled(process):
-                return False
-            try:
-                result = self._load_result(request_id)
-            except FileNotFoundError:
-                result = None
-            if result is not None:
-                if result.request != current_request or result.status != "outcome_unknown":
-                    return False
-                self._notify_tracker_invalidated("ambiguous_result_reset")
-                _durable_unlink(self._record_path("results", request_id))
-            return True
+            return self._reset_settled_result_locked(request_id, current_request)
 
     def resolve_stale_request(self, request_id: str, current_request: ProjectIORequest) -> bool:
         """Archive an exact stale request after the private process-absence checks."""
@@ -2608,17 +2595,7 @@ class ProjectIOExecutor:
                 return True
             if stored != current_request:
                 return False
-            try:
-                process = self._load_process(request_id)
-            except FileNotFoundError:
-                process = None
-            if process is None:
-                child = self._children.get(request_id)
-                if child is not None:
-                    if child.poll() is None:
-                        return False
-                    self._children.pop(request_id, None)
-            elif not self._retire_process_if_settled(process):
+            if not self._settle_request_process_locked(request_id):
                 return False
             try:
                 result = self._load_result(request_id)

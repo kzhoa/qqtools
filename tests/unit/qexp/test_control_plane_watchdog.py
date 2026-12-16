@@ -343,3 +343,29 @@ def test_project_snapshot_overdue_finding_resolves_when_binding_is_disabled(tmp_
     health.update_project_snapshot_publications({"total": 0, "omitted_count": 0, "items": []})
     plane._reconcile_scheduler_findings(health.snapshot(heartbeat_thread_alive=True))
     assert store.active_view(project_id=binding.project_id, reason="project_snapshot_overdue")["total"] == 0
+
+
+def test_scheduler_wake_coalesces_concurrent_hints_and_tolerates_late_set():
+    wake = lifecycle._SchedulerWake()
+    with wake.reader, wake.writer:
+        wake.writer.setblocking(False)
+        for budget in (-1, 0, 0.001):
+            wake.wait(budget)
+        producers = [threading.Thread(target=wake.set) for _ in range(2)]
+        for producer in producers:
+            producer.start()
+        for producer in producers:
+            producer.join(timeout=1)
+            assert not producer.is_alive()
+        assert wake.reader.recv(2) == b"\0\0"
+        with pytest.raises(BlockingIOError):
+            while True:
+                wake.writer.send(b"x" * 4096)
+        wake.set()
+        wake.wait(0)
+        wake.writer.close()
+        while wake.reader.recv(65536):
+            pass
+        with pytest.raises(RuntimeError, match="socket closed"):
+            wake.wait(0)
+    wake.set()
