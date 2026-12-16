@@ -9,7 +9,7 @@ from qqtools.plugins.qexp import observer, submit
 from qqtools.plugins.qexp.cli.errors import CliOperationalError
 from qqtools.plugins.qexp.cli.target_resolver import resolve_target
 from qqtools.plugins.qexp.commands import plumbing
-from qqtools.plugins.qexp.runtime import project_activation, submission
+from qqtools.plugins.qexp.runtime import maintenance_outbox, project_activation, submission
 from qqtools.plugins.qexp.runtime.locks import exclusive, task_writer_lock
 from qqtools.plugins.qexp.runtime.observation import event_log, projection
 from qqtools.plugins.qexp.runtime.observation.api import ObservationError, list_history_page
@@ -18,6 +18,7 @@ from qqtools.plugins.qexp.runtime.observation.maintenance import ObservationMain
 from qqtools.plugins.qexp.runtime.paths import submission_path
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import delete_task, load_task
+from qqtools.plugins.qexp.scheduling.project_io_transitions import is_task_claim_eligible
 from tests.helpers.qexp_discovery import isolated_group
 from tests.integration.qexp.test_task_observation import change, finish_build, seed
 
@@ -150,18 +151,63 @@ def stage(cfg, group):
     batch(cfg, group)
 
 
-@pytest.mark.parametrize("group", ["experiment", None])
-def test_rebuild_excludes_staging_and_replay_publishes_whole_batch(cfg, group):
-    crash(stage, cfg, group)
+def activation_reasons(cfg, before):
+    events = project_activation.read_project_activation_events(
+        cfg.shared_root, epoch=before["epoch"], after_sequence=before["sequence"], limit=256
+    )
+    return [event["project_activation_event"]["reason"] for event in events]
+
+
+def interrupt_cleanup(cfg, operation):
+    submission.advance_submission_cleanup_step(cfg, operation)
+    os._exit(77)
+
+
+def test_maintenance_can_abort_interrupted_staging_without_a_ready_wake(cfg):
+    before = project_activation.read_project_activation(cfg.shared_root)["project_activation"]
+    crash(stage, cfg, None)
     (source,) = (cfg.shared_root / "tasks").glob("*.json")
     task = load_task(cfg, source.stem)
+    operation = task.submission_operation_id
+    work = maintenance_outbox.read_work(cfg, kind="submission", target_id=operation, work_generation=operation)
+    assert work["state"] == "pending"
+    assert "task_ready" not in activation_reasons(cfg, before)
+    assert not is_task_claim_eligible(cfg, task)
+    # An already loaded Task writer can still supply just its zero-argument callback.
+    writes = []
+    projection.publish_task(cfg, task, lambda: writes.append(task.task_id))
+    assert writes == [task.task_id]
+
+    crash(interrupt_cleanup, cfg, operation)
+    assert read_json(submission_path(cfg.shared_root, operation))["submission"]["state"] == "aborted"
+    assert not is_task_claim_eligible(cfg, task)
+    assert_hidden(cfg, task)
+    for _ in range(12):
+        if submission.advance_submission_cleanup_step(cfg, operation)["state"] == "completed":
+            break
+    else:
+        pytest.fail("interrupted Submission cleanup did not finish")
+    assert not source.exists()
+    with pytest.raises(submission.SubmissionRejected, match="aborted"):
+        batch(cfg, None)
+    assert observer.list_tasks_page(cfg)["items"] == []
+
+
+@pytest.mark.parametrize("group", ["experiment", None])
+def test_rebuild_excludes_staging_and_replay_publishes_whole_batch(cfg, group):
+    before = project_activation.read_project_activation(cfg.shared_root)["project_activation"]
+    crash(stage, cfg, group)
+    assert "task_ready" not in activation_reasons(cfg, before)
+    (source,) = (cfg.shared_root / "tasks").glob("*.json")
+    task = load_task(cfg, source.stem)
+    assert not is_task_claim_eligible(cfg, task)
     if group is None:
         from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
 
-        before = source.read_bytes()
+        original = source.read_bytes()
         with pytest.raises(ValueError, match="not committed"):
             cancel_task(cfg, task.task_id)
-        assert source.read_bytes() == before
+        assert source.read_bytes() == original
     for state in ("active", "building", "rebuilt"):
         if state == "building":
             request_rebuild(cfg)
@@ -182,10 +228,24 @@ def test_rebuild_excludes_staging_and_replay_publishes_whole_batch(cfg, group):
         summary = observer.read_dashboard_summary(cfg)
         assert summary["counts_exact"] and summary["phase_counts"]["queued"] == 0
     batch(cfg, group)
+    reasons = activation_reasons(cfg, before)
+    assert "task_ready" not in reasons
+    assert reasons.count("submission_commit") == 1
+    assert is_task_claim_eligible(cfg, load_task(cfg, task.task_id))
     assert len(observer.list_tasks(cfg, fields=())) == 2
     assert resolve_target(cfg, cfg.runtime_root, task.name, mode="read") == task.task_id
     assert len(observer.list_tasks_page(cfg)["items"]) == 2
     assert observer.read_dashboard_summary(cfg)["phase_counts"]["queued"] == 2
+
+
+def test_committed_ready_transition_still_wakes_after_batch_staging(cfg):
+    batch(cfg, "experiment")
+    key = observer.list_tasks_page(cfg)["items"][0]["task_id"]
+    change(cfg, key, "failed")
+    before = project_activation.read_project_activation(cfg.shared_root)["project_activation"]
+    change(cfg, key, "queued")
+    assert activation_reasons(cfg, before) == ["observation_publication", "task_ready"]
+    assert is_task_claim_eligible(cfg, load_task(cfg, key))
 
 
 def test_fallback_fences_inventory_through_submission_checks(cfg, monkeypatch):

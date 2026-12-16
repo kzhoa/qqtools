@@ -109,6 +109,27 @@ def test_activation_transaction_hides_prepared_event_until_truth_handoff(tmp_pat
     assert _activation(cfg) == activation
 
 
+@pytest.mark.parametrize("field", ["reason", "identity"])
+def test_mutating_transaction_view_cannot_change_the_prepared_event(tmp_path, field):
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
+    before = _activation(cfg)
+    with pytest.raises(RuntimeError, match="did not commit its pending record"):
+        with project_activation_transaction(cfg, "original") as record:
+            view = record["project_activation"]
+            if field == "identity":
+                view["identity"]["project_id"] = "another-project"
+            else:
+                view["reason"] = "altered"
+
+    committed = _activation(cfg)
+    assert committed["identity"] == before["identity"]
+    assert committed["reason"] == "original"
+    assert committed["sequence"] == before["sequence"] + 1
+    event = read_json(activation_event_path(cfg.shared_root, committed["epoch"], committed["sequence"]))
+    assert event["project_activation_event"] == committed
+    assert recover_project_activation(cfg.shared_root) == {"project_activation": committed}
+
+
 def test_checkpoint_failure_is_recovered_before_the_next_sequence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

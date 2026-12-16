@@ -81,26 +81,26 @@ def test_project_activation_clean_commit_and_crash_recovery_order(
 
     # Pending still exists alongside updated checkpoint; recovery cleans it up safely without orphan error.
     assert project_activation.activation_pending_path(cfg.shared_root).exists()
-    recovered = project_activation.recover_project_activation(cfg.shared_root)
+
+    def reject_rewrite(path, value):
+        pytest.fail(f"Recovery rewrote an already committed journal record at {path}")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_activation, "atomic_replace", reject_rewrite)
+        recovered = project_activation.recover_project_activation(cfg.shared_root)
     assert recovered is not None
     assert recovered["project_activation"]["sequence"] == steady_seq + 1
     assert not project_activation.activation_pending_path(cfg.shared_root).exists()
 
-    # Body exception via except BaseException still executes full recovery (without known_pending hint).
-    seen_hints: list[object] = []
-    real_recover = project_activation._recover_pending_locked
-
-    def spy_recover(root: Path, project_id: str, **kwargs):
-        seen_hints.append(kwargs.get("known_pending"))
-        return real_recover(root, project_id, **kwargs)
-
+    # An exception requires fresh durable evidence, even after a successful prepare.
+    read_calls.clear()
     with monkeypatch.context() as patch:
-        patch.setattr(project_activation, "_recover_pending_locked", spy_recover)
+        patch.setattr(project_activation, "_read_regular_json", spy_read)
         with pytest.raises(ValueError, match="body boom"):
             with project_activation.project_activation_transaction(cfg, "body_fail"):
                 raise ValueError("body boom")
-    # Entry (None), except BaseException recovery (None).
-    assert seen_hints == [None, None]
+    assert read_calls.count((project_activation.activation_checkpoint_path(cfg.shared_root), True)) == 2
+    assert (project_activation.activation_pending_path(cfg.shared_root), True) in read_calls
     assert (
         project_activation.read_project_activation(cfg.shared_root)["project_activation"]["sequence"] == steady_seq + 2
     )

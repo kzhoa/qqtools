@@ -558,15 +558,17 @@ def test_reconcile_registers_committed_member_once_after_interruption(tmp_path, 
 
             patch.setattr(group_control_step.GroupControlStep, "settle", stop)
         else:
-            original = project_activation._recover_pending_locked
+            original = project_activation.atomic_replace
 
-            def stop(root, project_id, **kwargs):
-                path = project_activation.activation_pending_path(root)
-                if path.exists() and read_json(path)["project_activation_pending"]["reason"].startswith("mw:"):
+            def stop(path, value):
+                checkpoint = project_activation.activation_checkpoint_path(cfg.shared_root)
+                if path == checkpoint and value["project_activation"]["reason"].startswith("mw:"):
+                    pending = read_json(project_activation.activation_pending_path(cfg.shared_root))
+                    assert pending["project_activation_pending"] == value["project_activation"]
                     raise Interrupted
-                return original(root, project_id, **kwargs)
+                return original(path, value)
 
-            patch.setattr(project_activation, "_recover_pending_locked", stop)
+            patch.setattr(project_activation, "atomic_replace", stop)
         with pytest.raises(Interrupted):
             reconcile_group_cancel_operations(cfg, "experiment")
     first = control(cfg, operation_id)

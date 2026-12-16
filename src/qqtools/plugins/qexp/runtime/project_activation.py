@@ -350,16 +350,6 @@ def read_project_activation_snapshot(root: Path) -> dict[str, Any] | None:
     return snapshot
 
 
-def _read_project_activation(root: Path, project_id: str) -> dict[str, Any] | None:
-    checkpoint = _read_checkpoint_record(root, project_id)
-    if checkpoint is None:
-        if _read_snapshot_record(root, project_id) is not None:
-            raise RuntimeError("Project activation snapshot has no matching checkpoint.")
-        return None
-    _assert_checkpoint_event(root, checkpoint)
-    return checkpoint
-
-
 def has_pending_project_activation(root: Path) -> bool:
     """Return True if an uncommitted activation transaction pending record exists (or cannot be safely stat'd)."""
     root = Path(root)
@@ -797,11 +787,22 @@ def _reconstruct_missing_event_locked(
         before_write()
     _write_durable_record(pending_path, pending, record_type="project_activation_pending")
     _ensure_pending_event(root, activation, before_write=before_write)
-    committed = {"project_activation": activation.copy()}
-    checkpoint_path = activation_checkpoint_path(root)
-    if before_write is not None:
-        before_write()
-    _write_durable_record(checkpoint_path, committed, record_type="project_activation")
+    return _commit_pending_locked(root, activation, before_write=before_write)
+
+
+def _commit_pending_locked(
+    root: Path,
+    activation: dict[str, Any],
+    *,
+    before_write: Callable[[], None] | None,
+    current_activation: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Publish an event-backed checkpoint before retiring its pending record."""
+    committed = {"project_activation": activation}
+    if current_activation != activation:
+        if before_write is not None:
+            before_write()
+        _write_durable_record(activation_checkpoint_path(root), committed, record_type="project_activation")
     _remove_pending(root, before_write=before_write)
     return committed
 
@@ -822,23 +823,8 @@ def _recover_pending_locked(
     project_id: str,
     *,
     before_write: Callable[[], None] | None = None,
-    known_checkpoint: dict[str, Any] | None = None,
-    known_pending: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Recover or validate activation state while holding the writer lock."""
-    if known_pending is not None:
-        checkpoint = known_checkpoint
-        activation = known_pending
-        current_activation = checkpoint.get("project_activation") if checkpoint is not None else None
-        committed = {"project_activation": activation.copy()}
-        if current_activation != activation:
-            checkpoint_path = activation_checkpoint_path(root)
-            if before_write is not None:
-                before_write()
-            _write_durable_record(checkpoint_path, committed, record_type="project_activation")
-        _remove_pending(root, before_write=before_write)
-        return committed
-
     checkpoint = _read_checkpoint_record(root, project_id)
     pending = _read_pending(root, project_id, validate_dirs=False)
     if pending is None:
@@ -882,14 +868,7 @@ def _recover_pending_locked(
         raise RuntimeError("Project activation pending record is not contiguous with the checkpoint.")
 
     _ensure_pending_event(root, activation, before_write=before_write)
-    committed = {"project_activation": activation.copy()}
-    if current_activation != activation:
-        checkpoint_path = activation_checkpoint_path(root)
-        if before_write is not None:
-            before_write()
-        _write_durable_record(checkpoint_path, committed, record_type="project_activation")
-    _remove_pending(root, before_write=before_write)
-    return committed
+    return _commit_pending_locked(root, activation, before_write=before_write, current_activation=current_activation)
 
 
 def recover_project_activation(root: Path) -> dict[str, Any] | None:
@@ -950,7 +929,8 @@ def project_activation_transaction(
             before_write()
         _write_durable_record(pending_path, pending, record_type="project_activation_pending")
         _ensure_pending_event(root, activation, before_write=before_write, validate_dirs=False)
-        record = {"project_activation": activation.copy()}
+        # The body may mutate its view. Keep the journal identity private through commit.
+        record = {"project_activation": {**activation, "identity": {"project_id": project_id}}}
 
         try:
             token = _active_activation_root.set(root)
@@ -969,13 +949,7 @@ def project_activation_transaction(
                 raise body_error from finalize_error
             raise
         else:
-            committed = _recover_pending_locked(
-                root,
-                project_id,
-                before_write=before_write,
-                known_checkpoint=current,
-                known_pending=activation,
-            )
+            committed = _commit_pending_locked(root, activation, before_write=before_write)
             if committed != record:
                 raise RuntimeError("Project activation transaction did not commit its pending record.")
             if before_write is None:

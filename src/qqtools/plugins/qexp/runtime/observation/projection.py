@@ -247,11 +247,15 @@ def _load_previous_task(cfg: object, task_id: str) -> TaskRecord | None:
 
 def is_committed(cfg: object, task: TaskRecord) -> bool:
     """Staged files have no visible membership until their Submission commits."""
+    return _submission_state(cfg, task) == "committed"
+
+
+def _submission_state(cfg: object, task: TaskRecord) -> str:
     from ..submission_control import read_submission_state
 
     operation = task.submission_operation_id
     try:
-        return not operation or read_submission_state(cfg, operation, should_request_repair=False) == "committed"
+        return read_submission_state(cfg, operation, should_request_repair=False) if operation else "committed"
     except FileNotFoundError as exc:
         raise ValueError(f"Missing Submission evidence for Task {task.task_id!r}.") from exc
 
@@ -282,15 +286,21 @@ def _publish(
             check_mutation_fence(observation_path(cfg))
 
 
-def publish_task(cfg: object, task: TaskRecord, write_truth: Callable[[], None]) -> None:
+def publish_task(
+    cfg: object, task: TaskRecord, write_truth: Callable[[], None], *, stage_truth: Callable[[], None] | None = None
+) -> None:
     """Stage an invisible member or publish a standalone membership change."""
     try:
-        visible = is_committed(cfg, task)
+        state = _submission_state(cfg, task)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         # Preserve recovery writes without certifying an unknown membership.
         _publish(cfg, write_truth, None)
         return
-    if not visible:
+    if state == "committing" and stage_truth is not None:
+        # The Submission already has durable maintenance work. Commit wakes the scheduler.
+        stage_truth()
+        return
+    if state != "committed":
         write_truth()
         return
     _publish(cfg, write_truth, lambda: [event_log.task_to_upsert_event(task)])

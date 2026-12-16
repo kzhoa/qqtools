@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from functools import partial
 from typing import Callable
 
 from .locks import is_schema_writer_lock_held
@@ -68,12 +69,12 @@ def save_task(
     validate_task_record_for_project(task, ranked_queue=True)
     path = task_path(cfg.shared_root, task.task_id)
 
-    def write_truth() -> None:
+    def write_truth(*, staging: bool = False) -> None:
         phase = task.state["projection"]
         reason = None
         if phase == "succeeded":
             reason = "dependency_satisfied"
-        elif task.ready_generation > 0 and _ranked_task_should_emit_ready_activation(task):
+        elif not staging and task.ready_generation > 0 and _ranked_task_should_emit_ready_activation(task):
             reason = "task_ready"
         activation = (
             project_activation_transaction(cfg, reason, before_write=mutation_fence)
@@ -102,7 +103,9 @@ def save_task(
         if _observation_membership_unchanged(previous, task):
             write_truth()
             return
-        observation_projection.publish_task(cfg, task, write_truth)
+        observation_projection.publish_task(
+            cfg, task, write_truth, stage_truth=partial(write_truth, staging=True) if previous is None else None
+        )
 
 
 def _unlink_task_truth(cfg: object, task_id: str) -> None:

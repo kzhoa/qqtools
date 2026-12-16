@@ -151,9 +151,10 @@ def test_save_task_phase_change_invokes_publish_task(tmp_path: Path, monkeypatch
     called: list[str] = []
     original_publish = projection.publish_task
 
-    def spy_publish(c, t, write_truth):
+    def spy_publish(c, t, write_truth, *, stage_truth=None):
+        assert stage_truth is None
         called.append(t.task_id)
-        return original_publish(c, t, write_truth)
+        return original_publish(c, t, write_truth, stage_truth=stage_truth)
 
     monkeypatch.setattr(projection, "publish_task", spy_publish)
     task.state["projection"] = "claimed"

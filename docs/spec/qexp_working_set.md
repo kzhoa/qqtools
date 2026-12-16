@@ -34,6 +34,14 @@ changes, Group locator changes, offer/retry/recheck deadline changes, observatio
 rebuild requests, and the submission and dependency transitions that update
 those indexes.
 
+A new queued Task staged under a verified `committing` Submission has no
+claimable route yet. Its Submission already has durable maintenance work.
+The writer can omit the individual `task_ready` wake. The batch publishes
+`submission_commit` when its members become visible. Older writers may
+emit extra wakes. Consumers must still check committed membership. The
+separate observation wake makes an interrupted publication discoverable
+before visible Task truth changes.
+
 A writer holds `locks/project-activation-v1.lock` and performs this transaction:
 
 1. durably write `pending.json` and its exact event;
