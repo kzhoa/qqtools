@@ -467,3 +467,138 @@ def test_f02_unreadable_occupant_f16_idempotent_under_vram_and_f17_bounded_group
         assert slot_after is not None and slot_after.task_id == t_occ.task_id
     finally:
         occ_path.write_text(occ_backup, encoding="utf-8")
+
+
+@pytest.mark.parametrize("fault", ["checkpoint", "edge", "completion"])
+def test_nested_pre_replace_preserves_ready_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from qqtools.plugins.qexp.runtime import dependency_projection as projection
+    from qqtools.plugins.qexp.runtime import project_activation as activation
+    from qqtools.plugins.qexp.runtime.gather_recovery import reconcile_gather_slot
+    from qqtools.plugins.qexp.runtime.locks import dependency_lock
+    from qqtools.plugins.qexp.runtime.ready_v3.store import (
+        list_dirty_markers,
+        recover_dirty_markers,
+        verify_ranked_bucket_membership,
+    )
+    from qqtools.plugins.qexp.runtime.store import AtomicReplaceError
+
+    cfg = _make_cfg(tmp_path)
+    child = submit(cfg, ["echo", "child"], requested_gpus=1)
+    if fault != "checkpoint":
+        _register_machine(cfg, machine_name="g1", visible_gpu_ids=[0, 1])
+        parent = submit(cfg, ["echo", "parent"], requested_gpus=1)
+        pause_tasks(cfg, [parent.task_id])
+        assert arm_task_gather(cfg, child.task_id, "g1")["counts"]["accepted"] == 1
+    before = load_task(cfg, child.task_id)
+    error = AtomicReplaceError("pre_replace", OSError(fault))
+
+    def fail_nested_write(path, value, **kwargs):
+        if fault == "checkpoint" and path == activation.activation_checkpoint_path(cfg.shared_root):
+            raise error
+        if fault == "edge" and path.stem in {child.task_id, parent.task_id}:
+            raise error
+        if fault == "completion" and value.get("dependency_projection", {}).get("state") == "active":
+            raise error
+        return atomic_replace(path, value, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(activation if fault == "checkpoint" else projection, "atomic_replace", fail_nested_write)
+        with pytest.raises(AtomicReplaceError) as caught:
+            if fault == "checkpoint":
+                move_tasks(cfg, [child.task_id], position="back")
+            else:
+                edit_dependencies(cfg, child.task_id, [parent.task_id], action="add")
+        assert caught.value is error
+
+    after = load_task(cfg, child.task_id)
+    assert after.ready_generation == before.ready_generation + 1
+    (marker,) = list_dirty_markers(cfg)
+    assert read_json(marker)["dirty"]["task_ids"] == [child.task_id]
+    if fault == "checkpoint":
+        activation.recover_project_activation(cfg.shared_root)
+    else:
+        assert after.depends_on_task_ids == [parent.task_id]
+        assert after.gather_state is None
+        assert read_gather_slot(cfg.shared_root, "g1") is not None
+        assert projection.read_projection_state(cfg)["state"] == "degraded"
+        for _ in range(20):
+            with dependency_lock(cfg.shared_root):
+                if projection.advance_rebuild(cfg, max_items=1)["state"] == "complete":
+                    break
+        assert projection.projected_dependents(cfg, parent.task_id) == [child.task_id]
+
+    assert recover_dirty_markers(cfg) == 1
+    assert recover_dirty_markers(cfg) == 0
+    for task, expected in ((before, False), (after, True)):
+        assert (
+            verify_ranked_bucket_membership(
+                cfg,
+                bucket_address_for_task(task).bucket_key,
+                task_id=task.task_id,
+                queue_rank=task.queue_rank,
+                ready_gen=task.ready_generation,
+            )
+            is expected
+        )
+    if fault != "checkpoint":
+        reconcile_gather_slot(cfg, "g1")
+        assert read_gather_slot(cfg.shared_root, "g1") is None
+        resume_tasks(cfg, [parent.task_id])
+        assert arm_task_gather(cfg, parent.task_id, "g1")["counts"]["accepted"] == 1
+        newer = read_gather_slot(cfg.shared_root, "g1")
+        reconcile_gather_slot(cfg, "g1")
+        assert read_gather_slot(cfg.shared_root, "g1") == newer
+    assert load_task(cfg, child.task_id).to_dict() == after.to_dict()
+
+
+@pytest.mark.parametrize("fault", ["lock", "unlink"])
+def test_group_cancel_interruption_preserves_exact_gather_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from qqtools.plugins.qexp.runtime import gather, locks
+    from qqtools.plugins.qexp.runtime.gather_recovery import reconcile_gather_slot
+    from qqtools.plugins.qexp.runtime.group_cancellation import _apply_group_cancel_locked
+    from qqtools.plugins.qexp.runtime.ready_v3.store import list_dirty_markers, recover_dirty_markers
+
+    cfg = _make_cfg(tmp_path)
+    _register_machine(cfg, machine_name="g1", visible_gpu_ids=[0, 1])
+    create_group(cfg, "grp", workers=["g1"])
+    task = submit(cfg, ["echo", "member"], requested_gpus=1, group="grp")
+    assert arm_task_gather(cfg, task.task_id, "g1")["counts"]["accepted"] == 1
+    slot = read_gather_slot(cfg.shared_root, "g1")
+    assert slot is not None
+    before = load_task(cfg, task.task_id)
+    interrupt = KeyboardInterrupt(fault)
+
+    def stop(*args, **kwargs):
+        raise interrupt
+
+    with monkeypatch.context() as patch:
+        if fault == "lock":
+            patch.setattr(locks, "gather_slot_lock", stop)
+        else:
+            patch.setattr(gather, "unlink_gather_slot_if_matches", stop)
+        # The public barrier normally releases Gather before the member cancellation step.
+        with locks.schema_writer_lock(cfg), locks.sorted_group_task_locks(cfg.shared_root, ["grp"], [task.task_id]):
+            with pytest.raises(KeyboardInterrupt) as caught:
+                _apply_group_cancel_locked(
+                    cfg, load_task(cfg, task.task_id), {"operation_id": "cancel-test", "terminate_running": False}
+                )
+        assert caught.value is interrupt
+
+    assert read_gather_slot(cfg.shared_root, "g1") == slot
+    current = load_task(cfg, task.task_id)
+    if fault == "lock":
+        assert current.to_dict() == before.to_dict()
+        (marker,) = list_dirty_markers(cfg)
+        assert read_json(marker)["dirty"]["task_ids"] == [task.task_id]
+        assert recover_dirty_markers(cfg) == 1
+    else:
+        assert current.state["projection"] == "cancelled"
+        assert current.gather_state is None
+        assert not list_dirty_markers(cfg)
+        assert reconcile_gather_slot(cfg, "g1").action == "unlinked_stale_lookup"
+        assert read_gather_slot(cfg.shared_root, "g1") is None
+    assert recover_dirty_markers(cfg) == 0

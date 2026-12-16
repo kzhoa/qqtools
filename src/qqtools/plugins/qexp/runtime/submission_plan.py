@@ -29,7 +29,6 @@ from .lease import clock_capability, new_timed_offer_proof, persist_clock_observ
 from .locks import group_lock
 from .operation_store import operation_exists
 from .paths import group_path, machine_path, task_path
-from .placement import ranked_worker_error
 from .records import (
     COMPACT_TASK_ID_PATTERN,
     TaskSpec,
@@ -47,6 +46,7 @@ from .task_env import (
     validate_inherit_mode,
     validate_operation_task_env,
 )
+from .worker_eligibility import ranked_worker_error
 from .writer_capabilities import is_task_env_writer_enabled
 
 _SUBMISSION_STATES = frozenset({"preparing", "committing", "committed", "aborted", "blocked"})

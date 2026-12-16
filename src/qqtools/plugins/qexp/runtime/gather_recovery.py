@@ -23,14 +23,17 @@ from .gather import (
 from .group_cancellation import has_active_cancellation
 from .group_namespace import read_group
 from .locks import gather_slot_locks, schema_writer_lock, sorted_group_locks, task_locks
-from .mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
+from .mutation_cleanup import clear_after_attempt
+from .mutation_contracts import TaskTransitionKind
 from .mutation_coordinator import MutationCoordinator, TruthWriteStep
 from .paths import machine_registration_path, shared_paths
-from .placement import base_placement, fits_worker_gpu_limit
+from .placement import base_placement
+from .ranked_membership import is_unpaused_ranked_queue_member
 from .records import TaskRecord, utc_now, validate_identifier
 from .scheduling_mutations import clear_gather_overlay, retire_task_scheduling
 from .store import read_json
 from .tasks import load_task, save_task
+from .worker_eligibility import fits_worker_gpu_limit
 
 DEFAULT_GATHER_RECOVERY_MAX_SLOTS = 8
 DEFAULT_GATHER_RECHECK_INTERVAL_SECONDS = 30.0
@@ -112,9 +115,7 @@ def _clear_task_gather_authoritatively(cfg: RootConfig, task: TaskRecord) -> Non
         truth_result = None
         publication_result = None
         clear_error: BaseException | None = None
-        commit_started = False
         try:
-            commit_started = True
             truth_result = coordinator.commit_truth(
                 locked_ctx,
                 prepared,
@@ -126,26 +127,7 @@ def _clear_task_gather_authoritatively(cfg: RootConfig, task: TaskRecord) -> Non
             if publication_result.error is not None:
                 raise publication_result.error
         finally:
-            if truth_result is None:
-                coordinator.clear_intent(
-                    locked_ctx,
-                    prepared.op_id,
-                    TruthOutcome.OUTCOME_UNKNOWN if commit_started else TruthOutcome.DEFINITELY_NOT_COMMITTED,
-                    PublicationOutcome.UNKNOWN if commit_started else PublicationOutcome.NOT_PUBLISHED,
-                )
-            else:
-                if publication_result is not None:
-                    pub_outcome = publication_result.outcome
-                elif truth_result.outcome is TruthOutcome.DEFINITELY_NOT_COMMITTED:
-                    pub_outcome = PublicationOutcome.NOT_PUBLISHED
-                else:
-                    pub_outcome = PublicationOutcome.UNKNOWN
-                _cleared, clear_error = coordinator.clear_intent(
-                    locked_ctx,
-                    prepared.op_id,
-                    truth_result.outcome,
-                    pub_outcome,
-                )
+            clear_error = clear_after_attempt(coordinator, locked_ctx, prepared, truth_result, publication_result)
         if clear_error is not None:
             raise clear_error
     else:
@@ -284,15 +266,7 @@ def _check_task_permanent_infeasibility(
 
 def _is_task_ineligible_for_active_gather(cfg: RootConfig, task: TaskRecord) -> tuple[bool, str | None]:
     """Return ``(ineligible, uncertain_reason)`` for non-queued/paused/claimed/non-ready Tasks."""
-    if not task.is_ranked_queue or task.scheduling is None:
-        return True, None
-    if task.state.get("projection") != "queued":
-        return True, None
-    if task.is_paused:
-        return True, None
-    if task.control.get("cancellation_requested_at") is not None:
-        return True, None
-    if task.claim_control.get("active_claim") is not None:
+    if not is_unpaused_ranked_queue_member(task):
         return True, None
     try:
         gate = dependency_gate(cfg, task)

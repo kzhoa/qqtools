@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from ..locks import exclusive
 from ..paths import local_paths
-from ..placement import fits_worker_gpu_limit
 from ..records import new_id, utc_now, validate_identifier
 from ..store import atomic_replace, iter_json, read_json
 from ..work_budget import diagnostic_increment, diagnostic_span
+from ..worker_eligibility import fits_worker_gpu_limit
 from .idle_job import idle_job_guard, require_idle_job_released
 
 if TYPE_CHECKING:
@@ -864,14 +864,6 @@ def has_reservation(runtime_root: Path, reservation_id: str) -> bool:
                 if name == active or not _is_expired(value):
                     return True
     return False
-
-
-def gpu_occupied_locked(runtime_root: Path) -> bool:
-    """Read usage under the caller's GPU lock without reconciling expired offers."""
-    paths = local_paths(runtime_root)
-    return bool(_reservation_values(paths["active"])) or any(
-        not _is_expired(value) for value in _reservation_values(paths["provisional"])
-    )
 
 
 def _gpu_snapshot(runtime_root: Path, *, blocking: bool, reconcile_expired: bool) -> ReservationSnapshot:

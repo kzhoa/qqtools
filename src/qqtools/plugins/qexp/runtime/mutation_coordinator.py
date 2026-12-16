@@ -158,7 +158,7 @@ class _FencedAfterPartialWriteError(RuntimeError):
 
 
 class _PreReplaceWriteError(RuntimeError):
-    """Internal signal that the first write failed before os.replace (DefinitelyNotCommitted)."""
+    """The first callback failed before one replacement, possibly after earlier writes."""
 
     def __init__(self, cause: BaseException) -> None:
         super().__init__(str(cause))
@@ -460,6 +460,32 @@ class MutationCoordinator:
             planned_after_tasks=tuple(planned_after_tasks),
         )
 
+    def _pre_replace_outcome(self, prepared: PreparedTransition) -> TruthOutcome:
+        # A callback may save the Task before a later checkpoint or projection replace fails.
+        from .tasks import load_task
+
+        plan = prepared.plan
+        if not prepared.before_tasks or plan.transition_kind not in (
+            TaskTransitionKind.ORDINARY_QUEUE_CONTROL,
+            TaskTransitionKind.QUEUED_CANCELLATION,
+        ):
+            return TruthOutcome.DEFINITELY_NOT_COMMITTED
+        try:
+            (task_id,) = plan.task_ids
+            (before,) = prepared.before_tasks
+            (after,) = prepared.planned_after_tasks
+            if before is after or not before.task_id == after.task_id == task_id:
+                return TruthOutcome.OUTCOME_UNKNOWN
+            original = before.to_dict()
+            if original != after.to_dict():
+                current = load_task(self.cfg, task_id)
+                if current.task_id == task_id and current.to_dict() == original:
+                    return TruthOutcome.DEFINITELY_NOT_COMMITTED
+        except Exception:
+            # Evidence failure must not replace the original write error.
+            return TruthOutcome.OUTCOME_UNKNOWN
+        return TruthOutcome.OUTCOME_UNKNOWN
+
     def commit_truth(
         self,
         locked_ctx: LockedMutationContext,
@@ -497,7 +523,7 @@ class MutationCoordinator:
             )
         except _PreReplaceWriteError as exc:
             return TruthCommitResult(
-                outcome=TruthOutcome.DEFINITELY_NOT_COMMITTED,
+                outcome=self._pre_replace_outcome(prepared),
                 writes_attempted=session.writes_attempted,
                 writes_completed=session.writes_completed,
                 completed_steps=tuple(session.completed_steps),

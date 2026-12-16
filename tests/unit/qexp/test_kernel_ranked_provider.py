@@ -291,3 +291,38 @@ def test_provider_multi_slice_frames_stay_under_64kib(tmp_path: Path) -> None:
         cont = next_cont
     else:
         raise AssertionError("select_next did not converge within 32 slices")
+
+
+def test_locked_validation_prioritizes_revision_and_generation_over_pause(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from qqtools.plugins.qexp.runtime.task_queue_controls import pause_tasks
+    from qqtools.plugins.qexp.runtime.tasks import load_task
+
+    cfg = _make_project(tmp_path)
+    task = submit_specs(
+        cfg, [{"command": ["echo", "test"], "working_directory": str(cfg.project_root), "requested_gpus": 1}]
+    )[0]
+    provider = RankedV1QueueProvider()
+    view = MachineView(machine_name="g1", visible_gpus=(0,), unreserved_gpu_capacity=1)
+    selection = provider.select_next(
+        ProjectReadContext(config=cfg),
+        SelectionContext(
+            machine_name="g1", lane="gpu", admission_role="primary", binding_generation="gen-1", free_capacity=1
+        ),
+        view,
+    )
+    assert isinstance(selection.outcome, Selected)
+    pause_tasks(cfg, [task.task_id])
+    paused = load_task(cfg, task.task_id)
+    locked = LockedMutationContext(config=cfg, lock_scope=("claim",))
+    candidate = selection.outcome.candidate
+    revised = replace(candidate, task_revision=paused.meta["revision"])
+    for observed, expected in (
+        (candidate, "task_changed"),
+        (revised, "ready_changed"),
+        (replace(revised, ready_generation=paused.ready_generation), "candidate_stale"),
+    ):
+        result = provider.validate_candidate_locked(locked, observed, selection.outcome.queue_evidence, view)
+        assert not result.valid
+        assert result.reason == expected

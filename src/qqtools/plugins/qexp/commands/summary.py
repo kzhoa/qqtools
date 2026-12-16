@@ -33,12 +33,13 @@ from ..runtime.group_namespace import group_directory, group_visibility
 from ..runtime.lease import decode_lease_policy
 from ..runtime.observation.api import ObservationError
 from ..runtime.paths import machine_registration_path, shared_paths
-from ..runtime.placement import base_placement, dispatch_blocker, effective_dispatch_eligibility, fits_worker_gpu_limit
+from ..runtime.placement import base_placement, effective_dispatch_eligibility
 from ..runtime.queue_contracts import MachineView
 from ..runtime.records import TaskRecord, validate_group_name, validate_identifier
 from ..runtime.scheduling_mutations import RankedSchedulingState
 from ..runtime.store import read_json_limited
 from ..runtime.tasks import load_task
+from ..runtime.worker_eligibility import dispatch_blocker, fits_worker_gpu_limit
 from .logs import LogUnavailableError
 from .plumbing import inspect_agent_reservations, inspect_ready_index, read_task_log_range
 

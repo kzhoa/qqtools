@@ -563,3 +563,96 @@ def test_queue_control_finally_retains_marker_on_base_exception_in_commit_truth(
         task_queue_controls._execute_queue_control_transition(cfg, before, after)
 
     assert has_dirty_markers(cfg) is True
+
+
+def test_unreadable_task_preserves_marker_and_original_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from qqtools.plugins.qexp.runtime import task_queue_controls, tasks
+    from qqtools.plugins.qexp.runtime.ready_v3.store import list_dirty_markers, write_dirty_marker
+
+    cfg = _init_project(tmp_path)
+    before = _make_task("task-qc-read", rank=1)
+    _save_task(cfg, before)
+    after = _make_task(before.task_id, rank=2)
+    error = AtomicReplaceError("pre_replace", OSError("disk full"))
+
+    def fail_save(*args):
+        raise error
+
+    def fail_read(*args):
+        raise OSError("unreadable")
+
+    unrelated = write_dirty_marker(
+        cfg, task_ids=["other"], old_bucket_keys=[], new_bucket_keys=[], expected_ready_gen={}
+    )
+    monkeypatch.setattr(task_queue_controls, "save_task", fail_save)
+    monkeypatch.setattr(tasks, "load_task", fail_read)
+    with pytest.raises(AtomicReplaceError) as caught:
+        task_queue_controls._execute_queue_control_transition(cfg, before, after)
+    assert caught.value is error
+    markers = list_dirty_markers(cfg)
+    assert len(markers) == 2
+    assert unrelated in {p.stem for p in markers}
+
+
+@pytest.mark.parametrize("fault", ["factory", "entry", "exit", "publish_raise", "publish_return", "clear"])
+def test_queue_cleanup_follows_journal_and_preserves_primary_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from contextlib import contextmanager
+
+    from qqtools.plugins.qexp.runtime import task_queue_controls
+    from qqtools.plugins.qexp.runtime.mutation_coordinator import PublicationResult
+
+    cfg = _init_project(tmp_path)
+    before = _make_task("task-journal", rank=1)
+    _save_task(cfg, before)
+    after = _make_task(before.task_id, rank=2)
+    events = []
+    primary = OSError(fault)
+    cleanup = OSError("clear")
+
+    @contextmanager
+    def journal():
+        if fault == "entry":
+            raise primary
+        try:
+            yield
+        except BaseException:
+            events.append("unresolved")
+            raise
+        if fault == "exit":
+            raise primary
+        events.append("resolved")
+
+    def factory(prepared):
+        if fault == "factory":
+            raise primary
+        return journal()
+
+    def publish(self, locked_ctx, prepared, truth):
+        events.append("publish")
+        if fault == "publish_raise":
+            raise primary
+        if fault == "publish_return":
+            return PublicationResult(PublicationOutcome.UNKNOWN, error=primary)
+        return PublicationResult(PublicationOutcome.PUBLISHED)
+
+    def clear(self, locked_ctx, op_id, truth, publication):
+        events.append((truth, publication))
+        return False, cleanup
+
+    monkeypatch.setattr(MutationCoordinator, "publish_locked", publish)
+    monkeypatch.setattr(MutationCoordinator, "clear_intent", clear)
+    with pytest.raises(OSError) as caught:
+        task_queue_controls._execute_queue_control_transition(cfg, before, after, context_factory=factory)
+    assert caught.value is (cleanup if fault == "clear" else primary)
+    if fault in {"factory", "entry"}:
+        assert events == [(TruthOutcome.DEFINITELY_NOT_COMMITTED, PublicationOutcome.NOT_PUBLISHED)]
+    elif fault.startswith("publish"):
+        assert events == ["publish", "unresolved", (TruthOutcome.COMMITTED, PublicationOutcome.UNKNOWN)]
+    else:
+        assert events == [
+            "publish",
+            *(["resolved"] if fault == "clear" else []),
+            (TruthOutcome.COMMITTED, PublicationOutcome.PUBLISHED),
+        ]

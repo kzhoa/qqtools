@@ -20,6 +20,7 @@ from .gather import (
     write_gather_slot,
 )
 from .locks import gather_slot_lock, schema_writer_lock, sorted_group_task_locks, task_writer_lock
+from .mutation_cleanup import clear_after_attempt
 from .mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
 from .mutation_coordinator import (
     MutationCoordinator,
@@ -29,7 +30,7 @@ from .mutation_coordinator import (
     TruthWriteStep,
 )
 from .paths import shared_paths
-from .placement import TaskPlacement, base_placement, fits_worker_gpu_limit, ranked_worker_error
+from .placement import TaskPlacement, base_placement
 from .project_format import validate_project_format
 from .rank_authority import allocate_back, allocate_front
 from .records import TaskRecord, utc_now, validate_identifier
@@ -44,6 +45,7 @@ from .scheduling_mutations import (
 )
 from .store import read_json
 from .tasks import load_task, save_task
+from .worker_eligibility import fits_worker_gpu_limit, ranked_worker_error
 
 
 class _PrepareRejectedError(RuntimeError):
@@ -96,25 +98,11 @@ def _execute_queue_control_transition(
             if publication_result.error is not None:
                 raise publication_result.error
     finally:
-        if truth_result is None:
-            coordinator.clear_intent(
-                locked_ctx,
-                prepared.op_id,
-                TruthOutcome.OUTCOME_UNKNOWN if commit_started else TruthOutcome.DEFINITELY_NOT_COMMITTED,
-                PublicationOutcome.UNKNOWN if commit_started else PublicationOutcome.NOT_PUBLISHED,
-            )
+        if commit_started:
+            clear_error = clear_after_attempt(coordinator, locked_ctx, prepared, truth_result, publication_result)
         else:
-            if publication_result is not None:
-                pub_outcome = publication_result.outcome
-            elif truth_result.outcome is TruthOutcome.DEFINITELY_NOT_COMMITTED:
-                pub_outcome = PublicationOutcome.NOT_PUBLISHED
-            else:
-                pub_outcome = PublicationOutcome.UNKNOWN
-            _cleared, clear_error = coordinator.clear_intent(
-                locked_ctx,
-                prepared.op_id,
-                truth_result.outcome,
-                pub_outcome,
+            coordinator.clear_intent(
+                locked_ctx, prepared.op_id, TruthOutcome.DEFINITELY_NOT_COMMITTED, PublicationOutcome.NOT_PUBLISHED
             )
 
     if truth_result.error is not None:

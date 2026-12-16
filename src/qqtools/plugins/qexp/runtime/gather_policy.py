@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from .placement import fits_worker_gpu_limit
 from .queue_contracts import MachineView
+from .worker_eligibility import fits_worker_gpu_limit
 
 GatherPolicyState = Literal[
     "permanently_infeasible",

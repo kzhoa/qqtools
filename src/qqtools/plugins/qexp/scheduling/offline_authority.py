@@ -162,7 +162,8 @@ def cancel_task(
             return task
         claim = task.claim_control.get("active_claim") or {}
         from ..runtime.admission_contexts import LockedMutationContext, WriteHandle
-        from ..runtime.mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
+        from ..runtime.mutation_cleanup import clear_after_attempt
+        from ..runtime.mutation_contracts import TaskTransitionKind
         from ..runtime.mutation_coordinator import MutationCoordinator, TruthWriteStep
         from ..runtime.ready_v3 import task_is_ready_v3_indexable
         from ..runtime.scheduling_mutations import retire_task_scheduling
@@ -216,9 +217,7 @@ def cancel_task(
                     truth_result = None
                     publication_result = None
                     clear_error = None
-                    commit_started = False
                     try:
-                        commit_started = True
                         truth_result = coordinator.commit_truth(
                             locked_ctx,
                             prepared,
@@ -226,30 +225,9 @@ def cancel_task(
                         )
                         publication_result = coordinator.publish_locked(locked_ctx, prepared, truth_result)
                     finally:
-                        if truth_result is None:
-                            coordinator.clear_intent(
-                                locked_ctx,
-                                prepared.op_id,
-                                (
-                                    TruthOutcome.OUTCOME_UNKNOWN
-                                    if commit_started
-                                    else TruthOutcome.DEFINITELY_NOT_COMMITTED
-                                ),
-                                PublicationOutcome.UNKNOWN if commit_started else PublicationOutcome.NOT_PUBLISHED,
-                            )
-                        else:
-                            if publication_result is not None:
-                                pub_outcome = publication_result.outcome
-                            elif truth_result.outcome is TruthOutcome.DEFINITELY_NOT_COMMITTED:
-                                pub_outcome = PublicationOutcome.NOT_PUBLISHED
-                            else:
-                                pub_outcome = PublicationOutcome.UNKNOWN
-                            _cleared, clear_error = coordinator.clear_intent(
-                                locked_ctx,
-                                prepared.op_id,
-                                truth_result.outcome,
-                                pub_outcome,
-                            )
+                        clear_error = clear_after_attempt(
+                            coordinator, locked_ctx, prepared, truth_result, publication_result
+                        )
                     if truth_result.error is not None:
                         raise truth_result.error
                     if publication_result is not None and publication_result.error is not None:

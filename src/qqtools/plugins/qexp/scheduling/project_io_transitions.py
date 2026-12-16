@@ -46,7 +46,6 @@ from ..runtime.group_namespace import read_group
 from ..runtime.lease import clock_capability, load_lease_policy, persist_clock_observation
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import attempt_path, shared_paths, task_path
-from ..runtime.placement import fits_worker_gpu_limit
 from ..runtime.queue_contracts import MachineView
 from ..runtime.records import AttemptRecord, TaskRecord, normalize_group_record, utc_now
 from ..runtime.registration_protocol import validate_registration
@@ -54,6 +53,7 @@ from ..runtime.scheduling_mutations import clear_gather_overlay
 from ..runtime.store import atomic_replace, read_json
 from ..runtime.submission_control import SubmissionControlUnavailable, read_submission_state
 from ..runtime.tasks import load_task, save_task
+from ..runtime.worker_eligibility import fits_worker_gpu_limit
 
 _GATHER_SNAPSHOT_MAX_AGE_SECONDS = 300.0
 _GATHER_SNAPSHOT_FUTURE_SKEW_SECONDS = 5.0

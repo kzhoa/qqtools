@@ -876,3 +876,188 @@ def test_unsupported_required_capability_diagnostic_preserves_schema_and_upgrade
     assert "Upgrade qqtools on this machine before accessing this Project." in message
     assert "1.3.35" not in message
     assert "offline migration" not in message
+
+
+@pytest.mark.parametrize("lane", ["gpu", "cpu"])
+@pytest.mark.parametrize("case", ["ready", "stale", "missing", "unreadable", "uncommitted", "waiting", "cleanup_error"])
+def test_ranked_entry_verdicts_across_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, case: str
+) -> None:
+    from qqtools.plugins.qexp.queue_providers.ranked_v1 import provider
+
+    cfg = _make_ranked_project(tmp_path)
+    parent = _add_ranked_task(
+        cfg, "parent", rank=1, workdir=tmp_path, phase="running" if case == "waiting" else "succeeded"
+    )
+    child = _add_ranked_task(
+        cfg, "child", rank=2, workdir=tmp_path, cpus=1 if lane == "cpu" else None, depends_on=[parent.task_id]
+    )
+    if case == "uncommitted":
+        submission_path(cfg.shared_root, child.submission_operation_id).unlink()
+    reads = []
+    verdicts = []
+    cleanup = []
+
+    def read(config, task_id):
+        reads.append(task_id)
+        if case == "missing":
+            raise FileNotFoundError
+        if case == "unreadable":
+            raise OSError
+        task = load_task(config, task_id)
+        if case == "stale":
+            task.ready_generation += 1
+        return task
+
+    def check_cleanup(config, kind, task_id):
+        cleanup.append(task_id)
+        if case == "cleanup_error":
+            raise OSError("cleanup unavailable")
+        return False
+
+    monkeypatch.setattr(provider, "operation_exists", check_cleanup)
+
+    def scan(config, *, evaluator, **kwargs):
+        def trace(bucket, entry):
+            verdict = evaluator(bucket, entry)
+            verdicts.append((entry.task_id, verdict))
+            return verdict
+
+        result = provider.bounded_first_fit_scan(config, evaluator=trace, **kwargs)
+        if kwargs["lane"] == lane:
+            assert result["status"] == {"select": "selected", "stop_unresolved": "unresolved"}.get(
+                verdicts[-1][1], "exhausted"
+            )
+            assert result["continuation"] is None
+            assert (result["witness"] is None) == (result["status"] == "unresolved")
+        return result
+
+    for role, probe, options in (
+        (
+            "selection",
+            provider.observe_ranked_candidate_raw,
+            dict(lane=lane, admission_role="primary", free_capacity=1),
+        ),
+        ("primary", provider.probe_ranked_primary_demand_raw, dict(lane=lane, visible_capacity=1, free_capacity=1)),
+        ("readiness", provider.probe_ranked_quiescence_raw, dict(operation_kind="scheduling_readiness_publish")),
+        ("idle", provider.probe_ranked_quiescence_raw, dict(operation_kind="idle_job_probe")),
+    ):
+        reads.clear()
+        verdicts.clear()
+        cleanup.clear()
+        options.update(machine_name="g1", scan_fn=scan, load_task_fn=read, operation_exists_fn=check_cleanup)
+        if case == "cleanup_error":
+            with pytest.raises(OSError, match="cleanup unavailable"):
+                probe(cfg, **options)
+            continue
+        result = probe(cfg, **options)
+        expected = {
+            "ready": "select",
+            "stale": "stale",
+            "missing": "stale",
+            "unreadable": "stop_unresolved",
+            "uncommitted": "skip" if role == "selection" else "stop_unresolved",
+            "waiting": "stop_unresolved" if role == "readiness" else "skip",
+        }[case]
+        assert verdicts == [("child", expected)]
+        assert reads == (["child", "parent"] if case in {"ready", "waiting"} else ["child"])
+        assert cleanup == ([] if case in {"stale", "missing", "unreadable"} else reads)
+        if role in {"readiness", "idle"}:
+            assert result["state"] == {"select": "active", "stop_unresolved": "pending"}.get(expected, "quiescent")
+
+
+@pytest.mark.parametrize("yield_before_gate", [False, True])
+def test_dependency_resume_after_cleanup_budget_boundary(tmp_path: Path, yield_before_gate: bool) -> None:
+    from qqtools.plugins.qexp.queue_providers.ranked_v1.provider import observe_ranked_candidate_raw
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
+
+    cfg = _make_ranked_project(tmp_path)
+    deps = ["dep1", "dep2", "dep3"]
+    for rank, task_id in enumerate(deps, 1):
+        _add_ranked_task(cfg, task_id, rank=rank, workdir=tmp_path, phase="succeeded")
+    _add_ranked_task(cfg, "child", rank=4, workdir=tmp_path, depends_on=deps)
+    reads = []
+    probes = []
+
+    def observe(stop_after, cursor=None):
+        now = 0
+
+        def read(config, task_id):
+            nonlocal now
+            reads.append(task_id)
+            if task_id == stop_after:
+                now = 10**12
+            return load_task(config, task_id)
+
+        def cleanup(config, kind, task_id):
+            probes.append(task_id)
+            return False
+
+        return observe_ranked_candidate_raw(
+            cfg,
+            machine_name="g1",
+            lane="gpu",
+            admission_role="primary",
+            free_capacity=1,
+            budget=SliceBudget(clock_ns=lambda: now),
+            load_task_fn=read,
+            operation_exists_fn=cleanup,
+            continuation=cursor,
+        )
+
+    first = observe("dep3")
+    assert reads == ["child", *deps]
+    assert probes == deps[:2]
+    cursor = RankedContinuation.from_dict(first["continuation"])
+    assert (cursor.dependency_task_id, cursor.dependency_after_index) == ("child", 2)
+    if yield_before_gate:
+        # A cold submission lookup can yield before consuming the resume position.
+        cursor = RankedContinuation.from_dict(observe("child", cursor)["continuation"])
+        assert (cursor.dependency_task_id, cursor.dependency_after_index) == ("child", 0)
+    reads.clear()
+    probes.clear()
+    assert observe(None, cursor)["candidate"]["task_id"] == "child"
+    remaining = deps if yield_before_gate else deps[2:]
+    assert reads == ["child", *remaining]
+    assert probes == remaining
+
+
+@pytest.mark.parametrize("fault", ["waiting", "missing", "wrong_id", "inline_cleanup", "cleanup_error"])
+def test_completed_dependency_edges_are_shared_across_lanes(tmp_path: Path, fault: str) -> None:
+    from qqtools.plugins.qexp.queue_providers.ranked_v1.provider import probe_ranked_quiescence_raw
+
+    cfg = _make_ranked_project(tmp_path)
+    _add_ranked_task(cfg, "parent", rank=1, workdir=tmp_path, phase="running" if fault == "waiting" else "succeeded")
+    for rank, cpus in enumerate((None, 1), 2):
+        _add_ranked_task(cfg, f"child{rank}", rank=rank, workdir=tmp_path, cpus=cpus, depends_on=["parent"])
+    reads = []
+    probes = []
+
+    def read(config, task_id):
+        reads.append(task_id)
+        if task_id == "parent":
+            if fault == "missing":
+                raise FileNotFoundError
+            if fault == "wrong_id":
+                return load_task(config, "child2")
+        task = load_task(config, task_id)
+        if task_id == "parent" and fault == "inline_cleanup":
+            task.control["cleanup_operation_id"] = "pending"
+        return task
+
+    def cleanup(config, kind, task_id):
+        probes.append(task_id)
+        if fault == "cleanup_error":
+            raise OSError
+        return False
+
+    result = probe_ranked_quiescence_raw(
+        cfg, machine_name="g1", operation_kind="idle_job_probe", load_task_fn=read, operation_exists_fn=cleanup
+    )
+    if fault == "cleanup_error":
+        assert result["state"] == "pending"
+        assert reads == ["child2", "parent"]
+    else:
+        assert result["state"] == "quiescent"
+        assert reads == ["child2", "parent", "child3"]
+    assert probes == (["parent"] if fault in {"waiting", "cleanup_error"} else [])

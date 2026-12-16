@@ -41,7 +41,7 @@ from ..runtime.lease import decode_lease_policy
 from ..runtime.observation.event_log import EventLogCorruptionError, decode_frames, events_root
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import local_paths, shared_paths, task_path
-from ..runtime.placement import base_placement, fits_worker_gpu_limit, task_machine_matches
+from ..runtime.placement import base_placement, task_machine_matches
 from ..runtime.project_format import (
     RANKED_QUEUE_ACTIVATING_FENCE,
     RANKED_QUEUE_CAPABILITY,
@@ -60,10 +60,12 @@ from ..runtime.ready_v3 import (
     ready_v3_owner_subsets_path,
     ready_v3_owners_path,
     ready_v3_state_path,
+    task_is_ready_v3_indexable,
 )
 from ..runtime.records import TaskRecord, normalize_group_record, utc_now, validate_identifier
 from ..runtime.store import JSONRecordSizeError
 from ..runtime.submission_control import SubmissionControlUnavailable, read_submission_state
+from ..runtime.worker_eligibility import fits_worker_gpu_limit
 
 SCHEMA_VERSION = 1
 SCHEDULING_MODEL = "ranked_queue_v1"
@@ -2222,14 +2224,7 @@ def _scan_machine_queues(
                             if "unreadable_task_record" not in machine_view["warnings"]:
                                 machine_view["warnings"].append("unreadable_task_record")
                         continue
-                    if not hydrated.is_ranked_queue or hydrated.ready_generation != bucket_entry.ready_gen:
-                        continue
-                    if (
-                        hydrated.state.get("projection") != "queued"
-                        or hydrated.claim_control.get("active_claim") is not None
-                        or hydrated.control.get("cancellation_requested_at") is not None
-                        or hydrated.is_paused
-                    ):
+                    if not task_is_ready_v3_indexable(hydrated) or hydrated.ready_generation != bucket_entry.ready_gen:
                         continue
                     task = hydrated
 

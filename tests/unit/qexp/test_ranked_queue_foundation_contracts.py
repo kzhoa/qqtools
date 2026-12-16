@@ -26,10 +26,8 @@ from qqtools.plugins.qexp.runtime.paths import attempt_path, group_path, shared_
 from qqtools.plugins.qexp.runtime.placement import (
     TaskPlacement,
     base_placement,
-    dispatch_blocker,
     effective_dispatch_eligibility,
     post_transition_eligibility,
-    ranked_worker_error,
 )
 from qqtools.plugins.qexp.runtime.rank_authority import initialize_rank_authority, rank_authority_path
 from qqtools.plugins.qexp.runtime.ready_v3 import (
@@ -61,6 +59,7 @@ from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.submission import submit_specs
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
 from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
+from qqtools.plugins.qexp.runtime.worker_eligibility import dispatch_blocker, ranked_worker_error
 from qqtools.plugins.qexp.runtime.worker_removal import reconcile_worker_removal
 from qqtools.plugins.qexp.runtime.worker_removal_discovery import (
     advance_removal_discovery_locked,

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from .records import RANKED_PLACEMENT_MODES, TaskRecord, validate_identifier
+from .worker_eligibility import dispatch_blocker, fits_worker_gpu_limit
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,32 +52,6 @@ class TaskPlacement:
         return cls(mode=mode, machines=machines)  # type: ignore[arg-type]
 
 
-def fits_worker_gpu_limit(requested: int, limit: int | None, *, used: int = 0) -> bool:
-    """Compare candidate width with a Worker's inclusive quota on the supplied evidence."""
-    return limit is None or used + requested <= limit
-
-
-def ranked_worker_error(
-    mode: str, machines: list[str], workers: Mapping[str, Any], requested: int
-) -> tuple[str, str | None] | None:
-    """Require every pin to be active, but only one target to fit the Task."""
-    targets = workers if mode == "group" else machines
-    if not targets and mode == "group":
-        return "invalid_group_worker", None
-    for machine in machines:
-        if mode != "group" and machine not in workers:
-            return "invalid_group_worker", machine
-
-    for machine in targets:
-        worker = workers[machine]
-        if not requested or not isinstance(worker, Mapping):
-            return None
-        limit = worker.get("gpu_limit_gpus")
-        if fits_worker_gpu_limit(requested, int(limit) if limit is not None else None):
-            return None
-    return "worker_gpu_limit_exceeded", None
-
-
 def base_placement(task: TaskRecord) -> TaskPlacement:
     """Return the Task's durable placement intent, ignoring temporary overlays (Gather)."""
     if task.placement is None:
@@ -98,40 +73,6 @@ def task_machine_matches(task: TaskRecord, machine: str) -> bool:
     if task_gather_blocks_machine(task, machine):
         return False
     return base_placement(task).allows_machine(machine)
-
-
-def dispatch_blocker(
-    task: TaskRecord,
-    group: Mapping[str, Any] | None,
-    machine: str,
-) -> Literal["blocked", "worker_width"] | None:
-    """Evaluate dispatch-time eligibility accounting for pause, Group/Worker state, placement, and Gather."""
-    if task.is_paused:
-        return "blocked"
-    if task.state.get("projection") != "queued":
-        return "blocked"
-    if task.control.get("cancellation_requested_at") is not None:
-        return "blocked"
-    if task.claim_control.get("active_claim") is not None:
-        return "blocked"
-    if not task_machine_matches(task, machine):
-        return "blocked"
-    if group is not None:
-        inner = group.get("group")
-        group_body = inner if isinstance(inner, Mapping) else group
-        if group_body.get("dispatch_state") != "active":
-            return "blocked"
-        workers = group_body.get("worker_set")
-        if not isinstance(workers, Mapping):
-            return "blocked"
-        worker = workers.get(machine)
-        if not isinstance(worker, Mapping) or worker.get("state") != "active":
-            return "blocked"
-        limit = worker.get("gpu_limit_gpus")
-        width = task.spec.requested_gpus
-        if width and limit is not None and not fits_worker_gpu_limit(width, int(limit)):
-            return "worker_width"
-    return None
 
 
 def effective_dispatch_eligibility(

@@ -22,7 +22,6 @@ from ..runtime.group_namespace import read_group
 from ..runtime.locks import group_record_writer_lock
 from ..runtime.operation_store import active_operation_path, archive_operation, write_active_operation
 from ..runtime.paths import attempt_path, group_path, shared_paths, submission_path, task_path
-from ..runtime.placement import fits_worker_gpu_limit
 from ..runtime.project_activation import project_activation_transaction
 from ..runtime.records import (
     RECORD_SCHEMA_VERSION,
@@ -40,6 +39,7 @@ from ..runtime.records import (
 from ..runtime.store import atomic_replace, iter_json, read_json
 from ..runtime.submission import reconcile_submission
 from ..runtime.task_queue_controls import release_group_gathers_locked
+from ..runtime.worker_eligibility import fits_worker_gpu_limit
 from ..runtime.worker_removal import WORKER_REMOVE_TYPE, begin_worker_removal_locked
 from .task import _GroupRetrySelection, retry
 

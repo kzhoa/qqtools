@@ -19,7 +19,7 @@ from ...runtime.gather_policy import GatherPolicyDecision, evaluate_gather_compe
 from ...runtime.group_cancellation import has_active_cancellation
 from ...runtime.group_namespace import read_group
 from ...runtime.operation_store import operation_exists
-from ...runtime.placement import fits_worker_gpu_limit, task_gather_blocks_machine, task_machine_matches
+from ...runtime.placement import task_gather_blocks_machine, task_machine_matches
 from ...runtime.project_activation import read_activation_watermark
 from ...runtime.project_format import validate_project_format
 from ...runtime.queue_contracts import (
@@ -64,6 +64,7 @@ from ...runtime.ready_v3.traversal import _ScanBudgetExceeded, advance_groups_di
 from ...runtime.records import TaskRecord, normalize_group_record
 from ...runtime.submission_control import read_submission_state
 from ...runtime.tasks import load_task
+from ...runtime.worker_eligibility import fits_worker_gpu_limit
 
 
 class _GroupBudgetExceeded(_ScanBudgetExceeded):
@@ -180,6 +181,46 @@ def _load_group_cached(
     return cache[group_name]
 
 
+def _read_ranked_entry(
+    cfg: object,
+    entry: BucketEntry,
+    *,
+    submission_cache: dict[str, str],
+    group_cache: dict[str, dict[str, Any]],
+    budget: Any | None,
+    load_task_fn: Callable[[object, str], TaskRecord],
+    read_group_fn: Callable[..., dict[str, Any]],
+) -> (
+    tuple[TaskRecord, dict[str, Any] | None]
+    | Literal["stale", "skip", "budget_reached", "stop_unresolved", "uncommitted"]
+):
+    """Read ordinary bucket evidence before applying caller-specific eligibility."""
+    try:
+        task = load_task_fn(cfg, entry.task_id)
+    except FileNotFoundError:
+        return "stale"
+    except (OSError, ValueError):
+        return "stop_unresolved"
+    if not task_is_ready_v3_indexable(task) or task.ready_generation != entry.ready_gen:
+        return "stale"
+    if is_cleanup_pending_on_task(task) or operation_exists(cfg, "cleanup", task.task_id):
+        return "stale"
+    try:
+        status = _submission_committed_bounded(cfg, task, submission_cache, budget=budget)
+        if status != "committed":
+            return "stop_unresolved" if status == "error" else "uncommitted"
+        if task.group_name is None:
+            return task, None
+        group_doc = _load_group_cached(cfg, task.group_name, group_cache, budget=budget, read_group_fn=read_group_fn)
+    except _GroupBudgetExceeded:
+        return "budget_reached"
+    except _GroupReadError:
+        return "stop_unresolved"
+    if has_active_cancellation(cfg, task, group_doc):
+        return "skip"
+    return task, group_doc
+
+
 class _BoundedDependencyEvaluator:
     """Slice-scoped dependency readiness evaluator charging every Task and cleanup filesystem check."""
 
@@ -193,7 +234,6 @@ class _BoundedDependencyEvaluator:
         self._cfg = cfg
         self._load_task_fn = load_task_fn
         self._operation_exists_fn = operation_exists_fn
-        self._tasks: dict[str, TaskRecord | None] = {}
         self._edges: dict[str, DependencyGate] = {}
 
     def gate_bounded(
@@ -220,22 +260,18 @@ class _BoundedDependencyEvaluator:
                     return cached_edge, None
                 continue
 
-            if dep_id not in self._tasks:
-                if budget is not None:
-                    if not budget.can_start_operation():
-                        return None, idx
-                    budget.consume_operation()
-                try:
-                    loaded = self._load_task_fn(self._cfg, dep_id)
-                    self._tasks[dep_id] = loaded if loaded.task_id == dep_id else None
-                except FileNotFoundError:
-                    self._tasks[dep_id] = None
-                except (KeyError, TypeError, ValueError):
-                    self._tasks[dep_id] = None
-                except OSError as exc:
-                    raise _DependencyReadError(str(exc)) from exc
+            if budget is not None:
+                if not budget.can_start_operation():
+                    return None, idx
+                budget.consume_operation()
+            try:
+                loaded = self._load_task_fn(self._cfg, dep_id)
+                dependency = loaded if loaded.task_id == dep_id else None
+            except (FileNotFoundError, KeyError, TypeError, ValueError):
+                dependency = None
+            except OSError as exc:
+                raise _DependencyReadError(str(exc)) from exc
 
-            dependency = self._tasks[dep_id]
             if dependency is None:
                 edge = DependencyGate("invalid", ({"task_id": dep_id, "reason": "missing_or_invalid"},))
             else:
@@ -264,6 +300,35 @@ class _BoundedDependencyEvaluator:
             if not edge.is_ready:
                 return edge, None
         return DependencyGate("ready"), None
+
+
+def _dependency_scan_state(continuation: RankedContinuation | None) -> dict[str, Any]:
+    return {
+        "resume_task_id": continuation.dependency_task_id if continuation is not None else None,
+        "resume_index": int(continuation.dependency_after_index) if continuation is not None else 0,
+        "paused_index": 0,
+    }
+
+
+def _entry_dependency_verdict(
+    dep_eval: _BoundedDependencyEvaluator,
+    task: TaskRecord,
+    budget: Any | None,
+    dep_state: dict[str, Any],
+) -> Literal["ready", "blocked", "budget_reached", "stop_unresolved"]:
+    start = 0
+    if dep_state["resume_task_id"] == task.task_id:
+        start = dep_state["resume_index"]
+        dep_state["resume_task_id"] = None
+        dep_state["resume_index"] = 0
+    try:
+        gate, paused_idx = dep_eval.gate_bounded(task, budget=budget, start_index=start)
+    except _DependencyReadError:
+        return "stop_unresolved"
+    if gate is None:
+        dep_state["paused_index"] = int(paused_idx or 0)
+        return "budget_reached"
+    return "ready" if gate.is_ready else "blocked"
 
 
 def _capture_base_header_bounded(cfg: object, *, budget: Any | None = None) -> dict[str, Any] | None:
@@ -547,11 +612,7 @@ def _resolve_active_gather_context(
     group_usage = int(effective_mv.group_gpu_usage.get(task.group_name, 0)) if task.group_name is not None else 0
 
     if (
-        not task.is_ranked_queue
-        or task.state.get("projection") != "queued"
-        or task.claim_control.get("active_claim") is not None
-        or task.control.get("cancellation_requested_at") is not None
-        or task.is_paused
+        not task_is_ready_v3_indexable(task)
         or task.spec.is_cpu_only
         or task.spec.requested_gpus < 1
         or not task_machine_matches(task, machine_name)
@@ -909,12 +970,7 @@ def observe_ranked_candidate_raw(
                     "maintenance_hint": gather_ctx.maintenance_hint,
                 }
 
-    dep_state: dict[str, Any] = {
-        "resume_task_id": continuation.dependency_task_id if continuation is not None else None,
-        "resume_index": int(continuation.dependency_after_index) if continuation is not None else 0,
-        "paused_task_id": None,
-        "paused_index": 0,
-    }
+    dep_state = _dependency_scan_state(continuation)
     selected_payload: dict[str, Any] | None = None
 
     def group_predicate(group_name: str) -> bool:
@@ -931,43 +987,19 @@ def observe_ranked_candidate_raw(
         nonlocal selected_payload
         if bucket.group_name is None and admission_role != "primary":
             return "skip"
-        try:
-            task = load_task_fn(cfg, entry.task_id)
-        except FileNotFoundError:
-            return "stale"
-        except (OSError, ValueError):
-            return "stop_unresolved"
-        if not task.is_ranked_queue or task.ready_generation != entry.ready_gen:
-            return "stale"
-        if task.state.get("projection") != "queued" or task.claim_control.get("active_claim") is not None:
-            return "stale"
-        if task.control.get("cancellation_requested_at") is not None or task.is_paused:
-            return "stale"
-        if is_cleanup_pending_on_task(task) or operation_exists(cfg, "cleanup", task.task_id):
-            return "stale"
-        try:
-            sub_status = _submission_committed_bounded(cfg, task, submission_cache, budget=budget)
-        except _GroupBudgetExceeded:
-            return "budget_reached"
-        if sub_status == "error":
-            return "stop_unresolved"
-        if sub_status != "committed":
-            return "skip"
-
-        group_doc: dict[str, Any] | None = None
+        evidence = _read_ranked_entry(
+            cfg,
+            entry,
+            submission_cache=submission_cache,
+            group_cache=group_cache,
+            budget=budget,
+            load_task_fn=load_task_fn,
+            read_group_fn=read_group_fn,
+        )
+        if isinstance(evidence, str):
+            return "skip" if evidence == "uncommitted" else evidence
+        task, group_doc = evidence
         worker: dict[str, Any] | None = None
-        if task.group_name is not None:
-            try:
-                group_doc = _load_group_cached(
-                    cfg, task.group_name, group_cache, budget=budget, read_group_fn=read_group_fn
-                )
-            except _GroupBudgetExceeded:
-                return "budget_reached"
-            except _GroupReadError:
-                return "stop_unresolved"
-            if has_active_cancellation(cfg, task, group_doc):
-                return "skip"
-
         if task_gather_blocks_machine(task, machine_name) or _is_active_gather_target(task, machine_name):
             return "skip"
         if not task_machine_matches(task, machine_name):
@@ -999,20 +1031,11 @@ def observe_ranked_candidate_raw(
                 if not fits_worker_gpu_limit(req_units, worker["gpu_limit_gpus"], used=usage.get(task.group_name, 0)):
                     return "skip"
 
-        dep_start = int(dep_state["resume_index"]) if dep_state.get("resume_task_id") == task.task_id else 0
-        if dep_state.get("resume_task_id") == task.task_id:
-            dep_state["resume_task_id"] = None
-            dep_state["resume_index"] = 0
-        try:
-            gate, paused_idx = dep_eval.gate_bounded(task, budget=budget, start_index=dep_start)
-        except _DependencyReadError:
-            return "stop_unresolved"
-        if gate is None:
-            dep_state["paused_task_id"] = task.task_id
-            dep_state["paused_index"] = int(paused_idx or 0)
-            return "budget_reached"
-        if not gate.is_ready:
+        verdict = _entry_dependency_verdict(dep_eval, task, budget, dep_state)
+        if verdict == "blocked":
             return "skip"
+        if verdict != "ready":
+            return verdict
 
         next_attempt = int(task.attempt_control["next_attempt_number"])
         fencing_token = int(task.claim_control["fencing_epoch"]) + 1
@@ -1277,12 +1300,7 @@ def probe_ranked_primary_demand_raw(
                     "emptiness_witness": None,
                 }
 
-    dep_state: dict[str, Any] = {
-        "resume_task_id": continuation.dependency_task_id if continuation is not None else None,
-        "resume_index": int(continuation.dependency_after_index) if continuation is not None else 0,
-        "paused_task_id": None,
-        "paused_index": 0,
-    }
+    dep_state = _dependency_scan_state(continuation)
     slice_min_agg: int | None = None
     slice_min_exceeded: int | None = None
     slice_limit_usage: dict[str, int] = {}
@@ -1298,40 +1316,18 @@ def probe_ranked_primary_demand_raw(
 
     def evaluator(_bucket: MatchedBucket, entry: BucketEntry) -> str:
         nonlocal found_demand, slice_min_agg, slice_min_exceeded
-        try:
-            task = load_task_fn(cfg, entry.task_id)
-        except FileNotFoundError:
-            return "stale"
-        except (OSError, ValueError):
-            return "stop_unresolved"
-        if not task.is_ranked_queue or task.ready_generation != entry.ready_gen:
-            return "stale"
-        if task.state.get("projection") != "queued" or task.claim_control.get("active_claim") is not None:
-            return "stale"
-        if task.control.get("cancellation_requested_at") is not None or task.is_paused:
-            return "stale"
-        if is_cleanup_pending_on_task(task) or operation_exists(cfg, "cleanup", task.task_id):
-            return "stale"
-        try:
-            sub_status = _submission_committed_bounded(cfg, task, submission_cache, budget=budget)
-        except _GroupBudgetExceeded:
-            return "budget_reached"
-        if sub_status != "committed":
-            return "stop_unresolved"
-
-        group_doc: dict[str, Any] | None = None
-        if task.group_name is not None:
-            try:
-                group_doc = _load_group_cached(
-                    cfg, task.group_name, group_cache, budget=budget, read_group_fn=read_group_fn
-                )
-            except _GroupBudgetExceeded:
-                return "budget_reached"
-            except _GroupReadError:
-                return "stop_unresolved"
-            if has_active_cancellation(cfg, task, group_doc):
-                return "skip"
-
+        evidence = _read_ranked_entry(
+            cfg,
+            entry,
+            submission_cache=submission_cache,
+            group_cache=group_cache,
+            budget=budget,
+            load_task_fn=load_task_fn,
+            read_group_fn=read_group_fn,
+        )
+        if isinstance(evidence, str):
+            return "stop_unresolved" if evidence == "uncommitted" else evidence
+        task, group_doc = evidence
         if task_gather_blocks_machine(task, machine_name) or (
             gather_ctx is not None and task.task_id == gather_ctx.task_id
         ):
@@ -1340,20 +1336,11 @@ def probe_ranked_primary_demand_raw(
         if not is_eligible:
             return "skip"
 
-        dep_start = int(dep_state["resume_index"]) if dep_state.get("resume_task_id") == task.task_id else 0
-        if dep_state.get("resume_task_id") == task.task_id:
-            dep_state["resume_task_id"] = None
-            dep_state["resume_index"] = 0
-        try:
-            gate, paused_idx = dep_eval.gate_bounded(task, budget=budget, start_index=dep_start)
-        except _DependencyReadError:
-            return "stop_unresolved"
-        if gate is None:
-            dep_state["paused_task_id"] = task.task_id
-            dep_state["paused_index"] = int(paused_idx or 0)
-            return "budget_reached"
-        if not gate.is_ready:
+        verdict = _entry_dependency_verdict(dep_eval, task, budget, dep_state)
+        if verdict == "blocked":
             return "skip"
+        if verdict != "ready":
+            return verdict
 
         has_primary_worker = True
         group_limit: int | None = None
@@ -1652,91 +1639,43 @@ def probe_ranked_quiescence_raw(
                         "continuation": None,
                         "witness": None,
                     }
-        dep_state: dict[str, Any] = {
-            "resume_task_id": lane_cont.dependency_task_id if lane_cont is not None else None,
-            "resume_index": int(lane_cont.dependency_after_index) if lane_cont is not None else 0,
-            "paused_task_id": None,
-            "paused_index": 0,
-        }
-        found_state: str | None = None
+        dep_state = _dependency_scan_state(lane_cont)
 
         def evaluator(_bucket: MatchedBucket, entry: BucketEntry) -> str:
-            nonlocal found_state
-            try:
-                task = load_task_fn(cfg, entry.task_id)
-            except FileNotFoundError:
-                return "stale"
-            except (OSError, ValueError):
-                found_state = "pending"
-                return "stop_unresolved"
-            if not task.is_ranked_queue or task.ready_generation != entry.ready_gen:
-                return "stale"
-            if task.state.get("projection") != "queued" or task.claim_control.get("active_claim") is not None:
-                return "stale"
-            if task.control.get("cancellation_requested_at") is not None or task.is_paused:
-                return "stale"
-            if is_cleanup_pending_on_task(task) or operation_exists(cfg, "cleanup", task.task_id):
-                return "stale"
-            try:
-                sub_status = _submission_committed_bounded(cfg, task, submission_cache, budget=budget)
-            except _GroupBudgetExceeded:
-                return "budget_reached"
-            if sub_status != "committed":
-                found_state = "pending"
-                return "stop_unresolved"
-
-            group_doc: dict[str, Any] | None = None
+            evidence = _read_ranked_entry(
+                cfg,
+                entry,
+                submission_cache=submission_cache,
+                group_cache=group_cache,
+                budget=budget,
+                load_task_fn=load_task_fn,
+                read_group_fn=read_group_fn,
+            )
+            if isinstance(evidence, str):
+                return "stop_unresolved" if evidence == "uncommitted" else evidence
+            task, group_doc = evidence
             worker: dict[str, Any] | None = None
-            if task.group_name is not None:
-                try:
-                    group_doc = _load_group_cached(
-                        cfg, task.group_name, group_cache, budget=budget, read_group_fn=read_group_fn
-                    )
-                except _GroupBudgetExceeded:
-                    return "budget_reached"
-                except _GroupReadError:
-                    found_state = "pending"
-                    return "stop_unresolved"
-                if has_active_cancellation(cfg, task, group_doc):
-                    return "skip"
-
             if task_gather_blocks_machine(task, machine_name) or (
                 gather_ctx is not None and task.task_id == gather_ctx.task_id and not is_readiness_publish
             ):
                 return "skip"
             if not task_machine_matches(task, machine_name):
                 if is_readiness_publish:
-                    found_state = "active"
                     return "select"
                 return "skip"
             if task.group_name is not None:
                 if group_doc is None:
-                    found_state = "pending"
                     return "stop_unresolved"
                 if not group_worker_allows(group_doc["group"], task, machine_name):
                     if is_readiness_publish:
-                        found_state = "active"
                         return "select"
                     return "skip"
                 worker = group_doc["group"]["worker_set"].get(machine_name)
-            dep_start = int(dep_state["resume_index"]) if dep_state.get("resume_task_id") == task.task_id else 0
-            if dep_state.get("resume_task_id") == task.task_id:
-                dep_state["resume_task_id"] = None
-                dep_state["resume_index"] = 0
-            try:
-                gate, paused_idx = dep_eval.gate_bounded(task, budget=budget, start_index=dep_start)
-            except _DependencyReadError:
-                found_state = "pending"
-                return "stop_unresolved"
-            if gate is None:
-                dep_state["paused_task_id"] = task.task_id
-                dep_state["paused_index"] = int(paused_idx or 0)
-                return "budget_reached"
-            if not gate.is_ready:
-                if not is_idle_job_probe:
-                    found_state = "pending"
-                    return "stop_unresolved"
-                return "skip"
+            verdict = _entry_dependency_verdict(dep_eval, task, budget, dep_state)
+            if verdict == "blocked":
+                return "skip" if is_idle_job_probe else "stop_unresolved"
+            if verdict != "ready":
+                return verdict
 
             if is_idle_job_probe:
                 if working_directory_reason(task.spec) is not None:
@@ -1750,7 +1689,6 @@ def probe_ranked_quiescence_raw(
                 if cap is not None and req_units > cap:
                     if not _is_active_gather_target(task, machine_name):
                         return "skip"
-            found_state = "active"
             return "select"
 
         scan = scan_fn(
@@ -1768,7 +1706,7 @@ def probe_ranked_quiescence_raw(
             dep_state=dep_state,
             max_continuation_bytes=max_continuation_bytes,
         )
-        if found_state == "active" or scan["status"] == "selected":
+        if scan["status"] == "selected":
             return {
                 "scheduling_model": "ranked_queue_v1",
                 "state": "active",
@@ -1805,7 +1743,7 @@ def probe_ranked_quiescence_raw(
                 ),
                 "witness": None,
             }
-        if found_state == "pending" or scan["status"] != "exhausted" or scan.get("witness") is None:
+        if scan["status"] != "exhausted" or scan.get("witness") is None:
             return {"scheduling_model": "ranked_queue_v1", "state": "pending", "continuation": None, "witness": None}
         if lane == "gpu":
             effective_pinned = scan["witness"]
@@ -2090,9 +2028,7 @@ class RankedV1QueueProvider:
             and task.claim_control.get("fencing_epoch", -1) + 1 != candidate.fencing_token
         ):
             return CandidateValidation(valid=False, reason="task_changed")
-        if task.state.get("projection") != "queued" or task.claim_control.get("active_claim") is not None:
-            return CandidateValidation(valid=False, reason="candidate_stale")
-        if task.control.get("cancellation_requested_at") is not None or task.is_paused:
+        if not task_is_ready_v3_indexable(task):
             return CandidateValidation(valid=False, reason="candidate_stale")
         if is_cleanup_pending_on_task(task) or operation_exists(cfg, "cleanup", task.task_id):
             return CandidateValidation(valid=False, reason="candidate_stale")

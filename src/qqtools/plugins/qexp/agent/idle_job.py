@@ -23,7 +23,6 @@ from ..gpu_policy import GpuPolicyView, GpuReservationPolicy, resolve_gpu_policy
 from ..runtime.locks import exclusive
 from ..runtime.paths import machine_runtime_paths
 from ..runtime.records import utc_now
-from ..runtime.resources.cpu_lane import cpu_occupied_locked
 from ..runtime.resources.idle_job import (
     idle_job_guard,
     idle_job_instance_path,
@@ -31,7 +30,7 @@ from ..runtime.resources.idle_job import (
     read_idle_job_ownership,
     write_idle_job_ownership,
 )
-from ..runtime.resources.reservations import gpu_occupied_locked
+from ..runtime.resources.occupancy import cpu_occupied_locked, gpu_occupied_locked
 from ..runtime.store import atomic_replace, read_json_limited
 from . import idle_job_policy as policy
 from . import idle_job_status as idle_status

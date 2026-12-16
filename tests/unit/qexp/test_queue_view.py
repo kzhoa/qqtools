@@ -751,3 +751,17 @@ def test_queue_bounds_unknown_usage(tmp_path: Path, limit, used, expected) -> No
         )
         == expected
     )
+
+
+def test_paused_task_remains_visible_beside_ranked_entries(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.runtime.task_queue_controls import pause_tasks
+
+    cfg, runtime, _ = _setup_project(tmp_path, ("g1",))
+    _publish_machine(cfg, visible=[0], reserved=[], observed_state="active")
+    paused = _submit_one(cfg, name="paused")["task_id"]
+    ready = _submit_one(cfg, name="ready")["task_id"]
+    pause_tasks(cfg, [paused])
+    view = build_queue_view(cfg, local_machine_name="g1", local_runtime_root=runtime.root)
+    rows = view["machines"][0]["waiting_candidates"]
+    assert sorted(row["task_id"] for row in rows) == sorted([paused, ready])
+    assert [row["task_id"] for row in rows if row["reason"] == "task_paused"] == [paused]

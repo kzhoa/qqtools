@@ -23,6 +23,7 @@ from ..runtime.dependency_projection import begin_mutation, complete_mutation, s
 from ..runtime.gather import unlink_gather_slot_if_matches
 from ..runtime.group_discovery.changes import record_task_change
 from ..runtime.locks import dependency_lock, gather_slot_lock, schema_writer_lock, sorted_group_locks, task_locks
+from ..runtime.mutation_cleanup import clear_after_attempt
 from ..runtime.mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
 from ..runtime.mutation_coordinator import MutationCoordinator, PreparedTransition, TruthCommitSession
 from ..runtime.operation_store import has_cleanup_operation as has_cleanup_operation
@@ -1009,9 +1010,7 @@ def edit_dependencies(
                 truth_result = None
                 publication_result = None
                 clear_error: BaseException | None = None
-                commit_started = False
                 try:
-                    commit_started = True
                     truth_result = coordinator.commit_truth(locked_ctx, prepared, commit_fn=_commit_dep_and_gather)
                     if truth_result.error is not None:
                         raise truth_result.error
@@ -1019,26 +1018,9 @@ def edit_dependencies(
                     if publication_result.error is not None:
                         raise publication_result.error
                 finally:
-                    if truth_result is None:
-                        coordinator.clear_intent(
-                            locked_ctx,
-                            prepared.op_id,
-                            TruthOutcome.OUTCOME_UNKNOWN if commit_started else TruthOutcome.DEFINITELY_NOT_COMMITTED,
-                            PublicationOutcome.UNKNOWN if commit_started else PublicationOutcome.NOT_PUBLISHED,
-                        )
-                    else:
-                        if publication_result is not None:
-                            pub_outcome = publication_result.outcome
-                        elif truth_result.outcome is TruthOutcome.DEFINITELY_NOT_COMMITTED:
-                            pub_outcome = PublicationOutcome.NOT_PUBLISHED
-                        else:
-                            pub_outcome = PublicationOutcome.UNKNOWN
-                        _cleared, clear_error = coordinator.clear_intent(
-                            locked_ctx,
-                            prepared.op_id,
-                            truth_result.outcome,
-                            pub_outcome,
-                        )
+                    clear_error = clear_after_attempt(
+                        coordinator, locked_ctx, prepared, truth_result, publication_result
+                    )
                 if clear_error is not None:
                     raise clear_error
             else:

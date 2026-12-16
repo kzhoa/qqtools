@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Iterable
 
 from ..paths import shared_paths
+from ..ranked_membership import is_unpaused_ranked_queue_member
 from ..records import TaskRecord
 
 READY_V3_SCHEMA_VERSION = 1
@@ -69,23 +70,7 @@ def bucket_lock_id(bucket_key: str) -> str:
     return bucket_key.replace("/", "__")
 
 
-def task_is_ready_v3_indexable(task: TaskRecord) -> bool:
-    """Return True iff a ranked TaskRecord belongs in a ready_v3 bucket.
-
-    Dependency-waiting Tasks remain in-bucket (per §5.2); paused, claimed,
-    cancelling, and non-queued Tasks are excluded.
-    """
-    if not task.is_ranked_queue:
-        return False
-    if task.state.get("projection") != "queued":
-        return False
-    if task.is_paused:
-        return False
-    if task.control.get("cancellation_requested_at") is not None:
-        return False
-    if task.claim_control.get("active_claim") is not None:
-        return False
-    return True
+task_is_ready_v3_indexable = is_unpaused_ranked_queue_member
 
 
 def bucket_address_for_task(task: TaskRecord) -> BucketAddress:

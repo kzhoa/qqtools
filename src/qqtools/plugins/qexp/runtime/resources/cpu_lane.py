@@ -156,12 +156,6 @@ def _snapshot_locked(
     return policy, tuple(records)
 
 
-def cpu_occupied_locked(runtime_root: Path) -> bool:
-    """Read usage under the caller's CPU lock without reconciling expired offers."""
-    _, records = _snapshot_locked(local_paths(runtime_root), reconcile_expired=False)
-    return bool(records)
-
-
 def set_cpu_lane_capacity(runtime_root: Path | Any, *, capacity: int) -> CpuLanePolicy:
     """Atomically set CPU-only capacity without invalidating live reservations.
 

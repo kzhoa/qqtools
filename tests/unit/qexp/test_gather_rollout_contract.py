@@ -522,3 +522,25 @@ def test_maintenance_service_rotates_gather_cursor_across_nine_plus_slots(tmp_pa
     assert read_gather_slot(cfg.shared_root, "g09") is None
     assert load_task(cfg, "task_g09").gather_state is None
     assert second["maintenance_state"] == "waiting"
+
+
+def test_gather_retains_matching_overlay_when_dependency_evidence_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qqtools.plugins.qexp.runtime import gather_recovery
+
+    cfg = _make_cfg(tmp_path)
+    now = _write_target_state(cfg, machine_name="g1")
+    task, slot = _write_task_and_slot(cfg, depends_on=["parent"])
+    before = load_task(cfg, task.task_id).to_dict()
+
+    def unreadable(*args):
+        raise OSError("temporary read failure")
+
+    monkeypatch.setattr(gather_recovery, "dependency_gate", unreadable)
+    result = reconcile_gather_slot(cfg, "g1", now_utc=now)
+    assert result.action == "deferred_uncertain"
+    assert result.reason == "dependency_gate_unreadable"
+    assert not result.mutated
+    assert read_gather_slot(cfg.shared_root, "g1") == slot
+    assert load_task(cfg, task.task_id).to_dict() == before
