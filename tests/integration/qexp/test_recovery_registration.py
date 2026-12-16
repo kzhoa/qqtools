@@ -43,7 +43,7 @@ def test_preparation_preserves_authority_and_retry_does_not_republish(registered
     assert stored["recovery_prepared"] is True
     assert runtime.registration_status(binding)["write_eligible"]
     assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == [
-        "task-events-v1",
+        "task-events-v2",
         "ranked-queue-v1",
     ]
 

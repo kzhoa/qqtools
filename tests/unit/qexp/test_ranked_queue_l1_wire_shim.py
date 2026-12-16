@@ -629,7 +629,7 @@ def test_upgrade_ops_peer_gated_legacy_activation(tmp_path: Path) -> None:
     _write_peer("g1", [RANKED_QUEUE_CAPABILITY])
     _write_peer("g2", [])
 
-    # Downgrade schema.json to un-activated legacy schema (required_capabilities=[]),
+    # Downgrade schema.json to un-activated legacy scheduling schema,
     # simulating a Project created before ranked_queue_v1 activation on a registered host.
     atomic_replace(
         schema_version_path(cfg),
@@ -639,7 +639,7 @@ def test_upgrade_ops_peer_gated_legacy_activation(tmp_path: Path) -> None:
                 "version": PROJECT_FORMAT_VERSION,
                 "minimum_reader_version": PROJECT_FORMAT_VERSION,
                 "created_at": utc_now(),
-                "required_capabilities": [],
+                "required_capabilities": ["task-events-v2"],
             }
         },
     )

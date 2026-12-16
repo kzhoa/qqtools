@@ -203,7 +203,7 @@ def test_normalized_leaf_help_matches_the_characterization_baseline() -> None:
     # argparse produces distinct stable normalized forms on Python 3.12 and the
     # standard Python 3.13 toolchain even though the parser definitions match.
     assert hashlib.sha256(text.encode()).hexdigest() in {
-        "122369343b3363a0b0f66b832b251b70c5d5290270b626a773b52412b54edf36",
+        "ce6f2d91723f553d5a4e3d9d26dd6c985da4f163635646f9994128ef9c5b2e50",
     }
 
 

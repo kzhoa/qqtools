@@ -14,7 +14,7 @@ from ..project_format import (
     RANKED_QUEUE_CAPABILITY,
     read_project_schema,
     schema_version_path,
-    validate_project_schema_for_activation,
+    validate_ranked_activation_schema,
 )
 from ..rank_authority import initialize_rank_authority
 from ..ready_v3 import rebuild_ready_v3
@@ -474,7 +474,7 @@ def activate_ranked_queue(
                     f"Project identity mismatch for {root}: expected {expected_project_id!r}, got {actual_pid!r}."
                 )
         schema = read_project_schema(cfg)
-        state = validate_project_schema_for_activation(schema)
+        state = validate_ranked_activation_schema(schema)
         journal_file = activation_journal_path(root)
         if state == "ranked":
             # Idempotent post-swap finalization (P0-6): if a previous activation crashed

@@ -68,7 +68,7 @@ def save_task(
     validate_task_record_for_project(task, ranked_queue=True)
     path = task_path(cfg.shared_root, task.task_id)
 
-    def write_truth(previous: TaskRecord | None) -> None:
+    def write_truth() -> None:
         phase = task.state["projection"]
         reason = None
         if phase == "succeeded":
@@ -100,10 +100,9 @@ def save_task(
         observation_projection._validate_task_id(task.task_id)
         previous = observation_projection._load_previous_task(cfg, task.task_id)
         if _observation_membership_unchanged(previous, task):
-            write_truth(previous)
+            write_truth()
             return
-        with observation_projection._preloaded_previous_task_scope(cfg, task.task_id, previous):
-            observation_projection.publish_task(cfg, task, write_truth)
+        observation_projection.publish_task(cfg, task, write_truth)
 
 
 def _unlink_task_truth(cfg: object, task_id: str) -> None:

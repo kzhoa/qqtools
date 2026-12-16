@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-15
+updated_at: 2026-12-16
 archived_at:
 ---
 
@@ -11,19 +11,19 @@ archived_at:
 
 `initialize_shared_root` (`layout.py`) initializes new Projects at Project format `7` with:
 
-- `schema/version.json` carrying `required_capabilities: ["task-events-v1", "ranked-queue-v1"]`
+- `schema/version.json` carrying `required_capabilities: ["task-events-v2", "ranked-queue-v1"]`
 - `scheduling/rank-authority.json` initialized at `{min_rank: 0, max_rank: 0, revision: 0}`
 - `ready_v3/` initialized in `state: "active"` (with no legacy `.qexp/indexes/ready/`,
   `.qexp/indexes/offer-deadlines/`, or `.qexp/operations/availability/` directories)
 
-`validate_project_schema` (`runtime/project_format.py`) requires `"ranked-queue-v1"` in
-`required_capabilities` (`SUPPORTED_REQUIRED_CAPABILITIES = {"task-events-v1", "ranked-queue-v1"}`)
+`validate_project_schema` (`runtime/project_format.py`) requires both capabilities in
+`required_capabilities` (`SUPPORTED_REQUIRED_CAPABILITIES = {"task-events-v2", "ranked-queue-v1"}`)
 for all ordinary readers and writers. Opening an un-activated `cursor_v1` Project or a Project
 carrying the `"ranked-queue-activating-v1"` activation fence fails closed with `UnsupportedFormatError`
 before any mutation. Exclusive activation and recovery entrypoints (`ranked_queue_activation.py`,
 `agent/upgrade_discovery.py`, `commands/upgrade_ops.py`) validate `schema/version.json` through
-`validate_project_schema_for_activation()`, classifying roots into `"legacy"`, `"activating"`, or
-`"ranked"` and advancing `1.4.6 -> 1.5.0` `L1` activation automatically once all active peers
+`validate_ranked_activation_schema()`, classifying roots into `"legacy"`, `"activating"`, or
+`"ranked"` and advancing ranked activation after the L2 observation upgrade once all active peers
 advertise `"ranked-queue-v1"` (or explicitly via
 `qexp admin upgrade advance --project PATH --enable-ranked-queue`). The `1.4.0` offline Task ID
 converter (`task_id_migration.py` / `qexp admin migrate`, `QQTOOLS-COMPAT-0029`) is retired and
@@ -451,6 +451,34 @@ The implementation must preserve these invariants:
 13. GPU and CPU reservation failures converge without permanently leaking qexp capacity.
 14. Lease expiry after launch authorization never creates an automatic replacement.
 15. `ready_v3`, `indexes/task-dependencies/`, `indexes/task-observation/`, and summaries are rebuildable from durable truth; `scheduling/rank-authority.json` self-heals monotonically from Task truth under exclusive `schema_lock`.
+16. Every consumer of derived data must establish what committed facts the result covers and whether incomplete publication could invalidate its use. Unknown coverage limits the claims the consumer may make.
+
+### 4.1 Coverage of derived data
+
+This invariant applies to shared indexes, local caches, summaries and internal decisions.
+For each use, identify the authoritative records, the commit point that makes a change
+visible, and the scope and revision or interval covered by the result. For example,
+a staged Task becomes visible on Submission Operation commit. Its file or index entry
+alone cannot establish visibility.
+
+- **Exact results and negative answers.** An exact count or a conclusion that no work
+  exists requires evidence of complete coverage for the claimed scope. If an unfinished
+  publication could change the answer, verify against authority within the operation's
+  budget or use its defined unknown, incomplete or unavailable outcome. An unchanged
+  event watermark alone cannot rule out a missing publication.
+- **Live and bounded reads.** State only what the inspected range establishes. An empty
+  page with a continuation does not establish absence. Counts and sample identities
+  attributed to one revision must come from the same view. Later live enrichment and
+  successive pages need not share a snapshot.
+- **Advisory results.** A hint with unknown coverage may guide a search where the
+  operation permits it. It cannot establish completeness or replace the authoritative
+  checks required for mutation, claim or launch.
+
+If a committed change can outlive an interrupted publication, readers and recovery
+must be able to detect the gap or revalidate the affected facts before relying on
+coverage. Finishing one writer's publication must preserve evidence of other pending
+changes. Verify these properties across interruption between commit and publication,
+overlapping writers, restart and rebuild.
 
 ## 5. Coordination Primitives
 
@@ -676,13 +704,13 @@ schema:
   minimum_reader_version: 7
   created_at: str
   required_capabilities:
-    - task-events-v1
+    - task-events-v2
     - ranked-queue-v1
 ```
 
 `validate_project_schema()` requires exact `version: 7`, `minimum_reader_version: 7`, unique string
-capabilities drawn from `{"task-events-v1", "ranked-queue-v1"}`, and `"ranked-queue-v1"` present.
-During fenced `1.4.6 -> 1.5.0` L1 activation (`QQTOOLS-COMPAT-0037`), `"ranked-queue-activating-v1"`
+capabilities matching exactly `{"task-events-v2", "ranked-queue-v1"}`.
+During fenced ranked queue activation (`QQTOOLS-COMPAT-0037`), `"ranked-queue-activating-v1"`
 temporarily fences ordinary readers and writers until `ready_v3` and `rank-authority.json` are active
 and `"ranked-queue-v1"` is atomically published.
 
@@ -2820,7 +2848,7 @@ transitions, in-place queue controls, Group control, dependency edits, and clean
 Schema/capability activation and `rank-authority.json` repair hold the exclusive `schema_lock`,
 waiting for all narrow writers and preventing schema mutation from overtaking an in-flight writer.
 After acquiring either side of the writer fence, writers validate the complete
-`required_capabilities` set (`"ranked-queue-v1"` required). Nested writer scopes reuse the outer
+`required_capabilities` set (`"ranked-queue-v1"` and `"task-events-v2"` required). Nested writer scopes reuse the outer
 validation while retaining its schema lock.
 
 The operation exists before Task or provisional Group publication, so `doctor` can recover a
@@ -3674,7 +3702,7 @@ no successful claim, it persists the successor of the starting binding.
 
 After ready-index activation on legacy `cursor_v1` Projects, project selection uses a persistent
 project cursor and candidate selection uses one persistent cursor for each project and queue scope.
-On `ranked-queue-v1` Projects (gated by `required_capabilities: ["ranked-queue-v1"]` and fenced
+On `ranked-queue-v1` Projects (gated by `required_capabilities: ["task-events-v2", "ranked-queue-v1"]` and fenced
 during opt-in activation by `"ranked-queue-activating-v1"`), candidate selection uses the sidecar
 `<project>/.qexp/ready_v3/` `(owner_key, eligibility_key, lane, width)` bucket index ordered by
 numeric signed `(queue_rank, task_id)` with byte-bounded (<64 KiB) pages, `<project>/.qexp/scheduling/rank-authority.json`
@@ -4998,40 +5026,46 @@ Only active clean state may serve pages. Missing/building state returns
 `index_not_ready`; corrupt, dirty or degraded state returns `index_unavailable`.
 Reads do not trigger repair or fall back to an inventory.
 
-Each rebuild generation has independent unfiltered, phase, Group, and combined
-phase/Group partitions. Canonical filter hashes address partitions directly.
-A mandatory ordered catalog distinguishes an absent partition from the loss of a
-known partition. Ordered radix bucket pages contain at most 128 keys and occupy
-at most 64 KiB. Page traversal seeks strictly after the last inspected Task ID,
-including stale or deleted candidates; it does not inventory directories or
-replay earlier keys. IDs use the existing ASCII identifier syntax and fit the
-250-byte Task filename stem limit.
+Each generation identifies a shared `indexes/task-events/<epoch>/` snapshot
+and per-machine framed event streams. A local SQLite cache replays the snapshot
+and subsequent frames. Replay and compaction work are separate from the candidate
+budget. Each request normally inspects at most `max(page_size, 256)` candidates
+(maximum 1000). Explicit candidate limits use the same 1–1000 range. Ordered SQL
+seeks use one lookahead row. A continuation resumes strictly after the last
+inspected key, including stale and deleted candidates. Task IDs use the existing
+ASCII identifier syntax and fit the 250-byte filename stem limit.
 
-A request inspects at most `max(page_size, 256)` Task candidates (maximum 1000).
-The partition traversal reads at most 1024 pages and 8 MiB; catalog lookup reads
-at most 65 additional pages, each bounded by 64 KiB. Thus total index-page work
-is at most 1089 pages and less than 13 MiB, plus bounded state/schema metadata.
-Diagnostics count catalog and candidate pages/bytes together. Task JSON parses,
-dependency evaluations and direct prerequisite reads are accounted separately.
+A Submission publishes all members at its durable commit. Staging writes no
+visible upserts. Replay includes previously staged files. Rebuild checks the
+owning Submission before indexing a member and stops on unverifiable evidence.
+Direct Task listings, inspection and bounded selector fallbacks also verify the
+Submission. An unknown outcome cannot certify a unique match. A writer that
+cannot verify membership can persist recovery truth only after invalidation and
+leaves the generation unavailable for repair.
 
-The writer lock order is schema, optional Group, Task, then observation. Schema
-activation holds the exclusive schema fence. Ordinary saves/deletes serialize
-publication using the observation fence. Durable dirty state and a new revision
-precede truth mutation; publication updates changed memberships and clears dirty
-only after their durability barriers. Memberships unchanged by a Task update need
-no page rewrite. Index publication failure after successful truth leaves queries
-unavailable and schedules rebuild; it does not undo truth or prevent terminal
-reconciliation from acknowledging a successful truth commit. Failure to durably
-invalidate query eligibility before truth is a write failure.
+The commit and rebuild slice use the same observation fence so a member skipped
+during staging is covered by the batch append or a subsequent rebuild.
 
-Queries copy a bounded candidate batch under the nonblocking observation fence,
-read Task and prerequisite truth outside it, and check generation/revision again
-before returning. Concurrent publication may return `index_unavailable`; callers
-can retry. This avoids serving persistent stale negatives after a partial write.
-Missing Task truth removes that candidate; malformed or unreadable truth is an
-explicit error. Cursors bind project identity, normalized filters, ordering
-version, rebuild generation, and last inspected ID. They are validated values,
-never filesystem paths.
+The lock order is schema, optional Group, Task, then observation. Ordinary
+membership changes, deletes and Submission commits serialize with rebuild.
+The writer advances the revision and durably marks a clean active or building
+generation degraded and dirty under a Project activation transaction before
+changing visible truth. Failure to invalidate prevents that change. Only this
+writer can restore its clean state, after durable event append. Unchanged
+memberships need no publication. An absent or already invalid generation stays
+unavailable across later writes until capture from truth. A failed append never
+undoes truth. Agent observation maintenance detects interrupted publication
+without needing a final action from the failed writer.
+
+A cache sync calculates replay offsets and applies updates in one write
+transaction. Before consuming rows, pin one SQLite read view, match the epoch and
+watermark and recheck the shared generation, revision and clean state. A partial
+trailing frame never qualifies for warm cache reuse. Release the view before
+Task hydration. ID and history pages check the clean generation and stream
+watermark again before enrichment. Concurrent publication may return
+`index_unavailable`. Missing truth skips a candidate. Unreadable or malformed
+truth fails the page. Cursors bind Project identity, normalized filters, order,
+generation and last inspected key. Cursor values never become filesystem paths.
 
 Unfiltered traversal retains cursor version 1 unchanged. An exact Task-name filter uses cursor
 version 2 and adds the case-sensitive name to the bound filters. A version-1 cursor cannot acquire
@@ -5039,8 +5073,9 @@ a name filter, and a version-2 cursor cannot change or remove it. Name filtering
 bounded candidate-page read and before dependency evaluation; nonmatching candidates still advance
 the cursor, and the query never reads more pages merely to fill the requested result size.
 
-New roots initialize an empty active generation. The offline cutover establishes
-the projection on bridged Projects. The global agent advances repairs across
+New roots initialize an empty active generation. The [L2 machine coordinator](qexp_upgrade_guide.md#coordinated-observation-upgrade-from-147-to-148)
+invalidates the previous generation before publishing `task-events-v2` under
+the exclusive schema lock. This prevents reuse of pre-upgrade stale negatives. The global agent advances repairs across
 registered Projects independently of scheduling. Writers publish while
 building. Durable bounded directory capture and namespace revision checks prevent
 activation from overtaking uncaptured truth. Concurrent namespace replacement can
@@ -5062,12 +5097,9 @@ change, including retry. A same-phase save preserves the durable timestamp.
 Recency is best-effort wall-clock order across machines. Task ID ascending
 breaks ties within a second.
 
-Projection version 2 maintains six phase counts and six recency trees alongside
-the Task ID partitions. Each key consists of twelve digits encoding seconds until
-9999-12-31T23:59:59Z, a hyphen, and the Task ID. The same publication fence covers
-Task creation, phase changes, deletion and index updates. A rebuild derives
-both counts and ordering from Task truth. The offline cutover verifies the dashboard projection before committing
-schema 7. Fresh Projects initialize it with the root.
+Phase counts and recency samples come from live rows in the same SQLite view.
+History cursors encode twelve digits of seconds until 9999-12-31T23:59:59Z, a
+hyphen and the Task ID. Rebuild derives counts and order from committed truth.
 
 `observer.read_dashboard_summary` copies counts and sample identities (Task ID,
 phase and phase-change timestamp) under one generation and revision. Only a

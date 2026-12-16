@@ -1,32 +1,72 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-13
+updated_at: 2026-12-16
 archived_at:
 ---
 
 # qexp Upgrade and Ready-Index Recovery Guide
 
-This guide is for an existing qexp project rooted at `PROJECT_ROOT` (for example,
-`/mnt/share/myproject/.qexp`). Run commands with its explicit Project path. Use the [1.3.35 bridge appendix](qexp_1_3_35_bridge.md) for historical pre-1.4.0 data formats.
+Use the [1.3.35 bridge appendix](qexp_1_3_35_bridge.md) for historical pre-1.4.0 data formats.
+The observation upgrade operates on the machine registry. Commands that explicitly
+select a Project use its Project path.
 
-## L1 Rolling Upgrade: `1.4.6 -> 1.5.0` (`ranked-queue-v1` cutover)
+## Coordinated observation upgrade from 1.4.7 to 1.4.8
 
-`qqtools 1.5.0` completes the `L1` (`legacy_removed`) cutover to `ranked-queue-v1` scheduling
-(`QQTOOLS-COMPAT-0037`). Running training processes continue uninterrupted without a coordinated
-fleet stop or workload drain:
+The owner approved L2 for `QQTOOLS-COMPAT-0039`. The released writer can advance Task
+truth without preserving the new observation publication contract. Mixed active
+writers could therefore leave an apparently current index with missing Tasks.
+The new required capability fences returning 1.4.7 writers. Rolling activation is
+unsafe because it would also prevent old agents from supervising upgraded Projects.
 
-1. **Normal machine-rolling procedure (run on one machine at a time):**
+Run each step on **every participating machine** before moving to the next step.
 
-   ```bash
-   python -m pip install --upgrade qqtools
-   qexp agent restart
-   ```
+1. Suspend submissions and recovery commands, stop automatic agent restarts, run
+   `qexp agent stop`, and let residual Project I/O workers exit. Leave running training
+   processes and their passive runners alone. A runner can finish during this window
+   and publish its machine-local exit record for reconciliation on restart.
+2. Run `python -m pip install --upgrade qqtools==1.4.8` on all machines, including
+   hosts that run standalone qexp commands. Keep old agents and clients stopped.
+3. Run `qexp admin upgrade advance --enable-task-events-v2 --format json` once per
+   MachineRuntime. It holds local scheduler authority and cannot verify remote
+   processes. It visits all locally registered Projects, including disabled ones.
+   It also checks the local registration transaction under the registry lock.
+   An interrupted first enrollment can leave a Project only in this journal.
+   The coordinator verifies and upgrades that root once, preserving the journal
+   for normal agent startup recovery. The report identifies these roots with
+   `discovery_source: registration_transaction`. Projects absent from both the
+   registry and journal on every machine are outside discovery. The command reports
+   each result and exits nonzero on incomplete coverage. Restore missing mounts,
+   resolve identity or protocol errors and retry the same command after contention
+   or interruption. A completed Project keeps its generation on replay. Never edit
+   schema capabilities manually or roll back a converted Project to an old writer.
+4. Once all machines report `all_roots_complete`, run `qexp agent start` and resume
+   submissions. Inspect `qexp admin upgrade status --format json` and `qexp agent status`.
+   Confirm the original Attempt outcome for work that finished while agents were down.
+   For this command, `all_roots_complete` covers the observation cutover only.
+   Projects awaiting ranked activation still show `pending` and `admission_blocked`
+   with a `legacy` or `activating` ranked state. Restart agents to resume that work.
 
-   Between `pip install --upgrade` and `qexp agent restart`, a bounded single-host wire-envelope
-   shim allows an already-running `1.4.6` controller to communicate with newly spawned `1.5.0`
-   `project_io_worker` subprocesses, and `ProjectIOExecutor` tolerates prior-epoch `1.4.6` request/result
-   envelopes across restart recovery.
+The coordinator accepts format 7 with `task-events-v1` or no observation capability.
+It preserves ranked, pre-ranked and interrupted ranked activation state. Under the
+exclusive Project schema lock it first invalidates the old observation generation,
+then atomically replaces the capability with `task-events-v2`. It reads no Task
+inventory. Unknown or contradictory capabilities block that Project. Ordinary
+readers and writers require both `task-events-v2` and `ranked-queue-v1`.
+Background repair rebuilds observation after restart. Indexed queries may remain
+unavailable while scheduling and terminal reconciliation resume. For the single
+local running-Attempt test, the budget from coordinator invocation through restart
+and reconciliation is 30 seconds. Fleet coordination, installation, remounts and
+background repair are separate from this measured interval.
+
+## Ranked queue activation after the observation upgrade
+
+The earlier `QQTOOLS-COMPAT-0037` L1 scheduling transition remains peer-gated.
+Its wire compatibility does not permit mixing v1 and v2 observation writers.
+
+1. **Fresh roots and admission.** New Projects initialize both capabilities directly.
+   The coordinated observation upgrade must complete before automatic or explicit
+   ranked activation on existing roots.
 
 2. **Automatic peer-gated `ranked-queue-v1` activation:**
    - Ordinary `1.5.0` readers and writers fail closed in `validate_project_schema()` unless
@@ -70,7 +110,11 @@ fleet stop or workload drain:
      `operations/submissions/*.json` records remain replay-compatible with `--idempotency-key` and
      in-flight recovery in `1.5.0`.
 
-## L1 Machine-Rolling `gather-v1` Rollout
+## Historical L1 `gather-v1` rollout
+
+The following mixed-version and rollback instructions apply only before the
+observation cutover. After activation, all clients and agents accessing the
+Project must support `task-events-v2`.
 
 `qexp task gather` / `ungather` (`gather-v1`) rolls out as an **L1 machine-rolling** capability
 on `ranked-queue-v1` Projects without bumping `schema/version.json::required_capabilities`:

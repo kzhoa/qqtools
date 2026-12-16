@@ -11,7 +11,9 @@ from .paths import shared_paths
 from .store import read_json, read_json_limited
 
 PROJECT_FORMAT_VERSION = 7
-TASK_EVENTS_CAPABILITY = "task-events-v1"
+TASK_EVENTS_CAPABILITY = "task-events-v2"
+# QQTOOLS-COMPAT-0039: accepted only by the coordinated upgrade, never by ordinary writers.
+LEGACY_TASK_EVENTS_CAPABILITY = "task-events-v1"
 # QQTOOLS-COMPAT-0037: Dual-protocol ranked-queue-v1 opt-in capability & activation fence.
 RANKED_QUEUE_CAPABILITY = "ranked-queue-v1"
 RANKED_QUEUE_ACTIVATING_FENCE = "ranked-queue-activating-v1"
@@ -20,13 +22,11 @@ SUPPORTED_REQUIRED_CAPABILITIES = frozenset({TASK_EVENTS_CAPABILITY, RANKED_QUEU
 
 def is_supported_required_capabilities(value: object) -> bool:
     """Return whether `required_capabilities` is a valid, supported capability list."""
-    if not isinstance(value, list):
-        return False
-    if len(set(value)) != len(value):
-        return False
     return (
-        all(isinstance(item, str) and item in SUPPORTED_REQUIRED_CAPABILITIES for item in value)
-        and RANKED_QUEUE_CAPABILITY in value
+        isinstance(value, list)
+        and len(value) == len(SUPPORTED_REQUIRED_CAPABILITIES)
+        and all(isinstance(item, str) for item in value)
+        and set(value) == SUPPORTED_REQUIRED_CAPABILITIES
     )
 
 
@@ -36,6 +36,18 @@ def _format_unsupported_message(detected: object, message: str | None = None) ->
     if isinstance(detected, dict):
         caps = detected.get("required_capabilities")
         if isinstance(caps, list):
+            if (
+                TASK_EVENTS_CAPABILITY not in caps
+                and all(
+                    item in (LEGACY_TASK_EVENTS_CAPABILITY, RANKED_QUEUE_CAPABILITY, RANKED_QUEUE_ACTIVATING_FENCE)
+                    for item in caps
+                )
+                and RANKED_QUEUE_ACTIVATING_FENCE not in caps
+            ):
+                return (
+                    f"Project requires {TASK_EVENTS_CAPABILITY!r} before {RANKED_QUEUE_CAPABILITY!r} admission. "
+                    "Stop all agents and run `qexp admin upgrade advance --enable-task-events-v2` on every machine."
+                )
             if RANKED_QUEUE_ACTIVATING_FENCE in caps:
                 if RANKED_QUEUE_CAPABILITY in caps:
                     return (
@@ -169,7 +181,9 @@ def validate_project_schema_for_activation(schema: object) -> str:
         or type(schema.get("minimum_reader_version")) is not int
         or schema["minimum_reader_version"] != PROJECT_FORMAT_VERSION
         or not isinstance(caps, list)
+        or not all(isinstance(item, str) for item in caps)
         or len(set(caps)) != len(caps)
+        or (TASK_EVENTS_CAPABILITY in caps and LEGACY_TASK_EVENTS_CAPABILITY in caps)
         or not isinstance(schema.get("created_at"), str)
     ):
         raise UnsupportedFormatError(schema)
@@ -182,14 +196,25 @@ def validate_project_schema_for_activation(schema: object) -> str:
     has_ranked = RANKED_QUEUE_CAPABILITY in caps
     if has_activating and has_ranked:
         raise UnsupportedFormatError(schema)
-    allowed = SUPPORTED_REQUIRED_CAPABILITIES | {RANKED_QUEUE_ACTIVATING_FENCE}
-    if not all(isinstance(item, str) and item in allowed for item in caps):
+    allowed = SUPPORTED_REQUIRED_CAPABILITIES | {RANKED_QUEUE_ACTIVATING_FENCE, LEGACY_TASK_EVENTS_CAPABILITY}
+    if not set(caps) <= allowed:
         raise UnsupportedFormatError(schema)
     if has_activating:
         return "activating"
     if has_ranked:
         return "ranked"
     return "legacy"
+
+
+def validate_ranked_activation_schema(schema: dict[str, Any]) -> str:
+    """QQTOOLS-COMPAT-0039: automatic ranked activation cannot authorize observation cutover."""
+    state = validate_project_schema_for_activation(schema)
+    if TASK_EVENTS_CAPABILITY not in schema.get("required_capabilities", []):
+        raise UnsupportedFormatError(
+            schema,
+            message="Stop all agents and run `qexp admin upgrade advance --enable-task-events-v2` before ranked activation.",
+        )
+    return state
 
 
 def validate_project_format(cfg: object) -> dict[str, Any]:
@@ -200,7 +225,7 @@ def validate_project_format(cfg: object) -> dict[str, Any]:
 
 def classify_project_activation_state(cfg: object) -> str:
     """Read and classify schema/version.json for exclusive activation/recovery."""
-    return validate_project_schema_for_activation(read_project_schema(cfg))
+    return validate_ranked_activation_schema(read_project_schema(cfg))
 
 
 def validate_project_schema(schema: object) -> None:

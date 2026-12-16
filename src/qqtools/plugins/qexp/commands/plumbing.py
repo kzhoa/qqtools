@@ -28,7 +28,7 @@ from ..config_types import RootConfig
 from ..gpu_policy import show_gpu_policy
 from ..layout import project_id
 from ..runtime.observation.api import ObservationError
-from ..runtime.observation.projection import inspect_observation, read_prefix_candidates
+from ..runtime.observation.projection import inspect_observation, is_committed, read_prefix_candidates
 from ..runtime.paths import attempt_path, machine_registration_path, shared_log_path, shared_paths, task_path
 from ..runtime.project_format import RANKED_QUEUE_CAPABILITY
 from ..runtime.rank_authority import rank_authority_path, read_rank_authority
@@ -46,7 +46,7 @@ from ..runtime.records import TASK_ID_PATTERN, AttemptRecord, TaskRecord, valida
 from ..runtime.registration_authority import registration_state
 from ..runtime.registration_protocol import MAX_REGISTRATION_RECORD_BYTES, validate_registration
 from ..runtime.resources.reservations import snapshot_with_cpu_policy
-from ..runtime.store import bounded_json_files, iter_json, read_json
+from ..runtime.store import iter_json, read_json
 from ..runtime.tasks import load_task
 from . import context as context_commands
 from .logs import LogUnavailableError, _confined_log_path, _latest_attempt_for_logs, _open_confined_log
@@ -54,7 +54,6 @@ from .logs import LogUnavailableError, _confined_log_path, _latest_attempt_for_l
 _DURATION_PATTERN = re.compile(r"^([0-9]+)([smhd])?$")
 _ATTEMPT_CURSOR_FIELDS = frozenset({"v", "task_id", "after"})
 _CANONICAL_BASE64_PATTERN = re.compile(r"^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2}(?:==)?|[A-Za-z0-9_-]{3}=?){0,1}$")
-_FALLBACK_SCAN_LIMIT = 200
 _MAX_LOG_READ_BYTES = 1_048_576
 _CURSOR_LIMIT_MAX = 200
 _ATTEMPT_LIMIT_MAX = 100
@@ -113,52 +112,6 @@ def _read_only_machine_runtime(runtime_root: str | Path | None) -> dict[str, Any
     return info
 
 
-def _bounded_fallback_prefix(cfg: RootConfig, prefix: str, *, limit: int = 21) -> tuple[list[str], bool]:
-    tasks_dir = shared_paths(cfg.shared_root)["tasks"]
-    if not tasks_dir.is_dir():
-        return [], True
-    candidates, truncated = bounded_json_files(tasks_dir, _FALLBACK_SCAN_LIMIT)
-    matches: list[str] = []
-    corrupt = False
-    for path in candidates:
-        try:
-            task = load_task(cfg, path.stem)
-        except (OSError, AttributeError, RuntimeError, ValueError, TypeError, KeyError):
-            corrupt = True
-            continue
-        if task.task_id != path.stem:
-            corrupt = True
-            continue
-        if task.task_id.startswith(prefix):
-            matches.append(task.task_id)
-            if len(matches) >= limit:
-                return matches, False
-    return matches, not truncated and not corrupt
-
-
-def _bounded_fallback_exact_name(cfg: RootConfig, name: str, *, limit: int = 21) -> tuple[list[str], bool]:
-    tasks_dir = shared_paths(cfg.shared_root)["tasks"]
-    if not tasks_dir.is_dir():
-        return [], True
-    paths, truncated = bounded_json_files(tasks_dir, _FALLBACK_SCAN_LIMIT)
-    matches: list[str] = []
-    corrupt = False
-    for path in paths[:_FALLBACK_SCAN_LIMIT]:
-        try:
-            task = load_task(cfg, path.stem)
-        except (OSError, AttributeError, RuntimeError, ValueError, TypeError, KeyError):
-            corrupt = True
-            continue
-        if task.task_id != path.stem:
-            corrupt = True
-            continue
-        if task.name == name:
-            matches.append(task.task_id)
-            if len(matches) >= limit:
-                return matches, False
-    return matches, not truncated and not corrupt
-
-
 def _resolve_target_selector(cfg: RootConfig, target: str) -> tuple[dict[str, Any], int]:
     if not isinstance(target, str) or not target:
         raise ValueError("target selector must be a non-empty string.")
@@ -166,8 +119,7 @@ def _resolve_target_selector(cfg: RootConfig, target: str) -> tuple[dict[str, An
         raise ValueError("target selector must be at most 250 characters.")
 
     valid_id_chars = TASK_ID_PATTERN.fullmatch(target) is not None
-    if valid_id_chars and task_path(cfg.shared_root, target).is_file():
-        load_task(cfg, target)
+    if valid_id_chars and task_path(cfg.shared_root, target).is_file() and is_committed(cfg, load_task(cfg, target)):
         return (
             {
                 "query": target,
@@ -188,7 +140,7 @@ def _resolve_target_selector(cfg: RootConfig, target: str) -> tuple[dict[str, An
         except ObservationError as exc:
             if exc.code not in {"index_not_ready", "index_unavailable"}:
                 raise
-            matches, complete = _bounded_fallback_prefix(cfg, target, limit=21)
+            matches, complete = observer.fallback_task_ids(cfg, target, prefix=True, limit=21)
         if len(matches) == 1 and complete:
             return (
                 {
@@ -221,7 +173,7 @@ def _resolve_target_selector(cfg: RootConfig, target: str) -> tuple[dict[str, An
     except ObservationError as exc:
         if exc.code not in {"index_not_ready", "index_unavailable"}:
             raise
-        name_matches, name_complete = _bounded_fallback_exact_name(cfg, target, limit=20)
+        name_matches, name_complete = observer.fallback_task_ids(cfg, target, prefix=False, limit=20)
 
     if len(name_matches) == 1 and name_complete:
         return (
@@ -467,6 +419,8 @@ def _load_task_for_attempt_inspection(cfg: RootConfig, task_id: str) -> TaskReco
     task = load_task(cfg, task_id)
     if task.task_id != task_id:
         raise ValueError(f"Task record identity does not match {task_id!r}.")
+    if not is_committed(cfg, task):
+        raise FileNotFoundError(f"Task {task_id!r} is not committed.")
     return task
 
 

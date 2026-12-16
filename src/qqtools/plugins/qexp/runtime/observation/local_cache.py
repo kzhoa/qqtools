@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -392,6 +394,28 @@ class LocalObservationCache:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
+    @contextmanager
+    def _transaction(self, begin: str) -> Iterator[None]:
+        self._conn.execute(begin)
+        try:
+            yield
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    @contextmanager
+    def read_view(self, epoch: str) -> Iterator[int]:
+        """Keep all SELECTs on the exact revision returned by sync."""
+        watermark = self.sync(epoch)
+        with self._transaction("BEGIN"):
+            if _get_meta(self._conn, "epoch") != epoch or _get_meta(self._conn, "watermark") not in (
+                str(watermark),
+                f"partial:{watermark}",
+            ):
+                raise RuntimeError("Observation cache changed during synchronization.")
+            yield watermark
+
     def sync(self, epoch: str) -> int:
         """Incrementally sync from the shared event-log epoch and return its watermark."""
         cached_epoch = _get_meta(self._conn, "epoch")
@@ -416,7 +440,7 @@ class LocalObservationCache:
                 if cached_watermark == str(optimistic_watermark):
                     return optimistic_watermark
 
-        with shared(compaction_lock_path(self._cfg, epoch)):
+        with shared(compaction_lock_path(self._cfg, epoch)), self._transaction("BEGIN IMMEDIATE"):
             watermark, streams, observed_closed = compute_stream_watermark(self._cfg, epoch)
             cached_epoch = _get_meta(self._conn, "epoch")
             cached_watermark = _get_meta(self._conn, "watermark")
@@ -452,50 +476,31 @@ class LocalObservationCache:
                             needs_full_reload = True
                             break
 
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._conn.execute("DELETE FROM closed_segment_sizes WHERE epoch != ?", (epoch,))
-                if needs_full_reload:
-                    self._conn.execute("DELETE FROM closed_segment_sizes WHERE epoch = ?", (epoch,))
-                    self._conn.execute("DELETE FROM task_obs")
-                    self._conn.execute("DELETE FROM stream_offsets")
-                    self._conn.execute("DELETE FROM rolled_back_submissions")
-                    self._conn.execute("DELETE FROM task_submission_rows")
-                    existing_offsets = {}
-                    if latest_snapshot is not None:
-                        rows = []
-                        rb_rows = []
-                        sub_rows = []
-                        for task_id, row in latest_snapshot["tasks"].items():
-                            sub_id = row.get("submission_operation_id") or ""
-                            is_deleted = 1 if row.get("deleted") else 0
-                            is_perm = 1 if row.get("permanent") else 0
-                            if is_deleted and not is_perm:
-                                rb_rows.append((task_id, sub_id))
-                            elif not is_deleted:
-                                sub_rows.append(
-                                    (
-                                        task_id,
-                                        sub_id,
-                                        row.get("created_at") or "",
-                                        int(row.get("task_revision", 0)),
-                                        row.get("group_name"),
-                                        row.get("name"),
-                                        row.get("phase"),
-                                        row.get("phase_changed_at"),
-                                        row.get("stream_machine") or "",
-                                        int(row.get("stream_segment", 0)),
-                                        int(row.get("stream_offset", 0)),
-                                    )
-                                )
-                            rows.append(
+            self._conn.execute("DELETE FROM closed_segment_sizes WHERE epoch != ?", (epoch,))
+            if needs_full_reload:
+                self._conn.execute("DELETE FROM closed_segment_sizes WHERE epoch = ?", (epoch,))
+                self._conn.execute("DELETE FROM task_obs")
+                self._conn.execute("DELETE FROM stream_offsets")
+                self._conn.execute("DELETE FROM rolled_back_submissions")
+                self._conn.execute("DELETE FROM task_submission_rows")
+                existing_offsets = {}
+                if latest_snapshot is not None:
+                    rows = []
+                    rb_rows = []
+                    sub_rows = []
+                    for task_id, row in latest_snapshot["tasks"].items():
+                        sub_id = row.get("submission_operation_id") or ""
+                        is_deleted = 1 if row.get("deleted") else 0
+                        is_perm = 1 if row.get("permanent") else 0
+                        if is_deleted and not is_perm:
+                            rb_rows.append((task_id, sub_id))
+                        elif not is_deleted:
+                            sub_rows.append(
                                 (
                                     task_id,
                                     sub_id,
                                     row.get("created_at") or "",
                                     int(row.get("task_revision", 0)),
-                                    is_deleted,
-                                    is_perm,
                                     row.get("group_name"),
                                     row.get("name"),
                                     row.get("phase"),
@@ -505,86 +510,99 @@ class LocalObservationCache:
                                     int(row.get("stream_offset", 0)),
                                 )
                             )
-                        if rows:
-                            self._conn.executemany(
-                                "INSERT INTO task_obs("
-                                "task_id, submission_operation_id, created_at, task_revision, deleted, permanent, "
-                                "group_name, name, phase, phase_changed_at, stream_machine, stream_segment, stream_offset"
-                                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                rows,
+                        rows.append(
+                            (
+                                task_id,
+                                sub_id,
+                                row.get("created_at") or "",
+                                int(row.get("task_revision", 0)),
+                                is_deleted,
+                                is_perm,
+                                row.get("group_name"),
+                                row.get("name"),
+                                row.get("phase"),
+                                row.get("phase_changed_at"),
+                                row.get("stream_machine") or "",
+                                int(row.get("stream_segment", 0)),
+                                int(row.get("stream_offset", 0)),
                             )
-                        if rb_rows:
-                            self._conn.executemany(
-                                "INSERT OR IGNORE INTO rolled_back_submissions(task_id, submission_operation_id) "
-                                "VALUES(?, ?)",
-                                rb_rows,
-                            )
-                        if sub_rows:
-                            self._conn.executemany(
-                                "INSERT OR REPLACE INTO task_submission_rows("
-                                "task_id, submission_operation_id, created_at, task_revision, "
-                                "group_name, name, phase, phase_changed_at, stream_machine, stream_segment, stream_offset"
-                                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                sub_rows,
-                            )
-                        for machine_name, pos in latest_snapshot["high_water_marks"].items():
-                            seg_seq = int(pos["segment_seq"])
-                            byte_off = int(pos["byte_offset"])
-                            existing_offsets[machine_name] = (seg_seq, byte_off)
-                            self._conn.execute(
-                                "INSERT INTO stream_offsets(machine_name, segment_seq, byte_offset) VALUES(?, ?, ?)",
-                                (machine_name, seg_seq, byte_off),
-                            )
-                    _set_meta(self._conn, "epoch", epoch)
-                    _set_meta(self._conn, "snapshot_seq", str(latest_snap_seq))
-
-                any_truncated = False
-                for machine_name, seqs in streams:
-                    if not seqs:
-                        continue
-                    stream_dir = machine_stream_dir(self._cfg, epoch, machine_name)
-                    tracked_seq, tracked_off = existing_offsets.get(machine_name, (0, 0))
-                    new_seq, new_off = tracked_seq, tracked_off
-                    for seq in seqs:
-                        if seq < tracked_seq:
-                            continue
-                        start_off = tracked_off if seq == tracked_seq else 0
-                        seg_file = stream_dir / f"{seq:08d}.jsonl"
-                        frames, end_off, truncated = read_segment_frames(seg_file, start_offset=start_off)
-                        if truncated:
-                            any_truncated = True
-                        for frame_end, event in frames:
-                            _apply_event(
-                                self._conn,
-                                event,
-                                stream_machine=machine_name,
-                                stream_segment=seq,
-                                stream_offset=frame_end,
-                            )
-                        new_seq, new_off = seq, end_off
-                    if (new_seq, new_off) != (tracked_seq, tracked_off):
-                        self._conn.execute(
-                            "INSERT INTO stream_offsets(machine_name, segment_seq, byte_offset) VALUES(?, ?, ?) "
-                            "ON CONFLICT(machine_name) DO UPDATE SET "
-                            "segment_seq=excluded.segment_seq, byte_offset=excluded.byte_offset",
-                            (machine_name, new_seq, new_off),
                         )
-                if any_truncated:
-                    self._conn.execute("DELETE FROM cache_meta WHERE key = 'watermark'")
-                else:
-                    if observed_closed:
+                    if rows:
                         self._conn.executemany(
-                            "INSERT INTO closed_segment_sizes(epoch, machine_name, segment_seq, byte_size) "
-                            "VALUES(?, ?, ?, ?) "
-                            "ON CONFLICT(epoch, machine_name, segment_seq) "
-                            "DO UPDATE SET byte_size = excluded.byte_size",
-                            [(epoch, m, s, sz) for (m, s), sz in observed_closed.items()],
+                            "INSERT INTO task_obs("
+                            "task_id, submission_operation_id, created_at, task_revision, deleted, permanent, "
+                            "group_name, name, phase, phase_changed_at, stream_machine, stream_segment, stream_offset"
+                            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            rows,
                         )
-                    _set_meta(self._conn, "watermark", str(watermark))
-                self._conn.execute("COMMIT")
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
+                    if rb_rows:
+                        self._conn.executemany(
+                            "INSERT OR IGNORE INTO rolled_back_submissions(task_id, submission_operation_id) "
+                            "VALUES(?, ?)",
+                            rb_rows,
+                        )
+                    if sub_rows:
+                        self._conn.executemany(
+                            "INSERT OR REPLACE INTO task_submission_rows("
+                            "task_id, submission_operation_id, created_at, task_revision, "
+                            "group_name, name, phase, phase_changed_at, stream_machine, stream_segment, stream_offset"
+                            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            sub_rows,
+                        )
+                    for machine_name, pos in latest_snapshot["high_water_marks"].items():
+                        seg_seq = int(pos["segment_seq"])
+                        byte_off = int(pos["byte_offset"])
+                        existing_offsets[machine_name] = (seg_seq, byte_off)
+                        self._conn.execute(
+                            "INSERT INTO stream_offsets(machine_name, segment_seq, byte_offset) VALUES(?, ?, ?)",
+                            (machine_name, seg_seq, byte_off),
+                        )
+                _set_meta(self._conn, "epoch", epoch)
+                _set_meta(self._conn, "snapshot_seq", str(latest_snap_seq))
+
+            any_truncated = False
+            for machine_name, seqs in streams:
+                if not seqs:
+                    continue
+                stream_dir = machine_stream_dir(self._cfg, epoch, machine_name)
+                tracked_seq, tracked_off = existing_offsets.get(machine_name, (0, 0))
+                new_seq, new_off = tracked_seq, tracked_off
+                for seq in seqs:
+                    if seq < tracked_seq:
+                        continue
+                    start_off = tracked_off if seq == tracked_seq else 0
+                    seg_file = stream_dir / f"{seq:08d}.jsonl"
+                    frames, end_off, truncated = read_segment_frames(seg_file, start_offset=start_off)
+                    if truncated:
+                        any_truncated = True
+                    for frame_end, event in frames:
+                        _apply_event(
+                            self._conn,
+                            event,
+                            stream_machine=machine_name,
+                            stream_segment=seq,
+                            stream_offset=frame_end,
+                        )
+                    new_seq, new_off = seq, end_off
+                if (new_seq, new_off) != (tracked_seq, tracked_off):
+                    self._conn.execute(
+                        "INSERT INTO stream_offsets(machine_name, segment_seq, byte_offset) VALUES(?, ?, ?) "
+                        "ON CONFLICT(machine_name) DO UPDATE SET "
+                        "segment_seq=excluded.segment_seq, byte_offset=excluded.byte_offset",
+                        (machine_name, new_seq, new_off),
+                    )
+            if any_truncated:
+                _set_meta(self._conn, "watermark", f"partial:{watermark}")
+            else:
+                if observed_closed:
+                    self._conn.executemany(
+                        "INSERT INTO closed_segment_sizes(epoch, machine_name, segment_seq, byte_size) "
+                        "VALUES(?, ?, ?, ?) "
+                        "ON CONFLICT(epoch, machine_name, segment_seq) "
+                        "DO UPDATE SET byte_size = excluded.byte_size",
+                        [(epoch, m, s, sz) for (m, s), sz in observed_closed.items()],
+                    )
+                _set_meta(self._conn, "watermark", str(watermark))
             return watermark
 
     def phase_counts(self, *, group: str | None = None) -> dict[str, int]:

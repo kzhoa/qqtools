@@ -80,7 +80,7 @@ def _init_project(tmp_path: Path, *, project_id: str = "aabbccddeeff0011") -> Ro
                 "version": PROJECT_FORMAT_VERSION,
                 "minimum_reader_version": PROJECT_FORMAT_VERSION,
                 "created_at": utc_now(),
-                "required_capabilities": [RANKED_QUEUE_CAPABILITY],
+                "required_capabilities": ["task-events-v2", RANKED_QUEUE_CAPABILITY],
             }
         },
     )

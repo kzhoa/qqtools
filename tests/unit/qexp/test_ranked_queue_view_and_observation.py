@@ -262,7 +262,7 @@ def test_unactivated_legacy_project_queue_view_fails_closed_with_unsupported_for
     # Remove ranked-queue-v1 capability if present to simulate an un-activated cursor_v1 schema
     version_file = cfg.shared_root / "schema" / "version.json"
     doc = json.loads(version_file.read_text(encoding="utf-8"))
-    doc["schema"]["required_capabilities"] = ["task-events-v1"]
+    doc["schema"]["required_capabilities"] = ["task-events-v2"]
     atomic_replace(version_file, doc)
 
     with pytest.raises(UnsupportedFormatError, match="ranked-queue-v1"):

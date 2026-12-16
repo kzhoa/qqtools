@@ -26,6 +26,7 @@ from ..runtime.attempt_recovery import finalize_orphaned_attempt as _finalize_or
 from ..runtime.attempt_recovery import recover_running_attempt
 from ..runtime.authority_lock import authority_locks as authority_locks
 from ..runtime.authority_scan import is_path_present
+from ..runtime.dependencies import is_committed_submission_task
 from ..runtime.durable_ownership import OwnershipTransitionConflict
 from ..runtime.group_cancellation import has_active_cancellation, reconcile_group_cancel_operations
 from ..runtime.group_discovery.changes import record_task_change
@@ -152,6 +153,8 @@ def cancel_task(
     cancel_result = None
     with authority_locks(cfg, task):
         task = load_task(cfg, task_id)
+        if task.submission_operation_id and not is_committed_submission_task(cfg, task, should_request_repair=False):
+            raise ValueError(f"Task {task_id!r} is not committed and cannot be cancelled.")
         if expected_check is not None:
             skip_reason = expected_check(task)
             if skip_reason is not None:

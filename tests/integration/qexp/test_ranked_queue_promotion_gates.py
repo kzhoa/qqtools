@@ -111,7 +111,7 @@ def _init_registered_project(
         project_root=project_root, shared_root=shared_root, runtime_root=runtime_root, machine_name=machine
     )
     ensure_shared_layout(cfg)
-    caps = [RANKED_QUEUE_CAPABILITY] if ranked else []
+    caps = ["task-events-v2", RANKED_QUEUE_CAPABILITY] if ranked else ["task-events-v2"]
     writer_caps = ["ready-v2", "group-ready-members-v1", *caps]
     atomic_replace(
         schema_version_path(cfg),
@@ -310,7 +310,7 @@ def test_gate_02_project_io_upgrade_worker_recovers_activating_fence_with_mixed_
     atomic_replace(task_path(cfg.shared_root, "act_t1"), legacy_task_dict)
 
     schema = read_json(schema_version_path(cfg))
-    schema["schema"]["required_capabilities"] = [RANKED_QUEUE_ACTIVATING_FENCE]
+    schema["schema"]["required_capabilities"] = ["task-events-v2", RANKED_QUEUE_ACTIVATING_FENCE]
     atomic_replace(schema_version_path(cfg), schema)
 
     rev, _bindings = runtime.load_registry()
@@ -816,7 +816,7 @@ def test_gate_09_partial_activation_absent_journal_rank_recovery_and_corrupt_sub
     atomic_replace(task_path(cfg.shared_root, t_ranked.task_id), t_ranked.to_dict())
     atomic_replace(task_path(cfg.shared_root, "pre_t2"), t_legacy)
     schema = read_json(schema_version_path(cfg))
-    schema["schema"]["required_capabilities"] = [RANKED_QUEUE_ACTIVATING_FENCE]
+    schema["schema"]["required_capabilities"] = ["task-events-v2", RANKED_QUEUE_ACTIVATING_FENCE]
     atomic_replace(schema_version_path(cfg), schema)
 
     # Absent ranked_queue_activation.json -> reconstructs max assigned rank (42) -> pre_t2 receives rank 43!

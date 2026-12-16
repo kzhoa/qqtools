@@ -18,14 +18,15 @@ from .progress_selection import select_progress_protocol, selected_progress_obse
 from .runtime import group_working_set
 from .runtime.dependencies import DependencyObservation, dependency_gate
 from .runtime.group_namespace import GroupNotPublished, iter_published_groups, read_group
-from .runtime.locks import schema_reader_lock
+from .runtime.locks import schema_reader_lock, shared
 from .runtime.observation.api import read_dashboard_summary as read_dashboard_summary
+from .runtime.observation.projection import is_committed, observation_lock_path
 from .runtime.paths import attempt_path, shared_log_path, shared_paths, submission_path
 from .runtime.placement import TaskPlacement
 from .runtime.progress_types import ProgressObservation
 from .runtime.records import AttemptRecord, TaskRecord, normalize_group_record, validate_group_name
 from .runtime.resources.reservations import reservation_snapshot
-from .runtime.store import iter_json, read_json
+from .runtime.store import bounded_json_files, iter_json, read_json
 from .runtime.tasks import load_task
 from .task_list_observation import enrich_task_rows
 from .task_scheduling_readiness import TaskSchedulingObserver
@@ -46,7 +47,10 @@ class GroupPageArgumentError(ValueError):
 def _load_observation_task(cfg: RootConfig, task_id: str) -> TaskRecord:
     """Load Task truth while translating malformed records to observation errors."""
     try:
-        return load_task(cfg, task_id)
+        task = load_task(cfg, task_id)
+        if not is_committed(cfg, task):
+            raise FileNotFoundError(f"Task {task_id!r} is not committed.")
+        return task
     except FileNotFoundError:
         raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -367,6 +371,48 @@ def _task_view(task: TaskRecord) -> dict[str, Any]:
     return build_task_view(task)
 
 
+FALLBACK_SCAN_LIMIT = 200
+
+
+def bounded_task_scan(cfg: RootConfig) -> tuple[list[TaskRecord], bool, bool]:
+    """Return visible Tasks, completeness and corruption for a bounded fallback."""
+    from contextlib import nullcontext
+
+    from .runtime.project_format import validate_project_format
+
+    fence = nullcontext(True)
+    if (cfg.shared_root / "schema" / "version.json").exists():
+        validate_project_format(cfg)
+        # A Submission must not commit between inventory and member checks.
+        fence = shared(observation_lock_path(cfg), blocking=False, create=False)
+    with fence as acquired:
+        if not acquired:
+            return [], False, False
+        directory = shared_paths(cfg.shared_root)["tasks"]
+        if not directory.is_dir():
+            return [], True, False
+        paths, truncated = bounded_json_files(directory, FALLBACK_SCAN_LIMIT)
+        records = []
+        corrupt = False
+        for path in paths:
+            try:
+                task = TaskRecord.from_dict(read_json(path))
+                if task.task_id != path.stem:
+                    corrupt = True
+                elif is_committed(cfg, task):
+                    records.append(task)
+            except (OSError, AttributeError, TypeError, ValueError, KeyError, RuntimeError):
+                corrupt = True
+        return records, not truncated and not corrupt, corrupt
+
+
+def fallback_task_ids(cfg: RootConfig, target: str, *, prefix: bool, limit: int) -> tuple[list[str], bool]:
+    """Resolve prefix or exact-name candidates without certifying truncated matches."""
+    records, complete, _ = bounded_task_scan(cfg)
+    matches = [task.task_id for task in records if (task.task_id.startswith(target) if prefix else task.name == target)]
+    return matches[:limit], complete and len(matches) < limit
+
+
 def list_tasks(
     cfg: RootConfig,
     *,
@@ -392,6 +438,8 @@ def list_tasks(
     dependency_observation = DependencyObservation(cfg)
     for path in iter_json(shared_paths(cfg.shared_root)["tasks"]):
         task = TaskRecord.from_dict(read_json(path))
+        if not is_committed(cfg, task):
+            continue
         view = _task_view(task)
         if phase and view["phase"] != phase:
             continue
@@ -469,7 +517,7 @@ def inspect_task(
     machine_runtime: MachineRuntime | None = None,
     binding: ProjectBinding | None = None,
 ) -> dict[str, Any]:
-    task = load_task(cfg, task_id)
+    task = _load_observation_task(cfg, task_id)
     result = task.to_dict()
     (
         progress,

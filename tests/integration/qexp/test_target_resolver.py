@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from qqtools.plugins.qexp import init_shared_root
+from qqtools.plugins.qexp import init_shared_root, observer
 from qqtools.plugins.qexp.cli import target_resolver
 from qqtools.plugins.qexp.cli.errors import CliUsageError
 from qqtools.plugins.qexp.commands import last_pointer, plumbing
@@ -53,13 +53,13 @@ def test_target_prefix_fallback_uses_bounded_inventory_and_preserves_incomplete_
         calls.append((directory, limit))
         return [candidate], True
 
-    monkeypatch.setattr(target_resolver, "bounded_json_files", bounded_json_files)
+    monkeypatch.setattr(observer, "bounded_json_files", bounded_json_files)
 
-    matches, complete = target_resolver._bounded_fallback_prefix(cfg, "candidate")
+    matches, complete = observer.fallback_task_ids(cfg, "candidate", prefix=True, limit=21)
 
     assert matches == ["candidate"]
     assert complete is False
-    assert calls == [(shared_paths(cfg.shared_root)["tasks"], target_resolver._FALLBACK_SCAN_LIMIT)]
+    assert calls == [(shared_paths(cfg.shared_root)["tasks"], 200)]
 
 
 def test_target_name_fallback_does_not_claim_unique_match_with_corrupt_record(
@@ -71,7 +71,8 @@ def test_target_name_fallback_does_not_claim_unique_match_with_corrupt_record(
     corrupt_path = shared_paths(cfg.shared_root)["tasks"] / "corrupt-task.json"
     corrupt_path.write_text("{not-json", encoding="utf-8")
 
-    matches, complete = target_resolver._bounded_fallback_scan(cfg)
+    matches, complete, corrupt = observer.bounded_task_scan(cfg)
+    assert corrupt
 
     assert [record.task_id for record in matches] == ["valid-task"]
     assert complete is False
@@ -90,7 +91,7 @@ def test_target_prefix_fallback_does_not_resolve_when_inventory_is_incomplete(
     candidate = _write_task(cfg, "alpha-task")
     monkeypatch.setattr(target_resolver, "read_prefix_candidates", _raise_index_not_ready)
     monkeypatch.setattr(target_resolver.observer, "list_tasks_page", _raise_index_not_ready)
-    monkeypatch.setattr(target_resolver, "bounded_json_files", lambda *_args: ([candidate], True))
+    monkeypatch.setattr(observer, "bounded_json_files", lambda *_args: ([candidate], True))
 
     with pytest.raises(CliUsageError, match="ambiguous across full IDs"):
         target_resolver.resolve_target(cfg, cfg.runtime_root, "alpha", mode="read")
@@ -102,28 +103,34 @@ def test_plumbing_fallbacks_use_bounded_inventory_and_report_corruption(
 ) -> None:
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "runtime")
     tasks_dir = shared_paths(cfg.shared_root)["tasks"]
-    _write_task(cfg, "valid-task", name="chosen")
+    _write_task(cfg, "valid-task", name="chosen name")
     (tasks_dir / "corrupt-task.json").write_text("{not-json", encoding="utf-8")
 
     calls: list[tuple[Path, int]] = []
-    original = plumbing.bounded_json_files
+    original = observer.bounded_json_files
 
     def bounded_json_files(directory: Path, limit: int) -> tuple[list[Path], bool]:
         calls.append((directory, limit))
         return original(directory, limit)
 
-    monkeypatch.setattr(plumbing, "bounded_json_files", bounded_json_files)
+    monkeypatch.setattr(observer, "bounded_json_files", bounded_json_files)
 
-    prefix_matches, prefix_complete = plumbing._bounded_fallback_prefix(cfg, "valid")
-    matches, complete = plumbing._bounded_fallback_exact_name(cfg, "chosen")
+    monkeypatch.setattr(plumbing, "read_prefix_candidates", _raise_index_not_ready)
+    monkeypatch.setattr(observer, "list_tasks_page", _raise_index_not_ready)
+    prefix_result, code = plumbing._resolve_target_selector(cfg, "valid")
+    assert code == 2
+    prefix_matches, prefix_complete = prefix_result["candidates"], prefix_result["complete"]
+    name_result, code = plumbing._resolve_target_selector(cfg, "chosen name")
+    assert code == 2
+    matches, complete = name_result["candidates"], name_result["complete"]
 
     assert prefix_matches == ["valid-task"]
     assert prefix_complete is False
     assert matches == ["valid-task"]
     assert complete is False
     assert calls == [
-        (tasks_dir, plumbing._FALLBACK_SCAN_LIMIT),
-        (tasks_dir, plumbing._FALLBACK_SCAN_LIMIT),
+        (tasks_dir, 200),
+        (tasks_dir, 200),
     ]
 
 

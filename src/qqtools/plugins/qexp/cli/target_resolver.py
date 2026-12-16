@@ -15,16 +15,14 @@ from .. import observer
 from ..config_types import RootConfig
 from ..layout import project_id
 from ..runtime.observation.api import ObservationError
-from ..runtime.observation.projection import read_prefix_candidates
-from ..runtime.paths import shared_paths, task_path
-from ..runtime.records import TASK_ID_PATTERN, TaskRecord
-from ..runtime.store import bounded_json_files, read_json
+from ..runtime.observation.projection import is_committed, read_prefix_candidates
+from ..runtime.paths import task_path
+from ..runtime.records import TASK_ID_PATTERN
 from ..runtime.tasks import load_task
 from .errors import CliOperationalError, CliUsageError
 from .output.primitives import _EM_DASH, _format_duration, _parse_iso_timestamp, _sanitize
 
 PHASE_HANDLES = frozenset({"@running", "@failed", "@queued", "@blocked"})
-_FALLBACK_SCAN_LIMIT = 200
 _PICKER_LIMIT = 20
 
 
@@ -34,63 +32,6 @@ def _task_age(created_at: object) -> str:
         return _EM_DASH
     delta = (datetime.now(timezone.utc) - parsed).total_seconds()
     return _format_duration(max(0.0, delta))
-
-
-def _bounded_fallback_prefix(cfg: RootConfig, prefix: str, *, limit: int = 21) -> tuple[list[str], bool]:
-    from ..runtime.project_format import validate_project_format
-
-    if (cfg.shared_root / "schema" / "version.json").exists():
-        validate_project_format(cfg)
-    tasks_dir = shared_paths(cfg.shared_root)["tasks"]
-    if not tasks_dir.is_dir():
-        return [], True
-    files, truncated = bounded_json_files(tasks_dir, _FALLBACK_SCAN_LIMIT)
-    matches: list[str] = []
-    corrupt = False
-    for path in files:
-        try:
-            record = TaskRecord.from_dict(read_json(path))
-        except (OSError, AttributeError, TypeError, ValueError, KeyError):
-            corrupt = True
-            continue
-        if record.task_id != path.stem:
-            corrupt = True
-            continue
-        if record.task_id.startswith(prefix):
-            matches.append(record.task_id)
-            if len(matches) >= limit:
-                return matches, False
-    return matches, not truncated and not corrupt
-
-
-def _bounded_fallback_scan_with_status(
-    cfg: RootConfig, *, limit: int = _FALLBACK_SCAN_LIMIT
-) -> tuple[list[TaskRecord], bool, bool]:
-    from ..runtime.project_format import validate_project_format
-
-    if (cfg.shared_root / "schema" / "version.json").exists():
-        validate_project_format(cfg)
-    tasks_dir = shared_paths(cfg.shared_root)["tasks"]
-    if not tasks_dir.is_dir():
-        return [], True, False
-    records: list[TaskRecord] = []
-    files, truncated = bounded_json_files(tasks_dir, limit)
-    corrupt = False
-    for path in files:
-        try:
-            record = TaskRecord.from_dict(read_json(path))
-            if record.task_id != path.stem:
-                corrupt = True
-                continue
-            records.append(record)
-        except (OSError, AttributeError, TypeError, ValueError, KeyError):
-            corrupt = True
-    return records, not truncated and not corrupt, corrupt
-
-
-def _bounded_fallback_scan(cfg: RootConfig, *, limit: int = _FALLBACK_SCAN_LIMIT) -> tuple[list[TaskRecord], bool]:
-    records, complete, _corrupt = _bounded_fallback_scan_with_status(cfg, limit=limit)
-    return records, complete
 
 
 def _load_candidate_rows(cfg: RootConfig, task_ids: list[str]) -> list[dict[str, Any]]:
@@ -165,9 +106,9 @@ def _lookup_exact_name_matches(cfg: RootConfig, target: str) -> tuple[list[str],
     except ObservationError as exc:
         if exc.code != "index_not_ready":
             raise
-        records, exact_complete, exact_corrupt = _bounded_fallback_scan_with_status(cfg)
+        records, exact_complete, exact_corrupt = observer.bounded_task_scan(cfg)
         exact_matches = [rec.task_id for rec in records if rec.name == target]
-        exact_scope_note = f"searched first {_FALLBACK_SCAN_LIMIT} entries"
+        exact_scope_note = f"searched first {observer.FALLBACK_SCAN_LIMIT} entries"
     return exact_matches, exact_complete, exact_corrupt, exact_scope_note
 
 
@@ -199,9 +140,12 @@ def resolve_target(
 
     # 1. Exact task_id match always takes highest precedence.
     if TASK_ID_PATTERN.fullmatch(target) is not None and task_path(cfg.shared_root, target).is_file():
+        # Mutation commands own their locked rejection and per-target diagnostics.
+        if mode != "write" and not is_committed(cfg, load_task(cfg, target)):
+            raise CliOperationalError(f"Task {target!r} was not found.", code="task_not_found")
         return target
 
-    # 2. Bounded unique task_id prefix match via observation radix tree.
+    # 2. Bounded unique task_id prefix match via the observation index.
     valid_id_chars = TASK_ID_PATTERN.fullmatch(target) is not None
     if valid_id_chars and os.sep not in target:
         try:
@@ -211,7 +155,7 @@ def resolve_target(
         except ObservationError as exc:
             if exc.code != "index_not_ready":
                 raise
-            matches, complete = _bounded_fallback_prefix(cfg, target, limit=21)
+            matches, complete = observer.fallback_task_ids(cfg, target, prefix=True, limit=21)
         if len(matches) == 1 and complete:
             return matches[0]
         if matches or not complete:
@@ -275,8 +219,8 @@ def resolve_target(
     except ObservationError as exc:
         if exc.code != "index_not_ready":
             raise
-        records, scan_complete, scan_corrupt = _bounded_fallback_scan_with_status(cfg)
-        scan_scope_note = f"searched first {_FALLBACK_SCAN_LIMIT} entries"
+        records, scan_complete, scan_corrupt = observer.bounded_task_scan(cfg)
+        scan_scope_note = f"searched first {observer.FALLBACK_SCAN_LIMIT} entries"
         recent_items = [
             {
                 "task_id": rec.task_id,

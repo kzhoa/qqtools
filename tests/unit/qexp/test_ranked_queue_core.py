@@ -90,7 +90,7 @@ def _make_ranked_project(tmp_path: Path, machine: str = "g1") -> RootConfig:
                 "version": PROJECT_FORMAT_VERSION,
                 "minimum_reader_version": PROJECT_FORMAT_VERSION,
                 "created_at": utc_now(),
-                "required_capabilities": [RANKED_QUEUE_CAPABILITY],
+                "required_capabilities": ["task-events-v2", RANKED_QUEUE_CAPABILITY],
             }
         },
     )

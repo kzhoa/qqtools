@@ -25,6 +25,7 @@ from .locks import (
 )
 from .mutation_contracts import PublicationOutcome, TruthOutcome
 from .mutation_coordinator import TruthCommitSession
+from .observation.projection import publish_submission_tasks
 from .operation_store import operation_exists
 from .paths import group_path, idempotency_path, submission_path, task_path
 from .project_activation import project_activation_transaction
@@ -1204,11 +1205,12 @@ def _execute_submission_locked(
             operation["submission"]["committed_at"] = utc_now()
             if group_name:
                 prepare_submission_activity(cfg, group_name, operation["submission"])
+            members = [*resumed_tasks, *new_tasks]
             commit_uncertain = True
             try:
                 session.perform_write(
                     "publish_submission_committed",
-                    lambda: publish_submission(cfg, operation),
+                    lambda: publish_submission_tasks(cfg, members, lambda: publish_submission(cfg, operation)),
                 )
             except Exception as publish_exc:
                 try:
@@ -1249,7 +1251,7 @@ def _execute_submission_locked(
             else:
                 commit_uncertain = False
             commit_durable = True
-            return [*resumed_tasks, *new_tasks]
+            return members
 
         tx_outcome = execute_prepared_submission_transition(
             coordinator,

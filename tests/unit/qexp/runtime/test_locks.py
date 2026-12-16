@@ -93,7 +93,7 @@ def test_unactivated_schema_does_not_select_narrow_fence(tmp_path) -> None:
 
     atomic_replace(
         Config.shared_root / "schema" / "version.json",
-        {"schema": {"version": 7, "required_capabilities": ["task-events-v1"]}},
+        {"schema": {"version": 7, "required_capabilities": ["task-events-v2"]}},
     )
 
     assert is_schema_narrow_protocol_active(Config()) is False

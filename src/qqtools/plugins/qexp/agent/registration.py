@@ -288,11 +288,15 @@ class MachineRegistration:
             },
         )
 
-    def rollback_pending_locked(self, *, before_effect: Callable[[], None] | None = None) -> None:
-        """Restore the last incomplete registration before accepting a new mutation."""
+    def read_pending_transaction_locked(self) -> tuple[dict[str, Any], list[ProjectBinding]] | None:
+        """Decode the rollback snapshot under the registry guard without opening any Project."""
         path = self.paths["registration_transaction"]
-        if not path.exists():
-            return
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(metadata.st_mode):
+            raise RuntimeError("machine registration transaction must be a regular file.")
         value = read_json(path).get("registration_transaction")
         if not isinstance(value, dict):
             raise RuntimeError("machine registration transaction is malformed.")
@@ -315,7 +319,6 @@ class MachineRegistration:
                 raise ValueError
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError("machine registration transaction is malformed.") from exc
-        configs: list[RootConfig] = []
         for item in [*registrations, *machine_records]:
             if (
                 not isinstance(item, dict)
@@ -323,6 +326,20 @@ class MachineRegistration:
                 or not isinstance(item.get("machine_name"), str)
             ):
                 raise RuntimeError("machine registration transaction is malformed.")
+        return value, bindings
+
+    def rollback_pending_locked(self, *, before_effect: Callable[[], None] | None = None) -> None:
+        """Restore the last incomplete registration before accepting a new mutation."""
+        pending = self.read_pending_transaction_locked()
+        if pending is None:
+            return
+        value, bindings = pending
+        path = self.paths["registration_transaction"]
+        revision = value["revision"]
+        registrations = value["registrations"]
+        machine_records = value["machine_records"]
+        configs: list[RootConfig] = []
+        for item in [*registrations, *machine_records]:
             cfg = load_root_config(item["shared_root"], item["machine_name"], require_initialized=True)
             if not any(
                 existing.shared_root == cfg.shared_root and existing.machine_name == cfg.machine_name

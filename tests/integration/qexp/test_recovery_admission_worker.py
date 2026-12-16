@@ -79,7 +79,7 @@ def test_recovery_settles_only_positive_superseded_evidence_not_missing_or_inval
         assert executor.start(request.request_id) is not None
         result = consume(executor, request)
     assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == [
-        "task-events-v1",
+        "task-events-v2",
         "ranked-queue-v1",
     ]
     assert (path.read_bytes() if path.exists() else None) == before
@@ -124,7 +124,7 @@ def test_actual_worker_prepares_registration_and_root_while_parent_holds_machine
     for key in ("generation", "runtime_root", "runtime_instance_id", "eligibility_expires_at"):
         assert current[key] == original[key]
     assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == [
-        "task-events-v1",
+        "task-events-v2",
         "ranked-queue-v1",
     ]
     assert runtime.paths["registry"].read_bytes() == before
@@ -225,7 +225,7 @@ def test_local_pending_migration_defers_without_shared_writes(case):
     assert dict(result.evidence) == {"state": "waiting", "registration_prepared": False, "admission_fenced": False}
     assert registration(cfg) == original
     assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == [
-        "task-events-v1",
+        "task-events-v2",
         "ranked-queue-v1",
     ]
 
@@ -241,14 +241,14 @@ def test_schema_busy_does_not_confuse_prepared_registration_with_root_admission(
     assert dict(result.evidence) == {"state": "waiting", "registration_prepared": True, "admission_fenced": False}
     assert registration(cfg)["recovery_prepared"] is True
     assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == [
-        "task-events-v1",
+        "task-events-v2",
         "ranked-queue-v1",
     ]
     retry = executor.prepare_recovery_admission(binding, revision)
     assert executor.start(retry.request_id) is not None
     assert consume(executor, retry).evidence["state"] == "ready"
     assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == [
-        "task-events-v1",
+        "task-events-v2",
         "ranked-queue-v1",
     ]
 
@@ -273,7 +273,7 @@ def test_common_arbiter_consumes_recovery_readiness_without_inline_shared_domain
         time.sleep(0.01)
     assert completed[binding.project_id]["state"] == "ready"
     assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == [
-        "task-events-v1",
+        "task-events-v2",
         "ranked-queue-v1",
     ]
     assert not executor.unresolved_requests()
@@ -320,7 +320,7 @@ def test_lost_readiness_after_shared_publication_retains_ambiguous_outcome(case,
     assert not result.evidence
     assert registration(cfg)["recovery_prepared"] is True
     assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == [
-        "task-events-v1",
+        "task-events-v2",
         "ranked-queue-v1",
     ]
     assert not (runtime.project_paths(binding.project_id)["root"] / "responsibility-writer-capture.json").exists()
@@ -344,7 +344,7 @@ def test_local_namespace_durability_failure_prevents_registration_conversion(cas
     assert result.reason_code == "project_io_recovery_admission_failed"
     assert registration(cfg) == original
     assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == [
-        "task-events-v1",
+        "task-events-v2",
         "ranked-queue-v1",
     ]
 
@@ -369,7 +369,7 @@ def test_journal_arrival_before_conversion_defers_without_retiring_snapshot(case
     assert dict(result.evidence) == {"state": "waiting", "registration_prepared": False, "admission_fenced": False}
     assert registration(cfg) == original
     assert read_json(cfg.shared_root / "schema/version.json")["schema"]["required_capabilities"] == [
-        "task-events-v1",
+        "task-events-v2",
         "ranked-queue-v1",
     ]
     assert read_json(runtime.paths["registration_transaction"]) == journal

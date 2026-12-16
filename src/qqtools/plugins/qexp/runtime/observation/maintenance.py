@@ -22,19 +22,12 @@ from ..store import check_mutation_fence
 from ..tasks import load_task
 from . import event_log, projection
 
-_OBSERVATION_LOCK_NAME = "task-observation.lock"
 _MAX_GC_DEPTH = 5
 _WORKER_WAIT_SECONDS = 0.05
 _WORKER_IDLE_SECONDS = 0.25
 _ACTIVE_POLL_SECONDS = 1.0
 _GcAncestors = list[tuple[int, str, int, int]]
 _GcFence = Callable[[Path, _GcAncestors], None]
-
-
-def _observation_lock_path(cfg: RootConfig) -> Path:
-    """Return the global observation projection lock path."""
-
-    return cfg.shared_root / "locks" / _OBSERVATION_LOCK_NAME
 
 
 def _schema_path(cfg: RootConfig) -> Path:
@@ -298,7 +291,7 @@ class ObservationMaintenance:
         with schema_lock(self._cfg.shared_root, blocking=False) as acquired:
             if not acquired:
                 return {"state": "waiting", "reason": "schema_busy"}
-            with exclusive(_observation_lock_path(self._cfg), blocking=False) as observation_acquired:
+            with exclusive(projection.observation_lock_path(self._cfg), blocking=False) as observation_acquired:
                 if not observation_acquired:
                     return {"state": "waiting", "reason": "observation_busy"}
                 state = projection.read_state(self._cfg)
@@ -325,7 +318,7 @@ class ObservationMaintenance:
                 return {"state": "building", "reason": "observation_initialized"}
 
     def _advance_clean_gc(self, state: dict[str, Any]) -> dict[str, Any]:
-        with exclusive(_observation_lock_path(self._cfg), blocking=False) as acquired:
+        with exclusive(projection.observation_lock_path(self._cfg), blocking=False) as acquired:
             if not acquired:
                 return {"state": "waiting", "reason": "observation_busy"}
             latest = projection.read_state(self._cfg)
@@ -353,7 +346,7 @@ class ObservationMaintenance:
         with schema_writer_lock(self._cfg, blocking=False) as schema_acquired:
             if not schema_acquired:
                 return {"state": "waiting", "reason": "schema_busy"}
-            with exclusive(_observation_lock_path(self._cfg), blocking=False) as observation_acquired:
+            with exclusive(projection.observation_lock_path(self._cfg), blocking=False) as observation_acquired:
                 if not observation_acquired:
                     return {"state": "waiting", "reason": "observation_busy"}
                 latest = projection.read_state(self._cfg)
@@ -484,7 +477,8 @@ class ObservationMaintenance:
             return {"state": "degraded", "reason": reason}
 
         try:
-            projection.sync_task(self._cfg, state, None, task)
+            if projection.is_committed(self._cfg, task):
+                event_log.append_events(self._cfg, state["generation"], [event_log.task_to_upsert_event(task)])
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
             failure = _revisioned(state, state="degraded", dirty=True, build=cursor)
             try:
@@ -505,7 +499,7 @@ def request_rebuild(cfg: RootConfig) -> dict[str, Any]:
     with schema_writer_lock(cfg, blocking=False) as schema_acquired:
         if not schema_acquired:
             return {"state": "waiting", "reason": "schema_busy"}
-        with exclusive(_observation_lock_path(cfg), blocking=False) as observation_acquired:
+        with exclusive(projection.observation_lock_path(cfg), blocking=False) as observation_acquired:
             if not observation_acquired:
                 return {"state": "waiting", "reason": "observation_busy"}
             try:

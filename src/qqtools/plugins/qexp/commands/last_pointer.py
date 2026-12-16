@@ -6,9 +6,11 @@ from pathlib import Path
 
 from ..config_types import RootConfig
 from ..runtime.locks import exclusive
+from ..runtime.observation.projection import is_committed
 from ..runtime.paths import task_path
 from ..runtime.records import TASK_ID_PATTERN, utc_now
 from ..runtime.store import atomic_replace, read_json
+from ..runtime.tasks import load_task
 
 
 class TargetUnavailableError(LookupError):
@@ -89,6 +91,11 @@ def read_last_task_id(runtime_root: Path, cfg: RootConfig, *, project_id: str) -
         raise TargetUnavailableError(
             f"local @last Task {task_id!r} no longer exists in this Project (it may have been cleaned)."
         )
+    try:
+        if not is_committed(cfg, load_task(cfg, task_id)):
+            raise TargetUnavailableError("local @last Task is not committed.")
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        raise TargetUnavailableError("local @last Task cannot be verified.") from exc
     return task_id
 
 

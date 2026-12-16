@@ -1085,6 +1085,21 @@ def dispatch_local(
         enable_env = bool(getattr(args, "enable_task_env_writers", False))
         enable_ranked = bool(getattr(args, "enable_ranked_queue", False))
         allow_offer_after = bool(getattr(args, "allow_offer_after", False))
+        if getattr(args, "enable_task_events_v2", False):
+            from ..agent.task_events_upgrade import upgrade_registered_task_events
+
+            if project is not None or enable_idle or enable_env or enable_ranked or allow_offer_after:
+                raise CliUsageError(
+                    "--enable-task-events-v2 runs machine-wide without --project or other activation flags."
+                )
+            try:
+                result = upgrade_registered_task_events(runtime)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise CliOperationalError(str(exc)) from exc
+            return CommandOutcome(
+                0 if result["all_roots_complete"] else 1,
+                CliOutput(OutputKind.UPGRADE_ADVANCE, _upgrade_payload(result, action)),
+            )
         if enable_idle or enable_env or enable_ranked:
             if project is None:
                 flag = (

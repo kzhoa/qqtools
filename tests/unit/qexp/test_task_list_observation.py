@@ -144,6 +144,11 @@ def test_basic_fields_skip_dependencies_and_all_enrichment(cfg, monkeypatch):
     monkeypatch.setattr(observer.DependencyObservation, "gate", forbidden)
     monkeypatch.setattr(observation, "load_task", forbidden)
     monkeypatch.setattr(observation, "observe_reporting_policies", forbidden)
+    with pytest.raises(ValueError, match="Missing Submission evidence"):
+        observer.list_tasks(cfg, fields=("task", "state"), limit=2)
+    source = operation(tasks)
+    source["submission"]["state"] = "committed"
+    save_operation(cfg, tasks, source)
     assert len(observer.list_tasks(cfg, fields=("task", "state"), limit=2)) == 2
 
 

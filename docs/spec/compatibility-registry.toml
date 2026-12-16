@@ -1,4 +1,4 @@
-next_id = 39
+next_id = 40
 
 [[items]]
 id = "QQTOOLS-COMPAT-0033"
@@ -124,5 +124,33 @@ mixed_version_range = ["1.4.7 controller with updated workers until local agent 
 normal_commands = ["python -m pip install --upgrade qqtools", "qexp agent restart"]
 machine_status_command = "qexp status --json"
 recovery_command = "qexp agent restart"
+workload_continuity = true
+interruption_budget_seconds = 30.0
+
+[[items]]
+id = "QQTOOLS-COMPAT-0039"
+component = "qexp.task-events-v2"
+kind = "persisted_schema"
+status = "compatibility_active"
+summary = "Owner-approved L2 machine coordinator replaces task-events-v1 or a missing observation capability with task-events-v2. Source writers cannot preserve the new publication contract. Only the coordinator admits source formats for conversion, while passive runners retain local exit evidence."
+introduced_in = "1.4.8"
+legacy_removed_in = "1.5.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0039"
+owner = "qexp"
+verification = [
+    "tests/integration/qexp/test_task_events_upgrade.py",
+    "tests/unit/qexp/test_writer_capability_fence.py",
+    "tests/integration/qexp/test_agent_lifecycle_independence.py",
+]
+extensions = []
+normal_level = "L2"
+recovery_level = "L2"
+source_versions = ["1.4.7"]
+target_version = "1.4.8"
+mixed_version_range = ["No mixed active agents or shared Project writers. Running 1.4.7 passive runners may finish and publish machine-local exit evidence for 1.4.8 reconciliation."]
+normal_commands = ["qexp agent stop", "python -m pip install --upgrade qqtools==1.4.8", "qexp admin upgrade advance --enable-task-events-v2", "qexp agent start"]
+machine_status_command = "qexp admin upgrade status --format json"
+recovery_command = "qexp admin upgrade advance --enable-task-events-v2"
 workload_continuity = true
 interruption_budget_seconds = 30.0

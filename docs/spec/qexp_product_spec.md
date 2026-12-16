@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-15
+updated_at: 2026-12-16
 archived_at:
 ---
 
@@ -9,15 +9,19 @@ archived_at:
 
 ## Project format in 1.5.0 (`ranked-queue-v1`)
 
-New Projects use Project format 7 with `required_capabilities: ["task-events-v1", "ranked-queue-v1"]`,
+New Projects use Project format 7 with `required_capabilities: ["task-events-v2", "ranked-queue-v1"]`,
 `<project>/.qexp/scheduling/rank-authority.json`, and the `<project>/.qexp/ready_v3/` First-Fit
 bucket index initialized in `active` state (with no legacy `.qexp/indexes/ready/` or
 `.qexp/operations/availability/` scaffolding). Opening an unsupported or un-activated `cursor_v1`
-Project fails closed before mutation. Existing `1.4.6` format-7 Projects upgrade via `L1` machine-rolling
-package installation and `qexp agent restart`: once all active registered peers advertise
-`"ranked-queue-v1"`, `agent/upgrade_discovery.py` activates `ranked-queue-v1` automatically (or an
-operator triggers/recovers activation explicitly with
-`qexp admin upgrade advance --project PATH --enable-ranked-queue`). The retired `1.4.0` offline Task ID
+Project fails closed before mutation. Existing 1.4.7 Projects require the
+[coordinated observation upgrade](qexp_upgrade_guide.md#coordinated-observation-upgrade-from-147-to-148)
+before ordinary access. Stop agents across the fleet, keep training running and
+advance all registered Projects on each machine with
+`qexp admin upgrade advance --enable-task-events-v2`. Restart agents after all
+machines complete the cutover. Old writers fail the capability check. Background
+repair rebuilds indexed observations from committed Tasks. Queries may report an
+unavailable or building index during recovery. The earlier ranked queue activation
+remains peer-gated after the observation upgrade. The retired `1.4.0` offline Task ID
 converter (`qexp admin migrate`) is removed in `1.5.0`. Task, Group, and Attempt metadata keeps
 record schema 6. Shared registrations use version 1 with a boolean `recovery_prepared`. Enrollment
 publishes a new eligible registration as unprepared until the local rollback journal has been retired

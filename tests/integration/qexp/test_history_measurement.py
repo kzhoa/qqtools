@@ -103,29 +103,37 @@ def test_retained_fixture_reconstructs_worker_set_declaration(context, expected)
 
 def test_retained_fixture_accepts_new_task_transitions_without_rebuild(tmp_path, monkeypatch):
     from qqtools.plugins.qexp import init_shared_root, submit
-    from qqtools.plugins.qexp.runtime.observation import projection
+    from qqtools.plugins.qexp.runtime.observation import event_log, projection
     from qqtools.plugins.qexp.scheduling.offline_authority import cancel_task
     from tests.helpers.qexp.history_qualification import seed_settled_history
     from tests.helpers.qexp.scheduling import claim_task
 
     cfg = init_shared_root(tmp_path / "project/.qexp", "worker", runtime_root=tmp_path / "runtime")
     seed_settled_history(cfg, 1000, "bulk")
-    original = projection.sync_task
+    generation = projection.read_state(cfg)["generation"]
+    original = event_log.append_events
+    published = []
     failures = []
 
     def checked(*args, **kwargs):
         try:
-            return original(*args, **kwargs)
+            result = original(*args, **kwargs)
+            published.append(result)
+            return result
         except Exception as exc:
             failures.append(repr(exc))
             raise
 
-    monkeypatch.setattr(projection, "sync_task", checked)
+    monkeypatch.setattr(event_log, "append_events", checked)
     task = submit(cfg, ["true"], task_id="newarrvada5b")
     assert not failures
+    assert published
+    published.clear()
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert not failures
+    assert published
     cancel_task(cfg, task.task_id)
     assert not failures
-    assert projection.inspect_observation(cfg)["state"] == "active"
+    state = projection.inspect_observation(cfg)
+    assert state["state"] == "active" and state["generation"] == generation and not state["dirty"]

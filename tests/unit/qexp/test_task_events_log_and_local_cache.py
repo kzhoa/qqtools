@@ -252,7 +252,7 @@ def test_tmp_fallback_rejects_symlink_attack(tmp_path: Path):
         local_cache._ensure_secure_dir(symlink, enforce_private_mode=True)
 
 
-def test_l2_upgrade_from_1_4_1_deletes_generations_and_gates_old_writers(tmp_path: Path):
+def test_l2_upgrade_rebuilds_legacy_generations_and_gates_old_writers(tmp_path: Path):
     cfg = _make_cfg(tmp_path)
     submit(cfg, ["true"], task_id="a1b2c3d4e5f1", group="g1", name="n1")
     submit(cfg, ["true"], task_id="a1b2c3d4e5f2", group="g1", name="n2")
@@ -266,14 +266,27 @@ def test_l2_upgrade_from_1_4_1_deletes_generations_and_gates_old_writers(tmp_pat
     legacy_dir.mkdir(parents=True, exist_ok=True)
     (legacy_dir / "root.json").write_text("{}")
 
-    result = projection.upgrade_to_task_events_v1(cfg)
-    assert result["task_count"] == 2
-    assert result["removed_legacy_generations"] is True
-    assert not (projection.observation_path(cfg) / "generations").exists()
+    from qqtools.plugins.qexp.agent.task_events_upgrade import _upgrade_project
+    from qqtools.plugins.qexp.runtime.observation.maintenance import ObservationMaintenance
+    from qqtools.plugins.qexp.runtime.project_activation import read_project_id
+
+    assert _upgrade_project(cfg, expected_project_id=read_project_id(cfg.shared_root))
+    assert projection.read_state(cfg)["dirty"]
+    owner = ObservationMaintenance(cfg)
+    try:
+        for _ in range(100):
+            if owner.advance().get("reason") == "idle":
+                break
+        else:
+            pytest.fail("background repair failed to converge")
+    finally:
+        owner.close()
+    assert not legacy_dir.exists()
+    assert not any(legacy_dir.parent.iterdir())
 
     upgraded_schema = read_json(schema_file)["schema"]
     assert TASK_EVENTS_CAPABILITY in upgraded_schema["required_capabilities"]
-    # Current reader accepts task-events-v1.
+    # Current reader accepts the new fence.
     validate_project_schema(upgraded_schema)
     # Simulated unupgraded 1.4.1 writer check (`required_capabilities != []`) fails closed.
     assert upgraded_schema.get("required_capabilities", []) != []
@@ -283,7 +296,7 @@ def test_l2_upgrade_from_1_4_1_deletes_generations_and_gates_old_writers(tmp_pat
             {**upgraded_schema, "required_capabilities": [TASK_EVENTS_CAPABILITY, "ranked-queue-v1", "future-v9"]}
         )
 
-    # Queries immediately see both tasks from the fresh snapshot.
+    # Queries see both tasks from the fresh snapshot.
     page = observer.list_tasks_page(cfg)
     assert [item["task_id"] for item in page["items"]] == ["a1b2c3d4e5f1", "a1b2c3d4e5f2"]
 

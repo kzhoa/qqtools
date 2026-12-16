@@ -378,11 +378,7 @@ def _load_activation_recovery_config(binding: ProjectBinding) -> tuple[Any, str]
     from ..layout import load_machine_record
     from ..runtime.project_activation import read_project_id
     from ..runtime.project_contract import pending_initialization
-    from ..runtime.project_format import (
-        read_project_schema,
-        schema_version_path,
-        validate_project_schema_for_activation,
-    )
+    from ..runtime.project_format import read_project_schema, schema_version_path, validate_ranked_activation_schema
 
     probe_cfg = RootConfig(
         shared_root=binding.shared_root,
@@ -395,7 +391,7 @@ def _load_activation_recovery_config(binding: ProjectBinding) -> tuple[Any, str]
     if pending_initialization(probe_cfg) is not None:
         return None, "initializing"
     schema = read_project_schema(probe_cfg)
-    activation_state = validate_project_schema_for_activation(schema)
+    activation_state = validate_ranked_activation_schema(schema)
     if activation_state == "ranked":
         return None, "ranked"
 

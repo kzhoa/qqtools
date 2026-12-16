@@ -2,23 +2,21 @@
 
 from __future__ import annotations
 
-import os
 import re
-import shutil
 import sqlite3
 import stat
 import uuid
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
-from ..locks import _canonical_shared_root, exclusive, is_schema_writer_lock_held, schema_lock
+from ..locks import exclusive, is_schema_writer_lock_held
 from ..paths import shared_paths, task_path
 from ..placement import base_placement
-from ..project_format import TASK_EVENTS_CAPABILITY, project_id, schema_version_path, validate_project_format
+from ..project_activation import project_activation_transaction
+from ..project_format import project_id, validate_project_format
 from ..records import TASK_ID_PATTERN, TASK_PHASES
 from ..store import (
     atomic_replace,
@@ -37,29 +35,11 @@ if TYPE_CHECKING:
 
 OBSERVATION_VERSION = 2
 MAX_STATE_BYTES = 64 * 1024
-MAX_CANDIDATE_PAGES = 1024
-MAX_CANDIDATE_BYTES = 8 * 1024 * 1024
 _GENERATION_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 _STATE_FIELDS = frozenset({"version", "project_id", "generation", "state", "revision", "dirty", "build", "counts"})
 _STATES = frozenset({"building", "active", "degraded"})
 _MAX_RECENCY_SECOND = 253_402_300_799  # 9999-12-31T23:59:59Z
 _RECENCY_KEY_PATTERN = re.compile(r"([0-9]{12})-(.+)")
-_preloaded_previous_task: ContextVar[tuple[Path, str, TaskRecord | None] | None] = ContextVar(
-    "qexp_preloaded_previous_task", default=None
-)
-
-
-@contextmanager
-def _preloaded_previous_task_scope(
-    cfg: object,
-    task_id: str,
-    previous: TaskRecord | None,
-) -> Iterator[None]:
-    token = _preloaded_previous_task.set((_canonical_shared_root(cfg), task_id, previous))
-    try:
-        yield
-    finally:
-        _preloaded_previous_task.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +76,7 @@ def observation_path(cfg: object) -> Path:
     return shared_paths(cfg.shared_root)["indexes"] / "task-observation"
 
 
-def _observation_lock_path(cfg: object) -> Path:
+def observation_lock_path(cfg: object) -> Path:
     return shared_paths(cfg.shared_root)["locks"] / "task-observation.lock"
 
 
@@ -200,7 +180,7 @@ def initialize_generation(cfg: object, state: dict[str, Any]) -> Path:
 
 def initialize_empty(cfg: object) -> None:
     """Durably activate an empty event-log projection for a provably new root."""
-    lock_path = _observation_lock_path(cfg)
+    lock_path = observation_lock_path(cfg)
     with exclusive(lock_path):
         root = observation_path(cfg)
         if root.exists() and any(root.iterdir()):
@@ -265,121 +245,60 @@ def _load_previous_task(cfg: object, task_id: str) -> TaskRecord | None:
     return previous
 
 
-def sync_task(cfg: object, state: dict[str, Any], previous: TaskRecord | None, current: TaskRecord | None) -> None:
-    """Append one Task observation delta event to the active/building epoch."""
-    state = _validate_state(cfg, state)
-    if previous is None and current is None:
-        return
-    task_id = current.task_id if current is not None else previous.task_id
-    _validate_task_id(task_id)
-    if previous is not None and previous.task_id != task_id:
-        raise ValueError("Previous Task ID does not match the publication path.")
-    if current is not None and current.task_id != task_id:
-        raise ValueError("Current Task ID does not match the publication path.")
-    epoch = state["generation"]
-    if not event_log.epoch_dir(cfg, epoch).is_dir():
-        raise OSError(f"Task observation epoch directory is missing: {epoch}")
-    if current is not None:
-        event = event_log.task_to_upsert_event(current)
-    else:
-        event = event_log.task_to_delete_event(task_id, previous, permanent=False)
-    event_log.append_events(cfg, epoch, [event])
+def is_committed(cfg: object, task: TaskRecord) -> bool:
+    """Staged files have no visible membership until their Submission commits."""
+    from ..submission_control import read_submission_state
 
-
-def _degrade_and_activate_repair(cfg: object, state: dict[str, Any] | None, task_id: str) -> None:
+    operation = task.submission_operation_id
     try:
-        with exclusive(_observation_lock_path(cfg)):
-            try:
-                latest = read_state(cfg)
-            except (OSError, TypeError, ValueError):
-                latest = None
-            base = latest if latest is not None else (state if state is not None else new_state(cfg, state="degraded"))
-            degraded = dict(base)
-            degraded["state"] = "degraded"
-            degraded["dirty"] = True
-            degraded["revision"] = int(degraded.get("revision", 0)) + 1
-            write_state(cfg, degraded)
-            from ..maintenance_outbox import activate_work, prepare_target_work
-
-            descriptor = prepare_target_work(
-                cfg,
-                kind="task_observation",
-                target_id="project",
-                phase="task_publication",
-                cursor={"projection_generation": degraded["generation"], "task_id": task_id},
-            )
-            activate_work(cfg, descriptor)
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-        check_mutation_fence(observation_path(cfg))
+        return not operation or read_submission_state(cfg, operation, should_request_repair=False) == "committed"
+    except FileNotFoundError as exc:
+        raise ValueError(f"Missing Submission evidence for Task {task.task_id!r}.") from exc
 
 
-def _safe_read_state(cfg: object) -> tuple[dict[str, Any] | None, bool]:
-    try:
-        return read_state(cfg), True
-    except (OSError, TypeError, ValueError):
-        return None, False
-
-
-def _append_or_degrade(
-    cfg: object,
-    events: list[dict[str, Any]],
-    *,
-    anchor_task_id: str,
+def _publish(
+    cfg: object, write_truth: Callable[[], None], make_events: Callable[[], list[dict[str, Any]]] | None
 ) -> None:
-    state, readable = _safe_read_state(cfg)
-    if not readable or state is None or state["state"] == "degraded" or state["dirty"]:
-        _degrade_and_activate_repair(cfg, state, anchor_task_id)
-        return
-    epoch = state["generation"]
+    """Only the writer that invalidated a clean generation may restore it."""
+    with exclusive(observation_lock_path(cfg)):
+        state = read_state(cfg)
+        if state is None or state["dirty"] or state["state"] == "degraded":
+            # A fresh capture under this same lock will include the mutation.
+            write_truth()
+            return
+        state["revision"] += 1
+        # Wake even a settled observation lane if this process never appends.
+        with project_activation_transaction(cfg, "observation_publication"):
+            write_state(cfg, {**state, "state": "degraded", "dirty": True})
+        write_truth()
+        if make_events is None:
+            return
+        try:
+            event_log.append_events(cfg, state["generation"], make_events())
+            write_state(cfg, state)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            # Truth committed. The durable invalidation drives background repair
+            # even if the process dies before it can report the append failure.
+            check_mutation_fence(observation_path(cfg))
+
+
+def publish_task(cfg: object, task: TaskRecord, write_truth: Callable[[], None]) -> None:
+    """Stage an invisible member or publish a standalone membership change."""
     try:
-        event_log.append_events(cfg, epoch, events)
+        visible = is_committed(cfg, task)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-        check_mutation_fence(observation_path(cfg))
-        # Truth is committed. Event-log append failure must never turn a
-        # successful scheduler mutation into a failed mutation.
-        _degrade_and_activate_repair(cfg, state, anchor_task_id)
-
-
-def publish_task(cfg: object, task: TaskRecord, write_truth: Callable[[TaskRecord | None], None]) -> None:
-    """Publish Task truth and append its observation upsert event."""
-    _validate_task_id(task.task_id)
-    if not is_schema_writer_lock_held(cfg):
-        validate_project_format(cfg)
-    preloaded = _preloaded_previous_task.get()
-    if preloaded is not None:
-        _preloaded_previous_task.set(None)
-        preloaded_root, preloaded_task_id, preloaded_previous = preloaded
-        if preloaded_root == _canonical_shared_root(cfg) and preloaded_task_id == task.task_id:
-            previous = preloaded_previous
-        else:
-            previous = _load_previous_task(cfg, task.task_id)
-    else:
-        previous = _load_previous_task(cfg, task.task_id)
-    write_truth(previous)
-    try:
-        event = event_log.task_to_upsert_event(task)
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-        state, _ = _safe_read_state(cfg)
-        _degrade_and_activate_repair(cfg, state, task.task_id)
+        # Preserve recovery writes without certifying an unknown membership.
+        _publish(cfg, write_truth, None)
         return
-    _append_or_degrade(cfg, [event], anchor_task_id=task.task_id)
+    if not visible:
+        write_truth()
+        return
+    _publish(cfg, write_truth, lambda: [event_log.task_to_upsert_event(task)])
 
 
-def publish_new_tasks_batch(cfg: object, tasks: list[TaskRecord]) -> None:
-    """Append observation upsert events for a batch of already-persisted new Tasks in one write."""
-    if not tasks:
-        return
-    for task in tasks:
-        _validate_task_id(task.task_id)
-    if not is_schema_writer_lock_held(cfg):
-        validate_project_format(cfg)
-    try:
-        events = [event_log.task_to_upsert_event(task) for task in tasks]
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-        state, _ = _safe_read_state(cfg)
-        _degrade_and_activate_repair(cfg, state, tasks[0].task_id)
-        return
-    _append_or_degrade(cfg, events, anchor_task_id=tasks[0].task_id)
+def publish_submission_tasks(cfg: object, tasks: list[TaskRecord], write_truth: Callable[[], None]) -> None:
+    """Publish all members, including files recovered from a previous staging pass."""
+    _publish(cfg, write_truth, lambda: [event_log.task_to_upsert_event(task) for task in tasks])
 
 
 def delete_task_truth(
@@ -396,19 +315,28 @@ def delete_task_truth(
         validate_project_format(cfg)
     # Read Task truth directly before unlink regardless of observation state.
     previous = _load_previous_task(cfg, task_id)
-    write_truth()
-    try:
-        event = event_log.task_to_delete_event(
-            task_id,
-            previous,
-            permanent=permanent,
-            submission_operation_id=submission_operation_id,
-        )
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-        state, _ = _safe_read_state(cfg)
-        _degrade_and_activate_repair(cfg, state, task_id)
-        return
-    _append_or_degrade(cfg, [event], anchor_task_id=task_id)
+    _publish(
+        cfg,
+        write_truth,
+        lambda: [
+            event_log.task_to_delete_event(
+                task_id,
+                previous,
+                permanent=permanent,
+                submission_operation_id=submission_operation_id,
+            )
+        ],
+    )
+
+
+@contextmanager
+def read_view(cfg: object, state: dict[str, Any]) -> Iterator[tuple[LocalObservationCache, int]]:
+    """Pin the synchronized rows before checking for a concurrent publication."""
+    with LocalObservationCache(cfg) as cache:
+        with cache.read_view(state["generation"]) as watermark:
+            if read_state(cfg) != state:
+                raise RuntimeError("Task observation changed during synchronization.")
+            yield cache, watermark
 
 
 def read_candidates(
@@ -420,6 +348,7 @@ def read_candidates(
     max_candidates: int,
     *,
     name: str | None = None,
+    prefix: str | None = None,
 ) -> CandidateRead:
     """Read one bounded indexed candidate page from the local SQLite WAL cache."""
     try:
@@ -435,15 +364,13 @@ def read_candidates(
     if not event_log.epoch_dir(cfg, epoch).is_dir():
         raise _observation_error("index_unavailable", "Task observation epoch directory is missing.")
     try:
-        with LocalObservationCache(cfg) as cache:
-            watermark = cache.sync(epoch)
-            keys, exhausted = cache.query_candidates(
-                phase=phase,
-                group=group,
-                name=name,
-                after=after,
-                limit=max_candidates,
-            )
+        with read_view(cfg, state) as (cache, watermark):
+            if prefix is None:
+                keys, exhausted = cache.query_candidates(
+                    phase=phase, group=group, name=name, after=after, limit=max_candidates
+                )
+            else:
+                keys, exhausted = cache.query_prefix_candidates(prefix, phase=phase, group=group, limit=max_candidates)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error) as exc:
         raise _observation_error("index_unavailable", "Task observation cache could not be read.", exc) from exc
     return CandidateRead(epoch, keys, exhausted, watermark)
@@ -458,31 +385,9 @@ def read_prefix_candidates(
     max_candidates: int = 20,
 ) -> CandidateRead:
     """Read bounded Task ID prefix matches from the local SQLite WAL cache."""
-    try:
-        validate_project_format(cfg)
-    except (OSError, TypeError, ValueError) as exc:
-        raise _observation_error("index_unavailable", "Task observation schema is unreadable.", exc) from exc
     if not isinstance(prefix, str) or not prefix:
         raise _observation_error("invalid_argument", "prefix must be a non-empty string.")
-    if type(max_candidates) is not int or max_candidates <= 0:
-        raise _observation_error("invalid_argument", "max_candidates must be a positive integer.")
-
-    state = _read_query_state(cfg)
-    epoch = state["generation"]
-    if not event_log.epoch_dir(cfg, epoch).is_dir():
-        raise _observation_error("index_unavailable", "Task observation epoch directory is missing.")
-    try:
-        with LocalObservationCache(cfg) as cache:
-            watermark = cache.sync(epoch)
-            keys, exhausted = cache.query_prefix_candidates(
-                prefix,
-                phase=phase,
-                group=group,
-                limit=max_candidates,
-            )
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error) as exc:
-        raise _observation_error("index_unavailable", "Task observation cache could not be read.", exc) from exc
-    return CandidateRead(epoch, keys, exhausted, watermark)
+    return read_candidates(cfg, phase, group, None, None, max_candidates, prefix=prefix)
 
 
 def _read_query_state(cfg: object) -> dict[str, Any]:
@@ -521,70 +426,6 @@ def check_read(cfg: object, generation: str, revision: int) -> None:
         raise _observation_error("index_unavailable", "Task observation index changed during the page read.")
 
 
-def upgrade_to_task_events_v1(cfg: object) -> dict[str, Any]:
-    """Perform the owner-approved L2 single-release cutover from IndexTree to task-events-v1.
-
-    Snapshots all live `tasks/*.json` into `indexes/task-events/<epoch>/snapshots/00000001.json`,
-    records `"task-events-v1"` in `schema/version.json` `required_capabilities` (failing closed
-    any unupgraded 1.4.1 writer), activates `indexes/task-observation/state.json`, and deletes
-    `indexes/task-observation/generations/`.
-    """
-    from ..tasks import load_task
-
-    with schema_lock(cfg.shared_root):
-        validate_project_format(cfg)
-        with exclusive(_observation_lock_path(cfg)):
-            tasks_dir = shared_paths(cfg.shared_root)["tasks"]
-            initial_tasks: dict[str, dict[str, Any]] = {}
-            counts = dict.fromkeys(TASK_PHASES, 0)
-            if tasks_dir.is_dir():
-                for entry in sorted(os.scandir(tasks_dir), key=lambda item: item.name):
-                    if not entry.name.endswith(".json"):
-                        continue
-                    tid = entry.name[:-5]
-                    if TASK_ID_PATTERN.fullmatch(tid) is None:
-                        continue
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
-                    task = load_task(cfg, tid)
-                    event = event_log.task_to_upsert_event(task)
-                    event_log.merge_event_into_map(initial_tasks, event)
-                    phase = event["phase"]
-                    if phase in counts:
-                        counts[phase] += 1
-
-            state = new_state(cfg, state="active")
-            state["counts"] = counts
-            epoch = state["generation"]
-            event_log.initialize_epoch(cfg, epoch, initial_tasks=initial_tasks)
-            write_state(cfg, state)
-
-            # Record task-events-v1 in schema/version.json required_capabilities.
-            schema_file = schema_version_path(cfg)
-            schema_doc = read_json(schema_file)
-            schema_body = dict(schema_doc["schema"])
-            caps = list(schema_body.get("required_capabilities", []))
-            if TASK_EVENTS_CAPABILITY not in caps:
-                caps.append(TASK_EVENTS_CAPABILITY)
-            schema_body["required_capabilities"] = caps
-            atomic_replace(schema_file, {**schema_doc, "schema": schema_body})
-
-            # Remove retired IndexTree generations directory.
-            legacy_generations = observation_path(cfg) / "generations"
-            removed_legacy = False
-            if legacy_generations.exists():
-                check_mutation_fence(legacy_generations)
-                shutil.rmtree(legacy_generations)
-                sync_directory_fenced(observation_path(cfg))
-                removed_legacy = True
-
-            return {
-                "generation": epoch,
-                "task_count": len(initial_tasks),
-                "removed_legacy_generations": removed_legacy,
-            }
-
-
 def _observation_error(code: str, message: str, cause: BaseException | None = None) -> Exception:
     from .api import ObservationError
 
@@ -605,12 +446,12 @@ __all__ = [
     "inspect_observation",
     "new_state",
     "observation_path",
-    "publish_new_tasks_batch",
+    "publish_submission_tasks",
+    "read_view",
     "publish_task",
     "read_candidates",
     "read_prefix_candidates",
     "read_state",
-    "sync_task",
-    "upgrade_to_task_events_v1",
+    "is_committed",
     "write_state",
 ]

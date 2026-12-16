@@ -95,7 +95,7 @@ def _init_project(
         project_root=project_root, shared_root=shared_root, runtime_root=runtime_root, machine_name=machine
     )
     ensure_shared_layout(cfg)
-    caps = [RANKED_QUEUE_CAPABILITY] if ranked else []
+    caps = ["task-events-v2", RANKED_QUEUE_CAPABILITY] if ranked else ["task-events-v2"]
     writer_caps = ["ready-v2", "group-ready-members-v1", RANKED_QUEUE_CAPABILITY]
     atomic_replace(
         schema_version_path(cfg),
@@ -292,7 +292,7 @@ def test_legacy_cli_submission_strict_decode_and_resumed_private_placement(
 
     schema_file = schema_version_path(cfg)
     schema_doc = read_json(schema_file)
-    schema_doc["schema"]["required_capabilities"] = []
+    schema_doc["schema"]["required_capabilities"] = ["task-events-v2"]
     atomic_replace(schema_file, schema_doc)
     shutil.rmtree(cfg.shared_root / "indexes" / "ready_v3", ignore_errors=True)
     assert task_path(cfg.shared_root, t1_id).exists()
@@ -549,7 +549,7 @@ def test_crash_after_schema_swap_with_oversized_activating_journal_recovers_migr
     atomic_replace(attempt_path(cfg.shared_root, t_live.task_id, attempt.attempt_number), attempt.to_dict())
     schema_file = schema_version_path(cfg)
     schema_doc = read_json(schema_file)
-    schema_doc["schema"]["required_capabilities"] = []
+    schema_doc["schema"]["required_capabilities"] = ["task-events-v2"]
     atomic_replace(schema_file, schema_doc)
     shutil.rmtree(cfg.shared_root / "indexes" / "ready_v3", ignore_errors=True)
 
@@ -737,7 +737,7 @@ def test_strict_rank_block_validation_and_preparing_rank_authority_repair(
     for idx, bad_ranks in enumerate(([10], [10, "bad"], [True, 11], [10, 10])):
         cfg_bad, _ = _init_project(tmp_path / f"bad_alloc_{idx}", machine="g1", ranked=False)
         schema = read_json(schema_version_path(cfg_bad))
-        schema["schema"]["required_capabilities"] = [RANKED_QUEUE_ACTIVATING_FENCE]
+        schema["schema"]["required_capabilities"] = ["task-events-v2", RANKED_QUEUE_ACTIVATING_FENCE]
         atomic_replace(schema_version_path(cfg_bad), schema)
         atomic_replace(
             submission_path(cfg_bad.shared_root, "sub_bad_ranks"),

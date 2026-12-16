@@ -7,11 +7,12 @@ import binascii
 import json
 import re
 import sqlite3
+from collections.abc import Iterable
 from typing import Any
 
 from ...config_types import RootConfig
 from ..project_format import project_id
-from ..records import TASK_ID_PATTERN
+from ..records import TASK_ID_PATTERN, TaskRecord
 from .dashboard import read_dashboard_summary
 
 _CURSOR_V1_FIELDS = frozenset({"v", "project", "phase", "group", "order", "generation", "last"})
@@ -237,6 +238,89 @@ def _candidate_read_fields(candidate_read: Any) -> tuple[str, tuple[str, ...], b
     return generation, keys, exhausted, revision
 
 
+def _scan_page(
+    cfg: RootConfig,
+    *,
+    candidates: Iterable[tuple[str, str, str | None]],
+    order: str,
+    after: str | None,
+    exhausted: bool,
+    generation: str,
+    watermark: int,
+    page_size: int,
+    phases: tuple[str, ...] | None,
+    group: str | None,
+    name: str | None = None,
+    fields: tuple[str, ...] = (),
+) -> tuple[list[dict[str, Any]], list[TaskRecord], str | None, str]:
+    """Advance past every inspected key, then validate the batch before enrichment."""
+    from ..dependencies import DependencyObservation
+    from ..tasks import load_task
+    from . import projection
+
+    history = order == _HISTORY_CURSOR_ORDER
+    index = "Task history index" if history else "Task index"
+    dependencies = None if history else DependencyObservation(cfg)
+    items: list[dict[str, Any]] = []
+    tasks: list[TaskRecord] = []
+    position = after
+    for key, task_id, indexed_time in candidates:
+        if not _is_valid_task_id(task_id):
+            raise _index_unavailable("Task index returned an invalid Task ID.")
+        if position is not None and key <= position:
+            raise _index_unavailable(f"{index} returned candidates out of order.")
+        position = key
+        try:
+            try:
+                task = load_task(cfg, task_id)
+            except FileNotFoundError:
+                continue
+            if task.task_id != task_id:
+                raise ValueError("Task ID does not match its indexed key.")
+            view = projection.build_task_view(task)
+            if phases is not None and view["phase"] not in phases:
+                continue
+            if group is not None and view["group"] != group:
+                continue
+            if name is not None and view["name"] != name:
+                continue
+            if history:
+                view["lane"] = task.spec.lane
+                view["requested_gpus"] = task.spec.requested_gpus
+                view["requested_cpus"] = task.spec.requested_cpus
+                view["phase_changed_at"] = task.state.get("phase_changed_at") or indexed_time
+            elif "resources" in fields:
+                view.update(lane=task.spec.lane, cpus=task.spec.requested_cpus)
+            if dependencies is not None and "dependency" in fields:
+                view["depends_on_task_ids"] = task.depends_on_task_ids
+                gate = dependencies.gate(task)
+                view["dependency_state"] = gate.state
+                view["dependency_reasons"] = list(gate.reasons)
+            items.append(view)
+            tasks.append(task)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise _index_unavailable(f"Task truth for candidate {task_id!r} is unreadable.", exc) from exc
+        if len(items) >= page_size:
+            stop_reason = "page_full"
+            break
+    else:
+        if exhausted:
+            stop_reason = "exhausted"
+        elif position == after:
+            raise _index_unavailable(f"{index} made no progress within its candidate budget.")
+        else:
+            stop_reason = "budget_exhausted"
+
+    try:
+        projection.check_read(cfg, generation, watermark)
+    except ObservationError:
+        raise
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        subject = "history" if history else "the page"
+        raise _index_unavailable(f"Task index changed while {subject} was being read.", exc) from exc
+    return items, tasks, position, stop_reason
+
+
 def list_tasks_page(
     cfg: RootConfig,
     *,
@@ -300,67 +384,20 @@ def list_tasks_page(
     if expected_generation is not None and generation != expected_generation:
         raise ObservationError("cursor_expired", "cursor index generation has expired.", 1)
 
-    from ..dependencies import DependencyObservation
-    from ..tasks import load_task
-
-    items: list[dict[str, Any]] = []
-    tasks: list[Any] = []
-    dependency_observation = DependencyObservation(cfg)
-    last_inspected = after
-    previous_key = after
-    stop_reason: str | None = None
-    for candidate_key in keys:
-        if not _is_valid_task_id(candidate_key):
-            raise _index_unavailable("Task index returned an invalid Task ID.")
-        if previous_key is not None and candidate_key <= previous_key:
-            raise _index_unavailable("Task index returned candidates out of order.")
-        previous_key = candidate_key
-        last_inspected = candidate_key
-        try:
-            task = load_task(cfg, candidate_key)
-        except FileNotFoundError:
-            continue
-        except (OSError, KeyError, TypeError, ValueError) as exc:
-            raise _index_unavailable(f"Task truth for candidate {candidate_key!r} is unreadable.", exc) from exc
-        try:
-            if task.task_id != candidate_key:
-                raise ValueError("Task ID does not match its indexed key.")
-            view = projection.build_task_view(task)
-            if phase is not None and view["phase"] != phase:
-                continue
-            if group is not None and view["group"] != group:
-                continue
-            if name is not None and view["name"] != name:
-                continue
-            if fields and "resources" in fields:
-                view.update(lane=task.spec.lane, cpus=task.spec.requested_cpus)
-            if fields is None or "dependency" in set(fields):
-                view["depends_on_task_ids"] = task.depends_on_task_ids
-                gate = dependency_observation.gate(task)
-                view["dependency_state"] = gate.state
-                view["dependency_reasons"] = list(gate.reasons)
-            items.append(view)
-            tasks.append(task)
-        except (OSError, KeyError, TypeError, ValueError) as exc:
-            raise _index_unavailable(f"Task truth for candidate {candidate_key!r} is unreadable.", exc) from exc
-        if len(items) >= page_size:
-            stop_reason = "page_full"
-            break
-
-    if stop_reason is None:
-        if exhausted:
-            stop_reason = "exhausted"
-        elif last_inspected is None or last_inspected == after:
-            raise _index_unavailable("Task index made no progress within its candidate budget.")
-        else:
-            stop_reason = "budget_exhausted"
-
-    try:
-        projection.check_read(cfg, generation, revision)
-    except ObservationError:
-        raise
-    except (OSError, KeyError, TypeError, ValueError) as exc:
-        raise _index_unavailable("Task index changed while the page was being read.", exc) from exc
+    items, tasks, position, stop_reason = _scan_page(
+        cfg,
+        candidates=((key, key, None) for key in keys),
+        order=_CURSOR_ORDER,
+        after=after,
+        exhausted=exhausted,
+        generation=generation,
+        watermark=revision,
+        page_size=page_size,
+        phases=(phase,) if phase is not None else None,
+        group=group,
+        name=name,
+        fields=("dependency",) if fields is None else fields,
+    )
 
     if fields is not None and set(fields) & {"location", "overall-progress", "activity", "report-age", "summary"}:
         from ...task_list_observation import enrich_task_rows
@@ -369,7 +406,7 @@ def list_tasks_page(
 
     next_cursor = None
     if stop_reason != "exhausted":
-        if last_inspected is None:
+        if position is None:
             raise _index_unavailable("Task index cannot create a continuation cursor.")
         next_cursor = _encode_cursor(
             project=current_project,
@@ -377,7 +414,7 @@ def list_tasks_page(
             group=group,
             name=name,
             generation=generation,
-            last=last_inspected,
+            last=position,
         )
     return {
         "items": items,
@@ -473,9 +510,7 @@ def list_history_page(
     """
     from ... import task_list_observation
     from ...models import TERMINAL_PHASES
-    from ..tasks import load_task
     from . import event_log, projection
-    from .local_cache import LocalObservationCache
 
     phase = _normalize_filter(phase, "phase")
     if phase is not None and phase not in TERMINAL_PHASES:
@@ -523,83 +558,38 @@ def list_history_page(
         raise _index_unavailable("Task observation generation directory is missing.")
 
     selected_phases: tuple[str, ...] = (phase,) if phase is not None else tuple(TERMINAL_PHASES)
-    per_partition_limit = max(page_size, 256) if candidate_limit is None else _validate_page_size(candidate_limit)
+    candidate_budget = max(page_size, 256) if candidate_limit is None else _validate_page_size(candidate_limit)
     after_phase_changed_at: str | None = None
     after_task_id: str | None = None
     if after is not None:
         after_phase_changed_at, after_task_id = projection.decode_recency_key(after)
 
     try:
-        with LocalObservationCache(cfg) as cache:
-            revision = cache.sync(generation)
+        with projection.read_view(cfg, state) as (cache, revision):
             rows, exhausted = cache.query_recency_candidates(
                 selected_phases,
                 group=group,
                 after_phase_changed_at=after_phase_changed_at,
                 after_task_id=after_task_id,
-                limit=per_partition_limit,
+                limit=candidate_budget,
             )
     except ObservationError:
         raise
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
         raise _index_unavailable("Task history index could not be read.", exc) from exc
 
-    any_truncated = not exhausted
-    merged = [(projection._recency_key(tid, ts), tid, part_phase, ts) for tid, part_phase, ts in rows]
-
-    items: list[dict[str, Any]] = []
-    tasks: list[Any] = []
-    last_inspected = after
-    previous_key = after
-    stop_reason: str | None = None
-    hit_cutoff = False
-    for key, task_id, _part_phase, phase_changed_at in merged:
-        if not _is_valid_task_id(task_id):
-            raise _index_unavailable("Task index returned an invalid Task ID.")
-        if previous_key is not None and key <= previous_key:
-            raise _index_unavailable("Task history index returned candidates out of order.")
-        previous_key = key
-        last_inspected = key
-        try:
-            task = load_task(cfg, task_id)
-        except FileNotFoundError:
-            continue
-        except (OSError, KeyError, TypeError, ValueError) as exc:
-            raise _index_unavailable(f"Task truth for candidate {task_id!r} is unreadable.", exc) from exc
-        try:
-            if task.task_id != task_id:
-                raise ValueError("Task ID does not match its indexed key.")
-            view = projection.build_task_view(task)
-            if view["phase"] not in selected_phases:
-                continue
-            if group is not None and view["group"] != group:
-                continue
-            view["lane"] = task.spec.lane
-            view["requested_gpus"] = task.spec.requested_gpus
-            view["requested_cpus"] = task.spec.requested_cpus
-            view["phase_changed_at"] = task.state.get("phase_changed_at") or phase_changed_at
-            items.append(view)
-            tasks.append(task)
-        except (OSError, KeyError, TypeError, ValueError) as exc:
-            raise _index_unavailable(f"Task truth for candidate {task_id!r} is unreadable.", exc) from exc
-        if len(items) >= page_size:
-            stop_reason = "page_full"
-            break
-
-    if stop_reason is None:
-        if not any_truncated and not hit_cutoff:
-            stop_reason = "exhausted"
-        elif last_inspected is None or last_inspected == after:
-            raise _index_unavailable("Task history index made no progress within its candidate budget.")
-        else:
-            stop_reason = "budget_exhausted"
-
-    try:
-        projection.check_read(cfg, generation, revision)
-    except ObservationError:
-        raise
-    except (OSError, KeyError, TypeError, ValueError) as exc:
-        raise _index_unavailable("Task index changed while history was being read.", exc) from exc
+    items, tasks, position, stop_reason = _scan_page(
+        cfg,
+        candidates=[(projection._recency_key(tid, ts), tid, ts) for tid, _, ts in rows],
+        order=_HISTORY_CURSOR_ORDER,
+        after=after,
+        exhausted=exhausted,
+        generation=generation,
+        watermark=revision,
+        page_size=page_size,
+        phases=selected_phases,
+        group=group,
+    )
 
     for task, view in zip(tasks, items, strict=True):
         summary = task_list_observation.read_attempt_summary_fields(cfg, task)
@@ -609,14 +599,14 @@ def list_history_page(
 
     next_cursor = None
     if stop_reason != "exhausted":
-        if last_inspected is None:
+        if position is None:
             raise _index_unavailable("Task history index cannot create a continuation cursor.")
         next_cursor = _encode_history_cursor(
             project=current_project,
             phase=phase,
             group=group,
             generation=generation,
-            last=last_inspected,
+            last=position,
         )
     return {
         "items": items,

@@ -77,7 +77,7 @@ def _init_project(root_dir: Path, *, machine: str = "g1", project_id: str = "b1b
                 "version": PROJECT_FORMAT_VERSION,
                 "minimum_reader_version": PROJECT_FORMAT_VERSION,
                 "created_at": utc_now(),
-                "required_capabilities": [RANKED_QUEUE_CAPABILITY],
+                "required_capabilities": ["task-events-v2", RANKED_QUEUE_CAPABILITY],
             }
         },
     )

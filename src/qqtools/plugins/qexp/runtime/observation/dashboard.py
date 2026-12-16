@@ -231,8 +231,7 @@ def _read_snapshot(
             return _Snapshot("degraded", generation, state["revision"]), {}
         if not event_log.epoch_dir(cfg, generation).is_dir():
             return _Snapshot("degraded", generation, state["revision"]), {}
-        with LocalObservationCache(cfg) as cache:
-            watermark = cache.sync(generation)
+        with projection.read_view(cfg, state) as (cache, watermark):
             counts = cache.phase_counts(group=group)
             eligible_failed = (
                 cache.count_phase_since(PHASE_FAILED, recent_failed_since, group=group)

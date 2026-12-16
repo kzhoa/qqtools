@@ -198,7 +198,7 @@ def test_l1_no_project_bump_capability_gate_frozen_v146_and_wire_shim(
     b_g2 = rt_g2.add_binding(shared, "g2")
     cfg_g2 = RootConfig.from_canonical_paths(shared, proj, "g2", rt_g2.project_paths(project_id)["root"])
 
-    # 1. Project required_capabilities remains ["task-events-v1", "ranked-queue-v1"].
+    # 1. Project required_capabilities remains ["task-events-v2", "ranked-queue-v1"].
     assert read_project_required_capabilities(cfg_g1) == frozenset({TASK_EVENTS_CAPABILITY, RANKED_QUEUE_CAPABILITY})
 
     # 2. Target g1 initially lacks "gather-v1" in agent.json::writer_capabilities -> `qexp task gather` fails closed.

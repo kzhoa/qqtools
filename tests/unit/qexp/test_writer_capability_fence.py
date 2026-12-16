@@ -23,9 +23,9 @@ def install_gate(cfg, gate):
         if gate == "required":
             value["schema"]["required_capabilities"].append("future-writer-v1")
         elif gate == "activating":
-            value["schema"]["required_capabilities"] = ["task-events-v1", "ranked-queue-activating-v1"]
+            value["schema"]["required_capabilities"] = ["task-events-v2", "ranked-queue-activating-v1"]
         else:
-            value["schema"]["required_capabilities"] = ["task-events-v1"]
+            value["schema"]["required_capabilities"] = ["task-events-v2"]
         atomic_replace(path, value)
 
 

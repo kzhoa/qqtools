@@ -47,7 +47,7 @@ def _init_legacy_project(tmp_path: Path, machine: str = "g1") -> RootConfig:
                 "version": PROJECT_FORMAT_VERSION,
                 "minimum_reader_version": PROJECT_FORMAT_VERSION,
                 "created_at": utc_now(),
-                "required_capabilities": [],
+                "required_capabilities": ["task-events-v2"],
             }
         },
     )
