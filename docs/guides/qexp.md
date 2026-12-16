@@ -81,6 +81,12 @@ qexp notify show
 
 `run` accepts either an inline command or `-f MANIFEST`, derives a Task name when one is not provided, and supports dependency shortcuts such as `--depends-on @last`. `ps` is a bounded summary; `ps --watch` is its continuous terminal view. `logs` writes application bytes to stdout, while `qexp` diagnostics use stderr. Finite commands accept `--format json` or `--json`; raw logs and watch modes reject structured output. `show`, `ps`, and `why` accept `--details` for human-readable diagnostic evidence and copyable follow-up commands; their finite JSON result is unchanged.
 
+For a queued GPU Task, read each `Wait (MACHINE)` line in `qexp why` separately.
+For example, a Task requesting three GPUs can show `infeasible_width` on a
+Machine with four free GPUs if its Group Worker permits only two. Waiting for
+other Tasks to finish cannot change that limit. Check the other eligible
+Machines or review the Worker limit. The sample may be incomplete.
+
 ### Target Resolution and `@last`
 
 Read-only targets (`logs`, `show`, `why`, and `wait`) accept `@last`, full IDs, unique ID prefixes, and names or globs. An interactive terminal can choose from a numbered picker when a read-only target is ambiguous. The guarded `cancel` and `retry` mutations accept full IDs, unique prefixes, and `@last`; `cancel` also supports `@running`/`@queued`, while `retry` supports `@failed`. Names, substrings, globs, and incomplete or ambiguous prefixes are rejected even on a TTY.

@@ -495,6 +495,20 @@ def test_reservation_observation_requires_fresh_idle_interval_after_release(tmp_
         assert supervisor.shutdown()
 
 
+def test_preflight_failure_before_helper_creation_releases_owner_and_backs_off(tmp_path, monkeypatch):
+    runtime = _runtime(tmp_path)
+    supervisor = IdleJobSupervisor(runtime)
+    monkeypatch.setattr(idle_job_process, "pidfd_available", lambda: False)
+    try:
+        status = supervised_tick(supervisor, POLICY)
+        assert (status["state"], status["last_exit_reason"]) == ("backoff", "launch_failed")
+        assert status["failure_count"] == 1
+        assert status["next_retry_at"] is not None
+        assert read_idle_job_ownership(runtime.root) is None
+    finally:
+        assert supervisor.shutdown()
+
+
 def test_spawn_failure_retention_and_large_retry_count(tmp_path, monkeypatch):
     from qqtools.plugins.qexp.agent import idle_job as module
     from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
@@ -969,7 +983,7 @@ def test_prepared_recovery_retains_mismatched_evidence(tmp_path, monkeypatch, co
         # controller can seal its synchronously interrupted preparation.
         atomic_replace(path, original)
         (directory / "exit.json").unlink(missing_ok=True)
-        supervisor._preparation.spawn_failed = True
+        supervisor._preparation.spawn_state = idle_job_effects.SpawnState.NOT_STARTED
         assert supervisor.shutdown()
 
 
@@ -1023,7 +1037,7 @@ def test_expired_absence_observation_cannot_release_ownership(tmp_path, monkeypa
         assert not (directory / "exit.json").exists()
     finally:
         release.set()
-        supervisor._preparation.spawn_failed = True
+        supervisor._preparation.spawn_state = idle_job_effects.SpawnState.NOT_STARTED
         assert supervisor.shutdown()
 
 
@@ -1136,6 +1150,42 @@ def test_local_training_waits_for_slow_prepared_publication_and_cleanup(tmp_path
             child.join(3)
         client.close()
         server.close()
+        assert supervisor.shutdown()
+
+
+@pytest.mark.parametrize("lane", ["cpu", "gpu"])
+def test_training_revokes_prepared_owner_before_helper_creation(tmp_path, monkeypatch, lane):
+    runtime = _runtime(tmp_path)
+    set_cpu_lane_capacity(runtime.root, capacity=1)
+    supervisor = IdleJobSupervisor(runtime)
+    spawn = idle_job_effects.spawn_idle_job
+
+    def admit():
+        if lane == "cpu":
+            return reserve_cpu(runtime.root, "training", 1)
+        return reserve(runtime.root, "training", [0])
+
+    def revoke_before_spawn(directory, **kwargs):
+        with pytest.raises(IdleJobAdmissionBlocked):
+            admit()
+        return spawn(directory, **kwargs)
+
+    monkeypatch.setattr(idle_job_effects, "spawn_idle_job", revoke_before_spawn)
+    monkeypatch.setattr(idle_job_process.subprocess, "Popen", lambda *a, **kw: pytest.fail("spawn after revocation"))
+    try:
+        status = supervised_tick(supervisor, POLICY)
+        assert (status["state"], status["reason"]) == ("stopping", "training_demand")
+        owner = read_idle_job_ownership(runtime.root)
+        assert owner["phase"] == "stopping"
+        with pytest.raises(IdleJobAdmissionBlocked):
+            admit()
+        status = _until(supervisor, lambda _: read_idle_job_ownership(runtime.root) is None, demand="busy")
+        assert status["last_exit_reason"] == "training_demand"
+        assert status["failure_count"] == 0
+        assert status["next_retry_at"] is None
+        assert idle_job_processes_exited(idle_job_instance_path(runtime.root, owner["instance_id"]))
+        assert admit()["reservation"]["task_id"] == "training"
+    finally:
         assert supervisor.shutdown()
 
 
@@ -1378,7 +1428,7 @@ def test_spawn_acknowledgement_lost_cannot_seal_or_duplicate_helper(tmp_path, mo
         assert len(children) == 1
         preparation = supervisor._preparation
         assert preparation.endpoint is None
-        assert not preparation.spawn_failed
+        assert preparation.spawn_state is idle_job_effects.SpawnState.UNKNOWN
         assert read_idle_job_ownership(runtime.root) == preparation.owner
         assert not idle_job_effects.seal_unstarted_idle_job(preparation)
         assert idle_job_effects.spawn_prepared_idle_job(preparation).status is idle_job_effects.EffectStatus.REJECTED

@@ -362,3 +362,88 @@ def test_f14_why_checks_physical_shortage_before_gather_and_treats_none_visible_
     atomic_replace(agent_path, agent_doc)
     why_unverified = build_task_why(cfg2, rt2, t_big.task_id)
     assert why_unverified["gather_diagnostics"]["status"] == "gather_target_unverified"
+
+
+def test_why_only_uses_published_workers_for_width_target_and_competitor(tmp_path: Path, monkeypatch) -> None:
+    from qqtools.plugins.qexp.commands import summary
+    from qqtools.plugins.qexp.runtime.paths import group_path, submission_path
+
+    cfgs, runtimes, _, gens = _setup_project(tmp_path)
+    cfg = cfgs["g1"]
+    create_group(cfg, "grp", workers=["g1", "g2"])
+    _publish_snapshot(cfg, runtimes["g1"], "g1", gens["g1"])
+    _publish_snapshot(cfgs["g2"], runtimes["g2"], "g2", gens["g2"], visible_gpus=(0, 1))
+    ordinary = submit(cfg, ["echo", "wide"], group="grp", requested_gpus=3, placement={"mode": "group"})
+    target = submit(cfg, ["echo", "target"], group="grp", requested_gpus=2)
+    competitor = submit(
+        cfg, ["echo", "competitor"], requested_gpus=3, placement={"mode": "machines", "machines": ["g1"]}
+    )
+    assert arm_task_gather(cfg, target.task_id, "g1")["counts"]["accepted"] == 1
+    target = summary.load_task(cfg, target.task_id)
+    path = group_path(cfg.shared_root, "grp")
+    record = read_json(path)
+    record["group"]["worker_set"]["g1"].update(added_by_operation="addition", gpu_limit_gpus=2)
+    atomic_replace(path, record)
+    source = submission_path(cfg.shared_root, "addition")
+    reads = []
+    read = summary.read_json_limited
+    visibility = summary.group_visibility
+
+    def observe_read(path, *, max_bytes):
+        reads.append((path, max_bytes))
+        return read(path, max_bytes=max_bytes)
+
+    def observe_visibility(*args, **kwargs):
+        assert kwargs["should_request_repair"] is False
+        return visibility(*args, **kwargs)
+
+    monkeypatch.setattr(summary, "read_json_limited", observe_read)
+    monkeypatch.setattr(summary, "group_visibility", observe_visibility)
+    baseline = {}
+
+    def diagnose(task):
+        reads.clear()
+        diag, _ = summary._diagnose_gather_and_external_vram(cfg, task, {}, None)
+        assert reads.count((path, summary._MAX_GROUP_BYTES)) == 1
+        assert reads == baseline.setdefault(task.task_id, reads.copy())
+        return diag
+
+    for state in ("preparing", "committed", "aborted"):
+        proof = {"submission": {"operation_id": "addition", "state": state}}
+        atomic_replace(source, proof)
+        published = state == "committed"
+        waits = diagnose(ordinary)["machine_waits"]
+        assert [w["machine_name"] for w in waits] == (["g1", "g2"] if published else ["g2"])
+        assert waits[-1]["c_structural"] == 2 and waits[-1]["group_gpu_limit"] is None
+        target_diag = diagnose(target)
+        assert target_diag["status"] == ("gather_target_runnable" if published else "gather_infeasible")
+        assert target_diag["group_gpu_limit"] == (2 if published else None)
+        held = diagnose(competitor)
+        if published:
+            assert waits[0]["group_gpu_limit"] == 2
+            assert held["status"] == "held_by_gather"
+        else:
+            assert held is None
+        assert read_json(source) == proof and read_json(path) == record
+
+
+def test_worker_width_and_gather_hold_preserve_machine_order(tmp_path: Path) -> None:
+    cfgs, runtimes, _, gens = _setup_project(tmp_path)
+    cfg = cfgs["g1"]
+    for machine in cfgs:
+        _publish_snapshot(cfgs[machine], runtimes[machine], machine, gens[machine])
+    create_group(cfg, "grp", workers=["g1", "g2"])
+    task = submit(cfg, ["echo", "wide"], group="grp", requested_gpus=3, placement={"mode": "group"})
+    target = submit(cfgs["g2"], ["echo", "target"], requested_gpus=4)
+    assert arm_task_gather(cfgs["g2"], target.task_id, "g2")["counts"]["accepted"] == 1
+    change_worker(cfg, "grp", "g1", "set", gpu_limit_gpus=2, has_gpu_limit=True)
+    why = build_task_why(cfg, MachineRuntime(tmp_path / "observer"), task.task_id)
+    diag = why["gather_diagnostics"]
+    assert diag["status"] == "held_by_gather"
+    assert [(w["machine_name"], w["reason"]) for w in diag["machine_waits"]] == [
+        ("g1", "infeasible_width"),
+        ("g2", "held_by_gather"),
+    ]
+    output = render(CliOutput(OutputKind.TASK_WHY, why), "human")
+    assert "Wait (g1): infeasible_width" in output
+    assert f"Gather Hold: machine g2 held by gather target {target.task_id}" in output

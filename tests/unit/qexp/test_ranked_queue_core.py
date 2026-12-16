@@ -9,7 +9,7 @@ import pytest
 
 from qqtools.plugins.qexp.config_types import RootConfig
 from qqtools.plugins.qexp.layout import ensure_shared_layout
-from qqtools.plugins.qexp.machine_dispatch_plan import PrimaryCandidateObservation, evaluate_primary_candidate
+from qqtools.plugins.qexp.queue_providers.ranked_v1.provider import _evaluate_primary_candidate_pure
 from qqtools.plugins.qexp.runtime.group_namespace import initialize_group_authority
 from qqtools.plugins.qexp.runtime.paths import group_path, shared_paths, submission_path, task_path
 from qqtools.plugins.qexp.runtime.project_activation import activation_pending_path, publish_project_activation
@@ -473,26 +473,40 @@ def test_chained_page_compaction_cleans_stale_entries(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "eligible,primary,cwd,width,visible,free,limit,used,gather,outcome,reason",
+    [
+        (False, True, None, 1, 2, 2, None, 0, False, "skip", "placement_rejected"),
+        (True, False, None, 1, 2, 2, None, 0, False, "skip", None),
+        (True, True, "missing", 1, 2, 2, None, 0, False, "skip", "working_directory:missing"),
+        (True, True, None, 2, 2, 2, 2, 1, False, "skip", "group_gpu_limit_reached"),
+        (True, True, None, 3, 2, 2, None, 0, False, "skip", "exceeds_machine_capacity"),
+        (True, True, None, 1, 2, 2, None, 0, False, "runnable_now", None),
+        (True, True, None, 1, 2, 2, 2, 1, False, "runnable_now", None),
+        (True, True, None, 2, 2, 1, None, 0, False, "skip", "needs_aggregation"),
+        (True, True, None, 4, 8, 2, None, 0, False, "skip", "needs_aggregation"),
+        (True, True, None, 2, 2, 1, None, 0, True, "waiting_for_aggregation", "active_gather_target"),
+    ],
+)
+def test_ranked_primary_candidate(eligible, primary, cwd, width, visible, free, limit, used, gather, outcome, reason):
+    assert _evaluate_primary_candidate_pure(
+        is_eligible=eligible,
+        has_primary_group_worker=primary,
+        working_directory_reason=cwd,
+        requested_gpus=width,
+        visible_gpu_count=visible,
+        free_gpu_count=free,
+        group_gpu_limit=limit,
+        group_gpu_usage=used,
+        is_active_gather_target=gather,
+    ) == (outcome, reason)
+
+
 def test_invariant2_primary_demand_and_slice_persisted_min_aggregation_gpu_and_cpu(tmp_path: Path) -> None:
     cfg = _make_ranked_project(tmp_path, machine="g1")
     # Un-gathered 4-GPU primary Task and 8-CPU primary Task
     _add_ranked_task(cfg, "wide_gpu_4", rank=1, workdir=tmp_path, gpus=4)
     _add_ranked_task(cfg, "wide_cpu_8", rank=2, workdir=tmp_path, cpus=8)
-
-    # Pure evaluator check
-    dec = evaluate_primary_candidate(
-        PrimaryCandidateObservation(
-            is_eligible=True,
-            has_primary_group_worker=True,
-            working_directory_reason=None,
-            requested_gpus=4,
-            visible_gpu_count=8,
-            free_gpu_count=2,
-            scheduling_model="ranked_queue_v1",
-            is_active_gather_target=False,
-        )
-    )
-    assert dec.outcome == "skip" and dec.reason == "needs_aggregation"
 
     # GPU lane probe on 2 free / 8 visible GPUs -> no_primary_demand with min_aggregation_needed=4
     gpu_probe = probe_ranked_primary_demand(cfg, machine_name="g1", lane="gpu", visible_capacity=8, free_capacity=2)

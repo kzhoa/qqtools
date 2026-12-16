@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from .placement import fits_worker_gpu_limit
 from .queue_contracts import MachineView
 
 GatherPolicyState = Literal[
@@ -136,7 +137,7 @@ def evaluate_gather_policy(
     if (
         target_structurally_infeasible
         or c_structural < requested_gpus
-        or (group_gpu_limit is not None and requested_gpus > group_gpu_limit)
+        or not fits_worker_gpu_limit(requested_gpus, group_gpu_limit)
     ):
         return GatherPolicyDecision(
             state="permanently_infeasible",
@@ -172,7 +173,7 @@ def evaluate_gather_policy(
             reason="external_vram_hold",
         )
 
-    if group_gpu_limit is not None and group_gpu_usage + requested_gpus > group_gpu_limit:
+    if not fits_worker_gpu_limit(requested_gpus, group_gpu_limit, used=group_gpu_usage):
         return GatherPolicyDecision(
             state="local_quota_draining",
             primary_demand="waiting_for_aggregation",
@@ -282,16 +283,11 @@ def evaluate_gather_competitor_admission(
 
     # decision.state == "runnable": surplus competitor permitted only if U - w >= W
     # and (if same Group) A + w + W <= L.
-    if remaining_u < decision.requested_gpus:
-        return GatherCompetitorDecision(
-            allowed=False,
-            reason="held_by_gather",
-            held_by_task_id=decision.target_task_id,
-        )
-    if (
+    if remaining_u < decision.requested_gpus or (
         same_group
-        and decision.group_gpu_limit is not None
-        and decision.group_gpu_usage + competitor_gpus + decision.requested_gpus > decision.group_gpu_limit
+        and not fits_worker_gpu_limit(
+            decision.requested_gpus + competitor_gpus, decision.group_gpu_limit, used=decision.group_gpu_usage
+        )
     ):
         return GatherCompetitorDecision(
             allowed=False,

@@ -19,7 +19,7 @@ from ...runtime.gather_policy import GatherPolicyDecision, evaluate_gather_compe
 from ...runtime.group_cancellation import has_active_cancellation
 from ...runtime.group_namespace import read_group
 from ...runtime.operation_store import operation_exists
-from ...runtime.placement import task_gather_blocks_machine, task_machine_matches
+from ...runtime.placement import fits_worker_gpu_limit, task_gather_blocks_machine, task_machine_matches
 from ...runtime.project_activation import read_activation_watermark
 from ...runtime.project_format import validate_project_format
 from ...runtime.queue_contracts import (
@@ -734,7 +734,7 @@ def _evaluate_primary_candidate_pure(
         return ("skip", None)
     if working_directory_reason is not None:
         return ("skip", f"working_directory:{working_directory_reason}")
-    if group_gpu_limit is not None and requested_gpus > group_gpu_limit - group_gpu_usage:
+    if not fits_worker_gpu_limit(requested_gpus, group_gpu_limit, used=group_gpu_usage):
         return ("skip", "group_gpu_limit_reached")
     if requested_gpus > visible_gpu_count:
         return ("skip", "exceeds_machine_capacity")
@@ -996,7 +996,7 @@ def observe_ranked_candidate_raw(
             if worker is None or worker.get("scheduling_role") != admission_role:
                 return "skip"
             if lane == "gpu" and worker.get("gpu_limit_gpus") is not None:
-                if req_units > worker["gpu_limit_gpus"] - usage.get(task.group_name, 0):
+                if not fits_worker_gpu_limit(req_units, worker["gpu_limit_gpus"], used=usage.get(task.group_name, 0)):
                     return "skip"
 
         dep_start = int(dep_state["resume_index"]) if dep_state.get("resume_task_id") == task.task_id else 0
@@ -1743,7 +1743,9 @@ def probe_ranked_quiescence_raw(
                     return "skip"
                 req_units = (task.spec.requested_cpus or 0) if lane == "cpu" else task.spec.requested_gpus
                 if lane == "gpu" and worker is not None and worker.get("gpu_limit_gpus") is not None:
-                    if req_units > worker["gpu_limit_gpus"] - usage.get(task.group_name or "", 0):
+                    if not fits_worker_gpu_limit(
+                        req_units, worker["gpu_limit_gpus"], used=usage.get(task.group_name or "", 0)
+                    ):
                         return "skip"
                 if cap is not None and req_units > cap:
                     if not _is_active_gather_target(task, machine_name):
@@ -2151,7 +2153,7 @@ class RankedV1QueueProvider:
                 return CandidateValidation(valid=False, reason="group_changed")
             if candidate.lane == "gpu" and worker.get("gpu_limit_gpus") is not None:
                 used = machine_view.group_gpu_usage.get(task.group_name, 0)
-                if candidate.requested_gpus > int(worker["gpu_limit_gpus"]) - used:
+                if not fits_worker_gpu_limit(candidate.requested_gpus, int(worker["gpu_limit_gpus"]), used=used):
                     return CandidateValidation(valid=False, reason="group_gpu_limit_reached")
 
         evidence_validation = validate_ranked_candidate_evidence_locked(

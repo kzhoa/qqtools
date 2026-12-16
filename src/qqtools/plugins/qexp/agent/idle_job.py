@@ -41,6 +41,7 @@ from .idle_job_config import IdleJobConfig, load_idle_job_config, resolve_idle_j
 from .idle_job_diagnostics import build_demand_observation
 from .idle_job_effects import (
     PreparedIdleJob,
+    SpawnState,
     prepare_idle_job,
     prune_terminal_idle_job_instances,
     release_idle_job,
@@ -355,6 +356,16 @@ class IdleJobSupervisor:
                 "reason": fallback,
                 "exited_at": utc_now(),
             }
+            preparation = self._preparation
+            if (
+                preparation is not None
+                and preparation.matches(owner)
+                and preparation.spawn_state is SpawnState.REVOKED
+                and observation.sealed_unstarted
+            ):
+                # Retain the launch_failed seal on disk. Only the retry receipt
+                # accounts for the known training cancellation as a normal stop.
+                record = {**record, "reason": "training_demand"}
         assert record is not None
         stopped = record.get("reason") in _STOP_REASONS
         self._state = policy.record_terminal_exit(
@@ -414,12 +425,7 @@ class IdleJobSupervisor:
         sample = self._read_local_before(lambda: self._read_ownership_observation(expected_owner), deadline)
         preparation = self._preparation
         owner = sample.owner
-        may_seal = (
-            preparation is not None
-            and owner is not None
-            and preparation.matches(owner)
-            and (preparation.spawn_failed or (preparation.child is not None and preparation.child.poll() is not None))
-        )
+        may_seal = preparation is not None and preparation.can_seal(owner)
         result = classify(sample, expected=expected_owner, runtime_id=self.runtime_id, may_seal=may_seal)
         if result.kind == "seal":
             assert preparation is not None
@@ -744,6 +750,10 @@ class IdleJobSupervisor:
             self._children.append(preparation.child)
         identity = ExactOwner.from_record(preparation.owner)
         self._complete(decision, outcome.status, identity)
+        if preparation.spawn_state is SpawnState.REVOKED:
+            stop = PendingStop("training_demand", None, identity)
+            self._clear_idle_interval(stop.reason, previous=decision.successor, stop=stop)
+            return self._report(state="stopping", reason=stop.reason)
         if outcome.status is not EffectStatus.SUCCEEDED:
             with idle_job_guard(self.root, blocking=False) as acquired:
                 if not acquired:

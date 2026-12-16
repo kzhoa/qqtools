@@ -2373,6 +2373,12 @@ evidence. Agent status reports an overdue machine snapshot separately from
 the scheduler's diagnostic coverage budget. These observations are advisory.
 Dispatch and launch use the current binding, ready route and claim authority.
 
+For an ordinary queued GPU Task, `why` reports `infeasible_width` in
+`gather_diagnostics.machine_waits` when a fresh Machine with known capacity
+would otherwise qualify but its published Worker limit is below the requested
+width. The detail distinguishes the Worker limit from the Machine's structural
+ceiling. This per-Machine observation makes no claim about unsampled Machines.
+
 ### 15.6 Scheduling Logs Only
 
 qexp records:

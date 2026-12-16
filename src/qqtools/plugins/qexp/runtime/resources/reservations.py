@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from ..locks import exclusive
 from ..paths import local_paths
+from ..placement import fits_worker_gpu_limit
 from ..records import new_id, utc_now, validate_identifier
 from ..store import atomic_replace, iter_json, read_json
 from ..work_budget import diagnostic_increment, diagnostic_span
@@ -300,7 +301,7 @@ def _reserve_locked(
             and value["reservation"].get("group_name") == group_name
             and value["reservation"].get("machine_name") == machine_name
         )
-        if usage + len(gpu_ids) > gpu_limit_gpus:
+        if not fits_worker_gpu_limit(len(gpu_ids), gpu_limit_gpus, used=usage):
             raise ValueError(f"Group {group_name!r} GPU limit on machine {machine_name!r} would be exceeded.")
     require_idle_job_released(paths["locks"].parent)
     reservation_id = new_id()

@@ -23,6 +23,7 @@ from qqtools.plugins.qexp.runtime.resources.reservations import (
     release_termination_if_matches,
     reservation_snapshot,
     reserve,
+    reserve_admitted,
 )
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
@@ -94,7 +95,9 @@ def test_gpu_executor_offer_release_is_exact_and_provisional_only(tmp_path: Path
     assert classify_executor_offer(runtime.root, identity) == "matching_released"
 
 
-def test_gpu_executor_offer_attach_replays_exact_cross_directory_crash_image(tmp_path: Path) -> None:
+def test_gpu_executor_offer_attach_replays_exact_cross_directory_crash_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     runtime = _runtime(tmp_path)
     record = reserve(
         runtime.root,
@@ -108,9 +111,21 @@ def test_gpu_executor_offer_attach_replays_exact_cross_directory_crash_image(tmp
         **_owner(),
     )["reservation"]
     identity = ReservationIdentity.from_record(record)
-    active_record = {"reservation": {**record, "state": "active"}}
-    atomic_replace(local_paths(runtime.root)["active"] / f"{identity.reservation_id}.json", active_record)
+    paths = local_paths(runtime.root)
+    provisional = paths["provisional"] / f"{identity.reservation_id}.json"
+    unlink = Path.unlink
 
+    def interrupt(path: Path, **kwargs: bool) -> None:
+        if path == provisional:
+            raise OSError("interrupted retirement")
+        unlink(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", interrupt)
+        with pytest.raises(OSError, match="interrupted retirement"):
+            attach_executor_offer(runtime.root, identity, "task-a-attempt-1", 1)
+    assert read_json(paths["active"] / provisional.name)["reservation"] == {**record, "state": "active"}
+    assert provisional.exists()
     assert classify_executor_offer(runtime.root, identity) == "conflict"
     assert attach_executor_offer(runtime.root, identity, "task-a-attempt-1", 1)
     assert classify_executor_offer(runtime.root, identity) == "matching_active"
@@ -392,3 +407,37 @@ def test_legacy_reservation_identity_matching_remains_backward_compatible(tmp_pa
     )
 
     assert identity.matches(record)
+
+
+def test_admission_expires_old_offer_before_rejecting_retained_usage(tmp_path: Path) -> None:
+    root = _runtime(tmp_path).root
+    paths = local_paths(root)
+
+    def admit(gpu: int, project: str = "project-a") -> Path:
+        record = reserve_admitted(
+            root,
+            f"task-{gpu}",
+            [gpu],
+            project_id=project,
+            group_name="group",
+            machine_name="g1",
+            gpu_limit_gpus=2,
+            worker_scheduling_role="borrow",
+            group_worker_set_epoch=1,
+            worker_state_epoch=1,
+        )["reservation"]
+        return paths["provisional"] / f"{record['reservation_id']}.json"
+
+    active = admit(0)
+    attach(root, active.stem, "attempt-0", 1)
+    other = admit(1, "project-b")
+    retained = admit(2)
+    expired = admit(4, "project-b")
+    value = read_json(expired)
+    value["reservation"]["expires_at"] = "2000-01-01T00:00:00Z"
+    atomic_replace(expired, value)
+    with pytest.raises(ValueError, match="would be exceeded"):
+        admit(3)
+    assert read_json(paths["released"] / expired.name)["reservation"]["release_reason"] == "provisional_expired"
+    assert set(paths["provisional"].glob("*.json")) == {other, retained}
+    assert (paths["active"] / active.name).is_file()

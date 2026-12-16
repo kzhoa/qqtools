@@ -26,7 +26,7 @@ from .locks import gather_slot_locks, schema_writer_lock, sorted_group_locks, ta
 from .mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
 from .mutation_coordinator import MutationCoordinator, TruthWriteStep
 from .paths import machine_registration_path, shared_paths
-from .placement import base_placement
+from .placement import base_placement, fits_worker_gpu_limit
 from .records import TaskRecord, utc_now, validate_identifier
 from .scheduling_mutations import clear_gather_overlay, retire_task_scheduling
 from .store import read_json
@@ -267,7 +267,7 @@ def _check_task_permanent_infeasibility(
         if worker.get("scheduling_role") == "borrow":
             return "gather_released_infeasible", None
         gpu_limit = worker.get("gpu_limit_gpus")
-        if gpu_limit is not None and requested_gpus > int(gpu_limit):
+        if gpu_limit is not None and not fits_worker_gpu_limit(requested_gpus, int(gpu_limit)):
             return "gather_released_infeasible", None
 
     c_structural = _read_fresh_structural_gpu_capacity(

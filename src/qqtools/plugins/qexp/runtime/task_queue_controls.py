@@ -29,7 +29,7 @@ from .mutation_coordinator import (
     TruthWriteStep,
 )
 from .paths import shared_paths
-from .placement import TaskPlacement, base_placement
+from .placement import TaskPlacement, base_placement, fits_worker_gpu_limit, ranked_worker_error
 from .project_format import validate_project_format
 from .rank_authority import allocate_back, allocate_front
 from .records import TaskRecord, utc_now, validate_identifier
@@ -258,38 +258,19 @@ def validate_ranked_placement_targets(
     if not isinstance(worker_set, dict):
         return "invalid_group_worker", f"Group {task.group_name!r} has invalid worker_set."
 
-    is_gpu = task.spec.lane == "gpu"
-    req_gpus = task.spec.requested_gpus if is_gpu else 0
-    if mode == "group":
-        active_workers = [(m, w) for m, w in worker_set.items() if isinstance(w, dict) and w.get("state") == "active"]
-        if not active_workers:
-            return "invalid_group_worker", f"Group {task.group_name!r} has no active workers."
-        if is_gpu and not any(
-            w.get("gpu_limit_gpus") is None or req_gpus <= int(w["gpu_limit_gpus"]) for _m, w in active_workers
-        ):
-            return (
-                "worker_gpu_limit_exceeded",
-                f"No active worker in Group {task.group_name!r} permits {req_gpus} GPU(s).",
-            )
+    active = {m: w for m, w in worker_set.items() if isinstance(w, dict) and w.get("state") == "active"}
+    req_gpus = task.spec.requested_gpus
+    error = ranked_worker_error(mode, machines, active, req_gpus)
+    if error is None:
         return None
-
-    eligible_targets = 0
-    for machine in machines:
-        member = worker_set.get(machine)
-        if not isinstance(member, dict) or member.get("state") != "active":
-            return (
-                "invalid_group_worker",
-                f"Worker {machine!r} is not an active member of Group {task.group_name!r}.",
-            )
-        limit = member.get("gpu_limit_gpus") if is_gpu else None
-        if limit is None or req_gpus <= int(limit):
-            eligible_targets += 1
-    if eligible_targets == 0:
-        return (
-            "worker_gpu_limit_exceeded",
-            f"None of target workers {machines!r} in Group {task.group_name!r} permit {req_gpus} GPU(s).",
-        )
-    return None
+    code, machine = error
+    if machine is not None:
+        return code, f"Worker {machine!r} is not an active member of Group {task.group_name!r}."
+    if code == "invalid_group_worker":
+        return code, f"Group {task.group_name!r} has no active workers."
+    if mode == "group":
+        return code, f"No active worker in Group {task.group_name!r} permits {req_gpus} GPU(s)."
+    return code, f"None of target workers {machines!r} in Group {task.group_name!r} permit {req_gpus} GPU(s)."
 
 
 def move_tasks(
@@ -959,7 +940,7 @@ def _validate_arm_gather_target(
                 f"Worker {machine_name!r} in Group {task.group_name!r} has role 'borrow'; Gather requires 'primary'.",
             ), None
         gpu_limit = worker.get("gpu_limit_gpus")
-        if gpu_limit is not None and task.spec.requested_gpus > int(gpu_limit):
+        if gpu_limit is not None and not fits_worker_gpu_limit(task.spec.requested_gpus, int(gpu_limit)):
             return (
                 "worker_gpu_limit_exceeded",
                 f"Task {tid!r} requests {task.spec.requested_gpus} GPU(s), exceeding Group Worker "

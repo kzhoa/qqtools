@@ -26,8 +26,10 @@ from qqtools.plugins.qexp.runtime.paths import attempt_path, group_path, shared_
 from qqtools.plugins.qexp.runtime.placement import (
     TaskPlacement,
     base_placement,
+    dispatch_blocker,
     effective_dispatch_eligibility,
     post_transition_eligibility,
+    ranked_worker_error,
 )
 from qqtools.plugins.qexp.runtime.rank_authority import initialize_rank_authority, rank_authority_path
 from qqtools.plugins.qexp.runtime.ready_v3 import (
@@ -352,8 +354,18 @@ def test_task_placement_value_object_and_domain_queries(tmp_path: Path) -> None:
         group_name="exp",
         placement_mode="group",
     )
+
+    assert ranked_worker_error("group", [], {}, 0) == ("invalid_group_worker", None)
+    assert dispatch_blocker(wide_task, group, "g2") == "worker_width"
+    assert effective_dispatch_eligibility(wide_task, group, "g1")
     assert not effective_dispatch_eligibility(wide_task, group, "g2")
     assert not post_transition_eligibility(wide_task, group, exclude_machine="g1")
+
+    wide_task.placement = {"mode": "machines", "machines": ["g1"]}
+    assert dispatch_blocker(wide_task, group, "g2") == "blocked"
+    wide_task.placement = {"mode": "group", "machines": []}
+    wide_task.scheduling["paused"] = True
+    assert dispatch_blocker(wide_task, group, "g2") == "blocked"
 
 
 def test_worker_removal_discovery_evaluates_durable_base_placement_ignoring_gather(tmp_path: Path) -> None:
@@ -847,6 +859,12 @@ def test_recursive_frozen_payload_round_trips_ready_v3_and_project_io_codecs(tmp
         },
     )
     assert ProjectIORequest.from_dict(_freeze_json(pp_req.to_dict())) == pp_req
+    with pytest.raises(ValueError, match="free capacity exceeds visible capacity"):
+        ProjectIORequest(
+            **base_meta,
+            operation_kind="scheduler_primary_probe",
+            parameters={**pp_req.parameters, "visible_capacity": 1},
+        )
     pp_res = ProjectIOResult(
         request=pp_req,
         status="completed",

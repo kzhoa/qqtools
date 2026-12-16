@@ -33,7 +33,7 @@ from ..runtime.group_namespace import group_directory, group_visibility
 from ..runtime.lease import decode_lease_policy
 from ..runtime.observation.api import ObservationError
 from ..runtime.paths import machine_registration_path, shared_paths
-from ..runtime.placement import base_placement, effective_dispatch_eligibility, task_machine_matches
+from ..runtime.placement import base_placement, dispatch_blocker, effective_dispatch_eligibility, fits_worker_gpu_limit
 from ..runtime.queue_contracts import MachineView
 from ..runtime.records import TaskRecord, validate_group_name, validate_identifier
 from ..runtime.scheduling_mutations import RankedSchedulingState
@@ -612,8 +612,8 @@ def _read_group_doc_readonly(
             raise ValueError("malformed group record")
         if record["group"].get("name") != group_name:
             raise ValueError("mismatched group name")
-        group_visibility(cfg.shared_root, group_name, record, should_request_repair=False)
-        result = (record, True)
+        published = group_visibility(cfg.shared_root, group_name, record, should_request_repair=False)
+        result = (published, True)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError):
         result = (None, False)
     cache[group_name] = result
@@ -1084,7 +1084,7 @@ def _evaluate_gather_target_why(
         "unresolved": "gather_unresolved",
     }
     if decision.state == "permanently_infeasible":
-        if decision.c_structural < requested_gpus or (group_limit is not None and requested_gpus > group_limit):
+        if decision.c_structural < requested_gpus or not fits_worker_gpu_limit(requested_gpus, group_limit):
             mapped_status = "infeasible_width"
         else:
             mapped_status = "gather_infeasible"
@@ -1209,15 +1209,10 @@ def _diagnose_gather_and_external_vram(
     machine_waits: list[dict[str, Any]] = []
 
     for m_name, machine_view, ext_map in candidate_machines:
-        if not task_machine_matches(task_record, m_name):
+        if not group_known or machine_view.is_stale or not machine_view.capacity_known:
             continue
-        if task_record.group_name is not None:
-            if not group_known or not effective_dispatch_eligibility(task_record, group_doc, m_name):
-                continue
-        elif not effective_dispatch_eligibility(task_record, None, m_name):
-            continue
-
-        if machine_view.is_stale or not machine_view.capacity_known:
+        blocker = dispatch_blocker(task_record, group_doc, m_name)
+        if blocker == "blocked":
             continue
 
         visible_set = set(machine_view.visible_gpus)
@@ -1228,14 +1223,17 @@ def _diagnose_gather_and_external_vram(
         group_limit = _group_worker_gpu_limit(group_doc, m_name)
         group_usage = machine_view.group_gpu_usage.get(task_record.group_name, 0) if task_record.group_name else 0
 
-        if requested_gpus > c_structural or (group_limit is not None and requested_gpus > group_limit):
+        if requested_gpus > c_structural or blocker == "worker_width":
+            detail = f"Needs {requested_gpus} GPUs; {m_name} structural ceiling is {c_structural}."
+            if blocker == "worker_width":
+                detail += f" Worker GPU limit is {group_limit}."
             machine_waits.append(
                 {
                     "machine_name": m_name,
                     "reason": "infeasible_width",
                     "c_structural": c_structural,
                     "group_gpu_limit": group_limit,
-                    "detail": f"Needs {requested_gpus} GPUs; {m_name} structural ceiling is {c_structural}.",
+                    "detail": detail,
                 }
             )
             continue
@@ -1254,7 +1252,7 @@ def _diagnose_gather_and_external_vram(
             )
             continue
 
-        if group_limit is not None and machine_view.group_usage_known and group_usage + requested_gpus > group_limit:
+        if machine_view.group_usage_known and not fits_worker_gpu_limit(requested_gpus, group_limit, used=group_usage):
             machine_waits.append(
                 {
                     "machine_name": m_name,

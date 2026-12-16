@@ -408,6 +408,13 @@ def test_dev11_validate_candidate_locked_parity_and_competitor_barrier(tmp_path:
     )
 
     # Stale Group revision / worker_state_epoch
+    changed = read_group(cfg.shared_root, "grp_v")
+    worker = changed["group"]["worker_set"]["g1"]
+    worker["state_epoch"] = worker.get("state_epoch", 0) + 1
+    original = read_group(cfg.shared_root, "grp_v")
+    atomic_replace(group_path(cfg.shared_root, "grp_v"), changed)
+    assert provider.validate_candidate_locked(locked_ctx, cand, ev, mv).reason == "group_changed"
+    atomic_replace(group_path(cfg.shared_root, "grp_v"), original)
     gdoc = read_group(cfg.shared_root, "grp_v")
     orig_gdoc: dict[str, Any] = read_group(cfg.shared_root, "grp_v")
     gdoc["meta"]["revision"] += 1

@@ -29,6 +29,7 @@ from .lease import clock_capability, new_timed_offer_proof, persist_clock_observ
 from .locks import group_lock
 from .operation_store import operation_exists
 from .paths import group_path, machine_path, task_path
+from .placement import ranked_worker_error
 from .records import (
     COMPACT_TASK_ID_PATTERN,
     TaskSpec,
@@ -784,35 +785,22 @@ def _validate_placement_against_workers(
                 default_grouped_placement=default_grouped_placement,
             )
             req_gpus = item.get("requested_gpus", 1)
-            is_gpu = type(req_gpus) is int and req_gpus > 0
-            if mode == "group":
-                if not planned_workers:
-                    raise SubmissionTargetInvalid(f"Group {group_name!r} has no active workers.")
-                if is_gpu and not any(
-                    not isinstance(w, Mapping)
-                    or w.get("gpu_limit_gpus") is None
-                    or req_gpus <= int(w["gpu_limit_gpus"])
-                    for w in planned_workers.values()
-                ):
-                    raise SubmissionTargetInvalid(
-                        f"No active worker in Group {group_name!r} permits {req_gpus} GPU(s)."
-                    )
+            width = req_gpus if type(req_gpus) is int and req_gpus > 0 else 0
+            error = ranked_worker_error(mode, machines, planned_workers, width)
+            if error is None:
                 continue
-            eligible_targets = 0
-            for machine in machines:
-                if machine not in planned_workers:
-                    raise SubmissionTargetInvalid(
-                        f"tasks placement target {machine!r} is not an active worker in Group {group_name!r}."
-                    )
-                w_decl = planned_workers[machine]
-                limit = w_decl.get("gpu_limit_gpus") if isinstance(w_decl, Mapping) and is_gpu else None
-                if limit is None or req_gpus <= int(limit):
-                    eligible_targets += 1
-            if is_gpu and eligible_targets == 0:
+            code, machine = error
+            if machine is not None:
                 raise SubmissionTargetInvalid(
-                    f"None of target workers {machines!r} in Group {group_name!r} permit {req_gpus} GPU(s)."
+                    f"tasks placement target {machine!r} is not an active worker in Group {group_name!r}."
                 )
-            continue
+            if code == "invalid_group_worker":
+                raise SubmissionTargetInvalid(f"Group {group_name!r} has no active workers.")
+            if mode == "group":
+                raise SubmissionTargetInvalid(f"No active worker in Group {group_name!r} permits {req_gpus} GPU(s).")
+            raise SubmissionTargetInvalid(
+                f"None of target workers {machines!r} in Group {group_name!r} permit {req_gpus} GPU(s)."
+            )
         if p_mode == "group" or (
             p_mode is None and default_grouped_placement == "group" and item.get("sharing_mode") == "private"
         ):

@@ -46,6 +46,7 @@ from ..runtime.group_namespace import read_group
 from ..runtime.lease import clock_capability, load_lease_policy, persist_clock_observation
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import attempt_path, shared_paths, task_path
+from ..runtime.placement import fits_worker_gpu_limit
 from ..runtime.queue_contracts import MachineView
 from ..runtime.records import AttemptRecord, TaskRecord, normalize_group_record, utc_now
 from ..runtime.registration_protocol import validate_registration
@@ -700,9 +701,10 @@ def claim_project_io_candidate(
                         or worker.get("gpu_limit_gpus") != candidate.get("gpu_limit_gpus")
                     ):
                         return no_claim("group_changed")
-                    if task.spec.is_cpu_only is False and worker.get("gpu_limit_gpus") is not None:
-                        if task.spec.requested_gpus > worker["gpu_limit_gpus"]:
-                            return no_claim("group_changed")
+                    if not task.spec.is_cpu_only and not fits_worker_gpu_limit(
+                        task.spec.requested_gpus, worker.get("gpu_limit_gpus")
+                    ):
+                        return no_claim("group_changed")
                 elif admission_role != "primary" or candidate.get("admission_role") != "primary":
                     return no_claim("admission_role_changed")
                 if not task_machine_matches(task, cfg.machine_name):

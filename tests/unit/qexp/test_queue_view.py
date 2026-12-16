@@ -620,3 +620,134 @@ def test_host_identity_budget_idle_job_tight_budget_and_nonstring_state(
     v_no_host_id = build_queue_view(cfg, worker="g1", local_runtime_root=runtime.root, now=now_dt)
     assert v_no_host_id["completeness"] == "complete"
     assert v_no_host_id["machines"][0]["idle_job"]["observable"] is True
+
+
+def test_worker_width_queue_and_why(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.cli.output import CliOutput, OutputKind, render
+    from qqtools.plugins.qexp.commands.summary import build_task_why
+
+    cfg, runtime, _ = _setup_project(tmp_path, ("g1",))
+    _publish_machine(cfg, visible=[0, 1, 2, 3], reserved=[], observed_state="active")
+    create_group(cfg, "grp", workers=["g1"])
+    task = _submit_one(cfg, name="wide", gpus=3, group="grp", home_machine="g1")
+    change_worker(cfg, "grp", "g1", "set", gpu_limit_gpus=2, has_gpu_limit=True)
+    view = build_queue_view(cfg, local_machine_name="g1", local_runtime_root=runtime.root)
+    assert view["machines"][0]["waiting_candidates"][0]["reason"] == "infeasible_width"
+    # Read the same published evidence without a local hardware probe.
+    observer = MachineRuntime(tmp_path / "observer")
+    why = build_task_why(cfg, observer, task["task_id"])
+    assert why["task"]["task"]["state"]["projection"] == "queued"
+    diag = why["gather_diagnostics"]
+    assert diag["status"] == "infeasible_width"
+    assert diag["requested_gpus"] == 3
+    detail = "Needs 3 GPUs; g1 structural ceiling is 4. Worker GPU limit is 2."
+    assert diag["machine_waits"] == [
+        {"machine_name": "g1", "reason": "infeasible_width", "c_structural": 4, "group_gpu_limit": 2, "detail": detail}
+    ]
+    assert f"Wait (g1): infeasible_width ({detail})" in render(CliOutput(OutputKind.TASK_WHY, why), "human")
+
+    _publish_machine(
+        cfg, visible=[0, 1, 2, 3], reserved=[], observed_state="active", observed_at="2020-01-01T00:00:00Z"
+    )
+    assert "gather_diagnostics" not in build_task_why(cfg, observer, task["task_id"])
+
+
+@pytest.mark.parametrize(
+    "mode,pins,width,expected",
+    [
+        ("machines", ["g1", "g2"], 2, None),
+        ("machines", ["g1", "g2", "g3", "g4"], 2, "invalid_group_worker"),
+        ("machines", ["g1", "g3"], 2, "invalid_group_worker"),
+        ("machines", ["g1"], 2, "worker_gpu_limit_exceeded"),
+        ("group", [], 2, None),
+        ("group", [], 3, "worker_gpu_limit_exceeded"),
+        ("machines", ["g1"], 0, None),
+    ],
+)
+def test_ranked_submit_and_edit_worker_targets(tmp_path: Path, mode, pins, width, expected) -> None:
+    from qqtools.plugins.qexp.runtime.records import TaskRecord, TaskSpec
+    from qqtools.plugins.qexp.runtime.submission_plan import (
+        SubmissionTargetInvalid,
+        _validate_placement_against_workers,
+    )
+    from qqtools.plugins.qexp.runtime.task_queue_controls import validate_ranked_placement_targets
+
+    cfg, _, _ = _setup_project(tmp_path)
+    create_group(cfg, "grp", workers=["g1", "g2"])
+    workers = {f"g{i}": {"gpu_limit_gpus": i} for i in (1, 2)}
+    for name, worker in workers.items():
+        change_worker(cfg, "grp", name, "set", has_gpu_limit=True, **worker)
+    task = TaskRecord.new_ranked(
+        task_id="task-wide",
+        machine="g1",
+        queue_rank=1,
+        group_name="grp",
+        placement_mode="group",
+        spec=TaskSpec(
+            command=["echo"],
+            working_directory=str(tmp_path),
+            requested_gpus=width,
+            lane="gpu" if width else "cpu",
+            requested_cpus=1 if not width else None,
+        ),
+    )
+    item = {"home_machine": "g1", "placement_mode": mode, "placement_machines": pins, "requested_gpus": width}
+    error = validate_ranked_placement_targets(cfg, task, mode=mode, machines=pins)
+    if expected is None:
+        assert error is None
+        _validate_placement_against_workers([item], group_name="grp", planned_workers=workers, is_ranked=True)
+        _validate_placement_against_workers(
+            [item], group_name="grp", planned_workers={"g1": {}, "g2": {}}, is_ranked=True
+        )
+    else:
+        assert error is not None and error[0] == expected
+        with pytest.raises(SubmissionTargetInvalid) as caught:
+            _validate_placement_against_workers([item], group_name="grp", planned_workers=workers, is_ranked=True)
+        if expected == "invalid_group_worker":
+            assert error[1] == "Worker 'g3' is not an active member of Group 'grp'."
+            assert str(caught.value) == "tasks placement target 'g3' is not an active worker in Group 'grp'."
+        else:
+            assert str(caught.value) == error[1]
+
+
+@pytest.mark.parametrize(
+    "limit,used,expected",
+    [
+        (4, 0, ("fits", "queued")),
+        (3, 0, ("unknown", "unresolved")),
+        (3, 2, ("needs_more_gpus", "group_gpu_limit")),
+        (None, 0, ("fits", "queued")),
+    ],
+)
+def test_queue_bounds_unknown_usage(tmp_path: Path, limit, used, expected) -> None:
+    from qqtools.plugins.qexp.commands.queue_view import _classify_gpu_fit_and_reason
+    from qqtools.plugins.qexp.runtime.records import TaskRecord, TaskSpec
+
+    task = TaskRecord.new_ranked(
+        task_id="task-wide",
+        machine="g1",
+        queue_rank=1,
+        group_name="grp",
+        placement_mode="group",
+        spec=TaskSpec(command=["echo"], working_directory=str(tmp_path), requested_gpus=2),
+    )
+    assert (
+        _classify_gpu_fit_and_reason(
+            task=task,
+            machine_view={
+                "freshness": "fresh",
+                "resource_freshness": "fresh",
+                "visible_gpu_ids": [0, 1, 2, 3],
+                "reserved_gpu_ids": [0, 1],
+                "unreserved_gpu_ids": [2, 3],
+                "usable_unreserved_gpu_ids": [2, 3],
+            },
+            admission_role="primary",
+            gpu_limit_gpus=limit,
+            group_used_gpus=used,
+            group_gpu_usage_known=False,
+            has_primary_demand=False,
+            is_observed_candidate=False,
+        )
+        == expected
+    )

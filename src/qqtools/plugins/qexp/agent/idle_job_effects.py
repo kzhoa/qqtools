@@ -8,6 +8,7 @@ import stat
 import time
 import uuid
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 from socket import socket
 from subprocess import Popen
@@ -30,6 +31,7 @@ from .idle_job_policy import EffectStatus, PermitState
 from .idle_job_process import (
     IdleJobProcessObservation,
     IdleJobSpawnFailed,
+    IdleJobSpawnRevoked,
     observe_idle_job_process,
     request_idle_job_stop,
     spawn_idle_job,
@@ -46,6 +48,14 @@ MAX_RETAINED_IDLE_JOB_INSTANCES = 5
 _EFFECT_ERRORS = (OSError, RuntimeError, TypeError, ValueError, KeyError)
 
 
+class SpawnState(Enum):
+    PENDING = auto()
+    UNKNOWN = auto()
+    NOT_STARTED = auto()
+    REVOKED = auto()
+    STARTED = auto()
+
+
 @dataclass(slots=True)
 class PreparedIdleJob:
     """Caller-owned resources for one preparation, never recovered from disk."""
@@ -60,9 +70,16 @@ class PreparedIdleJob:
     child: Popen[bytes] | None = None
     ready: bool = False
     permit_sent: bool = False
-    spawn_failed: bool = False
+    spawn_state: SpawnState = SpawnState.PENDING
     _published: bool = False
-    _spawn_attempted: bool = False
+
+    def can_seal(self, owner: dict[str, Any] | None) -> bool:
+        """Only the original caller can prove a failed launch or reap its helper."""
+        if owner is None or not self.matches(owner):
+            return False
+        if self.child is not None:
+            return self.child.poll() is not None
+        return self.spawn_state in {SpawnState.NOT_STARTED, SpawnState.REVOKED}
 
     def permit_state(self, now: float) -> PermitState:
         if self.permit_sent:
@@ -199,14 +216,14 @@ def prepare_idle_job(
         atomic_replace(directory / "intent.json", {"idle_job_intent": intent})
     except _EFFECT_ERRORS as exc:
         if preparation is not None:
-            preparation.spawn_failed = True
+            preparation.spawn_state = SpawnState.NOT_STARTED
         return PreparationOutcome(EffectStatus.FAILED, preparation, exc)
 
     try:
         write_idle_job_ownership(root, owner)
     except _EFFECT_ERRORS as exc:
         # A failed sync can leave the owner visible, but no helper was started.
-        preparation.spawn_failed = True
+        preparation.spawn_state = SpawnState.NOT_STARTED
         return PreparationOutcome(EffectStatus.UNCERTAIN, preparation, exc)
     preparation._published = True
     return PreparationOutcome(EffectStatus.SUCCEEDED, preparation)
@@ -214,20 +231,19 @@ def prepare_idle_job(
 
 def spawn_prepared_idle_job(preparation: PreparedIdleJob) -> SpawnOutcome:
     """Start one gated helper after releasing both Project locks and admission."""
-    if not preparation._published or preparation._spawn_attempted:
+    if not preparation._published or preparation.spawn_state is not SpawnState.PENDING:
         return SpawnOutcome(EffectStatus.REJECTED)
-    preparation._spawn_attempted = True
+    preparation.spawn_state = SpawnState.UNKNOWN
     try:
         if time.monotonic() >= preparation.ready_until:
             raise RuntimeError("Idle Job preparation expired before spawn")
         controller, helper = create_idle_launch_permit()
     except _EFFECT_ERRORS as exc:
-        preparation.spawn_failed = True
+        preparation.spawn_state = SpawnState.NOT_STARTED
         return SpawnOutcome(EffectStatus.FAILED, exc)
 
     preparation.endpoint = controller
     intent = preparation.intent
-    succeeded = False
     try:
         with helper:
             preparation.child = spawn_idle_job(
@@ -242,23 +258,25 @@ def spawn_prepared_idle_job(preparation: PreparedIdleJob) -> SpawnOutcome:
                 parent_start_ticks=intent["parent_start_ticks"],
                 permit_socket=helper,
             )
-        succeeded = True
+        preparation.spawn_state = SpawnState.STARTED
+    except IdleJobSpawnRevoked as exc:
+        preparation.spawn_state = SpawnState.REVOKED
+        return SpawnOutcome(EffectStatus.FAILED, exc)
     except IdleJobSpawnFailed as exc:
-        preparation.spawn_failed = True
+        preparation.spawn_state = SpawnState.NOT_STARTED
         return SpawnOutcome(EffectStatus.FAILED, exc)
     except _EFFECT_ERRORS as exc:
         # The spawn boundary could have started a helper before reporting failure.
         return SpawnOutcome(EffectStatus.UNCERTAIN, exc)
     finally:
-        if not succeeded:
+        if preparation.spawn_state is not SpawnState.STARTED:
             preparation.close_permit()
     return SpawnOutcome(EffectStatus.SUCCEEDED)
 
 
 def seal_unstarted_idle_job(preparation: PreparedIdleJob) -> bool:
     """Publish terminal evidence under admission for an unspawned or reaped helper."""
-    child = preparation.child
-    if (child is None and not preparation.spawn_failed) or (child is not None and child.poll() is None):
+    if not preparation.can_seal(preparation.owner):
         return False
     if not preparation.intent_matches():
         return False

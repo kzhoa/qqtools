@@ -41,7 +41,7 @@ from ..runtime.lease import decode_lease_policy
 from ..runtime.observation.event_log import EventLogCorruptionError, decode_frames, events_root
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import local_paths, shared_paths, task_path
-from ..runtime.placement import base_placement, task_machine_matches
+from ..runtime.placement import base_placement, fits_worker_gpu_limit, task_machine_matches
 from ..runtime.project_format import (
     RANKED_QUEUE_ACTIVATING_FENCE,
     RANKED_QUEUE_CAPABILITY,
@@ -1242,20 +1242,17 @@ def _eligible_machines_for_task(
     placement = base_placement(task)
     if group_record is not None:
         worker_set = group_record.get("worker_set")
+        pool = all_machines
         if isinstance(worker_set, Mapping):
-            req_gpus = task.spec.requested_gpus if not task.spec.is_cpu_only else 0
+            width = task.spec.requested_gpus
             pool = []
-            for m, w in worker_set.items():
-                if not isinstance(w, Mapping) or w.get("state") != "active":
+            for name, worker in worker_set.items():
+                if not isinstance(worker, Mapping) or worker.get("state") != "active":
                     continue
-                if req_gpus > 0:
-                    limit = w.get("gpu_limit_gpus")
-                    if type(limit) is int and req_gpus > limit:
-                        continue
-                pool.append(m)
+                limit = worker.get("gpu_limit_gpus")
+                if not width or type(limit) is not int or fits_worker_gpu_limit(width, limit):
+                    pool.append(name)
             pool.sort()
-        else:
-            pool = all_machines
     elif placement.mode == "machines":
         registered = set(all_machines)
         pool = [m for m in placement.machines if m in registered] or list(placement.machines)
@@ -1287,7 +1284,7 @@ def _classify_gpu_fit_and_reason(
     usable_count = len(machine_view["usable_unreserved_gpu_ids"])
 
     # Permanent infeasibility checked BEFORE transient group_gpu_limit.
-    if req > visible_count or (gpu_limit_gpus is not None and req > gpu_limit_gpus):
+    if req > visible_count or not fits_worker_gpu_limit(req, gpu_limit_gpus):
         return "infeasible_width", "infeasible_width"
 
     if req > unreserved_count:
@@ -1301,9 +1298,11 @@ def _classify_gpu_fit_and_reason(
         return fit, "borrow_waiting_primary"
 
     if gpu_limit_gpus is not None:
-        if group_used_gpus + req > gpu_limit_gpus:
+        if not fits_worker_gpu_limit(req, gpu_limit_gpus, used=group_used_gpus):
             return "needs_more_gpus", "group_gpu_limit"
-        if not group_gpu_usage_known and len(machine_view["reserved_gpu_ids"]) + req > gpu_limit_gpus:
+        if not group_gpu_usage_known and not fits_worker_gpu_limit(
+            req, gpu_limit_gpus, used=len(machine_view["reserved_gpu_ids"])
+        ):
             return "unknown", "unresolved"
 
     if fit == "needs_more_gpus":
@@ -2511,7 +2510,7 @@ def _scan_machine_queues(
                         if (
                             req_g <= len(vis_set - drn_set)
                             and req_g <= len(vis_set - drn_set - busy_set)
-                            and (gpu_limit is None or req_g <= gpu_limit)
+                            and fits_worker_gpu_limit(req_g, gpu_limit)
                         ):
                             entry["gather_hint_eligible"] = True
                 machine_view["waiting_candidates"].append(entry)

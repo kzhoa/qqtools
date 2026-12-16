@@ -22,7 +22,6 @@ from qqtools.plugins.qexp.agent.project_io.protocol.records import (
     ProjectIOResult,
 )
 from qqtools.plugins.qexp.config_types import RootConfig
-from qqtools.plugins.qexp.machine_dispatch_plan import PrimaryCandidateObservation, evaluate_primary_candidate
 from qqtools.plugins.qexp.queue_providers.ranked_v1.provider import (
     RankedV1QueueProvider,
     _selection_result_from_raw,
@@ -303,6 +302,10 @@ def test_gather_policy_decision_table_and_competitors() -> None:
     assert gather_primary_demand_state(d_run) == "runnable_now"
     # Same-group competitor: U - 2 = 4 >= 4, A + 2 + 4 = 8 > 6 -> blocked
     assert evaluate_gather_competitor_admission(d_run, competitor_gpus=2, same_group=True).allowed is False
+    at_limit = evaluate_gather_policy(
+        mv_8, requested_gpus=4, group_gpu_usage=2, group_gpu_limit=8, target_task_id="t_wide"
+    )
+    assert evaluate_gather_competitor_admission(at_limit, competitor_gpus=2, same_group=True).allowed is True
     # Other-group competitor: U - 2 = 4 >= 4 -> allowed; U - 3 = 3 < 4 -> blocked
     assert evaluate_gather_competitor_admission(d_run, competitor_gpus=2, same_group=False).allowed is True
     assert evaluate_gather_competitor_admission(d_run, competitor_gpus=3, same_group=False).allowed is False
@@ -724,18 +727,3 @@ def test_dev12_and_dev13_active_gather_target_wire_roundtrip_and_group_validatio
             completed_at="2026-12-14T06:00:01Z",
             evidence={**wire_ev, "candidate": bad_standalone},
         )
-
-
-def test_dev20_primary_candidate_observation_defaults_to_ranked_queue_v1() -> None:
-    obs = PrimaryCandidateObservation(
-        is_eligible=True,
-        has_primary_group_worker=True,
-        working_directory_reason=None,
-        requested_gpus=4,
-        visible_gpu_count=8,
-        free_gpu_count=2,
-    )
-    assert obs.scheduling_model == "ranked_queue_v1"
-    dec = evaluate_primary_candidate(obs)
-    assert dec.outcome == "skip"
-    assert dec.reason == "needs_aggregation"

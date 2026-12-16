@@ -41,6 +41,7 @@ from .idle_job_records import (
     read_exit_record,
     read_intent,
     read_process_record,
+    read_stop_reason,
     read_supervisor_record,
     timeout,
     validate_command,
@@ -64,8 +65,16 @@ __all__ = [
 ]
 
 
+class _InstanceAlreadyUsed(RuntimeError):
+    """A prior helper may own the directory independently of this attempt."""
+
+
 class IdleJobSpawnFailed(OSError):
-    """Process creation failed before a helper could be returned."""
+    """The caller can prove this attempt left no helper behind."""
+
+
+class IdleJobSpawnRevoked(IdleJobSpawnFailed):
+    """Training requested a stop before process creation."""
 
 
 def _observe_exact_process(pid: int, start_ticks: int, *, previous_boot: bool) -> ProcessPresence:
@@ -96,47 +105,64 @@ def spawn_idle_job(
     function. This function never creates or updates that intent. Version 2
     requires the supervisor's permit endpoint, which the caller still owns.
     """
-    require_linux()
-    if not isinstance(instance_dir, Path) or not instance_dir.is_dir():
-        raise ValueError("instance_dir must be an existing directory")
-    expected_boot_id = current_boot_id()
-    intent = read_intent(instance_dir)
-    validate_intent_permit(intent, permit_socket)
-    expected = {
-        "runtime_id": bounded_text(runtime_id, "runtime_id", max_bytes=1_024),
-        "instance_id": bounded_text(instance_id, "instance_id", max_bytes=1_024),
-        "command": validate_command(command),
-        "working_directory": validate_working_directory(working_directory),
-        "gpu_ids": validate_gpu_ids(gpu_ids),
-        "stop_timeout_seconds": timeout(stop_timeout_seconds),
-        "parent_pid": positive_int(parent_pid, "parent_pid"),
-        "parent_start_ticks": nonnegative_int(parent_start_ticks, "parent_start_ticks"),
-        "boot_id": expected_boot_id,
-    }
-    for field, value in expected.items():
-        if intent[field] != value:
-            raise ValueError(f"intent {field} does not match spawn arguments")
-    for path_name in (
-        "instance.lock",
-        "supervisor.json",
-        "process.json",
-        "exit.json",
-        "stop.json",
-        "command.log",
-        "command.log.1",
-    ):
-        if (instance_dir / path_name).exists():
+    # Only this preflight is known to run entirely before process creation.
+    try:
+        require_linux()
+        if not isinstance(instance_dir, Path) or not instance_dir.is_dir():
+            raise ValueError("instance_dir must be an existing directory")
+        expected_boot_id = current_boot_id()
+        intent = read_intent(instance_dir)
+        validate_intent_permit(intent, permit_socket)
+        expected = {
+            "runtime_id": bounded_text(runtime_id, "runtime_id", max_bytes=1_024),
+            "instance_id": bounded_text(instance_id, "instance_id", max_bytes=1_024),
+            "command": validate_command(command),
+            "working_directory": validate_working_directory(working_directory),
+            "gpu_ids": validate_gpu_ids(gpu_ids),
+            "stop_timeout_seconds": timeout(stop_timeout_seconds),
+            "parent_pid": positive_int(parent_pid, "parent_pid"),
+            "parent_start_ticks": nonnegative_int(parent_start_ticks, "parent_start_ticks"),
+            "boot_id": expected_boot_id,
+        }
+        for field, value in expected.items():
+            if intent[field] != value:
+                raise ValueError(f"intent {field} does not match spawn arguments")
+        for path_name in (
+            "instance.lock",
+            "supervisor.json",
+            "process.json",
+            "exit.json",
+            "command.log",
+            "command.log.1",
+        ):
+            if (instance_dir / path_name).exists():
+                raise _InstanceAlreadyUsed("idle job instance directory has already been used")
+        if (instance_dir / "stop.json").exists():
+            if read_stop_reason(instance_dir) == "training_demand":
+                raise IdleJobSpawnRevoked("training revoked Idle Job preparation")
             raise RuntimeError("idle job instance directory has already been used")
-    if not pidfd_available():
-        raise RuntimeError("idle job supervision requires pidfd_open and pidfd_send_signal")
-    if not identity_matches(parent_pid, parent_start_ticks, expected_boot_id):
-        raise RuntimeError("idle job launch parent identity is not live")
-    command_line = [sys.executable, "-m", IDLE_JOB_HELPER_MODULE, "--supervisor", "--instance-dir", str(instance_dir)]
-    descriptors: tuple[int, ...] = ()
-    if permit_socket is not None:
-        descriptor = permit_socket.fileno()
-        descriptors = (descriptor,)
-        command_line.extend(["--permit-fd", str(descriptor)])
+        if not pidfd_available():
+            raise RuntimeError("idle job supervision requires pidfd_open and pidfd_send_signal")
+        if not identity_matches(parent_pid, parent_start_ticks, expected_boot_id):
+            raise RuntimeError("idle job launch parent identity is not live")
+        command_line = [
+            sys.executable,
+            "-m",
+            IDLE_JOB_HELPER_MODULE,
+            "--supervisor",
+            "--instance-dir",
+            str(instance_dir),
+        ]
+        descriptors: tuple[int, ...] = ()
+        if permit_socket is not None:
+            descriptor = permit_socket.fileno()
+            descriptors = (descriptor,)
+            command_line.extend(["--permit-fd", str(descriptor)])
+    except (IdleJobSpawnRevoked, _InstanceAlreadyUsed):
+        raise
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+        raise IdleJobSpawnFailed(str(exc)) from exc
+
     try:
         return subprocess.Popen(
             command_line,
@@ -180,6 +206,14 @@ class IdleJobProcessObservation:
     command_started: bool = False
     reason: str | None = None
     exit_record: dict[str, Any] | None = None
+
+    @property
+    def sealed_unstarted(self) -> bool:
+        return _is_unstarted_seal(self.exit_record)
+
+
+def _is_unstarted_seal(terminal: dict[str, Any] | None) -> bool:
+    return terminal is not None and terminal["reason"] == "launch_failed" and terminal["returncode"] is None
 
 
 def _instance_lock_presence(instance_dir: Path) -> ProcessObservationState:
@@ -264,8 +298,7 @@ def observe_idle_job_process(instance_dir: Path, *, owner: dict[str, Any] | None
         if supervisor is None:
             record = "exit"
             terminal = _read_matching_exit_record(instance_dir, intent)
-            sealed = terminal is not None and terminal["reason"] == "launch_failed" and terminal["returncode"] is None
-            if not sealed:
+            if not _is_unstarted_seal(terminal):
                 record = "parent"
                 parent = _observe_exact_process(
                     intent["parent_pid"], intent["parent_start_ticks"], previous_boot=previous_boot

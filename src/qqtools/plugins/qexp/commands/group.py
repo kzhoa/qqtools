@@ -22,6 +22,7 @@ from ..runtime.group_namespace import read_group
 from ..runtime.locks import group_record_writer_lock
 from ..runtime.operation_store import active_operation_path, archive_operation, write_active_operation
 from ..runtime.paths import attempt_path, group_path, shared_paths, submission_path, task_path
+from ..runtime.placement import fits_worker_gpu_limit
 from ..runtime.project_activation import project_activation_transaction
 from ..runtime.records import (
     RECORD_SCHEMA_VERSION,
@@ -388,7 +389,8 @@ def change_worker(
                     group_name,
                     machines=[machine],
                     task_predicate=lambda task, _slot: (
-                        task.spec.lane == "gpu" and task.spec.requested_gpus > int(selected_limit)
+                        task.spec.lane == "gpu"
+                        and not fits_worker_gpu_limit(task.spec.requested_gpus, int(selected_limit))
                     ),
                 )
         return data
