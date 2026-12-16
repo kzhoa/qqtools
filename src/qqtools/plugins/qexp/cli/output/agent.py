@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ...config_types import MAX_IDLE_JOB_STOP_TIMEOUT_SECONDS
+from ...config_types import MAX_IDLE_JOB_STOP_TIMEOUT_SECONDS, validate_agent_version
 from ..project_presentation import encode_display_text
 from .admin import _validate_upgrade_registry
 from .core import OutputContract, OutputKind
@@ -28,9 +28,10 @@ from .primitives import (
     _sequence,
     _table,
     format_runtime_action,
+    is_ascii_mode,
     name_mismatch_repair_lines,
 )
-from .style import style_bold, style_dim, style_error, style_lines, style_state, style_warning
+from .style import CYAN, RED, style_bold, style_dim, style_error, style_lines, style_state, style_text, style_warning
 
 CpuLanePayload = Mapping[str, Any]
 _HEALTH_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9._-]{1,160}")
@@ -606,9 +607,63 @@ def _name_mismatch_lines(result: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _format_version_label(version: str) -> str:
+    """Render a validated version string with a leading ``v`` for numeric versions."""
+    text = encode_display_text(version)
+    if text and text[0].isdigit():
+        return f"v{text}"
+    return text
+
+
+def _agent_status_indicator(state: str, *, color: bool, ascii_mode: bool) -> str:
+    """Return a single-character LED status dot for colored Unicode TTY output."""
+    if not color or ascii_mode:
+        return ""
+    if state == "running":
+        return f"{style_text('●', CYAN, color=True)} "
+    if state == "stopped":
+        return f"{style_dim('○', color=True)} "
+    if state == "unverified":
+        return f"{style_text('●', RED, color=True)} "
+    return ""
+
+
+def _wrap_joined_segments(
+    parts: Sequence[str],
+    *,
+    width: int,
+    color: bool,
+) -> list[str]:
+    """Join short metadata segments with `` · `` and wrap cleanly on segment boundaries."""
+    if not parts:
+        return []
+    sep_plain = " · "
+    sep_styled = style_dim(sep_plain, color=color)
+    sep_width = _display_width(sep_plain)
+    lines: list[str] = []
+    current: list[str] = []
+    current_width = 0
+    for part in parts:
+        part_width = _display_width(part)
+        if current and current_width + sep_width + part_width >= width:
+            lines.append(sep_styled.join(current))
+            current = [part]
+            current_width = part_width
+        else:
+            if current:
+                current_width += sep_width + part_width
+            else:
+                current_width = part_width
+            current.append(part)
+    if current:
+        lines.append(sep_styled.join(current))
+    return lines
+
+
 def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     details = bool(_presentation.get("details"))
     color = bool(_presentation.get("color", False))
+    ascii_mode = is_ascii_mode(_presentation)
     width = int(_presentation.get("terminal_width") or 120)
     projects = result.get("projects") or ()
     names = {
@@ -618,25 +673,83 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     }
     active = result.get("agent_state") == "active"
     name = result.get("agent_name")
-    host = f" on {style_bold(encode_display_text(name), color=color)}" if isinstance(name, str) else ""
     pid = result.get("pid")
     readiness_state = result.get("project_readiness") or {}
     enabled = readiness_state.get("enabled_count")
-    summary = [f"PID {pid}"] if pid is not None else []
-    if type(enabled) is int:
-        summary.append(f"{enabled} {'project' if enabled == 1 else 'projects'} enabled")
+
+    has_version_info = "cli_version" in result or "agent_version" in result
+    cli_version = validate_agent_version(result.get("cli_version"))
+    agent_version = validate_agent_version(result.get("agent_version")) if active else None
+    version_mismatch = (
+        active and result.get("version_mismatch") is True and cli_version is not None and agent_version is not None
+    )
+
+    version_part = f" {_format_version_label(agent_version)}" if agent_version is not None else ""
     if active:
-        title = f"{style_bold('Agent', color=color)} {style_state('running', color=color)}{host}"
+        state_key = "running"
+        state_word = "running"
     elif pid is not None:
-        title = f"{style_bold('Agent', color=color)} process state is {style_state('unverified', color=color)}{host}"
+        state_key = "unverified"
+        state_word = "unverified"
     else:
-        title = f"{style_bold('Agent', color=color)} {style_state('stopped', color=color)}{host}"
-    lines = [f"{title} ({' · '.join(summary)})" if summary else f"{title}."]
+        state_key = "stopped"
+        state_word = style_dim("stopped", color=color)
+    dot = _agent_status_indicator(state_key, color=color, ascii_mode=ascii_mode)
+    head_parts = [f"{style_bold('qexp agent', color=color)}{version_part}", f"{dot}{state_word}"]
+    if pid is not None:
+        head_parts.append(style_dim(f"PID {pid}", color=color))
+    if active and agent_version is None and has_version_info:
+        head_parts.append(style_dim("(version unknown)", color=color))
+    lines = ["  ".join(head_parts)]
+
+    if version_mismatch and cli_version is not None:
+        restart_scope = (
+            {**_presentation, "machine_runtime_root": result["machine_runtime_root"]}
+            if result.get("machine_runtime_root") is not None
+            else _presentation
+        )
+        restart_cmd = format_runtime_action(("agent", "restart"), restart_scope)
+        arrow = "->" if ascii_mode else "↳"
+        dash = "--" if ascii_mode else "—"
+        cli_label = _format_version_label(cli_version)
+        plain_cue = f"  {arrow} CLI is {cli_label} {dash} run {restart_cmd} to switch"
+        if _display_width(plain_cue) < width:
+            lines.append(
+                f"  {style_warning(arrow, color=color)} CLI is {style_bold(cli_label, color=color)} "
+                f"{style_dim(f'{dash} run', color=color)} {restart_cmd} {style_dim('to switch', color=color)}"
+            )
+        else:
+            lines.append(
+                f"  {style_warning(arrow, color=color)} CLI is {style_bold(cli_label, color=color)} "
+                f"{style_dim(f'{dash} restart to switch:', color=color)}"
+            )
+            lines.append(f"    {restart_cmd}")
+
+    subtitle_parts: list[str] = []
+    if isinstance(name, str) and name:
+        subtitle_parts.append(f"Machine {encode_display_text(name)}")
+    if cli_version is not None and not (active and agent_version is not None):
+        subtitle_parts.append(f"CLI {_format_version_label(cli_version)}")
+    gpu = result.get("gpu_policy")
+    if isinstance(gpu, Mapping):
+        reserved, unreserved = gpu.get("reserved_gpu_ids"), gpu.get("unreserved_gpu_ids")
+        reserved_count = len(reserved) if reserved is not None else "—"
+        unreserved_count = len(unreserved) if unreserved is not None else "—"
+        subtitle_parts.append(f"GPUs {reserved_count} reserved, {unreserved_count} unreserved")
+    if type(enabled) is int:
+        subtitle_parts.append(f"{enabled} {'project' if enabled == 1 else 'projects'} enabled")
+
+    if version_mismatch and (subtitle_parts or projects):
+        lines.append("")
+    lines.extend(_wrap_joined_segments(subtitle_parts, width=width, color=color))
+
     lines.extend(_name_mismatch_lines(result))
     scope_lines = _agent_scope_lines(result)
     lines.extend(
         scope_lines if details else [line for line in scope_lines if line.startswith("Mode:") and " observed" in line]
     )
+    if projects and not version_mismatch:
+        lines.append("")
     for project in projects:
         project_id = project["project_id"]
         path = names.get(project_id, encode_display_text(str(project_id)))
@@ -645,7 +758,12 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
         binding_name = project.get("machine_name")
         fields = []
         plain_fields = []
-        if binding_name and state != "inventory_only" and project.get("registration_generation"):
+        if (
+            binding_name
+            and state != "inventory_only"
+            and project.get("registration_generation")
+            and (not isinstance(name, str) or binding_name != name)
+        ):
             bound_text = f"bound as {encode_display_text(binding_name)}"
             fields.append(bound_text)
             plain_fields.append(bound_text)
@@ -675,12 +793,6 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
             lines.append(f"    {' · '.join(fields)}")
         else:
             lines.append(f"  {path}" + (f" · {' · '.join(fields)}" if fields else ""))
-    gpu = result.get("gpu_policy")
-    if isinstance(gpu, Mapping):
-        reserved, unreserved = gpu.get("reserved_gpu_ids"), gpu.get("unreserved_gpu_ids")
-        reserved_count = len(reserved) if reserved is not None else "—"
-        unreserved_count = len(unreserved) if unreserved is not None else "—"
-        lines.append(f"GPUs: {reserved_count} reserved, {unreserved_count} unreserved")
     for item in result.get("ready_scan_stalls") or ():
         project_id = item["project_id"]
         path = names.get(project_id, encode_display_text(str(project_id)))
@@ -692,7 +804,6 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
             (
                 ("Runtime ID", result.get("runtime_id")),
                 ("Config revision", result.get("requested_policy_revision")),
-                ("Version", result.get("version")),
             )
         )
         if metadata:
@@ -1386,6 +1497,25 @@ def _validate_agent_status(result: Any) -> None:
         raise ValueError("agent-status payload.action must be 'status'")
     for key in ("machine_runtime_root", "agent_state", "pid", "registry_revision"):
         _required(value, key, "agent-status payload")
+    if "agent_version" in value:
+        agent_version = value["agent_version"]
+        if agent_version is not None and validate_agent_version(agent_version) is None:
+            raise ValueError("agent-status payload.agent_version must be a bounded version string or null")
+    if "cli_version" in value or "version_mismatch" in value:
+        for key in ("cli_version", "agent_version", "version_mismatch"):
+            if key not in value:
+                raise ValueError("agent-status payload version fields must be provided together")
+        cli_version = value["cli_version"]
+        agent_version = value["agent_version"]
+        version_mismatch = value["version_mismatch"]
+        if cli_version is None or validate_agent_version(cli_version) is None:
+            raise ValueError("agent-status payload.cli_version must be a bounded version string")
+        expected_mismatch = (cli_version != agent_version) if agent_version is not None else None
+        if expected_mismatch is None:
+            if version_mismatch is not None:
+                raise ValueError("agent-status payload.version_mismatch must be null when agent_version is null")
+        elif type(version_mismatch) is not bool or version_mismatch != expected_mismatch:
+            raise ValueError("agent-status payload.version_mismatch must match cli_version != agent_version")
     projects = _required_sequence(value, "projects", "agent-status payload")
     for index, project in enumerate(projects):
         _validate_project(project, f"agent-status payload.projects[{index}]")

@@ -2681,8 +2681,23 @@ and leaves unsampled Projects unverified. For a limited sample,
 `first_unchecked_project` identifies the first omitted Project for scoped status inspection. Verified machine-only startup
 requires a known empty enabled roster and current daemon readiness. An
 observation describes the current runtime, agent and binding, while Task
-execution has its own evidence. Existing lifecycle result fields retain
-their original meaning.
+execution has its own evidence. Existing lifecycle result fields retain their original meaning.
+
+`qexp agent status --json` and `--format json` add three top-level fields:
+`cli_version` (the invoking CLI's `qqtools.__version__`), `agent_version` (the
+verified running Agent's startup-captured version string, or `null` when
+stopped, unverified, legacy, or malformed), and `version_mismatch` (`bool`
+equal to `cli_version != agent_version` when both strings are verified, else
+`null`). Comparison is exact-string equality describing only what restarting
+from the invoking CLI would change; it never infers upgrade direction or
+protocol incompatibility, never triggers an automatic restart, and never leaks
+into `agent stop` or `agent restart` payloads. Equal version strings do not
+prove identical editable source trees or worker/training process versions.
+Human `qexp agent status` (default and `--details`) leads with a concise
+`qexp agent` hero line carrying the running Agent's version and status,
+surfaces `Machine <name>` and GPU/Project counts in the subtitle (including
+`CLI v<version>` whenever the Agent version is unavailable or stopped), and
+shows a scoped `qexp agent restart` switch cue only for a verified mismatch.
 
 The `active` and `history` commands are finite machine-local reads and support human or JSON
 output. `--limit` defaults to 32 and accepts 1--32. `active` is one live top-N

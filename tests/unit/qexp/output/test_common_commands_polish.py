@@ -302,7 +302,7 @@ def test_agent_status_long_paths_and_maintenance_blockers_wrap() -> None:
     rendered = _render_agent_status(payload, {"color": False, "terminal_width": 80})
     lines = rendered.splitlines()
     assert f"  {long_path}" in lines
-    assert "    bound as g2 · ready" in lines
+    assert "    ready" in lines
     assert f"  {long_path}:" in lines
     assert any(line.startswith("    cleanup target=task-abcdef123456") for line in lines)
 

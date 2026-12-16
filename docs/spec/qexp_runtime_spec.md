@@ -4464,6 +4464,18 @@ startup record. Restart readiness is observed separately: process replacement ma
 Project readiness remains pending, and `agent status` reports later convergence. Both modes auto-start after local submission;
 they differ only in whether true idleness ends the agent process.
 
+The machine agent captures `qqtools.__version__` once at startup and includes
+it as an optional bounded string `machine_agent.agent_version` (at most 64
+printable non-whitespace characters, free of control characters) in every
+active `status.json` publication through `_publish_process_status`. Stopped
+status publications omit `agent_version`. `get_machine_agent_status` attributes
+`agent_version` only when the live process identity is verified
+(`identity is not None`, even when `probe_local_pid=False`) and the sampled
+status record matches `state == "active"`, `runtime_id`, `instance_id`, `pid`,
+and `pid_start_time_ticks`; missing, malformed, stale, replaced, or stopped
+evidence resolves to `null`. Existing status readers ignore unknown keys in
+`machine_agent` (L0 additive field).
+
 ### 17.3 Agent Startup Reconciliation
 
 Before claiming new work, an agent:

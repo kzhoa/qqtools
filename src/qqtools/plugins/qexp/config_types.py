@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 
 MAX_IDLE_JOB_STOP_TIMEOUT_SECONDS = 300.0
+MAX_AGENT_VERSION_LENGTH = 64
+
+
+def validate_agent_version(value: object) -> str | None:
+    """Return a bounded, printable single-line version label, or None if invalid."""
+    if not isinstance(value, str) or not 0 < len(value) <= MAX_AGENT_VERSION_LENGTH:
+        return None
+    if any(
+        char.isspace() or ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F or unicodedata.category(char).startswith("C")
+        for char in value
+    ):
+        return None
+    return value
 
 
 @dataclass(slots=True)

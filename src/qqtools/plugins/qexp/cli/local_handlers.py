@@ -16,6 +16,7 @@ from qqtools.version import __version__
 from ..agent.config import MachineRenameBlocked, agent_config_payload, set_agent_config
 from ..agent.context import MACHINE_RUNTIME_ENV, MachineRuntime, MachineRuntimeUninitializedError, ProjectRemovalBlocked
 from ..agent.diagnostic_recovery import repair_scheduler_diagnostics
+from ..agent.helpers import validate_agent_version
 from ..agent.identity import MachineRuntimeIdentityError
 from ..agent.idle_job_config import load_idle_job_config, set_idle_job_config
 from ..agent.lifecycle import (
@@ -944,13 +945,28 @@ def dispatch_local(
                 if not _expected_machine_metadata_error(exc):
                     raise
                 raise _machine_operation_error(runtime, exc, output_format=args.format) from exc
-            output = CliOutput(OutputKind.AGENT_STATUS, {"action": "status", **status})
+            cli_version = validate_agent_version(__version__)
+            agent_version = validate_agent_version(status.get("agent_version"))
+            version_mismatch = (
+                cli_version != agent_version if cli_version is not None and agent_version is not None else None
+            )
+            output = CliOutput(
+                OutputKind.AGENT_STATUS,
+                {
+                    "action": "status",
+                    **status,
+                    "cli_version": cli_version,
+                    "agent_version": agent_version,
+                    "version_mismatch": version_mismatch,
+                },
+            )
         elif handler == "agent_stop":
             try:
                 stopped = stop_machine_agent(runtime)
             except (MachineAgentStopError, MachineRuntimeUninitializedError) as exc:
                 raise CliOperationalError(str(exc)) from exc
             status = get_machine_agent_status(runtime)
+            status.pop("agent_version", None)
             action = "stopped" if stopped else "already_stopped"
             output = CliOutput(OutputKind.AGENT_OPERATION, {"action": action, "outcome": action, **status})
         else:
@@ -978,6 +994,7 @@ def dispatch_local(
                     "projects": [],
                     "reason": "status_observation_unavailable",
                 }
+            status.pop("agent_version", None)
             ready = status.get("ready")
             if status.get("pid") != process.pid:
                 status["project_readiness"] = {

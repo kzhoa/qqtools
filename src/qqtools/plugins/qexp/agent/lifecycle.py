@@ -12,11 +12,13 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
+
+import qqtools
 
 from ..gpu_policy import show_gpu_policy
 from ..notification_cleanup import cleanup_credentials
@@ -48,6 +50,7 @@ from .helpers import (
     _pid_start_time_ticks,
     _publish_process_status,
     _read_pid,
+    validate_agent_version,
 )
 from .idle_job_observation import DemandObservation
 from .inventory import BindingIndex, load_inventory, observe_live_bindings, reconcile_live_bindings_locked
@@ -180,6 +183,29 @@ class MachineAgentStartError(RuntimeError):
 
 class MachineAgentStopError(RuntimeError):
     """The running agent process could not be stopped within policy."""
+
+
+def _verified_agent_version(
+    process_status: Mapping[str, Any],
+    *,
+    identity: tuple[int, str, int] | None,
+    runtime_id: str | None,
+) -> str | None:
+    """Attribute an active Agent's published version only when full identity matches."""
+    if identity is None or not isinstance(runtime_id, str) or not runtime_id:
+        return None
+    pid, instance_id, start_ticks = identity
+    if (
+        process_status.get("state") != "active"
+        or process_status.get("runtime_id") != runtime_id
+        or process_status.get("instance_id") != instance_id
+        or type(process_status.get("pid")) is not int
+        or process_status.get("pid") != pid
+        or type(process_status.get("pid_start_time_ticks")) is not int
+        or process_status.get("pid_start_time_ticks") != start_ticks
+    ):
+        return None
+    return validate_agent_version(process_status.get("agent_version"))
 
 
 def get_machine_agent_status(
@@ -402,11 +428,13 @@ def get_machine_agent_status(
         agent_instance_id=identity[1] if running and identity is not None else None,
         display_fn=display_fn,
     )
+    agent_version = _verified_agent_version(process_status, identity=identity, runtime_id=runtime_id)
     ready = bool(process_status.get("ready")) and running and inventory_converged
     result = {
         "machine_runtime_root": str(machine_runtime.root),
         "runtime_id": runtime_id,
         "agent_name": agent_config.name,
+        "agent_version": agent_version,
         "configured_agent_mode": agent_config.agent_mode,
         "observed_agent_mode": process_status.get("observed_agent_mode"),
         "requested_policy_revision": process_status.get("policy_revision_requested", agent_config.revision),
@@ -513,6 +541,7 @@ def run_machine_agent_loop(
         raise ValueError("loop_interval must be positive.")
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError("machine agent loop must run in the process main thread.")
+    startup_agent_version = validate_agent_version(qqtools.__version__)
     machine_runtime = runtime if isinstance(runtime, MachineRuntime) else MachineRuntime(runtime)
     machine_runtime.require_initialized()
     if machine_runtime.paths["replacement_transaction"].exists():
@@ -761,6 +790,7 @@ def run_machine_agent_loop(
                 start_ticks=start_ticks,
                 waiting_for_first_registration=True,
                 runtime_id=startup_runtime_id,
+                agent_version=startup_agent_version,
                 configured_agent_mode=agent_config.agent_mode,
                 observed_agent_mode=observed_agent_mode,
                 policy_revision_requested=policy_revision_requested,
@@ -1042,6 +1072,7 @@ def run_machine_agent_loop(
                         start_ticks=start_ticks,
                         waiting_for_first_registration=(not has_consumed_binding and not machine_only_ready),
                         runtime_id=machine_runtime.instance_id,
+                        agent_version=startup_agent_version,
                         configured_agent_mode=agent_config.agent_mode,
                         observed_agent_mode=observed_agent_mode,
                         policy_revision_requested=policy_revision_requested,
@@ -1070,6 +1101,7 @@ def run_machine_agent_loop(
                             start_ticks=start_ticks,
                             waiting_for_first_registration=not has_consumed_binding,
                             runtime_id=machine_runtime.instance_id,
+                            agent_version=startup_agent_version,
                             configured_agent_mode=agent_config.agent_mode,
                             observed_agent_mode=observed_agent_mode,
                             policy_revision_requested=policy_revision_requested,

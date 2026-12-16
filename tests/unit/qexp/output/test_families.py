@@ -416,7 +416,7 @@ def test_agent_status_groups_diagnostics_for_human_scanning(scheduler_reason: st
 
     rendered = render(CliOutput(OutputKind.AGENT_STATUS, payload), "human")
 
-    assert rendered.startswith("Agent running (PID 17)\n")
+    assert rendered.startswith("qexp agent  running  PID 17\n")
     assert "Control plane heartbeat is retrying." in rendered
     assert "Registry unavailable." in rendered
     assert "Project snapshot publication is overdue." in rendered
@@ -448,7 +448,7 @@ def test_agent_status_omits_previous_exit_section_without_exit_evidence() -> Non
 
     rendered = render(CliOutput(OutputKind.AGENT_STATUS, payload), "human")
 
-    assert rendered == "Agent running (PID 17)"
+    assert rendered == "qexp agent  running  PID 17"
     assert "Previous exit" not in rendered
     assert "Full details" not in rendered
 

@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, ContextManager, Mapping
 
-from ..config_types import RootConfig
+from ..config_types import MAX_AGENT_VERSION_LENGTH, RootConfig, validate_agent_version
 from ..gpu_policy import GpuPolicyView
 from ..layout import machine_state_path
 from ..machine_config import load_machine_policy
@@ -202,6 +202,7 @@ def _publish_process_status(
     ready_scan_stalls: list[dict[str, Any]] | None = None,
     state: str = "active",
     runtime_id: str | None = None,
+    agent_version: str | None = None,
     configured_agent_mode: str | None = None,
     observed_agent_mode: str | None = None,
     policy_revision_requested: int | None = None,
@@ -218,6 +219,7 @@ def _publish_process_status(
     capture_mode: str | None = None,
 ) -> None:
     """Publish live process identity and its process-local registration wait state."""
+    validated_agent_version = validate_agent_version(agent_version) if state == "active" else None
     machine_agent: dict[str, Any] = {
         "supports_project_recovery": True,
         "instance_id": instance_id,
@@ -229,6 +231,7 @@ def _publish_process_status(
     optional = {
         "ready_scan_stalls": ready_scan_stalls or None,
         "runtime_id": runtime_id,
+        "agent_version": validated_agent_version,
         "configured_agent_mode": configured_agent_mode,
         "observed_agent_mode": observed_agent_mode,
         "policy_revision_requested": policy_revision_requested,
