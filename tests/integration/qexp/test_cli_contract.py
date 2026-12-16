@@ -1170,3 +1170,51 @@ def test_completion_cli_and_complete_subprocess_zero_heavy_imports(
     assert probe["rc"] == 0
     assert probe["heavy"] == []
     assert any(line.startswith(f"{task.task_id}\tcomp-task · queued") for line in probe["lines"])
+
+
+@pytest.mark.parametrize("option", ["--format=json", "--quiet", ""])
+def test_retry_index_error_reports_committed_task_and_activates(tmp_path, monkeypatch, capsys, option):
+    from qqtools.plugins.qexp.runtime.ready_v3 import (
+        ReadyIndex,
+        bucket_address_for_task,
+        verify_ranked_bucket_membership,
+    )
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    task = submit(cfg, ["false"])
+    attempt = claim_task(cfg, task.task_id, [0])
+    assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "failure")
+    reasons = []
+
+    def interrupt(*args, **kwargs):
+        raise OSError("publication interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ReadyIndex, "publish_locked", interrupt)
+        patch.setattr(
+            "qqtools.plugins.qexp.cli.porcelain_handlers.ensure_local_agent_active",
+            lambda cfg, *, reason, **kwargs: reasons.append(reason) or True,
+        )
+        assert main([*_base_args(cfg), "retry", task.task_id, "--yes", *([option] if option else [])]) == 0
+    assert reasons == ["retry"]
+    output = capsys.readouterr().out
+    if option == "--format=json":
+        result = json.loads(output)
+        assert result["accepted"] == [{"task_id": task.task_id, "reason": "queued_next_attempt_index_recovery"}]
+        assert result["failed"] == result["skipped"] == []
+    elif option == "--quiet":
+        assert output == task.task_id + "\n"
+    else:
+        assert task.task_id in output
+        assert "Queued. Check ready index recovery." in output
+    current = load_task(cfg, task.task_id)
+    assert current.ready_generation == task.ready_generation + 1
+    assert ReadyIndex(cfg).recover_dirty() == 1
+    assert ReadyIndex(cfg).recover_dirty() == 0
+    assert verify_ranked_bucket_membership(
+        cfg,
+        bucket_address_for_task(current).bucket_key,
+        task_id=current.task_id,
+        queue_rank=current.queue_rank,
+        ready_gen=current.ready_generation,
+    )

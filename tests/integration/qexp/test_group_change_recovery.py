@@ -410,3 +410,230 @@ def test_retry_abort_accepts_marker_already_removed_by_failed_call(tmp_path, mon
     with authority_locks(cfg, task):
         assert settle_task_change(cfg, event) == (True, [])
     assert journal.read(journal.snapshot(), 1)["state"] == "aborted"
+
+
+@pytest.mark.parametrize("cut", ["prepare_locked", "publish_locked", "clear_dirty", "after_clear"])
+@pytest.mark.parametrize("checked", [False, True])
+def test_retry_python_preserves_index_errors_and_recovery(tmp_path, monkeypatch, cut, checked):
+    from qqtools.plugins.qexp import retry
+    from qqtools.plugins.qexp.runtime.ready_v3 import ReadyIndex
+    from qqtools.plugins.qexp.runtime.ready_v3.store import list_dirty_markers
+
+    cfg, before, journal = failed_task(tmp_path)
+    original_clear = ReadyIndex.clear_dirty
+    error = OSError(cut)
+
+    def interrupt(*args, **kwargs):
+        if cut == "after_clear":
+            original_clear(*args, **kwargs)
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ReadyIndex, "clear_dirty" if cut == "after_clear" else cut, interrupt)
+        with pytest.raises(OSError) as caught:
+            retry(cfg, before.task_id, expected_check=(lambda *_: None) if checked else None)
+        assert caught.value is error
+    current = load_task(cfg, before.task_id)
+    if cut == "prepare_locked":
+        assert current.to_dict() == before.to_dict()
+        assert journal.snapshot().tail == 0
+        assert not list_dirty_markers(cfg)
+        return
+    assert current.ready_generation == before.ready_generation + 1
+    assert current.state["projection"] == "queued"
+    assert len(list_dirty_markers(cfg)) == int(cut != "after_clear")
+    event = journal.read(journal.snapshot(), 1)
+    assert event["state"] == "in_flight"
+    with authority_locks(cfg, current):
+        assert settle_task_change(cfg, event) == (True, [])
+    assert journal.read(journal.snapshot(), 1)["state"] == "committed"
+    assert not list_dirty_markers(cfg)
+    assert _has_ranked_ready_entry(cfg, current)
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_retry_journal_begin_failure_requires_invalidation(tmp_path, monkeypatch, abort):
+    from qqtools.plugins.qexp.runtime.ready_v3.store import list_dirty_markers
+
+    cfg, before, _ = failed_task(tmp_path)
+
+    def interrupt(*args, **kwargs):
+        raise OSError("journal unavailable")
+
+    monkeypatch.setattr(GroupRechecks, "begin", interrupt)
+    if abort:
+        monkeypatch.setattr(GroupRechecks, "invalidate", interrupt)
+        with pytest.raises(OSError, match="journal unavailable"):
+            task_commands.retry(cfg, before.task_id)
+        assert load_task(cfg, before.task_id).to_dict() == before.to_dict()
+    else:
+        task_commands.retry(cfg, before.task_id)
+        current = load_task(cfg, before.task_id)
+        assert current.ready_generation == before.ready_generation + 1
+        assert _has_ranked_ready_entry(cfg, current)
+    assert not list_dirty_markers(cfg)
+
+
+def test_retry_uses_one_prepared_transition_and_publishes_final_rank(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.mutation_coordinator import MutationCoordinator
+
+    cfg, before, journal = failed_task(tmp_path)
+    calls = []
+    plan = MutationCoordinator.plan_transition
+    prepare = MutationCoordinator.prepare_locked
+    commit = MutationCoordinator.commit_truth
+
+    def track_plan(*args, **kwargs):
+        result = plan(*args, **kwargs)
+        calls.append(result)
+        return result
+
+    def track_prepare(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        assert calls == [result.plan]
+        calls.append(result)
+        return result
+
+    def track_commit(self, ctx, prepared, **kwargs):
+        assert prepared is calls[1]
+        assert prepared.planned_after_tasks[0].ready_generation == before.ready_generation + 1
+        calls.append(prepared.op_id)
+        return commit(self, ctx, prepared, **kwargs)
+
+    monkeypatch.setattr(MutationCoordinator, "plan_transition", track_plan)
+    monkeypatch.setattr(MutationCoordinator, "prepare_locked", track_prepare)
+    monkeypatch.setattr(MutationCoordinator, "commit_truth", track_commit)
+    queued = task_commands.retry(cfg, before.task_id)
+    assert len(calls) == 3
+    assert calls[2] == journal.read(journal.snapshot(), 1)["evidence"]["details"]["ready_v3_op_id"]
+    assert queued.queue_rank > before.queue_rank
+    assert queued.to_dict() == load_task(cfg, before.task_id).to_dict()
+    assert _has_ranked_ready_entry(cfg, queued)
+
+
+def test_retry_abort_keeps_original_error_and_never_relocks(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.runtime import authority_lock
+    from qqtools.plugins.qexp.runtime.ready_v3 import ReadyIndex
+    from qqtools.plugins.qexp.runtime.ready_v3.store import list_dirty_markers
+
+    cfg, before, _ = failed_task(tmp_path)
+    original = authority_lock.authority_locks
+    locks = []
+
+    def acquire(*args, **kwargs):
+        locks.append(True)
+        return original(*args, **kwargs)
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("journal interrupted")
+
+    def fail_clear(*args, **kwargs):
+        raise OSError("clear failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(authority_lock, "authority_locks", acquire)
+        patch.setattr(GroupRechecks, "begin", interrupt)
+        patch.setattr(ReadyIndex, "clear_dirty", fail_clear)
+        with pytest.raises(RuntimeError, match="journal interrupted"):
+            task_commands.retry(cfg, before.task_id)
+    assert locks == [True]
+    assert load_task(cfg, before.task_id).to_dict() == before.to_dict()
+    assert len(list_dirty_markers(cfg)) == 1
+    assert ReadyIndex(cfg).recover_dirty() == 1
+
+
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("cut", ["publish_locked", "clear_dirty", "after_clear", "save_after", "prepare_locked"])
+def test_retry_reports_only_confirmed_commits_and_preserves_settlement(tmp_path, monkeypatch, group, cut):
+    from qqtools.plugins.qexp.commands.batch_mutations import collect_retry_targets, execute_guarded_retry
+    from qqtools.plugins.qexp.commands.group import group_retry_failed
+    from qqtools.plugins.qexp.runtime.ready_v3 import ReadyIndex, ReadyV3StorageError
+    from qqtools.plugins.qexp.runtime.ready_v3.store import list_dirty_markers
+
+    cfg, before, journal = failed_task(tmp_path)
+    frozen, _ = collect_retry_targets(cfg, cfg.runtime_root, [before.task_id])
+    save = task_commands.save_task
+    clear = ReadyIndex.clear_dirty
+
+    def interrupt(*args, **kwargs):
+        if cut == "save_after":
+            save(*args, **kwargs)
+        if cut == "after_clear":
+            clear(*args, **kwargs)
+        if cut == "publish_locked":
+            raise ReadyV3StorageError(cut)
+        raise OSError(cut)
+
+    confirmed = cut not in ("prepare_locked", "save_after")
+    with monkeypatch.context() as patch:
+        if cut == "save_after":
+            patch.setattr(task_commands, "save_task", interrupt)
+        else:
+            patch.setattr(ReadyIndex, "clear_dirty" if cut == "after_clear" else cut, interrupt)
+        if group:
+            result = group_retry_failed(cfg, "experiment")
+            assert result["retried_task_ids"] == ([before.task_id] if confirmed else [])
+            assert result["retried_count"] == int(confirmed)
+            assert result["skipped"]["other"] == ([] if confirmed else [before.task_id])
+        else:
+            payload, code = execute_guarded_retry(cfg, frozen)
+            assert code == (0 if confirmed else 1)
+            assert payload["skipped"] == []
+            assert payload["accepted"] == (
+                [{"task_id": before.task_id, "reason": "queued_next_attempt_index_recovery"}] if confirmed else []
+            )
+            assert payload["failed"] == ([] if confirmed else [{"task_id": before.task_id, "reason": cut}])
+
+    current = load_task(cfg, before.task_id)
+    if cut == "prepare_locked":
+        assert current.to_dict() == before.to_dict()
+        assert not list_dirty_markers(cfg)
+        return
+    assert current.ready_generation == before.ready_generation + 1
+    assert current.state["projection"] == "queued"
+    event = journal.read(journal.snapshot(), 1)
+    assert event["state"] == "in_flight"
+    with authority_locks(cfg, current):
+        assert settle_task_change(cfg, event) == (True, [])
+    assert _has_ranked_ready_entry(cfg, current)
+    assert ReadyIndex(cfg).recover_dirty() == 0
+    replay, code = execute_guarded_retry(cfg, frozen)
+    assert code == 1
+    assert replay["skipped"] == [{"task_id": before.task_id, "reason": "state_changed_since_preview"}]
+    assert load_task(cfg, current.task_id).to_dict() == current.to_dict()
+
+
+@pytest.mark.parametrize("error", [AssertionError, TypeError])
+@pytest.mark.parametrize("method", ["publish_locked", "clear_dirty"])
+def test_retry_never_disguises_unexpected_index_errors(tmp_path, monkeypatch, error, method):
+    from qqtools.plugins.qexp.commands.batch_mutations import collect_retry_targets, execute_guarded_retry
+    from qqtools.plugins.qexp.runtime.ready_v3 import ReadyIndex
+
+    cfg, before, journal = failed_task(tmp_path)
+    frozen, _ = collect_retry_targets(cfg, cfg.runtime_root, [before.task_id])
+
+    def interrupt(*args, **kwargs):
+        raise error("unexpected")
+
+    monkeypatch.setattr(ReadyIndex, method, interrupt)
+    with pytest.raises(error, match="unexpected"):
+        execute_guarded_retry(cfg, frozen)
+    assert journal.read(journal.snapshot(), 1)["state"] == "in_flight"
+
+
+def test_retry_missing_publication_result_is_not_confirmation(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.commands.batch_mutations import collect_retry_targets, execute_guarded_retry
+    from qqtools.plugins.qexp.runtime.mutation_coordinator import MutationCoordinator
+
+    cfg, before, journal = failed_task(tmp_path)
+    frozen, _ = collect_retry_targets(cfg, cfg.runtime_root, [before.task_id])
+
+    def interrupt(*args, **kwargs):
+        raise OSError("no result")
+
+    monkeypatch.setattr(MutationCoordinator, "publish_locked", interrupt)
+    payload, code = execute_guarded_retry(cfg, frozen)
+    assert code == 1
+    assert payload["accepted"] == []
+    assert payload["failed"] == [{"task_id": before.task_id, "reason": "no result"}]
+    assert journal.read(journal.snapshot(), 1)["state"] == "in_flight"

@@ -41,6 +41,7 @@ from ..runtime.submission import reconcile_submission
 from ..runtime.task_queue_controls import release_group_gathers_locked
 from ..runtime.worker_eligibility import fits_worker_gpu_limit
 from ..runtime.worker_removal import WORKER_REMOVE_TYPE, begin_worker_removal_locked
+from .retry_outcome import _RetryCommittedWithIndexError
 from .task import _GroupRetrySelection, retry
 
 
@@ -573,14 +574,15 @@ def group_retry_failed(cfg: RootConfig, name: str) -> dict[str, Any]:
         task_id = selection.task_id
         try:
             retry(cfg, task_id, group_selection=selection)
+        except _RetryCommittedWithIndexError:
+            # The queued generation is durable even when the index needs repair.
+            pass
         except (FileNotFoundError, OSError, KeyError, TypeError, ValueError, RuntimeError):
             # A concurrent transition is deliberately not reclassified as a
             # newly eligible blocked/orphaned Task.
             skipped["other"].append(task_id)
-        else:
-            # ``retry`` only returns after its own authoritative transition.
-            # Keep the result deterministic even if the Task list was not.
-            retried_task_ids.append(task_id)
+            continue
+        retried_task_ids.append(task_id)
 
     retried_task_ids.sort()
     for task_ids in skipped.values():

@@ -15,10 +15,11 @@ from ..config_types import RootConfig
 from ..layout import project_id
 from ..runtime.historical_retry import HistoricalRetryError
 from ..runtime.observation.api import ObservationError
-from ..runtime.records import AttemptRecord, TaskRecord
+from ..runtime.records import TaskRecord
 from ..runtime.tasks import load_task
 from ..scheduling.offline_authority import ConditionalMutationSkipped, cancel_task
 from . import task as task_commands
+from .retry_outcome import GuardedRetryCheck, _RetryCommittedWithIndexError
 
 DEFAULT_BULK_BUDGET = 200
 _ACTIVE_CANCEL_PHASES = ("queued", "running", "blocked")
@@ -312,36 +313,11 @@ def execute_guarded_retry(
             skipped.append({"task_id": target.task_id, "reason": f"ineligible_state_{target.expected_projection}"})
             continue
 
-        def check_unchanged(
-            task: TaskRecord,
-            current: AttemptRecord | None,
-            _target: FrozenTaskTarget = target,
-        ) -> str | None:
-            current_claim = isinstance(task.claim_control.get("active_claim"), dict) and bool(
-                task.claim_control.get("active_claim")
-            )
-            if task.task_id != _target.task_id:
-                return "state_changed_since_preview"
-            if current_claim:
-                return "active_claim_present"
-            if task.meta.get("revision") != _target.expected_revision:
-                return "state_changed_since_preview"
-            if str(task.state.get("projection") or "") != _target.expected_projection:
-                return "state_changed_since_preview"
-            if task.attempt_control.get("current_attempt_id") != _target.expected_attempt_id:
-                return "state_changed_since_preview"
-            if task.attempt_control.get("current_attempt_number") != _target.expected_attempt_number:
-                return "state_changed_since_preview"
-            if current is not None and (
-                current.task_id != _target.task_id
-                or current.attempt_number != _target.expected_attempt_number
-                or (_target.expected_attempt_id is not None and current.attempt_id != _target.expected_attempt_id)
-            ):
-                return "state_changed_since_preview"
-            return None
-
         try:
-            task_commands.retry(cfg, target.task_id, expected_check=check_unchanged)
+            task_commands.retry(cfg, target.task_id, expected_check=GuardedRetryCheck(target))
+        except _RetryCommittedWithIndexError:
+            accepted.append({"task_id": target.task_id, "reason": "queued_next_attempt_index_recovery"})
+            continue
         except ObservationError as exc:
             failed.append({"task_id": target.task_id, "reason": exc.code})
             has_observation_failure = True

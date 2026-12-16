@@ -22,7 +22,7 @@ from qqtools.plugins.qexp.agent.project_io.protocol.records import (
     ProjectIOResult,
 )
 from qqtools.plugins.qexp.agent.setup import initialize_machine
-from qqtools.plugins.qexp.commands.task import _commit_ranked_retry_state, _stage_ranked_retry
+from qqtools.plugins.qexp.commands.task import _queue_retry_locked
 from qqtools.plugins.qexp.config_types import RootConfig
 from qqtools.plugins.qexp.infrastructure.clock import ClockCapability, ClockObservation
 from qqtools.plugins.qexp.layout import shared_paths
@@ -630,10 +630,8 @@ def test_six_transition_kinds_generation_revision_and_retry_rank_baseline(tmp_pa
     retry_rank_before = t_failed.queue_rank
     retry_gen_before = t_failed.ready_generation
     retry_rev_before = t_failed.meta["revision"]
-    target_placement, dirty_op = _stage_ranked_retry(cfg, t_failed)
-    t_failed.state.update({"projection": "queued", "reason": None})
-    t_failed.claim_control["active_claim"] = None
-    _commit_ranked_retry_state(cfg, t_failed, target_placement, dirty_op)
+    with authority_locks(cfg, t_failed):
+        _queue_retry_locked(cfg, t_failed)
     t_retried = load_task(cfg, t_failed.task_id)
     assert t_retried.queue_rank > retry_rank_before
     assert read_rank_authority(cfg)["max_rank"] > rank_before

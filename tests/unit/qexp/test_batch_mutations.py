@@ -129,3 +129,34 @@ def test_guarded_cancel_rechecks_frozen_attempt_identity(
     assert exit_code == 1
     assert payload["accepted"] == []
     assert payload["skipped"] == [{"task_id": "task-1", "reason": "state_changed_since_preview"}]
+
+
+@pytest.mark.parametrize("observation_failure", [False, True])
+def test_guarded_retry_mixed_results_keep_exit_precedence(tmp_path, monkeypatch, observation_failure):
+    from dataclasses import replace
+
+    from qqtools.plugins.qexp.commands.retry_outcome import _RetryCommittedWithIndexError
+
+    cfg = _cfg(tmp_path)
+    target = _frozen_target(cfg, _failed_pair()[0])
+    targets = [replace(target, task_id=name) for name in ("committed", "stale", "failed", "normal")]
+
+    def retry_stub(_cfg, task_id, *, expected_check):
+        if task_id == "committed":
+            raise _RetryCommittedWithIndexError
+        if task_id == "stale":
+            raise ConditionalMutationSkipped("state_changed_since_preview")
+        if task_id == "failed":
+            if observation_failure:
+                raise ObservationError("unavailable", "read failed")
+            raise OSError("unknown")
+
+    monkeypatch.setattr(batch_mutations.task_commands, "retry", retry_stub)
+    result, code = batch_mutations.execute_guarded_retry(cfg, targets, is_bulk=True)
+    assert code == (6 if observation_failure else 1)
+    assert result["accepted"] == [
+        {"task_id": "committed", "reason": "queued_next_attempt_index_recovery"},
+        {"task_id": "normal", "reason": "queued_next_attempt"},
+    ]
+    assert result["skipped"] == [{"task_id": "stale", "reason": "state_changed_since_preview"}]
+    assert result["failed"] == [{"task_id": "failed", "reason": "unavailable" if observation_failure else "unknown"}]

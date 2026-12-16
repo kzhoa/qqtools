@@ -1198,7 +1198,12 @@ def _render_batch_mutation(result: Mapping[str, Any], presentation: Mapping[str,
     project = presentation.get("project_path")
     for item in accepted:
         label = style_padded_state(past.lower(), 10, color=color)
-        lines.append(f"  {label} {_sanitize(item['task_id'])}")
+        detail = (
+            "   Queued. Check ready index recovery."
+            if item.get("reason") == "queued_next_attempt_index_recovery"
+            else ""
+        )
+        lines.append(f"  {label} {_sanitize(item['task_id'])}{detail}")
     for item in skipped:
         label = style_padded_state("skipped", 10, color=color)
         lines.append(f"  {label} {_sanitize(item['task_id'])}   {_human_mutation_reason(item['reason'])}")

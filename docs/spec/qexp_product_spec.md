@@ -3181,6 +3181,13 @@ when any target is skipped or failed (or 6 on observation failure). Multi-target
 `wait` snapshots Tasks or Group members at start under one shared deadline and
 aggregates exit codes by precedence `130 > 2 > 6 > 5 > 4 > 3 > 1 > 0`.
 
+For guarded Retry, `accepted` means that the next generation was committed to the Task.
+If ReadyIndex publication or marker removal reports a storage error after that commit,
+the accepted reason is `queued_next_attempt_index_recovery`. Inspect the ready index before
+assuming dispatch is possible. Quiet output still prints the ID. Group Retry counts the
+committed ID in `retried_task_ids` and `retried_count`. An uncertain Task write does not
+qualify for this result. Inspect current state before repeating a failed command.
+
 A phase-filtered cancellation skips a Task that leaves the selected phase
 before preview or commit. If the initial batch observation fails, the command
 returns exit 6 with an `error` object and empty outcome arrays. If observation
