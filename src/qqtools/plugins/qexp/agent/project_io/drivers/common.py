@@ -10,10 +10,11 @@ from ....config_types import RootConfig
 from ...bindings import ProjectBinding
 from ...context import MachineRuntime
 from ..admission import ServiceIntent
-from ..executor import ProjectIOExecutor
+from ..executor import ACTIVATION_RESET_OPERATIONS, ProjectIOExecutor, ProjectIOProtocolError
 from ..ledger import OperationLedger
-from ..protocol import PROJECT_IO_OPERATIONS, ProjectIORequest, ValidationIdentity
+from ..protocol import PROJECT_IO_OPERATIONS, ProjectIORequest, ProjectIOResult, ValidationIdentity
 from ..turn_tracker import WriteThroughTurnTracker
+from .request_decisions import ACTIVATION_OPERATIONS, LOSS_BACKOFF_OPERATIONS, SERVICE_OPERATIONS, RequestWait
 
 ServiceKey = tuple[ValidationIdentity, str, str, str]
 
@@ -332,6 +333,79 @@ class DriverServices:
 
     def clear_service_failure(self, key: ServiceKey) -> None:
         self.service_ledger.clear_failure(key)
+
+    def observe_request(self, request: ProjectIORequest, *, mismatch_message: str) -> RequestWait | ProjectIOResult:
+        """Check process presence before looking for a result with the exact request identity."""
+        request_id = request.request_id
+        try:
+            self.executor._load_process(request_id)
+        except FileNotFoundError:
+            pass
+        else:
+            self.started_requests.add(request_id)
+            return RequestWait.PROCESS_PRESENT
+
+        had_start_hint = request_id in self.started_requests
+        self.started_requests.discard(request_id)
+        result = self.executor.load_result(request_id)
+        if result is None:
+            return RequestWait.START_DISAPPEARED if had_start_hint else RequestWait.NO_START_HINT
+        if result.request != request:
+            raise ProjectIOProtocolError(mismatch_message)
+        return result
+
+    def result_for_consumption(
+        self, request: ProjectIORequest, key: ServiceKey, *, mismatch_message: str
+    ) -> ProjectIOResult | None:
+        """Advance a current service request up to its domain-specific consume gate."""
+        kind = key[1]
+        if kind not in SERVICE_OPERATIONS or kind != request.operation_kind or key[0] != self.request_identity(request):
+            raise ValueError("service key must select the exact current request.")
+
+        result = self.observe_request(request, mismatch_message=mismatch_message)
+        if result is RequestWait.PROCESS_PRESENT:
+            return None
+        if isinstance(result, RequestWait):
+            if kind in LOSS_BACKOFF_OPERATIONS and (
+                result is RequestWait.START_DISAPPEARED or key not in self.service_ledger.backoffs
+            ):
+                self.record_service_failure(key)
+        elif result.status != "outcome_unknown":
+            return result
+        elif kind in {"scheduling_readiness_publish", "authority_renewal"}:
+            if self.executor.resolve_stale_request(request.request_id, request):
+                self.record_service_failure(key)
+            return None
+        elif kind in ACTIVATION_OPERATIONS and kind not in ACTIVATION_RESET_OPERATIONS:
+            # Only the executor may decide whether this ambiguous observation is consumable.
+            return result
+        else:
+            if kind in {"maintenance_flush_event", "maintenance_descriptor_advance"}:
+                reset = self.executor.reset_ambiguous_service_for_retry(request.request_id, request, expected_kind=kind)
+            else:
+                try:
+                    if kind == "scheduler_ready_index_build":
+                        reset = self.executor.reset_ambiguous_scheduler_work(request)
+                    else:
+                        reset = self.executor.reset_ambiguous_service_for_retry(
+                            request.request_id, request, expected_kind=kind
+                        )
+                except (OSError, RuntimeError, ValueError):
+                    return None
+            if not reset:
+                return None
+            self.record_service_failure(key)
+            if kind in ACTIVATION_OPERATIONS:
+                return None
+
+        if self.service_retry_is_due(key):
+            self.start_request(request, key, require_current_epoch=kind != "maintenance_flush_event")
+        return None
+
+    def resume_if_due(self, request: ProjectIORequest, key: ServiceKey) -> None:
+        """Retry a consume-first request only if no pending start suppresses it."""
+        if request.request_id not in self.started_requests and self.service_retry_is_due(key):
+            self.start_request(request, key)
 
     def start_request(
         self,

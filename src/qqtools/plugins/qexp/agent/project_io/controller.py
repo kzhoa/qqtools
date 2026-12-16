@@ -67,9 +67,10 @@ class ProjectIOController:
         dynamic_monotonic = lambda: self._monotonic()
         self._service_ledger: OperationLedger[ServiceKey, Any] = OperationLedger(monotonic=dynamic_monotonic)
         self.turn_tracker = WriteThroughTurnTracker(
-            runtime,
             executor,
-            monotonic=dynamic_monotonic,
+            on_first_healthy_poll=self._on_first_healthy_poll,
+            on_active_poll=self._on_active_poll,
+            on_turn_exit=self._on_turn_exit,
             admission=ProjectIOAdmission(monotonic=dynamic_monotonic),
         )
         self._services = DriverServices(
@@ -90,18 +91,12 @@ class ProjectIOController:
         self._services.observe_upgrade_idle_hook = self._observe_upgrade_idle
         self._services.mark_ready_index_needed_hook = self._mark_ready_index_needed
         self._services.scheduler_is_quiescent_hook = lambda binding, rev: self.scheduler_is_quiescent(binding, rev)
-        self.turn_tracker.set_callbacks(
-            on_first_healthy_poll=self._on_first_healthy_poll,
-            on_active_poll=self._on_active_poll,
-            on_turn_exit=self._on_turn_exit,
-        )
 
     def _on_first_healthy_poll(
         self,
         status: dict[str, Any],
         unresolved: tuple[ProjectIORequest, ...],
         blocked: set[tuple[str, str, str]],
-        free_slots: int,
     ) -> None:
         epoch = status["executor_epoch"]
         registry_revision, bindings = self.runtime.load_registry_snapshot()
@@ -130,7 +125,7 @@ class ProjectIOController:
             for binding in self.runtime.activation_consumer_retirements.select_pending(bindings, limit=64)
             if isinstance(binding.registration_generation, str) and binding.registration_generation
         )
-        self.turn_tracker.admission.begin(owners, blocked=blocked, free_slots=free_slots)
+        self.turn_tracker.admission.begin(owners)
 
     def _on_active_poll(self, epoch: str, blocked: set[tuple[str, str, str]]) -> None:
         self._heartbeat_driver.registration_renewal_health.reconcile(epoch, blocked)

@@ -7,8 +7,8 @@ from collections import OrderedDict
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 
-from .arbiter import WORK_FAMILIES, BindingOwner, ProjectIOArbiter, ServiceClass, ServiceIntent
-from .protocol import PROJECT_IO_CAPACITY, PROJECT_IO_OPERATIONS
+from .arbiter import BindingOwner, ProjectIOArbiter, ServiceClass, ServiceIntent, validate_intent, validate_owner
+from .protocol import PROJECT_IO_CAPACITY
 
 _SERVICE_CLASSES: tuple[ServiceClass, ...] = ("authority", "primary", "background")
 _MAX_PENDING_INTENTS = 64
@@ -63,37 +63,10 @@ class _ProgressChainCredit:
     grants: int = 0
 
 
-def _require_sequence(value: object, label: str) -> Sequence[object]:
-    if not isinstance(value, Sequence) or isinstance(value, str | bytes | bytearray):
-        raise ValueError(f"{label} must be a sequence.")
-    return value
-
-
 def _require_collection(value: object, label: str) -> Collection[object]:
     if not isinstance(value, Collection) or isinstance(value, str | bytes | bytearray):
         raise ValueError(f"{label} must be a collection.")
     return value
-
-
-def _validate_owner(owner: object) -> BindingOwner:
-    if type(owner) is not tuple or len(owner) != 3 or any(type(part) is not str or not part for part in owner):
-        raise ValueError("owner must be a tuple of three non-empty strings.")
-    return owner
-
-
-def _validate_intent(intent: object) -> ServiceIntent:
-    if type(intent) is not ServiceIntent:
-        raise ValueError("intent must be a ServiceIntent value.")
-    _validate_owner(intent.owner)
-    if type(intent.service_class) is not str or intent.service_class not in _SERVICE_CLASSES:
-        raise ValueError("service_class must be 'authority', 'primary', or 'background'.")
-    if type(intent.operation_kind) is not str or intent.operation_kind not in PROJECT_IO_OPERATIONS:
-        raise ValueError("operation_kind must name a supported Project I/O operation.")
-    if type(intent.work_key) is not tuple or any(type(part) is not str or not part for part in intent.work_key):
-        raise ValueError("work_key must be a tuple of non-empty strings.")
-    if type(intent.work_family) is not str or intent.work_family not in WORK_FAMILIES:
-        raise ValueError("work_family must name a supported scheduling lane or default.")
-    return intent
 
 
 class ProjectIOAdmission:
@@ -121,7 +94,6 @@ class ProjectIOAdmission:
         "_active",
         "_draining",
         "_collected",
-        "_seen",
         "_seen_families",
         "_work_cursors",
         "_yielded_rechecks",
@@ -129,9 +101,6 @@ class ProjectIOAdmission:
         "_monotonic",
         "_pass_time",
         "_priorities",
-        "_blocked",
-        "_free_slots",
-        "_omitted_candidates",
         "_has_deferred_work",
         "_critical_chain_grants",
         "_critical_burst_grants",
@@ -150,16 +119,12 @@ class ProjectIOAdmission:
             OrderedDict()
         )
         self._priorities: dict[tuple[BindingOwner, ServiceClass], int] = {}
-        self._seen: set[tuple[BindingOwner, ServiceClass]] = set()
-        self._seen_families: set[tuple[BindingOwner, ServiceClass, tuple[str, str]]] = set()
+        self._seen_families: dict[tuple[BindingOwner, ServiceClass], tuple[str, str] | set[tuple[str, str]]] = {}
         self._work_cursors: dict[tuple[BindingOwner, ServiceClass], tuple[str, str]] = {}
         self._urgent_families: dict[tuple[BindingOwner, ServiceClass], tuple[str, str]] = {}
         self._yielded_rechecks: set[BindingOwner] = set()
         self._monotonic = monotonic
         self._pass_time = 0.0
-        self._blocked: set[BindingOwner] = set()
-        self._free_slots = 0
-        self._omitted_candidates = False
         self._has_deferred_work = False
         self._critical_chain_grants: dict[BindingOwner, _CriticalChainCredit] = {}
         self._critical_burst_grants = 0
@@ -173,11 +138,6 @@ class ProjectIOAdmission:
     def active(self) -> bool:
         """Whether a machine service pass is currently open."""
         return self._active
-
-    @property
-    def draining(self) -> bool:
-        """Whether ``finish()`` is currently executing granted actions."""
-        return self._draining
 
     @property
     def pending_count(self) -> int:
@@ -198,48 +158,17 @@ class ProjectIOAdmission:
         """
         if not self._active or self._draining:
             raise RuntimeError("candidate priority is available only during collection.")
-        checked_owner = _validate_owner(owner)
+        checked_owner = validate_owner(owner)
         if type(service_class) is not str or service_class not in _SERVICE_CLASSES:
             raise ValueError("service_class must be 'authority', 'primary', or 'background'.")
         return self._priorities.get((checked_owner, service_class))
 
-    def begin(
-        self,
-        owners: Sequence[BindingOwner],
-        *,
-        blocked: Collection[BindingOwner],
-        free_slots: int,
-    ) -> None:
-        """Open a machine pass after validating owners, blocked bindings, and capacity.
-
-        Args:
-            owners: Current registered binding owners.
-            blocked: Owners whose unresolved work already occupies a slot.
-            free_slots: Available executor capacity, from zero through four.
-
-        Raises:
-            RuntimeError: If another pass is active.
-            ValueError: If an owner or capacity value is invalid.
-        """
+    def begin(self, owners: Sequence[BindingOwner]) -> None:
+        """Open collection against the current owner roster."""
         if self._active:
             raise RuntimeError("a Project I/O admission pass is already active.")
 
-        owner_values = _require_sequence(owners, "owners")
-        checked_owners: list[BindingOwner] = []
-        seen_owners: set[BindingOwner] = set()
-        for raw_owner in owner_values:
-            owner = _validate_owner(raw_owner)
-            if owner not in seen_owners:
-                seen_owners.add(owner)
-                checked_owners.append(owner)
-        owner_tuple = tuple(checked_owners)
-
-        blocked_values = _require_collection(blocked, "blocked")
-        checked_blocked = tuple(_validate_owner(owner) for owner in blocked_values)
-        if type(free_slots) is not int or not 0 <= free_slots <= PROJECT_IO_CAPACITY:
-            raise ValueError(f"free_slots must be an integer from 0 to {PROJECT_IO_CAPACITY}.")
-
-        self._arbiter.reconcile(owner_tuple)
+        seen_owners = self._arbiter.reconcile(owners)
         self._yielded_rechecks.intersection_update(seen_owners)
         self._work_cursors = {key: cursor for key, cursor in self._work_cursors.items() if key[0] in seen_owners}
         self._urgent_families = {key: family for key, family in self._urgent_families.items() if key[0] in seen_owners}
@@ -257,12 +186,8 @@ class ProjectIOAdmission:
 
         self._draining = False
         self._collected = OrderedDict()
-        self._seen = set()
-        self._seen_families = set()
+        self._seen_families = {}
         self._priorities = priorities
-        self._blocked = set(checked_blocked)
-        self._free_slots = free_slots
-        self._omitted_candidates = False
         self._has_deferred_work = False
         self._active = True
 
@@ -282,7 +207,7 @@ class ProjectIOAdmission:
         if self._draining:
             raise RuntimeError("Project I/O actions cannot offer work while finishing a pass.")
 
-        checked_intent = _validate_intent(intent)
+        checked_intent = validate_intent(intent)
         if not callable(action):
             raise ValueError("action must be callable.")
 
@@ -305,12 +230,16 @@ class ProjectIOAdmission:
         if priority is None:
             return
         family = (checked_intent.operation_kind, checked_intent.work_family)
-        family_key = (*key, family)
-        if family_key in self._seen_families:
-            return
-        self._seen_families.add(family_key)
-        if key in self._seen:
-            self._omitted_candidates = True
+        families = self._seen_families.get(key)
+        if families is not None:
+            if isinstance(families, set):
+                if family in families:
+                    return
+                families.add(family)
+            elif families == family:
+                return
+            else:
+                self._seen_families[key] = {families, family}
             retained = self._collected.get(key)
             if retained is not None:
                 candidate_rank = self._family_rank(key, checked_intent)
@@ -320,7 +249,7 @@ class ProjectIOAdmission:
             elif self._can_prioritize_critical_chain(checked_intent):
                 self._retain_critical_continuation(key, checked_intent, action)
             return
-        self._seen.add(key)
+        self._seen_families[key] = family
 
         if len(self._collected) < _MAX_PENDING_INTENTS:
             self._collected[key] = (checked_intent, action)
@@ -331,7 +260,6 @@ class ProjectIOAdmission:
             checked_intent,
             action,
         ):
-            self._omitted_candidates = True
             return
 
         counts = {service_class: 0 for service_class in _SERVICE_CLASSES}
@@ -349,7 +277,6 @@ class ProjectIOAdmission:
         if evict_class != incoming_class or priority < self._priorities[worst_key]:
             del self._collected[worst_key]
             self._collected[key] = (checked_intent, action)
-        self._omitted_candidates = True
 
     def _retain_critical_continuation(
         self,
@@ -474,57 +401,41 @@ class ProjectIOAdmission:
         elif intent.service_class == "background" and progress_credit is not None:
             self._progress_chain_grants.pop(intent.owner)
 
-    def refresh_capacity(self, *, blocked: Collection[BindingOwner], free_slots: int) -> None:
-        """Refresh occupancy after result consumption without restarting fairness."""
-        if not self._active or self._draining:
-            raise RuntimeError("capacity can only be refreshed during collection.")
-        checked_blocked = {_validate_owner(owner) for owner in _require_collection(blocked, "blocked")}
-        if type(free_slots) is not int or not 0 <= free_slots <= PROJECT_IO_CAPACITY:
-            raise ValueError("free_slots must be within executor capacity.")
-        self._blocked = checked_blocked
-        self._free_slots = free_slots
-
-    def finish(self, *, failed: bool = False) -> None:
-        """Select and run current-pass actions, then release all transient state.
-
-        Args:
-            failed: Drop all offers without selecting actions when true.
-
-        Raises:
-            RuntimeError: If no pass is active or this pass is already draining.
-            ValueError: If ``failed`` is not a bool.
-
-        Exceptions raised by selected actions propagate after transient state is cleared.
-        """
+    def finish(self, *, blocked: Collection[BindingOwner], free_slots: int, failed: bool = False) -> None:
+        """Drain against final occupancy, releasing all offers even on error."""
         if not self._active:
             raise RuntimeError("begin must be called before finishing Project I/O admission.")
         if self._draining:
             raise RuntimeError("Project I/O admission is already finishing this pass.")
-        if type(failed) is not bool:
-            raise ValueError("failed must be a bool.")
-
         self._draining = True
         try:
+            if type(failed) is not bool:
+                raise ValueError("failed must be a bool.")
             if failed:
                 self._has_deferred_work = False
                 return
 
+            unavailable = {validate_owner(owner) for owner in _require_collection(blocked, "blocked")}
+            if type(free_slots) is not int or not 0 <= free_slots <= PROJECT_IO_CAPACITY:
+                raise ValueError(f"free_slots must be an integer from 0 to {PROJECT_IO_CAPACITY}.")
+            # Count omitted families before filtering owners blocked at close.
+            omitted = len(self._seen_families) > len(self._collected) or any(
+                isinstance(value, set) for value in self._seen_families.values()
+            )
             self._collected = OrderedDict(
-                (key, item) for key, item in self._collected.items() if key[0] not in self._blocked
+                (key, item) for key, item in self._collected.items() if key[0] not in unavailable
             )
-            self._omitted_candidates = self._omitted_candidates and any(
-                owner not in self._blocked for owner, _service in self._seen
-            )
+            omitted = omitted and any(owner not in unavailable for owner, _service in self._seen_families)
 
-            self._has_deferred_work = self._omitted_candidates or bool(self._collected)
-            for _ in range(self._free_slots):
+            self._has_deferred_work = omitted or bool(self._collected)
+            for _ in range(free_slots):
                 dispatch_owners = {
                     intent.owner for intent, _ in self._collected.values() if intent.service_class == "primary"
                 }
                 eligible = tuple(
                     intent
                     for intent, _action in self._collected.values()
-                    if intent.owner not in self._blocked
+                    if intent.owner not in unavailable
                     and not (
                         intent.owner in dispatch_owners
                         and intent.operation_kind == "authority_terminal_observe"
@@ -576,7 +487,7 @@ class ProjectIOAdmission:
                     )
                 selected = self._arbiter.select(
                     candidates,
-                    blocked=self._blocked,
+                    blocked=unavailable,
                     limit=1,
                     advance_class_cycle=not prefer_snapshot,
                 )
@@ -585,7 +496,7 @@ class ProjectIOAdmission:
                 intent = selected[0]
                 key = (intent.owner, intent.service_class)
                 action = self._collected.pop(key)[1]
-                self._blocked.add(intent.owner)
+                unavailable.add(intent.owner)
                 background_key = (intent.owner, "background")
                 background = self._collected.get(background_key)
                 if intent.service_class == "background" and intent.operation_kind == "authority_terminal_observe":
@@ -640,14 +551,10 @@ class ProjectIOAdmission:
                 # Advance only an attempted grant. An exception must not spend
                 # every unattempted peer's turn and recreate the same ordering.
                 action()
-            self._has_deferred_work = self._omitted_candidates or bool(self._collected)
+            self._has_deferred_work = omitted or bool(self._collected)
         finally:
             self._collected = OrderedDict()
-            self._seen = set()
-            self._seen_families = set()
+            self._seen_families = {}
             self._priorities = {}
-            self._blocked = set()
-            self._free_slots = 0
-            self._omitted_candidates = False
             self._draining = False
             self._active = False

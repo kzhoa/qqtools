@@ -205,12 +205,14 @@ def test_lost_source_hold_result_requires_positive_exit_then_exact_replay(case, 
         guarded.setattr(executor_module, "inspect_process_identity", lambda *_: "unverified")
         assert executor.poll()["exit_unverified_worker_count"] == 1
         assert executor.load_result(request.request_id) is None
-        assert not executor.reset_ambiguous_recovery_source_hold_for_retry(request.request_id, request)
+        assert not executor.reset_ambiguous_service_for_retry(
+            request.request_id, request, expected_kind="recovery_source_hold"
+        )
     executor.poll()
     result = executor.load_result(request.request_id)
     assert result is not None and result.status == "outcome_unknown"
     assert executor.consume(request.request_id, request) is None
-    assert executor.reset_ambiguous_recovery_source_hold_for_retry(request.request_id, request)
+    assert executor.reset_ambiguous_service_for_retry(request.request_id, request, expected_kind="recovery_source_hold")
     assert executor.start(request.request_id) is not None
     replayed = consume(executor, request)
     assert replayed.status == "completed"

@@ -216,7 +216,9 @@ def test_observation_service_preserves_possible_write_ambiguity(tmp_path: Path, 
         assert result is not None and result.status == "outcome_unknown"
         assert executor.consume(request.request_id, request) is None
         if failure == "worker_absence":
-            assert executor.reset_ambiguous_observation_service_for_retry(request.request_id, request)
+            assert executor.reset_ambiguous_service_for_retry(
+                request.request_id, request, expected_kind="observation_service"
+            )
             assert executor.start(request.request_id) is not None
             assert _consume(executor, request).status == "completed"
     finally:

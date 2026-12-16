@@ -47,7 +47,7 @@ class _StubExecutor:
         return self.status_view()
 
     def admission_snapshot(
-        self, *, replay_archives: bool = False
+        self, *, replay_archives: bool = False, pending_since=None
     ) -> tuple[dict[str, Any], tuple[ProjectIORequest, ...]]:
         del replay_archives
         return self.status_view(), self.unresolved_requests()

@@ -25,7 +25,7 @@ _SERVICE_CLASS_CYCLE: tuple[ServiceClass, ...] = (
 _MAX_RAW_CANDIDATES = 64
 
 
-def _validate_owner(owner: object) -> BindingOwner:
+def validate_owner(owner: object) -> BindingOwner:
     if type(owner) is not tuple or len(owner) != 3 or any(type(part) is not str or not part for part in owner):
         raise ValueError("owner must be a tuple of three non-empty strings.")
     return owner
@@ -37,10 +37,10 @@ def _validate_work_key(work_key: object) -> tuple[str, ...]:
     return work_key
 
 
-def _validate_intent(intent: object) -> ServiceIntent:
+def validate_intent(intent: object) -> ServiceIntent:
     if type(intent) is not ServiceIntent:
         raise ValueError("intents must contain ServiceIntent values.")
-    _validate_owner(intent.owner)
+    validate_owner(intent.owner)
     if type(intent.service_class) is not str or intent.service_class not in _SERVICE_CLASSES:
         raise ValueError("service_class must be 'authority', 'primary', or 'background'.")
     if type(intent.operation_kind) is not str or intent.operation_kind not in PROJECT_IO_OPERATIONS:
@@ -73,14 +73,7 @@ class ServiceIntent:
     deadline: float | None = None
 
     def __post_init__(self) -> None:
-        _validate_owner(self.owner)
-        if type(self.service_class) is not str or self.service_class not in _SERVICE_CLASSES:
-            raise ValueError("service_class must be 'authority', 'primary', or 'background'.")
-        if type(self.operation_kind) is not str or self.operation_kind not in PROJECT_IO_OPERATIONS:
-            raise ValueError("operation_kind must name a supported Project I/O operation.")
-        _validate_work_key(self.work_key)
-        if type(self.work_family) is not str or self.work_family not in WORK_FAMILIES:
-            raise ValueError("work_family must name a supported scheduling lane or default.")
+        validate_intent(self)
         if self.deadline is not None and (
             not (
                 self.service_class == "authority"
@@ -113,13 +106,13 @@ class ProjectIOArbiter:
         self._rosters: tuple[OrderedDict[BindingOwner, None], ...] = tuple(OrderedDict() for _ in _SERVICE_CLASSES)
         self._class_cursor = 0
 
-    def reconcile(self, owners: Sequence[BindingOwner]) -> None:
+    def reconcile(self, owners: Sequence[BindingOwner]) -> set[BindingOwner]:
         """Reconcile registered owners while preserving incumbent roster order."""
         owner_sequence = _require_sequence(owners, "owners")
         reconciled_owners: list[BindingOwner] = []
         seen_owners: set[BindingOwner] = set()
         for value in owner_sequence:
-            owner = _validate_owner(value)
+            owner = validate_owner(value)
             if owner not in seen_owners:
                 seen_owners.add(owner)
                 reconciled_owners.append(owner)
@@ -132,6 +125,7 @@ class ProjectIOArbiter:
             new_rosters.append(OrderedDict.fromkeys(retained))
 
         self._rosters = tuple(new_rosters)
+        return seen_owners
 
     def candidate_priorities(self) -> dict[tuple[BindingOwner, ServiceClass], int]:
         """Rank discovered interests without a second, independently rotating window.
@@ -177,13 +171,13 @@ class ProjectIOArbiter:
         if not isinstance(blocked, Collection) or isinstance(blocked, str | bytes | bytearray):
             raise ValueError("blocked must be a collection of binding owners.")
         blocked_values = tuple(blocked)
-        blocked_owners = {_validate_owner(owner) for owner in blocked_values}
+        blocked_owners = {validate_owner(owner) for owner in blocked_values}
 
         candidates_by_class: dict[ServiceClass, dict[BindingOwner, ServiceIntent]] = {
             service_class: {} for service_class in _SERVICE_CLASSES
         }
         for raw_intent in raw_intents:
-            intent = _validate_intent(raw_intent)
+            intent = validate_intent(raw_intent)
             class_candidates = candidates_by_class[intent.service_class]
             class_candidates.setdefault(intent.owner, intent)
 

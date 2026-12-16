@@ -884,7 +884,9 @@ def test_detached_terminal_publish_cross_epoch_replays_attempt_first_write(
     )
     if crash_after_retry_reset:
         executor.poll()
-        assert executor.reset_ambiguous_authority_terminal_publish_for_retry(request.request_id, request)
+        assert executor.reset_ambiguous_service_for_retry(
+            request.request_id, request, expected_kind="authority_terminal_publish"
+        )
         assert executor.load_result(request.request_id) is None
         assert not executor._record_path("processes", request.request_id).exists()
 

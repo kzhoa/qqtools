@@ -552,7 +552,7 @@ def test_barrier_enforced_capacity_drop_rejects_stale_borrow_admission_grant(tmp
             return None
 
         @staticmethod
-        def admission_snapshot(*, replay_archives: bool = False):
+        def admission_snapshot(*, replay_archives: bool = False, pending_since=None):
             del replay_archives
             return _MinExecutor.status_view(), []
 

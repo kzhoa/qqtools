@@ -25,52 +25,7 @@ from .common import (
     DriverServices,
     ServiceKey,
 )
-from .request_decisions import RequestProgress, RequestProgressFacts, decide_request_progress
-
-_ACTIVATION_STALE_RESOLVERS = {
-    "activation_observe": "resolve_stale_activation_observe",
-    "submission_control_service": "resolve_stale_submission_control_service",
-    "observation_service": "resolve_stale_observation_service",
-    "progress_projection": "resolve_stale_progress_projection",
-    "legacy_capture_read": "resolve_stale_legacy_capture_read",
-    "legacy_capture_scan": "resolve_stale_legacy_capture_scan",
-    "recovery_source_hold": "resolve_stale_recovery_source_hold",
-    "recovery_admission": "resolve_stale_recovery_admission",
-    "recovery_source_release": "resolve_stale_recovery_source_release",
-    "recovery_group_authority": "resolve_stale_recovery_group_authority",
-    "recovery_capture_transition": "resolve_stale_recovery_capture_transition",
-    "activation_consumer_register": "resolve_stale_activation_consumer_register",
-    "activation_consumer_retire": "resolve_stale_activation_consumer_retire",
-    "scheduling_readiness_publish": "resolve_stale_request",
-    "authority_service": "resolve_stale_authority_service",
-    "authority_renewal": "resolve_stale_authority_renewal",
-    "authority_orphan_recovery": "resolve_stale_authority_orphan_recovery",
-    "authority_terminal_observe": "resolve_stale_authority_terminal_observe",
-    "authority_termination_commit": "resolve_stale_authority_termination_commit",
-    "authority_terminal_publish": "resolve_stale_authority_terminal_publish",
-    "authority_running_publish": "resolve_stale_authority_running_publish",
-    "activation_consumer_ack": "resolve_stale_activation_consumer_ack",
-}
-
-_ACTIVATION_AMBIGUOUS_RESETS = {
-    "activation_consumer_register": "reset_ambiguous_activation_consumer_register_for_retry",
-    "submission_control_service": "reset_ambiguous_submission_control_service_for_retry",
-    "observation_service": "reset_ambiguous_observation_service_for_retry",
-    "progress_projection": "reset_ambiguous_progress_projection_for_retry",
-    "legacy_capture_read": "reset_ambiguous_legacy_capture_read_for_retry",
-    "legacy_capture_scan": "reset_ambiguous_legacy_capture_scan_for_retry",
-    "recovery_source_hold": "reset_ambiguous_recovery_source_hold_for_retry",
-    "recovery_admission": "reset_ambiguous_recovery_admission_for_retry",
-    "recovery_source_release": "reset_ambiguous_recovery_source_release_for_retry",
-    "recovery_group_authority": "reset_ambiguous_recovery_group_authority_for_retry",
-    "recovery_capture_transition": "reset_ambiguous_recovery_capture_transition_for_retry",
-    "activation_consumer_ack": "reset_ambiguous_activation_consumer_ack_for_retry",
-    "activation_consumer_retire": "reset_ambiguous_activation_consumer_retire_for_retry",
-    "authority_orphan_recovery": "reset_ambiguous_authority_orphan_recovery_for_retry",
-    "authority_termination_commit": "reset_ambiguous_authority_termination_commit_for_retry",
-    "authority_running_publish": "reset_ambiguous_authority_running_publish_for_retry",
-    "authority_terminal_publish": "reset_ambiguous_authority_terminal_publish_for_retry",
-}
+from .request_decisions import ACTIVATION_OPERATIONS, PREVALIDATION_ACTIVATION
 
 _ALLOWS_DISABLED_BINDING_KINDS = frozenset(
     {
@@ -388,10 +343,7 @@ class ActivationWorkingSetDriver:
                 continue
             result = self._services.executor.consume(request.request_id, request)
             if result is None:
-                if request.request_id not in self._services.started_requests and self._services.service_retry_is_due(
-                    key
-                ):
-                    self._services.start_request(request, key)
+                self._services.resume_if_due(request, key)
                 continue
             self._services.started_requests.discard(request.request_id)
             if result.request != request:
@@ -962,6 +914,8 @@ class ActivationWorkingSetDriver:
     ) -> dict[str, Mapping[str, Any]]:
         if type(registry_revision) is not int or registry_revision < 0:
             raise ValueError("registry_revision must be a nonnegative integer.")
+        if operation_kind not in ACTIVATION_OPERATIONS:
+            raise KeyError(operation_kind)
         executor_status, unresolved = self._services.poll_admission()
         executor_epoch = executor_status.get("executor_epoch")
         if executor_status.get("envelope") == "unknown" or not isinstance(executor_epoch, str):
@@ -1034,17 +988,13 @@ class ActivationWorkingSetDriver:
                         defer_retryable_stale = True
                     elif not self._services.service_retry_is_due(stale_service_key):
                         defer_retryable_stale = True
-                stale_decision = decide_request_progress(
-                    RequestProgressFacts(
-                        has_unresolved_request=True,
-                        binding_is_current=binding is not None,
-                        request_matches=request_matches,
-                        defer_retryable_stale=defer_retryable_stale,
-                    )
-                )
-                if stale_decision == RequestProgress.DEFER:
+                if defer_retryable_stale:
                     continue
-                resolver_name = _ACTIVATION_STALE_RESOLVERS[operation_kind]
+                resolver_name = (
+                    PREVALIDATION_RESOLVER_NAMES[operation_kind]
+                    if operation_kind in PREVALIDATION_ACTIVATION
+                    else "resolve_stale_request"
+                )
                 try:
                     resolved = getattr(self._services.executor, resolver_name)(request.request_id, request)
                 except (OSError, RuntimeError, ValueError):
@@ -1066,59 +1016,14 @@ class ActivationWorkingSetDriver:
                 if operation_kind in AUTHORITY_OPERATION_KINDS
                 else self.activation_service_key(identity, operation_kind)
             )
-            try:
-                self._services.executor._load_process(request.request_id)
-            except FileNotFoundError:
-                self._services.started_requests.discard(request.request_id)
-                process_running = False
-                result = self._services.executor.load_result(request.request_id)
-            else:
-                process_running = True
-                result = None
-            if result is not None and result.request != request:
-                raise ProjectIOProtocolError("activation I/O result changed request identity.")
-            retry_is_due = (
-                False if process_running or result is not None else self._services.service_retry_is_due(service_key)
+            result = self._services.result_for_consumption(
+                request, service_key, mismatch_message="activation I/O result changed request identity."
             )
-            decision = decide_request_progress(
-                RequestProgressFacts(
-                    has_unresolved_request=True,
-                    binding_is_current=True,
-                    request_matches=True,
-                    process_running=process_running,
-                    has_result=result is not None,
-                    result_status=result.status if result is not None else None,
-                    retry_is_due=retry_is_due,
-                    ambiguous_resolves_as_stale=operation_kind in {"scheduling_readiness_publish", "authority_renewal"},
-                    ambiguous_resets_for_retry=operation_kind in _ACTIVATION_AMBIGUOUS_RESETS,
-                    ambiguous_consumes=True,
-                )
-            )
-            if decision == RequestProgress.DEFER:
-                if process_running:
-                    self._services.started_requests.add(request.request_id)
+            if result is None:
                 continue
-            if decision == RequestProgress.START_EXISTING:
-                self._services.start_request(request, service_key, require_current_epoch=True)
-                continue
-            if decision == RequestProgress.RESOLVE_STALE:
-                if self._services.executor.resolve_stale_request(request.request_id, request):
-                    self._services.record_service_failure(service_key)
-                continue
-            if decision == RequestProgress.RETRY_EXACT:
-                reset_name = _ACTIVATION_AMBIGUOUS_RESETS[operation_kind]
-                try:
-                    reset = getattr(self._services.executor, reset_name)(request.request_id, request)
-                except (OSError, RuntimeError, ValueError):
-                    reset = False
-                if reset:
-                    self._services.record_service_failure(service_key)
-                continue
-
             consumed = self._services.executor.consume(request.request_id, request)
             if consumed is None:
                 continue
-            self._services.started_requests.discard(request.request_id)
             if consumed.status == "completed":
                 evidence = dict(consumed.evidence)
                 if evidence.get("retired_at") is not None:
@@ -1171,22 +1076,14 @@ class ActivationWorkingSetDriver:
         else:
             self.activation_offsets.pop(operation_kind, None)
         for identity, binding in ordered[:64]:
-            already_processed = binding.project_id in processed_projects
+            if binding.project_id in processed_projects:
+                continue
             service_key = (
                 self.authority_service_key(identity, operation_kind)
                 if operation_kind in AUTHORITY_OPERATION_KINDS
                 else self.activation_service_key(identity, operation_kind)
             )
-            retry_is_due = False if already_processed else self._services.service_retry_is_due(service_key)
-            offer_decision = decide_request_progress(
-                RequestProgressFacts(
-                    has_unresolved_request=False,
-                    already_processed=already_processed,
-                    can_start=True,
-                    retry_is_due=retry_is_due,
-                )
-            )
-            if offer_decision != RequestProgress.OFFER_NEW:
+            if not self._services.service_retry_is_due(service_key):
                 continue
             parameters = parameters_for_identity[identity]
             parts: tuple[str, ...] = ()

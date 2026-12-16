@@ -46,6 +46,7 @@ from .common import (
     DriverServices,
     ServiceKey,
 )
+from .request_decisions import RequestWait
 
 
 @dataclass(slots=True)
@@ -371,12 +372,8 @@ class SchedulerDispatchDriver:
             result = self._services.executor.consume(request.request_id, request)
             if result is None:
                 service_key = self.observation_service_key(identity, lane, admission_role)
-                if (
-                    identity in current_bindings
-                    and request.request_id not in self._services.started_requests
-                    and self._services.service_retry_is_due(service_key)
-                ):
-                    self._services.start_request(request, service_key)
+                if identity in current_bindings:
+                    self._services.resume_if_due(request, service_key)
                 continue
             self._services.started_requests.discard(request.request_id)
             if result.request != request:
@@ -644,10 +641,7 @@ class SchedulerDispatchDriver:
                 continue
             result = self._services.executor.consume(request.request_id, request)
             if result is None:
-                if request.request_id not in self._services.started_requests and self._services.service_retry_is_due(
-                    key
-                ):
-                    self._services.start_request(request, key)
+                self._services.resume_if_due(request, key)
                 continue
             self._services.started_requests.discard(request.request_id)
             round_state = rounds.take_request(identity, request.request_id)
@@ -987,11 +981,7 @@ class SchedulerDispatchDriver:
             if result is None:
                 if request.parameters["round_id"] == verify_round_id:
                     verify_in_flight = True
-                    if (
-                        request.request_id not in self._services.started_requests
-                        and self._services.service_retry_is_due(verify_key)
-                    ):
-                        self._services.start_request(request, verify_key)
+                    self._services.resume_if_due(request, verify_key)
                 else:
                     if self._services.executor.resolve_stale_primary_emptiness_verify(request.request_id, request):
                         self._services.started_requests.discard(request.request_id)
@@ -1111,10 +1101,7 @@ class SchedulerDispatchDriver:
             identity = self._services.request_identity(request)
             key = (identity, "scheduler_primary_probe", lane, "primary")
             if result is None:
-                if request.request_id not in self._services.started_requests and self._services.service_retry_is_due(
-                    key
-                ):
-                    self._services.start_request(request, key)
+                self._services.resume_if_due(request, key)
                 continue
             self._services.started_requests.discard(request.request_id)
             if result.request != request:
@@ -1404,24 +1391,17 @@ class SchedulerDispatchDriver:
                 elif retry_due:
                     self._start_claim_request(request, service_key, reconcile_only=binding is None)
                 continue
-            try:
-                self._services.executor._load_process(request.request_id)
-            except FileNotFoundError:
-                was_started = request.request_id in self._services.started_requests
-                self._services.started_requests.discard(request.request_id)
-                result = self._services.executor.load_result(request.request_id)
-                if result is None:
-                    if was_started or service_key not in self._services.service_ledger.backoffs:
-                        self._services.record_service_failure(service_key)
-                    if self._services.can_start(executor_status) and self._services.service_retry_is_due(service_key):
-                        self._start_claim_request(request, service_key, reconcile_only=binding is None)
-                    continue
-            else:
-                self._services.started_requests.add(request.request_id)
+            result = self._services.observe_request(
+                request, mismatch_message="consumed result does not repeat its exact request identity."
+            )
+            if result is RequestWait.PROCESS_PRESENT:
                 continue
-
-            if result.request != request:
-                raise ProjectIOProtocolError("consumed result does not repeat its exact request identity.")
+            if isinstance(result, RequestWait):
+                if result is RequestWait.START_DISAPPEARED or service_key not in self._services.service_ledger.backoffs:
+                    self._services.record_service_failure(service_key)
+                if self._services.can_start(executor_status) and self._services.service_retry_is_due(service_key):
+                    self._start_claim_request(request, service_key, reconcile_only=binding is None)
+                continue
             if result.status == "fenced":
                 try:
                     offer_identity = self.offer_identity(request)
@@ -2006,18 +1986,24 @@ class SchedulerDispatchDriver:
             binding = current_bindings.get(identity)
             current = reservation_by_id.get(requested.reservation_id)
             service_key = self.reservation_reconcile_service_key(identity, requested.reservation_id)
-            try:
-                self._services.executor._load_process(request.request_id)
-            except FileNotFoundError:
-                was_started = request.request_id in self._services.started_requests
-                self._services.started_requests.discard(request.request_id)
-            else:
-                self._services.started_requests.add(request.request_id)
+            result = self._services.observe_request(
+                request, mismatch_message="reservation reconciliation result changed request identity."
+            )
+            if result is RequestWait.PROCESS_PRESENT:
                 continue
-            result = self._services.executor.load_result(request.request_id)
-            if result is not None and result.request != request:
-                raise ProjectIOProtocolError("reservation reconciliation result changed request identity.")
-            if result is not None and result.status == "outcome_unknown":
+            if isinstance(result, RequestWait):
+                if binding is not None and current == requested:
+                    if (
+                        result is RequestWait.START_DISAPPEARED
+                        or service_key not in self.reservation_reconcile_ledger.backoffs
+                    ):
+                        self.reservation_reconcile_ledger.record_failure(service_key)
+                    if can_start and self.reservation_reconcile_ledger.retry_is_due(service_key):
+                        self._start_reservation_reconcile_request(request, service_key)
+                elif self._services.executor.resolve_stale_scheduler_reservation_reconcile(request.request_id, request):
+                    self.trusted_reservations.pop(requested, None)
+                continue
+            if result.status == "outcome_unknown":
                 if binding is None or current != requested:
                     if self._services.executor.resolve_stale_scheduler_reservation_reconcile(
                         request.request_id, request
@@ -2028,15 +2014,6 @@ class SchedulerDispatchDriver:
                 ):
                     self.trusted_reservations.pop(requested, None)
                     self.reservation_reconcile_ledger.record_failure(service_key)
-                continue
-            if result is None:
-                if binding is not None and current == requested:
-                    if was_started or service_key not in self.reservation_reconcile_ledger.backoffs:
-                        self.reservation_reconcile_ledger.record_failure(service_key)
-                    if can_start and self.reservation_reconcile_ledger.retry_is_due(service_key):
-                        self._start_reservation_reconcile_request(request, service_key)
-                elif self._services.executor.resolve_stale_scheduler_reservation_reconcile(request.request_id, request):
-                    self.trusted_reservations.pop(requested, None)
                 continue
             applied = True
             trusted: ReservationIdentity | None = None
@@ -2341,35 +2318,10 @@ class SchedulerDispatchDriver:
                         pass
                 continue
             service_key = self.launch_service_key(identity)
-            try:
-                self._services.executor._load_process(request.request_id)
-            except FileNotFoundError:
-                was_started = request.request_id in self._services.started_requests
-                self._services.started_requests.discard(request.request_id)
-            else:
-                self._services.started_requests.add(request.request_id)
-                continue
-            result = self._services.executor.load_result(request.request_id)
+            result = self._services.result_for_consumption(
+                request, service_key, mismatch_message="launch result does not repeat its exact request identity."
+            )
             if result is None:
-                if was_started or service_key not in self._services.service_ledger.backoffs:
-                    self._services.record_service_failure(service_key)
-                if self._services.service_retry_is_due(service_key):
-                    self._services.start_request(request, service_key, require_current_epoch=True)
-                continue
-            if result.request != request:
-                raise ProjectIOProtocolError("launch result does not repeat its exact request identity.")
-            if result.status == "outcome_unknown":
-                try:
-                    reset = self._services.executor.reset_ambiguous_scheduler_launch_authorize_for_retry(
-                        request.request_id,
-                        request,
-                    )
-                except (OSError, RuntimeError, ValueError):
-                    reset = False
-                if reset:
-                    self._services.record_service_failure(service_key)
-                    if self._services.service_retry_is_due(service_key):
-                        self._services.start_request(request, service_key, require_current_epoch=True)
                 continue
             if result.status == "completed" and result.evidence.get("outcome") == "authorized":
                 try:
@@ -2380,7 +2332,6 @@ class SchedulerDispatchDriver:
             consumed = self._services.executor.consume(request.request_id, request)
             if consumed is None:
                 continue
-            self._services.started_requests.discard(request.request_id)
             if consumed.status == "completed":
                 completions[reservation_id] = copy_json_data(consumed.evidence)
                 if consumed.evidence.get("outcome") == "authorized":
@@ -2540,46 +2491,18 @@ class SchedulerDispatchDriver:
                 continue
             processed.add(binding.project_id)
             key = (identity, policy.kind, policy.service, "advance")
-            try:
-                self._services.executor._load_process(request.request_id)
-            except FileNotFoundError:
-                was_started = request.request_id in self._services.started_requests
-                self._services.started_requests.discard(request.request_id)
-            else:
-                self._services.started_requests.add(request.request_id)
-                continue
-            result = self._services.executor.load_result(request.request_id)
+            result = self._services.result_for_consumption(
+                request, key, mismatch_message=f"{policy.kind} result changed request identity."
+            )
             if result is None:
-                if was_started or key not in self._services.service_ledger.backoffs:
-                    self._services.record_service_failure(key)
-                if self._services.service_retry_is_due(key):
-                    self._services.start_request(request, key, require_current_epoch=True)
-                continue
-            if result.request != request:
-                raise ProjectIOProtocolError(f"{policy.kind} result changed request identity.")
-            if result.status == "outcome_unknown":
-                try:
-                    reset = self._services.executor.reset_ambiguous_scheduler_work(request)
-                except (OSError, RuntimeError, ValueError):
-                    reset = False
-                if reset:
-                    self._services.record_service_failure(key)
-                    if self._services.service_retry_is_due(key):
-                        self._services.start_request(request, key, require_current_epoch=True)
                 continue
             consumed = self._services.executor.consume(request.request_id, request)
             if consumed is None:
                 continue
-            self._services.started_requests.discard(request.request_id)
             if consumed.status == "completed":
                 completions[binding.project_id] = dict(consumed.evidence)
-                delay = policy.on_completion(identity, consumed.evidence)
-                if delay is None:
-                    self._services.clear_service_failure(key)
-                else:
-                    self._services.service_ledger.set_backoff(
-                        key, self._services.monotonic() + delay, consecutive_failures=0
-                    )
+                policy.on_completion(identity, consumed.evidence)
+                self._services.clear_service_failure(key)
             else:
                 self._services.record_service_failure(key)
 

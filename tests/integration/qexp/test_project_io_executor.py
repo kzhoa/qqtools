@@ -20,6 +20,7 @@ from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.lifecycle import get_machine_agent_status
 from qqtools.plugins.qexp.agent.project_io import executor as project_io_executor_module
 from qqtools.plugins.qexp.agent.project_io import worker as project_io_worker_module
+from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor, ProjectIOProtocolError
 from qqtools.plugins.qexp.agent.project_io.handlers import activation_ops as project_io_activation_ops
 from qqtools.plugins.qexp.agent.project_io.handlers import machine_ops as project_io_machine_ops
@@ -505,7 +506,9 @@ def test_submission_control_service_preserves_possible_write_ambiguity(tmp_path:
         result = executor.load_result(request.request_id)
         assert result is not None and result.status == "outcome_unknown"
         assert executor.consume(request.request_id, request) is None
-        assert executor.reset_ambiguous_submission_control_service_for_retry(request.request_id, request)
+        assert executor.reset_ambiguous_service_for_retry(
+            request.request_id, request, expected_kind="submission_control_service"
+        )
         assert executor.start(request.request_id) is not None
         assert _wait_for_consumed(executor, request).status == "completed"
     finally:
@@ -1920,7 +1923,9 @@ def test_scheduler_launch_authorize_commits_exact_gate_and_replays_launch_id(tmp
     executor.poll()
     ambiguous = executor.load_result(request.request_id)
     assert ambiguous is not None and ambiguous.status == "outcome_unknown"
-    assert executor.reset_ambiguous_scheduler_launch_authorize_for_retry(request.request_id, request)
+    assert executor.reset_ambiguous_service_for_retry(
+        request.request_id, request, expected_kind="scheduler_launch_authorize"
+    )
     executor.start(request.request_id)
     result = _wait_for_consumed(executor, request)
 
@@ -2225,7 +2230,16 @@ def test_scheduler_observe_rejects_oversized_project_record_before_parsing(tmp_p
 
 
 @pytest.mark.parametrize(
-    "replay", [None, "committed", "partially_settled", "attempt_machine", "claim_machine", "restart_without_ack"]
+    "replay",
+    [
+        None,
+        "committed",
+        "partially_settled",
+        "attempt_machine",
+        "claim_machine",
+        "restart_without_ack",
+        "interrupted_reset",
+    ],
 )
 def test_scheduler_claim_commits_shared_truth_without_touching_local_offer(tmp_path: Path, replay: str | None) -> None:
     runtime = MachineRuntime(tmp_path / "machine")
@@ -2295,7 +2309,7 @@ def test_scheduler_claim_commits_shared_truth_without_touching_local_offer(tmp_p
     identity = ReservationIdentity.from_record(reservation)
 
     executor.start(claim.request_id)
-    if replay == "restart_without_ack":
+    if replay in {"restart_without_ack", "interrupted_reset"}:
         worker = executor._pool.find(claim.request_id)
         assert worker is not None
         with patch.object(worker, "acknowledged", return_value=None):
@@ -2307,6 +2321,26 @@ def test_scheduler_claim_commits_shared_truth_without_touching_local_offer(tmp_p
         restarted = ProjectIOExecutor(runtime)
         assert restarted.begin_epoch() != executor_epoch
         assert _wait_for_result(restarted, claim.request_id).status == "outcome_unknown"
+        if replay == "interrupted_reset":
+            controller = ProjectIOController(runtime, restarted)
+            unlink = project_io_executor_module._durable_unlink
+
+            def interrupt_after_unlink(path):
+                unlink(path)
+                raise OSError("interrupted after claim result removal")
+
+            with patch("time.time", return_value=time.time() + 20), controller.admission_turn():
+                before, _ = controller.turn_tracker.poll()
+                assert before["overdue_worker_count"] == 0
+                with (
+                    patch.object(project_io_executor_module, "_durable_unlink", interrupt_after_unlink),
+                    pytest.raises(OSError, match="after claim result removal"),
+                ):
+                    restarted.reset_ambiguous_claim_for_retry(claim.request_id, claim)
+                assert not controller.turn_tracker.active
+                after, outstanding = controller.turn_tracker.poll()
+                assert outstanding == (claim,)
+                assert after["overdue_worker_count"] == 1
         assert restarted.reset_ambiguous_claim_for_retry(claim.request_id, claim)
         process = restarted.start(claim.request_id, reconcile_fenced_claim=True)
         assert process is not None and process.pid != worker.child.pid
@@ -2874,6 +2908,14 @@ def test_live_worker_process_evidence_survives_published_result(tmp_path: Path) 
     for lane in ("requests", "processes", "results"):
         assert executor._record_path(lane, request.request_id).exists()
 
+    pending_since = {}
+    # Hold the identity sample fixed even if the worker exits between reads.
+    with patch.object(executor, "_process_identity_state", return_value="live"):
+        status = executor._status_from_records(
+            executor._load_epoch(), *executor._scan_records(), pending_since=pending_since
+        )
+    assert status["active_worker_count"] == 1
+    assert pending_since == {}
     executor.shutdown()
 
 
@@ -3509,7 +3551,6 @@ def test_slow_shared_scan_claims_free_pair_without_disturbing_running_attempt(tm
     rebuild_ready_v3(cfg)
     worker = project_io_scheduler_ops
     executor = ProjectIOExecutor(runtime)
-    from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
     from tests.integration.qexp.test_project_io_controller import (
         _advance_until_validated,
         _observe_working_set_activation,

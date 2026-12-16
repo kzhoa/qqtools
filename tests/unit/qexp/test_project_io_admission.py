@@ -28,9 +28,9 @@ def test_initial_recovery_admission_precedes_background_without_starving_other_f
     ]
     executed = []
     for _ in range(8):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         _offer_all(admission, [*ordinary, recovery], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
     expected = [recovery, ordinary[0], ordinary[2], ordinary[1]]
     assert executed == expected * 2
 
@@ -50,9 +50,9 @@ def test_capture_and_upgrade_prerequisites_do_not_starve_periodic_metadata():
     intents = [ServiceIntent(owner, "background", kind, ()) for kind in kinds]
     executed = []
     for _ in range(len(intents) * 2):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         _offer_all(admission, list(reversed(intents)), executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
     expected = [*intents[:5], intents[6], intents[5]]
     assert executed == expected * 2
 
@@ -65,19 +65,19 @@ def test_progress_publish_continuation_runs_once_before_ordinary_background_rota
     ordinary = ServiceIntent(owner, "background", "observation_service", ("epoch-1",))
     executed = []
 
-    admission.begin([owner], blocked=(), free_slots=1)
+    admission.begin([owner])
     _offer_all(admission, [ordinary, observe], executed)
-    admission.finish()
-    admission.begin([owner], blocked=(), free_slots=1)
+    admission.finish(blocked=(), free_slots=1)
+    admission.begin([owner])
     _offer_all(admission, [ordinary, publish], executed)
-    admission.finish()
-    admission.begin([owner], blocked=(), free_slots=1)
+    admission.finish(blocked=(), free_slots=1)
+    admission.begin([owner])
     _offer_all(admission, [ordinary, observe], executed)
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
 
-    admission.begin([owner], blocked=(), free_slots=1)
+    admission.begin([owner])
     _offer_all(admission, [ordinary, observe], executed)
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
 
     assert executed == [observe, publish, ordinary, observe]
 
@@ -91,9 +91,9 @@ def test_finite_quiescence_and_discovery_precede_borrow_refresh():
     intents = [borrow, quiescence, primary]
     executed = []
     for _ in range(len(intents) * 2):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         _offer_all(admission, intents, executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
     assert executed == [quiescence, primary, borrow] * 2
 
 
@@ -108,9 +108,9 @@ def test_due_authority_override_preserves_ordinary_family_rotation():
     ]
     executed = []
     for _ in range(6):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         _offer_all(admission, [*ordinary, due], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
     assert executed[::2] == [due] * 3
     assert executed[1::2] == ordinary
 
@@ -122,18 +122,18 @@ def test_future_deadline_does_not_override_ready_family_and_blocked_does_not_spe
     future = ServiceIntent(owner, "authority", "registration_renew", (), deadline=11.0)
     ordinary = ServiceIntent(owner, "authority", "authority_running_publish", ())
     executed = []
-    admission.begin([owner], blocked=(), free_slots=1)
+    admission.begin([owner])
     _offer_all(admission, [future, ordinary], executed)
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
     assert executed == [ordinary]
     now[0] = 12.0
-    admission.begin([owner], blocked=[owner], free_slots=0)
+    admission.begin([owner])
     _offer_all(admission, [future, ordinary], executed)
-    admission.finish()
+    admission.finish(blocked=[owner], free_slots=0)
     assert executed == [ordinary]
-    admission.begin([owner], blocked=(), free_slots=1)
+    admission.begin([owner])
     _offer_all(admission, [future, ordinary], executed)
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
     assert executed == [ordinary, future]
 
 
@@ -146,9 +146,9 @@ def test_due_authority_backlog_preserves_one_ordinary_class_slot():
     ordinary = [_intent("primary"), _intent("background", "background")]
     executed = []
 
-    admission.begin([intent.owner for intent in [*due, *ordinary]], blocked=(), free_slots=4)
+    admission.begin([intent.owner for intent in [*due, *ordinary]])
     _offer_all(admission, [*ordinary, *due], executed)
-    admission.finish()
+    admission.finish(blocked=(), free_slots=4)
 
     assert executed == [*due[:3], ordinary[0]]
 
@@ -165,9 +165,9 @@ def test_newly_blocked_owner_cannot_hide_healthy_work_in_remaining_slots():
     intents = [due, critical, *healthy_background]
     executed = []
 
-    admission.begin([intent.owner for intent in intents], blocked=(), free_slots=4)
+    admission.begin([intent.owner for intent in intents])
     _offer_all(admission, intents, executed)
-    admission.finish()
+    admission.finish(blocked=(), free_slots=4)
 
     assert executed == [due, *healthy_background]
 
@@ -185,9 +185,9 @@ def test_continuous_due_authority_backlog_yields_across_passes(free_slots):
     executed = []
 
     for _ in range(20):
-        admission.begin([intent.owner for intent in intents], blocked=(), free_slots=free_slots)
+        admission.begin([intent.owner for intent in intents])
         _offer_all(admission, intents, executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=free_slots)
 
     assert primary in executed
     assert background in executed
@@ -216,9 +216,9 @@ def test_due_authority_burst_cannot_phase_lock_background_behind_primary():
     executed = []
 
     for _ in range(60):
-        admission.begin(owners, blocked=(), free_slots=3)
+        admission.begin(owners)
         _offer_all(admission, intents, executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=3)
 
     classes = {intent.service_class for intent in executed}
     assert classes == {"authority", "primary", "background"}
@@ -237,13 +237,13 @@ def test_actions_execute_only_at_same_turn_finish():
     admission = ProjectIOAdmission()
     intent = _intent("a")
     executed = []
-    admission.begin([intent.owner], blocked=(), free_slots=4)
+    admission.begin([intent.owner])
     admission.offer(intent, partial(executed.append, intent))
     admission.offer(intent, partial(executed.append, "duplicate"))
     assert executed == []
     assert admission.active
     assert admission.pending_count == 1
-    admission.finish()
+    admission.finish(blocked=(), free_slots=4)
     assert executed == [intent]
     assert not admission.active
     assert admission.pending_count == 0
@@ -262,9 +262,9 @@ def test_prepared_critical_chain_precedes_discovery_for_three_grants_then_yields
     background = ServiceIntent(owner, "background", "observation_service", ("epoch-1",))
     executed = []
     for _ in range(6):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         _offer_all(admission, [discovery, background, critical], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
     assert executed == [critical, critical, critical, background, discovery, critical]
 
 
@@ -276,9 +276,9 @@ def test_critical_chain_does_not_replace_authority_opportunities():
     background = ServiceIntent(owner, "background", "observation_service", ("epoch-1",))
     executed = []
     for _ in range(10):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         _offer_all(admission, [background, critical, authority], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
     assert executed[0] == authority
     assert executed.count(critical) == 3
     assert executed.count(authority) == 6
@@ -297,15 +297,15 @@ def test_failing_critical_actions_spend_the_bounded_preference():
         raise OSError("preparation failed")
 
     for _ in range(3):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         admission.offer(background, partial(executed.append, background))
         admission.offer(critical, fail)
         with pytest.raises(OSError, match="preparation failed"):
-            admission.finish()
-    admission.begin([owner], blocked=(), free_slots=1)
+            admission.finish(blocked=(), free_slots=1)
+    admission.begin([owner])
     admission.offer(background, partial(executed.append, background))
     admission.offer(critical, fail)
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
     assert executed == [critical, critical, critical, background]
 
 
@@ -316,15 +316,15 @@ def test_critical_credit_does_not_survive_epoch_or_binding_replacement(transitio
     critical = ServiceIntent(owner, "primary", "scheduler_claim", ("epoch-1",), "gpu_primary")
     executed = []
     for _ in range(3):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         _offer_all(admission, [critical], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
     new_owner = owner if transition == "epoch" else (*owner[:2], "new-generation")
     new_critical = ServiceIntent(new_owner, "primary", "scheduler_claim", ("epoch-2",), "gpu_primary")
     background = ServiceIntent(new_owner, "background", "observation_service", ("epoch-2",))
-    admission.begin([new_owner], blocked=(), free_slots=1)
+    admission.begin([new_owner])
     _offer_all(admission, [background, new_critical], executed)
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
     assert executed[-1] == new_critical
     if transition == "replacement":
         assert owner not in admission._critical_chain_grants
@@ -336,9 +336,9 @@ def test_blocked_critical_intent_does_not_spend_preference_or_block_a_peer():
     healthy = _intent("healthy", "background")
     critical = ServiceIntent(blocked_owner, "primary", "scheduler_claim", ("epoch-1",), "gpu_primary")
     executed = []
-    admission.begin([blocked_owner, healthy.owner], blocked=[blocked_owner], free_slots=1)
+    admission.begin([blocked_owner, healthy.owner])
     _offer_all(admission, [critical, healthy], executed)
-    admission.finish()
+    admission.finish(blocked=[blocked_owner], free_slots=1)
     assert executed == [healthy]
     assert admission._critical_chain_grants == {}
 
@@ -349,9 +349,9 @@ def test_critical_burst_yield_does_not_idle_when_only_critical_work_remains():
     critical = [ServiceIntent(owner, "primary", "scheduler_claim", ("epoch-1",), "gpu_primary") for owner in owners]
     executed = []
 
-    admission.begin(owners, blocked=(), free_slots=4)
+    admission.begin(owners)
     _offer_all(admission, critical, executed)
-    admission.finish()
+    admission.finish(blocked=(), free_slots=4)
 
     assert executed == critical
 
@@ -364,13 +364,13 @@ def test_spent_critical_chain_uses_normal_primary_rotation_without_background():
     executed = []
 
     for _ in range(3):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         _offer_all(admission, [ordinary, critical], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
     for _ in range(6):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         _offer_all(admission, [ordinary, critical], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
 
     assert executed[:3] == [critical, critical, critical]
     assert ordinary in executed[3:]
@@ -385,9 +385,9 @@ def test_spent_critical_chain_uses_normal_class_cycle_without_ordinary_primary()
     executed = []
 
     for _ in range(9):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         _offer_all(admission, [background, critical], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
 
     assert executed[:3] == [critical, critical, critical]
     assert background in executed[3:]
@@ -410,9 +410,9 @@ def test_critical_flood_serves_discovery_and_background_beyond_the_candidate_win
     ]
     for _ in range(400):
         previous_count = len(executed)
-        admission.begin([*blocked, *owners], blocked=blocked, free_slots=2)
+        admission.begin([*blocked, *owners])
         _offer_all(admission, all_intents, executed)
-        admission.finish()
+        admission.finish(blocked=blocked, free_slots=2)
         granted = executed[previous_count:]
         assert len(granted) <= 2
         assert len({intent.owner for intent in granted}) == len(granted)
@@ -434,10 +434,10 @@ def test_two_blocked_bindings_leave_both_slots_available_to_healthy_work(service
     intents = [_intent(name, service) for name in ("hung-a", "hung-b", "healthy-a", "healthy-b")]
     owners = [item.owner for item in intents]
     executed = []
-    admission.begin(owners, blocked=owners[:2], free_slots=2)
+    admission.begin(owners)
     _offer_all(admission, intents, executed)
     assert admission.pending_count == 4
-    admission.finish()
+    admission.finish(blocked=owners[:2], free_slots=2)
     assert executed == intents[2:]
     assert not admission.has_deferred_work
 
@@ -446,15 +446,15 @@ def test_unselected_actions_are_not_retained_or_replayed_next_turn():
     admission = ProjectIOAdmission()
     old, new = _intent("a"), _intent("a", epoch="epoch-2")
     executed = []
-    admission.begin([old.owner], blocked=(), free_slots=0)
+    admission.begin([old.owner])
     admission.offer(old, partial(executed.append, old))
-    admission.finish()
+    admission.finish(blocked=(), free_slots=0)
     assert executed == []
     assert admission.pending_count == 0
     assert admission.has_deferred_work
-    admission.begin([new.owner], blocked=(), free_slots=4)
+    admission.begin([new.owner])
     admission.offer(new, partial(executed.append, new))
-    admission.finish()
+    admission.finish(blocked=(), free_slots=4)
     assert executed == [new]
     assert not admission.has_deferred_work
 
@@ -463,10 +463,9 @@ def test_consumed_owner_can_offer_successor_in_same_turn():
     admission = ProjectIOAdmission()
     intent = _intent("a")
     executed = []
-    admission.begin([intent.owner], blocked=[intent.owner], free_slots=0)
-    admission.refresh_capacity(blocked=(), free_slots=1)
+    admission.begin([intent.owner])
     admission.offer(intent, partial(executed.append, intent))
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
     assert executed == [intent]
 
 
@@ -477,13 +476,12 @@ def test_later_result_consumption_preserves_earlier_family_rotation():
     borrow = ServiceIntent(owner, "primary", "scheduler_observe", (), "gpu_borrow")
     executed = []
     for _ in range(4):
-        admission.begin([owner], blocked=[owner], free_slots=0)
+        admission.begin([owner])
         admission.offer(primary, partial(executed.append, primary))
         # Borrow consumes the previous request after primary has advertised its
         # interest. Releasing occupancy must not erase that earlier interest.
-        admission.refresh_capacity(blocked=(), free_slots=1)
         admission.offer(borrow, partial(executed.append, borrow))
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
     assert executed.count(primary) == 2
     assert executed.count(borrow) == 2
 
@@ -492,10 +490,9 @@ def test_refreshed_occupancy_blocks_already_collected_action():
     admission = ProjectIOAdmission()
     intent = _intent("a")
     executed = []
-    admission.begin([intent.owner], blocked=(), free_slots=1)
+    admission.begin([intent.owner])
     admission.offer(intent, partial(executed.append, intent))
-    admission.refresh_capacity(blocked=[intent.owner], free_slots=0)
-    admission.finish()
+    admission.finish(blocked=[intent.owner], free_slots=0)
     assert executed == []
 
 
@@ -505,9 +502,9 @@ def test_one_binding_gets_at_most_one_action_across_classes_per_turn():
     classes = []
     for _ in range(8):
         executed = []
-        admission.begin([intents[0].owner], blocked=(), free_slots=4)
+        admission.begin([intents[0].owner])
         _offer_all(admission, intents, executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=4)
         assert len(executed) == 1
         classes.append(executed[0].service_class)
         assert admission.has_deferred_work
@@ -540,13 +537,13 @@ def test_same_owner_families_rotate_despite_fixed_offer_order(service, families)
     for _ in range(len(intents) * 3):
         # An occupied turn must not advance the family cursor independently of
         # actual selection and phase-lock with the producer's completion cycle.
-        admission.begin([owner], blocked=[owner], free_slots=3)
+        admission.begin([owner])
         _offer_all(admission, intents, executed)
-        admission.finish()
-        admission.begin([owner], blocked=(), free_slots=4)
+        admission.finish(blocked=[owner], free_slots=3)
+        admission.begin([owner])
         _offer_all(admission, intents, executed)
         assert admission.pending_count == 1
-        admission.finish()
+        admission.finish(blocked=(), free_slots=4)
         assert admission.has_deferred_work
     assert set(executed) == set(intents)
     assert all(executed.count(intent) == 3 for intent in intents)
@@ -562,15 +559,15 @@ def test_failed_family_rotates_to_other_work_for_same_owner():
     def fail():
         raise OSError("failed family")
 
-    admission.begin([owner], blocked=(), free_slots=4)
+    admission.begin([owner])
     admission.offer(first, fail)
     admission.offer(second, partial(executed.append, second))
     with pytest.raises(OSError, match="failed family"):
-        admission.finish()
-    admission.begin([owner], blocked=(), free_slots=4)
+        admission.finish(blocked=(), free_slots=4)
+    admission.begin([owner])
     admission.offer(first, fail)
     admission.offer(second, partial(executed.append, second))
-    admission.finish()
+    admission.finish(blocked=(), free_slots=4)
     assert executed == [second]
 
 
@@ -589,9 +586,9 @@ def test_bounded_collection_eventually_services_all_65_bindings_and_classes():
     granted = set()
     for _ in range(250):
         executed = []
-        admission.begin(owners, blocked=(), free_slots=4)
+        admission.begin(owners)
         _offer_all(admission, intents, executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=4)
         assert len({item.owner for item in executed}) == len(executed)
         assert len(executed) == 4
         assert admission.pending_count == 0
@@ -605,14 +602,14 @@ def test_candidate_priority_tracks_the_same_roster_advanced_by_grants():
     owners = [intent.owner for intent in intents]
     executed = []
 
-    admission.begin(owners, blocked=(), free_slots=1)
+    admission.begin(owners)
     before = [admission.candidate_priority(owner, "primary") for owner in owners]
     _offer_all(admission, intents, executed)
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
 
-    admission.begin(owners, blocked=(), free_slots=0)
+    admission.begin(owners)
     after = [admission.candidate_priority(owner, "primary") for owner in owners]
-    admission.finish()
+    admission.finish(blocked=(), free_slots=0)
 
     assert before == [1, 4, 7]
     assert after == [7, 1, 4]
@@ -626,27 +623,27 @@ def test_later_attempt_gets_fresh_credit_after_global_yield():
 
     for kind in ("scheduler_claim", "scheduler_launch_authorize", "scheduler_reservation_reconcile"):
         intent = ServiceIntent(owner, "primary", kind, ("epoch", "attempt-1"), "cpu_primary")
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         admission.offer(intent, partial(executed.append, intent))
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
 
     next_claim = ServiceIntent(owner, "primary", "scheduler_claim", ("epoch", "attempt-2"), "cpu_primary")
     ordinary = ServiceIntent(owner, "primary", "scheduler_observe", ("epoch", "observe"), "cpu_primary")
-    admission.begin([owner], blocked=(), free_slots=1)
+    admission.begin([owner])
     admission.offer(ordinary, partial(executed.append, ordinary))
     admission.offer(next_claim, partial(executed.append, next_claim))
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
 
     background = ServiceIntent(owner, "background", "observation_service", ("epoch", "notify"))
-    admission.begin([owner], blocked=(), free_slots=1)
+    admission.begin([owner])
     admission.offer(background, partial(executed.append, background))
     admission.offer(next_claim, partial(executed.append, next_claim))
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
 
-    admission.begin([owner], blocked=(), free_slots=1)
+    admission.begin([owner])
     admission.offer(ordinary, partial(executed.append, ordinary))
     admission.offer(next_claim, partial(executed.append, next_claim))
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
 
     assert executed[-3:] == [ordinary, background, next_claim]
 
@@ -667,9 +664,9 @@ def test_continuous_new_attempts_cannot_reset_global_critical_burst():
                 ("epoch", f"attempt-{attempt_number}"),
                 "cpu_primary",
             )
-            admission.begin([owner], blocked=(), free_slots=1)
+            admission.begin([owner])
             _offer_all(admission, [ordinary, background, critical], executed)
-            admission.finish()
+            admission.finish(blocked=(), free_slots=1)
 
     assert ordinary in executed
     assert background in executed
@@ -694,22 +691,22 @@ def test_new_attempt_has_independent_credit_after_prior_attempt_exhaustion():
     executed = []
     first = ServiceIntent(owner, "primary", "scheduler_claim", ("epoch", "attempt-1"), "cpu_primary")
     for _ in range(3):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         admission.offer(first, partial(executed.append, first))
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
 
     ordinary = ServiceIntent(owner, "primary", "scheduler_observe", ("epoch", "observe"), "cpu_primary")
     background = ServiceIntent(owner, "background", "observation_service", ("epoch", "notify"))
     for intent in (ordinary, background):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         admission.offer(intent, partial(executed.append, intent))
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
 
     next_claim = ServiceIntent(owner, "primary", "scheduler_claim", ("epoch", "attempt-2"), "cpu_primary")
-    admission.begin([owner], blocked=(), free_slots=1)
+    admission.begin([owner])
     admission.offer(ordinary, partial(executed.append, ordinary))
     admission.offer(next_claim, partial(executed.append, next_claim))
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
 
     assert executed[-1] == next_claim
 
@@ -720,10 +717,10 @@ def test_alternating_producer_windows_do_not_phase_lock_with_admission():
     owners = [item.owner for item in intents]
     executed = []
     for turn in range(64):
-        admission.begin(owners, blocked=(), free_slots=4)
+        admission.begin(owners)
         start = (turn % 2) * 64
         _offer_all(admission, intents[start : start + 64], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=4)
     assert set(executed) == set(intents)
 
 
@@ -734,9 +731,9 @@ def test_new_arrivals_do_not_reset_discovery_of_incumbents():
     executed = []
     for turn in range(150):
         intents.insert(0, _intent(f"arrival-{turn}", "background"))
-        admission.begin([item.owner for item in intents], blocked=(), free_slots=4)
+        admission.begin([item.owner for item in intents])
         _offer_all(admission, intents, executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=4)
     assert set(incumbents) <= set(executed)
 
 
@@ -748,9 +745,9 @@ def test_busy_class_cannot_evict_other_class_behind_idle_roster_entries():
     primary = _intent("p-998", "primary")
     executed = []
     for _ in range(2):
-        admission.begin(owners, blocked=(), free_slots=4)
+        admission.begin(owners)
         _offer_all(admission, [*authority, background, primary], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=4)
     assert background in executed
     assert primary in executed
 
@@ -759,15 +756,15 @@ def test_failed_collection_discards_all_actions():
     admission = ProjectIOAdmission()
     intent = _intent("a")
     executed = []
-    admission.begin([intent.owner], blocked=(), free_slots=4)
+    admission.begin([intent.owner])
     _offer_all(admission, [intent], executed)
-    admission.finish(failed=True)
+    admission.finish(blocked=(), free_slots=0, failed=True)
     assert executed == []
     assert not admission.active
     assert not admission.has_deferred_work
     assert admission.pending_count == 0
-    admission.begin([intent.owner], blocked=(), free_slots=4)
-    admission.finish()
+    admission.begin([intent.owner])
+    admission.finish(blocked=(), free_slots=4)
     assert executed == []
 
 
@@ -779,16 +776,16 @@ def test_action_failure_cleans_turn_without_running_later_actions():
     def fail():
         raise OSError("prepare failed")
 
-    admission.begin([item.owner for item in intents], blocked=(), free_slots=4)
+    admission.begin([item.owner for item in intents])
     admission.offer(intents[0], fail)
     admission.offer(intents[1], partial(executed.append, intents[1]))
     with pytest.raises(OSError, match="prepare failed"):
-        admission.finish()
+        admission.finish(blocked=(), free_slots=4)
     assert executed == []
     assert not admission.active
     assert admission.pending_count == 0
-    admission.begin([item.owner for item in intents], blocked=(), free_slots=4)
-    admission.finish()
+    admission.begin([item.owner for item in intents])
+    admission.finish(blocked=(), free_slots=4)
     assert executed == []
 
 
@@ -801,11 +798,11 @@ def test_failed_action_does_not_spend_unattempted_peers_fair_turns():
         raise OSError("prepare failed")
 
     for _ in range(2):
-        admission.begin([item.owner for item in intents], blocked=(), free_slots=4)
+        admission.begin([item.owner for item in intents])
         admission.offer(intents[0], fail)
         _offer_all(admission, intents[1:], executed)
         with pytest.raises(OSError, match="prepare failed"):
-            admission.finish()
+            admission.finish(blocked=(), free_slots=4)
         assert admission.has_deferred_work
     assert set(executed) == set(intents[1:])
 
@@ -819,9 +816,9 @@ def test_evicted_owner_cannot_reenter_with_newer_duplicate_work():
     newer = _intent("a-63", "authority", epoch="newer-work")
     executed = []
     for _ in range(100):
-        admission.begin([item.owner for item in intents], blocked=(), free_slots=4)
+        admission.begin([item.owner for item in intents])
         _offer_all(admission, intents + [newer], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=4)
     assert newer not in executed
     assert authority[-1] in executed
 
@@ -842,10 +839,10 @@ def test_critical_continuation_reenters_after_its_discovery_owner_crosses_window
     executed = []
 
     for _ in range(70):
-        admission.begin([item.owner for item in discoveries], blocked=(), free_slots=1)
+        admission.begin([item.owner for item in discoveries])
         _offer_all(admission, discoveries, executed)
         admission.offer(continuation, partial(executed.append, continuation))
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
         if continuation in executed:
             break
 
@@ -853,24 +850,25 @@ def test_critical_continuation_reenters_after_its_discovery_owner_crosses_window
 
 
 @pytest.mark.parametrize("free_slots", [True, -1, 5, 1.0])
-def test_invalid_turn_does_not_open_collection(free_slots):
+def test_invalid_capacity_releases_collection(free_slots):
     admission = ProjectIOAdmission()
     intent = _intent("a")
+    admission.begin([intent.owner])
     with pytest.raises(ValueError):
-        admission.begin([intent.owner], blocked=(), free_slots=free_slots)
+        admission.finish(blocked=(), free_slots=free_slots)
     assert not admission.active
-    admission.begin([intent.owner], blocked=(), free_slots=1)
-    admission.finish()
+    admission.begin([intent.owner])
+    admission.finish(blocked=(), free_slots=1)
 
 
 def test_unknown_owners_and_blocked_only_work_do_not_trigger_polling():
     admission = ProjectIOAdmission()
     known, unknown = _intent("known"), _intent("unknown")
     executed = []
-    admission.begin([known.owner], blocked=[known.owner], free_slots=1)
+    admission.begin([known.owner])
     _offer_all(admission, [known, unknown], executed)
     assert admission.pending_count == 1
-    admission.finish()
+    admission.finish(blocked=[known.owner], free_slots=1)
     assert executed == []
     assert not admission.has_deferred_work
 
@@ -881,10 +879,10 @@ def test_state_guards_reject_nested_collection_and_draining_reentry():
     with pytest.raises(RuntimeError):
         admission.offer(intent, lambda: None)
     with pytest.raises(RuntimeError):
-        admission.finish()
-    admission.begin([intent.owner], blocked=(), free_slots=1)
+        admission.finish(blocked=(), free_slots=1)
+    admission.begin([intent.owner])
     with pytest.raises(RuntimeError):
-        admission.begin([intent.owner], blocked=(), free_slots=1)
+        admission.begin([intent.owner])
     with pytest.raises(ValueError):
         admission.offer(intent, None)
     assert admission.pending_count == 0
@@ -893,12 +891,12 @@ def test_state_guards_reject_nested_collection_and_draining_reentry():
         with pytest.raises(RuntimeError):
             admission.offer(intent, lambda: None)
         with pytest.raises(RuntimeError):
-            admission.begin([intent.owner], blocked=(), free_slots=1)
+            admission.begin([intent.owner])
         with pytest.raises(RuntimeError):
-            admission.finish()
+            admission.finish(blocked=(), free_slots=1)
 
     admission.offer(intent, action)
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
     assert not admission.active
 
 
@@ -913,9 +911,9 @@ def test_continuous_progress_cannot_rewind_ordinary_background_rotation(reverse)
         phase = "observe" if turn % 2 == 0 else "publish"
         progress = ServiceIntent(owner, "background", "progress_projection", ("epoch", "progress", "attempt", phase))
         intents = [progress, *ordinary]
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         _offer_all(admission, list(reversed(intents)) if reverse else intents, executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
     # Every continuously waiting family gets two full turns despite an endless
     # producer stream. In particular upgrade cannot remain unknown after restart.
     assert [item for item in executed if item.operation_kind != "progress_projection"] == ordinary * 2
@@ -944,9 +942,9 @@ def test_due_snapshots_receive_bounded_service_under_continuous_mixed_load(free_
     for _ in range(3):
         start = len(executed)
         for _turn in range(window):
-            admission.begin(owners, blocked=(), free_slots=free_slots)
+            admission.begin(owners)
             _offer_all(admission, intents, executed)
-            admission.finish()
+            admission.finish(blocked=(), free_slots=free_slots)
         granted = executed[start:]
         assert set(snapshots) <= set(granted)
         assert set(ordinary) <= set(granted)
@@ -959,9 +957,9 @@ def test_snapshot_deadline_override_yields_without_rewinding_ordinary_family_cur
     ordinary = [ServiceIntent(owner, "background", kind, ()) for kind in ("recovery_admission", "upgrade_service")]
     executed = []
     for _ in range(8):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         _offer_all(admission, [*ordinary, snapshot], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
     assert executed == [snapshot, ordinary[0], snapshot, ordinary[1]] * 2
 
 
@@ -972,18 +970,18 @@ def test_future_snapshot_deadline_and_blocked_owner_do_not_spend_override():
     snapshot = ServiceIntent(owner, "background", "machine_snapshot_publish", (), deadline=11.0)
     ordinary = ServiceIntent(owner, "background", "recovery_admission", ())
     executed = []
-    admission.begin([owner], blocked=(), free_slots=1)
+    admission.begin([owner])
     _offer_all(admission, [snapshot, ordinary], executed)
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
     assert executed == [ordinary]
     now[0] = 12.0
-    admission.begin([owner], blocked=[owner], free_slots=1)
+    admission.begin([owner])
     _offer_all(admission, [snapshot, ordinary], executed)
-    admission.finish()
+    admission.finish(blocked=[owner], free_slots=1)
     assert executed == [ordinary]
-    admission.begin([owner], blocked=(), free_slots=1)
+    admission.begin([owner])
     _offer_all(admission, [snapshot, ordinary], executed)
-    admission.finish()
+    admission.finish(blocked=(), free_slots=1)
     assert executed == [ordinary, snapshot]
 
 
@@ -1007,9 +1005,9 @@ def test_due_snapshots_preserve_finite_renewal_and_claim_bursts(free_slots):
             ServiceIntent(owner, "primary", "scheduler_claim", ("epoch", f"attempt-{turn}"), "gpu_primary")
             for owner in owners
         ]
-        admission.begin(owners, blocked=(), free_slots=free_slots)
+        admission.begin(owners)
         _offer_all(admission, [*claims, *renewals, *primary, *background, *snapshots], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=free_slots)
     assert set(snapshots) <= set(executed)
     assert set(renewals) <= set(executed)
     assert any(intent.operation_kind == "scheduler_claim" for intent in executed)
@@ -1021,15 +1019,15 @@ def test_waiting_training_uses_first_freed_worker_slot():
     admission = ProjectIOAdmission()
     occupied = [_intent(name).owner for name in ("one", "two", "three", "four")]
     training = _intent("training")
-    admission.begin([*occupied, training.owner], blocked=occupied, free_slots=0)
+    admission.begin([*occupied, training.owner])
     executed = []
     _offer_all(admission, [training], executed)
-    admission.finish()
+    admission.finish(blocked=occupied, free_slots=0)
     assert not executed
 
-    admission.begin([*occupied, training.owner], blocked=occupied[1:], free_slots=1)
+    admission.begin([*occupied, training.owner])
     _offer_all(admission, [training], executed)
-    admission.finish()
+    admission.finish(blocked=occupied[1:], free_slots=1)
     assert executed == [training]
 
 
@@ -1040,8 +1038,33 @@ def test_settled_terminal_observation_yields_then_receives_background_service():
     observe = ServiceIntent(owner, "primary", "scheduler_observe", (), "gpu_primary")
     executed = []
     for _ in range(12):
-        admission.begin([owner], blocked=(), free_slots=1)
+        admission.begin([owner])
         _offer_all(admission, [recheck, observe], executed)
-        admission.finish()
+        admission.finish(blocked=(), free_slots=1)
     assert executed[0] == observe
     assert recheck in executed[1:]
+
+
+@pytest.mark.parametrize("blocked", [(), ("a",), ("a", "b")])
+def test_omitted_family_survives_duplicate_offers_and_final_owner_filter(blocked):
+    admission = ProjectIOAdmission()
+    a, b = _intent("a"), _intent("b")
+    other = ServiceIntent(a.owner, "primary", "scheduler_observe", (), "cpu_primary")
+    executed = []
+    admission.begin([a.owner, b.owner])
+    for i, item in enumerate([a, a, other, a, other, b]):
+        admission.offer(item, partial(executed.append, i))
+    admission.finish(blocked=[_intent(name).owner for name in blocked], free_slots=4)
+    assert set(executed) == ({5} if "b" not in blocked else set()) | ({2} if "a" not in blocked else set())
+    assert admission.has_deferred_work == (len(blocked) < 2)
+
+
+def test_invalid_blocked_owner_releases_pass_without_executing():
+    admission = ProjectIOAdmission()
+    intent = _intent("a")
+    admission.begin([intent.owner])
+    admission.offer(intent, lambda: pytest.fail("invalid grant"))
+    with pytest.raises(ValueError):
+        admission.finish(blocked=[("bad",)], free_slots=1)
+    admission.begin([intent.owner])
+    admission.finish(blocked=(), free_slots=1)

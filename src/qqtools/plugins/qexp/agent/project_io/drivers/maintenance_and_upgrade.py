@@ -112,7 +112,7 @@ class MaintenanceAndUpgradeDriver:
                 continue
             identity = self._services.request_identity(request)
             if identity not in current:
-                if self._services.executor.resolve_stale_upgrade_service(request.request_id, request):
+                if self._services.executor.resolve_stale_request(request.request_id, request):
                     owners.discard(identity.request_owner)
                     self._services.started_requests.discard(request.request_id)
                 continue
@@ -307,44 +307,22 @@ class MaintenanceAndUpgradeDriver:
             identity = self._services.request_identity(request)
             binding = current.get(identity)
             if binding is None:
-                if self._services.executor.resolve_stale_maintenance_descriptor(request.request_id, request):
+                if self._services.executor.resolve_stale_request(request.request_id, request):
                     unresolved_by_id.pop(request.request_id, None)
                     self._services.started_requests.discard(request.request_id)
                     self.maintenance_descriptor_turns.pop(request.request_id, None)
                 continue
             processed.add(binding.project_id)
             key = self.maintenance_descriptor_service_key(identity)
-            try:
-                self._services.executor._load_process(request.request_id)
-            except FileNotFoundError:
-                was_started = request.request_id in self._services.started_requests
-                self._services.started_requests.discard(request.request_id)
-            else:
-                self._services.started_requests.add(request.request_id)
-                continue
-
-            result = self._services.executor.load_result(request.request_id)
+            result = self._services.result_for_consumption(
+                request, key, mismatch_message="descriptor maintenance result changed request identity."
+            )
             if result is None:
-                if was_started or key not in self._services.service_ledger.backoffs:
-                    self._services.record_service_failure(key)
-                if self._services.service_retry_is_due(key):
-                    self._services.start_request(request, key, require_current_epoch=True)
-                continue
-            if result.request != request:
-                raise ProjectIOProtocolError("descriptor maintenance result changed request identity.")
-            if result.status == "outcome_unknown":
-                if self._services.executor.reset_ambiguous_maintenance_descriptor_for_retry(
-                    request.request_id, request
-                ):
-                    self._services.record_service_failure(key)
-                    if self._services.service_retry_is_due(key):
-                        self._services.start_request(request, key, require_current_epoch=True)
                 continue
             consumed = self._services.executor.consume(request.request_id, request)
             if consumed is None:
                 continue
             unresolved_by_id.pop(request.request_id, None)
-            self._services.started_requests.discard(request.request_id)
             turn = self.maintenance_descriptor_turns.pop(request.request_id, None)
             if consumed.status == "completed":
                 evidence = dict(consumed.evidence)
@@ -456,35 +434,19 @@ class MaintenanceAndUpgradeDriver:
             identity = self._services.request_identity(request)
             binding = current.get(identity)
             if binding is None:
-                if self._services.executor.resolve_stale_maintenance_event(request.request_id, request):
+                if self._services.executor.resolve_stale_request(request.request_id, request):
                     self._services.started_requests.discard(request.request_id)
                 continue
             processed.add(binding.project_id)
             key = (identity, "maintenance_flush_event", "events", "flush")
-            try:
-                self._services.executor._load_process(request.request_id)
-            except FileNotFoundError:
-                self._services.started_requests.discard(request.request_id)
-            else:
-                self._services.started_requests.add(request.request_id)
-                continue
-            result = self._services.executor.load_result(request.request_id)
+            result = self._services.result_for_consumption(
+                request, key, mismatch_message="maintenance event result changed request identity."
+            )
             if result is None:
-                if self._services.service_retry_is_due(key):
-                    self._services.start_request(request, key)
-                continue
-            if result.request != request:
-                raise ProjectIOProtocolError("maintenance event result changed request identity.")
-            if result.status == "outcome_unknown":
-                if self._services.executor.reset_ambiguous_maintenance_event_for_retry(request.request_id, request):
-                    self._services.record_service_failure(key)
-                    if self._services.service_retry_is_due(key):
-                        self._services.start_request(request, key)
                 continue
             consumed = self._services.executor.consume(request.request_id, request)
             if consumed is None:
                 continue
-            self._services.started_requests.discard(request.request_id)
             if consumed.status == "completed":
                 evidence = dict(consumed.evidence)
                 completions[binding.project_id] = evidence

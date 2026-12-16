@@ -3775,9 +3775,9 @@ def test_admission_replays_archives_at_boundaries_and_rechecks_live_capacity(tmp
     snapshot_calls = []
     replays = []
 
-    def observed_snapshot(*, replay_archives):
+    def observed_snapshot(*, replay_archives, **kwargs):
         before = len(replays)
-        result = original_snapshot(replay_archives=replay_archives)
+        result = original_snapshot(replay_archives=replay_archives, **kwargs)
         snapshot_calls.append(replays[before:])
         return result
 
@@ -6989,7 +6989,7 @@ def test_deferred_snapshot_keeps_original_admission_deadline_and_then_publishes(
 
     def finish_with_capacity(admission, **kwargs):
         if defer[0]:
-            admission.refresh_capacity(blocked=(), free_slots=0)
+            kwargs["free_slots"] = 0
         return original_finish(admission, **kwargs)
 
     monkeypatch.setattr(project_io_admission_module.ProjectIOAdmission, "offer", capture_offer)
@@ -7346,9 +7346,9 @@ def test_healthy_dispatch_cycle_executes_at_most_two_admission_scans(
     real_consume = executor.consume
     in_consume = [False]
 
-    def counted_snapshot(*, replay_archives: bool):
+    def counted_snapshot(*, replay_archives: bool, **kwargs):
         scan_calls.append(replay_archives)
-        return real_snapshot(replay_archives=replay_archives)
+        return real_snapshot(replay_archives=replay_archives, **kwargs)
 
     def counted_scan(*args, **kwargs):
         if in_consume[0]:
@@ -7399,9 +7399,9 @@ def test_slot_freed_by_binding_validation_is_reused_by_scheduler_claim_same_turn
     real_consume = executor.consume
     in_consume = [False]
 
-    def counted_snapshot(*, replay_archives: bool):
+    def counted_snapshot(*, replay_archives: bool, **kwargs):
         scan_calls.append(replay_archives)
-        return real_snapshot(replay_archives=replay_archives)
+        return real_snapshot(replay_archives=replay_archives, **kwargs)
 
     def counted_scan(*args, **kwargs):
         if in_consume[0]:
@@ -7474,8 +7474,10 @@ def test_slot_freed_by_binding_validation_is_reused_by_scheduler_claim_same_turn
             assert {b.project_id for b in bindings[1:5]} <= set(validated)
             assert len(scan_calls) == 1
             assert record_scans_during_consume == []
-            assert controller._admission._free_slots == PROJECT_IO_CAPACITY
-            assert not controller._admission._blocked
+            cached, outstanding = controller._poll_admission_executor()
+            assert cached["free_slot_count"] == PROJECT_IO_CAPACITY
+            assert outstanding == ()
+            assert len(scan_calls) == 1
 
             controller.advance_scheduler_claims(
                 [bindings[0]],
@@ -7512,9 +7514,9 @@ def test_worker_crash_and_unknown_lock_contention_invalidate_tracker_immediately
     snapshot_calls: list[bool] = []
     real_snapshot = executor.admission_snapshot
 
-    def counted_snapshot(*, replay_archives: bool):
+    def counted_snapshot(*, replay_archives: bool, **kwargs):
         snapshot_calls.append(replay_archives)
-        return real_snapshot(replay_archives=replay_archives)
+        return real_snapshot(replay_archives=replay_archives, **kwargs)
 
     monkeypatch.setattr(executor, "admission_snapshot", counted_snapshot)
 
@@ -7526,7 +7528,6 @@ def test_worker_crash_and_unknown_lock_contention_invalidate_tracker_immediately
         with controller.admission_turn():
             controller.advance_binding_validation(bindings, revision)
             assert len(snapshot_calls) == 1
-            assert controller._admission._free_slots == PROJECT_IO_CAPACITY - 1
 
             status_cached, unresolved_cached = controller._poll_admission_executor()
             assert len(snapshot_calls) == 1
@@ -7550,7 +7551,7 @@ def test_worker_crash_and_unknown_lock_contention_invalidate_tracker_immediately
                 unknown_status, unknown_unresolved = controller._poll_admission_executor()
                 assert unknown_status["envelope"] == "unknown"
                 assert unknown_unresolved == ()
-                assert controller._admission._free_slots == 0
+                assert unknown_status["free_slot_count"] == 0
                 assert not controller.turn_tracker.active
 
             recovered_status, _ = controller._poll_admission_executor()
@@ -7602,9 +7603,9 @@ def test_dormant_binding_woken_mid_cycle_enters_refreshed_resident_bindings_same
     real_snapshot = executor.admission_snapshot
     real_isolated_dispatch = dispatch_loop._dispatch_isolated_machine_cycle
 
-    def counted_snapshot(*, replay_archives: bool):
+    def counted_snapshot(*, replay_archives: bool, **kwargs):
         snapshot_calls.append(replay_archives)
-        return real_snapshot(replay_archives=replay_archives)
+        return real_snapshot(replay_archives=replay_archives, **kwargs)
 
     def capture_isolated_dispatch(rt, **kwargs):
         observed_dispatch_bindings.append([b.project_id for b in kwargs["bindings"]])
@@ -7946,5 +7947,134 @@ def test_maintenance_settlement_evicts_and_expires_with_its_turn(tmp_path):
         controller.advance_maintenance_descriptor_work([retained], revision)
         assert not controller._maintenance_descriptor_settled
         assert any(r.project_id == retained.project_id for r in executor.unresolved_requests())
+    finally:
+        executor.shutdown()
+
+
+@pytest.mark.parametrize("renewal", [True, False])
+def test_retry_rechecks_each_overdue_transition_without_repeated_scans(tmp_path, monkeypatch, renewal):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    for i in range(4):
+        _, _, revision, bindings = _registered(tmp_path, f"project{i}", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    controller = ProjectIOController(runtime, executor)
+    starts = []
+    scans = []
+    original = executor.admission_snapshot
+
+    def sample(**kwargs):
+        scans.append(kwargs["replay_archives"])
+        return original(**kwargs)
+
+    try:
+        base = datetime.now(timezone.utc).replace(microsecond=0)
+        for i, binding in enumerate(bindings):
+            stamp = (base + timedelta(seconds=i)).isoformat().replace("+00:00", "Z")
+            monkeypatch.setattr(project_io_executor_module, "utc_now", lambda: stamp)
+            if renewal:
+                executor.prepare_registration_renew(binding, revision, renewal_horizon_seconds=10)
+            else:
+                executor.prepare_validate_binding(binding, revision)
+        monkeypatch.setattr(executor, "start", starts.append)
+        monkeypatch.setattr(executor, "admission_snapshot", sample)
+        with controller.admission_turn():
+            for count in range(4):
+                monkeypatch.setattr(time, "time", lambda: base.timestamp() + 10 + count)
+                truth, _ = original(replay_archives=False)
+                assert truth["overdue_worker_count"] == count
+                for _ in range(3):
+                    status, _ = controller.turn_tracker.poll()
+                    assert status == truth
+                if renewal and count == 2:
+                    controller.advance_registration_renewals(bindings, revision, renewal_horizon_seconds=10)
+                    items = controller.registration_renewal_health_view()["items"]
+                    assert len(items) == 4
+                    assert all(item["blocking_reason"] == "executor_overdue" for item in items)
+            if not renewal:
+                controller.advance_binding_validation(bindings, revision)
+            assert not starts
+        assert scans == [True, False, False, False, True]
+    finally:
+        executor.shutdown()
+
+
+@pytest.mark.parametrize("renewal", [True, False])
+@pytest.mark.parametrize("settle_first", [True, False])
+def test_overdue_peer_retries_resume_after_pool_result(tmp_path, monkeypatch, renewal, settle_first):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    count = 2 if renewal else 3
+    for i in range(count):
+        _, _, revision, bindings = _registered(tmp_path, f"project{i}", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    controller = ProjectIOController(runtime, executor)
+    starts = []
+    scans = []
+    original = executor.admission_snapshot
+
+    def sample(**kwargs):
+        scans.append(kwargs["replay_archives"])
+        return original(**kwargs)
+
+    try:
+        requests = [
+            executor.prepare_registration_renew(binding, revision, renewal_horizon_seconds=10)
+            if renewal
+            else executor.prepare_validate_binding(binding, revision)
+            for binding in bindings
+        ]
+        now = time.time() + 20
+        monkeypatch.setattr(time, "time", lambda: now)
+        monkeypatch.setattr(executor, "admission_snapshot", sample)
+        with controller.admission_turn():
+            assert controller.turn_tracker.poll()[0]["overdue_worker_count"] == count
+            assert executor.start(requests[0].request_id) is not None
+            wait_until("overdue worker publishes and acknowledges", executor.has_ready_result, timeout=10)
+            if settle_first:
+                executor.poll()
+            monkeypatch.setattr(executor, "start", lambda rid: starts.append(rid) or object())
+            for _ in range(3):
+                assert controller.turn_tracker.poll()[0]["overdue_worker_count"] == count - 1
+            if renewal:
+                controller.advance_registration_renewals(bindings, revision, renewal_horizon_seconds=10)
+                assert all(
+                    item["blocking_reason"] is None for item in controller.registration_renewal_health_view()["items"]
+                )
+            else:
+                controller.advance_binding_validation(bindings, revision)
+            assert set(starts) == {r.request_id for r in requests[1:]}
+        assert scans == [True, False, True]
+    finally:
+        executor.shutdown()
+
+
+@pytest.mark.parametrize("invalid", [True, 1.0])
+def test_malformed_closing_capacity_discards_offers_and_releases_turn(tmp_path, monkeypatch, invalid):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, _, revision, bindings = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    controller = ProjectIOController(runtime, executor)
+    snapshot = executor.admission_snapshot
+
+    def bad_close(**kwargs):
+        status, requests = snapshot(**kwargs)
+        if controller._admission.active:
+            status["free_slot_count"] = invalid
+        return status, requests
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(executor, "admission_snapshot", bad_close)
+            with pytest.raises(ValueError, match="free_slot_count"):
+                controller.advance_binding_validation(bindings, revision)
+        assert not controller._admission.active
+        assert executor.unresolved_requests() == ()
+        controller.advance_binding_validation(bindings, revision)
+        assert len(executor.unresolved_requests()) == 1
     finally:
         executor.shutdown()

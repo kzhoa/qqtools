@@ -198,7 +198,9 @@ def test_exited_running_publication_retains_ambiguity_until_exact_retry(tmp_path
         assert executor.consume(request.request_id, request) is None
         assert request in executor.unresolved_requests()
         assert registration.exists()
-        assert executor.reset_ambiguous_authority_running_publish_for_retry(request.request_id, request)
+        assert executor.reset_ambiguous_service_for_retry(
+            request.request_id, request, expected_kind="authority_running_publish"
+        )
         executor.start(request.request_id)
         assert _result(executor, request).status == "completed"
         assert AttemptRecord.from_dict(read_json(path)).phase == "running"

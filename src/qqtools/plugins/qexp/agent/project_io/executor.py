@@ -94,6 +94,36 @@ _OUTCOME_UNKNOWN_ON_WORKER_EXIT = OUTCOME_UNKNOWN_ON_WORKER_EXIT
 _RETRYABLE_ON_WORKER_EXIT = RETRYABLE_ON_WORKER_EXIT
 _REPLAYABLE_REQUEST_OPERATION_KINDS = frozenset({"group_service_advance"})
 
+ACTIVATION_RESET_OPERATIONS = frozenset(
+    {
+        "activation_consumer_ack",
+        "activation_consumer_register",
+        "activation_consumer_retire",
+        "authority_orphan_recovery",
+        "authority_running_publish",
+        "authority_terminal_publish",
+        "authority_termination_commit",
+        "legacy_capture_read",
+        "legacy_capture_scan",
+        "observation_service",
+        "progress_projection",
+        "recovery_admission",
+        "recovery_capture_transition",
+        "recovery_group_authority",
+        "recovery_source_hold",
+        "recovery_source_release",
+        "submission_control_service",
+    }
+)
+
+_SERVICE_RESET_OPERATIONS = ACTIVATION_RESET_OPERATIONS | frozenset(
+    {
+        "maintenance_descriptor_advance",
+        "maintenance_flush_event",
+        "scheduler_launch_authorize",
+    }
+)
+
 # QQTOOLS-COMPAT-0037: Prior-incarnation v1.4.6 operation kinds tolerated during restart recovery.
 _LEGACY_V146_OPERATIONS = frozenset(
     {
@@ -185,7 +215,7 @@ class ProjectIOExecutor:
         self,
         expected_epoch: str,
         *,
-        tracked_requests: Mapping[str, ProjectIORequest] | None = None,
+        pending_since: Mapping[str, float] | None = None,
         snapshot_overdue_count: int = 0,
     ) -> bool:
         """Return whether epoch rotation, worker socket EOF, or hang transition occurred."""
@@ -210,13 +240,21 @@ class ProjectIOExecutor:
         for child in self._children.values():
             if child.poll() is not None:
                 return True
-        if snapshot_overdue_count == 0 and tracked_requests:
-            now_wall = time.time()
-            for request in tracked_requests.values():
-                if request.operation_kind == "idle_decision_guard":
+        if pending_since is not None:
+            now = time.time()
+            overdue = [rid for rid, start in pending_since.items() if now - start > PROJECT_IO_OVERDUE_SECONDS]
+            if len(overdue) != snapshot_overdue_count:
+                return True
+            # A result can precede the pool ACK or outlive its process. Its
+            # local directory entry only invalidates, never authorizes a retry.
+            for request_id in overdue:
+                try:
+                    self._record_path("results", request_id).lstat()
+                except FileNotFoundError:
                     continue
-                if now_wall - _timestamp_seconds(request.prepared_at) > PROJECT_IO_OVERDUE_SECONDS:
+                except OSError:
                     return True
+                return True
         return False
 
     def _ensure_layout(self) -> None:
@@ -1011,14 +1049,6 @@ class ProjectIOExecutor:
             source_revisions={},
         )
 
-    def resolve_stale_recovery_admission(self, request_id: str, request: ProjectIORequest) -> bool:
-        if request.operation_kind != "recovery_admission":
-            raise ValueError("stale recovery admission resolution requires recovery_admission")
-        return self._resolve_stale_request(request_id, request)
-
-    def reset_ambiguous_recovery_admission_for_retry(self, request_id: str, request: ProjectIORequest) -> bool:
-        return self._reset_ambiguous_request_for_retry(request_id, request, operation_kind="recovery_admission")
-
     def prepare_recovery_capture_transition(
         self, binding: object, registry_revision: int, *, completion_digest: str, phase: str
     ) -> ProjectIORequest:
@@ -1034,16 +1064,6 @@ class ProjectIOExecutor:
             source_revisions={},
         )
 
-    def resolve_stale_recovery_capture_transition(self, request_id: str, request: ProjectIORequest) -> bool:
-        if request.operation_kind != "recovery_capture_transition":
-            raise ValueError("stale capture transition resolution requires recovery_capture_transition")
-        return self._resolve_stale_request(request_id, request)
-
-    def reset_ambiguous_recovery_capture_transition_for_retry(self, request_id: str, request: ProjectIORequest) -> bool:
-        return self._reset_ambiguous_request_for_retry(
-            request_id, request, operation_kind="recovery_capture_transition"
-        )
-
     def prepare_recovery_group_authority(
         self, binding: object, registry_revision: int, *, completion_digest: str
     ) -> ProjectIORequest:
@@ -1054,14 +1074,6 @@ class ProjectIOExecutor:
             {"machine_name": getattr(binding, "machine_name", None), "completion_digest": completion_digest},
             source_revisions={},
         )
-
-    def resolve_stale_recovery_group_authority(self, request_id: str, request: ProjectIORequest) -> bool:
-        if request.operation_kind != "recovery_group_authority":
-            raise ValueError("stale Group authority resolution requires recovery_group_authority")
-        return self._resolve_stale_request(request_id, request)
-
-    def reset_ambiguous_recovery_group_authority_for_retry(self, request_id: str, request: ProjectIORequest) -> bool:
-        return self._reset_ambiguous_request_for_retry(request_id, request, operation_kind="recovery_group_authority")
 
     def prepare_recovery_source_release(
         self, binding: object, registry_revision: int, *, completion_digest: str
@@ -1074,14 +1086,6 @@ class ProjectIOExecutor:
             source_revisions={},
         )
 
-    def resolve_stale_recovery_source_release(self, request_id: str, request: ProjectIORequest) -> bool:
-        if request.operation_kind != "recovery_source_release":
-            raise ValueError("stale source release resolution requires recovery_source_release")
-        return self._resolve_stale_request(request_id, request)
-
-    def reset_ambiguous_recovery_source_release_for_retry(self, request_id: str, request: ProjectIORequest) -> bool:
-        return self._reset_ambiguous_request_for_retry(request_id, request, operation_kind="recovery_source_release")
-
     def prepare_recovery_source_hold(
         self, binding: object, registry_revision: int, *, capture_id: str
     ) -> ProjectIORequest:
@@ -1093,14 +1097,6 @@ class ProjectIOExecutor:
             {"machine_name": getattr(binding, "machine_name", None), "capture_id": capture_id},
             source_revisions={},
         )
-
-    def resolve_stale_recovery_source_hold(self, request_id: str, request: ProjectIORequest) -> bool:
-        if request.operation_kind != "recovery_source_hold":
-            raise ValueError("stale source retention resolution requires recovery_source_hold")
-        return self._resolve_stale_request(request_id, request)
-
-    def reset_ambiguous_recovery_source_hold_for_retry(self, request_id: str, request: ProjectIORequest) -> bool:
-        return self._reset_ambiguous_request_for_retry(request_id, request, operation_kind="recovery_source_hold")
 
     def prepare_legacy_capture_scan(
         self,
@@ -1127,14 +1123,6 @@ class ProjectIOExecutor:
             },
             source_revisions={},
         )
-
-    def resolve_stale_legacy_capture_scan(self, request_id: str, request: ProjectIORequest) -> bool:
-        if request.operation_kind != "legacy_capture_scan":
-            raise ValueError("stale source discovery resolution requires legacy_capture_scan")
-        return self._resolve_stale_request(request_id, request)
-
-    def reset_ambiguous_legacy_capture_scan_for_retry(self, request_id: str, request: ProjectIORequest) -> bool:
-        return self._reset_ambiguous_request_for_retry(request_id, request, operation_kind="legacy_capture_scan")
 
     def prepare_legacy_capture_read(
         self,
@@ -1163,38 +1151,6 @@ class ProjectIOExecutor:
             source_revisions={},
         )
 
-    def resolve_stale_legacy_capture_read(self, request_id: str, request: ProjectIORequest) -> bool:
-        if request.operation_kind != "legacy_capture_read":
-            raise ValueError("stale source read resolution requires legacy_capture_read")
-        return self._resolve_stale_request(request_id, request)
-
-    def reset_ambiguous_legacy_capture_read_for_retry(self, request_id: str, request: ProjectIORequest) -> bool:
-        return self._reset_ambiguous_request_for_retry(request_id, request, operation_kind="legacy_capture_read")
-
-    def reset_ambiguous_progress_projection_for_retry(self, request_id: str, request: ProjectIORequest) -> bool:
-        return self._reset_ambiguous_request_for_retry(request_id, request, operation_kind="progress_projection")
-
-    def resolve_stale_progress_projection(self, request_id: str, request: ProjectIORequest) -> bool:
-        if request.operation_kind != "progress_projection":
-            raise ValueError("stale progress resolution requires progress_projection")
-        return self._resolve_stale_request(request_id, request)
-
-    def reset_ambiguous_observation_service_for_retry(self, request_id: str, request: ProjectIORequest) -> bool:
-        return self._reset_ambiguous_request_for_retry(request_id, request, operation_kind="observation_service")
-
-    def resolve_stale_observation_service(self, request_id: str, request: ProjectIORequest) -> bool:
-        if request.operation_kind != "observation_service":
-            raise ValueError("stale observation repair resolution requires observation_service.")
-        return self._resolve_stale_request(request_id, request)
-
-    def reset_ambiguous_submission_control_service_for_retry(self, request_id: str, request: ProjectIORequest) -> bool:
-        return self._reset_ambiguous_request_for_retry(request_id, request, operation_kind="submission_control_service")
-
-    def resolve_stale_submission_control_service(self, request_id: str, request: ProjectIORequest) -> bool:
-        if request.operation_kind != "submission_control_service":
-            raise ValueError("stale Submission repair resolution requires submission_control_service.")
-        return self._resolve_stale_request(request_id, request)
-
     def reset_ambiguous_upgrade_service_for_retry(
         self,
         request_id: str,
@@ -1206,12 +1162,6 @@ class ProjectIOExecutor:
             current_request,
             operation_kind="upgrade_service",
         )
-
-    def resolve_stale_upgrade_service(self, request_id: str, current_request: ProjectIORequest) -> bool:
-        """Discard stale scheduling evidence; the shared journal owns migration recovery."""
-        if current_request.operation_kind != "upgrade_service":
-            raise ValueError("stale resolution requires upgrade_service.")
-        return self._resolve_stale_request(request_id, current_request)
 
     def prepare_activation_observe(
         self,
@@ -1562,18 +1512,6 @@ class ProjectIOExecutor:
             source_revisions={},
         )
 
-    def reset_ambiguous_authority_running_publish_for_retry(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        """Replay the exact idempotent running publication after worker absence."""
-        return self._reset_ambiguous_request_for_retry(
-            request_id,
-            current_request,
-            operation_kind="authority_running_publish",
-        )
-
     def resolve_stale_authority_running_publish(
         self,
         request_id: str,
@@ -1603,7 +1541,9 @@ class ProjectIOExecutor:
             self.start(request_id)
             return False
         if result.status == "outcome_unknown":
-            if self.reset_ambiguous_authority_running_publish_for_retry(request_id, current_request):
+            if self.reset_ambiguous_service_for_retry(
+                request_id, current_request, expected_kind="authority_running_publish"
+            ):
                 self.start(request_id)
             return False
         if result.status == "retryable_error":
@@ -1614,18 +1554,6 @@ class ProjectIOExecutor:
             if registry_revision <= stored.registry_revision:
                 return False
         return self._resolve_stale_request(request_id, current_request)
-
-    def reset_ambiguous_authority_termination_commit_for_retry(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        """Replay the exact termination marker after proving worker absence."""
-        return self._reset_ambiguous_request_for_retry(
-            request_id,
-            current_request,
-            operation_kind="authority_termination_commit",
-        )
 
     def resolve_stale_authority_termination_commit(
         self,
@@ -1649,18 +1577,6 @@ class ProjectIOExecutor:
             raise ValueError("stale resolution requires authority_terminal_observe.")
         return self._resolve_stale_request(request_id, current_request)
 
-    def reset_ambiguous_authority_terminal_publish_for_retry(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        """Replay the exact terminal transition after proving worker absence."""
-        return self._reset_ambiguous_request_for_retry(
-            request_id,
-            current_request,
-            operation_kind="authority_terminal_publish",
-        )
-
     def resolve_stale_authority_terminal_publish(
         self,
         request_id: str,
@@ -1672,11 +1588,6 @@ class ProjectIOExecutor:
         if result is None or result.status in {"outcome_unknown", "retryable_error"}:
             self.start(request_id, reconcile_authority_terminal_publish=True)
             return False
-        return self._resolve_stale_request(request_id, current_request)
-
-    def resolve_stale_activation_observe(self, request_id: str, current_request: ProjectIORequest) -> bool:
-        if current_request.operation_kind != "activation_observe":
-            raise ValueError("stale resolution requires activation_observe.")
         return self._resolve_stale_request(request_id, current_request)
 
     def resolve_stale_primary_emptiness_verify(self, request_id: str, current_request: ProjectIORequest) -> bool:
@@ -1806,42 +1717,6 @@ class ProjectIOExecutor:
         finally:
             os.close(events_fd)
 
-    def reset_ambiguous_maintenance_event_for_retry(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        """Make an exact idempotent event publication replayable after exit."""
-        return self._reset_ambiguous_request_for_retry(
-            request_id,
-            current_request,
-            operation_kind="maintenance_flush_event",
-        )
-
-    def reset_ambiguous_maintenance_descriptor_for_retry(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        """Make one exact descriptor-advance request replayable after worker absence."""
-        return self._reset_ambiguous_request_for_retry(
-            request_id,
-            current_request,
-            operation_kind="maintenance_descriptor_advance",
-        )
-
-    def resolve_stale_maintenance_event(self, request_id: str, current_request: ProjectIORequest) -> bool:
-        """Archive an obsolete event request only after proving worker absence."""
-        if current_request.operation_kind != "maintenance_flush_event":
-            raise ValueError("stale event resolution requires maintenance_flush_event.")
-        return self._resolve_stale_request(request_id, current_request)
-
-    def resolve_stale_maintenance_descriptor(self, request_id: str, current_request: ProjectIORequest) -> bool:
-        """Archive obsolete descriptor maintenance only after proving worker absence."""
-        if current_request.operation_kind != "maintenance_descriptor_advance":
-            raise ValueError("stale descriptor resolution requires maintenance_descriptor_advance.")
-        return self._resolve_stale_request(request_id, current_request)
-
     def resolve_stale_scheduler_work(self, request: ProjectIORequest) -> bool:
         """Archive obsolete scheduling work only after proving worker absence."""
         if request.operation_kind not in SCHEDULER_WORK_OPERATIONS:
@@ -1878,97 +1753,11 @@ class ProjectIOExecutor:
             operation_kind="registration_renew",
         )
 
-    def resolve_stale_registration_renew(self, request_id: str, current_request: ProjectIORequest) -> bool:
-        """Archive an obsolete registration renewal only after proving worker absence."""
-        if current_request.operation_kind != "registration_renew":
-            raise ValueError("stale resolution requires registration_renew.")
-        return self._resolve_stale_request(request_id, current_request)
-
-    def reset_ambiguous_activation_consumer_register_for_retry(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        """Replay the exact idempotent consumer registration after worker absence."""
-        return self._reset_ambiguous_request_for_retry(
-            request_id,
-            current_request,
-            operation_kind="activation_consumer_register",
-        )
-
-    def resolve_stale_activation_consumer_register(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        if current_request.operation_kind != "activation_consumer_register":
-            raise ValueError("stale resolution requires activation_consumer_register.")
-        return self._resolve_stale_request(request_id, current_request)
-
-    def reset_ambiguous_activation_consumer_ack_for_retry(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        """Replay the exact idempotent acknowledgement after worker absence."""
-        return self._reset_ambiguous_request_for_retry(
-            request_id,
-            current_request,
-            operation_kind="activation_consumer_ack",
-        )
-
-    def resolve_stale_activation_consumer_ack(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        if current_request.operation_kind != "activation_consumer_ack":
-            raise ValueError("stale resolution requires activation_consumer_ack.")
-        return self._resolve_stale_request(request_id, current_request)
-
-    def reset_ambiguous_activation_consumer_retire_for_retry(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        return self._reset_ambiguous_request_for_retry(
-            request_id,
-            current_request,
-            operation_kind="activation_consumer_retire",
-        )
-
-    def resolve_stale_activation_consumer_retire(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        if current_request.operation_kind != "activation_consumer_retire":
-            raise ValueError("stale resolution requires activation_consumer_retire.")
-        return self._resolve_stale_request(request_id, current_request)
-
-    def resolve_stale_authority_service(self, request_id: str, current_request: ProjectIORequest) -> bool:
-        """Archive an obsolete read-only authority observation after worker absence."""
-        if current_request.operation_kind != "authority_service":
-            raise ValueError("stale resolution requires authority_service.")
-        return self._resolve_stale_request(request_id, current_request)
-
     def resolve_stale_authority_renewal(self, request_id: str, current_request: ProjectIORequest) -> bool:
         """Archive an obsolete lease check after proving worker absence."""
         if current_request.operation_kind != "authority_renewal" or current_request.request_id != request_id:
             raise ValueError("stale resolution requires authority_renewal.")
         return self._resolve_stale_request(request_id, current_request)
-
-    def reset_ambiguous_authority_orphan_recovery_for_retry(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        """Replay an exact orphan recovery after worker absence."""
-        return self._reset_ambiguous_request_for_retry(
-            request_id,
-            current_request,
-            operation_kind="authority_orphan_recovery",
-        )
 
     def resolve_stale_authority_orphan_recovery(
         self,
@@ -2201,7 +1990,9 @@ class ProjectIOExecutor:
             self._reconciliation_unknown = True
             return self._unknown_status()
 
-    def admission_snapshot(self, *, replay_archives: bool) -> tuple[dict[str, Any], tuple[ProjectIORequest, ...]]:
+    def admission_snapshot(
+        self, *, replay_archives: bool, pending_since: dict[str, float] | None = None
+    ) -> tuple[dict[str, Any], tuple[ProjectIORequest, ...]]:
         """Reconcile and read exact admission evidence under one nonblocking lock."""
         try:
             with exclusive(self.paths["project_io_lock"], blocking=False) as acquired:
@@ -2214,7 +2005,9 @@ class ProjectIOExecutor:
                 requests, processes, results = self._reconcile_locked(replay_archives=replay_archives, epoch=epoch)
                 # All record publishers share this lock. Process lifetime is
                 # independent, so status still checks each live process identity.
-                status = self._status_from_records(epoch, requests, processes, results, require_reconciled=True)
+                status = self._status_from_records(
+                    epoch, requests, processes, results, require_reconciled=True, pending_since=pending_since
+                )
                 current_epoch = self._load_epoch()
                 if not current_epoch.active or current_epoch.executor_epoch != epoch.executor_epoch:
                     return self._unknown_status(), ()
@@ -2682,8 +2475,22 @@ class ProjectIOExecutor:
             if result is not None:
                 if result.request != current_request or result.status != "outcome_unknown":
                     return False
+                self._notify_tracker_invalidated("ambiguous_result_reset")
                 _durable_unlink(self._record_path("results", request_id))
             return True
+
+    def reset_ambiguous_service_for_retry(
+        self, request_id: str, current_request: ProjectIORequest, *, expected_kind: str
+    ) -> bool:
+        """Replay only the kind selected by the driver, after exact worker absence."""
+        if (
+            expected_kind not in _SERVICE_RESET_OPERATIONS
+            or not isinstance(current_request, ProjectIORequest)
+            or current_request.operation_kind != expected_kind
+            or current_request.request_id != request_id
+        ):
+            raise ValueError(f"retry requires the exact {expected_kind} service request.")
+        return self._reset_ambiguous_request_for_retry(request_id, current_request, operation_kind=expected_kind)
 
     def reset_ambiguous_replayable_request_for_retry(
         self,
@@ -2724,18 +2531,6 @@ class ProjectIOExecutor:
         # The shared launch identity and active reservation remain intact.
         # A later authorization replays that identity after fresh validation.
         return self._resolve_stale_request(request_id, current_request)
-
-    def reset_ambiguous_scheduler_launch_authorize_for_retry(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        """Make one exact fenced launch authorization replayable."""
-        return self._reset_ambiguous_request_for_retry(
-            request_id,
-            current_request,
-            operation_kind="scheduler_launch_authorize",
-        )
 
     def reset_ambiguous_scheduler_reservation_reconcile_for_retry(
         self,
@@ -2795,6 +2590,7 @@ class ProjectIOExecutor:
             if result is not None:
                 if result.request != current_request or result.status != "outcome_unknown":
                     return False
+                self._notify_tracker_invalidated("ambiguous_result_reset")
                 _durable_unlink(self._record_path("results", request_id))
             return True
 
@@ -3237,6 +3033,7 @@ class ProjectIOExecutor:
         results: dict[str, ProjectIOResult],
         *,
         require_reconciled: bool = False,
+        pending_since: dict[str, float] | None = None,
     ) -> ExecutorStatus:
         now = time.time()
         request_facts: list[RequestStatusFacts] = []
@@ -3250,6 +3047,11 @@ class ProjectIOExecutor:
                 and epoch.active
                 and request.executor_epoch == epoch.executor_epoch
             )
+            observed_at = self._idle_guard_observed_at(request, now, has_live_process=has_live_process)
+            if pending_since is not None and request_id not in results:
+                pending_since[request_id] = (
+                    observed_at if observed_at is not None else _timestamp_seconds(request.prepared_at)
+                )
             request_facts.append(
                 RequestStatusFacts(
                     request_id=request_id,
@@ -3260,11 +3062,7 @@ class ProjectIOExecutor:
                     has_result=request_id in results,
                     process_identity_state=identity_state,
                     process_state=process.state if process is not None else None,
-                    idle_guard_observed_at=self._idle_guard_observed_at(
-                        request,
-                        now,
-                        has_live_process=has_live_process,
-                    ),
+                    idle_guard_observed_at=observed_at,
                 )
             )
         return project_executor_status(

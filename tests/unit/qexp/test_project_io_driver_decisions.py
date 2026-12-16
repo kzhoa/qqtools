@@ -1,9 +1,9 @@
-"""Unit tests for pure ProjectIO driver request-progress decisions."""
+"""Project I/O driver decisions, effects and health diagnostics."""
 
 from __future__ import annotations
 
 import ast
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,11 +15,7 @@ from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.project_io import executor as project_io_executor_module
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
-from qqtools.plugins.qexp.agent.project_io.drivers.request_decisions import (
-    RequestProgress,
-    RequestProgressFacts,
-    decide_request_progress,
-)
+from qqtools.plugins.qexp.agent.project_io.drivers.request_decisions import RequestWait
 from qqtools.plugins.qexp.agent.project_io.protocol import ProjectIORequest, ProjectIOResult
 from qqtools.plugins.qexp.agent.setup import initialize_machine
 from qqtools.plugins.qexp.runtime.paths import local_paths
@@ -53,163 +49,10 @@ def test_request_decisions_module_has_zero_side_effect_imports() -> None:
     assert set(imported) <= {"__future__", "dataclasses", "enum"}
 
 
-def test_request_progress_facts_is_frozen() -> None:
-    facts = RequestProgressFacts(has_unresolved_request=False)
-    with pytest.raises(FrozenInstanceError):
-        facts.has_unresolved_request = True  # type: ignore[misc]
-
-
-def test_candidate_request_offer_and_defer_branches() -> None:
-    assert decide_request_progress(RequestProgressFacts(has_unresolved_request=False)) == RequestProgress.OFFER_NEW
-    assert (
-        decide_request_progress(RequestProgressFacts(has_unresolved_request=False, binding_is_current=False))
-        == RequestProgress.DEFER
-    )
-    assert (
-        decide_request_progress(RequestProgressFacts(has_unresolved_request=False, already_processed=True))
-        == RequestProgress.DEFER
-    )
-    assert (
-        decide_request_progress(RequestProgressFacts(has_unresolved_request=False, can_start=False))
-        == RequestProgress.DEFER
-    )
-    assert (
-        decide_request_progress(RequestProgressFacts(has_unresolved_request=False, retry_is_due=False))
-        == RequestProgress.DEFER
-    )
-    assert (
-        decide_request_progress(RequestProgressFacts(has_unresolved_request=False, ledger_is_due=False))
-        == RequestProgress.DEFER
-    )
-
-
-def test_unresolved_stale_and_retryable_defer_branches() -> None:
-    assert (
-        decide_request_progress(RequestProgressFacts(has_unresolved_request=True, binding_is_current=False))
-        == RequestProgress.RESOLVE_STALE
-    )
-    assert (
-        decide_request_progress(RequestProgressFacts(has_unresolved_request=True, request_matches=False))
-        == RequestProgress.RESOLVE_STALE
-    )
-    assert (
-        decide_request_progress(
-            RequestProgressFacts(
-                has_unresolved_request=True,
-                binding_is_current=False,
-                defer_retryable_stale=True,
-            )
-        )
-        == RequestProgress.DEFER
-    )
-    assert (
-        decide_request_progress(
-            RequestProgressFacts(
-                has_unresolved_request=True,
-                request_matches=False,
-                defer_retryable_stale=True,
-            )
-        )
-        == RequestProgress.DEFER
-    )
-
-
-def test_unresolved_running_and_start_existing_branches() -> None:
-    assert (
-        decide_request_progress(RequestProgressFacts(has_unresolved_request=True, process_running=True))
-        == RequestProgress.DEFER
-    )
-    assert (
-        decide_request_progress(
-            RequestProgressFacts(
-                has_unresolved_request=True,
-                process_running=False,
-                has_result=False,
-                can_start=True,
-                retry_is_due=True,
-            )
-        )
-        == RequestProgress.START_EXISTING
-    )
-    assert (
-        decide_request_progress(
-            RequestProgressFacts(
-                has_unresolved_request=True,
-                has_result=False,
-                can_start=True,
-                retry_is_due=False,
-            )
-        )
-        == RequestProgress.DEFER
-    )
-    assert (
-        decide_request_progress(
-            RequestProgressFacts(
-                has_unresolved_request=True,
-                has_result=False,
-                can_start=False,
-                retry_is_due=True,
-            )
-        )
-        == RequestProgress.DEFER
-    )
-
-
-def test_unresolved_result_and_ambiguous_branches() -> None:
-    assert (
-        decide_request_progress(
-            RequestProgressFacts(
-                has_unresolved_request=True,
-                has_result=True,
-                result_status="outcome_unknown",
-                ambiguous_resolves_as_stale=True,
-            )
-        )
-        == RequestProgress.RESOLVE_STALE
-    )
-    assert (
-        decide_request_progress(
-            RequestProgressFacts(
-                has_unresolved_request=True,
-                has_result=True,
-                result_status="outcome_unknown",
-                ambiguous_resets_for_retry=True,
-            )
-        )
-        == RequestProgress.RETRY_EXACT
-    )
-    assert (
-        decide_request_progress(
-            RequestProgressFacts(
-                has_unresolved_request=True,
-                has_result=True,
-                result_status="outcome_unknown",
-                ambiguous_consumes=True,
-            )
-        )
-        == RequestProgress.CONSUME_CURRENT
-    )
-    assert (
-        decide_request_progress(
-            RequestProgressFacts(
-                has_unresolved_request=True,
-                has_result=True,
-                result_status="outcome_unknown",
-            )
-        )
-        == RequestProgress.RETAIN_AMBIGUOUS
-    )
-    for status in ("completed", "failed", "fenced", "retryable_error"):
-        assert (
-            decide_request_progress(
-                RequestProgressFacts(
-                    has_unresolved_request=True,
-                    has_result=True,
-                    result_status=status,
-                )
-            )
-            == RequestProgress.CONSUME_CURRENT
-        )
+def test_request_wait_outcomes_are_distinct_and_fixed():
+    assert len(RequestWait) == 3
+    with pytest.raises(AttributeError):
+        RequestWait.PROCESS_PRESENT.value = "absent"
 
 
 # ---------------------------------------------------------------------------
@@ -270,7 +113,7 @@ class _SnapshotStubExecutor:
         return tuple(sorted(self.requests.values(), key=lambda item: item.request_id))
 
     def admission_snapshot(
-        self, *, replay_archives: bool = True
+        self, *, replay_archives: bool = True, pending_since=None
     ) -> tuple[dict[str, Any], tuple[ProjectIORequest, ...]]:
         _ = replay_archives
         return self.status_view(), self.unresolved_requests()
@@ -479,7 +322,7 @@ class _SnapshotStubExecutor:
         self.results.pop(request_id, None)
         return self.requests.pop(request_id, None) is not None
 
-    def resolve_stale_maintenance_event(
+    def resolve_stale_request(
         self,
         request_id: str,
         current_request: ProjectIORequest | None = None,
@@ -1048,3 +891,55 @@ def test_validation_uses_both_free_slots_when_supported_hang_limit_is_reached(tm
         first.project_id,
         second.project_id,
     }
+
+
+def test_snapshot_reset_copies_retry_time_and_preserves_failure_count(snapshot_decision_controller, monkeypatch):
+    controller, binding, revision, inputs = snapshot_decision_controller
+    executor = controller.executor
+    driver = controller._heartbeat_driver
+    now = 100.0
+    monkeypatch.setattr(controller, "_monotonic", lambda: now)
+    monkeypatch.setattr(driver.snapshots.health, "_utc_clock", lambda: "2026-12-01T00:00:00Z")
+    result = _pending_snapshot_result(controller, binding, revision, inputs, "published", monkeypatch)
+    request = result.request
+    identity = controller._services.request_identity(request)
+    key = driver.snapshot_service_key(identity)
+    executor.results[request.request_id] = replace(
+        result, status="outcome_unknown", reason_code="project_io_outcome_unknown", evidence={}
+    )
+    controller.advance_machine_snapshot_publications([binding], revision, **inputs)
+    progress = driver.snapshots.health._progress[identity, inputs["instance_id"]]
+    assert progress.retry_deadline == controller._service_ledger.backoffs[key].retry_at == 110.0
+    assert controller.machine_snapshot_health_view()["items"][0]["retry_at"] == "2026-12-01T00:00:10Z"
+    executor.results.clear()
+    monkeypatch.setattr(executor, "start", lambda rid: object())
+    now = 110.0
+    controller.advance_machine_snapshot_publications([binding], revision, **inputs)
+    item = controller.machine_snapshot_health_view()["items"][0]
+    assert key not in controller._service_ledger.backoffs
+    assert item["stage"] == "started" and item["retry_at"] is None
+    assert item["consecutive_failures"] == 2
+    executor.results[request.request_id] = result
+    controller.advance_machine_snapshot_publications([binding], revision, **inputs)
+    assert controller.machine_snapshot_health_view()["items"][0]["consecutive_failures"] == 0
+    driver.snapshots.health.prune({replace(identity, registry_revision=revision + 1)})
+    assert controller.machine_snapshot_health_view()["items"] == []
+
+
+@pytest.mark.parametrize("case", ["valid", "mismatch", "invalidated"])
+def test_resolution_updates_only_exact_active_membership(snapshot_decision_controller, case):
+    controller, binding, revision, _ = snapshot_decision_controller
+    tracker = controller.turn_tracker
+    request = controller.executor.prepare_validate_binding(binding, revision)
+    with controller.admission_turn():
+        tracker.poll()
+        tracker.started_requests.add(request.request_id)
+        snapshot = tracker._snapshot
+        assert snapshot.status["free_slot_count"] == 3
+        if case == "invalidated":
+            tracker.invalidate()
+        observed = replace(request, registry_revision=revision + 1) if case == "mismatch" else request
+        tracker.on_resolved(request.request_id, observed)
+        assert (request.request_id in tracker.started_requests) == (case == "mismatch")
+        assert (request.request_id in snapshot.unresolved_by_id) == (case != "valid")
+        assert snapshot.status["free_slot_count"] == (4 if case == "valid" else 3)

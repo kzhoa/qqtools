@@ -792,6 +792,7 @@ def test_scheduler_dispatch_driver_ranked_observe_claim_commit_mixed_and_replay(
     from types import SimpleNamespace
 
     from qqtools.plugins.qexp.agent.bindings import ProjectBinding
+    from qqtools.plugins.qexp.agent.project_io.drivers.common import DriverServices
     from qqtools.plugins.qexp.agent.project_io.drivers.scheduler_dispatch import SchedulerDispatchDriver
     from qqtools.plugins.qexp.agent.project_io.handlers.scheduler_ops import _scheduler_claim_op
     from qqtools.plugins.qexp.agent.project_io.protocol import ValidationIdentity
@@ -852,7 +853,10 @@ def test_scheduler_dispatch_driver_ranked_observe_claim_commit_mixed_and_replay(
         commit_calls.append({"project_id": binding.project_id, **kwargs})
         return SimpleNamespace(request_id=f"com-{len(commit_calls)}")
 
-    services = SimpleNamespace(
+    class RankedServices(SimpleNamespace):
+        observe_request = DriverServices.observe_request
+
+    services = RankedServices(
         poll_admission=lambda: ({"envelope": "healthy", "executor_epoch": "1" * 32}, tuple(unresolved_requests)),
         observed_executor_epoch="1" * 32,
         binding_identity=lambda b, _rev, _ep: id_map[b.project_id],
@@ -1009,6 +1013,8 @@ def test_scheduler_dispatch_driver_ranked_observe_claim_commit_mixed_and_replay(
         available_gpu_ids=[0, 1],
         available_cpu_slots=4,
     )
+
+    assert unresolved_claim_req.request_id in services.started_requests
 
     # 4. Cross-model replay: ranked scheduler_claim against legacy cursor_v1 Project fails closed cleanly
     legacy_spec = TaskSpec(command=["echo", "legacy"], working_directory=str(tmp_path), requested_gpus=1)

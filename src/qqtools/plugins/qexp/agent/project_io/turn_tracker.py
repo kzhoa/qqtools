@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable, Collection
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -10,14 +9,28 @@ from typing import Any, Iterator
 
 from .admission import ProjectIOAdmission
 from .arbiter import BindingOwner
+from .execution.status import timestamp_seconds
 from .executor import ProjectIOExecutor
 from .protocol import PROJECT_IO_CAPACITY, ProjectIORequest
 
 
-@dataclass(frozen=True, slots=True)
-class HealthyTurnClose:
-    executor_epoch: str
-    has_unresolved: bool
+def _owners(requests: tuple[ProjectIORequest, ...]) -> set[BindingOwner]:
+    return {(r.runtime_id, r.project_id, r.registration_generation) for r in requests}
+
+
+def _free_slots(status: dict[str, Any], count: int) -> int:
+    if (
+        status["envelope"] == "unknown"
+        or not isinstance(status.get("executor_epoch"), str)
+        or not status["executor_epoch"]
+        or status["overdue_worker_count"] > status["supported_hang_limit"]
+    ):
+        return 0
+    remaining = max(0, status["capacity"] - count)
+    available = status.get("free_slot_count", remaining)
+    if type(available) is not int:
+        raise ValueError("free_slot_count must be an integer.")
+    return min(remaining, available)
 
 
 @dataclass(slots=True)
@@ -26,10 +39,7 @@ class TurnSnapshot:
 
     status: dict[str, Any]
     unresolved_by_id: dict[str, ProjectIORequest]
-    unresolved_by_kind: dict[str, list[ProjectIORequest]]
-    blocked: set[BindingOwner]
-    free_slots: int
-    epoch: str | None
+    pending_since: dict[str, float]
     invalidated: bool = False
 
 
@@ -39,8 +49,7 @@ class WriteThroughTurnTracker:
     1. Turn entry: first healthy producer poll performs one full
        ``executor.admission_snapshot(replay_archives=True)`` disk scan.
     2. Parent mutations: ``prepare_*`` / ``start`` / ``consume`` / ``resolve_stale_*``
-       write through to ``unresolved_by_id``, ``unresolved_by_kind``, ``blocked``,
-       and ``free_slots`` in memory without re-scanning ``requests/`` and ``processes/``.
+       write through membership, timing and conservative free capacity.
     3. External changes: any observation of ``envelope == "unknown"``, an
        ``executor_epoch`` change, or an unexpected worker socket EOF/exit/hang
        immediately invalidates the cached snapshot and triggers a fresh scan.
@@ -50,25 +59,20 @@ class WriteThroughTurnTracker:
 
     def __init__(
         self,
-        runtime: Any,
         executor: ProjectIOExecutor,
         *,
-        monotonic: Callable[[], float] = time.monotonic,
-        admission: ProjectIOAdmission | None = None,
-        on_first_healthy_poll: Callable[[dict[str, Any], tuple[ProjectIORequest, ...], set[BindingOwner], int], None]
-        | None = None,
-        on_active_poll: Callable[[str, set[BindingOwner]], None] | None = None,
-        on_turn_exit: Callable[[dict[str, Any] | None], None] | None = None,
+        admission: ProjectIOAdmission,
+        on_first_healthy_poll: Callable[[dict[str, Any], tuple[ProjectIORequest, ...], set[BindingOwner]], None],
+        on_active_poll: Callable[[str, set[BindingOwner]], None],
+        on_turn_exit: Callable[[dict[str, Any] | None], None],
     ) -> None:
-        self.runtime = runtime
         self.executor = executor
-        self.admission = admission or ProjectIOAdmission(monotonic=monotonic)
+        self.admission = admission
         self._on_first_healthy_poll = on_first_healthy_poll
         self._on_active_poll = on_active_poll
         self._on_turn_exit = on_turn_exit
 
         self._admission_scope_active = False
-        self._healthy_close: HealthyTurnClose | None = None
         self._initial_request_ids: set[str] = set()
         self._needs_successor_turn = False
         self._observed_executor_epoch: str | None = None
@@ -97,14 +101,6 @@ class WriteThroughTurnTracker:
         self._observed_executor_epoch = value
 
     @property
-    def final_healthy_executor_epoch(self) -> str | None:
-        return self._healthy_close.executor_epoch if self._healthy_close else None
-
-    @property
-    def healthy_close(self) -> HealthyTurnClose | None:
-        return self._healthy_close
-
-    @property
     def needs_successor_turn(self) -> bool:
         return self._needs_successor_turn
 
@@ -116,18 +112,6 @@ class WriteThroughTurnTracker:
     def has_pending_admission(self) -> bool:
         return self.admission.pending_count > 0 or self.admission.has_deferred_work or self._needs_successor_turn
 
-    def set_callbacks(
-        self,
-        *,
-        on_first_healthy_poll: Callable[[dict[str, Any], tuple[ProjectIORequest, ...], set[BindingOwner], int], None]
-        | None = None,
-        on_active_poll: Callable[[str, set[BindingOwner]], None] | None = None,
-        on_turn_exit: Callable[[dict[str, Any] | None], None] | None = None,
-    ) -> None:
-        self._on_first_healthy_poll = on_first_healthy_poll
-        self._on_active_poll = on_active_poll
-        self._on_turn_exit = on_turn_exit
-
     @contextmanager
     def admission_turn(self) -> Iterator[None]:
         """Open one turn scope, closing with a final boundary scan before grants."""
@@ -136,10 +120,8 @@ class WriteThroughTurnTracker:
             return
 
         self._admission_scope_active = True
-        self._healthy_close = None
         self._needs_successor_turn = False
         self._snapshot = None
-        healthy_close = None
         snapshot_admission_status: dict[str, Any] | None = None
         try:
             try:
@@ -150,20 +132,18 @@ class WriteThroughTurnTracker:
                     if epoch is not None:
                         current_request_ids = {request.request_id for request in unresolved}
                         self._needs_successor_turn = bool(self._initial_request_ids - current_request_ids)
-                    if isinstance(epoch, str) and epoch and status["envelope"] == "healthy":
-                        healthy_close = HealthyTurnClose(epoch, bool(unresolved))
+                    blocked = _owners(unresolved)
+                    free_slots = _free_slots(status, len(unresolved))
             except BaseException:
                 if self.admission.active:
-                    self.admission.finish(failed=True)
+                    self.admission.finish(blocked=(), free_slots=0, failed=True)
                 raise
             else:
                 if self.admission.active:
-                    self.admission.finish()
+                    self.admission.finish(blocked=blocked, free_slots=free_slots)
                     snapshot_admission_status = status
-                    self._healthy_close = healthy_close
         finally:
-            if self._on_turn_exit is not None:
-                self._on_turn_exit(snapshot_admission_status)
+            self._on_turn_exit(snapshot_admission_status)
             self._admission_scope_active = False
             self._snapshot = None
             self._initial_request_ids.clear()
@@ -176,59 +156,39 @@ class WriteThroughTurnTracker:
             and self._snapshot is not None
             and not self._snapshot.invalidated
             and self._snapshot.status.get("envelope") != "unknown"
-            and isinstance(self._snapshot.epoch, str)
         ):
             has_external_change = getattr(self.executor, "has_external_turn_change", None)
             if not callable(has_external_change) or not has_external_change(
-                self._snapshot.epoch,
-                tracked_requests=self._snapshot.unresolved_by_id,
+                self._snapshot.status["executor_epoch"],
+                pending_since=self._snapshot.pending_since,
                 snapshot_overdue_count=self._snapshot.status.get("overdue_worker_count", 0),
             ):
                 return dict(self._snapshot.status), self.unresolved_requests()
             self._snapshot.invalidated = True
 
-        status, unresolved = self.executor.admission_snapshot(replay_archives=force_poll or not self.admission.active)
-        blocked = {(request.runtime_id, request.project_id, request.registration_generation) for request in unresolved}
-        free_slots = max(0, status["capacity"] - len(unresolved))
-        if isinstance(status.get("free_slot_count"), int):
-            free_slots = min(free_slots, status["free_slot_count"])
-        if status["envelope"] == "unknown" or status["overdue_worker_count"] > status["supported_hang_limit"]:
-            free_slots = 0
-
+        pending_since: dict[str, float] = {}
+        status, unresolved = self.executor.admission_snapshot(
+            replay_archives=force_poll or not self.admission.active, pending_since=pending_since
+        )
         epoch = status.get("executor_epoch")
-        if status.get("envelope") == "unknown" or not isinstance(epoch, str):
+        if status["envelope"] == "unknown" or not isinstance(epoch, str) or not epoch:
             self._snapshot = None
-            if self.admission.active:
-                self.admission.refresh_capacity(blocked=blocked, free_slots=0)
             return status, unresolved
 
+        blocked = _owners(unresolved)
         unresolved_by_id = {request.request_id: request for request in unresolved}
-        unresolved_by_kind: dict[str, list[ProjectIORequest]] = {}
-        for request in unresolved:
-            unresolved_by_kind.setdefault(request.operation_kind, []).append(request)
-
         cached_status = dict(status)
-        cached_status["free_slot_count"] = free_slots
+        cached_status["free_slot_count"] = _free_slots(status, len(unresolved))
         self._snapshot = TurnSnapshot(
-            status=cached_status,
-            unresolved_by_id=unresolved_by_id,
-            unresolved_by_kind=unresolved_by_kind,
-            blocked=set(blocked),
-            free_slots=free_slots,
-            epoch=epoch,
-            invalidated=False,
+            status=cached_status, unresolved_by_id=unresolved_by_id, pending_since=pending_since
         )
         self._observed_executor_epoch = epoch
 
         if self.admission.active:
-            if self._on_active_poll is not None:
-                self._on_active_poll(epoch, blocked)
-            self.admission.refresh_capacity(blocked=blocked, free_slots=free_slots)
-            return status, unresolved
-
-        self._initial_request_ids = set(unresolved_by_id)
-        if self._on_first_healthy_poll is not None:
-            self._on_first_healthy_poll(status, unresolved, blocked, free_slots)
+            self._on_active_poll(epoch, blocked)
+        else:
+            self._initial_request_ids = set(unresolved_by_id)
+            self._on_first_healthy_poll(status, unresolved, blocked)
         return status, unresolved
 
     def unresolved_requests(self) -> tuple[ProjectIORequest, ...]:
@@ -237,14 +197,6 @@ class WriteThroughTurnTracker:
             _, unresolved = self.poll()
             return unresolved
         return tuple(sorted(self._snapshot.unresolved_by_id.values(), key=lambda request: request.request_id))
-
-    def unresolved_for_kind(self, operation_kind: str) -> tuple[ProjectIORequest, ...]:
-        """Return indexed unresolved requests for ``operation_kind``."""
-        if self._snapshot is None or self._snapshot.invalidated:
-            self.poll()
-        if self._snapshot is None:
-            return ()
-        return tuple(self._snapshot.unresolved_by_kind.get(operation_kind, ()))
 
     def invalidate(self, _reason: str = "external_change") -> None:
         """Immediately mark cached occupancy invalid so the next poll re-scans disk."""
@@ -256,19 +208,15 @@ class WriteThroughTurnTracker:
         snapshot = self._snapshot
         if snapshot is None or snapshot.invalidated:
             return
-        if request.executor_epoch != snapshot.epoch:
+        if request.executor_epoch != snapshot.status["executor_epoch"]:
             snapshot.invalidated = True
             return
         if request.request_id in snapshot.unresolved_by_id:
             return
         snapshot.unresolved_by_id[request.request_id] = request
-        snapshot.unresolved_by_kind.setdefault(request.operation_kind, []).append(request)
-        snapshot.blocked.add((request.runtime_id, request.project_id, request.registration_generation))
-        if snapshot.free_slots > 0:
-            snapshot.free_slots -= 1
-        snapshot.status["free_slot_count"] = snapshot.free_slots
-        if self.admission.active and not self.admission.draining:
-            self.admission.refresh_capacity(blocked=snapshot.blocked, free_slots=snapshot.free_slots)
+        snapshot.pending_since[request.request_id] = timestamp_seconds(request.prepared_at)
+        if snapshot.status["free_slot_count"] > 0:
+            snapshot.status["free_slot_count"] -= 1
 
     def on_started(
         self,
@@ -280,7 +228,7 @@ class WriteThroughTurnTracker:
         snapshot = self._snapshot
         if snapshot is None or snapshot.invalidated:
             return
-        if request.executor_epoch != snapshot.epoch:
+        if request.executor_epoch != snapshot.status["executor_epoch"]:
             snapshot.invalidated = True
             return
         if active_request_ids is not None:
@@ -304,22 +252,11 @@ class WriteThroughTurnTracker:
         removed = snapshot.unresolved_by_id.pop(request_id, None)
         if removed is None:
             return
-        kind_list = snapshot.unresolved_by_kind.get(removed.operation_kind)
-        if kind_list is not None:
-            snapshot.unresolved_by_kind[removed.operation_kind] = [
-                item for item in kind_list if item.request_id != request_id
-            ]
-            if not snapshot.unresolved_by_kind[removed.operation_kind]:
-                snapshot.unresolved_by_kind.pop(removed.operation_kind, None)
-        snapshot.blocked = {
-            (item.runtime_id, item.project_id, item.registration_generation)
-            for item in snapshot.unresolved_by_id.values()
-        }
+        snapshot.pending_since.pop(request_id, None)
         if snapshot.status.get("envelope") != "unknown" and snapshot.status.get(
             "overdue_worker_count", 0
         ) <= snapshot.status.get("supported_hang_limit", 0):
             capacity = snapshot.status.get("capacity", PROJECT_IO_CAPACITY)
-            snapshot.free_slots = min(capacity - len(snapshot.unresolved_by_id), snapshot.free_slots + 1)
-            snapshot.status["free_slot_count"] = snapshot.free_slots
-        if self.admission.active and not self.admission.draining:
-            self.admission.refresh_capacity(blocked=snapshot.blocked, free_slots=snapshot.free_slots)
+            snapshot.status["free_slot_count"] = min(
+                capacity - len(snapshot.unresolved_by_id), snapshot.status["free_slot_count"] + 1
+            )
