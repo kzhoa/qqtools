@@ -438,18 +438,7 @@ class MachineRuntime:
     def instance_id(self) -> str:
         """Return identity bound to this runtime and the current host."""
         self.ensure_layout()
-        try:
-            value = read_json(self.paths["identity"]).get("machine_runtime", {})
-            instance_id = value.get("instance_id")
-            effective_id = value.get("runtime_id")
-        except (OSError, TypeError, ValueError):
-            instance_id = None
-            effective_id = None
-        if not isinstance(instance_id, str) or not instance_id:
-            instance_id = uuid.uuid4().hex
-            atomic_replace(self.paths["identity"], {"machine_runtime": {"instance_id": instance_id}})
-            effective_id = None
-        return _effective_runtime_id(instance_id, effective_id)
+        return self.observe_instance_id()
 
     def observe_instance_id(self) -> str:
         """Read the current host-bound runtime identity without creating it."""
@@ -530,7 +519,7 @@ class MachineRuntime:
 
     @contextmanager
     def scheduler_authority(self, *, blocking: bool = False) -> Iterator[bool]:
-        self.ensure_layout()
+        self.ensure_layout(create_identity=False)
         user_id = os.getuid() if hasattr(os, "getuid") else 0
         global_lock = Path(tempfile.gettempdir()) / f"qqtools-qexp-machine-{user_id}" / "agent-authority.lock"
         global_lock.parent.mkdir(parents=True, exist_ok=True)

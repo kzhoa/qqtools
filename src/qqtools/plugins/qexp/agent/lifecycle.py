@@ -23,6 +23,7 @@ import qqtools
 from ..gpu_policy import show_gpu_policy
 from ..notification_cleanup import cleanup_credentials
 from ..runtime.group_namespace import inspect_group_authority
+from ..runtime.locks import exclusive
 from ..runtime.records import utc_now
 from ..runtime.store import atomic_replace, read_json
 from . import idle_exit
@@ -50,9 +51,11 @@ from .helpers import (
     _pid_start_time_ticks,
     _publish_process_status,
     _read_pid,
+    _strict_agent_pid,
     validate_agent_version,
 )
 from .idle_job_observation import DemandObservation
+from .intake_evidence import _strict_pid_start_time_ticks
 from .inventory import BindingIndex, load_inventory, observe_live_bindings, reconcile_live_bindings_locked
 from .machine_naming import NAME_MISMATCH, name_mismatch_details
 from .project_io.executor import ProjectIOExecutor
@@ -521,6 +524,17 @@ class _SchedulerWake:
             pass
 
 
+def _activation_generation(runtime: MachineRuntime) -> str:
+    try:
+        try:
+            runtime.paths["replacement_transaction"].lstat()
+        except FileNotFoundError:
+            return runtime.observe_instance_id()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise MachineAgentStartBlockedError("machine agent activation cannot verify the runtime identity.") from exc
+    raise MachineAgentStartBlockedError("machine agent activation is blocked by a pending machine replacement.")
+
+
 def run_machine_agent_loop(
     runtime: MachineRuntime | str | Path | None = None,
     *,
@@ -544,11 +558,12 @@ def run_machine_agent_loop(
     startup_agent_version = validate_agent_version(qqtools.__version__)
     machine_runtime = runtime if isinstance(runtime, MachineRuntime) else MachineRuntime(runtime)
     machine_runtime.require_initialized()
-    if machine_runtime.paths["replacement_transaction"].exists():
-        raise MachineAgentStartBlockedError("machine agent activation is blocked by a pending machine replacement.")
+    generation = _activation_generation(machine_runtime)
     machine_runtime.ensure_layout(create_identity=False)
 
     with machine_runtime.agent_lifecycle_guard(blocking=(startup_sequence is None)) as lifecycle_acquired:
+        if _activation_generation(machine_runtime) != generation:
+            raise MachineAgentStartBlockedError("machine runtime identity changed during activation.")
         with machine_runtime.config_guard():
             with machine_runtime.inventory_guard():
                 with machine_runtime.registry_guard():
@@ -717,6 +732,8 @@ def run_machine_agent_loop(
     ):
         if not acquired:
             raise RuntimeError("machine scheduler authority is already held.")
+        if _activation_generation(machine_runtime) != generation:
+            raise MachineAgentStartBlockedError("machine runtime identity changed during activation.")
         from ..notifications import notification_runtime
 
         service_context.enter_context(notification_runtime(machine_runtime.root))
@@ -760,7 +777,7 @@ def run_machine_agent_loop(
                 raise RuntimeError("agent diagnostic publication was rejected")
 
         try:
-            project_io_executor = ProjectIOExecutor(machine_runtime)
+            project_io_executor = ProjectIOExecutor(machine_runtime, runtime_id=generation)
             project_io_executor.begin_epoch()
             machine_runtime.project_io_executor = project_io_executor
             scheduler_wakeup = _SchedulerWake()
@@ -782,14 +799,13 @@ def run_machine_agent_loop(
                 effective_log_max_bytes=effective_log_max_bytes,
                 capture_mode=capture_mode,
             )
-            startup_runtime_id = machine_runtime.instance_id
             _publish_process_status(
                 machine_runtime,
                 instance_id=instance_id,
                 pid=os.getpid(),
                 start_ticks=start_ticks,
                 waiting_for_first_registration=True,
-                runtime_id=startup_runtime_id,
+                runtime_id=generation,
                 agent_version=startup_agent_version,
                 configured_agent_mode=agent_config.agent_mode,
                 observed_agent_mode=observed_agent_mode,
@@ -820,14 +836,14 @@ def run_machine_agent_loop(
             # thread starts.  The lifecycle must never expose a production
             # window where the legacy authority supervisor can claim a turn.
             _dispatch._project_io_controller(machine_runtime)
-            idle_job_supervisor = IdleJobSupervisor(machine_runtime, runtime_id=machine_runtime.instance_id)
+            idle_job_supervisor = IdleJobSupervisor(machine_runtime, runtime_id=generation)
             try:
                 recovery_thread = threading.Thread(
                     target=maintain_scheduler_diagnostics,
                     kwargs={
                         "runtime": machine_runtime,
                         "identity": (os.getpid(), instance_id, start_ticks),
-                        "runtime_id": startup_runtime_id,
+                        "runtime_id": generation,
                         "stop_event": diagnostic_recovery_stop,
                     },
                     name="qexp-scheduler-diagnostic-recovery",
@@ -837,7 +853,7 @@ def run_machine_agent_loop(
                 diagnostic_recovery_thread = recovery_thread
             except (OSError, RuntimeError):
                 publish_scheduler_recovery_start_failure(
-                    machine_runtime, runtime_id=startup_runtime_id, instance_id=instance_id
+                    machine_runtime, runtime_id=generation, instance_id=instance_id
                 )
             if log_service is not None:
                 try:
@@ -1071,7 +1087,7 @@ def run_machine_agent_loop(
                         pid=os.getpid(),
                         start_ticks=start_ticks,
                         waiting_for_first_registration=(not has_consumed_binding and not machine_only_ready),
-                        runtime_id=machine_runtime.instance_id,
+                        runtime_id=generation,
                         agent_version=startup_agent_version,
                         configured_agent_mode=agent_config.agent_mode,
                         observed_agent_mode=observed_agent_mode,
@@ -1100,7 +1116,7 @@ def run_machine_agent_loop(
                             pid=os.getpid(),
                             start_ticks=start_ticks,
                             waiting_for_first_registration=not has_consumed_binding,
-                            runtime_id=machine_runtime.instance_id,
+                            runtime_id=generation,
                             agent_version=startup_agent_version,
                             configured_agent_mode=agent_config.agent_mode,
                             observed_agent_mode=observed_agent_mode,
@@ -1300,7 +1316,7 @@ def run_machine_agent_loop(
                             "pid_start_time_ticks": start_ticks,
                             "state": "stopped",
                             "waiting_for_first_registration": False,
-                            "runtime_id": machine_runtime.instance_id,
+                            "runtime_id": generation,
                             "configured_agent_mode": agent_config.agent_mode,
                             "observed_agent_mode": observed_agent_mode,
                             "policy_revision_requested": policy_revision_requested,
@@ -1534,6 +1550,27 @@ def ensure_machine_agent_started(
         return process, {**get_machine_agent_status(machine_runtime, **status_options), "pid": process.pid}
 
 
+def _require_stale_agent_pid(runtime: MachineRuntime) -> None:
+    """Called under scheduler exclusion when no signal target could be verified."""
+    pid = _strict_agent_pid(runtime)
+    if pid is None:
+        return
+    ticks = _strict_pid_start_time_ticks(pid)
+    if ticks is None:
+        return
+    record = read_json(runtime.paths["agent"] / "status.json")
+    status = record.get("machine_agent") if isinstance(record, dict) else None
+    if (
+        isinstance(status, dict)
+        and type(status.get("pid")) is int
+        and status["pid"] == pid
+        and type(status.get("pid_start_time_ticks")) is int
+        and status["pid_start_time_ticks"] != ticks
+    ):
+        return
+    raise MachineAgentStopError(f"recovery_blocked: cannot verify machine agent ownership of live pid {pid}.")
+
+
 def _stop_machine_agent_locked(machine_runtime: MachineRuntime, *, timeout: float) -> bool:
     from ..runtime.resources.idle_job import read_idle_job_ownership
     from .idle_job import DEFAULT_SHUTDOWN_EXTRA_SECONDS, IdleJobSupervisor
@@ -1547,31 +1584,50 @@ def _stop_machine_agent_locked(machine_runtime: MachineRuntime, *, timeout: floa
     except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
         raise MachineAgentStopError("recovery_blocked: Idle Job ownership cannot be verified.") from exc
 
-    def reclaim_idle_job() -> None:
-        try:
-            if read_idle_job_ownership(machine_runtime.root) is not None:
-                if not IdleJobSupervisor(machine_runtime).shutdown(timeout_seconds=timeout):
-                    raise MachineAgentStopError("recovery_blocked: Idle Job cleanup could not be confirmed.")
-        except (OSError, ValueError, TypeError, KeyError) as exc:
-            raise MachineAgentStopError("recovery_blocked: Idle Job ownership cannot be verified.") from exc
-
     identity = _active_machine_identity(machine_runtime)
+
+    def reclaim_stopped_agent() -> None:
+        try:
+            with exclusive(machine_runtime.paths["scheduler_lock"], blocking=False) as stopped:
+                if not stopped:
+                    raise MachineAgentStopError("recovery_blocked: machine scheduler authority is held.")
+                if identity is None:
+                    _require_stale_agent_pid(machine_runtime)
+                if read_idle_job_ownership(machine_runtime.root) is not None:
+                    if not IdleJobSupervisor(machine_runtime).shutdown(timeout_seconds=timeout):
+                        raise MachineAgentStopError("recovery_blocked: Idle Job cleanup could not be confirmed.")
+                if identity is None:
+                    machine_runtime.paths["pid"].unlink(missing_ok=True)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise MachineAgentStopError(
+                "recovery_blocked: machine agent or Idle Job ownership cannot be verified."
+            ) from exc
+
     if identity is None:
-        reclaim_idle_job()
-        machine_runtime.paths["pid"].unlink(missing_ok=True)
+        reclaim_stopped_agent()
         return False
     pid, _instance_id, start_ticks = identity
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
-        reclaim_idle_job()
+        reclaim_stopped_agent()
         return True
     except OSError as exc:
         raise MachineAgentStopError(f"machine agent {pid} could not be signalled: {exc}") from exc
+
+    def still_running() -> bool:
+        ticks = _pid_start_time_ticks(pid)
+        if ticks is None:
+            try:
+                ticks = _strict_pid_start_time_ticks(pid)
+            except (OSError, ValueError) as exc:
+                raise MachineAgentStopError(f"recovery_blocked: cannot confirm exit of machine agent {pid}.") from exc
+        return ticks == start_ticks
+
     deadline = time.monotonic() + timeout
-    while _pid_start_time_ticks(pid) == start_ticks and time.monotonic() < deadline:
+    while still_running() and time.monotonic() < deadline:
         time.sleep(0.05)
-    if _pid_start_time_ticks(pid) == start_ticks:
+    if still_running():
         health = read_control_plane_health(
             machine_runtime.root,
             instance_id=identity[1],
@@ -1585,7 +1641,7 @@ def _stop_machine_agent_locked(machine_runtime: MachineRuntime, *, timeout: floa
             f"heartbeat_state={heartbeat.get('state', 'unknown')!r} "
             f"heartbeat_thread_alive={heartbeat.get('thread_alive')!r}."
         )
-    reclaim_idle_job()
+    reclaim_stopped_agent()
     return True
 
 
@@ -1762,7 +1818,6 @@ def stop_drained_machine_agent(
     from contextlib import closing
 
     from ..runtime.authority_scan import is_path_present, iter_evidence_files
-    from ..runtime.locks import exclusive
     from .drain_inspection import inspect_local_drain
 
     def blocked(reason: str, blockers: list[str] | None = None) -> dict[str, Any]:

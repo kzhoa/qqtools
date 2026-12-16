@@ -7,6 +7,7 @@ import os
 import shutil
 import time
 import uuid
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable
@@ -21,11 +22,12 @@ from ..layout import (
     validate_root_contract,
 )
 from ..runtime.authority_scan import iter_evidence_files
+from ..runtime.locks import exclusive
 from ..runtime.paths import shared_paths
 from ..runtime.process_evidence import inspect_local_group_identity, inspect_wrapper_identity
 from ..runtime.registration_authority import RegistrationIdentity
 from ..runtime.store import AtomicReplaceError, atomic_replace, read_json
-from .bindings import REGISTRY_VERSION, ProjectBinding
+from .bindings import REGISTRY_VERSION, ProjectBinding, read_registry_uncached
 from .config import (
     DEFAULT_AGENT_MODE,
     AgentConfig,
@@ -110,25 +112,6 @@ def _current_runtime_id(runtime: MachineRuntime) -> str | None:
     return effective if isinstance(effective, str) else _effective_runtime_id(record["instance_id"])
 
 
-def _read_pid(runtime: MachineRuntime) -> int | None:
-    try:
-        return int(runtime.paths["pid"].read_text(encoding="utf-8").strip())
-    except (FileNotFoundError, OSError, ValueError):
-        return None
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
-
-
 def _active_identity(runtime: MachineRuntime) -> tuple[int, str, int] | None:
     from .helpers import _active_machine_identity
 
@@ -183,18 +166,32 @@ def _execution_evidence_blockers(paths: dict[str, Path], *, prefix: str = "") ->
     return blockers
 
 
-def _local_obligations(runtime: MachineRuntime, runtime_id: str) -> tuple[list[str], bool]:
+def _local_obligations(
+    runtime: MachineRuntime, runtime_id: str, *, archive: Path | None = None
+) -> tuple[list[str], bool]:
     """Return durable local obligations and whether local execution is excluded."""
     obligations: list[str] = []
     active = _active_identity(runtime)
     if active is not None:
         obligations.append(f"agent:{active[0]}")
-    pid = _read_pid(runtime)
-    if pid is not None and _pid_alive(pid) and active is None:
+    from .helpers import _strict_agent_pid
+    from .intake_evidence import _strict_pid_start_time_ticks
+
+    try:
+        pid = _strict_agent_pid(runtime)
+        live_pid = pid is not None and _strict_pid_start_time_ticks(pid) is not None
+    except (OSError, ValueError):
+        return ["agent_identity_unavailable"], False
+    if live_pid and active is None:
         obligations.append(f"ambiguous_agent_pid:{pid}")
 
     try:
-        _revision, bindings = runtime.load_registry()
+        # A partially cleared runtime can lose its registry before its project
+        # partitions. Inspect remaining execution evidence using the archived roster.
+        if archive is not None and not runtime.paths["registry"].exists():
+            _revision, bindings = read_registry_uncached(archive / "registry.json", runtime.paths["inventory"])
+        else:
+            _revision, bindings = runtime.load_registry_uncached()
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         return [f"registry_unavailable:{exc}"], False
     execution_blockers: list[str] = []
@@ -258,7 +255,7 @@ def _local_obligations(runtime: MachineRuntime, runtime_id: str) -> tuple[list[s
                     obligations.append(marker)
         except OSError:
             obligations.append(f"runtime:{name}:unavailable")
-    local_execution_excluded = not active and not (pid is not None and _pid_alive(pid)) and not execution_blockers
+    local_execution_excluded = not active and not live_pid and not execution_blockers
     return obligations, local_execution_excluded
 
 
@@ -266,14 +263,25 @@ def machine_init_facts(runtime: MachineRuntime | str | Path | None) -> dict[str,
     """Read replacement facts without creating a machine runtime."""
     machine_runtime = _runtime(runtime)
     old_id = _current_runtime_id(machine_runtime)
-    if old_id is None and _read_replacement(machine_runtime) is None:
+    pending = _read_replacement(machine_runtime)
+    if old_id is None and pending is None:
         require_fresh_runtime(machine_runtime.root)
     config: AgentConfig | None = None
     try:
         config = load_agent_config(machine_runtime, require_initialized=False)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         config = None
-    obligations, execution_excluded = _local_obligations(machine_runtime, old_id) if old_id else ([], True)
+    archive = Path(pending["archive_path"]) if pending and pending["phase"] == "archived" else None
+    evidence_id = old_id or (pending.get("old_runtime_id") if pending else None)
+    if pending and (
+        not isinstance(evidence_id, str)
+        or len(evidence_id) != 64
+        or any(char not in "0123456789abcdef" for char in evidence_id)
+    ):
+        raise SetupOperationalError("cannot verify the previous runtime identity during replacement.")
+    obligations, execution_excluded = (
+        _local_obligations(machine_runtime, evidence_id, archive=archive) if evidence_id else ([], True)
+    )
     return {
         "old_runtime_id": old_id,
         "current_name": config.name if config else None,
@@ -448,7 +456,14 @@ def initialize_machine(
 
     if _identity_record(machine_runtime) is None and _read_replacement(machine_runtime) is None:
         require_fresh_runtime(machine_runtime.root)
-    with machine_runtime.agent_lifecycle_guard():
+    with ExitStack() as guards:
+        try:
+            guards.enter_context(machine_runtime.agent_lifecycle_guard())
+            stopped = guards.enter_context(exclusive(machine_runtime.paths["scheduler_lock"], blocking=False))
+        except OSError as exc:
+            raise SetupOperationalError("cannot verify machine scheduler ownership during initialization.") from exc
+        if not stopped:
+            raise SetupOperationalError("cannot initialize machine while machine scheduler authority is held.")
         transaction = _read_replacement(machine_runtime)
         if transaction is None and (machine_runtime.root / "project-recovery").exists():
             with machine_runtime.registry_guard():
@@ -468,7 +483,10 @@ def initialize_machine(
         if old_id is None and transaction is not None:
             old_id = transaction.get("old_runtime_id")
         reported_old_id = transaction.get("old_runtime_id") if transaction is not None else old_id
-        if transaction is not None and transaction.get("phase") in {"staged", "archived"}:
+        # Once archived, the old registry and identity may already be gone.
+        # The inventory was reconciled before staging. Never synthesize a
+        # temporary runtime identity from partially cleared local state.
+        if transaction is not None and transaction["phase"] == "staged":
             with machine_runtime.inventory_guard():
                 with machine_runtime.registry_guard():
                     reconciliation = _reconcile_inventory_for_intent(machine_runtime)
@@ -513,17 +531,17 @@ def initialize_machine(
             }
 
         facts = machine_init_facts(machine_runtime)
+        if not facts["local_execution_excluded"]:
+            raise SetupOperationalError(
+                "cannot reinitialize machine while local agent/process ownership is live or ambiguous: "
+                + ", ".join(facts["obligations"])
+            )
+        detached = transaction["detach_old_runtime"] if transaction else detach_old_runtime
+        if facts["obligations"] and not detached:
+            raise SetupOperationalError(
+                "cannot reinitialize machine with unresolved recovery obligations: " + ", ".join(facts["obligations"])
+            )
         if transaction is None:
-            if not facts["local_execution_excluded"]:
-                raise SetupOperationalError(
-                    "cannot reinitialize machine while local agent/process ownership is live or ambiguous: "
-                    + ", ".join(facts["obligations"])
-                )
-            if facts["obligations"] and not detach_old_runtime:
-                raise SetupOperationalError(
-                    "cannot reinitialize machine with unresolved recovery obligations: "
-                    + ", ".join(facts["obligations"])
-                )
             if not confirmed:
                 facts.update({"requested_name": target_name, "requested_agent_mode": selected_mode})
                 raise MachineResetConfirmationRequired(facts)

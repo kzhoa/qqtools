@@ -372,6 +372,12 @@ transaction has recorded the reset policy, staged configuration/inventory, old/n
 and obligation summary. Existing-generation evidence is moved into an immutable archive and never
 supervised by the new generation. The current-generation pointer is the atomic publication boundary;
 an interrupted transition resumes the recorded target and rejects a different target or policy.
+Replacement and transaction recovery hold the runtime scheduler lock under lifecycle
+exclusion through publication. An activating Agent rechecks its original runtime identity
+and absence of pending replacement under scheduler authority before opening an executor epoch.
+The scheduler lock alone cannot identify a signal target. If stop cannot verify the owner
+or establish its absence, it preserves the PID evidence and reports `recovery_blocked`.
+A restart must resolve that uncertainty before launching a successor.
 
 `qexp project register` resolves confirmed inventory intent and may create or renew only the
 current runtime's shared registration. It never uses the recovery-adoption path for image-clone
@@ -452,6 +458,7 @@ The implementation must preserve these invariants:
 14. Lease expiry after launch authorization never creates an automatic replacement.
 15. `ready_v3`, `indexes/task-dependencies/`, `indexes/task-observation/`, and summaries are rebuildable from durable truth; `scheduling/rank-authority.json` self-heals monotonically from Task truth under exclusive `schema_lock`.
 16. Every consumer of derived data must establish what committed facts the result covers and whether incomplete publication could invalidate its use. Unknown coverage limits the claims the consumer may make.
+17. Missing evidence alone does not prove absence. If permission to execute, replace or reclaim depends on something being absent, the runtime must establish that absence before granting permission.
 
 ### 4.1 Coverage of derived data
 
@@ -2648,6 +2655,15 @@ supervision/recovery. Re-enable starts fresh observation. Registration or runtim
 agent restart fence old results. Binding removal or runtime replacement first durably fences the old
 epoch and retains its process evidence until absence is proven; moving or deleting the directory is
 not a process fence.
+
+A consumed Project I/O receipt prevents redispatch of its request. If cleanup
+was interrupted, an active same-epoch consumer can recover the original result
+after exact identity checks. A missing consumer can leave the slot occupied
+until the epoch is fenced. A different consumer cannot take the receipt.
+Reconciliation verifies receipts against live evidence, establishes archive
+durability and durable removal of process and result records, then removes
+the request last. Eviction requires durable absence of the linked request.
+A failed directory sync must be retried even if the file is already absent.
 
 Activation-consumer retirement is the narrow exception in which a removed
 binding remains an eligible operation owner: its exact version-2 machine-local

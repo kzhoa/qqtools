@@ -1878,7 +1878,11 @@ class ProjectIOExecutor:
             if not epoch.active:
                 self._notify_tracker_invalidated("executor_epoch_changed")
                 raise ProjectIOProtocolError("executor epoch is fenced.")
-            requests, processes, results = self._reconcile_locked(epoch=epoch)
+            consumed_ids: set[str] = set()
+            requests, processes, results = self._reconcile_locked(epoch=epoch, consumed_ids=consumed_ids)
+            if request_id in consumed_ids:
+                self._notify_tracker_invalidated("request_already_consumed")
+                return None
             request = requests.get(request_id)
             if request is None:
                 self._notify_tracker_invalidated("request_missing_on_start")
@@ -2154,7 +2158,7 @@ class ProjectIOExecutor:
         return "absent"
 
     def _reconcile_locked(
-        self, *, replay_archives: bool = True, epoch: ProjectIOEpoch | None = None
+        self, *, replay_archives: bool = True, epoch: ProjectIOEpoch | None = None, consumed_ids: set[str] | None = None
     ) -> tuple[dict[str, ProjectIORequest], dict[str, ProjectIOProcess], dict[str, ProjectIOResult]]:
         # Reap children owned by this controller before consulting /proc. An
         # exited but unreaped child still has the same PID/start identity and
@@ -2243,49 +2247,68 @@ class ProjectIOExecutor:
             del processes[request_id]
             self._children.pop(request_id, None)
         if replay_archives:
-            for request_id, request in tuple(requests.items()):
-                if request_id in processes:
-                    continue
-                try:
-                    archived = self._find_resolution(request_id, request)
-                except ValueError:
-                    # QQTOOLS-COMPAT-0037: Tolerate prior-epoch v1.4.6 resolved archive mismatch.
+            try:
+                for request_id, request in tuple(requests.items()):
+                    if request_id in processes:
+                        continue
+                    try:
+                        archived = self._find_resolution(request_id, request)
+                        receipt = archived
+                    except ValueError:
+                        # QQTOOLS-COMPAT-0037: Tolerate prior-epoch v1.4.6 resolved archive mismatch.
+                        if (
+                            request.executor_epoch != epoch.executor_epoch
+                            and request.operation_kind in _LEGACY_V146_OPERATIONS
+                        ):
+                            archived = ("stale", None)
+                            receipt = None
+                        else:
+                            raise
+                    result = results.get(request_id)
+                    if receipt is not None:
+                        self._validate_receipt_result(receipt, result)
+                    offer_classification: str | None = None
                     if (
-                        request.executor_epoch != epoch.executor_epoch
-                        and request.operation_kind in _LEGACY_V146_OPERATIONS
+                        archived is None
+                        and request.executor_epoch != epoch.executor_epoch
+                        and request.operation_kind == "scheduler_claim"
                     ):
-                        archived = ("stale", None)
-                    else:
-                        raise
-                result = results.get(request_id)
-                offer_classification: str | None = None
-                if (
-                    archived is None
-                    and request.executor_epoch != epoch.executor_epoch
-                    and request.operation_kind == "scheduler_claim"
-                ):
-                    offer_classification = classify_executor_offer(self.runtime.root, _claim_offer_identity(request))
-                decision = decide_archive_reconciliation(
-                    ReconciliationFacts(
-                        executor_epoch=epoch.executor_epoch,
-                        epoch_active=epoch.active,
-                        request_executor_epoch=request.executor_epoch,
-                        operation_kind=request.operation_kind,
-                        has_result=result is not None,
-                        result_status=result.status if result is not None else None,
-                        archived_resolution=archived[0] if archived is not None else None,  # type: ignore[arg-type]
-                        offer_classification=offer_classification,
+                        offer_classification = classify_executor_offer(
+                            self.runtime.root, _claim_offer_identity(request)
+                        )
+                    decision = decide_archive_reconciliation(
+                        ReconciliationFacts(
+                            executor_epoch=epoch.executor_epoch,
+                            epoch_active=epoch.active,
+                            request_executor_epoch=request.executor_epoch,
+                            operation_kind=request.operation_kind,
+                            has_result=result is not None,
+                            result_status=result.status if result is not None else None,
+                            archived_resolution=archived[0] if archived is not None else None,  # type: ignore[arg-type]
+                            offer_classification=offer_classification,
+                        )
                     )
-                )
-                if decision.action is ReconciliationAction.RETAIN_REQUEST:
-                    continue
-                if decision.action is ReconciliationAction.ARCHIVE_STALE:
-                    self._commit_resolution(request_id, "stale", request, result)
-                for lane in ("processes", "results", "requests"):
-                    _durable_unlink(self._record_path(lane, request_id))
-                self._children.pop(request_id, None)
-                del requests[request_id]
-                results.pop(request_id, None)
+                    if decision.action is ReconciliationAction.RETAIN_REQUEST:
+                        if receipt is not None and receipt[0] == "consumed":
+                            if consumed_ids is not None:
+                                consumed_ids.add(request_id)
+                            if result is None:
+                                restored = receipt[1]
+                                assert restored is not None
+                                _fsync_directory(self.paths["project_io_resolved"])
+                                self._write_record(
+                                    self._record_path("results", request_id), restored.to_dict(), "project_io_result"
+                                )
+                                results[request_id] = restored
+                        continue
+                    if decision.action is ReconciliationAction.ARCHIVE_STALE:
+                        self._commit_resolution(request_id, "stale", request, result)
+                    self._cleanup_resolution_locked(request_id, result, replay=receipt is not None)
+                    del requests[request_id]
+                    results.pop(request_id, None)
+            except (OSError, ValueError, ProjectIOProtocolError):
+                self._notify_tracker_invalidated("resolution_replay_interrupted")
+                raise
         self._reconciliation_unknown = False
         return requests, processes, results
 
@@ -2592,6 +2615,34 @@ class ProjectIOExecutor:
         """Archive an exact stale request after the private process-absence checks."""
         return self._resolve_stale_request(request_id, current_request)
 
+    @staticmethod
+    def _validate_receipt_result(receipt: tuple[str, ProjectIOResult | None], result: ProjectIOResult | None) -> None:
+        # Scan telemetry is deliberately omitted from durable receipts.
+        if result is not None and replace(result, scan_yield=None) != receipt[1]:
+            raise ProjectIOProtocolError(f"{receipt[0]} archive conflicts with the live result.")
+
+    def _cleanup_resolution_locked(
+        self,
+        request_id: str,
+        result: ProjectIOResult | None,
+        *,
+        replay: bool,
+        history: _ResolutionHistory | None = None,
+    ) -> None:
+        if replay:
+            _fsync_directory(self.paths["project_io_resolved"])
+            if history is not None:
+                self._evict_resolved_history(history)
+        # A previous unlink may be visible even though its directory sync failed.
+        # Process settlement always precedes authorization to reclaim the request.
+        _fsync_directory(self.paths["project_io_processes"])
+        _durable_unlink(self._record_path("processes", request_id))
+        if result is None:
+            _fsync_directory(self.paths["project_io_results"])
+        _durable_unlink(self._record_path("results", request_id))
+        _durable_unlink(self._record_path("requests", request_id))
+        self._children.pop(request_id, None)
+
     def _resolve_stale_request(self, request_id: str, current_request: ProjectIORequest) -> bool:
         if not isinstance(current_request, ProjectIORequest) or current_request.request_id != request_id:
             raise ValueError("stale resolution requires the exact request identity.")
@@ -2619,26 +2670,14 @@ class ProjectIOExecutor:
                 if archived is None:
                     self._commit_resolution(request_id, "stale", stored, result, history=history)
                 else:
-                    kind, archived_result = archived
-                    if kind != "stale":
+                    self._validate_receipt_result(archived, result)
+                    if archived[0] != "stale":
                         return False
-                    # Scan telemetry is deliberately omitted from durable receipts.
-                    if result is not None and replace(result, scan_yield=None) != archived_result:
-                        raise ProjectIOProtocolError("stale archive conflicts with the live result.")
                     self._load_epoch()
-                    # A failed directory sync may leave a visible but unsynced rename or unlink.
-                    _fsync_directory(self.paths["project_io_resolved"])
-                    self._evict_resolved_history(history)
-                    if result is None and archived_result is not None:
-                        _fsync_directory(self.paths["project_io_results"])
-                # Settlement can fail after unlinking a process, before any archive exists.
-                _fsync_directory(self.paths["project_io_processes"])
-                for lane in ("processes", "results", "requests"):
-                    _durable_unlink(self._record_path(lane, request_id))
-            except OSError:
+                self._cleanup_resolution_locked(request_id, result, replay=archived is not None, history=history)
+            except (OSError, ValueError, ProjectIOProtocolError):
                 self._notify_tracker_invalidated("stale_resolution_interrupted")
                 raise
-            self._children.pop(request_id, None)
             self._notify_tracker_resolved(request_id, current_request)
             return True
 
@@ -2742,71 +2781,67 @@ class ProjectIOExecutor:
         if not isinstance(current_request, ProjectIORequest) or current_request.request_id != request_id:
             raise ValueError("consume requires the exact current typed request identity.")
         with exclusive(self.paths["project_io_lock"]):
-            self._reap_pool()
-            epoch = self._load_epoch()
             try:
-                stored = self._load_request(request_id)
-            except FileNotFoundError:
-                # A restart/new epoch may already have archived and reclaimed
-                # this stale identity. Absence cannot grant authority.
-                self._notify_tracker_resolved(request_id, current_request)
-                return None
-            result: ProjectIOResult | None
-            try:
-                result = self._load_result(request_id)
-            except FileNotFoundError:
-                result = None
-            try:
-                process = self._load_process(request_id)
-            except FileNotFoundError:
-                process = None
-            process, result = self._reconcile_single_request_locked(request_id, epoch, stored, process, result)
-            if process is not None:
-                # Publication precedes the worker acknowledgment or exit.
-                return None
-
-            archived = self._find_resolution(request_id, stored)
-            if archived is not None:
-                for lane in ("processes", "results", "requests"):
-                    _durable_unlink(self._record_path(lane, request_id))
-                self._children.pop(request_id, None)
-                resolution, archived_result = archived
+                self._reap_pool()
                 epoch = self._load_epoch()
-                self._notify_tracker_resolved(request_id, stored)
-                return (
-                    archived_result
-                    if resolution == "consumed"
-                    and stored == current_request
+                try:
+                    stored = self._load_request(request_id)
+                except FileNotFoundError:
+                    # A restart/new epoch may already have archived and reclaimed
+                    # this stale identity. Absence cannot grant authority.
+                    self._notify_tracker_resolved(request_id, current_request)
+                    return None
+                result: ProjectIOResult | None
+                try:
+                    result = self._load_result(request_id)
+                except FileNotFoundError:
+                    result = None
+                try:
+                    process = self._load_process(request_id)
+                except FileNotFoundError:
+                    process = None
+                process, result = self._reconcile_single_request_locked(request_id, epoch, stored, process, result)
+                if process is not None:
+                    # Publication precedes the worker acknowledgment or exit.
+                    return None
+
+                archived = self._find_resolution(request_id, stored)
+                epoch = self._load_epoch()
+                if archived is not None:
+                    self._validate_receipt_result(archived, result)
+                    resolution, archived_result = archived
+                    deliver = (
+                        resolution == "consumed" and stored.executor_epoch == epoch.executor_epoch and epoch.active
+                    )
+                    if deliver and stored != current_request:
+                        return None
+                    self._cleanup_resolution_locked(request_id, result, replay=True)
+                    self._notify_tracker_resolved(request_id, stored)
+                    return archived_result if deliver else None
+
+                authority_current = (
+                    stored == current_request
                     and stored.executor_epoch == epoch.executor_epoch
                     and epoch.active
-                    else None
+                    and (result is None or result.request == stored)
                 )
-
-            epoch = self._load_epoch()
-            authority_current = (
-                stored == current_request
-                and stored.executor_epoch == epoch.executor_epoch
-                and epoch.active
-                and (result is None or result.request == stored)
-            )
-            if not authority_current:
-                self._commit_resolution(request_id, "stale", stored, result)
-                for lane in ("processes", "results", "requests"):
-                    _durable_unlink(self._record_path(lane, request_id))
-                self._children.pop(request_id, None)
-                if not epoch.active or stored.executor_epoch != epoch.executor_epoch:
-                    self._notify_tracker_invalidated("executor_epoch_changed")
+                if not authority_current:
+                    self._commit_resolution(request_id, "stale", stored, result)
+                    self._cleanup_resolution_locked(request_id, result, replay=False)
+                    if not epoch.active or stored.executor_epoch != epoch.executor_epoch:
+                        self._notify_tracker_invalidated("executor_epoch_changed")
+                    self._notify_tracker_resolved(request_id, stored)
+                    return None
+                if result is None or result.status == "outcome_unknown":
+                    return None
+                self._commit_resolution(request_id, "consumed", stored, result)
+                self.scan_stalls.observe(stored, result.scan_yield)
+                self._cleanup_resolution_locked(request_id, result, replay=False)
                 self._notify_tracker_resolved(request_id, stored)
-                return None
-            if result is None or result.status == "outcome_unknown":
-                return None
-            self._commit_resolution(request_id, "consumed", stored, result)
-            self.scan_stalls.observe(stored, result.scan_yield)
-            for lane in ("processes", "results", "requests"):
-                _durable_unlink(self._record_path(lane, request_id))
-            self._children.pop(request_id, None)
-            self._notify_tracker_resolved(request_id, stored)
-            return result
+                return result
+            except (OSError, ValueError, ProjectIOProtocolError):
+                self._notify_tracker_invalidated("consume_interrupted")
+                raise
 
     def _find_resolution(
         self,
@@ -2965,6 +3000,7 @@ class ProjectIOExecutor:
         total_bytes = sum(size for _, _, size in entries) + incoming_bytes
         if remaining <= PROJECT_IO_MAX_RESOLVED_RECORDS and total_bytes <= PROJECT_IO_MAX_RESOLVED_BYTES:
             return
+        _fsync_directory(self.paths["project_io_requests"])
         for _, path, size in sorted(entries):
             # The request is reclaimed last. Its presence pins the receipt until
             # interrupted cleanup can replay it, even after the result is gone.

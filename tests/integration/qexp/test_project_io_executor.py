@@ -4221,5 +4221,8 @@ def test_stale_retry_syncs_interrupted_process_retirement(tmp_path, monkeypatch)
             assert not controller.turn_tracker.active
             assert executor._find_resolution(key, request) is None
             assert executor.resolve_stale_request(key, request)
-        assert synced == [executor.paths["project_io_processes"]] * 2 + [executor.paths["project_io_requests"]]
+        assert synced == [executor.paths["project_io_processes"]] * 2 + [
+            executor.paths["project_io_results"],
+            executor.paths["project_io_requests"],
+        ]
         assert executor._find_resolution(key, request) == ("stale", None)

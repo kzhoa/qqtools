@@ -31,16 +31,26 @@ _READ_ERRORS = (OSError, RuntimeError, ValueError, TypeError)
 _ActiveIdentity = tuple[int, str, int]
 
 
+def _strict_pid_start_time_ticks(pid: int) -> int | None:
+    """Return None only for an absent process or a zombie."""
+    try:
+        record = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    prefix, separator, tail = record.rpartition(")")
+    fields = tail.split()
+    if not separator or not prefix.startswith(f"{pid} (") or len(fields) < 20 or not fields[19].isdecimal():
+        raise ValueError(f"malformed process identity for pid {pid}")
+    return None if fields[0] == "Z" else int(fields[19])
+
+
 def _pid_start_time_ticks(pid: int | None) -> int | None:
     """Return Linux process start ticks, used to reject a reused PID."""
     if not pid:
         return None
     try:
-        fields = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
-        if fields[0] == "Z":
-            return None
-        return int(fields[19])
-    except (FileNotFoundError, IndexError, OSError, ValueError):
+        return _strict_pid_start_time_ticks(pid)
+    except (OSError, ValueError):
         return None
 
 

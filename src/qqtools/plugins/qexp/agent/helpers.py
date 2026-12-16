@@ -161,23 +161,43 @@ def _machine_only_recovery_complete(
     return True
 
 
+def _strict_agent_pid(runtime: MachineRuntime) -> int | None:
+    path = runtime.paths["pid"]
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size >= 32:
+        raise ValueError("invalid machine agent PID file")
+    value = path.read_bytes().strip()
+    if not value.isdigit() or int(value) <= 0:
+        raise ValueError("invalid machine agent PID")
+    return int(value)
+
+
 def _active_machine_identity(runtime: MachineRuntime) -> tuple[int, str, int] | None:
     """Return a verified machine-agent identity, never trusting a bare PID file."""
-    pid = _read_pid(runtime)
     status_path = runtime.paths["agent"] / "status.json"
     try:
+        pid = _strict_agent_pid(runtime)
+        if pid is None:
+            return None
         status = read_json(status_path).get("machine_agent", {})
-    except (AttributeError, OSError, ValueError):
-        return None
-    if not isinstance(status, dict):
+        if not isinstance(status, dict):
+            return None
+        if "runtime_id" in status and status["runtime_id"] != runtime.observe_instance_id():
+            return None
+    except (AttributeError, OSError, RuntimeError, ValueError):
         return None
     instance_id = status.get("instance_id")
     start_ticks = status.get("pid_start_time_ticks")
     if (
         status.get("state") != "active"
+        or type(status.get("pid")) is not int
         or status.get("pid") != pid
         or not isinstance(instance_id, str)
-        or not isinstance(start_ticks, int)
+        or not instance_id
+        or type(start_ticks) is not int
         or _pid_start_time_ticks(pid) != start_ticks
     ):
         return None
