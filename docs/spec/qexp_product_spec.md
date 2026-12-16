@@ -2890,6 +2890,14 @@ expired traversal without a cursor; allow the global agent to finish background
 build/recovery for an unavailable index. Doctor exposes its lifecycle state and
 can request a rebuild after underlying damaged truth is repaired.
 
+If a machine event stream is shorter than its recorded publication boundary,
+updated readers refuse affected pages and Dashboard reports inexact counts.
+Use `qexp --project PATH admin check` to inspect the Project and
+`qexp --project PATH admin repair` to rebuild from Task truth. Do not truncate streams or remove
+boundary files. A rolling package upgrade and global Agent restart on each
+machine enables these checks for new publications without stopping training.
+Earlier publications without boundary evidence cannot be verified retroactively.
+
 The bounded path never falls back to scanning historical Tasks. Legacy unlimited
 listing and the continuous `ps --watch` view retain their existing costs. Task-scoped Attempt
 listing is bounded; `admin attempts TASK N` reads one numbered record directly, while

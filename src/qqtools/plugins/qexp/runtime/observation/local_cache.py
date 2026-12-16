@@ -14,11 +14,13 @@ from ...infrastructure.cache_path import ensure_secure_dir as _ensure_secure_dir
 from ..locks import shared
 from ..records import TASK_PHASES
 from .event_log import (
+    CommittedTailError,
     compaction_lock_path,
     compute_stream_watermark,
     machine_stream_dir,
     read_latest_snapshot,
     read_segment_frames,
+    verify_stream_tail,
 )
 
 _CACHE_SCHEMA_VERSION = 2
@@ -320,6 +322,10 @@ def _prefix_upper_bound(prefix: str) -> str:
     return prefix[:-1] + chr(ord(prefix[-1]) + 1)
 
 
+class CacheViewChanged(RuntimeError):
+    """A peer synchronized the same cache between sync and the read transaction."""
+
+
 class LocalObservationCache:
     """Incremental local SQLite WAL projection over a shared task-events epoch."""
 
@@ -409,11 +415,13 @@ class LocalObservationCache:
         """Keep all SELECTs on the exact revision returned by sync."""
         watermark = self.sync(epoch)
         with self._transaction("BEGIN"):
-            if _get_meta(self._conn, "epoch") != epoch or _get_meta(self._conn, "watermark") not in (
+            if _get_meta(self._conn, "epoch") != epoch:
+                raise RuntimeError("Observation cache generation changed during synchronization.")
+            if _get_meta(self._conn, "watermark") not in (
                 str(watermark),
                 f"partial:{watermark}",
             ):
-                raise RuntimeError("Observation cache changed during synchronization.")
+                raise CacheViewChanged("Observation cache changed during synchronization.")
             yield watermark
 
     def sync(self, epoch: str) -> int:
@@ -574,6 +582,9 @@ class LocalObservationCache:
                     seg_file = stream_dir / f"{seq:08d}.jsonl"
                     frames, end_off, truncated = read_segment_frames(seg_file, start_offset=start_off)
                     if truncated:
+                        floor_seq, minimum = verify_stream_tail(self._cfg, epoch, machine_name)
+                        if seq == floor_seq and end_off < minimum:
+                            raise CommittedTailError("Incomplete published Task event frame.")
                         any_truncated = True
                     for frame_end, event in frames:
                         _apply_event(

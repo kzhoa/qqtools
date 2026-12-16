@@ -31,7 +31,7 @@ from .drivers.scheduler_dispatch import RetainedCandidate
 from .executor import ProjectIOExecutor
 from .ledger import FailureBackoff, OperationLedger
 from .protocol import ProjectIORequest, ValidationIdentity
-from .turn_tracker import WriteThroughTurnTracker
+from .turn_tracker import WriteThroughTurnTracker, turn_cleanup
 
 # Preserved module-level bound for test subprocess tuning (`test_agent_lifecycle_independence.py`).
 _MAX_RETAINED_SCHEDULER_INTENTS = MAX_RETAINED_SCHEDULER_INTENTS
@@ -131,8 +131,8 @@ class ProjectIOController:
         self._heartbeat_driver.registration_renewal_health.reconcile(epoch, blocked)
 
     def _on_turn_exit(self, snapshot_admission_status: dict[str, Any] | None) -> None:
-        self._heartbeat_driver.snapshots.finish_admission(snapshot_admission_status)
-        self._scheduler_driver.on_turn_exit()
+        with turn_cleanup("Scheduler exit", self._scheduler_driver.finish_turn):
+            self._heartbeat_driver.snapshots.finish_admission(snapshot_admission_status)
 
     def reopen_maintenance(self, bindings: Sequence[ProjectBinding], registry_revision: int) -> None:
         """Release old descriptor delays only for accepted checkpoint changes."""

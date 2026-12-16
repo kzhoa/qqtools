@@ -139,12 +139,23 @@ class SchedulerDispatchDriver:
     def reservation_reconcile_backoff(self) -> dict[ServiceKey, Any]:
         return self.reservation_reconcile_ledger.backoffs
 
+    def finish_turn(self) -> None:
+        try:
+            self.on_turn_exit()
+        except BaseException:
+            # An interrupted hook can leave partially verified lanes behind.
+            for lane in self.borrow_grants:
+                if (round_state := self.primary_rounds.get(lane)) is not None:
+                    round_state.verified = set()
+            raise
+        finally:
+            self.borrow_grants.clear()
+
     def on_turn_exit(self) -> None:
         for lane in self.borrow_grants:
             round_state = self.primary_rounds.get(lane)
             if round_state is not None:
                 round_state.verified.clear()
-        self.borrow_grants.clear()
 
     def mark_ready_index_needed(self, identity: ValidationIdentity) -> None:
         self.ready_index_build_policy.mark_needed(

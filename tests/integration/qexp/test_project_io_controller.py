@@ -1497,8 +1497,8 @@ def test_isolated_dispatch_admits_borrow_after_complete_primary_absence(
         executor.shutdown()
 
 
-@pytest.mark.parametrize("fence", ["expired", "copied", "capacity", "registry"])
-def test_borrow_capability_is_exact_one_turn_and_rechecked_before_reservation(tmp_path, fence):
+@pytest.mark.parametrize("fence", ["expired", "exit_error", "copied", "capacity", "registry"])
+def test_borrow_capability_is_exact_one_turn_and_rechecked_before_reservation(tmp_path, fence, monkeypatch):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     cfg, binding, revision, bindings = _registered(tmp_path, "borrow", runtime)
@@ -1536,11 +1536,20 @@ def test_borrow_capability_is_exact_one_turn_and_rechecked_before_reservation(tm
             )
 
         while time.monotonic() < deadline:
-            with controller.admission_turn():
+            with ExitStack() as stack:
+                patch = stack.enter_context(monkeypatch.context())
+                if fence == "exit_error":
+                    # Catch only an exit failure after a real capability was issued.
+                    def fail_health(**kwargs):
+                        raise RuntimeError("snapshot health failed")
+
+                    stack.enter_context(pytest.raises(RuntimeError, match="snapshot health failed"))
+                    patch.setattr(controller._snapshots.health, "reconcile_intent_reasons", fail_health)
+                stack.enter_context(controller.admission_turn())
                 grant = controller.issue_borrow_admission(
                     bindings, revision, lane="gpu", visible_capacity=2, free_capacity=2
                 )
-                if grant is not None and fence != "expired":
+                if grant is not None and fence not in {"expired", "exit_error"}:
                     if fence == "copied":
                         grant = replace(grant)
                         try_claim(grant, ())
@@ -1559,7 +1568,8 @@ def test_borrow_capability_is_exact_one_turn_and_rechecked_before_reservation(tm
                 break
             time.sleep(0.02)
         assert grant is not None
-        if fence == "expired":
+        if fence in {"expired", "exit_error"}:
+            assert not controller.turn_tracker.scope_active
             try_claim(grant, ())
             assert (
                 controller.advance_scheduler_observations(bindings, revision, lane="gpu", admission_role="borrow")

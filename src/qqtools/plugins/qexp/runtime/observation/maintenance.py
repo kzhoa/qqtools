@@ -268,6 +268,14 @@ class ObservationMaintenance:
             current_state = state.get("state")
             dirty = state.get("dirty")
             if current_state == "active" and dirty is False:
+                generation = state["generation"]
+                # Project I/O creates a fresh owner for each slice. Check this
+                # machine's stream here. Full audits retain a cross-machine cursor.
+                machine = self._cfg.machine_name
+                try:
+                    event_log.verify_stream_tail(self._cfg, generation, machine)
+                except event_log.CommittedTailError:
+                    return request_rebuild(self._cfg, damaged_tail=(generation, machine))
                 return self._advance_clean_gc(state)
             if current_state == "degraded" and dirty is True and _build_error(state.get("build")) is not None:
                 return {"state": "degraded", "reason": _build_error(state.get("build"))}
@@ -478,7 +486,9 @@ class ObservationMaintenance:
 
         try:
             if projection.is_committed(self._cfg, task):
-                event_log.append_events(self._cfg, state["generation"], [event_log.task_to_upsert_event(task)])
+                event_log.append_events(
+                    self._cfg, state["generation"], [event_log.task_to_upsert_event(task)], publish=True
+                )
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
             failure = _revisioned(state, state="degraded", dirty=True, build=cursor)
             try:
@@ -491,7 +501,7 @@ class ObservationMaintenance:
         return {"state": "building", "reason": "task_captured", "processed": next_cursor["processed"]}
 
 
-def request_rebuild(cfg: RootConfig) -> dict[str, Any]:
+def request_rebuild(cfg: RootConfig, *, damaged_tail: tuple[str, str] | None = None) -> dict[str, Any]:
     """Mark the observation generation non-queryable for background rebuild."""
 
     if not isinstance(cfg, RootConfig):
@@ -508,6 +518,16 @@ def request_rebuild(cfg: RootConfig) -> dict[str, Any]:
                 state = projection.new_state(cfg, state="degraded")
             if state is None:
                 return {"state": "waiting", "reason": "observation_activation_deferred"}
+            if damaged_tail is not None:
+                damaged_generation, machine = damaged_tail
+                if state["generation"] != damaged_generation or state["state"] != "active" or state["dirty"]:
+                    return {"state": "waiting", "reason": "observation_state_changed"}
+                try:
+                    event_log.verify_stream_tail(cfg, damaged_generation, machine)
+                except event_log.CommittedTailError:
+                    pass
+                else:
+                    return {"state": "waiting", "reason": "observation_tail_recovered"}
             from ..maintenance_outbox import activate_work, prepare_target_work, update_work
 
             descriptor = prepare_target_work(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -121,6 +122,87 @@ def _resolve_machine_name(cfg: object, machine_name: str | None = None) -> str:
     ):
         raise ValueError(f"Invalid machine_name for task event stream: {candidate!r}")
     return candidate
+
+
+class CommittedTailError(EventLogCorruptionError):
+    """A published stream boundary is malformed or no longer covered."""
+
+
+def _tail_identity(cfg: object, epoch: str, machine: str) -> dict[str, Any]:
+    return {"version": 1, "project_id": project_id(cfg.shared_root), "epoch": epoch, "machine": machine}
+
+
+def _read_tail(cfg: object, epoch: str, machine: str) -> tuple[int, int]:
+    """A missing witness gives no lower bound, including on older v2 streams."""
+    machine = _resolve_machine_name(cfg, machine)
+    path = machine_stream_dir(cfg, epoch, machine) / "committed.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return 0, 0
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise CommittedTailError("Task event boundary must not be a symlink.") from exc
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+            raise CommittedTailError("Invalid Task event boundary file.")
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as source:
+                record = json.loads(source.read(4097))
+        except (ValueError, RecursionError) as exc:
+            raise CommittedTailError("Unreadable Task event boundary.") from exc
+    finally:
+        os.close(fd)
+    if not isinstance(record, dict):
+        raise CommittedTailError("Invalid Task event boundary.")
+    seq = record.pop("segment_seq", None)
+    offset = record.pop("byte_offset", None)
+    if (
+        type(record.get("version")) is not int
+        or record != _tail_identity(cfg, epoch, machine)
+        or type(seq) is not int
+        or not 1 <= seq <= 99999999
+        or type(offset) is not int
+        or not 1 <= offset < 1 << 63
+    ):
+        raise CommittedTailError("Invalid Task event boundary identity or position.")
+    return seq, offset
+
+
+def _check_tail_size(info: os.stat_result, minimum: int) -> None:
+    if not stat.S_ISREG(info.st_mode) or info.st_size < minimum:
+        raise CommittedTailError("Task event stream is shorter than its published boundary.")
+
+
+def verify_stream_tail(cfg: object, epoch: str, machine: str) -> tuple[int, int]:
+    """Require the witnessed segment or a durable snapshot covering its position."""
+    seq, offset = _read_tail(cfg, epoch, machine)
+    if not seq:
+        return 0, 0
+    try:
+        info = segment_path(cfg, epoch, machine, seq).lstat()
+    except FileNotFoundError:
+        # Older compactors do not retire the witness. A newer segment alone
+        # cannot establish that the missing one was incorporated.
+        snapshot = read_latest_snapshot(cfg, epoch)
+        position = snapshot["high_water_marks"].get(machine) if snapshot else None
+        if isinstance(position, dict):
+            snap_seq, snap_offset = position.get("segment_seq"), position.get("byte_offset")
+            if type(snap_seq) is int and type(snap_offset) is int and (snap_seq, snap_offset) >= (seq, offset):
+                return 0, 0
+        raise CommittedTailError("Missing published Task event segment.") from None
+    _check_tail_size(info, offset)
+    return seq, offset
+
+
+def verify_committed_tails(cfg: object, epoch: str) -> None:
+    """Inspect one bounded boundary per machine without replaying Task records."""
+    with os.scandir(streams_dir(cfg, epoch)) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                verify_stream_tail(cfg, epoch, entry.name)
 
 
 def _validate_event(event: object) -> dict[str, Any]:
@@ -290,7 +372,9 @@ def read_segment_frames(path: Path, start_offset: int = 0) -> tuple[list[tuple[i
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise EventLogCorruptionError(f"Task event segment is not a regular file: {path}")
-        if start_offset >= info.st_size:
+        if start_offset > info.st_size:
+            raise EventLogCorruptionError("Task event replay offset exceeds segment size.")
+        if start_offset == info.st_size:
             return [], info.st_size, False
         os.lseek(fd, start_offset, os.SEEK_SET)
         chunks: list[bytes] = []
@@ -332,7 +416,7 @@ def _list_snapshot_seqs(directory: Path) -> list[int]:
     return seqs
 
 
-def _repair_torn_eof_locked(path: Path) -> int:
+def _repair_torn_eof_locked(path: Path, minimum: int = 0) -> int:
     """Repair a partial/unterminated trailing frame at EOF under the stream lock.
 
     Returns the valid byte size of the segment after any EOF truncation.
@@ -341,8 +425,7 @@ def _repair_torn_eof_locked(path: Path) -> int:
     fd = os.open(path, flags)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise EventLogCorruptionError(f"Task event segment is not a regular file: {path}")
+        _check_tail_size(info, minimum)
         if info.st_size == 0:
             return 0
         # Fast path: if the last byte is `\n`, scan backwards to check only the last line
@@ -370,6 +453,8 @@ def _repair_torn_eof_locked(path: Path) -> int:
                 break
             chunks.append(chunk)
         _events, valid_offset, truncated = decode_frames(b"".join(chunks), start_offset=0)
+        if valid_offset < minimum:
+            raise CommittedTailError("Incomplete frame inside published Task events.")
         if truncated and valid_offset < info.st_size:
             check_mutation_fence(path)
             os.ftruncate(fd, valid_offset)
@@ -397,8 +482,9 @@ def append_events(
     *,
     machine_name: str | None = None,
     max_segment_bytes: int = DEFAULT_MAX_SEGMENT_BYTES,
+    publish: bool = False,
 ) -> tuple[int, int]:
-    """Append one or more framed CRC32 events to this machine's stream under its stream lock."""
+    """Append CRC32 frames and optionally witness the fsynced end before publication."""
     if not events:
         return 0, 0
     machine = _resolve_machine_name(cfg, machine_name)
@@ -407,7 +493,18 @@ def append_events(
     lock_file = stream_lock_path(cfg, machine)
     cache_key = (_canonical_root(cfg), epoch, machine)
 
+    def finish(seq: int, info: os.stat_result) -> tuple[int, int]:
+        # The shared stream lock still covers both the fsynced append and its witness.
+        if publish:
+            atomic_replace(
+                stream_dir / "committed.json",
+                {**_tail_identity(cfg, epoch, machine), "segment_seq": seq, "byte_offset": info.st_size},
+            )
+        _set_cached_segment(cache_key, (seq, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+        return seq, info.st_size
+
     with exclusive(lock_file):
+        floor_seq, minimum = verify_stream_tail(cfg, epoch, machine)
         cached = _pop_cached_segment(cache_key)
         if cached is not None:
             cached_seq, cached_dev, cached_ino, cached_size, cached_mtime_ns = cached
@@ -442,17 +539,7 @@ def append_events(
                             _write_all(fd, encoded)
                             os.fsync(fd)
                             new_info = os.fstat(fd)
-                            _set_cached_segment(
-                                cache_key,
-                                (
-                                    cached_seq,
-                                    new_info.st_dev,
-                                    new_info.st_ino,
-                                    new_info.st_size,
-                                    new_info.st_mtime_ns,
-                                ),
-                            )
-                            return cached_seq, new_info.st_size
+                            return finish(cached_seq, new_info)
                     finally:
                         os.close(fd)
 
@@ -471,7 +558,11 @@ def append_events(
         if seqs:
             active_seq = seqs[-1]
             active_path = stream_dir / f"{active_seq:08d}.jsonl"
-            current_size = _repair_torn_eof_locked(active_path)
+            current_size = (
+                _repair_torn_eof_locked(active_path, minimum)
+                if floor_seq == active_seq
+                else _repair_torn_eof_locked(active_path)
+            )
             if current_size >= max_segment_bytes:
                 active_seq += 1
                 active_path = stream_dir / f"{active_seq:08d}.jsonl"
@@ -494,11 +585,7 @@ def append_events(
             os.close(fd)
         if created_segment or created_dir:
             sync_directory_fenced(stream_dir)
-        _set_cached_segment(
-            cache_key,
-            (active_seq, new_info.st_dev, new_info.st_ino, new_info.st_size, new_info.st_mtime_ns),
-        )
-        return active_seq, new_info.st_size
+        return finish(active_seq, new_info)
 
 
 def initialize_epoch(
@@ -609,18 +696,23 @@ def compute_stream_watermark(
     total_segments = 0
     observed_closed: dict[tuple[str, int], int] = {}
     for machine_name, seqs in resolved_streams:
+        floor_seq, minimum = _read_tail(cfg, epoch, machine_name)
+        if floor_seq and floor_seq not in seqs:
+            verify_stream_tail(cfg, epoch, machine_name)
         if not seqs:
             continue
         max_seq = seqs[-1]
         stream_dir = machine_stream_dir(cfg, epoch, machine_name)
         for seq in seqs:
-            if closed_segment_sizes is not None and seq < max_seq:
+            if closed_segment_sizes is not None and seq < max_seq and seq != floor_seq:
                 cached_size = closed_segment_sizes.get((machine_name, seq))
                 if cached_size is not None:
                     total_bytes += cached_size
                     total_segments += seq
                     continue
             st = (stream_dir / f"{seq:08d}.jsonl").lstat()
+            if seq == floor_seq:
+                _check_tail_size(st, minimum)
             if stat.S_ISREG(st.st_mode):
                 total_bytes += st.st_size
                 total_segments += seq
@@ -633,7 +725,7 @@ def compute_stream_watermark(
 
 
 def current_stream_watermark(cfg: object, epoch: str) -> int:
-    """Compute a fast stat-only monotonic watermark for `epoch`."""
+    """Compute a stream watermark after checking published boundaries."""
     watermark, _streams, _observed_closed = compute_stream_watermark(cfg, epoch)
     return watermark
 
@@ -804,17 +896,16 @@ def compact_epoch(
         rotated_active: dict[str, int] = {}
         streams = list_machine_streams(cfg, epoch)
 
-        for machine_name, seqs in streams:
-            if not seqs:
-                continue
+        for machine_name, _ in streams:
             stream_dir = machine_stream_dir(cfg, epoch, machine_name)
             with exclusive(stream_lock_path(cfg, machine_name)):
+                floor_seq, minimum = verify_stream_tail(cfg, epoch, machine_name)
                 current_seqs = _list_segment_seqs(stream_dir)
                 if not current_seqs:
                     continue
                 active_seq = current_seqs[-1]
                 active_path = stream_dir / f"{active_seq:08d}.jsonl"
-                active_size = _repair_torn_eof_locked(active_path)
+                active_size = _repair_torn_eof_locked(active_path, minimum if active_seq == floor_seq else 0)
                 if active_size > 0:
                     next_seq = active_seq + 1
                     next_path = stream_dir / f"{next_seq:08d}.jsonl"
@@ -837,6 +928,8 @@ def compact_epoch(
                     start_offset = hwm_entry["byte_offset"] if seq == hwm_entry["segment_seq"] else 0
                     seg_file = stream_dir / f"{seq:08d}.jsonl"
                     frames, end_offset, _truncated = read_segment_frames(seg_file, start_offset=start_offset)
+                    if seq == floor_seq and end_offset < minimum:
+                        raise CommittedTailError("Compaction would discard published Task events.")
                     for frame_end, event in frames:
                         merge_event_into_map(
                             tasks,
@@ -860,6 +953,16 @@ def compact_epoch(
         retired_segments = 0
         for machine_name, next_active in rotated_active.items():
             stream_dir = machine_stream_dir(cfg, epoch, machine_name)
+            # Only retire evidence dominated by the durable snapshot. A
+            # publisher may already have installed a boundary in the new segment.
+            with exclusive(stream_lock_path(cfg, machine_name)):
+                position = _read_tail(cfg, epoch, machine_name)
+                covered = new_hwm.get(machine_name)
+                if position[0] and covered and position <= (covered["segment_seq"], covered["byte_offset"]):
+                    marker = stream_dir / "committed.json"
+                    check_mutation_fence(marker)
+                    marker.unlink()
+                    sync_directory_fenced(stream_dir)
             cutoff = next_active - retain_segments
             machine_retired = 0
             for seq in _list_segment_seqs(stream_dir):

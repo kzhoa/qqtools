@@ -596,6 +596,100 @@ def _register_project(tmp_path: Path, name: str, runtime: MachineRuntime) -> tup
     return cfg, binding, revision, bindings
 
 
+@pytest.mark.parametrize("body", ["ok", "collect", "close", "action"])
+@pytest.mark.parametrize("snap", [False, True])
+@pytest.mark.parametrize("sched", [None, "before", "after"])
+def test_turn_exit_preserves_first_error_and_resets_nested_scope(tmp_path, monkeypatch, body, snap, sched):
+    from contextlib import nullcontext
+
+    from qqtools.plugins.qexp.agent.project_io.arbiter import ServiceIntent
+    from qqtools.plugins.qexp.agent.project_io.drivers.scheduler_dispatch import PrimaryProbeRound
+    from qqtools.plugins.qexp.scheduling.grants import BorrowAdmissionGrant
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, a, _, _ = _register_project(tmp_path, "a", runtime)
+    _, b, revision, _ = _register_project(tmp_path, "b", runtime)
+    ex = _SnapshotStubExecutor(a.runtime_instance_id)
+    c = ProjectIOController(runtime, ex)
+    t = c.turn_tracker
+    req = ex.prepare_validate_binding(b, revision)
+    identity = c._binding_identity(a, revision, ex.epoch)
+    assert identity is not None
+    ids = frozenset({identity})
+    probe = PrimaryProbeRound(
+        "round", ids, "digest", {identity: {"continuation": "retained"}}, {identity}, {identity}, "verify"
+    )
+    grant = BorrowAdmissionGrant(ex.runtime_id, ex.epoch, revision, "gpu", ids, "digest")
+    intent = ServiceIntent(identity.request_owner, "primary", "validate_binding", (ex.epoch,))
+    events = []
+    actions = []
+    errors = {name: RuntimeError(name) for name in ("collect", "close", "action", "snapshot", "scheduler")}
+    exit_status = []
+    orig_poll = ex.admission_snapshot
+    orig_snap = c._snapshots.finish_admission
+    orig_sched = c._scheduler_driver.on_turn_exit
+
+    def poll(**kwargs):
+        events.append("poll")
+        if body == "close" and len(events) == 2:
+            raise errors["close"]
+        return orig_poll(**kwargs)
+
+    def snapshot(status):
+        events.append("snapshot")
+        exit_status.append(status is not None)
+        orig_snap(status)
+        if snap:
+            raise errors["snapshot"]
+
+    def scheduler():
+        events.append("scheduler")
+        if sched == "before":
+            raise errors["scheduler"]
+        orig_sched()
+        if sched == "after":
+            raise errors["scheduler"]
+
+    def action():
+        actions.append("first")
+        if body == "action":
+            raise errors["action"]
+
+    expected = [
+        name
+        for name in (body if body != "ok" else None, "snapshot" if snap else None, "scheduler" if sched else None)
+        if name
+    ]
+    with monkeypatch.context() as patch:
+        patch.setattr(ex, "admission_snapshot", poll)
+        patch.setattr(c._snapshots, "finish_admission", snapshot)
+        patch.setattr(c._scheduler_driver, "on_turn_exit", scheduler)
+        with pytest.raises(RuntimeError) if expected else nullcontext() as caught:
+            with c.admission_turn(), c.admission_turn():
+                c._poll_admission_executor()
+                assert t._initial_request_ids == {req.request_id}
+                c._primary_rounds["gpu"] = probe
+                c._borrow_grants["gpu"] = grant
+                c._admission.offer(intent, action)
+                if body == "collect":
+                    raise errors["collect"]
+        if expected:
+            assert caught.value is errors[expected[0]]
+            notes = getattr(caught.value, "__notes__", [])
+            assert [note.split(": ")[-1] for note in notes] == expected[1:]
+    assert events == ["poll"] * (1 if body == "collect" else 2) + ["snapshot", "scheduler"]
+    assert exit_status == [body == "ok"]
+    assert not t.scope_active and t._snapshot is None and not t._initial_request_ids
+    assert not c._admission.active and not c._admission.pending_count
+    assert not c._borrow_grants and not probe.verified
+    assert probe.scanned == {identity}
+    with c.admission_turn():
+        t.poll()
+        c._admission.offer(intent, lambda: actions.append("next"))
+    assert actions == (["first", "next"] if body in ("ok", "action") else ["next"])
+
+
 @pytest.mark.parametrize("invalidation", ["registry", "epoch"])
 def test_scheduler_subset_preserves_other_service_backoff_until_identity_changes(
     tmp_path: Path,

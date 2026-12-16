@@ -459,7 +459,7 @@ def verify_integrity(
                 _issue(issues, "termination_decision_incomplete", decision_path, "high")
         except (OSError, ValueError):
             _issue(issues, "termination_decision_invalid", decision_path, "high")
-    task_observation = inspect_observation(cfg)
+    task_observation = inspect_observation(cfg, verify_streams=True)
     observation_state = task_observation.get("state")
     if observation_state == "degraded" or (
         observation_state not in {"absent", "building"} and task_observation.get("dirty")

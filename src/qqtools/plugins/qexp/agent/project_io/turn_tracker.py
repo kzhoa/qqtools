@@ -14,6 +14,28 @@ from .executor import ProjectIOExecutor
 from .protocol import PROJECT_IO_CAPACITY, ProjectIORequest
 
 
+def _cleanup_after_failure(primary: BaseException, stage: str, cleanup: Callable[[], None]) -> None:
+    try:
+        cleanup()
+    except BaseException as secondary:
+        if secondary is not primary:
+            primary.add_note(f"{stage} failed: {type(secondary).__name__}: {secondary}")
+            for note in getattr(secondary, "__notes__", ()):
+                primary.add_note(note)
+
+
+@contextmanager
+def turn_cleanup(stage: str, cleanup: Callable[[], None]) -> Iterator[None]:
+    """Run cleanup exactly once without masking a failure in the turn."""
+    try:
+        yield
+    except BaseException as primary:
+        _cleanup_after_failure(primary, stage, cleanup)
+        raise
+    else:
+        cleanup()
+
+
 def _owners(requests: tuple[ProjectIORequest, ...]) -> set[BindingOwner]:
     return {(r.runtime_id, r.project_id, r.registration_generation) for r in requests}
 
@@ -124,26 +146,30 @@ class WriteThroughTurnTracker:
         self._snapshot = None
         snapshot_admission_status: dict[str, Any] | None = None
         try:
-            try:
-                yield
-                if self.admission.active:
-                    status, unresolved = self.poll(force_poll=True)
-                    epoch = status["executor_epoch"]
-                    if epoch is not None:
-                        current_request_ids = {request.request_id for request in unresolved}
-                        self._needs_successor_turn = bool(self._initial_request_ids - current_request_ids)
-                    blocked = _owners(unresolved)
-                    free_slots = _free_slots(status, len(unresolved))
-            except BaseException:
-                if self.admission.active:
-                    self.admission.finish(blocked=(), free_slots=0, failed=True)
-                raise
-            else:
-                if self.admission.active:
-                    self.admission.finish(blocked=blocked, free_slots=free_slots)
-                    snapshot_admission_status = status
+            with turn_cleanup("Turn exit", lambda: self._on_turn_exit(snapshot_admission_status)):
+                try:
+                    yield
+                    if self.admission.active:
+                        status, unresolved = self.poll(force_poll=True)
+                        epoch = status["executor_epoch"]
+                        if epoch is not None:
+                            current_request_ids = {request.request_id for request in unresolved}
+                            self._needs_successor_turn = bool(self._initial_request_ids - current_request_ids)
+                        blocked = _owners(unresolved)
+                        free_slots = _free_slots(status, len(unresolved))
+                except BaseException as primary:
+                    if self.admission.active:
+                        _cleanup_after_failure(
+                            primary,
+                            "Admission abort",
+                            lambda: self.admission.finish(blocked=(), free_slots=0, failed=True),
+                        )
+                    raise
+                else:
+                    if self.admission.active:
+                        self.admission.finish(blocked=blocked, free_slots=free_slots)
+                        snapshot_admission_status = status
         finally:
-            self._on_turn_exit(snapshot_admission_status)
             self._admission_scope_active = False
             self._snapshot = None
             self._initial_request_ids.clear()

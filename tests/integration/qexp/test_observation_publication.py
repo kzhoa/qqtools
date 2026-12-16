@@ -317,7 +317,8 @@ def test_second_writer_cannot_clear_interrupted_publication(cfg, monkeypatch):
     other = submit(cfg, ["true"], task_id="task00000002")
     entered, release = Event(), Event()
 
-    def fail(*args):
+    def fail(*args, publish):
+        assert publish
         entered.set()
         assert release.wait(10)
         raise OSError("append interrupted")
@@ -350,7 +351,8 @@ def test_second_writer_cannot_clear_interrupted_publication(cfg, monkeypatch):
 
 
 def test_batch_commit_cut_repairs_all_members(cfg, monkeypatch):
-    def fail(*args):
+    def fail(*args, publish):
+        assert publish
         raise OSError("batch append failed")
 
     with monkeypatch.context() as patch:
@@ -403,3 +405,363 @@ def test_unknown_submission_does_not_block_truth_or_certify_membership(cfg):
     atomic_replace(path, source)
     finish_build(cfg)
     assert list_history_page(cfg)["items"][0]["task_id"] == KEY
+
+
+@pytest.mark.parametrize("read", [list_history_page, observer.list_tasks_page, observer.read_dashboard_summary])
+@pytest.mark.parametrize("peer", [False, True])
+def test_new_clean_revision_before_view_is_retried_once(cfg, monkeypatch, read, peer):
+    seed(cfg, [KEY])
+    sync = LocalObservationCache.sync
+    attempts = []
+
+    def advance(cache, generation):
+        watermark = sync(cache, generation)
+        attempts.append(generation)
+        if len(attempts) == 1:
+            change(cfg, KEY, "failed")
+            if peer:
+                with LocalObservationCache(cfg, db_path=cache.db_path) as other:
+                    sync(other, generation)
+        return watermark
+
+    monkeypatch.setattr(LocalObservationCache, "sync", advance)
+    if read is observer.read_dashboard_summary:
+        summary = read(cfg, total_limit=1)
+        assert summary["counts_exact"] and summary["phase_counts"]["failed"] == 1
+        assert summary["reads_consumed"] == 1
+    else:
+        assert [item["task_id"] for item in read(cfg, phase="failed", candidate_limit=1)["items"]] == [KEY]
+    assert attempts == [projection.read_state(cfg)["generation"]] * 2
+
+
+@pytest.mark.parametrize("read", [list_history_page, observer.list_tasks_page, observer.read_dashboard_summary])
+@pytest.mark.parametrize("fault", ["contention", "dirty", "corrupt", "io", "replaced"])
+def test_sync_retry_is_bounded_and_requires_clean_same_generation_progress(cfg, monkeypatch, read, fault):
+    seed(cfg, [KEY])
+    sync = LocalObservationCache.sync
+    attempts = []
+
+    def fail(cache, generation):
+        attempts.append(generation)
+        if fault == "io":
+            raise OSError("test cache failure")
+        watermark = sync(cache, generation)
+        if fault == "contention":
+            change(cfg, KEY, "failed" if len(attempts) == 1 else "queued")
+        elif fault == "dirty":
+            state = projection.read_state(cfg)
+            projection.write_state(
+                cfg, {**state, "state": "degraded", "dirty": True, "revision": state["revision"] + 1}
+            )
+        elif fault == "replaced":
+            request_rebuild(cfg)
+            finish_build(cfg)
+        return watermark
+
+    if fault == "corrupt":
+        segment = event_log.segment_path(cfg, projection.read_state(cfg)["generation"], cfg.machine_name, 1)
+        data = bytearray(segment.read_bytes())
+        data[-20] ^= 1
+        segment.write_bytes(data)
+    monkeypatch.setattr(LocalObservationCache, "sync", fail)
+    if read is observer.read_dashboard_summary:
+        result = read(cfg)
+        assert not result["counts_exact"] and result["reads_consumed"] == 0
+    else:
+        with pytest.raises(ObservationError) as error:
+            read(cfg)
+        assert error.value.code == "index_unavailable"
+        if fault == "contention":
+            assert "changed during synchronization" in error.value.message
+        if fault in {"corrupt", "io"}:
+            assert "could not be read" in error.value.message
+    assert len(attempts) == (2 if fault == "contention" else 1)
+
+
+def test_dashboard_shares_one_retry_between_sync_and_hydration(cfg, monkeypatch):
+    from qqtools.plugins.qexp.runtime.observation import dashboard
+
+    seed(cfg, [KEY])
+    sync = LocalObservationCache.sync
+    attempts = []
+
+    def advance(cache, generation):
+        watermark = sync(cache, generation)
+        attempts.append(generation)
+        if len(attempts) == 1:
+            change(cfg, KEY, "failed")
+        return watermark
+
+    def change_on_load(cfg, task_id):
+        change(cfg, task_id, "queued")
+        return load_task(cfg, task_id)
+
+    monkeypatch.setattr(LocalObservationCache, "sync", advance)
+    monkeypatch.setattr(dashboard, "load_task", change_on_load)
+    result = observer.read_dashboard_summary(cfg, total_limit=2)
+    assert len(attempts) == 2
+    assert result["reads_consumed"] == 1
+    assert result["phase_counts"]["failed"] == 1
+    assert result["completeness"]["stop_reason"] == "budget_exhausted"
+
+
+def _stream(cfg):
+    epoch = projection.read_state(cfg)["generation"]
+    return event_log.segment_path(cfg, epoch, cfg.machine_name, 1)
+
+
+@pytest.mark.parametrize("cut", ["newline", "frame", "missing", "first"])
+@pytest.mark.parametrize("cache", ["cold", "prior", "warm"])
+def test_published_suffix_loss_rejects_all_readers_without_read_side_repair(cfg, cut, cache):
+    seed(cfg, [KEY])
+    stream = _stream(cfg)
+    prefix = stream.read_bytes()
+    if cache == "prior":
+        assert not list_history_page(cfg)["items"]
+    change(cfg, KEY, "failed")
+    if cache == "warm":
+        assert list_history_page(cfg)["items"][0]["task_id"] == KEY
+    state = projection.read_state(cfg)
+    if cut == "missing":
+        stream.unlink()
+    else:
+        stream.write_bytes({"newline": stream.read_bytes()[:-1], "frame": prefix, "first": b""}[cut])
+    assert_unavailable(cfg)
+    summary = observer.read_dashboard_summary(cfg)
+    assert summary["phase_counts"] == {} and summary["reads_consumed"] == 0
+    assert projection.read_state(cfg) == state
+    assert projection.inspect_observation(cfg, verify_streams=True)["state"] == "degraded"
+    assert load_task(cfg, KEY).state["projection"] == "failed"
+
+
+def test_lost_published_tail_cannot_be_overwritten_or_compacted(cfg):
+    seed(cfg, [KEY])
+    change(cfg, KEY, "failed")
+    epoch = projection.read_state(cfg)["generation"]
+    stream = _stream(cfg)
+    damaged = stream.read_bytes()[:-1]
+    stream.write_bytes(damaged)
+    with pytest.raises(event_log.CommittedTailError):
+        event_log.compact_epoch(cfg, epoch, retain_segments=0)
+    assert event_log.read_latest_snapshot(cfg, epoch)["snapshot_seq"] == 1
+    submit(cfg, ["true"], task_id="task00000002")
+    assert stream.read_bytes() == damaged
+    assert projection.read_state(cfg)["dirty"]
+    assert_unavailable(cfg)
+    assert finish_build(cfg)["generation"] != epoch
+    counts = observer.read_dashboard_summary(cfg)["phase_counts"]
+    assert counts["queued"] == counts["failed"] == 1
+
+
+def test_build_cannot_activate_a_truncated_capture(cfg):
+    seed(cfg, [KEY])
+    change(cfg, KEY, "failed")
+    request_rebuild(cfg)
+    owner = ObservationMaintenance(cfg)
+    try:
+        for _ in range(100):
+            if owner.advance()["reason"] == "task_captured":
+                break
+        else:
+            pytest.fail("no capture")
+        generation = projection.read_state(cfg)["generation"]
+        stream = _stream(cfg)
+        stream.write_bytes(stream.read_bytes()[:-1])
+        for _ in range(100):
+            result = owner.advance()
+            assert result["state"] != "active"
+            if result["state"] == "degraded":
+                assert "observation_compaction" in result["reason"]
+                break
+        else:
+            pytest.fail("damaged capture was not rejected")
+    finally:
+        owner.close()
+    assert finish_build(cfg)["generation"] != generation
+    assert list_history_page(cfg)["items"][0]["task_id"] == KEY
+
+
+@pytest.mark.parametrize("after", [False, True])
+def test_publication_boundary_write_failure_leaves_truth_recoverable(cfg, monkeypatch, after):
+    seed(cfg, [KEY])
+    replace = event_log.atomic_replace
+    calls = []
+
+    def fail(path, value):
+        if path.name != "committed.json":
+            return replace(path, value)
+        calls.append(value)
+        if after:
+            replace(path, value)
+        raise OSError("boundary persistence failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(event_log, "atomic_replace", fail)
+        change(cfg, KEY, "failed")
+    assert len(calls) == 1
+    assert projection.read_state(cfg)["dirty"]
+    assert_unavailable(cfg)
+    finish_build(cfg)
+    assert list_history_page(cfg)["items"][0]["phase"] == "failed"
+
+
+@pytest.mark.parametrize("repair", ["agent", "admin"])
+def test_stable_shortfall_rebuilds_from_truth_and_expires_cursor(cfg, repair, monkeypatch):
+    from qqtools.plugins.qexp.doctor import repair_metadata, verify_integrity
+
+    seed(cfg, [KEY])
+    submit(cfg, ["true"], task_id="task00000002")
+    cursor = observer.list_tasks_page(cfg, page_size=1)["next_cursor"]
+    before = projection.read_state(cfg)
+    change(cfg, KEY, "failed")
+    stream = _stream(cfg)
+    stream.write_bytes(stream.read_bytes()[:-1])
+    assert any(issue["code"] == "task_observation_unavailable" for issue in verify_integrity(cfg)["issues"])
+    if repair == "admin":
+        from qqtools.plugins.qexp.runtime import maintenance_full_audit
+
+        # Run each resumable slice at its next due time.
+        monkeypatch.setattr(maintenance_full_audit, "_retry_due", lambda record: True)
+        for _ in range(128):
+            result = repair_metadata(cfg, reservation_runtime_root=cfg.runtime_root, max_work_items=4)
+            if result["complete"]:
+                break
+        assert result["complete"]
+    else:
+        owner = ObservationMaintenance(cfg)
+        try:
+            assert owner.advance()["reason"] == "rebuild_requested"
+        finally:
+            owner.close()
+        finish_build(cfg)
+    assert projection.read_state(cfg)["generation"] != before["generation"]
+    assert list_history_page(cfg)["items"][0]["task_id"] == KEY
+    with pytest.raises(ObservationError) as error:
+        observer.list_tasks_page(cfg, cursor=cursor)
+    assert error.value.code == "cursor_expired"
+
+
+def test_repair_revalidates_shortfall_after_lock_contention(cfg):
+    seed(cfg, [KEY])
+    before = projection.read_state(cfg)
+    stream = _stream(cfg)
+    full = stream.read_bytes()
+    stream.write_bytes(full[:-1])
+    with exclusive(projection.observation_lock_path(cfg)):
+        assert (
+            request_rebuild(cfg, damaged_tail=(before["generation"], cfg.machine_name))["reason"] == "observation_busy"
+        )
+    stream.write_bytes(full)
+    assert (
+        request_rebuild(cfg, damaged_tail=(before["generation"], cfg.machine_name))["reason"]
+        == "observation_tail_recovered"
+    )
+    assert projection.read_state(cfg) == before
+
+
+@pytest.mark.parametrize("mutation", ["batch", "delete"])
+def test_published_boundary_covers_entire_membership_change(cfg, mutation):
+    if mutation == "batch":
+        batch(cfg, "experiment")
+    else:
+        seed(cfg, [KEY])
+        with task_writer_lock(cfg, KEY, "experiment"):
+            delete_task(cfg, KEY)
+    stream = _stream(cfg)
+    frames, end, partial = event_log.read_segment_frames(stream)
+    assert len(frames) == 2 and not partial
+    marker = read_json(stream.with_name("committed.json"))
+    assert marker["byte_offset"] == end
+    stream.write_bytes(stream.read_bytes()[: frames[0][0]])
+    assert_unavailable(cfg)
+
+
+def test_rotation_preserves_newer_publication_during_snapshot_install(cfg, monkeypatch):
+    seed(cfg, [KEY])
+    epoch = projection.read_state(cfg)["generation"]
+    write = event_log.write_snapshot
+
+    def publish_after_rotation(*args, **kwargs):
+        change(cfg, KEY, "failed")
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(event_log, "write_snapshot", publish_after_rotation)
+    event_log.compact_epoch(cfg, epoch, retain_segments=0)
+    marker = _stream(cfg).with_name("committed.json")
+    assert read_json(marker)["segment_seq"] == 2
+    assert list_history_page(cfg)["items"][0]["task_id"] == KEY
+    event_log.segment_path(cfg, epoch, cfg.machine_name, 2).write_bytes(b"")
+    assert_unavailable(cfg)
+
+
+def test_legacy_snapshot_must_cover_retired_segment(cfg):
+    seed(cfg, [KEY])
+    epoch = projection.read_state(cfg)["generation"]
+    marker = _stream(cfg).with_name("committed.json")
+    saved = read_json(marker)
+    event_log.compact_epoch(cfg, epoch, retain_segments=0)
+    assert not marker.exists()
+    # A compactor that predates markers would leave this file untouched.
+    atomic_replace(marker, saved)
+    assert observer.read_dashboard_summary(cfg)["phase_counts"]["queued"] == 1
+    atomic_replace(marker, {**saved, "byte_offset": saved["byte_offset"] + 1})
+    assert_unavailable(cfg)
+
+
+def test_missing_legacy_boundary_and_extra_suffix_are_distinct_from_loss(cfg):
+    seed(cfg, [KEY])
+    stream = _stream(cfg)
+    marker = stream.with_name("committed.json")
+    marker.unlink()
+    assert observer.read_dashboard_summary(cfg)["phase_counts"]["queued"] == 1
+    change(cfg, KEY, "failed")
+    assert marker.is_file()
+    data = stream.read_bytes()
+    first_end = event_log.read_segment_frames(stream)[0][0][0]
+    stream.write_bytes(data + data[first_end:-1])
+    assert list_history_page(cfg)["items"][0]["task_id"] == KEY
+    submit(cfg, ["true"], task_id="task00000002")
+    counts = observer.read_dashboard_summary(cfg)["phase_counts"]
+    assert counts["queued"] == counts["failed"] == 1
+
+
+def test_another_machine_cannot_hide_suffix_loss_from_a_warm_cache_or_audit(cfg):
+    from qqtools.plugins.qexp.runtime.maintenance_steps import advance_task_observation_step
+
+    seed(cfg, [KEY])
+    epoch = projection.read_state(cfg)["generation"]
+    event = event_log.task_to_upsert_event(load_task(cfg, KEY))
+    event_log.append_events(cfg, epoch, [event], machine_name="peer", publish=True)
+    assert observer.read_dashboard_summary(cfg)["counts_exact"]
+    peer = event_log.segment_path(cfg, epoch, "peer", 1)
+    peer.write_bytes(b"")
+    # The sum of stream sizes is unchanged, so checking only that sum would accept stale rows.
+    event_log.append_events(cfg, epoch, [event], publish=True)
+    assert_unavailable(cfg)
+    cursor = {}
+    for _ in range(2):
+        result = advance_task_observation_step(cfg, cursor=cursor)
+        assert not result.completed
+        cursor = result.cursor
+        if cursor.get("requested"):
+            break
+    assert cursor["requested"]
+    assert finish_build(cfg)["generation"] != epoch
+    assert observer.read_dashboard_summary(cfg)["phase_counts"]["queued"] == 1
+
+
+@pytest.mark.parametrize("fault", ["identity", "offset", "symlink", "oversized"])
+def test_untrusted_stream_boundary_never_authorizes_a_page(cfg, fault):
+    seed(cfg, [KEY])
+    marker = _stream(cfg).with_name("committed.json")
+    value = read_json(marker)
+    if fault == "symlink":
+        marker.unlink()
+        marker.symlink_to("absent")
+    elif fault == "oversized":
+        marker.write_bytes(b" " * 4097)
+    else:
+        value.update({"machine": "other"} if fault == "identity" else {"byte_offset": True})
+        atomic_replace(marker, value)
+    assert_unavailable(cfg)
+    assert projection.inspect_observation(cfg, verify_streams=True)["reason"] == "committed_tail_lost"

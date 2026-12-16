@@ -5065,11 +5065,42 @@ unavailable across later writes until capture from truth. A failed append never
 undoes truth. Agent observation maintenance detects interrupted publication
 without needing a final action from the failed writer.
 
+Published stream boundaries are a permanent, additive feature of task-events-v2.
+On the Project format 7 development line (package metadata 1.4.7, targeting
+1.5.0), normal deployment and recovery are L1. Install the package and restart
+the global Agent one machine at a time. Training continues. No Project
+conversion or fleet barrier is required. Mixed operation with the preceding
+format 7 implementation is supported throughout rollout and rollback.
+
+Each publishing writer and rebuild capture records a version 1 `committed.json`
+inside its machine stream. Under the stream lock it durably replaces this
+bounded record after the batch fsync and before clean publication or capture
+progress. The Project ID, epoch and machine bind a segment sequence and a
+complete byte offset. Raw appends never lower that minimum. Compaction may
+retire it after a durable snapshot covers the position. Readers, repair and
+append reject a missing or shortened covered segment without snapshot evidence.
+An extra unfinished suffix beyond that position remains recoverable.
+Agent maintenance checks the local machine stream. A resumable full audit
+checks one machine stream per slice, persisting its generation and directory
+offset. A shortfall must still be present in that generation under the schema
+and observation locks before it triggers a rebuild. Before rollback, repair
+known shortfalls and verify their counts and pages with the updated reader.
+
+Older readers ignore the file. Older writers need not create or advance it.
+Missing evidence remains supported indefinitely and confers no proof.
+Detection covers witnessed suffix loss on an existing machine stream.
+It cannot certify a legacy append, a lost witness, a missing stream directory,
+equal-length rewrites, or bytes overwritten by an older writer before inspection.
+The check adds no lock to warm reads and no scan of Task truth.
+
 A cache sync calculates replay offsets and applies updates in one write
 transaction. Before consuming rows, pin one SQLite read view, match the epoch and
 watermark and recheck the shared generation, revision and clean state. A partial
-trailing frame never qualifies for warm cache reuse. Release the view before
-Task hydration. ID and history pages check the clean generation and stream
+trailing frame never qualifies for warm cache reuse. Before querying candidates,
+a synchronization conflict permits one fresh view if the same generation is
+clean and active at a strictly higher shared revision. Dashboard shares this
+retry with enrichment. I/O errors, corrupted frames and unavailable generations
+do not qualify. Release the view before Task hydration. ID and history pages check the clean generation and stream
 watermark again before enrichment. Concurrent publication may return
 `index_unavailable`. Missing truth skips a candidate. Unreadable or malformed
 truth fails the page. Cursors bind Project identity, normalized filters, order,

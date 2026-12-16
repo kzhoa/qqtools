@@ -215,6 +215,7 @@ def _read_snapshot(
     reads_left: int,
     limits: _SampleSizes,
     *,
+    retry: projection.ReadRetry,
     group: str | None = None,
     recent_failed_since: str | None = None,
 ) -> tuple[_Snapshot, dict[str, _Candidate]]:
@@ -231,7 +232,7 @@ def _read_snapshot(
             return _Snapshot("degraded", generation, state["revision"]), {}
         if not event_log.epoch_dir(cfg, generation).is_dir():
             return _Snapshot("degraded", generation, state["revision"]), {}
-        with projection.read_view(cfg, state) as (cache, watermark):
+        with projection.read_view(cfg, state, retry=retry) as (cache, watermark):
             counts = cache.phase_counts(group=group)
             eligible_failed = (
                 cache.count_phase_since(PHASE_FAILED, recent_failed_since, group=group)
@@ -422,18 +423,20 @@ def read_dashboard_summary(
 
     limits = _SampleSizes(active_limit, recent_failed_limit, recent_terminal_limit)
     reads_left = total_limit
-    for _ in range(2):
+    retry = projection.ReadRetry()
+    while True:
         snapshot, candidates = _read_snapshot(
             cfg,
             reads_left,
             limits,
+            retry=retry,
             group=group,
             recent_failed_since=since_str,
         )
         hydrated = _hydrate(cfg, candidates) if candidates else {}
         reads_left -= len(candidates)
         changed = bool(candidates) and not _same_revision(cfg, snapshot)
-        if not changed or not reads_left:
+        if not changed or not reads_left or not retry.take():
             break
     return _dashboard_result(
         snapshot,

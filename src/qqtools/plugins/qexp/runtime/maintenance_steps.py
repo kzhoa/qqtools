@@ -14,6 +14,7 @@ from .attempt_recovery import finalize_orphaned_attempt, recover_running_attempt
 from .directory_capture import read_directory_entry
 from .gather_recovery import DEFAULT_GATHER_RECOVERY_MAX_SLOTS, GatherRecoveryStepResult, reconcile_gather_slots
 from .locks import schema_lock
+from .observation import event_log
 from .observation.maintenance import ObservationMaintenance, request_rebuild
 from .observation.projection import inspect_observation
 from .paths import shared_paths
@@ -713,6 +714,29 @@ def advance_task_observation_step(
             meaningful_progress=current_cursor != initial_cursor or requested.get("processed", 0) > 0,
         )
     if observation.get("state") == "active" and observation.get("dirty") is False:
+        generation = observation["generation"]
+        offset = current_cursor.get("stream_offset", 0) if current_cursor.get("stream_generation") == generation else 0
+        machine, following = read_directory_entry(event_log.streams_dir(cfg, generation), offset)
+        if machine is not None:
+            try:
+                event_log.verify_stream_tail(cfg, generation, machine)
+            except event_log.CommittedTailError:
+                requested = request_rebuild(cfg, damaged_tail=(generation, machine))
+                waiting = requested["state"] == "waiting"
+                return TaskObservationStepResult(
+                    cursor=initial_cursor if waiting else {"requested": True},
+                    completed=False,
+                    detail=requested,
+                    failure=None,
+                    meaningful_progress=not waiting,
+                )
+            return TaskObservationStepResult(
+                cursor={**current_cursor, "stream_generation": generation, "stream_offset": following},
+                completed=False,
+                detail=dict(observation),
+                failure=None,
+                meaningful_progress=True,
+            )
         return TaskObservationStepResult(
             cursor={},
             completed=True,

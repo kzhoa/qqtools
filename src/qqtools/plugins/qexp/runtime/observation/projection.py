@@ -6,7 +6,7 @@ import re
 import sqlite3
 import stat
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,7 +27,7 @@ from ..store import (
     sync_directory_fenced,
 )
 from . import event_log
-from .local_cache import LocalObservationCache
+from .local_cache import CacheViewChanged, LocalObservationCache
 
 if TYPE_CHECKING:
     from ..records import TaskRecord
@@ -198,10 +198,16 @@ def _status(state: dict[str, Any] | None, *, degraded: bool = False) -> dict[str
     return {key: state[key] for key in ("state", "generation", "dirty", "revision")}
 
 
-def inspect_observation(cfg: object) -> dict[str, Any]:
+def inspect_observation(cfg: object, *, verify_streams: bool = False) -> dict[str, Any]:
     """Return advisory state without allowing malformed state to escape as healthy."""
     try:
-        return _status(read_state(cfg))
+        state = read_state(cfg)
+        if verify_streams and state and state["state"] == "active" and not state["dirty"]:
+            try:
+                event_log.verify_committed_tails(cfg, state["generation"])
+            except event_log.CommittedTailError:
+                return {**_status(state), "state": "degraded", "dirty": True, "reason": "committed_tail_lost"}
+        return _status(state)
     except (OSError, TypeError, ValueError):
         return _status(None, degraded=True)
 
@@ -278,7 +284,7 @@ def _publish(
         if make_events is None:
             return
         try:
-            event_log.append_events(cfg, state["generation"], make_events())
+            event_log.append_events(cfg, state["generation"], make_events(), publish=True)
             write_state(cfg, state)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             # Truth committed. The durable invalidation drives background repair
@@ -339,14 +345,46 @@ def delete_task_truth(
     )
 
 
+@dataclass(slots=True)
+class ReadRetry:
+    """One retry shared by view acquisition and Dashboard enrichment."""
+
+    used: bool = False
+
+    def take(self) -> bool:
+        if self.used:
+            return False
+        self.used = True
+        return True
+
+
 @contextmanager
-def read_view(cfg: object, state: dict[str, Any]) -> Iterator[tuple[LocalObservationCache, int]]:
-    """Pin the synchronized rows before checking for a concurrent publication."""
+def read_view(
+    cfg: object, state: dict[str, Any], *, retry: ReadRetry | None = None
+) -> Iterator[tuple[LocalObservationCache, int]]:
+    """Reacquire a view only before any candidate query and only on proven progress."""
+    retry = retry or ReadRetry()
     with LocalObservationCache(cfg) as cache:
-        with cache.read_view(state["generation"]) as watermark:
-            if read_state(cfg) != state:
-                raise RuntimeError("Task observation changed during synchronization.")
-            yield cache, watermark
+        while True:
+            with ExitStack() as view:
+                try:
+                    watermark = view.enter_context(cache.read_view(state["generation"]))
+                except CacheViewChanged:
+                    current = read_state(cfg)
+                    if current == state:
+                        raise
+                else:
+                    current = read_state(cfg)
+                    if current == state:
+                        yield cache, watermark
+                        return
+            if current is None or current["state"] != "active" or current["dirty"]:
+                raise _observation_error("index_unavailable", "Task observation index is unavailable.")
+            if current["generation"] != state["generation"] or current["revision"] <= state["revision"]:
+                raise _observation_error("index_unavailable", "Task observation view is no longer valid.")
+            if not retry.take():
+                raise _observation_error("index_unavailable", "Task observation changed during synchronization.")
+            state = current
 
 
 def read_candidates(
@@ -361,6 +399,8 @@ def read_candidates(
     prefix: str | None = None,
 ) -> CandidateRead:
     """Read one bounded indexed candidate page from the local SQLite WAL cache."""
+    from .api import ObservationError
+
     try:
         validate_project_format(cfg)
     except (OSError, TypeError, ValueError) as exc:
@@ -381,6 +421,8 @@ def read_candidates(
                 )
             else:
                 keys, exhausted = cache.query_prefix_candidates(prefix, phase=phase, group=group, limit=max_candidates)
+    except ObservationError:
+        raise
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error) as exc:
         raise _observation_error("index_unavailable", "Task observation cache could not be read.", exc) from exc
     return CandidateRead(epoch, keys, exhausted, watermark)
