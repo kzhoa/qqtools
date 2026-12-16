@@ -2298,6 +2298,14 @@ wait may be resumed by a future Project activation and does not retain the agent
 wakes the working set when due and is cleared immediately when its binding is disabled, replaced,
 or superseded, or by a newer activation, so stale generations cannot retain the agent and newly
 due work is not delayed behind an older descriptor's retry time.
+Scheduling notifications prompt a check of the facts relevant to each decision. Repeated
+observations of unchanged facts cannot by themselves revoke a decision. For maintenance,
+a newer activation means a change of the accepted Project checkpoint (epoch and sequence).
+Replaying an unacknowledged suffix or advancing a replay page under the same checkpoint
+preserves the descriptor deadline and service failure backoff. A changed checkpoint reopens
+maintenance even if the new epoch has a lower sequence. A local wake preserves machine-owned
+deadlines. When a nonblocking wait loses its lane acknowledgement, a current activation
+permits bounded confirmation so the wait does not keep the Agent resident.
 Maintenance quiescence is acknowledged only against the local activation turn captured before
 that worker starts. A later activation or local wake invalidates the old turn, including its
 cached idle settlement. Replayed requests without a retained turn do not certify quiescence;

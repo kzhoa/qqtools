@@ -15,7 +15,7 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent import dispatch_loop
-from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.context import MachineRuntime, MaintenanceWait
 from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle_locked
 from qqtools.plugins.qexp.agent.idle_exit import can_exit_when_idle
 from qqtools.plugins.qexp.agent.project_io import admission as project_io_admission_module
@@ -2298,7 +2298,8 @@ def test_maintenance_idle_proof_waits_for_activation_without_restarting_workers(
         else:
             raise AssertionError("initial idle descriptor proof did not complete")
         assert completions[binding.project_id]["maintenance_state"] == "idle"
-        provisional_turn = next(iter(controller._maintenance_descriptor_settled.values()))
+        provisional_turn, expiry = next(iter(controller._maintenance_descriptor_settled.values()))
+        assert expiry > time.monotonic()
         assert provisional_turn.unknown
         assert "maintenance" not in state.acknowledged_lanes
         for _ in range(3):
@@ -2449,14 +2450,14 @@ def test_maintenance_descriptor_producer_handoff_wait_does_not_inhibit_idle(tmp_
         work_generation=prepared["identity"]["work_generation"],
     )
     assert first is not None
-    assert binding.project_id in runtime.maintenance_retry_deadlines
-    assert binding.project_id not in runtime.maintenance_retry_idle_blocked_projects
+    assert binding.project_id in runtime.maintenance_waits
+    assert not runtime.maintenance_blocks_idle
 
-    _retry_binding, retry_at = runtime.maintenance_retry_deadlines[binding.project_id]
+    retry_at = runtime.maintenance_waits[binding.project_id].due_at
     while time.monotonic() < retry_at:
         time.sleep(0.02)
     dispatch_loop._activate_due_maintenance_retries(runtime, bindings)
-    assert binding.project_id not in runtime.maintenance_retry_deadlines
+    assert binding.project_id not in runtime.maintenance_waits
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         completions = controller.advance_maintenance_descriptor_work(bindings, revision)
@@ -2505,15 +2506,15 @@ def test_maintenance_descriptor_machine_timer_inhibits_idle_and_retries(tmp_path
     else:
         raise AssertionError("future descriptor wait was not observed")
 
-    assert binding.project_id in runtime.maintenance_retry_deadlines
-    assert binding.project_id in runtime.maintenance_retry_idle_blocked_projects
+    assert binding.project_id in runtime.maintenance_waits
+    assert runtime.maintenance_waits[binding.project_id].idle_blocking
     assert not can_exit_when_idle(runtime, has_consumed_binding=True)
-    _retry_binding, retry_at = runtime.maintenance_retry_deadlines[binding.project_id]
+    retry_at = runtime.maintenance_waits[binding.project_id].due_at
     while time.monotonic() < retry_at:
         time.sleep(0.01)
     dispatch_loop._activate_due_maintenance_retries(runtime, bindings)
-    assert binding.project_id not in runtime.maintenance_retry_deadlines
-    assert binding.project_id not in runtime.maintenance_retry_idle_blocked_projects
+    assert binding.project_id not in runtime.maintenance_waits
+    assert not runtime.maintenance_blocks_idle
 
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -2535,8 +2536,7 @@ def test_maintenance_retry_timer_is_pruned_from_local_registry_snapshot(
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
     _cfg, binding, _revision, _bindings = _registered(tmp_path, "project", runtime)
-    runtime.maintenance_retry_deadlines[binding.project_id] = (binding, time.monotonic() + 3600.0)
-    runtime.maintenance_retry_idle_blocked_projects.add(binding.project_id)
+    runtime.maintenance_waits[binding.project_id] = MaintenanceWait(binding, time.monotonic() + 3600.0, True)
 
     current = (
         replace(binding, enabled=False)
@@ -2550,8 +2550,8 @@ def test_maintenance_retry_timer_is_pruned_from_local_registry_snapshot(
     monkeypatch.setattr(runtime, "binding_state", reject_shared_binding_probe)
     dispatch_loop._activate_due_maintenance_retries(runtime, [current])
 
-    assert binding.project_id not in runtime.maintenance_retry_deadlines
-    assert binding.project_id not in runtime.maintenance_retry_idle_blocked_projects
+    assert binding.project_id not in runtime.maintenance_waits
+    assert not runtime.maintenance_blocks_idle
 
 
 @pytest.mark.parametrize("replacement", ["disabled", "generation"])
@@ -2609,25 +2609,20 @@ def test_maintenance_descriptor_idle_settlement_reopens_after_activation(tmp_pat
     assert identity is not None
     service_key = controller._maintenance_descriptor_service_key(identity)
     controller._record_service_failure(service_key)
-    assert not controller._service_retry_is_due(service_key)
+    assert not controller._services.service_retry_is_due(service_key)
+    failure = controller._service_backoff[service_key]
+    state = runtime.working_set._states[runtime.working_set._identity(binding)]
+    previous = state.checkpoint
+    state.observation_due = True
+    _observe_working_set_activation(runtime, controller, bindings, revision)
+    assert state.checkpoint == previous
+    assert controller._service_backoff[service_key] == failure
     descriptor = _activate_missing_deadline_descriptor(cfg, suffix="reactivated")
-    deadline = time.monotonic() + 30.0
-    while time.monotonic() < deadline:
-        activation = controller.advance_activation_observations(
-            bindings,
-            revision,
-            {binding.project_id: {"epoch": None, "sequence": 0}},
-        )
-        if binding.project_id in activation:
-            break
-        time.sleep(0.02)
-    else:
-        raise AssertionError(
-            "descriptor activation was not observed: "
-            f"status={executor.status_view()!r}, unresolved={executor.unresolved_requests()!r}, "
-            f"backoff={controller._service_backoff!r}"
-        )
-    assert controller._service_retry_is_due(service_key)
+    state.observation_due = True
+    _observe_working_set_activation(runtime, controller, bindings, revision)
+    assert state.checkpoint != previous
+    assert service_key not in controller._service_backoff
+    assert controller._services.service_retry_is_due(service_key)
 
     deadline = time.monotonic() + 30.0
     while time.monotonic() < deadline:
@@ -7800,5 +7795,156 @@ def test_activation_recovery_interrupted_after_event_is_outcome_unknown(tmp_path
         assert read_json(journal.activation_event_path(root, pending["epoch"], pending["sequence"])) == {
             "project_activation_event": pending
         }
+    finally:
+        executor.shutdown()
+
+
+def test_unconsumed_maintenance_result_excludes_activation_observation(tmp_path):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision, _ = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    try:
+        request = executor.prepare_maintenance_descriptor_advance(binding, revision)
+        assert executor.start(request.request_id) is not None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            executor.poll()
+            if (
+                executor.load_result(request.request_id) is not None
+                and executor.status_view()["active_worker_count"] == 0
+            ):
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("descriptor worker did not finish")
+        with pytest.raises(project_io_executor_module.ProjectIOProtocolError, match="unresolved request"):
+            executor.prepare_activation_observe(binding, revision)
+        assert executor.consume(request.request_id, request) is not None
+        assert executor.prepare_activation_observe(binding, revision)
+    finally:
+        executor.shutdown()
+
+
+@pytest.mark.parametrize("outcome", ["retryable_error", "outcome_unknown"])
+def test_maintenance_descriptor_retry_preserves_only_unresolved_request(tmp_path, monkeypatch, outcome):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    now = 100.0
+    controller = ProjectIOController(runtime, executor, monotonic=lambda: now)
+    _advance_until_validated(controller, bindings, revision, binding.project_id)
+    real_start = executor.start
+    attempts = []
+
+    def advance():
+        return controller.advance_maintenance_descriptor_work(bindings, revision)
+
+    try:
+        monkeypatch.setattr(executor, "start", lambda request_id: attempts.append(request_id))
+        advance()
+        (request,) = executor.unresolved_requests()
+        rid = request.request_id
+        key = controller._maintenance_descriptor_service_key(controller._request_identity(request))
+        for count in (1, 2):
+            delay = controller._service_backoff[key]
+            assert delay.consecutive_failures == count
+            assert delay.retry_at > now
+            advance()
+            assert attempts == [rid] * count
+            now = delay.retry_at
+            if count == 1:
+                advance()
+
+        if outcome == "outcome_unknown":
+            # A lost reply has no resolution archive. Retry the exact owned request.
+            result = ProjectIOResult(
+                request=request,
+                status=outcome,
+                reason_code="project_io_outcome_unknown",
+                completed_at="2026-10-04T00:00:01Z",
+                evidence={},
+            )
+            executor._write_record(executor._record_path("results", rid), result.to_dict(), "project_io_result")
+            advance()
+            assert executor.load_result(rid) is None
+            assert executor._find_resolution(rid, request) is None
+            assert controller._service_backoff[key].consecutive_failures == 3
+            now = controller._service_backoff[key].retry_at
+        else:
+            atomic_replace(
+                project_activation_module.activation_pending_path(cfg.shared_root), {"project_activation_pending": {}}
+            )
+
+        monkeypatch.setattr(executor, "start", real_start)
+        advance()
+        assert key not in controller._service_backoff
+        assert list(executor.unresolved_requests()) == [request]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            advance()
+            if not executor.unresolved_requests():
+                break
+            time.sleep(0.02)
+        resolution, result = executor._find_resolution(rid, request)
+        assert resolution == "consumed"
+        if outcome == "outcome_unknown":
+            assert result.status == "completed"
+            assert key not in controller._service_backoff
+        else:
+            assert result.status == outcome
+            delay = controller._service_backoff[key]
+            assert delay.consecutive_failures == 1 and delay.retry_at > now
+            advance()
+            assert not executor.unresolved_requests()
+            now = delay.retry_at
+            advance()
+            (fresh,) = executor.unresolved_requests()
+            assert fresh.request_id != rid
+    finally:
+        executor.shutdown()
+
+
+def test_maintenance_settlement_evicts_and_expires_with_its_turn(tmp_path):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, first, _, _ = _registered(tmp_path, "a", runtime)
+    _, second, revision, bindings = _registered(tmp_path, "b", runtime)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    now = 100.0
+    controller = ProjectIOController(runtime, executor, monotonic=lambda: now)
+    try:
+        for binding in bindings:
+            _advance_until_validated(controller, bindings, revision, binding.project_id)
+        _observe_working_set_activation(runtime, controller, bindings, revision)
+        controller._services.max_retained_intents = 1
+        deadline = time.monotonic() + 10
+        seen = set()
+        while time.monotonic() < deadline:
+            completed = controller.advance_maintenance_descriptor_work(bindings, revision)
+            if completed:
+                seen.update(completed)
+                ((identity, (turn, due)),) = controller._maintenance_descriptor_settled.items()
+                assert identity.project_id == turn.project_id and turn.project_id in completed
+                assert due == now + 30
+                if seen == {first.project_id, second.project_id}:
+                    break
+            time.sleep(0.02)
+        else:
+            pytest.fail("both bindings must receive a maintenance turn")
+        retained = next(b for b in bindings if b.project_id == turn.project_id)
+        # The evicted peer may already have been readmitted in the completion pass.
+        now = due - 1
+        controller.advance_maintenance_descriptor_work([retained], revision)
+        assert all(r.project_id != retained.project_id for r in executor.unresolved_requests())
+        assert controller._maintenance_descriptor_settled[identity] == (turn, due)
+        now = due
+        controller.advance_maintenance_descriptor_work([retained], revision)
+        assert not controller._maintenance_descriptor_settled
+        assert any(r.project_id == retained.project_id for r in executor.unresolved_requests())
     finally:
         executor.shutdown()

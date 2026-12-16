@@ -17,6 +17,7 @@ from ....runtime.authority_scan import validate_evidence_path
 from ....runtime.paths import local_paths, machine_project_paths
 from ....runtime.store import read_json_limited
 from ...bindings import ProjectBinding
+from ...context import MaintenanceWait
 from ...working_set import BindingTurn
 from ..executor import ProjectIOProtocolError
 from ..ledger import OperationLedger
@@ -41,9 +42,7 @@ class MaintenanceAndUpgradeDriver:
         self.terminal_cleanup_delay: dict[ValidationIdentity, float] = {}
 
         self.maintenance_descriptor_rotation = BindingRotation(services.max_retained_intents)
-        self.maintenance_descriptor_settled: dict[ValidationIdentity, BindingTurn] = {}
-        self.maintenance_settled_recheck_due: dict[ValidationIdentity, float] = {}
-        self.maintenance_descriptor_dirty: set[ValidationIdentity] = set()
+        self.maintenance_descriptor_settled: dict[ValidationIdentity, tuple[BindingTurn, float]] = {}
         self.maintenance_descriptor_turns: dict[str, BindingTurn] = {}
 
     @property
@@ -80,13 +79,6 @@ class MaintenanceAndUpgradeDriver:
         if idle is not True and not self.upgrade_ledger.get(identity, {}).get("pending"):
             self.upgrade_ledger.clear_entry(identity)
             self.upgrade_ledger.clear_due(identity)
-
-    def on_activation_replay_advanced(self, identity: ValidationIdentity, *, descriptor_unresolved: bool) -> None:
-        self.maintenance_descriptor_settled.pop(identity, None)
-        self.maintenance_settled_recheck_due.pop(identity, None)
-        self._services.clear_service_failure(self.maintenance_descriptor_service_key(identity))
-        if descriptor_unresolved:
-            self.maintenance_descriptor_dirty.add(identity)
 
     def advance_upgrade_work(
         self,
@@ -290,24 +282,15 @@ class MaintenanceAndUpgradeDriver:
             if identity is not None and binding.enabled and identity in self._services.validated:
                 current[identity] = binding
         working_set = self._services.runtime.working_set
+        now_mono = self._services.monotonic()
+        waits = self._services.runtime.maintenance_waits
         self.maintenance_descriptor_settled = {
-            identity: turn
-            for identity, turn in self.maintenance_descriptor_settled.items()
+            identity: (turn, due)
+            for identity, (turn, due) in self.maintenance_descriptor_settled.items()
             if identity in current
+            and due > now_mono
             and (working_set.is_current_turn(turn) or working_set.is_turn_observation_pending(turn))
         }
-        now_mono = self._services.monotonic()
-        for identity in list(self.maintenance_descriptor_settled):
-            due = self.maintenance_settled_recheck_due.get(identity)
-            if due is not None and due <= now_mono:
-                self.maintenance_descriptor_settled.pop(identity, None)
-                self.maintenance_settled_recheck_due.pop(identity, None)
-        self.maintenance_settled_recheck_due = {
-            identity: due
-            for identity, due in self.maintenance_settled_recheck_due.items()
-            if identity in self.maintenance_descriptor_settled
-        }
-        self.maintenance_descriptor_dirty.intersection_update(current)
 
         unresolved_by_id = {request.request_id: request for request in unresolved}
         self.maintenance_descriptor_turns = {
@@ -327,7 +310,6 @@ class MaintenanceAndUpgradeDriver:
                 if self._services.executor.resolve_stale_maintenance_descriptor(request.request_id, request):
                     unresolved_by_id.pop(request.request_id, None)
                     self._services.started_requests.discard(request.request_id)
-                    self.maintenance_descriptor_dirty.discard(identity)
                     self.maintenance_descriptor_turns.pop(request.request_id, None)
                 continue
             processed.add(binding.project_id)
@@ -368,55 +350,32 @@ class MaintenanceAndUpgradeDriver:
                 evidence = dict(consumed.evidence)
                 completions[binding.project_id] = evidence
                 state = evidence.get("maintenance_state")
-                observed_newer_activation = identity in self.maintenance_descriptor_dirty
-                self.maintenance_descriptor_dirty.discard(identity)
+                self._services.clear_service_failure(key)
+                waits.pop(binding.project_id, None)
+                terminal = state in {"idle", "completed", "intervention"} and not evidence.get("more")
                 if turn is not None:
                     working_set.acknowledge(
                         turn,
-                        quiescent=(
-                            not observed_newer_activation
-                            and (
-                                state in {"idle", "completed", "intervention"}
-                                and not evidence.get("more")
-                                or state == "waiting"
-                                and not evidence.get("idle_blocking")
-                                and not evidence.get("more")
-                            )
-                        ),
+                        quiescent=terminal
+                        or (state == "waiting" and not evidence.get("idle_blocking") and not evidence.get("more")),
                     )
                 if (
-                    not observed_newer_activation
-                    and state in {"idle", "completed", "intervention"}
-                    and not evidence.get("more")
+                    terminal
                     and turn is not None
                     and (working_set.is_current_turn(turn) or working_set.is_turn_observation_pending(turn))
                 ):
-                    self.maintenance_descriptor_settled.pop(identity, None)
-                    self.maintenance_descriptor_settled[identity] = turn
-                    self.maintenance_settled_recheck_due[identity] = (
-                        self._services.monotonic() + _SETTLED_GATHER_RECHECK_SECONDS
+                    self.maintenance_descriptor_settled[identity] = (
+                        turn,
+                        self._services.monotonic() + _SETTLED_GATHER_RECHECK_SECONDS,
                     )
                     while len(self.maintenance_descriptor_settled) > self._services.max_retained_intents:
-                        evicted = next(iter(self.maintenance_descriptor_settled))
-                        del self.maintenance_descriptor_settled[evicted]
-                        self.maintenance_settled_recheck_due.pop(evicted, None)
-                    self._services.clear_service_failure(key)
-                    self._services.runtime.maintenance_retry_deadlines.pop(binding.project_id, None)
-                    self._services.runtime.maintenance_retry_idle_blocked_projects.discard(binding.project_id)
-                elif state == "waiting" and isinstance(evidence.get("next_due_at"), str):
+                        del self.maintenance_descriptor_settled[next(iter(self.maintenance_descriptor_settled))]
+                elif evidence["next_due_at"] is not None:
                     due_at = datetime.fromisoformat(evidence["next_due_at"].replace("Z", "+00:00"))
                     delay = max(0.0, (due_at - datetime.now(timezone.utc)).total_seconds())
-                    retry_at = self._services.monotonic() + delay
-                    self._services.service_ledger.set_backoff(key, retry_at, consecutive_failures=0)
-                    self._services.runtime.maintenance_retry_deadlines[binding.project_id] = (binding, retry_at)
-                    if evidence.get("idle_blocking"):
-                        self._services.runtime.maintenance_retry_idle_blocked_projects.add(binding.project_id)
-                    else:
-                        self._services.runtime.maintenance_retry_idle_blocked_projects.discard(binding.project_id)
-                else:
-                    self._services.clear_service_failure(key)
-                    self._services.runtime.maintenance_retry_deadlines.pop(binding.project_id, None)
-                    self._services.runtime.maintenance_retry_idle_blocked_projects.discard(binding.project_id)
+                    waits[binding.project_id] = MaintenanceWait(
+                        binding, self._services.monotonic() + delay, evidence["idle_blocking"]
+                    )
             else:
                 self._services.record_service_failure(key)
 
@@ -424,6 +383,20 @@ class MaintenanceAndUpgradeDriver:
         for identity in self.maintenance_descriptor_rotation.candidates(current, can_start=can_start):
             binding = current[identity]
             if identity in self.maintenance_descriptor_settled or binding.project_id in processed:
+                continue
+            wait = waits.get(binding.project_id)
+            # A producer handoff must not keep a newly woken binding resident
+            # after its maintenance acknowledgement has been invalidated.
+            if (
+                wait is not None
+                and wait.binding == binding
+                and now_mono < wait.due_at
+                and (
+                    wait.idle_blocking
+                    or not working_set.has_current_activation(binding)
+                    or working_set.is_lane_quiescent(binding, "maintenance")
+                )
+            ):
                 continue
             key = self.maintenance_descriptor_service_key(identity)
             if not self._services.service_retry_is_due(key):

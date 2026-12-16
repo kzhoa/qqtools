@@ -193,9 +193,7 @@ class DriverServices:
     offer_hook: Callable[..., None] | None = None
     observe_upgrade_idle_hook: Callable[[ValidationIdentity, bool | None], None] | None = None
     mark_ready_index_needed_hook: Callable[[ValidationIdentity], None] | None = None
-    on_activation_replay_advanced_hook: Callable[[ValidationIdentity, str, bool], None] | None = None
     scheduler_is_quiescent_hook: Callable[[ProjectBinding, int], bool] | None = None
-    service_retry_is_due_hook: Callable[[ServiceKey], bool] | None = None
 
     @property
     def observed_executor_epoch(self) -> str | None:
@@ -327,8 +325,6 @@ class DriverServices:
         )
 
     def service_retry_is_due(self, key: ServiceKey) -> bool:
-        if self.service_retry_is_due_hook is not None:
-            return self.service_retry_is_due_hook(key)
         return self.service_ledger.retry_is_due(key)
 
     def record_service_failure(self, key: ServiceKey) -> None:

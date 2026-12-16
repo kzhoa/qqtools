@@ -89,9 +89,7 @@ class ProjectIOController:
         self._services.offer_hook = lambda *args, **kwargs: self._offer_new_request(*args, **kwargs)
         self._services.observe_upgrade_idle_hook = self._observe_upgrade_idle
         self._services.mark_ready_index_needed_hook = self._mark_ready_index_needed
-        self._services.on_activation_replay_advanced_hook = self._on_activation_replay_advanced
         self._services.scheduler_is_quiescent_hook = lambda binding, rev: self.scheduler_is_quiescent(binding, rev)
-        self._services.service_retry_is_due_hook = lambda key: self._service_retry_is_due(key)
         self.turn_tracker.set_callbacks(
             on_first_healthy_poll=self._on_first_healthy_poll,
             on_active_poll=self._on_active_poll,
@@ -141,12 +139,15 @@ class ProjectIOController:
         self._heartbeat_driver.snapshots.finish_admission(snapshot_admission_status)
         self._scheduler_driver.on_turn_exit()
 
-    def _on_activation_replay_advanced(
-        self, identity: ValidationIdentity, project_id: str, descriptor_unresolved: bool
-    ) -> None:
-        self._maintenance_driver.on_activation_replay_advanced(identity, descriptor_unresolved=descriptor_unresolved)
-        self.runtime.maintenance_retry_deadlines.pop(project_id, None)
-        self.runtime.maintenance_retry_idle_blocked_projects.discard(project_id)
+    def reopen_maintenance(self, bindings: Sequence[ProjectBinding], registry_revision: int) -> None:
+        """Release old descriptor delays only for accepted checkpoint changes."""
+        for binding in bindings:
+            wait = self.runtime.maintenance_waits.get(binding.project_id)
+            if wait is not None and wait.binding == binding:
+                del self.runtime.maintenance_waits[binding.project_id]
+            identity = self._binding_identity(binding, registry_revision, self._observed_executor_epoch)
+            if identity is not None:
+                self._services.clear_service_failure(self._maintenance_descriptor_service_key(identity))
 
     # --- Shared internal accessors composed from tracker, ledger, and drivers ---
 
@@ -267,9 +268,6 @@ class ProjectIOController:
 
     def _request_identity(self, request: ProjectIORequest) -> ValidationIdentity:
         return self._services.request_identity(request)
-
-    def _service_retry_is_due(self, key: ServiceKey) -> bool:
-        return self._service_ledger.retry_is_due(key)
 
     def _record_service_failure(self, key: ServiceKey) -> None:
         self._services.record_service_failure(key)

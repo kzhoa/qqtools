@@ -475,8 +475,9 @@ class BindingWorkingSet:
         self,
         intents: Sequence[ActivationObservationIntent],
         results: Mapping[str, Mapping[str, Any]],
-    ) -> None:
-        """Apply bounded replay observations and wake changed dormant bindings."""
+    ) -> list[ProjectBinding]:
+        """Return bindings whose accepted checkpoint changed, independent of replay lag."""
+        changed = []
         by_project = {intent.binding.project_id: intent for intent in intents}
         now = _monotonic()
         with self._lock:
@@ -521,6 +522,7 @@ class BindingWorkingSet:
                 previous_checkpoint = state.checkpoint
                 was_dormant = state.state == "dormant"
                 if checkpoint != previous_checkpoint:
+                    changed.append(binding)
                     self._wake_locked(
                         identity,
                         state,
@@ -569,6 +571,8 @@ class BindingWorkingSet:
                         self._persist_locked(identity, state)
                 else:
                     self._persist_locked(identity, state)
+
+        return changed
 
     def select_activation_acknowledgements(
         self,

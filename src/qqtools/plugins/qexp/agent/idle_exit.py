@@ -33,7 +33,7 @@ def can_exit_when_idle(runtime: MachineRuntime, *, has_consumed_binding: bool) -
         return False
     if getattr(runtime, "recovery_enrollment_pending_projects", set()):
         return False
-    if getattr(runtime, "maintenance_retry_idle_blocked_projects", set()):
+    if getattr(runtime, "maintenance_blocks_idle", False):
         return False
     if not has_consumed_binding:
         # Startup waits until the current process has validated and consumed a binding.

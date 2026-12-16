@@ -16,7 +16,7 @@ import pytest
 from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.agent import registration as registration_module
 from qqtools.plugins.qexp.agent import working_set as working_set_module
-from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.context import MachineRuntime, MaintenanceWait
 from qqtools.plugins.qexp.agent.dispatch_loop import _advance_activation_working_set
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
@@ -995,12 +995,12 @@ def test_due_maintenance_retry_preserves_unrelated_turns(tmp_path, initial):
     state = _state(working_set, binding)
     before = state.lane_revision
     cold_due = state.next_cold_reconcile_at
-    if initial == "blocking":
-        runtime.maintenance_retry_idle_blocked_projects.add(binding.project_id)
-    runtime.maintenance_retry_deadlines[binding.project_id] = (binding, time.monotonic() - 1)
+    runtime.maintenance_waits[binding.project_id] = MaintenanceWait(
+        binding, time.monotonic() - 1, initial == "blocking"
+    )
     _activate_due_maintenance_retries(runtime, [binding])
-    assert not runtime.maintenance_retry_deadlines
-    assert not runtime.maintenance_retry_idle_blocked_projects
+    assert not runtime.maintenance_waits
+    assert not runtime.maintenance_blocks_idle
     if initial == "blocking":
         assert working_set.resident_bindings() == [binding]
         assert turn is not None and not working_set.is_current_turn(turn)
@@ -1222,25 +1222,190 @@ def test_pending_wake_does_not_advance_an_existing_descriptor_deadline(tmp_path)
     else:
         pytest.fail("future work did not settle")
     key = binding.project_id
-    timer = runtime.maintenance_retry_deadlines[key]
-    assert timer[1] > time.monotonic() + 500
+    timer = runtime.maintenance_waits[key]
+    assert timer.due_at > time.monotonic() + 500
     queue = outbox._state_path(cfg)
     witness = queue.stat()
     previous = journal.read_project_activation(cfg.shared_root)["project_activation"]
     pending = {**previous, "sequence": previous["sequence"] + 1}
     atomic_replace(journal.activation_pending_path(cfg.shared_root), {"project_activation_pending": pending})
     for remaining in (550, 300, 1):
-        controller._monotonic = lambda: timer[1] - remaining
+        controller._monotonic = lambda: timer.due_at - remaining
         state.next_observation_at = 0
         _drive_activation(ws, lambda: state.next_observation_at > 0)
         assert controller.advance_maintenance_descriptor_work(bindings, revision) == {}
         assert not controller.executor.unresolved_requests()
-        assert runtime.maintenance_retry_deadlines[key] == timer
-        assert key in runtime.maintenance_retry_idle_blocked_projects
+        assert runtime.maintenance_waits[key] == timer
+        assert runtime.maintenance_waits[key].idle_blocking
         assert queue.stat() == witness
         assert journal.has_pending_project_activation(cfg.shared_root)
-    controller._monotonic = lambda: timer[1] + 1
+    controller._monotonic = lambda: timer.due_at + 1
     controller.advance_maintenance_descriptor_work(bindings, revision)
     assert any(
         req.operation_kind == "maintenance_descriptor_advance" for req in controller.executor.unresolved_requests()
     )
+
+
+def test_repeated_activation_suffix_preserves_maintenance_wait(tmp_path):
+    from qqtools.plugins.qexp.runtime import maintenance_outbox as outbox
+    from tests.integration.qexp.test_project_io_controller import (
+        _activate_missing_deadline_descriptor,
+        _advance_until_validated,
+    )
+
+    runtime, [(cfg, binding)] = _bindings(tmp_path, 1)
+    key = binding.project_id
+    identity = _activate_missing_deadline_descriptor(cfg)["identity"]
+    outbox.update_work(
+        cfg,
+        kind=identity["kind"],
+        target_id=identity["target_id"],
+        work_generation=identity["work_generation"],
+        state="waiting",
+        due_at=(datetime.now(timezone.utc) + timedelta(seconds=600)).isoformat(),
+        publish_activation=False,
+    )
+    revision, bindings = runtime.load_registry_snapshot()
+    ws = runtime.working_set
+    ws.reconcile(bindings, revision=revision)
+    state = _state(ws, binding)
+    _drive_activation(ws, lambda: state.activation_observed)
+    controller = runtime.project_io_controller
+    _advance_until_validated(controller, bindings, revision, key)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if (
+            controller.advance_maintenance_descriptor_work(bindings, revision).get(key, {}).get("maintenance_state")
+            == "waiting"
+        ):
+            break
+        time.sleep(0.02)
+    timer = runtime.maintenance_waits[key]
+    checkpoint = state.checkpoint
+    assert checkpoint[1] > state.replay_sequence == 0
+    queue = outbox._state_path(cfg)
+    witness = queue.stat()
+    for _ in range(3):
+        state.next_observation_at = 0
+        _drive_activation(ws, lambda: state.next_observation_at > 0)
+        assert state.checkpoint == checkpoint and state.replay_sequence == 0
+        assert runtime.maintenance_waits.get(key) == timer
+        assert runtime.maintenance_waits[key].idle_blocking
+        assert controller.advance_maintenance_descriptor_work(bindings, revision) == {}
+        assert not controller.executor.unresolved_requests()
+        assert queue.stat() == witness
+
+    _activate_missing_deadline_descriptor(cfg, suffix="new")
+    state.next_observation_at = 0
+    _drive_activation(ws, lambda: state.checkpoint != checkpoint)
+    assert key not in runtime.maintenance_waits
+    controller.advance_maintenance_descriptor_work(bindings, revision)
+    assert any(r.operation_kind == "maintenance_descriptor_advance" for r in controller.executor.unresolved_requests())
+
+
+@pytest.mark.parametrize("change", ["registry", "wake", "lost_turn", "unknown"])
+def test_nonblocking_maintenance_wait_allows_idle_after_proof_loss(tmp_path, change):
+    from qqtools.plugins.qexp.agent.idle_exit import can_exit_when_idle
+    from qqtools.plugins.qexp.agent.setup import initialize_machine
+    from qqtools.plugins.qexp.runtime import maintenance_outbox as outbox
+    from tests.integration.qexp.test_project_io_controller import _advance_until_validated
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1", agent_mode="on_demand")
+    cfg = init_shared_root(tmp_path / "a/.qexp", "gpu-1")
+    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
+    key = binding.project_id
+    work = dict(kind="group_cancel", target_id="cancel", work_generation="cancel")
+    outbox.activate_work(cfg, outbox.prepare_work(cfg, **work))
+    outbox.update_work(
+        cfg,
+        **work,
+        state="waiting",
+        due_at=(datetime.now(timezone.utc) + timedelta(seconds=600)).isoformat(),
+        publish_activation=False,
+    )
+    revision, bindings = runtime.load_registry_snapshot()
+    ws = runtime.working_set
+    ws.reconcile(bindings, revision=revision)
+    runtime.activation_wake.capture(revision, bindings)
+    state = _state(ws, binding)
+    _drive_activation(ws, lambda: state.activation_observed)
+    controller = runtime.project_io_controller
+    _advance_until_validated(controller, bindings, revision, key)
+
+    def confirm(*, lose_turn=False):
+        assert not controller.advance_maintenance_descriptor_work(bindings, revision)
+        (request,) = controller.executor.unresolved_requests()
+        assert request.operation_kind == "maintenance_descriptor_advance"
+        if lose_turn:
+            del controller._maintenance_descriptor_turns[request.request_id]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            result = controller.advance_maintenance_descriptor_work(bindings, revision)
+            if key in result:
+                assert result[key]["maintenance_state"] == "waiting"
+                assert not result[key]["idle_blocking"]
+                return
+            time.sleep(0.02)
+        pytest.fail("maintenance confirmation timed out")
+
+    if change == "unknown":
+        ws.activate(binding, "discovery_failed")
+    confirm(lose_turn=change == "lost_turn")
+    due = runtime.maintenance_waits[key].due_at
+    assert due > time.monotonic() + 500
+    if change in {"registry", "wake"}:
+        assert ws.is_lane_quiescent(binding, "maintenance")
+        if change == "registry":
+            peer = init_shared_root(tmp_path / "b/.qexp", "gpu-1")
+            runtime.add_binding(peer.shared_root, peer.machine_name)
+            runtime.set_enabled(peer.shared_root, False)
+            runtime.remove_binding(peer.shared_root)
+            revision, bindings = runtime.load_registry_snapshot()
+            ws.reconcile(bindings, revision=revision)
+            runtime.activation_wake.capture(revision, bindings)
+            _advance_until_validated(controller, bindings, revision, key)
+        else:
+            ws.activate(binding, "local_work")
+    assert not ws.is_lane_quiescent(binding, "maintenance")
+    _drive_activation(ws, lambda: ws.has_current_activation(binding) and not state.observation_due)
+    confirm()
+    assert ws.is_lane_quiescent(binding, "maintenance")
+    for _ in range(3):
+        assert not controller.advance_maintenance_descriptor_work(bindings, revision)
+        assert not controller.executor.unresolved_requests()
+    for lane in SERVICE_LANES:
+        if lane == "maintenance":
+            continue
+        ws.acknowledge(ws.begin_turn(binding, lane), quiescent=True)
+    _drive_activation(ws, lambda: state.state == "dormant")
+    runtime.last_cycle_had_demand = False
+    assert can_exit_when_idle(runtime, has_consumed_binding=True)
+    assert time.monotonic() < due
+
+
+def test_maintenance_invalidation_tracks_accepted_checkpoint_not_replay_page(tmp_path):
+    runtime, [(cfg, binding)] = _bindings(tmp_path, 1)
+    ws = runtime.working_set
+    revision, bindings = runtime.load_registry_snapshot()
+    ws.reconcile(bindings, revision=revision)
+    state = _state(ws, binding)
+    _drive_activation(ws, lambda: state.activation_observed)
+    epoch = state.checkpoint[0]
+    state.next_observation_at = 0
+    (intent,) = ws.select_activation_observations(limit=1)
+
+    def observe(epoch, head, page, *, source=intent):
+        evidence = {
+            "outcome": "observed",
+            "checkpoint": {"epoch": epoch, "sequence": head},
+            "replay": {"epoch": epoch, "sequence": page, "complete": page == head},
+        }
+        return ws.apply_activation_observations([source], {binding.project_id: evidence})
+
+    assert observe(epoch, 80, 5) == [binding]
+    assert not observe(epoch, 80, 5)
+    assert not observe(epoch, 80, 10)
+    assert not observe(epoch, 81, 10, source=replace(intent, replay_sequence=100))
+    assert observe(epoch, 81, 10) == [binding]
+    assert observe(uuid.uuid4().hex, 1, 1) == [binding]

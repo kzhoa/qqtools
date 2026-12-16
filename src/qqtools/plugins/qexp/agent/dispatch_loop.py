@@ -602,7 +602,8 @@ def _advance_activation_working_set(
             )
         except (OSError, RuntimeError, ValueError):
             completions = {}
-        working_set.apply_activation_observations(observation_intents, completions)
+        if changed := working_set.apply_activation_observations(observation_intents, completions):
+            controller.reopen_maintenance(changed, registry_revision)
 
     acknowledgement_intents = []
     acknowledgement_owners: set[tuple[str, str | None]] = set()
@@ -1378,27 +1379,17 @@ def _activate_due_maintenance_retries(
     """Wake backoff-delayed Projects when their durable retry becomes due."""
     now = time.monotonic()
     current_by_project = {binding.project_id: binding for binding in registered}
-    for project_id, (binding, due_at) in tuple(runtime.maintenance_retry_deadlines.items()):
-        current = current_by_project.get(project_id)
-        if current != binding or not current.enabled:
-            runtime.maintenance_retry_deadlines.pop(project_id, None)
-            runtime.maintenance_retry_idle_blocked_projects.discard(project_id)
-            continue
-        if now < due_at:
-            continue
-        is_idle_blocking = project_id in runtime.maintenance_retry_idle_blocked_projects
-        activation_observed = runtime.working_set.has_current_activation(binding)
-        if activation_observed and not is_idle_blocking:
-            runtime.maintenance_retry_deadlines.pop(project_id, None)
-            continue
-        try:
-            runtime.working_set.activate(binding, "maintenance_retry_due")
-        except ValueError:
-            runtime.maintenance_retry_deadlines.pop(project_id, None)
-            runtime.maintenance_retry_idle_blocked_projects.discard(project_id)
-        else:
-            runtime.maintenance_retry_deadlines.pop(project_id, None)
-            runtime.maintenance_retry_idle_blocked_projects.discard(project_id)
+    for project_id, wait in tuple(runtime.maintenance_waits.items()):
+        binding = wait.binding
+        if current_by_project.get(project_id) != binding or not binding.enabled:
+            del runtime.maintenance_waits[project_id]
+        elif now >= wait.due_at:
+            del runtime.maintenance_waits[project_id]
+            if wait.idle_blocking or not runtime.working_set.has_current_activation(binding):
+                try:
+                    runtime.working_set.activate(binding, "maintenance_retry_due")
+                except ValueError:
+                    pass
 
 
 def dispatch_machine_cycle(

@@ -166,6 +166,13 @@ def cleanup_capture_roots(cfg: RootConfig, reservation_runtime_root: Path | None
     return roots
 
 
+@dataclass(frozen=True, slots=True)
+class MaintenanceWait:
+    binding: ProjectBinding
+    due_at: float
+    idle_blocking: bool
+
+
 class MachineRuntime:
     """Disposable local resource state shared by one qexp machine."""
 
@@ -216,8 +223,7 @@ class MachineRuntime:
         self.upgrade_probe_budget = 4
         self.upgrade_next_pass_at = 0.0
         self.notification_next_pass_at = 0.0
-        self.maintenance_retry_deadlines: dict[str, tuple[ProjectBinding, float]] = {}
-        self.maintenance_retry_idle_blocked_projects: set[str] = set()
+        self.maintenance_waits: dict[str, MaintenanceWait] = {}
         self.upgrade_admission_blocked_projects: set[str] = set()
         self.supervisor_generations: dict[str, str | None] = {}
         self.authority_process_scans: dict[tuple[str, ...], EvidenceScan] = {}
@@ -225,6 +231,10 @@ class MachineRuntime:
         self.authority_process_intents: dict[str, dict[str, Any]] = {}
         self.authority_process_observations: dict[str, dict[str, Any]] = {}
         self.authority_process_next_due: dict[tuple[str, ...], float] = {}
+
+    @property
+    def maintenance_blocks_idle(self) -> bool:
+        return any(wait.idle_blocking for wait in self.maintenance_waits.values())
 
     @cached_property
     def pending_launch_handoffs(self) -> LaunchHandoffState:

@@ -581,7 +581,7 @@ def test_machine_snapshot_published_result(
     result = _pending_snapshot_result(controller, binding, revision, inputs, "published", monkeypatch)
     identity = controller._request_identity(result.request)
     key = controller._snapshot_service_key(identity)
-    assert not controller._service_retry_is_due(key)
+    assert not controller._services.service_retry_is_due(key)
     receipt = controller.runtime.project_paths(binding.project_id)["root"] / "snapshot-observation.json"
     attempted_writes = []
     if fault == "receipt_write_failed":
@@ -786,7 +786,7 @@ def test_scheduler_subset_preserves_other_service_backoff_until_identity_changes
         available_cpu_slots=0,
     )
     assert controller._service_backoff == retained
-    assert all(not controller._service_retry_is_due(key) for key in keys)
+    assert all(not controller._services.service_retry_is_due(key) for key in keys)
 
     if invalidation == "registry":
         _cfg, _binding, revision, _bindings = _register_project(tmp_path, "new-peer", runtime)
@@ -828,7 +828,7 @@ def test_unknown_executor_poll_preserves_backoff_until_identity_change_is_observ
         controller._poll_admission_executor()
     if invalidation == "none":
         assert controller._service_backoff == retained
-        assert not controller._service_retry_is_due(key)
+        assert not controller._services.service_retry_is_due(key)
     else:
         assert not controller._service_backoff
 

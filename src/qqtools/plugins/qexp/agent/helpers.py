@@ -138,7 +138,7 @@ def _machine_only_recovery_complete(
         or runtime.upgrade_discovery_unknown
         or runtime.upgrade_idle_blocked_projects
         or runtime.recovery_enrollment_pending_projects
-        or runtime.maintenance_retry_idle_blocked_projects
+        or runtime.maintenance_blocks_idle
     ):
         return False
     try:

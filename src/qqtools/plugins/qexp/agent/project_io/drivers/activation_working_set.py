@@ -990,11 +990,6 @@ class ActivationWorkingSetDriver:
                 **(dict(raw_parameters) if raw_parameters is not None else {}),
             }
 
-        maintenance_descriptor_unresolved = {
-            self._services.request_identity(request)
-            for request in unresolved
-            if request.operation_kind == "maintenance_descriptor_advance"
-        }
         self._services.started_requests.intersection_update(request.request_id for request in unresolved)
         completions: dict[str, Mapping[str, Any]] = {}
         processed_projects: set[str] = set()
@@ -1139,19 +1134,6 @@ class ActivationWorkingSetDriver:
                 }:
                     evidence = copy_json_data(consumed.evidence)
                 completions[binding.project_id] = evidence
-                if operation_kind == "activation_observe":
-                    replay = evidence.get("replay")
-                    if (
-                        isinstance(replay, Mapping)
-                        and type(replay.get("sequence")) is int
-                        and replay["sequence"] > request.parameters["replay_sequence"]
-                    ):
-                        if self._services.on_activation_replay_advanced_hook is not None:
-                            self._services.on_activation_replay_advanced_hook(
-                                identity,
-                                binding.project_id,
-                                identity in maintenance_descriptor_unresolved,
-                            )
                 if evidence.get("outcome") in {"stale", "observed_stale"}:
                     if operation_kind in AUTHORITY_OPERATION_KINDS:
                         self._services.clear_service_failure(service_key)

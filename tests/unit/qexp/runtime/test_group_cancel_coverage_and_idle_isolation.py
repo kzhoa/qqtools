@@ -10,7 +10,7 @@ import pytest
 
 from qqtools.plugins.qexp import init_shared_root, submit
 from qqtools.plugins.qexp.agent import dispatch_loop
-from qqtools.plugins.qexp.agent.context import MachineRuntime
+from qqtools.plugins.qexp.agent.context import MachineRuntime, MaintenanceWait
 from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.executor import ProjectIOExecutor
 from qqtools.plugins.qexp.agent.setup import initialize_machine
@@ -281,14 +281,14 @@ def test_controller_does_not_add_waiting_group_cancel_to_idle_blocked_projects(t
         else:
             raise AssertionError("waiting group_cancel descriptor was not observed")
 
-        assert binding.project_id in runtime.maintenance_retry_deadlines
-        assert binding.project_id not in runtime.maintenance_retry_idle_blocked_projects
+        assert binding.project_id in runtime.maintenance_waits
+        assert not runtime.maintenance_blocks_idle
 
         # Clear retry timer cleanly via normal activation path.
-        runtime.maintenance_retry_deadlines[binding.project_id] = (binding, time.monotonic() - 1.0)
+        runtime.maintenance_waits[binding.project_id] = MaintenanceWait(binding, time.monotonic() - 1.0, False)
         dispatch_loop._activate_due_maintenance_retries(runtime, bindings)
-        assert binding.project_id not in runtime.maintenance_retry_deadlines
-        assert binding.project_id not in runtime.maintenance_retry_idle_blocked_projects
+        assert binding.project_id not in runtime.maintenance_waits
+        assert not runtime.maintenance_blocks_idle
     finally:
         executor.shutdown()
 
@@ -565,9 +565,9 @@ def test_controller_schedules_earliest_deadline_across_mixed_descriptors(tmp_pat
         else:
             raise AssertionError("waiting mixed-descriptor state was not observed")
 
-        assert binding.project_id in runtime.maintenance_retry_deadlines
-        assert binding.project_id in runtime.maintenance_retry_idle_blocked_projects
-        _, retry_at = runtime.maintenance_retry_deadlines[binding.project_id]
+        assert binding.project_id in runtime.maintenance_waits
+        assert runtime.maintenance_waits[binding.project_id].idle_blocking
+        retry_at = runtime.maintenance_waits[binding.project_id].due_at
         remaining = retry_at - time.monotonic()
         # Scheduled retry must follow the ~15s availability deadline, not the 90s group_cancel deadline.
         assert 1.0 < remaining < 30.0
