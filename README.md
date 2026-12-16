@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="static/logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="static/logo-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="static/colorways/logo-cobalt-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="static/colorways/logo-cobalt-light.svg">
     <img alt="qqtools" src="static/logo-light.svg" width="300">
   </picture>
 </p>
