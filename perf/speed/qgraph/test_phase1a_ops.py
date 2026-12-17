@@ -660,3 +660,118 @@ def test_gpu_triton_large_grid_beyond_65535():
     b = torch.ones((1, 131072), device="cuda")
     out_sddmm = qgraph.sddmm(a, b, g, num_heads=65536)
     assert out_sddmm.shape == (1, 65536) and out_sddmm[0, -1].item() == 2.0
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _HAS_CUDA_TRITON, reason="requires CUDA and Triton")
+def test_gpu_triton_1d_fallback_parity_and_grid_x_guard(monkeypatch):
+    from qqtools.plugins.qgraph.cuda.triton import _edge_node, _sddmm, _segment, _softmax, _spmm
+
+    torch.manual_seed(123)
+    # Ensure early rows (0..3) are empty while later rows have edges so CTA wave-0 empty rows
+    # cannot accidentally abort later waves inside Grid-Stride Loops.
+    src = torch.randint(0, 19, (97,), device="cuda", dtype=torch.int64)
+    dst = torch.randint(4, 17, (97,), device="cuda", dtype=torch.int64)
+    g = qgraph.Topology.from_edges(src, dst, num_src=19, num_dst=17)
+
+    # Inputs covering every 2D/3D -> 1D fallback dispatch branch (including unaligned channels)
+    x_k1 = torch.randn(19, 16, 131, device="cuda")
+    w_k1 = torch.randn(97, 131, device="cuda")
+    a_k1 = torch.randn(17, 16, 131, device="cuda")
+
+    x_k4 = torch.randn(19, 6, 132, device="cuda")
+    w_k4 = torch.randn(97, 33, device="cuda")
+    a_k4 = torch.randn(17, 6, 132, device="cuda")
+
+    x_e48 = torch.randn(19, 20, 99, device="cuda")
+    a_e48 = torch.randn(17, 20, 99, device="cuda")
+
+    ef = torch.randn(97, 300, device="cuda")
+    nf = torch.randn(17, 300, device="cuda")
+
+    basis = torch.randn(97, 16, device="cuda")
+    n_sh = torch.randn(17, 16, 70, device="cuda")
+    grad_ed = torch.randn(97, 4, 70, device="cuda")
+    groups = (1, 3, 5, 7)
+
+    sm_logits = torch.randn(97, 131, device="cuda")
+    sm_w = torch.rand(97, 131, device="cuda") + 0.1
+    sm_sink = torch.randn(131, device="cuda")
+    sm_gout = torch.randn(97, 131, device="cuda")
+
+    # Reference outputs via hardware 2D/3D grid paths
+    ref = {
+        "spmm_k1": qgraph.spmm(w_k1, x_k1, g),
+        "spmm_k1_t": _spmm.spmm_transpose_triton_forward(w_k1, a_k1, g.col_dst, g.col_edge, g.col_ptr),
+        "spmm_k4": qgraph.spmm(w_k4, x_k4, g),
+        "spmm_k4_t": _spmm.spmm_transpose_triton_forward(w_k4, a_k4, g.col_dst, g.col_edge, g.col_ptr),
+        "sddmm_pin": qgraph.sddmm(a_k1, x_k1, g, num_heads=131),
+        "sddmm_edge_k1": qgraph.sddmm(a_e48, x_e48, g, num_heads=99),
+        "sddmm_gen": qgraph.sddmm(a_k4, x_k4, g, num_heads=33),
+        "seg_sum": qgraph.segment_sum(ef, g),
+        "seg_gather": _segment.segment_gather_triton_forward(nf, g.edge_dst),
+        "ed_dst": qgraph.edge_node_dot(basis, n_sh, g, groups=groups, side="dst"),
+        "ed_src": qgraph.edge_node_dot(basis, x_k1[:, :, :70].contiguous(), g, groups=groups, side="src"),
+        "sm_std": qgraph.softmax(sm_logits, g),
+        "sm_w": qgraph.softmax(sm_logits, g, edge_weight=sm_w, sink_logit=sm_sink),
+    }
+    sm_req = sm_logits.detach().clone().requires_grad_(True)
+    ref["sm_std_bwd"] = torch.autograd.grad(qgraph.softmax(sm_req, g), sm_req, sm_gout)[0]
+    n_sh_req = n_sh.detach().clone().requires_grad_(True)
+    basis_req = basis.detach().clone().requires_grad_(True)
+    ref["ed_dst_grad_node"], ref["ed_dst_grad_basis"] = torch.autograd.grad(
+        qgraph.edge_node_dot(basis_req, n_sh_req, g, groups=groups, side="dst"),
+        (n_sh_req, basis_req),
+        grad_ed,
+    )
+    x_src_req = x_k1[:, :, :70].detach().clone().contiguous().requires_grad_(True)
+    ref["ed_src_grad_node"] = torch.autograd.grad(
+        qgraph.edge_node_dot(basis, x_src_req, g, groups=groups, side="src"), x_src_req, grad_ed
+    )[0]
+    sing_basis = torch.randn(97, 4, device="cuda")
+    sing_node = torch.randn(17, 4, 70, device="cuda", requires_grad=True)
+    ref["ed_sing_grad_node"] = torch.autograd.grad(
+        qgraph.edge_node_dot(sing_basis, sing_node, g, groups=(1, 1, 1, 1), side="dst"), sing_node, grad_ed
+    )[0]
+
+    # Force every 1D fallback AND multi-wave Grid-Stride Loop (_CUDA_MAX_GRID_1D = 7)
+    for mod in (_spmm, _sddmm, _segment, _edge_node, _softmax):
+        assert mod._grid_1d(1 << 35) == (65535,)
+        monkeypatch.setattr(mod, "_CUDA_MAX_GRID_YZ", 1)
+        monkeypatch.setattr(mod, "_CUDA_MAX_GRID_1D", 7)
+
+    got = {
+        "spmm_k1": qgraph.spmm(w_k1, x_k1, g),
+        "spmm_k1_t": _spmm.spmm_transpose_triton_forward(w_k1, a_k1, g.col_dst, g.col_edge, g.col_ptr),
+        "spmm_k4": qgraph.spmm(w_k4, x_k4, g),
+        "spmm_k4_t": _spmm.spmm_transpose_triton_forward(w_k4, a_k4, g.col_dst, g.col_edge, g.col_ptr),
+        "sddmm_pin": qgraph.sddmm(a_k1, x_k1, g, num_heads=131),
+        "sddmm_edge_k1": qgraph.sddmm(a_e48, x_e48, g, num_heads=99),
+        "sddmm_gen": qgraph.sddmm(a_k4, x_k4, g, num_heads=33),
+        "seg_sum": qgraph.segment_sum(ef, g),
+        "seg_gather": _segment.segment_gather_triton_forward(nf, g.edge_dst),
+        "ed_dst": qgraph.edge_node_dot(basis, n_sh, g, groups=groups, side="dst"),
+        "ed_src": qgraph.edge_node_dot(basis, x_k1[:, :, :70].contiguous(), g, groups=groups, side="src"),
+        "sm_std": qgraph.softmax(sm_logits, g),
+        "sm_w": qgraph.softmax(sm_logits, g, edge_weight=sm_w, sink_logit=sm_sink),
+    }
+    sm_fb = sm_logits.detach().clone().requires_grad_(True)
+    got["sm_std_bwd"] = torch.autograd.grad(qgraph.softmax(sm_fb, g), sm_fb, sm_gout)[0]
+    n_sh_fb = n_sh.detach().clone().requires_grad_(True)
+    basis_fb = basis.detach().clone().requires_grad_(True)
+    got["ed_dst_grad_node"], got["ed_dst_grad_basis"] = torch.autograd.grad(
+        qgraph.edge_node_dot(basis_fb, n_sh_fb, g, groups=groups, side="dst"),
+        (n_sh_fb, basis_fb),
+        grad_ed,
+    )
+    x_src_fb = x_k1[:, :, :70].detach().clone().contiguous().requires_grad_(True)
+    got["ed_src_grad_node"] = torch.autograd.grad(
+        qgraph.edge_node_dot(basis, x_src_fb, g, groups=groups, side="src"), x_src_fb, grad_ed
+    )[0]
+    sing_node_fb = sing_node.detach().clone().requires_grad_(True)
+    got["ed_sing_grad_node"] = torch.autograd.grad(
+        qgraph.edge_node_dot(sing_basis, sing_node_fb, g, groups=(1, 1, 1, 1), side="dst"), sing_node_fb, grad_ed
+    )[0]
+
+    for key in ref:
+        torch.testing.assert_close(got[key], ref[key], rtol=1e-5, atol=1e-5, msg=f"1D Grid-Stride mismatch on {key}")

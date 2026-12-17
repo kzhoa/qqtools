@@ -119,6 +119,30 @@ def run_inductor_compile_qualification() -> None:
         out_s = compiled_scalar(z_s, g_f)
         out_s.pow(2).sum().backward()
         assert z_s.grad is not None and torch.isfinite(z_s.grad).all()
+
+    # Production feature shapes (M=16, C=256 and M=48, C=64) across varying graph sizes (including > 256)
+    for m_dim, c_dim, groups in ((16, 256, (1, 3, 5, 7)), (48, 64, (1, 3, 5, 7))):
+        torch._dynamo.reset()
+
+        def prod_fn(x_in, w_in, a_in, basis_in, g_in, g_groups=groups):
+            y_out = qgraph.spmm(w_in, x_in, g_in)
+            s_out = qgraph.sddmm(a_in, x_in, g_in, num_heads=c_dim)
+            ed_out = qgraph.edge_node_dot(basis_in, a_in[:, :16, :64].contiguous(), g_in, groups=g_groups, side="dst")
+            return y_out.sum() + s_out.sum() + ed_out.sum()
+
+        compiled_prod = torch.compile(prod_fn, dynamic=True, fullgraph=True)
+        before_p = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+        for idx, (n_dst, n_src, n_e) in enumerate(((52, 70, 384), (300, 340, 1800), (76, 100, 640))):
+            g_p = _make_random_topo(n_src, n_dst, n_e, device="cuda", seed=300 + idx)
+            x_p = torch.randn(n_src, m_dim, c_dim, device="cuda", requires_grad=True)
+            w_p = torch.randn(n_e, c_dim, device="cuda", requires_grad=True)
+            a_p = torch.randn(n_dst, m_dim, c_dim, device="cuda", requires_grad=True)
+            b_p = torch.randn(n_e, 16, device="cuda", requires_grad=True)
+            loss_p = compiled_prod(x_p, w_p, a_p, b_p, g_p)
+            loss_p.backward()
+            assert x_p.grad is not None and w_p.grad is not None
+        unique_p = torch._dynamo.utils.counters["stats"]["unique_graphs"] - before_p
+        assert unique_p == 1, f"expected 1 Dynamo graph for M={m_dim}, C={c_dim}, got {unique_p}"
     print("[PASS] Inductor torch.compile(dynamic=True, fullgraph=True) qualification")
 
 
