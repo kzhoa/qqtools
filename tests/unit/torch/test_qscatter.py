@@ -1,7 +1,10 @@
+import warnings
+
 import pytest
 import torch
 
 import qqtools as qt
+from qqtools.torch import qscatter
 from qqtools.torch.qscatter import (
     SoftmaxLayout,
     padded_softmax,
@@ -11,23 +14,68 @@ from qqtools.torch.qscatter import (
     scatter_mean,
     scatter_min,
     scatter_prod,
+    scatter_softmax,
     scatter_sum,
-    softmax,
 )
 
 
 def test_top_level_exports():
-    assert qt.SoftmaxLayout is SoftmaxLayout
-    assert qt.padded_softmax is padded_softmax
-    assert qt.scatter is scatter
-    assert qt.scatter_sum is scatter_sum
-    assert qt.scatter_add is scatter_add
-    assert qt.scatter_add is scatter_sum
-    assert qt.scatter_mean is scatter_mean
-    assert qt.scatter_min is scatter_min
-    assert qt.scatter_max is scatter_max
-    assert qt.scatter_prod is scatter_prod
-    assert qt.softmax is softmax
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert qt.SoftmaxLayout is SoftmaxLayout
+        assert qt.padded_softmax is padded_softmax
+        assert qt.scatter is scatter
+        assert qt.scatter_sum is scatter_sum
+        assert qt.scatter_add is scatter_add
+        assert qt.scatter_add is scatter_sum
+        assert qt.scatter_mean is scatter_mean
+        assert qt.scatter_min is scatter_min
+        assert qt.scatter_max is scatter_max
+        assert qt.scatter_prod is scatter_prod
+        assert qt.scatter_softmax is scatter_softmax
+    assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+
+
+def test_legacy_softmax_alias_warns_and_forwards():  # QQTOOLS-COMPAT-0040
+    torch.manual_seed(0)
+    src = torch.randn(6, 3, dtype=torch.float64)
+    index = torch.tensor([0, 0, 2, 2, 2, 0], dtype=torch.long)
+    expected = scatter_softmax(src, index, dim=0, dim_size=3)
+
+    if "softmax" in qt.__dict__:
+        delattr(qt, "softmax")
+
+    with warnings.catch_warnings(record=True) as caught_import:
+        warnings.simplefilter("always")
+        from qqtools import softmax as top_softmax
+
+    assert top_softmax is qscatter.softmax
+    assert qt.softmax is qscatter.softmax
+    assert not [w for w in caught_import if issubclass(w.category, FutureWarning)]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = qt.softmax(src, index, dim=0, dim_size=3)
+    torch.testing.assert_close(out, expected)
+    future_warnings = [w for w in caught if issubclass(w.category, FutureWarning)]
+    assert len(future_warnings) == 1
+    assert "1.6.0" in str(future_warnings[0].message)
+    assert "qqtools.scatter_softmax" in str(future_warnings[0].message)
+
+    with warnings.catch_warnings(record=True) as caught_mod:
+        warnings.simplefilter("always")
+        out_mod = qscatter.softmax(src, index, dim=0, dim_size=3)
+    torch.testing.assert_close(out_mod, expected)
+    mod_warnings = [w for w in caught_mod if issubclass(w.category, FutureWarning)]
+    assert len(mod_warnings) == 1
+    assert "1.6.0" in str(mod_warnings[0].message)
+    assert "qqtools.scatter_softmax" in str(mod_warnings[0].message)
+
+    with warnings.catch_warnings(record=True) as caught_layout:
+        warnings.simplefilter("always")
+        layout_out = SoftmaxLayout.from_index(index, dim_size=3, max_pad_ratio=-1.0).softmax(src)
+    torch.testing.assert_close(layout_out, expected)
+    assert not [w for w in caught_layout if issubclass(w.category, FutureWarning)]
 
 
 def test_atomic_ops_match_scatter_dispatch():
@@ -95,7 +143,7 @@ def test_empty_index_with_explicit_dim_size_preserves_grad():
     assert out_mean.shape == (3, 4)
     torch.testing.assert_close(out_mean, torch.zeros(3, 4, dtype=torch.float64))
 
-    out_sm = softmax(ref, index, dim=0, dim_size=3)
+    out_sm = scatter_softmax(ref, index, dim=0, dim_size=3)
     assert out_sm.shape == (0, 4)
     assert out_sm.requires_grad
 
@@ -121,11 +169,11 @@ def test_softmax_values_and_gradients():
     src = torch.randn(8, 3, dtype=torch.float64, requires_grad=True)
     index = torch.tensor([0, 0, 0, 2, 2, 2, 2, 2], dtype=torch.long)
 
-    out = softmax(src, index, dim=0, dim_size=4)
+    out = scatter_softmax(src, index, dim=0, dim_size=4)
     torch.testing.assert_close(out[:3], torch.softmax(src[:3], dim=0), atol=1e-7, rtol=1e-7)
     torch.testing.assert_close(out[3:], torch.softmax(src[3:], dim=0), atol=1e-7, rtol=1e-7)
 
-    assert torch.autograd.gradcheck(lambda x: softmax(x, index, dim=0, dim_size=4), (src,))
+    assert torch.autograd.gradcheck(lambda x: scatter_softmax(x, index, dim=0, dim_size=4), (src,))
     assert torch.autograd.gradcheck(lambda x: scatter_sum(x, index, dim=0, dim_size=4), (src,))
     assert torch.autograd.gradcheck(lambda x: scatter_mean(x, index, dim=0, dim_size=4), (src,))
 
@@ -138,7 +186,7 @@ def test_padded_softmax_values_isolated_nodes_and_gradients():
     src = torch.randn(6, 2, 3, dtype=torch.float64, requires_grad=True)
 
     actual = padded_softmax(src, index, slot, dim_size=4, max_degree=3)
-    expected = softmax(src, index, dim=0, dim_size=4)
+    expected = scatter_softmax(src, index, dim=0, dim_size=4)
     torch.testing.assert_close(actual, expected, atol=1e-7, rtol=1e-7)
     assert torch.isfinite(actual).all()
     assert torch.autograd.gradcheck(lambda x: padded_softmax(x, index, slot, dim_size=4, max_degree=3), (src,))
@@ -162,7 +210,7 @@ def test_softmax_layout_uniform_sorted_and_unsorted():
     src_s = torch.randn(9, 4, dtype=torch.float64, requires_grad=True)
     torch.testing.assert_close(
         layout_sorted.softmax(src_s),
-        softmax(src_s, dst_sorted, dim=0, dim_size=3),
+        scatter_softmax(src_s, dst_sorted, dim=0, dim_size=3),
         atol=1e-7,
         rtol=1e-7,
     )
@@ -178,7 +226,7 @@ def test_softmax_layout_uniform_sorted_and_unsorted():
     src_u = src_s.detach()[perm].requires_grad_(True)
     torch.testing.assert_close(
         layout_unsorted.softmax(src_u),
-        softmax(src_u, dst_unsorted, dim=0, dim_size=3),
+        scatter_softmax(src_u, dst_unsorted, dim=0, dim_size=3),
         atol=1e-7,
         rtol=1e-7,
     )
@@ -196,7 +244,7 @@ def test_softmax_layout_padded_and_scatter_fallback():
     src = torch.randn(6, 5, dtype=torch.float64, requires_grad=True)
     torch.testing.assert_close(
         layout_pad.softmax(src),
-        softmax(src, dst, dim=0, dim_size=4),
+        scatter_softmax(src, dst, dim=0, dim_size=4),
         atol=1e-7,
         rtol=1e-7,
     )
@@ -208,7 +256,7 @@ def test_softmax_layout_padded_and_scatter_fallback():
     assert layout_scatter.slot is None
     torch.testing.assert_close(
         layout_scatter.softmax(src),
-        softmax(src, dst, dim=0, dim_size=4),
+        scatter_softmax(src, dst, dim=0, dim_size=4),
         atol=1e-7,
         rtol=1e-7,
     )
@@ -258,8 +306,8 @@ def test_int32_index_matches_int64_forward_and_backward():
             y32 = SoftmaxLayout.from_index(idx32, dim_size=3, max_pad_ratio=0.0).softmax(x32)
             y64 = SoftmaxLayout.from_index(idx64, dim_size=3, max_pad_ratio=0.0).softmax(x64)
         else:
-            y32 = softmax(x32, idx32, dim=0, dim_size=3)
-            y64 = softmax(x64, idx64, dim=0, dim_size=3)
+            y32 = scatter_softmax(x32, idx32, dim=0, dim_size=3)
+            y64 = scatter_softmax(x64, idx64, dim=0, dim_size=3)
         torch.testing.assert_close(y32, y64)
         (y32 * edge_w).sum().backward()
         (y64 * edge_w).sum().backward()
@@ -274,7 +322,7 @@ def test_softmax_layout_oob_index_and_length_mismatch_raise():
     empty_idx = torch.empty((0,), dtype=torch.long)
     non_empty_src = torch.randn(3, 2)
     with pytest.raises(ValueError, match="src.size"):
-        softmax(non_empty_src, empty_idx, dim=0, dim_size=2)
+        scatter_softmax(non_empty_src, empty_idx, dim=0, dim_size=2)
 
     layout = SoftmaxLayout.from_index(empty_idx, dim_size=2)
     with pytest.raises(ValueError, match="src.shape\\[0\\]"):
@@ -298,7 +346,7 @@ def test_fp16_large_group_no_overflow():
     torch.testing.assert_close(mean_out, torch.ones(1, 2, dtype=torch.float16))
 
     zeros = torch.zeros(n, 2, dtype=torch.float16)
-    sm_scatter = softmax(zeros, index, dim=0, dim_size=1)
+    sm_scatter = scatter_softmax(zeros, index, dim=0, dim_size=1)
     assert sm_scatter.dtype == torch.float16
     assert torch.isfinite(sm_scatter).all()
     torch.testing.assert_close(sm_scatter.float().sum(dim=0), torch.ones(2), atol=1e-2, rtol=1e-2)

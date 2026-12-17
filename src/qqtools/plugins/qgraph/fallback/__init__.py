@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-__all__ = ["edge_node_dot", "sddmm", "segment_sum", "softmax", "spmm"]
+__all__ = ["edge_node_dot", "sddmm", "segment_softmax", "segment_sum", "spmm"]
 
 _EXPORT_MAP = {
     "spmm": "spmm_fallback",
     "sddmm": "sddmm_fallback",
     "segment_sum": "segment_sum_fallback",
-    "softmax": "softmax_fallback",
+    "segment_softmax": "segment_softmax_fallback",
     "edge_node_dot": "edge_node_dot_fallback",
 }
 

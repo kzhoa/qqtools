@@ -5,6 +5,7 @@ Atomic scatter operators and thin `scatter` dispatcher.
 # a `torch.compile`-friendly style as PyTorch 2.x is phasing out TorchScript.
 """
 
+import warnings
 from dataclasses import dataclass
 from typing import Literal, Optional
 
@@ -21,8 +22,9 @@ __all__ = [
     "scatter_mean",
     "scatter_min",
     "scatter_prod",
+    "scatter_softmax",
     "scatter_sum",
-    "softmax",
+    "softmax",  # QQTOOLS-COMPAT-0040
 ]
 
 
@@ -158,7 +160,7 @@ def scatter(
     return op(ref, index, dim=dim, dim_size=dim_size)
 
 
-def softmax(
+def scatter_softmax(
     src: Tensor,
     index: Tensor,
     dim: int = 0,
@@ -212,7 +214,7 @@ def softmax(
     >>> import qqtools as qt
     >>> src = torch.tensor([[1.0, 2.0], [3.0, 0.0], [5.0, -1.0]])
     >>> index = torch.tensor([0, 0, 2])
-    >>> probs = qt.softmax(src, index, dim=0, dim_size=3)
+    >>> probs = qt.scatter_softmax(src, index, dim=0, dim_size=3)
     >>> probs.shape
     torch.Size([3, 2])
     """
@@ -234,6 +236,23 @@ def softmax(
     return res.to(orig_dtype) if work_src is not src else res
 
 
+def softmax(  # QQTOOLS-COMPAT-0040
+    src: Tensor,
+    index: Tensor,
+    dim: int = 0,
+    dim_size: Optional[int] = None,
+) -> Tensor:
+    """Deprecated alias for :func:`scatter_softmax` (removed in 1.6.0)."""
+    if not torch.compiler.is_compiling():
+        warnings.warn(
+            "`qqtools.softmax` / `qqtools.torch.qscatter.softmax` is deprecated and will be removed in 1.6.0; "
+            "use `qqtools.scatter_softmax` instead.",
+            FutureWarning,
+            stacklevel=2,
+        )
+    return scatter_softmax(src, index, dim=dim, dim_size=dim_size)
+
+
 def padded_softmax(
     src: Tensor,
     index: Tensor,
@@ -252,7 +271,7 @@ def padded_softmax(
     results back at ``(index, slot)``.
 
     Most callers should prefer :class:`SoftmaxLayout`, which computes ``slot``
-    automatically and falls back to :func:`softmax` when padding would be wasteful.
+    automatically and falls back to :func:`scatter_softmax` when padding would be wasteful.
     Call ``padded_softmax`` directly only when your graph builder already maintains
     ``(index, slot, dim_size, max_degree)``.
 
@@ -329,7 +348,16 @@ class SoftmaxLayout:
     every layer without manually constructing or understanding ``slot`` tensors.
 
     For one-off calls where ``index`` is not reused across layers, call
-    :func:`softmax` directly instead of building a ``SoftmaxLayout``.
+    :func:`scatter_softmax` directly instead of building a ``SoftmaxLayout``.
+
+    Edge-order contract
+    -------------------
+    ``SoftmaxLayout`` accepts and returns edge tensors in the **original (raw)
+    edge order** of ``index``—any internal grouping permutation is handled and
+    inverted automatically inside :meth:`softmax`. By contrast,
+    :class:`qqtools.q3g.RowLayout` and :class:`qqtools.q3g.Topology` operate in
+    **canonical CSR row order** and require explicit ``reorder_edges`` /
+    ``restore_edges`` calls so multi-layer pipelines avoid per-layer copies.
 
     Strategy selection
     ------------------
@@ -350,7 +378,7 @@ class SoftmaxLayout:
       aligned to the original edge order.
     - ``"scatter"``: Empty inputs or heavily skewed degree distributions that
       exceed ``max_pad_ratio``. Falls back safely to atomic-scatter
-      :func:`softmax` to avoid dense buffer memory blowup.
+      :func:`scatter_softmax` to avoid dense buffer memory blowup.
 
     Attributes
     ----------
@@ -516,4 +544,4 @@ class SoftmaxLayout:
         if self.strategy == "padded":
             assert self.slot is not None
             return padded_softmax(src, self.index, self.slot, self.dim_size, self.max_degree)
-        return softmax(src, self.index, dim=0, dim_size=self.dim_size)
+        return scatter_softmax(src, self.index, dim=0, dim_size=self.dim_size)

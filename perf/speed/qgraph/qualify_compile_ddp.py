@@ -48,7 +48,7 @@ def run_inductor_compile_qualification() -> None:
         y = qgraph.spmm(w, x, g)
         y_r = qgraph.spmm(w, x_real, g_real)
         s = qgraph.sddmm(a, x, g, num_heads=w.shape[1])
-        alpha = qgraph.softmax(s, g, sink_logit=sink)
+        alpha = qgraph.segment_softmax(s, g, sink_logit=sink)
         seg = qgraph.segment_sum(alpha, g)
         ed = qgraph.edge_node_dot(basis, x, g, groups=(1, 3), side="src")
         return y + y_r + seg.unsqueeze(1) + ed.sum(dim=1).mean()
@@ -92,7 +92,7 @@ def run_inductor_compile_qualification() -> None:
         dist = (edge_vec.pow(2).sum(dim=-1) + 1e-4).sqrt()
         envelope = torch.clamp(1.0 - dist / 5.0, min=0.0).pow(2)
         logits = qgraph.sddmm(feat, feat, g_f, num_heads=4)
-        alpha = qgraph.softmax(logits, g_f, edge_weight=envelope, sink_logit=s_bias)
+        alpha = qgraph.segment_softmax(logits, g_f, edge_weight=envelope, sink_logit=s_bias)
         agg = qgraph.spmm(alpha, feat, g_f)
         return (agg.pow(2)).sum()
 
@@ -111,7 +111,7 @@ def run_inductor_compile_qualification() -> None:
     for scalar_sink in (0.0, 1, -0.5, float("-inf")):
         torch._dynamo.reset()
         compiled_scalar = torch.compile(
-            lambda zz, topo, s=scalar_sink: qgraph.softmax(zz, topo, sink_logit=s),
+            lambda zz, topo, s=scalar_sink: qgraph.segment_softmax(zz, topo, sink_logit=s),
             dynamic=True,
             fullgraph=True,
         )
@@ -161,7 +161,7 @@ class _ToyPotential(torch.nn.Module):
         basis = self.basis_w(edge_vec)
         ed = qgraph.edge_node_dot(basis, feat, g, groups=(1, 3), side="src")
         logits = qgraph.sddmm(feat, feat, g, num_heads=4)
-        alpha = qgraph.softmax(logits, g, edge_weight=env, sink_logit=self.sink)
+        alpha = qgraph.segment_softmax(logits, g, edge_weight=env, sink_logit=self.sink)
         agg = qgraph.spmm(alpha, feat, g)
         return (agg.pow(2)).sum() + (ed.pow(2)).sum()
 

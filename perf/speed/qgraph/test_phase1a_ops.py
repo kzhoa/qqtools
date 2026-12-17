@@ -712,11 +712,11 @@ def test_gpu_triton_1d_fallback_parity_and_grid_x_guard(monkeypatch):
         "seg_gather": _segment.segment_gather_triton_forward(nf, g.edge_dst),
         "ed_dst": qgraph.edge_node_dot(basis, n_sh, g, groups=groups, side="dst"),
         "ed_src": qgraph.edge_node_dot(basis, x_k1[:, :, :70].contiguous(), g, groups=groups, side="src"),
-        "sm_std": qgraph.softmax(sm_logits, g),
-        "sm_w": qgraph.softmax(sm_logits, g, edge_weight=sm_w, sink_logit=sm_sink),
+        "sm_std": qgraph.segment_softmax(sm_logits, g),
+        "sm_w": qgraph.segment_softmax(sm_logits, g, edge_weight=sm_w, sink_logit=sm_sink),
     }
     sm_req = sm_logits.detach().clone().requires_grad_(True)
-    ref["sm_std_bwd"] = torch.autograd.grad(qgraph.softmax(sm_req, g), sm_req, sm_gout)[0]
+    ref["sm_std_bwd"] = torch.autograd.grad(qgraph.segment_softmax(sm_req, g), sm_req, sm_gout)[0]
     n_sh_req = n_sh.detach().clone().requires_grad_(True)
     basis_req = basis.detach().clone().requires_grad_(True)
     ref["ed_dst_grad_node"], ref["ed_dst_grad_basis"] = torch.autograd.grad(
@@ -752,11 +752,11 @@ def test_gpu_triton_1d_fallback_parity_and_grid_x_guard(monkeypatch):
         "seg_gather": _segment.segment_gather_triton_forward(nf, g.edge_dst),
         "ed_dst": qgraph.edge_node_dot(basis, n_sh, g, groups=groups, side="dst"),
         "ed_src": qgraph.edge_node_dot(basis, x_k1[:, :, :70].contiguous(), g, groups=groups, side="src"),
-        "sm_std": qgraph.softmax(sm_logits, g),
-        "sm_w": qgraph.softmax(sm_logits, g, edge_weight=sm_w, sink_logit=sm_sink),
+        "sm_std": qgraph.segment_softmax(sm_logits, g),
+        "sm_w": qgraph.segment_softmax(sm_logits, g, edge_weight=sm_w, sink_logit=sm_sink),
     }
     sm_fb = sm_logits.detach().clone().requires_grad_(True)
-    got["sm_std_bwd"] = torch.autograd.grad(qgraph.softmax(sm_fb, g), sm_fb, sm_gout)[0]
+    got["sm_std_bwd"] = torch.autograd.grad(qgraph.segment_softmax(sm_fb, g), sm_fb, sm_gout)[0]
     n_sh_fb = n_sh.detach().clone().requires_grad_(True)
     basis_fb = basis.detach().clone().requires_grad_(True)
     got["ed_dst_grad_node"], got["ed_dst_grad_basis"] = torch.autograd.grad(

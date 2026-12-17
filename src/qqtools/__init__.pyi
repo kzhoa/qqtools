@@ -49,8 +49,8 @@ from .torch.qscatter import scatter_max as scatter_max
 from .torch.qscatter import scatter_mean as scatter_mean
 from .torch.qscatter import scatter_min as scatter_min
 from .torch.qscatter import scatter_prod as scatter_prod
+from .torch.qscatter import scatter_softmax as scatter_softmax
 from .torch.qscatter import scatter_sum as scatter_sum
-from .torch.qscatter import softmax as softmax
 from .torch.qsplit import get_data_splits as get_data_splits
 from .torch.qsplit import random_split_train_valid as random_split_train_valid
 from .torch.qsplit import random_split_train_valid_test as random_split_train_valid_test

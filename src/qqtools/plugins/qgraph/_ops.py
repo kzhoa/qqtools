@@ -18,7 +18,15 @@ from .fallback._softmax import (
 )
 from .fallback.bilinear import sddmm_forward_impl, spmm_forward_impl, spmm_transpose_forward_impl
 from .fallback.segment import segment_gather_forward_impl, segment_sum_forward_impl
-from .topology import Topology
+from .topology import (
+    RowLayout,
+    Topology,
+    _build_csr_ptr,
+    _expand_csr_row_ids,
+    _invert_permutation,
+    _prepare_index_1d,
+    _validate_non_negative_int,
+)
 
 try:
     from .cuda.triton._edge_node import (
@@ -1243,41 +1251,120 @@ def _sddmm_wrapper(
     )
 
 
+def _resolve_row_inputs(
+    topo: Topology | RowLayout | None,
+    *,
+    dst: Tensor | None,
+    row_ptr: Tensor | None,
+    num_dst: int | None,
+    num_edges: int,
+    device: torch.device,
+) -> tuple[Tensor, Tensor, Tensor | None, int]:
+    provided = (topo is not None) + (dst is not None) + (row_ptr is not None)
+    if provided != 1:
+        raise ValueError("Specify exactly one of topo, dst, or row_ptr")
+    if num_dst is not None and dst is None:
+        raise ValueError("num_dst is only valid when dst is provided")
+
+    if topo is not None:
+        if not isinstance(topo, (Topology, RowLayout)):
+            raise TypeError(f"topo must be a qgraph.Topology or qgraph.RowLayout, got {type(topo).__name__}")
+        if topo.device != device:
+            raise ValueError(f"input tensor and topo must be on the same device, got {device} and {topo.device}")
+        torch._check(num_edges == topo.edge_dst.shape[0])
+        return topo.edge_dst, topo.row_ptr, None, topo.num_dst
+
+    if row_ptr is not None:
+        with torch.no_grad():
+            row_ptr_i64 = _prepare_index_1d("row_ptr", row_ptr)
+            if row_ptr_i64.device != device:
+                raise ValueError(
+                    f"input tensor and row_ptr must be on the same device, got {device} and {row_ptr_i64.device}"
+                )
+            edge_dst = _expand_csr_row_ids(row_ptr_i64, num_edges=num_edges)
+        return edge_dst, row_ptr_i64, None, row_ptr_i64.shape[0] - 1
+
+    assert dst is not None
+    with torch.no_grad():
+        dst_i64 = _prepare_index_1d("dst", dst)
+        if dst_i64.device != device:
+            raise ValueError(f"input tensor and dst must be on the same device, got {device} and {dst_i64.device}")
+        torch._check(num_edges == dst_i64.shape[0])
+        if num_edges == 0:
+            n_dst = _validate_non_negative_int("num_dst", num_dst) if num_dst is not None else 0
+            edge_dst = dst_i64
+            edge_order: Tensor | None = None
+        else:
+            if num_dst == 0:
+                raise ValueError(f"dst has {num_edges} edges but num_dst is 0")
+            edge_dst, edge_order = torch.sort(dst_i64, stable=True)
+            edge_dst = edge_dst.contiguous()
+            edge_order = edge_order.contiguous()
+            n_dst = (
+                _validate_non_negative_int("num_dst", num_dst) if num_dst is not None else int(edge_dst[-1].item()) + 1
+            )
+        row_ptr_i64 = _build_csr_ptr(edge_dst, n_dst)
+    return edge_dst, row_ptr_i64, edge_order, n_dst
+
+
 def _segment_sum_wrapper(
     family: _OpFamily,
     edge_feat: Tensor,
-    topo: Topology,
+    topo: Topology | RowLayout | None = None,
+    *,
+    dst: Tensor | None = None,
+    row_ptr: Tensor | None = None,
+    num_dst: int | None = None,
 ) -> Tensor:
-    _check_topology(topo)
     if edge_feat.ndim < 1:
         raise ValueError(f"edge_feat must be at least 1-D [E, ...], got shape {tuple(edge_feat.shape)}")
-    if edge_feat.device != topo.device:
-        raise ValueError(f"edge_feat and topo must be on the same device, got {edge_feat.device} and {topo.device}")
-    torch._check(edge_feat.shape[0] == topo.edge_dst.shape[0])
-    return family.segment_sum(edge_feat, topo.edge_dst, topo.row_ptr)
+    edge_dst, resolved_row_ptr, edge_order, _n_dst = _resolve_row_inputs(
+        topo,
+        dst=dst,
+        row_ptr=row_ptr,
+        num_dst=num_dst,
+        num_edges=edge_feat.shape[0],
+        device=edge_feat.device,
+    )
+    if edge_order is not None:
+        edge_feat = edge_feat.index_select(0, edge_order)
+    return family.segment_sum(edge_feat, edge_dst, resolved_row_ptr)
 
 
 def _softmax_wrapper(
     family: _OpFamily,
     logits: Tensor,
-    topo: Topology,
+    topo: Topology | RowLayout | None = None,
     *,
+    dst: Tensor | None = None,
+    row_ptr: Tensor | None = None,
+    num_dst: int | None = None,
     edge_weight: Tensor | None = None,
     sink_logit: float | int | Tensor | None = None,
 ) -> Tensor:
-    _check_topology(topo)
     if logits.ndim < 1:
         raise ValueError(f"logits must be at least 1-D [E, *trailing], got shape {tuple(logits.shape)}")
-    if logits.device != topo.device:
-        raise ValueError(f"logits and topo must be on the same device, got {logits.device} and {topo.device}")
-    torch._check(logits.shape[0] == topo.edge_dst.shape[0])
+    edge_dst, resolved_row_ptr, edge_order, n_dst = _resolve_row_inputs(
+        topo,
+        dst=dst,
+        row_ptr=row_ptr,
+        num_dst=num_dst,
+        num_edges=logits.shape[0],
+        device=logits.device,
+    )
 
     trailing = logits.shape[1:]
     num_heads = math.prod(trailing) if trailing else 1
     logits_2d = logits.reshape(logits.shape[0], num_heads)
+    if edge_order is not None:
+        logits_2d = logits_2d.index_select(0, edge_order)
 
     if edge_weight is None and sink_logit is None:
-        out_2d = family.softmax_std(logits_2d, topo.edge_dst, topo.row_ptr)
+        out_2d = family.softmax_std(logits_2d, edge_dst, resolved_row_ptr)
+        if edge_order is not None:
+            with torch.no_grad():
+                inv_order = _invert_permutation(edge_order)
+            out_2d = out_2d.index_select(0, inv_order)
         return out_2d.reshape(logits.shape)
 
     ew: Tensor | None = None
@@ -1298,7 +1385,7 @@ def _softmax_wrapper(
                 )
         else:
             raise ValueError(f"edge_weight must have shape (E,), (E, 1), or (E, H), got {tuple(edge_weight.shape)}")
-        ew = edge_weight
+        ew = edge_weight.index_select(0, edge_order) if edge_order is not None else edge_weight
 
     sl: Tensor | None = None
     if sink_logit is not None:
@@ -1316,7 +1403,7 @@ def _softmax_wrapper(
             elif sink_logit.ndim == 1:
                 torch._check(sink_logit.shape[0] == num_heads)
             elif sink_logit.ndim == 2:
-                torch._check(sink_logit.shape[0] == topo.num_dst)
+                torch._check(sink_logit.shape[0] == n_dst)
                 torch._check(sink_logit.shape[1] == num_heads)
             else:
                 raise ValueError(f"sink_logit must have shape (), (H,), or (N_dst, H), got {tuple(sink_logit.shape)}")
@@ -1324,7 +1411,11 @@ def _softmax_wrapper(
         else:
             raise TypeError(f"sink_logit must be float, Tensor, or None, got {type(sink_logit).__name__}")
 
-    p, _tilde_lse, _row_shift, _valid_row = family.softmax_weighted(logits_2d, ew, sl, topo.edge_dst, topo.row_ptr)
+    p, _tilde_lse, _row_shift, _valid_row = family.softmax_weighted(logits_2d, ew, sl, edge_dst, resolved_row_ptr)
+    if edge_order is not None:
+        with torch.no_grad():
+            inv_order = _invert_permutation(edge_order)
+        p = p.index_select(0, inv_order)
     return p.reshape(logits.shape)
 
 
@@ -1424,7 +1515,12 @@ def edge_node_dot_fallback(
 
 
 def spmm(weight: Tensor, x: Tensor, topo: Topology) -> Tensor:
-    """Fused CSR weighted gather-sum (zero ``[E, M, C]`` materialization)."""
+    """Fused CSR weighted gather-sum (zero ``[E, M, C]`` materialization).
+
+    Computes ``out[i, ..., h, k] = sum_{e: dst(e)=i} weight[e, h] * x[src(e), ..., h, k]``
+    for ``weight`` of shape ``[E, H]`` (in canonical ``topo`` edge order) and
+    ``x`` of shape ``[N_src, *M, H*K]``, returning shape ``[N_dst, *M, H*K]``.
+    """
     return _spmm_wrapper(DEFAULT_OPS, weight, x, topo)
 
 
@@ -1435,24 +1531,81 @@ def sddmm(
     *,
     num_heads: int | None = None,
 ) -> Tensor:
-    """Fused CSR sampled dense-dense edge dot product."""
+    """Fused CSR sampled dense-dense edge dot product.
+
+    Computes ``out[e, h] = sum_{m, k} a[dst(e), m, h, k] * b[src(e), m, h, k]``
+    in canonical ``topo`` edge order:
+
+    - ``a`` has shape ``[N_dst, *M, H*K]`` (destination / query side);
+    - ``b`` has shape ``[N_src, *M, H*K]`` (source / key side);
+    - ``num_heads`` defaults to ``a.shape[-1]`` (``K = 1``). For example:
+      ``[N, 128]`` with ``num_heads=None`` returns ``[E, 128]``;
+      ``[N, 128]`` with ``num_heads=1`` returns ``[E, 1]``;
+      ``[N, 16, 128]`` with ``num_heads=8`` returns ``[E, 8]``.
+    """
     return _sddmm_wrapper(DEFAULT_OPS, a, b, topo, num_heads=num_heads)
 
 
-def segment_sum(edge_feat: Tensor, topo: Topology) -> Tensor:
-    """Deterministic zero-atomic CSR segment sum over incoming edges."""
-    return _segment_sum_wrapper(DEFAULT_OPS, edge_feat, topo)
-
-
-def softmax(
-    logits: Tensor,
-    topo: Topology,
+def segment_sum(
+    edge_feat: Tensor,
+    topo: Topology | RowLayout | None = None,
     *,
+    dst: Tensor | None = None,
+    row_ptr: Tensor | None = None,
+    num_dst: int | None = None,
+) -> Tensor:
+    """Deterministic zero-atomic CSR segment sum over incoming edges.
+
+    Specify exactly one of ``topo`` (:class:`Topology` or :class:`RowLayout`),
+    ``dst``, or ``row_ptr``:
+
+    - ``topo`` (:class:`Topology` / :class:`RowLayout`): expects ``edge_feat``
+      in canonical row order (call ``topo.reorder_edges`` if built from
+      unsorted indices).
+    - ``dst`` (1-D ``int32``/``int64`` in ``[0, num_dst)``): accepts
+      ``edge_feat`` in raw edge order. Pass ``num_dst`` explicitly under
+      ``torch.compile`` or when trailing isolated rows exist.
+    - ``row_ptr`` (1-D non-decreasing CSR pointers of length ``num_dst + 1``
+      with ``row_ptr[0] == 0`` and ``row_ptr[-1] == E``): expects ``edge_feat``
+      in CSR edge order.
+    """
+    return _segment_sum_wrapper(DEFAULT_OPS, edge_feat, topo, dst=dst, row_ptr=row_ptr, num_dst=num_dst)
+
+
+def segment_softmax(
+    logits: Tensor,
+    topo: Topology | RowLayout | None = None,
+    *,
+    dst: Tensor | None = None,
+    row_ptr: Tensor | None = None,
+    num_dst: int | None = None,
     edge_weight: Tensor | None = None,
     sink_logit: float | int | Tensor | None = None,
 ) -> Tensor:
-    """Deterministic CSR grouped softmax with optional envelope weight and vacuum sink."""
-    return _softmax_wrapper(DEFAULT_OPS, logits, topo, edge_weight=edge_weight, sink_logit=sink_logit)
+    """Deterministic CSR grouped softmax with optional envelope weight and attention sink.
+
+    Specify exactly one of ``topo`` (:class:`Topology` or :class:`RowLayout`),
+    ``dst``, or ``row_ptr``:
+
+    - ``topo`` (:class:`Topology` / :class:`RowLayout`): expects ``logits`` and
+      ``edge_weight`` in canonical row order and returns canonical order.
+    - ``dst`` (1-D ``int32``/``int64`` in ``[0, num_dst)``): accepts raw edge
+      order and restores output to raw edge order. Pass ``num_dst`` explicitly
+      under ``torch.compile`` or when using per-row ``sink_logit``.
+    - ``row_ptr`` (1-D non-decreasing CSR pointers of length ``num_dst + 1``
+      with ``row_ptr[0] == 0`` and ``row_ptr[-1] == E``): accepts and returns
+      CSR edge order.
+    """
+    return _softmax_wrapper(
+        DEFAULT_OPS,
+        logits,
+        topo,
+        dst=dst,
+        row_ptr=row_ptr,
+        num_dst=num_dst,
+        edge_weight=edge_weight,
+        sink_logit=sink_logit,
+    )
 
 
 def spmm_fallback(weight: Tensor, x: Tensor, topo: Topology) -> Tensor:
@@ -1471,17 +1624,36 @@ def sddmm_fallback(
     return _sddmm_wrapper(FALLBACK_OPS, a, b, topo, num_heads=num_heads)
 
 
-def segment_sum_fallback(edge_feat: Tensor, topo: Topology) -> Tensor:
-    """Explicit pure-PyTorch deterministic fallback for ``segment_sum``."""
-    return _segment_sum_wrapper(FALLBACK_OPS, edge_feat, topo)
-
-
-def softmax_fallback(
-    logits: Tensor,
-    topo: Topology,
+def segment_sum_fallback(
+    edge_feat: Tensor,
+    topo: Topology | RowLayout | None = None,
     *,
+    dst: Tensor | None = None,
+    row_ptr: Tensor | None = None,
+    num_dst: int | None = None,
+) -> Tensor:
+    """Explicit pure-PyTorch deterministic fallback for ``segment_sum``."""
+    return _segment_sum_wrapper(FALLBACK_OPS, edge_feat, topo, dst=dst, row_ptr=row_ptr, num_dst=num_dst)
+
+
+def segment_softmax_fallback(
+    logits: Tensor,
+    topo: Topology | RowLayout | None = None,
+    *,
+    dst: Tensor | None = None,
+    row_ptr: Tensor | None = None,
+    num_dst: int | None = None,
     edge_weight: Tensor | None = None,
     sink_logit: float | int | Tensor | None = None,
 ) -> Tensor:
-    """Explicit pure-PyTorch deterministic fallback for ``softmax``."""
-    return _softmax_wrapper(FALLBACK_OPS, logits, topo, edge_weight=edge_weight, sink_logit=sink_logit)
+    """Explicit pure-PyTorch deterministic fallback for ``segment_softmax``."""
+    return _softmax_wrapper(
+        FALLBACK_OPS,
+        logits,
+        topo,
+        dst=dst,
+        row_ptr=row_ptr,
+        num_dst=num_dst,
+        edge_weight=edge_weight,
+        sink_logit=sink_logit,
+    )

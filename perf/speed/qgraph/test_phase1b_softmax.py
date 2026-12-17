@@ -100,9 +100,9 @@ def test_standard_softmax_fp64_gradcheck_and_gradgradcheck(shape_suffix):
     g = _make_random_topo(5, 4, 11, seed=10)
     z = torch.randn(g.num_edges, *shape_suffix, dtype=torch.float64, requires_grad=True)
 
-    assert torch.allclose(qgraph.softmax(z, g), _ref_softmax(z, g), atol=1e-12, rtol=1e-12)
-    assert torch.autograd.gradcheck(lambda x: qgraph.softmax(x, g), (z,))
-    assert torch.autograd.gradgradcheck(lambda x: qgraph.softmax(x, g), (z,))
+    assert torch.allclose(qgraph.segment_softmax(z, g), _ref_softmax(z, g), atol=1e-12, rtol=1e-12)
+    assert torch.autograd.gradcheck(lambda x: qgraph.segment_softmax(x, g), (z,))
+    assert torch.autograd.gradgradcheck(lambda x: qgraph.segment_softmax(x, g), (z,))
 
 
 @pytest.mark.parametrize("ew_mode", [None, "1d", "col", "full"])
@@ -135,7 +135,7 @@ def test_weighted_sink_softmax_fp64_gradcheck_and_gradgradcheck(ew_mode, sink_mo
     else:
         b = torch.randn(g.num_dst, h, dtype=torch.float64, requires_grad=True)
 
-    out = qgraph.softmax(z, g, edge_weight=c, sink_logit=b)
+    out = qgraph.segment_softmax(z, g, edge_weight=c, sink_logit=b)
     ref = _ref_softmax(z, g, edge_weight=c, sink_logit=b)
     assert torch.allclose(out, ref, atol=1e-12, rtol=1e-12)
 
@@ -150,7 +150,7 @@ def test_weighted_sink_softmax_fp64_gradcheck_and_gradgradcheck(ew_mode, sink_mo
         zz = next(it)
         cc = next(it) if isinstance(c, torch.Tensor) else None
         bb = next(it) if isinstance(b, torch.Tensor) else b
-        return qgraph.softmax(zz, g, edge_weight=cc, sink_logit=bb)
+        return qgraph.segment_softmax(zz, g, edge_weight=cc, sink_logit=bb)
 
     assert torch.autograd.gradcheck(fn, tuple(inputs))
     assert torch.autograd.gradgradcheck(fn, tuple(inputs))
@@ -171,7 +171,7 @@ def test_weighted_softmax_analytic_first_and_second_derivative_at_c_zero(device)
     c = torch.zeros((1, 1), dtype=dtype, device=device, requires_grad=True)
     b = torch.zeros((), dtype=dtype, device=device, requires_grad=True)
 
-    p = qgraph.softmax(z, g, edge_weight=c, sink_logit=b)
+    p = qgraph.segment_softmax(z, g, edge_weight=c, sink_logit=b)
     assert p.item() == 0.0
     (dp_dc,) = torch.autograd.grad(p.sum(), c, create_graph=True)
     assert torch.allclose(dp_dc, torch.ones_like(dp_dc), atol=1e-6, rtol=1e-6)
@@ -210,7 +210,7 @@ def test_weighted_softmax_disabled_neg_inf_sink_higher_order_no_nan(device):
     )
     z = torch.tensor([[-1001.0], [-1000.0]], device=device, requires_grad=True)
     b = torch.tensor(float("-inf"), device=device, requires_grad=True)
-    p = qgraph.softmax(z, g, sink_logit=b)
+    p = qgraph.segment_softmax(z, g, sink_logit=b)
     (dp0_db,) = torch.autograd.grad(p[0, 0], b, create_graph=True)
     assert dp0_db.item() == 0.0
     (d2p0_db_dz,) = torch.autograd.grad(dp0_db, z)
@@ -230,7 +230,7 @@ def test_weighted_softmax_sink_only_skips_segment_gather(monkeypatch):
     )
     z = torch.randn(10, 4, requires_grad=False)
     b = torch.randn(4, requires_grad=True)
-    p = qgraph.softmax(z, g, sink_logit=b)
+    p = qgraph.segment_softmax(z, g, sink_logit=b)
     p.pow(2).sum().backward()
     assert b.grad is not None
     assert gather_calls["count"] == 0
@@ -258,7 +258,7 @@ def test_gpu_softmax_high_degree_precision_65536(weighted):
     c32 = torch.ones((num_edges, 1), dtype=torch.float32, device="cuda") if weighted else None
 
     p_ref = _ref_softmax(z64, g, edge_weight=c64)
-    p_tri = qgraph_triton.softmax(z32, g, edge_weight=c32)
+    p_tri = qgraph_triton.segment_softmax(z32, g, edge_weight=c32)
 
     assert torch.allclose(p_tri[0, 0].double(), p_ref[0, 0], atol=1e-5, rtol=1e-5)
     assert torch.allclose(p_tri.sum().double(), torch.tensor(1.0, dtype=torch.float64, device="cuda"), atol=1e-4)
@@ -282,13 +282,13 @@ def test_weighted_softmax_two_stage_centering_numerical_regressions(device):
     # Combined large uniform shift + unequal weights (caught in R2 review!)
     z_shift = torch.tensor([[1e8], [1e8]], dtype=torch.float32, device=device)
     c_unequal = torch.tensor([[0.25], [0.75]], dtype=torch.float32, device=device)
-    p_shift = qgraph.softmax(z_shift, g, edge_weight=c_unequal)
+    p_shift = qgraph.segment_softmax(z_shift, g, edge_weight=c_unequal)
     assert torch.allclose(p_shift, torch.tensor([[0.25], [0.75]], device=device), atol=1e-6, rtol=1e-6)
 
     # Extreme weight ratio (caught in R1 review!)
     z_ratio = torch.tensor([[0.0], [110.0]], dtype=torch.float32, device=device)
     c_ratio = torch.tensor([[1e30], [1e-30]], dtype=torch.float32, device=device)
-    p_ratio = qgraph.softmax(z_ratio, g, edge_weight=c_ratio)
+    p_ratio = qgraph.segment_softmax(z_ratio, g, edge_weight=c_ratio)
     expected = torch.tensor([[1.0], [5.918264e-13]], dtype=torch.float32, device=device)
     assert torch.allclose(p_ratio, expected, atol=1e-14, rtol=1e-4)
 
@@ -304,7 +304,7 @@ def test_softmax_zero_mass_neg_inf_and_fixed_zero_weight_extreme_logits(device):
 
     # Standard softmax all -inf row -> 0, finite 0 grad
     z_inf = torch.tensor([[float("-inf")], [float("-inf")]], device=device, requires_grad=True)
-    p_inf = qgraph.softmax(z_inf, g)
+    p_inf = qgraph.segment_softmax(z_inf, g)
     assert torch.equal(p_inf, torch.zeros_like(p_inf))
     p_inf.sum().backward()
     assert z_inf.grad is not None and torch.equal(z_inf.grad, torch.zeros_like(z_inf))
@@ -312,7 +312,7 @@ def test_softmax_zero_mass_neg_inf_and_fixed_zero_weight_extreme_logits(device):
     # No sink, all edge_weight == 0 (0/0 extension -> 0 and 0 grad)
     z0 = torch.tensor([[1.0], [2.0]], device=device, requires_grad=True)
     c0 = torch.zeros((2, 1), device=device, requires_grad=True)
-    p0 = qgraph.softmax(z0, g, edge_weight=c0)
+    p0 = qgraph.segment_softmax(z0, g, edge_weight=c0)
     assert torch.equal(p0, torch.zeros_like(p0))
     p0.sum().backward()
     assert torch.equal(z0.grad, torch.zeros_like(z0))
@@ -322,7 +322,7 @@ def test_softmax_zero_mass_neg_inf_and_fixed_zero_weight_extreme_logits(device):
     z_ext = torch.tensor([[1000.0], [0.0]], device=device, requires_grad=True)
     c_fixed = torch.tensor([[0.0], [1.0]], device=device, requires_grad=False)
     b_sink = torch.tensor(0.0, device=device, requires_grad=True)
-    p_ext = qgraph.softmax(z_ext, g, edge_weight=c_fixed, sink_logit=b_sink)
+    p_ext = qgraph.segment_softmax(z_ext, g, edge_weight=c_fixed, sink_logit=b_sink)
     assert torch.isfinite(p_ext).all()
     assert p_ext[0, 0].item() == 0.0
     assert torch.allclose(p_ext[1, 0], torch.tensor(0.5, device=device), atol=1e-6)
@@ -342,8 +342,8 @@ def test_softmax_empty_and_degenerate_autograd_connectivity(num_src, num_dst, nu
     c = torch.rand(num_edges, 1, requires_grad=True)
     b = torch.randn(3, requires_grad=True)
 
-    p_std = qgraph.softmax(z, g)
-    p_w = qgraph.softmax(z, g, edge_weight=c, sink_logit=b)
+    p_std = qgraph.segment_softmax(z, g)
+    p_w = qgraph.segment_softmax(z, g, edge_weight=c, sink_logit=b)
     (p_std.sum() + p_w.sum()).backward()
 
     for t in (z, c, b):
@@ -396,12 +396,12 @@ def test_gpu_softmax_triton_vs_fp64_fwd_bwd_hvp(num_heads, weighted):
         c32 = c64.detach().float().requires_grad_(True)
         b32 = b64.detach().float().requires_grad_(True)
         p_ref = _ref_softmax(z64, g, edge_weight=c64, sink_logit=b64)
-        p_tri = qgraph_triton.softmax(z32, g, edge_weight=c32, sink_logit=b32)
+        p_tri = qgraph_triton.segment_softmax(z32, g, edge_weight=c32, sink_logit=b32)
         inputs64 = (z64, c64, b64)
         inputs32 = (z32, c32, b32)
     else:
         p_ref = _ref_softmax(z64, g)
-        p_tri = qgraph_triton.softmax(z32, g)
+        p_tri = qgraph_triton.segment_softmax(z32, g)
         inputs64 = (z64,)
         inputs32 = (z32,)
 
@@ -439,8 +439,8 @@ def test_gpu_softmax_bitwise_determinism(mode, dtype):
         z = z0.clone().requires_grad_(True)
         c = c0.clone().requires_grad_(True)
         b = b0.clone().requires_grad_(True)
-        p1 = mod.softmax(z, g)
-        p2 = mod.softmax(z, g, edge_weight=c, sink_logit=b)
+        p1 = mod.segment_softmax(z, g)
+        p2 = mod.segment_softmax(z, g, edge_weight=c, sink_logit=b)
         loss = p1.pow(2).sum() + p2.pow(2).sum()
         g1 = torch.autograd.grad(loss, (z, c, b), create_graph=True)
         g2 = torch.autograd.grad(sum(t.pow(2).sum() for t in g1), (z, c, b))
@@ -471,7 +471,7 @@ def test_gpu_conservative_force_eager_checkpoint_and_compiled_inference():
         # Smooth cutoff envelope c(r)
         envelope = torch.clamp(1.0 - dist / 5.0, min=0.0).pow(2)
         logits = qgraph.sddmm(feat, feat, g, num_heads=4)
-        alpha = qgraph.softmax(logits, g, edge_weight=envelope, sink_logit=sink)
+        alpha = qgraph.segment_softmax(logits, g, edge_weight=envelope, sink_logit=sink)
         agg = qgraph.spmm(alpha, feat, g)
         return (agg.pow(2)).sum()
 
@@ -497,3 +497,79 @@ def test_gpu_conservative_force_eager_checkpoint_and_compiled_inference():
     assert torch.allclose(gw_chk, gw_eag, atol=1e-4, rtol=1e-4)
     assert torch.allclose(gs_chk, gs_eag, atol=1e-4, rtol=1e-4)
     assert gw_chk.abs().max().item() > 0.0 and gs_chk.abs().max().item() > 0.0
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _HAS_CUDA_TRITON, reason="requires CUDA and Triton")
+def test_gpu_triton_bare_dst_row_ptr_and_from_csr():
+    from qqtools.plugins.qgraph.cuda import triton as qgraph_triton
+
+    torch.manual_seed(91)
+    n_src, n_dst, n_edges, n_heads = 24, 20, 160, 8
+    src = torch.randint(0, n_src, (n_edges,), device="cuda", dtype=torch.int64)
+    dst = torch.randint(0, n_dst, (n_edges,), device="cuda", dtype=torch.int64)
+
+    g = qgraph.Topology.from_coo(src, dst, num_src=n_src, num_dst=n_dst)
+    g_csr = qgraph.Topology.from_csr(g.row_ptr, g.edge_src, num_src=n_src)
+    rows = qgraph.RowLayout.from_index(dst, num_rows=n_dst)
+
+    z = torch.randn(n_edges, n_heads, device="cuda", dtype=torch.float32, requires_grad=True)
+    c = (torch.rand(n_edges, 1, device="cuda", dtype=torch.float32) + 0.1).requires_grad_(True)
+    b = torch.randn(n_heads, device="cuda", dtype=torch.float32, requires_grad=True)
+    x = torch.randn(n_src, 3, n_heads, device="cuda", dtype=torch.float32, requires_grad=True)
+
+    ref_sm = g.restore_edges(
+        qgraph_triton.segment_softmax(g.reorder_edges(z), g, edge_weight=g.reorder_edges(c), sink_logit=b)
+    )
+    got_dst = qgraph_triton.segment_softmax(z, dst=dst, num_dst=n_dst, edge_weight=c, sink_logit=b)
+    got_ptr = g.restore_edges(
+        qgraph_triton.segment_softmax(
+            g.reorder_edges(z), row_ptr=g.row_ptr, edge_weight=g.reorder_edges(c), sink_logit=b
+        )
+    )
+    got_rows = rows.restore_edges(
+        qgraph_triton.segment_softmax(rows.reorder_edges(z), rows, edge_weight=rows.reorder_edges(c), sink_logit=b)
+    )
+    assert torch.allclose(got_dst, ref_sm, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(got_ptr, ref_sm, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(got_rows, ref_sm, atol=1e-5, rtol=1e-5)
+
+    ref_seg = qgraph_triton.segment_sum(g.reorder_edges(z), g)
+    assert torch.allclose(qgraph_triton.segment_sum(z, dst=dst, num_dst=n_dst), ref_seg, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(
+        qgraph_triton.segment_sum(g.reorder_edges(z), row_ptr=g.row_ptr), ref_seg, atol=1e-5, rtol=1e-5
+    )
+    assert torch.allclose(qgraph_triton.segment_sum(rows.reorder_edges(z), rows), ref_seg, atol=1e-5, rtol=1e-5)
+
+    # Topology.from_csr end-to-end SpMM matches Topology.from_coo
+    y_coo = qgraph.spmm(g.reorder_edges(got_dst), x, g)
+    y_csr = qgraph.spmm(g.reorder_edges(got_dst), x, g_csr)
+    assert torch.allclose(y_csr, y_coo, atol=1e-5, rtol=1e-5)
+
+    # 1st + 2nd order backward through CUDA Triton bare calls
+    loss = got_dst.pow(2).sum() + y_csr.pow(2).sum()
+    g1 = torch.autograd.grad(loss, (z, c, b, x), create_graph=True)
+    g2 = torch.autograd.grad(sum(t.pow(2).sum() for t in g1), (z, c, b, x))
+    for t in (*g1, *g2):
+        assert torch.isfinite(t).all()
+
+    # torch.compile fullgraph=True on bare row_ptr= and dst= (with explicit num_dst)
+    @torch.compile(fullgraph=True)
+    def compiled_bare(zz_raw, cc_raw, zz_can, cc_can, bb, dd, rp):
+        p1 = qgraph.segment_softmax(zz_raw, dst=dd, num_dst=n_dst, edge_weight=cc_raw, sink_logit=bb)
+        p2 = qgraph.segment_softmax(zz_can, row_ptr=rp, edge_weight=cc_can, sink_logit=bb)
+        s1 = qgraph.segment_sum(p1, dst=dd, num_dst=n_dst)
+        s2 = qgraph.segment_sum(p2, row_ptr=rp)
+        return p1, p2, s1, s2
+
+    p1_c, p2_c, s1_c, s2_c = compiled_bare(
+        z.detach(),
+        c.detach(),
+        g.reorder_edges(z.detach()),
+        g.reorder_edges(c.detach()),
+        b.detach(),
+        dst,
+        g.row_ptr,
+    )
+    assert torch.allclose(p1_c, g.restore_edges(p2_c), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(s1_c, s2_c, atol=1e-5, rtol=1e-5)

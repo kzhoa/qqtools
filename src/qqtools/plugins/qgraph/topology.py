@@ -27,7 +27,7 @@ def _prepare_index_1d(name: str, tensor: Tensor) -> Tensor:
         raise TypeError(f"{name} must have dtype torch.int32 or torch.int64, got {tensor.dtype}")
     if tensor.dtype is not torch.int64:
         return tensor.to(dtype=torch.int64).contiguous()
-    if tensor.is_inference():
+    if not torch.compiler.is_compiling() and tensor.is_inference():
         return tensor.clone().contiguous()
     return tensor.contiguous()
 
@@ -48,6 +48,36 @@ def _build_csr_ptr(sorted_idx: Tensor, num_nodes: int) -> Tensor:
         return torch.zeros((num_nodes + 1,), dtype=torch.int64, device=sorted_idx.device)
     boundaries = torch.arange(num_nodes + 1, dtype=torch.int64, device=sorted_idx.device)
     return torch.searchsorted(sorted_idx, boundaries, right=False).contiguous()
+
+
+def _expand_csr_row_ids(row_ptr: Tensor, num_edges: int | None = None) -> Tensor:
+    if row_ptr.shape[0] < 1:
+        raise ValueError(f"row_ptr must have length >= 1, got shape {tuple(row_ptr.shape)}")
+    num_rows = row_ptr.shape[0] - 1
+    if num_edges is None:
+        num_edges = int(row_ptr[-1].item()) if num_rows > 0 else 0
+    if num_rows == 0:
+        if num_edges > 0:
+            raise ValueError(f"row_ptr has 0 rows (shape {tuple(row_ptr.shape)}) but got {num_edges} edges")
+        return torch.empty((0,), dtype=torch.int64, device=row_ptr.device)
+    if num_edges == 0:
+        return torch.empty((0,), dtype=torch.int64, device=row_ptr.device)
+    counts = row_ptr[1:] - row_ptr[:-1]
+    row_ids = torch.arange(num_rows, dtype=torch.int64, device=row_ptr.device)
+    return torch.repeat_interleave(row_ids, counts, output_size=num_edges).contiguous()
+
+
+def _validate_csr_ptr(row_ptr: Tensor, num_edges: int) -> None:
+    if row_ptr.shape[0] < 1:
+        raise ValueError(f"row_ptr must have length >= 1, got shape {tuple(row_ptr.shape)}")
+    first = int(row_ptr[0].item())
+    last = int(row_ptr[-1].item())
+    if first != 0:
+        raise ValueError(f"row_ptr[0] must be 0, got {first}")
+    if last != num_edges:
+        raise ValueError(f"row_ptr[-1] must equal edge count {num_edges}, got {last}")
+    if row_ptr.shape[0] > 1 and not bool((row_ptr[1:] >= row_ptr[:-1]).all().item()):
+        raise ValueError("row_ptr must be non-decreasing")
 
 
 def _invert_permutation(perm: Tensor) -> Tensor:
@@ -85,11 +115,123 @@ def _build_source_index(
 
 
 @dataclass(frozen=True, eq=False)
-class _RowLayout:
+class RowLayout:
+    """Reusable single-axis CSR row grouping layout for one-sided ops.
+
+    Unlike :class:`qqtools.SoftmaxLayout` (which accepts and returns raw edge
+    order internally), ``RowLayout`` operates in **canonical CSR row order**:
+    after building from an unsorted index, call :meth:`reorder_edges` once on
+    edge tensors before passing them to :func:`segment_softmax` or :func:`segment_sum`,
+    and :meth:`restore_edges` only if you need raw order back.
+    """
+
     edge_dst: Tensor
     row_ptr: Tensor
     edge_order: Tensor | None
     inv_order: Tensor | None
+
+    @property
+    def num_rows(self) -> int:
+        return self.row_ptr.shape[0] - 1
+
+    @property
+    def num_dst(self) -> int:
+        return self.row_ptr.shape[0] - 1
+
+    @property
+    def num_edges(self) -> int:
+        return self.edge_dst.shape[0]
+
+    @property
+    def device(self) -> torch.device:
+        return self.edge_dst.device
+
+    @classmethod
+    def from_index(
+        cls,
+        index: Tensor,
+        *,
+        num_rows: int | None = None,
+        assume_sorted: bool = False,
+        build_inverse: bool = False,
+    ) -> RowLayout:
+        """Build a reusable :class:`RowLayout` from 1-D group indices ``index``.
+
+        Edges are stably sorted by ``index`` into canonical CSR order unless
+        ``assume_sorted=True``. Callers passing an unsorted ``index`` must call
+        :meth:`reorder_edges` on edge tensors before invoking :func:`segment_softmax` or
+        :func:`segment_sum` with this layout.
+
+        Pass ``num_rows`` explicitly when running under ``torch.compile`` or
+        when trailing isolated rows exist. Indices must satisfy
+        ``0 <= index < num_rows`` (no D2H bounds check is performed). For
+        layouts reused in autograd training, construct under ``torch.no_grad()``
+        rather than ``torch.inference_mode()``.
+        """
+        if num_rows is not None:
+            num_rows = _validate_non_negative_int("num_rows", num_rows)
+        with torch.no_grad():
+            idx_i64 = _prepare_index_1d("index", index)
+            if num_rows == 0 and idx_i64.numel() > 0:
+                raise ValueError(f"index has {idx_i64.numel()} edges but num_rows is 0")
+            if assume_sorted:
+                edge_dst = idx_i64
+                edge_order: Tensor | None = None
+                inv_order: Tensor | None = None
+            else:
+                edge_dst, edge_order = torch.sort(idx_i64, stable=True)
+                edge_dst = edge_dst.contiguous()
+                edge_order = edge_order.contiguous()
+                inv_order = _invert_permutation(edge_order) if build_inverse else None
+            n_rows = num_rows if num_rows is not None else (int(edge_dst[-1].item()) + 1 if edge_dst.numel() > 0 else 0)
+            row_ptr = _build_csr_ptr(edge_dst, n_rows)
+            return cls(edge_dst=edge_dst, row_ptr=row_ptr, edge_order=edge_order, inv_order=inv_order)
+
+    @classmethod
+    def from_csr(cls, row_ptr: Tensor, *, num_edges: int | None = None) -> RowLayout:
+        """Build a reusable :class:`RowLayout` directly from CSR ``row_ptr``.
+
+        ``row_ptr`` must be 1-D non-decreasing of shape ``(num_rows + 1,)``
+        with ``row_ptr[0] == 0`` and ``row_ptr[-1] == E`` (no D2H validation is
+        performed). Pass ``num_edges`` explicitly under ``torch.compile`` to
+        avoid a data-dependent scalar read. For layouts reused in autograd
+        training, construct under ``torch.no_grad()`` rather than
+        ``torch.inference_mode()``.
+        """
+        if num_edges is not None:
+            num_edges = _validate_non_negative_int("num_edges", num_edges)
+        with torch.no_grad():
+            row_ptr_i64 = _prepare_index_1d("row_ptr", row_ptr)
+            if row_ptr_i64.shape[0] < 1:
+                raise ValueError(f"row_ptr must have length >= 1, got shape {tuple(row_ptr_i64.shape)}")
+            edge_dst = _expand_csr_row_ids(row_ptr_i64, num_edges=num_edges)
+            return cls(edge_dst=edge_dst, row_ptr=row_ptr_i64, edge_order=None, inv_order=None)
+
+    def reorder_edges(self, edge_attr: Tensor) -> Tensor:
+        """Reorder a raw-order edge tensor ``[E, ...]`` into canonical row order."""
+        if edge_attr.ndim < 1 or edge_attr.shape[0] != self.edge_dst.shape[0]:
+            raise ValueError(
+                f"edge_attr leading dimension must match edge count "
+                f"{self.edge_dst.shape[0]}, got shape {tuple(edge_attr.shape)}"
+            )
+        if self.edge_order is None:
+            return edge_attr
+        return edge_attr.index_select(0, self.edge_order)
+
+    def restore_edges(self, edge_attr: Tensor) -> Tensor:
+        """Restore a canonical-order edge tensor ``[E, ...]`` back to raw edge order."""
+        if edge_attr.ndim < 1 or edge_attr.shape[0] != self.edge_dst.shape[0]:
+            raise ValueError(
+                f"edge_attr leading dimension must match edge count "
+                f"{self.edge_dst.shape[0]}, got shape {tuple(edge_attr.shape)}"
+            )
+        if self.edge_order is None:
+            return edge_attr
+        inv = self.inv_order
+        if inv is None:
+            with torch.no_grad():
+                inv = _invert_permutation(self.edge_order)
+        return edge_attr.index_select(0, inv)
 
 
 @dataclass(frozen=True, eq=False)
@@ -103,10 +245,19 @@ class _SourceIndex:
 
 @dataclass(frozen=True, eq=False)
 class Topology:
-    """Detached canonical sparse graph topology (ordered COO + forward/transpose CSR)."""
+    """Detached canonical sparse graph topology (ordered COO + forward/transpose CSR).
 
-    _rows: _RowLayout
+    Operates in **canonical CSR row order** (sorted by ``dst``). Use
+    :meth:`reorder_edges` once to align raw COO edge features with the topology
+    and :meth:`restore_edges` if raw edge order is needed on outputs.
+    """
+
+    _rows: RowLayout
     _source: _SourceIndex
+
+    @property
+    def rows(self) -> RowLayout:
+        return self._rows
 
     @property
     def num_dst(self) -> int:
@@ -204,6 +355,10 @@ class Topology:
                 raise ValueError(
                     f"src and dst must have identical length, got {src_i64.shape[0]} and {dst_i64.shape[0]}"
                 )
+            if num_src == 0 and src_i64.shape[0] > 0:
+                raise ValueError(f"src has {src_i64.shape[0]} edges but num_nodes is 0")
+            if num_dst == 0 and dst_i64.shape[0] > 0:
+                raise ValueError(f"dst has {dst_i64.shape[0]} edges but num_nodes is 0")
             if validate:
                 _validate_index_bounds("src", src_i64, num_src)
                 _validate_index_bounds("dst", dst_i64, num_dst)
@@ -224,7 +379,7 @@ class Topology:
                 inv_order = _invert_permutation(edge_order) if build_inverse else None
 
             row_ptr = _build_csr_ptr(edge_dst, num_dst)
-            rows = _RowLayout(
+            rows = RowLayout(
                 edge_dst=edge_dst,
                 row_ptr=row_ptr,
                 edge_order=edge_order,
@@ -232,6 +387,92 @@ class Topology:
             )
             source = _build_source_index(
                 edge_src,
+                edge_dst,
+                num_src=num_src,
+                build_transpose=build_transpose,
+            )
+            return cls(_rows=rows, _source=source)
+
+    @classmethod
+    def from_coo(
+        cls,
+        src: Tensor,
+        dst: Tensor,
+        *,
+        num_src: int,
+        num_dst: int,
+        assume_sorted_by_dst: bool = False,
+        build_transpose: bool = True,
+        build_inverse: bool = False,
+        validate: bool = True,
+    ) -> Topology:
+        """Build a canonical Topology from COO edge arrays ``(src, dst)``.
+
+        Permanent equivalent entry point to :meth:`from_edges`. Note that
+        graph-convention ``(src, dst)`` corresponds to sparse matrix
+        ``A[dst, src]`` (for SciPy COO matrices, pass ``(adj.col, adj.row)``).
+        """
+        return cls.from_edges(
+            src,
+            dst,
+            num_src=num_src,
+            num_dst=num_dst,
+            assume_sorted_by_dst=assume_sorted_by_dst,
+            build_transpose=build_transpose,
+            build_inverse=build_inverse,
+            validate=validate,
+        )
+
+    @classmethod
+    def from_csr(
+        cls,
+        row_ptr: Tensor,
+        edge_src: Tensor,
+        *,
+        num_src: int,
+        build_transpose: bool = True,
+        validate: bool = False,
+    ) -> Topology:
+        """Build a canonical Topology directly from forward CSR ``(row_ptr, edge_src)``.
+
+        Args:
+            row_ptr: 1-D non-decreasing CSR row pointer tensor of shape
+                ``(num_dst + 1,)`` with ``row_ptr[0] == 0`` and
+                ``row_ptr[-1] == edge_src.shape[0]``.
+            edge_src: 1-D source/column indices aligned with ``row_ptr`` of
+                shape ``(E,)`` with values in ``[0, num_src)``.
+            num_src: Explicit number of source nodes (must be >= 0).
+            build_transpose: If True, builds deterministic transpose CSR
+                (``col_ptr``, ``col_dst``, ``col_edge``) for source-side gradients.
+            validate: If True, checks ``row_ptr`` monotonicity/endpoints and
+                ``edge_src`` bounds (triggers CUDA D2H sync). Defaults to False.
+        """
+        num_src = _validate_non_negative_int("num_src", num_src)
+        if not isinstance(row_ptr, Tensor) or not isinstance(edge_src, Tensor):
+            raise TypeError("row_ptr and edge_src must be torch.Tensor instances")
+        if row_ptr.device != edge_src.device:
+            raise ValueError(
+                f"row_ptr and edge_src must be on the same device, got {row_ptr.device} and {edge_src.device}"
+            )
+        with torch.inference_mode(False), torch.no_grad():
+            row_ptr_i64 = _prepare_index_1d("row_ptr", row_ptr)
+            edge_src_i64 = _prepare_index_1d("edge_src", edge_src)
+            if row_ptr_i64.shape[0] < 1:
+                raise ValueError(f"row_ptr must have length >= 1, got shape {tuple(row_ptr_i64.shape)}")
+            if num_src == 0 and edge_src_i64.shape[0] > 0:
+                raise ValueError(f"edge_src has {edge_src_i64.shape[0]} edges but num_src is 0")
+            if validate:
+                _validate_csr_ptr(row_ptr_i64, edge_src_i64.shape[0])
+                _validate_index_bounds("edge_src", edge_src_i64, num_src)
+            edge_dst = _expand_csr_row_ids(row_ptr_i64, num_edges=edge_src_i64.shape[0])
+            rows = RowLayout(
+                edge_dst=edge_dst,
+                row_ptr=row_ptr_i64,
+                edge_order=None,
+                inv_order=None,
+            )
+            source = _build_source_index(
+                edge_src_i64,
                 edge_dst,
                 num_src=num_src,
                 build_transpose=build_transpose,
@@ -261,6 +502,8 @@ class Topology:
                 raise ValueError(
                     f"src length {src_i64.shape[0]} does not match topology edge count {self._rows.edge_dst.shape[0]}"
                 )
+            if num_src == 0 and src_i64.shape[0] > 0:
+                raise ValueError(f"src has {src_i64.shape[0]} edges but num_nodes is 0")
             if validate:
                 _validate_index_bounds("src", src_i64, num_src)
             if input_order == "raw" and self._rows.edge_order is not None:
@@ -277,32 +520,14 @@ class Topology:
 
     def reorder_edges(self, edge_attr: Tensor) -> Tensor:
         """Reorder a raw-order edge tensor ``[E, ...]`` into canonical edge order."""
-        if edge_attr.ndim < 1 or edge_attr.shape[0] != self._rows.edge_dst.shape[0]:
-            raise ValueError(
-                f"edge_attr leading dimension must match edge count "
-                f"{self._rows.edge_dst.shape[0]}, got shape {tuple(edge_attr.shape)}"
-            )
-        if self._rows.edge_order is None:
-            return edge_attr
-        return edge_attr.index_select(0, self._rows.edge_order)
+        return self._rows.reorder_edges(edge_attr)
 
     def restore_edges(self, edge_attr: Tensor) -> Tensor:
         """Restore a canonical-order edge tensor ``[E, ...]`` back to raw edge order."""
-        if edge_attr.ndim < 1 or edge_attr.shape[0] != self._rows.edge_dst.shape[0]:
-            raise ValueError(
-                f"edge_attr leading dimension must match edge count "
-                f"{self._rows.edge_dst.shape[0]}, got shape {tuple(edge_attr.shape)}"
-            )
-        if self._rows.edge_order is None:
-            return edge_attr
-        inv = self._rows.inv_order
-        if inv is None:
-            with torch.no_grad():
-                inv = _invert_permutation(self._rows.edge_order)
-        return edge_attr.index_select(0, inv)
+        return self._rows.restore_edges(edge_attr)
 
 
-def _flatten_row_layout(rows: _RowLayout) -> tuple[list[Any], tuple[bool, bool]]:
+def _flatten_row_layout(rows: RowLayout) -> tuple[list[Any], tuple[bool, bool]]:
     children: list[Any] = [rows.edge_dst, rows.row_ptr]
     has_order = rows.edge_order is not None
     has_inv = rows.inv_order is not None
@@ -313,14 +538,14 @@ def _flatten_row_layout(rows: _RowLayout) -> tuple[list[Any], tuple[bool, bool]]
     return children, (has_order, has_inv)
 
 
-def _unflatten_row_layout(children: list[Any], context: tuple[bool, bool]) -> _RowLayout:
+def _unflatten_row_layout(children: list[Any], context: tuple[bool, bool]) -> RowLayout:
     has_order, has_inv = context
     idx = 2
     edge_order = children[idx] if has_order else None
     if has_order:
         idx += 1
     inv_order = children[idx] if has_inv else None
-    return _RowLayout(
+    return RowLayout(
         edge_dst=children[0],
         row_ptr=children[1],
         edge_order=edge_order,
@@ -362,10 +587,10 @@ def _unflatten_topology(children: list[Any], _context: None) -> Topology:
 
 
 _pytree.register_pytree_node(
-    _RowLayout,
+    RowLayout,
     _flatten_row_layout,
     _unflatten_row_layout,
-    serialized_type_name="qqtools.plugins.qgraph._RowLayout",
+    serialized_type_name="qqtools.plugins.qgraph.RowLayout",
 )
 _pytree.register_pytree_node(
     _SourceIndex,
@@ -380,4 +605,4 @@ _pytree.register_pytree_node(
     serialized_type_name="qqtools.plugins.qgraph.Topology",
 )
 
-__all__ = ["Topology"]
+__all__ = ["RowLayout", "Topology"]

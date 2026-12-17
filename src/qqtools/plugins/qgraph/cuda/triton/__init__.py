@@ -6,7 +6,7 @@ from typing import Literal
 import torch
 from torch import Tensor
 
-__all__ = ["edge_node_dot", "sddmm", "segment_sum", "softmax", "spmm"]
+__all__ = ["edge_node_dot", "sddmm", "segment_softmax", "segment_sum", "spmm"]
 
 
 def _require_triton_fp32(*tensors: Tensor) -> None:
@@ -45,22 +45,32 @@ def sddmm(
     return _sddmm_wrapper(DEFAULT_OPS, a, b, topo, num_heads=num_heads)
 
 
-def segment_sum(edge_feat: Tensor, topo) -> Tensor:
+def segment_sum(
+    edge_feat: Tensor,
+    topo=None,
+    *,
+    dst: Tensor | None = None,
+    row_ptr: Tensor | None = None,
+    num_dst: int | None = None,
+) -> Tensor:
     """Strict CUDA FP32 Triton ``segment_sum`` (never silently falls back)."""
     from ..._ops import DEFAULT_OPS, _segment_sum_wrapper
 
     _require_triton_fp32(edge_feat)
-    return _segment_sum_wrapper(DEFAULT_OPS, edge_feat, topo)
+    return _segment_sum_wrapper(DEFAULT_OPS, edge_feat, topo, dst=dst, row_ptr=row_ptr, num_dst=num_dst)
 
 
-def softmax(
+def segment_softmax(
     logits: Tensor,
-    topo,
+    topo=None,
     *,
+    dst: Tensor | None = None,
+    row_ptr: Tensor | None = None,
+    num_dst: int | None = None,
     edge_weight: Tensor | None = None,
     sink_logit: float | int | Tensor | None = None,
 ) -> Tensor:
-    """Strict CUDA FP32 Triton ``softmax`` (never silently falls back)."""
+    """Strict CUDA FP32 Triton ``segment_softmax`` (never silently falls back)."""
     from ..._ops import DEFAULT_OPS, _softmax_wrapper
 
     to_check: list[Tensor] = [logits]
@@ -69,7 +79,16 @@ def softmax(
     if isinstance(sink_logit, Tensor):
         to_check.append(sink_logit)
     _require_triton_fp32(*to_check)
-    return _softmax_wrapper(DEFAULT_OPS, logits, topo, edge_weight=edge_weight, sink_logit=sink_logit)
+    return _softmax_wrapper(
+        DEFAULT_OPS,
+        logits,
+        topo,
+        dst=dst,
+        row_ptr=row_ptr,
+        num_dst=num_dst,
+        edge_weight=edge_weight,
+        sink_logit=sink_logit,
+    )
 
 
 def edge_node_dot(

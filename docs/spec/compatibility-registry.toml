@@ -1,4 +1,4 @@
-next_id = 40
+next_id = 41
 
 [[items]]
 id = "QQTOOLS-COMPAT-0033"
@@ -154,3 +154,17 @@ machine_status_command = "qexp admin upgrade status --format json"
 recovery_command = "qexp admin upgrade advance --enable-task-events-v2"
 workload_continuity = true
 interruption_budget_seconds = 30.0
+
+[[items]]
+id = "QQTOOLS-COMPAT-0040"
+component = "torch.qscatter.softmax"
+kind = "public_api"
+status = "compatibility_active"
+summary = "Top-level qqtools.softmax and qqtools.torch.qscatter.softmax aliases emit FutureWarning and forward to qqtools.scatter_softmax until removal in 1.6.0."
+introduced_in = "1.4.9"
+legacy_removed_in = "1.6.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0040"
+owner = "torch"
+verification = ["tests/unit/torch/test_qscatter.py"]
+extensions = []

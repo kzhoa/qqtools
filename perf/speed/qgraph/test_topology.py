@@ -168,3 +168,63 @@ def test_topology_constructed_under_inference_mode_usable_in_training():
     ed = qgraph.edge_node_dot(b, xn, g_real, groups=(1, 3), side="src")
     (y.pow(2).sum() + yr.pow(2).sum() + ed.pow(2).sum()).backward()
     assert w.grad is not None and x.grad is not None and xr.grad is not None and xn.grad is not None
+
+
+def test_topology_from_coo_from_csr_and_row_layout():
+    src = torch.tensor([1, 0, 1, 2], dtype=torch.int64)
+    dst = torch.tensor([2, 0, 2, 0], dtype=torch.int64)
+
+    g_edges = qgraph.Topology.from_edges(src, dst, num_src=4, num_dst=4)
+    g_coo = qgraph.Topology.from_coo(src, dst, num_src=4, num_dst=4)
+    assert torch.equal(g_coo.row_ptr, g_edges.row_ptr)
+    assert torch.equal(g_coo.edge_src, g_edges.edge_src)
+    assert torch.equal(g_coo.edge_dst, g_edges.edge_dst)
+    assert g_coo.col_ptr is not None and g_edges.col_ptr is not None
+    assert torch.equal(g_coo.col_ptr, g_edges.col_ptr)
+    assert isinstance(g_coo.rows, qgraph.RowLayout)
+    assert g_coo.rows is g_coo._rows
+
+    # from_csr matches canonical from_edges with zero reordering
+    g_csr = qgraph.Topology.from_csr(g_edges.row_ptr.to(torch.int32), g_edges.edge_src.to(torch.int32), num_src=4)
+    assert g_csr.num_src == 4
+    assert g_csr.num_dst == 4
+    assert g_csr.num_edges == 4
+    assert g_csr.edge_order is None
+    assert torch.equal(g_csr.row_ptr, g_edges.row_ptr)
+    assert torch.equal(g_csr.edge_dst, g_edges.edge_dst)
+    assert torch.equal(g_csr.edge_src, g_edges.edge_src)
+    assert g_csr.col_ptr is not None and torch.equal(g_csr.col_ptr, g_edges.col_ptr)
+
+    # Empty graph from_csr and opt-in validate=True errors
+    g_empty = qgraph.Topology.from_csr(
+        torch.zeros((4,), dtype=torch.int64), torch.empty((0,), dtype=torch.int64), num_src=2, validate=True
+    )
+    assert g_empty.num_dst == 3 and g_empty.num_edges == 0
+    with pytest.raises(ValueError, match="row_ptr\\[0\\]"):
+        qgraph.Topology.from_csr(torch.tensor([1, 2]), torch.tensor([0, 1]), num_src=2, validate=True)
+    with pytest.raises(ValueError, match="row_ptr\\[-1\\]"):
+        qgraph.Topology.from_csr(torch.tensor([0, 1]), torch.tensor([0, 1]), num_src=2, validate=True)
+    with pytest.raises(ValueError, match="non-decreasing"):
+        qgraph.Topology.from_csr(torch.tensor([0, 2, 1, 2]), torch.tensor([0, 1]), num_src=2, validate=True)
+
+    # Public RowLayout.from_index / from_csr + pytree roundtrip
+    rows_idx = qgraph.RowLayout.from_index(dst, num_rows=4, build_inverse=True)
+    assert rows_idx.num_rows == 4 and rows_idx.num_edges == 4
+    assert torch.equal(rows_idx.row_ptr, g_edges.row_ptr)
+    attr = torch.randn(4, 3, requires_grad=True)
+    assert torch.equal(rows_idx.restore_edges(rows_idx.reorder_edges(attr)), attr)
+
+    rows_csr = qgraph.RowLayout.from_csr(g_edges.row_ptr)
+    assert torch.equal(rows_csr.edge_dst, g_edges.edge_dst)
+    leaves, spec = _pytree.tree_flatten(rows_idx)
+    rows_rt = _pytree.tree_unflatten(leaves, spec)
+    assert torch.equal(rows_rt.row_ptr, rows_idx.row_ptr)
+    assert torch.equal(rows_rt.edge_dst, rows_idx.edge_dst)
+
+    # Zero-sync structural shape checks
+    with pytest.raises(ValueError, match="0 rows"):
+        qgraph.RowLayout.from_csr(torch.tensor([0]), num_edges=3)
+    with pytest.raises(ValueError, match="num_rows is 0"):
+        qgraph.RowLayout.from_index(dst, num_rows=0)
+    with pytest.raises(ValueError, match="num_src is 0"):
+        qgraph.Topology.from_csr(g_edges.row_ptr, g_edges.edge_src, num_src=0)

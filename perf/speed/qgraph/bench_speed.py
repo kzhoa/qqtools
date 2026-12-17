@@ -88,14 +88,14 @@ def main() -> None:
     sink = torch.zeros(64, device=device, requires_grad=True)
 
     for name, fn in (
-        ("softmax_std      [triton] fwd+bwd", lambda: qgraph_triton.softmax(z, g).sum().backward()),
+        ("softmax_std      [triton] fwd+bwd", lambda: qgraph_triton.segment_softmax(z, g).sum().backward()),
         (
             "softmax_weighted [triton] fwd+bwd",
-            lambda: qgraph_triton.softmax(z, g, edge_weight=env, sink_logit=sink).sum().backward(),
+            lambda: qgraph_triton.segment_softmax(z, g, edge_weight=env, sink_logit=sink).sum().backward(),
         ),
         (
             "softmax_weighted [fallbk] fwd+bwd",
-            lambda: qgraph_fallback.softmax(z, g, edge_weight=env, sink_logit=sink).sum().backward(),
+            lambda: qgraph_fallback.segment_softmax(z, g, edge_weight=env, sink_logit=sink).sum().backward(),
         ),
     ):
 
