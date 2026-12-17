@@ -65,7 +65,6 @@ Tasks run on the same Machine, but neither lane's admission consumes or gates th
 
 ## References
 
-- [CPU-only Task Lane pitch](../../pitch/arxiv/053-qexp-cpu-only-task-scheduling.md)
 - [ADR-QEXP-0002: Ready Index and Portable Work Budget](0002-ready-index-and-portable-work-budget.md)
 - [qexp Product Spec](../../spec/qexp_product_spec.md)
 - [qexp Runtime Spec](../../spec/qexp_runtime_spec.md)

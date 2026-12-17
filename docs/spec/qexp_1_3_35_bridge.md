@@ -2,7 +2,7 @@
 
 Use these procedures on the indicated released package to reach the prepared 1.3.35 bridge.
 Select the applicable procedure using the [source-data support matrix](qexp_upgrade_guide.md#historical-migration-support-matrix).
-After preparation, follow the [1.4.0 offline cutover](qexp_upgrade_guide.md#offline-task-id-migration-in-140).
+After preparation, follow the [retired 1.4.0 offline cutover note](qexp_upgrade_guide.md#retired-140-offline-task-id-migration-qqtools-compat-0029).
 
 ## Release 1.3.30 from 1.3.29
 
@@ -907,5 +907,5 @@ qexp admin abandon-worker-removal PATH GROUP OPERATION_ID --json
 Reissue the same command after interruption. A changed binding or conflicting
 census requires investigation. Existing termination intents retain effect. A
 later explicit worker resume can reopen admission after conversion. Finish
-the [exclusive offline cutover](qexp_upgrade_guide.md#offline-task-id-migration-in-140)
+the [retired 1.4.0 offline cutover note](qexp_upgrade_guide.md#retired-140-offline-task-id-migration-qqtools-compat-0029)
 only after the other machines and shared operations have also drained.

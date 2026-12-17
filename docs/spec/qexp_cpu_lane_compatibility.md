@@ -222,4 +222,3 @@ CPU transition coverage.
 
 - [ADR-QEXP-0008](../adr/qexp/0008-cpu-lane-schema6-compatibility.md)
 - [Compatibility governance](../development/compatibility-governance.md)
-- [CPU-only Task Lane pitch](../pitch/arxiv/053-qexp-cpu-only-task-scheduling.md)

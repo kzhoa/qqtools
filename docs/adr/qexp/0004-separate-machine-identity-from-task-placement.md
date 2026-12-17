@@ -163,6 +163,7 @@ fields retain their meanings.
 - **Use a one-Task batch manifest as the ordinary interface.** The runtime may share the normalized
   TaskSpec pipeline, but single-Task submission must remain YAML-free.
 
-## Related Requirement
+## References
 
-- [qexp-explicit-home-machine-submission.md](../../pitch/qexp-explicit-home-machine-submission.md)
+- [qexp Product Spec](../../spec/qexp_product_spec.md)
+- [qexp Runtime Spec](../../spec/qexp_runtime_spec.md)

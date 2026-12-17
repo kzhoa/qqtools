@@ -883,7 +883,7 @@ CPU and GPU reservations, and source and target events as blockers. They also
 reject damaged capture metadata and read existing bridge membership with its
 persisted runner observation.
 
-[Primary discovery tests](../../tests/integration/qexp/test_primary_responsibility.py)
+[Primary discovery tests](../../tests/unit/qexp/test_primary_responsibility.py)
 cover no flat authority scans on qualified startup/steady service, semantic
 acknowledgement, uncollected worker completion, failed candidates, damaged or
 missing qualification, maintenance failure isolation, direct termination and its
@@ -921,7 +921,7 @@ cover cleanup with retained source evidence, failed source deletion barriers,
 live source writers, partial locator resolution, cleanup receipt ownership,
 and reservation-only and membership-only binding removal blockers.
 
-[Recovery retention tests](../../tests/integration/qexp/test_recovery_retention.py)
+[Recovery retention tests](../../tests/unit/qexp/test_recovery_retention.py)
 cover membership-only idle/disable behavior, unreadable stores, incomplete
 migration before capture, uncaptured sources, CPU-only occupancy, and stopping idle
 discovery at the first blocker.

@@ -78,7 +78,6 @@ training-continuity requirement.
 - [Live application progress contract](../../spec/qexp_live_progress.md)
 - [Product specification](../../spec/qexp_product_spec.md)
 - [Runtime specification](../../spec/qexp_runtime_spec.md)
-- [Training-safe live observation validation](../../development/qexp-live-progress-validation.md)
 
 These public documents own behavior and validation evidence. This decision does
 not depend on private pitch or experiment files.

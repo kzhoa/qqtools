@@ -112,24 +112,24 @@ Its wire compatibility does not permit mixing v1 and v2 observation writers.
 
 ## Rolling changes to maintenance queue ordering
 
-The optional maintenance ordering and scan fields support L1 machine rolling
-upgrades. This applies only to these fields. Follow the separate Project
-format and observation requirements above when crossing those boundaries.
+The optional maintenance ordering and scan fields support L1 machine-rolling
+upgrades. This applies only to these fields; follow the separate Project format
+and observation procedures above when crossing those boundaries.
 
-- **During rollout**, restart each upgraded Agent so its writers use the new
-  queue logic. An older writer can discard service order and partial scan
-  evidence. New writers rebuild the order and verify the queue again. Count
-  finite revisit bounds from the last reset and allow for continued service
-  turns. A visit alone does not guarantee completion.
-- **Before downgrading a nearly full queue**, leave an upgraded writer serving
-  the Project until it has drained enough entries for the older indented JSON
-  representation to fit with room for timestamp and revision growth. Both
-  writers have a 512 KiB limit. Current compact file size alone cannot show
-  that the older writer has space. If headroom is uncertain, defer downgrade.
-  Preserve active descriptors and let maintenance process them normally.
+- **During rollout**, restart each upgraded Agent so its writers adopt the new
+  queue logic. Older writers can discard service order and partial scan
+  evidence, in which case upgraded writers rebuild the order and re-verify the
+  queue. Finite revisit bounds apply after the last such reset and assume
+  continued service turns; a single visit does not guarantee completion.
+- **Before downgrading a nearly full queue**, let an upgraded writer drain
+  enough entries for the older indented JSON encoding to fit with headroom for
+  timestamp and revision growth. Both writers enforce a 512 KiB limit, so
+  current compact file size alone does not prove the older writer has space. If
+  headroom is uncertain, defer the downgrade and let maintenance drain active
+  descriptors normally.
 
 See [retry and service rules](qexp_maintenance.md#retry-and-service-rules)
-for the ordering, invalidation and encoding guarantees.
+for the ordering, invalidation, and encoding guarantees.
 
 ## Historical L1 `gather-v1` rollout
 

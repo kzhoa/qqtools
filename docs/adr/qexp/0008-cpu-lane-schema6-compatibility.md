@@ -66,4 +66,3 @@ CPU requests for GPU Tasks. Detailed release and activation behavior belongs to 
 - [CPU lane compatibility contract](../../spec/qexp_cpu_lane_compatibility.md)
 - [Compatibility governance](../../development/compatibility-governance.md)
 - [Compatibility registry](../../spec/compatibility-registry.toml)
-- [CPU-only Task Lane pitch](../../pitch/arxiv/053-qexp-cpu-only-task-scheduling.md)

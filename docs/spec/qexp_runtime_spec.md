@@ -130,16 +130,10 @@ User-facing concepts, command names, and product behavior belong in
 [qexp_product_spec.md](qexp_product_spec.md). This runtime spec may reference canonical
 commands to identify a transition, but it must not define a competing CLI surface.
 
-The Group/Task/Attempt model rationale and delivery history are recorded in
-[021-qexp-experiment-group-task-scheduling.md](../pitch/arxiv/021-qexp-experiment-group-task-scheduling.md).
-The schema-6 authority ownership delivery history is recorded in
-[027-qexp-agent-owned-authority.md](../pitch/arxiv/027-qexp-agent-owned-authority.md).
-
 Where documents overlap:
 
 - the Product Spec is authoritative for user-visible behavior
 - this Runtime Spec is authoritative for persistence, concurrency, and recovery mechanics
-- the pitch is non-normative rationale and delivery tracking
 
 ## 2. Status and Cutover
 
@@ -5626,7 +5620,7 @@ commit. Offline admission requires the complete evidence on disk.
 Committed admission baselines preserve Submission ownership, immutable Group
 membership sequences and frozen observation choices. Old replay keys expire.
 The final schema publication follows reconstruction of Ready, dependency and
-Task observation indexes. See the [offline procedure](qexp_upgrade_guide.md#offline-task-id-migration-in-140).
+Task observation indexes. See the [retired offline procedure note](qexp_upgrade_guide.md#retired-140-offline-task-id-migration-qqtools-compat-0029).
 
 
 ## Explicit retirement of a peer generation

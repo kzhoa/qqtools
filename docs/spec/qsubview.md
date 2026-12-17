@@ -1,7 +1,7 @@
 ---
 doc_type: spec
-status: draft
-updated_at: 2026-12-11
+status: active
+updated_at: 2026-12-17
 archived_at:
 ---
 

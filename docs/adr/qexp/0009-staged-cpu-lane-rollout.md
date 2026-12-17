@@ -44,4 +44,4 @@ the compatibility registry is authoritative for the effective deadline.
 ## References
 
 - [ADR-QEXP-0007](0007-cpu-only-lane-isolation.md)
-- [CPU-only Task Lane pitch](../../pitch/arxiv/053-qexp-cpu-only-task-scheduling.md)
+- [CPU lane compatibility contract](../../spec/qexp_cpu_lane_compatibility.md)

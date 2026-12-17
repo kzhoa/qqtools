@@ -1,15 +1,10 @@
-# How qexp makes decisions
+# qexp architecture
 
-Start with the question a component is allowed to answer. A queue entry can
-suggest a Task, a Machine can offer capacity, and an Agent can observe a live
-process. Launch still requires a committed authorization for that Attempt.
+Decision-ownership map and extension checklists for `qexp`. Authoritative contracts: [product spec](../spec/qexp_product_spec.md) (protected workflows) and [runtime spec](../spec/qexp_runtime_spec.md) (§4 invariants, §9.7 Project I/O, §17 Agent lifecycle).
 
-The [product spec](../spec/qexp_product_spec.md) defines protected workflows.
-The [runtime spec](../spec/qexp_runtime_spec.md) defines the contracts, especially
-§4 for invariants, §9.7 for isolated I/O and §17 for Agent lifecycle. Use the
-[extension guide](qexp-extension-guide.md) when changing a path below.
+**Core rule — coordinate from current facts:** events and derived indexes only prompt work; every commit boundary re-verifies current authority under its own fence. A queue entry, free GPU, or live process observation never substitutes for committed Attempt launch authorization.
 
-## Follow one Task
+## Task lifecycle flow
 
 ```text
 CLI submission ──► shared Project ──► ready projection ──► ranked provider
@@ -26,57 +21,64 @@ CLI submission ──► shared Project ──► ready projection ──► ran
                    └──► observation events ──► local query cache ──► CLI
 ```
 
-Arrows trace information flow. The Agent serves multiple registered Projects
-on one host. Each Project can be shared by multiple Machines. Isolated Project
-I/O operations carry the binding and request identity across that boundary.
+One Machine Agent supervises multiple registered Projects on one host; each Project may be shared across Machines. Isolated Project I/O workers carry binding and request identity across that boundary so stalled shared storage cannot block the Agent loop.
 
-1. **Visibility.** A staged Task file may already exist. The owning Submission
-   Operation commits visibility for the batch. A rebuilt index must check the
-   same condition as the original publisher.
-2. **Selection.** The [ranked provider](../../src/qqtools/plugins/qexp/queue_providers/ranked_v1/provider.py)
-   searches a bounded region of the ready projection. A candidate can go stale
-   before [claim](../../src/qqtools/plugins/qexp/runtime/claims.py). Check it
-   against current authority before committing. A paused Task cannot win just
-   because it was eligible when read.
-3. **Execution.** The claim binds the current Attempt and fencing token. The
-   separate `claimed → starting` transition authorizes launch. Once authorized,
-   lease expiry alone cannot authorize another runner.
-4. **Recovery.** An Agent restart can leave training running. Reconcile local
-   reservations, process identity and exit observations with the original
-   Attempt. Shared publication can remain pending after verified local capacity
-   is released. Preserve evidence until the terminal cleanup conditions hold.
-5. **Observation.** Writers invalidate the observation generation before
-   changing visible truth. The [query path](../../src/qqtools/plugins/qexp/runtime/observation/api.py)
-   uses a clean projection. An interrupted publication can leave a committed
-   Task temporarily unavailable to indexed queries.
+1. **Visibility:** Staged Task files become visible only on owning Submission Operation commit. Rebuilt indexes must check the same commit condition.
+2. **Selection:** [ranked provider](../../src/qqtools/plugins/qexp/queue_providers/ranked_v1/provider.py) scans a bounded region and returns candidate + validation evidence. [claim](../../src/qqtools/plugins/qexp/runtime/claims.py) rechecks current authority before committing; budget exhaustion != empty queue ([claim validation tests](../../tests/unit/qexp/test_kernel_claim_validation.py)).
+3. **Execution:** Claim binds Attempt + fencing token; separate fenced `claimed → starting` commits launch authorization. Post-launch lease expiry alone never authorizes a replacement runner.
+4. **Recovery & Agent ownership:** Reconcile local reservations, process identity (PID + start ticks), and exit evidence against the original Attempt; retain local evidence until terminal cleanup conditions hold. Agent replacement separates signaling a process from runtime takeover: unreadable status / missing PID file is ambiguous evidence, not absence; replacement holds scheduler exclusion across final checks and publication ([Agent ownership tests](../../tests/integration/qexp/test_agent_ownership.py)).
+5. **Observation:** Writers durably invalidate the observation generation *before* mutating visible truth (watermark unchanged != no missed write). [query path](../../src/qqtools/plugins/qexp/runtime/observation/api.py) serves indexed queries only from clean projections—failing closed with `index_not_ready` (absent/building) or `index_unavailable` (dirty/corrupt/degraded); repair stays outside reads. Live pagination resumes after the last inspected key even on all-filtered pages ([publication tests](../../tests/integration/qexp/test_observation_publication.py)).
 
-## Find the decision owner
+## Decision ownership map
 
-| Question | Where to start | What still needs proof |
+| Decision | Code entry | Proof still required |
 | --- | --- | --- |
-| Which candidate comes next? | [Queue contracts](../../src/qqtools/plugins/qexp/runtime/queue_contracts.py) and [provider registry](../../src/qqtools/plugins/qexp/queue_providers/registry.py) | Current eligibility at claim |
-| Can this Agent be replaced? | [Lifecycle](../../src/qqtools/plugins/qexp/agent/lifecycle.py) and [setup](../../src/qqtools/plugins/qexp/agent/setup.py) | Runtime exclusion and predecessor evidence |
-| Can an I/O result be consumed? | [Ordinary service pass](../../src/qqtools/plugins/qexp/agent/project_io/drivers/ordinary.py) and [executor](../../src/qqtools/plugins/qexp/agent/project_io/executor.py) | Matching request, binding and operation evidence |
-| Can a count be exact? | [Observation projection](../../src/qqtools/plugins/qexp/runtime/observation/projection.py) and [Dashboard](../../src/qqtools/plugins/qexp/runtime/observation/dashboard.py) | Complete coverage of the claimed view |
-| Can maintenance sleep? | [Outbox](../../src/qqtools/plugins/qexp/runtime/maintenance_outbox.py) and [service](../../src/qqtools/plugins/qexp/runtime/maintenance_service.py) | Verified coverage of current work and a wakeup for later changes |
+| Next candidate | [queue_contracts.py](../../src/qqtools/plugins/qexp/runtime/queue_contracts.py), [registry.py](../../src/qqtools/plugins/qexp/queue_providers/registry.py) | Current eligibility at claim |
+| Agent replacement | [lifecycle.py](../../src/qqtools/plugins/qexp/agent/lifecycle.py), [setup.py](../../src/qqtools/plugins/qexp/agent/setup.py) | Runtime exclusion + predecessor identity evidence |
+| I/O result consumption | [ordinary.py](../../src/qqtools/plugins/qexp/agent/project_io/drivers/ordinary.py), [executor.py](../../src/qqtools/plugins/qexp/agent/project_io/executor.py) | Matching request, binding, and operation evidence |
+| Exact count / absence | [projection.py](../../src/qqtools/plugins/qexp/runtime/observation/projection.py), [dashboard.py](../../src/qqtools/plugins/qexp/runtime/observation/dashboard.py) | Complete coverage of claimed view |
+| Maintenance sleep | [maintenance_outbox.py](../../src/qqtools/plugins/qexp/runtime/maintenance_outbox.py), [maintenance_service.py](../../src/qqtools/plugins/qexp/runtime/maintenance_service.py) | Verified coverage of current work + wakeup for later changes |
 
-## What the kernels share
+## Kernel and Project I/O boundaries
 
-The queue kernel defines typed observations and validation boundaries.
-The provider owns ranking, traversal and continuation semantics. The registry
-currently selects a built-in provider statically. Its scoped override is for
-tests. This interface does not expose third-party runtime plugin loading.
+- **Queue kernel vs provider:** Kernel owns typed observations and validation boundaries; provider owns ranking, traversal, and continuation. Registry selects a built-in provider statically (scoped override is test-only; no third-party runtime plugin loading).
+- **Project I/O lifecycle vs drivers:** Executor owns request preparation, consumption, and centralized mutation/worker-exit policy. Ordinary services share one `OrdinaryPass` per visit (unified stale retirement, backoff, retry); each driver owns input selection, handler execution, and outcome interpretation (e.g., source retirement). Special proof-order ops (`scheduler_launch_authorize`) stay outside `OrdinaryPass`.
+- **Budget admission vs local progress:** Ranked scans and maintenance share budget accounting (`InvocationLedger.admitted()`) while keeping separate ordering/checkpoint proofs. Rationale and rejected unified-driver prototypes: [ADR-QEXP-0012](../adr/qexp/0012-shared-work-admission-and-local-progress.md).
 
-The Project I/O lifecycle handles asynchronous requests. A service driver
-interprets business outcomes. A separate work budget limits how much a turn
-may start. The budget cannot decide what counts as a valid checkpoint.
-For example, an outbox can rotate a retry behind its peers while a ranked
-scan must consider newly visible higher-priority work.
+## Extending qexp
 
-## Why these boundaries exist
+Before adding state or an operation, trace what a second process must do if the first crashes immediately after the business effect commits—that defines the durable record, fence, and reconciliation path.
 
-- [Coordination from current facts](../adr/qexp/0012-current-facts.md)
-- [Publication and recovery](../adr/qexp/0013-observation-publication.md)
-- [Project I/O lifecycle](../adr/qexp/0014-project-io-lifecycle.md)
-- [Agent replacement](../adr/qexp/0015-agent-ownership.md)
-- [Progress and shared budgets](../adr/qexp/0016-progress-budgets.md)
+### Add an ordinary Project I/O operation
+
+Reference example: `maintenance_flush_event` under [agent/project_io/](../../src/qqtools/plugins/qexp/agent/project_io/) (paths below are relative to it).
+
+| Step | Files | Requirement |
+| --- | --- | --- |
+| Request schema | `protocol/records.py`, `protocol/request_params.py` | Register kind + exact input validation; driver supplies domain inputs, preparation adds `machine_name` from binding |
+| Result binding | `protocol/evidence_validation.py` | Validate outcome + reason together; reject mismatched event/digest |
+| Failure policy | `protocol/operation_policy.py`, `operations.py` | Declare mutation policy once; register handler + replay/validation rules (mutating worker loss -> `outcome_unknown`) |
+| Handler | `handlers/maintenance_ops.py` | Execute fenced effect, return evidence, define safe repeated-request behavior |
+| Preparation | `executor.py` | Add `prepare_<kind>` matching driver grant args (looked up by name) |
+| Routing | `drivers/request_decisions.py`, `drivers/common.py`, `drivers/ordinary.py` | Assign service class, stale handling, and single retry scope (binding tuple / background routing / separate prevalidation authority) |
+| Interpretation | `drivers/maintenance_and_upgrade.py` | Decide source retirement, failure-state clearing, and retry |
+
+- **Ambiguous reset grant:** Trace `result_for_consumption` (`drivers/common.py`) -> `executor.py` service/activation reset allowlists. Omitting a grant leaves ambiguous requests unresolved; grant generic reset only when exact-request retry is safe, else implement dedicated reconciliation. Cover admitted & rejected kinds in [test_project_io_request_lifecycle.py](../../tests/unit/qexp/test_project_io_request_lifecycle.py).
+- **Driver visit (`OrdinaryPass`):** (1) build enabled validated binding map and drain `completed()` before fresh work; (2) interpret each result before requesting next (e.g., retire local source only on `flushed` or explicit retirable reason; retry if retirement fails); (3) if executor can start work, check `due()`, select one input, call `offer()`.
+- **Special ops & wire compat:** Launch/ownership-replacement ops stay outside `OrdinaryPass`. New wire kinds require mixed-version assessment under [compatibility governance](compatibility-governance.md).
+- **Verification** (test invalid input, stale binding, worker loss post-effect, delayed result, next retry):
+
+```bash
+./scripts/dev test tests/unit/qexp/test_project_io_request_lifecycle.py \
+  tests/unit/qexp/test_project_io_worker_operations.py \
+  tests/unit/qexp/test_project_io_driver_decisions.py
+```
+
+### Other extension points
+
+| Extension | Entry & tests | Required invariants & test cases | Spec |
+| --- | --- | --- | --- |
+| Scheduling policy | [QueueProviderProtocol](../../src/qqtools/plugins/qexp/runtime/queue_contracts.py), [scoped override](../../src/qqtools/plugins/qexp/queue_providers/registry.py), [ranked progress tests](../../tests/unit/qexp/test_kernel_ranked_progress.py) | Keep selection, validation, primary demand, quiescence, witness consistent; return bounded continuation on budget exhaustion; keep claim/launch rechecks; test mid-claim pause & higher-priority arrival | [runtime §4](../spec/qexp_runtime_spec.md#4-runtime-invariants) |
+| Derived index | [publication tests](../../tests/integration/qexp/test_observation_publication.py) | Define authority, visibility commit point, all writers (incl. recovery); invalidate before mutation; withhold exact negative answers on interrupted publish; test truncated tails & empty pages with continuation | [runtime §4.1](../spec/qexp_runtime_spec.md#41-coverage-of-derived-data) |
+| Background maintenance | [rotation tests](../../tests/integration/qexp/test_maintenance_rotation.py) | Charge selection + execution to one ledger; reserve checkpoint cost; reject stale progress overwrites; verify coverage before sleep (test 1-item budget + continuous arrivals + mid-scan due transition) | [maintenance spec](../spec/qexp_maintenance.md#runtime-ownership-boundaries) |
+| Persistent state | [upgrade guide](../spec/qexp_upgrade_guide.md#rolling-changes-to-maintenance-queue-ordering) | Define identity, writer, lock order, commit point, retirement; trace crash before/after each write; verify older readers *and* writers (field stripping / size expansion on downgrade); register level/shims | [compatibility governance](compatibility-governance.md) |

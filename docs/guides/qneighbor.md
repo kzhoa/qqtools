@@ -76,7 +76,7 @@ Warp PBC uses grid search with target bin width `2 Å`. Its optional `bin_width`
 
 Triton PBC uses the optimized whole/stream/spatial query implementation. Periodic ghost expansion consumes memory and has explicit indexing/image-tile limits; exceeding them raises an error. Triton OBC currently supports at most `65536` atoms in an individual graph.
 
-Neither CUDA backend promises universal speed superiority. See [the qneighbor validation record](../development/qneighbor-validation.md) for the rationale behind retaining grid search and withdrawing the experimental Warp auto interface.
+Neither CUDA backend promises universal speed superiority; choose explicitly by import path when benchmarking a specific workload.
 
 ## Package Layout
 

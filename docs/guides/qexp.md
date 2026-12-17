@@ -10,15 +10,15 @@ pip install "qqtools[exp]"
 
 ## Architecture
 
-Each participating Linux host runs a single global `qexp agent` managed by its local `MachineRuntime` (normally `~/.qqtools/qexp-machine`). Enrolled Projects live on a shared filesystem (`<project>/.qexp/`) and coordinate Task placement, leases, spillover, and terminal cleanup without a central server.
+Each participating Linux host runs a single global `qexp agent` managed by its local `MachineRuntime` (normally `~/.qqtools/qexp-machine`). Enrolled Projects live on a shared filesystem (`<project>/.qexp/`) and coordinate Task placement, ranked scheduling, leases, and terminal cleanup without a central server.
 
 ```mermaid
 flowchart TB
     CLI["qexp CLI / Python API<br/>(run, ps, show, logs, gpus)"]
 
     subgraph SharedFS["Shared Project Root (&lt;project&gt;/.qexp/)"]
-        State["Groups, Tasks &amp; Attempts<br/>(Schema 6 metadata)"]
-        Queue["Ready Index &amp; Leases<br/>(Claim / Spillover coordination)"]
+        State["Groups, Tasks &amp; Attempts<br/>(Format 7 / ranked-queue-v1)"]
+        Queue["Ready Index (ready_v3) &amp; Leases<br/>(Ranked claim coordination)"]
         Registrations["Machine Registrations<br/>&amp; Cleanup Tombstones"]
     end
 
@@ -31,7 +31,7 @@ flowchart TB
     end
 
     subgraph HostB["Linux Host B (MachineRuntime: gpu-b)"]
-        AgentB["Global qexp agent<br/>(Spillover &amp; local resource pool)"]
+        AgentB["Global qexp agent<br/>(Group pool &amp; local resource pool)"]
         RunnerB["Detached Runner"]
         ProcB["Training Process"]
         AgentB -->|"launches &amp; supervises"| RunnerB
@@ -42,7 +42,7 @@ flowchart TB
 
     CLI -->|"submit / inspect / control"| SharedFS
     AgentA <-->|"claim, renew lease, publish terminal state"| SharedFS
-    AgentB <-->|"claim, spillover, ack cleanup"| SharedFS
+    AgentB <-->|"claim, renew lease, ack cleanup"| SharedFS
     AgentA -.->|"terminal card"| Notify
 ```
 
@@ -101,7 +101,7 @@ For bounded control-plane diagnostics and machine-local inspection:
 qexp admin attempts TASK_ID
 qexp admin attempts TASK_ID NUMBER
 qexp admin log TASK_ID --offset 0 --bytes 65536
-qexp task availability set TASK_ID --sharing spillover
+qexp task placement set TASK_ID --group-pool
 qexp agent reservations
 qexp admin ready --project PATH
 qexp admin binding --project PATH
@@ -109,7 +109,7 @@ qexp admin binding --project PATH
 
 ## MachineRuntime, Global Agent, and Resource Pool
 
-Each `qexp` machine has one global `qexp agent` process and one resource pool shared by all enrolled Projects. A Project created by an older release with legacy agent metadata uses the one-time `qexp admin migrate agent --project PATH --machine NAME`. `qexp agent start` starts or reuses the global agent and waits for every enabled Project to become ready. `qexp agent run` is a foreground debugging stream: it has no `--format` option or structured startup document. `Ctrl+C` stops that foreground agent, but does not signal detached runners that it already launched.
+Each `qexp` machine has one global `qexp agent` process and one resource pool shared by all enrolled Projects. `qexp agent start` starts or reuses the global agent and waits for every enabled Project to become ready. `qexp agent run` is a foreground debugging stream: it has no `--format` option or structured startup document. `Ctrl+C` stops that foreground agent, but does not signal detached runners that it already launched.
 
 ```bash
 qexp agent init --machine gpu-a --agent-mode daemon
@@ -157,28 +157,24 @@ Upgrade `qexp` and restart each machine's global agent before relying on this po
 
 ### Project Enrollment, Identity, and Placement
 
-Use `qexp project list|enable|disable|remove` to manage local enrollment. The saved Project pool can be reconciled after a deliberate fresh identity with `qexp project register --from-pool`. Older per-project-agent metadata still uses the distinct `qexp admin migrate agent --project PATH --machine NAME` recovery workflow.
+Use `qexp project list|enable|disable|remove` to manage local enrollment. The saved Project pool can be reconciled after a deliberate fresh identity with `qexp project register --from-pool`.
 
 `qexp agent init` always creates a fresh runtime identity when one already exists, even when the name is unchanged. It therefore requires confirmation or `--yes`. Every Project on a machine uses its one name; `qexp agent name --set-to NAME` renames only while no Project binding uses another name. Copied images with unfinished evidence require the explicit `--detach-old-runtime` decision; do not use it when the copy is the only recovery environment.
 
 If a new runtime must take over an expired Project registration for the same logical machine, initialize it with that name (`qexp agent init --machine NAME`) and register one Project explicitly with `qexp project register PATH --adopt-existing`. An actively eligible registration still blocks takeover. Ordinary `project register` never adopts another runtime's registration.
 
-Use `--expect-machine NAME` on operational commands to check the local identity before the command runs. Use `--home-machine` to select the Task's placement:
+Use `--expect-machine NAME` on operational commands to check the local identity before the command runs. Use `--worker MACHINE` (repeatable) to pin a Task to specific machines:
 
 ```bash
-# Run on g3; only the registered g4 Project machine may claim this private Task.
-qexp run --home-machine g4 -- python train.py -c config1.yaml
+# Submit from g3; only the registered g4 Project machine may claim this Task.
+qexp run --worker g4 -- python train.py -c config1.yaml
 ```
 
-Omitting `--home-machine` uses the verified local machine. A remote home must have a valid current-generation Project machine record, but `qexp` does not remotely start its agent or transfer files. `--no-activate` only suppresses local activation; it does not bypass identity or placement validation.
+Omitting `--worker` defaults to the verified local machine for ungrouped submissions, or the Group's Worker Set (`mode: group`) for grouped submissions. Each listed remote worker must have a valid current-generation Project machine record (and active Group membership when grouped), though `qexp` does not remotely start its agent or transfer files. `--no-activate` only suppresses local activation; it does not bypass identity or placement validation.
 
-## Schema 6 Operation, Spillover, and Manifests
+## Ranked Queue Operation, Controls, and Manifests
 
-`qexp` schema 6 uses the Group, Task, and Attempt runtime. Batch-era roots are not compatible. A drained schema-5 root can be upgraded only when it has no active claim or running Attempt:
-
-```bash
-qexp admin migrate schema --project /path/to/project/.qexp --machine gpu1 --to-schema 6
-```
+Fresh `1.5.0` Projects initialize format 7 with `ranked-queue-v1` directly using the Group, Task, and Attempt runtime. For upgrades from earlier releases and `ready_v3` recovery procedures, see [the qexp upgrade guide](../spec/qexp_upgrade_guide.md).
 
 The agent owns lease renewal, recovery, termination, terminal publication, and GPU reservation release. The runner only starts the training process and writes local process registration and exit-observation records. Inspect or change the shared lease policy only while no active claim exists:
 
@@ -188,20 +184,24 @@ qexp project config set lease --ttl 180 --renew-interval 10
 qexp admin check --project /path/to/project
 ```
 
-Schema 6 detects clock capability instead of requiring `chronyc` on every host. A qualified provider permits full bounded-lease coordination; otherwise eligible work runs in holder-bound local-safe mode and is never expired, remotely recovered, or automatically replaced. `qexp admin check --project PATH` and `qexp agent status` expose the provider, authority mode, and blocker.
+`qexp` detects clock capability instead of requiring `chronyc` on every host. A qualified provider permits full bounded-lease coordination; otherwise eligible work runs in holder-bound local-safe mode and is never expired, remotely recovered, or automatically replaced. `qexp admin check --project PATH` and `qexp agent status` expose the provider, authority mode, and blocker.
 
-For existing-project upgrades, including recovery from `ready_index=degraded` / `marker corrupt` and the explicit 1.3.15 schema-6 capability activation, see [the qexp upgrade guide](../spec/qexp_upgrade_guide.md).
+### Placement, Queue Order, Pause, and Gather
 
-### Spillover and Availability
+Modify committed, unclaimed queued Tasks in place without changing Task IDs or disrupting running Attempts:
 
 ```bash
-qexp task availability set TASK_ID --sharing spillover
-qexp task availability set TASK_ID --sharing spillover --offer-after 10m --fallback-machines gpu-b,gpu-c
-qexp task availability set TASK_ID --sharing private
-qexp task availability set TASK_ID --offer-now --format=json
+qexp task placement set TASK_ID --group-pool
+qexp task placement set TASK_ID --worker gpu-b --worker gpu-c
+qexp task move TASK_ID --front
+qexp task move TASK_ID --back
+qexp task pause TASK_ID
+qexp task resume TASK_ID
+qexp task gather WIDE_TASK_ID --worker gpu-a
+qexp task ungather WIDE_TASK_ID
 ```
 
-With spillover enabled, eligible Group workers can help and the home machine remains eligible. `--offer-after` records a deadline. Switching to private returns the Task to its home queue. `--offer-now` alone requires an existing spillover policy and moves that Task into the shared queue. Scripts and other machine consumers must request structured output from finite commands explicitly with `--format=json`; raw and continuous commands do not accept a structured format.
+`--group-pool` allows any active worker in the Task's Group to claim the Task, while `--worker` restricts eligibility to the listed machines. `move`, `pause`, `resume`, and `placement set` also support `@queued` bulk selection and `--dry-run` previews. `task gather` attaches a Project-scoped single-machine aggregation overlay for a multi-GPU Task so narrower Tasks do not starve it, without preempting running work. Scripts and other machine consumers must request structured output from finite commands explicitly with `--format=json`; raw and continuous commands do not accept a structured format.
 
 ### Normal Task and Cleanup Workflows
 
@@ -228,17 +228,14 @@ group:
   workers: [g1, g2]
 defaults:
   placement:
-    home_machine: current
-    sharing:
-      mode: spillover
-      fallback_machines: group
+    mode: group
 tasks:
   - key: train
     command: [python, train.py]
   - depends_on_keys: [train]
     placement:
-      sharing:
-        mode: private
+      mode: machines
+      machines: [current]
     command: [python, control.py]
 ```
 
@@ -304,5 +301,7 @@ print(task.task_id)
 - [Idle Job Commands](../qexp-idle-job.md)
 - [Project Recovery Guide](../qexp-project-recovery.md)
 - [qexp Upgrade Guide](../spec/qexp_upgrade_guide.md)
+- [qexp Configuration Spec](../spec/qexp_configuration_spec.md)
 - [qexp Product Spec](../spec/qexp_product_spec.md)
 - [qexp Runtime Spec](../spec/qexp_runtime_spec.md)
+- [qexp Architecture](../development/qexp-architecture.md) (contributor map and extension paths)

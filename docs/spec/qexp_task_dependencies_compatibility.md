@@ -14,7 +14,7 @@ canonical dependency fields on every schema-6 Task.
 This is the planned transition contract for Task dependencies in 1.3.15. Global schema
 `version` and `minimum_reader_version` remain 6. `QQTOOLS-COMPAT-0007` independently tracks
 temporary compatibility; the [registry](compatibility-registry.toml) owns exact deadlines.
-The [dependency pitch](../pitch/arxiv/058-qexp-task-dependencies.md) defines the proposed feature semantics.
+See [qexp_product_spec.md](qexp_product_spec.md) and [qexp_runtime_spec.md](qexp_runtime_spec.md) for current dependency semantics.
 
 ## Release contract
 

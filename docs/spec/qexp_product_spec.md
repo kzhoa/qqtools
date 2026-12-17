@@ -169,11 +169,6 @@ This document defines the product contract of `qexp`:
 Runtime truth layout, locking, claims, leases, fencing, and repair implementation belong
 in [qexp_runtime_spec.md](qexp_runtime_spec.md).
 
-The Group/Task/Attempt model rationale and delivery history are recorded in
-[021-qexp-experiment-group-task-scheduling.md](../pitch/arxiv/021-qexp-experiment-group-task-scheduling.md).
-The schema-6 authority ownership delivery history is recorded in
-[027-qexp-agent-owned-authority.md](../pitch/arxiv/027-qexp-agent-owned-authority.md).
-
 ## 2. Contract Status
 
 This is the authoritative qexp product contract. The installed implementation uses the
@@ -3244,4 +3239,4 @@ and inspection completeness.
 
 The `1.4.0` single-Project offline Task ID migration command (`qexp admin migrate`,
 `QQTOOLS-COMPAT-0029`) was retired and removed in `1.5.0`. See the
-[upgrade guide](qexp_upgrade_guide.md#l1-rolling-upgrade-146---150-ranked-queue-v1-cutover).
+[upgrade guide](qexp_upgrade_guide.md#ranked-queue-activation-after-the-observation-upgrade).

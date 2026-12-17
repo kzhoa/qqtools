@@ -27,8 +27,8 @@ local absence permits capacity release while keeping those evidence records.
 
 Lifecycle-specific delivery is complete for the supported single-machine boundary. This record
 distinguishes those gates from the repository-wide preflight, whose unrelated baseline failures
-remain tracked separately. The governing requirement is
-[the archived lifecycle pitch](../pitch/arxiv/060-qexp-agent-lifecycle-independence.md).
+remain tracked separately. The governing lifecycle contract is defined in
+[qexp_runtime_spec.md](qexp_runtime_spec.md) and [qexp_product_spec.md](qexp_product_spec.md).
 
 ## Latest verification (2026-09-12)
 
