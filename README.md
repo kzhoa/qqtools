@@ -27,7 +27,7 @@
 | --- | --- | --- |
 | **`o3`** | Pure-PyTorch, `torch.compile`-friendly $O(3)/SO(3)$ equivariant geometry & neural operators (`Irreps`, `solid_harmonics`, `wigner_D`/`3j`/`6j`, `CGTP`, `S2Grid`, `JointNorm`/`SeparableNorm`/`DegreeNorm`, `DegreeMagnitude`) | [src/qqtools/o3](src/qqtools/o3/__init__.py) |
 | **`qneighbor`** | Batched 3D OBC/PBC neighbor-list search with pluggable CUDA (Warp, Triton) and CPU (SciPy) backends | [qneighbor Guide](docs/guides/qneighbor.md) |
-| **`qexp`** | Shared-filesystem experiment queue and GPU/CPU scheduler for single- and multi-host Linux clusters (no central database or Slurm required) | [qexp Guide](docs/guides/qexp.md) |
+| **`qexp`** | Shared-filesystem experiment queue and GPU/CPU scheduler for single- and multi-host Linux clusters (no central database or Slurm required) | [qexp Guide](docs/guides/qexp.md) · [Architecture](docs/development/qexp-architecture.md) |
 | **`qpipeline`** | Minimal config-driven PyTorch training scaffold with automatic `qexp` live-progress integration | [qpipeline Guide](docs/guides/qpipeline.md) · [qConfig Spec](docs/qConfig_en.md) |
 | **Core & Data Utilities** | Pure-PyTorch `qscatter` / `qtriplets`, `qData` / `qSubView` / `qLmdbDataset`, `qDict`, scoped `qcontext`, and config/checkpoint helpers | [qSubView Spec](docs/spec/qsubview.md) |
 

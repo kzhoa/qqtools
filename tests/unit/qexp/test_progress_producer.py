@@ -269,20 +269,34 @@ def test_slow_ordinary_write_preserves_phase_without_shortening_minimum_spacing(
 
 def test_large_finite_interval_keeps_writer_alive_and_final_flushes(tmp_path, monkeypatch):
     writes = []
-    first = threading.Event()
+    settled = threading.Event()
+    long_wait = threading.Event()
+    reporter = progress._Reporter(tmp_path / "progress.json", interval_seconds=1e308)
+    wait = reporter._wake.wait
 
     def capture(path, value, **kwargs):
         writes.append(value["activity"]["current"])
-        first.set()
+
+    def observe_wait(timeout=None):
+        # The write callback runs before the writer reacquires the nonblocking
+        # update lock. Its next wait starts after that lock has been released.
+        if writes and timeout is None:
+            settled.set()
+        if timeout == threading.TIMEOUT_MAX:
+            long_wait.set()
+        return wait(timeout)
 
     monkeypatch.setattr(progress, "replace_advisory_snapshot", capture)
-    reporter = progress._Reporter(tmp_path / "progress.json", interval_seconds=1e308)
-    assert reporter.update(stage="train", current=1)
-    assert first.wait(1)
-    assert reporter.update(stage="train", current=2)
-    time.sleep(0.02)
-    assert reporter._thread is not None and reporter._thread.is_alive()
-    reporter.close(timeout=1)
+    monkeypatch.setattr(reporter._wake, "wait", observe_wait)
+    try:
+        assert reporter.update(stage="train", current=1)
+        assert settled.wait(1)
+        assert reporter.update(stage="train", current=2)
+        assert long_wait.wait(1)
+        assert reporter._thread is not None and reporter._thread.is_alive()
+        assert writes == [1]
+    finally:
+        reporter.close(timeout=1)
     assert writes == [1, 2]
 
 

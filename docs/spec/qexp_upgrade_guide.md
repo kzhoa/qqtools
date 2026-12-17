@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-16
+updated_at: 2026-12-17
 archived_at:
 ---
 
@@ -109,6 +109,27 @@ Its wire compatibility does not permit mixing v1 and v2 observation writers.
      (`placement: {mode: group | machines, machines: [...]}`). Persisted `1.4.6` ranked
      `operations/submissions/*.json` records remain replay-compatible with `--idempotency-key` and
      in-flight recovery in `1.5.0`.
+
+## Rolling changes to maintenance queue ordering
+
+The optional maintenance ordering and scan fields support L1 machine rolling
+upgrades. This applies only to these fields. Follow the separate Project
+format and observation requirements above when crossing those boundaries.
+
+- **During rollout**, restart each upgraded Agent so its writers use the new
+  queue logic. An older writer can discard service order and partial scan
+  evidence. New writers rebuild the order and verify the queue again. Count
+  finite revisit bounds from the last reset and allow for continued service
+  turns. A visit alone does not guarantee completion.
+- **Before downgrading a nearly full queue**, leave an upgraded writer serving
+  the Project until it has drained enough entries for the older indented JSON
+  representation to fit with room for timestamp and revision growth. Both
+  writers have a 512 KiB limit. Current compact file size alone cannot show
+  that the older writer has space. If headroom is uncertain, defer downgrade.
+  Preserve active descriptors and let maintenance process them normally.
+
+See [retry and service rules](qexp_maintenance.md#retry-and-service-rules)
+for the ordering, invalidation and encoding guarantees.
 
 ## Historical L1 `gather-v1` rollout
 
