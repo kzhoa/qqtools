@@ -329,7 +329,7 @@ class DriverServices:
         return result
 
     def result_for_consumption(
-        self, request: ProjectIORequest, key: ServiceKey, *, mismatch_message: str
+        self, request: ProjectIORequest, key: ServiceKey, *, mismatch_message: str, allow_retry: bool = True
     ) -> ProjectIOResult | None:
         """Advance a current service request up to its domain-specific consume gate."""
         kind = key[1]
@@ -337,6 +337,8 @@ class DriverServices:
             raise ValueError("service key must select the exact current request.")
 
         result = self.observe_request(request, mismatch_message=mismatch_message)
+        if not allow_retry and (isinstance(result, RequestWait) or result.status == "outcome_unknown"):
+            return None
         if result is RequestWait.PROCESS_PRESENT:
             return None
         if isinstance(result, RequestWait):

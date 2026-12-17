@@ -304,3 +304,210 @@ def test_authority_retry_flag_cannot_restart_consumed_error(case, barriers):
     assert not executor._record_path("processes", key).exists()
     assert executor.consume(key, request) == result
     assert executor.consume(key, request) is None
+
+
+@pytest.mark.parametrize("count", [1, 4])
+@pytest.mark.parametrize("change_registry", [False, True])
+def test_interrupted_snapshot_consumer_releases_all_owners(
+    tmp_path, case, barriers, count, change_registry, monkeypatch
+):
+    from qqtools.plugins.qexp.agent.dispatch_loop import dispatch_machine_cycle_locked
+
+    executor, _, _ = case
+    runtime = executor.runtime
+    for index in range(1, count):
+        _registered(tmp_path, f"project-{index}", runtime)
+    revision, bindings = runtime.load_registry()
+    controller = ProjectIOController(runtime, executor)
+    runtime.project_io_executor = executor
+    runtime.project_io_controller = controller
+    driver = controller._heartbeat_driver
+    events, failed = barriers
+    snapshot = dict(
+        instance_id="agent-a",
+        pid=os.getpid(),
+        visible_gpu_ids=[0],
+        heartbeat_interval_seconds=5,
+        started_at=utc_now(),
+        gpu_policy={"mode": "all", "warnings": []},
+    )
+    try:
+        for binding in bindings:
+            _advance_until_validated(controller, bindings, revision, binding.project_id)
+        requests = []
+        for binding in bindings:
+            deadline = time.monotonic() + 5
+            while not executor.poll()["free_slot_count"]:
+                if time.monotonic() >= deadline:
+                    pytest.fail(str(executor.status_view()))
+                time.sleep(0.01)
+            request = executor.prepare_machine_snapshot_publish(
+                binding, revision, reserved_gpu_ids=[], reservation_summaries=[], **snapshot
+            )
+            key = request.request_id
+            assert executor.start(key) is not None
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                executor.poll()
+                result = executor.load_result(key)
+                if result and not executor._record_path("processes", key).exists():
+                    break
+                time.sleep(0.01)
+            assert result and result.status == "completed"
+            identity = controller._services.request_identity(request)
+            failed.add("results")
+            with pytest.raises(OSError, match="injected failure results"):
+                driver._advance_machine_snapshot_request(identity, request, "agent-a", revision)
+            failed.clear()
+            assert executor._find_resolution(key, request) == ("consumed", result)
+            assert executor.start(key) is None
+            requests.append(request)
+        status = executor.poll()
+        assert status["free_slot_count"] == 4 - count
+        assert status["active_worker_count"] == 0
+        events.clear()
+        assert len(executor._snapshot_claims) == count
+        delivered = []
+        record = driver.snapshots.record_consumed_result
+
+        def track_delivery(identity, consumed, **kwargs):
+            delivered.append(consumed.request)
+            return record(identity, consumed, **kwargs)
+
+        monkeypatch.setattr(driver.snapshots, "record_consumed_result", track_delivery)
+        if change_registry:
+            _registered(tmp_path, "peer", runtime)
+            revision, bindings = runtime.load_registry()
+        runtime.publish_machine_snapshot_intent(
+            bindings=bindings, registry_revision=revision, reservations=[], **snapshot
+        )
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            dispatch_machine_cycle_locked(runtime, available_gpus=[])
+            pending = executor.unresolved_requests()
+            assert len(pending) <= 4 and len(executor._pool.workers) <= 4
+            validated = set(runtime.last_cycle_validated_project_ids)
+            if len(validated) == len(bindings) and not any(r in pending for r in requests):
+                break
+            time.sleep(0.02)
+        assert validated == {binding.project_id for binding in bindings}
+        assert all(delivered.count(request) == (0 if change_registry else 1) for request in requests)
+        assert not any(r in pending for r in requests)
+        for request in requests:
+            assert executor._find_resolution(request.request_id, request)[0] == "consumed"
+        assert events.index("resolved") < events.index("results") < events.index("requests")
+    finally:
+        failed.clear()
+        if getattr(runtime, "attempt_supervision_coordinator", None) is not None:
+            runtime.attempt_supervision_coordinator.close()
+        executor.shutdown()
+
+
+def _snapshot_result(case):
+    executor, binding, revision = case
+    request = executor.prepare_machine_snapshot_publish(
+        binding,
+        revision,
+        instance_id="agent-a",
+        pid=os.getpid(),
+        visible_gpu_ids=[0],
+        reserved_gpu_ids=[],
+        reservation_summaries=[],
+        heartbeat_interval_seconds=5,
+        started_at=utc_now(),
+        gpu_policy={"mode": "all", "warnings": []},
+    )
+    result = ProjectIOResult(request, "retryable_error", "project_io_machine_snapshot_publish_failed", utc_now(), {})
+    atomic_replace(executor._record_path("results", request.request_id), result.to_dict())
+    return request, result
+
+
+@pytest.mark.parametrize("cut", ["before_archive", "resolved", "results"])
+def test_snapshot_replay_excludes_other_consumers_even_after_failure(case, barriers, monkeypatch, cut):
+    executor, _, _ = case
+    request, result = _snapshot_result(case)
+    key = request.request_id
+    owner, other = object(), object()
+    _, failed = barriers
+
+    def fail_write(*args, **kwargs):
+        raise OSError("injected before archive publication")
+
+    with monkeypatch.context() as patch:
+        if cut == "before_archive":
+            patch.setattr(executor, "_write_record", fail_write)
+        else:
+            failed.add(cut)
+        with pytest.raises(OSError, match="injected"):
+            executor.consume(key, request, snapshot_consumer=owner)
+        assert executor.consume(key, request, snapshot_consumer=other) is None
+    failed.clear()
+    assert executor.consume(key, request) is None
+    assert executor.consume(key, request, snapshot_consumer=other) is None
+    assert executor.consume(key, request, snapshot_consumer=owner) == result
+    assert not executor.unresolved_requests()
+    assert not executor._snapshot_claims
+
+
+def test_obsolete_snapshot_replay_requires_original_receipt_and_newer_registry(case, barriers, tmp_path, monkeypatch):
+    executor, _, _ = case
+    request, result = _snapshot_result(case)
+    key = request.request_id
+    owner = object()
+    events, failed = barriers
+    failed.add("results")
+    with pytest.raises(OSError):
+        executor.consume(key, request, snapshot_consumer=owner)
+    failed.clear()
+
+    def resolve(token):
+        return executor.resolve_stale_machine_snapshot(key, request, snapshot_consumer=token)
+
+    assert not resolve(owner)
+    _registered(tmp_path, "peer", executor.runtime)
+    assert not resolve(object())
+    assert not executor.resolve_stale_machine_snapshot(key, request)
+    with monkeypatch.context() as patch:
+        patch.setattr(executor, "_settle_request_process_locked", lambda _: False)
+        assert not resolve(owner)
+    (path,) = executor.paths["project_io_resolved"].glob(f"*-{key}.json")
+    original = module.read_json_limited(path, max_bytes=65536, record_type="project_io_resolution")
+    other = original["project_io_resolution"].copy()
+    other["sequence"] += 1
+    other_path = path.with_name(f"{other['sequence']:020d}-{key}.json")
+    path.unlink()
+    atomic_replace(other_path, {"project_io_resolution": other})
+    assert not resolve(owner)
+    other_path.unlink()
+    atomic_replace(path, original)
+    conflict = replace(result, completed_at="2026-01-01T00:00:00+00:00")
+    atomic_replace(executor._record_path("results", key), conflict.to_dict())
+    with pytest.raises(ProjectIOProtocolError, match="conflicts"):
+        resolve(owner)
+    atomic_replace(executor._record_path("results", key), result.to_dict())
+    failed.add("results")
+    with pytest.raises(OSError):
+        resolve(owner)
+    failed.clear()
+    events.clear()
+    assert resolve(owner)
+    assert events == ["resolved", "processes", "results", "requests"]
+    assert not executor._snapshot_claims
+    assert executor._find_resolution(key, request) == ("consumed", result)
+
+
+def test_snapshot_claim_does_not_cross_epoch_or_operation(case, barriers):
+    executor, binding, revision = case
+    request, _ = _completed(executor, binding, revision)
+    with pytest.raises(ValueError):
+        executor.consume(request.request_id, request, snapshot_consumer=object())
+    executor.consume(request.request_id, request)
+    snapshot, _ = _snapshot_result(case)
+    _, failed = barriers
+    failed.add("results")
+    with pytest.raises(OSError):
+        executor.consume(snapshot.request_id, snapshot, snapshot_consumer=object())
+    failed.clear()
+    executor.begin_epoch()
+    assert not executor._snapshot_claims
+    assert not executor.unresolved_requests()

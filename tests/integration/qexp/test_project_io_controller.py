@@ -1080,7 +1080,7 @@ def test_pending_launch_survives_one_unavailable_validation_snapshot(tmp_path, m
     authorized_completions: list[tuple[str, str, str]] = []
     consumed_auth_during_gap = False
 
-    def consume_guarded(request_id, current_request):
+    def consume_guarded(request_id, current_request, **options):
         nonlocal consumed_auth_during_gap
         if (
             gap_active
@@ -1089,7 +1089,7 @@ def test_pending_launch_survives_one_unavailable_validation_snapshot(tmp_path, m
         ):
             consumed_auth_during_gap = True
             return None
-        return original_consume(request_id, current_request)
+        return original_consume(request_id, current_request, **options)
 
     def validate_with_one_gap(bindings, revision):
         nonlocal induced_gaps, gap_active
@@ -1242,8 +1242,8 @@ def test_isolated_dispatch_launches_healthy_peer_without_legacy_project_io(
             )
         return process
 
-    def record_consume(request_id, current_request):
-        result = original_consume(request_id, current_request)
+    def record_consume(request_id, current_request, **options):
+        result = original_consume(request_id, current_request, **options)
         if result is not None:
             request_timeline.append(
                 (
@@ -7365,10 +7365,10 @@ def test_healthy_dispatch_cycle_executes_at_most_two_admission_scans(
             record_scans_during_consume.append(1)
         return real_scan(*args, **kwargs)
 
-    def wrapped_consume(request_id: str, current_request):
+    def wrapped_consume(request_id: str, current_request, **options):
         in_consume[0] = True
         try:
-            return real_consume(request_id, current_request)
+            return real_consume(request_id, current_request, **options)
         finally:
             in_consume[0] = False
 
@@ -7418,10 +7418,10 @@ def test_slot_freed_by_binding_validation_is_reused_by_scheduler_claim_same_turn
             record_scans_during_consume.append(1)
         return real_scan(*args, **kwargs)
 
-    def wrapped_consume(request_id: str, current_request):
+    def wrapped_consume(request_id: str, current_request, **options):
         in_consume[0] = True
         try:
-            return real_consume(request_id, current_request)
+            return real_consume(request_id, current_request, **options)
         finally:
             in_consume[0] = False
 
@@ -8087,4 +8087,68 @@ def test_malformed_closing_capacity_discards_offers_and_releases_turn(tmp_path, 
         controller.advance_binding_validation(bindings, revision)
         assert len(executor.unresolved_requests()) == 1
     finally:
+        executor.shutdown()
+
+
+@pytest.mark.parametrize("capacity", [[], [0]])
+def test_finished_ready_build_releases_renewal_owner(tmp_path, monkeypatch, capacity):
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision, bindings = _registered(tmp_path, "project", runtime)
+    _reset_ready_index_for_isolated_build(cfg)
+    executor = ProjectIOExecutor(runtime)
+    executor.begin_epoch()
+    controller = ProjectIOController(runtime, executor)
+    runtime.project_io_executor = executor
+    runtime.project_io_controller = controller
+    runtime.authority_ready_generations = {binding.project_id: binding.registration_generation}
+    try:
+        _advance_until_validated(controller, bindings, revision, binding.project_id)
+        controller.advance_scheduler_ready_index_builds(bindings, revision)
+        (request,) = executor.unresolved_requests()
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            status = executor.poll()
+            result = executor.load_result(request.request_id)
+            if result and not status["active_worker_count"]:
+                break
+            time.sleep(0.02)
+        assert result and result.status == "completed" and not status["active_worker_count"]
+        assert request.operation_kind == "scheduler_ready_index_build"
+        starts = []
+        start = executor.start
+
+        def record(key):
+            if executor._load_request(key).operation_kind == request.operation_kind:
+                starts.append(key)
+            return start(key)
+
+        monkeypatch.setattr(executor, "start", record)
+        path = shared_paths(cfg.shared_root)["machines"] / cfg.machine_name / "registration.json"
+        doc = read_json(path)
+        before = (datetime.now(timezone.utc) + timedelta(seconds=30)).replace(microsecond=0).isoformat()
+        doc["registration"]["eligibility_expires_at"] = before
+        atomic_replace(path, doc)
+
+        def advance(gpus):
+            runtime.publish_registration_renewal_intent(
+                bindings=bindings, registry_revision=revision, renewal_horizon_seconds=120, heartbeat_interval_seconds=5
+            )
+            dispatch_machine_cycle_locked(runtime, available_gpus=gpus, supervise=False, publish_snapshots=False)
+            time.sleep(0.02)
+            return load_machine_registration(cfg)["registration"]["eligibility_expires_at"]
+
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            after = advance(capacity)
+            if after != before and request not in executor.unresolved_requests():
+                break
+        assert after > before, (request.request_id, before, after)
+        assert request not in executor.unresolved_requests()
+        assert executor._find_resolution(request.request_id, request) == ("consumed", result)
+        if not capacity:
+            assert starts == []
+    finally:
+        if runtime.attempt_supervision_coordinator is not None:
+            runtime.attempt_supervision_coordinator.close()
         executor.shutdown()

@@ -487,6 +487,30 @@ coverage. Finishing one writer's publication must preserve evidence of other pen
 changes. Verify these properties across interruption between commit and publication,
 overlapping writers, restart and rebuild.
 
+### 4.2 Agent publication attribution
+
+A status or startup observation can attribute a publication to a live Agent
+only when active state, runtime, instance, integer PID and process start ticks
+agree with independently verified identity. A different live instance may
+establish liveness, but cannot inherit readiness, version, policy acknowledgement,
+reconciliation or scan diagnostics from the sampled publication. This applies
+to timeout and refusal output as well. Process readiness and current Project
+coverage remain separate. A new policy may leave a ready Agent with a pending
+Project sample.
+
+Startup requires an integer inventory revision matching the capture, including
+the transition to an empty enabled roster. For an initial empty machine only,
+an omitted revision is acceptable when both inventory and registry exist,
+are empty at revision zero in both observations, and the publication lists
+no reconciled Projects. Only in this case may an omitted state rely on the
+independent active verification. Explicit inactive state, malformed revisions
+and missing records fail closed. All policy and recovery gates still apply.
+
+Restart reports the launched instance. The child handle establishes whether
+that replacement has exited. Only a matching live publication can supply its
+readiness. These observations confer no execution or replacement authority
+and require no persisted format or protocol change (L0).
+
 ## 5. Coordination Primitives
 
 ### 5.1 Required Abstract Operations
@@ -2664,6 +2688,20 @@ Reconciliation verifies receipts against live evidence, establishes archive
 durability and durable removal of process and result records, then removes
 the request last. Eviction requires durable absence of the linked request.
 A failed directory sync must be retried even if the file is already absent.
+
+Ready-index build admission requires launch capacity and an eligible binding.
+The controller still consumes exact completed builds when capacity disappears
+or admission is blocked. Missing demand or an omitted binding does not prove
+staleness. Without retry permission, observation of a current unfinished or
+ambiguous build cannot reset or restart it.
+
+For advisory machine snapshots, the executor binds first consumption to the
+original in-memory consumer, request and archive sequence. If the registry
+advances during interrupted cleanup, that consumer may finish reclaiming its
+own consumed receipt in the active epoch after verifying worker settlement
+and the matching archive. It does not deliver the obsolete result or report
+heartbeat success. Losing the consumer leaves the same fencing requirement.
+These rules are hot compatible (L0) and leave the worker protocol unchanged.
 
 Activation-consumer retirement is the narrow exception in which a removed
 binding remains an eligible operation owner: its exact version-2 machine-local

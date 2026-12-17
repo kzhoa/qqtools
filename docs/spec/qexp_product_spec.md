@@ -2669,6 +2669,15 @@ machine-only daemon readiness from startup readiness with enabled Projects.
 waiting for Project convergence. Its follow-up points to the observation or
 inspection relevant to the reported state.
 
+After disabling the last Project, `agent start` waits for the daemon to
+acknowledge the captured inventory and complete machine-only recovery.
+Timeout leaves the daemon running. If the Agent changes during `agent status`
+or startup, the new PID cannot inherit readiness from an earlier publication.
+A successful restart still reports the replacement PID if it exits before
+observation. In that case `agent_state` is `stopped`, `is_running` is false
+and readiness is unknown. A live child with no matching observation also
+has unknown readiness. Neither case reports another Agent's Project sample.
+
 `agent restart` and `agent status` JSON include the configured `agent_name`
 and `project_readiness`. The readiness `state` is `inventory_unknown`, `inactive`, `machine_only`, `pending`, or
 `observed`. `enabled_count` is the size of the verified enabled roster or null

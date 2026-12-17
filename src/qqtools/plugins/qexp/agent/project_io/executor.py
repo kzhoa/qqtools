@@ -197,6 +197,7 @@ class ProjectIOExecutor:
         self._children: dict[str, subprocess.Popen[bytes]] = {}
         self._reconciliation_unknown = False
         self._turn_tracker: Any = None
+        self._snapshot_claims: dict[str, tuple[ProjectIORequest, object, Path | None]] = {}
 
     def attach_turn_tracker(self, tracker: Any) -> None:
         """Attach a controller-owned write-through turn tracker."""
@@ -1742,11 +1743,27 @@ class ProjectIOExecutor:
             operation_kind="machine_snapshot_publish",
         )
 
-    def resolve_stale_machine_snapshot(self, request_id: str, current_request: ProjectIORequest) -> bool:
+    def _matches_snapshot_claim(
+        self, request: ProjectIORequest, consumer: object | None, matches: list[Path] | None = None
+    ) -> bool:
+        claim = self._snapshot_claims.get(request.request_id)
+        if claim is None or claim[0] != request or claim[1] is not consumer:
+            return False
+        return matches is None or (claim[2] is not None and matches == [claim[2]])
+
+    def resolve_stale_machine_snapshot(
+        self, request_id: str, current_request: ProjectIORequest, *, snapshot_consumer: object | None = None
+    ) -> bool:
         """Archive an obsolete snapshot request only after proving worker absence."""
         if current_request.operation_kind != "machine_snapshot_publish":
             raise ValueError("stale snapshot resolution requires machine_snapshot_publish.")
-        return self._resolve_stale_request(request_id, current_request)
+        # Observe the registry outside the executor lock. Recheck ownership under it.
+        authorized = None
+        if self._matches_snapshot_claim(current_request, snapshot_consumer):
+            revision, _ = self.runtime.registration.load_registry_snapshot()
+            if revision > current_request.registry_revision:
+                authorized = snapshot_consumer
+        return self._resolve_stale_request(request_id, current_request, snapshot_consumer=authorized)
 
     def reset_ambiguous_registration_renew_for_retry(
         self,
@@ -2175,6 +2192,9 @@ class ProjectIOExecutor:
         except BaseException:
             self._close_pool()
             raise
+        for key, (request, _, _) in tuple(self._snapshot_claims.items()):
+            if not epoch.active or request.executor_epoch != epoch.executor_epoch or requests.get(key) != request:
+                del self._snapshot_claims[key]
         for worker in self._pool.workers:
             decision = decide_pool_worker_reconciliation(
                 ReconciliationFacts(
@@ -2642,8 +2662,11 @@ class ProjectIOExecutor:
         _durable_unlink(self._record_path("results", request_id))
         _durable_unlink(self._record_path("requests", request_id))
         self._children.pop(request_id, None)
+        self._snapshot_claims.pop(request_id, None)
 
-    def _resolve_stale_request(self, request_id: str, current_request: ProjectIORequest) -> bool:
+    def _resolve_stale_request(
+        self, request_id: str, current_request: ProjectIORequest, *, snapshot_consumer: object | None = None
+    ) -> bool:
         if not isinstance(current_request, ProjectIORequest) or current_request.request_id != request_id:
             raise ValueError("stale resolution requires the exact request identity.")
         with exclusive(self.paths["project_io_lock"]):
@@ -2672,8 +2695,15 @@ class ProjectIOExecutor:
                 else:
                     self._validate_receipt_result(archived, result)
                     if archived[0] != "stale":
-                        return False
-                    self._load_epoch()
+                        if stored.operation_kind != "machine_snapshot_publish" or not self._matches_snapshot_claim(
+                            stored, snapshot_consumer, matches
+                        ):
+                            return False
+                        epoch = self._load_epoch()
+                        if not epoch.active or stored.executor_epoch != epoch.executor_epoch:
+                            return False
+                    else:
+                        self._load_epoch()
                 self._cleanup_resolution_locked(request_id, result, replay=archived is not None, history=history)
             except (OSError, ValueError, ProjectIOProtocolError):
                 self._notify_tracker_invalidated("stale_resolution_interrupted")
@@ -2776,10 +2806,15 @@ class ProjectIOExecutor:
         self._children.pop(request_id, None)
         return None, result
 
-    def consume(self, request_id: str, current_request: ProjectIORequest) -> ProjectIOResult | None:
+    def consume(
+        self, request_id: str, current_request: ProjectIORequest, *, snapshot_consumer: object | None = None
+    ) -> ProjectIOResult | None:
         """Archive only an exact current result, then durably reclaim transient records."""
         if not isinstance(current_request, ProjectIORequest) or current_request.request_id != request_id:
             raise ValueError("consume requires the exact current typed request identity.")
+        if snapshot_consumer is not None and current_request.operation_kind != "machine_snapshot_publish":
+            raise ValueError("snapshot_consumer requires machine_snapshot_publish.")
+        consumer = self if snapshot_consumer is None else snapshot_consumer
         with exclusive(self.paths["project_io_lock"]):
             try:
                 self._reap_pool()
@@ -2790,6 +2825,15 @@ class ProjectIOExecutor:
                     # A restart/new epoch may already have archived and reclaimed
                     # this stale identity. Absence cannot grant authority.
                     self._notify_tracker_resolved(request_id, current_request)
+                    return None
+                snapshot = stored.operation_kind == "machine_snapshot_publish"
+                if (
+                    snapshot
+                    and epoch.active
+                    and stored.executor_epoch == epoch.executor_epoch
+                    and request_id in self._snapshot_claims
+                    and not self._matches_snapshot_claim(stored, consumer)
+                ):
                     return None
                 result: ProjectIOResult | None
                 try:
@@ -2805,7 +2849,8 @@ class ProjectIOExecutor:
                     # Publication precedes the worker acknowledgment or exit.
                     return None
 
-                archived = self._find_resolution(request_id, stored)
+                matches: list[Path] | None = [] if snapshot else None
+                archived = self._find_resolution(request_id, stored, matches=matches)
                 epoch = self._load_epoch()
                 if archived is not None:
                     self._validate_receipt_result(archived, result)
@@ -2813,6 +2858,8 @@ class ProjectIOExecutor:
                     deliver = (
                         resolution == "consumed" and stored.executor_epoch == epoch.executor_epoch and epoch.active
                     )
+                    if deliver and snapshot and not self._matches_snapshot_claim(stored, consumer, matches):
+                        return None
                     if deliver and stored != current_request:
                         return None
                     self._cleanup_resolution_locked(request_id, result, replay=True)
@@ -2834,6 +2881,10 @@ class ProjectIOExecutor:
                     return None
                 if result is None or result.status == "outcome_unknown":
                     return None
+                if snapshot and request_id not in self._snapshot_claims:
+                    if len(self._snapshot_claims) >= PROJECT_IO_CAPACITY:
+                        raise ProjectIOProtocolError("snapshot claims exceed executor capacity.")
+                    self._snapshot_claims[request_id] = (stored, consumer, None)
                 self._commit_resolution(request_id, "consumed", stored, result)
                 self.scan_stalls.observe(stored, result.scan_yield)
                 self._cleanup_resolution_locked(request_id, result, replay=False)
@@ -2847,6 +2898,8 @@ class ProjectIOExecutor:
         self,
         request_id: str,
         expected_request: ProjectIORequest,
+        *,
+        matches: list[Path] | None = None,
     ) -> tuple[str, ProjectIOResult | None] | None:
         directory = self.paths["project_io_resolved"]
         try:
@@ -2855,7 +2908,8 @@ class ProjectIOExecutor:
             return None
         if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid():
             raise ProjectIOProtocolError("resolved history path is not a locally owned real directory.")
-        matches: list[Path] = []
+        if matches is None:
+            matches = []
         record_count = 0
         with os.scandir(directory) as entries:
             for entry in entries:
@@ -2890,6 +2944,10 @@ class ProjectIOExecutor:
             }
             if set(resolution) != expected_keys or resolution["request_id"] != request_id:
                 raise ProjectIOProtocolError("resolved history identity is malformed.")
+            if expected_request.operation_kind == "machine_snapshot_publish":
+                sequence = resolution["sequence"]
+                if type(sequence) is not int or path.name != f"{sequence:020d}-{request_id}.json":
+                    raise ProjectIOProtocolError("snapshot resolution sequence conflicts with its filename.")
             resolution_kind = resolution["resolution"]
             if resolution_kind not in {"consumed", "stale"}:
                 raise ProjectIOProtocolError("resolved history has an invalid resolution kind.")
@@ -2967,6 +3025,9 @@ class ProjectIOExecutor:
         self._evict_resolved_history(history, incoming_bytes=json_encoded_size(record))
         self._write_record(self.paths["project_io_epoch"], next_epoch.to_dict(), "project_io_epoch")
         path = self.paths["project_io_resolved"] / f"{sequence:020d}-{request_id}.json"
+        if resolution == "consumed" and request.operation_kind == "machine_snapshot_publish":
+            claimed, consumer, _ = self._snapshot_claims[request_id]
+            self._snapshot_claims[request_id] = (claimed, consumer, path)
         atomic_result = atomic_replace(path, record)
         if atomic_result is None:
             raise OSError("durability could not be established for project_io_resolution.")

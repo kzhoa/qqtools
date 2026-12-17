@@ -24,6 +24,7 @@ class MachineHeartbeatRenewalDriver:
 
     def __init__(self, services: DriverServices) -> None:
         self._services = services
+        self._snapshot_consumer = object()
         self.snapshots = MachineSnapshotPublication(
             services.runtime,
             SnapshotPublicationHealth(
@@ -110,7 +111,7 @@ class MachineHeartbeatRenewalDriver:
             identity = self._services.request_identity(request)
             binding = current.get(identity)
             if binding is None:
-                if self._services.executor.resolve_stale_machine_snapshot(request.request_id, request):
+                if self.resolve_stale_snapshot(request):
                     self._services.started_requests.discard(request.request_id)
                 continue
             processed_projects.add(binding.project_id)
@@ -142,6 +143,11 @@ class MachineHeartbeatRenewalDriver:
             )
         return completions
 
+    def resolve_stale_snapshot(self, request: ProjectIORequest) -> bool:
+        return self._services.executor.resolve_stale_machine_snapshot(
+            request.request_id, request, snapshot_consumer=self._snapshot_consumer
+        )
+
     def _advance_machine_snapshot_request(
         self,
         identity: ValidationIdentity,
@@ -171,7 +177,9 @@ class MachineHeartbeatRenewalDriver:
                 if self._services.service_retry_is_due(service_key):
                     self._start_machine_snapshot_request(request, service_key)
             return None
-        consumed = self._services.executor.consume(request.request_id, request)
+        consumed = self._services.executor.consume(
+            request.request_id, request, snapshot_consumer=self._snapshot_consumer
+        )
         if consumed is None:
             return None
         self._services.started_requests.discard(request.request_id)

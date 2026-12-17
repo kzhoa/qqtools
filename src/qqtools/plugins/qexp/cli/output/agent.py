@@ -483,6 +483,8 @@ def _diagnostic_recovery_card(result: Mapping[str, Any]) -> tuple[list[str], tup
 def _render_agent_restart(result: Mapping[str, Any]) -> str:
     title = "Agent restarted." if result.get("previous_pid") is not None else "Agent started via restart."
     lines = [title, *_agent_scope_lines(result)]
+    if result.get("agent_state") == "stopped":
+        lines.append("The replacement agent has exited.")
     readiness, readiness_step = _readiness_card(result, restarting=True)
     lines.extend(readiness)
     view = result.get("project_readiness")

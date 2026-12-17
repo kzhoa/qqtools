@@ -302,7 +302,13 @@ class _SnapshotStubExecutor:
             raise FileNotFoundError(request_id)
         return SimpleNamespace(request_id=request_id)
 
-    def consume(self, request_id: str, current_request: ProjectIORequest | None = None) -> ProjectIOResult | None:
+    def consume(
+        self,
+        request_id: str,
+        current_request: ProjectIORequest | None = None,
+        *,
+        snapshot_consumer: object | None = None,
+    ) -> ProjectIOResult | None:
         _ = current_request
         result = self.results.pop(request_id, None)
         if result is not None:
@@ -486,7 +492,8 @@ def test_machine_snapshot_retains_unconsumed_result(
     request = result.request
     attempted = []
 
-    def unavailable(request_id: str, current_request: ProjectIORequest) -> Any:
+    def unavailable(request_id: str, current_request: ProjectIORequest, *, snapshot_consumer=None) -> Any:
+        assert (snapshot_consumer is not None) == (not ambiguous)
         attempted.append((request_id, current_request))
         return False if ambiguous else None
 

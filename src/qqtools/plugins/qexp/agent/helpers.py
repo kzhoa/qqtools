@@ -175,6 +175,24 @@ def _strict_agent_pid(runtime: MachineRuntime) -> int | None:
     return int(value)
 
 
+def publication_matches_identity(
+    status: Mapping[str, Any], identity: tuple[int, str, int] | None, runtime_id: str | None
+) -> bool:
+    """Attribute one publication to an independently verified active Agent."""
+    return (
+        identity is not None
+        and isinstance(runtime_id, str)
+        and bool(runtime_id)
+        and status.get("runtime_id") == runtime_id
+        and status.get("state") == "active"
+        and isinstance(identity[1], str)
+        and bool(identity[1])
+        and type(status.get("pid")) is int
+        and type(status.get("pid_start_time_ticks")) is int
+        and (status["pid"], status.get("instance_id"), status["pid_start_time_ticks"]) == identity
+    )
+
+
 def _active_machine_identity(runtime: MachineRuntime) -> tuple[int, str, int] | None:
     """Return a verified machine-agent identity, never trusting a bare PID file."""
     status_path = runtime.paths["agent"] / "status.json"

@@ -54,8 +54,8 @@ def trace_project_io_requests() -> None:
             record("start", process.request)
         return process
 
-    def consume(self, request_id, current_request):
-        result = original_consume(self, request_id, current_request)
+    def consume(self, request_id, current_request, **options):
+        result = original_consume(self, request_id, current_request, **options)
         if result is not None:
             record("consume", result.request, result)
         return result

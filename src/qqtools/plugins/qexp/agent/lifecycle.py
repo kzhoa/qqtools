@@ -12,7 +12,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +52,7 @@ from .helpers import (
     _publish_process_status,
     _read_pid,
     _strict_agent_pid,
+    publication_matches_identity,
     validate_agent_version,
 )
 from .idle_job_observation import DemandObservation
@@ -188,34 +189,12 @@ class MachineAgentStopError(RuntimeError):
     """The running agent process could not be stopped within policy."""
 
 
-def _verified_agent_version(
-    process_status: Mapping[str, Any],
-    *,
-    identity: tuple[int, str, int] | None,
-    runtime_id: str | None,
-) -> str | None:
-    """Attribute an active Agent's published version only when full identity matches."""
-    if identity is None or not isinstance(runtime_id, str) or not runtime_id:
-        return None
-    pid, instance_id, start_ticks = identity
-    if (
-        process_status.get("state") != "active"
-        or process_status.get("runtime_id") != runtime_id
-        or process_status.get("instance_id") != instance_id
-        or type(process_status.get("pid")) is not int
-        or process_status.get("pid") != pid
-        or type(process_status.get("pid_start_time_ticks")) is not int
-        or process_status.get("pid_start_time_ticks") != start_ticks
-    ):
-        return None
-    return validate_agent_version(process_status.get("agent_version"))
-
-
 def get_machine_agent_status(
     runtime: MachineRuntime | str | Path | None = None,
     *,
     probe_local_pid: bool = True,
     inspect_projects: bool = True,
+    expected_instance_id: str | None = None,
 ) -> dict[str, Any]:
     """Return machine-agent process and project-registry status."""
     from .idle_job_status import observe_idle_job_status
@@ -238,24 +217,34 @@ def get_machine_agent_status(
         return {"pid": process[0] if process else None, "is_running": process is not None}
     observation_errors = (OSError, RuntimeError, ValueError, KeyError, TypeError)
     try:
-        process_status = read_json(machine_runtime.paths["agent"] / "status.json").get("machine_agent", {})
+        envelope = read_json(machine_runtime.paths["agent"] / "status.json")
+        process_status = envelope.get("machine_agent") if isinstance(envelope, dict) else None
     except (OSError, TypeError, ValueError, RecursionError):
+        process_status = None
+    if not isinstance(process_status, dict):
         process_status = {}
-    if isinstance(process_status, dict):
-        try:
-            identity = _active_machine_identity(machine_runtime)
-        except (OSError, ValueError, RecursionError):
-            identity = None
-        except AttributeError as exc:
-            # The status envelope may have been replaced between the two reads.
-            if exc.name != "get" or isinstance(exc.obj, dict):
-                raise
-            identity = None
-    else:
-        process_status = {}
+    try:
+        identity = _active_machine_identity(machine_runtime)
+    except (OSError, ValueError, RecursionError):
         identity = None
+    except AttributeError as exc:
+        # The status envelope may have been replaced between the two reads.
+        if exc.name != "get" or isinstance(exc.obj, dict):
+            raise
+        identity = None
+    attributed = publication_matches_identity(process_status, identity, runtime_id)
+    if expected_instance_id is not None and (not attributed or process_status["instance_id"] != expected_instance_id):
+        return {
+            "agent_name": agent_config.name,
+            "machine_runtime_root": str(machine_runtime.root),
+            "configured_agent_mode": agent_config.agent_mode,
+            "pid": None,
+        }
     pid = identity[0] if identity is not None else _read_pid(machine_runtime)
     running = bool(identity or (pid and not probe_local_pid))
+    if not attributed:
+        stopped = not running and process_status.get("state") == "stopped"
+        process_status = {"stop_reason": process_status.get("stop_reason")} if stopped else {}
     try:
         reconciliation = observe_live_bindings(machine_runtime, runtime_id=runtime_id)
     except observation_errors:
@@ -431,8 +420,8 @@ def get_machine_agent_status(
         agent_instance_id=identity[1] if running and identity is not None else None,
         display_fn=display_fn,
     )
-    agent_version = _verified_agent_version(process_status, identity=identity, runtime_id=runtime_id)
-    ready = bool(process_status.get("ready")) and running and inventory_converged
+    agent_version = validate_agent_version(process_status.get("agent_version")) if attributed else None
+    ready = process_status.get("ready") is True and running and inventory_converged
     result = {
         "machine_runtime_root": str(machine_runtime.root),
         "runtime_id": runtime_id,

@@ -812,10 +812,15 @@ def _dispatch_isolated_machine_cycle(
             item["status"] = "upgrade_blocked"
             item["upgrade"] = {"admission_blocked": True, "state": "cached"}
 
+    pending_build_projects: set[str] = set()
     try:
+        unresolved = controller.executor.unresolved_requests()
+        pending_build_projects = {
+            request.project_id for request in unresolved if request.operation_kind == "scheduler_ready_index_build"
+        }
         pending_readiness = [
             (request.runtime_id, request.project_id, request.registration_generation)
-            for request in controller.executor.unresolved_requests()
+            for request in unresolved
             if request.operation_kind == "scheduling_readiness_publish"
         ]
         readiness_bindings = runtime.working_set.due_readiness_bindings(pending_readiness)
@@ -908,12 +913,24 @@ def _dispatch_isolated_machine_cycle(
         training_unknown = True
         initial_free_gpu_ids, initial_free_cpu_slots = [], 0
         primary_unknown = bool(ordered_bindings)
-    if initial_free_gpu_ids or initial_free_cpu_slots:
+    has_capacity = bool(initial_free_gpu_ids or initial_free_cpu_slots)
+    if has_capacity or pending_build_projects:
         try:
+            build_bindings = ordered_bindings
+            omitted = pending_build_projects.difference(ordered_project_ids)
+            if omitted:
+                build_bindings = ordered_bindings + [
+                    binding for binding in registered_bindings if binding.project_id in omitted
+                ]
             ready_completions = controller.advance_scheduler_ready_index_builds(
-                [binding for binding in ordered_bindings if binding.project_id not in blocked_projects],
+                build_bindings,
                 registry_revision,
                 observed_only=True,
+                admission_projects=frozenset(
+                    project_id
+                    for project_id in ordered_project_ids
+                    if has_capacity and project_id not in blocked_projects
+                ),
             )
             if any(
                 evidence.get("state") == "building"

@@ -2446,6 +2446,7 @@ class SchedulerDispatchDriver:
         registry_revision: int,
         *,
         observed_only: bool = False,
+        admission_projects: frozenset[str] | None = None,
     ) -> dict[str, Mapping[str, Any]]:
         if type(observed_only) is not bool:
             raise ValueError("observed_only must be a boolean.")
@@ -2453,13 +2454,42 @@ class SchedulerDispatchDriver:
         if turn is None:
             return {}
         eligible, unresolved, can_start = turn
-        current = self.ready_index_build_policy.refresh_bindings(eligible, observed_only)
+        policy = self.ready_index_build_policy
+        demand = policy.refresh_bindings(eligible, observed_only)
+        if admission_projects is not None:
+            demand = {
+                identity: binding for identity, binding in demand.items() if identity.project_id in admission_projects
+            }
+        # The scheduler window can omit a binding without invalidating its request.
+        deferred = set()
+        for request in unresolved:
+            if request.operation_kind != policy.kind or self._services.request_identity(request) in eligible:
+                continue
+            if (
+                request.executor_epoch != self._services.observed_executor_epoch
+                or request.registry_revision < registry_revision
+            ):
+                continue
+            if request.registry_revision > registry_revision or not any(
+                binding.project_id == request.project_id
+                and (
+                    not binding.enabled
+                    or (
+                        binding.registration_generation
+                        and binding.registration_generation != request.registration_generation
+                    )
+                )
+                for binding in bindings
+            ):
+                deferred.add(request.request_id)
         return self._advance_scheduler_work(
-            self.ready_index_build_policy,
-            current,
+            policy,
+            eligible,
             unresolved,
-            self.ready_index_build_policy.candidates(current, can_start=can_start),
+            policy.candidates(demand, can_start=can_start) if demand else (),
             registry_revision,
+            retry_identities=frozenset(demand),
+            deferred_requests=frozenset(deferred),
         )
 
     def _scheduler_turn(
@@ -2486,10 +2516,18 @@ class SchedulerDispatchDriver:
         unresolved: tuple[ProjectIORequest, ...],
         candidates: Iterable[ValidationIdentity],
         registry_revision: int,
+        *,
+        retry_identities: frozenset[ValidationIdentity] | None = None,
+        deferred_requests: frozenset[str] = frozenset(),
     ) -> dict[str, Mapping[str, Any]]:
         work = OrdinaryPass(self._services, policy.kind, current)
         completions: dict[str, Mapping[str, Any]] = {}
-        for key, binding, _, consumed in work.completed(unresolved, f"{policy.kind} result changed request identity."):
+        for key, binding, _, consumed in work.completed(
+            unresolved,
+            f"{policy.kind} result changed request identity.",
+            retry_identities=retry_identities,
+            deferred_requests=deferred_requests,
+        ):
             identity = key[0]
             if consumed.status == "completed":
                 completions[binding.project_id] = dict(consumed.evidence)

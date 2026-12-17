@@ -83,8 +83,10 @@ class ProjectIOController:
             max_retained_intents=_MAX_RETAINED_SCHEDULER_INTENTS,
         )
         self._scheduler_driver = SchedulerDispatchDriver(self._services)
-        self._activation_driver = ActivationWorkingSetDriver(self._services)
         self._heartbeat_driver = MachineHeartbeatRenewalDriver(self._services)
+        self._activation_driver = ActivationWorkingSetDriver(
+            self._services, resolve_stale_snapshot=self._heartbeat_driver.resolve_stale_snapshot
+        )
         self._maintenance_driver = MaintenanceAndUpgradeDriver(self._services)
 
         self._services.offer_hook = lambda *args, **kwargs: self._offer_new_request(*args, **kwargs)
@@ -514,10 +516,15 @@ class ProjectIOController:
 
     @_admission_operation
     def advance_scheduler_ready_index_builds(
-        self, bindings: Sequence[ProjectBinding], registry_revision: int, *, observed_only: bool = False
+        self,
+        bindings: Sequence[ProjectBinding],
+        registry_revision: int,
+        *,
+        observed_only: bool = False,
+        admission_projects: frozenset[str] | None = None,
     ) -> dict[str, Mapping[str, Any]]:
         return self._scheduler_driver.advance_scheduler_ready_index_builds(
-            bindings, registry_revision, observed_only=observed_only
+            bindings, registry_revision, observed_only=observed_only, admission_projects=admission_projects
         )
 
     @_admission_operation

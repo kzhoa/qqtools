@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any
 
@@ -50,7 +50,10 @@ class ActivationWorkingSetDriver:
     def __init__(
         self,
         services: DriverServices,
+        *,
+        resolve_stale_snapshot: Callable[[ProjectIORequest], bool] | None = None,
     ) -> None:
+        self._resolve_stale_snapshot = resolve_stale_snapshot
         self._services = services
         self.validation_backoff: OperationLedger[ValidationIdentity, Any] = OperationLedger(
             monotonic=services.monotonic
@@ -263,7 +266,10 @@ class ActivationWorkingSetDriver:
             if resolver_name is None:  # pragma: no cover
                 raise RuntimeError(f"prevalidation resolver is missing for {operation_kind!r}.")
             try:
-                resolved = getattr(self._services.executor, resolver_name)(request.request_id, request)
+                if operation_kind == "machine_snapshot_publish" and self._resolve_stale_snapshot is not None:
+                    resolved = self._resolve_stale_snapshot(request)
+                else:
+                    resolved = getattr(self._services.executor, resolver_name)(request.request_id, request)
             except ProjectIOProtocolError:
                 raise
             except (OSError, RuntimeError, ValueError):

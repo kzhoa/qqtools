@@ -1327,8 +1327,8 @@ def start(self, request_id, *args, **kwargs):
         Path(reached).write_text(boundary)
         os._exit(73)
     return original_start(self, request_id, *args, **kwargs)
-def consume(self, request_id, current_request):
-    result = original_consume(self, request_id, current_request)
+def consume(self, request_id, current_request, **options):
+    result = original_consume(self, request_id, current_request, **options)
     if (
         boundary == "after_authorization"
         and current_request.operation_kind == "scheduler_launch_authorize"

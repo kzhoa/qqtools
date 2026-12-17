@@ -305,6 +305,7 @@ def spawn_machine_agent_process(
                         startup_outcome="started",
                         observed_at=utc_now(),
                     )
+                    process.agent_instance_id = instance_id
                     return process
             exit_code = process.poll()
             if exit_code is not None:

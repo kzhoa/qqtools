@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any, Callable
 
 from ..layout import validate_root_contract
@@ -13,7 +14,7 @@ from ..models import AGENT_MODE_DAEMON
 from ..runtime.store import read_json
 from .config import load_agent_config
 from .context import MachineRuntime
-from .helpers import _active_machine_identity
+from .helpers import _active_machine_identity, publication_matches_identity
 from .intake_evidence import DEFAULT_START_TIMEOUT_SECONDS, _dormant_snapshot_floor, _observe_snapshot_receipt
 from .inventory import BindingIndex, InventoryReconciliation, ProjectInventoryEntry, reconcile_live_bindings_locked
 
@@ -73,16 +74,7 @@ def machine_project_readiness(
         if entry.enabled and pair not in bound:
             enabled[pair] = None
     view["enabled_count"] = len(enabled)
-    if (
-        identity is None
-        or process_status.get("state") != "active"
-        or not identity[1]
-        or type(process_status.get("pid")) is not int
-        or type(process_status.get("pid_start_time_ticks")) is not int
-        or (process_status["pid"], process_status.get("instance_id"), process_status["pid_start_time_ticks"])
-        != identity
-        or process_status.get("runtime_id") != runtime_id
-    ):
+    if identity is None or not publication_matches_identity(process_status, identity, runtime_id):
         view.update(state="inactive", reason="agent_identity_unverified")
         return view
 
@@ -93,6 +85,8 @@ def machine_project_readiness(
         and type(inventory_revision) is int
         and inventory_revision == reconciliation.inventory_revision
         and process_status.get("observed_agent_mode") == agent_mode
+        and type(process_status.get("policy_revision_requested")) is int
+        and type(process_status.get("policy_revision_acknowledged")) is int
         and process_status.get("policy_revision_requested") == policy_revision
         and process_status.get("policy_revision_acknowledged") == policy_revision
     )
@@ -151,6 +145,21 @@ def machine_project_readiness(
     return view
 
 
+def _reconcile_readiness(runtime: MachineRuntime) -> InventoryReconciliation:
+    from .inventory_migration import migrate_v1_inventory_locked
+
+    with runtime.agent_lifecycle_guard(), runtime.config_guard(), runtime.inventory_guard(), runtime.registry_guard():
+        # Repair may initialize absent records, which cannot prove an empty roster.
+        for name in ("inventory", "registry"):
+            path = runtime.paths[name]
+            if not S_ISREG(path.lstat().st_mode):
+                raise RuntimeError(f"MachineRuntime roster record is not a regular file: {path}")
+        migration = migrate_v1_inventory_locked(runtime)
+        if migration.status == "failed":
+            raise RuntimeError(migration.error or "Local v1 inventory migration failed.")
+        return reconcile_live_bindings_locked(runtime)
+
+
 def capture_readiness_snapshot(
     runtime: MachineRuntime | str | Path | None, *, project_ids: list[str] | None = None
 ) -> dict[str, Any]:
@@ -159,16 +168,7 @@ def capture_readiness_snapshot(
     machine_runtime.require_initialized()
     scope = {"project_scoped": True} if project_ids else {}
     try:
-        with machine_runtime.agent_lifecycle_guard():
-            with machine_runtime.config_guard():
-                with machine_runtime.inventory_guard():
-                    with machine_runtime.registry_guard():
-                        from .inventory_migration import migrate_v1_inventory_locked
-
-                        migration = migrate_v1_inventory_locked(machine_runtime)
-                        if migration.status == "failed":
-                            raise RuntimeError(migration.error or "Local v1 inventory migration failed.")
-                        reconciliation = reconcile_live_bindings_locked(machine_runtime)
+        reconciliation = _reconcile_readiness(machine_runtime)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         return {
             "inventory_revision": None,
@@ -202,9 +202,9 @@ def capture_readiness_snapshot(
 def _status(runtime: MachineRuntime) -> dict[str, Any]:
     try:
         value = read_json(runtime.paths["agent"] / "status.json")
-    except (FileNotFoundError, OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return {}
-    state = value.get("machine_agent")
+    state = value.get("machine_agent") if isinstance(value, dict) else None
     return state if isinstance(state, dict) else {}
 
 
@@ -264,16 +264,7 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
             "captured_inventory_revision": snapshot.get("inventory_revision"),
         }
     try:
-        with machine_runtime.agent_lifecycle_guard():
-            with machine_runtime.config_guard():
-                with machine_runtime.inventory_guard():
-                    with machine_runtime.registry_guard():
-                        from .inventory_migration import migrate_v1_inventory_locked
-
-                        migration = migrate_v1_inventory_locked(machine_runtime)
-                        if migration.status == "failed":
-                            raise RuntimeError(migration.error or "Local v1 inventory migration failed.")
-                        reconciliation = reconcile_live_bindings_locked(machine_runtime)
+        reconciliation = _reconcile_readiness(machine_runtime)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         from .roster_issue import roster_issues
 
@@ -301,27 +292,39 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
     reasons: list[str] = []
     if not snapshot.get("project_ids") and not allows_machine_only_start(machine_runtime, snapshot):
         reasons.append("no_enabled_projects")
-    if revision != captured_revision:
+    if type(captured_revision) is not int or revision != captured_revision:
         reasons.append("concurrent_inventory_change")
-    if reconciliation.registry_revision != captured_registry_revision:
+    if type(captured_registry_revision) is not int or reconciliation.registry_revision != captured_registry_revision:
         reasons.append("concurrent_registry_change")
     if not reconciliation.converged:
         reasons.extend(reconciliation.blockers or ("inventory_mirror_incomplete",))
     if snapshot.get("reconciliation_blockers"):
         reasons.append("captured_enablement_reconciliation_incomplete")
-    if identity is None:
-        reasons.append("agent_not_ready")
-    elif (
-        status.get("instance_id") != identity[1]
-        or status.get("pid") != identity[0]
-        or status.get("pid_start_time_ticks") != identity[2]
+    # Only the initial empty roster can justify a legacy omitted revision and state.
+    if (
+        "inventory_revision" not in status
+        and not reasons
+        and identity is not None
+        and revision == reconciliation.registry_revision == 0
+        and snapshot.get("entries") == []
+        and snapshot.get("project_ids") == []
+        and not snapshot.get("project_scoped")
+        and not entries
+        and not reconciliation.bindings
+        and status.get("reconciled_project_ids") == []
     ):
-        reasons.append("stale_agent_identity")
-    if status.get("runtime_id") != machine_runtime.instance_id:
-        reasons.append("stale_runtime_generation")
-    if status.get("policy_revision_requested") != config.revision:
+        status = {"state": "active", **status, "inventory_revision": 0}
+    runtime_id = machine_runtime.instance_id
+    if not publication_matches_identity(status, identity, runtime_id):
+        reasons.append("agent_not_ready" if identity is None else "stale_agent_identity")
+        if status.get("runtime_id") != runtime_id:
+            reasons.append("stale_runtime_generation")
+        status = {}
+    requested = status.get("policy_revision_requested")
+    acknowledged = status.get("policy_revision_acknowledged")
+    if type(requested) is not int or requested != config.revision:
         reasons.append("policy_request_not_observed")
-    if status.get("policy_revision_acknowledged") != config.revision:
+    if type(acknowledged) is not int or acknowledged != config.revision:
         reasons.append("policy_revision_not_acknowledged")
     reconciled = status.get("reconciled_project_ids")
     if not isinstance(reconciled, list):
@@ -332,7 +335,7 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
     bindings_by_project = {binding.project_id: binding for binding in bindings}
     selected_ids = snapshot.get("project_ids", [])
     scoped = snapshot.get("project_scoped") is True and bool(selected_ids)
-    if scoped and status.get("inventory_revision") != captured_revision:
+    if type(status.get("inventory_revision")) is not int or status["inventory_revision"] != captured_revision:
         reasons.append("agent_inventory_revision_pending")
     observed_at = datetime.now(timezone.utc)
     for project_id in selected_ids:
@@ -403,7 +406,7 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
         projects.append(project)
         if project["reason"] is not None:
             reasons.append(f"{project_id}:{project['reason']}")
-    if not scoped and not status.get("ready"):
+    if not scoped and status.get("ready") is not True:
         reasons.append("agent_not_ready")
     affected_projects = []
     if scoped:
@@ -428,11 +431,11 @@ def evaluate_readiness(runtime: MachineRuntime | str | Path | None, snapshot: di
         "reason": None if not unique_reasons else unique_reasons[0],
         "reasons": unique_reasons,
         "runtime_id": machine_runtime.instance_id,
-        "agent_state": "active" if identity is not None else status.get("state", "stopped"),
-        "pid": identity[0] if identity is not None else status.get("pid"),
+        "agent_state": "active" if identity is not None else "stopped",
+        "pid": identity[0] if identity is not None else None,
         "configured_agent_mode": config.agent_mode,
         "requested_policy_revision": config.revision,
-        "observed_policy_revision": status.get("policy_revision_acknowledged"),
+        "observed_policy_revision": acknowledged if type(acknowledged) is int else None,
         "inventory_revision": revision,
         "registry_revision": reconciliation.registry_revision,
         "captured_inventory_revision": captured_revision,

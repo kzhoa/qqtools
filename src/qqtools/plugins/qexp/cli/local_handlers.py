@@ -983,29 +983,33 @@ def dispatch_local(
                 if not _expected_machine_metadata_error(exc):
                     raise
                 raise _machine_operation_error(runtime, exc, output_format=args.format) from exc
+            instance_id = getattr(process, "agent_instance_id", None)
+            options = {"expected_instance_id": instance_id} if instance_id is not None else {}
             try:
-                status = get_machine_agent_status(runtime)
+                status = get_machine_agent_status(runtime, **options)
             except (OSError, RuntimeError, ValueError) as exc:
                 if not _expected_machine_metadata_error(exc):
                     raise
+                status = {}
+            matches = status.get("pid") == process.pid and status.get("is_running") is True
+            poll = getattr(process, "poll", None)
+            running = poll() is None if poll is not None else matches
+            if running and matches:
+                status.pop("agent_version", None)
+            else:
                 status = {
+                    **{key: status[key] for key in ("agent_name", "configured_agent_mode") if key in status},
                     "machine_runtime_root": str(runtime.root),
-                    "agent_state": "active",
-                    "projects": [],
-                    "reason": "status_observation_unavailable",
+                    "agent_state": "active" if running else "stopped",
+                    "project_readiness": {
+                        "state": "inventory_unknown",
+                        "enabled_count": None,
+                        "fresh_count": None,
+                        "checked_count": 0,
+                        "affected_projects": [],
+                        "reason": "replacement_observation_unavailable",
+                    },
                 }
-            status.pop("agent_version", None)
-            ready = status.get("ready")
-            if status.get("pid") != process.pid:
-                status["project_readiness"] = {
-                    "state": "inventory_unknown",
-                    "enabled_count": None,
-                    "fresh_count": None,
-                    "checked_count": 0,
-                    "affected_projects": [],
-                    "reason": "replacement_observation_unavailable",
-                }
-                ready = None
             output = CliOutput(
                 OutputKind.AGENT_OPERATION,
                 {
@@ -1014,8 +1018,8 @@ def dispatch_local(
                     **status,
                     "pid": process.pid,
                     "previous_pid": getattr(process, "previous_pid", None),
-                    "ready": True if ready else None,
-                    "is_running": True,
+                    "ready": True if status.get("ready") is True else None,
+                    "is_running": running,
                 },
             )
         return CommandOutcome(0, output)

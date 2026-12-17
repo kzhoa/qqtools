@@ -724,3 +724,80 @@ def test_deferred_start_rechecks_epoch_except_for_event_flush(kind):
     else:
         services.executor.start.assert_not_called()
         assert set(services.service_ledger.backoffs) == {(identity, kind, "descriptor", "advance")}
+
+
+@pytest.mark.parametrize("state", ["running", "absent", "outcome_unknown", "building", "active"])
+@pytest.mark.parametrize("admitted", [frozenset(), frozenset({"peer"})])
+def test_ready_build_can_settle_without_retry_permission(state, admitted):
+    services, request, binding = request_context("scheduler_ready_index_build")
+    identity = services.request_identity(request)
+    services.validated.add(identity)
+    driver = SchedulerDispatchDriver(services)
+    driver.mark_ready_index_needed(identity)
+    executor = services.executor
+    services.offer_hook = Mock()
+    if state == "running":
+        executor._load_process.side_effect = None
+    result = SimpleNamespace(
+        request=request,
+        status="outcome_unknown" if state == "outcome_unknown" else "completed",
+        evidence={"state": state},
+    )
+    executor.load_result.return_value = None if state == "absent" else result
+    executor.consume.return_value = result
+    completed = driver.advance_scheduler_ready_index_builds(
+        [binding], 1, observed_only=True, admission_projects=admitted
+    )
+    executor.start.assert_not_called()
+    executor.reset_ambiguous_scheduler_work.assert_not_called()
+    executor.resolve_stale_scheduler_work.assert_not_called()
+    services.offer_hook.assert_not_called()
+    assert not services.service_ledger.backoffs
+    if state in {"building", "active"}:
+        assert completed == {"p": {"state": state}}
+        executor.consume.assert_called_once_with("id", request)
+    else:
+        assert not completed
+        executor.consume.assert_not_called()
+    assert (identity in driver.ready_index_build_policy.needed) == (state != "active")
+    if state == "absent":
+        driver.advance_scheduler_ready_index_builds(
+            [binding], 1, observed_only=True, admission_projects=frozenset({"p"})
+        )
+        assert services.service_ledger.backoffs
+        services.monotonic.return_value += 100
+        driver.advance_scheduler_ready_index_builds(
+            [binding], 1, observed_only=True, admission_projects=frozenset({"p"})
+        )
+        executor.start.assert_called_once_with("id")
+
+
+def test_ready_build_missing_validation_does_not_prove_staleness():
+    services, request, binding = request_context("scheduler_ready_index_build")
+    driver = SchedulerDispatchDriver(services)
+    driver.advance_scheduler_ready_index_builds([], 1)
+    driver.advance_scheduler_ready_index_builds([binding], 1)
+    driver.advance_scheduler_ready_index_builds([binding], 1, admission_projects=frozenset())
+    assert not services.executor.method_calls
+    driver.advance_scheduler_ready_index_builds([binding], 2, admission_projects=frozenset())
+    services.executor.resolve_stale_scheduler_work.assert_called_once_with(request)
+
+
+def test_blocked_build_does_not_delay_eligible_peer():
+    services, request, binding = request_context("scheduler_ready_index_build")
+    peer = SimpleNamespace(**{**vars(binding), "project_id": "peer", "shared_root": "/elsewhere"})
+    driver = SchedulerDispatchDriver(services)
+    for item in (binding, peer):
+        identity = services.binding_identity(item, 1, "epoch")
+        services.validated.add(identity)
+        driver.mark_ready_index_needed(identity)
+    services.offer_hook = Mock()
+    services.executor.load_result.return_value = None
+    driver.advance_scheduler_ready_index_builds(
+        [binding, peer], 1, observed_only=True, admission_projects=frozenset({"peer"})
+    )
+    services.offer_hook.assert_called_once()
+    assert services.offer_hook.call_args.args[0].project_id == "peer"
+    assert not services.service_ledger.backoffs
+    services.executor.start.assert_not_called()
+    services.executor.resolve_stale_scheduler_work.assert_not_called()

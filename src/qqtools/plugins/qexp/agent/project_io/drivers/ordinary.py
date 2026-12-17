@@ -94,6 +94,8 @@ class OrdinaryPass:
         inputs: Mapping[ValidationIdentity, Mapping[str, Any]] | None = None,
         terminal_projects: Mapping[str, Any] | None = None,
         turns: dict[str, BindingTurn] | None = None,
+        retry_identities: frozenset[ValidationIdentity] | None = None,
+        deferred_requests: frozenset[str] = frozenset(),
     ) -> Iterator[tuple[ServiceKey, ProjectBinding, ProjectIORequest, ProjectIOResult]]:
         if (self.kind in ACTIVATION_OPERATIONS) != (inputs is not None):
             raise ValueError("missing or unexpected service inputs")
@@ -109,6 +111,8 @@ class OrdinaryPass:
             identity = services.request_identity(request)
             key = service_key(identity, self.kind)
             binding = self.current.get(identity)
+            if request.request_id in deferred_requests:
+                continue
             if binding is None or (inputs is not None and not _matches(request, inputs[identity])):
                 if self._resolve(request, key):
                     services.started_requests.discard(request.request_id)
@@ -118,7 +122,13 @@ class OrdinaryPass:
                         turns.pop(request.request_id, None)
                 continue
             self.processed.add(binding.project_id)
-            if services.result_for_consumption(request, key, mismatch_message=mismatch) is None:
+            result = services.result_for_consumption(
+                request,
+                key,
+                mismatch_message=mismatch,
+                allow_retry=retry_identities is None or identity in retry_identities,
+            )
+            if result is None:
                 continue
             consumed = services.executor.consume(request.request_id, request)
             if consumed is not None:
