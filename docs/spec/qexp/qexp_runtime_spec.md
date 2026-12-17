@@ -4446,15 +4446,42 @@ command requires no additional duplicate-risk acknowledgement flag. The retired
 retry and `qexp group retry` never
 select blocked or orphaned work.
 
-`qexp retry <task-id> --supersede-attempt <attempt-id>` is the explicit active-owner
-transition. Under Group then Task locks it requires the exact current `holder_bound` Attempt in
-`starting` or `running`, no applicable stop/cleanup conflict, and unchanged Task revision, token,
-machine, launch, and reservation identity. One Task replacement records an
-`attempt_superseded_by_retry` receipt, archives the exact claim, increments fencing once, clears the
-current pointer, and queues the Task. The old Attempt keeps its phase, observations, result, and
-reservation and receives only an idempotent historical annotation. Repeating the same exact ID
-returns that operation; it never retargets a successor. The operation never signals the old process,
-and successor dispatch must use independent capacity until the old holder proves exact absence.
+`qexp retry <task-id> --supersede-attempt <attempt-id>` and
+`qexp cancel <task-id> --supersede-attempt <attempt-id>` share one unified active-owner supersession
+transaction (`supersede_active_attempt(..., target_state="queued" | "cancelled")`). Under Group then
+Task locks it requires the exact current `holder_bound` Attempt in `starting` or `running`, no
+disallowed control/cleanup conflict (`retry` rejects unresolved cancellation/termination/removal/cleanup
+control; `cancel` permits unacknowledged cancellation/termination intent while rejecting acknowledged
+termination, active removal, or active cleanup), and unchanged Task revision, token, machine, launch,
+and reservation identity. One Task replacement records an `attempt_superseded_by_retry` or
+`attempt_superseded_by_cancel` receipt (with additive `target_state`), archives the exact claim,
+increments fencing once, clears the current pointer, and transitions the Task to `queued` or
+`cancelled`. The old Attempt keeps its phase, observations, result, and reservation and receives only
+an idempotent historical annotation. Repeating the same exact ID and target state returns that
+operation without re-dispatching lifecycle hooks or advancing fencing; cross-action replay (`retry`
+against a `cancelled` receipt or vice versa) is rejected. A returning partitioned host that later
+observes either a natural process exit or a locally committed termination decision settles only the
+historical Attempt (`succeeded`, `failed`, or `cancelled`) and releases its local capacity without
+mutating the Task. All read, wait, observation, worker-removal, cleanup-waiver, retirement, and
+integrity consumers recognize committed superseded ownership via canonical `has_superseded_ownership`.
+
+**Incarnation Provenance & Lock-Free Ownership Observation:**
+Claim transitions (`claim_project_io_candidate`) persist additive, immutable
+`owner_registration_generation` and `owner_runtime_instance_id` on `active_claim` and
+`attempt.authorization` (preserved across `claimed -> starting -> running`), and `--adopt-existing`
+persists optional forensic provenance (`adopted_from_generation`, `adopted_from_runtime_instance_id`,
+`adopted_at`) on `machines/<m>/registration.json`. These `adopted_from_*` fields are preserved by
+`1.4.9+` writers and `1.4.8` lease renewals; a downgraded `1.4.8` same-owner re-enrollment may
+strip them without affecting correctness or ownership detection (which never depends on
+`adopted_from_*`).
+Lock-free machine liveness (`runtime/machine_observation.py`) enforces `-skew_allowance <= elapsed <= 3.0 * interval`
+with registration-generation matching across `gather`, `summary`, `queue_view`, `observer`, and
+`runtime/ownership_observation.py`. Ownership classification is strictly read-only and bounded
+(`PHASE_RUNNING` via the observation index, capped at `<= 256`, failing closed to `unverified` if
+absent/degraded/dirty): claims with `owner_registration_generation` classify deterministically by
+registration state/generation (eliminating normal exit convergence false positives), while legacy
+claims lacking `owner_registration_generation` fall back to advisory live-agent `active_attempt_ids`
+checks across both GPU and CPU lanes after a `max(15s, 3 * interval)` grace window.
 
 ## 17. Agent Lifecycle
 

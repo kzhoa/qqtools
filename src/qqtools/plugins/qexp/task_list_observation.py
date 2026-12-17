@@ -26,6 +26,7 @@ from .runtime.progress_v3 import MAX_SNAPSHOT_V3_BYTES, _validate_projection_v3
 from .runtime.progress_v3 import _shared_path as shared_progress_v3_path
 from .runtime.records import AttemptRecord, TaskRecord, validate_identifier
 from .runtime.store import read_json
+from .runtime.supersession import has_superseded_ownership
 from .runtime.tasks import load_task
 from .task_live_progress import validate_live_progress_selection
 from .task_scheduling_readiness import TaskSchedulingObserver
@@ -272,7 +273,9 @@ def _read_attempt(cfg: Any, task: TaskRecord) -> tuple[AttemptRecord | None, str
         ):
             return None, "identity_mismatch"
     elif projection in _TERMINAL_PHASES:
-        if attempt.phase != projection:
+        if attempt.phase != projection and not (
+            projection == "cancelled" and has_superseded_ownership(cfg.shared_root, task, attempt)
+        ):
             return None, "identity_mismatch"
     elif projection == "blocked":
         if current_id is None and attempt.phase != "orphaned":

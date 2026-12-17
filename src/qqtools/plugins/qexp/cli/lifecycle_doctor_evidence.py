@@ -15,6 +15,8 @@ from typing import Any
 from ..runtime.paths import lock_path, shared_paths
 from ..runtime.project_activation import _read_regular_json
 from ..runtime.project_format import PROJECT_FORMAT_VERSION
+from ..runtime.records import AttemptRecord, TaskRecord
+from ..runtime.supersession import has_superseded_ownership
 from .lifecycle_porcelain import _OBSERVATION_ERRORS
 
 EVIDENCE_ERRORS = (*_OBSERVATION_ERRORS, AttributeError, IndexError)
@@ -181,12 +183,31 @@ def operation_evidence(root: Path, version: int) -> tuple[list[dict[str, Any]], 
                 attempt_id = attempt.get("attempt_id")
                 if not isinstance(attempt_id, str) or not attempt_id:
                     continue
+                task_document = None
                 if not annotated:
                     with inventory.inspect("attempts", path):
-                        task = _read_regular_json(paths["tasks"] / f"{directory.name}.json")["task"]
+                        task_document = _read_regular_json(paths["tasks"] / f"{directory.name}.json")
+                        task = task_document["task"]
                         receipt = task["attempt_control"].get("last_supersession")
                         annotated = isinstance(receipt, dict) and receipt.get("attempt_id") == attempt_id
                     if not annotated:
+                        continue
+                if task_document is None:
+                    with inventory.inspect("attempts", path):
+                        task_document = _read_regular_json(paths["tasks"] / f"{directory.name}.json")
+                if isinstance(task_document, dict):
+                    try:
+                        task_record = TaskRecord.from_dict(task_document)
+                        attempt_record = AttemptRecord.from_dict(document)
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        task_record = None
+                        attempt_record = None
+                    if (
+                        task_record is not None
+                        and attempt_record is not None
+                        and task_record.state.get("projection") == "cancelled"
+                        and has_superseded_ownership(root, task_record, attempt_record)
+                    ):
                         continue
                 evidence = {
                     "path": str(path),

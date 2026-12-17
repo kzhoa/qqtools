@@ -364,7 +364,7 @@ Rules:
   `ps` (`--watch`), `queue` (`--watch`), `history`, `run`, `clone`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`,
   `gpus`, `cpus`, `notify`, `use`, `completion`, `up`, `down`, `status`, `doctor`. (`__complete` is a hidden `OutputMode.RAW`, `CommandAudience.DEBUG` leaf backing shell tab completion.)
 - **Capabilities:** Each everyday command carries both human-friendly defaults/targets and the full
-  machine-contract options (such as `run` / `clone` `--worker` (repeatable), `--front`, `--workers`, and `--idempotency-key`; `clone --name` / `--unset-env` / `--no-group`; `queue --worker` / `--group` / `--watch` / `--details`; `retry --quiet` / `--supersede-attempt`;
+  machine-contract options (such as `run` / `clone` `--worker` (repeatable), `--front`, `--workers`, and `--idempotency-key`; `clone --name` / `--unset-env` / `--no-group`; `queue --worker` / `--group` / `--watch` / `--details`; `cancel --supersede-attempt`; `retry --quiet` / `--supersede-attempt`;
   `wait --json`; `gpus --expected-revision`; and `notify set`/`reset`). Legacy `cursor_v1` placement flags (`--home-machine`, `--sharing`, `--offer-after`, `--fallback-machines`, `--fallback-group`) are retired in `1.5.0`.
 - **Stability:** Command names, option names, JSON payloads, exit codes, and stdout byte streams
   are stable. Human wording follows §6.
@@ -399,7 +399,7 @@ The parity lint (§9) checks the retained Task/Group operation pairs listed in
 
 | Task command | Group command | Documented option differences |
 | --- | --- | --- |
-| `cancel` | `group cancel` | `--yes`, `--no-input` |
+| `cancel` | `group cancel` | `--supersede-attempt`, `--yes`, `--no-input` |
 | `retry` | `group retry` | `--quiet`, `--supersede-attempt`, `--yes`, `--no-input` |
 
 ---
@@ -571,10 +571,14 @@ Human output across `qexp`'s high-frequency commands follows one restrained visu
      and terminal width permits.
    - Keep state text monochrome or understated, and omit decorative markers and spinners in
      non-TTY / `NO_COLOR` output.
-3. **Understated `↳` cues:** Surface secondary advisories (such as CLI/Agent version mismatch or
-   actionable attention) on a dedicated indented cue line (`  ↳ ...`, ASCII `  -> ...`) where only
-   the `↳` arrow carries accent color, prose stays dim/regular, and any copyable command remains
-   crisp and wraps cleanly onto an indented line when narrow.
+3. **Understated `↳` cues:** Surface secondary advisories (such as CLI/Agent version mismatch,
+   unsupervised running claims in `ps` or `--adopt-existing` adoption notices, or actionable
+   attention) on a dedicated indented cue line (`  ↳ ...`, ASCII `  -> ...`) where only the `↳`
+   arrow carries accent color, prose stays dim/regular, and any copyable command remains crisp and
+   wraps cleanly onto an indented line when narrow. Healthy `ps` rows remain unchanged; `why`,
+   `show`, `doctor`, and ordinary `cancel` surface copyable
+   `qexp cancel <task-id> --supersede-attempt <attempt-id>` actions when an active claim is
+   unsupervised.
 4. **Conversational hero-first layout over key-value forms:** Default Core views lead with a single
    conversational hero line (subject, state, key scalar), followed by optional `↳` cue(s), a
    `·`-joined context line (e.g., `Machine gpu-1 · ...`), concise grouped items, and copyable

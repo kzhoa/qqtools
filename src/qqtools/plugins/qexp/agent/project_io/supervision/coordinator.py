@@ -1969,7 +1969,7 @@ class AttemptSupervisionCoordinator:
                 process = _read_termination_process_record(process_path, paths["root"], binding)
                 if process is None:
                     retained = read_process_record(process_path, paths["root"], binding)
-                    if retained is None or retained.record.get("observed_state") != "exited":
+                    if retained is None or retained.record.get("observed_state") not in {"running", "exited"}:
                         continue
                     decision_match = self._find_termination_decision_for_process(
                         binding,

@@ -22,6 +22,7 @@ from .paths import attempt_path
 from .placement import base_placement, post_transition_eligibility
 from .records import AttemptRecord, TaskRecord, utc_now, validate_identifier
 from .store import read_json
+from .supersession import has_superseded_ownership
 from .tasks import load_task, save_task
 from .terminal_commit import TerminalCommitResult
 
@@ -613,7 +614,16 @@ def _classify_locked(
                 and task.state.get("reason") == "cancelled_by_user"
                 and task.claim_control.get("fencing_epoch", 0) > attempt.current_fencing_token
             )
-            if attempt is not None and attempt.phase not in _TERMINAL_STATES and not is_superseded_orphan:
+            is_superseded_attempt = (
+                attempt is not None
+                and projection == "cancelled"
+                and has_superseded_ownership(cfg.shared_root, task, attempt)
+            )
+            if (
+                attempt is not None
+                and attempt.phase not in _TERMINAL_STATES
+                and not (is_superseded_orphan or is_superseded_attempt)
+            ):
                 raise _BlockedStep("task_attempt_coherence_invalid", retain=True, classification="partial_transition")
             discovery["sensitive"].pop(str(member.sequence), None)
             return
@@ -634,10 +644,11 @@ def _classify_locked(
                 task.attempt_control.get("current_attempt_id") is None
                 and task.state.get("reason") == "attempt_materialization_failed"
             )
+            is_superseded_attempt = attempt is not None and has_superseded_ownership(cfg.shared_root, task, attempt)
             if (
                 attempt is not None
                 and attempt.phase not in _TERMINAL_STATES
-                and not (is_superseded_orphan or is_withdrawn_claim)
+                and not (is_superseded_orphan or is_withdrawn_claim or is_superseded_attempt)
             ):
                 raise _BlockedStep(
                     "queued_task_has_nonterminal_attempt", retain=True, classification="partial_transition"

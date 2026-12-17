@@ -2,18 +2,14 @@
 
 from __future__ import annotations
 
-import stat
 from collections.abc import Iterable, Mapping
-from pathlib import Path
 from typing import Any
 
 from ..config_types import RootConfig
-from .paths import attempt_path, shared_paths
-from .records import AttemptRecord, TaskRecord, utc_now, validate_identifier
+from .authority_scan import scan_shared_machine_ownership
+from .records import utc_now, validate_identifier
 from .registration_authority import registration_state
 from .registration_protocol import assert_name_unreserved, read_registration_document
-from .store import read_json
-from .supersession import has_supersession_annotation, resolve_supersession_receipt
 
 WAIVED_REASON_MACHINE_RETIRED = "machine_retired"
 WAIVED_REASON_MACHINE_SUPERSEDED = "machine_superseded"
@@ -161,136 +157,6 @@ def resolve_automatic_cleanup_waivers(
     return waived
 
 
-def _directory_stamp(path: Path) -> tuple[int, int, int]:
-    metadata = path.lstat()
-    if not stat.S_ISDIR(metadata.st_mode):
-        raise ValueError(f"Invalid ownership evidence directory: {path}")
-    return metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns
-
-
-def _has_superseded_ownership(cfg: RootConfig, task: TaskRecord, attempt: AttemptRecord) -> bool:
-    """Prove historical ownership supersession from committed shared receipts."""
-    receipt = task.attempt_control.get("last_supersession")
-    has_task_receipt = isinstance(receipt, dict) and receipt.get("attempt_id") == attempt.attempt_id
-    if not has_task_receipt:
-        if not isinstance(attempt.authorization, dict):
-            return False
-        receipt = attempt.authorization.get("supersession_receipt")
-    try:
-        resolved = resolve_supersession_receipt(cfg.shared_root, task.task_id, attempt.attempt_id, receipt)
-        if resolved is None:
-            return False
-        if not has_supersession_annotation(attempt, task.task_id, resolved) and not has_task_receipt:
-            return False
-    except ValueError:
-        return False
-    return (
-        task.attempt_control.get("current_attempt_id") != attempt.attempt_id
-        and (task.claim_control.get("active_claim") or {}).get("attempt_id") != attempt.attempt_id
-        and task.claim_control.get("fencing_epoch", 0) > attempt.current_fencing_token
-    )
-
-
-def _validate_task_ownership(task: TaskRecord, attempts: dict[int, AttemptRecord]) -> None:
-    number = task.attempt_control["current_attempt_number"]
-    if number is not None and type(number) is not int:
-        raise ValueError(f"Invalid Attempt number for Task {task.task_id}")
-    current = attempts.get(number)
-    attempt_id = task.attempt_control["current_attempt_id"]
-    claim = task.claim_control["active_claim"]
-    phase = task.state["projection"]
-    next_number = task.attempt_control["next_attempt_number"]
-    if (
-        type(next_number) is not int
-        or next_number < 1
-        or (number is None and (next_number != 1 or attempts))
-        or len(attempts) != next_number - 1
-        or max(attempts, default=0) >= next_number
-        or (number is not None and next_number != number + 1)
-    ):
-        raise ValueError(f"Inconsistent Attempt sequence for Task {task.task_id}")
-    if number is not None and (number < 1 or current is None):
-        raise ValueError(f"Missing or inconsistent Attempt for Task {task.task_id}")
-    if attempt_id is not None and (current is None or current.attempt_id != attempt_id):
-        raise ValueError(f"Missing or inconsistent Attempt for Task {task.task_id}")
-    if claim is not None:
-        if (
-            current is None
-            or attempt_id != current.attempt_id
-            or phase != "running"
-            or current.phase not in {"claimed", "starting", "running", "orphaned"}
-            or (
-                current.machine_name,
-                current.attempt_id,
-                current.attempt_number,
-                current.current_fencing_token,
-                current.reservation_id,
-            )
-            != (
-                claim["machine_name"],
-                claim["attempt_id"],
-                claim["attempt_number"],
-                claim["fencing_token"],
-                claim["reservation_id"],
-            )
-        ):
-            raise ValueError(f"Inconsistent claim for Task {task.task_id}")
-    elif phase == "running":
-        raise ValueError(f"Running Task {task.task_id} has no active claim")
-
-
-def _shared_machine_ownership_blockers(target: RootConfig) -> list[str]:
-    """Scan shared Tasks and Attempts for unresolved ownership by ``target.machine_name``."""
-    paths = shared_paths(target.shared_root)
-    stamps: dict[Path, tuple[int, int, int]] = {}
-
-    def entries(directory: Path) -> Iterable[Path]:
-        stamps[directory] = _directory_stamp(directory)
-        return directory.iterdir()
-
-    directories = {directory.name: directory for directory in entries(paths["attempts"])}
-    blockers: list[str] = []
-    for path in entries(paths["tasks"]):
-        if not stat.S_ISREG(path.lstat().st_mode):
-            raise ValueError(f"Invalid Task evidence: {path}")
-        task = TaskRecord.from_dict(read_json(path))
-        if path.name != f"{task.task_id}.json":
-            raise ValueError(f"Task identity differs from {path}")
-        attempts: dict[int, AttemptRecord] = {}
-        directory = directories.pop(task.task_id, None)
-        for file in entries(directory) if directory is not None else ():
-            if not stat.S_ISREG(file.lstat().st_mode):
-                raise ValueError(f"Invalid Attempt evidence: {file}")
-            attempt = AttemptRecord.from_dict(read_json(file))
-            if (
-                type(attempt.attempt_number) is not int
-                or attempt.attempt_number < 1
-                or file != attempt_path(target.shared_root, attempt.task_id, attempt.attempt_number)
-            ):
-                raise ValueError(f"Attempt identity differs from {file}")
-            attempts[attempt.attempt_number] = attempt
-            if attempt.machine_name != target.machine_name or attempt.phase in {"succeeded", "failed", "cancelled"}:
-                continue
-            if attempt.phase == "orphaned" and (
-                task.claim_control["active_claim"] is None
-                and task.claim_control["fencing_epoch"] > attempt.current_fencing_token
-                and (
-                    task.state["reason"] in {"cancelled_by_user", "orphan_superseded_by_retry"}
-                    or (task.attempt_control["current_attempt_number"] or 0) > attempt.attempt_number
-                )
-            ):
-                continue
-            if not _has_superseded_ownership(target, task, attempt):
-                blockers.append(attempt.attempt_id)
-        _validate_task_ownership(task, attempts)
-    for directory in directories.values():
-        if any(entries(directory)):
-            raise ValueError(f"Attempt without a corresponding Task: {directory}")
-    if any(_directory_stamp(directory) != stamp for directory, stamp in stamps.items()):
-        raise ValueError("Task or Attempt evidence changed during ownership inspection; retry cleanup.")
-    return sorted(set(blockers))
-
-
 def validate_unregistered_machine_waiver(cfg: RootConfig, machine_name: str) -> str:
     """Validate preconditions for ``--waive-unregistered-machine`` and return canonical machine name."""
     name = _validate_machine_name(machine_name)
@@ -323,7 +189,7 @@ def validate_unregistered_machine_waiver(cfg: RootConfig, machine_name: str) -> 
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         raise ValueError(f"Machine {name!r} cannot be waived: {exc}") from exc
     try:
-        blockers = _shared_machine_ownership_blockers(target)
+        _, blockers = scan_shared_machine_ownership(target.shared_root, target.machine_name, verify_stamps=True)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
         raise ValueError(f"Ownership check failed for unregistered machine {name!r}: {exc}") from exc
     if blockers:

@@ -18,6 +18,7 @@ from .primitives import (
     _sanitize,
     is_ascii_mode,
 )
+from .setup import adoption_claim_cues
 from .style import style_bold, style_dim, style_key_value_line
 
 
@@ -65,6 +66,7 @@ def _render_up(result: Mapping[str, Any], _presentation: Mapping[str, object]) -
                 ascii_mode=ascii_mode,
             )
         )
+    lines.extend(adoption_claim_cues(result, str(result["project"]), _presentation, color=color, ascii_mode=ascii_mode))
     lines.append(style_dim(f"Next: {result['next_action']}", color=color))
     return "\n".join(lines)
 

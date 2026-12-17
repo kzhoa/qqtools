@@ -11,6 +11,24 @@ The observation upgrade operates on the machine registry. Commands that explicit
 select a Project use its Project path. Historical pre-1.4.0 bridge procedures
 (`1.3.35` and earlier) are archived in git history (`v1.4.8` and earlier releases).
 
+## Rolling upgrade note for `qexp cancel --supersede-attempt` (L1)
+
+Normal rolling upgrades (`pip install --upgrade` + `qexp agent restart`) are L1-safe: no automatic
+agent or scheduler path produces a cancel-superseded Task. Invoking the explicit opt-in operator
+command `qexp cancel <task-id> --supersede-attempt <attempt-id>` creates a `cancelled` Task whose
+historical Attempt remains `starting` or `running` (or later settles independently on a returning
+host). Before invoking `qexp cancel --supersede-attempt` on a shared Project or Group, upgrade
+active peer agents and CLIs first so peer `worker_remove_v2`, `wait`, `show`, `logs`, and `task list`
+readers recognize cancel-superseded ownership cleanly instead of failing closed on older `1.4.8`
+coherence checks.
+
+Additive incarnation provenance (`owner_registration_generation` / `owner_runtime_instance_id` on
+claims) and optional adoption forensic provenance (`adopted_from_generation`,
+`adopted_from_runtime_instance_id`, `adopted_at` on `registration.json`) are strictly L1-safe.
+`1.4.9+` writers and `1.4.8` lease renewals preserve `adopted_from_*`; if a downgraded `1.4.8`
+client performs same-owner re-enrollment, it may omit `adopted_from_*` without affecting
+registration validity, machine liveness, or ownership detection.
+
 ## Coordinated observation upgrade from 1.4.7 to 1.4.8
 
 The owner approved L2 for `QQTOOLS-COMPAT-0039`. The released writer can advance Task

@@ -26,12 +26,10 @@ from ....runtime.records import AttemptRecord, TaskRecord, utc_now
 from ....runtime.resources.reservations import ReservationIdentity
 from ....runtime.responsibility_cleanup import evidence_write_guard
 from ....runtime.store import atomic_replace, read_json_limited
-from ....runtime.supersession import has_supersession_annotation, resolve_supersession_receipt
 from ....runtime.tasks import load_task
 from ....runtime.terminal_evidence import load_settled_terminal_attempt
 from ....runtime.termination import decision_path, termination_decision_digest
 from ...context import ProjectBinding
-from ..handlers.authority_terminal import _has_superseded_ownership as _has_superseded_ownership
 from ..handlers.authority_terminal import observe_project_io_terminal_state as observe_project_io_terminal_state
 from ..handlers.authority_terminal import (
     publish_project_io_terminal_transition as publish_project_io_terminal_transition,
@@ -499,12 +497,22 @@ def _termination_observation_has_shared_marker(
     candidate: _TerminationCandidate,
 ) -> bool:
     """Validate a fresh exact observation after the shared termination commit."""
+    if (
+        not isinstance(evidence, Mapping)
+        or candidate.decision is None
+        or candidate.decision.get("shared_commitment") != "committed"
+    ):
+        return False
+    if _termination_observation_is_current(evidence, candidate):
+        return evidence.get("cancel_requested") is True
     return (
-        _termination_observation_is_current(evidence, candidate)
-        and candidate.decision is not None
-        and candidate.decision.get("shared_commitment") == "committed"
-        and isinstance(evidence, Mapping)
-        and evidence.get("cancel_requested") is True
+        evidence.get("outcome") == "historical_current"
+        and evidence.get("attempt_phase") in {"starting", "running"}
+        and evidence.get("execution_machine_name") == candidate.binding.machine_name
+        and evidence.get("reservation_machine_name") == candidate.binding.machine_name
+        and evidence.get("termination_result") in {None, "termination_requested"}
+        and _terminal_observation_matches_candidate(evidence, candidate)
+        and all(evidence.get(field) == candidate.parameters[field] for field in ("task_id", "attempt_id", "mode"))
     )
 
 
@@ -570,7 +578,8 @@ def _termination_publication_proof(
     if (
         not isinstance(evidence, Mapping)
         or not isinstance(transition, Mapping)
-        or evidence.get("outcome") not in {"committed", "already_committed"}
+        or evidence.get("outcome")
+        not in {"committed", "already_committed", "historical_committed", "historical_already_committed"}
         or evidence.get("machine_name") != candidate.binding.machine_name
         or evidence.get("reservation_machine_name") not in {None, candidate.binding.machine_name}
         or evidence.get("authority_granted") is not False
@@ -624,6 +633,10 @@ def _termination_publication_proof(
     )
     if transition.get("transition_digest") != digest:
         return False
+    if evidence.get("outcome") in {"historical_committed", "historical_already_committed"}:
+        return evidence.get("lifecycle_event") is None and has_exact_terminal_revisions(
+            evidence.get("committed_revisions")
+        )
     return matches_terminal_lifecycle_event(
         evidence.get("lifecycle_event"),
         evidence.get("committed_revisions"),

@@ -774,8 +774,19 @@ class MachineRegistration:
             ),
             "updated_at": now,
         }
+        if registration is not None and not same_owner and adopt_existing:
+            value["adopted_from_generation"] = registration["generation"]
+            value["adopted_from_runtime_instance_id"] = registration["runtime_instance_id"]
+            value["adopted_at"] = now
         if same_owner and registration is not None and generation == registration["generation"]:
-            for key in ("recovery_prepared", "recovery_operation_id", "recovery_previous_generation"):
+            for key in (
+                "recovery_prepared",
+                "recovery_operation_id",
+                "recovery_previous_generation",
+                "adopted_from_generation",
+                "adopted_from_runtime_instance_id",
+                "adopted_at",
+            ):
                 if key in registration:
                     value[key] = registration[key]
         previous_generation = registration["generation"] if registration is not None else current_generation

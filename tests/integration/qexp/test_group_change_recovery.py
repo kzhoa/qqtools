@@ -7,6 +7,7 @@ import pytest
 
 from qqtools.plugins.qexp import submit
 from qqtools.plugins.qexp.commands import task as task_commands
+from qqtools.plugins.qexp.runtime import attempt_supersession
 from qqtools.plugins.qexp.runtime.authority_lock import authority_locks
 from qqtools.plugins.qexp.runtime.group_discovery.changes import record_task_change, settle_task_change
 from qqtools.plugins.qexp.runtime.group_discovery.rechecks import GroupRechecks
@@ -90,14 +91,14 @@ def test_fenced_terminal_replay_does_not_append_group_rechecks(tmp_path):
 
 def interrupted_retry(cfg, task_id, cut):
     target = "allocate_back" if cut == "before_task" else "save_task"
-    original = getattr(task_commands, target)
+    original = getattr(attempt_supersession, target)
 
     def crash(*args, **kwargs):
         if cut == "after_task":
             original(*args, **kwargs)
         os._exit(73)
 
-    setattr(task_commands, target, crash)
+    setattr(attempt_supersession, target, crash)
     task_commands.retry(cfg, task_id)
 
 
@@ -218,14 +219,14 @@ def test_failure_of_publication_and_invalidation_prevents_effect(tmp_path, monke
 
 def test_retry_uncertain_task_commit_retains_ready_generation_for_settlement(tmp_path, monkeypatch):
     cfg, before, journal = failed_task(tmp_path)
-    original = task_commands.save_task
+    original = attempt_supersession.save_task
 
     def uncertain_commit(*args, **kwargs):
         original(*args, **kwargs)
         raise OSError("Task rename committed before error")
 
     with monkeypatch.context() as patch:
-        patch.setattr(task_commands, "save_task", uncertain_commit)
+        patch.setattr(attempt_supersession, "save_task", uncertain_commit)
         with pytest.raises(OSError, match="before error"):
             task_commands.retry(cfg, before.task_id)
     current = load_task(cfg, before.task_id)
@@ -402,7 +403,7 @@ def test_retry_abort_accepts_marker_already_removed_by_failed_call(tmp_path, mon
         raise OSError("before ready publication")
 
     with monkeypatch.context() as patch:
-        patch.setattr(task_commands, "allocate_back", interrupt)
+        patch.setattr(attempt_supersession, "allocate_back", interrupt)
         with pytest.raises(OSError, match="before ready publication"):
             task_commands.retry(cfg, task.task_id)
     event = journal.read(journal.snapshot(), 1)
@@ -552,7 +553,7 @@ def test_retry_reports_only_confirmed_commits_and_preserves_settlement(tmp_path,
 
     cfg, before, journal = failed_task(tmp_path)
     frozen, _ = collect_retry_targets(cfg, cfg.runtime_root, [before.task_id])
-    save = task_commands.save_task
+    save = attempt_supersession.save_task
     clear = ReadyIndex.clear_dirty
 
     def interrupt(*args, **kwargs):
@@ -567,7 +568,7 @@ def test_retry_reports_only_confirmed_commits_and_preserves_settlement(tmp_path,
     confirmed = cut not in ("prepare_locked", "save_after")
     with monkeypatch.context() as patch:
         if cut == "save_after":
-            patch.setattr(task_commands, "save_task", interrupt)
+            patch.setattr(attempt_supersession, "save_task", interrupt)
         else:
             patch.setattr(ReadyIndex, "clear_dirty" if cut == "after_clear" else cut, interrupt)
         if group:

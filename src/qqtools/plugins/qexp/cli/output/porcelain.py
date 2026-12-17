@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
-from .components import format_progress_bar, format_project_header, spinner_frame
+from .components import cue_line, format_progress_bar, format_project_header, spinner_frame
 from .core import OutputContract, OutputKind
 from .primitives import (
     _EM_DASH,
@@ -534,6 +534,30 @@ def _settled_counts_summary(counts: Mapping[str, Any], *, include_failed: bool =
     return ", ".join(parts)
 
 
+def format_ownership_label(ownership: Mapping[str, Any]) -> str:
+    cancel_tag = " (cancel pending)" if ownership.get("cancellation_requested") else ""
+    return f"unsupervised on {_sanitize(ownership.get('machine_name'))}{cancel_tag}"
+
+
+def _ownership_cue_line(
+    task_id: str,
+    ownership: Mapping[str, Any],
+    project: Any,
+    presentation: Mapping[str, object],
+    *,
+    color: bool,
+    ascii_mode: bool,
+) -> str:
+    label = format_ownership_label(ownership)
+    att = ownership.get("attempt_id")
+    if isinstance(att, str) and att:
+        cmd = format_action(task_action("cancel", task_id, "--supersede-attempt", att), presentation, project=project)
+        return cue_line(
+            f"{style_dim(f'{label} — run ', color=color)}{cmd}", tone="advisory", color=color, ascii_mode=ascii_mode
+        )
+    return cue_line(style_dim(label, color=color), tone="advisory", color=color, ascii_mode=ascii_mode)
+
+
 def _failed_task_hints(
     task_id: str, project: str, presentation: Mapping[str, object], *, color: bool
 ) -> tuple[str, str]:
@@ -739,6 +763,17 @@ def _render_project_summary(
             )
             for item, row_text in zip(items, rendered_rows, strict=True):
                 sec_lines.append(row_text)
+                if phase == "running" and isinstance(item.get("ownership_observation"), Mapping):
+                    sec_lines.append(
+                        _ownership_cue_line(
+                            str(item.get("task_id") or ""),
+                            item["ownership_observation"],
+                            proj["project_root"],
+                            presentation,
+                            color=color,
+                            ascii_mode=ascii_mode,
+                        )
+                    )
                 if item is first_failed and not details:
                     tid = str(item.get("task_id") or "")
                     sec_lines.extend(_failed_task_hints(tid, proj["project_root"], presentation, color=color))
@@ -989,6 +1024,9 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
         f"Task:     {task_id} ({name})",
         f"State:    {state_summary}",
     ]
+    ownership = raw_task.get("ownership_observation")
+    if isinstance(ownership, Mapping):
+        lines.append(f"Ownership:{' '}{format_ownership_label(ownership)}")
     if exit_reason:
         lines.append(f"Reason:   {exit_reason}")
     if placement_text:
@@ -1117,7 +1155,9 @@ def _render_task_why(result: Mapping[str, Any], presentation: Mapping[str, objec
 
     show_details = task_action("show", task_id, "--details")
     logs = task_action("logs", task_id, "--tail", "100")
-    if phase in {"queued", "blocked"}:
+    if isinstance(ownership, Mapping) and isinstance(ownership.get("attempt_id"), str):
+        actions = [task_action("cancel", task_id, "--supersede-attempt", ownership["attempt_id"]), show_details]
+    elif phase in {"queued", "blocked"}:
         actions = [("project", "status"), show_details]
     elif phase == "failed":
         actions = [show_details if result.get("log_error") else logs, task_action("retry", task_id)]
@@ -1238,46 +1278,42 @@ def _render_batch_mutation(result: Mapping[str, Any], presentation: Mapping[str,
             or str(item.get("reason") or "").startswith(("unsupported_evidence:", "retry_not_eligible:"))
         )
     ]
+    unsupervised_cancel = next(
+        (
+            (str(i["task_id"]), str(i["ownership_observation"]["attempt_id"]))
+            for i in accepted
+            if action == "cancel"
+            and i.get("task_id")
+            and isinstance(i.get("ownership_observation"), Mapping)
+            and isinstance(i["ownership_observation"].get("attempt_id"), str)
+        ),
+        None,
+    )
     if action == "cancel" and changed_ids:
         first_id = changed_ids[0]
         show_cmd = format_action(task_action("show", first_id), presentation, project=project)
         cancel_cmd = format_action(task_action("cancel", first_id), presentation, project=project)
         next_lines.append(style_dim(f"Next: {show_cmd}", color=color))
         next_lines.append(style_dim(f"If you still want to cancel it, run: {cancel_cmd}", color=color))
-    elif action == "retry" and accepted:
-        first_id = str(accepted[0]["task_id"])
-        retry_actions: list[tuple[str, ...]] = (
-            [task_action("logs", first_id, "-f"), ("clone", cancelled_ids[0])]
-            if cancelled_ids
-            else [task_action("logs", first_id, "-f"), ("ps",)]
-        )
-        next_lines.append(
-            style_dim(
-                format_next(
-                    retry_actions,
-                    current=("retry",),
-                    presentation=presentation,
-                    project=project,
-                ),
-                color=color,
-            )
-        )
-    elif action == "retry" and cancelled_ids:
-        next_lines.append(
-            style_dim(
-                format_next(
-                    [("clone", cancelled_ids[0]), ("ps",)],
-                    current=("retry",),
-                    presentation=presentation,
-                    project=project,
-                ),
-                color=color,
-            )
-        )
     else:
+        if unsupervised_cancel is not None:
+            u_tid, u_att = unsupervised_cancel
+            next_actions: list[tuple[str, ...]] = [task_action("cancel", u_tid, "--supersede-attempt", u_att), ("ps",)]
+        elif action == "retry" and accepted:
+            first_id = str(accepted[0]["task_id"])
+            next_actions = (
+                [task_action("logs", first_id, "-f"), ("clone", cancelled_ids[0])]
+                if cancelled_ids
+                else [task_action("logs", first_id, "-f"), ("ps",)]
+            )
+        elif action == "retry" and cancelled_ids:
+            next_actions = [("clone", cancelled_ids[0]), ("ps",)]
+        else:
+            next_actions = [("ps",)]
         next_lines.append(
             style_dim(
-                format_next([("ps",)], current=(action,), presentation=presentation, project=project), color=color
+                format_next(next_actions, current=(action,), presentation=presentation, project=project),
+                color=color,
             )
         )
     return "\n\n".join(("\n".join(lines), "\n".join(next_lines)))

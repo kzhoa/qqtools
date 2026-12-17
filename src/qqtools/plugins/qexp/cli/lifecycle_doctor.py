@@ -24,6 +24,7 @@ from ..agent.project_recovery import RecoveryMutationBlocked, RecoveryOperationa
 from ..agent.readiness import DEFAULT_START_TIMEOUT_SECONDS
 from ..agent.setup import _load_project_identity
 from ..layout import load_root_config
+from ..runtime.ownership_observation import inspect_unsupervised_running_tasks
 from ..runtime.project_format import PROJECT_FORMAT_VERSION
 from .command_format import lifecycle_command as command
 from .errors import CliOperationalError, CliUsageError
@@ -421,16 +422,53 @@ def _inspect(
                     _up_command(plan, expect_machine=expect_machine),
                 )
             )
+        unsupervised, verified = inspect_unsupervised_running_tasks(
+            load_root_config(root, plan.machine_name), limit=256
+        )
+        if not verified:
+            findings.append(
+                _finding(
+                    "diagnostics_incomplete",
+                    "Active running claim ownership could not be fully verified (observation index unavailable or scan incomplete).",
+                    "Inspect the Project observation index or rerun doctor after index recovery.",
+                    command(runtime, "ps", "-p", project, expect_machine=expect_machine),
+                )
+            )
+        for item in unsupervised:
+            m_name, tid, att_id = item["machine_name"], item["task_id"], item.get("attempt_id")
+            action = (
+                command(
+                    runtime, "cancel", tid, "--supersede-attempt", att_id, "-p", project, expect_machine=expect_machine
+                )
+                if isinstance(att_id, str) and att_id
+                else None
+            )
+            findings.append(
+                _finding(
+                    "unsupervised_running_attempt",
+                    f"Task {tid} ({att_id or 'unknown attempt'}) is running without active supervision on {m_name} ({item['status'].replace('_', ' ')}).",
+                    f"Verify the process on {m_name} is stopped, then abandon qexp ownership of this Attempt.",
+                    action,
+                    task_id=tid,
+                    attempt_id=att_id,
+                    machine_name=m_name,
+                    ownership_status=item["status"],
+                )
+            )
         return report, plan, binding
 
 
 _INDEPENDENT_MACHINE_DIAGNOSTIC_CODES = frozenset(
-    {"recovery_blocked", "diagnostics_incomplete", "machine_fault", "gpu_unavailable"}
+    {"recovery_blocked", "diagnostics_incomplete", "machine_fault", "gpu_unavailable", "unsupervised_running_attempt"}
 )
 
 
+def _project_repair_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [item for item in findings if item["code"] not in _INDEPENDENT_MACHINE_DIAGNOSTIC_CODES]
+
+
 def _project_repair_codes(findings: list[dict[str, Any]]) -> set[str]:
-    return {item["code"] for item in findings if item["code"] not in _INDEPENDENT_MACHINE_DIAGNOSTIC_CODES}
+    return {item["code"] for item in _project_repair_findings(findings)}
 
 
 def _repair_action(
@@ -514,7 +552,7 @@ def _repair(
         if (
             current_binding != binding
             or current_plan != plan
-            or before["findings"] != expected_findings
+            or _project_repair_findings(before["findings"]) != _project_repair_findings(expected_findings)
             or (codes == {"registration_expired"} and before["agent_state"] != report["agent_state"])
         ):
             raise RuntimeError("Project findings changed during confirmation. Rerun doctor.")

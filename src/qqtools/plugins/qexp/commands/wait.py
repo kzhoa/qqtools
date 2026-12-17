@@ -14,6 +14,7 @@ from ..runtime.dependencies import dependency_gate
 from ..runtime.paths import attempt_path
 from ..runtime.records import TASK_ID_PATTERN, AttemptRecord, TaskRecord
 from ..runtime.store import read_json
+from ..runtime.supersession import has_superseded_ownership, is_attempt_superseded_by_cancel, supersession_target_state
 from ..runtime.tasks import load_task
 
 _TERMINAL_PHASES = frozenset({"succeeded", "failed", "cancelled"})
@@ -317,17 +318,20 @@ def _task_result(
     selected_id = selection.attempt_id
     exit_code: int | None = None
     if attempt is not None:
-        if attempt.phase != phase:
-            raise _ObservationProblem(
-                "identity_mismatch",
-                f"Task {task_id!r} terminal truth does not match its selected Attempt.",
-            )
-        selected_id = attempt.attempt_id
-        exit_code = _attempt_exit_code(attempt)
-        if reason is None and isinstance(attempt.result, Mapping):
-            reason = attempt.result.get("reason")
-            if reason is not None and not isinstance(reason, str):
-                raise _ObservationProblem("malformed_attempt", f"Attempt {attempt.attempt_id!r} reason is invalid.")
+        if phase == "cancelled" and is_attempt_superseded_by_cancel(cfg.shared_root, task, attempt):
+            selected_id = attempt.attempt_id
+        else:
+            if attempt.phase != phase:
+                raise _ObservationProblem(
+                    "identity_mismatch",
+                    f"Task {task_id!r} terminal truth does not match its selected Attempt.",
+                )
+            selected_id = attempt.attempt_id
+            exit_code = _attempt_exit_code(attempt)
+            if reason is None and isinstance(attempt.result, Mapping):
+                reason = attempt.result.get("reason")
+                if reason is not None and not isinstance(reason, str):
+                    raise _ObservationProblem("malformed_attempt", f"Attempt {attempt.attempt_id!r} reason is invalid.")
     return _result(
         cfg,
         task_id,
@@ -408,16 +412,63 @@ def _initial_selection(task: TaskRecord, task_id: str) -> _Selection:
     raise _ObservationProblem("identity_mismatch", f"Task {task_id!r} has no selectable lifecycle Attempt.")
 
 
+def _is_cancelled_unclaimed_retry_successor(cfg: RootConfig, task: TaskRecord) -> bool:
+    """Return True for a cancelled unclaimed retry successor; raise on contradictory supersession evidence."""
+    if task.state.get("projection") != "cancelled":
+        return False
+    if task.claim_control.get("active_claim") is not None:
+        raise _ObservationProblem("identity_mismatch", f"Cancelled Task {task.task_id!r} retains an active claim.")
+    ac = task.attempt_control
+    current_id, current_number, next_number = (
+        ac.get("current_attempt_id"),
+        ac.get("current_attempt_number"),
+        ac.get("next_attempt_number"),
+    )
+    receipt = ac.get("last_supersession")
+    if current_id is not None or type(current_number) is not int or receipt is None:
+        return False
+    if (
+        not isinstance(receipt, dict)
+        or type(receipt.get("attempt_number")) is not int
+        or not 1 <= receipt["attempt_number"] <= current_number
+    ):
+        raise _ObservationProblem("identity_mismatch", f"Task {task.task_id!r} supersession receipt is malformed.")
+    if receipt["attempt_number"] != current_number:
+        return False
+    try:
+        target_state = supersession_target_state(receipt)
+    except ValueError as exc:
+        raise _ObservationProblem(
+            "identity_mismatch", f"Task {task.task_id!r} supersession receipt is invalid."
+        ) from exc
+    if target_state != "queued":
+        return False
+    prev = _load_attempt(cfg, task.task_id, current_number)
+    if (
+        next_number != current_number + 1
+        or prev is None
+        or receipt.get("attempt_id") != prev.attempt_id
+        or not has_superseded_ownership(cfg.shared_root, task, prev)
+    ):
+        raise _ObservationProblem(
+            "identity_mismatch", f"Task {task.task_id!r} has contradictory supersession evidence."
+        )
+    return True
+
+
 def _initial_observation(
     cfg: RootConfig,
     task_id: str,
 ) -> tuple[_Selection, dict[str, object] | None]:
     task = _load_task_checked(cfg, task_id)
     selection = _initial_selection(task, task_id)
-    phase, current_id, current_number, _ = _validate_task_snapshot(task, task_id)
+    phase, current_id, current_number, next_number = _validate_task_snapshot(task, task_id)
+    unclaimed_cancelled_retry = _is_cancelled_unclaimed_retry_successor(cfg, task)
+    if unclaimed_cancelled_retry:
+        selection = _Selection(task_id, next_number, None)
     attempt: AttemptRecord | None = None
-    should_read_attempt = current_id is not None or (
-        phase in (_TERMINAL_PHASES | {"blocked"}) and current_number is not None
+    should_read_attempt = (not unclaimed_cancelled_retry) and (
+        current_id is not None or (phase in (_TERMINAL_PHASES | {"blocked"}) and current_number is not None)
     )
     if should_read_attempt and selection.attempt_number is not None:
         attempt = _load_attempt(cfg, task_id, selection.attempt_number)
@@ -432,6 +483,9 @@ def _initial_observation(
                 f"Task {task_id!r} does not match its current Attempt.",
             )
     if attempt is not None:
+        if phase == "cancelled" and is_attempt_superseded_by_cancel(cfg.shared_root, task, attempt):
+            selection.attempt_id = attempt.attempt_id
+            return selection, _task_result(cfg, task_id, selection, task, attempt=attempt)
         terminal = _attempt_result(cfg, task_id, selection, attempt, fallback_reason=task.state.get("reason"))
         if terminal is not None:
             if phase in _TERMINAL_PHASES and phase != attempt.phase:
@@ -460,11 +514,14 @@ def _initial_observation(
                 reason="cancelled_by_user",
             ),
         )
-    if attempt is not None:
-        blocked = _waiting_or_blocked(cfg, task_id, selection, task)
-        return selection, blocked
-    blocked = _waiting_or_blocked(cfg, task_id, selection, task)
-    return selection, blocked
+    return selection, _waiting_or_blocked(cfg, task_id, selection, task)
+
+
+def _require_attempt(cfg: RootConfig, task_id: str, attempt_number: int) -> AttemptRecord:
+    attempt = _load_attempt(cfg, task_id, attempt_number)
+    if attempt is None:
+        raise _ObservationProblem("attempt_missing", f"Attempt {task_id!r} number {attempt_number} was not found.")
+    return attempt
 
 
 def _observe_selected(
@@ -479,20 +536,21 @@ def _observe_selected(
             return _task_result(cfg, selection.task_id, selection, task)
         raise _ObservationProblem("identity_mismatch", "Task lifecycle changed after a terminal selection.")
 
+    unclaimed_cancelled_retry = _is_cancelled_unclaimed_retry_successor(cfg, task)
     names_selected = current_number == expected_number and (
         (selection.attempt_id is not None and current_id == selection.attempt_id)
         or (selection.attempt_id is None and current_id is not None)
     )
-    if selection.attempt_id is not None and current_id is None and phase in (_TERMINAL_PHASES | {"blocked"}):
+    if (
+        selection.attempt_id is not None
+        and current_id is None
+        and phase in (_TERMINAL_PHASES | {"blocked"})
+        and not unclaimed_cancelled_retry
+    ):
         names_selected = current_number == expected_number
 
     if selection.attempt_id is None and current_id is None and phase == "blocked" and current_number == expected_number:
-        attempt = _load_attempt(cfg, selection.task_id, expected_number)
-        if attempt is None:
-            raise _ObservationProblem(
-                "attempt_missing",
-                f"Attempt {selection.task_id!r} number {expected_number} was not found.",
-            )
+        attempt = _require_attempt(cfg, selection.task_id, expected_number)
         selection.attempt_id = attempt.attempt_id
         terminal = _attempt_result(cfg, selection.task_id, selection, attempt, fallback_reason=task.state.get("reason"))
         if terminal is not None:
@@ -500,12 +558,7 @@ def _observe_selected(
         return _waiting_or_blocked(cfg, selection.task_id, selection, task)
 
     if selection.attempt_id is None and current_id is not None and current_number == expected_number:
-        attempt = _load_attempt(cfg, selection.task_id, expected_number)
-        if attempt is None:
-            raise _ObservationProblem(
-                "attempt_missing",
-                f"Attempt {selection.task_id!r} number {expected_number} was not found.",
-            )
+        attempt = _require_attempt(cfg, selection.task_id, expected_number)
         if attempt.attempt_id != current_id:
             raise _ObservationProblem(
                 "identity_mismatch",
@@ -520,21 +573,18 @@ def _observe_selected(
                 "identity_mismatch",
                 f"Task {selection.task_id!r} terminal truth names a non-terminal Attempt.",
             )
-        blocked = _waiting_or_blocked(cfg, selection.task_id, selection, task)
-        return blocked
+        return _waiting_or_blocked(cfg, selection.task_id, selection, task)
 
     if names_selected:
-        attempt = _load_attempt(cfg, selection.task_id, expected_number)
-        if attempt is None:
-            raise _ObservationProblem(
-                "attempt_missing",
-                f"Attempt {selection.task_id!r} number {expected_number} was not found.",
-            )
+        attempt = _require_attempt(cfg, selection.task_id, expected_number)
         if selection.attempt_id is not None and attempt.attempt_id != selection.attempt_id:
             raise _ObservationProblem(
                 "identity_mismatch",
                 f"Attempt {selection.task_id!r} changed its pinned identity.",
             )
+        if phase == "cancelled" and is_attempt_superseded_by_cancel(cfg.shared_root, task, attempt):
+            selection.attempt_id = attempt.attempt_id
+            return _task_result(cfg, selection.task_id, selection, task, attempt=attempt)
         terminal = _attempt_result(cfg, selection.task_id, selection, attempt, fallback_reason=task.state.get("reason"))
         if terminal is not None:
             if phase in _TERMINAL_PHASES and phase != attempt.phase:
@@ -554,6 +604,9 @@ def _observe_selected(
     # once so a retained terminal result wins over supersession.
     retained = _load_attempt(cfg, selection.task_id, expected_number)
     if retained is not None:
+        if phase == "cancelled" and is_attempt_superseded_by_cancel(cfg.shared_root, task, retained):
+            selection.attempt_id = retained.attempt_id
+            return _task_result(cfg, selection.task_id, selection, task, attempt=retained)
         terminal = _attempt_result(cfg, selection.task_id, selection, retained)
         if terminal is not None:
             selection.attempt_id = retained.attempt_id
@@ -562,7 +615,11 @@ def _observe_selected(
         phase == "cancelled"
         and current_id is None
         and selection.attempt_id is None
-        and current_number in {None, expected_number}
+        and (
+            (next_number == expected_number)
+            if unclaimed_cancelled_retry
+            else (current_number in {None, expected_number})
+        )
     ):
         return _task_result(cfg, selection.task_id, selection, task)
     if phase in {"queued", "blocked"} and current_id is None and next_number == expected_number:

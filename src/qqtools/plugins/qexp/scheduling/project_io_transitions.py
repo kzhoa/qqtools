@@ -736,6 +736,12 @@ def claim_project_io_candidate(
                     lease_seconds=policy.ttl_seconds,
                     attempt_id=candidate["attempt_id"],
                 )
+                attempt.authorization.update(
+                    {
+                        "owner_registration_generation": registration["generation"],
+                        "owner_runtime_instance_id": registration["runtime_instance_id"],
+                    }
+                )
                 claim = {
                     "claim_id": attempt.attempt_id,
                     "attempt_id": attempt.attempt_id,
@@ -752,6 +758,8 @@ def claim_project_io_candidate(
                     "lease_expires_at": attempt.lease["expires_at"],
                     "launch_state": "claimed",
                     "launch_authorized_at": None,
+                    "owner_registration_generation": registration["generation"],
+                    "owner_runtime_instance_id": registration["runtime_instance_id"],
                     "group_dispatch_epoch": None,
                     "group_worker_set_epoch": None,
                 }

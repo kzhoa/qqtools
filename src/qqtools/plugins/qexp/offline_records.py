@@ -13,9 +13,14 @@ from .runtime.paths import shared_paths
 from .runtime.progress import _validate_projection
 from .runtime.progress_v2 import _validate_projection_v2
 from .runtime.progress_v3 import _validate_projection_v3
-from .runtime.records import AttemptRecord
+from .runtime.records import AttemptRecord, TaskRecord
 from .runtime.store import atomic_replace, read_json
-from .runtime.supersession import has_supersession_annotation, inspect_supersession_event, validate_supersession_receipt
+from .runtime.supersession import (
+    has_superseded_ownership,
+    has_supersession_annotation,
+    inspect_supersession_event,
+    validate_supersession_receipt,
+)
 
 _MAX_ADVISORY_BYTES = 16 * 1024
 _PROGRESS_VALIDATORS = {
@@ -249,18 +254,24 @@ def _require_superseded_start(root, path, document, original_id):
     task_id = path.parent.name
     task_file = shared_paths(root)["tasks"] / f"{task_id}.json"
     try:
-        task = read_json(task_file)["task"]
+        task_doc = read_json(task_file)
+        task = task_doc["task"]
         attempt = AttemptRecord.from_dict(document)
         control = task["attempt_control"]
         number = control["current_attempt_number"]
         epoch = task["claim_control"]["fencing_epoch"]
+        is_cancel_superseded = (
+            attempt.attempt_number == number
+            and control.get("current_attempt_id") is None
+            and task["state"]["projection"] == "cancelled"
+        )
         if (
             task["task_id"] != task_id
             or path.name != f"{attempt.attempt_number}.json"
             or attempt.authority_mode != "holder_bound"
             or type(number) is not int
             or type(attempt.attempt_number) is not int
-            or not 0 < attempt.attempt_number < number
+            or not (0 < attempt.attempt_number < number or is_cancel_superseded)
             or type(epoch) is not int
             or type(attempt.current_fencing_token) is not int
             or epoch <= attempt.current_fencing_token
@@ -282,12 +293,13 @@ def _require_superseded_start(root, path, document, original_id):
         if receipt is None or not has_supersession_annotation(attempt, task_id, receipt):
             raise ValueError("missing supersession receipt or ownership annotation")
         inspect_supersession_event(root, receipt)
-        _require_supersession_successor(path.parent, task, attempt, original_id)
+        if not is_cancel_superseded:
+            _require_supersession_successor(root, path.parent, task_doc, task, attempt, original_id)
     except (KeyError, TypeError, ValueError, FileNotFoundError, AttributeError) as exc:
         raise ValueError(f"Unresolved Attempt at {path}: {exc}") from exc
 
 
-def _require_supersession_successor(directory, task, historical, original_id):
+def _require_supersession_successor(root, directory, task_doc, task, historical, original_id):
     control = task["attempt_control"]
     number = control["current_attempt_number"]
     path = directory / f"{number}.json"
@@ -302,14 +314,19 @@ def _require_supersession_successor(directory, task, historical, original_id):
     terminal = {"succeeded", "failed", "cancelled"}
     # A committed terminal transition clears the ID and retains its number.
     expected_id = f"{original_id}-attempt-{number}" if pointer is None else pointer
+    successor_is_cancel_superseded = (
+        projection == "cancelled"
+        and pointer is None
+        and has_superseded_ownership(root, TaskRecord.from_dict(task_doc), successor)
+    )
     if (
         successor.task_id != directory.name
         or type(successor.attempt_number) is not int
         or successor.attempt_number != number
         or successor.attempt_id != expected_id
         or successor.attempt_id == historical.attempt_id
-        or (pointer is None and successor.phase not in terminal)
-        or (projection in terminal and successor.phase != projection)
+        or (pointer is None and successor.phase not in terminal and not successor_is_cancel_superseded)
+        or (projection in terminal and successor.phase != projection and not successor_is_cancel_superseded)
     ):
         raise ValueError(f"conflicting successor at {path}")
 

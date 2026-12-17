@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import math
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,14 +18,17 @@ from .runtime import group_working_set
 from .runtime.dependencies import DependencyObservation, dependency_gate
 from .runtime.group_namespace import GroupNotPublished, iter_published_groups, read_group
 from .runtime.locks import schema_reader_lock, shared
+from .runtime.machine_observation import observe_machine_liveness, read_skew_allowance_seconds
 from .runtime.observation.api import read_dashboard_summary as read_dashboard_summary
 from .runtime.observation.projection import is_committed, observation_lock_path
+from .runtime.ownership_observation import observe_claim_ownership
 from .runtime.paths import attempt_path, shared_log_path, shared_paths, submission_path
 from .runtime.placement import TaskPlacement
 from .runtime.progress_types import ProgressObservation
 from .runtime.records import AttemptRecord, TaskRecord, normalize_group_record, validate_group_name
 from .runtime.resources.reservations import reservation_snapshot
 from .runtime.store import bounded_json_files, iter_json, read_json
+from .runtime.supersession import has_superseded_ownership
 from .runtime.tasks import load_task
 from .task_list_observation import enrich_task_rows
 from .task_scheduling_readiness import TaskSchedulingObserver
@@ -205,7 +207,9 @@ def _read_current_attempt(cfg: RootConfig, task: TaskRecord) -> tuple[AttemptRec
                 f"running Task {task.task_id!r} has inconsistent active claim or Attempt identity."
             )
     elif projection in _TERMINAL_PHASES:
-        if attempt.phase != projection:
+        if attempt.phase != projection and not (
+            projection == "cancelled" and has_superseded_ownership(cfg.shared_root, task, attempt)
+        ):
             raise CurrentObservationError(f"terminal Task {task.task_id!r} does not match its preserved Attempt.")
     elif projection == "blocked":
         if current_id is None and attempt.phase != "orphaned":
@@ -567,6 +571,11 @@ def inspect_task(
                             sub_info["env_keys"] = sorted(str(key) for key in explicit_env)
                         break
             result["submission"] = sub_info
+    if task.state.get("projection") == "running":
+        cancel_req = bool(task.control.get("cancellation_requested_at") or task.control.get("terminate_running"))
+        obs = observe_claim_ownership(cfg, task.claim_control.get("active_claim"), cancellation_requested=cancel_req)
+        if obs is not None and obs.is_unsupervised:
+            result["ownership_observation"] = obs.to_dict()
     return result
 
 
@@ -804,31 +813,20 @@ def _machine_view(cfg: RootConfig, machine_path_value: Any) -> dict[str, Any]:
                 agent_unavailable = True
     wrapper = state.get("agent")
     agent = wrapper.get("agent") if isinstance(wrapper, dict) else None
-    heartbeat = agent.get("heartbeat_at") if isinstance(agent, dict) else None
-    interval = agent.get("heartbeat_interval_seconds") if isinstance(agent, dict) else None
-    observed_state = agent.get("observed_state") if isinstance(agent, dict) else None
-    if agent_unavailable or (agent_path.exists() and not isinstance(agent, dict)):
-        state["freshness"] = "unavailable"
-    elif not agent_path.exists():
-        state["freshness"] = "missing"
-    elif observed_state == "stopped":
-        state["freshness"] = "stopped"
-    elif (
-        isinstance(heartbeat, str)
-        and isinstance(interval, (int, float))
-        and not isinstance(interval, bool)
-        and math.isfinite(interval)
-        and interval > 0
-    ):
-        try:
-            elapsed = (
-                datetime.now(timezone.utc) - datetime.fromisoformat(heartbeat.replace("Z", "+00:00"))
-            ).total_seconds()
-            state["freshness"] = "stale" if elapsed > interval * 3 else "fresh"
-        except (TypeError, ValueError):
-            state["freshness"] = "unavailable"
-    else:
-        state["freshness"] = "unavailable"
+    agent_err = "missing" if not agent_path.exists() else ("unreadable" if agent_unavailable else None)
+    obs = observe_machine_liveness(
+        cfg,
+        machine_name,
+        now_utc=datetime.now(timezone.utc),
+        skew_allowance=read_skew_allowance_seconds(cfg.shared_root),
+        max_interval_seconds=None,
+        check_machine_name=False,
+        require_active_state=False,
+        require_agent_generation=False,
+        allow_missing_registration=True,
+        agent_override=(agent, agent_err, None),
+    )
+    state["freshness"] = obs.freshness_status
     record["state"] = state
     return record
 

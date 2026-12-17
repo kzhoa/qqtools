@@ -14,7 +14,9 @@ from ..cli.target_resolver import PHASE_HANDLES, resolve_target
 from ..config_types import RootConfig
 from ..layout import project_id
 from ..runtime.historical_retry import HistoricalRetryError
+from ..runtime.machine_observation import MachineLivenessObservation
 from ..runtime.observation.api import ObservationError
+from ..runtime.ownership_observation import observe_claim_ownership
 from ..runtime.records import TaskRecord
 from ..runtime.tasks import load_task
 from ..scheduling.offline_authority import ConditionalMutationSkipped, cancel_task
@@ -220,10 +222,11 @@ def execute_guarded_cancel(
 ) -> tuple[dict[str, Any], int]:
     """Revalidate each frozen Task under its authority lock and record cancel outcomes."""
     selected_project_id = project_id(cfg.shared_root)
-    accepted: list[dict[str, str]] = []
+    accepted: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     failed: list[dict[str, str]] = []
     has_observation_failure = False
+    ownership_cache: dict[str, MachineLivenessObservation] = {}
 
     for target in frozen_targets:
         if target.project_id != selected_project_id:
@@ -277,7 +280,20 @@ def execute_guarded_cancel(
             continue
 
         reason = "cancelled" if updated.state.get("projection") == "cancelled" else "cancellation_requested"
-        accepted.append({"task_id": target.task_id, "reason": reason})
+        entry: dict[str, Any] = {"task_id": target.task_id, "reason": reason}
+        if reason == "cancellation_requested":
+            try:
+                obs = observe_claim_ownership(
+                    cfg,
+                    updated.claim_control.get("active_claim"),
+                    cancellation_requested=True,
+                    machine_cache=ownership_cache,
+                )
+            except Exception:
+                obs = None
+            if obs is not None and obs.is_unsupervised:
+                entry["ownership_observation"] = obs.to_dict()
+        accepted.append(entry)
 
     payload = {
         "schema_version": 1,

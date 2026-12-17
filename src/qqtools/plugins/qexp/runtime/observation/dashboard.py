@@ -11,6 +11,7 @@ from typing import Any, NamedTuple
 
 from ...config_types import RootConfig
 from ...models import PHASE_BLOCKED, PHASE_FAILED, PHASE_QUEUED, PHASE_RUNNING, TERMINAL_PHASES
+from ..machine_observation import parse_utc_timestamp as _parse_utc_timestamp
 from ..records import TaskRecord
 from ..tasks import load_task
 from . import event_log, projection
@@ -19,18 +20,16 @@ from .local_cache import LocalObservationCache
 _ACTIVE_PHASES = (PHASE_RUNNING, PHASE_QUEUED, PHASE_BLOCKED)
 _INDEX_READ_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, RecursionError, sqlite3.Error)
 _TASK_READ_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError)
-
-
-def _parse_utc_timestamp(value: object) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        return None
-    return parsed.astimezone(timezone.utc)
+_CLAIM_PROVENANCE_KEYS = (
+    "machine_name",
+    "attempt_id",
+    "authority_mode",
+    "launch_state",
+    "owner_registration_generation",
+    "claimed_at",
+    "launch_authorized_at",
+    "running_at",
+)
 
 
 def _normalize_recent_failed_since(value: str | datetime | None) -> tuple[datetime, str] | None:
@@ -300,6 +299,12 @@ def _hydrate(cfg: RootConfig, candidates: dict[str, _Candidate]) -> dict[str, di
             requested_cpus=task.spec.requested_cpus,
             depends_on_task_ids=list(task.depends_on_task_ids),
         )
+        claim = task.claim_control.get("active_claim")
+        if task.state.get("projection") == PHASE_RUNNING and isinstance(claim, dict):
+            cancel_req = bool(task.control.get("cancellation_requested_at") or task.control.get("terminate_running"))
+            view["active_claim_provenance"] = {k: claim.get(k) for k in _CLAIM_PROVENANCE_KEYS} | {
+                "cancellation_requested": cancel_req
+            }
         tasks.append(task)
         views.append(view)
 

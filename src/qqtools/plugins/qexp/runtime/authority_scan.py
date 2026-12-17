@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+
+from .paths import attempt_path, shared_paths
+from .records import AttemptRecord, TaskRecord
+from .store import read_json
+from .supersession import is_attempt_detached_from_task
 
 
 def is_path_present(path: Path) -> bool:
@@ -169,3 +174,108 @@ class EvidenceScan:
         except OSError:
             self.close()
             raise
+
+
+def directory_stamp(path: Path) -> tuple[int, int, int]:
+    """Capture a directory's device, inode, and ctime_ns for atomic-record stability checks."""
+    metadata = path.lstat()
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise ValueError(f"Invalid ownership evidence directory: {path}")
+    return metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns
+
+
+def validate_task_attempt_ownership(task: TaskRecord, attempts: dict[int, AttemptRecord]) -> None:
+    """Validate that a Task's attempt sequence and active claim match its Attempt records."""
+    number = task.attempt_control["current_attempt_number"]
+    if number is not None and type(number) is not int:
+        raise ValueError(f"Invalid Attempt number for Task {task.task_id}")
+    current = attempts.get(number)
+    attempt_id = task.attempt_control["current_attempt_id"]
+    claim = task.claim_control["active_claim"]
+    phase = task.state["projection"]
+    next_number = task.attempt_control["next_attempt_number"]
+    if (
+        type(next_number) is not int
+        or next_number < 1
+        or (number is None and (next_number != 1 or attempts))
+        or len(attempts) != next_number - 1
+        or max(attempts, default=0) >= next_number
+        or (number is not None and next_number != number + 1)
+    ):
+        raise ValueError(f"Inconsistent Attempt sequence for Task {task.task_id}")
+    if number is not None and (number < 1 or current is None):
+        raise ValueError(f"Missing or inconsistent Attempt for Task {task.task_id}")
+    if attempt_id is not None and (current is None or current.attempt_id != attempt_id):
+        raise ValueError(f"Missing or inconsistent Attempt for Task {task.task_id}")
+    if claim is not None:
+        if (
+            current is None
+            or attempt_id != current.attempt_id
+            or phase != "running"
+            or current.phase not in {"claimed", "starting", "running", "orphaned"}
+            or (
+                current.machine_name,
+                current.attempt_id,
+                current.attempt_number,
+                current.current_fencing_token,
+                current.reservation_id,
+            )
+            != (
+                claim["machine_name"],
+                claim["attempt_id"],
+                claim["attempt_number"],
+                claim["fencing_token"],
+                claim["reservation_id"],
+            )
+        ):
+            raise ValueError(f"Inconsistent claim for Task {task.task_id}")
+    elif phase == "running":
+        raise ValueError(f"Running Task {task.task_id} has no active claim")
+
+
+def scan_shared_machine_ownership(
+    shared_root: Path,
+    machine_name: str,
+    *,
+    verify_stamps: bool = False,
+) -> tuple[dict[Path, tuple[int, int, int]], list[str]]:
+    """Scan shared Tasks and Attempts for unresolved ownership by ``machine_name``."""
+    paths = shared_paths(shared_root)
+    stamps: dict[Path, tuple[int, int, int]] = {}
+
+    def entries(directory: Path) -> Iterable[Path]:
+        stamps[directory] = directory_stamp(directory)
+        return directory.iterdir()
+
+    directories = {directory.name: directory for directory in entries(paths["attempts"])}
+    blockers: list[str] = []
+    for path in entries(paths["tasks"]):
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"Invalid Task evidence: {path}")
+        task = TaskRecord.from_dict(read_json(path))
+        if path.name != f"{task.task_id}.json":
+            raise ValueError(f"Task identity differs from {path}")
+        attempts: dict[int, AttemptRecord] = {}
+        directory = directories.pop(task.task_id, None)
+        for file in entries(directory) if directory is not None else ():
+            if not stat.S_ISREG(file.lstat().st_mode):
+                raise ValueError(f"Invalid Attempt evidence: {file}")
+            attempt = AttemptRecord.from_dict(read_json(file))
+            if (
+                type(attempt.attempt_number) is not int
+                or attempt.attempt_number < 1
+                or file != attempt_path(shared_root, attempt.task_id, attempt.attempt_number)
+            ):
+                raise ValueError(f"Attempt identity differs from {file}")
+            attempts[attempt.attempt_number] = attempt
+            if attempt.machine_name != machine_name or attempt.phase in {"succeeded", "failed", "cancelled"}:
+                continue
+            if not is_attempt_detached_from_task(shared_root, task, attempt):
+                blockers.append(attempt.attempt_id)
+        validate_task_attempt_ownership(task, attempts)
+    for directory in directories.values():
+        if any(entries(directory)):
+            raise ValueError(f"Attempt without a corresponding Task: {directory}")
+    if verify_stamps and any(directory_stamp(directory) != stamp for directory, stamp in stamps.items()):
+        raise ValueError("Task or Attempt evidence changed during ownership inspection; retry cleanup.")
+    return stamps, sorted(set(blockers))

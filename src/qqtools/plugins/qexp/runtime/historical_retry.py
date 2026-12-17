@@ -7,7 +7,10 @@ lack immutable cancellation history, so no receipt or exit code grants retry.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from .records import AttemptRecord, TaskRecord
+from .supersession import has_superseded_ownership
 
 
 class HistoricalRetryError(ValueError):
@@ -20,11 +23,28 @@ class HistoricalRetryError(ValueError):
         self.attempt_id = attempt_id
 
 
-def reject_cancelled_retry(task: TaskRecord, attempt: AttemptRecord | None) -> None:
+def reject_cancelled_retry(
+    task: TaskRecord,
+    attempt: AttemptRecord | None,
+    *,
+    shared_root: Path | None = None,
+) -> None:
     """Reject using authoritative records; missing cause is never permission."""
     attempt_id = task.attempt_control.get("current_attempt_id")
     if attempt is not None:
         attempt_id = attempt.attempt_id
+    if (
+        shared_root is not None
+        and not task.claim_control.get("active_claim")
+        and attempt is not None
+        and has_superseded_ownership(shared_root, task, attempt)
+    ):
+        raise HistoricalRetryError(
+            "retry_not_eligible",
+            task.task_id,
+            attempt_id,
+            "cancelled Task superseded its active Attempt; use 'qexp clone' to submit a replacement",
+        )
     if (
         task.claim_control.get("active_claim")
         or attempt is None

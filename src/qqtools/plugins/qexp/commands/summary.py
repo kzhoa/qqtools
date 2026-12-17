@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-import math
 import os
 import re
 import shlex
@@ -30,8 +29,17 @@ from ..runtime.attempt_logs import extract_traceback_or_tail
 from ..runtime.gather import read_gather_slot, validate_gather_target_capability
 from ..runtime.gather_policy import GatherPolicyDecision, evaluate_gather_competitor_admission, evaluate_gather_policy
 from ..runtime.group_namespace import group_directory, group_visibility
-from ..runtime.lease import decode_lease_policy
+from ..runtime.machine_observation import DEFAULT_HEARTBEAT_INTERVAL_SECONDS as _DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+from ..runtime.machine_observation import (
+    MachineLivenessObservation,
+    observe_machine_liveness,
+    parse_utc_timestamp,
+    read_skew_allowance_seconds,
+    read_snapshot_section,
+)
+from ..runtime.machine_observation import parse_gpu_id_list as _valid_gpu_id_list
 from ..runtime.observation.api import ObservationError
+from ..runtime.ownership_observation import observe_claim_ownership
 from ..runtime.paths import machine_registration_path, shared_paths
 from ..runtime.placement import base_placement, effective_dispatch_eligibility
 from ..runtime.queue_contracts import MachineView
@@ -50,8 +58,6 @@ _PS_RECENT_FAILED_WINDOW_SECONDS = 24 * 60 * 60
 _MAX_GROUP_READS = 5
 _MAX_GROUP_BYTES = 256 * 1024
 _MAX_SNAPSHOT_BYTES = 262144
-_DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 5.0
-_MAX_HEARTBEAT_INTERVAL_SECONDS = 300.0
 _DEFAULT_FUTURE_SKEW_SECONDS = 30.0
 _PROJECT_CURSOR_FIELDS = frozenset({"v", "offset"})
 _CANONICAL_BASE64_PATTERN = re.compile(r"^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2}(?:==)?|[A-Za-z0-9_-]{3}=?){0,1}$")
@@ -366,6 +372,7 @@ def _summarize_project_tasks(
     items = active + dashboard["recent_failed_samples"] if active else dashboard["recent_terminal_samples"]
     counts = dashboard["phase_counts"]
     paused_groups = _paused_sample_groups(cfg, items)
+    ownership_cache: dict[str, MachineLivenessObservation] = {}
     rows: list[dict[str, Any]] = []
     for raw in items:
         if not isinstance(raw, dict):
@@ -373,6 +380,20 @@ def _summarize_project_tasks(
         phase = str(raw.get("phase") or "unknown")
         raw_group = raw.get("group")
         group_paused = phase == "queued" and isinstance(raw_group, str) and raw_group in paused_groups
+        ownership_dict: dict[str, Any] | None = None
+        if phase == "running" and isinstance(raw.get("active_claim_provenance"), Mapping):
+            prov = {
+                **raw["active_claim_provenance"],
+                **({"started_at": raw["started_at"]} if raw.get("started_at") else {}),
+            }
+            obs = observe_claim_ownership(
+                cfg,
+                prov,
+                cancellation_requested=bool(prov.get("cancellation_requested")),
+                machine_cache=ownership_cache,
+            )
+            if obs is not None and obs.is_unsupervised:
+                ownership_dict = obs.to_dict()
         rows.append(
             {
                 "task_id": str(raw.get("task_id") or ""),
@@ -394,6 +415,7 @@ def _summarize_project_tasks(
                 "depends_on_task_ids": raw.get("depends_on_task_ids"),
                 "exit_code": raw.get("exit_code"),
                 **({"group_dispatch_paused": True} if group_paused else {}),
+                **({"ownership_observation": ownership_dict} if ownership_dict is not None else {}),
             }
         )
 
@@ -572,30 +594,6 @@ def build_ps_summary(
     }
 
 
-def _parse_utc_timestamp(value: object) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        parsed = parse_utc(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        return None
-    return parsed.astimezone(timezone.utc)
-
-
-def _read_skew_allowance_seconds(cfg: RootConfig) -> float:
-    skew_allowance = _DEFAULT_FUTURE_SKEW_SECONDS
-    lease_policy_file = shared_paths(cfg.shared_root)["lease_policy"]
-    if lease_policy_file.is_file():
-        try:
-            policy = decode_lease_policy(read_json_limited(lease_policy_file, max_bytes=_MAX_GROUP_BYTES))
-            skew_allowance = max(skew_allowance, float(policy.max_clock_skew_seconds))
-        except (OSError, TypeError, ValueError):
-            pass
-    return skew_allowance
-
-
 def _read_group_doc_readonly(
     cfg: RootConfig,
     group_name: str | None,
@@ -638,14 +636,6 @@ def _group_worker_gpu_limit(group_doc: Mapping[str, Any] | None, machine_name: s
     return None
 
 
-def _valid_gpu_id_list(raw: object) -> list[int] | None:
-    if not isinstance(raw, list):
-        return None
-    if any(type(item) is not int or item < 0 for item in raw):
-        return None
-    return sorted(set(raw))
-
-
 def _inspect_machine_snapshot_readonly(
     cfg: RootConfig,
     machine_name: str,
@@ -655,73 +645,32 @@ def _inspect_machine_snapshot_readonly(
 ) -> dict[str, Any]:
     """Read and validate one Machine's agent/gpu/summary/registration snapshots without side effects."""
     state_dir = shared_paths(cfg.shared_root)["machines"] / machine_name / "state"
-    agent: Mapping[str, Any] | None = None
-    gpu: Mapping[str, Any] | None = None
-    summary: Mapping[str, Any] | None = None
-    reg: Mapping[str, Any] | None = None
+    gpu, _, _ = read_snapshot_section(state_dir / "gpu.json", "gpu", max_bytes=_MAX_SNAPSHOT_BYTES)
+    summary, _, _ = read_snapshot_section(state_dir / "summary.json", "summary", max_bytes=_MAX_SNAPSHOT_BYTES)
 
-    try:
-        doc = read_json_limited(state_dir / "agent.json", max_bytes=_MAX_SNAPSHOT_BYTES)
-        if isinstance(doc, Mapping) and isinstance(doc.get("agent"), Mapping):
-            agent = doc["agent"]
-    except (OSError, ValueError, TypeError):
-        agent = None
-
-    try:
-        doc = read_json_limited(state_dir / "gpu.json", max_bytes=_MAX_SNAPSHOT_BYTES)
-        if isinstance(doc, Mapping) and isinstance(doc.get("gpu"), Mapping):
-            gpu = doc["gpu"]
-    except (OSError, ValueError, TypeError):
-        gpu = None
-
-    try:
-        doc = read_json_limited(state_dir / "summary.json", max_bytes=_MAX_SNAPSHOT_BYTES)
-        if isinstance(doc, Mapping) and isinstance(doc.get("summary"), Mapping):
-            summary = doc["summary"]
-    except (OSError, ValueError, TypeError):
-        summary = None
-
-    try:
-        reg_doc = read_json_limited(
-            machine_registration_path(cfg.shared_root, machine_name),
-            max_bytes=_MAX_SNAPSHOT_BYTES,
-        )
-        if isinstance(reg_doc, Mapping) and isinstance(reg_doc.get("registration"), Mapping):
-            reg = reg_doc["registration"]
-    except (OSError, ValueError, TypeError):
-        reg = None
-
-    fresh = False
-    stale_reason: str | None = None
-    if agent is None:
+    obs = observe_machine_liveness(
+        cfg,
+        machine_name,
+        now_utc=now_dt,
+        skew_allowance=skew_allowance,
+        max_bytes=_MAX_SNAPSHOT_BYTES,
+        default_interval=_DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        require_agent_generation=False,
+        allow_missing_registration=True,
+    )
+    agent = obs.agent
+    reg = obs.registration
+    fresh = obs.fresh
+    if obs.registration_status not in {"eligible", "missing"}:
+        stale_reason: str | None = obs.reason
+    elif agent is None:
         stale_reason = "agent_unavailable"
-    elif agent.get("machine_name") != machine_name:
-        stale_reason = "agent_machine_mismatch"
-    elif agent.get("observed_state") not in {"active", "idle"}:
+    elif obs.reason == "agent_not_active":
         stale_reason = f"agent_{agent.get('observed_state') or 'inactive'}"
+    elif obs.reason in {"invalid_heartbeat_interval", "missing_heartbeat", "invalid_heartbeat"}:
+        stale_reason = "invalid_heartbeat"
     else:
-        raw_interval = agent.get("heartbeat_interval_seconds")
-        if raw_interval is None:
-            interval = _DEFAULT_HEARTBEAT_INTERVAL_SECONDS
-        elif (
-            type(raw_interval) in {int, float}
-            and math.isfinite(float(raw_interval))
-            and 0.0 < float(raw_interval) <= _MAX_HEARTBEAT_INTERVAL_SECONDS
-        ):
-            interval = float(raw_interval)
-        else:
-            interval = -1.0
-        hb_dt = _parse_utc_timestamp(agent.get("heartbeat_at"))
-        if interval <= 0.0 or hb_dt is None:
-            stale_reason = "invalid_heartbeat"
-        else:
-            elapsed = (now_dt - hb_dt).total_seconds()
-            if elapsed < -skew_allowance:
-                stale_reason = "heartbeat_future_skew"
-            elif elapsed > 3.0 * interval:
-                stale_reason = "heartbeat_stale"
-            else:
-                fresh = True
+        stale_reason = obs.reason
 
     capacity_known = False
     visible_gpu_ids: list[int] = []
@@ -735,19 +684,12 @@ def _inspect_machine_snapshot_readonly(
 
     if fresh and gpu is not None:
         gpu_machine = gpu.get("machine_name")
-        gpu_obs_dt = _parse_utc_timestamp(gpu.get("observed_at"))
+        gpu_obs_dt = parse_utc_timestamp(gpu.get("observed_at"))
         agent_gen = agent.get("registration_generation") if agent is not None else None
         gpu_gen = gpu.get("registration_generation")
         reg_gen = reg.get("generation") if reg is not None else None
 
-        gen_ok = True
-        if isinstance(agent_gen, str) and isinstance(gpu_gen, str) and agent_gen != gpu_gen:
-            gen_ok = False
-        if isinstance(reg_gen, str):
-            if isinstance(agent_gen, str) and agent_gen != reg_gen:
-                gen_ok = False
-            if isinstance(gpu_gen, str) and gpu_gen != reg_gen:
-                gen_ok = False
+        gen_ok = len({g for g in (agent_gen, gpu_gen, reg_gen) if isinstance(g, str)}) <= 1
 
         visible_status = gpu.get("visible_status")
         discovery_status = gpu.get("discovery_status")
@@ -776,11 +718,10 @@ def _inspect_machine_snapshot_readonly(
                 gpu_gen if isinstance(gpu_gen, str) else (agent_gen if isinstance(agent_gen, str) else None)
             )
 
+            policy_raw = gpu.get("gpu_policy")
             raw_ext = gpu.get("external_vram")
-            if not isinstance(raw_ext, Mapping):
-                policy_raw = gpu.get("gpu_policy")
-                if isinstance(policy_raw, Mapping) and isinstance(policy_raw.get("external_vram"), Mapping):
-                    raw_ext = policy_raw["external_vram"]
+            if not isinstance(raw_ext, Mapping) and isinstance(policy_raw, Mapping):
+                raw_ext = policy_raw.get("external_vram")
             if isinstance(raw_ext, Mapping):
                 ext_vram = raw_ext
                 ext_valid = ext_vram.get("policy") == "skip-busy" and ext_vram.get("status") == "available"
@@ -828,17 +769,19 @@ def _inspect_machine_snapshot_readonly(
     }
 
 
+def _external_busy_gpus(ext: Mapping[str, Any] | None, ext_valid: bool) -> tuple[int, ...]:
+    if not ext_valid or not isinstance(ext, Mapping):
+        return ()
+    return tuple(sorted({g for g in (ext.get("blocked_gpu_ids") or ext.get("busy_gpu_ids") or ()) if type(g) is int}))
+
+
 def _machine_view_from_snapshot(snapshot: Mapping[str, Any]) -> MachineView:
     visible = tuple(snapshot.get("visible_gpu_ids") or ())
     draining = tuple(snapshot.get("draining_gpu_ids") or ())
     reserved = tuple(snapshot.get("reserved_gpu_ids") or ())
     ext = snapshot.get("external_vram")
     ext_valid = bool(snapshot.get("external_vram_valid")) and isinstance(ext, Mapping)
-    busy = (
-        tuple(sorted({g for g in (ext.get("blocked_gpu_ids") or ext.get("busy_gpu_ids") or ()) if type(g) is int}))
-        if ext_valid
-        else ()
-    )
+    busy = _external_busy_gpus(ext, ext_valid)
     unreserved_cap = len(set(visible) - set(draining) - set(reserved))
     return MachineView(
         machine_name=str(snapshot["machine_name"]),
@@ -863,17 +806,16 @@ def _machine_view_from_local_reservations(
 ) -> tuple[MachineView, Mapping[str, Any] | None]:
     m_name = str(reservations.get("machine_name") or "")
     gpu_policy = reservations.get("gpu_policy") if isinstance(reservations.get("gpu_policy"), Mapping) else {}
-    visible_raw = gpu_policy.get("visible_gpu_ids")
-    visible_valid = isinstance(visible_raw, list) and all(type(g) is int and g >= 0 for g in visible_raw)
+    parsed_visible = _valid_gpu_id_list(gpu_policy.get("visible_gpu_ids"))
     visible_status = gpu_policy.get("visible_status")
     discovery_status = gpu_policy.get("discovery_status")
     capacity_known = (
-        visible_valid
+        parsed_visible is not None
         and visible_status in {None, "available", "empty"}
         and discovery_status not in {"unavailable", "invalid"}
         and gpu_policy.get("capacity_known") is not False
     )
-    visible = tuple(sorted(set(visible_raw))) if visible_valid else ()
+    visible = tuple(parsed_visible) if parsed_visible is not None else ()
     draining = tuple(sorted({g for g in (gpu_policy.get("draining_gpu_ids") or ()) if type(g) is int and g >= 0}))
     reserved = tuple(sorted({g for g in (gpu_policy.get("reserved_gpu_ids") or ()) if type(g) is int and g >= 0}))
     unreserved = [g for g in (gpu_policy.get("unreserved_gpu_ids") or ()) if type(g) is int and g >= 0]
@@ -881,11 +823,7 @@ def _machine_view_from_local_reservations(
     ext_valid = (
         isinstance(ext, Mapping) and ext.get("policy") == "skip-busy" and ext.get("status") in (None, "available")
     )
-    busy = (
-        tuple(sorted({g for g in (ext.get("blocked_gpu_ids") or ext.get("busy_gpu_ids") or ()) if type(g) is int}))
-        if ext_valid
-        else ()
-    )
+    busy = _external_busy_gpus(ext, ext_valid)
 
     group_usage: dict[str, int] = {}
     group_usage_known = True
@@ -1150,7 +1088,9 @@ def _diagnose_gather_and_external_vram(
         return None, []
 
     now_dt = datetime.now(timezone.utc)
-    skew_allowance = _read_skew_allowance_seconds(cfg)
+    skew_allowance = read_skew_allowance_seconds(
+        cfg.shared_root, default=_DEFAULT_FUTURE_SKEW_SECONDS, max_bytes=_MAX_GROUP_BYTES
+    )
     proj_id = project_id(cfg.shared_root)
     group_cache: dict[str | None, tuple[dict[str, Any] | None, bool]] = {}
 
@@ -1423,6 +1363,11 @@ def build_task_why(
     phase = task["state"]["projection"]
     project_args = ["--project", str(cfg.project_root)]
     next_actions: list[str] = []
+    ownership = task_view.get("ownership_observation")
+    if isinstance(ownership, Mapping) and isinstance(ownership.get("attempt_id"), str):
+        next_actions.append(
+            shlex.join(["qexp", "cancel", task_id, "--supersede-attempt", ownership["attempt_id"], *project_args])
+        )
     if phase == "failed":
         next_actions.append(shlex.join(["qexp", "logs", task_id, "-n", "100", *project_args]))
         next_actions.append(shlex.join(["qexp", "retry", task_id, *project_args]))

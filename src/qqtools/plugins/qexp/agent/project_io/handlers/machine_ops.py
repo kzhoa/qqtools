@@ -93,8 +93,9 @@ def _machine_snapshot_publish(
     summaries = [dict(item) for item in parameters["reservation_summaries"]]
     reserved_gpu_ids = list(parameters["reserved_gpu_ids"])
     active_attempt_ids = sorted({item["attempt_id"] for item in summaries if isinstance(item.get("attempt_id"), str)})
+    has_active_work = bool(reserved_gpu_ids or active_attempt_ids)
     idle_since_at = None
-    if not reserved_gpu_ids:
+    if not has_active_work:
         idle_since_at = parameters["snapshot_at"]
         try:
             previous = read_json(machine_state_path(cfg, "agent.json")).get("agent", {})
@@ -137,7 +138,7 @@ def _machine_snapshot_publish(
             instance_id=parameters["instance_id"],
             pid=parameters["pid"],
             agent_mode=load_machine_policy(cfg).agent_mode,
-            observed_state="active" if reserved_gpu_ids else "idle",
+            observed_state="active" if has_active_work else "idle",
             active_attempt_ids=active_attempt_ids,
             visible_gpu_ids=parameters["visible_gpu_ids"],
             reserved_gpu_ids=reserved_gpu_ids,
@@ -160,7 +161,7 @@ def _machine_snapshot_publish(
             reserved_gpu_ids=reserved_gpu_ids,
             heartbeat_interval_seconds=parameters["heartbeat_interval_seconds"],
             started_at=parameters["started_at"],
-            idle_since_at=None if reserved_gpu_ids else parameters["snapshot_at"],
+            idle_since_at=None if has_active_work else parameters["snapshot_at"],
             stop_reason=stop_reason,
             gpu_policy=gpu_policy,
             observed_at=parameters["snapshot_at"],

@@ -2,30 +2,26 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
 from ..config_types import RootConfig
 from ..infrastructure.clock import parse_utc
-from .lease import decode_lease_policy
-from .paths import gather_generation_path, gather_slot_path, machine_registration_path, shared_paths
+from .machine_observation import observe_machine_liveness, parse_gpu_id_list, read_snapshot_section
+from .paths import gather_generation_path, gather_slot_path, shared_paths
 from .project_activation import read_project_id
 from .project_format import RANKED_QUEUE_CAPABILITY
 from .records import validate_identifier
-from .registration_protocol import validate_registration
 from .scheduling_mutations import GatherOverlay
 from .store import atomic_replace, read_json
 
 GATHER_WRITER_CAPABILITY = "gather-v1"
 GATHER_SLOT_SCHEMA_VERSION = 1
 
-_MAX_HEARTBEAT_INTERVAL_SECONDS = 300.0
-_MAX_HEARTBEAT_FUTURE_SKEW_SECONDS = 5.0
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _VALID_SLOT_STATES = frozenset({"arming", "active"})
 _VALID_GPU_VISIBLE_STATUSES = frozenset({"available", "empty"})
@@ -340,10 +336,8 @@ def _validate_gpu_policy_evidence(policy: object, *, require_gpu_policy: bool) -
     if discovery_status in {"invalid", "unavailable"}:
         return False, f"invalid gpu_policy discovery_status={discovery_status!r}"
     for key in ("visible_gpu_ids", "draining_gpu_ids"):
-        if key in policy and policy[key] is not None:
-            raw_ids = policy[key]
-            if not isinstance(raw_ids, list) or any(type(item) is not int or item < 0 for item in raw_ids):
-                return False, f"invalid gpu_policy {key}"
+        if key in policy and policy[key] is not None and parse_gpu_id_list(policy[key]) is None:
+            return False, f"invalid gpu_policy {key}"
     return True, None
 
 
@@ -371,269 +365,44 @@ def validate_gather_target_capability(
             machine_name=machine_name,
         )
 
-    reg_path = machine_registration_path(canonical_root, machine_name)
-    try:
-        reg_doc = read_json(reg_path)
-    except FileNotFoundError:
+    obs = observe_machine_liveness(
+        cfg,
+        machine_name,
+        project_id=project_id,
+        now_utc=now_utc,
+    )
+    if not obs.fresh or obs.agent is None or obs.registration_generation is None:
         return GatherTargetCapabilityResult(
             eligible=False,
-            reason="registration_missing",
+            reason=obs.reason or "agent_state_unavailable",
+            detail=obs.detail,
             project_id=project_id,
             machine_name=machine_name,
-        )
-    except (OSError, ValueError, TypeError) as exc:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="registration_unreadable",
-            detail=str(exc),
-            project_id=project_id,
-            machine_name=machine_name,
+            registration_generation=obs.registration_generation,
         )
 
-    reg = reg_doc.get("registration") if isinstance(reg_doc, Mapping) else None
-    if not isinstance(reg, dict):
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="registration_malformed",
-            project_id=project_id,
-            machine_name=machine_name,
-        )
-
-    raw_shared_root = reg.get("shared_root")
-    if not isinstance(raw_shared_root, str) or Path(raw_shared_root).resolve() != canonical_root:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="shared_root_mismatch",
-            project_id=project_id,
-            machine_name=machine_name,
-        )
-
-    peer_cfg = replace(cfg, machine_name=machine_name, shared_root=canonical_root)
-    try:
-        validate_registration(reg, project_id, peer_cfg)
-    except Exception as exc:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="registration_invalid",
-            detail=str(exc),
-            project_id=project_id,
-            machine_name=machine_name,
-        )
-
-    reg_state = reg.get("state")
-    if reg_state == "retired":
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="registration_retired",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg.get("generation"),
-        )
-    if reg_state != "eligible":
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="registration_not_eligible",
-            detail=f"state={reg_state!r}",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg.get("generation"),
-        )
-
-    now = now_utc.astimezone(timezone.utc) if now_utc is not None else datetime.now(timezone.utc)
-    expiry = parse_utc(reg["eligibility_expires_at"]).astimezone(timezone.utc)
-    if expiry <= now:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="registration_lease_expired",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
-
-    skew_allowance = _MAX_HEARTBEAT_FUTURE_SKEW_SECONDS
-    lease_policy_file = shared_paths(canonical_root)["lease_policy"]
-    if lease_policy_file.exists():
-        try:
-            policy = decode_lease_policy(read_json(lease_policy_file))
-            skew_allowance = max(skew_allowance, float(policy.max_clock_skew_seconds))
-        except (OSError, TypeError, ValueError):
-            pass
-
+    reg_gen = obs.registration_generation
+    agent = obs.agent
     machine_dir = shared_paths(canonical_root)["machines"] / machine_name
-    agent_path = machine_dir / "state" / "agent.json"
-    try:
-        agent_doc = read_json(agent_path)
-    except FileNotFoundError:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="agent_state_missing",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
-    except (OSError, ValueError, TypeError) as exc:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="agent_state_unreadable",
-            detail=str(exc),
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
 
-    agent = agent_doc.get("agent") if isinstance(agent_doc, Mapping) else None
-    if not isinstance(agent, Mapping):
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="agent_state_malformed",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
-
-    if agent.get("machine_name") != machine_name:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="agent_machine_mismatch",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
-
-    if agent.get("registration_generation") != reg["generation"]:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="registration_generation_mismatch",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
-
-    if agent.get("observed_state") not in {"active", "idle"}:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="agent_not_active",
-            detail=f"observed_state={agent.get('observed_state')!r}",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
-
-    interval = agent.get("heartbeat_interval_seconds")
-    if (
-        type(interval) not in {int, float}
-        or not math.isfinite(float(interval))
-        or not (0.0 < float(interval) <= _MAX_HEARTBEAT_INTERVAL_SECONDS)
-    ):
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="invalid_heartbeat_interval",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
-
-    heartbeat_at = agent.get("heartbeat_at")
-    if not isinstance(heartbeat_at, str) or not heartbeat_at:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="missing_heartbeat",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
-    try:
-        parsed_hb = parse_utc(heartbeat_at)
-    except (TypeError, ValueError, OverflowError):
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="invalid_heartbeat",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
-    if parsed_hb.tzinfo is None or parsed_hb.utcoffset() is None:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="invalid_heartbeat",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
-
-    elapsed = (now - parsed_hb.astimezone(timezone.utc)).total_seconds()
-    if elapsed < -skew_allowance:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="heartbeat_future_skew",
-            detail=f"elapsed={elapsed:.3f}s, skew_allowance={skew_allowance:.3f}s",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
-    if elapsed > 3.0 * float(interval):
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="heartbeat_stale",
-            detail=f"elapsed={elapsed:.3f}s, limit={3.0 * float(interval):.3f}s",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
+    def _fail(reason: str, detail: str | None = None) -> GatherTargetCapabilityResult:
+        return GatherTargetCapabilityResult(False, reason, detail, project_id, machine_name, reg_gen)
 
     caps = agent.get("writer_capabilities")
     if not isinstance(caps, list):
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="missing_writer_capabilities",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
+        return _fail("missing_writer_capabilities")
     if RANKED_QUEUE_CAPABILITY not in caps:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="missing_ranked_capability",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
+        return _fail("missing_ranked_capability")
     if GATHER_WRITER_CAPABILITY not in caps:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="missing_gather_capability",
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
+        return _fail("missing_gather_capability")
 
     gpu_policy = agent.get("gpu_policy")
     if (not isinstance(gpu_policy, Mapping) or not gpu_policy) and require_gpu_policy:
-        gpu_path = machine_dir / "state" / "gpu.json"
-        if gpu_path.exists():
-            try:
-                gpu_doc = read_json(gpu_path)
-                if isinstance(gpu_doc, Mapping) and isinstance(gpu_doc.get("gpu"), Mapping):
-                    gpu_section = gpu_doc["gpu"]
-                    gpu_policy = gpu_section.get("gpu_policy") or gpu_section
-            except (OSError, ValueError, TypeError):
-                gpu_policy = None
+        gpu_section, _, _ = read_snapshot_section(machine_dir / "state" / "gpu.json", "gpu")
+        gpu_policy = (gpu_section.get("gpu_policy") or gpu_section) if gpu_section is not None else None
 
     policy_ok, policy_detail = _validate_gpu_policy_evidence(gpu_policy, require_gpu_policy=require_gpu_policy)
     if not policy_ok:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="invalid_gpu_policy",
-            detail=policy_detail,
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=reg["generation"],
-        )
+        return _fail("invalid_gpu_policy", policy_detail)
 
-    return GatherTargetCapabilityResult(
-        eligible=True,
-        reason=None,
-        project_id=project_id,
-        machine_name=machine_name,
-        registration_generation=reg["generation"],
-    )
+    return GatherTargetCapabilityResult(True, None, None, project_id, machine_name, reg_gen)

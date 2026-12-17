@@ -30,6 +30,8 @@ from .runtime.submission_control import (
     read_submission_state,
     request_control_rebuild,
 )
+from .runtime.supersession import has_superseded_ownership
+from .runtime.terminal_evidence import canonical_attempt_number
 from .runtime.termination import is_retired_termination_record, list_decisions
 
 _MAX_WORK_ITEMS = 64
@@ -373,7 +375,23 @@ def verify_integrity(
         elif claim.get("reservation_id") != reservation["reservation_id"] or claim.get(
             "fencing_token"
         ) != reservation.get("fencing_token"):
-            _issue(issues, "reservation_claim_mismatch", task_file, "critical")
+            is_superseded = False
+            attempt_id = reservation.get("attempt_id")
+            if isinstance(attempt_id, str):
+                owner, _, _ = attempt_id.rpartition("-attempt-")
+                number = canonical_attempt_number(owner, attempt_id)
+                if number is not None:
+                    attempt_file = attempt_path(cfg.shared_root, task.task_id, number)
+                    if attempt_file.exists():
+                        historical = AttemptRecord.from_dict(read_json(attempt_file))
+                        is_superseded = (
+                            historical.attempt_id == attempt_id
+                            and historical.reservation_id == reservation["reservation_id"]
+                            and historical.current_fencing_token == reservation.get("fencing_token")
+                            and has_superseded_ownership(cfg.shared_root, task, historical)
+                        )
+            if not is_superseded:
+                _issue(issues, "reservation_claim_mismatch", task_file, "critical")
     for task_attempts_dir in sorted(paths["attempts"].iterdir() if paths["attempts"].exists() else []):
         if not task_attempts_dir.is_dir():
             continue
@@ -433,6 +451,20 @@ def verify_integrity(
             continue
         attempt = AttemptRecord.from_dict(read_json(attempt_file))
         matches_attempt = process.get("attempt_id") == attempt.attempt_id
+        if not matches_attempt:
+            proc_attempt_id = process.get("attempt_id")
+            if isinstance(proc_attempt_id, str):
+                owner, _, _ = proc_attempt_id.rpartition("-attempt-")
+                proc_number = canonical_attempt_number(owner, proc_attempt_id)
+                if proc_number is not None:
+                    proc_file = attempt_path(cfg.shared_root, task.task_id, proc_number)
+                    if proc_file.exists():
+                        historical = AttemptRecord.from_dict(read_json(proc_file))
+                        if historical.attempt_id == proc_attempt_id and has_superseded_ownership(
+                            cfg.shared_root, task, historical
+                        ):
+                            attempt = historical
+                            matches_attempt = True
         if not matches_attempt:
             _issue(issues, "process_manifest_attempt_mismatch", manifest_path, "critical")
         if process.get("fencing_token") not in attempt.token_history:

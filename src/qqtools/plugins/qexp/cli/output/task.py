@@ -11,6 +11,7 @@ from ...progress_format import format_progress_compact, format_progress_details,
 from ...progress_selection import selected_progress_observation
 from .components import format_progress_bar, spinner_glyph, status_led, status_marker_glyph
 from .core import OutputContract, OutputKind
+from .porcelain import format_ownership_label
 from .primitives import (
     _EM_DASH,
     _details,
@@ -515,9 +516,12 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
             color=color,
             ascii_mode=ascii_mode,
         )
+        ownership = result.get("ownership_observation")
+        ownership_text = format_ownership_label(ownership) if isinstance(ownership, Mapping) else None
         compact_lines = [
             ("Task", header_title),
             ("State", projection_display),
+            ("Ownership", ownership_text),
             ("Reason", _sanitize_optional(state.get("reason"))),
             ("Resources", f"{spec[resource_key]} {resource_unit}"),
             ("Machine", _sanitize_optional(current_attempt.get("machine_name") or placement_compact)),
@@ -534,7 +538,12 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
             ("Advanced", advanced if advanced != updated else None),
         ]
         rendered = _details(tuple(compact_lines))
-        if phase == "failed":
+        if isinstance(ownership, Mapping) and isinstance(ownership.get("attempt_id"), str):
+            actions = [
+                task_action("cancel", task_id, "--supersede-attempt", ownership["attempt_id"]),
+                task_action("show", task_id, "--details"),
+            ]
+        elif phase == "failed":
             actions = [task_action("why", task_id), task_action("retry", task_id)]
         elif phase == "cancelled":
             actions = [task_action("logs", task_id, "--tail", "50"), ("clone", task_id)]
@@ -627,6 +636,12 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
                 else (None, None),
                 ("Current Attempt", current_attempt.get("attempt_number") if current_attempt else None),
                 ("Attempt phase", _sanitize_optional(current_attempt.get("phase")) if current_attempt else None),
+                (
+                    "Ownership",
+                    f"unsupervised on {_sanitize(result['ownership_observation'].get('machine_name'))} ({_sanitize(result['ownership_observation'].get('status'))})"
+                    if isinstance(result.get("ownership_observation"), Mapping)
+                    else None,
+                ),
                 ("Elapsed", elapsed_text),
                 ("Execution machines", execution_machines if terminal else None),
                 ("Control", _sanitize_optional(control.get("cancellation_operation_id"))),

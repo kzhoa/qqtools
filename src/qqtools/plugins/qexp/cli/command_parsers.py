@@ -774,6 +774,14 @@ def _add_cancel_parser(commands: argparse._SubParsersAction) -> None:
     cancel_parser.add_argument("--group", type=_group_name, default=None, help="Filter cancellation by Group name.")
     cancel_parser.add_argument("--all", action="store_true", help="Select all queued, running, and blocked Tasks.")
     cancel_parser.add_argument(
+        "--supersede-attempt",
+        metavar="ATTEMPT_ID",
+        help=(
+            "Abandon qexp ownership of one active Attempt and cancel the Task without stopping a possibly live "
+            "process; the old process may continue external output writes."
+        ),
+    )
+    cancel_parser.add_argument(
         "-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="Confirm cancellation non-interactively."
     )
     cancel_parser.add_argument(

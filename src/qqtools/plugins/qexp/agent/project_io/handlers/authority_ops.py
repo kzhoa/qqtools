@@ -14,6 +14,7 @@ from ....runtime.authority_lock import authority_locks
 from ....runtime.paths import attempt_path, local_paths, machine_project_paths
 from ....runtime.records import AttemptRecord
 from ....runtime.store import fenced_mutations, read_json
+from ....runtime.supersession import has_superseded_ownership
 from ....runtime.tasks import load_task
 from ..fence import AuthorityReplayBlocked, BindingAuthorityChanged, MutationFence, claim_binding_is_current
 from ..protocol import ProjectIORequest, authority_terminal_transition_digest
@@ -275,9 +276,7 @@ def _authority_terminal_publish_partial_target_matches(
         return False
     task_phase = task.state.get("projection")
     active_claim = task.claim_control.get("active_claim") or {}
-    from .authority_terminal import _has_superseded_ownership
-
-    if parameters["mode"] == "active" and _has_superseded_ownership(cfg, task, attempt):
+    if parameters["mode"] == "active" and has_superseded_ownership(cfg.shared_root, task, attempt):
         return True
     if (
         task_phase == parameters["phase"]

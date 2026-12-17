@@ -1066,6 +1066,41 @@ def dispatch_porcelain_project(
         )
 
     if handler == "porcelain_cancel":
+        supersede_attempt = getattr(args, "supersede_attempt", None)
+        if supersede_attempt is not None:
+            targets = list(args.targets or ())
+            if getattr(args, "group", None) is not None:
+                raise CliUsageError("--group cannot be combined with --supersede-attempt.")
+            if bool(getattr(args, "all", False)):
+                raise CliUsageError("--all cannot be combined with --supersede-attempt.")
+            if len(targets) != 1 or targets[0].strip() in PHASE_HANDLES:
+                raise CliUsageError("--supersede-attempt requires exactly one explicit Task target.")
+            task_id = resolve_target(
+                cfg,
+                runtime.root,
+                targets[0],
+                mode="write",
+                allow_interactive=allow_interactive,
+            )
+            try:
+                task_value = task_commands.cancel(cfg, task_id, supersede_attempt=supersede_attempt)
+            except FileNotFoundError as exc:
+                raise CliOperationalError(str(exc), code="task_not_found") from exc
+            except ValueError as exc:
+                raise CliUsageError(str(exc)) from exc
+            payload = {
+                "schema_version": 1,
+                "project_id": project_id(cfg.shared_root),
+                "action": "cancel",
+                "accepted": [{"task_id": task_value.task_id, "reason": "attempt_superseded_by_cancel"}],
+                "skipped": [],
+                "failed": [],
+                "superseded_attempt_id": supersede_attempt,
+                "terminate_old_process": False,
+                "duplicate_execution_risk": True,
+                "warning": task_commands.SUPERSESSION_WARNING,
+            }
+            return CommandOutcome(0, CliOutput(OutputKind.BATCH_MUTATION, payload))
         frozen_targets, is_bulk = collect_cancel_targets(
             cfg,
             runtime.root,

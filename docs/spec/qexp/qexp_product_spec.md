@@ -1706,11 +1706,25 @@ claim that the old process stopped, or undo external side effects. No additional
 acknowledgement flag is required. `qexp group retry` remains limited to failed Tasks and
 never selects blocked or orphaned work.
 
-For an active durable Attempt, `--supersede-attempt <attempt-id>` is a distinct exact-ID operation.
-It accepts only the current `holder_bound` Attempt in `starting` or `running`, rejects unresolved
-stop/cleanup control, increments fencing once, records an idempotent supersession receipt, and
-queues the Task without releasing the old reservation or changing the historical Attempt's phase
-or result. Human and JSON output disclose possible duplicate execution and external output writes.
+For an active durable Attempt, `--supersede-attempt <attempt-id>` is a distinct exact-ID operation
+available on both `qexp retry` and `qexp cancel`. It accepts only the current `holder_bound` Attempt
+in `starting` or `running`, increments fencing once, records an idempotent supersession receipt
+(`target_state` `"queued"` for `retry`, `"cancelled"` for `cancel`), and transitions the Task
+without releasing the old reservation or changing the historical Attempt's phase or result.
+`qexp retry --supersede-attempt` rejects unresolved cancellation, termination, removal, or cleanup
+control (guiding the operator to `qexp cancel --supersede-attempt` when cancellation intent is
+present). `qexp cancel --supersede-attempt` permits unacknowledged cancellation or termination
+intent so operators can close the deadlock when an owning host is lost or rebuilt, while still
+rejecting already-acknowledged termination, active removal, or active cleanup. Human and JSON output
+disclose possible duplicate execution and external output writes.
+
+Read-only ownership observation surfaces unsupervised active `holder_bound` claims across `qexp ps`
+(understated `↳` cue on affected running rows), `qexp why` and `qexp show` (`Ownership:` status and
+copyable `qexp cancel <id> --supersede-attempt <attempt>` in `Next:`), `qexp doctor`
+(`unsupervised_running_attempt` finding that remains independent of local `doctor --fix` repairs),
+ordinary `qexp cancel` (`Next:` hint when cancelling an already unsupervised running Task), and
+`--adopt-existing` on `qexp up` and `qexp project register` (disclosing active claims on the
+replaced machine name). Observation never mutates shared Task or Attempt truth.
 
 Task cancellation semantics:
 

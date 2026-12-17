@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from ..project_presentation import encode_display_text
+from .components import cue_line
 from .core import OutputContract, OutputKind
 from .primitives import (
     _details,
@@ -24,6 +25,7 @@ from .primitives import (
     _value,
     format_action,
     format_runtime_action,
+    is_ascii_mode,
     name_mismatch_repair_lines,
 )
 from .style import GREEN, style_bold, style_dim, style_lines, style_state, style_text, style_warning
@@ -264,8 +266,44 @@ def _render_project_recovery(result: Mapping[str, Any]) -> str:
     return "\n".join((summary, details, *_project_recovery_next_actions(result)))
 
 
+def format_adopted_claims_summary(claims: Sequence[Mapping[str, Any]], machine: str) -> str:
+    ids = ", ".join(
+        encode_display_text(str(c["task_id"])) for c in claims[:5] if isinstance(c, Mapping) and c.get("task_id")
+    )
+    more = f" (+{len(claims) - 5} more)" if len(claims) > 5 else ""
+    return f"{len(claims)} active claim(s) from prior {encode_display_text(machine)} registration ({ids}{more})"
+
+
+def adoption_claim_cues(
+    item: Mapping[str, Any],
+    proj_path: str,
+    presentation: Mapping[str, object],
+    *,
+    color: bool,
+    ascii_mode: bool,
+) -> list[str]:
+    claims = item.get("adopted_active_claims")
+    machine = str(item.get("machine_name") or "")
+    cues: list[str] = []
+    if isinstance(claims, list) and claims:
+        first = claims[0] if isinstance(claims[0], Mapping) else {}
+        hint = ""
+        if isinstance(first.get("task_id"), str) and isinstance(first.get("attempt_id"), str):
+            cmd = format_action(
+                ("cancel", first["task_id"], "--supersede-attempt", first["attempt_id"], "-p", proj_path), presentation
+            )
+            hint = f" — run {cmd}"
+        msg = f"{format_adopted_claims_summary(claims, machine)} are now unsupervised{hint}"
+        cues.append(cue_line(msg, tone="advisory", color=color, ascii_mode=ascii_mode))
+    if item.get("adopted_active_claims_verified") is False:
+        msg = f"Active running claims on {encode_display_text(machine)} could not be fully verified (observation index unavailable or scan incomplete)."
+        cues.append(cue_line(msg, tone="advisory", color=color, ascii_mode=ascii_mode))
+    return cues
+
+
 def _render_project_register(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     color = bool(_presentation.get("color", False))
+    ascii_mode = is_ascii_mode(_presentation)
     projects = result.get("projects", ())
     successful = [project for project in projects if project.get("status") in {"registered", "disabled"}]
     failed = [project for project in projects if project not in successful]
@@ -277,12 +315,14 @@ def _render_project_register(result: Mapping[str, Any], _presentation: Mapping[s
         state_word = "disabled" if item.get("status") == "disabled" else "enabled"
         ps_cmd = format_action(("ps", "-p", proj_path), _presentation)
         use_cmd = format_action(("use", proj_path), _presentation)
-        return (
-            f"Registered on {style_bold(machine, color=color)} ({style_state(state_word, color=color)}):\n"
-            f"  {proj_dir}\n"
-            f"{style_dim(f'Next: {ps_cmd}', color=color)}\n"
-            f"{style_dim(f'Next: {use_cmd}', color=color)}"
-        )
+        lines = [
+            f"Registered on {style_bold(machine, color=color)} ({style_state(state_word, color=color)}):",
+            f"  {proj_dir}",
+            *adoption_claim_cues(item, proj_path, _presentation, color=color, ascii_mode=ascii_mode),
+            style_dim(f"Next: {ps_cmd}", color=color),
+            style_dim(f"Next: {use_cmd}", color=color),
+        ]
+        return "\n".join(lines)
     summary = f"Project enrollment finished with {len(successful)} registered and {len(failed)} failed."
     if not projects:
         return summary
@@ -302,6 +342,9 @@ def _render_project_register(result: Mapping[str, Any], _presentation: Mapping[s
         empty_message="No Project entries.",
     )
     lines = [summary, table]
+    for project in successful:
+        proj_path = str(project.get("shared_root", "")).removesuffix("/.qexp")
+        lines.extend(adoption_claim_cues(project, proj_path, _presentation, color=color, ascii_mode=ascii_mode))
     for project in failed:
         _append_name_mismatch(lines, project)
     if failed:

@@ -34,6 +34,7 @@ from ..agent.setup import (
 )
 from ..commands.context import ProjectSelectionError, resolve_project
 from ..layout import load_machine_registration, load_root_config
+from ..runtime.ownership_observation import inspect_machine_active_claims
 from ..runtime.registration_authority import RegistrationIdentity, registration_state
 from ..runtime.registration_protocol import assert_name_unreserved
 from ..saved_context import normalize_project_path
@@ -43,6 +44,7 @@ from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no, is_interactive_session
 from .output.components import format_path_prompt_block
 from .output.primitives import is_ascii_mode
+from .output.setup import format_adopted_claims_summary
 from .output.style import should_use_color
 from .project_presentation import encode_display_text
 
@@ -528,6 +530,16 @@ def apply_up_plan(plan: UpPlan, *, adopt_existing: bool = False, allow_agent_sta
             remediation=(RemediationStep("Inspect the local agent.", agent_status),),
         ) from exc
     ready = readiness["ready"]
+    adopted_extra: dict[str, Any] = {}
+    if adopt_existing and plan.foreign_generation is not None:
+        claims, verified = inspect_machine_active_claims(
+            load_root_config(plan.shared_root, plan.machine_name),
+            plan.machine_name,
+            limit=256,
+            exclude_generation=prepared.generation,
+        )
+        if claims or not verified:
+            adopted_extra = {"adopted_active_claims": claims, "adopted_active_claims_verified": verified}
     return {
         "action": "up",
         "status": "ready" if ready else "timeout",
@@ -539,6 +551,7 @@ def apply_up_plan(plan: UpPlan, *, adopt_existing: bool = False, allow_agent_sta
         "reason": readiness.get("reason"),
         "projects": readiness.get("projects", []),
         "affected_projects": readiness.get("affected_projects", []),
+        **adopted_extra,
         "next_action": (lifecycle_command(runtime, "ps", "-p", str(plan.project_directory)) if ready else agent_status),
     }
 
@@ -594,7 +607,20 @@ def dispatch_up(args: argparse.Namespace, *, invocation_cwd: Path) -> CommandOut
                 remediation=(RemediationStep("Confirm the activation plan.", _up_command(plan, adopt=adopt)),),
             )
         project = encode_display_text(str(plan.project_directory))
-        steps = "\n".join(f"  {encode_display_text(step)}" for step in plan.steps)
+        preview_steps = list(plan.steps)
+        if plan.foreign_generation is not None:
+            active_claims, verified = inspect_machine_active_claims(
+                load_root_config(plan.shared_root, plan.machine_name), plan.machine_name, limit=256
+            )
+            if active_claims:
+                preview_steps.append(
+                    f"Warning: {format_adopted_claims_summary(active_claims, plan.machine_name)} will become unsupervised."
+                )
+            if not verified:
+                preview_steps.append(
+                    f"Warning: active claims on prior {plan.machine_name} registration could not be verified."
+                )
+        steps = "\n".join(f"  {encode_display_text(step)}" for step in preview_steps)
         default_yes = plan.foreign_generation is None
         choice = "[Y/n]" if default_yes else "[y/N]"
         color = should_use_color(stream=sys.stderr, output_format="human")

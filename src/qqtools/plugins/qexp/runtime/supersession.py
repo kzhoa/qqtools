@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .paths import shared_paths
-from .records import AttemptRecord, validate_identifier
+from .records import AttemptRecord, TaskRecord, validate_identifier
 from .store import read_json
 
 
@@ -67,6 +68,16 @@ def supersession_annotation(receipt: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def supersession_target_state(receipt: Mapping[str, Any]) -> Literal["queued", "cancelled"]:
+    """Return the committed supersession target state, defaulting legacy receipts to ``queued``."""
+    target = receipt.get("target_state")
+    if target is None or target == "queued":
+        return "queued"
+    if target == "cancelled":
+        return "cancelled"
+    raise ValueError("Task has a malformed attempt supersession receipt.")
+
+
 def validate_supersession_receipt(
     task_id: str, requested_attempt_id: str, receipt: dict[str, Any] | None
 ) -> dict[str, Any] | None:
@@ -110,6 +121,7 @@ def validate_supersession_receipt(
         or not isinstance(receipt.get("last_observation"), dict)
         or not isinstance(receipt.get("timestamp"), str)
         or not receipt["timestamp"]
+        or ("target_state" in receipt and receipt["target_state"] not in {"queued", "cancelled"})
     ):
         raise ValueError("Task has a malformed attempt supersession receipt.")
     timestamp = receipt["timestamp"]
@@ -175,9 +187,14 @@ def inspect_supersession_event(root: Path, receipt: dict[str, Any]) -> tuple[Pat
         "duplicate_risk_acknowledged": True,
         "terminate_old_process": False,
     }
+    event_type = (
+        "attempt_superseded_by_cancel"
+        if supersession_target_state(receipt) == "cancelled"
+        else "attempt_superseded_by_retry"
+    )
     event = {
         "event_id": operation_id,
-        "event_type": "attempt_superseded_by_retry",
+        "event_type": event_type,
         "task_id": receipt["task_id"],
         "machine_name": receipt["operator_machine"],
         "timestamp": timestamp,
@@ -190,3 +207,54 @@ def inspect_supersession_event(root: Path, receipt: dict[str, Any]) -> tuple[Pat
     if not _same_json_record({key: existing.get(key) for key in event}, event):
         raise ValueError(f"supersession audit event conflicts with the committed receipt at {path}.")
     return path, event, True
+
+
+def has_superseded_ownership(root: Path, task: TaskRecord, attempt: AttemptRecord) -> bool:
+    """Prove historical ownership supersession from committed shared receipts, never age."""
+    receipt = task.attempt_control.get("last_supersession")
+    has_task_receipt = isinstance(receipt, dict) and receipt.get("attempt_id") == attempt.attempt_id
+    if not has_task_receipt:
+        if not isinstance(attempt.authorization, dict):
+            return False
+        receipt = attempt.authorization.get("supersession_receipt")
+    try:
+        resolved = resolve_supersession_receipt(root, task.task_id, attempt.attempt_id, receipt)
+        if resolved is None:
+            return False
+        # Task-first commit can precede the annotation. Conflicting evidence
+        # cannot establish detached ownership even in that crash window.
+        if not has_supersession_annotation(attempt, task.task_id, resolved) and not has_task_receipt:
+            return False
+    except ValueError:
+        return False
+    return (
+        task.attempt_control.get("current_attempt_id") != attempt.attempt_id
+        and (task.claim_control.get("active_claim") or {}).get("attempt_id") != attempt.attempt_id
+        and task.claim_control.get("fencing_epoch", 0) > attempt.current_fencing_token
+    )
+
+
+def is_attempt_superseded_by_cancel(root: Path, task: TaskRecord, attempt: AttemptRecord) -> bool:
+    """Return whether ``attempt`` is the exact Attempt superseded by the Task's committed cancel supersession."""
+    if task.state.get("projection") != "cancelled":
+        return False
+    receipt = task.attempt_control.get("last_supersession")
+    if not isinstance(receipt, dict) or receipt.get("attempt_id") != attempt.attempt_id:
+        return False
+    if supersession_target_state(receipt) != "cancelled":
+        return False
+    return has_superseded_ownership(root, task, attempt)
+
+
+def is_attempt_detached_from_task(root: Path, task: TaskRecord, attempt: AttemptRecord) -> bool:
+    """Return whether a non-terminal Attempt is durably detached from Task authority."""
+    if attempt.phase == "orphaned" and (
+        task.claim_control["active_claim"] is None
+        and task.claim_control["fencing_epoch"] > attempt.current_fencing_token
+        and (
+            task.state["reason"] in {"cancelled_by_user", "orphan_superseded_by_retry"}
+            or (task.attempt_control["current_attempt_number"] or 0) > attempt.attempt_number
+        )
+    ):
+        return True
+    return has_superseded_ownership(root, task, attempt)

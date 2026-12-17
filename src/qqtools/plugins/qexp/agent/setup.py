@@ -23,6 +23,7 @@ from ..layout import (
 )
 from ..runtime.authority_scan import iter_evidence_files
 from ..runtime.locks import exclusive
+from ..runtime.ownership_observation import inspect_machine_active_claims
 from ..runtime.paths import shared_paths
 from ..runtime.process_evidence import inspect_local_group_identity, inspect_wrapper_identity
 from ..runtime.registration_authority import RegistrationIdentity
@@ -908,7 +909,18 @@ def register_projects(
                         **({"expected_adoption": expected_adoption} if expected_adoption is not None else {}),
                     )
                     result_status = "registered" if registration.binding.enabled else "disabled"
-                    results.append(_result_for_binding(entry, registration.binding, status=result_status))
+                    entry_result = _result_for_binding(entry, registration.binding, status=result_status)
+                    if registration.is_adopted:
+                        active_claims, claims_verified = inspect_machine_active_claims(
+                            load_root_config(entry.shared_root, machine_name),
+                            machine_name,
+                            limit=256,
+                            exclude_generation=registration.binding.generation,
+                        )
+                        if active_claims or not claims_verified:
+                            entry_result["adopted_active_claims"] = active_claims
+                            entry_result["adopted_active_claims_verified"] = claims_verified
+                    results.append(entry_result)
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                     results.append(_result_for_binding(entry, binding, status="conflicting", reason=str(exc)))
             return {

@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any, Callable
 from ..config_types import RootConfig
 from ..layout import ensure_machine_layout, ensure_shared_layout, validate_root_contract
 from ..runtime.admission_contexts import LockedMutationContext, WriteHandle
-from ..runtime.claims import archive_claim
+from ..runtime.attempt_supersession import SUPERSESSION_WARNING as SUPERSESSION_WARNING
+from ..runtime.attempt_supersession import queue_retry_locked, supersede_active_attempt
 from ..runtime.dependencies import (
     dependency_gate,
     is_committed_submission_task,
@@ -24,30 +25,15 @@ from ..runtime.gather import unlink_gather_slot_if_matches
 from ..runtime.group_discovery.changes import record_task_change
 from ..runtime.locks import dependency_lock, gather_slot_lock, schema_writer_lock, sorted_group_locks, task_locks
 from ..runtime.mutation_cleanup import clear_after_attempt
-from ..runtime.mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
+from ..runtime.mutation_contracts import TaskTransitionKind
 from ..runtime.mutation_coordinator import MutationCoordinator, TruthCommitSession
 from ..runtime.operation_store import has_cleanup_operation as has_cleanup_operation
 from ..runtime.operation_store import is_cleanup_blocked as is_cleanup_blocked
 from ..runtime.paths import attempt_path
-from ..runtime.rank_authority import allocate_back
-from ..runtime.ready_v3 import ReadyV3StorageError
-from ..runtime.records import AttemptRecord, TaskRecord, utc_now, validate_group_name, validate_identifier
-from ..runtime.scheduling_mutations import (
-    GatherOverlay,
-    build_placement,
-    clear_gather_overlay,
-    reorder_task_rank,
-    reset_task_for_retry,
-)
-from ..runtime.store import atomic_replace, read_json
+from ..runtime.records import AttemptRecord, TaskRecord, utc_now, validate_group_name
+from ..runtime.scheduling_mutations import GatherOverlay, build_placement, clear_gather_overlay
+from ..runtime.store import read_json
 from ..runtime.submission import RuntimeSubmissionResult, submit_specs
-from ..runtime.supersession import (
-    has_supersession_annotation,
-    inspect_supersession_event,
-    resolve_supersession_receipt,
-    supersession_annotation,
-    supersession_operation_id,
-)
 from ..runtime.tasks import load_task, save_task
 from ..submission_contracts import UNSET, SubmissionRequest
 from .retry_outcome import GuardedRetryCheck, _RetryCommittedWithIndexError
@@ -65,90 +51,39 @@ def _queue_retry_locked(
     receipt: dict[str, Any] | None = None,
 ) -> TaskRecord:
     """Prepare and commit one successor under the original authority locks."""
-    task = TaskRecord.from_dict(before.to_dict())
-    task.claim_control["active_claim"] = None
-    task.attempt_control["current_attempt_id"] = None
-    task.control.update(
-        cancellation_requested_at=None,
-        cancellation_operation_id=None,
-        terminate_running=False,
-        requested_by=None,
-        termination_acknowledged_at=None,
-        termination_result=None,
-    )
-    reason = None
-    if receipt is not None:
-        task.attempt_control["last_supersession"] = receipt
-        reason = "attempt_superseded_by_retry"
-    elif orphan is not None:
-        reason = "orphan_superseded_by_retry"
-    if reason is not None:
-        task.claim_control["fencing_epoch"] += 1
-    task.state = {"projection": "queued", "reason": reason}
-    reset_task_for_retry(task)
-    details = {"reserved_generation": task.ready_generation, "placement": task.placement}
-    if receipt is not None:
-        details.update({key: receipt[key] for key in ("operation_id", "attempt_id", "attempt_number", "fencing_token")})
-        details["transition"] = reason
+    on_before_commit = None
+    if receipt is None and orphan is not None:
 
-    locked_ctx = LockedMutationContext(cfg, lock_scope=(f"task:{task.task_id}",))
-    coordinator = MutationCoordinator(cfg)
-    plan = coordinator.plan_transition(
-        WriteHandle(cfg), TaskTransitionKind.ORDINARY_QUEUE_CONTROL, current_tasks=[task]
-    )
+        def _emit_orphan_event() -> None:
+            from ..events import write_event
 
-    def commit(session: TruthCommitSession) -> None:
-        fence = locked_ctx.fence.before_write if locked_ctx.fence is not None else None
-        (rank,) = session.perform_write("allocate_rank_back", lambda: allocate_back(cfg, count=1, mutation_fence=fence))
-        reorder_task_rank(task, rank, bump_ready_generation=False)
-        task.meta["revision"] += 1
-        task.meta["updated_at"] = utc_now()
-        session.perform_write("save_task", lambda: save_task(cfg, task))
-
-    prepared = coordinator.prepare_locked(locked_ctx, plan, planned_after_tasks=[task])
-    commit_started = False
-    try:
-        details["ready_v3_op_id"] = prepared.op_id
-        with record_task_change(cfg, before, "retry", details=details):
-            if receipt is not None:
-                archive_claim(cfg, task.task_id, before.claim_control["active_claim"], "attempt_superseded_by_retry")
-            elif orphan is not None:
-                from ..events import write_event
-
-                write_event(
-                    cfg,
-                    "orphan_superseded_by_retry",
-                    task_id=task.task_id,
-                    details={
-                        "attempt_id": orphan.attempt_id,
-                        "fencing_token": orphan.current_fencing_token,
-                        "operator": cfg.machine_name,
-                        "timestamp": utc_now(),
-                    },
-                )
-            commit_started = True
-            truth = coordinator.commit_truth(locked_ctx, prepared, commit_fn=commit)
-            publication = coordinator.publish_locked(locked_ctx, prepared, truth)
-            _, clear_error = coordinator.clear_intent(locked_ctx, prepared.op_id, truth.outcome, publication.outcome)
-            if truth.error is not None:
-                raise truth.error
-            index_error = publication.error if publication.error is not None else clear_error
-            if index_error is not None:
-                # Exit the journal exceptionally so recovery can still settle this operation.
-                if (
-                    truth.outcome is TruthOutcome.COMMITTED
-                    and isinstance(selection, (GuardedRetryCheck, _GroupRetrySelection))
-                    and isinstance(index_error, (OSError, ReadyV3StorageError))
-                ):
-                    raise _RetryCommittedWithIndexError from index_error
-                raise index_error
-    finally:
-        # Before commit entry this lock still excludes every competing Task writer.
-        if not commit_started:
-            coordinator.clear_intent(
-                locked_ctx, prepared.op_id, TruthOutcome.DEFINITELY_NOT_COMMITTED, PublicationOutcome.NOT_PUBLISHED
+            write_event(
+                cfg,
+                "orphan_superseded_by_retry",
+                task_id=before.task_id,
+                details={
+                    "attempt_id": orphan.attempt_id,
+                    "fencing_token": orphan.current_fencing_token,
+                    "operator": cfg.machine_name,
+                    "timestamp": utc_now(),
+                },
             )
-    return task
+
+        on_before_commit = _emit_orphan_event
+
+    wrap_index_error = (
+        (lambda _exc: _RetryCommittedWithIndexError())
+        if isinstance(selection, (GuardedRetryCheck, _GroupRetrySelection))
+        else None
+    )
+    return queue_retry_locked(
+        cfg,
+        before,
+        orphan=orphan,
+        receipt=receipt,
+        on_before_commit=on_before_commit,
+        wrap_committed_index_error=wrap_index_error,
+    )
 
 
 def reject_cleanup_blocked(cfg: RootConfig, task: TaskRecord, action: str) -> None:
@@ -278,7 +213,15 @@ def cancel(
     *,
     terminate_running: bool = True,
     reservation_runtime_root: Path | None = None,
+    supersede_attempt: str | None = None,
 ) -> TaskRecord:
+    if supersede_attempt is not None:
+        from ..lifecycle import dispatch_task_lifecycle_hooks_noexcept
+
+        task, event = supersede_active_attempt(cfg, task_id, supersede_attempt, target_state="cancelled")
+        if event is not None:
+            dispatch_task_lifecycle_hooks_noexcept(cfg, event)
+        return task
     from ..agent.context import resolve_execution_context
     from ..scheduling.offline_authority import cancel_task
 
@@ -369,314 +312,6 @@ def recover_prelaunch(
     return result
 
 
-SUPERSESSION_WARNING = (
-    "The old process may still be running and may continue external output writes; duplicate execution is possible."
-)
-
-
-def _supersession_observation(attempt: AttemptRecord) -> dict[str, Any]:
-    """Keep a bounded summary of the Attempt evidence visible at supersession."""
-    process = attempt.process
-    result = attempt.result
-    timestamps = attempt.timestamps
-    return {
-        "phase": attempt.phase,
-        "process": {
-            key: process.get(key)
-            for key in (
-                "wrapper_pid",
-                "wrapper_start_time_ticks",
-                "process_group_id",
-                "process_group_start_time_ticks",
-            )
-        },
-        "result": {key: result.get(key) for key in ("exit_code", "signal", "category", "reason")},
-        "timestamps": {
-            key: timestamps.get(key)
-            for key in (
-                "launch_authorized_at",
-                "process_created_at",
-                "running_at",
-                "orphaned_at",
-                "recovered_at",
-                "finished_at",
-            )
-        },
-    }
-
-
-def _validate_active_supersession(
-    task: TaskRecord,
-    requested_attempt_id: str,
-    attempt: AttemptRecord,
-) -> tuple[int, int]:
-    """Validate the exact active durable ownership eligible for supersession."""
-    if task.state.get("projection") != "running":
-        raise ValueError("attempt supersession requires a running Task.")
-    current_id = task.attempt_control.get("current_attempt_id")
-    current_number = task.attempt_control.get("current_attempt_number")
-    if current_id != requested_attempt_id:
-        raise ValueError("--supersede-attempt must match the current Attempt ID.")
-    if type(current_number) is not int or current_number < 1:
-        raise ValueError("Task has no valid current Attempt number for supersession.")
-    claim = task.claim_control.get("active_claim")
-    if not isinstance(claim, dict):
-        raise ValueError("attempt supersession requires an exact current active claim.")
-    if claim.get("attempt_id") != requested_attempt_id:
-        raise ValueError("--supersede-attempt must match the current active claim Attempt ID.")
-    if claim.get("attempt_number") != current_number:
-        raise ValueError("active claim and current Attempt number conflict.")
-    if attempt.task_id != task.task_id or attempt.attempt_id != requested_attempt_id:
-        raise ValueError("current Attempt identity does not match --supersede-attempt.")
-    if attempt.attempt_number != current_number:
-        raise ValueError("current Attempt number does not match the active claim.")
-    if attempt.phase not in {"starting", "running"}:
-        if attempt.phase == "claimed":
-            raise ValueError("pre-launch claimed Attempts cannot be superseded.")
-        raise ValueError(f"Attempt phase {attempt.phase!r} cannot be superseded.")
-    if claim.get("authority_mode") != "holder_bound" or attempt.authority_mode != "holder_bound":
-        raise ValueError("attempt supersession requires holder_bound ownership on the claim and Attempt.")
-    token = claim.get("fencing_token")
-    if type(token) is not int or token < 1:
-        raise ValueError("active claim has an invalid fencing token.")
-    if attempt.current_fencing_token != token:
-        raise ValueError("active claim and Attempt fencing tokens conflict.")
-    machine_name = claim.get("machine_name")
-    if not isinstance(machine_name, str) or not machine_name or attempt.machine_name != machine_name:
-        raise ValueError("active claim and Attempt machine identities conflict.")
-    reservation_id = claim.get("reservation_id")
-    if not isinstance(reservation_id, str) or not reservation_id or attempt.reservation_id != reservation_id:
-        raise ValueError("active claim and Attempt reservation identities conflict.")
-    if claim.get("claim_id") not in {None, requested_attempt_id}:
-        raise ValueError("active claim identity evidence conflicts with the current Attempt.")
-    if claim.get("launch_state") not in {"starting", "running"}:
-        raise ValueError("active claim is not in a starting or running launch state.")
-    launch_id = claim.get("launch_id")
-    if not isinstance(launch_id, str) or not launch_id:
-        raise ValueError("active claim is missing its durable launch identity.")
-    ownership_transition = claim.get("ownership_transition")
-    if ownership_transition is not None:
-        if not isinstance(ownership_transition, dict):
-            raise ValueError("active claim ownership transition evidence is malformed.")
-        if any(
-            ownership_transition.get(field) != expected
-            for field, expected in (
-                ("task_id", task.task_id),
-                ("attempt_id", requested_attempt_id),
-                ("attempt_number", current_number),
-                ("fencing_token", token),
-                ("machine_name", machine_name),
-                ("reservation_id", reservation_id),
-                ("launch_id", launch_id),
-                ("target_authority_mode", "holder_bound"),
-            )
-        ):
-            raise ValueError("active claim ownership transition identity conflicts with the Attempt.")
-        if not isinstance(ownership_transition.get("source_active_lease_evidence"), dict):
-            raise ValueError("active claim ownership transition lease evidence is malformed.")
-    authorization = attempt.authorization
-    if not isinstance(authorization, dict):
-        raise ValueError("Attempt authorization evidence is malformed.")
-    if authorization.get("launch_id") != launch_id:
-        raise ValueError("active claim and Attempt launch identities conflict.")
-    lease = attempt.lease
-    if not isinstance(lease, dict) or lease.get("expires_at") is not None or lease.get("clock_evidence") is not None:
-        raise ValueError("holder_bound Attempt contains conflicting lease evidence.")
-    if any(
-        claim.get(key) is not None
-        for key in ("clock_error_bound_seconds", "clock_provider", "clock_observation_id", "lease_expires_at")
-    ):
-        raise ValueError("holder_bound claim contains conflicting lease evidence.")
-    if authorization.get("ownership_superseded") is not None:
-        raise ValueError("active Attempt already contains conflicting supersession evidence.")
-    if (
-        not isinstance(attempt.process, dict)
-        or not isinstance(attempt.result, dict)
-        or not isinstance(attempt.timestamps, dict)
-    ):
-        raise ValueError("Attempt observation evidence is malformed.")
-    if not isinstance(attempt.termination, dict):
-        raise ValueError("Attempt termination evidence is malformed.")
-    if (
-        not isinstance(attempt.token_history, list)
-        or any(type(value) is not int or value < 1 for value in attempt.token_history)
-        or token not in attempt.token_history
-    ):
-        raise ValueError("Attempt token history is malformed or conflicts with the active claim.")
-    if not set(("expires_at", "clock_evidence")).issubset(lease):
-        raise ValueError("holder_bound Attempt lease evidence is incomplete.")
-    if any(
-        attempt.termination.get(key) is not None
-        for key in ("requested_by_operation_id", "requested_at", "acknowledged_at", "result")
-    ):
-        raise ValueError("Attempt has unresolved termination evidence.")
-    if any(
-        claim.get(key) is not None
-        for key in ("termination_decision_id", "termination_decision_token", "termination_committed_at")
-    ):
-        raise ValueError("active claim has unresolved termination evidence.")
-    if any(attempt.result.get(key) is not None for key in ("exit_code", "signal", "category", "reason")):
-        raise ValueError("active Attempt contains conflicting terminal result evidence.")
-    if (
-        any(
-            task.control.get(key) is not None and task.control.get(key) is not False
-            for key in (
-                "cancellation_requested_at",
-                "cancellation_operation_id",
-                "termination_acknowledged_at",
-                "termination_result",
-                "removal_operation_id",
-                "removal_state",
-            )
-        )
-        or task.control.get("terminate_running") is True
-    ):
-        raise ValueError("Task has unresolved cancellation or termination control.")
-    fencing_epoch = task.claim_control.get("fencing_epoch")
-    if type(fencing_epoch) is not int or fencing_epoch != token:
-        raise ValueError("Task fencing epoch conflicts with the active Attempt.")
-    attempt_revision = attempt.meta.get("revision") if isinstance(attempt.meta, dict) else None
-    if type(attempt_revision) is not int or attempt_revision < 0:
-        raise ValueError("Attempt metadata revision is malformed.")
-    return current_number, token
-
-
-def _project_supersession_annotation(cfg: RootConfig, task_id: str, receipt: dict[str, Any]) -> None:
-    """Atomically add only the matching ownership annotation to historical truth."""
-    path = attempt_path(cfg.shared_root, task_id, receipt["attempt_number"])
-    try:
-        stored = read_json(path)
-    except FileNotFoundError as exc:
-        raise ValueError("historical Attempt is missing; cannot repair supersession evidence.") from exc
-    try:
-        attempt = AttemptRecord.from_dict(stored)
-    except (KeyError, TypeError, ValueError, AttributeError) as exc:
-        raise ValueError("historical Attempt is malformed; cannot repair supersession evidence.") from exc
-    if has_supersession_annotation(attempt, task_id, receipt):
-        return
-    attempt.authorization["supersession_receipt"] = dict(receipt)
-    attempt.authorization["ownership_superseded"] = supersession_annotation(receipt)
-    if not isinstance(attempt.meta, dict) or type(attempt.meta.get("revision")) is not int:
-        raise ValueError("historical Attempt metadata is malformed.")
-    attempt.meta["revision"] += 1
-    attempt.meta["updated_at"] = utc_now()
-    if atomic_replace(path, attempt.to_dict()) is None:
-        raise OSError("historical Attempt supersession projection durability is unknown.")
-
-
-def _emit_supersession_event(cfg: RootConfig, receipt: dict[str, Any]) -> None:
-    """Publish one deterministic audit event and repair it idempotently on replay."""
-    path, event, exists = inspect_supersession_event(cfg.shared_root, receipt)
-    if exists:
-        return
-    if atomic_replace(path, event) is None:
-        raise OSError("supersession audit event durability is unknown.")
-
-
-def _retry_superseded_attempt(cfg: RootConfig, task_id: str, requested_attempt_id: str) -> TaskRecord:
-    """Explicitly abandon one exact active durable Attempt and queue a successor."""
-    validate_identifier(requested_attempt_id, "supersede_attempt")
-    initial = load_task(cfg, task_id)
-    from ..runtime.authority_lock import authority_locks
-
-    with authority_locks(cfg, initial):
-        task = load_task(cfg, task_id)
-        saved = task.attempt_control.get("last_supersession")
-        receipt = resolve_supersession_receipt(cfg.shared_root, task_id, requested_attempt_id, saved)
-        if receipt is None:
-            from ..runtime.terminal_evidence import canonical_attempt_number
-
-            # A renamed Task retains the original Attempt IDs. The numbered
-            # file is only a locator until its receipt is bound to this Task.
-            owner, _, _ = requested_attempt_id.rpartition("-attempt-")
-            number = canonical_attempt_number(owner, requested_attempt_id)
-            if number is not None:
-                try:
-                    historical = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task_id, number)))
-                except FileNotFoundError:
-                    historical = None
-                if historical is not None and historical.attempt_id == requested_attempt_id:
-                    saved = historical.authorization.get("supersession_receipt")
-                    if isinstance(saved, dict):
-                        receipt = resolve_supersession_receipt(cfg.shared_root, task_id, requested_attempt_id, saved)
-        active_claim = task.claim_control.get("active_claim")
-        if receipt is not None:
-            if isinstance(active_claim, dict) and active_claim.get("attempt_id") == requested_attempt_id:
-                raise ValueError("Task supersession receipt conflicts with an active claim for the same Attempt.")
-            _project_supersession_annotation(cfg, task_id, receipt)
-            _emit_supersession_event(cfg, receipt)
-            task.attempt_control["last_supersession"] = receipt
-            return task
-
-        reject_cleanup_blocked(cfg, task, "retried")
-        previous = task.attempt_control.get("last_supersession")
-        if isinstance(previous, dict):
-            # Preserve the previous operation at its immutable Attempt
-            # locator before replacing the bounded current Task receipt.
-            resolve_supersession_receipt(cfg.shared_root, task_id, previous["attempt_id"], previous)
-            _project_supersession_annotation(cfg, task_id, previous)
-            _emit_supersession_event(cfg, previous)
-        current_number = task.attempt_control.get("current_attempt_number")
-        if type(current_number) is not int or current_number < 1:
-            raise ValueError("Task has no current Attempt to supersede.")
-        try:
-            current = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task_id, current_number)))
-        except FileNotFoundError as exc:
-            raise ValueError("current Attempt is missing; supersession cannot proceed.") from exc
-        except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
-            raise ValueError("current Attempt is malformed; supersession cannot proceed.") from exc
-        attempt_number, fencing_token = _validate_active_supersession(task, requested_attempt_id, current)
-        source_revision = task.meta.get("revision")
-        if type(source_revision) is not int or source_revision < 0:
-            raise ValueError("Task metadata revision is malformed.")
-
-        # Re-read the authoritative pair so the receipt cannot bind a
-        # changed Task or Attempt identity.
-        rechecked_task = load_task(cfg, task_id)
-        if rechecked_task.meta.get("revision") != source_revision:
-            raise ValueError("Task changed while preparing attempt supersession.")
-        rechecked_number = rechecked_task.attempt_control.get("current_attempt_number")
-        if rechecked_number != attempt_number or rechecked_task.ready_generation != task.ready_generation:
-            raise ValueError("Task Attempt identity changed while preparing supersession.")
-        try:
-            rechecked = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task_id, rechecked_number)))
-        except FileNotFoundError as exc:
-            raise ValueError("current Attempt disappeared while preparing supersession.") from exc
-        except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
-            raise ValueError("current Attempt became malformed while preparing supersession.") from exc
-        _validate_active_supersession(rechecked_task, requested_attempt_id, rechecked)
-        if (
-            rechecked.current_fencing_token != fencing_token
-            or rechecked.machine_name != current.machine_name
-            or rechecked.reservation_id != current.reservation_id
-        ):
-            raise ValueError("Attempt identity changed while preparing supersession.")
-        task = rechecked_task
-        current = rechecked
-        timestamp = utc_now()
-        operation_id = supersession_operation_id(task_id, requested_attempt_id, fencing_token, source_revision)
-        receipt = {
-            "operation_id": operation_id,
-            "task_id": task_id,
-            "operator_machine": cfg.machine_name,
-            "timestamp": timestamp,
-            "source_task_revision": source_revision,
-            "old_machine": current.machine_name,
-            "attempt_id": requested_attempt_id,
-            "attempt_number": attempt_number,
-            "fencing_token": fencing_token,
-            "reservation_id": current.reservation_id,
-            "last_observation": _supersession_observation(current),
-            "observation_uncertain": True,
-            "duplicate_risk_acknowledged": True,
-            "terminate_old_process": False,
-        }
-        queued = _queue_retry_locked(cfg, task, receipt=receipt)
-        _project_supersession_annotation(cfg, task_id, receipt)
-        _emit_supersession_event(cfg, receipt)
-        return queued
-
-
 @dataclass(frozen=True, slots=True)
 class _GroupRetrySelection:
     task_id: str
@@ -727,7 +362,8 @@ def retry(
     if supersede_attempt is not None:
         if group_selection is not None:
             raise ValueError("Group retry cannot supersede an active Attempt.")
-        return _retry_superseded_attempt(cfg, task_id, supersede_attempt)
+        task, _ = supersede_active_attempt(cfg, task_id, supersede_attempt, target_state="queued")
+        return task
     from ..runtime.authority_lock import authority_locks
     from ..scheduling.offline_authority import ConditionalMutationSkipped
 
@@ -763,7 +399,7 @@ def retry(
                             task.attempt_control.get("current_attempt_id"),
                             "current Attempt evidence is unreadable or malformed; preserve it and investigate",
                         ) from exc
-                reject_cancelled_retry(task, current)
+                reject_cancelled_retry(task, current, shared_root=cfg.shared_root)
 
     with authority_locks(cfg, initial):
         task = load_task(cfg, task_id)

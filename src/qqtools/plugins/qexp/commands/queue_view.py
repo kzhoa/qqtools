@@ -37,10 +37,16 @@ from ..runtime.group_namespace import (
     group_directory,
     read_group,
 )
-from ..runtime.lease import decode_lease_policy
+from ..runtime.machine_observation import (
+    evaluate_timestamp_freshness,
+    observe_machine_liveness,
+    parse_gpu_id_list,
+    parse_utc_timestamp,
+    read_skew_allowance_seconds,
+)
 from ..runtime.observation.event_log import EventLogCorruptionError, decode_frames, events_root
 from ..runtime.operation_store import operation_exists
-from ..runtime.paths import local_paths, shared_paths, task_path
+from ..runtime.paths import local_paths, machine_registration_path, shared_paths, task_path
 from ..runtime.placement import base_placement, task_machine_matches
 from ..runtime.project_format import (
     RANKED_QUEUE_ACTIVATING_FENCE,
@@ -342,6 +348,22 @@ class QueueObservationBudget:
         """Storage-compatible adapter so group_namespace authority checks share this budget."""
         return self.read_json_cached(path, max_single_bytes=max_bytes, record_type=record_type)
 
+    def read_json_optional(
+        self,
+        path: Path,
+        *,
+        max_single_bytes: int,
+        record_type: str,
+    ) -> dict[str, Any] | None:
+        """Read one JSON file under budget, returning ``None`` on missing or malformed records."""
+        try:
+            doc = self.read_json_cached(path, max_single_bytes=max_single_bytes, record_type=record_type)
+            return doc if isinstance(doc, dict) else None
+        except QueueBudgetExhausted:
+            raise
+        except (FileNotFoundError, OSError, TypeError, ValueError):
+            return None
+
     def read_submission_state_cached(self, cfg: object, operation_id: str) -> str:
         """Read one Submission state without repair and with snapshot caching."""
         if operation_id in self._submission_cache:
@@ -437,18 +459,6 @@ class QueueObservationBudget:
             "exhausted_reason": self.exhausted_reason,
             "has_more_machines": self.has_more_machines,
         }
-
-
-def _parse_iso_utc(raw: object) -> datetime | None:
-    if not isinstance(raw, str) or not raw:
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def _detect_scheduling_model(cfg: RootConfig, budget: QueueObservationBudget) -> tuple[str, list[str]]:
@@ -673,13 +683,8 @@ def _read_local_cpu_lane(
         except OSError:
             continue
         for file_path in file_paths:
-            try:
-                doc = budget.read_json_cached(file_path, max_single_bytes=65536, record_type="cpu_reservation")
-            except QueueBudgetExhausted:
-                raise
-            except (FileNotFoundError, OSError, TypeError, ValueError):
-                continue
-            reservation = doc.get("reservation")
+            doc = budget.read_json_optional(file_path, max_single_bytes=65536, record_type="cpu_reservation")
+            reservation = doc.get("reservation") if doc is not None else None
             if not isinstance(reservation, Mapping):
                 continue
             if check_expiry and _cpu_provisional_expired(reservation, now_dt):
@@ -697,7 +702,7 @@ def _read_local_cpu_lane(
 def _cpu_provisional_expired(reservation: Mapping[str, Any], now_dt: datetime) -> bool:
     if reservation.get("state") == "provisional" and "executor_owner" in reservation:
         return False
-    expires_dt = _parse_iso_utc(reservation.get("expires_at"))
+    expires_dt = parse_utc_timestamp(reservation.get("expires_at"), allow_naive=True)
     return expires_dt is not None and expires_dt <= now_dt
 
 
@@ -776,11 +781,8 @@ def _resolve_local_machine_binding_budgeted(
     if not registry_path.is_file():
         return None
     target_shared_root = str(cfg.shared_root)
-    try:
-        raw = budget.read_json_cached(registry_path, max_single_bytes=262144, record_type="machine_registry")
-    except QueueBudgetExhausted:
-        raise
-    except (FileNotFoundError, OSError, TypeError, ValueError):
+    raw = budget.read_json_optional(registry_path, max_single_bytes=262144, record_type="machine_registry")
+    if raw is None:
         return None
     registry = raw.get("registry") if isinstance(raw, Mapping) else None
     bindings = registry.get("bindings") if isinstance(registry, Mapping) else None
@@ -799,39 +801,49 @@ def _resolve_local_machine_binding_budgeted(
     return None
 
 
-def _read_skew_allowance_budgeted(shared_root: Path, budget: QueueObservationBudget) -> float:
-    skew_allowance = _MAX_HEARTBEAT_FUTURE_SKEW_SECONDS
-    lease_policy_file = shared_paths(shared_root)["lease_policy"]
+def _add_warning(machine_view: dict[str, Any], code: str) -> None:
+    if code not in machine_view["warnings"]:
+        machine_view["warnings"].append(code)
+
+
+def _gpu_slot(
+    gpu_id: int,
+    state: str,
+    *,
+    reservation_id: Any = None,
+    task_id: str | None = None,
+    task_name: str | None = None,
+    group_name: Any = None,
+    attempt_id: Any = None,
+) -> dict[str, Any]:
+    return {
+        "gpu_id": gpu_id,
+        "state": state,
+        "reservation_id": reservation_id,
+        "task_id": task_id,
+        "task_name": task_name,
+        "group_name": group_name,
+        "attempt_id": attempt_id,
+    }
+
+
+def _read_budgeted_section(
+    budget: QueueObservationBudget,
+    path: Path,
+    *,
+    max_single_bytes: int,
+    key: str,
+) -> tuple[Mapping[str, Any] | None, bool, bool]:
     try:
-        raw_policy = budget.read_json_cached(lease_policy_file, max_single_bytes=65536, record_type="lease_policy")
-        policy = decode_lease_policy(raw_policy)
-        skew_allowance = max(skew_allowance, float(policy.max_clock_skew_seconds))
+        doc = budget.read_json_cached(path, max_single_bytes=max_single_bytes, record_type=key)
     except FileNotFoundError:
-        pass
+        return None, True, False
     except QueueBudgetExhausted:
         raise
     except (OSError, TypeError, ValueError):
-        pass
-    return skew_allowance
-
-
-def _freshness_for_timestamp(
-    timestamp_raw: object,
-    interval_seconds: float,
-    now_dt: datetime,
-    *,
-    skew_allowance: float = _MAX_HEARTBEAT_FUTURE_SKEW_SECONDS,
-) -> tuple[str, int | None]:
-    ts = _parse_iso_utc(timestamp_raw)
-    if ts is None:
-        return "unavailable", None
-    elapsed = (now_dt - ts).total_seconds()
-    if elapsed < -skew_allowance:
-        return "unavailable", None
-    age_seconds = max(0, int(round(elapsed)))
-    if elapsed > interval_seconds * 3.0:
-        return "stale", age_seconds
-    return "fresh", age_seconds
+        return None, False, True
+    section = doc.get(key) if isinstance(doc, Mapping) else None
+    return (section, False, False) if isinstance(section, Mapping) else (None, False, True)
 
 
 def _observe_machine_state(
@@ -851,82 +863,40 @@ def _observe_machine_state(
     state_dir = shared_paths(shared_root)["machines"] / machine_name / "state"
     warnings: list[str] = []
 
-    agent_doc: dict[str, Any] | None = None
-    agent_missing = False
-    agent_unreadable = False
-    try:
-        agent_doc = budget.read_json_cached(state_dir / "agent.json", max_single_bytes=131072, record_type="agent")
-    except FileNotFoundError:
-        agent_missing = True
-    except QueueBudgetExhausted:
-        raise
-    except (OSError, TypeError, ValueError):
-        agent_unreadable = True
-
-    gpu_doc: dict[str, Any] | None = None
-    gpu_missing = False
-    gpu_unreadable = False
-    try:
-        gpu_doc = budget.read_json_cached(state_dir / "gpu.json", max_single_bytes=131072, record_type="gpu")
-    except FileNotFoundError:
-        gpu_missing = True
-    except QueueBudgetExhausted:
-        raise
-    except (OSError, TypeError, ValueError):
-        gpu_unreadable = True
-
-    summary_doc: dict[str, Any] | None = None
-    try:
-        summary_doc = budget.read_json_cached(
-            state_dir / "summary.json", max_single_bytes=262144, record_type="summary"
-        )
-    except FileNotFoundError:
-        summary_doc = None
-    except QueueBudgetExhausted:
-        raise
-    except (OSError, TypeError, ValueError):
-        summary_doc = None
-
-    agent = (
-        agent_doc.get("agent")
-        if isinstance(agent_doc, Mapping) and isinstance(agent_doc.get("agent"), Mapping)
-        else None
+    reg, reg_missing, reg_unreadable = _read_budgeted_section(
+        budget, machine_registration_path(shared_root, machine_name), max_single_bytes=65536, key="registration"
     )
-    gpu = gpu_doc.get("gpu") if isinstance(gpu_doc, Mapping) and isinstance(gpu_doc.get("gpu"), Mapping) else None
-    summary = (
-        summary_doc.get("summary")
-        if isinstance(summary_doc, Mapping) and isinstance(summary_doc.get("summary"), Mapping)
-        else None
+    agent, agent_missing, agent_unreadable = _read_budgeted_section(
+        budget, state_dir / "agent.json", max_single_bytes=131072, key="agent"
     )
-
-    interval = _DEFAULT_HEARTBEAT_INTERVAL_SECONDS
-    if agent is not None:
-        raw_interval = agent.get("heartbeat_interval_seconds")
-        if (
-            isinstance(raw_interval, (int, float))
-            and not isinstance(raw_interval, bool)
-            and math.isfinite(raw_interval)
-            and raw_interval > 0
-        ):
-            interval = float(raw_interval)
+    gpu, gpu_missing, gpu_unreadable = _read_budgeted_section(
+        budget, state_dir / "gpu.json", max_single_bytes=131072, key="gpu"
+    )
+    summary, _, _ = _read_budgeted_section(budget, state_dir / "summary.json", max_single_bytes=262144, key="summary")
 
     agent_state = str(agent.get("observed_state")) if agent is not None and agent.get("observed_state") else "unknown"
-    age_seconds: int | None = None
-    observed_at_str: str | None = None
-    if agent_unreadable or (not agent_missing and agent is None):
-        freshness = "unavailable"
-    elif agent_missing:
-        freshness = "missing"
-    elif agent_state == "stopped":
-        freshness = "stopped"
-        observed_at_str = agent.get("heartbeat_at") if isinstance(agent.get("heartbeat_at"), str) else None
-        _, age_seconds = _freshness_for_timestamp(observed_at_str, interval, now_dt)
-    else:
-        assert agent is not None
-        observed_at_str = agent.get("heartbeat_at") if isinstance(agent.get("heartbeat_at"), str) else None
-        freshness, age_seconds = _freshness_for_timestamp(
-            observed_at_str, interval, now_dt, skew_allowance=skew_allowance
-        )
+    observed_at_str = (
+        agent.get("heartbeat_at") if agent is not None and isinstance(agent.get("heartbeat_at"), str) else None
+    )
+    reg_err = "missing" if reg_missing else ("unreadable" if reg_unreadable else None)
+    agent_err = "missing" if agent_missing else ("unreadable" if agent_unreadable else None)
+    liveness_obs = observe_machine_liveness(
+        shared_root,
+        machine_name,
+        now_utc=now_dt,
+        skew_allowance=skew_allowance,
+        default_interval=_DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        max_interval_seconds=None,
+        check_machine_name=False,
+        require_active_state=False,
+        require_agent_generation=False,
+        allow_missing_registration=True,
+        reg_override=(reg, reg_err, None),
+        agent_override=(agent, agent_err, None),
+    )
+    interval = liveness_obs.agent_liveness.heartbeat_interval_seconds or _DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+    freshness = liveness_obs.freshness_status
+    age_seconds = liveness_obs.agent_liveness.age_seconds
 
     # Resource evidence freshness: machine_state.py only rewrites gpu.json/summary.json
     # when non-timestamp fields change (max_refresh_interval_seconds=None), while agent.json
@@ -941,7 +911,7 @@ def _observe_machine_state(
         resource_freshness = "missing"
     elif agent_state == "stopped":
         resource_freshness = "stopped"
-    elif _parse_iso_utc(gpu_observed_at) is None:
+    elif parse_utc_timestamp(gpu_observed_at, allow_naive=True) is None:
         resource_freshness = "unavailable"
     elif freshness == "fresh":
         agent_gen = agent.get("registration_generation") if agent is not None else None
@@ -951,11 +921,10 @@ def _observe_machine_state(
         else:
             resource_freshness = "fresh"
     else:
-        resource_freshness, gpu_age = _freshness_for_timestamp(
-            gpu_observed_at, interval, now_dt, skew_allowance=skew_allowance
+        st, gpu_age, _ = evaluate_timestamp_freshness(gpu_observed_at, interval, now_dt, skew_allowance=skew_allowance)
+        resource_freshness = (
+            "stale" if freshness == "stale" else ("unavailable" if st in {"invalid", "future_skew"} else st)
         )
-        if freshness == "stale":
-            resource_freshness = "stale"
         if age_seconds is None:
             age_seconds = gpu_age
 
@@ -983,25 +952,16 @@ def _observe_machine_state(
         if disc_status in {"invalid", "unavailable"}:
             capacity_known = False
 
-        raw_visible = gpu.get("visible_gpu_ids")
-        if not isinstance(raw_visible, list) or any(type(g) is not int or g < 0 for g in raw_visible):
+        parsed_visible = parse_gpu_id_list(gpu.get("visible_gpu_ids"))
+        parsed_reserved = parse_gpu_id_list(gpu.get("reserved_gpu_ids")) if "reserved_gpu_ids" in gpu else []
+        parsed_draining = parse_gpu_id_list(gpu.get("draining_gpu_ids")) if "draining_gpu_ids" in gpu else []
+        if None in (parsed_visible, parsed_reserved, parsed_draining):
             capacity_known = False
-        else:
-            visible_gpu_ids = sorted(set(raw_visible))
-
-        if "reserved_gpu_ids" in gpu:
-            raw_reserved = gpu.get("reserved_gpu_ids")
-            if not isinstance(raw_reserved, list) or any(type(g) is not int or g < 0 for g in raw_reserved):
-                capacity_known = False
-            else:
-                reserved_gpu_ids = sorted(set(raw_reserved))
-
-        if "draining_gpu_ids" in gpu:
-            raw_draining = gpu.get("draining_gpu_ids")
-            if not isinstance(raw_draining, list) or any(type(g) is not int or g < 0 for g in raw_draining):
-                capacity_known = False
-            else:
-                draining_gpu_ids = sorted(set(raw_draining))
+        visible_gpu_ids, reserved_gpu_ids, draining_gpu_ids = (
+            parsed_visible or [],
+            parsed_reserved or [],
+            parsed_draining or [],
+        )
 
         ext_raw = gpu.get("external_vram")
         if not isinstance(ext_raw, Mapping) and isinstance(policy_raw.get("external_vram"), Mapping):
@@ -1019,18 +979,7 @@ def _observe_machine_state(
     ):
         capacity_known = False
         # Stale/offline/missing/unknown-capacity machines render unknown slots and never inflate unreserved_gpus.
-        for gid in all_gpu_ids:
-            gpu_slots.append(
-                {
-                    "gpu_id": gid,
-                    "state": "unknown",
-                    "reservation_id": None,
-                    "task_id": None,
-                    "task_name": None,
-                    "group_name": None,
-                    "attempt_id": None,
-                }
-            )
+        gpu_slots.extend(_gpu_slot(gid, "unknown") for gid in all_gpu_ids)
         if freshness != "fresh":
             warnings.append(f"agent_{freshness}")
         if resource_freshness != "fresh" and f"resource_{resource_freshness}" not in warnings:
@@ -1068,31 +1017,26 @@ def _observe_machine_state(
         using_signature = (
             isinstance(gpu_sig, str) and bool(gpu_sig) and isinstance(summary_sig, str) and bool(summary_sig)
         )
-        gpu_ts = _parse_iso_utc(gpu.get("observed_at"))
-        summary_ts = _parse_iso_utc(summary.get("observed_at")) if summary is not None else None
+        gpu_ts = parse_utc_timestamp(gpu.get("observed_at"), allow_naive=True)
+        summary_ts = parse_utc_timestamp(summary.get("observed_at"), allow_naive=True) if summary is not None else None
         timestamps_close = (
             gpu_ts is not None
             and summary_ts is not None
             and abs((summary_ts - gpu_ts).total_seconds()) <= skew_allowance
         )
-        if using_signature:
-            snapshots_consistent = (
-                summary is not None
-                and timestamps_close
-                and gpu_sig == summary_sig
-                and summary_reserved == reserved_gpu_ids
+        snapshots_consistent = (
+            summary is not None
+            and summary_reserved == reserved_gpu_ids
+            and (
+                (timestamps_close and gpu_sig == summary_sig)
+                if using_signature
+                else (summary.get("observed_at") == gpu.get("observed_at"))
             )
-        else:
-            snapshots_consistent = (
-                summary is not None
-                and summary.get("observed_at") == gpu.get("observed_at")
-                and summary_reserved == reserved_gpu_ids
-            )
+        )
         raw_reservations = summary.get("machine_reservations") if summary is not None else None
         reservations_structurally_valid = isinstance(raw_reservations, list) and all(
             isinstance(res, Mapping)
-            and isinstance(res.get("gpu_ids"), list)
-            and all(type(g) is int and g >= 0 for g in res["gpu_ids"])
+            and parse_gpu_id_list(res.get("gpu_ids")) is not None
             and isinstance(res.get("state"), str)
             and res["state"] in {"active", "provisional"}
             for res in raw_reservations
@@ -1119,17 +1063,7 @@ def _observe_machine_state(
 
         for gid in all_gpu_ids:
             if gid in draining_set or (gid in reserved_set and gid not in visible_set):
-                gpu_slots.append(
-                    {
-                        "gpu_id": gid,
-                        "state": "draining",
-                        "reservation_id": None,
-                        "task_id": None,
-                        "task_name": None,
-                        "group_name": None,
-                        "attempt_id": None,
-                    }
-                )
+                gpu_slots.append(_gpu_slot(gid, "draining"))
                 continue
             if gid in reserved_set:
                 matched = reservations_by_gpu.get(gid) if snapshots_consistent else None
@@ -1147,54 +1081,21 @@ def _observe_machine_state(
                         "reserved_this_project" if matched.get("state") == "active" else "claiming_this_project"
                     )
                     gpu_slots.append(
-                        {
-                            "gpu_id": gid,
-                            "state": slot_state,
-                            "reservation_id": matched.get("reservation_id"),
-                            "task_id": task_id,
-                            "task_name": task_name,
-                            "group_name": matched.get("group_name"),
-                            "attempt_id": matched.get("attempt_id"),
-                        }
+                        _gpu_slot(
+                            gid,
+                            slot_state,
+                            reservation_id=matched.get("reservation_id"),
+                            task_id=task_id,
+                            task_name=task_name,
+                            group_name=matched.get("group_name"),
+                            attempt_id=matched.get("attempt_id"),
+                        )
                     )
                     continue
                 slot_state = "reserved_other_project" if attribution_trustworthy else "reserved_unattributed"
-                gpu_slots.append(
-                    {
-                        "gpu_id": gid,
-                        "state": slot_state,
-                        "reservation_id": None,
-                        "task_id": None,
-                        "task_name": None,
-                        "group_name": None,
-                        "attempt_id": None,
-                    }
-                )
+                gpu_slots.append(_gpu_slot(gid, slot_state))
                 continue
-            if gid in skipped_busy_set:
-                gpu_slots.append(
-                    {
-                        "gpu_id": gid,
-                        "state": "unreserved_external_vram",
-                        "reservation_id": None,
-                        "task_id": None,
-                        "task_name": None,
-                        "group_name": None,
-                        "attempt_id": None,
-                    }
-                )
-                continue
-            gpu_slots.append(
-                {
-                    "gpu_id": gid,
-                    "state": "unreserved",
-                    "reservation_id": None,
-                    "task_id": None,
-                    "task_name": None,
-                    "group_name": None,
-                    "attempt_id": None,
-                }
-            )
+            gpu_slots.append(_gpu_slot(gid, "unreserved_external_vram" if gid in skipped_busy_set else "unreserved"))
 
     cpu_lane = (
         _read_local_cpu_lane(runtime_root, budget, now_dt)
@@ -1387,14 +1288,10 @@ def _read_ready_v3_header_budgeted(
     budget: QueueObservationBudget,
 ) -> tuple[Mapping[str, Any] | None, bool, Mapping[str, Any], bool]:
     """Read ready_v3 state, dirty-marker presence, and owners catalog without writing."""
-    state_path = ready_v3_state_path(shared_root)
-    try:
-        raw_state = budget.read_json_cached(state_path, max_single_bytes=65536, record_type="ready_v3_state")
-    except FileNotFoundError:
-        return None, False, {}, True
-    except QueueBudgetExhausted:
-        raise
-    except (OSError, TypeError, ValueError):
+    raw_state = budget.read_json_optional(
+        ready_v3_state_path(shared_root), max_single_bytes=65536, record_type="ready_v3_state"
+    )
+    if raw_state is None:
         return None, False, {}, True
 
     body = raw_state.get("ready_v3")
@@ -1418,14 +1315,10 @@ def _read_ready_v3_header_budgeted(
         except OSError:
             return body, True, {}, True
 
-    owners_path = ready_v3_owners_path(shared_root)
-    try:
-        owners_doc = budget.read_json_cached(owners_path, max_single_bytes=262144, record_type="ready_v3_owners")
-    except FileNotFoundError:
-        return body, has_dirty, {}, True
-    except QueueBudgetExhausted:
-        raise
-    except (OSError, TypeError, ValueError):
+    owners_doc = budget.read_json_optional(
+        ready_v3_owners_path(shared_root), max_single_bytes=262144, record_type="ready_v3_owners"
+    )
+    if owners_doc is None:
         return body, has_dirty, {}, True
 
     owners_body = owners_doc.get("owners")
@@ -1463,14 +1356,12 @@ def _list_matching_buckets_budgeted(
         elif owner_type != "standalone":
             continue
 
-        manifest_path = ready_v3_owner_manifest_path(shared_root, owner_key)
-        try:
-            manifest_doc = budget.read_json_cached(
-                manifest_path, max_single_bytes=262144, record_type="ready_v3_manifest"
-            )
-        except QueueBudgetExhausted:
-            raise
-        except (FileNotFoundError, OSError, TypeError, ValueError):
+        manifest_doc = budget.read_json_optional(
+            ready_v3_owner_manifest_path(shared_root, owner_key),
+            max_single_bytes=262144,
+            record_type="ready_v3_manifest",
+        )
+        if manifest_doc is None:
             incomplete = True
             continue
 
@@ -1508,21 +1399,17 @@ def _list_matching_buckets_budgeted(
                     continue
             elif elig.startswith("subset."):
                 if subsets_entries is None:
-                    subsets_path = ready_v3_owner_subsets_path(shared_root, owner_key)
-                    try:
-                        subsets_doc = budget.read_json_cached(
-                            subsets_path, max_single_bytes=262144, record_type="ready_v3_subsets"
-                        )
-                        raw_sub = subsets_doc.get("subsets")
-                        raw_entries = raw_sub.get("entries") if isinstance(raw_sub, Mapping) else None
-                        if not isinstance(raw_entries, Mapping):
-                            raise ValueError("subsets entries missing")
-                        subsets_entries = raw_entries
-                    except QueueBudgetExhausted:
-                        raise
-                    except (FileNotFoundError, OSError, TypeError, ValueError):
+                    subsets_doc = budget.read_json_optional(
+                        ready_v3_owner_subsets_path(shared_root, owner_key),
+                        max_single_bytes=262144,
+                        record_type="ready_v3_subsets",
+                    )
+                    raw_sub = subsets_doc.get("subsets") if subsets_doc is not None else None
+                    raw_entries = raw_sub.get("entries") if isinstance(raw_sub, Mapping) else None
+                    if not isinstance(raw_entries, Mapping):
                         incomplete = True
                         break
+                    subsets_entries = raw_entries
                 sid = elig[len("subset.") :]
                 raw_machines = subsets_entries.get(sid)
                 if not isinstance(raw_machines, list) or not all(isinstance(m, str) for m in raw_machines):
@@ -1590,17 +1477,10 @@ def _read_bucket_page_budgeted(
         if expected_rev is None:
             return None
         fallback = ready_v3_bucket_page_path(shared_root, bucket.owner_key, bucket.bucket_name, page_index)
-        try:
-            doc = budget.read_json_cached(fallback, max_single_bytes=131072, record_type="ready_v3_page")
-        except FileNotFoundError:
-            return None
-        except QueueBudgetExhausted:
-            raise
-        except (OSError, TypeError, ValueError):
-            return None
-    except QueueBudgetExhausted:
-        raise
+        doc = budget.read_json_optional(fallback, max_single_bytes=131072, record_type="ready_v3_page")
     except (OSError, TypeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
         return None
 
     body = doc.get("page")
@@ -1941,8 +1821,7 @@ def _observe_gather_for_machine(
     try:
         gather_slot = read_gather_slot(cfg.shared_root, machine_name)
     except (OSError, ValueError, TypeError, KeyError):
-        if "gather_slot_corrupt" not in machine_view["warnings"]:
-            machine_view["warnings"].append("gather_slot_corrupt")
+        _add_warning(machine_view, "gather_slot_corrupt")
         return None, None, None, None, None, None, True
 
     if gather_slot is None:
@@ -1985,15 +1864,14 @@ def _observe_gather_for_machine(
     if target_task is None:
         authority_known = False
         incomplete = True
-        if gather_slot.task_id in budget._corrupt_tasks and "unreadable_task_record" not in machine_view["warnings"]:
-            machine_view["warnings"].append("unreadable_task_record")
+        if gather_slot.task_id in budget._corrupt_tasks:
+            _add_warning(machine_view, "unreadable_task_record")
     else:
         gather_overlay = target_task.gather_state
         if not isinstance(gather_overlay, Mapping) or not gather_slot.matches_overlay(gather_overlay):
             authority_known = False
             incomplete = True
-            if "gather_overlay_mismatch" not in machine_view["warnings"]:
-                machine_view["warnings"].append("gather_overlay_mismatch")
+            _add_warning(machine_view, "gather_overlay_mismatch")
         if (
             target_task.state.get("projection") != "queued"
             or target_task.is_paused
@@ -2044,8 +1922,7 @@ def _observe_gather_for_machine(
         elif gate.state == "invalid":
             authority_known = False
             incomplete = True
-            if "invalid_dependency_gate" not in machine_view["warnings"]:
-                machine_view["warnings"].append("invalid_dependency_gate")
+            _add_warning(machine_view, "invalid_dependency_gate")
         elif gate.state != "ready":
             target_structurally_infeasible = True
 
@@ -2125,11 +2002,9 @@ def _scan_machine_queues(
     incomplete = False
     if ready_v3_has_dirty:
         incomplete = True
-        if "ready_v3_dirty" not in machine_view["warnings"]:
-            machine_view["warnings"].append("ready_v3_dirty")
+        _add_warning(machine_view, "ready_v3_dirty")
     if ready_v3_state.get("state") != "active":
-        if "ready_index_inactive" not in machine_view["warnings"]:
-            machine_view["warnings"].append("ready_index_inactive")
+        _add_warning(machine_view, "ready_index_inactive")
         return True
 
     (
@@ -2177,8 +2052,7 @@ def _scan_machine_queues(
             return True
         if bucket_inc:
             incomplete = True
-            if "ready_index_unavailable" not in machine_view["warnings"]:
-                machine_view["warnings"].append("ready_index_unavailable")
+            _add_warning(machine_view, "ready_index_unavailable")
 
         for b in matched_buckets:
             machine_view["matched_buckets"].append(
@@ -2221,8 +2095,7 @@ def _scan_machine_queues(
                     if hydrated is None:
                         if bucket_entry.task_id in budget._corrupt_tasks:
                             incomplete = True
-                            if "unreadable_task_record" not in machine_view["warnings"]:
-                                machine_view["warnings"].append("unreadable_task_record")
+                            _add_warning(machine_view, "unreadable_task_record")
                         continue
                     if not task_is_ready_v3_indexable(hydrated) or hydrated.ready_generation != bucket_entry.ready_gen:
                         continue
@@ -2418,8 +2291,7 @@ def _scan_machine_queues(
                 if route_candidates >= budget.max_candidates_per_route:
                     incomplete = True
                     machine_view["route_truncated"] = True
-                    if "route_truncated" not in machine_view["warnings"]:
-                        machine_view["warnings"].append("route_truncated")
+                    _add_warning(machine_view, "route_truncated")
                     budget.mark_exhausted("route_candidates")
                     break
 
@@ -2790,7 +2662,11 @@ def build_queue_view(
             partial = True
 
     try:
-        skew_allowance = _read_skew_allowance_budgeted(cfg.shared_root, active_budget)
+        skew_allowance = read_skew_allowance_seconds(
+            cfg.shared_root,
+            default=_MAX_HEARTBEAT_FUTURE_SKEW_SECONDS,
+            reader=lambda p: active_budget.read_json_cached(p, max_single_bytes=65536, record_type="lease_policy"),
+        )
     except QueueBudgetExhausted:
         skew_allowance = _MAX_HEARTBEAT_FUTURE_SKEW_SECONDS
         partial = True
@@ -2857,52 +2733,29 @@ def build_queue_view(
     if active_budget.exhausted_reason is not None or active_budget.has_more_machines:
         partial = True
 
+    def _rank_key(item: Mapping[str, Any]) -> tuple[int, str]:
+        return (int(item["queue_rank"]) if type(item.get("queue_rank")) is int else 0, str(item["task_id"]))
+
     shared_pools = _build_shared_pools(machines)
-    dependency_waiting = sorted(
-        dependency_waiting_map.values(),
-        key=lambda item: (int(item["queue_rank"]) if type(item.get("queue_rank")) is int else 0, item["task_id"]),
-    )
-    cpu_waiting = sorted(
-        cpu_waiting_map.values(),
-        key=lambda item: (int(item["queue_rank"]) if type(item.get("queue_rank")) is int else 0, item["task_id"]),
-    )
+    dependency_waiting = sorted(dependency_waiting_map.values(), key=_rank_key)
+    cpu_waiting = sorted(cpu_waiting_map.values(), key=_rank_key)
 
     # Deduplicated summary aggregation.
-    unique_queued_task_ids: set[str] = set()
-    unique_paused_task_ids: set[str] = set()
-    stale_machine_count = 0
-    visible_gpus = 0
-    reserved_visible_gpus = 0
-    draining_gpus = 0
-    unreserved_gpus = 0
-    unknown_gpus = 0
+    all_waiting = [c for m in machines for c in m["waiting_candidates"]] + cpu_waiting + dependency_waiting
+    unique_queued_task_ids = {item["task_id"] for item in all_waiting}
+    unique_paused_task_ids = {item["task_id"] for item in all_waiting if item.get("paused") is True}
+    stale_machine_count = visible_gpus = reserved_visible_gpus = draining_gpus = unreserved_gpus = unknown_gpus = 0
 
     for machine in machines:
-        for cand in machine["waiting_candidates"]:
-            unique_queued_task_ids.add(cand["task_id"])
-            if cand.get("paused") is True:
-                unique_paused_task_ids.add(cand["task_id"])
-        is_fresh_machine = machine["freshness"] == "fresh" and machine["resource_freshness"] == "fresh"
-        if not is_fresh_machine:
+        if machine["freshness"] != "fresh" or machine["resource_freshness"] != "fresh":
             stale_machine_count += 1
             unknown_gpus += sum(1 for slot in machine["gpu_slots"] if slot.get("state") == "unknown")
         else:
             vis_set = set(machine["visible_gpu_ids"])
-            res_set = set(machine["reserved_gpu_ids"])
             visible_gpus += len(vis_set)
-            reserved_visible_gpus += len(vis_set & res_set)
+            reserved_visible_gpus += len(vis_set & set(machine["reserved_gpu_ids"]))
             draining_gpus += len(machine["draining_gpu_ids"])
             unreserved_gpus += len(machine["unreserved_gpu_ids"])
-
-    for cpu_item in cpu_waiting:
-        unique_queued_task_ids.add(cpu_item["task_id"])
-        if cpu_item.get("paused") is True:
-            unique_paused_task_ids.add(cpu_item["task_id"])
-
-    for dep_item in dependency_waiting:
-        unique_queued_task_ids.add(dep_item["task_id"])
-        if dep_item.get("paused") is True:
-            unique_paused_task_ids.add(dep_item["task_id"])
 
     summary = {
         "machine_count": len(machines),
