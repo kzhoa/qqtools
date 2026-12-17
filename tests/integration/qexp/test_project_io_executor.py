@@ -4226,3 +4226,108 @@ def test_stale_retry_syncs_interrupted_process_retirement(tmp_path, monkeypatch)
             executor.paths["project_io_requests"],
         ]
         assert executor._find_resolution(key, request) == ("stale", None)
+
+
+@pytest.mark.parametrize("lane,role", [("gpu", "primary"), ("gpu", "borrow"), ("cpu", "primary"), ("cpu", "borrow")])
+def test_expired_setup_still_observes_first_fitting_task(tmp_path, monkeypatch, lane, role):
+    from qqtools.plugins.qexp.commands.group import change_worker, create_group
+    from qqtools.plugins.qexp.queue_providers.ranked_v1 import provider
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
+
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "slow", runtime)
+    params = {}
+    if role == "borrow":
+        create_group(cfg, "borrow-group")
+        change_worker(cfg, "borrow-group", "gpu-1", "set", role="borrow")
+        params.update(group="borrow-group", placement={"mode": "group", "machines": []})
+    if lane == "cpu":
+        params.update(requested_gpus=0, requested_cpus=1)
+    task = submit(cfg, ["true"], working_dir=tmp_path, **params)
+    worker = project_io_scheduler_ops
+    now = 0
+    budgets = []
+
+    def fresh():
+        budget = SliceBudget(clock_ns=lambda: now)
+        budgets.append(budget)
+        return budget
+
+    def delay(fn):
+        def read(*args, **kwargs):
+            nonlocal now
+            now += 75_000_000
+            return fn(*args, **kwargs)
+
+        return read
+
+    monkeypatch.setattr(worker, "SliceBudget", fresh)
+    monkeypatch.setattr(worker, "load_root_config", delay(worker.load_root_config))
+    monkeypatch.setattr(provider, "read_gather_slot", delay(provider.read_gather_slot))
+    executor = ProjectIOExecutor(runtime)
+    try:
+        executor.begin_epoch()
+        request = executor.prepare_scheduler_observe(binding, revision, lane=lane, admission_role=role)
+        result = worker._scheduler_observe(request, runtime.root)
+        assert result["candidate"]["task_id"] == task.task_id
+        assert len(budgets) == 1 and budgets[0].elapsed_ms >= 75
+        assert budgets[0].records_used == 1 and 0 < budgets[0].operations_used <= 256
+    finally:
+        executor.shutdown()
+
+
+def test_worker_ranked_yields_reach_stall_monitor_and_clear(tmp_path, monkeypatch):
+    import os
+
+    child = tmp_path / "slow-reader"
+    child.mkdir()
+    (child / "sitecustomize.py").write_text("""
+import sys
+import time
+if 'qqtools.plugins.qexp.agent.project_io_worker' in sys.orig_argv:
+    from qqtools.plugins.qexp.agent.project_io.handlers import scheduler_ops as ops
+    original=ops.load_root_config
+    def slow(*args,**kwargs):
+        time.sleep(0.075)
+        return original(*args,**kwargs)
+    ops.load_root_config=slow
+""")
+    monkeypatch.setenv("PYTHONPATH", str(child) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    cfg, binding, revision = _registered(tmp_path, "slow", runtime)
+    from qqtools.plugins.qexp.runtime.ready_v3 import rebuild_ready_v3
+
+    parents = [submit(cfg, ["true"], working_dir=tmp_path) for _ in range(2)]
+    task = submit(cfg, ["true"], working_dir=tmp_path, depends_on_task_ids=[p.task_id for p in parents])
+    for parent in parents:
+        parent.state.update(projection="succeeded", reason="completed")
+        parent.meta["revision"] += 1
+        save_task(cfg, parent)
+    rebuild_ready_v3(cfg)
+    executor = ProjectIOExecutor(runtime)
+    try:
+        executor.begin_epoch()
+
+        def run(cont=None):
+            req = executor.prepare_scheduler_observe(
+                binding, revision, lane="gpu", admission_role="primary", ranked_continuation=cont
+            )
+            executor.start(req.request_id)
+            result = _wait_for_result(executor, req.request_id, timeout=20)
+            _wait_for_consumed(executor, req, timeout=20)
+            return result
+
+        for i in range(3):
+            result = run()
+            assert result.evidence["reason"] == "slice_exhausted"
+            assert result.scan_yield and result.scan_yield.dependency_offset == 1
+            assert result.scan_yield.elapsed_ms >= 75 and 0 < result.scan_yield.operations <= 256
+            assert bool(executor.scan_stalls.active()) == (i == 2)
+        assert len(executor.scan_stalls.take_warnings()) == 1
+        resumed = run(result.evidence["continuation"])
+        assert resumed.evidence["candidate"]["task_id"] == task.task_id
+        assert not executor.scan_stalls.active()
+    finally:
+        executor.shutdown()

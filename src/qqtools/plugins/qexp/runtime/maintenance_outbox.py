@@ -16,7 +16,15 @@ from .locks import exclusive
 from .project_activation import project_activation_transaction
 from .project_format import project_id
 from .records import new_id, utc_now, validate_identifier
-from .store import atomic_replace, check_mutation_fence, read_json_limited, require_json_size, sync_directory_fenced
+from .store import (
+    atomic_replace,
+    atomic_replace_encoded_json,
+    check_mutation_fence,
+    json_encoded_size,
+    read_json_limited,
+    require_json_size,
+    sync_directory_fenced,
+)
 
 
 class _Unchanged(Enum):
@@ -290,10 +298,64 @@ def _validate_active_slots(active_slots: object) -> dict[str, dict[str, Any]]:
     return normalized
 
 
+def _reset_pass(state: dict[str, Any]) -> None:
+    state.pop("pass_revision", None)
+    state.update(cursor_position=0, cycle_remaining=0, cycle_min_due=None)
+
+
+def _refresh_ready_order(state: dict[str, Any], now: datetime) -> None:
+    """Keep waiting peers ahead of arrivals, including through metadata invalidation."""
+    ready = {}
+    for key, entry in state["active_slots"].items():
+        due = _parse_utc(entry.get("due_at"))
+        if "state" not in entry or due is None or due <= now:
+            ready[int(key)] = due or now
+    order = []
+    hints = state.get("ready_order")
+    if isinstance(hints, list):
+        for position in hints:
+            if type(position) is int and position in ready:
+                order.append(position)
+                del ready[position]
+    order.extend(sorted(ready, key=lambda position: (ready[position], position)))
+    state["ready_order"] = order
+    if (
+        order
+        or not state["active_slots"]
+        or type(state.get("pass_revision")) is not int
+        or state["pass_revision"] != state["selection_revision"]
+    ):
+        _reset_pass(state)
+
+
+def _check_queue_capacity(state: dict[str, Any]) -> None:
+    legacy = {key: value for key, value in state.items() if key not in {"ready_order", "pass_revision"}}
+    require_json_size({"maintenance_queue": legacy}, max_bytes=_QUEUE_STATE_MAX_BYTES, record_type="maintenance_queue")
+
+
 def _write_queue_state_locked(cfg: object, state: dict[str, Any]) -> None:
-    payload = {"maintenance_queue": state}
-    require_json_size(payload, max_bytes=_QUEUE_STATE_MAX_BYTES, record_type="maintenance_queue")
-    atomic_replace(_state_path(cfg), payload)
+    _refresh_ready_order(state, datetime.now(timezone.utc))
+    # Legacy consumers must start a fresh pass. Keeping their counters neutral
+    # also prevents a partial scan from increasing the old writer's envelope.
+    persisted = state
+    if "pass_revision" in state:
+        persisted = {
+            **state,
+            "verified_prefix": [state["cursor_position"], state["cycle_remaining"], state["cycle_min_due"]],
+            "cursor_position": 0,
+            "cycle_remaining": 0,
+            "cycle_min_due": None,
+        }
+    payload = {"maintenance_queue": persisted}
+    if json_encoded_size(payload) <= _QUEUE_STATE_MAX_BYTES:
+        atomic_replace(_state_path(cfg), payload)
+    else:
+        # Only admission increases membership. Existing members must still
+        # be able to update timestamps and revision widths at capacity.
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if len(encoded) > _QUEUE_STATE_MAX_BYTES:
+            require_json_size(payload, max_bytes=_QUEUE_STATE_MAX_BYTES, record_type="maintenance_queue")
+        atomic_replace_encoded_json(_state_path(cfg), encoded)
     _SELECT_CACHE.pop(Path(cfg.shared_root), None)
 
 
@@ -441,25 +503,21 @@ def _load_queue_state_locked(cfg: object) -> dict[str, Any]:
     queue_epoch = raw.get("queue_epoch")
     if not isinstance(queue_epoch, str) or not queue_epoch:
         queue_epoch = uuid.uuid4().hex
-    cursor_position = raw.get("cursor_position", 0)
-    cycle_remaining = raw.get("cycle_remaining", 0)
+        raw.pop("pass_revision", None)
+    prefix = raw.get("verified_prefix")
+    if isinstance(prefix, list) and len(prefix) == 3:
+        cursor_position, cycle_remaining, cycle_min_due = prefix
+    else:
+        cursor_position, cycle_remaining, cycle_min_due = 0, 0, None
+        raw.pop("pass_revision", None)
     selection_revision = raw.get("selection_revision", raw["revision"])
-    cycle_min_due = raw.get("cycle_min_due")
-    if (
-        type(cursor_position) is not int
-        or cursor_position < 0
-        or type(cycle_remaining) is not int
-        or cycle_remaining < 0
-        or type(selection_revision) is not int
-        or selection_revision < 0
-        or (cycle_min_due is not None and not isinstance(cycle_min_due, str))
-    ):
+    if type(selection_revision) is not int or selection_revision < 0:
         return _reconstruct_queue_state_locked(
             cfg,
             base_next_position=raw["next_position"],
             base_revision=raw["revision"],
         )
-    return {
+    state = {
         "queue_epoch": queue_epoch,
         "next_position": raw["next_position"],
         "revision": raw["revision"],
@@ -469,7 +527,26 @@ def _load_queue_state_locked(cfg: object) -> dict[str, Any]:
         "cycle_remaining": cycle_remaining,
         "cycle_min_due": cycle_min_due,
         "active_slots": active_slots,
+        "ready_order": raw.get("ready_order"),
+        "pass_revision": raw.get("pass_revision"),
     }
+    hints = state["ready_order"]
+    if (
+        not isinstance(hints, list)
+        or any(type(pos) is not int or str(pos) not in active_slots for pos in hints)
+        or len(set(hints)) != len(hints)
+    ):
+        state["ready_order"] = []
+        _reset_pass(state)
+    if (
+        type(cursor_position) is not int
+        or cursor_position < 0
+        or type(cycle_remaining) is not int
+        or cycle_remaining < 0
+        or (cycle_min_due is not None and not isinstance(cycle_min_due, str))
+    ):
+        _reset_pass(state)
+    return state
 
 
 def _queue_remove_locked(cfg: object, state: dict[str, Any], position: int, *, persist: bool = True) -> None:
@@ -561,6 +638,14 @@ def _commit_queue_slot(
     filename: str,
 ) -> None:
     """Persist the active-slot registration in queue.json after its immutable slot file is durable."""
+    # utc_now() has second precision. A new slot must not jump ahead of a
+    # retry which matured earlier in that same second.
+    _refresh_ready_order(state, datetime.now(timezone.utc))
+    _register_queue_slot(state, record, filename)
+    _write_queue_state_locked(cfg, state)
+
+
+def _register_queue_slot(state: dict[str, Any], record: dict[str, Any], filename: str) -> None:
     position = record["queue_position"]
     pos_key = str(position)
     existing = state["active_slots"].get(pos_key)
@@ -575,9 +660,7 @@ def _commit_queue_slot(
     state["next_position"] = max(state["next_position"], position + 1)
     state["revision"] += 1
     state["selection_revision"] += 1
-    state["cycle_remaining"] = 0
-    state["cycle_min_due"] = None
-    _write_queue_state_locked(cfg, state)
+    _reset_pass(state)
 
 
 def prepare_work(
@@ -693,6 +776,9 @@ def _prepare_locked(
         max_bytes=_QUEUE_SLOT_MAX_BYTES,
         record_type="maintenance_queue_slot",
     )
+    prospective = {**state, "active_slots": state["active_slots"].copy()}
+    _register_queue_slot(prospective, record, filename)
+    _check_queue_capacity(prospective)
     check_mutation_fence(_index_root(cfg))
     _index_root(cfg).mkdir(parents=True, exist_ok=True)
     # Persist immutable slot first so interrupted prepare recovers at this exact position.
@@ -1137,6 +1223,22 @@ def _project_wait_summary_locked(
     }
 
 
+def _verified_prefix(state: dict[str, Any], positions: list[int]) -> int:
+    """Resume only a current, consecutive prefix of the future-only scan."""
+    count = len(positions) - state["cycle_remaining"]
+    if (
+        type(state.get("pass_revision")) is not int
+        or state["pass_revision"] != state["selection_revision"]
+        or not 0 < count < len(positions)
+        or positions[count - 1] != state["cursor_position"]
+    ):
+        return 0
+    slots = state["active_slots"]
+    # All positions have known future timestamps when the ready order is empty.
+    earliest = min((slots[str(pos)]["due_at"] for pos in positions[:count]), key=_parse_utc)
+    return count if earliest == state["cycle_min_due"] else 0
+
+
 def select_due_work(
     cfg: object,
     *,
@@ -1150,63 +1252,36 @@ def select_due_work(
     with exclusive(_lock_path(cfg)):
         state = _load_queue_state_locked(cfg)
         now = datetime.now(timezone.utc)
-        cached = _SELECT_CACHE.get(cache_key)
-        if cached is not None and cached[0] == state["queue_epoch"] and cached[1] == state["selection_revision"]:
-            cached_next_due = cached[2]
-            if cached_next_due is None:
-                result: dict[str, Any] = {"descriptor": None, "next_due_at": None, "more": False}
-                if include_idle_blocking:
-                    result["idle_blocking"] = False
-                return result
-            try:
-                due_dt = datetime.fromisoformat(cached_next_due.replace("Z", "+00:00"))
-            except ValueError:
-                due_dt = None
-            if due_dt is not None and due_dt.tzinfo is not None and due_dt > now:
-                result = {"descriptor": None, "next_due_at": cached_next_due, "more": False}
-                if include_idle_blocking:
-                    result["idle_blocking"] = cached[3]
-                return result
-
+        _refresh_ready_order(state, now)
         active_slots = state["active_slots"]
-        active_count = len(active_slots)
-        if active_count == 0:
-            if state["cursor_position"] != 0 or state["cycle_min_due"] is not None or state["cycle_remaining"] != 0:
-                state["cursor_position"] = 0
-                state["cycle_remaining"] = 0
-                state["cycle_min_due"] = None
-                _write_queue_state_locked(cfg, state)
+        ready = state["ready_order"]
+        cached = _SELECT_CACHE.get(cache_key)
+        if not active_slots:
             _SELECT_CACHE[cache_key] = (state["queue_epoch"], state["selection_revision"], None, False)
-            result = {"descriptor": None, "next_due_at": None, "more": False}
+            result: dict[str, Any] = {"descriptor": None, "next_due_at": None, "more": False}
             if include_idle_blocking:
                 result["idle_blocking"] = False
             return result
 
-        cursor_position = state["cursor_position"]
-        cycle_min_due = state["cycle_min_due"]
-        cycle_remaining = state["cycle_remaining"]
-        if cycle_remaining <= 0:
-            cycle_remaining = active_count
-        else:
-            cycle_remaining = min(cycle_remaining, active_count)
-        scan_limit = min(max_scan, cycle_remaining)
+        if not ready and cached is not None and cached[:2] == (state["queue_epoch"], state["selection_revision"]):
+            summary = _project_wait_summary_locked(state, now=now)
+            if not summary["has_runnable"] and summary["next_due_at"] == cached[2]:
+                result = {"descriptor": None, "next_due_at": cached[2], "more": False}
+                if include_idle_blocking:
+                    result["idle_blocking"] = cached[3]
+                return result
 
-        sorted_positions = sorted(int(pos) for pos in active_slots)
-        after_cursor = [pos for pos in sorted_positions if pos > cursor_position]
-        before_or_equal = [pos for pos in sorted_positions if pos <= cursor_position]
-        ordered = (after_cursor + before_or_equal)[:scan_limit]
-
-        scanned_count = 0
-        scanned_min_due = cycle_min_due
-        scanned_min_due_dt = _parse_utc(cycle_min_due)
-        last_position = cursor_position
-        for position in ordered:
+        positions = ready or sorted(int(pos) for pos in active_slots)
+        prefix = 0 if ready else _verified_prefix(state, positions)
+        minimum = state["cycle_min_due"] if prefix else None
+        minimum_dt = _parse_utc(minimum)
+        pass_revision = state["selection_revision"]
+        _reset_pass(state)
+        for position in positions[prefix : prefix + max_scan]:
             entry = active_slots.get(str(position))
             if entry is None:
                 continue
             record, position = _candidate_record(cfg, state, position, entry["identity"], entry["filename"])
-            scanned_count += 1
-            last_position = position
             if record is None:
                 continue
             if record["state"] in _TERMINAL_STATES:
@@ -1226,40 +1301,49 @@ def select_due_work(
                     due_at=record["due_at"],
                 )
                 state["selection_revision"] += 1
-            due_at = record["due_at"]
-            due = _parse_utc(due_at)
-            if due is None:
-                continue
-            if due > now:
-                if scanned_min_due_dt is None or due < scanned_min_due_dt:
-                    scanned_min_due_dt = due
-                    scanned_min_due = due_at
-                continue
-            state["cursor_position"] = position
-            state["cycle_remaining"] = max(0, cycle_remaining - scanned_count)
-            state["cycle_min_due"] = None
-            _write_queue_state_locked(cfg, state)
-            return {"descriptor": record, "next_due_at": scanned_min_due, "more": False}
+            due = _parse_utc(record["due_at"])
+            if due is None or due <= datetime.now(timezone.utc):
+                _refresh_ready_order(state, datetime.now(timezone.utc))
+                order = state["ready_order"]
+                if position in order:
+                    order.remove(position)
+                order.append(position)
+                _write_queue_state_locked(cfg, state)
+                if due is None:
+                    # Keep unverifiable evidence pending without blocking other peers.
+                    result = {"descriptor": None, "next_due_at": None, "more": True}
+                    if include_idle_blocking:
+                        result["idle_blocking"] = False
+                    return result
+                return {"descriptor": record, "next_due_at": None, "more": False}
+            if minimum_dt is None or due < minimum_dt:
+                minimum_dt = due
+                minimum = record["due_at"]
+            prefix += 1
 
-        remaining_after = max(0, cycle_remaining - scanned_count)
-        completed_cycle = remaining_after == 0
-        state["cursor_position"] = last_position
-        state["cycle_remaining"] = remaining_after
-        state["cycle_min_due"] = None if completed_cycle else scanned_min_due
+        complete = not active_slots
+        if not ready and pass_revision == state["selection_revision"]:
+            complete = prefix == len(positions)
+            if not complete and prefix:
+                state.update(
+                    pass_revision=pass_revision,
+                    cursor_position=positions[prefix - 1],
+                    cycle_remaining=len(positions) - prefix,
+                    cycle_min_due=minimum,
+                )
         _write_queue_state_locked(cfg, state)
-        has_idle_blocking = (
-            completed_cycle and scanned_min_due is not None and _has_idle_blocking_active_work_locked(state)
-        )
-        if completed_cycle:
-            _SELECT_CACHE[cache_key] = (
-                state["queue_epoch"],
-                state["selection_revision"],
-                scanned_min_due,
-                has_idle_blocking,
-            )
-        result = {"descriptor": None, "next_due_at": scanned_min_due, "more": not completed_cycle}
+        next_due = None
+        idle_blocking = False
+        if complete:
+            summary = _project_wait_summary_locked(state, now=datetime.now(timezone.utc))
+            complete = not summary["has_runnable"]
+            if complete:
+                next_due = summary["next_due_at"]
+                idle_blocking = summary["idle_blocking"]
+                _SELECT_CACHE[cache_key] = (state["queue_epoch"], state["selection_revision"], next_due, idle_blocking)
+        result = {"descriptor": None, "next_due_at": next_due, "more": not complete}
         if include_idle_blocking:
-            result["idle_blocking"] = has_idle_blocking
+            result["idle_blocking"] = idle_blocking
         return result
 
 
@@ -1279,16 +1363,28 @@ def project_wait_summary(
     *,
     fallback_due_at: str | None = None,
     fallback_idle_blocking: bool = False,
+    checked_descriptor: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return earliest due time, runnable-work hint, and idle-blocking status across active slots."""
     with exclusive(_lock_path(cfg)):
         state = _load_queue_state_locked(cfg)
-        return _project_wait_summary_locked(
+        summary = _project_wait_summary_locked(
             state,
             now=datetime.now(timezone.utc),
             fallback_due_at=fallback_due_at,
             fallback_idle_blocking=fallback_idle_blocking,
         )
+        if checked_descriptor is not None:
+            # A just-committed handoff can cover the entire roster in one turn.
+            slots = state["active_slots"]
+            slot = slots.get(str(checked_descriptor["queue_position"]))
+            summary["confirmed"] = bool(
+                not summary["has_runnable"]
+                and len(slots) == 1
+                and slot
+                and all(slot.get(key) == checked_descriptor[key] for key in ("identity", "state", "due_at"))
+            )
+        return summary
 
 
 def retire_work(

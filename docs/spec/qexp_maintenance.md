@@ -112,13 +112,18 @@ scoped reconstruction; it never means complete.
 The JSON identity index, active or retired descriptor, immutable queue-slot
 record, and `queue.json` active-slot table are authoritative recovery evidence.
 `queue.json` is protected by the maintenance outbox lock, tracks `next_position`,
-`revision`, `selection_revision`, active slot mappings, rotation cursor,
-remaining cycle entries, and earliest delayed due time, and may be reconstructed
+`revision`, `selection_revision`, active slot mappings, due order,
+negative scan position, remaining entries and earliest delayed due time, and may be reconstructed
 from immutable JSON queue slots and active descriptors if absent. Every enqueue,
 state/due-time update, and retirement advances `selection_revision`, allowing
 process-local `select_due_work` polling to skip redundant reads when idle or
 delayed. Legacy `queue-index.sqlite3` files are retired under the outbox lock
 during L2 upgrade.
+
+Selection releases the outbox lock before execution. A consumer settling a
+step through the service must match the selected descriptor progress revision
+under the lock. A late result cannot rewind a peer checkpoint, postpone it,
+or retire the newer revision. Full audit owns its own checkpoint synchronization.
 
 Descriptor preparation writes immutable JSON slot evidence first, commits the
 active-slot allocation in `queue.json`, writes the active descriptor, and
@@ -176,6 +181,37 @@ its outbox checkpoint updates; a yielded invocation does not create a second
 synthetic progress revision. A complete pass over active descriptors with none
 due returns the persisted earliest `next_due_at` instead of keeping the Project
 hot.
+
+**L1 machine rolling.** The optional `ready_order` array records active positions
+in service order. The queue lock protects selection and rotation. A selection
+moves to the tail before returning and invalidates any negative scan. It cannot
+commit the business effect. A deferred retry rejoins behind already eligible
+peers. With stable membership evidence and continued successful turns, an item
+with k eligible entries ahead is visited after at most k such entries. New
+arrivals cannot extend that prefix. Unknown metadata requires inspection.
+Changes to a descriptor's state or due time invalidate its old summary durably
+before replacement. Retirement, activation and replay retain their own fences.
+
+A future-only pass checks descriptors in position order. Its optional
+`pass_revision` binds the consecutive `verified_prefix` to the current selection
+revision. A hit, repair, changed membership, missing proof or elapsed deadline
+invalidates the pass. The current slot summary can veto waiting. A selected
+descriptor's own delay covers a Project only when its just-checked identity,
+state and due time match the sole active slot. Otherwise the worker requires
+another turn before publishing a Project timer. An absent audit scope retires
+only the corresponding unchanged obligation and requires confirmation too.
+
+These fields are expendable. Older writers can discard both. New readers
+reconstruct order and restart verification when hints are lost. Finite revisit
+bounds apply after the last such reset. Mixed installations retain the old
+binary's scheduling limitations until restarted. Queue files remain bounded to
+512 KiB. New registration checks the previous indented representation without
+hints before writing an immutable slot. Compact JSON can accommodate extra
+metadata within the same limit. Legacy cycle counters stay neutral. Downgrade
+readers ignore the optional fields. An older writer still needs enough room for
+its own indented encoding when timestamps or revision numbers grow. At the
+limit, drain entries with an upgraded writer before downgrading.
+No descriptor or execution format changes are required.
 
 Indexed Group control writers hold the Group writer fence while admitting and
 settling a step. Operation metadata carries an optional `group_effect_revision`.

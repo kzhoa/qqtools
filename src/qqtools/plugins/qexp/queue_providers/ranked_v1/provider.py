@@ -60,7 +60,7 @@ from ...runtime.ready_v3 import (
     task_is_ready_v3_indexable,
     verify_ranked_bucket_membership,
 )
-from ...runtime.ready_v3.traversal import _ScanBudgetExceeded, advance_groups_digest
+from ...runtime.ready_v3.traversal import _ScanBudgetExceeded, _trim_continuation_to_budget, advance_groups_digest
 from ...runtime.records import TaskRecord, normalize_group_record
 from ...runtime.submission_control import read_submission_state
 from ...runtime.tasks import load_task
@@ -242,22 +242,29 @@ class _BoundedDependencyEvaluator:
         *,
         budget: Any | None = None,
         start_index: int = 0,
+        exit_cost: int = 0,
     ) -> tuple[DependencyGate | None, int | None]:
+        """Return the gate and the first paused or non-ready edge, if any."""
         deps = task.depends_on_task_ids
         if not deps or start_index >= len(deps):
             return DependencyGate("ready"), None
         start = max(0, int(start_index))
         for idx in range(start, len(deps)):
+            if idx > start and getattr(budget, "at_checkpoint_limit", False):
+                return None, idx
+            # A new Gather cursor needs a four-read base header even on a hard yield.
+            if exit_cost and budget.remaining_operations < exit_cost + 2:
+                return None, idx
             dep_id = deps[idx]
             cached_edge = self._edges.get(dep_id)
             if cached_edge is not None:
-                if budget is not None:
+                if budget is not None and not getattr(budget, "in_resumable_slice", False):
                     deadline_ns = getattr(budget, "_deadline_ns", None)
                     clock_ns = getattr(budget, "clock_ns", None)
                     if callable(clock_ns) and isinstance(deadline_ns, int) and clock_ns() >= deadline_ns:
                         return None, idx
                 if not cached_edge.is_ready:
-                    return cached_edge, None
+                    return cached_edge, idx
                 continue
 
             if budget is not None:
@@ -298,7 +305,7 @@ class _BoundedDependencyEvaluator:
                     edge = DependencyGate("ready")
             self._edges[dep_id] = edge
             if not edge.is_ready:
-                return edge, None
+                return edge, idx
         return DependencyGate("ready"), None
 
 
@@ -331,7 +338,9 @@ def _entry_dependency_verdict(
     return "ready" if gate.is_ready else "blocked"
 
 
-def _capture_base_header_bounded(cfg: object, *, budget: Any | None = None) -> dict[str, Any] | None:
+def _capture_base_header_bounded(
+    cfg: object, *, budget: Any | None = None, mark_yield: bool = False
+) -> dict[str, Any] | None:
     """Capture 4-op base ready_v3 header (without O(G) Group reads) under SliceBudget."""
     try:
         _charge_budget_op(budget)
@@ -348,7 +357,11 @@ def _capture_base_header_bounded(cfg: object, *, budget: Any | None = None) -> d
         activation_epoch, activation_sequence = watermark
         _charge_budget_op(budget)
         owners_doc = read_ready_v3_owners(cfg, require_present=True)
-    except (_GroupBudgetExceeded, ReadyV3StorageError, OSError, ValueError):
+    except _GroupBudgetExceeded:
+        if mark_yield:
+            _mark_budget_yield(budget)
+        return None
+    except (ReadyV3StorageError, OSError, ValueError):
         return None
     entries = owners_doc.get("entries", {})
     if not isinstance(entries, Mapping):
@@ -374,8 +387,11 @@ def _capture_witness_bounded(
     *,
     budget: Any | None = None,
     group_cache: dict[str, dict[str, Any]] | None = None,
+    optional: bool = False,
 ) -> dict[str, Any] | None:
-    """Capture a SliceBudget-bounded ready_v3 + Group witness failing closed on missing Groups."""
+    """Capture a witness, allowing optional observations to stop between Groups."""
+    if optional and getattr(budget, "at_checkpoint_limit", False):
+        return None
     base = _capture_base_header_bounded(cfg, budget=budget)
     if base is None:
         return None
@@ -383,6 +399,8 @@ def _capture_witness_bounded(
     cache = group_cache if group_cache is not None else {}
     running_digest: str | None = None
     for _owner_key, meta in sorted(entries.items()):
+        if optional and getattr(budget, "at_checkpoint_limit", False):
+            return None
         if not isinstance(meta, Mapping) or meta.get("owner_type") != "group":
             continue
         group_name = meta.get("group_name")
@@ -423,6 +441,27 @@ class _ActiveGatherContext:
     decision: GatherPolicyDecision | None
     stale_slot: bool = False
     maintenance_hint: dict[str, Any] | None = None
+    completed_dependencies: dict[str, Any] | None = None
+
+
+def _mark_budget_yield(budget: Any | None, stage: str = "scan") -> None:
+    if getattr(budget, "in_resumable_slice", False):
+        budget.yield_stage = stage
+
+
+def _scan_budget_cursor(
+    cursor: RankedContinuation | None,
+    gather: _ActiveGatherContext | None,
+    budget: Any | None,
+    max_bytes: int | None,
+) -> RankedContinuation | None:
+    _mark_budget_yield(budget)
+    if cursor is None or not getattr(budget, "in_resumable_slice", False):
+        return cursor
+    cursor = replace(cursor, gather_dep_progress=gather.completed_dependencies if gather else None)
+    if max_bytes is not None and max_bytes > 0:
+        cursor = _trim_continuation_to_budget(cursor, max_bytes=max_bytes)
+    return cursor
 
 
 def _build_gather_maintenance_hint(
@@ -443,19 +482,39 @@ def _build_gather_maintenance_hint(
     return hint
 
 
+def _validated_gather_cursor(
+    cfg: object, cursor: RankedContinuation | None, budget: Any | None
+) -> RankedContinuation | None:
+    """Invalidate the entire old position before a dependency pause can reuse its header."""
+    if cursor is None or not cursor.gather_dep_progress or not getattr(budget, "in_resumable_slice", False):
+        return cursor
+    header = _capture_base_header_bounded(cfg, budget=budget, mark_yield=True)
+    if not header or any(
+        header[key] != getattr(cursor, key)
+        for key in ("index_revision", "rebuild_generation", "activation_epoch", "activation_sequence")
+    ):
+        return None
+    return cursor
+
+
 def _with_gather_dep_progress(
     cfg: object,
     continuation: RankedContinuation | None,
     exc: _GatherDepBudgetExceeded,
     *,
+    budget: Any | None,
     lane: str,
     free_capacity: int,
     admission_role: str | None = None,
     usage_digest: str | None = None,
+    max_bytes: int | None = None,
 ) -> RankedContinuation | None:
     if continuation is not None:
-        return replace(continuation, gather_dep_progress=exc.to_dict())
-    base = _capture_base_header_bounded(cfg)
+        cursor = replace(continuation, gather_dep_progress=exc.to_dict())
+        if max_bytes is not None and max_bytes > 0:
+            cursor = _trim_continuation_to_budget(cursor, max_bytes=max_bytes)
+        return cursor
+    base = _capture_base_header_bounded(cfg, budget=budget)
     if base is None:
         return None
     return RankedContinuation(
@@ -488,7 +547,7 @@ def _resolve_active_gather_context(
     submission_cache: dict[str, str],
     group_cache: dict[str, dict[str, Any]],
     budget: Any | None = None,
-    gather_dep_progress: Mapping[str, Any] | None = None,
+    gather_cursor: RankedContinuation | None = None,
 ) -> _ActiveGatherContext | None:
     """Resolve and cross-verify the derived Gather slot against Task authority, strictly read-only."""
     effective_mv = (
@@ -651,34 +710,44 @@ def _resolve_active_gather_context(
                 else:
                     group_limit = worker.get("gpu_limit_gpus")
 
+    completed_dependencies = None
     if not infeasible and authority_known:
         task_revision = int(task.meta.get("revision", 0))
+        identity = {
+            "task_id": task.task_id,
+            "task_revision": task_revision,
+            "ready_generation": task.ready_generation,
+            "gather_id": slot.gather_id,
+            "gather_generation": slot.generation,
+        }
+        dep_count = len(task.depends_on_task_ids)
         gather_dep_start = 0
-        if (
-            gather_dep_progress is not None
-            and gather_dep_progress.get("task_id") == task.task_id
-            and gather_dep_progress.get("task_revision") == task_revision
-            and gather_dep_progress.get("ready_generation") == task.ready_generation
-            and gather_dep_progress.get("gather_id") == slot.gather_id
-            and gather_dep_progress.get("gather_generation") == slot.generation
+        scoped = getattr(budget, "in_resumable_slice", False)
+        gather_dep_progress = gather_cursor.gather_dep_progress if gather_cursor else None
+        if gather_dep_progress is not None and all(
+            gather_dep_progress.get(key) == value for key, value in identity.items()
         ):
-            gather_dep_start = max(0, int(gather_dep_progress.get("dep_index", 0)))
+            offset = gather_dep_progress.get("dep_index")
+            if type(offset) is int and 0 <= offset <= dep_count:
+                gather_dep_start = offset
         try:
-            gate, paused_idx = dep_eval.gate_bounded(task, budget=budget, start_index=gather_dep_start)
+            gate, paused_idx = dep_eval.gate_bounded(
+                task,
+                budget=budget,
+                start_index=gather_dep_start,
+                exit_cost=4 if scoped and gather_cursor is None else 0,
+            )
         except _DependencyReadError:
             authority_known = False
         else:
             if gate is None:
-                raise _GatherDepBudgetExceeded(
-                    task_id=task.task_id,
-                    task_revision=task_revision,
-                    ready_generation=task.ready_generation,
-                    gather_id=slot.gather_id,
-                    gather_generation=slot.generation,
-                    dep_index=int(paused_idx or 0),
-                )
+                raise _GatherDepBudgetExceeded(**identity, dep_index=int(paused_idx or 0))
             if not gate.is_ready:
                 infeasible = True
+            # Recheck a blocked edge on resume without replaying its ready prefix.
+            ready_prefix = dep_count if gate.is_ready else paused_idx
+            if scoped and ready_prefix:
+                completed_dependencies = {**identity, "dep_index": ready_prefix}
 
     req_gpus = max(1, int(task.spec.requested_gpus))
     decision = evaluate_gather_policy(
@@ -704,6 +773,7 @@ def _resolve_active_gather_context(
         worker=worker,
         decision=decision,
         maintenance_hint=hint,
+        completed_dependencies=completed_dependencies,
     )
 
 
@@ -869,7 +939,7 @@ def observe_ranked_candidate_raw(
             "reason": "no_free_capacity",
             "candidate": None,
             "continuation": None,
-            "witness": _capture_witness_bounded(cfg, budget=budget),
+            "witness": _capture_witness_bounded(cfg, budget=budget, optional=True),
             "compaction_needed": False,
         }
 
@@ -890,6 +960,7 @@ def observe_ranked_candidate_raw(
     dep_eval = _BoundedDependencyEvaluator(cfg, load_task_fn=load_task_fn, operation_exists_fn=operation_exists_fn)
     gather_ctx: _ActiveGatherContext | None = None
     if lane == "gpu":
+        continuation = _validated_gather_cursor(cfg, continuation, budget)
         try:
             gather_ctx = _resolve_active_gather_context(
                 cfg,
@@ -904,13 +975,16 @@ def observe_ranked_candidate_raw(
                 submission_cache=submission_cache,
                 group_cache=group_cache,
                 budget=budget,
-                gather_dep_progress=continuation.gather_dep_progress if continuation is not None else None,
+                gather_cursor=continuation,
             )
         except _GatherDepBudgetExceeded as exc:
+            _mark_budget_yield(budget, "gather")
             next_cont = _with_gather_dep_progress(
                 cfg,
                 continuation,
                 exc,
+                budget=budget if getattr(budget, "in_resumable_slice", False) else None,
+                max_bytes=max_continuation_bytes if getattr(budget, "in_resumable_slice", False) else None,
                 lane=lane,
                 free_capacity=free_capacity,
                 admission_role=admission_role,
@@ -926,6 +1000,7 @@ def observe_ranked_candidate_raw(
                 "compaction_needed": False,
             }
         except _GroupBudgetExceeded:
+            _mark_budget_yield(budget)
             return {
                 "scheduling_model": "ranked_queue_v1",
                 "outcome": "none",
@@ -965,7 +1040,7 @@ def observe_ranked_candidate_raw(
                         worker=gather_ctx.worker,
                     ),
                     "continuation": None,
-                    "witness": _capture_witness_bounded(cfg, budget=budget),
+                    "witness": _capture_witness_bounded(cfg, budget=budget, optional=True),
                     "compaction_needed": False,
                     "maintenance_hint": gather_ctx.maintenance_hint,
                 }
@@ -1117,6 +1192,7 @@ def observe_ranked_candidate_raw(
                 free_capacity=free_capacity,
                 group_usage_digest=usage_digest,
             )
+        enriched_cont = _scan_budget_cursor(enriched_cont, gather_ctx, budget, max_continuation_bytes)
         return {
             "scheduling_model": "ranked_queue_v1",
             "outcome": "none",
@@ -1228,6 +1304,7 @@ def probe_ranked_primary_demand_raw(
     dep_eval = _BoundedDependencyEvaluator(cfg, load_task_fn=load_task_fn, operation_exists_fn=operation_exists_fn)
     gather_ctx: _ActiveGatherContext | None = None
     if lane == "gpu":
+        continuation = _validated_gather_cursor(cfg, continuation, budget)
         try:
             gather_ctx = _resolve_active_gather_context(
                 cfg,
@@ -1242,13 +1319,16 @@ def probe_ranked_primary_demand_raw(
                 submission_cache=submission_cache,
                 group_cache=group_cache,
                 budget=budget,
-                gather_dep_progress=continuation.gather_dep_progress if continuation is not None else None,
+                gather_cursor=continuation,
             )
         except _GatherDepBudgetExceeded as exc:
+            _mark_budget_yield(budget, "gather")
             next_cont = _with_gather_dep_progress(
                 cfg,
                 continuation,
                 exc,
+                budget=budget if getattr(budget, "in_resumable_slice", False) else None,
+                max_bytes=max_continuation_bytes if getattr(budget, "in_resumable_slice", False) else None,
                 lane=lane,
                 free_capacity=free_capacity,
                 usage_digest=usage_digest,
@@ -1269,6 +1349,7 @@ def probe_ranked_primary_demand_raw(
                 "emptiness_witness": None,
             }
         except _GroupBudgetExceeded:
+            _mark_budget_yield(budget)
             return {
                 "scheduling_model": "ranked_queue_v1",
                 "demand": "unresolved",
@@ -1433,7 +1514,7 @@ def probe_ranked_primary_demand_raw(
         limit_usage = dict(slice_limit_usage)
 
     if scan["status"] == "budget_reached":
-        cont = scan["continuation"]
+        cont = _scan_budget_cursor(scan["continuation"], gather_ctx, budget, max_continuation_bytes)
         return {
             "scheduling_model": "ranked_queue_v1",
             "demand": "unresolved",
@@ -1561,7 +1642,7 @@ def probe_ranked_quiescence_raw(
 
     can_resume_cpu = False
     if continuation_lane == "cpu" and isinstance(pinned_witness, Mapping):
-        base_header = _capture_base_header_bounded(cfg, budget=budget)
+        base_header = _capture_base_header_bounded(cfg, budget=budget, mark_yield=True)
         if base_header is None:
             return {"scheduling_model": "ranked_queue_v1", "state": "pending", "continuation": None, "witness": None}
         base_header.pop("_entries", None)
@@ -1583,6 +1664,7 @@ def probe_ranked_quiescence_raw(
         active_continuation = None
         gather_ctx: _ActiveGatherContext | None = None
         if lane == "gpu":
+            lane_cont = _validated_gather_cursor(cfg, lane_cont, budget)
             try:
                 gather_ctx = _resolve_active_gather_context(
                     cfg,
@@ -1597,13 +1679,16 @@ def probe_ranked_quiescence_raw(
                     submission_cache=submission_cache,
                     group_cache=group_cache,
                     budget=budget,
-                    gather_dep_progress=lane_cont.gather_dep_progress if lane_cont is not None else None,
+                    gather_cursor=lane_cont,
                 )
             except _GatherDepBudgetExceeded as exc:
+                _mark_budget_yield(budget, "gather")
                 next_cont = _with_gather_dep_progress(
                     cfg,
                     lane_cont,
                     exc,
+                    budget=budget if getattr(budget, "in_resumable_slice", False) else None,
+                    max_bytes=max_continuation_bytes if getattr(budget, "in_resumable_slice", False) else None,
                     lane="gpu",
                     free_capacity=int(gpu_capacity) if gpu_capacity is not None else 0,
                 )
@@ -1618,6 +1703,7 @@ def probe_ranked_quiescence_raw(
                     "witness": None,
                 }
             except _GroupBudgetExceeded:
+                _mark_budget_yield(budget)
                 return {
                     "scheduling_model": "ranked_queue_v1",
                     "state": "pending",
@@ -1714,7 +1800,7 @@ def probe_ranked_quiescence_raw(
                 "witness": scan.get("witness") or effective_pinned,
             }
         if scan["status"] == "budget_reached":
-            next_cont = scan["continuation"]
+            next_cont = _scan_budget_cursor(scan["continuation"], gather_ctx, budget, max_continuation_bytes)
             scan_witness = scan.get("witness")
             if (
                 lane == "cpu"
@@ -1747,6 +1833,14 @@ def probe_ranked_quiescence_raw(
             return {"scheduling_model": "ranked_queue_v1", "state": "pending", "continuation": None, "witness": None}
         if lane == "gpu":
             effective_pinned = scan["witness"]
+            if getattr(budget, "at_checkpoint_limit", False):
+                _mark_budget_yield(budget)
+                return {
+                    "scheduling_model": "ranked_queue_v1",
+                    "state": "pending",
+                    "continuation": {"lane": "cpu", "cursor": None, "pinned_witness": effective_pinned},
+                    "witness": None,
+                }
         last_witness = scan["witness"]
 
     if last_witness is None or effective_pinned is None or dict(last_witness) != dict(effective_pinned):

@@ -406,6 +406,7 @@ def _compute_groups_digest(
     budget: Any | None = None,
     after_owner: str | None = None,
     initial_digest: str | None = None,
+    allow_checkpoint: bool = True,
     progress_out: dict[str, Any] | None = None,
 ) -> str | None:
     """Compute bounded sha256 digest of eligibility-changing Group metadata for all active group owners."""
@@ -424,6 +425,13 @@ def _compute_groups_digest(
         group_name = meta.get("group_name")
         if not isinstance(group_name, str) or not group_name:
             continue
+        if (
+            allow_checkpoint
+            and progress_out is not None
+            and last_owner != after_owner
+            and getattr(budget, "at_checkpoint_limit", False)
+        ):
+            raise _ScanBudgetExceeded()
         _charge_operation(budget)
         try:
             gdoc = read_group(cfg.shared_root, group_name, should_request_repair=False)
@@ -531,6 +539,12 @@ def list_matching_buckets(
     for owner_key, owner_meta in sorted(owners_doc.get("entries", {}).items()):
         if after_owner is not None and owner_key <= after_owner:
             continue
+        if (
+            progress_out is not None
+            and last_completed_owner != after_owner
+            and getattr(budget, "at_checkpoint_limit", False)
+        ):
+            raise _ScanBudgetExceeded()
         owner_type = owner_meta.get("owner_type")
         group_name: str | None = None
         if owner_type == "group":
@@ -1168,6 +1182,9 @@ def bounded_first_fit_scan(
                 budget=budget,
                 after_owner=w_after,
                 initial_digest=w_digest,
+                # A new pre-scan cursor cannot retain the prior dependency position or
+                # compare its original digest. Finish a recheck under the hard limit.
+                allow_checkpoint=valid_continuation is None or not valid_continuation.groups_digest,
                 progress_out=w_prog,
             )
         except _ScanBudgetExceeded:
@@ -1277,6 +1294,7 @@ def bounded_first_fit_scan(
     heap: list[tuple[int, str, bool, int]] = []
     cursors: list[_BucketCursor] = []
     page_reads = 0
+    resolved_new_head = False
     page_budget_hit = False
     record_budget_hit = False
     storage_error = False
@@ -1413,9 +1431,19 @@ def bounded_first_fit_scan(
                 )
             )
             continue
+        if (
+            len(bucket.page_bounds) != bucket.page_count
+            and resolved_new_head
+            and getattr(budget, "at_checkpoint_limit", False)
+        ):
+            page_budget_hit = True
+            bucket_start_idx = idx_in_buckets
+            break
         cursor_idx = len(cursors)
         cursors.append(_BucketCursor(bucket=bucket, page_index=start_page, entries=[], offset=0, loaded=False))
         _push_next_page(cursor_idx)
+        if cursors[cursor_idx].has_exact_head:
+            resolved_new_head = True
         if storage_error:
             return _unresolved_result()
         if page_budget_hit:
@@ -1448,6 +1476,12 @@ def bounded_first_fit_scan(
             break
         cur = cursors[idx]
         if not is_loaded:
+            # Reloading a saved head only reconstructs the heap. Yield after fresh progress.
+            resolving_head = not cur.has_exact_head
+            if resolving_head and resolved_new_head and getattr(budget, "at_checkpoint_limit", False):
+                heapq.heappush(heap, (rank, tid, False, idx))
+                page_budget_hit = True
+                break
             saved_offset = cur.offset
             loaded_entries = _read_page_checked(cur.bucket, cur.page_index)
             if loaded_entries is None:
@@ -1474,6 +1508,8 @@ def bounded_first_fit_scan(
                 cur.has_exact_head = True
                 cur.head_key = None
                 _push_next_page(idx)
+            if resolving_head and cur.has_exact_head:
+                resolved_new_head = True
             continue
 
         if evaluated >= max_evaluations or (budget is not None and not budget.can_start_record()):
@@ -1534,20 +1570,22 @@ def bounded_first_fit_scan(
     # does not falsely invalidate an exhausted scan's pre/post witness match!
     post_witness: dict[str, Any] | None = None
     if exhausted:
-        # Must check fresh state, dirty, watermark, owners, AND bounded Groups digest
-        end_state = read_ready_v3_state(cfg)
-        end_watermark = read_activation_watermark(root)
-        if (
-            end_state is None
-            or end_state.get("state") != "active"
-            or has_dirty_markers(cfg)
-            or end_watermark is None
-            or int(end_state["index_revision"]) != index_rev
-            or int(end_state["rebuild_generation"]) != rebuild_gen
-            or end_watermark != (activation_epoch, activation_sequence)
-        ):
-            return _unresolved_result(evaluated)
         try:
+            if getattr(budget, "at_checkpoint_limit", False):
+                raise _ScanBudgetExceeded()
+            # Must check fresh state, dirty, watermark, owners, AND bounded Groups digest
+            end_state = read_ready_v3_state(cfg)
+            end_watermark = read_activation_watermark(root)
+            if (
+                end_state is None
+                or end_state.get("state") != "active"
+                or has_dirty_markers(cfg)
+                or end_watermark is None
+                or int(end_state["index_revision"]) != index_rev
+                or int(end_state["rebuild_generation"]) != rebuild_gen
+                or end_watermark != (activation_epoch, activation_sequence)
+            ):
+                return _unresolved_result(evaluated)
             _charge_operation(budget)
             end_owners = read_ready_v3_owners(cfg, require_present=True)
         except _ScanBudgetExceeded:

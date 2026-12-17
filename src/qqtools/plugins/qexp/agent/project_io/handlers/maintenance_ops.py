@@ -81,6 +81,8 @@ def _maintenance_descriptor_advance(
     idle_blocking = progress.get("idle_blocking", maintenance_state == "waiting")
     if type(idle_blocking) is not bool or (idle_blocking and maintenance_state != "waiting"):
         raise ValueError("maintenance descriptor returned an invalid idle blocker.")
+    if progress.get("needs_confirmation") and maintenance_state in {"waiting", "idle"}:
+        return {"maintenance_state": "pending", "next_due_at": None, "more": True, "idle_blocking": False}
     return {
         "maintenance_state": maintenance_state,
         "next_due_at": next_due_at,

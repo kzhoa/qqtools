@@ -144,6 +144,8 @@ class SliceBudget:
     clock_ns: Callable[[], int] = time.monotonic_ns
     records_used: int = 0
     operations_used: int = 0
+    yield_stage: str | None = field(default=None, init=False)
+    _resumable: bool = field(default=False, init=False, repr=False)
     _deadline_ns: int = field(init=False)
 
     def __post_init__(self) -> None:
@@ -173,9 +175,45 @@ class SliceBudget:
             return "deadline"
         return None
 
+    @contextmanager
+    def resumable(self) -> Iterator[SliceBudget]:
+        """Admit a fresh slice whose soft deadline is checked at resumable boundaries."""
+        if self._resumable or self.operations_used or self.records_used or self.yield_stage:
+            raise RuntimeError("resumable work requires a fresh slice budget.")
+        ledger = InvocationLedger(
+            1,
+            operation_limit=self.policy.operation_hard_limit,
+            deadline_ms=self.policy.soft_deadline_ms,
+            clock_ns=self.clock_ns,
+        )
+        with ledger.admitted(
+            maximum_operations=self.policy.operation_hard_limit,
+            charge=lambda: self.operations_used,
+            allow_first_overrun=True,
+        ) as reservation:
+            if reservation is None:
+                raise RuntimeError("fresh slice admission failed.")
+            ledger.consume_semantic_item()
+            self._resumable = True
+            try:
+                yield self
+            finally:
+                self._resumable = False
+
+    @property
+    def in_resumable_slice(self) -> bool:
+        return self._resumable
+
+    @property
+    def at_checkpoint_limit(self) -> bool:
+        """Return whether a resumable step should yield at its next checkpoint."""
+        return self._resumable and self.clock_ns() >= self._deadline_ns
+
     def can_start_record(self, *, operations: int = 1, check_deadline: bool = True) -> bool:
         if type(operations) is not int or operations <= 0:
             raise ValueError("record operations must be a positive integer.")
+        if check_deadline and self.records_used and self.at_checkpoint_limit:
+            return False
         return self.records_used < self.policy.record_hard_limit and self.can_start_operation(
             operations=operations, check_deadline=check_deadline
         )
@@ -185,7 +223,7 @@ class SliceBudget:
         if type(operations) is not int or operations <= 0:
             raise ValueError("operation count must be a positive integer.")
         return self.operations_used + operations <= self.policy.operation_hard_limit and (
-            not check_deadline or self.clock_ns() < self._deadline_ns
+            not check_deadline or self._resumable or self.clock_ns() < self._deadline_ns
         )
 
     def consume_operation(self, *, operations: int = 1) -> None:
@@ -278,7 +316,7 @@ class InvocationLedger:
             return "deadline"
         return None
 
-    def can_admit(self, *, maximum_operations: int = 1) -> bool:
+    def can_admit(self, *, maximum_operations: int = 1, allow_first_overrun: bool = False) -> bool:
         """Return whether one more semantic item can reserve its exit cost."""
         self._validate_count(maximum_operations, "maximum_operations", positive=True)
         if self.semantic_items_remaining <= 0:
@@ -287,15 +325,34 @@ class InvocationLedger:
         if self.operations_remaining < maximum_operations:
             self._exhaustion_reason = self._exhaustion_reason or "operations"
             return False
-        if self.clock_ns() >= self._deadline_ns:
+        if self.clock_ns() >= self._deadline_ns and not (
+            allow_first_overrun
+            and not (self.semantic_items_consumed or self.operations_consumed or self.operations_reserved)
+        ):
             self._exhaustion_reason = self._exhaustion_reason or "deadline"
             return False
         return True
 
-    def reserve_operations(self, *, maximum_operations: int) -> OperationReservation | None:
+    @contextmanager
+    def admitted(
+        self, *, maximum_operations: int, charge: Callable[[], int], allow_first_overrun: bool = False
+    ) -> Iterator[OperationReservation | None]:
+        """Charge measured usage on exit unless the caller already settled the reservation."""
+        reservation = self.reserve_operations(
+            maximum_operations=maximum_operations, allow_first_overrun=allow_first_overrun
+        )
+        try:
+            yield reservation
+        finally:
+            if reservation is not None and reservation._active:
+                reservation.commit(actual_operations=charge())
+
+    def reserve_operations(
+        self, *, maximum_operations: int, allow_first_overrun: bool = False
+    ) -> OperationReservation | None:
         """Reserve a step's maximum operation cost before beginning the step."""
         self._validate_count(maximum_operations, "maximum_operations", positive=True)
-        if not self.can_admit(maximum_operations=maximum_operations):
+        if not self.can_admit(maximum_operations=maximum_operations, allow_first_overrun=allow_first_overrun):
             return None
         self.operations_reserved += maximum_operations
         return OperationReservation(self, maximum_operations)

@@ -459,6 +459,12 @@ The implementation must preserve these invariants:
 15. `ready_v3`, `indexes/task-dependencies/`, `indexes/task-observation/`, and summaries are rebuildable from durable truth; `scheduling/rank-authority.json` self-heals monotonically from Task truth under exclusive `schema_lock`.
 16. Every consumer of derived data must establish what committed facts the result covers and whether incomplete publication could invalidate its use. Unknown coverage limits the claims the consumer may make.
 17. Missing evidence alone does not prove absence. If permission to execute, replace or reclaim depends on something being absent, the runtime must establish that absence before granting permission.
+18. For every continuously eligible background obligation, identify which facts must stay stable,
+    which service opportunities it requires and what demonstrates progress. Given those opportunities
+    and returning dependencies, bounded work must advance toward completion or expose a concrete
+    blocker with its retry or intervention condition. Repeated admission, elapsed time and retries
+    alone do not demonstrate progress. Waiting requires evidence that no covered work is runnable
+    before the next wakeup or a wakeup mechanism covering changes.
 
 ### 4.1 Coverage of derived data
 
@@ -1609,6 +1615,19 @@ to elapsed time. Dispatch conditionally commits progress. A primary lookup
 resumes after the last examined slot, and borrow admission and quiescence
 require final verification of both route revisions. Recovery's one-shot
 emptiness check retains its independent deadline.
+
+Ordinary ranked dispatch (50 ms) and primary, idle and quiescence probes (500 ms)
+admit work before configuration reads. An expired soft deadline permits the first
+bounded resumable unit to finish, including an indivisible dependency lookup and
+cleanup check. The ordinary limits of 64 records and 256 charged operations still
+apply, as do tighter caller limits. A yield cannot authorize a claim, Borrow or
+idle admission. The separate cross-Project primary proof verifier keeps its
+existing bounded sequence of verification slices within one request.
+
+For ranked scans, `shared` denotes the shared Project index. A partition tagged
+`ranked` identifies the lane, phase and a digest of logical position and validity
+evidence across merged owners. Elapsed time, costs and disposable caches do not
+identify the position. This diagnostic never authorizes scheduling.
 
 **Compatibility level L1 (machine rolling).** A worker can attach an optional
 typed `scan_yield` to the machine-local Project I/O result envelope. Its

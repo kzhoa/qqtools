@@ -650,3 +650,178 @@ def test_f08_gather_target_with_many_dependencies_resumes_across_slices(tmp_path
         q_cont = qr["continuation"]
         assert q_cont is not None
     assert q_final is not None
+
+
+@pytest.mark.parametrize("operation", ["observe", "primary", "quiescence"])
+def test_suspended_gather_preserves_completed_dependencies_across_ranked_work(tmp_path, operation):
+    from qqtools.plugins.qexp.queue_providers.ranked_v1 import provider
+    from qqtools.plugins.qexp.runtime.ready_v3 import RankedContinuation, rebuild_ready_v3
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
+
+    cfg = _make_project(tmp_path, machine="g1")
+
+    def new(width, **kwargs):
+        return submit_specs(
+            cfg, [dict(command=["true"], working_directory=str(tmp_path), requested_gpus=width, machine="g1", **kwargs)]
+        )[0]
+
+    parents = [new(1) for _ in range(3)]
+    for parent in parents:
+        parent.state["projection"] = "succeeded"
+        save_task(cfg, parent)
+    deps = [d.task_id for d in parents]
+    wide = new(2, depends_on_task_ids=deps)
+    other = new(1, depends_on_task_ids=deps)
+    rebuild_ready_v3(cfg)
+    _arm_gather(cfg, wide.task_id)
+    mv = MachineView(
+        machine_name="g1",
+        visible_gpus=(0, 1),
+        external_busy_gpus=(1,),
+        unreserved_gpu_capacity=1,
+        capacity_known=True,
+        group_usage_known=True,
+    )
+
+    def turn(state):
+        now = 0
+        budget = SliceBudget(clock_ns=lambda: now)
+        with budget.resumable():
+            now = 600_000_000
+            kwargs = dict(machine_name="g1", machine_view=mv, budget=budget)
+            if operation == "observe":
+                value = provider.observe_ranked_candidate_raw(
+                    cfg,
+                    **kwargs,
+                    lane="gpu",
+                    admission_role="primary",
+                    free_capacity=1,
+                    continuation=RankedContinuation.from_dict(state) if state else None,
+                )
+                if value["candidate"]:
+                    assert value["candidate"]["task_id"] == other.task_id
+                return value["outcome"] == "candidate", value["continuation"]
+            if operation == "primary":
+                value = provider.probe_ranked_primary_demand_raw(
+                    cfg, **kwargs, lane="gpu", visible_capacity=2, free_capacity=1, probe_state=state
+                )
+                return value["demand"] == "runnable_now", value["probe_state"]
+            value = provider.probe_ranked_quiescence_raw(
+                cfg,
+                **kwargs,
+                operation_kind="scheduler_quiescence_probe",
+                gpu_capacity=1,
+                cpu_capacity=0,
+                continuation=state,
+            )
+            return value["state"] == "active", value["continuation"]
+
+    def cursor(state):
+        return state if operation == "observe" else state["continuation" if operation == "primary" else "cursor"]
+
+    state = None
+    offsets = []
+    for _ in range(12):
+        done, state = turn(state)
+        if done:
+            break
+        progress = cursor(state)["gather_dep_progress"]
+        offsets.append(progress["dep_index"])
+        if len(offsets) == 1:
+            import copy
+
+            for key, value in [("dep_index", 99), ("gather_id", "replacement")]:
+                invalid = copy.deepcopy(state)
+                cursor(invalid)["gather_dep_progress"][key] = value
+                assert cursor(turn(invalid)[1])["gather_dep_progress"]["dep_index"] == 1
+            invalid = copy.deepcopy(state)
+            cursor(invalid)["index_revision"] += 1
+            _, restarted = turn(invalid)
+            assert cursor(restarted)["index_revision"] == cursor(state)["index_revision"]
+            assert cursor(turn(restarted)[1])["gather_dep_progress"]["dep_index"] == 2
+    assert done and offsets[:3] == [1, 2, 3] and offsets == sorted(offsets)
+
+
+def test_expired_gather_selection_skips_optional_witness(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp.queue_providers.ranked_v1 import provider
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget
+
+    cfg = _make_project(tmp_path)
+    (task,) = submit_specs(
+        cfg, [dict(command=["true"], working_directory=str(tmp_path), requested_gpus=2, machine="g1")]
+    )
+    _arm_gather(cfg, task.task_id)
+    now = 0
+    budget = SliceBudget(clock_ns=lambda: now)
+    monkeypatch.setattr(provider, "_capture_base_header_bounded", lambda *a, **kw: pytest.fail("optional read"))
+    with budget.resumable():
+        now = 600_000_000
+        result = provider.observe_ranked_candidate_raw(
+            cfg,
+            machine_name="g1",
+            lane="gpu",
+            admission_role="primary",
+            free_capacity=2,
+            budget=budget,
+            machine_view=MachineView(
+                machine_name="g1",
+                visible_gpus=(0, 1),
+                unreserved_gpu_capacity=2,
+                capacity_known=True,
+                group_usage_known=True,
+            ),
+        )
+    assert result["candidate"]["task_id"] == task.task_id
+    assert result["witness"] is None
+
+
+def test_stale_gather_rechecks_only_blocked_edge_before_ranked_resume(tmp_path):
+    from qqtools.plugins.qexp.queue_providers.ranked_v1 import provider
+    from qqtools.plugins.qexp.runtime.ready_v3 import RankedContinuation, rebuild_ready_v3
+    from qqtools.plugins.qexp.runtime.work_budget import SliceBudget, WorkBudgetPolicy
+
+    cfg = _make_project(tmp_path)
+    spec = dict(command=["true"], working_directory=str(tmp_path), requested_gpus=1, machine="g1")
+    parents = sorted(submit_specs(cfg, [spec.copy() for _ in range(12)]), key=lambda t: t.task_id)
+    for parent in parents:
+        parent.state["projection"] = "succeeded" if parent is not parents[-1] else "failed"
+        save_task(cfg, parent)
+    wide, other = submit_specs(
+        cfg, [dict(spec, requested_gpus=2, depends_on_task_ids=[p.task_id for p in parents]), spec]
+    )
+    rebuild_ready_v3(cfg)
+    _arm_gather(cfg, wide.task_id)
+    cont = None
+    reads = []
+
+    def load(root, tid):
+        reads.append(tid)
+        return load_task(root, tid)
+
+    for _ in range(6):
+        budget = SliceBudget(policy=WorkBudgetPolicy(operation_hard_limit=32), clock_ns=lambda: 0)
+        with budget.resumable():
+            value = provider.observe_ranked_candidate_raw(
+                cfg,
+                machine_name="g1",
+                lane="gpu",
+                admission_role="primary",
+                free_capacity=1,
+                budget=budget,
+                continuation=cont,
+                load_task_fn=load,
+                machine_view=MachineView(
+                    machine_name="g1",
+                    visible_gpus=(0, 1),
+                    external_busy_gpus=(1,),
+                    unreserved_gpu_capacity=1,
+                    capacity_known=True,
+                    group_usage_known=True,
+                ),
+            )
+        if value["candidate"]:
+            break
+        cont = RankedContinuation.from_dict(value["continuation"])
+    assert value["candidate"] and value["candidate"]["task_id"] == other.task_id
+    assert reads.count(parents[0].task_id) == 1
+    assert reads.count(parents[-1].task_id) >= 2

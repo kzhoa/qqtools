@@ -14,6 +14,26 @@ from qqtools.plugins.qexp.cli.parser import build_parser
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
 
 
+def _read_prefix(task_id, project, run, *, clock=time.monotonic, sleep=time.sleep):
+    """Wait for a fresh index only at the first-task story's prefix assertion."""
+    deadline = clock() + 10
+    attempts = 0
+    error = "qexp: Task observation index is unavailable."
+    while True:
+        attempts += 1
+        rc, captured = run("show", task_id[:8])
+        if rc != 1 or captured.out or captured.err.splitlines() not in ([error], [f"Project: {project}", error]):
+            break
+        if clock() >= deadline:
+            break
+        sleep(0.05)
+        if clock() >= deadline:
+            break
+    assert rc == 0, f"prefix read returned {rc} after {attempts} attempts\n{captured.out}\n{captured.err}"
+    assert task_id in captured.out
+    return rc, captured
+
+
 @pytest.fixture
 def cli(tmp_path, monkeypatch, capsys):
     project = tmp_path / "training project"
@@ -21,20 +41,16 @@ def cli(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(project)
     parser = build_parser()
 
-    def invoke(*argv, codes=(0,)):
+    def run(*argv):
+        return main(list(argv)), capsys.readouterr()
+
+    def invoke(*argv, codes=(0,), prefix_of=None):
         current = parser.parse_args(list(argv))
-        deadline = time.monotonic() + 10
-        while True:
-            rc = main(list(argv))
-            captured = capsys.readouterr()
-            if (
-                current.command_spec.handler != "porcelain_show"
-                or rc != 1
-                or "Task observation publication is in progress." not in captured.err
-                or time.monotonic() >= deadline
-            ):
-                break
-            time.sleep(0.05)
+        if prefix_of is None:
+            rc, captured = run(*argv)
+        else:
+            assert argv == ("show", prefix_of[:8])
+            rc, captured = _read_prefix(prefix_of, project, run)
         assert rc in codes, f"{argv} returned {rc}\n{captured.out}\n{captured.err}"
         hints = []
         for line in (captured.out + "\n" + captured.err).splitlines():
@@ -83,9 +99,10 @@ def test_first_task_from_fresh_machine(cli):
     cli("wait", "@last", "--timeout", "90s")
     logs, _ = cli("logs", "@last")
     assert "first task output" in logs
-    for selector in ("@last", task_id[:8]):
-        shown, _ = cli("show", selector)
-        assert task_id in shown
+    shown, _ = cli("show", "@last")
+    assert task_id in shown
+    shown, _ = cli("show", task_id[:8], prefix_of=task_id)
+    assert task_id in shown
 
 
 def test_failure_diagnosis_missing_log_and_retry(cli, tmp_path):
@@ -129,3 +146,47 @@ def test_stopped_agent_diagnostic_action(cli):
     assert f"Project {binding.project_id}" not in output
     assert f"Project {binding.project_id}" in expanded
     cli(*hints[0])
+
+
+@pytest.mark.parametrize(
+    "case", ["success", "wrong_task", "permanent", "ambiguous", "partial", "extra", "code", "expired"]
+)
+def test_prefix_wait_is_bounded_and_rejects_other_failures(case):
+    from types import SimpleNamespace
+
+    now = 0
+    calls = []
+
+    def sleep(seconds):
+        nonlocal now
+        assert seconds == 0.05
+        now += 10 if case == "expired" else seconds
+
+    def run(*argv):
+        calls.append(argv)
+        err = "Project: /work\nqexp: Task observation index is unavailable.\n"
+        if case == "success" and len(calls) == 2:
+            return 0, SimpleNamespace(out="task00000001", err="")
+        if case == "wrong_task":
+            return 0, SimpleNamespace(out="task00000002", err="")
+        if case == "ambiguous":
+            err = "qexp: ambiguous\n"
+        if case == "extra":
+            err += "another problem\n"
+        return (2 if case == "code" else 1), SimpleNamespace(out="partial" if case == "partial" else "", err=err)
+
+    def read():
+        return _read_prefix("task00000001", "/work", run, clock=lambda: now, sleep=sleep)
+
+    if case == "success":
+        assert read()[0] == 0
+        assert len(calls) == 2
+    else:
+        with pytest.raises(AssertionError) as failure:
+            read()
+        if case == "permanent":
+            assert "index is unavailable." in str(failure.value)
+            assert len(calls) == 200
+        else:
+            assert len(calls) == 1
+    assert set(calls) == {("show", "task0000")}

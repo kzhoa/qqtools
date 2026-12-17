@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 import socket
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -17,6 +18,7 @@ from ....runtime.work_budget import SliceBudget, probe_work_budget_policy
 from ..fence import BindingAuthorityChanged, MutationFence, claim_binding_is_current, read_worker_registry
 from ..protocol import ProjectIOEpoch, ProjectIOProcess, ProjectIORequest
 from ..scheduling import execution as scheduler_execution
+from ..scheduling.stalls import SCAN_OPERATIONS, SCAN_YIELD_REQUEST_ENV, ranked_scan_yield
 from ..transport import ProjectIOProtocolError
 
 _CLAIM_CAPACITY_KEYS = frozenset(
@@ -457,19 +459,45 @@ def _generic_selection_result_to_wire(provider_name: str, result: Any) -> dict[s
     }
 
 
+def _run_scan(
+    request: ProjectIORequest,
+    budget_factory: Callable[[], SliceBudget],
+    scan: Callable[..., dict[str, Any]],
+    **kwargs: Any,
+) -> dict[str, Any]:
+    from ....queue_providers import get_queue_provider
+
+    provider = get_queue_provider()
+    budget = budget_factory()
+    if provider.provider_name != "ranked_v1":
+        return scan(request, provider, budget, **kwargs)
+    with budget.resumable():
+        evidence = scan(request, provider, budget, **kwargs)
+        if (
+            budget.yield_stage
+            and request.operation_kind in SCAN_OPERATIONS
+            and (request_id := os.environ.get(SCAN_YIELD_REQUEST_ENV))
+            and request_id == request.request_id
+        ):
+            evidence["_scan_yield"] = ranked_scan_yield(evidence, budget, request.parameters.get("lane", "gpu"))
+        return evidence
+
+
 def _scheduler_quiescence_probe(
     request: ProjectIORequest, _runtime_root: Path, *, probe_state: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Prove complete queue absence independently of dispatch positions."""
-    from ....queue_providers import get_queue_provider
+    return _run_scan(request, _probe_slice_budget, _quiescence_probe_slice, probe_state=probe_state)
+
+
+def _quiescence_probe_slice(
+    request: ProjectIORequest, provider: Any, budget: SliceBudget, *, probe_state: dict[str, Any] | None
+) -> dict[str, Any]:
     from ....runtime.admission_factories import open_read_context
-    from ....runtime.queue_contracts import MachineView
     from ..protocol.queue_adapter import unfreeze_mapping
     from ..protocol.quiescence import is_initial_empty_legacy_probe_state
 
-    provider = get_queue_provider()
     wire_model = _wire_model_name(provider.provider_name)
-    budget = _probe_slice_budget()
     cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
     read_ctx = open_read_context(cfg)
     # QQTOOLS-COMPAT-0038: an old daemon may launch this worker before its restart.
@@ -523,16 +551,16 @@ def _scheduler_quiescence_probe(
 
 def _scheduler_primary_probe(request: ProjectIORequest, _runtime_root: Path) -> dict[str, Any]:
     """Scan primary truth independently of dispatch positions."""
-    from ....queue_providers import get_queue_provider
+    return _run_scan(request, _probe_slice_budget, _primary_probe_slice)
+
+
+def _primary_probe_slice(request: ProjectIORequest, provider: Any, budget: SliceBudget) -> dict[str, Any]:
     from ....runtime.admission_factories import open_read_context
-    from ....runtime.queue_contracts import MachineView
     from ..protocol.queue_adapter import unfreeze_mapping
     from ..protocol.quiescence import is_initial_empty_legacy_probe_state
 
-    provider = get_queue_provider()
     wire_model = _wire_model_name(provider.provider_name)
     parameters = request.parameters
-    budget = _probe_slice_budget()
     cfg = load_root_config(Path(request.canonical_shared_root), parameters["machine_name"])
     read_ctx = open_read_context(cfg)
     lane = parameters["lane"]
@@ -667,15 +695,15 @@ def _scheduler_verify_primary_emptiness(request: ProjectIORequest) -> dict[str, 
 
 def _scheduler_observe(request: ProjectIORequest, runtime_root: Path) -> dict[str, Any]:
     """Observe one bounded candidate slice without changing Project data."""
-    from ....queue_providers import get_queue_provider
+    return _run_scan(request, SliceBudget, _observe_slice)
+
+
+def _observe_slice(request: ProjectIORequest, provider: Any, work_budget: SliceBudget) -> dict[str, Any]:
     from ....runtime.admission_factories import open_read_context
-    from ....runtime.queue_contracts import MachineView
     from ....runtime.queue_contracts import SliceBudget as ContractSliceBudget
     from ..protocol.queue_adapter import request_continuation, request_to_selection_context, selection_result_to_wire
 
-    provider = get_queue_provider()
     machine_name = request.parameters["machine_name"]
-    work_budget = SliceBudget()
     budget = ContractSliceBudget(max_entries=_budget_record_limit(work_budget))
     cfg = load_root_config(Path(request.canonical_shared_root), machine_name)
     read_ctx = open_read_context(cfg)

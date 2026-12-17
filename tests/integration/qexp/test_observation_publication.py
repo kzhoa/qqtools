@@ -765,3 +765,62 @@ def test_untrusted_stream_boundary_never_authorizes_a_page(cfg, fault):
         atomic_replace(marker, value)
     assert_unavailable(cfg)
     assert projection.inspect_observation(cfg, verify_streams=True)["reason"] == "committed_tail_lost"
+
+
+@pytest.mark.parametrize("case", ["unrelated", "interrupted", "collision"])
+def test_prefix_refuses_an_unpublished_peer(cfg, tmp_path, monkeypatch, case):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from qqtools.plugins.qexp.cli.errors import CliUsageError
+
+    target = KEY
+    peer = "task00000002" if case == "collision" else "beta00000002"
+
+    def create(key):
+        return submit(cfg, ["true"], task_id=key, name=key, group="experiment", requested_gpus=0, requested_cpus=3)
+
+    create(target)
+    if case != "collision":
+        create(peer)
+
+    def resolve(key, mode="read"):
+        return resolve_target(cfg, tmp_path / "runtime", key, mode=mode, allow_interactive=False)
+
+    prefix = target[:8]
+    assert resolve(prefix) == target
+    append = event_log.append_events
+    entered, resume = Event(), Event()
+
+    def pause(*args, **kwargs):
+        entered.set()
+        assert resume.wait(10)
+        if case == "interrupted":
+            raise OSError("append interrupted")
+        return append(*args, **kwargs)
+
+    with monkeypatch.context() as mp, ThreadPoolExecutor(max_workers=1) as pool:
+        mp.setattr(event_log, "append_events", pause)
+        future = pool.submit(create, peer) if case == "collision" else pool.submit(change, cfg, peer, "failed")
+        try:
+            assert entered.wait(10)
+            before = projection.read_state(cfg)
+            for mode in ("read", "write", "plumbing"):
+                assert resolve(target, mode) == target
+                with pytest.raises(ObservationError) as exc:
+                    resolve(prefix, mode)
+                assert exc.value.code == "index_unavailable"
+            assert projection.read_state(cfg) == before
+        finally:
+            resume.set()
+        future.result(timeout=10)
+    if case == "collision":
+        with pytest.raises(CliUsageError, match="ambiguous"):
+            resolve(prefix)
+    else:
+        if case == "interrupted":
+            with pytest.raises(ObservationError) as exc:
+                resolve(prefix)
+            assert exc.value.code == "index_unavailable"
+            finish_build(cfg)
+        assert resolve(prefix) == target

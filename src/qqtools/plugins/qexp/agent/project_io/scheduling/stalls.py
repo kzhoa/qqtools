@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ....runtime.work_budget import SliceBudget
 
 SCAN_YIELD_REQUEST_ENV = "QEXP_PROJECT_IO_SCAN_YIELD_REQUEST"
 
@@ -55,6 +61,67 @@ class ScanYield:
                 raise ValueError("invalid ready scan revision")
         if self.completed_routes > 3:
             raise ValueError("invalid ready scan route completion")
+
+
+def _scan_identifier(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return value if len(value) <= 256 else hashlib.sha256(value.encode()).hexdigest()
+
+
+def _counter(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def ranked_scan_yield(evidence: Mapping[str, Any], budget: SliceBudget, lane: str) -> ScanYield:
+    """Describe the next ranked position without retaining bucket caches or slice costs."""
+    state = evidence.get("probe_state") or {}
+    continuation = evidence.get("continuation") or state.get("continuation") or {}
+    pinned = continuation.get("pinned_witness") or {}
+    cursor = continuation.get("cursor", continuation) or {}
+    lane = continuation.get("lane") or lane
+    gather = (cursor.get("gather_dep_progress") or {}) if budget.yield_stage == "gather" else {}
+    task = gather.get("task_id") or cursor.get("dependency_task_id")
+    offset = gather.get("dep_index", cursor.get("dependency_after_index"))
+    after = cursor.get("after_task_id")
+    if task:
+        stage, phase = "dependency", "gather" if gather else "dependency"
+    elif cursor.get("witness_phase") in ("pre", "post"):
+        stage, phase = "verification", cursor["witness_phase"]
+        after = cursor.get("witness_after_owner")
+    elif not cursor or cursor.get("restart"):
+        stage, phase = "traversal", "restart"
+    elif cursor.get("discovery_after_owner") is not None or (not after and not cursor.get("discovery_done")):
+        stage, phase = "traversal", "discovery"
+        after = cursor.get("discovery_after_owner")
+    else:
+        stage, phase = "classification", "classification"
+
+    # Only progress and validity fields identify the position. In particular,
+    # discovered bucket metadata and witness_parts may be trimmed between slices.
+    position = {key: value for key, value in cursor.items() if key not in {"discovered_buckets", "witness_parts"}}
+    position["pinned_witness"] = pinned
+    for key in ("visible_capacity", "free_capacity", "group_usage_digest"):
+        if key in state:
+            position[key] = state[key]
+    digest = hashlib.sha256(json.dumps(position, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    revision = cursor.get("index_revision", pinned.get("index_revision"))
+    if revision is None:
+        revision = (evidence.get("source_revisions") or {}).get("ready_v3_index")
+    return ScanYield(
+        scope="shared",
+        stage=stage,
+        catalog_page=0,
+        partition=f"ranked:{lane}:{phase}:{digest}",
+        after_name=_scan_identifier(after),
+        source_revision=_counter(revision),
+        completed_routes=int(lane == "cpu" and bool(pinned)),
+        dependency_task=_scan_identifier(task),
+        dependency_revision=_counter(gather.get("task_revision")),
+        dependency_offset=_counter(offset) or 0,
+        elapsed_ms=budget.elapsed_ms,
+        operations=budget.operations_used,
+    )
 
 
 class ScanStalls:

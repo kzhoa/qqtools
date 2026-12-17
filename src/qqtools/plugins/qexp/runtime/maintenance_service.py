@@ -60,11 +60,13 @@ def _project_wait_state(
         cfg,
         fallback_due_at=due_at,
         fallback_idle_blocking=fallback_idle_blocking,
+        checked_descriptor=descriptor,
     )
     return {
         "next_due_at": summary["next_due_at"],
         "idle_blocking": summary["idle_blocking"],
         "more": summary["has_runnable"],
+        "needs_confirmation": not summary.get("confirmed", False),
     }
 
 
@@ -533,127 +535,140 @@ def _advance_outbox(
     ledger.charge_operations(operations=32)
     # Admit one bounded descriptor step before queue I/O can exhaust the soft
     # deadline. Selection and its checkpoint belong to the same admitted step.
-    reservation = ledger.reserve_operations(maximum_operations=maintenance_full_audit.FULL_AUDIT_OPERATION_RESERVATION)
-    selection = select_due_work(cfg, max_scan=max_scan, include_idle_blocking=True)
-    descriptor = selection["descriptor"]
-    if descriptor is None:
-        if reservation is not None:
-            reservation.release()
-        state = "pending" if selection.get("more") else "waiting" if selection.get("next_due_at") else "idle"
-        idle_blocking = (
-            state == "waiting" and bool(selection.get("idle_blocking"))
-            if "idle_blocking" in selection
-            else (
-                state == "waiting"
-                and (has_idle_blocking_waiting_work(cfg) if cfg is not None and hasattr(cfg, "shared_root") else True)
+    actual_cost = maintenance_full_audit.FULL_AUDIT_OPERATION_RESERVATION
+    with ledger.admitted(maximum_operations=actual_cost, charge=lambda: actual_cost) as reservation:
+        selection = select_due_work(cfg, max_scan=max_scan, include_idle_blocking=True)
+        descriptor = selection["descriptor"]
+        if descriptor is None:
+            if reservation is not None:
+                reservation.release()
+            state = "pending" if selection.get("more") else "waiting" if selection.get("next_due_at") else "idle"
+            idle_blocking = (
+                state == "waiting" and bool(selection.get("idle_blocking"))
+                if "idle_blocking" in selection
+                else (
+                    state == "waiting"
+                    and (
+                        has_idle_blocking_waiting_work(cfg) if cfg is not None and hasattr(cfg, "shared_root") else True
+                    )
+                )
             )
-        )
-        return {
-            "maintenance_state": state,
-            "next_due_at": selection.get("next_due_at"),
-            "more": selection.get("more", False),
-            "idle_blocking": idle_blocking,
-            "budget": ledger.report(),
-        }
+            return {
+                "maintenance_state": state,
+                "next_due_at": selection.get("next_due_at"),
+                "more": selection.get("more", False),
+                "idle_blocking": idle_blocking,
+                "budget": ledger.report(),
+            }
 
-    identity = descriptor["identity"]
-    kind = identity["kind"]
-    if descriptor["state"] == "prepared":
-        if _prepared_truth_committed(cfg, descriptor):
-            cursor = descriptor.get("cursor")
-            has_business_wake = isinstance(cursor, dict) and cursor.get("activation_mode") == "business"
-            descriptor = activate_work(cfg, descriptor, publish_activation=not has_business_wake)
-        else:
-            due_at = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+        identity = descriptor["identity"]
+        kind = identity["kind"]
+        if descriptor["state"] == "prepared":
+            if _prepared_truth_committed(cfg, descriptor):
+                cursor = descriptor.get("cursor")
+                has_business_wake = isinstance(cursor, dict) and cursor.get("activation_mode") == "business"
+                descriptor = activate_work(cfg, descriptor, publish_activation=not has_business_wake)
+            else:
+                due_at = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+                committed = update_work(
+                    cfg,
+                    kind=kind,
+                    target_id=identity["target_id"],
+                    work_generation=identity["work_generation"],
+                    state="prepared",
+                    due_at=due_at,
+                    failure={"code": "producer_handoff_pending", "type": "TransientWait"},
+                    publish_activation=False,
+                    expected_revision=descriptor["progress_revision"],
+                )
+                if reservation is not None:
+                    reservation.release()
+                return _descriptor_progress(cfg, committed, ledger.report())
+
+        if kind == "full_audit":
+            progress = maintenance_full_audit.advance_full_audit(
+                cfg,
+                reservation_runtime_root=reservation_runtime_root,
+                max_work_items=1,
+                ledger=ledger,
+                admission=reservation,
+                create_if_missing=False,
+                create_successor=False,
+                create_successor_on_change=True,
+            )
+            target_state = progress.get("maintenance_state")
+            if target_state == "idle":
+                # Only a checked absent scope yields idle. Retire this exact stale
+                # obligation so the confirmation pass can reach the next slot.
+                retire_work(
+                    cfg,
+                    kind=kind,
+                    target_id=identity["target_id"],
+                    work_generation=identity["work_generation"],
+                    expected_revision=descriptor["progress_revision"],
+                    proof={"source": "full_audit_scope_absent"},
+                )
+            elif target_state == "completed":
+                retire_work(
+                    cfg,
+                    kind=kind,
+                    target_id=identity["target_id"],
+                    work_generation=identity["work_generation"],
+                    proof={"source": "full_audit", "capture_id": progress.get("scope", {}).get("capture_id")},
+                )
+            elif target_state == "intervention":
+                retire_work(
+                    cfg,
+                    kind=kind,
+                    target_id=identity["target_id"],
+                    work_generation=identity["work_generation"],
+                    state="intervention",
+                    proof={"failure": progress.get("failure") or progress.get("intervention")},
+                )
+            # The audit owns its durable checkpoints and outbox synchronization.
+            # A yielded invocation must not manufacture another progress revision.
+            if target_state in {"idle", "waiting"}:
+                return {**progress, "needs_confirmation": True}
+            return progress
+
+        actual_cost = maintenance_full_audit.PHASE_OPERATION_RESERVATIONS.get(kind, 128)
+        if reservation is None:
+            if kind == "group_cancel" and descriptor["state"] in {"pending", "running"}:
+                return {"maintenance_state": "pending", "descriptor": descriptor, "budget": ledger.report()}
+            due_at, retry_count, failure = next_descriptor_retry(descriptor, "maintenance_budget_unavailable")
             committed = update_work(
                 cfg,
                 kind=kind,
                 target_id=identity["target_id"],
                 work_generation=identity["work_generation"],
-                state="prepared",
+                state="waiting",
                 due_at=due_at,
-                failure={"code": "producer_handoff_pending", "type": "TransientWait"},
-                publish_activation=False,
+                retry_count=None if kind == "group_cancel" else retry_count,
                 expected_revision=descriptor["progress_revision"],
+                failure=failure,
             )
-            if reservation is not None:
-                reservation.release()
             return _descriptor_progress(cfg, committed, ledger.report())
-
-    if kind == "full_audit":
-        progress = maintenance_full_audit.advance_full_audit(
-            cfg,
-            reservation_runtime_root=reservation_runtime_root,
-            max_work_items=1,
-            ledger=ledger,
-            admission=reservation,
-            create_if_missing=False,
-            create_successor=False,
-            create_successor_on_change=True,
-        )
-        target_state = progress.get("maintenance_state")
-        if target_state == "completed":
-            retire_work(
-                cfg,
-                kind=kind,
-                target_id=identity["target_id"],
-                work_generation=identity["work_generation"],
-                proof={"source": "full_audit", "capture_id": progress.get("scope", {}).get("capture_id")},
-            )
-        elif target_state == "intervention":
-            retire_work(
-                cfg,
-                kind=kind,
-                target_id=identity["target_id"],
-                work_generation=identity["work_generation"],
-                state="intervention",
-                proof={"failure": progress.get("failure") or progress.get("intervention")},
-            )
-        # The audit owns its durable checkpoints and outbox synchronization.
-        # A yielded invocation must not manufacture another progress revision.
-        return progress
-
-    reservation_cost = maintenance_full_audit.PHASE_OPERATION_RESERVATIONS.get(kind, 128)
-    if reservation is None:
-        if kind == "group_cancel" and descriptor["state"] in {"pending", "running"}:
-            return {"maintenance_state": "pending", "descriptor": descriptor, "budget": ledger.report()}
-        due_at, retry_count, failure = next_descriptor_retry(descriptor, "maintenance_budget_unavailable")
-        committed = update_work(
-            cfg,
-            kind=kind,
-            target_id=identity["target_id"],
-            work_generation=identity["work_generation"],
-            state="waiting",
-            due_at=due_at,
-            retry_count=None if kind == "group_cancel" else retry_count,
-            expected_revision=descriptor["progress_revision"],
-            failure=failure,
-        )
-        return _descriptor_progress(cfg, committed, ledger.report())
-    ledger.consume_semantic_item()
-    try:
-        if kind in {"cleanup", "group_cancel", "submission"}:
-            outcome = _advance_operation_work(
-                cfg,
-                descriptor,
-                reservation_runtime_root=reservation_runtime_root,
-            )
-        else:
-            outcome = _advance_projection_work(
-                cfg,
-                descriptor,
-                reservation_runtime_root=reservation_runtime_root,
-            )
-    except GroupSettlementPending:
-        outcome = {"state": "registered"}
-    except (AttributeError, FileNotFoundError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-        if maintenance_steps.is_transient_failure(exc):
-            outcome = {"state": "waiting", "reason": type(exc).__name__, "deferred": True}
-        else:
-            outcome = {"state": "intervention", "reason": type(exc).__name__}
-    finally:
-        if reservation._active:
-            reservation.commit(actual_operations=reservation_cost)
+        ledger.consume_semantic_item()
+        try:
+            if kind in {"cleanup", "group_cancel", "submission"}:
+                outcome = _advance_operation_work(
+                    cfg,
+                    descriptor,
+                    reservation_runtime_root=reservation_runtime_root,
+                )
+            else:
+                outcome = _advance_projection_work(
+                    cfg,
+                    descriptor,
+                    reservation_runtime_root=reservation_runtime_root,
+                )
+        except GroupSettlementPending:
+            outcome = {"state": "registered"}
+        except (AttributeError, FileNotFoundError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            if maintenance_steps.is_transient_failure(exc):
+                outcome = {"state": "waiting", "reason": type(exc).__name__, "deferred": True}
+            else:
+                outcome = {"state": "intervention", "reason": type(exc).__name__}
 
     latest = read_work(
         cfg,
@@ -662,11 +677,11 @@ def _advance_outbox(
         work_generation=identity["work_generation"],
     )
     state = outcome.get("state")
-    expected_revision = descriptor["progress_revision"] if kind in {"cleanup", "group_cancel"} else None
+    expected_revision = descriptor["progress_revision"]
     if latest is not None and (
         latest["state"] in {"completed", "intervention", "superseded"}
         or state == "registered"
-        or (expected_revision is not None and latest["progress_revision"] != expected_revision)
+        or latest["progress_revision"] != expected_revision
     ):
         return _descriptor_progress(cfg, latest, ledger.report())
     if state == "completed":
