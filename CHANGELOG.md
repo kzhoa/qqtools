@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## v1.4.8
+
+- `qexp` (compatibility level L0 / L1; L2 coordinated agent stop for `QQTOOLS-COMPAT-0039`):
+  - Fence Task observation publication with durable invalidation before authority mutations, detect lost event tails, unify bounded live Task pagination, and ship the owner-approved L2 machine coordinator `qexp admin upgrade advance --enable-task-events-v2` (`QQTOOLS-COMPAT-0039`, preserving running workloads; see `docs/spec/qexp_upgrade_guide.md`).
+  - Unify ordinary Project I/O request lifecycles (`OrdinaryPass`), decide grants from current executor facts, settle completions and replay resolutions safely, preserve stale receipts on retry, and recover admission turns and clean read conflicts.
+  - Guarantee bounded ranked scheduling progress under slow returning I/O, add L1 machine-rolling fair maintenance rotation and negative-scan coverage proofs, unify activation checkpoint publication and interrupted activation recovery, and fix the `GroupMaintenance` source-capture loop.
+  - Harden Agent shutdown, replacement ownership evidence, and publication attribution; simplify Idle Job training-demand driving and pre-spawn revocation (`QQTOOLS-COMPAT-0038`); unify Worker GPU limits and Retry writes; show CLI and running Agent versions in `qexp agent status`; and polish CLI visual hierarchy, progress bars, and long-path layout.
+- `qqtools.plugins.qgraph` / `qqtools.q3g` (compatibility level L0):
+  - Add unified `Topology` and closed differentiable sparse graph plugin with vectorized Triton kernels using hardware grids and grid-stride loops.
+- `qqtools.o3` (compatibility level L0):
+  - Add `JointNorm`, `SeparableNorm`, `DegreeNorm`, and `DegreeMagnitude`.
+- Developer tooling, branding, and documentation (compatibility level L0):
+  - Add declarative `dev-profiles.toml` for shared multi-worktree development environments via `./scripts/dev env`.
+  - Switch `README.md` to Cobalt light/dark logos, add `docs/development/qexp-architecture.md` and `ADR-QEXP-0012`, update `docs/guides/qexp.md` for `ranked-queue-v1`, fix broken documentation links and anchors, and condense `docs/development/` into high-density agent-oriented references.
+
 ## v1.4.7
 
 - qexp (compatibility level L0 / L1):
