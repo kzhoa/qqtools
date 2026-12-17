@@ -57,6 +57,6 @@ failure semantics.
 
 ## References
 
-- [qexp Runtime Spec](../../spec/qexp_runtime_spec.md)
+- [qexp Runtime Spec](../../spec/qexp/qexp_runtime_spec.md)
 - [qexp runtime verification matrix](../../../tests/CONTRACT_MATRIX.md)
 - [ADR-QEXP-0001: Shared Filesystem Coordination](0001-shared-filesystem-coordination.md)

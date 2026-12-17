@@ -376,7 +376,7 @@ def format_progress_bar(
     pct_text: str | None = None,
 ) -> str:
     """Render a framed progress bar with an aligned percentage column."""
-    from .style import format_progress_bar as _format_progress_bar
+    from .components import format_progress_bar as _format_progress_bar
 
     return _format_progress_bar(
         percent,

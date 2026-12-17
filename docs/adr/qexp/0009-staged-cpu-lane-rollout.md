@@ -44,4 +44,4 @@ the compatibility registry is authoritative for the effective deadline.
 ## References
 
 - [ADR-QEXP-0007](0007-cpu-only-lane-isolation.md)
-- [CPU lane compatibility contract](../../spec/qexp_cpu_lane_compatibility.md)
+- [qexp Runtime Spec](../../spec/qexp/qexp_runtime_spec.md) *(the 1.3.15 CPU lane transition doc was archived and removed after the 1.3.16 purge)*

@@ -9,6 +9,7 @@ from typing import Any
 
 from ...progress_format import format_progress_compact, format_progress_details, select_progress_observation
 from ...progress_selection import selected_progress_observation
+from .components import format_progress_bar, spinner_glyph, status_led, status_marker_glyph
 from .core import OutputContract, OutputKind
 from .primitives import (
     _EM_DASH,
@@ -38,12 +39,12 @@ from .primitives import (
 from .readiness import candidate_readiness_fields, task_confirmation_fields, task_readiness_fields
 from .style import (
     CYAN,
-    format_progress_bar,
     style_continuation,
     style_dim,
     style_key_value_line,
     style_lines,
     style_padded_state,
+    style_state,
     style_text,
 )
 from .task_list import _prelaunch_summary
@@ -390,6 +391,13 @@ def _task_resource_field(spec: Mapping[str, Any]) -> tuple[str, str]:
     return "requested_gpus", "GPU"
 
 
+def _format_task_state_display(projection: object, *, color: bool, ascii_mode: bool) -> object:
+    if color and isinstance(projection, str) and projection in {"running", "succeeded", "completed"}:
+        marker = status_marker_glyph(projection, ascii_mode=ascii_mode)
+        return f"{marker} {projection}" if marker else projection
+    return projection
+
+
 def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
     task = result.get("task", result)
     spec = task.get("spec", {})
@@ -502,9 +510,14 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
             if overall_bar is not None
             else (progress.get("Overall") if progress.get("Overall") != "not provided" else None)
         )
+        projection_display = _format_task_state_display(
+            _sanitize_optional(state.get("projection")),
+            color=color,
+            ascii_mode=ascii_mode,
+        )
         compact_lines = [
             ("Task", header_title),
-            ("State", _sanitize_optional(state.get("projection"))),
+            ("State", projection_display),
             ("Reason", _sanitize_optional(state.get("reason"))),
             ("Resources", f"{spec[resource_key]} {resource_unit}"),
             ("Machine", _sanitize_optional(current_attempt.get("machine_name") or placement_compact)),
@@ -590,7 +603,14 @@ def _render_task_show(result: Mapping[str, Any], presentation: Mapping[str, obje
             (
                 ("Task ID", _sanitize_optional(task.get("task_id"))),
                 ("Name", _sanitize_optional(task.get("name"))),
-                ("State", _sanitize_optional(state.get("projection"))),
+                (
+                    "State",
+                    _format_task_state_display(
+                        _sanitize_optional(state.get("projection")),
+                        color=color,
+                        ascii_mode=ascii_mode,
+                    ),
+                ),
                 ("Reason", _sanitize_optional(state.get("reason"))),
                 ("Group", _sanitize_optional(task.get("group_name"))),
             ),
@@ -736,12 +756,31 @@ def _render_task_watch(result: Mapping[str, Any], presentation: Mapping[str, obj
         if presentation.get("details") and isinstance(scheduling, Mapping)
         else []
     )
+    phase_value = _sanitize_optional(result.get("phase"))
+    spinner_step = presentation.get("spinner_step")
+    watch_ascii = is_ascii_mode(presentation)
+    if (
+        phase_value == "running"
+        and bool(presentation.get("spinner_enabled"))
+        and isinstance(spinner_step, int)
+        and not isinstance(spinner_step, bool)
+    ):
+        state_display: object = f"{spinner_glyph(spinner_step, ascii_mode=watch_ascii)} running"
+    elif (
+        isinstance(phase_value, str)
+        and phase_value in {"succeeded", "completed"}
+        and bool(presentation.get("spinner_enabled"))
+    ):
+        marker = status_marker_glyph(phase_value, ascii_mode=watch_ascii)
+        state_display = f"{marker} {phase_value}" if marker else phase_value
+    else:
+        state_display = phase_value
     rendered = _details(
         (
             ("Project", project_value),
             ("Task ID", _sanitize_optional(result.get("task_id"))),
             ("Name", _sanitize_optional(result.get("name"))),
-            ("State", _sanitize_optional(result.get("phase"))),
+            ("State", state_display),
             ("Reason", _sanitize_optional(result.get("reason"))),
             ("Elapsed", elapsed_text),
         ),
@@ -776,14 +815,26 @@ def _render_dependencies(result: Mapping[str, Any], _presentation: Mapping[str, 
     return _details(tuple((str(label).replace("_", " ").capitalize(), value) for label, value in result.items()))
 
 
-def _render_task_wait(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
+def _render_task_wait(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    color = bool(presentation.get("color", False))
+    ascii_mode = is_ascii_mode(presentation)
     outcome = result.get("outcome")
+    outcome_text = _sanitize(outcome)
     table = _table(
         ("Task ID", "Outcome", "Reason", "Exit code"),
         [(result.get("task_id"), outcome, result.get("reason"), result.get("task_exit_code"))],
         value_formatter=_sanitize,
     )
-    lines = [f"Wait: 1 {outcome}", table]
+    if color:
+        marker = (
+            status_led(outcome_text, color=True, ascii_mode=ascii_mode)
+            if outcome_text in {"succeeded", "completed"}
+            else ""
+        )
+        header = f"Wait: 1 {marker}{style_state(outcome_text, color=True)}"
+    else:
+        header = f"Wait: 1 {outcome}"
+    lines = [header, table]
     if outcome in {"timeout", "timed_out"}:
         lines.append("No mutation made.")
     if result.get("error"):

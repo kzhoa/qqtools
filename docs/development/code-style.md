@@ -27,3 +27,4 @@ ruff format --check src tests scripts
 - Comments/docstrings: English only; explain non-obvious invariants/contracts, not line-by-line narration. Do not propagate author-specific comment prefixes.
 - Temporary compatibility requires a [compatibility-registry.toml](../spec/compatibility-registry.toml) entry + marker, never a bare `TODO`.
 - Keep CLI presentation at CLI boundaries; avoid `print` in reusable library code and preserve documented structured-output contracts.
+- For `qexp` human CLI output, follow [qexp CLI design §6.4](../spec/qexp/qexp_cli_design.md#64-visual-language-and-core-command-surface) and check sibling commands in `CORE_COMMAND_FAMILIES` (`src/qqtools/plugins/qexp/cli/command_spec.py`).

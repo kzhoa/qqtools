@@ -1,7 +1,7 @@
 # qexp Configuration Specification
 
 Status: Authoritative configuration contract (verified against `origin/dev` `d88d04da`)
-Related specifications: [Product Spec](qexp_product_spec.md), [Runtime Spec](qexp_runtime_spec.md), [CLI Design](qexp_cli_design.md), [Live Progress](qexp_live_progress.md), [Compatibility Governance](../development/compatibility-governance.md)
+Related specifications: [Product Spec](qexp_product_spec.md), [Runtime Spec](qexp_runtime_spec.md), [CLI Design](qexp_cli_design.md), [Live Progress](qexp_live_progress.md), [Compatibility Governance](../../development/compatibility-governance.md)
 
 ## 1. Purpose
 
@@ -58,7 +58,7 @@ Every configurable field in `qexp` MUST bind to exactly one primary scope accord
 
 | Field | Type & Allowed Values | Default | Effect | Modify / Reset |
 | --- | --- | --- | --- | --- |
-| `enabled` | `bool` (requires valid `command` and `agent_mode == "daemon"`) | `false` | Enables [Idle Job](../qexp-idle-job.md) when local CPU and GPU dispatch observes no training work. | `qexp agent config idle-job set --enabled\|--enable` / `--no-enabled\|--disable` |
+| `enabled` | `bool` (requires valid `command` and `agent_mode == "daemon"`) | `false` | Enables [Idle Job](../../guides/qexp-idle-job.md) when local CPU and GPU dispatch observes no training work. | `qexp agent config idle-job set --enabled\|--enable` / `--no-enabled\|--disable` |
 | `command` | `str`, single-line UTF-8 ≤ 16,384 bytes, valid POSIX `shlex.split`, no shell operators (`\|`, `\|\|`, `&&`, `;`, `>`, `<`), no leading `KEY=VAL`, no `env -S`, no `CUDA_VISIBLE_DEVICES=` | `""` | Direct shell-free (`shell=False`) argv executed for the Idle Job. | `qexp agent config idle-job set --command CMD` |
 | `gpu_ids` | `list[int]`, 1–256 ints, each `>= -1` (`-1` selects highest eligible GPU ID at runtime) | `[-1]` | GPU selector list resolved against effective visible GPU inventory. | `qexp agent config idle-job set --gpu-ids IDS` (comma-separated) |
 | `idle_delay_seconds` | `float`, finite `>= 0` (CLI accepts float or `s/m/h/d`) | `60.0` | Required quiet interval before launch, including on machines without registered Projects. | `qexp agent config idle-job set --idle-delay DUR` |
@@ -226,5 +226,5 @@ None currently planned (`tmux.enabled` and `<project>/.qexp/tmux-policy.json` we
 ## 5. Compatibility & Governance
 
 - Adding a new Machine config field MUST preserve `AGENT_CONFIG_VERSION = 1` (unknown keys are ignored by 1.4.x readers; document that a downgraded `agent config set` re-serializes known keys only).
-- Adding or removing any persisted Project/Group config field MUST declare an operational compatibility level (**L0–L3**, default ceiling **L1**) per [Compatibility Governance](../development/compatibility-governance.md).
+- Adding or removing any persisted Project/Group config field MUST declare an operational compatibility level (**L0–L3**, default ceiling **L1**) per [Compatibility Governance](../../development/compatibility-governance.md).
 - Every public `qexp` configuration command MUST document its scope, validation bounds, default value, and `applies_to` timing in this specification before release.

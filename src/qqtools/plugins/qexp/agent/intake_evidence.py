@@ -7,12 +7,14 @@ import re
 import shlex
 import stat
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from stat import S_ISREG
 from typing import TYPE_CHECKING, Any
 
-from ..runtime.store import read_json_limited
+from ..config_types import validate_agent_version
+from ..runtime.store import read_json_limited, read_regular_json_limited
 from .identity import _effective_runtime_id, decode_identity_record
 from .machine_snapshot_publication_health import observation_freshness, observation_timestamp
 
@@ -56,11 +58,18 @@ def _pid_start_time_ticks(pid: int | None) -> int | None:
 
 def _verify_live_agent_status(pid_path: Path, status: Any, runtime_id: str) -> _ActiveIdentity | None:
     """Verify a decoded machine_agent status payload against the local PID file and /proc start ticks."""
-    if not isinstance(status, dict) or status.get("state") != "active" or status.get("runtime_id") != runtime_id:
+    if (
+        not isinstance(status, dict)
+        or not isinstance(runtime_id, str)
+        or not runtime_id
+        or status.get("state") != "active"
+        or status.get("runtime_id") != runtime_id
+    ):
         return None
     instance_id = status.get("instance_id")
     start_ticks = status.get("pid_start_time_ticks")
-    if not isinstance(instance_id, str) or type(start_ticks) is not int:
+    raw_pid = status.get("pid")
+    if not isinstance(instance_id, str) or not instance_id or type(raw_pid) is not int or type(start_ticks) is not int:
         return None
     try:
         if not S_ISREG(pid_path.lstat().st_mode):
@@ -72,9 +81,77 @@ def _verify_live_agent_status(pid_path: Path, status: Any, runtime_id: str) -> _
         pid = int(pid_record)
     except (OSError, ValueError):
         return None
-    if status.get("pid") != pid or _pid_start_time_ticks(pid) != start_ticks:
+    if raw_pid != pid or _pid_start_time_ticks(pid) != start_ticks:
         return None
     return pid, instance_id, start_ticks
+
+
+@dataclass(frozen=True, slots=True)
+class LocalAgentEvidence:
+    """Bounded, lock-free local observation of the machine agent process."""
+
+    state: str
+    process: dict[str, Any]
+    pid: int | None = None
+    instance_id: str | None = None
+    agent_version: str | None = None
+
+
+def read_local_agent_evidence(
+    runtime: MachineRuntime,
+    runtime_id: str,
+    *,
+    max_bytes: int = 1024 * 1024,
+) -> LocalAgentEvidence:
+    """Read and identity-verify local machine-agent status without locks or shared-FS I/O."""
+    try:
+        envelope = read_regular_json_limited(runtime.paths["agent"] / "status.json", max_bytes=max_bytes)
+        data = envelope["machine_agent"]
+    except FileNotFoundError:
+        if not runtime.paths["pid"].exists():
+            return LocalAgentEvidence(state="stopped", process={})
+        return LocalAgentEvidence(state="unknown", process={})
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return LocalAgentEvidence(state="unknown", process={})
+    if not isinstance(data, dict):
+        return LocalAgentEvidence(state="unknown", process={})
+    if data.get("state") == "stopped" and not runtime.paths["pid"].exists():
+        return LocalAgentEvidence(state="stopped", process={})
+    verified = _verify_live_agent_status(runtime.paths["pid"], data, runtime_id)
+    if verified is None:
+        return LocalAgentEvidence(state="unknown", process={})
+    pid, instance_id, _ticks = verified
+    return LocalAgentEvidence(
+        state="running",
+        process=data,
+        pid=pid,
+        instance_id=instance_id,
+        agent_version=validate_agent_version(data.get("agent_version")),
+    )
+
+
+def local_agent_presentation(
+    evidence: LocalAgentEvidence | None,
+    *,
+    cli_version: str | None,
+) -> dict[str, Any]:
+    """Build non-JSON presentation metadata from one verified local-agent observation."""
+    validated_cli = validate_agent_version(cli_version)
+    if evidence is None or evidence.state != "running":
+        return {
+            "pid": None,
+            "cli_version": validated_cli,
+            "agent_version": None,
+            "version_mismatch": None,
+        }
+    agent_ver = evidence.agent_version
+    mismatch = (validated_cli != agent_ver) if (validated_cli is not None and agent_ver is not None) else None
+    return {
+        "pid": evidence.pid,
+        "cli_version": validated_cli,
+        "agent_version": agent_ver,
+        "version_mismatch": mismatch,
+    }
 
 
 def _dormant_snapshot_floor(process: dict[str, Any], project_id: str, *, now: datetime) -> datetime | None:

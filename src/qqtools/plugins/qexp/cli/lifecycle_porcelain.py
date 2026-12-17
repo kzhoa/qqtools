@@ -41,8 +41,9 @@ from .bootstrap import _has_legacy_project_markers
 from .command_format import lifecycle_command
 from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no, is_interactive_session
+from .output.components import format_path_prompt_block
 from .output.primitives import is_ascii_mode
-from .output.style import format_path_prompt_block, should_use_color
+from .output.style import should_use_color
 from .project_presentation import encode_display_text
 
 _OBSERVATION_ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, RecursionError)

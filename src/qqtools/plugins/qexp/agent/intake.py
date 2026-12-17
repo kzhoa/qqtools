@@ -16,9 +16,11 @@ from .control_plane_health import read_control_plane_health
 from .intake_evidence import (
     _REASON_CODE,
     DEFAULT_START_TIMEOUT_SECONDS,
+    LocalAgentEvidence,
     _dormant_snapshot_floor,
     _observe_snapshot_receipt,
     _verify_live_agent_status,
+    read_local_agent_evidence,
     read_scheduler_recovery,
 )
 from .inventory import BindingIndex, InventoryReconciliation, observe_live_bindings
@@ -83,23 +85,8 @@ def aggregate(projects: list[dict]) -> dict:
 
 
 def _process(runtime: MachineRuntime, runtime_id: str) -> tuple[str, dict]:
-    try:
-        data = read_regular_json_limited(runtime.paths["agent"] / "status.json", max_bytes=ROSTER_LIMIT)[
-            "machine_agent"
-        ]
-    except FileNotFoundError:
-        if not runtime.paths["pid"].exists():
-            return "stopped", {}
-        return "unknown", {}
-    except _ERRORS:
-        return "unknown", {}
-    if not isinstance(data, dict):
-        return "unknown", {}
-    if data.get("state") == "stopped" and not runtime.paths["pid"].exists():
-        return "stopped", {}
-    if _verify_live_agent_status(runtime.paths["pid"], data, runtime_id) is not None:
-        return "running", data
-    return "unknown", {}
+    evidence = read_local_agent_evidence(runtime, runtime_id, max_bytes=ROSTER_LIMIT)
+    return evidence.state, evidence.process
 
 
 def _gpu_observation(runtime: MachineRuntime, process: dict) -> dict | None:
@@ -318,7 +305,9 @@ def _with_capabilities(
     return report
 
 
-def _assess_machine_with_roster(runtime: MachineRuntime) -> tuple[dict[str, Any], InventoryReconciliation | None]:
+def _assess_machine_with_evidence(
+    runtime: MachineRuntime,
+) -> tuple[dict[str, Any], InventoryReconciliation | None, LocalAgentEvidence | None]:
     """Collect local evidence independently of Project selection or agent activation."""
     issues = []
     report = {
@@ -361,9 +350,11 @@ def _assess_machine_with_roster(runtime: MachineRuntime) -> tuple[dict[str, Any]
                 identity_available=False,
             ),
             None,
+            None,
         )
     report.update(machine=config.name, runtime_id=runtime_id)
-    report["agent"], process = _process(runtime, runtime_id)
+    evidence = read_local_agent_evidence(runtime, runtime_id, max_bytes=ROSTER_LIMIT)
+    report["agent"], process = evidence.state, evidence.process
     try:
         if any(runtime.paths[key].lstat().st_size > ROSTER_LIMIT for key in ("inventory", "registry")):
             raise ValueError("Roster exceeds the observation budget.")
@@ -402,6 +393,7 @@ def _assess_machine_with_roster(runtime: MachineRuntime) -> tuple[dict[str, Any]
                 identity_available=True,
             ),
             None,
+            evidence,
         )
     try:
         summary, recovery, lanes = {}, {}, {}
@@ -500,6 +492,7 @@ def _assess_machine_with_roster(runtime: MachineRuntime) -> tuple[dict[str, Any]
                 identity_available=True,
             ),
             roster,
+            evidence,
         )
     except _ERRORS:
         issues.append(
@@ -518,9 +511,15 @@ def _assess_machine_with_roster(runtime: MachineRuntime) -> tuple[dict[str, Any]
                 identity_available=True,
             ),
             roster,
+            evidence,
         )
+
+
+def _assess_machine_with_roster(runtime: MachineRuntime) -> tuple[dict[str, Any], InventoryReconciliation | None]:
+    report, roster, _ = _assess_machine_with_evidence(runtime)
+    return report, roster
 
 
 def assess_machine(runtime: MachineRuntime) -> dict[str, Any]:
     """Collect local evidence independently of Project selection or agent activation."""
-    return _assess_machine_with_roster(runtime)[0]
+    return _assess_machine_with_evidence(runtime)[0]

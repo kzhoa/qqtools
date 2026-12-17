@@ -111,7 +111,7 @@ def test_ansi_tty_watch_renderer_sanitizes_before_semantic_coloring(monkeypatch)
     )
     rendered = output.getvalue()
     assert "Name: evil [31m_name" in rendered
-    assert "State: \x1b[36mrunning\x1b[0m" in rendered
+    assert "State: \x1b[32mrunning\x1b[0m" in rendered
     assert "\x1b[2mNext: qexp logs task-1\x1b[0m" in rendered
 
 
@@ -165,4 +165,102 @@ def test_watch_renderer_disables_color_when_no_color_set(monkeypatch):
     assert renderer._color_enabled is False
     renderer._backend = "ansi"
     renderer.render({"revision": 1, "phase": "running"}, "State: running")
-    assert "\x1b[36m" not in output.getvalue()
+    assert "\x1b[32m" not in output.getvalue()
+
+
+def test_watch_task_renderer_fallback_preserves_polling_interval_and_drops_spinner(monkeypatch):
+    from qqtools.plugins.qexp.commands import watch as watch_cmd
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setattr(watch_renderer, "_terminal_size", lambda: (80, 12))
+    monkeypatch.setattr(watch_renderer, "_cursor_capabilities", lambda _stdout: ("\x1b[A", "\x1b[K"))
+
+    now = [100.0]
+    inspect_times: list[float] = []
+
+    def _fake_monotonic() -> float:
+        return now[0]
+
+    def _fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(watch_cmd.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(watch_cmd.time, "sleep", _fake_sleep)
+
+    def _fake_inspect(_cfg, _task_id):
+        inspect_times.append(now[0])
+        if len(inspect_times) == 1:
+            return {
+                "schema_version": 1,
+                "revision": 1,
+                "task_id": "t-1",
+                "name": "train",
+                "phase": "running",
+                "reason": None,
+                "terminal": False,
+                "observation_state": "no_report",
+                "observation_reason": None,
+                "progress": {"status": "no_report"},
+                "selected_attempt": {
+                    "attempt_id": "att-1",
+                    "attempt_number": 1,
+                    "phase": "running",
+                    "machine_name": "g1",
+                    "log_path": None,
+                },
+            }
+        return {
+            "schema_version": 1,
+            "revision": 2,
+            "task_id": "t-1",
+            "name": "train",
+            "phase": "succeeded",
+            "reason": None,
+            "terminal": True,
+            "observation_state": "no_report",
+            "observation_reason": None,
+            "progress": {"status": "no_report"},
+            "selected_attempt": {
+                "attempt_id": "att-1",
+                "attempt_number": 1,
+                "phase": "succeeded",
+                "machine_name": "g1",
+                "log_path": None,
+            },
+        }
+
+    monkeypatch.setattr(watch_cmd.observer, "inspect_current_task", _fake_inspect)
+
+    out = _FakeTty()
+    err = StringIO()
+    orig_init = watch_renderer.WatchRenderer.__init__
+
+    def _init_failing_second_frame(self, stdout, stderr=None):
+        orig_init(self, stdout, stderr)
+        self._backend = "ansi"
+        calls = [0]
+        orig_ansi = self._render_ansi
+
+        def _flaky_ansi(lines, dims):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise OSError("terminal write error")
+            orig_ansi(lines, dims)
+
+        self._render_ansi = _flaky_ansi
+
+    monkeypatch.setattr(watch_renderer.WatchRenderer, "__init__", _init_failing_second_frame)
+    rc = watch_cmd.watch_task(object(), "t-1", interval_seconds=0.6, stdout=out, stderr=err)
+    assert rc == 0
+    assert len(inspect_times) == 2
+    assert inspect_times[1] - inspect_times[0] >= 0.6 - 1e-6
+    rendered = out.getvalue()
+    # Every append-mode frame (including the immediate fallback frame) must be spinner-free and marker-free.
+    append_frames = [chunk for chunk in rendered.split("UTC]\n")[1:]]
+    assert len(append_frames) == 2
+    assert "State: running" in append_frames[0]
+    assert "State: succeeded" in append_frames[1]
+    for frame_text in append_frames:
+        assert "✓" not in frame_text
+        assert not any(g in frame_text for g in ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"))

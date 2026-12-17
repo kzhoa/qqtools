@@ -195,8 +195,8 @@ Anything marked **Assumption / Unverified** is not a guarantee of the installed 
 ## Compatibility policy
 
 Project-wide temporary compatibility lifecycles are registered in
-[`compatibility-registry.toml`](compatibility-registry.toml) and governed by
-[`compatibility-governance.md`](../development/compatibility-governance.md). The registry schedules removal and
+[`compatibility-registry.toml`](../compatibility-registry.toml) and governed by
+[`compatibility-governance.md`](../../development/compatibility-governance.md). The registry schedules removal and
 purge work; this specification remains authoritative for qexp behavior and protected workflows.
 
 Workflows listed under **Protected workflows**, and workflows explicitly marked as stable in
@@ -3122,7 +3122,7 @@ restart, and is null when scope continuity cannot be established cheaply.
 Malformed optional evidence leaves base status readable. Status and heartbeat
 reads never refresh demand observations or write diagnostic state.
 
-See [Idle Job operation](../qexp-idle-job.md) for configuration examples,
+See [Idle Job operation](../../guides/qexp-idle-job.md) for configuration examples,
 interpreter/environment rules, shutdown, and troubleshooting.
 
 ## Project scheduling readiness and retired binding recovery
@@ -3145,7 +3145,7 @@ Ordinary enable reports the pending recovery and its continuation. Only the norm
 verify intake, even on an empty queue. Use the returned runtime-specific agent status and start
 commands after enabling. Existing queued Tasks retain their identifiers and scheduling policy.
 
-See the [operator recovery procedure](../qexp-project-recovery.md) for the preview,
+See the [operator recovery procedure](../../guides/qexp-project-recovery.md) for the preview,
 rebind, resume, confirmation and agent startup commands.
 
 ## Single canonical CLI surface, local submission pointer, and Task-scoped Attempt diagnostics

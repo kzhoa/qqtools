@@ -97,7 +97,7 @@ Every story line is evaluated against these targets:
 | S8 | Something is wrong: Task stuck queued, agent stopped/stale, snapshot overdue; diagnose and recover | Porcelain -> Plumbing | Normative (§2.6) |
 | S8b | Join or restore a Project through its directory or symlink with `qexp up [PATH]`. Confirm the named local binding and wait for that Project to become ready. | Porcelain | Normative |
 | S8c | Use `qexp down [PATH]` to disable new work. Observe draining with `ps` and use `down --wait --stop-agent` to finish maintenance when all local Projects are disabled and drained. | Porcelain | Normative |
-| S9 | Machine lost: take over Project, recover Tasks | Admin | Covered by [qexp-project-recovery.md](../qexp-project-recovery.md) |
+| S9 | Machine lost: take over Project, recover Tasks | Admin | Covered by [qexp-project-recovery.md](../../guides/qexp-project-recovery.md) |
 | S10 | Upgrade qexp across machines | Admin | Covered by [qexp_upgrade_guide.md](qexp_upgrade_guide.md) |
 | S11 | Scripting: CI or notebook submits, waits, and parses JSON | Plumbing (JSON) | Planned |
 
@@ -546,6 +546,70 @@ A human error prints:
 Tier-3 evidence belongs in `--details` or structured JSON `error` fields. Exit codes retain the
 precedence and meanings defined in [qexp_product_spec.md](qexp_product_spec.md).
 
+### 6.4 Visual Language and Core Command Surface
+
+Human output across `qexp`'s high-frequency commands follows one restrained visual language:
+
+1. **Typography before color:** Build hierarchy with **Bold** (primary subject, version, or
+   verdict), Regular (facts and copyable commands), and Dim (separators `·`, secondary metadata,
+   and `Next:` hints). Avoid full-line yellow or red prose blocks; reserve color for punctual
+   signals.
+2. **Single-character TTY status markers and Task spinners:** Shared visual components live in
+   [components.py](../../../src/qqtools/plugins/qexp/cli/output/components.py) alongside the
+   framed progress bar:
+   - **Agent & machine health (`status`, `agent status`, `doctor`, `gpus`)** and one-shot Task
+     snapshots (`ps`, `show`) use a static 1-character status LED (`●` green for
+     running/ready/healthy/active/online, cyan for starting, yellow for
+     degraded/draining/paused/unknown, red for blocked/unverified/failed/error; `○` dim hollow
+     circle for stopped/inactive/disabled/idle/free). One-shot `queue` renders active GPU slots as
+     compact green reservation chips (`[  task  ]`) to preserve slot label width.
+   - **Completed states (`succeeded`/`completed`)** use a green checkmark (`✓`, degrading to `[ok]`
+     in colored ASCII TTY) instead of a live dot.
+   - **Live Task execution (`ps --watch`, `show --watch`, `queue --watch`, `wait`)** uses a green
+     Braille spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`, degrading to `|`, `/`, `-`, `\` in colored ASCII TTY),
+     complemented by the structured progress bar (`[█████▌░░░░]  53%`) when progress is reported
+     and terminal width permits.
+   - Keep state text monochrome or understated, and omit decorative markers and spinners in
+     non-TTY / `NO_COLOR` output.
+3. **Understated `↳` cues:** Surface secondary advisories (such as CLI/Agent version mismatch or
+   actionable attention) on a dedicated indented cue line (`  ↳ ...`, ASCII `  -> ...`) where only
+   the `↳` arrow carries accent color, prose stays dim/regular, and any copyable command remains
+   crisp and wraps cleanly onto an indented line when narrow.
+4. **Conversational hero-first layout over key-value forms:** Default Core views lead with a single
+   conversational hero line (subject, state, key scalar), followed by optional `↳` cue(s), a
+   `·`-joined context line (e.g., `Machine gpu-1 · ...`), concise grouped items, and copyable
+   `Next:` lines. Padded key-value dumps belong under `--details` or Admin/Expert commands.
+
+Good vs. bad default output:
+
+```text
+# Good: conversational hero, 1-char LED, restrained cue, clear Machine context
+qexp agent v1.4.6  ● running  PID 4321
+  ↳ CLI is v1.4.7 — run qexp agent restart to switch
+
+Machine gpu-1 · GPUs 0 reserved, 1 unreserved · 2 projects enabled
+
+# Bad: padded form table, full-line yellow warning, ambiguous "on gpu-1" wording
+Machine  gpu-1 · ●Ready
+Agent    ●Running
+Version  1.4.6 (CLI 1.4.7)
+Action required              # <-- whole line painted yellow
+```
+
+**High-Frequency ("Core") Command Surface:** The single executable authority for `qexp`'s
+high-frequency commands is `CORE_COMMAND_FAMILIES` in
+[command_spec.py](../../../src/qqtools/plugins/qexp/cli/command_spec.py), grouped into four review
+families:
+
+- **Agent & Machine Health (`agent_health`)** — `status`, `doctor`, `agent status|start|restart|stop`, `gpus`, `cpus`, `machine list`
+- **Setup & Project Lifecycle (`project_lifecycle`)** — `agent init`, `project init`, `project register`, `up`, `down`, `project status`, `use`
+- **Task Observation & Triage (`task_observation`)** — `ps`, `queue`, `show`, `why`, `history`, `logs` *(non-raw error/empty notices only)*
+- **Task Submission & Mutation (`task_mutation`)** — `run`, `clone`, `cancel`, `retry`, `wait`
+
+When changing human output or adding user-facing fields to a Core command, check sibling commands
+in the same family for shared concepts and protect the rendered output with exact plain-text and
+targeted ANSI regression tests exercised through CLI dispatch (§9).
+
 ---
 
 ## 7. Help Contract
@@ -571,7 +635,7 @@ include:
 2. **Surface placement:** Everyday, Management, or Admin.
 3. **Grammar check:** Compliance with §5, or a documented exception.
 4. **Compatibility decision:** Renamed or retired spellings become aliases registered in
-   [compatibility-registry.toml](compatibility-registry.toml) with a removal version, or are
+   [compatibility-registry.toml](../compatibility-registry.toml) with a removal version, or are
    explicitly hard-removed under an owner-approved release decision.
    Protected-workflow changes follow the compatibility policy in
    [qexp_product_spec.md](qexp_product_spec.md) and require owner approval.

@@ -7,9 +7,9 @@ archived_at:
 
 # qexp Upgrade and Ready-Index Recovery Guide
 
-Use the [1.3.35 bridge appendix](qexp_1_3_35_bridge.md) for historical pre-1.4.0 data formats.
 The observation upgrade operates on the machine registry. Commands that explicitly
-select a Project use its Project path.
+select a Project use its Project path. Historical pre-1.4.0 bridge procedures
+(`1.3.35` and earlier) are archived in git history (`v1.4.8` and earlier releases).
 
 ## Coordinated observation upgrade from 1.4.7 to 1.4.8
 
@@ -214,7 +214,7 @@ from a peer, use Group Worker Set membership or `qexp admin retire`.
 The `1.3.35 -> 1.4.0` single-Project offline Task ID converter (`qexp admin migrate` and
 `python -m qqtools.plugins.qexp.task_id_migration`) reached its scheduled `1.5.0` purge boundary
 and has been removed from `1.5.0`. Installations still on `1.3.35` or pre-format-7 data must
-complete the [1.3.35 bridge](qexp_1_3_35_bridge.md) and format-7 conversion using a `1.4.0–1.4.6`
+complete the historical `1.3.35` bridge and format-7 conversion using a `1.4.0–1.4.6`
 release (and upgrade through `1.4.6`) before upgrading to `1.5.0`. Fresh installations initialize
 format-7 `ranked-queue-v1` Projects directly on `1.5.0`.
 
@@ -470,35 +470,69 @@ In 1.5.0, `qexp attach`, `qexp run --tmux/--no-tmux`, manifest `defaults.tmux`/`
 `qexp project config tmux`, and `qexp show --observer-attempt-id` are removed (use `qexp logs -f`
 and `qexp show -w` for continuous observation). Legacy 1.4.x `<project>/.qexp/tmux-policy.json`,
 `AttemptRecord.process["tmux_reference"]`, and `operations/submissions/<op>.json["task_observation"]`
-remain read-tolerant without compatibility shims. Persisted `1.4.6` ranked submission operations
-retain `--idempotency-key` digest replay compatibility in `1.5.0` (while retired `--tmux` CLI flags
-are no longer accepted).
+remain read-tolerant without compatibility shims. Persisted `1.4.6` ranked submission operations retain `--idempotency-key` digest replay
+compatibility in `1.5.0` (while retired `--tmux` CLI flags are no longer accepted).
+
+## Submission schema-lock and `1.4.6 -> 1.5.0` idempotency replay
+
+On `1.5.0+`, `validate_project_schema()` and `is_schema_narrow_protocol_active()` require Project
+format `7` with `"ranked-queue-v1"` in `schema/version.json::required_capabilities`. Un-activated
+`cursor_v1` Projects and Projects carrying the `"ranked-queue-activating-v1"` fence fail closed for
+ordinary readers and writers before any mutation.
+
+Active `ranked-queue-v1` writers hold a shared schema lock (`schema_writer_lock(cfg, require_narrow=True)`),
+while capability activation (`ranked_queue_activation.py`) and `scheduling/rank-authority.json` repair
+hold the exclusive `schema_lock`. Within the shared schema fence:
+
+1. Submission acquires its keyed `idempotency_lock`, optional Project `dependency_lock`, target Group
+   lock (when grouped), and sorted Task locks.
+2. `ReadyIndex.prepare_submission(...)` pre-validates `MAX_SUBSETS_PER_OWNER` and writes a write-ahead
+   dirty marker at `ready_v3/dirty/sub_<operation_id>.json`.
+3. `commit_plan.allocated_ranks` reserves a contiguous monotonic `queue_rank` block from
+   `scheduling/rank-authority.json` (under leaf `rank_authority.lock`).
+4. After `operations/submissions/<operation_id>.json` commits (`state: "committed"`),
+   `ReadyIndex.commit_submission(...)` publishes indexable entries under normative `ready_v3` leaf
+   lock order (`ready_v3_catalog.lock -> sorted ready_v3_owner -> sorted ready_v3_bucket`), bumps
+   `index_revision`, verifies membership, and clears only `sub_<operation_id>.json`.
+5. `ReadyIndex.abort_submission(...)` rolls back staged `ready_v3` entries only for proven
+   non-committed operations; `committed`, unreadable, or `OutcomeUnknown` submissions are never
+   aborted or deleted.
+
+`SubmissionPlanInput` (`runtime/submission_plan.py`) normalizes `qexp run`, `qexp clone`, and
+`qexp run -f` into one canonical `raw_request` dict hashed by `semantic_digest()` (`SHA-256` over
+compact sorted-key JSON), covering `group`, Fork B+ `tasks` (`placement`, `command`,
+`working_directory`, resources, optional `name`/`key`/dependencies/`live_progress`/`env`/non-default
+`inherit_env`), `worker_set`, `worker_set_declared`, `position_intent`, and
+`default_grouped_placement`. Persisted `operations/submissions/<operation_id>.json` stores
+`raw_request_digest`, `resolved_context_digest`, `original_submitting_machine`, `target_group`,
+`state`, optional `scheduling_model: "ranked_queue_v1"`, `resolved_context`, `commit_plan`,
+`live_progress_selection`, and optional `task_env`.
+
+To prevent `IdempotencyConflict` when retrying `--idempotency-key` or reconciling an in-flight
+`v1.4.6` operation after upgrading to `1.5.0`, `submission_request_matches_existing()` enforces a
+two-stage check:
+
+1. **Exact digest match:** Return `True` immediately when `existing_digest == effective_request.raw_request_digest`
+   (or matches the pre-activation `ranked=False` digest for historical `scheduling_model is None` operations).
+2. **Bounded `v1.4.6` semantic + SHA-256 verification (`_matches_v146_persisted_digest`):** Verify
+   `target_group`, task count, and canonical Fork B+ `(mode, machines)` placement equivalence (using
+   `original_submitting_machine` for `"current"`), then reconstruct the bounded `v1.4.6` `"full"` and
+   `"minimal"` raw-request shapes and require exact `SHA-256` equality against `existing_digest`.
+   Genuine semantic differences always fail with `IdempotencyConflict`.
 
 ## Historical migration support matrix
 
-Run the historical `admin migrate agent`, `admin migrate schema`, `admin migrate schema6`, and
-`admin migrate log` commands in the [bridge appendix](qexp_1_3_35_bridge.md) with the released 1.3.35 package.
-
-Complete the applicable rows and verify the outcome before installing 1.4.0.
-
-Every existing installation must finish the released 1.3.35 bridge before upgrading
-to 1.4.0. This includes 1.3.30 and 1.3.34 Projects with shared logs. Install 1.3.35
-on every participant, bring each registered Project online, complete all applicable
-migrations and verify log readiness and completion with `qexp admin upgrade status`.
-Keep the 1.3.35 agents running until each Project reports active Group authority in
-`qexp agent status --format=json`. For Projects with Groups, verify the
-`group-service-v1` migration has completed. Empty Projects acquire their locator
-layout when the first Group is created. Then stop the bridge agents and upgrade
-the participating clients. Fresh 1.4.0
-Projects can be initialized normally. The owner approved this boundary on 2026-12-04.
+Installations predating `1.4.0` must finish the released `1.3.35` bridge (using the `admin migrate`
+procedures shipped with the `v1.3.35`–`v1.4.6` releases; archived in git history) and convert to
+format 7 before upgrading to `1.5.0`. Fresh `1.5.0` Projects initialize format 7 directly.
 
 | Source package and actual data | Direct to 1.3.35 | Direct to 1.4.0 | Procedure and observable completion |
 | --- | --- | --- | --- |
 | Schema 5, introduced in 1.2.30, still present on disk | Bridge | Via bridge | Drain all participants. Run `admin migrate schema --project PATH --machine NAME --to-schema 6`, then complete the schema-6 activation below. Verify the ready projection with `admin check` before restarting clients. |
-| Schema 6 from 1.3.0 onward, missing the 1.3.15 capabilities, no activation journal | Bridge | Via bridge | Follow the [drained activation procedure](qexp_1_3_35_bridge.md#activate-the-1315-capabilities-on-an-existing-schema-6-root). Read-only `check` must report no blockers. Run `start`, attest on every listed machine, then `resume`. Verify `completed` and a healthy ready projection. |
+| Schema 6 from 1.3.0 onward, missing the 1.3.15 capabilities, no activation journal | Bridge | Via bridge | Run the drained schema-6 activation procedure on `1.3.35` (`check`, `start`, attest on every listed machine, then `resume`). Verify `completed` and a healthy ready projection. |
 | Any source carrying an unfinished schema-6 activation | Bridge | Via bridge | Run `admin migrate schema6 status --project PATH --format json`. Use its original activation ID and participant list. Collect missing or newly required attestations. Resume and verify as above. |
-| Missing or unfinished 1.3.16–1.3.17 Group member activation | Bridge | Via bridge | Use the separate `--group-ready-members` session in the bridge appendix. Confirm the active projection and a committed submission. |
-| Per-Project agent runtime from before 1.3.8, including data retained across later installations | Bridge | Via bridge | Follow [Per-Project runtime handoff](qexp_1_3_35_bridge.md#per-project-runtime-handoff) on the owner machine. |
+| Missing or unfinished 1.3.16–1.3.17 Group member activation | Bridge | Via bridge | Run the `--group-ready-members` activation session on `1.3.35`. Confirm the active projection and a committed submission. |
+| Per-Project agent runtime from before 1.3.8, including data retained across later installations | Bridge | Via bridge | Complete per-Project runtime handoff on the owner machine using the `1.3.35` release. |
 | Attempt using the standard machine-local log from 1.2.30–1.2.32 | Verified with an independent execution witness and sharing grant; blocked without either | Via bridge | Verify on the execution machine. Completion requires reading the original bytes using top-level `logs` after conversion. |
 | Standard private 1.2.30–1.2.32 log with only the released pathname and terminal manifest | Blocked, execution witness unavailable | Via bridge, still blocked until evidence exists | The owner confirmed these installations have no independent witness. Keep the original bytes and reference. Inspect the named Attempt in the migration blocker. |
 | Attempt with a custom reference, including a nonstandard name under shared logs | Unsupported for automatic conversion | Unsupported | Report the Task and Attempt. Preserve the reference and logs. The Project cannot obtain log readiness while the reference remains. |

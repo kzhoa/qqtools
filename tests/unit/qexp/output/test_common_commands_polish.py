@@ -23,7 +23,7 @@ from qqtools.plugins.qexp.cli.output.setup import (
     _render_project_operation,
     _render_project_register,
 )
-from qqtools.plugins.qexp.cli.output.style import BOLD, CYAN, DIM, GREEN, RED, RESET, YELLOW
+from qqtools.plugins.qexp.cli.output.style import BOLD, DIM, GREEN, RED, RESET, YELLOW
 from qqtools.plugins.qexp.cli.output.submission import _render_submission
 from qqtools.plugins.qexp.cli.output.task_list import render_task_page
 
@@ -97,17 +97,26 @@ def test_intake_color_dots_labels_and_plain_invariance() -> None:
     plain = _render_intake(report, {"color": False})
     assert "\x1b[" not in plain
     assert "●" not in plain
-    assert "Machine  g2 · Ready for scheduling" in plain
+    assert plain.splitlines() == [
+        "Machine g2 · Ready for scheduling",
+        "Project proj · Ready",
+        "Agent  running · heartbeat 3s ago",
+        "4 visible GPUs (not a free GPU count) · 1/1 projects ready",
+        "Next: qexp ps",
+    ]
 
     tty = _render_intake(report, {"color": True, "ascii": False})
-    assert f"{BOLD}Machine{RESET}" in tty
-    assert f"{GREEN}● {RESET}{GREEN}Ready for scheduling{RESET}" in tty
-    assert f"{CYAN}● {RESET}{CYAN}Running{RESET}" in tty
-    assert f"{DIM}Next: qexp ps{RESET}" in tty
+    tty_lines = tty.splitlines()
+    assert f"{BOLD}Machine g2{RESET}" in tty_lines[0]
+    assert f"{GREEN}●{RESET} Ready for scheduling" in tty_lines[0]
+    assert f"{GREEN}Ready for scheduling" not in tty_lines[0]
+    assert f"{GREEN}●{RESET} running" in tty_lines[2]
+    assert f"{DIM}Next: qexp ps{RESET}" in tty_lines[-1]
 
     tty_ascii = _render_intake(report, {"color": True, "ascii": True})
     assert "●" not in tty_ascii
-    assert f"{GREEN}Ready for scheduling{RESET}" in tty_ascii
+    assert f"{BOLD}Machine g2{RESET}" in tty_ascii
+    assert "Ready for scheduling" in tty_ascii
 
 
 def test_group_renderers_style_dividers_states_and_hints() -> None:

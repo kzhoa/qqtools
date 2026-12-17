@@ -1,11 +1,8 @@
 # qexp Group Service Quiescence Protocol
 
-Since 1.4.0, existing Projects must complete Group authority isolation on 1.3.35.
-Populated Projects also require the active Group service and its locator layout.
-On format 7 the canonical directory pin and the identity-bound locator layout certify
-readiness. The cutover consumes the completed bridge bootstrap record. The mixed-version
-and bootstrap procedures below describe the bridge releases.
-See the [upgrade guide](qexp_upgrade_guide.md#historical-migration-support-matrix).
+On format 7, the canonical Group directory pin and identity-bound locator layout certify
+readiness under the permanent `group-service-v1` capability. Pre-1.4.0 bridge activation
+history is summarized in the [upgrade guide](qexp_upgrade_guide.md#historical-migration-support-matrix).
 
 ## Purpose and boundary
 
@@ -374,115 +371,25 @@ This protocol does not add an external timer. Due work progresses while the agen
 rediscovered from its existing durable index after an explicit restart or normal local-submit
 activation. `daemon` remains resident; `on_demand` may exit only through its existing global proof.
 
-## Historical activation, mixed versions and repair on the bridge
+## Active state, degraded mode, and repair
 
-### Approved compatibility decision
+`schema/group-service.json` (≤ 16 KiB) records `version`, `revision`, `protocol` (`group-service-v1`),
+`identity` (`project_id`, `group_directory_identity`), `state` (`active` or `degraded` on format-7
+roots; transitions hold the exclusive schema fence and increment `revision`), `activation_epoch`,
+`writer_floor`, `layout` (`revision`, `manifest_digest` from `layout.json`), `bootstrap`,
+`diagnostic`, and `updated_at`.
 
-The protocol requires a new permanent `group-service-v1` writer capability and a temporary
-`QQTOOLS-COMPAT-0017` rolling-activation item. The supported source is 1.3.21 and the target is
-1.3.22. Normal and recovery coordination are L1: install the target package and restart the global
-agent on each machine. Running training processes continue; scheduling may pause on only the
-restarted machine within the existing one-second interruption budget.
-
-The target release initially dual-publishes locators while retaining the historical Group sweep.
-`schema/group-service.json` progresses through `preparing`, `fenced`, `building`, `active`, or
-`degraded`. It is limited to 16 KiB and has exactly `version`, `revision`, `protocol`, `identity`,
-`state`, `activation_epoch`, `writer_floor`, `layout`, `bootstrap`, `diagnostic`, and `updated_at`.
-Version is 1, revision is a positive monotonically increasing integer, protocol is
-`group-service-v1`, and activation epoch is a positive UUID integer. Identity contains exactly
-`project_id` and `group_directory_identity`. Writer floor is `1.3.22`. Layout contains exactly the
-accepted `revision` and `manifest_digest` from `layout.json`.
-
-Bootstrap contains exactly `generation`, `phase`, `cursors`, `stable_pass`, `post_fence`, and
-`completed_at`. Generation is a positive UUID integer. Phase is one of `groups`, `submissions`,
-`active_namespaces`, `stable_pass`, or `complete`. Cursors contains exactly `groups`, `submissions`,
-`submission_control`, `group_control`, `cleanup`, and `discovery_debt`. Each cursor contains exactly
-`directory_revision`, `cookie`, and `complete`; directory revision is null before opening or the
-exact `device`, `inode`, `size`, `mtime_ns`, and `ctime_ns` witness, cookie is a nonnegative Linux
-directory cookie, and complete is boolean. A revision mismatch resets only that namespace to cookie
-zero; a machine whose shared-filesystem device view differs may repeat work but cannot skip it.
-
-The `groups` cursor certifies canonical Group records, `submissions` certifies retained Submission
-sources, and the four active cursors cover Submission control, Group control, cleanup, and existing
-membership-discovery debt. Phase advances only when every cursor owned by the current phase is
-complete. Stable-pass certification reopens every namespace and compares its final revision with
-the cursor witness; any change resets the affected cursor and phase. `stable_pass` is a nonnegative
-integer, `post_fence` is boolean, and `completed_at` is null until a fully post-fence stable pass.
-All cursors use the bounded durable directory-capture primitive and checkpoint after at most one
-entry, so restart never has to infer which directory a numeric cookie belongs to.
-
-Diagnostic is null or contains exactly bounded `code` and `detail` strings. Every transition holds
-the exclusive schema fence, verifies current Project and canonical Group authority identity, and
-increments revision. The allowed transitions are
-`preparing -> fenced -> building -> active`, `active -> degraded`, and
-`degraded -> building -> active`; other regressions or an activation-epoch change fail closed.
-
-An activated service requires state `active`, matching protocol/identity/layout, completed
-post-fence bootstrap evidence with at least one stable pass, the required `group-service-v1`
-capability in current schema truth, and an installed writer meeting the floor. Fixed metadata may be
-cached only with the schema record revision and is revalidated at the existing writer/open fences.
-The global machine upgrade coordinator advances every registered Project; no per-Project command is
-part of the normal path.
-
-Activation requires all of the following:
-
-1. every registered participant and supported writer reports the target locator capability at its
-   current registration generation;
-2. the coordinator durably precreates and verifies the complete locator layout;
-3. under the existing all-participant and exclusive schema fences, the coordinator selects the new
-   required writer capability and records `fenced`; a returning 1.3.21 process can no longer mutate
-   the Project, while target writers continue dual-publication and the old service path remains
-   active;
-4. only after `fenced`, a resumable bounded bootstrap scans every canonical Group, retained
-   Submission source, and active control/recovery namespace, publishes locators for all unfinished
-   obligations, certifies membership coverage, and completes a stable final pass;
-5. the final pass runs entirely after old-writer exclusion; target writers dual-publish throughout,
-   so a change racing behind the cursor already has a locator;
-6. the schema, writer floor, layout and canonical Group authority identities still match the
-   bootstrap evidence when the activation commit selects `active`.
-
-Only the activation commit selects locator-only admission and activated debt-only service
-construction. Before it, the old worker continues its Group sweep, including while the Project is
-`fenced` or `building`. After it, no routine fallback scans Group or Submission history. A
-participant that cannot be fenced keeps the Project in `preparing`; compatible service continues
-through the old path. B2 must not begin bootstrap before the fence or silently activate on partial
-writer evidence.
-
-If the fixed metadata, active lane roots or authority identity become unavailable, the Project
-enters `degraded`. New capable writers continue dual-publication. Local Attempt supervision,
-renewal, terminal evidence collection and unaffected Projects continue. Affected Group control
-completion waits rather than inferring absent work. `qexp admin check` reports the failed lane and
-known discovery boundary.
-
-`qexp admin repair` requests a resumable machine-coordinated rebuild. Rebuild scans canonical Groups
-and active operation/debt namespaces under bounded cursors, recreates locators before advancing each
-cursor, then repeats the activation stability checks. It never runs on submit, deletes user history,
-or treats a periodic audit as the ordinary wake-up mechanism. Corruption outside all available
-discovery sources remains an explicit integrity error.
-
-Temporary dual-read/build logic may be removed only through the compatibility registry lifecycle.
-The permanent locator reader, writer capability fence, active-state check and explicit rebuild
-remain supported contracts.
-
-## Qualification and approval gate
-
-B2 implementation is authorized only after review accepts these decisions:
-
-1. three coalesced, generation-fenced locator lanes and their authority boundary;
-2. shared acknowledgement with strict exclusion of machine-local responsibility;
-3. the producer inventory, pre-effect publication order and lane retirement predicates;
-4. the numerical caps, 2:1:1 fairness cycle and bounded retry policy;
-5. the 1.3.21 to 1.3.22 L1 dual-publication, bootstrap, activation and degraded-rebuild contract.
-
-Implementation must add deterministic tests for every crash-matrix row and operation counts with
-0, 1,000, 10,000 and 100,000 unrelated completed Groups. Qualification varies Group count
-independently of Task count and covers active and paused Groups; append/retry after quiescence;
-offline consumers; concurrent publishers; session eviction while an Attempt remains supervised;
-on-demand exit; storage failure; and active-locator overload.
-
-Before activation, freeze the qualification envelope: at least 100,000 accelerated obligation
-lifecycles, a 24-hour real-process soak, maximum 64 resident entries, maximum 256 Group-service file
-descriptors, no extra service threads, and no growth in resident entries, queues or descriptors with
-cumulative completed Group count. RSS may vary within a measured allocator envelope but must not
-trend with retained Group history. The run records filesystem/cache conditions, reads, bytes, lock
-wait/hold, oldest-work age, completion rate, restart phases and injected slow-I/O failures.
+- **Active requirement:** Routine locator-only admission requires `state: active`, matching
+  protocol/identity/layout, completed post-fence bootstrap evidence, and the `group-service-v1`
+  required capability. No routine fallback scans retained Group or Submission history.
+- **Degraded mode:** If fixed metadata, active lane roots, or authority identity become
+  unavailable, the Project enters `degraded`. Local Attempt supervision, lease renewal, terminal
+  evidence collection, and unaffected Projects continue; affected Group control completion waits
+  rather than inferring absent work. `qexp admin check` reports the failed lane and boundary.
+- **Explicit rebuild:** `qexp admin repair` runs a resumable machine-coordinated rebuild using
+  bounded durable directory cursors (recreating locators before advancing each cursor and repeating
+  stability verification). Rebuild never runs on submit, never deletes user history, and never
+  treats periodic audit as the ordinary wake-up path.
+- **Steady-state caps:** Maximum `64` resident entries and `256` Group-service file descriptors,
+  no extra service threads, and zero growth in resident entries, queues, or descriptors with
+  cumulative completed Group count.

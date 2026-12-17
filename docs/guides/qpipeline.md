@@ -111,4 +111,4 @@ python entry.py \
   --runner.fast_dev_run
 ```
 
-Configuration follows a standard YAML structure. See [qConfig Reference](../qConfig_en.md) for details.
+Configuration follows a standard YAML structure. See [qConfig Reference](../spec/qconfig.md) for details.

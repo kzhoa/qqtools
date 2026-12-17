@@ -125,7 +125,7 @@ To drain a registered Project on the local machine, run `qexp project disable PA
 
 `agent restart` returns after process replacement and reports the Project evidence available at that time. Follow the scoped inspection command if readiness is still unverified. Use `qexp project status` from a Project to see its verified local binding, snapshot freshness, and diagnostic coverage. `qexp agent status` shows the machine-level summary and any mode mismatch.
 
-Daemon mode also supports `agent start` before any Project is registered. Optional [Idle Job commands](../qexp-idle-job.md) can use selected GPUs when ordinary dispatch observes no local training. Local training admission waits for Idle Job cleanup. Configure them with `qexp agent config idle-job` and inspect their independent state in `qexp agent status`.
+Daemon mode also supports `agent start` before any Project is registered. Optional [Idle Job commands](qexp-idle-job.md) can use selected GPUs when ordinary dispatch observes no local training. Local training admission waits for Idle Job cleanup. Configure them with `qexp agent config idle-job` and inspect their independent state in `qexp agent status`.
 
 ### Agent Diagnostic Logs
 
@@ -174,7 +174,7 @@ Omitting `--worker` defaults to the verified local machine for ungrouped submiss
 
 ## Ranked Queue Operation, Controls, and Manifests
 
-Fresh `1.5.0` Projects initialize format 7 with `ranked-queue-v1` directly using the Group, Task, and Attempt runtime. For upgrades from earlier releases and `ready_v3` recovery procedures, see [the qexp upgrade guide](../spec/qexp_upgrade_guide.md).
+Fresh `1.5.0` Projects initialize format 7 with `ranked-queue-v1` directly using the Group, Task, and Attempt runtime. For upgrades from earlier releases and `ready_v3` recovery procedures, see [the qexp upgrade guide](../spec/qexp/qexp_upgrade_guide.md).
 
 The agent owns lease renewal, recovery, termination, terminal publication, and GPU reservation release. The runner only starts the training process and writes local process registration and exit-observation records. Inspect or change the shared lease policy only while no active claim exists:
 
@@ -298,10 +298,10 @@ print(task.task_id)
 
 ## Related Guides and Specifications
 
-- [Idle Job Commands](../qexp-idle-job.md)
-- [Project Recovery Guide](../qexp-project-recovery.md)
-- [qexp Upgrade Guide](../spec/qexp_upgrade_guide.md)
-- [qexp Configuration Spec](../spec/qexp_configuration_spec.md)
-- [qexp Product Spec](../spec/qexp_product_spec.md)
-- [qexp Runtime Spec](../spec/qexp_runtime_spec.md)
+- [Idle Job Commands](qexp-idle-job.md)
+- [Project Recovery Guide](qexp-project-recovery.md)
+- [qexp Upgrade Guide](../spec/qexp/qexp_upgrade_guide.md)
+- [qexp Configuration Spec](../spec/qexp/qexp_configuration_spec.md)
+- [qexp Product Spec](../spec/qexp/qexp_product_spec.md)
+- [qexp Runtime Spec](../spec/qexp/qexp_runtime_spec.md)
 - [qexp Architecture](../development/qexp-architecture.md) (contributor map and extension paths)

@@ -298,7 +298,49 @@ def bind_command(
     return parser
 
 
+# High-frequency ("Core") user-facing commands grouped into four visual review families.
+# This constant is the single executable source of truth referenced by docs/spec/qexp/qexp_cli_design.md §6.4.
+CORE_COMMAND_FAMILIES: dict[str, tuple[tuple[str, ...], ...]] = {
+    "agent_health": (
+        ("status",),
+        ("doctor",),
+        ("agent", "status"),
+        ("agent", "start"),
+        ("agent", "restart"),
+        ("agent", "stop"),
+        ("gpus",),
+        ("cpus",),
+        ("machine", "list"),
+    ),
+    "project_lifecycle": (
+        ("agent", "init"),
+        ("project", "init"),
+        ("project", "register"),
+        ("up",),
+        ("down",),
+        ("project", "status"),
+        ("use",),
+    ),
+    "task_observation": (
+        ("ps",),
+        ("queue",),
+        ("show",),
+        ("why",),
+        ("history",),
+        ("logs",),
+    ),
+    "task_mutation": (
+        ("run",),
+        ("clone",),
+        ("cancel",),
+        ("retry",),
+        ("wait",),
+    ),
+}
+
+
 __all__ = [
+    "CORE_COMMAND_FAMILIES",
     "CommandAudience",
     "CommandSpec",
     "ContextKind",

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from .components import cue_line, status_led
 from .core import OutputContract, OutputKind
 from .intake import idle_job_healthy_label, idle_job_unhealthy_lines, validate_capabilities
 from .primitives import (
@@ -15,8 +16,9 @@ from .primitives import (
     _required_mapping,
     _required_sequence,
     _sanitize,
+    is_ascii_mode,
 )
-from .style import GREEN, style_bold, style_dim, style_error, style_state, style_text, style_warning
+from .style import style_bold, style_dim, style_key_value_line
 
 
 def _validate_up(payload: Any) -> None:
@@ -34,14 +36,15 @@ def _validate_up(payload: Any) -> None:
 
 def _render_up(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     color = bool(_presentation.get("color", False))
+    ascii_mode = is_ascii_mode(_presentation)
     project = _sanitize(result["project"])
     machine = _sanitize(result["machine_name"])
     if result["status"] == "ready":
-        lines = [
-            f"Project {style_bold(project, color=color)} is {style_text('ready', GREEN, color=color)} on {style_bold(machine, color=color)}."
-        ]
+        dot = status_led("ready", color=color, ascii_mode=ascii_mode)
+        lines = [f"Project {style_bold(project, color=color)} is {dot}ready on {style_bold(machine, color=color)}."]
     else:
-        lines = [style_warning(f"Timed out waiting for Project {project} on {machine}.", color=color)]
+        dot = status_led("degraded", color=color, ascii_mode=ascii_mode)
+        lines = [f"{dot}{style_bold(f'Timed out waiting for Project {project} on {machine}.', color=color)}"]
         lines.append(
             "This request started the local agent."
             if result["agent_started"]
@@ -55,9 +58,11 @@ def _render_up(result: Mapping[str, Any], _presentation: Mapping[str, object]) -
         path = _sanitize(row["path"])
         reason = _sanitize(row["reason"]).replace("_", " ")
         lines.append(
-            style_warning(
+            cue_line(
                 f"Other Project {path}: {reason}. Idle Job follows local training dispatch.",
+                tone="advisory",
                 color=color,
+                ascii_mode=ascii_mode,
             )
         )
     lines.append(style_dim(f"Next: {result['next_action']}", color=color))
@@ -127,18 +132,24 @@ def _drain_evidence_lines(drain: Mapping[str, Any]) -> list[str]:
 
 def _render_down(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     color = bool(_presentation.get("color", False))
+    ascii_mode = is_ascii_mode(_presentation)
     project = _sanitize(result["project"])
     machine = _sanitize(result["machine_name"])
+    dot = status_led("disabled", color=color, ascii_mode=ascii_mode)
     lines = [
-        f"Project {style_bold(project, color=color)} is {style_state('disabled', color=color)} on {style_bold(machine, color=color)}."
+        f"Project {style_bold(project, color=color)} is {dot}{style_dim('disabled', color=color)} on {style_bold(machine, color=color)}."
     ]
     status = result["status"]
     if status == "draining":
-        lines.append(style_warning("Local work is still draining.", color=color))
+        lines.append(cue_line("Local work is still draining.", tone="advisory", color=color, ascii_mode=ascii_mode))
     elif status == "timeout":
-        lines.append(style_warning("Timed out waiting for the local drain.", color=color))
+        lines.append(
+            cue_line("Timed out waiting for the local drain.", tone="advisory", color=color, ascii_mode=ascii_mode)
+        )
     elif status == "unavailable":
-        lines.append(style_error("The local drain could not be verified.", color=color))
+        lines.append(
+            cue_line("The local drain could not be verified.", tone="blocking", color=color, ascii_mode=ascii_mode)
+        )
     if result["reason"]:
         lines.append(_sanitize(result["reason"]))
     if status != "disabled":
@@ -154,7 +165,9 @@ def _render_down(result: Mapping[str, Any], _presentation: Mapping[str, object])
         lines.append("Local agent is already stopped.")
     elif agent_stop["status"] == "blocked":
         reason = _sanitize(agent_stop["reason"]).replace("_", " ")
-        lines.append(style_warning(f"Local agent stop blocked by {reason}.", color=color))
+        lines.append(
+            cue_line(f"Local agent stop blocked by {reason}.", tone="advisory", color=color, ascii_mode=ascii_mode)
+        )
         lines.extend(f"  {_sanitize(item)}" for item in agent_stop["blockers"][:5])
     lines.append(style_dim(f"Next: {result['next_action']}", color=color))
     return "\n".join(lines)
@@ -181,13 +194,14 @@ def _validate_doctor(payload: Any) -> None:
 
 def _render_doctor(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     color = bool(_presentation.get("color", False))
+    ascii_mode = is_ascii_mode(_presentation)
     project = _sanitize(result["project"])
     styled_project = style_bold(project, color=color)
     heading = {
-        "maintenance": f"Project {styled_project} is in clean maintenance.",
-        "healthy": f"Project {styled_project} is {style_text('healthy', GREEN, color=color)}.",
-        "blocked": style_warning(f"Project {project} needs attention.", color=color),
-        "repaired": f"Project {styled_project} repair {style_text('completed', GREEN, color=color)}.",
+        "maintenance": f"{status_led('inactive', color=color, ascii_mode=ascii_mode)}Project {styled_project} is in clean maintenance.",
+        "healthy": f"Project {styled_project} is {status_led('healthy', color=color, ascii_mode=ascii_mode)}healthy.",
+        "blocked": f"{status_led('degraded', color=color, ascii_mode=ascii_mode)}Project {styled_project} needs attention.",
+        "repaired": f"{status_led('completed', color=color, ascii_mode=ascii_mode)}Project {styled_project} repair completed.",
     }
     lines = [heading[result["status"]]]
     if _presentation.get("details"):
@@ -197,20 +211,30 @@ def _render_doctor(result: Mapping[str, Any], _presentation: Mapping[str, object
     if count is not None:
         lines.append(f"{count} {'Project' if count == 1 else 'Projects'} enabled on this machine.")
     if result["agent_state"] != "unknown":
-        lines.append(f"Local agent is {style_state(str(result['agent_state']), color=color)}.")
+        agent_state = str(result["agent_state"])
+        agent_dot = status_led(agent_state, color=color, ascii_mode=ascii_mode)
+        agent_word = style_dim(agent_state, color=color) if agent_state == "stopped" else agent_state
+        lines.append(f"Local agent is {agent_dot}{agent_word}.")
     drain = result["drain"]
     if drain and (drain["state"] in {"draining", "unavailable"} or result["schema_version"] == 6):
         lines.extend(_drain_evidence_lines(drain))
     for item in result["findings"]:
-        lines.extend((style_warning(_sanitize(item["message"]), color=color), _sanitize(item["disposition"])))
+        lines.extend(
+            (
+                cue_line(_sanitize(item["message"]), tone="advisory", color=color, ascii_mode=ascii_mode),
+                _sanitize(item["disposition"]),
+            )
+        )
         if item["command"]:
             label = "If retired" if item["code"] == "optional_disable" else "Next"
             lines.append(style_dim(f"{label}: {item['command']}", color=color))
     for item in result["affected_projects"]:
         lines.append(
-            style_warning(
+            cue_line(
                 f"Other Project {_sanitize(item['project'])} is unavailable ({_sanitize(item['reason'])}).",
+                tone="advisory",
                 color=color,
+                ascii_mode=ascii_mode,
             )
         )
     for item in result.get("optional_actions") or ():
@@ -219,7 +243,9 @@ def _render_doctor(result: Mapping[str, Any], _presentation: Mapping[str, object
     if repair["status"] == "confirmation_required":
         lines.append("Repair requires confirmation in an interactive human session.")
     elif repair["status"] in {"unavailable", "declined", "failed", "timeout"}:
-        lines.append(style_error(f"Repair {_sanitize(repair['status'])}.", color=color))
+        lines.append(
+            cue_line(f"Repair {_sanitize(repair['status'])}.", tone="blocking", color=color, ascii_mode=ascii_mode)
+        )
         if repair.get("reason"):
             lines.append(_sanitize(repair["reason"]))
         if repair.get("cause"):
@@ -228,17 +254,17 @@ def _render_doctor(result: Mapping[str, Any], _presentation: Mapping[str, object
     idle_status = idle_cap.get("status")
     if idle_status in {"degraded", "blocked", "unknown"}:
         suppressed = {item["command"] for item in result["findings"] if item.get("command")}
-        for index, line in enumerate(
-            idle_job_unhealthy_lines(
-                idle_cap,
-                prefix="Machine idle job",
-                top_level_next_action=result.get("next_action"),
-                suppressed_next_actions=suppressed,
-                include_next_action=True,
-            )
+        for line in idle_job_unhealthy_lines(
+            idle_cap,
+            prefix="Machine idle job",
+            top_level_next_action=result.get("next_action"),
+            suppressed_next_actions=suppressed,
+            include_next_action=True,
+            color=color,
+            ascii_mode=ascii_mode,
         ):
-            if index == 0 or line.startswith("Warning:"):
-                lines.append(style_warning(line, color=color))
+            if line.startswith("Warning:"):
+                lines.append(style_key_value_line(line, color=color))
             elif line.lstrip().startswith("Next:"):
                 lines.append(style_dim(line.strip(), color=color))
             else:

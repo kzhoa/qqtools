@@ -2,9 +2,7 @@
 
 qpipeline builds training and evaluation workflows on top of the project's torch
 utilities. For configuration fields and optimizer-step semantics, see the
-[configuration guide](../../../../docs/qConfig_en.md). For evaluation data
-structures and multi-loader migration, see the
-[structured evaluation spec](../../../../docs/spec/qpipeline-multi-eval-loader-upgrade.md).
+[configuration guide](../../../../docs/spec/qconfig.md).
 
 ## Command-line arguments
 
@@ -97,9 +95,8 @@ disabled, absence of a JSONL record does not prove an evaluation did not occur.
 For machine consumption, use the structured `evaluation` records when enabled
 rather than scraping display tables. They include `epoch`, `global_step`, and
 an `evaluation` tree preserving model, stage, and loader identities and stage
-scores. The [structured evaluation spec](../../../../docs/spec/qpipeline-multi-eval-loader-upgrade.md)
-defines that data model and target selection. CSV metrics logging is no longer
-supported.
+scores (see [Structured multi-loader evaluation](#structured-multi-loader-evaluation)).
+CSV metrics logging is no longer supported.
 
 ### Readable evaluation and checkpoint output
 
@@ -243,8 +240,30 @@ for the checkpoint ordering decision.
 A task connects dataset and model behavior through runner-defined interfaces.
 Subclass `qTaskBase`, call its initializer, and prepare `train_loader`,
 `val_loader`, and `test_loader`. Validation and test loaders may be `None`, one
-DataLoader, or a non-empty mapping of names to DataLoaders, as described in the
-structured evaluation spec.
+DataLoader, or a non-empty `dict[str, DataLoader]` evaluated in insertion order
+(mapping keys become loader labels; a single unnamed loader uses `name=None`).
+
+### Structured multi-loader evaluation
+
+Every evaluation API (`RunningAgent.evaluate`, `evaluate_runner`, `qPipeline.evaluate_once`,
+and evaluation event contexts `context.evaluation`) returns a structured `EvaluationResult`
+tree (`models -> stages -> loaders`, with `LoaderEvaluation.outputs` attached when
+`return_outputs=True`) instead of flat metric dictionaries. YAML targets (`train_metric`,
+`val_metric`, `test_metric`, `ema_val_metric`, `ema_test_metric`) resolve strictly to
+task-derived stage scores via `evaluation.target_value(...)`; raw loader metrics never
+drive checkpointing, early stop, or scheduling directly.
+
+```python
+def post_metrics_to_value(self, result, *, stage):
+    if stage is Stage.VAL:
+        return (result["in_domain"]["mae"] + result["ood"]["mae"]) / 2
+    if stage is Stage.TEST:
+        return result["benchmark"]["mae"]
+    return result["loss"]
+```
+
+`qPipeline.infer()` and `evaluate_once()` remain single-loader actions: when `task.test_loader`
+is a mapping, pass the selected loader explicitly rather than omitting the dataloader argument.
 
 Required methods are `batch_forward`, `batch_metric`, `batch_loss`, and
 `post_metrics_to_value`:
@@ -286,8 +305,8 @@ class MyTask(qTaskBase):
 
 `Stage` is the shared enum with `TRAIN`, `VAL`, and `TEST` values. The hook receives
 the stage's metric mapping and returns its task-derived score, separately from
-raw loader metrics. Named loaders supply nested mappings; consult the structured
-evaluation spec for aggregation examples.
+raw loader metrics. Named loaders supply nested mappings; see
+[Structured multi-loader evaluation](#structured-multi-loader-evaluation) above.
 
 The framework binds `post_metrics_to_value` by parameter name once during runner
 initialization, before training or evaluation. `result` is required; `stage` is

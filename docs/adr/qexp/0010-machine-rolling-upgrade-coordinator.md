@@ -75,4 +75,4 @@ drained schema6 transition remains outside this coordinator.
 ## References
 
 - [Compatibility governance](../../development/compatibility-governance.md)
-- [Upgrade and ready-index recovery guide](../../spec/qexp_upgrade_guide.md)
+- [Upgrade and ready-index recovery guide](../../spec/qexp/qexp_upgrade_guide.md)

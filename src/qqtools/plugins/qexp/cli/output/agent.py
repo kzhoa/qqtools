@@ -14,6 +14,14 @@ from typing import Any
 from ...config_types import MAX_IDLE_JOB_STOP_TIMEOUT_SECONDS, validate_agent_version
 from ..project_presentation import encode_display_text
 from .admin import _validate_upgrade_registry
+from .components import (
+    agent_hero_line,
+    cue_line,
+    format_version_label,
+    status_led,
+    version_mismatch_cue_lines,
+    wrap_joined_segments,
+)
 from .core import OutputContract, OutputKind
 from .primitives import (
     _details,
@@ -31,7 +39,7 @@ from .primitives import (
     is_ascii_mode,
     name_mismatch_repair_lines,
 )
-from .style import CYAN, RED, style_bold, style_dim, style_error, style_lines, style_state, style_text, style_warning
+from .style import style_bold, style_dim, style_error, style_lines, style_state, style_warning
 
 CpuLanePayload = Mapping[str, Any]
 _HEALTH_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9._-]{1,160}")
@@ -126,10 +134,56 @@ def _project_readiness(project: Mapping[str, Any]) -> tuple[bool, Any, Any]:
     return ready, state, reason
 
 
+def _render_agent_stop(result: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
+    color = bool(presentation.get("color", False))
+    ascii_mode = is_ascii_mode(presentation)
+    width = int(presentation.get("terminal_width") or 120)
+    action = result.get("action")
+    active = result.get("agent_state") == "active" or result.get("is_running") is True
+    pid = result.get("pid") if type(result.get("pid")) is int else None
+    lines: list[str] = []
+    if active:
+        lines.append(
+            agent_hero_line(
+                "running",
+                pid=pid,
+                suffix="(restarted concurrently)",
+                color=color,
+                ascii_mode=ascii_mode,
+            )
+        )
+        lines.append(
+            cue_line(
+                "Stop completed, but another agent process is now running.",
+                tone="advisory",
+                color=color,
+                ascii_mode=ascii_mode,
+            )
+        )
+    elif pid is not None:
+        lines.append(agent_hero_line("unverified", pid=pid, color=color, ascii_mode=ascii_mode))
+    else:
+        suffix = "(already stopped)" if action == "already_stopped" else None
+        lines.append(agent_hero_line("stopped", suffix=suffix, color=color, ascii_mode=ascii_mode))
+    subtitle_parts: list[str] = []
+    if isinstance(result.get("agent_name"), str) and result["agent_name"]:
+        subtitle_parts.append(f"Machine {encode_display_text(result['agent_name'])}")
+    if result.get("previous_pid") is not None:
+        subtitle_parts.append(f"previous PID {result['previous_pid']}")
+    lines.extend(wrap_joined_segments(subtitle_parts, width=width, color=color))
+    if reason := result.get("stop_reason"):
+        lines.append(f"Stop reason: {encode_display_text(_reason_text(reason))}")
+    if next_cmd := result.get("next_action", result.get("follow_up_command")):
+        lines.append(f"Next: {encode_display_text(str(next_cmd))}")
+    return style_lines("\n".join(lines), color=color)
+
+
 def _render_agent_operation(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     action = result.get("action")
     if action == "restarted":
-        return _render_agent_restart(result)
+        return _render_agent_restart(result, _presentation)
+    if action in {"stopped", "already_stopped"}:
+        return _render_agent_stop(result, _presentation)
     if action in {"started", "already_running"} and "inventory_revision" in result:
         lines = ["Agent started." if action == "started" else "Agent already running."]
         lines.extend(_agent_scope_lines(result))
@@ -480,9 +534,28 @@ def _diagnostic_recovery_card(result: Mapping[str, Any]) -> tuple[list[str], tup
     return lines, None
 
 
-def _render_agent_restart(result: Mapping[str, Any]) -> str:
+def _render_agent_restart(result: Mapping[str, Any], presentation: Mapping[str, object] | None = None) -> str:
+    pres = presentation if isinstance(presentation, Mapping) else {}
+    color = bool(pres.get("color", False))
+    ascii_mode = is_ascii_mode(pres)
     title = "Agent restarted." if result.get("previous_pid") is not None else "Agent started via restart."
-    lines = [title, *_agent_scope_lines(result)]
+    version = validate_agent_version(pres.get("agent_version"))
+    lines = [style_bold(title, color=color)]
+    if version is not None:
+        state_key = "stopped" if result.get("agent_state") == "stopped" else "running"
+        prev = result.get("previous_pid")
+        suffix = f"(was PID {prev})" if prev is not None else None
+        lines.append(
+            agent_hero_line(
+                state_key,
+                version=version,
+                pid=result.get("pid") if type(result.get("pid")) is int else None,
+                suffix=suffix,
+                color=color,
+                ascii_mode=ascii_mode,
+            )
+        )
+    lines.extend(_agent_scope_lines(result))
     if result.get("agent_state") == "stopped":
         lines.append("The replacement agent has exited.")
     readiness, readiness_step = _readiness_card(result, restarting=True)
@@ -495,7 +568,7 @@ def _render_agent_restart(result: Mapping[str, Any]) -> str:
     lines.extend(recovery)
     if step := readiness_step if result.get("roster_issues") else recovery_step or readiness_step:
         lines.extend(_next_step(*step))
-    return "\n".join(lines)
+    return style_lines("\n".join(lines), color=color)
 
 
 def _maintenance_metadata_tags(value: Mapping[str, Any]) -> list[str]:
@@ -609,59 +682,6 @@ def _name_mismatch_lines(result: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _format_version_label(version: str) -> str:
-    """Render a validated version string with a leading ``v`` for numeric versions."""
-    text = encode_display_text(version)
-    if text and text[0].isdigit():
-        return f"v{text}"
-    return text
-
-
-def _agent_status_indicator(state: str, *, color: bool, ascii_mode: bool) -> str:
-    """Return a single-character LED status dot for colored Unicode TTY output."""
-    if not color or ascii_mode:
-        return ""
-    if state == "running":
-        return f"{style_text('●', CYAN, color=True)} "
-    if state == "stopped":
-        return f"{style_dim('○', color=True)} "
-    if state == "unverified":
-        return f"{style_text('●', RED, color=True)} "
-    return ""
-
-
-def _wrap_joined_segments(
-    parts: Sequence[str],
-    *,
-    width: int,
-    color: bool,
-) -> list[str]:
-    """Join short metadata segments with `` · `` and wrap cleanly on segment boundaries."""
-    if not parts:
-        return []
-    sep_plain = " · "
-    sep_styled = style_dim(sep_plain, color=color)
-    sep_width = _display_width(sep_plain)
-    lines: list[str] = []
-    current: list[str] = []
-    current_width = 0
-    for part in parts:
-        part_width = _display_width(part)
-        if current and current_width + sep_width + part_width >= width:
-            lines.append(sep_styled.join(current))
-            current = [part]
-            current_width = part_width
-        else:
-            if current:
-                current_width += sep_width + part_width
-            else:
-                current_width = part_width
-            current.append(part)
-    if current:
-        lines.append(sep_styled.join(current))
-    return lines
-
-
 def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     details = bool(_presentation.get("details"))
     color = bool(_presentation.get("color", False))
@@ -686,23 +706,22 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
         active and result.get("version_mismatch") is True and cli_version is not None and agent_version is not None
     )
 
-    version_part = f" {_format_version_label(agent_version)}" if agent_version is not None else ""
     if active:
         state_key = "running"
-        state_word = "running"
     elif pid is not None:
         state_key = "unverified"
-        state_word = "unverified"
     else:
         state_key = "stopped"
-        state_word = style_dim("stopped", color=color)
-    dot = _agent_status_indicator(state_key, color=color, ascii_mode=ascii_mode)
-    head_parts = [f"{style_bold('qexp agent', color=color)}{version_part}", f"{dot}{state_word}"]
-    if pid is not None:
-        head_parts.append(style_dim(f"PID {pid}", color=color))
-    if active and agent_version is None and has_version_info:
-        head_parts.append(style_dim("(version unknown)", color=color))
-    lines = ["  ".join(head_parts)]
+    lines = [
+        agent_hero_line(
+            state_key,
+            version=agent_version,
+            pid=pid,
+            unknown_version=bool(active and agent_version is None and has_version_info),
+            color=color,
+            ascii_mode=ascii_mode,
+        )
+    ]
 
     if version_mismatch and cli_version is not None:
         restart_scope = (
@@ -711,27 +730,21 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
             else _presentation
         )
         restart_cmd = format_runtime_action(("agent", "restart"), restart_scope)
-        arrow = "->" if ascii_mode else "↳"
-        dash = "--" if ascii_mode else "—"
-        cli_label = _format_version_label(cli_version)
-        plain_cue = f"  {arrow} CLI is {cli_label} {dash} run {restart_cmd} to switch"
-        if _display_width(plain_cue) < width:
-            lines.append(
-                f"  {style_warning(arrow, color=color)} CLI is {style_bold(cli_label, color=color)} "
-                f"{style_dim(f'{dash} run', color=color)} {restart_cmd} {style_dim('to switch', color=color)}"
+        lines.extend(
+            version_mismatch_cue_lines(
+                cli_version,
+                restart_cmd=restart_cmd,
+                width=width,
+                color=color,
+                ascii_mode=ascii_mode,
             )
-        else:
-            lines.append(
-                f"  {style_warning(arrow, color=color)} CLI is {style_bold(cli_label, color=color)} "
-                f"{style_dim(f'{dash} restart to switch:', color=color)}"
-            )
-            lines.append(f"    {restart_cmd}")
+        )
 
     subtitle_parts: list[str] = []
     if isinstance(name, str) and name:
         subtitle_parts.append(f"Machine {encode_display_text(name)}")
     if cli_version is not None and not (active and agent_version is not None):
-        subtitle_parts.append(f"CLI {_format_version_label(cli_version)}")
+        subtitle_parts.append(f"CLI {format_version_label(cli_version)}")
     gpu = result.get("gpu_policy")
     if isinstance(gpu, Mapping):
         reserved, unreserved = gpu.get("reserved_gpu_ids"), gpu.get("unreserved_gpu_ids")
@@ -743,7 +756,7 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
 
     if version_mismatch and (subtitle_parts or projects):
         lines.append("")
-    lines.extend(_wrap_joined_segments(subtitle_parts, width=width, color=color))
+    lines.extend(wrap_joined_segments(subtitle_parts, width=width, color=color))
 
     lines.extend(_name_mismatch_lines(result))
     scope_lines = _agent_scope_lines(result)
@@ -800,7 +813,7 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
         path = names.get(project_id, encode_display_text(str(project_id)))
         lines.append(f"Ready scan stalled for {path} ({item['operation']}, {item['scope']}, {item['stage']}).")
     if reason := result.get("stop_reason"):
-        lines.append(f"Stop reason: {_reason_text(reason)}")
+        lines.append(f"Stop reason: {encode_display_text(_reason_text(reason))}")
     if details:
         metadata = _details(
             (
@@ -1283,8 +1296,11 @@ def _render_gpu_policy(result: Mapping[str, Any], _presentation: Mapping[str, ob
         automatic = result.get("mode") == "auto"
         pending = not running and automatic
         mode = "automatic" if automatic else result.get("mode")
+        ascii_mode = is_ascii_mode(_presentation)
         m_name = style_bold(str(_presentation.get("machine_name") or "—"), color=color)
-        agent_label = style_state("running" if running else "stopped", color=color)
+        agent_dot = status_led("running" if running else "stopped", color=color, ascii_mode=ascii_mode)
+        agent_word = "running" if running else style_dim("stopped", color=color)
+        agent_label = f"{agent_dot}{agent_word}"
         lines = [
             f"{style_bold('Machine:', color=color)} {m_name} (agent {agent_label})",
         ]
@@ -1309,7 +1325,7 @@ def _render_gpu_policy(result: Mapping[str, Any], _presentation: Mapping[str, ob
             ):
                 lines.append(f"Configured: {ids('configured_gpu_ids')}")
         if result.get("draining_gpu_ids"):
-            lines.append(style_warning(f"Draining: {ids('draining_gpu_ids')}", color=color))
+            lines.append(f"{style_bold('Draining:', color=color)} {ids('draining_gpu_ids')}")
         ext = result.get("external_vram")
         if isinstance(ext, Mapping):
             ext_policy = ext.get("policy")
@@ -1331,7 +1347,7 @@ def _render_gpu_policy(result: Mapping[str, Any], _presentation: Mapping[str, ob
                 gpu_parts.append(label)
             if gpu_parts:
                 lines.append(f"External VRAM: {', '.join(gpu_parts)}")
-        lines.extend(style_warning(f"Warning: {message}", color=color) for message in warning_values)
+        lines.extend(f"{style_warning('Warning:', color=color)} {message}" for message in warning_values)
         if pending and _presentation.get("can_start_agent"):
             scope = {**_presentation, "machine_runtime_root": result["machine_runtime_root"]}
             lines.append(style_dim(f"Next: {format_runtime_action(('agent', 'start'), scope)}", color=color))

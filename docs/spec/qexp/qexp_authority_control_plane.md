@@ -484,7 +484,7 @@ protected lifecycle tests establish the four-Attempt convergence gate.
 
 The optional `--authority-profile-startup` observer adds runner import, tmux,
 shell/Python entry, authority-lock, and intent-publication phases; usage and
-limitations are in [the test guide](../../tests/readme.md#qexp-startup-profiling).
+limitations are in [the test guide](../../../tests/readme.md#qexp-startup-profiling).
 The test environment clears inherited `TMUX`/`TMUX_PANE` before creating its own
 server. Startup profiles verify both the runner's source checkout and isolated
 HOME. Earlier measurements taken through an inherited server are invalid for

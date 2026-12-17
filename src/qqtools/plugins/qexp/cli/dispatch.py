@@ -471,9 +471,12 @@ def _finalize_outcome(
             if runtime_root := getattr(args, "machine_runtime_root", None):
                 presentation.setdefault("machine_runtime_root", str(runtime_root))
             if output.kind in {
+                OutputKind.AGENT_OPERATION,
                 OutputKind.AGENT_STATUS,
                 OutputKind.PROJECT_BINDING,
                 OutputKind.MACHINES,
+                OutputKind.MACHINE_STATUS,
+                OutputKind.MACHINE_DOCTOR,
                 OutputKind.STATUS,
                 OutputKind.GPU_POLICY,
                 OutputKind.DOCTOR_VERIFY,

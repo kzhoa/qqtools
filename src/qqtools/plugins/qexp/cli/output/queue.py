@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .components import format_project_header, spinner_frame
 from .core import OutputContract, OutputKind
 from .primitives import (
     _EM_DASH,
@@ -19,7 +20,7 @@ from .primitives import (
     _sanitize,
     is_ascii_mode,
 )
-from .style import CYAN, GREEN, YELLOW, format_project_header, style_bold, style_dim, style_text, style_warning
+from .style import GREEN, YELLOW, style_bold, style_dim, style_text, style_warning
 
 _DIM_MAGENTA = "\x1b[2;35m"
 
@@ -342,7 +343,7 @@ def _render_slot_bar(
                 chip = (
                     style_bold(style_text(chip, GREEN, color=True), color=True)
                     if is_highlighted
-                    else style_text(chip, CYAN, color=True)
+                    else style_text(chip, GREEN, color=True)
                 )
         elif state == "claiming_this_project":
             lbl = _truncate_cells("claiming" if inner_w >= 8 else "clm", inner_w, ascii_mode=ascii_mode)
@@ -509,6 +510,23 @@ def _render_machine_details(machine: Mapping[str, Any], *, indent: str, color: b
     if warnings:
         lines.append(style_warning(f"{indent}warnings: {', '.join(str(w) for w in warnings)}", color=color))
     return lines
+
+
+def queue_has_active_work(payload: Mapping[str, Any] | None) -> bool:
+    """Return True when the selected Project has a confirmed active GPU reservation.
+
+    Machine-wide CPU-lane occupancy in ``schema_version: 1`` aggregates all Projects and
+    provisional claims, so it is intentionally excluded to prevent false-positive animation.
+    """
+    if not isinstance(payload, Mapping):
+        return False
+    for machine in payload.get("machines") or ():
+        if not isinstance(machine, Mapping):
+            continue
+        for slot in machine.get("gpu_slots") or ():
+            if isinstance(slot, Mapping) and slot.get("state") == "reserved_this_project":
+                return True
+    return False
 
 
 def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object]) -> str:
@@ -906,7 +924,18 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
 
     if watch_interval is not None:
         sec_str = f"{watch_interval:g}s"
-        lines.append(style_dim(f"Watching every {sec_str}{sep}Ctrl-C to stop", color=color))
+        spinner_step = presentation.get("spinner_step")
+        watch_text = style_dim(f"Watching every {sec_str}{sep}Ctrl-C to stop", color=color)
+        if (
+            color
+            and queue_has_active_work(payload)
+            and isinstance(spinner_step, int)
+            and not isinstance(spinner_step, bool)
+        ):
+            glyph = spinner_frame(spinner_step, color=True, ascii_mode=ascii_mode)
+            lines.append(f"{glyph} {watch_text}")
+        else:
+            lines.append(watch_text)
 
     return "\n".join(lines)
 
@@ -915,4 +944,4 @@ CONTRACTS: dict[OutputKind, OutputContract] = {
     OutputKind.QUEUE: OutputContract(validate_queue, render_queue),
 }
 
-__all__ = ["CONTRACTS", "render_queue", "validate_queue"]
+__all__ = ["CONTRACTS", "queue_has_active_work", "render_queue", "validate_queue"]

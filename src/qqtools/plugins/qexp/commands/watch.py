@@ -10,6 +10,8 @@ from typing import Any, TextIO
 
 from .. import observer
 from ..cli.output import CliOutput, OutputKind, render
+from ..cli.output.components import SPINNER_INTERVAL_SECONDS, Spinner
+from ..cli.output.primitives import is_ascii_mode
 from ..cli.output.task import resolve_task_progress
 from ..progress_format import ProgressEtaTracker
 from .logs import (
@@ -33,18 +35,37 @@ def watch_task(
     on_first_frame_rendered: Callable[[], None] | None = None,
     stdout: TextIO = sys.stdout,
     stderr: TextIO | None = None,
-    sleep: Callable[[float], None] = time.sleep,
+    sleep: Callable[[float], None] | None = None,
 ) -> int:
     """Refresh one compact Task frame until terminal or interruption."""
     if bool(getattr(stdout, "closed", False)):
         return 0
     active_stderr = sys.stderr if stderr is None else stderr
+    active_sleep = time.sleep if sleep is None else sleep
+    allow_subticks = sleep is None
     renderer = WatchRenderer(stdout=stdout, stderr=active_stderr)
     has_rendered_frame = False
     observation_failures = 0
     wait_notice_key: tuple[Any, ...] | None = None
     terminal_notice_key: tuple[Any, ...] | None = None
     eta_tracker = ProgressEtaTracker()
+    ascii_mode = is_ascii_mode({})
+    spinner = Spinner(color=renderer._color_enabled, ascii_mode=ascii_mode)
+
+    def _spinner_active() -> bool:
+        return renderer._backend != "append" and renderer._color_enabled
+
+    def _build_watch_presentation(eta_seconds: float | None, *, allow_spinner: bool = True) -> dict[str, object]:
+        presentation: dict[str, object] = {"details": details} if details else {}
+        if project_line is not None:
+            presentation["project_line"] = project_line
+        if eta_seconds is not None:
+            presentation["eta_seconds"] = eta_seconds
+        if allow_spinner and _spinner_active():
+            presentation["spinner_enabled"] = True
+            presentation["spinner_step"] = spinner.step()
+            presentation["ascii"] = ascii_mode
+        return presentation
 
     def inspect_watch_task() -> Mapping[str, Any]:
         nonlocal observation_failures, wait_notice_key
@@ -62,7 +83,7 @@ def watch_task(
                         f"Task {task_id!r} observation is temporarily inconsistent; retrying selection.",
                     )
                     wait_notice_key = key
-                sleep(interval_seconds)
+                active_sleep(interval_seconds)
                 continue
             observation_failures = 0
             wait_notice_key = None
@@ -71,9 +92,6 @@ def watch_task(
     try:
         while True:
             payload = inspect_watch_task()
-            presentation: dict[str, object] = {"details": details} if details else {}
-            if project_line is not None:
-                presentation["project_line"] = project_line
             safe_payload = sanitize_payload_for_frame(payload)
             obs, ver = resolve_task_progress(safe_payload)
             selected = safe_payload.get("selected_attempt")
@@ -83,11 +101,31 @@ def watch_task(
                 progress_version=ver,
                 attempt_id=attempt_id if isinstance(attempt_id, str) else None,
             )
-            if eta_seconds is not None:
-                presentation["eta_seconds"] = eta_seconds
-            frame = render(CliOutput(OutputKind.TASK_WATCH, safe_payload, presentation), "human")
+            plain_frame = render(
+                CliOutput(
+                    OutputKind.TASK_WATCH,
+                    safe_payload,
+                    _build_watch_presentation(eta_seconds, allow_spinner=False),
+                ),
+                "human",
+            )
+            frame = (
+                render(
+                    CliOutput(
+                        OutputKind.TASK_WATCH,
+                        safe_payload,
+                        _build_watch_presentation(eta_seconds, allow_spinner=True),
+                    ),
+                    "human",
+                )
+                if _spinner_active()
+                else plain_frame
+            )
             try:
-                renderer.render(payload, frame)
+                if frame != plain_frame and getattr(renderer.render, "__func__", None) is WatchRenderer.render:
+                    renderer.render(payload, frame, fallback_frame=plain_frame)
+                else:
+                    renderer.render(payload, frame)
                 if not has_rendered_frame:
                     has_rendered_frame = True
                     if on_first_frame_rendered is not None:
@@ -114,7 +152,52 @@ def watch_task(
                     terminal_notice_key = key
             elif not is_transition:
                 terminal_notice_key = None
-            sleep(interval_seconds)
+            if (
+                _spinner_active()
+                and allow_subticks
+                and payload.get("phase") == "running"
+                and not is_terminal
+                and interval_seconds > SPINNER_INTERVAL_SECONDS
+            ):
+                deadline = time.monotonic() + float(interval_seconds)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if not _spinner_active():
+                        active_sleep(remaining)
+                        break
+                    active_sleep(min(SPINNER_INTERVAL_SECONDS, remaining))
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if not _spinner_active():
+                        active_sleep(remaining)
+                        break
+                    tick_frame = render(
+                        CliOutput(
+                            OutputKind.TASK_WATCH,
+                            safe_payload,
+                            _build_watch_presentation(eta_seconds, allow_spinner=True),
+                        ),
+                        "human",
+                    )
+                    try:
+                        if (
+                            tick_frame != plain_frame
+                            and getattr(renderer.render, "__func__", None) is WatchRenderer.render
+                        ):
+                            renderer.render(payload, tick_frame, fallback_frame=plain_frame)
+                        else:
+                            renderer.render(payload, tick_frame)
+                    except BrokenPipeError:
+                        return 0
+                    except OSError as exc:
+                        if exc.errno == errno.EPIPE:
+                            return 0
+                        raise
+            else:
+                active_sleep(interval_seconds)
     finally:
         renderer.close()
 

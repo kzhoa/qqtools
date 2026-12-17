@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..project_presentation import encode_display_text
+from .components import cue_line
 from .core import OutputContract, OutputKind
 from .primitives import (
     _mapping,
@@ -18,10 +19,11 @@ from .primitives import (
     _value,
     format_action,
     format_next,
+    is_ascii_mode,
     task_action,
 )
 from .readiness import task_confirmation_fields, task_readiness_fields
-from .style import GREEN, style_bold, style_dim, style_lines, style_text, style_warning
+from .style import GREEN, style_bold, style_dim, style_key_value_line, style_lines, style_text, style_warning
 
 
 def _format_preview_placement(task: Mapping[str, Any]) -> str:
@@ -102,7 +104,7 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 lines.append(f"     sources: {_value(sources)}")
         gaps = preview.get("evidence_gaps", ()) if isinstance(preview, Mapping) else ()
         for gap in gaps:
-            lines.append(style_warning(encode_display_text(f"Warning: {str(gap).rstrip('.')}."), color=color))
+            lines.append(encode_display_text(f"Warning: {str(gap).rstrip('.')}."))
         if gaps:
             lines.append(
                 "  Restore the target machine's Project registration or retarget placement with --worker before submitting."
@@ -140,7 +142,18 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 submitted_label = style_text("Submitted", GREEN, color=color)
                 lines = [f"{submitted_label} {encode_display_text(f'{tid} ({name}) · {res_text} · {machine}')}"]
             if presentation.get("pointer_warning"):
-                lines.append(style_warning(str(presentation["pointer_warning"]), color=color))
+                ptr_warn = str(presentation["pointer_warning"])
+                if ptr_warn.startswith("Warning: "):
+                    lines.append(style_key_value_line(ptr_warn, color=color))
+                else:
+                    lines.append(
+                        cue_line(
+                            encode_display_text(ptr_warn),
+                            tone="advisory",
+                            color=color,
+                            ascii_mode=is_ascii_mode(presentation),
+                        )
+                    )
             intake_blocked = next(
                 (
                     scheduling
@@ -162,7 +175,9 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
                 else None
             )
             if intake_blocked is not None:
-                lines.append(style_warning(encode_display_text(f"Warning: {intake_blocked['message']}"), color=color))
+                lines.append(
+                    style_key_value_line(encode_display_text(f"Warning: {intake_blocked['message']}"), color=color)
+                )
                 if intake_blocked.get("next_action"):
                     lines.append(style_dim(encode_display_text(f"  {intake_blocked['next_action']}"), color=color))
             if group_paused is not None and group_name:
@@ -172,10 +187,8 @@ def _render_submission(result: Mapping[str, Any], presentation: Mapping[str, obj
             if activation_outcome == "failed":
                 reason = encode_display_text(str(error.get("message") or "agent failed to start")).rstrip(".")
                 lines.append(
-                    style_warning(
-                        f"Warning: Task is saved (do not resubmit), but the local agent did not start: {reason}.",
-                        color=color,
-                    )
+                    f"{style_warning('Warning:', color=color)} "
+                    f"Task is saved (do not resubmit), but the local agent did not start: {reason}."
                 )
                 follow_up = activation.get("follow_up_command")
                 start = format_action(("agent", "start"), presentation)

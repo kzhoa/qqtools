@@ -995,8 +995,9 @@ def dispatch_local(
             poll = getattr(process, "poll", None)
             running = poll() is None if poll is not None else matches
             if running and matches:
-                status.pop("agent_version", None)
+                restarted_version = validate_agent_version(status.pop("agent_version", None))
             else:
+                restarted_version = None
                 status = {
                     **{key: status[key] for key in ("agent_name", "configured_agent_mode") if key in status},
                     "machine_runtime_root": str(runtime.root),
@@ -1010,6 +1011,9 @@ def dispatch_local(
                         "reason": "replacement_observation_unavailable",
                     },
                 }
+            restart_presentation: dict[str, object] = {}
+            if restarted_version is not None:
+                restart_presentation["agent_version"] = restarted_version
             output = CliOutput(
                 OutputKind.AGENT_OPERATION,
                 {
@@ -1021,6 +1025,7 @@ def dispatch_local(
                     "ready": True if status.get("ready") is True else None,
                     "is_running": running,
                 },
+                restart_presentation,
             )
         return CommandOutcome(0, output)
     if handler.startswith("agent_config_"):

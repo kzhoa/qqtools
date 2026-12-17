@@ -51,7 +51,7 @@ remains independent of both ordering policies.
 Forward progress still depends on continued service turns, returning I/O
 dependencies, and stability of the relevant facts; legacy writers can reset
 maintenance order (see the
-[maintenance contract](../../spec/qexp_maintenance.md#retry-and-service-rules)).
+[maintenance contract](../../spec/qexp/qexp_maintenance.md#retry-and-service-rules)).
 
 Revisit a wider shared driver only when another real service can remove its own
 loop under the same progress contract. Compare total code including adapters,

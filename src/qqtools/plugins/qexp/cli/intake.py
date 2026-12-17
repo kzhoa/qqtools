@@ -6,8 +6,12 @@ import argparse
 import os
 from pathlib import Path
 
+from ....version import __version__
 from ..agent.context import MachineRuntime
-from ..agent.intake import assess_machine, match_project
+from ..agent.intake import _assess_machine_with_evidence, assess_machine, match_project
+from ..agent.intake_evidence import local_agent_presentation
+
+_DEFAULT_ASSESS_MACHINE = assess_machine
 from .command_format import lifecycle_command
 from .errors import CliUsageError
 from .outcome import CommandOutcome
@@ -169,7 +173,11 @@ def dispatch_status(args: argparse.Namespace) -> CommandOutcome:
     except OSError:
         cwd = None
     runtime = MachineRuntime(args.machine_runtime_root)
-    report = assess_machine(runtime)
+    if assess_machine is _DEFAULT_ASSESS_MACHINE:
+        report, _, evidence = _assess_machine_with_evidence(runtime)
+    else:
+        report = assess_machine(runtime)
+        evidence = None
     populate_capability_actions(runtime, report, args.expect_machine)
     project = match_project(report["projects"], args.project, cwd)
     explicit = args.project is not None
@@ -204,6 +212,8 @@ def dispatch_status(args: argparse.Namespace) -> CommandOutcome:
         action = promote_capability_next_action(report, action)
     report["next_action"] = action
     presentation: dict[str, object] = {"details": args.details}
+    if evidence is not None:
+        presentation["local_agent"] = local_agent_presentation(evidence, cli_version=__version__)
     if enable_prompt:
         presentation["next_action_label"] = "To accept tasks for this project"
     return CommandOutcome(int(args.check and not passed), CliOutput(OutputKind.MACHINE_STATUS, report, presentation))

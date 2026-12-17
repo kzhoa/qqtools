@@ -19,7 +19,7 @@ from qqtools.plugins.qexp.cli import local_handlers
 from qqtools.plugins.qexp.cli.entrypoint import main
 from qqtools.plugins.qexp.cli.output.agent import _render_agent_status
 from qqtools.plugins.qexp.cli.output.core import CliOutput, OutputKind, render
-from qqtools.plugins.qexp.cli.output.style import BOLD, CYAN, DIM, RED, RESET, YELLOW
+from qqtools.plugins.qexp.cli.output.style import BOLD, DIM, GREEN, RED, RESET, YELLOW
 from qqtools.plugins.qexp.config_types import MAX_AGENT_VERSION_LENGTH, validate_agent_version
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 
@@ -389,7 +389,7 @@ def test_render_agent_status_visual_language_color_ascii_and_wrapping() -> None:
     )
     tty_lines = tty.splitlines()
     assert f"{BOLD}qexp agent{RESET} v1.4.6" in tty_lines[0]
-    assert f"{CYAN}●{RESET} running" in tty_lines[0]
+    assert f"{GREEN}●{RESET} running" in tty_lines[0]
     assert f"{DIM}PID 4321{RESET}" in tty_lines[0]
     assert f"{YELLOW}v1.4.6" not in tty_lines[0]
     assert f"{YELLOW}↳{RESET} CLI is {BOLD}v1.4.7{RESET}" in tty_lines[1]

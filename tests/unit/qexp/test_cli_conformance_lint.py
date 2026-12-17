@@ -5,7 +5,8 @@ import re
 
 import pytest
 
-from qqtools.plugins.qexp.cli.parser import build_parser
+from qqtools.plugins.qexp.cli.command_spec import CORE_COMMAND_FAMILIES, CommandAudience
+from qqtools.plugins.qexp.cli.parser import _EVERYDAY_COMMANDS_ORDER, build_parser
 
 # Established short aliases and required setup names, documented in Appendix A.
 APPENDIX_A_ALLOWLIST = frozenset(
@@ -17,9 +18,7 @@ APPENDIX_A_ALLOWLIST = frozenset(
         "qexp admin retire: --machine",
     }
 )
-_EVERYDAY = set(
-    "ps queue history run clone logs show why cancel retry wait gpus cpus notify use up down doctor".split()
-)
+_EVERYDAY = frozenset(_EVERYDAY_COMMANDS_ORDER)
 _TIER3 = re.compile(
     r"\b(fencing|cas|tombstone|generation|writer_floor|journal|reconciliation|machineruntime|schema-6|control-plane|snapshot|activation|lease|idempotency|plumbing)\b",
     re.I,
@@ -84,6 +83,25 @@ def _violations(parser):
 
 def test_parser_and_help_match_exact_allowlist():
     assert _violations(build_parser()) == APPENDIX_A_ALLOWLIST
+
+
+def test_core_command_families_are_valid_unique_executable_leaves():
+    root = build_parser()
+    leaves: dict[tuple[str, ...], object] = {}
+    for node in _tree(root):
+        spec = node.get_default("command_spec")
+        if spec is not None:
+            leaves[tuple(node.prog.split()[1:])] = spec
+
+    seen: set[tuple[str, ...]] = set()
+    for family, commands in CORE_COMMAND_FAMILIES.items():
+        assert commands, f"Core command family {family!r} must not be empty"
+        for path in commands:
+            assert path not in seen, f"Duplicate core command path: {' '.join(path)!r}"
+            seen.add(path)
+            assert path in leaves, f"Core command path not found in parser: {' '.join(path)!r}"
+            spec = leaves[path]
+            assert spec.audience is CommandAudience.NORMAL, f"Core command must be normal audience: {' '.join(path)!r}"
 
 
 def _parity_violations(root):

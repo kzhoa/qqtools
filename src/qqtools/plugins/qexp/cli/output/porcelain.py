@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
+from .components import format_progress_bar, format_project_header, spinner_frame
 from .core import OutputContract, OutputKind
 from .primitives import (
     _EM_DASH,
@@ -40,8 +41,6 @@ from .primitives import (
 from .style import (
     CYAN,
     GREEN,
-    format_progress_bar,
-    format_project_header,
     style_bold,
     style_bold_state,
     style_continuation,
@@ -722,9 +721,14 @@ def _render_project_summary(
             else:
                 count = counts.get(phase, len(items))
                 heading_text = f"{heading} ({count})"
-            if not ascii_mode:
-                heading_text = f"{_SECTION_GLYPHS.get(phase, '')}{heading_text}"
-            sec_lines = [style_bold_state(heading_text, phase, color=color)]
+            spinner_step = presentation.get("spinner_step")
+            if phase == "running" and color and isinstance(spinner_step, int) and not isinstance(spinner_step, bool):
+                glyph = spinner_frame(spinner_step, color=True, ascii_mode=ascii_mode)
+                sec_lines = [f"{glyph} {style_bold_state(heading_text, phase, color=True)}"]
+            else:
+                if not ascii_mode:
+                    heading_text = f"{_SECTION_GLYPHS.get(phase, '')}{heading_text}"
+                sec_lines = [style_bold_state(heading_text, phase, color=color)]
             rendered_rows = _render_task_section(
                 items,
                 now=obs_now,

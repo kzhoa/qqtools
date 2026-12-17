@@ -74,7 +74,7 @@ Opt in explicitly (both `--run-stress` and `-m stress` required; keep each case 
 - qexp Integration injects a test-owned `chronyc` provider on `PATH` for bounded-clock prerequisites while keeping production TTL/lease/fail-closed logic; clock-failure tests must explicitly override it.
 - `machine_lab` is Integration-only; `qexp_fast_io` alters fixture I/O behavior.
 - Functional timing bounds: 30s startup wait for multi-project cold start/recovery/default authority workload (10s idle shutdown after quiescence); 15s foreground completion / 2s worker bounds for already-recovered latency qualification. Default authority workload runs uninstrumented (`--authority-measure-operations` opts in).
-- Never rewrite protected tests or specs ([compatibility policy](../spec/qexp_product_spec.md#compatibility-policy)) to hide a regression. Never report non-Linux/lightweight checks as real Linux lifecycle evidence.
+- Never rewrite protected tests or specs ([compatibility policy](../spec/qexp/qexp_product_spec.md#compatibility-policy)) to hide a regression. Never report non-Linux/lightweight checks as real Linux lifecycle evidence.
 
 ## Failures and reporting
 

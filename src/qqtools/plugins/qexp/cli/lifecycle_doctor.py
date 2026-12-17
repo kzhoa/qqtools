@@ -8,12 +8,16 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ....version import __version__
 from ..agent.bindings import ProjectBinding
 from ..agent.context import MachineRuntime
 from ..agent.diagnostic_recovery import repair_scheduler_diagnostics
 from ..agent.drain_inspection import inspect_local_drain
 from ..agent.identity import load_identity_record
-from ..agent.intake import _assess_machine_with_roster, assess_machine, match_project
+from ..agent.intake import _assess_machine_with_evidence, _assess_machine_with_roster, assess_machine, match_project
+from ..agent.intake_evidence import LocalAgentEvidence, local_agent_presentation
+
+_DEFAULT_ASSESS_MACHINE_WITH_ROSTER = _assess_machine_with_roster
 from ..agent.inventory import BindingIndex, InventoryReconciliation, ProjectInventoryEntry, observe_live_bindings
 from ..agent.inventory_migration import inspect_v1_inventory_migration, migrate_v1_inventory_locked
 from ..agent.project_recovery import RecoveryMutationBlocked, RecoveryOperationalError, assert_binding_mutation_allowed
@@ -666,7 +670,12 @@ def _machine_repair(args: argparse.Namespace, runtime: MachineRuntime, report: d
 
 
 def _machine_doctor(
-    args: argparse.Namespace, runtime: MachineRuntime, report: dict, *, preview: dict | None = _UNSET
+    args: argparse.Namespace,
+    runtime: MachineRuntime,
+    report: dict,
+    *,
+    preview: dict | None = _UNSET,
+    evidence: LocalAgentEvidence | None = None,
 ) -> CommandOutcome:
     from .outcome import CommandOutcome
     from .output import CliOutput, OutputKind
@@ -712,7 +721,10 @@ def _machine_doctor(
     )
     report["status"] = "blocked" if blocked else "maintenance" if report["intake"] == "inactive" else "healthy"
     report["next_action"] = promote_capability_next_action(report, next_action(runtime, report, args.expect_machine))
-    return CommandOutcome(int(blocked), CliOutput(OutputKind.MACHINE_DOCTOR, report, {"details": args.details}))
+    presentation: dict[str, object] = {"details": args.details}
+    if evidence is not None and not (args.fix and resolved_preview):
+        presentation["local_agent"] = local_agent_presentation(evidence, cli_version=__version__)
+    return CommandOutcome(int(blocked), CliOutput(OutputKind.MACHINE_DOCTOR, report, presentation))
 
 
 def _append_machine_issues(
@@ -851,14 +863,18 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path | None) ->
         raise CliUsageError("Pass a positional Project or --project, whichever is convenient.")
     try:
         runtime = MachineRuntime(args.machine_runtime_root)
-        machine, roster = _assess_machine_with_roster(runtime)
+        if _assess_machine_with_roster is _DEFAULT_ASSESS_MACHINE_WITH_ROSTER:
+            machine, roster, evidence = _assess_machine_with_evidence(runtime)
+        else:
+            machine, roster = _assess_machine_with_roster(runtime)
+            evidence = None
         if args.expect_machine and args.expect_machine != machine["machine"]:
             raise CliUsageError("The local machine does not match --expect-machine.")
         selector = args.path if args.path is not None else args.project
         if selector is None:
             current = match_project(machine["projects"], None, invocation_cwd)
             if current is None:
-                return _machine_doctor(args, runtime, machine)
+                return _machine_doctor(args, runtime, machine, evidence=evidence)
             selector = current["path"]
         if not selector or (invocation_cwd is None and not Path(selector).is_absolute()):
             raise CliUsageError("Use an absolute registered Project path.")

@@ -66,5 +66,5 @@ Tasks run on the same Machine, but neither lane's admission consumes or gates th
 ## References
 
 - [ADR-QEXP-0002: Ready Index and Portable Work Budget](0002-ready-index-and-portable-work-budget.md)
-- [qexp Product Spec](../../spec/qexp_product_spec.md)
-- [qexp Runtime Spec](../../spec/qexp_runtime_spec.md)
+- [qexp Product Spec](../../spec/qexp/qexp_product_spec.md)
+- [qexp Runtime Spec](../../spec/qexp/qexp_runtime_spec.md)

@@ -190,4 +190,4 @@ shared Project truth reads, supervisors, open descriptors, and hot service scale
 with resident work plus the fixed cold budgets.
 
 Measured scale and replay evidence is recorded in the
-[working-set acceptance report](qexp_working_set_acceptance.md).
+[working-set acceptance report](qexp_acceptance.md#working-set-scale).

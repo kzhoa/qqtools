@@ -8,7 +8,7 @@ import shlex
 import shutil
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +54,9 @@ from .naming import derive_task_name
 from .notification_handlers import _read_webhook_stdin, _webhook_input
 from .outcome import CommandOutcome
 from .output import CliOutput, OutputKind, render
-from .output.primitives import _sanitize, format_action, task_action
+from .output.components import SPINNER_INTERVAL_SECONDS, Spinner, StatusSpinner
+from .output.primitives import _sanitize, format_action, is_ascii_mode, task_action
+from .output.queue import queue_has_active_work
 from .output.style import should_use_color
 from .project_presentation import implicit_project_directory
 from .submission import SubmissionInputError, dispatch_submission, resolve_submission_dependencies
@@ -87,6 +89,16 @@ def _ps_continuation(args: argparse.Namespace, next_cursor: str | None) -> str |
     return format_action(cmd, {"machine_runtime_root": getattr(args, "machine_runtime_root", None)})
 
 
+def _ps_has_running_tasks(payload: Mapping[str, Any]) -> bool:
+    for proj in payload.get("projects") or ():
+        if not isinstance(proj, Mapping):
+            continue
+        counts = proj.get("counts")
+        if isinstance(counts, Mapping) and int(counts.get("running") or 0) > 0:
+            return True
+    return False
+
+
 def _watch_ps_loop(
     args: argparse.Namespace,
     runtime: MachineRuntime,
@@ -102,16 +114,10 @@ def _watch_ps_loop(
     cursor = getattr(args, "cursor", None)
     color = should_use_color(stream=sys.stdout)
     is_tty = sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+    ascii_mode = is_ascii_mode({})
+    spinner = Spinner(color=color, ascii_mode=ascii_mode)
 
-    def _next_frame() -> str:
-        payload = build_ps_summary(
-            runtime,
-            cfg=cfg,
-            all_projects=all_projects,
-            limit=limit,
-            cursor=cursor,
-            group=getattr(args, "group", None),
-        )
+    def _render_payload(payload: Mapping[str, Any], *, spinner_step: int | None) -> str:
         continuation_command = _ps_continuation(args, payload.get("next_cursor"))
         presentation: dict[str, object] = {
             "color": color,
@@ -124,7 +130,20 @@ def _watch_ps_loop(
         presentation["terminal_width"] = shutil.get_terminal_size(fallback=(120, 24)).columns
         if continuation_command is not None:
             presentation["continuation_command"] = continuation_command
+        if spinner_step is not None:
+            presentation["spinner_step"] = spinner_step
+            presentation["ascii"] = ascii_mode
         return render(CliOutput(OutputKind.SUMMARY, payload, presentation), "human")
+
+    def _poll_payload() -> Mapping[str, Any]:
+        return build_ps_summary(
+            runtime,
+            cfg=cfg,
+            all_projects=all_projects,
+            limit=limit,
+            cursor=cursor,
+            group=getattr(args, "group", None),
+        )
 
     rendered_first = False
     try:
@@ -134,16 +153,40 @@ def _watch_ps_loop(
             from rich.text import Text
 
             console = Console(file=sys.stdout, force_terminal=True)
-            frame = _next_frame()
+            payload = _poll_payload()
+            frame = _render_payload(payload, spinner_step=spinner.step() if color else None)
             with Live(Text.from_ansi(frame), console=console, auto_refresh=False, transient=False) as live:
                 if on_project_presented is not None:
                     on_project_presented()
                 rendered_first = True
                 while True:
-                    _watch_sleep(interval)
-                    live.update(Text.from_ansi(_next_frame()), refresh=True)
+                    if (
+                        color
+                        and _watch_sleep is _DEFAULT_WATCH_SLEEP
+                        and _ps_has_running_tasks(payload)
+                        and interval > SPINNER_INTERVAL_SECONDS
+                    ):
+                        deadline = time.monotonic() + interval
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            _watch_sleep(min(SPINNER_INTERVAL_SECONDS, remaining))
+                            if deadline - time.monotonic() <= 0:
+                                break
+                            live.update(
+                                Text.from_ansi(_render_payload(payload, spinner_step=spinner.step())),
+                                refresh=True,
+                            )
+                    else:
+                        _watch_sleep(interval)
+                    payload = _poll_payload()
+                    live.update(
+                        Text.from_ansi(_render_payload(payload, spinner_step=spinner.step() if color else None)),
+                        refresh=True,
+                    )
         while True:
-            frame = _next_frame()
+            frame = _render_payload(_poll_payload(), spinner_step=None)
             if rendered_first:
                 sys.stdout.write("\n---\n")
             sys.stdout.write(frame + "\n")
@@ -158,6 +201,9 @@ def _watch_ps_loop(
 
 def _watch_sleep(interval: float) -> None:
     time.sleep(interval)
+
+
+_DEFAULT_WATCH_SLEEP = _watch_sleep
 
 
 def _active_project_reservation_ids(payload: dict[str, Any]) -> set[str]:
@@ -188,11 +234,16 @@ def _watch_queue_loop(
 
     last_good_payload: dict[str, Any] | None = None
     prev_reservation_ids: set[str] | None = None
+    last_highlights: set[str] = set()
+    last_stale_banner: str | None = None
+    ascii_mode = is_ascii_mode({})
+    spinner = Spinner(color=color, ascii_mode=ascii_mode)
 
     def _build_presentation(
         *,
         highlight_ids: set[str] | None = None,
         stale_banner: str | None = None,
+        spinner_step: int | None = None,
     ) -> dict[str, object]:
         pres: dict[str, object] = {
             "color": color,
@@ -206,10 +257,28 @@ def _watch_queue_loop(
             pres["highlight_reservation_ids"] = sorted(highlight_ids)
         if stale_banner:
             pres["stale_banner"] = stale_banner
+        if spinner_step is not None:
+            pres["spinner_step"] = spinner_step
+            pres["ascii"] = ascii_mode
         return pres
 
+    def _render_cached(*, spinner_step: int | None) -> str:
+        assert last_good_payload is not None
+        return render(
+            CliOutput(
+                OutputKind.QUEUE,
+                last_good_payload,
+                _build_presentation(
+                    highlight_ids=last_highlights,
+                    stale_banner=last_stale_banner,
+                    spinner_step=spinner_step,
+                ),
+            ),
+            "human",
+        )
+
     def _next_frame(*, is_first: bool) -> str:
-        nonlocal last_good_payload, prev_reservation_ids
+        nonlocal last_good_payload, prev_reservation_ids, last_highlights, last_stale_banner
         from ..runtime.project_format import UnsupportedFormatError
 
         try:
@@ -228,20 +297,17 @@ def _watch_queue_loop(
         except Exception as exc:
             if is_first or last_good_payload is None:
                 raise CliOperationalError(str(exc), code="queue_observation_failed") from exc
-            banner = f"Stale view: refresh failed ({_sanitize(exc)}); retaining previous frame"
-            return render(
-                CliOutput(OutputKind.QUEUE, last_good_payload, _build_presentation(stale_banner=banner)),
-                "human",
-            )
+            last_highlights = set()
+            last_stale_banner = f"Stale view: refresh failed ({_sanitize(exc)}); retaining previous frame"
+            return _render_cached(spinner_step=spinner.step() if (is_tty and color) else None)
 
         current_ids = _active_project_reservation_ids(payload)
         highlights = (current_ids - prev_reservation_ids) if (is_tty and prev_reservation_ids is not None) else set()
         prev_reservation_ids = current_ids
         last_good_payload = payload
-        return render(
-            CliOutput(OutputKind.QUEUE, payload, _build_presentation(highlight_ids=highlights)),
-            "human",
-        )
+        last_highlights = highlights
+        last_stale_banner = None
+        return _render_cached(spinner_step=spinner.step() if (is_tty and color) else None)
 
     rendered_first = False
     try:
@@ -257,7 +323,23 @@ def _watch_queue_loop(
                     on_project_presented()
                 rendered_first = True
                 while True:
-                    _watch_sleep(interval)
+                    if (
+                        color
+                        and _watch_sleep is _DEFAULT_WATCH_SLEEP
+                        and queue_has_active_work(last_good_payload)
+                        and interval > SPINNER_INTERVAL_SECONDS
+                    ):
+                        deadline = time.monotonic() + interval
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            _watch_sleep(min(SPINNER_INTERVAL_SECONDS, remaining))
+                            if deadline - time.monotonic() <= 0:
+                                break
+                            live.update(Text.from_ansi(_render_cached(spinner_step=spinner.step())), refresh=True)
+                    else:
+                        _watch_sleep(interval)
                     live.update(Text.from_ansi(_next_frame(is_first=False)), refresh=True)
         while True:
             frame = _next_frame(is_first=not rendered_first)
@@ -1132,12 +1214,22 @@ def dispatch_porcelain_project(
                 else _resolve_read_target(cfg, runtime, targets[0], allow_interactive=allow_interactive)
             )
             args._resolved_wait_task_id = task_id
-            result, code = wait_commands.wait_for_task(
-                cfg,
-                task_id,
-                timeout_seconds=timeout_seconds,
-                poll_interval_seconds=poll_interval,
+            wait_spinner = StatusSpinner(
+                f"Waiting for {_sanitize(task_id)}...",
+                stream=sys.stderr,
+                color=(not is_json and should_use_color(stream=sys.stderr)),
+                ascii_mode=is_ascii_mode({}, stream=sys.stderr),
             )
+            wait_kwargs: dict[str, Any] = {
+                "timeout_seconds": timeout_seconds,
+                "poll_interval_seconds": poll_interval,
+            }
+            if wait_spinner.enabled:
+                wait_kwargs["sleep"] = wait_spinner.sleep
+            try:
+                result, code = wait_commands.wait_for_task(cfg, task_id, **wait_kwargs)
+            finally:
+                wait_spinner.clear()
             return CommandOutcome(code, CliOutput(OutputKind.TASK_WAIT, result))
 
         resolved_ids: list[str] = []
@@ -1159,12 +1251,27 @@ def dispatch_porcelain_project(
                             allow_interactive=False if is_json else allow_interactive,
                         )
                     )
-        result, code = wait_commands.wait_for_targets(
-            cfg,
-            resolved_ids,
-            timeout_seconds=timeout_seconds,
-            poll_interval_seconds=poll_interval,
+        label = (
+            f"Waiting for group {_sanitize(group_name)} ({len(resolved_ids)} tasks)..."
+            if group_name is not None
+            else f"Waiting for {len(resolved_ids)} {'task' if len(resolved_ids) == 1 else 'tasks'}..."
         )
+        wait_spinner = StatusSpinner(
+            label,
+            stream=sys.stderr,
+            color=(not is_json and should_use_color(stream=sys.stderr)),
+            ascii_mode=is_ascii_mode({}, stream=sys.stderr),
+        )
+        multi_wait_kwargs: dict[str, Any] = {
+            "timeout_seconds": timeout_seconds,
+            "poll_interval_seconds": poll_interval,
+        }
+        if wait_spinner.enabled:
+            multi_wait_kwargs["sleep"] = wait_spinner.sleep
+        try:
+            result, code = wait_commands.wait_for_targets(cfg, resolved_ids, **multi_wait_kwargs)
+        finally:
+            wait_spinner.clear()
         return CommandOutcome(code, CliOutput(OutputKind.MULTI_WAIT, result))
 
     if handler.startswith("porcelain_notify_"):

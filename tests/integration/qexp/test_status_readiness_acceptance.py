@@ -491,7 +491,7 @@ def test_inactive_rosters_and_disabled_current_project(runtime, tmp_path, monkey
     # Outside project
     monkeypatch.chdir(tmp_path)
     out_all = _run(runtime, capsys, "status")
-    assert "No enabled projects" in out_all and "2 disabled" in out_all
+    assert "No enabled projects" in out_all and "2 projects disabled" in out_all
     assert "This machine is not accepting new tasks." in out_all
     assert "Action required" not in out_all and "qexp up" not in out_all
 
@@ -1190,7 +1190,7 @@ def test_ux_polish_and_cold_start_import_boundary(runtime, tmp_path, monkeypatch
     try:
         monkeypatch.chdir(tmp_path)
         ready_fault = _run(runtime, capsys, "status")
-        assert ready_fault.index("Action required") < ready_fault.index("Agent    ")
+        assert ready_fault.index("Action required") < ready_fault.index("\nAgent ")
     finally:
         runtime.paths["registration_transaction"].unlink()
 

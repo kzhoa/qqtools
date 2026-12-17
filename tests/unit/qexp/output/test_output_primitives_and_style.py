@@ -1,10 +1,24 @@
 from __future__ import annotations
 
+import io
 import math
 from types import SimpleNamespace
 
 import pytest
 
+from qqtools.plugins.qexp.cli.output import CliOutput, OutputKind, render
+from qqtools.plugins.qexp.cli.output.components import (
+    ASCII_FRAMES,
+    BRAILLE_FRAMES,
+    Spinner,
+    StatusSpinner,
+    format_path_prompt_block,
+    format_progress_bar,
+    format_project_header,
+    spinner_frame,
+    spinner_glyph,
+    status_led,
+)
 from qqtools.plugins.qexp.cli.output.primitives import format_progress_bar as primitives_format_progress_bar
 from qqtools.plugins.qexp.cli.output.primitives import is_ascii_mode
 from qqtools.plugins.qexp.cli.output.style import (
@@ -13,12 +27,11 @@ from qqtools.plugins.qexp.cli.output.style import (
     DIM,
     GREEN,
     RESET,
-    format_path_prompt_block,
-    format_progress_bar,
-    format_project_header,
+    split_styled_segments,
     style_bold,
     style_continuation,
     style_dim,
+    style_key_value_line,
     style_lines,
     style_text,
 )
@@ -187,3 +200,354 @@ def test_style_dim_prefixes_continuation_and_multiline_continue_with() -> None:
     assert styled_lines[1] == style_dim("Continue with:", color=True)
     assert styled_lines[2] == style_dim("  qexp run --project /very/long/path", color=True)
     assert styled_lines[3] == "  not a continuation"
+
+
+def test_status_led_uses_green_for_running_and_checkmark_for_succeeded() -> None:
+    assert status_led("running", color=True, ascii_mode=False) == f"{GREEN}●{RESET} "
+    assert status_led("running", color=True, ascii_mode=True) == ""
+    assert status_led("succeeded", color=True, ascii_mode=False) == f"{GREEN}✓{RESET} "
+    assert status_led("succeeded", color=True, ascii_mode=True) == f"{GREEN}[ok]{RESET} "
+    assert status_led("completed", color=True, ascii_mode=False) == f"{GREEN}✓{RESET} "
+    assert status_led("completed", color=True, ascii_mode=True) == f"{GREEN}[ok]{RESET} "
+    assert status_led("succeeded", color=False, ascii_mode=False) == ""
+    assert status_led("succeeded", color=False, ascii_mode=True) == ""
+
+
+def test_spinner_primitives_status_spinner_and_watch_surfaces() -> None:
+    assert spinner_glyph(0, ascii_mode=False) == BRAILLE_FRAMES[0]
+    assert spinner_glyph(11, ascii_mode=False) == BRAILLE_FRAMES[1]
+    assert spinner_glyph(2, ascii_mode=True) == ASCII_FRAMES[2]
+    assert spinner_frame(0, color=True, ascii_mode=False) == f"{GREEN}⠋{RESET}"
+    assert spinner_frame(1, color=True, ascii_mode=True) == f"{GREEN}/{RESET}"
+    assert spinner_frame(0, color=False, ascii_mode=False) == ""
+
+    now = [10.0]
+    spinner = Spinner(interval_seconds=0.1, color=True, ascii_mode=False, clock=lambda: now[0])
+    assert spinner.step() == 0
+    assert spinner.frame() == f"{GREEN}⠋{RESET}"
+    now[0] = 10.25
+    assert spinner.step() == 2
+    assert spinner.frame() == f"{GREEN}⠹{RESET}"
+
+    # StatusSpinner animates on colored TTY and clears cleanly; disabled mode sleeps once without writing.
+    stream = io.StringIO()
+    sleeps: list[float] = []
+
+    def _fake_sleep(dt: float) -> None:
+        sleeps.append(dt)
+        now[0] += dt
+
+    active = StatusSpinner(
+        "Waiting for t-1...",
+        stream=stream,
+        color=True,
+        ascii_mode=False,
+        interval_seconds=0.1,
+        clock=lambda: now[0],
+    )
+    active.sleep(0.25, sleep_fn=_fake_sleep)
+    assert len(sleeps) == 3
+    assert f"{GREEN}⠋{RESET}" in stream.getvalue()
+    assert f"{GREEN}⠙{RESET}" in stream.getvalue()
+    active.clear()
+    assert stream.getvalue().endswith("\r\x1b[2K")
+
+    disabled_stream = io.StringIO()
+    disabled_sleeps: list[float] = []
+    disabled = StatusSpinner("Waiting...", stream=disabled_stream, color=False)
+    disabled.sleep(1.5, sleep_fn=disabled_sleeps.append)
+    disabled.clear()
+    assert disabled_sleeps == [1.5]
+    assert disabled_stream.getvalue() == ""
+
+    # State lines with leading markers/spinner glyphs style green in both Rich and ANSI watch renderers.
+    assert split_styled_segments("State: ⠹ running") == [("State: ", None), ("⠹ running", "green")]
+    assert split_styled_segments("State: ● running") == [("State: ", None), ("● running", "green")]
+    assert split_styled_segments("State: ✓ succeeded") == [("State: ", None), ("✓ succeeded", "green")]
+    assert split_styled_segments("State: [ok] succeeded") == [("State: ", None), ("[ok] succeeded", "green")]
+    assert style_key_value_line("State: ⠹ running", color=True) == f"State: {GREEN}⠹ running{RESET}"
+
+    # StatusSpinner truncates long messages to fit one physical row so \r\x1b[2K always erases cleanly.
+    narrow_stream = io.StringIO()
+    narrow_spinner = StatusSpinner(
+        "Waiting for group " + ("a" * 64) + " (3 tasks)...",
+        stream=narrow_stream,
+        color=True,
+        ascii_mode=False,
+        width=40,
+        clock=lambda: 0.0,
+    )
+    narrow_spinner.render(0.0)
+    raw_written = narrow_stream.getvalue()
+    plain_written = raw_written.replace("\r\x1b[2K", "").replace(GREEN, "").replace(DIM, "").replace(RESET, "")
+    assert len(plain_written) <= 39
+    assert plain_written.endswith("…")
+
+    # Task show uses ● for running and ✓ / [ok] for succeeded on colored TTY, plain when uncolored.
+    def _task_show_payload(projection: str) -> dict[str, object]:
+        return {
+            "task": {
+                "task_id": "t-1",
+                "name": "train",
+                "group_name": None,
+                "depends_on_task_ids": [],
+                "spec": {"command": ["python", "train.py"], "requested_gpus": 1},
+                "state": {"projection": projection, "reason": None},
+                "placement": {"mode": "machines", "machines": ["g1"]},
+                "scheduling": None if projection == "succeeded" else {"queue_rank": 1, "paused": False},
+                "control": {"cancellation_operation_id": None},
+            },
+            "dependency_gate": {"state": "ready", "reasons": {}},
+            "attempts": [],
+            "progress": {"status": "no_report"},
+        }
+
+    show_running_tty = render(
+        CliOutput(OutputKind.TASK_SHOW, _task_show_payload("running"), {"color": True, "ascii": False}),
+        "human",
+    )
+    assert f"State: {GREEN}● running{RESET}" in show_running_tty
+    show_succeeded_tty = render(
+        CliOutput(OutputKind.TASK_SHOW, _task_show_payload("succeeded"), {"color": True, "ascii": False}),
+        "human",
+    )
+    assert f"State: {GREEN}✓ succeeded{RESET}" in show_succeeded_tty
+    show_succeeded_ascii = render(
+        CliOutput(OutputKind.TASK_SHOW, _task_show_payload("succeeded"), {"color": True, "ascii": True}),
+        "human",
+    )
+    assert f"State: {GREEN}[ok] succeeded{RESET}" in show_succeeded_ascii
+    show_succeeded_plain = render(
+        CliOutput(OutputKind.TASK_SHOW, _task_show_payload("succeeded"), {"color": False, "ascii": False}),
+        "human",
+    )
+    assert "State: succeeded" in show_succeeded_plain
+    assert "✓" not in show_succeeded_plain
+
+    # show --details and single-Task wait also use ● / ✓ / [ok] consistently on colored TTY.
+    show_details_tty = render(
+        CliOutput(
+            OutputKind.TASK_SHOW,
+            _task_show_payload("succeeded"),
+            {"color": True, "ascii": False, "details": True},
+        ),
+        "human",
+    )
+    assert f"State: {GREEN}✓ succeeded{RESET}" in show_details_tty
+    wait_payload = {
+        "schema_version": 1,
+        "task_id": "t-1",
+        "project": {"project_id": "p-1", "shared_root": "/shared/proj/.qexp"},
+        "selected_attempt_number": 1,
+        "selected_attempt_id": "att-1",
+        "outcome": "succeeded",
+        "reason": None,
+        "task_exit_code": 0,
+        "error": None,
+    }
+    wait_tty = render(CliOutput(OutputKind.TASK_WAIT, wait_payload, {"color": True, "ascii": False}), "human")
+    assert f"Wait: 1 {GREEN}✓{RESET} {GREEN}succeeded{RESET}" in wait_tty
+    wait_ascii = render(CliOutput(OutputKind.TASK_WAIT, wait_payload, {"color": True, "ascii": True}), "human")
+    assert f"Wait: 1 {GREEN}[ok]{RESET} {GREEN}succeeded{RESET}" in wait_ascii
+    wait_plain = render(CliOutput(OutputKind.TASK_WAIT, wait_payload, {"color": False, "ascii": False}), "human")
+    assert wait_plain.splitlines()[0] == "Wait: 1 succeeded"
+
+    # Task watch renders spinner for running and ✓ / [ok] upon reaching terminal succeeded.
+    watch_payload = {
+        "schema_version": 1,
+        "revision": 1,
+        "task_id": "t-1",
+        "name": "train",
+        "phase": "running",
+        "reason": None,
+        "terminal": False,
+        "observation_state": "no_report",
+        "observation_reason": None,
+        "progress": {"status": "no_report"},
+        "selected_attempt": {
+            "attempt_id": "att-1",
+            "attempt_number": 1,
+            "phase": "running",
+            "machine_name": "g1",
+            "log_path": None,
+        },
+    }
+    watch_with_spinner = render(
+        CliOutput(
+            OutputKind.TASK_WATCH,
+            watch_payload,
+            {"spinner_enabled": True, "spinner_step": 3, "ascii": False},
+        ),
+        "human",
+    )
+    assert "State: ⠸ running" in watch_with_spinner
+    watch_succeeded = render(
+        CliOutput(
+            OutputKind.TASK_WATCH,
+            {**watch_payload, "phase": "succeeded", "terminal": True},
+            {"spinner_enabled": True, "spinner_step": 3, "ascii": False},
+        ),
+        "human",
+    )
+    assert "State: ✓ succeeded" in watch_succeeded
+    watch_succeeded_ascii = render(
+        CliOutput(
+            OutputKind.TASK_WATCH,
+            {**watch_payload, "phase": "succeeded", "terminal": True},
+            {"spinner_enabled": True, "spinner_step": 3, "ascii": True},
+        ),
+        "human",
+    )
+    assert "State: [ok] succeeded" in watch_succeeded_ascii
+    watch_plain = render(CliOutput(OutputKind.TASK_WATCH, watch_payload, {}), "human")
+    assert "State: running" in watch_plain
+    assert "⠸" not in watch_plain
+
+    # ps --watch renders spinning green Running heading; one-shot ps keeps static green dot.
+    ps_payload = {
+        "schema_version": 1,
+        "machine": {
+            "initialized": True,
+            "machine_name": "g1",
+            "agent_state": "active",
+            "gpu_slots": [{"gpu_id": 0, "task_id": "t-1"}],
+            "cpu_lane": {"capacity_slots": 4, "reserved_slots": 0, "free_slots": 4},
+        },
+        "projects": [
+            {
+                "project_id": "p-1",
+                "project_root": "/shared/proj",
+                "shared_root": "/shared/proj/.qexp",
+                "status": "complete",
+                "counts_exact": True,
+                "observed_total": 1,
+                "counts": {"running": 1, "queued": 0, "blocked": 0, "failed": 0, "succeeded": 0, "cancelled": 0},
+                "tasks": [
+                    {
+                        "task_id": "t-1",
+                        "name": "train",
+                        "phase": "running",
+                        "lane": "gpu",
+                        "requested_gpus": 1,
+                    }
+                ],
+            }
+        ],
+    }
+    ps_watch_tty = render(
+        CliOutput(OutputKind.SUMMARY, ps_payload, {"color": True, "ascii": False, "spinner_step": 4}),
+        "human",
+    )
+    assert f"{GREEN}⠼{RESET} {BOLD}{GREEN}Running (1){RESET}" in ps_watch_tty
+    ps_watch_ascii = render(
+        CliOutput(OutputKind.SUMMARY, ps_payload, {"color": True, "ascii": True, "spinner_step": 1}),
+        "human",
+    )
+    assert f"{GREEN}/{RESET} {BOLD}{GREEN}Running (1){RESET}" in ps_watch_ascii
+    ps_watch_plain = render(
+        CliOutput(OutputKind.SUMMARY, ps_payload, {"color": False, "ascii": False, "spinner_step": 4}),
+        "human",
+    )
+    assert "● Running (1)" in ps_watch_plain
+    assert "⠼" not in ps_watch_plain
+
+    # queue --watch prefixes watch footer with green spinner only when GPUs are reserved and colored.
+    queue_payload = {
+        "schema_version": 1,
+        "scheduling_model": "ranked_queue_v1",
+        "active_features": ["ranked-queue-v1"],
+        "observed_at": "2026-12-17T00:00:00Z",
+        "observation_budget": {
+            "file_reads_consumed": 1,
+            "task_hydrations_consumed": 1,
+            "bytes_consumed": 128,
+            "elapsed_ms": 2,
+        },
+        "project": {"project_id": "p-1", "path": "/shared/proj", "selection_source": "cwd"},
+        "completeness": "complete",
+        "filters": {"worker": None, "group": None},
+        "summary": {"machine_count": 1, "visible_gpus": 1, "reserved_visible_gpus": 1, "queued_tasks": 0},
+        "machines": [
+            {
+                "machine_name": "g1",
+                "freshness": "fresh",
+                "resource_freshness": "fresh",
+                "visible_gpu_ids": [0],
+                "reserved_gpu_ids": [0],
+                "unreserved_gpu_ids": [],
+                "draining_gpu_ids": [],
+                "gpu_slots": [
+                    {"gpu_id": 0, "state": "reserved_this_project", "task_id": "t-1", "reservation_id": "r1"}
+                ],
+                "waiting_candidates": [],
+                "external_blockers": [],
+            }
+        ],
+        "shared_pools": [],
+        "dependency_waiting": [],
+        "cpu_waiting": [],
+        "next_actions": [],
+    }
+    queue_watch_tty = render(
+        CliOutput(
+            OutputKind.QUEUE,
+            queue_payload,
+            {"color": True, "ascii": False, "watch_interval": 2.0, "spinner_step": 2},
+        ),
+        "human",
+    )
+    assert f"{GREEN}[  t-1   ]{RESET}" in queue_watch_tty
+    assert f"{GREEN}⠹{RESET} {DIM}Watching every 2s · Ctrl-C to stop{RESET}" in queue_watch_tty
+    queue_watch_plain = render(
+        CliOutput(
+            OutputKind.QUEUE,
+            queue_payload,
+            {"color": False, "ascii": False, "watch_interval": 2.0, "spinner_step": 2},
+        ),
+        "human",
+    )
+    assert "Watching every 2s · Ctrl-C to stop" in queue_watch_plain
+    assert "⠹" not in queue_watch_plain
+
+    # Machine-wide CPU-lane occupancy and foreign-Project GPU reservations must not trigger false-positive queue animation.
+    cpu_only_queue = {
+        **queue_payload,
+        "summary": {"machine_count": 1, "visible_gpus": 1, "reserved_visible_gpus": 0, "queued_tasks": 0},
+        "machines": [
+            {
+                **queue_payload["machines"][0],
+                "reserved_gpu_ids": [],
+                "unreserved_gpu_ids": [0],
+                "gpu_slots": [{"gpu_id": 0, "state": "unreserved"}],
+                "cpu_lane": {"observable": True, "capacity_slots": 4, "reserved_slots": 1},
+            }
+        ],
+    }
+    cpu_watch = render(
+        CliOutput(
+            OutputKind.QUEUE,
+            cpu_only_queue,
+            {"color": True, "ascii": False, "watch_interval": 2.0, "spinner_step": 1},
+        ),
+        "human",
+    )
+    assert "⠙" not in cpu_watch
+
+    other_proj_queue = {
+        **queue_payload,
+        "machines": [
+            {
+                **queue_payload["machines"][0],
+                "gpu_slots": [{"gpu_id": 0, "state": "reserved_other_project"}],
+            }
+        ],
+    }
+    other_proj_watch = render(
+        CliOutput(
+            OutputKind.QUEUE,
+            other_proj_queue,
+            {"color": True, "ascii": False, "watch_interval": 2.0, "spinner_step": 1},
+        ),
+        "human",
+    )
+    assert "⠙" not in other_proj_watch

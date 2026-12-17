@@ -165,5 +165,5 @@ fields retain their meanings.
 
 ## References
 
-- [qexp Product Spec](../../spec/qexp_product_spec.md)
-- [qexp Runtime Spec](../../spec/qexp_runtime_spec.md)
+- [qexp Product Spec](../../spec/qexp/qexp_product_spec.md)
+- [qexp Runtime Spec](../../spec/qexp/qexp_runtime_spec.md)

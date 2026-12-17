@@ -31,7 +31,7 @@ def project_recovery_action(project: str, runtime_root: str, machine_name: str, 
     purpose = "see the current recovery step" if is_recovering else "preview recovery"
     return (
         f"Have the Project administrator run `{command}` on Machine {machine_name} to {purpose}. "
-        "See docs/qexp-project-recovery.md."
+        "See docs/guides/qexp-project-recovery.md."
     )
 
 

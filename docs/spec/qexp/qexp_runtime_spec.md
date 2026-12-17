@@ -298,7 +298,7 @@ Every qexp agent process uses this resolver to acquire the same lifetime-held ma
 lock.
 
 Temporary compatibility readers, migrations, and protocol adapters in this runtime must be
-registered under the project-wide [compatibility governance](../development/compatibility-governance.md); the
+registered under the project-wide [compatibility governance](../../development/compatibility-governance.md); the
 registry's release state does not replace the runtime invariants in this specification.
 
 Operational project commands resolve a canonical shared root and stable Project ID, then require
@@ -1210,7 +1210,7 @@ Submission rules:
   `1.4.6 -> 1.5.0` upgrades (matching both native `1.5.0` Fork B+ digests and semantically identical
   `1.4.6` persisted SHA-256 raw-request envelopes via `_matches_v146_persisted_digest()`, while still
   rejecting any semantic difference with `IdempotencyConflict`; see
-  [qexp_submission_schema_lock_compatibility.md](qexp_submission_schema_lock_compatibility.md))
+  [qexp_upgrade_guide.md](qexp_upgrade_guide.md#submission-schema-lock-and-146---150-idempotency-replay))
 - retries never reinterpret `current`, regenerate Task IDs, reallocate `commit_plan.allocated_ranks` once reserved, or recompute Worker Set changes
 - supported whole-operation writers retain unknown additive fields without temporary dual-format writers
 
@@ -1885,7 +1885,7 @@ Missing diagnostics grant no extra time. Current daemons issue neither request.
 Ordinary epoch reconciliation retains live or unverifiable workers and retries
 after verified exit. Archive processless prior-epoch read-only requests as
 stale, replaying an existing archive after interruption before unlink.
-See the [compatibility registry](compatibility-registry.toml) for retirement.
+See the [compatibility registry](../compatibility-registry.toml) for retirement.
 
 Each request runs in a persistent pooled worker via `python -m qqtools.plugins.qexp.agent.project_io_worker --pool-fd ... --slot-fd ...`.
 This module name is stable across package upgrades so the outgoing agent can publish its final
@@ -4491,7 +4491,7 @@ Attempts, with the default 120-second bounded lease. Four-Attempt offline comple
 against an isolated baseline and candidate using the tracked probe. Candidate runs must report the
 same budget and exact active/unreconciled count; a missing prerequisite or exceeded budget is not
 a pass. Current evidence and remaining acceptance work are recorded in
-[Lifecycle acceptance evidence](qexp_lifecycle_acceptance.md).
+[Lifecycle acceptance evidence](qexp_acceptance.md#lifecycle-acceptance).
 
 ### 17.1 On-Demand Mode
 

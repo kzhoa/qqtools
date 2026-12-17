@@ -7,6 +7,8 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 
+from ...config_types import validate_agent_version
+from .components import agent_hero_line, cue_line, status_led, version_mismatch_cue_lines, wrap_joined_segments
 from .core import OutputContract, OutputKind
 from .primitives import (
     _mapping,
@@ -16,9 +18,10 @@ from .primitives import (
     _required_mapping,
     _required_sequence,
     _sanitize,
+    format_runtime_action,
     is_ascii_mode,
 )
-from .style import GREEN, RED, state_ansi, style_bold, style_dim, style_lines, style_state, style_text, style_warning
+from .style import GREEN, RED, style_bold, style_dim, style_lines, style_text, style_warning
 
 _CAPABILITY_STATUSES = frozenset({"disabled", "healthy", "degraded", "blocked", "unknown"})
 _ALLOWED_DETAIL_KEYS = frozenset(
@@ -149,12 +152,6 @@ def idle_job_healthy_label(idle_cap: Mapping[str, Any]) -> str:
     return _HEALTHY_LABELS.get(str(idle_cap.get("code") or ""), "waiting")
 
 
-def _status_dot(state: str, *, color: bool, ascii_mode: bool) -> str:
-    if not color or ascii_mode:
-        return ""
-    return style_text("● ", state_ansi(state), color=True)
-
-
 def idle_job_unhealthy_lines(
     idle_cap: Mapping[str, Any],
     *,
@@ -173,15 +170,16 @@ def idle_job_unhealthy_lines(
     reason = _sanitize(idle_cap.get("reason"))
     names_map = project_names or {}
     lines: list[str] = []
-    dot = _status_dot(status, color=color, ascii_mode=ascii_mode)
+    dot = status_led(status, color=color, ascii_mode=ascii_mode)
     bold_prefix = style_bold(prefix, color=color)
+    sep = style_dim(" · ", color=color)
     if status == "blocked":
-        lines.append(f"{bold_prefix} {dot}{style_state('Blocked', color=color)} · {reason}")
+        lines.append(f"{bold_prefix} {dot}Blocked{sep}{reason}")
     elif status == "degraded":
         suffix = ""
         if code == "backoff" and isinstance(detail.get("last_exit_reason"), str) and detail["last_exit_reason"]:
             suffix = f" ({_sanitize(detail['last_exit_reason'].replace('_', ' '))})"
-        lines.append(f"{bold_prefix} {dot}{style_state('Degraded', color=color)} · {reason}{suffix}")
+        lines.append(f"{bold_prefix} {dot}Degraded{sep}{reason}{suffix}")
         if code == "unknown_demand" and isinstance(detail.get("demand_code"), str):
             msg = _DEMAND_MESSAGES.get(detail["demand_code"], "Waiting to confirm whether training is idle.")
             if isinstance(detail.get("demand_reason"), str) and detail["demand_reason"]:
@@ -208,7 +206,7 @@ def idle_job_unhealthy_lines(
             else:
                 lines.append(f"  Last idle reset: {reset_text}")
     else:
-        lines.append(f"{bold_prefix} {dot}{style_state('Unknown', color=color)} · {reason}")
+        lines.append(f"{bold_prefix} {dot}Unknown{sep}{reason}")
     if detail.get("training_admission_impact") == "may_block":
         lines.append("Warning: training admission may be blocked until idle job cleanup is resolved.")
     cap_next = idle_cap.get("next_action")
@@ -250,6 +248,7 @@ def _validate(value):
 def _render(report, presentation):
     color = bool(presentation.get("color", False))
     ascii_mode = is_ascii_mode(presentation)
+    width = int(presentation.get("terminal_width") or 120)
     machine = _sanitize(report["machine"] or "Local machine")
     current = report.get("project")
     check = report.get("check")
@@ -268,6 +267,7 @@ def _render(report, presentation):
     idle_status = idle_cap.get("status")
     idle_detail = idle_cap.get("detail") if isinstance(idle_cap.get("detail"), Mapping) else {}
     may_block = idle_detail.get("training_admission_impact") == "may_block"
+    sep = style_dim(" · ", color=color)
     lines = []
     if check:
         check_target = f"{name(current)} on {machine}" if report["scope"] == "project" else machine
@@ -277,36 +277,84 @@ def _render(report, presentation):
         scope_label = f"{report['scope'].capitalize()} check:"
         lines.extend(
             [
-                f"{style_bold(scope_label, color=color)} {verdict} · {check_target}",
+                f"{style_bold(scope_label, color=color)} {verdict}{sep}{check_target}",
                 check["reason"],
             ]
         )
     else:
-        machine_dot = _status_dot(report["intake"], color=color, ascii_mode=ascii_mode)
-        machine_reason = style_text(report["reason"], state_ansi(report["intake"]), color=color)
-        lines.append(f"{style_bold('Machine', color=color)}  {machine} · {machine_dot}{machine_reason}")
+        machine_dot = status_led(report["intake"], color=color, ascii_mode=ascii_mode)
+        lines.append(f"{style_bold(f'Machine {machine}', color=color)}{sep}{machine_dot}{_sanitize(report['reason'])}")
         if current:
-            proj_dot = _status_dot(current["intake"], color=color, ascii_mode=ascii_mode)
-            proj_reason = style_text(current["reason"], state_ansi(current["intake"]), color=color)
-            lines.append(f"{style_bold('Project', color=color)}  {name(current)} · {proj_dot}{proj_reason}")
+            proj_dot = status_led(current["intake"], color=color, ascii_mode=ascii_mode)
+            lines.append(
+                f"{style_bold(f'Project {name(current)}', color=color)}{sep}{proj_dot}{_sanitize(current['reason'])}"
+            )
         if ready_with_action:
-            lines.append(style_warning("Action required", color=color))
+            lines.append(cue_line("Action required", tone="advisory", color=color, ascii_mode=ascii_mode))
+
         agent_state = str(report["agent"])
-        agent_dot = _status_dot(agent_state, color=color, ascii_mode=ascii_mode)
-        agent_line = (
-            f"{style_bold('Agent', color=color)}    {agent_dot}{style_state(agent_state.capitalize(), color=color)}"
+        local_agent = presentation.get("local_agent")
+        local_agent_map = local_agent if isinstance(local_agent, Mapping) else {}
+        agent_version = (
+            validate_agent_version(local_agent_map.get("agent_version")) if agent_state == "running" else None
+        )
+        cli_version = validate_agent_version(local_agent_map.get("cli_version"))
+        agent_pid = (
+            local_agent_map.get("pid") if type(local_agent_map.get("pid")) is int and agent_state == "running" else None
+        )
+        has_version_info = "cli_version" in local_agent_map or "agent_version" in local_agent_map
+        version_mismatch = (
+            agent_state == "running"
+            and local_agent_map.get("version_mismatch") is True
+            and cli_version is not None
+            and agent_version is not None
+        )
+        agent_line = agent_hero_line(
+            agent_state,
+            subject="Agent",
+            version=agent_version,
+            pid=agent_pid,
+            unknown_version=bool(agent_state == "running" and agent_version is None and has_version_info),
+            color=color,
+            ascii_mode=ascii_mode,
         )
         if report.get("heartbeat_age_seconds") is not None:
             agent_line += style_dim(f" · heartbeat {report['heartbeat_age_seconds']}s ago", color=color)
         lines.append(agent_line)
+        if version_mismatch and cli_version is not None:
+            restart_scope = (
+                {**presentation, "machine_runtime_root": report["machine_runtime_root"]}
+                if report.get("machine_runtime_root") is not None
+                else presentation
+            )
+            restart_cmd = format_runtime_action(("agent", "restart"), restart_scope)
+            lines.extend(
+                version_mismatch_cue_lines(
+                    cli_version,
+                    restart_cmd=restart_cmd,
+                    width=width,
+                    color=color,
+                    ascii_mode=ascii_mode,
+                )
+            )
+
+        context_parts: list[str] = []
         if report.get("gpus"):
-            lines.append(
-                f"{style_bold('GPUs', color=color)}     {report['gpus']['visible']} visible to the agent (not a free GPU count)"
-            )
+            context_parts.append(f"{report['gpus']['visible']} visible GPUs (not a free GPU count)")
         if report["roster_known"]:
-            lines.append(
-                f"{style_bold('Projects', color=color)} {sum(p['intake'] == 'ready' for p in enabled)} ready · {len(enabled)} enabled · {len(projects) - len(enabled)} disabled"
-            )
+            ready_count = sum(p["intake"] == "ready" for p in enabled)
+            disabled_count = len(projects) - len(enabled)
+            if enabled:
+                proj_summary = f"{ready_count}/{len(enabled)} projects ready"
+                if disabled_count:
+                    proj_summary += f" ({disabled_count} disabled)"
+            elif disabled_count:
+                proj_summary = f"{disabled_count} {'project' if disabled_count == 1 else 'projects'} disabled"
+            else:
+                proj_summary = "0 projects registered"
+            context_parts.append(proj_summary)
+        lines.extend(wrap_joined_segments(context_parts, width=width, color=color))
+
         if report["scope"] == "machine" and idle_status == "healthy":
             healthy_label = idle_job_healthy_label(idle_cap)
             if (
@@ -316,12 +364,10 @@ def _render(report, presentation):
             ):
                 reset_text = _sanitize(idle_detail["last_reset_check"].replace("_", " "))
                 healthy_label = f"{healthy_label} · last reset: {reset_text}"
-            idle_dot = _status_dot("healthy", color=color, ascii_mode=ascii_mode)
-            lines.append(
-                f"{style_bold('Idle job', color=color)} {idle_dot}{style_state('Healthy', color=color)} ({healthy_label})"
-            )
+            idle_dot = status_led("healthy", color=color, ascii_mode=ascii_mode)
+            lines.append(f"{style_bold('Idle job', color=color)} {idle_dot}Healthy ({healthy_label})")
     if target["requires_action"] and not check and not ready_with_action:
-        lines.append(style_warning("Action required", color=color))
+        lines.append(cue_line("Action required", tone="advisory", color=color, ascii_mode=ascii_mode))
     for issue in report["issues"]:
         lines.append(_sanitize(issue["message"]))
         if issue.get("path"):

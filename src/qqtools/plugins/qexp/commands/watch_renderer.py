@@ -74,17 +74,18 @@ class WatchRenderer:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def render(self, payload: Mapping[str, Any], frame: str) -> None:
+    def render(self, payload: Mapping[str, Any], frame: str, *, fallback_frame: str | None = None) -> None:
         """Render one canonical payload and its existing human frame."""
         if self._closed:
             raise RuntimeError("cannot render with a closed Task watch viewer")
         signature = _payload_signature(payload)
         safe_frame = _sanitize_frame(frame)
+        safe_fallback = _sanitize_frame(fallback_frame) if fallback_frame is not None else safe_frame
         columns, rows = _terminal_size()
         wrap_width = max(1, columns - 1)
 
         if self._backend == "append":
-            self._append_if_changed(signature, safe_frame, wrap_width, rows)
+            self._append_if_changed(signature, safe_fallback, wrap_width, rows)
             return
 
         lines = _viewport_lines(safe_frame, wrap_width, rows)
@@ -97,7 +98,7 @@ class WatchRenderer:
             if _is_closed_output_error(exc, self.stdout):
                 raise
             self._handle_backend_failure(exc)
-            self._append_if_changed(signature, safe_frame, wrap_width, rows)
+            self._append_if_changed(signature, safe_fallback, wrap_width, rows)
             return
         self._last_signature = signature
 

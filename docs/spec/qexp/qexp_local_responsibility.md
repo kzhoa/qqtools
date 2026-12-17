@@ -175,10 +175,11 @@ can fill those fields while the membership is active. Cleanup handoff freezes
 the locator and source.
 
 Complete per-Project agent migration and reconcile pre-migration runners on the
-1.3.35 bridge before installing 1.4.0. The installed bridge owns the transfer of
-records and pending event outboxes from a legacy runtime. The current agent
-continues bounded discovery and cleanup of durable retained evidence. Follow the
-[per-Project runtime handoff](qexp_1_3_35_bridge.md#per-project-runtime-handoff).
+released 1.3.35 bridge before installing 1.4.0+. The installed bridge owns the
+transfer of records and pending event outboxes from a legacy runtime (see the
+historical `1.3.35` bridge procedures in the `v1.3.35`–`v1.4.8` release docs).
+The current agent continues bounded discovery and cleanup of durable retained
+evidence.
 
 Cleanup checks known source writers before handoff and durably cleans the source
 before the destination. One slice processes at most one populated root and eight
@@ -876,20 +877,20 @@ above are not the cost of a complete terminal cleanup.
 
 ## Verification
 
-[Capture integration tests](../../tests/integration/qexp/test_recovery_capture.py)
+[Capture integration tests](../../../tests/integration/qexp/test_recovery_capture.py)
 assert that qualified idle enumerates no Attempt evidence and performs no
 unchanged completion sync. They retain active and maintenance members, legacy
 CPU and GPU reservations, and source and target events as blockers. They also
 reject damaged capture metadata and read existing bridge membership with its
 persisted runner observation.
 
-[Primary discovery tests](../../tests/unit/qexp/test_primary_responsibility.py)
+[Primary discovery tests](../../../tests/unit/qexp/test_primary_responsibility.py)
 cover no flat authority scans on qualified startup/steady service, semantic
 acknowledgement, uncollected worker completion, failed candidates, damaged or
 missing qualification, maintenance failure isolation, direct termination and its
 initial retry barrier, queue fairness, and nonblocking qualification/close.
 
-[Storage tests](../../tests/integration/test_local_responsibility_storage.py)
+[Storage tests](../../../tests/integration/test_local_responsibility_storage.py)
 exercise the same implementation through instrumentation retained outside `src/`:
 finite traversal under appends and compaction, round-robin selection, real process
 crash boundaries, repeated replay interruption, every mixture of persisted
@@ -900,7 +901,7 @@ barrier; unknown and occupied storage must remain unchanged.
 Cleanup tests interrupt real processes at every instrumented storage boundary,
 retry after the final deletion barrier fails, reject stale generation proofs,
 and distinguish bare maintenance from a durable cleanup receipt.
-[Integration tests](../../tests/integration/qexp/test_responsibility_discovery.py)
+[Integration tests](../../../tests/integration/qexp/test_responsibility_discovery.py)
 cover publication before runner creation, missing/corrupt-index fallback,
 asynchronous retirement, delayed index I/O, unchanged startup completeness and
 retention during partial cleanup, and historical terminal cleanup after retry with
@@ -910,18 +911,18 @@ resurrection, and fair discovery despite repeated cleanup failure.
 Unbounded-supervisor cases retain live-writer evidence, replay a standalone receipt
 after final-barrier interruption and deletion of shared truth, reject bare
 maintenance as proof, and complete terminal publication despite a corrupt index.
-[Cleanup command tests](../../tests/integration/qexp/test_cleanup_responsibility.py)
+[Cleanup command tests](../../../tests/integration/qexp/test_cleanup_responsibility.py)
 cover delayed runner writes, retained proof and absent acknowledgements after
 storage failures, bounded decision cleanup, noncanonical Attempt records,
 mismatched membership rejection, and CPU reservation cleanup with Task and project
 isolation. Active-operation discovery tests reject duplicate service through
 stable aliases or interrupted-import copies.
-[Retained evidence tests](../../tests/integration/qexp/test_retained_local_evidence.py)
+[Retained evidence tests](../../../tests/integration/qexp/test_retained_local_evidence.py)
 cover cleanup with retained source evidence, failed source deletion barriers,
 live source writers, partial locator resolution, cleanup receipt ownership,
 and reservation-only and membership-only binding removal blockers.
 
-[Recovery retention tests](../../tests/unit/qexp/test_recovery_retention.py)
+[Recovery retention tests](../../../tests/unit/qexp/test_recovery_retention.py)
 cover membership-only idle/disable behavior, unreadable stores, incomplete
 migration before capture, uncaptured sources, CPU-only occupancy, and stopping idle
 discovery at the first blocker.
@@ -940,7 +941,7 @@ Unknown reservation ownership blocks binding removal. Nested reservation files,
 duplicate source IDs across phases and malformed target CPU occupancy block
 migration before source deletion in the affected domain.
 
-[Backfill tests](../../tests/integration/qexp/test_responsibility_backfill.py)
+[Backfill tests](../../../tests/integration/qexp/test_responsibility_backfill.py)
 cover all seven lanes without shared Task truth, partial locator merging, immutable
 maintenance ownership, pending-batch replay, completed-lane resume, bounded raw
 enumeration, invalid records and replaced stores, worker discovery through capture
@@ -948,7 +949,7 @@ failure, and real process interruption after pending publication, membership
 publication and lane checkpointing. Storage fault tests also exercise local
 capture and locator completion at every transaction persistence boundary.
 
-[Captured writer tests](../../tests/integration/qexp/test_captured_recovery_writers.py)
+[Captured writer tests](../../../tests/integration/qexp/test_captured_recovery_writers.py)
 retain a real live process after all original evidence has disappeared, reject
 ambiguous host/boot/namespace identity, and exercise PID reuse, overflow and
 encoding refusal. Storage fault tests cover both member and bucket incomplete
@@ -956,7 +957,7 @@ markers at every transaction and replay boundary. Once the refusal intent is
 durable, interrupted replay still prevents cleanup handoff; a crash before that
 intent remains the responsibility of the pending migration protocol.
 
-[Checkpoint tests](../../tests/integration/qexp/test_writer_capture_checkpoint.py)
+[Checkpoint tests](../../../tests/integration/qexp/test_writer_capture_checkpoint.py)
 interrupt real processes after initial retention, observation, batch journaling,
 membership publication and batch clearance. Reopen retains cleanup exclusion and
 replays the exact departed process identity. They also cover uncertain writes,
@@ -965,7 +966,7 @@ and source deletion through another runtime. Cleanup and retention tests cover
 empty local acknowledgement, binding removal, and idle retention during pending
 capture.
 
-[Process capture tests](../../tests/integration/qexp/test_process_capture.py) cover
+[Process capture tests](../../../tests/integration/qexp/test_process_capture.py) cover
 raw page limits, target/source mapping without shared truth, process identity
 faults, alternating scanners, completed-sweep reopen and real process interruption
 during target/source hold publication, observed-batch commit, member publication
@@ -976,8 +977,8 @@ Task/Attempt/evidence were erased, independently enumerates them using this
 producer into a different target runtime, and verifies continued single execution
 and retained legacy inbox ownership. It does not certify all-writer activation.
 
-[Profiling instructions](../../scripts/qualification/README.md) retain the measurement
+[Profiling instructions](../../../scripts/qualification/README.md) retain the measurement
 and fault-injection tools outside production code. No new dependency is required.
 
-[Active/history delivery acceptance](qexp_active_history_acceptance.md) records the
+[Active/history delivery acceptance](qexp_acceptance.md#active-work-and-indexed-history) records the
 matched history matrix, active-load evidence and validated filesystem envelope.

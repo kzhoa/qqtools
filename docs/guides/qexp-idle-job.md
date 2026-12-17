@@ -157,7 +157,7 @@ with a fresh interval and reset history.
 
 Older agents and retained status files can still show Project guard reasons
 such as `lock_busy` or upgrade blockers with up to three sampled Projects.
-Check `qexp project status` and the [upgrade guide](spec/qexp_upgrade_guide.md)
+Check `qexp project status` and the [upgrade guide](../spec/qexp/qexp_upgrade_guide.md)
 for migration issues. Project lock contention has no special timer grace
 on current agents.
 

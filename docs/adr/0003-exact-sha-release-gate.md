@@ -37,7 +37,7 @@ feature profile; the release profile does not run both. The original release
 selection excluded the 100,000-record indexed-pagination case while retaining
 it in the manual qexp Integration lane. That parameter was subsequently removed
 from the test matrix. Current release and manual qexp Integration have no special
-deselection; [active-history acceptance](../spec/qexp_active_history_acceptance.md#current-gate-scope)
+deselection; [qexp acceptance](../spec/qexp/qexp_acceptance.md#current-gate-scope)
 records the remaining coverage gap.
 
 Feature-profile and release-profile evidence have distinct job identities.

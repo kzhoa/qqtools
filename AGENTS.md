@@ -7,31 +7,22 @@
 
 # AGENTS.md
 
-This file defines the shared execution contract for agents working on qqtools.
-Linked guides provide scenario-specific procedures. Private configuration may
-supplement collaboration preferences but must not override public contracts or
-gates. Public development, validation, and release must not depend on ignored
-or private documents.
-
-Read `.codex/AGENTS.md` for supplemental personal preferences if it exists.
+Shared execution contract for agents working on qqtools. Private config (read `.codex/AGENTS.md` if present) may supplement preferences, never override public contracts or gates. Public development, validation, and release must not depend on private or git-ignored files.
 
 ## Engineering boundaries
 
-- Inspect relevant code, tests, and specifications before editing. Preserve
-  unrelated work, keep changes scoped, and report material assumptions.
-- Keep affected public contracts and documentation aligned with behavior.
-  Private planning templates are not required public deliverables.
-- Use standard tools to manage project environments and caches. Do not modify
-  shared/system environments, dependency implementations, or unrelated external
-  files unless the task explicitly requires it.
+- Inspect relevant code, tests, and specs before editing; keep changes scoped, preserve unrelated work, and report material assumptions.
+- Keep affected public contracts and docs aligned with behavior; private planning docs are never public deliverables.
+- Use standard project tooling; do not modify shared/system environments, dependency installs, or unrelated external files unless explicitly required.
 
 ## Scenario navigation
 
-Read the applicable guide; do not load every reference for every task.
+Load only the guide needed for the current task:
 
 | Scenario | Reference |
 | --- | --- |
 | Implementation and code review | [Code style](docs/development/code-style.md) |
+| qexp CLI output, visual language, and Core commands | [qexp CLI design §6.4](docs/spec/qexp/qexp_cli_design.md#64-visual-language-and-core-command-surface) |
 | Commits, feature state, promotion, release | [Development workflow](docs/development/development-workflow.md) |
 | Environment setup, dependencies, tool maintenance | [Developer tooling](docs/development/developer-tooling.md) |
 | Writing or moving documentation | [Documentation guide](docs/development/documentation-guide.md) |
@@ -41,141 +32,56 @@ Read the applicable guide; do not load every reference for every task.
 
 ## Branch model
 
-The normal route uses `feat/*` or `feature/*` based on current `dev` for substantial changes.
-Promote features to `dev` by squash, then `dev` to `main` by validated
-fast-forward. `main` must remain an ancestor of `dev`. Never merge a feature
-directly into `main` or force-push either public branch as part of promotion.
-Pull requests are optional for owner-driven development.
-
-After all release contents have reached `dev`, the repository owner may commit
-version-release metadata directly to `dev` under the standard administrator
-release procedure. Each such commit is limited to
-`src/qqtools/version.py` and `CHANGELOG.md`; it does not authorize direct code,
-configuration, test, or workflow changes. The exact pushed SHA must pass complete
-Preflight (`release preflight`) before release promotion begins.
-
-The owner may explicitly choose an [administrator manual release](.github/publish.md)
-instead of the normal promotion route below. This exception permits a directly
-prepared release and dev reconciliation, but preserves validation gates,
-public-history integrity, `.dev/**` exclusion, and `main` ancestry in `dev`.
+- Branch substantial changes as `feat/*` or `feature/*` from current `dev`.
+- Promote `feat/* -> dev` by squash, then `dev -> main` by validated fast-forward. Keep `main` an ancestor of `dev`. Never merge features directly into `main` or force-push `dev`/`main`. PRs are optional for owner-driven development.
+- **Owner release-metadata commit**: Once release contents are on `dev`, the owner may commit version metadata (`src/qqtools/version.py` and `CHANGELOG.md` only) directly to `dev`; that exact SHA must pass `release preflight` before `dev -> main` promotion.
+- **Manual release exception**: The owner may explicitly use [administrator manual release](.github/publish.md), preserving validation gates, public-history integrity, `.dev/**` exclusion, and `main` ancestry in `dev`.
 
 ## Feature-local agent state
 
-Optional `.dev/**` holds disposable, non-sensitive feature execution context.
-Never put secrets or private planning content there. Promotion must strip it;
-CI must reject its presence on `dev` and `main`. The feature must remain
-understandable without private documents.
+- Optional `.dev/**` stores disposable, non-sensitive feature context only (no secrets or private plans).
+- Promotion must strip `.dev/**`; CI rejects `.dev/**` on `dev` and `main`. Features must remain self-contained without private docs.
 
 ## Feature promotion
 
-Except for the owner-only version-release metadata commit defined above, before
-changing `dev` the feature must contain current `dev`, and the candidate tree
-with `.dev/**` removed must pass governance and complete preflight in the
-configured promotion workflow before `dev` advances.
-Create one squash commit with current `dev` as parent, attest that exact commit
-through the trusted promotion workflow, and delete the feature only after a
-successful push. Preflight verifies promotion provenance without repeating
-the successful feature gate. Before release, the exact `dev` commit must obtain
-complete preflight evidence under the development workflow rules.
-Reserve `promote:` commit subjects for ready-to-integrate promotion requests.
+- Except for the owner release-metadata commit, ensure the feature contains current `dev` and passes governance + complete preflight (with `.dev/**` stripped) via the promotion workflow before `dev` advances.
+- Create one squash commit with current `dev` as parent, attest that exact commit through the promotion workflow, and delete the feature branch only after push succeeds.
+- Reserve `promote:` commit subjects strictly for ready-to-integrate promotion requests.
 
 ## Dev release promotion
 
-Dispatch from current `dev`; validate release preflight
-against that exact commit. Abort if `dev` advances. Verify `main` ancestry and
-fast-forward it to the validated commit without another squash or merge-back.
-Release tags must point to commits reachable from `main`. Follow the development workflow for
-dispatch commands and owner-credential promotion of workflow changes.
+- Dispatch from current `dev` and validate `release preflight` on that exact SHA; abort if `dev` advances.
+- Verify `main` ancestry and fast-forward `main` to the validated commit (no extra squash or merge-back). Release tags must point to commits reachable from `main`. Follow [Development workflow](docs/development/development-workflow.md) for dispatch commands and owner-credential workflow promotion.
 
 ## Validation
 
-Use `./scripts/dev test [pytest arguments]` for selected tests (Unit by default),
-`./scripts/dev preflight` for `feature preflight`,
-`./scripts/dev preflight --profile release --release-actor kzhoa` for local
-`release preflight`, and `./scripts/dev env` for the optional IDE environment.
-Standard tooling uses Python 3.13; preflight gates require Linux. Missing
-prerequisites must fail, not skip coverage.
-
-Use exactly two public preflight profile names (`./scripts/dev preflight`):
-
-- **`feature preflight`** (`--profile feature`, the default of `./scripts/dev preflight`):
-  runs static/governance checks, Unit, `tests/unit/torch`, non-`qexp` integration
-  tests, and the representative `qexp` subset in the `.[full]` environment.
-- **`release preflight`** (`./scripts/dev preflight --profile release --release-actor kzhoa`,
-  with optional `--release-base` and `--release-head` overrides): sequentially
-  orchestrates `unit` (`scripts/ci/run_preflight.py --profile release-source`,
-  including `check_release_commit.py validate`, static/governance checks, Unit,
-  `tests/unit/torch`, non-`qexp` integration, and `RELEASE_SLOW_INTEGRATION_NODES`)
-  and `qexp-integration` (`scripts/qexp_integration_gate.py`) in the isolated
-  minimal `qexp` dependency environment (without optional `rich`). When asked to
-  run `release preflight` locally, use `./scripts/dev preflight --profile release --release-actor kzhoa`;
-  `feature preflight` alone does not satisfy `release preflight`.
-
-During development, run checks appropriate to the changed behavior and report
-actual results. Add or update effective regression coverage for executable
-behavior defects fixed in the task; use applicable static checks for documents.
-Record unrelated defects without expanding scope automatically.
-
-Before validation, run `ruff check --fix` and `ruff format` on the files changed
-for the current task. Review the resulting diff and resolve remaining findings.
-Keep automatic fixes scoped to those files, preserve unrelated user edits, and
-do not enable `--unsafe-fixes`. Final validation and CI checks must remain
-read-only; automatic fixes do not replace the full-repository checks below.
-
-Before requesting integration, run governance, `ruff check src tests scripts`,
-`ruff format --check src tests scripts`, and relevant focused tests locally.
-Running `./scripts/dev preflight` locally is recommended, and may be required by
-an explicit task or risk-specific policy, but it is not a universal local
-prerequisite for feature promotion. The configured promotion workflow must run
-complete preflight against the exact candidate and pass before `dev` advances.
-A known baseline failure may be investigated during development but does not
-waive a mandatory gate. Post-push checks never replace candidate validation.
-The documented owner-only release metadata exception deliberately validates its
-exact `dev` SHA after push and blocks `dev`-to-`main` promotion until that run
-succeeds.
-Do not weaken assertions, hide failures, or skip required lifecycle coverage.
+- Commands (Python 3.13, Linux required for preflight; missing prerequisites must fail, not skip):
+  - `./scripts/dev test [pytest args]` — selected tests (Unit by default)
+  - `./scripts/dev preflight` — **`feature preflight`** (`--profile feature`): static/governance, Unit, `tests/unit/torch`, non-`qexp` integration, and representative `qexp` subset in `.[full]`
+  - `./scripts/dev preflight --profile release --release-actor kzhoa` (optional `--release-base`/`--release-head`) — **`release preflight`**: sequentially runs `unit` (`scripts/ci/run_preflight.py --profile release-source`, including `check_release_commit.py validate`, static/governance, Unit, `tests/unit/torch`, non-`qexp` integration, `RELEASE_SLOW_INTEGRATION_NODES`) and `qexp-integration` (`scripts/qexp_integration_gate.py`) in minimal `qexp` env (no optional `rich`). `feature preflight` does not satisfy `release preflight`.
+  - `./scripts/dev env` — optional IDE environment
+- During development, run checks appropriate to changed behavior (and applicable static checks for docs) and report actual results.
+- Before validation, run `ruff check --fix` (never `--unsafe-fixes`) and `ruff format` on changed files only; review the diff and preserve unrelated edits. Final validation and CI checks must remain read-only.
+- Before requesting integration, run governance (`python3 scripts/checks/check_repository_governance.py`), `ruff check src tests scripts`, `ruff format --check src tests scripts`, and focused tests locally. Local `./scripts/dev preflight` is recommended (required only when explicitly requested by task/policy); the promotion workflow runs complete preflight on the exact candidate before `dev` advances.
+- Add/update regression tests for fixed executable defects; record unrelated defects without expanding scope. Never weaken assertions, hide failures, skip required coverage, or waive mandatory gates on known baseline failures.
 
 ## Workflow governance
 
 Agents must not create, delete, rename, or modify any file under `.github/workflows/**` unless the repository owner has explicitly approved that workflow change in the current task.
 
-Workflows are stable infrastructure. Do not create temporary, one-shot, recovery,
-or code-editing workflows. If existing infrastructure cannot support the task,
-pause that part and seek owner approval. Approved changes must preserve ownership
-protections and update the allowlist as described in the governance guide.
-Owner credentials alone are not workflow-change approval.
+- Workflows are stable infrastructure: never add temporary, one-shot, recovery, or code-editing workflows. If existing workflows cannot support a task, pause and ask the owner.
+- Approved changes must preserve ownership checks and update the allowlist per [Repository governance](docs/development/repository-governance.md). Owner credentials alone are not approval.
 
 ## Compatibility governance
 
-Any change to persisted formats, runtime protocols, or upgrade paths must
-declare an operational level (**L0–L3**, default ceiling **L1** machine-rolling
-upgrade; **L2** and **L3** require explicit owner approval) per
-[Compatibility governance](docs/development/compatibility-governance.md#operational-compatibility-gate).
-
-Register intentionally temporary compatibility behavior before integration in
-`docs/spec/compatibility-registry.toml`; keep stable compatibility IDs, code
-markers, and verification tests discoverable. Remove shims immediately when
-possible. Private notes and TODOs cannot replace lifecycle registration.
-
-Before changing qexp CLI, initialization, registration, lifecycle, migration,
-or ownership, read the protected workflows in the
-[product spec](docs/spec/qexp_product_spec.md) and invariants in the
-[runtime spec](docs/spec/qexp_runtime_spec.md). Breaking protected behavior
-requires an explicit compatibility decision and approval before implementation.
-Record the affected workflow, impact, and decision in public delivery context.
-Do not rewrite protected tests or specs to accommodate a regression.
+- Declare an operational level (**L0–L3**, default ceiling **L1** machine-rolling upgrade; **L2/L3** require explicit owner approval) for any persisted-format, runtime-protocol, or upgrade-path change per [Compatibility governance](docs/development/compatibility-governance.md#operational-compatibility-gate).
+- Register temporary compatibility behavior in `docs/spec/compatibility-registry.toml` before integration with stable IDs, code markers, and tests; remove shims as early as possible.
+- Before changing qexp CLI, init, registration, lifecycle, migration, or ownership, read protected workflows in [qexp_product_spec.md](docs/spec/qexp/qexp_product_spec.md) and invariants in [qexp_runtime_spec.md](docs/spec/qexp/qexp_runtime_spec.md). Breaking protected behavior requires explicit approval and public delivery notes; never rewrite protected tests or specs to hide a regression.
 
 ## Protected governance surface
 
-`AGENTS.md`, `.github/CODEOWNERS`, `.github/workflows/**`,
-`scripts/checks/check_release_commit.py`,
-`scripts/checks/check_repository_governance.py`, and
-`scripts/ci/promotion_provenance.py` are owner-controlled.
+Protected files: `AGENTS.md`, `.github/CODEOWNERS`, `.github/workflows/**`, `scripts/checks/check_release_commit.py`, `scripts/checks/check_repository_governance.py`, `scripts/ci/promotion_provenance.py`.
 
 Only GitHub actor `kzhoa` may intentionally modify this protected governance surface.
 
-Owner-authorized agents may prepare the explicitly approved local edits on the
-owner's behalf; this does not grant another GitHub actor publication rights.
-Without owner authorization, pause the affected edits and request it. Preserve
-governance markers and pass the governance checker. See the governance guide
-for approval scope, publication credentials, and enforcement limits.
+- Owner-authorized agents may prepare explicitly approved local edits on the owner's behalf (without granting publication rights to other actors); otherwise pause and request approval. Preserve all governance markers and pass the governance checker.

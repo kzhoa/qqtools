@@ -5,114 +5,40 @@ authorizes additional scoped and metric reports. The public Python API remains
 `update`, `flush` and `Counter`. Producers using the wire format write only to
 `QEXP_PROGRESS_V3_PATH`; see [V3 storage and whole-report selection](#v3-storage-and-whole-report-selection).
 
-The historical v1 and v2 wire descriptions below remain only as background for
-the v3 envelope/metric bounds. Live agents and viewers observe only the v3
-progress channel; the 1.4.0–1.4.1 v1/v2 read-only transition bridge was purged.
+Live agents and viewers observe only the v3 progress channel; the `1.4.0–1.4.1`
+v1/v2 read-only transition bridge was purged.
 
-## Outgoing v2 metric snapshots and independent viewer
+## Wire bounds and completeness contract
 
-This section describes v2 reports from outgoing runners, including their original
-v1 compatibility contract.
-Extended reporting is selected per Task; it adds no required execution
-capability, training PTY, mandatory stdout/stderr sink, delivery acknowledgement,
-or historical metric store. qexp owns display. A framework-neutral producer
-offers already-computed CPU primitives, and no reader or renderer feeds back to
-training. Supported rolling validation targets the released 1.3.21 source and
-the next release. A 1.3.21 machine can operate on a project initialized by
-1.3.21 during rollout. A project newly initialized by the next release already
-requires `submission-group-publication-v1`, so 1.3.21 cannot join that new
-project; this existing root-capability boundary is outside the progress
-extension. Old/new producer, agent, Operation writer, and reader cases must
-be exercised with installed source versions before claiming L1 continuity.
+Producer offers are complete replacements (`update_id` 1–128 ASCII chars; `stage`
+≤ 64 UTF-8 bytes; `unit` ≤ 32 bytes; `message` ≤ 1,024 bytes; `current` and
+`total` null or nonnegative signed 64-bit integers with `current <= total` when
+known; `0/0` valid with no percentage). Control characters, `NaN`/`Infinity`,
+duplicate/unknown keys, booleans as counts, and symlink/FIFO/device payload files
+are rejected.
 
-`progress.update(stage, current=None, total=None, unit=None, message=None,
-metrics=None)` adds only the optional keyword `metrics`; `flush()` remains.
-Without a v2 channel, metrics are ignored without inspection and v1 reporting
-continues. Without either channel, update is a no-op. An invalid base rejects
-the whole offer (`False`); metric-only errors can accept base progress with
-explicit incompleteness. Return `True` still means only process-local handoff.
-Updates replace the whole metric set, including when metrics is omitted or null.
+Optional `metrics` accepts only a built-in `dict` (never mutated by the caller
+during the call), inspecting at most the first 32 entries in insertion order.
+Metric names match `[A-Za-z_][A-Za-z0-9_.:/-]{0,63}`. On the serialized wire
+format, metric values must be exact signed 64-bit JSON integers or finite
+binary64 floats (booleans, `null`, strings, and nested containers are rejected);
+the Python producer (`capture_metrics()` / `_coerce_scalar_metric()`) accepts
+built-in scalars as well as supported NumPy integer/floating scalars (including
+0-D numeric arrays) and CPU-only 0-D PyTorch tensors and converts them into
+those JSON primitives (ignoring non-CPU/CUDA tensors with a warning to avoid GPU
+synchronization). `completeness` carries exact `complete` (bool), `omitted_metrics`
+(nonnegative int or null when `invalid_metrics` yields empty metrics), and
+`reasons` (subset of `invalid_metrics`, `metric_limit`, `size_limit`). The
+background writer drops trailing accepted metrics until the encoded payload fits
+8 KiB (adding `size_limit`), and discards a base that cannot fit. Shared snapshots
+are capped at 16 KiB. Readers strictly reject oversized or malformed records as a
+whole without partial normalization.
 
-The v2 producer wire payload has exactly nine fields: `protocol_version` (exact
-integer 2), `update_id` (the v1 1–128 character ASCII identifier), `stage`,
-`current`, `total`, `unit`, `message`, `metrics`, and `completeness`. Base fields
-retain v1 types, control-character rejection, and UTF-8 byte limits (stage 64,
-unit 32, message 1024); current and total are null or exact nonnegative signed
-64-bit integers with current no greater than known total. Metric names match
-`[A-Za-z_][A-Za-z0-9_.:/-]{0,63}`. Values are exact built-in signed-64-bit
-integers or finite built-in binary64 floats; bool, null, strings, nested data,
-Tensor/NumPy scalars, and custom conversions are rejected. A producer accepts
-only a built-in dict, inspects at most its first 32 entries in insertion order,
-and retains no mutable caller container. Cheap length/type guards precede
-potentially costly primitive scans. Detected concurrent dict mutation rejects
-the offer; callers must keep it stable during the call.
-
-`completeness` has exactly `complete` (bool), `omitted_metrics` (nonnegative
-signed-64-bit integer or null), and `reasons` (unique list from
-`invalid_metrics`, `metric_limit`, `size_limit`). Complete requires zero
-omissions and no reasons. Incomplete requires a reason and positive omissions
-or null; null is allowed only with `invalid_metrics` and empty metrics.
-`metric_limit` and `size_limit` require a known positive count. A bad metrics
-container yields empty metrics, null omission count, and `invalid_metrics`.
-Otherwise omissions equal original dict length minus retained entries; more
-than 32 inputs adds `metric_limit`. The background writer removes accepted
-metrics from the end until encoded payload fits 8 KiB, adds `size_limit`, and
-discards a base that cannot fit. Readers strictly reject oversized records,
-duplicate or unknown keys, invalid types/completeness, and more than 32 metrics
-as a whole. They never perform producer-style partial normalization.
-
-The outgoing runner provides `QEXP_PROGRESS_V2_PATH` only for a frozen-enabled Task with
-a provisioned v2 context. The existing `QEXP_PROGRESS_PATH` and interval remain;
-nested launch strips both path variables. The new local paths are
-`progress/<attempt-id>/latest-v2.json`,
-`progress-v2-contexts/<attempt-id>.json`, and
-`progress-v2-observed/<attempt-id>.json`; the shared path is
-`progress-v2/<task-id>/<attempt-id>.json`. Existing v1 paths and formats never
-change. A single process singleton captures once and uses one latest slot and
-one daemon writer for both outputs, deriving v1 and v2 with the same update ID.
-Each output keeps independent success and 1/2/4/.../60-second failure backoff
-bookkeeping. One failed output cannot force repeated writes of a successful
-one. There is no atomic pair, guaranteed delivery, automatic writer respawn, or
-new synchronous observation wait. Ordinary 30-second publication and 2-second
-viewer refresh remain independent.
-
-The v2 shared envelope has the same exact outer keys, identity, fencing, and
-timestamps as v1 with outer `protocol_version: 2`. Its `progress` contains the
-seven base/metrics/completeness fields, omitting inner version and update ID;
-`source_update_id` remains outside. The complete shared record is at most
-16 KiB. `advanced_at` changes only with stage/current/total/unit, while
-`reported_at` may change for metrics. Agent projection is independent of
-heartbeat/leases, uses the same per-Task advisory lock, context-first cleanup,
-byte-bounded regular-file reads, and Attempt/registration authorization as v1.
-Only enabled Attempts add v2 scanning state. Old cleanup may leave v2 files;
-readers still reject cleaned Tasks and unauthorized Attempts.
-
-For one authorized Attempt, compare valid v1 and v2 candidates by original
-accepted `reported_at`, preferring v2 on a tie. Render one whole candidate. A
-newer v1 has metrics unavailable; never join it to older v2 metrics. Failed v2
-validation does not refresh v1 timestamps. Finite JSON preserves the existing
-`progress` object and adds independent `progress_extended` with matching
-status/reason conventions plus `selected_progress_version`. A viewer reads at
-a bounded cadence, never acknowledges delivery, and can be killed or stopped
-without affecting training. With no valid report it shows absence; with a read
-or validation failure it shows an explicit unavailable reason; stale accepted
-values keep their original age. Rich and text renderers expose the same data.
-
-Acceptance includes a non-qPipeline producer with custom stage, known/unknown
-total, metrics and message; old API and v1-only paths; exact protocol limits;
-malformed wire cases; one-output failure; old/new package combinations;
-Attempt/retry/registration mismatch; and Torch single-process/distributed
-fixtures with unchanged steps, checkpoints, collectives, FDs, and outcomes.
-Measure disabled/enabled throughput at 1/4/16 Tasks and 0/1/2 clients,
-producer-call latency, CPU/RSS, I/O, and process/thread count. Measure
-synchronized tail-step latency in one representative cell and briefly verify
-the actual qexp viewer with read-only clients. Each matrix cell must take less
-than ten minutes. The steady-state median throughput target is at most 3%
-regression in repeated comparable runs; excessive noise or uncertainty at the
-threshold is inconclusive, not a pass. Confirm that the selected GPU has no
-unrelated compute process during accepted measurements. One bounded, stable
-confirmation series may resolve an inconclusive cell; retain and report the
-initial uncertainty rather than silently discarding it.
+Each Attempt's mailbox lives under an Attempt-owned local directory; cleanup
+removes the context first and then deletes the mailbox directory with race-safe
+deletion (`missing_ok`) so late producers (which never create parent directories)
+cannot recreate cleaned mailboxes. Projector cache writes recheck context
+existence after replace and delete themselves if cleanup won the race.
 
 ## Scope and ownership
 
@@ -190,59 +116,6 @@ be lost under this latest-value contract.
 Only canonical global rank zero should report. The helper recognizes `RANK`,
 `SLURM_PROCID`, and `OMPI_COMM_WORLD_RANK` without importing torch. An inherited
 reporter is disabled after fork. This is not a multi-writer election protocol.
-
-## Outgoing v1 complete replacement protocol
-
-```json
-{
-  "protocol_version": 1,
-  "update_id": "a-new-identifier-per-publication",
-  "stage": "train",
-  "current": 7340,
-  "total": 15000,
-  "unit": "step",
-  "message": "epoch 0"
-}
-```
-
-Updates replace the whole state; omitted optional fields become null. `stage` and
-`update_id` are required. Counts are null or nonnegative signed-64-bit integers
-(not booleans); current cannot exceed a known total. Unknown totals and `0/0` are
-valid, but `0/0` has no percentage.
-
-Limits: 8 KiB wire record, stage 64 UTF-8 bytes, unit 32 bytes, message 1024
-bytes, identifier 128 ASCII characters. NaN, Infinity, duplicate JSON keys,
-unsupported versions, unknown payload fields, nested metrics, and control
-characters are rejected. Readers bound bytes and refuse symlink/FIFO/device
-payload files. Malformed reports never fail the application.
-
-## Outgoing v1 local storage and cleanup fencing
-
-The local project runtime holds:
-
-```text
-progress/<attempt-id>/latest.json       # application mailbox
-progress-contexts/<attempt-id>.json     # runner-owned launch/process identity and frozen policy
-progress-observed/<attempt-id>.json     # last accepted agent observation
-progress-diagnostics/<attempt-id>.json  # bounded latest diagnostic
-```
-
-New contexts include `reporting_policy_version: 1` and `interval_seconds`. The
-runner resolves those values once before local channel provisioning and injects
-both `QEXP_PROGRESS_PATH` and `QEXP_PROGRESS_INTERVAL_SECONDS` into the
-application. Provisioning itself performs no shared-root read. A context without
-policy fields is the legacy-v1 interpretation during the transition and retains its original
-agent projection cadence; restarting an agent does not resample project policy
-for an existing Attempt.
-
-The mailbox lives inside an Attempt-owned directory. Cleanup removes the context
-first and then removes the entire Attempt mailbox directory. Advisory writers do
-not create parent directories, so a late producer cannot recreate
-`progress/<attempt-id>/latest.json` after cleanup removed its parent.
-
-Local cleanup uses race-safe deletion (`missing_ok`/ignored missing directories)
-rather than `exists() -> unlink()` sequences. Projector cache writes recheck the
-context after replace and delete themselves if cleanup won the race.
 
 ## Shared projection and cleanup fencing
 
@@ -619,38 +492,6 @@ no Push report is present). Additive `progress_scoped` and
 `selected_progress_protocol_version` expose v3 without changing list JSON.
 
 New Attempts receive v3, including basic progress with detail disabled. The
-1.4.0–1.4.1 v1/v2 read-only transition readers have been purged.
-
-
-### Scoped-progress qualification status
-
-The executable [released-source fixture](../../tests/fixtures/qexp_progress_rollout.py)
-extracts a named release with `git archive`, verifies subprocess imports, records
-source digests, and isolates its Project, machine runtime, home, temporary files
-and tmux sockets. It uses deterministic injected GPU discovery and a bounded
-`chronyc` provider fixture; it does not exercise physical accelerators or remote
-filesystems. Run the two scenarios in fresh, short directories:
-
-```sh
-python tests/fixtures/qexp_progress_rollout.py --ref v1.3.22 --scenario new-attempt --output /tmp/qexp-v3-new
-python tests/fixtures/qexp_progress_rollout.py --ref v1.3.22 --scenario rollout --output /tmp/qexp-v3-rollout
-```
-
-The 2026-10-03 `rollout` and `new-attempt` scenarios passed against released v1.3.22
-(`fbb73594a2c502a3f3234c376f178ae7a3c5a8cb`) with candidate source SHA-256
-`dec64f2d2438b4f333c4278d18770f35b14def0b61b7ec99fca82d33f7d6b4a1`
-and fixture SHA-256
-`e6729504943c1e14a50111fbae1efaaf07155a2a9fc415da26678bd0d59d701b`.
-The source digest covers sorted Python source paths and bytes, as defined by the
-fixture. Evidence includes the same PID and Attempt across agent restart,
-continued v1/v2 reports accepted after restart, new v3 activation while the old
-producer remains running, released-client reads and cleanup, frozen opt-out,
-and convergence of offline completion after a second agent restart.
-
-Qualification exposed existing restart defects: released manifests omitted their
-reservation locator, healthy termination probes remained pending, and continuous
-progress reset background fairness ahead of upgrade discovery. The delivery repairs
-these while preserving strict shared authority checks and immutable registrations;
-see [startup reconciliation](qexp_runtime_spec.md#173-agent-startup-reconciliation).
-No compatibility break or manual recovery step is required for the protected
-lifecycle-independence workflow.
+1.4.0–1.4.1 v1/v2 read-only transition readers have been purged. Restart and
+reconciliation boundaries follow
+[startup reconciliation](qexp_runtime_spec.md#173-agent-startup-reconciliation).

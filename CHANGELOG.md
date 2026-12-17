@@ -163,7 +163,7 @@
   `--home-machine` without a write-eligible registration warn in the dry-run
   preview and in scheduling readiness. Finish pending 1.4.0 renames or takeovers
   before upgrading. See the
-  [upgrade guide](docs/spec/qexp_upgrade_guide.md#one-machine-name-per-machineruntime).
+  [upgrade guide](docs/spec/qexp/qexp_upgrade_guide.md#one-machine-name-per-machineruntime).
 - qexp: use a persistent isolated Project I/O worker pool, consolidate live
   progress onto the v3 writer format (preserving read-only v1/v2 observation for
   Attempts launched by outgoing 1.4.0 runners), preserve ready-scan progress on
@@ -181,14 +181,14 @@
   has current Attempt log readiness. The historical schema, schema6, agent, and
   private-log migration commands belong to the bridge. Verify each machine's
   scheduler history index has layout version 2 before upgrading an existing
-  store. See the [upgrade guide](docs/spec/qexp_upgrade_guide.md).
+  store. See the [upgrade guide](docs/spec/qexp/qexp_upgrade_guide.md).
 - `qexp run` and `qexp submit` now allocate random 12-character Task IDs. Replace
   `--task-id` with `--name` for labels. In manifests use `key` and `depends_on_keys`
   for local dependencies, and keep `depends_on_task_ids` for existing Tasks.
   Existing Projects require an offline Task ID conversion after the 1.3.35
   bridge via `qexp admin migrate PATH` (or `python -m qqtools.plugins.qexp.task_id_migration`).
   It retires old idempotency keys. See the
-  [offline procedure](docs/spec/qexp_upgrade_guide.md#offline-task-id-migration-in-140).
+  [offline procedure](docs/spec/qexp/qexp_upgrade_guide.md#retired-140-offline-task-id-migration-qqtools-compat-0029).
 - qexp accepts the released 1.3.35 bridge for offline conversion. Current Projects
   pin their Group directory and indexes directly. Ready index repair requires a
   current writer floor. The online upgrade coordinator stays available for new
@@ -208,7 +208,7 @@
   Replace ordinary `--machine NAME` identity assertions with `--expect-machine NAME`.
   Move notification settings to `qexp notifications show`, `set`, and `reset`, adding
   `--scope project` for Project policies. See the
-  [CLI migration table](docs/spec/qexp_upgrade_guide.md#updating-cli-scripts-for-140).
+  [CLI migration table](docs/spec/qexp/qexp_upgrade_guide.md#updating-cli-scripts-for-14x-and-150).
 - Ignore retired timeout evidence during recovery and startup without replaying signals
   or validating historical retirement proofs. Upgrade status now reports missing
   current Project capabilities and activation evidence. Task and ready-marker
@@ -230,7 +230,7 @@
   across scheduler rounds. Restart each machine's agent after upgrading to
   compact its local diagnostic history, and use the upgraded CLI to read it.
 - qexp supports recovery of retired Project bindings and migration of historical
-  Projects and Attempt logs. See the [upgrade guide](docs/spec/qexp_upgrade_guide.md)
+  Projects and Attempt logs. See the [upgrade guide](docs/spec/qexp/qexp_upgrade_guide.md)
   for source-version requirements, participant attestations, and the evidence
   needed to recover machine-local logs.
 - New qexp Projects start with verified empty Attempt log history. Retrying an
@@ -343,7 +343,7 @@
 - upgrade: coordinate the 1.3.30 switch across qexp clients, agents, and workers.
   Pause Group mutations during the switch and keep launched training and its runner
   alive. Finish Project conversion on 1.3.30 before installing 1.4.0.
-  See the [qexp upgrade guide](docs/spec/qexp_upgrade_guide.md).
+  See the [qexp upgrade guide](docs/spec/qexp/qexp_upgrade_guide.md).
 - fix: preserve pagination context in qexp Group commands and improve their
   safeguards and error reporting.
 - feat: simplify human-readable qexp status output and show guidance based on the
@@ -371,7 +371,7 @@
   fleet downtime: stop training and all old qexp processes on every participating machine,
   prohibit old-process restart, and upgrade all packages before starting any new agent.
   Agents then convert registered Projects automatically; see the
-  [upgrade guide](docs/spec/qexp_1_3_35_bridge.md#registration-replacement-upgrade-target-1328).
+  [upgrade guide](docs/spec/qexp/qexp_upgrade_guide.md#historical-migration-support-matrix).
 - feat: support resumable replacement of a Project registration's machine name while preserving
   Project identity, historical attribution, and explicit drain/cancellation recovery.
 - feat: allow machine-level qexp daemon startup before Project registration, and add opt-in
@@ -408,7 +408,7 @@
 - compat: align the first durable-ownership and timeout-retirement release with 1.3.27,
   extending legacy removal to 1.3.28 and temporary-transition purge to 1.3.29. Preserve direct
   rolling upgrades from 1.3.23, 1.3.25, and 1.3.26 without interrupting training; see the
-  [upgrade guide](docs/spec/qexp_1_3_35_bridge.md#durable-attempt-ownership-rollout).
+  [upgrade guide](docs/spec/qexp/qexp_upgrade_guide.md#historical-migration-support-matrix).
 - feat: let qexp Group helpers offer eligible elapsed Tasks across machine homes through bounded,
   resumable deadline scans without making historical sweeps part of steady-state scheduling.
 - fix: reconcile qexp agent termination with durable runner exits, preserving exact terminal
@@ -502,7 +502,7 @@
 - fix: make implicit Project selection visible and allow explicit adoption during Project registration.
 - upgrade: release the new maintenance protocols in 1.3.23 with 1.3.22 as the released source.
   Upgrade the package and restart each machine agent; see the
-  [upgrade and recovery guide](docs/spec/qexp_1_3_35_bridge.md#release-1323).
+  [upgrade and recovery guide](docs/spec/qexp/qexp_upgrade_guide.md#historical-migration-support-matrix).
 
 - fix: recover released qexp runner reservation identity after agent upgrade, preserve restart
   readiness and new-Task admission, and prevent continuous progress from starving upgrade discovery.

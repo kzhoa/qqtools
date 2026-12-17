@@ -9,6 +9,7 @@ from textwrap import fill
 from typing import Any
 
 from ..project_presentation import encode_display_text
+from .components import format_project_header
 from .core import OutputContract, OutputKind
 from .primitives import (
     _details,
@@ -27,15 +28,7 @@ from .primitives import (
     format_shell_command,
 )
 from .readiness import project_readiness_fields
-from .style import (
-    format_project_header,
-    style_bold,
-    style_dim,
-    style_lines,
-    style_padded_state,
-    style_state,
-    style_warning,
-)
+from .style import style_bold, style_dim, style_lines, style_padded_state, style_state, style_warning
 
 _STATUS_FINDING_SAMPLE_LIMIT = 16
 _STATUS_WARNING_LIMIT = 16

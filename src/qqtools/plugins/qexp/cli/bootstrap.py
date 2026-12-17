@@ -25,8 +25,9 @@ from ..commands import context as context_commands
 from ..layout import load_root_config, project_id, validate_root_contract
 from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no, read_prompt
+from .output.components import format_path_prompt_block
 from .output.primitives import is_ascii_mode
-from .output.style import format_path_prompt_block, should_use_color, style_bold
+from .output.style import should_use_color, style_bold
 
 _PROJECT_MARKER = ".qexp"
 _LEGACY_PROJECT_MARKERS = (".qexp-legacy", ".qexp_v1", ".qqexp", "qexp.db")
