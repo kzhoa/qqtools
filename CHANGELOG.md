@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v1.4.10
+
+- `qexp` (compatibility level L0):
+  - Unify machine GPU resource observation (`runtime/gpu_resources.py`, `runtime/machine_resource_observation.py`) and group worker listing across `machine list`, `queue`, `group`, `ps`, `observer`, `gather`, and scheduling readiness, consistently distinguishing unknown or stale GPU capacity in CLI views.
+- `qqtools.plugins.qgraph` (compatibility level L0):
+  - Rename canonical edge-order terminology and `Topology.with_source(..., input_order=...)` from `"canonical"` to `"csr"` across `qgraph` APIs, docs, and benchmarks.
+
 ## v1.4.9
 
 - `qexp` (compatibility level L0 / L1):
