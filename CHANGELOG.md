@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v1.4.9
+
+- `qexp` (compatibility level L0 / L1):
+  - Unify execution ownership, transactional Attempt supersession (`runtime/attempt_supersession.py`), and shared authority scanning (`runtime/supersession.py`, `runtime/authority_scan.py`), add `qexp cancel --supersede-attempt ATTEMPT_ID` as an explicit L1 operator escape hatch for orphaned `holder_bound` Tasks after machine state loss, align detached-Attempt observation across `wait`, `observer`, `doctor`, `historical_retry`, `offline_records`, and worker removal, and let returning-host natural exits and committed `SIGKILL` decisions release GPUs cleanly.
+  - Unify lock-free machine liveness observation (`runtime/machine_observation.py`), persist L1-safe additive owner provenance (`owner_registration_generation`, `owner_runtime_instance_id`) on claims and Attempts plus best-effort `adopted_from_*` provenance on `registration.json`, and surface read-only ownership/supervision diagnostics (`runtime/ownership_observation.py`) across `ps`, `why`, `show`, `doctor`, `cancel`, and `up --adopt-existing`.
+  - Lock the Core CLI visual language (`cli/output/components.py`), add a Task spinner and visual regression suite, and consolidate `qexp` specifications under `docs/spec/qexp/`.
+- `qqtools.plugins.qgraph` / `qqtools.q3g` / `qqtools.torch.qscatter` (compatibility level L0):
+  - Rename `qqtools.torch.qscatter.softmax` to `scatter_softmax` (retaining `qqtools.softmax` and `qqtools.torch.qscatter.softmax` `FutureWarning` aliases under `QQTOOLS-COMPAT-0040` until `1.6.0`) and `qqtools.plugins.qgraph.softmax` to `segment_softmax`.
+  - Flatten the `qqtools.q3g` lazy facade, add `RowLayout`, `Topology.from_csr`, `Topology.from_coo`, and bare `segment_softmax` / `segment_sum` row ops, and add `docs/guides/qgraph.md`.
+
 ## v1.4.8
 
 - `qexp` (compatibility level L0 / L1; L2 coordinated agent stop for `QQTOOLS-COMPAT-0039`):
