@@ -18,7 +18,7 @@ from .runtime import group_working_set
 from .runtime.dependencies import DependencyObservation, dependency_gate
 from .runtime.group_namespace import GroupNotPublished, iter_published_groups, read_group
 from .runtime.locks import schema_reader_lock, shared
-from .runtime.machine_observation import observe_machine_liveness, read_skew_allowance_seconds
+from .runtime.machine_resource_observation import observe_machine_resources
 from .runtime.observation.api import read_dashboard_summary as read_dashboard_summary
 from .runtime.observation.projection import is_committed, observation_lock_path
 from .runtime.ownership_observation import observe_claim_ownership
@@ -748,33 +748,37 @@ def list_group_machines(cfg: RootConfig, name: str, *, reservation_runtime_root:
     """Return normalized Worker roles, usage, limits, and machine observations."""
     group = read_group(cfg.shared_root, name)
     normalize_group_record(group)
+    now_dt = datetime.now(timezone.utc)
     machines = []
     for machine, worker in sorted(group["group"]["worker_set"].items()):
-        summary_path = shared_paths(cfg.shared_root)["machines"] / machine / "state" / "summary.json"
-        reservations: list[dict[str, Any]] = []
-        agent_state = "unknown"
-        if summary_path.exists():
-            try:
-                summary = read_json(summary_path).get("summary", {})
-                reservations = [item for item in summary.get("machine_reservations", []) if isinstance(item, dict)]
-                agent_state = summary.get("agent_state", "unknown")
-            except (OSError, KeyError, TypeError, ValueError):
-                agent_state = "unknown"
+        obs = observe_machine_resources(cfg, machine, now_utc=now_dt, max_interval_seconds=None)
+        usage: int | None = None
         if machine == cfg.machine_name and reservation_runtime_root is not None:
             try:
-                reservations = list(reservation_snapshot(reservation_runtime_root).reservations)
-                reservations = [
-                    item for item in reservations if item.get("shared_root") in {None, str(cfg.shared_root)}
+                local_res = [
+                    item
+                    for item in reservation_snapshot(reservation_runtime_root).reservations
+                    if item.get("shared_root") in {None, str(cfg.shared_root)}
                 ]
+                usage = sum(len(item.get("gpu_ids", [])) for item in local_res if item.get("group_name") == name)
             except (OSError, KeyError, TypeError, ValueError):
-                pass
-        usage = sum(len(item.get("gpu_ids", [])) for item in reservations if item.get("group_name") == name)
+                usage = None
+        if usage is None and obs.capacity_known and obs.group_gpu_usage_known:
+            usage = obs.group_gpu_usage.get(name, 0)
+
         limit = worker["gpu_limit_gpus"]
         state = worker["state"]
-        if limit is not None and usage > limit:
-            state = "over_limit"
-        elif limit is not None and usage >= limit:
-            state = "full"
+        if limit is not None and usage is not None:
+            if usage > limit:
+                state = "over_limit"
+            elif usage >= limit:
+                state = "full"
+
+        agent_display = (
+            ("registered" if obs.agent_state in {"active", "idle"} else obs.agent_state)
+            if obs.agent_freshness == "fresh"
+            else obs.agent_freshness
+        )
         machines.append(
             {
                 "machine_name": machine,
@@ -782,7 +786,7 @@ def list_group_machines(cfg: RootConfig, name: str, *, reservation_runtime_root:
                 "gpu_usage": usage,
                 "gpu_limit_gpus": limit,
                 "state": state,
-                "agent": "registered" if agent_state in {"active", "idle"} else agent_state,
+                "agent": agent_display,
             }
         )
     return {"group": name, "machines": machines}
@@ -798,35 +802,47 @@ def _machine_view(cfg: RootConfig, machine_path_value: Any) -> dict[str, Any]:
     machine_name = record.get("machine", {}).get("machine_name")
     if not isinstance(machine_name, str):
         return record
-    state_dir = shared_paths(cfg.shared_root)["machines"] / machine_name / "state"
+    machine_dir = shared_paths(cfg.shared_root)["machines"] / machine_name
     state: dict[str, Any] = {}
-    agent_path = state_dir / "agent.json"
-    agent_unavailable = False
-    for name in ("agent", "gpu", "summary"):
-        path = state_dir / f"{name}.json"
-        if not path.exists():
-            continue
+
+    def _capture_reader(
+        _path: Path, key: str, *, max_bytes: int | None = None
+    ) -> tuple[Mapping[str, Any] | None, str | None, str | None]:
+        target = machine_dir / ("registration.json" if key == "registration" else Path("state") / f"{key}.json")
+        if not target.exists():
+            return None, "missing", None
         try:
-            state[name] = read_json(path)
-        except (OSError, KeyError, TypeError, ValueError):
-            if name == "agent":
-                agent_unavailable = True
-    wrapper = state.get("agent")
-    agent = wrapper.get("agent") if isinstance(wrapper, dict) else None
-    agent_err = "missing" if not agent_path.exists() else ("unreadable" if agent_unavailable else None)
-    obs = observe_machine_liveness(
-        cfg,
-        machine_name,
-        now_utc=datetime.now(timezone.utc),
-        skew_allowance=read_skew_allowance_seconds(cfg.shared_root),
-        max_interval_seconds=None,
-        check_machine_name=False,
-        require_active_state=False,
-        require_agent_generation=False,
-        allow_missing_registration=True,
-        agent_override=(agent, agent_err, None),
+            doc = read_json(target)
+        except FileNotFoundError:
+            return None, "missing", None
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            return None, "unreadable", str(exc)
+        if key in {"agent", "gpu", "summary"}:
+            state[key] = doc
+        section = doc.get(key) if isinstance(doc, Mapping) else None
+        return (section, None, None) if isinstance(section, Mapping) else (None, "malformed", None)
+
+    obs = observe_machine_resources(
+        cfg, machine_name, now_utc=datetime.now(timezone.utc), max_interval_seconds=None, reader=_capture_reader
     )
-    state["freshness"] = obs.freshness_status
+    ev = obs.external_vram
+    norm = (
+        {
+            "visible_gpu_count": len(obs.visible_gpu_ids),
+            "unreserved_gpu_count": len(obs.unreserved_gpu_ids),
+            "draining_gpu_ids": list(obs.draining_gpu_ids),
+            "external_vram": ev.to_summary_dict() if ev.policy is not None else None,
+        }
+        if obs.capacity_known
+        else None
+    )
+    state.update(
+        freshness=obs.agent_freshness,
+        resource_freshness=obs.resource_freshness,
+        capacity_known=obs.capacity_known,
+        resource_availability=obs.availability,
+        normalized_resources=norm,
+    )
     record["state"] = state
     return record
 

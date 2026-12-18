@@ -177,6 +177,108 @@ def test_group_machine_usage_includes_unexpired_provisional_reservation(tmp_path
     assert machine["machines"][0]["state"] == "full"
 
 
+def test_list_group_machines_uses_unified_observation_for_remote_freshness_and_capacity(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+
+    from qqtools.plugins.qexp.cli.output.group import _render_group_machines, _validate_group_machines
+    from qqtools.plugins.qexp.machine_state import publish_machine_snapshots
+    from qqtools.plugins.qexp.runtime.paths import shared_paths
+    from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    create_group(cfg, "exp")
+    for w in ("g2", "g3", "g4", "g5"):
+        change_worker(cfg, "exp", w, "add", role="primary", gpu_limit_gpus=1, has_gpu_limit=True)
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    stale_iso = (now - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+    def _pub(
+        machine: str,
+        *,
+        visible: list[int],
+        reserved: list[int],
+        res_summaries: list[dict],
+        obs_at: str,
+        policy: dict | None = None,
+    ):
+        m_cfg = init_shared_root(cfg.shared_root, machine, runtime_root=tmp_path / f"rt_{machine}")
+        publish_machine_snapshots(
+            m_cfg,
+            instance_id=f"inst-{machine}",
+            pid=1001,
+            agent_mode="daemon",
+            observed_state="active",
+            active_attempt_ids=[],
+            visible_gpu_ids=visible,
+            reserved_gpu_ids=reserved,
+            reservation_summaries=res_summaries,
+            heartbeat_interval_seconds=10.0,
+            started_at=stale_iso,
+            idle_since_at=None,
+            observed_at=obs_at,
+            gpu_policy=policy
+            or {"visible_status": "available", "discovery_status": "available", "draining_gpu_ids": []},
+        )
+
+    res_g2 = [{"reservation_id": "r2", "task_id": "t2", "group_name": "exp", "gpu_ids": [0], "state": "active"}]
+    res_g3 = [{"reservation_id": "r3", "task_id": "t3", "group_name": "exp", "gpu_ids": [0, 1], "state": "active"}]
+    res_g4 = [{"reservation_id": "r4", "task_id": "t4", "group_name": "exp", "gpu_ids": [0], "state": "active"}]
+
+    # g2: fresh healthy remote machine at limit (1/1) -> gpu_usage=1, state='full', agent='registered'
+    _pub("g2", visible=[0, 1], reserved=[0], res_summaries=res_g2, obs_at=now_iso)
+    # g3: stale remote machine with old 2-GPU summary -> MUST NOT report over_limit or 'registered'
+    _pub("g3", visible=[0, 1], reserved=[0, 1], res_summaries=res_g3, obs_at=stale_iso)
+    # g4: fresh machine with mismatched summary.json while GPU 0 reserved -> gpu_usage=None, state='active'
+    _pub("g4", visible=[0, 1], reserved=[0], res_summaries=res_g4, obs_at=now_iso)
+    g4_sum_path = shared_paths(cfg.shared_root)["machines"] / "g4" / "state" / "summary.json"
+    g4_sum = read_json(g4_sum_path)
+    g4_sum["summary"]["occupancy_signature"] = "0" * 64
+    atomic_replace(g4_sum_path, g4_sum)
+    # g5: fresh heartbeat with unknown capacity (visible_status='pending') -> gpu_usage=None, state='active'
+    _pub(
+        "g5",
+        visible=[],
+        reserved=[],
+        res_summaries=[],
+        obs_at=now_iso,
+        policy={"visible_status": "pending", "discovery_status": "available", "draining_gpu_ids": []},
+    )
+
+    payload = list_group_machines(cfg, "exp", reservation_runtime_root=cfg.runtime_root)
+    _validate_group_machines(payload)
+    by_m = {m["machine_name"]: m for m in payload["machines"]}
+
+    # Local g1 override still returns 0 even with missing snapshots.
+    assert by_m["g1"]["gpu_usage"] == 0
+    assert by_m["g1"]["agent"] == "missing"
+
+    # g2 fresh healthy -> full
+    assert by_m["g2"]["gpu_usage"] == 1
+    assert by_m["g2"]["state"] == "full"
+    assert by_m["g2"]["agent"] == "registered"
+
+    # g3 stale -> unknown usage, stays 'active', agent='stale'
+    assert by_m["g3"]["gpu_usage"] is None
+    assert by_m["g3"]["state"] == "active"
+    assert by_m["g3"]["agent"] == "stale"
+
+    # g4 mismatched summary -> unknown usage, stays 'active', agent='registered'
+    assert by_m["g4"]["gpu_usage"] is None
+    assert by_m["g4"]["state"] == "active"
+    assert by_m["g4"]["agent"] == "registered"
+
+    # g5 fresh pending capacity -> unknown usage, stays 'active', agent='registered'
+    assert by_m["g5"]["gpu_usage"] is None
+    assert by_m["g5"]["state"] == "active"
+    assert by_m["g5"]["agent"] == "registered"
+
+    rendered = _render_group_machines(payload, {"color": False})
+    assert "—" in rendered
+    assert "None" not in rendered
+
+
 @pytest.mark.parametrize("damage", [None, "locator", "symlink", "fifo"])
 def test_group_retry_uses_complete_coverage_or_falls_back_without_duplicate_selection(tmp_path, monkeypatch, damage):
     from qqtools.plugins.qexp.runtime.group_discovery.coverage import GroupCoverage

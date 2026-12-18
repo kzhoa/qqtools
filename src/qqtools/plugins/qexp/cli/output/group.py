@@ -284,7 +284,7 @@ def _render_group_machines(result: Mapping[str, Any], presentation: Mapping[str,
             (
                 item.get("machine_name"),
                 item.get("scheduling_role"),
-                item.get("gpu_usage"),
+                item.get("gpu_usage") if item.get("gpu_usage") is not None else "—",
                 item.get("gpu_limit_gpus") if item.get("gpu_limit_gpus") is not None else "unlimited",
                 item.get("state"),
                 item.get("agent"),

@@ -142,6 +142,14 @@ def _candidate_meta_label(cand: Mapping[str, Any], *, sep: str, include_placemen
     return sep.join(parts)
 
 
+def _machine_capacity_known(machine: Mapping[str, Any]) -> bool:
+    return (
+        machine.get("freshness") == "fresh"
+        and machine.get("resource_freshness") == "fresh"
+        and machine.get("capacity_known", True) is not False
+    )
+
+
 def _can_use_approach_a(
     payload: Mapping[str, Any],
     *,
@@ -172,7 +180,7 @@ def _can_use_approach_a(
         reference_sig: list[tuple[str, str, str, bool]] | None = None
         for name in eligible:
             m = machine_map[name]
-            if m.get("freshness") != "fresh" or m.get("resource_freshness") != "fresh":
+            if not _machine_capacity_known(m):
                 return False
             if m.get("gather") is not None:
                 return False
@@ -312,10 +320,11 @@ def _render_slot_bar(
     color: bool,
     highlight_ids: frozenset[str],
     resource_freshness: str = "fresh",
+    capacity_known: bool = True,
 ) -> str:
     """Render physical GPU slots into a horizontal bar preserving non-contiguous order."""
     if not slots:
-        if resource_freshness != "fresh":
+        if resource_freshness != "fresh" or not capacity_known:
             inner_w = max(2, cell_width - 2)
             return style_dim(f"[{_center_cells('?', inner_w)}]", color=color)
         return style_dim("[ no GPUs ]", color=color)
@@ -436,12 +445,13 @@ def _render_gather_lines(
         return []
     req = int(gather.get("requested_gpus") or 0)
     usable = int(gather.get("usable_unreserved_gpus") or 0)
+    usable_text = "capacity unresolved" if gather.get("state") == "unresolved" else f"{usable} usable"
     g_group = gather.get("group_name")
     if group_filter is not None and g_group != group_filter:
         grp_label = _sanitize(g_group, empty="other group")
-        line = f"Gathering (this Project{sep}group {grp_label}){sep}needs {req} GPUs{sep}{usable} usable"
+        line = f"Gathering (this Project{sep}group {grp_label}){sep}needs {req} GPUs{sep}{usable_text}"
     else:
-        line = f"Gathering (this Project){sep}needs {req} GPUs{sep}{usable} usable"
+        line = f"Gathering (this Project){sep}needs {req} GPUs{sep}{usable_text}"
     out = [f"{indent}{style_warning(line, color=color)}"]
     if gather.get("has_other_project_reservations"):
         note = "Other Projects' primary work may still use unreserved capacity."
@@ -476,6 +486,8 @@ def _reserved_ratio_text(machine: Mapping[str, Any]) -> str:
     if machine.get("resource_freshness") != "fresh":
         res_state = _sanitize(machine.get("resource_freshness"), empty="unknown")
         return f"gpu {res_state}"
+    if machine.get("capacity_known", True) is False:
+        return "gpu capacity unknown"
     vis = set(machine.get("visible_gpu_ids") or ())
     res = set(machine.get("reserved_gpu_ids") or ())
     draining = len(machine.get("draining_gpu_ids") or ())
@@ -574,32 +586,35 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
     queued_n = int(summary.get("queued_tasks") or 0)
     age_text = _max_age_text(machines)
     partial_tag = " [partial]" if completeness == "partial" else ""
+    all_capacity_unknown = bool(machines) and not any(_machine_capacity_known(m) for m in machines)
+    gpu_hdr_long = "GPUs unknown" if all_capacity_unknown else f"{res_g}/{vis_g} GPUs reserved"
+    gpu_hdr_short = "GPUs unknown" if all_capacity_unknown else f"{res_g}/{vis_g} GPUs"
 
     if width >= 100:
         left_hdr = (
             f"{style_bold('QUEUE', color=color)}    "
             f"{m_count} machine{'s' if m_count != 1 else ''}{sep}"
-            f"{res_g}/{vis_g} GPUs reserved{sep}{queued_n} queued{partial_tag}"
+            f"{gpu_hdr_long}{sep}{queued_n} queued{partial_tag}"
         )
         right_hdr = style_dim(age_text, color=color) if age_text else ""
         gap = max(
             2,
             width
             - _cell_width(
-                f"QUEUE    {m_count} machine{'s' if m_count != 1 else ''}{sep}{res_g}/{vis_g} GPUs reserved{sep}{queued_n} queued{partial_tag}"
+                f"QUEUE    {m_count} machine{'s' if m_count != 1 else ''}{sep}{gpu_hdr_long}{sep}{queued_n} queued{partial_tag}"
             )
             - _cell_width(age_text),
         )
         lines.append(f"{left_hdr}{' ' * gap}{right_hdr}".rstrip())
     elif width >= 70:
-        left_plain = f"Queue{sep}{res_g}/{vis_g} GPUs reserved{sep}{queued_n} queued{partial_tag}"
+        left_plain = f"Queue{sep}{gpu_hdr_long}{sep}{queued_n} queued{partial_tag}"
         short_age = age_text.removeprefix("observed ")
         gap = max(2, width - _cell_width(left_plain) - _cell_width(short_age))
         lines.append(
             f"{style_bold('Queue', color=color)}{left_plain[5:]}{' ' * gap}{style_dim(short_age, color=color)}".rstrip()
         )
     else:
-        lines.append(f"{style_bold('Queue', color=color)}{sep}{res_g}/{vis_g} GPUs{sep}{queued_n} queued{partial_tag}")
+        lines.append(f"{style_bold('Queue', color=color)}{sep}{gpu_hdr_short}{sep}{queued_n} queued{partial_tag}")
 
     if not machines:
         lines.append("")
@@ -646,6 +661,7 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
             m_name = _sanitize(machine.get("machine_name"), empty="?")
             slots = machine.get("gpu_slots") or ()
             res_freshness = str(machine.get("resource_freshness") or "fresh")
+            cap_known = machine.get("capacity_known", True) is not False
             gpu_waiting = [
                 c
                 for c in machine.get("waiting_candidates") or ()
@@ -668,12 +684,13 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                     color=color,
                     highlight_ids=highlight_ids,
                     resource_freshness=res_freshness,
+                    capacity_known=cap_known,
                 )
                 bar_pad_w = max(1, max_gpus) * slot_w
                 actual_bar_w = (
                     max(1, len(slots)) * slot_w
                     if slots
-                    else (slot_w if res_freshness != "fresh" else _cell_width("[ no GPUs ]"))
+                    else (slot_w if (res_freshness != "fresh" or not cap_known) else _cell_width("[ no GPUs ]"))
                 )
                 bar_pad = " " * max(0, bar_pad_w - actual_bar_w)
                 prefix = _pad_cells(m_name, name_col)
@@ -711,6 +728,7 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                     color=color,
                     highlight_ids=highlight_ids,
                     resource_freshness=res_freshness,
+                    capacity_known=cap_known,
                 )
                 ratio = _reserved_ratio_text(machine)
                 prefix = _pad_cells(m_name, name_col)
@@ -758,6 +776,7 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                 color=color,
                 highlight_ids=highlight_ids,
                 resource_freshness=str(machine.get("resource_freshness") or "fresh"),
+                capacity_known=machine.get("capacity_known", True) is not False,
             )
             ratio = _reserved_ratio_text(machine)
             prefix = _pad_cells(m_name, max(4, name_col - 1))
@@ -807,6 +826,7 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
                 color=color,
                 highlight_ids=highlight_ids,
                 resource_freshness=str(machine.get("resource_freshness") or "fresh"),
+                capacity_known=machine.get("capacity_known", True) is not False,
             )
             ratio = _reserved_ratio_text(machine)
             lines.append(f"{style_bold(m_name, color=color)}  {bar}  {style_dim(ratio, color=color)}")

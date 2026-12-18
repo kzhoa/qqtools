@@ -10,12 +10,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, ContextManager, Iterable, Mapping
 
-from .agent.external_vram import snapshot_external_vram_summary, summarize_external_vram_evidence
 from .agent.project_io.protocol import copy_json_data
 from .config_types import RootConfig
 from .layout import machine_state_path
 from .runtime import store
 from .runtime.gather import GATHER_WRITER_CAPABILITY
+from .runtime.gpu_resources import (
+    evaluate_gpu_capacity_known,
+    snapshot_external_vram_summary,
+    summarize_external_vram_evidence,
+)
 from .runtime.locks import exclusive
 from .runtime.paths import local_paths
 from .runtime.project_format import RANKED_QUEUE_CAPABILITY
@@ -165,15 +169,7 @@ def _structural_gpu_visibility(
     reserved: list[int],
     policy: Mapping[str, Any],
 ) -> dict[str, Any]:
-    visible_status = policy.get("visible_status")
-    discovery_status = policy.get("discovery_status")
-    if "visible_status" in policy:
-        capacity_known = visible_status in {"available", "empty"} and discovery_status not in {
-            "invalid",
-            "unavailable",
-        }
-    else:
-        capacity_known = discovery_status not in {"invalid", "unavailable"}
+    capacity_known, _ = evaluate_gpu_capacity_known(policy)
 
     raw_draining = policy.get("draining_gpu_ids")
     if isinstance(raw_draining, list) and all(type(gid) is int and gid >= 0 for gid in raw_draining):

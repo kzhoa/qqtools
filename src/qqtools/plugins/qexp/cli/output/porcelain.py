@@ -626,13 +626,22 @@ def _render_project_summary(
         busy = item.get("busy_gpu_ids") or ()
         pol = item.get("policy")
         thr = item.get("threshold_mib")
-        if not busy and pol == "prefer-clean":
+        telemetry_unavailable = (
+            not bool(item["telemetry_available"])
+            if "telemetry_available" in item
+            else item.get("status") not in {None, "available"}
+        )
+        if not busy and not telemetry_unavailable and pol == "prefer-clean":
             continue
         gpus_map = item.get("gpus") if isinstance(item.get("gpus"), Mapping) else {}
         readings = ", ".join(
             f"GPU {gid}: {(gpus_map.get(str(gid)) or {}).get('external_vram_mib')} MiB" for gid in busy
         )
-        detail = readings if readings else "clean"
+        detail = (
+            "unavailable"
+            if telemetry_unavailable
+            else (readings if readings else ("ignored" if pol == "ignore" else "clean"))
+        )
         remote_ext_lines.append(
             f"  {_sanitize(m_name)}: {detail} (policy {pol or 'prefer-clean'}, threshold {thr} MiB)"
         )

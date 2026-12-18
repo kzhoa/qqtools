@@ -19,7 +19,9 @@ from .gather import (
     validate_gather_target_capability,
     write_gather_slot,
 )
+from .gpu_resources import evaluate_policy_gpu_capacity
 from .locks import gather_slot_lock, schema_writer_lock, sorted_group_task_locks, task_writer_lock
+from .machine_observation import read_snapshot_section
 from .mutation_cleanup import clear_after_attempt
 from .mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
 from .mutation_coordinator import (
@@ -796,47 +798,16 @@ def _read_machine_gather_capacity(
     machine_name: str,
 ) -> tuple[int, int]:
     """Return ``(c_structural, c_ext)`` from validated machine agent/gpu snapshots."""
-    machine_dir = shared_paths(canonical_root)["machines"] / machine_name
-    agent_doc = read_json(machine_dir / "state" / "agent.json")
+    state_dir = shared_paths(canonical_root)["machines"] / machine_name / "state"
+    agent_doc = read_json(state_dir / "agent.json")
     agent = agent_doc.get("agent") if isinstance(agent_doc, dict) else None
     if not isinstance(agent, dict):
         raise ValueError(f"Invalid agent snapshot for {machine_name!r}.")
 
-    gpu_section: dict[str, Any] = {}
-    gpu_path = machine_dir / "state" / "gpu.json"
-    if gpu_path.exists():
-        try:
-            gpu_doc = read_json(gpu_path)
-            if isinstance(gpu_doc, dict) and isinstance(gpu_doc.get("gpu"), dict):
-                gpu_section = gpu_doc["gpu"]
-        except (OSError, ValueError, TypeError):
-            gpu_section = {}
-
-    raw_policy = agent.get("gpu_policy")
-    if not isinstance(raw_policy, dict) or not raw_policy:
-        raw_policy = gpu_section.get("gpu_policy") if isinstance(gpu_section.get("gpu_policy"), dict) else gpu_section
-
-    visible_raw = None
-    if isinstance(raw_policy, dict) and raw_policy.get("visible_gpu_ids") is not None:
-        visible_raw = raw_policy.get("visible_gpu_ids")
-    elif agent.get("visible_gpu_ids") is not None:
-        visible_raw = agent.get("visible_gpu_ids")
-    elif gpu_section.get("visible_gpu_ids") is not None:
-        visible_raw = gpu_section.get("visible_gpu_ids")
-
-    draining_raw = (raw_policy.get("draining_gpu_ids") if isinstance(raw_policy, dict) else None) or ()
-    visible_set = {int(g) for g in (visible_raw or ()) if type(g) is int and g >= 0}
-    draining_set = {int(g) for g in draining_raw if type(g) is int and g >= 0}
-    c_structural = len(visible_set - draining_set)
-
-    ext = (raw_policy.get("external_vram") if isinstance(raw_policy, dict) else None) or agent.get("external_vram")
-    busy_set: set[int] = set()
-    if isinstance(ext, dict) and ext.get("policy") == "skip-busy" and ext.get("status") in {"available", "fresh"}:
-        raw_busy = ext.get("blocked_gpu_ids")
-        if raw_busy is None:
-            raw_busy = ext.get("busy_gpu_ids")
-        busy_set = {int(g) for g in (raw_busy or ()) if type(g) is int and g >= 0}
-    c_ext = len(visible_set - draining_set - busy_set)
+    gpu_section, _, _ = read_snapshot_section(state_dir / "gpu.json", "gpu")
+    ok, c_structural, c_ext, reason = evaluate_policy_gpu_capacity(agent_section=agent, gpu_section=gpu_section)
+    if not ok or c_structural is None or c_ext is None:
+        raise ValueError(f"Invalid GPU capacity for {machine_name!r}: {reason}")
     return c_structural, c_ext
 
 

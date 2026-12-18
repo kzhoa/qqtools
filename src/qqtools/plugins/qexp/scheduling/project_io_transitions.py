@@ -40,10 +40,12 @@ from ..runtime.dependencies import dependency_gate
 from ..runtime.durable_ownership import OwnershipTransitionConflict, transition_attempt_ownership
 from ..runtime.gather import GatherSlotRecord, read_gather_slot
 from ..runtime.gather_policy import evaluate_gather_competitor_admission, evaluate_gather_policy
+from ..runtime.gpu_resources import evaluate_strict_gpu_summary_snapshot
 from ..runtime.group_cancellation import has_active_cancellation
 from ..runtime.group_discovery.changes import record_task_change
 from ..runtime.group_namespace import read_group
 from ..runtime.lease import clock_capability, load_lease_policy, persist_clock_observation
+from ..runtime.machine_observation import read_snapshot_section
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import attempt_path, shared_paths, task_path
 from ..runtime.queue_contracts import MachineView
@@ -78,25 +80,6 @@ def _load_task_authority(cfg: RootConfig, task_id: str) -> tuple[TaskRecord | No
         return None, False
 
 
-def _parse_fresh_utc(value: object, *, now: datetime) -> bool:
-    if not isinstance(value, str) or not value:
-        return False
-    try:
-        parsed = parse_utc(value)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        return False
-    age = (now - parsed.astimezone(timezone.utc)).total_seconds()
-    return -_GATHER_SNAPSHOT_FUTURE_SKEW_SECONDS <= age <= _GATHER_SNAPSHOT_MAX_AGE_SECONDS
-
-
-def _valid_gpu_id_list(value: object) -> tuple[int, ...] | None:
-    if not isinstance(value, list) or any(type(gid) is not int or gid < 0 for gid in value):
-        return None
-    return tuple(sorted(set(value)))
-
-
 def _build_claim_gather_machine_view(
     cfg: RootConfig,
     *,
@@ -106,126 +89,51 @@ def _build_claim_gather_machine_view(
     offer: Mapping[str, Any],
     now: datetime,
 ) -> tuple[MachineView, int]:
-    """Build a conservative MachineView from shared ``gpu.json`` and ``summary.json`` snapshots."""
+    """Strict claim-barrier MachineView adapter over shared ``gpu.json`` and ``summary.json``."""
     state_dir = shared_paths(cfg.shared_root)["machines"] / cfg.machine_name / "state"
-    unresolved = MachineView(
-        machine_name=cfg.machine_name,
-        is_stale=True,
-        capacity_known=False,
-        group_usage_known=False,
+    gpu_sec, summary_sec = (read_snapshot_section(state_dir / f"{k}.json", k)[0] for k in ("gpu", "summary"))
+    snap = evaluate_strict_gpu_summary_snapshot(
+        gpu_sec,
+        summary_sec,
+        now_dt=now,
+        max_age_seconds=_GATHER_SNAPSHOT_MAX_AGE_SECONDS,
+        skew_allowance=_GATHER_SNAPSHOT_FUTURE_SKEW_SECONDS,
     )
-    try:
-        gpu_doc = read_json(state_dir / "gpu.json")
-        summary_doc = read_json(state_dir / "summary.json")
-    except (FileNotFoundError, OSError, ValueError, TypeError):
-        return unresolved, 0
-
-    if not isinstance(gpu_doc, Mapping) or not isinstance(gpu_doc.get("gpu"), Mapping):
-        return unresolved, 0
-    if not isinstance(summary_doc, Mapping) or not isinstance(summary_doc.get("summary"), Mapping):
-        return unresolved, 0
-
-    gpu_sec = gpu_doc["gpu"]
-    summary_sec = summary_doc["summary"]
-    if not _parse_fresh_utc(gpu_sec.get("observed_at"), now=now) or not _parse_fresh_utc(
-        summary_sec.get("observed_at"), now=now
-    ):
-        return unresolved, 0
-
-    gpu_sig = gpu_sec.get("occupancy_signature")
-    sum_sig = summary_sec.get("occupancy_signature")
-    if isinstance(gpu_sig, str) and isinstance(sum_sig, str) and gpu_sig != sum_sig:
-        return unresolved, 0
-
-    if gpu_sec.get("capacity_known") is False:
-        return unresolved, 0
-
-    gpu_policy = gpu_sec.get("gpu_policy")
-    if isinstance(gpu_policy, Mapping):
-        visible_status = gpu_policy.get("visible_status")
-        if visible_status is not None and visible_status not in {"available", "empty"}:
-            return unresolved, 0
-        discovery_status = gpu_policy.get("discovery_status")
-        if discovery_status in {"invalid", "unavailable"}:
-            return unresolved, 0
-
-    raw_visible = gpu_sec.get("visible_gpus")
-    if raw_visible is None:
-        raw_visible = gpu_sec.get("visible_gpu_ids")
-    if raw_visible is None and isinstance(gpu_policy, Mapping):
-        raw_visible = gpu_policy.get("visible_gpu_ids")
-    visible_gpus = _valid_gpu_id_list(raw_visible)
-    if visible_gpus is None:
-        return unresolved, 0
-
-    raw_draining = gpu_sec.get("draining_gpus")
-    if raw_draining is None:
-        raw_draining = gpu_sec.get("draining_gpu_ids")
-    if raw_draining is None and isinstance(gpu_policy, Mapping):
-        raw_draining = gpu_policy.get("draining_gpu_ids")
-    draining_gpus = _valid_gpu_id_list([] if raw_draining is None else raw_draining)
-    if draining_gpus is None:
-        return unresolved, 0
-
-    raw_reserved = gpu_sec.get("reserved_gpu_ids")
-    reserved_gpus = _valid_gpu_id_list([] if raw_reserved is None else raw_reserved)
-    if reserved_gpus is None:
-        return unresolved, 0
-
-    raw_busy = gpu_sec.get("external_busy_gpus")
-    external_busy_gpus = _valid_gpu_id_list([] if raw_busy is None else raw_busy)
-    if external_busy_gpus is None:
-        return unresolved, 0
-
-    raw_ext_policy = gpu_sec.get("external_vram_policy")
-    external_vram_policy = raw_ext_policy if isinstance(raw_ext_policy, str) else None
-
-    reservations = summary_sec.get("machine_reservations")
-    if not isinstance(reservations, list):
-        return unresolved, 0
-
-    offer_res_id = offer.get("reservation_id")
-    offer_gpus = len(offer.get("gpu_ids") or ())
-    offer_deducted = any(
-        isinstance(item, Mapping)
-        and item.get("reservation_id") == offer_res_id
-        and item.get("state") in {"provisional", "active"}
-        for item in reservations
+    if snap is None:
+        return MachineView(
+            machine_name=cfg.machine_name, is_stale=True, capacity_known=False, group_usage_known=False
+        ), 0
+    offer_id = offer.get("reservation_id")
+    deducted = any(r.reservation_id == offer_id and r.state in {"provisional", "active"} for r in snap.reservations)
+    group_usage = sum(
+        len(r.gpu_ids)
+        for r in snap.reservations
+        if gather_group_name is not None
+        and r.project_id == project_id
+        and r.group_name == gather_group_name
+        and r.state in {"provisional", "active"}
+        and not (deducted and r.reservation_id == offer_id)
     )
-
-    group_gpu_usage = 0
-    if gather_group_name is not None:
-        for item in reservations:
-            if (
-                isinstance(item, Mapping)
-                and item.get("project_id") == project_id
-                and item.get("group_name") == gather_group_name
-                and item.get("state") in {"provisional", "active"}
-                and not (offer_deducted and item.get("reservation_id") == offer_res_id)
-            ):
-                res_gpus = item.get("gpu_ids")
-                if isinstance(res_gpus, list):
-                    group_gpu_usage += len(res_gpus)
-
-    effective_busy = set(external_busy_gpus) if external_vram_policy in (None, "skip-busy") else set()
-    unreserved_gpu_capacity = len(set(visible_gpus) - set(draining_gpus) - set(reserved_gpus) - effective_busy)
-
+    group_usage_known = all(r.project_id is not None for r in snap.reservations)
+    eff_busy = set(snap.external_busy_gpus) if snap.external_vram_policy in (None, "skip-busy") else set()
     return (
         MachineView(
             machine_name=cfg.machine_name,
-            visible_gpus=visible_gpus,
-            draining_gpus=draining_gpus,
-            external_busy_gpus=external_busy_gpus,
-            reserved_gpus=reserved_gpus,
-            unreserved_gpu_capacity=unreserved_gpu_capacity,
-            provisional_offer_deducted=offer_deducted,
-            external_vram_policy=external_vram_policy,
+            visible_gpus=snap.visible_gpus,
+            draining_gpus=snap.draining_gpus,
+            external_busy_gpus=snap.external_busy_gpus,
+            reserved_gpus=snap.reserved_gpus,
+            unreserved_gpu_capacity=len(
+                set(snap.visible_gpus) - set(snap.draining_gpus) - set(snap.reserved_gpus) - eff_busy
+            ),
+            provisional_offer_deducted=deducted,
+            external_vram_policy=snap.external_vram_policy,
             capacity_known=True,
-            group_usage_known=True,
-            provisional_offer_gpus=offer_gpus if offer_deducted else 0,
-            provisional_offer_task_id=competitor_task_id if offer_deducted else None,
+            group_usage_known=group_usage_known,
+            provisional_offer_gpus=len(offer.get("gpu_ids") or ()) if deducted else 0,
+            provisional_offer_task_id=competitor_task_id if deducted else None,
         ),
-        group_gpu_usage,
+        group_usage,
     )
 
 

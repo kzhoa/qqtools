@@ -20,9 +20,11 @@ from .gather import (
     validate_gather_target_capability,
     write_gather_slot,
 )
+from .gpu_resources import evaluate_structural_gpu_capacity_snapshot
 from .group_cancellation import has_active_cancellation
 from .group_namespace import read_group
 from .locks import gather_slot_locks, schema_writer_lock, sorted_group_locks, task_locks
+from .machine_observation import read_snapshot_section
 from .mutation_cleanup import clear_after_attempt
 from .mutation_contracts import TaskTransitionKind
 from .mutation_coordinator import MutationCoordinator, TruthWriteStep
@@ -147,63 +149,14 @@ def _read_fresh_structural_gpu_capacity(
 ) -> int | None:
     """Return ``len(visible - draining)`` iff ``gpu.json`` is valid, fresh, and capacity_known."""
     gpu_path = shared_paths(canonical_root)["machines"] / machine_name / "state" / "gpu.json"
-    try:
-        gpu_doc = read_json(gpu_path)
-    except (FileNotFoundError, OSError, ValueError, TypeError):
-        return None
-    if not isinstance(gpu_doc, Mapping) or not isinstance(gpu_doc.get("gpu"), Mapping):
-        return None
-    gpu_section = gpu_doc["gpu"]
-
-    if expected_registration_generation is not None:
-        gpu_reg_gen = gpu_section.get("registration_generation")
-        if not isinstance(gpu_reg_gen, str) or gpu_reg_gen != expected_registration_generation:
-            return None
-
-    observed_at = gpu_section.get("observed_at")
-    if not isinstance(observed_at, str) or not observed_at:
-        return None
-    try:
-        parsed_observed = parse_utc(observed_at)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if parsed_observed.tzinfo is None or parsed_observed.utcoffset() is None:
-        return None
-    age = (now - parsed_observed.astimezone(timezone.utc)).total_seconds()
-    if age < -_MAX_GPU_SNAPSHOT_FUTURE_SKEW_SECONDS or age > max_age_seconds:
-        return None
-
-    if gpu_section.get("capacity_known") is False:
-        return None
-
-    gpu_policy = gpu_section.get("gpu_policy")
-    if isinstance(gpu_policy, Mapping):
-        visible_status = gpu_policy.get("visible_status")
-        if visible_status is not None and visible_status not in {"available", "empty"}:
-            return None
-        discovery_status = gpu_policy.get("discovery_status")
-        if discovery_status in {"invalid", "unavailable"}:
-            return None
-
-    visible_raw = gpu_section.get("visible_gpus")
-    if visible_raw is None:
-        visible_raw = gpu_section.get("visible_gpu_ids")
-    if visible_raw is None and isinstance(gpu_policy, Mapping):
-        visible_raw = gpu_policy.get("visible_gpu_ids")
-    if not isinstance(visible_raw, list) or any(type(gid) is not int or gid < 0 for gid in visible_raw):
-        return None
-
-    draining_raw = gpu_section.get("draining_gpus")
-    if draining_raw is None:
-        draining_raw = gpu_section.get("draining_gpu_ids")
-    if draining_raw is None and isinstance(gpu_policy, Mapping):
-        draining_raw = gpu_policy.get("draining_gpu_ids")
-    if draining_raw is None:
-        draining_raw = []
-    if not isinstance(draining_raw, list) or any(type(gid) is not int or gid < 0 for gid in draining_raw):
-        return None
-
-    return len(set(visible_raw) - set(draining_raw))
+    gpu_section, _, _ = read_snapshot_section(gpu_path, "gpu")
+    return evaluate_structural_gpu_capacity_snapshot(
+        gpu_section,
+        now_dt=now,
+        max_age_seconds=max_age_seconds,
+        skew_allowance=_MAX_GPU_SNAPSHOT_FUTURE_SKEW_SECONDS,
+        expected_generation=expected_registration_generation,
+    )
 
 
 def _check_task_permanent_infeasibility(

@@ -62,29 +62,56 @@ def _render_machines(result: Any, presentation: Mapping[str, object]) -> str:
         if freshness in {"stale", "stopped"}:
             attention.append((name, state))
         gpus, draining, ext_vram = "—", None, None
-        if freshness == "fresh":
-            gpu_record = observation.get("gpu", {})
-            gpu = gpu_record.get("gpu", gpu_record)
-            free = gpu.get("free_gpu_ids", gpu.get("unreserved"))
-            visible = gpu.get("visible_gpu_ids")
-            draining = gpu.get("gpu_policy", {}).get("draining_gpu_ids")
-            if free is not None:
-                capacity = f"{len(free)}/{len(visible)}" if visible is not None else str(len(free))
-                gpus = f"{capacity} unreserved"
-            ext = gpu.get("external_vram")
-            if not isinstance(ext, Mapping):
-                ext = gpu.get("gpu_policy", {}).get("external_vram")
+        has_normalized_fields = any(
+            k in observation
+            for k in ("resource_freshness", "capacity_known", "resource_availability", "normalized_resources")
+        )
+        resource_known = (
+            freshness == "fresh"
+            and observation.get("resource_freshness", "fresh") == "fresh"
+            and observation.get("capacity_known", True) is True
+        )
+        if resource_known:
+            norm = observation.get("normalized_resources")
+            if isinstance(norm, Mapping):
+                gpus = f"{norm['unreserved_gpu_count']}/{norm['visible_gpu_count']} unreserved"
+                draining = norm.get("draining_gpu_ids")
+                ext = norm.get("external_vram")
+            elif not has_normalized_fields:
+                gpu_record = observation.get("gpu", {})
+                gpu = gpu_record.get("gpu", gpu_record)
+                if gpu.get("visible_status") in {None, "available", "empty"}:
+                    free = gpu.get("free_gpu_ids", gpu.get("unreserved"))
+                    visible = gpu.get("visible_gpu_ids")
+                    draining = gpu.get("gpu_policy", {}).get("draining_gpu_ids")
+                    if free is not None:
+                        capacity = f"{len(free)}/{len(visible)}" if visible is not None else str(len(free))
+                        gpus = f"{capacity} unreserved"
+                    ext = gpu.get("external_vram")
+                    if not isinstance(ext, Mapping):
+                        ext = gpu.get("gpu_policy", {}).get("external_vram")
+                else:
+                    ext = None
+            else:
+                ext = None
             if isinstance(ext, Mapping):
                 policy = ext.get("policy") or "prefer-clean"
                 threshold = ext.get("threshold_mib")
                 busy = ext.get("busy_gpu_ids") or ()
-                if busy:
+                telemetry_ok = (
+                    bool(ext["telemetry_available"])
+                    if "telemetry_available" in ext
+                    else ext.get("status") == "available"
+                )
+                if not telemetry_ok:
+                    ext_vram = f"unavailable · {policy}"
+                elif busy:
                     thr_text = f" (>={threshold} MiB)" if threshold is not None else ""
                     ext_vram = f"{len(busy)} busy{thr_text} · {policy}"
-                elif ext.get("status") == "available":
-                    ext_vram = f"clean · {policy}"
+                elif policy == "ignore":
+                    ext_vram = "ignored"
                 else:
-                    ext_vram = f"unavailable · {policy}"
+                    ext_vram = f"clean · {policy}"
         rows.append((name, state, observed, gpus, draining, ext_vram))
     headers = ("Machine", "State", "Freshness", "GPUs")
     col_limits: tuple[int | None, ...] = (None, None, 35, None)

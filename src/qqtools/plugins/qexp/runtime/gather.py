@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from ..config_types import RootConfig
 from ..infrastructure.clock import parse_utc
+from .gpu_resources import evaluate_gpu_capacity_known, select_gpu_policy_sources
 from .machine_observation import observe_machine_liveness, parse_gpu_id_list, read_snapshot_section
 from .paths import gather_generation_path, gather_slot_path, shared_paths
 from .project_activation import read_project_id
@@ -24,7 +25,6 @@ GATHER_SLOT_SCHEMA_VERSION = 1
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _VALID_SLOT_STATES = frozenset({"arming", "active"})
-_VALID_GPU_VISIBLE_STATUSES = frozenset({"available", "empty"})
 _SLOT_FIELDS = frozenset(
     {
         "schema_version",
@@ -329,80 +329,104 @@ def _validate_gpu_policy_evidence(policy: object, *, require_gpu_policy: bool) -
         if require_gpu_policy:
             return False, "missing gpu_policy evidence"
         return True, None
-    visible_status = policy.get("visible_status")
-    if visible_status not in _VALID_GPU_VISIBLE_STATUSES:
-        return False, f"invalid gpu_policy visible_status={visible_status!r}"
-    discovery_status = policy.get("discovery_status")
-    if discovery_status in {"invalid", "unavailable"}:
-        return False, f"invalid gpu_policy discovery_status={discovery_status!r}"
+    known, reason = evaluate_gpu_capacity_known(policy, require_visible_status=True)
+    if not known:
+        return False, f"invalid gpu_policy {reason}"
     for key in ("visible_gpu_ids", "draining_gpu_ids"):
         if key in policy and policy[key] is not None and parse_gpu_id_list(policy[key]) is None:
             return False, f"invalid gpu_policy {key}"
     return True, None
 
 
-def validate_gather_target_capability(
+def evaluate_gather_target_capability_from_evidence(
     cfg: RootConfig,
     machine_name: str,
+    reg_override: tuple[Mapping[str, Any] | None, str | None, str | None],
+    agent_override: tuple[Mapping[str, Any] | None, str | None, str | None],
     *,
+    project_id: str,
+    gpu_section: Mapping[str, Any] | None = None,
     now_utc: datetime | None = None,
+    skew_allowance: float | None = None,
     require_gpu_policy: bool = True,
 ) -> GatherTargetCapabilityResult:
-    """Pure/read-only predicate checking whether ``machine_name`` can host Gather."""
+    """Pure capability predicate over pre-read registration, agent, and optional gpu sections."""
     try:
         validate_identifier(machine_name, "machine_name")
     except ValueError as exc:
-        return GatherTargetCapabilityResult(eligible=False, reason="invalid_machine_name", detail=str(exc))
-
-    canonical_root = cfg.shared_root.resolve()
-    try:
-        project_id = read_project_id(canonical_root)
-    except (OSError, ValueError, RuntimeError) as exc:
-        return GatherTargetCapabilityResult(
-            eligible=False,
-            reason="invalid_project_identity",
-            detail=str(exc),
-            machine_name=machine_name,
-        )
+        return GatherTargetCapabilityResult(False, "invalid_machine_name", str(exc))
 
     obs = observe_machine_liveness(
         cfg,
         machine_name,
         project_id=project_id,
         now_utc=now_utc,
+        skew_allowance=skew_allowance,
+        reg_override=reg_override,
+        agent_override=agent_override,
     )
     if not obs.fresh or obs.agent is None or obs.registration_generation is None:
         return GatherTargetCapabilityResult(
-            eligible=False,
-            reason=obs.reason or "agent_state_unavailable",
-            detail=obs.detail,
-            project_id=project_id,
-            machine_name=machine_name,
-            registration_generation=obs.registration_generation,
+            False,
+            obs.reason or "agent_state_unavailable",
+            obs.detail,
+            project_id,
+            machine_name,
+            obs.registration_generation,
         )
 
-    reg_gen = obs.registration_generation
-    agent = obs.agent
-    machine_dir = shared_paths(canonical_root)["machines"] / machine_name
-
-    def _fail(reason: str, detail: str | None = None) -> GatherTargetCapabilityResult:
-        return GatherTargetCapabilityResult(False, reason, detail, project_id, machine_name, reg_gen)
-
+    reg_gen, agent = obs.registration_generation, obs.agent
     caps = agent.get("writer_capabilities")
     if not isinstance(caps, list):
-        return _fail("missing_writer_capabilities")
+        return GatherTargetCapabilityResult(
+            False, "missing_writer_capabilities", None, project_id, machine_name, reg_gen
+        )
     if RANKED_QUEUE_CAPABILITY not in caps:
-        return _fail("missing_ranked_capability")
+        return GatherTargetCapabilityResult(False, "missing_ranked_capability", None, project_id, machine_name, reg_gen)
     if GATHER_WRITER_CAPABILITY not in caps:
-        return _fail("missing_gather_capability")
+        return GatherTargetCapabilityResult(False, "missing_gather_capability", None, project_id, machine_name, reg_gen)
 
-    gpu_policy = agent.get("gpu_policy")
-    if (not isinstance(gpu_policy, Mapping) or not gpu_policy) and require_gpu_policy:
-        gpu_section, _, _ = read_snapshot_section(machine_dir / "state" / "gpu.json", "gpu")
-        gpu_policy = (gpu_section.get("gpu_policy") or gpu_section) if gpu_section is not None else None
-
+    policy_sources = select_gpu_policy_sources(agent, gpu_section if require_gpu_policy else None)
+    gpu_policy = next((src for src in policy_sources if src is not agent), None)
     policy_ok, policy_detail = _validate_gpu_policy_evidence(gpu_policy, require_gpu_policy=require_gpu_policy)
     if not policy_ok:
-        return _fail("invalid_gpu_policy", policy_detail)
-
+        return GatherTargetCapabilityResult(
+            False, "invalid_gpu_policy", policy_detail, project_id, machine_name, reg_gen
+        )
     return GatherTargetCapabilityResult(True, None, None, project_id, machine_name, reg_gen)
+
+
+def validate_gather_target_capability(
+    cfg: RootConfig, machine_name: str, *, now_utc: datetime | None = None, require_gpu_policy: bool = True
+) -> GatherTargetCapabilityResult:
+    """Pure/read-only predicate checking whether ``machine_name`` can host Gather."""
+    try:
+        validate_identifier(machine_name, "machine_name")
+    except ValueError as exc:
+        return GatherTargetCapabilityResult(False, "invalid_machine_name", str(exc))
+    canonical_root = cfg.shared_root.resolve()
+    try:
+        project_id = read_project_id(canonical_root)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return GatherTargetCapabilityResult(False, "invalid_project_identity", str(exc), None, machine_name)
+    machine_dir = shared_paths(canonical_root)["machines"] / machine_name
+    reg_ov = read_snapshot_section(machine_dir / "registration.json", "registration")
+    agent_ov = read_snapshot_section(machine_dir / "state" / "agent.json", "agent")
+    agent = agent_ov[0]
+    gpu_sec = (
+        read_snapshot_section(machine_dir / "state" / "gpu.json", "gpu")[0]
+        if require_gpu_policy
+        and isinstance(agent, Mapping)
+        and not any(src is not agent for src in select_gpu_policy_sources(agent))
+        else None
+    )
+    return evaluate_gather_target_capability_from_evidence(
+        cfg,
+        machine_name,
+        reg_ov,
+        agent_ov,
+        project_id=project_id,
+        gpu_section=gpu_sec,
+        now_utc=now_utc,
+        require_gpu_policy=require_gpu_policy,
+    )

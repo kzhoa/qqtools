@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..machine_state import compute_occupancy_signature
+from ..runtime.gpu_resources import evaluate_gpu_capacity_known
 from ..runtime.records import validate_identifier
 from ..runtime.store import atomic_replace
 from .machine_snapshot_publication_health import SNAPSHOT_COVERAGE_FILENAME, SnapshotPublicationHealth
@@ -188,15 +189,7 @@ class SnapshotInputs:
 
     def occupancy_signature_for(self, project_id: str) -> str:
         """Compute the coherent occupancy signature matching published gpu/summary snapshots."""
-        visible_status = self.gpu_policy.get("visible_status")
-        discovery_status = self.gpu_policy.get("discovery_status")
-        if "visible_status" in self.gpu_policy:
-            capacity_known = visible_status in {"available", "empty"} and discovery_status not in {
-                "invalid",
-                "unavailable",
-            }
-        else:
-            capacity_known = discovery_status not in {"invalid", "unavailable"}
+        capacity_known, _ = evaluate_gpu_capacity_known(self.gpu_policy)
         raw_draining = self.gpu_policy.get("draining_gpu_ids")
         draining = raw_draining if isinstance(raw_draining, list) else ()
         raw_ext = self.gpu_policy.get("external_vram")

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models import AGENT_MODE_DAEMON, AGENT_MODE_ON_DEMAND
+from ..runtime.gpu_resources import DEFAULT_EXTERNAL_VRAM_POLICY, EXTERNAL_VRAM_POLICIES
 from ..runtime.store import atomic_replace, read_json
 from .diagnostics import DEFAULT_LOG_MAX_BYTES, format_log_size, parse_log_size
 from .machine_naming import machine_command_prefix
@@ -21,8 +22,6 @@ AGENT_CONFIG_VERSION = 1
 AGENT_MODES = frozenset({AGENT_MODE_DAEMON, AGENT_MODE_ON_DEMAND})
 DEFAULT_AGENT_MODE = AGENT_MODE_DAEMON
 DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB = 1024
-DEFAULT_EXTERNAL_VRAM_POLICY = "prefer-clean"
-EXTERNAL_VRAM_POLICIES = frozenset({"prefer-clean", "skip-busy", "ignore"})
 
 
 def validate_external_vram_threshold_mib(value: Any) -> int:

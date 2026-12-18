@@ -6,13 +6,14 @@ import shlex
 from datetime import datetime, timezone
 from typing import Any
 
-from .agent.machine_snapshot_publication_health import observation_freshness
 from .config_types import RootConfig
 from .domain.policies import group_worker_allows
 from .layout import project_id
 from .runtime.dependencies import DependencyGate, dependency_gate
+from .runtime.gpu_resources import evaluate_heartbeat_certified_gpu_counts
 from .runtime.group_cancellation import has_active_cancellation
 from .runtime.group_namespace import group_visibility, read_group_raw
+from .runtime.machine_observation import read_skew_allowance_seconds
 from .runtime.operation_store import operation_exists
 from .runtime.paths import machine_path
 from .runtime.placement import base_placement, task_machine_matches
@@ -36,36 +37,17 @@ def project_recovery_action(project: str, runtime_root: str, machine_name: str, 
 
 
 def _observe_gpu_counts(cfg: RootConfig, machine: str, generation: str | None) -> tuple[int, int] | None:
-    """Read a fresh, matching heartbeat and GPU snapshot pair."""
+    """Read a heartbeat-certified, generation-matched GPU snapshot pair."""
+    if not generation:
+        return None
     state = machine_path(cfg.shared_root, machine).parent / "state"
     try:
         agent = read_control_record(state / "agent.json", _MAX_RESOURCE_RECORD_BYTES)["agent"]
         gpu = read_control_record(state / "gpu.json", _MAX_RESOURCE_RECORD_BYTES)["gpu"]
-        if agent["machine_name"] != machine or gpu["machine_name"] != machine:
-            return None
-        observed_at = gpu["observed_at"]
-        if (
-            not generation
-            or agent.get("registration_generation") != generation
-            or gpu.get("registration_generation") != generation
-        ):
-            return None
-        if agent["observed_state"] not in {"active", "idle"} or agent["heartbeat_at"] != observed_at:
-            return None
-        if observation_freshness(
-            observed_at, agent["heartbeat_interval_seconds"], now=datetime.now(timezone.utc), intervals=3
-        ) != "fresh" or gpu.get("visible_status") not in {"available", "empty"}:
-            return None
-        visible, free, draining = (
-            gpu["visible_gpu_ids"],
-            gpu["free_gpu_ids"],
-            gpu.get("draining_gpu_ids", []),
+        skew = read_skew_allowance_seconds(cfg.shared_root, max_bytes=_MAX_RESOURCE_RECORD_BYTES)
+        return evaluate_heartbeat_certified_gpu_counts(
+            machine, agent, gpu, generation=generation, now_dt=datetime.now(timezone.utc), skew_allowance=skew
         )
-        for ids in (visible, free, draining):
-            if not isinstance(ids, list) or any(type(gpu_id) is not int or gpu_id < 0 for gpu_id in ids):
-                return None
-        available = set(visible) - set(draining)
-        return len(available), len(available.intersection(free))
     except _READ_ERRORS:
         return None
 
