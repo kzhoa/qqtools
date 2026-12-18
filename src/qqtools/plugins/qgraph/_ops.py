@@ -1518,7 +1518,7 @@ def spmm(weight: Tensor, x: Tensor, topo: Topology) -> Tensor:
     """Fused CSR weighted gather-sum (zero ``[E, M, C]`` materialization).
 
     Computes ``out[i, ..., h, k] = sum_{e: dst(e)=i} weight[e, h] * x[src(e), ..., h, k]``
-    for ``weight`` of shape ``[E, H]`` (in canonical ``topo`` edge order) and
+    for ``weight`` of shape ``[E, H]`` (in ``topo`` CSR row order) and
     ``x`` of shape ``[N_src, *M, H*K]``, returning shape ``[N_dst, *M, H*K]``.
     """
     return _spmm_wrapper(DEFAULT_OPS, weight, x, topo)
@@ -1534,7 +1534,7 @@ def sddmm(
     """Fused CSR sampled dense-dense edge dot product.
 
     Computes ``out[e, h] = sum_{m, k} a[dst(e), m, h, k] * b[src(e), m, h, k]``
-    in canonical ``topo`` edge order:
+    in ``topo`` CSR row order:
 
     - ``a`` has shape ``[N_dst, *M, H*K]`` (destination / query side);
     - ``b`` has shape ``[N_src, *M, H*K]`` (source / key side);
@@ -1560,10 +1560,10 @@ def segment_sum(
     ``dst``, or ``row_ptr``:
 
     - ``topo`` (:class:`Topology` / :class:`RowLayout`): expects ``edge_feat``
-      in canonical row order (call ``topo.reorder_edges`` if built from
+      in CSR row order (call ``topo.reorder_edges`` if built from
       unsorted indices).
     - ``dst`` (1-D ``int32``/``int64`` in ``[0, num_dst)``): accepts
-      ``edge_feat`` in raw edge order. Pass ``num_dst`` explicitly under
+      ``edge_feat`` in raw (caller-supplied) edge order. Pass ``num_dst`` explicitly under
       ``torch.compile`` or when trailing isolated rows exist.
     - ``row_ptr`` (1-D non-decreasing CSR pointers of length ``num_dst + 1``
       with ``row_ptr[0] == 0`` and ``row_ptr[-1] == E``): expects ``edge_feat``
@@ -1588,13 +1588,13 @@ def segment_softmax(
     ``dst``, or ``row_ptr``:
 
     - ``topo`` (:class:`Topology` / :class:`RowLayout`): expects ``logits`` and
-      ``edge_weight`` in canonical row order and returns canonical order.
-    - ``dst`` (1-D ``int32``/``int64`` in ``[0, num_dst)``): accepts raw edge
-      order and restores output to raw edge order. Pass ``num_dst`` explicitly
+      ``edge_weight`` in CSR row order and returns CSR row order.
+    - ``dst`` (1-D ``int32``/``int64`` in ``[0, num_dst)``): accepts raw
+      (caller-supplied) edge order and restores output to raw edge order. Pass ``num_dst`` explicitly
       under ``torch.compile`` or when using per-row ``sink_logit``.
     - ``row_ptr`` (1-D non-decreasing CSR pointers of length ``num_dst + 1``
       with ``row_ptr[0] == 0`` and ``row_ptr[-1] == E``): accepts and returns
-      CSR edge order.
+      CSR row order.
     """
     return _softmax_wrapper(
         DEFAULT_OPS,

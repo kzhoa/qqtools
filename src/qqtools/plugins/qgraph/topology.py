@@ -118,11 +118,13 @@ def _build_source_index(
 class RowLayout:
     """Reusable single-axis CSR row grouping layout for one-sided ops.
 
-    Unlike :class:`qqtools.SoftmaxLayout` (which accepts and returns raw edge
-    order internally), ``RowLayout`` operates in **canonical CSR row order**:
+    Unlike :class:`qqtools.SoftmaxLayout` (which accepts and returns raw
+    caller-supplied edge order internally), ``RowLayout`` operates in
+    **CSR row order** (edges stably grouped by destination row to match
+    ``row_ptr``, preserving parallel edges without sorting within rows):
     after building from an unsorted index, call :meth:`reorder_edges` once on
     edge tensors before passing them to :func:`segment_softmax` or :func:`segment_sum`,
-    and :meth:`restore_edges` only if you need raw order back.
+    and :meth:`restore_edges` only if you need raw edge order back.
     """
 
     edge_dst: Tensor
@@ -157,7 +159,7 @@ class RowLayout:
     ) -> RowLayout:
         """Build a reusable :class:`RowLayout` from 1-D group indices ``index``.
 
-        Edges are stably sorted by ``index`` into canonical CSR order unless
+        Edges are stably sorted by ``index`` into CSR row order unless
         ``assume_sorted=True``. Callers passing an unsorted ``index`` must call
         :meth:`reorder_edges` on edge tensors before invoking :func:`segment_softmax` or
         :func:`segment_sum` with this layout.
@@ -208,7 +210,7 @@ class RowLayout:
             return cls(edge_dst=edge_dst, row_ptr=row_ptr_i64, edge_order=None, inv_order=None)
 
     def reorder_edges(self, edge_attr: Tensor) -> Tensor:
-        """Reorder a raw-order edge tensor ``[E, ...]`` into canonical row order."""
+        """Reorder a raw-order (caller-supplied) edge tensor ``[E, ...]`` into CSR row order."""
         if edge_attr.ndim < 1 or edge_attr.shape[0] != self.edge_dst.shape[0]:
             raise ValueError(
                 f"edge_attr leading dimension must match edge count "
@@ -219,7 +221,7 @@ class RowLayout:
         return edge_attr.index_select(0, self.edge_order)
 
     def restore_edges(self, edge_attr: Tensor) -> Tensor:
-        """Restore a canonical-order edge tensor ``[E, ...]`` back to raw edge order."""
+        """Restore a CSR-row-order edge tensor ``[E, ...]`` back to raw (caller-supplied) edge order."""
         if edge_attr.ndim < 1 or edge_attr.shape[0] != self.edge_dst.shape[0]:
             raise ValueError(
                 f"edge_attr leading dimension must match edge count "
@@ -245,11 +247,13 @@ class _SourceIndex:
 
 @dataclass(frozen=True, eq=False)
 class Topology:
-    """Detached canonical sparse graph topology (ordered COO + forward/transpose CSR).
+    """Detached sparse graph topology (destination-grouped COO + forward/transpose CSR).
 
-    Operates in **canonical CSR row order** (sorted by ``dst``). Use
-    :meth:`reorder_edges` once to align raw COO edge features with the topology
-    and :meth:`restore_edges` if raw edge order is needed on outputs.
+    Operates in **CSR row order** (edges stably sorted by ``dst`` to match
+    ``row_ptr``; source indices within each row are not required to be sorted
+    and parallel edges are preserved). Use :meth:`reorder_edges` once to align
+    raw (caller-supplied) edge features with the topology and
+    :meth:`restore_edges` if raw edge order is needed on outputs.
     """
 
     _rows: RowLayout
@@ -323,7 +327,7 @@ class Topology:
         build_inverse: bool = False,
         validate: bool = True,
     ) -> Topology:
-        """Build a canonical Topology from raw COO edge arrays ``(src, dst)``.
+        """Build a :class:`Topology` from raw (caller-supplied) COO edge arrays ``(src, dst)``.
 
         Args:
             src: 1-D source node indices (``torch.int32`` or ``torch.int64``).
@@ -406,7 +410,7 @@ class Topology:
         build_inverse: bool = False,
         validate: bool = True,
     ) -> Topology:
-        """Build a canonical Topology from COO edge arrays ``(src, dst)``.
+        """Build a :class:`Topology` from COO edge arrays ``(src, dst)``.
 
         Permanent equivalent entry point to :meth:`from_edges`. Note that
         graph-convention ``(src, dst)`` corresponds to sparse matrix
@@ -433,7 +437,7 @@ class Topology:
         build_transpose: bool = True,
         validate: bool = False,
     ) -> Topology:
-        """Build a canonical Topology directly from forward CSR ``(row_ptr, edge_src)``.
+        """Build a :class:`Topology` directly from forward CSR ``(row_ptr, edge_src)``.
 
         Args:
             row_ptr: 1-D non-decreasing CSR row pointer tensor of shape
@@ -484,14 +488,31 @@ class Topology:
         src: Tensor,
         *,
         num_src: int,
-        input_order: Literal["raw", "canonical"],
+        input_order: Literal["raw", "csr"],
         build_transpose: bool = True,
         validate: bool = True,
     ) -> Topology:
-        """Create a new Topology sharing destination row layout with a new source view."""
+        """Create a new Topology sharing destination row layout with a new source view.
+
+        Args:
+            src: 1-D source node indices of length ``num_edges`` (``int32``/``int64``).
+            num_src: Explicit number of source nodes for the new view (must be >= 0).
+            input_order: Edge ordering of ``src``:
+                - ``"raw"``: caller-supplied edge order from before ``Topology``'s
+                  destination-row permutation (reordered internally via ``edge_order``
+                  when present).
+                - ``"csr"``: already aligned with this topology's destination-grouped
+                  CSR ``row_ptr`` order (no reordering; within-row ``src`` need not
+                  be sorted and parallel edges are preserved).
+                When this topology has no permutation (e.g. built via :meth:`from_csr`
+                or with ``assume_sorted_by_dst=True``), ``"raw"`` and ``"csr"`` behave
+                identically.
+            build_transpose: If True, builds transpose CSR for source gradients.
+            validate: If True (default), checks index bounds on ``src``.
+        """
         num_src = _validate_non_negative_int("num_src", num_src)
-        if input_order not in ("raw", "canonical"):
-            raise ValueError(f"input_order must be 'raw' or 'canonical', got {input_order!r}")
+        if input_order not in ("raw", "csr"):
+            raise ValueError(f"input_order must be 'raw' or 'csr', got {input_order!r}")
         if not isinstance(src, Tensor):
             raise TypeError(f"src must be a torch.Tensor, got {type(src).__name__}")
         if src.device != self.device:
@@ -519,11 +540,11 @@ class Topology:
             return Topology(_rows=self._rows, _source=source)
 
     def reorder_edges(self, edge_attr: Tensor) -> Tensor:
-        """Reorder a raw-order edge tensor ``[E, ...]`` into canonical edge order."""
+        """Reorder a raw-order (caller-supplied) edge tensor ``[E, ...]`` into CSR row order."""
         return self._rows.reorder_edges(edge_attr)
 
     def restore_edges(self, edge_attr: Tensor) -> Tensor:
-        """Restore a canonical-order edge tensor ``[E, ...]`` back to raw edge order."""
+        """Restore a CSR-row-order edge tensor ``[E, ...]`` back to raw (caller-supplied) edge order."""
         return self._rows.restore_edges(edge_attr)
 
 

@@ -65,7 +65,7 @@ def run_inductor_compile_qualification() -> None:
     for idx, (n_dst, n_src, n_e) in enumerate(seq):
         g = _make_random_topo(n_src, n_dst, n_e, device="cuda", seed=200 + idx)
         all2real = torch.arange(n_src, device="cuda") % n_dst
-        g_real = g.with_source(all2real[g.edge_src], num_src=n_dst, input_order="canonical")
+        g_real = g.with_source(all2real[g.edge_src], num_src=n_dst, input_order="csr")
         x = torch.randn(n_src, 4, 8, device="cuda", requires_grad=True)
         x_real = torch.randn(n_dst, 4, 8, device="cuda", requires_grad=True)
         w = torch.randn(n_e, 8, device="cuda", requires_grad=True)

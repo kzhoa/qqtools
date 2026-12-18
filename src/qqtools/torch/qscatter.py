@@ -356,7 +356,7 @@ class SoftmaxLayout:
     edge order** of ``index``—any internal grouping permutation is handled and
     inverted automatically inside :meth:`softmax`. By contrast,
     :class:`qqtools.q3g.RowLayout` and :class:`qqtools.q3g.Topology` operate in
-    **canonical CSR row order** and require explicit ``reorder_edges`` /
+    **CSR row order** (destination-grouped) and require explicit ``reorder_edges`` /
     ``restore_edges`` calls so multi-layer pipelines avoid per-layer copies.
 
     Strategy selection

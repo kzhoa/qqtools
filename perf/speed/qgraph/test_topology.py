@@ -38,8 +38,8 @@ def test_topology_multigraph_selfloop_isolated_and_reorder_restore():
 
     # Differentiable reorder/restore round-trip without prebuilt inv_order
     raw_attr = torch.randn(4, 3, dtype=torch.float64, requires_grad=True)
-    can_attr = g.reorder_edges(raw_attr)
-    restored = g.restore_edges(can_attr)
+    csr_attr = g.reorder_edges(raw_attr)
+    restored = g.restore_edges(csr_attr)
     assert torch.equal(restored, raw_attr)
     loss = (restored * torch.arange(1, 13, dtype=torch.float64).view(4, 3)).sum()
     loss.backward()
@@ -49,6 +49,16 @@ def test_topology_multigraph_selfloop_isolated_and_reorder_restore():
     g_inv = qgraph.Topology.from_edges(src, dst, num_src=4, num_dst=4, build_inverse=True)
     assert g_inv.inv_order is not None
     assert torch.equal(g_inv.restore_edges(g_inv.reorder_edges(raw_attr.detach())), raw_attr.detach())
+
+    # Within-row src indices need not be sorted and duplicate edges are preserved stably
+    src_unsorted_row = torch.tensor([3, 1, 3, 2, 0], dtype=torch.int64)
+    dst_unsorted_row = torch.tensor([1, 0, 1, 0, 1], dtype=torch.int64)
+    g_u = qgraph.Topology.from_coo(src_unsorted_row, dst_unsorted_row, num_src=4, num_dst=2)
+    assert g_u.row_ptr.tolist() == [0, 2, 5]
+    # dst=0 gets [1, 2], dst=1 preserves unsorted [3, 3, 0] in stable input order
+    assert g_u.edge_src.tolist() == [1, 2, 3, 3, 0]
+    g_u_csr = qgraph.Topology.from_csr(g_u.row_ptr, g_u.edge_src, num_src=4, validate=True)
+    assert g_u_csr.edge_src.tolist() == [1, 2, 3, 3, 0]
 
 
 def test_topology_assume_sorted_and_with_source():
@@ -61,19 +71,19 @@ def test_topology_assume_sorted_and_with_source():
     assert g.reorder_edges(attr) is attr
     assert g.restore_edges(attr) is attr
 
-    # Unsorted topology + with_source raw vs canonical sharing _rows
+    # Unsorted topology + with_source raw vs csr sharing _rows
     src_raw = torch.tensor([3, 1, 2, 0], dtype=torch.int64)
     dst_raw = torch.tensor([2, 0, 2, 1], dtype=torch.int64)
     g_all = qgraph.Topology.from_edges(src_raw, dst_raw, num_src=4, num_dst=3)
     all2real = torch.tensor([1, 0, 1, 0], dtype=torch.int64)
-    g_real_can = g_all.with_source(all2real[g_all.edge_src], num_src=2, input_order="canonical")
+    g_real_csr = g_all.with_source(all2real[g_all.edge_src], num_src=2, input_order="csr")
     g_real_raw = g_all.with_source(all2real[src_raw], num_src=2, input_order="raw")
-    assert g_real_can._rows is g_all._rows
+    assert g_real_csr._rows is g_all._rows
     assert g_real_raw._rows is g_all._rows
-    assert torch.equal(g_real_can.edge_src, g_real_raw.edge_src)
-    assert g_real_can.col_ptr is not None and g_real_raw.col_ptr is not None
-    assert torch.equal(g_real_can.col_ptr, g_real_raw.col_ptr)
-    assert torch.equal(g_real_can.col_edge, g_real_raw.col_edge)
+    assert torch.equal(g_real_csr.edge_src, g_real_raw.edge_src)
+    assert g_real_csr.col_ptr is not None and g_real_raw.col_ptr is not None
+    assert torch.equal(g_real_csr.col_ptr, g_real_raw.col_ptr)
+    assert torch.equal(g_real_csr.col_edge, g_real_raw.col_edge)
 
 
 def test_topology_strided_inputs_and_empty_graphs():
@@ -118,8 +128,10 @@ def test_topology_validation_and_dtype_errors():
     g = qgraph.Topology.from_edges(src, dst, num_src=2, num_dst=2)
     with pytest.raises(ValueError, match="input_order"):
         g.with_source(src, num_src=2, input_order="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="input_order"):
+        g.with_source(src, num_src=2, input_order="canonical")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="does not match topology edge count"):
-        g.with_source(src[:1], num_src=2, input_order="canonical")
+        g.with_source(src[:1], num_src=2, input_order="csr")
 
 
 def test_topology_pytree_roundtrip():
@@ -154,7 +166,7 @@ def test_topology_constructed_under_inference_mode_usable_in_training():
         g_real = g.with_source(
             torch.tensor([0, 1, 0, 1], dtype=torch.int64),
             num_src=2,
-            input_order="canonical",
+            input_order="csr",
         )
 
     w = torch.randn(4, 2, requires_grad=True)
@@ -184,7 +196,7 @@ def test_topology_from_coo_from_csr_and_row_layout():
     assert isinstance(g_coo.rows, qgraph.RowLayout)
     assert g_coo.rows is g_coo._rows
 
-    # from_csr matches canonical from_edges with zero reordering
+    # from_csr matches CSR-ordered from_edges with zero reordering
     g_csr = qgraph.Topology.from_csr(g_edges.row_ptr.to(torch.int32), g_edges.edge_src.to(torch.int32), num_src=4)
     assert g_csr.num_src == 4
     assert g_csr.num_dst == 4

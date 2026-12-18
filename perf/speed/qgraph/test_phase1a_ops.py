@@ -565,7 +565,7 @@ def test_gpu_torch_compile_dynamic_whole_topology():
     for idx, (n_dst, n_src, n_e) in enumerate(seq):
         g = _make_random_topo(n_src, n_dst, n_e, device="cuda", seed=200 + idx)
         all2real = torch.arange(n_src, device="cuda") % n_dst
-        g_real = g.with_source(all2real[g.edge_src], num_src=n_dst, input_order="canonical")
+        g_real = g.with_source(all2real[g.edge_src], num_src=n_dst, input_order="csr")
         x = torch.randn(n_src, 4, 8, device="cuda", requires_grad=True)
         x_real = torch.randn(n_dst, 4, 8, device="cuda", requires_grad=True)
         w = torch.randn(n_e, 8, device="cuda", requires_grad=True)
@@ -589,7 +589,7 @@ def test_gpu_torch_compile_dynamic_whole_topology():
         g_real = g.with_source(
             all2real[g.edge_src] if n_e > 0 else torch.empty((0,), dtype=torch.int64, device="cuda"),
             num_src=n_dst,
-            input_order="canonical",
+            input_order="csr",
         )
         x = torch.randn(n_src, 4, 8, device="cuda", requires_grad=True)
         x_real = torch.randn(n_dst, 4, 8, device="cuda", requires_grad=True)

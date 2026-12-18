@@ -159,7 +159,7 @@ def test_cpu_bare_dst_row_ptr_and_row_layout_for_softmax_and_segment_sum():
     sink = torch.randn(3, dtype=torch.float64, requires_grad=True)
     feat = torch.randn(7, 4, dtype=torch.float64, requires_grad=True)
 
-    # Canonical reference via Topology
+    # CSR-row reference via Topology
     ref_sm_std = g.restore_edges(qgraph.segment_softmax(g.reorder_edges(logits), g))
     ref_sm_w = g.restore_edges(
         qgraph.segment_softmax(g.reorder_edges(logits), g, edge_weight=g.reorder_edges(env), sink_logit=sink)
@@ -187,7 +187,7 @@ def test_cpu_bare_dst_row_ptr_and_row_layout_for_softmax_and_segment_sum():
     assert torch.allclose(g.restore_edges(got_sm_csr), ref_sm_w, atol=1e-12, rtol=1e-12)
     assert torch.allclose(got_seg_csr, ref_seg, atol=1e-12, rtol=1e-12)
 
-    # 3. RowLayout (canonical order)
+    # 3. RowLayout (CSR row order)
     got_sm_rows = qgraph.segment_softmax(
         rows.reorder_edges(logits), rows, edge_weight=rows.reorder_edges(env), sink_logit=sink
     )
