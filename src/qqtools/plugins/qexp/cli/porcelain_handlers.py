@@ -9,6 +9,7 @@ import shutil
 import sys
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,7 @@ from ..runtime.task_env import (
     validate_inherit_mode,
 )
 from ..submission_contracts import UNSET, ProjectSelection, SubmissionRequest
+from .activity import ActivityIndicator, activity_enabled, format_bulk_status, format_wait_status
 from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no as _prompt_confirm
 from .interaction import is_interactive_session
@@ -282,14 +284,16 @@ def _watch_queue_loop(
         from ..runtime.project_format import UnsupportedFormatError
 
         try:
-            payload = build_queue_view(
-                cfg,
-                selection_source=selection_source,
-                worker=getattr(args, "worker", None),
-                group=getattr(args, "group", None),
-                local_runtime_root=local_root,
-                explicit_project=explicit_project,
-            )
+            poll_ctx = ActivityIndicator("Scanning queue…", args=args, background=True) if is_first else nullcontext()
+            with poll_ctx:
+                payload = build_queue_view(
+                    cfg,
+                    selection_source=selection_source,
+                    worker=getattr(args, "worker", None),
+                    group=getattr(args, "group", None),
+                    local_runtime_root=local_root,
+                    explicit_project=explicit_project,
+                )
         except QueueFilterError as exc:
             raise CliOperationalError(str(exc), code=exc.code) from exc
         except (CliOperationalError, UnsupportedFormatError):
@@ -725,7 +729,8 @@ def dispatch_porcelain_local(handler: str, args: argparse.Namespace) -> CommandO
         if spec is None:
             if expected_revision is not None:
                 raise CliUsageError("--expected-revision cannot be combined with read-only GPU inspection.")
-            result = show_gpu_policy(runtime)
+            with ActivityIndicator("Checking GPU inventory…", args=args, background=True):
+                result = show_gpu_policy(runtime)
             action = "shown"
         elif spec == "all":
             try:
@@ -786,14 +791,15 @@ def dispatch_porcelain_local(handler: str, args: argparse.Namespace) -> CommandO
             return _watch_ps_loop(args, runtime, None)
         limit = int(getattr(args, "limit", None) or 16)
         try:
-            payload = build_ps_summary(
-                runtime,
-                cfg=None,
-                all_projects=True,
-                limit=limit,
-                cursor=getattr(args, "cursor", None),
-                group=getattr(args, "group", None),
-            )
+            with ActivityIndicator("Loading project summaries…", args=args, background=True):
+                payload = build_ps_summary(
+                    runtime,
+                    cfg=None,
+                    all_projects=True,
+                    limit=limit,
+                    cursor=getattr(args, "cursor", None),
+                    group=getattr(args, "group", None),
+                )
         except ValueError as exc:
             raise CliUsageError(str(exc)) from exc
         continuation_command = _ps_continuation(args, payload.get("next_cursor"))
@@ -886,12 +892,13 @@ def dispatch_porcelain_project(
         if getattr(args, "watch", False):
             return _watch_ps_loop(args, runtime, cfg, project_line, on_project_presented)
         try:
-            payload = build_ps_summary(
-                runtime,
-                cfg=cfg,
-                all_projects=False,
-                group=getattr(args, "group", None),
-            )
+            with ActivityIndicator("Loading project summary…", args=args, background=True):
+                payload = build_ps_summary(
+                    runtime,
+                    cfg=cfg,
+                    all_projects=False,
+                    group=getattr(args, "group", None),
+                )
         except ValueError as exc:
             raise CliUsageError(str(exc)) from exc
         return CommandOutcome(
@@ -910,14 +917,15 @@ def dispatch_porcelain_project(
         explicit_project = str(args.project) if getattr(args, "project", None) is not None else None
         local_root = runtime.root if runtime.root.is_dir() else None
         try:
-            payload = build_queue_view(
-                cfg,
-                selection_source=selection_source,
-                worker=getattr(args, "worker", None),
-                group=getattr(args, "group", None),
-                local_runtime_root=local_root,
-                explicit_project=explicit_project,
-            )
+            with ActivityIndicator("Scanning queue…", args=args, background=True):
+                payload = build_queue_view(
+                    cfg,
+                    selection_source=selection_source,
+                    worker=getattr(args, "worker", None),
+                    group=getattr(args, "group", None),
+                    local_runtime_root=local_root,
+                    explicit_project=explicit_project,
+                )
         except QueueFilterError as exc:
             raise CliOperationalError(str(exc), code=exc.code) from exc
         presentation: dict[str, object] = {
@@ -1016,18 +1024,19 @@ def dispatch_porcelain_project(
         if args.watch:
             interval = _parse_positive_interval(args.interval)
             try:
-                return CommandOutcome(
-                    watch_commands.watch_task(
-                        cfg,
-                        task_id,
-                        interval_seconds=interval,
-                        follow_retries=bool(getattr(args, "follow_retries", False)),
-                        details=args.details,
-                        project_line=project_line,
-                        on_first_frame_rendered=on_project_presented,
-                        stdout=sys.stdout,
+                watch_kwargs: dict[str, Any] = {
+                    "interval_seconds": interval,
+                    "follow_retries": bool(getattr(args, "follow_retries", False)),
+                    "details": args.details,
+                    "project_line": project_line,
+                    "on_first_frame_rendered": on_project_presented,
+                    "stdout": sys.stdout,
+                }
+                if activity_enabled(args=args):
+                    watch_kwargs["on_initial_poll"] = lambda: ActivityIndicator(
+                        "Loading task…", args=args, background=True
                     )
-                )
+                return CommandOutcome(watch_commands.watch_task(cfg, task_id, **watch_kwargs))
             except KeyboardInterrupt:
                 try:
                     sys.stdout.write("\x1b[0m\n")
@@ -1133,7 +1142,22 @@ def dispatch_porcelain_project(
             prompt = f"Cancel {running_count} running and {other_task_count} other tasks? [y/N] "
             if not _prompt_confirm(prompt, default_yes=False):
                 raise CliUsageError("Cancellation aborted by user.")
-        payload, code = execute_guarded_cancel(cfg, execution_context, frozen_targets)
+        if len(frozen_targets) > 1:
+            with ActivityIndicator("Cancelling tasks…", args=args, background=True) as indicator:
+                if indicator.enabled:
+                    payload, code = execute_guarded_cancel(
+                        cfg,
+                        execution_context,
+                        frozen_targets,
+                        on_status=indicator.status_callback(
+                            lambda ev: format_bulk_status("Cancelling tasks", ev),
+                            in_memory_only=True,
+                        ),
+                    )
+                else:
+                    payload, code = execute_guarded_cancel(cfg, execution_context, frozen_targets)
+        else:
+            payload, code = execute_guarded_cancel(cfg, execution_context, frozen_targets)
         return CommandOutcome(code, CliOutput(OutputKind.BATCH_MUTATION, payload))
 
     if handler == "porcelain_retry":
@@ -1212,12 +1236,33 @@ def dispatch_porcelain_project(
             if not _prompt_confirm(f"Retry {len(frozen_targets)} tasks? [Y/n] ", default_yes=True):
                 raise CliUsageError("Retry aborted by user.")
         try:
-            payload, code = execute_guarded_retry(
-                cfg,
-                frozen_targets,
-                is_bulk=is_bulk,
-                raise_single_historical_error=True,
-            )
+            if len(frozen_targets) > 1:
+                with ActivityIndicator("Retrying tasks…", args=args, background=True) as indicator:
+                    if indicator.enabled:
+                        payload, code = execute_guarded_retry(
+                            cfg,
+                            frozen_targets,
+                            is_bulk=is_bulk,
+                            raise_single_historical_error=True,
+                            on_status=indicator.status_callback(
+                                lambda ev: format_bulk_status("Retrying tasks", ev),
+                                in_memory_only=True,
+                            ),
+                        )
+                    else:
+                        payload, code = execute_guarded_retry(
+                            cfg,
+                            frozen_targets,
+                            is_bulk=is_bulk,
+                            raise_single_historical_error=True,
+                        )
+            else:
+                payload, code = execute_guarded_retry(
+                    cfg,
+                    frozen_targets,
+                    is_bulk=is_bulk,
+                    raise_single_historical_error=True,
+                )
         except HistoricalRetryError as exc:
             raise _cancelled_retry_error(args, cfg, exc) from exc
         if payload["accepted"]:
@@ -1249,22 +1294,18 @@ def dispatch_porcelain_project(
                 else _resolve_read_target(cfg, runtime, targets[0], allow_interactive=allow_interactive)
             )
             args._resolved_wait_task_id = task_id
-            wait_spinner = StatusSpinner(
-                f"Waiting for {_sanitize(task_id)}...",
-                stream=sys.stderr,
-                color=(not is_json and should_use_color(stream=sys.stderr)),
-                ascii_mode=is_ascii_mode({}, stream=sys.stderr),
-            )
-            wait_kwargs: dict[str, Any] = {
-                "timeout_seconds": timeout_seconds,
-                "poll_interval_seconds": poll_interval,
-            }
-            if wait_spinner.enabled:
-                wait_kwargs["sleep"] = wait_spinner.sleep
-            try:
+            task_label = _sanitize(task_id)
+            with ActivityIndicator(f"Waiting for {task_label}…", args=args) as indicator:
+                wait_kwargs: dict[str, Any] = {
+                    "timeout_seconds": timeout_seconds,
+                    "poll_interval_seconds": poll_interval,
+                }
+                if indicator.enabled:
+                    wait_kwargs["sleep"] = indicator.sleep
+                    wait_kwargs["on_status"] = indicator.status_callback(
+                        lambda ev: format_wait_status(ev, label=task_label)
+                    )
                 result, code = wait_commands.wait_for_task(cfg, task_id, **wait_kwargs)
-            finally:
-                wait_spinner.clear()
             return CommandOutcome(code, CliOutput(OutputKind.TASK_WAIT, result))
 
         resolved_ids: list[str] = []
@@ -1286,27 +1327,22 @@ def dispatch_porcelain_project(
                             allow_interactive=False if is_json else allow_interactive,
                         )
                     )
-        label = (
-            f"Waiting for group {_sanitize(group_name)} ({len(resolved_ids)} tasks)..."
+        multi_label = (
+            f"group {_sanitize(group_name)}"
             if group_name is not None
-            else f"Waiting for {len(resolved_ids)} {'task' if len(resolved_ids) == 1 else 'tasks'}..."
+            else f"{len(resolved_ids)} {'task' if len(resolved_ids) == 1 else 'tasks'}"
         )
-        wait_spinner = StatusSpinner(
-            label,
-            stream=sys.stderr,
-            color=(not is_json and should_use_color(stream=sys.stderr)),
-            ascii_mode=is_ascii_mode({}, stream=sys.stderr),
-        )
-        multi_wait_kwargs: dict[str, Any] = {
-            "timeout_seconds": timeout_seconds,
-            "poll_interval_seconds": poll_interval,
-        }
-        if wait_spinner.enabled:
-            multi_wait_kwargs["sleep"] = wait_spinner.sleep
-        try:
+        with ActivityIndicator(f"Waiting for {multi_label}…", args=args) as indicator:
+            multi_wait_kwargs: dict[str, Any] = {
+                "timeout_seconds": timeout_seconds,
+                "poll_interval_seconds": poll_interval,
+            }
+            if indicator.enabled:
+                multi_wait_kwargs["sleep"] = indicator.sleep
+                multi_wait_kwargs["on_status"] = indicator.status_callback(
+                    lambda ev: format_wait_status(ev, label=multi_label)
+                )
             result, code = wait_commands.wait_for_targets(cfg, resolved_ids, **multi_wait_kwargs)
-        finally:
-            wait_spinner.clear()
         return CommandOutcome(code, CliOutput(OutputKind.MULTI_WAIT, result))
 
     if handler.startswith("porcelain_notify_"):
@@ -1392,11 +1428,12 @@ def dispatch_porcelain_notify(
                 cfg=cfg if scope == "project" else None,
             )
         elif action == "test":
-            result = notification_commands.test_notifications(
-                selected_runtime,
-                scope,
-                cfg=cfg if scope == "project" else None,
-            )
+            with ActivityIndicator("Sending test notification…", args=args, background=True):
+                result = notification_commands.test_notifications(
+                    selected_runtime,
+                    scope,
+                    cfg=cfg if scope == "project" else None,
+                )
         elif action == "enable":
             result = notification_commands.set_notifications(
                 selected_runtime,

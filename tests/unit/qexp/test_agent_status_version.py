@@ -278,11 +278,11 @@ def test_render_agent_status_style_a_all_states_plain_and_details() -> None:
     # 1. Same version (quiet, no mismatch cue, no redundant bound-as).
     same = _render_agent_status(_base_status_payload(), presentation)
     assert same.splitlines() == [
-        "qexp agent v1.4.7  running  PID 4321",
-        "Machine gpu-1 · GPUs 0 reserved, 1 unreserved · 2 projects enabled",
+        "qexp agent v1.4.7 · running · PID 4321",
+        "Machine gpu-1 · GPUs 0 reserved, 1 unreserved · Projects 2 enabled",
         "",
-        "  /shared/a · ready",
-        "  /shared/b · disabled for new work",
+        "  - /shared/a · ready",
+        "  - /shared/b · disabled for new work",
     ]
     assert "agent restart" not in same
 
@@ -292,12 +292,12 @@ def test_render_agent_status_style_a_all_states_plain_and_details() -> None:
         presentation,
     )
     assert cli_newer.splitlines() == [
-        "qexp agent v1.4.6  running  PID 4321",
+        "qexp agent v1.4.6 · running · PID 4321",
         "  ↳ CLI is v1.4.7 — run qexp agent restart to switch",
         "",
-        "Machine gpu-1 · GPUs 0 reserved, 1 unreserved · 2 projects enabled",
-        "  /shared/a · ready",
-        "  /shared/b · disabled for new work",
+        "Machine gpu-1 · GPUs 0 reserved, 1 unreserved · Projects 2 enabled",
+        "  - /shared/a · ready",
+        "  - /shared/b · disabled for new work",
     ]
 
     # 3. Mismatch: CLI older than Agent (1.4.6 vs 1.4.7) — neutral wording, no upgrade inference.
@@ -306,7 +306,7 @@ def test_render_agent_status_style_a_all_states_plain_and_details() -> None:
         presentation,
     )
     assert cli_older.splitlines()[:2] == [
-        "qexp agent v1.4.7  running  PID 4321",
+        "qexp agent v1.4.7 · running · PID 4321",
         "  ↳ CLI is v1.4.6 — run qexp agent restart to switch",
     ]
     assert "upgrade" not in cli_older.lower()
@@ -317,8 +317,8 @@ def test_render_agent_status_style_a_all_states_plain_and_details() -> None:
         presentation,
     )
     assert unknown.splitlines()[:2] == [
-        "qexp agent  running  PID 4321  (version unknown)",
-        "Machine gpu-1 · CLI v1.4.7 · GPUs 0 reserved, 1 unreserved · 2 projects enabled",
+        "qexp agent · running · PID 4321 · (version unknown)",
+        "Machine gpu-1 · CLI v1.4.7 · GPUs 0 reserved, 1 unreserved · Projects 2 enabled",
     ]
     assert "agent restart" not in unknown
 
@@ -334,8 +334,8 @@ def test_render_agent_status_style_a_all_states_plain_and_details() -> None:
         presentation,
     )
     assert unverified.splitlines()[:2] == [
-        "qexp agent  unverified  PID 4321",
-        "Machine gpu-1 · CLI v1.4.7 · GPUs 0 reserved, 1 unreserved · 2 projects enabled",
+        "qexp agent · unverified · PID 4321",
+        "Machine gpu-1 · CLI v1.4.7 · GPUs 0 reserved, 1 unreserved · Projects 2 enabled",
     ]
     assert "agent restart" not in unverified
 
@@ -351,8 +351,8 @@ def test_render_agent_status_style_a_all_states_plain_and_details() -> None:
         presentation,
     )
     assert stopped.splitlines()[:2] == [
-        "qexp agent  stopped",
-        "Machine gpu-1 · CLI v1.4.7 · GPUs 0 reserved, 1 unreserved · 2 projects enabled",
+        "qexp agent · stopped",
+        "Machine gpu-1 · CLI v1.4.7 · GPUs 0 reserved, 1 unreserved · Projects 2 enabled",
     ]
     assert "agent restart" not in stopped
 
@@ -367,7 +367,7 @@ def test_render_agent_status_style_a_all_states_plain_and_details() -> None:
         {**presentation, "details": True},
     )
     assert detailed.splitlines()[:2] == [
-        "qexp agent v1.4.6  running  PID 4321",
+        "qexp agent v1.4.6 · running · PID 4321",
         "  ↳ CLI is v1.4.7 — run qexp agent restart to switch",
     ]
     assert "Runtime ID: rt-123456" in detailed
@@ -382,32 +382,32 @@ def test_render_agent_status_visual_language_color_ascii_and_wrapping() -> None:
         version_mismatch=True,
     )
 
-    # Colored Unicode TTY: only 1-char LED and 1-char arrow are tinted; words/versions stay monochrome.
+    # Colored Unicode TTY: column-0 LED rail and 1-char arrow are tinted; words/versions stay monochrome.
     tty = _render_agent_status(
         mismatch_payload,
         {"color": True, "ascii": False, "terminal_width": 120, "default_runtime_root": "/custom/runtime/root"},
     )
     tty_lines = tty.splitlines()
-    assert f"{BOLD}qexp agent{RESET} v1.4.6" in tty_lines[0]
-    assert f"{GREEN}●{RESET} running" in tty_lines[0]
+    assert tty_lines[0].startswith(f"{GREEN}●{RESET} {BOLD}qexp agent{RESET} v1.4.6")
+    assert "running" in tty_lines[0]
     assert f"{DIM}PID 4321{RESET}" in tty_lines[0]
     assert f"{YELLOW}v1.4.6" not in tty_lines[0]
     assert f"{YELLOW}↳{RESET} CLI is {BOLD}v1.4.7{RESET}" in tty_lines[1]
 
-    # Stopped TTY uses dim hollow circle, never yellow.
+    # Stopped TTY uses dim hollow circle at column 0, never yellow.
     stopped_tty = _render_agent_status(
         _base_status_payload(agent_state="stopped", pid=None, agent_version=None, version_mismatch=None),
         {"color": True, "ascii": False, "terminal_width": 120, "default_runtime_root": "/runtime"},
     )
-    assert f"{DIM}○{RESET} {DIM}stopped{RESET}" in stopped_tty.splitlines()[0]
+    assert stopped_tty.splitlines()[0] == f"{DIM}○{RESET} {BOLD}qexp agent{RESET}{DIM} · {RESET}{DIM}stopped{RESET}"
     assert YELLOW not in stopped_tty.splitlines()[0]
 
-    # Unverified TTY tints only the 1-char red dot, not the word.
+    # Unverified TTY tints only the column-0 red dot, not the word.
     unverified_tty = _render_agent_status(
         _base_status_payload(agent_state="stopped", pid=4321, agent_version=None, version_mismatch=None),
         {"color": True, "ascii": False, "terminal_width": 120, "default_runtime_root": "/runtime"},
     )
-    assert f"{RED}●{RESET} unverified" in unverified_tty.splitlines()[0]
+    assert unverified_tty.splitlines()[0].startswith(f"{RED}●{RESET} {BOLD}qexp agent{RESET}{DIM} · {RESET}unverified")
 
     # ASCII + narrow 80-col with non-default runtime root wraps cleanly and preserves --machine-runtime-root.
     narrow_ascii = _render_agent_status(
@@ -415,7 +415,7 @@ def test_render_agent_status_visual_language_color_ascii_and_wrapping() -> None:
         {"color": False, "ascii": True, "terminal_width": 80, "default_runtime_root": "/default/runtime"},
     )
     narrow_lines = narrow_ascii.splitlines()
-    assert narrow_lines[0] == "qexp agent v1.4.6  running  PID 4321"
+    assert narrow_lines[0] == "qexp agent v1.4.6 · running · PID 4321"
     assert narrow_lines[1] == "  -> CLI is v1.4.7 -- restart to switch:"
     assert narrow_lines[2] == "    qexp --machine-runtime-root /custom/runtime/root agent restart"
     assert "●" not in narrow_ascii and "○" not in narrow_ascii and "↳" not in narrow_ascii

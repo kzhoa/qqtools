@@ -550,25 +550,39 @@ precedence and meanings defined in [qexp_product_spec.md](qexp_product_spec.md).
 
 Human output across `qexp`'s high-frequency commands follows one restrained visual language:
 
-1. **Typography before color:** Build hierarchy with **Bold** (primary subject, version, or
-   verdict), Regular (facts and copyable commands), and Dim (separators `·`, secondary metadata,
+1. **Typography before color:** Build hierarchy with **Bold** (noun labels such as `Machine`,
+   `Project`, `Agent`, `Idle job`, and key capacity numerals/ratios via `style_num`), Regular
+   (variable identifiers such as machine names, project paths, versions, facts, and copyable
+   commands), and Dim (separators `·`, caveats like `(not a free GPU count)`, secondary metadata,
    and `Next:` hints). Avoid full-line yellow or red prose blocks; reserve color for punctual
    signals.
-2. **Single-character TTY status markers and Task spinners:** Shared visual components live in
+2. **Column-0 LED rail, list anchors, and path elision:** Shared visual components live in
    [components.py](../../../src/qqtools/plugins/qexp/cli/output/components.py) alongside the
    framed progress bar:
-   - **Agent & machine health (`status`, `agent status`, `doctor`, `gpus`)** and one-shot Task
-     snapshots (`ps`, `show`) use a static 1-character status LED (`●` green for
-     running/ready/healthy/active/online, cyan for starting, yellow for
+   - **Stacked status & lifecycle heroes (`status`, `doctor`, `agent status|stop|restart`, `up`,
+     `down`)** place a static 1-character status LED at column 0 (`●` green for
+     running/ready/healthy/active/enabled/online, cyan for starting, yellow for
      degraded/draining/paused/unknown, red for blocked/unverified/failed/error; `○` dim hollow
-     circle for stopped/inactive/disabled/idle/free). One-shot `queue` renders active GPU slots as
-     compact green reservation chips (`[  task  ]`) to preserve slot label width.
+     circle for stopped/inactive/disabled/idle/free) and indent immediately adjacent supporting
+     context lines by 2 spaces (`rail_indent`) in colored Unicode TTY so text aligns vertically at
+     column 2. Non-TTY, `NO_COLOR`, and ASCII modes omit the LED and indent flush-left.
+   - **Enrolled-project list rows (`project list`, `agent status`)** lead with indented semantic
+     LED anchors (`  ● ` / `  ○ `) in colored Unicode TTY and uniform `  * ` / `  - ` markers in
+     plain/ASCII/non-TTY output.
+   - **Unified path elision (`format_display_path` / `format_display_paths`)** elides overly long
+     project paths on segment boundaries using middle-ellipsis (`/mount/…/proj/name`, degrading to
+     left-ellipsis `…/proj/name` when narrow, collision-safe in multi-row lists) on interactive
+     colored TTY views with per-surface `terminal_width` budgets. Copyable commands (`Next:`, `↳`),
+     confirmation prompts, `--details`, `--json`, and non-TTY output never truncate paths.
    - **Completed states (`succeeded`/`completed`)** use a green checkmark (`✓`, degrading to `[ok]`
      in colored ASCII TTY) instead of a live dot.
-   - **Live Task execution (`ps --watch`, `show --watch`, `queue --watch`, `wait`)** uses a green
-     Braille spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`, degrading to `|`, `/`, `-`, `\` in colored ASCII TTY),
-     complemented by the structured progress bar (`[█████▌░░░░]  53%`) when progress is reported
-     and terminal width permits.
+   - **Live Task execution & transient stderr activity (`ps --watch`, `show --watch`,
+     `queue --watch`, `wait`, slow lifecycle/doctor/bulk commands)** use a green Braille spinner
+     (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`, degrading to `|`, `/`, `-`, `\` in colored ASCII TTY), complemented by
+     compact progress bars (`[█████░░░░░]   2/4`) when deterministic progress is known and terminal
+     width is at least 60 columns. Transient `stderr` indicators are delay-gated (150ms), require
+     both `stdout` and `stderr` to be color-eligible TTYs in human non-quiet mode, suspend cleanly
+     around interactive prompts/notices, and erase (`\r\x1b[2K`) before final `stdout`.
    - Keep state text monochrome or understated, and omit decorative markers and spinners in
      non-TTY / `NO_COLOR` output.
 3. **Understated `↳` cues:** Surface secondary advisories (such as CLI/Agent version mismatch,
@@ -587,11 +601,11 @@ Human output across `qexp`'s high-frequency commands follows one restrained visu
 Good vs. bad default output:
 
 ```text
-# Good: conversational hero, 1-char LED, restrained cue, clear Machine context
-qexp agent v1.4.6  ● running  PID 4321
+# Good: column-0 LED rail, bold nouns & numerals, restrained cue, parallel Machine context
+● qexp agent v1.4.6 · running · PID 4321
   ↳ CLI is v1.4.7 — run qexp agent restart to switch
 
-Machine gpu-1 · GPUs 0 reserved, 1 unreserved · 2 projects enabled
+  Machine gpu-1 · GPUs 0 reserved, 1 unreserved · Projects 2 enabled
 
 # Bad: padded form table, full-line yellow warning, ambiguous "on gpu-1" wording
 Machine  gpu-1 · ●Ready

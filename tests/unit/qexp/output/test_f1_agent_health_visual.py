@@ -137,34 +137,34 @@ def test_status_and_doctor_visual_language_mismatch_action_cue_and_narrow_ascii(
     plain = _render_intake(report, mismatch_pres)
     assert plain.splitlines() == [
         "Machine gpu-1 · Ready to accept tasks",
-        "Agent v1.4.6  running  PID 4321 · heartbeat 4s ago",
+        "Agent v1.4.6 · running · PID 4321 · heartbeat 4s ago",
         "  ↳ CLI is v1.4.8 — run qexp agent restart to switch",
         "2 visible GPUs (not a free GPU count) · 2/2 projects ready",
-        "Idle job Healthy (running)",
+        "Idle job · Healthy (running)",
     ]
 
-    # Colored Unicode TTY: 1-char LEDs + 1-char arrow, no full-line yellow/green prose.
+    # Colored Unicode TTY: column-0 LED rail + bold noun only + bold numerals, no full-line yellow/green prose.
     tty = _render_intake(
         _base_intake_report(intake="degraded", reason="1 of 2 projects ready", requires_action=True),
         {**mismatch_pres, "color": True},
     )
     tty_lines = tty.splitlines()
-    assert f"{BOLD}Machine gpu-1{RESET}" in tty_lines[0]
-    assert f"{YELLOW}●{RESET} 1 of 2 projects ready" in tty_lines[0]
+    assert tty_lines[0].startswith(f"{YELLOW}●{RESET} {BOLD}Machine{RESET} gpu-1")
+    assert "1 of 2 projects ready" in tty_lines[0]
     assert f"{YELLOW}1 of 2 projects ready" not in tty_lines[0]
-    assert f"{GREEN}●{RESET} running" in tty_lines[1]
+    assert tty_lines[1].startswith(f"{GREEN}●{RESET} {BOLD}Agent{RESET} v1.4.6")
     assert f"{YELLOW}↳{RESET} CLI is {BOLD}v1.4.8{RESET}" in tty_lines[2]
     assert f"  {YELLOW}↳{RESET} Action required" in tty_lines
     assert f"{YELLOW}Action required" not in tty
 
-    # Stopped agent uses dim hollow circle, never yellow.
+    # Stopped agent uses dim hollow circle at column 0, never yellow.
     stopped_tty = _render_intake(
         _base_intake_report(
             agent="stopped", heartbeat_age_seconds=None, gpus=None, capabilities={"idle_job": {"status": "disabled"}}
         ),
         {"color": True, "ascii": False, "terminal_width": 120},
     )
-    assert f"{DIM}○{RESET} {DIM}stopped{RESET}" in stopped_tty
+    assert f"{DIM}○{RESET} {BOLD}Agent{RESET}{DIM} · {RESET}{DIM}stopped{RESET}" in stopped_tty
     assert YELLOW not in stopped_tty
 
     # ASCII + narrow 80-col wraps custom runtime restart command cleanly.
@@ -190,9 +190,8 @@ def test_agent_stop_and_gpus_follow_restrained_visual_language() -> None:
         {"color": True, "ascii": False, "terminal_width": 120},
     )
     stopped_lines = stopped.splitlines()
-    assert f"{BOLD}qexp agent{RESET}" in stopped_lines[0]
-    assert f"{DIM}○{RESET} {DIM}stopped{RESET}" in stopped_lines[0]
-    assert "Machine gpu-1" in stopped_lines[1]
+    assert f"{DIM}○{RESET} {BOLD}qexp agent{RESET}{DIM} · {RESET}{DIM}stopped{RESET}" == stopped_lines[0]
+    assert stopped_lines[1].startswith("  Machine gpu-1")
     assert "previous PID 4321" in stopped_lines[1]
     assert "Configured mode:" not in stopped
     assert YELLOW not in stopped
@@ -202,7 +201,7 @@ def test_agent_stop_and_gpus_follow_restrained_visual_language() -> None:
         {"color": False, "ascii": True, "terminal_width": 120},
     )
     assert already.splitlines() == [
-        "qexp agent  stopped  (already stopped)",
+        "qexp agent · stopped · (already stopped)",
         "Machine gpu-1",
     ]
 
@@ -219,8 +218,9 @@ def test_agent_stop_and_gpus_follow_restrained_visual_language() -> None:
         {"color": True, "ascii": False, "terminal_width": 120},
     )
     assert (
-        f"{GREEN}●{RESET} running  {DIM}PID 9999{RESET}  {DIM}(restarted concurrently){RESET}"
-        in concurrent.splitlines()[0]
+        f"{GREEN}●{RESET} {BOLD}qexp agent{RESET}{DIM} · {RESET}running"
+        f"{DIM} · {RESET}{DIM}PID 9999{RESET}{DIM} · {RESET}{DIM}(restarted concurrently){RESET}"
+        == concurrent.splitlines()[0]
     )
     assert f"  {YELLOW}↳{RESET} Stop completed, but another agent process is now running." == concurrent.splitlines()[1]
 
@@ -255,7 +255,7 @@ def test_agent_stop_and_gpus_follow_restrained_visual_language() -> None:
     )
     assert restarted.splitlines()[:3] == [
         "Agent restarted.",
-        "qexp agent v1.4.8  running  PID 5678  (was PID 4321)",
+        "qexp agent v1.4.8 · running · PID 5678 · (was PID 4321)",
         "MachineRuntime root: /runtime",
     ]
 
@@ -298,7 +298,7 @@ def test_dispatch_through_status_and_doctor_surface_version_mismatch_without_mut
     monkeypatch.setattr("qqtools.plugins.qexp.cli.dispatch.replayable_default_runtime_root", lambda: str(runtime.root))
     assert main(["status", "--machine-runtime-root", str(runtime.root)]) == 0
     status_human = capsys.readouterr().out
-    assert f"Agent v1.4.6  running  PID {pid}" in status_human
+    assert f"Agent v1.4.6 · running · PID {pid}" in status_human
     assert "  -> CLI is v1.4.8 -- run qexp agent restart to switch" in status_human.splitlines()
     assert "--machine-runtime-root" not in status_human.splitlines()[2]
 
@@ -324,7 +324,7 @@ def test_dispatch_through_status_and_doctor_surface_version_mismatch_without_mut
     # Exit code is 1 here because no scheduler diagnostic snapshot is seeded for the synthetic live PID.
     assert main(["doctor", "--machine-runtime-root", str(runtime.root)]) == 1
     doctor_human = capsys.readouterr().out
-    assert f"Agent v1.4.6  running  PID {pid}" in doctor_human
+    assert f"Agent v1.4.6 · running · PID {pid}" in doctor_human
     assert "CLI is v1.4.8" in doctor_human
 
     # 4. JSON doctor remains strictly L0.

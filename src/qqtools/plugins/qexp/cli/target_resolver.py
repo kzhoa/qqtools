@@ -19,6 +19,7 @@ from ..runtime.observation.projection import is_committed, read_prefix_candidate
 from ..runtime.paths import task_path
 from ..runtime.records import TASK_ID_PATTERN
 from ..runtime.tasks import load_task
+from .activity import suspend_active_activity
 from .errors import CliOperationalError, CliUsageError
 from .output.primitives import _EM_DASH, _format_duration, _parse_iso_timestamp, _sanitize
 
@@ -69,20 +70,21 @@ def _prompt_candidate_picker(
 ) -> str:
     err_stream = sys.stderr if stderr is None else stderr
     in_stream = sys.stdin if stdin is None else stdin
-    err_stream.write(f"Multiple Tasks match {query!r}:\n")
-    for idx, row in enumerate(rows, start=1):
-        err_stream.write(
-            f"  {idx}) {row['task_id']}  {_sanitize(row['name'])}  {_sanitize(row['state'])}  {_sanitize(row['age'])}\n"
-        )
-    prompt = f"Select [1-{len(rows)}] (default 1): "
-    if prompt_fn is not None:
-        raw = prompt_fn(prompt)
-    else:
-        err_stream.write(prompt)
-        err_stream.flush()
-        raw = in_stream.readline()
-        if raw == "":
-            raise CliUsageError("selection cancelled on EOF.")
+    with suspend_active_activity():
+        err_stream.write(f"Multiple Tasks match {query!r}:\n")
+        for idx, row in enumerate(rows, start=1):
+            err_stream.write(
+                f"  {idx}) {row['task_id']}  {_sanitize(row['name'])}  {_sanitize(row['state'])}  {_sanitize(row['age'])}\n"
+            )
+        prompt = f"Select [1-{len(rows)}] (default 1): "
+        if prompt_fn is not None:
+            raw = prompt_fn(prompt)
+        else:
+            err_stream.write(prompt)
+            err_stream.flush()
+            raw = in_stream.readline()
+            if raw == "":
+                raise CliUsageError("selection cancelled on EOF.")
     answer = raw.strip()
     if not answer:
         choice = 1

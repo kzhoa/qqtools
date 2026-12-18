@@ -17,8 +17,11 @@ from .admin import _validate_upgrade_registry
 from .components import (
     agent_hero_line,
     cue_line,
+    format_display_paths,
     format_version_label,
+    rail_indent,
     status_led,
+    style_num,
     version_mismatch_cue_lines,
     wrap_joined_segments,
 )
@@ -170,7 +173,8 @@ def _render_agent_stop(result: Mapping[str, Any], presentation: Mapping[str, obj
         subtitle_parts.append(f"Machine {encode_display_text(result['agent_name'])}")
     if result.get("previous_pid") is not None:
         subtitle_parts.append(f"previous PID {result['previous_pid']}")
-    lines.extend(wrap_joined_segments(subtitle_parts, width=width, color=color))
+    indent = rail_indent(color=color, ascii_mode=ascii_mode)
+    lines.extend(wrap_joined_segments(subtitle_parts, width=width, color=color, prefix=indent))
     if reason := result.get("stop_reason"):
         lines.append(f"Stop reason: {encode_display_text(_reason_text(reason))}")
     if next_cmd := result.get("next_action", result.get("follow_up_command")):
@@ -748,15 +752,16 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     gpu = result.get("gpu_policy")
     if isinstance(gpu, Mapping):
         reserved, unreserved = gpu.get("reserved_gpu_ids"), gpu.get("unreserved_gpu_ids")
-        reserved_count = len(reserved) if reserved is not None else "—"
-        unreserved_count = len(unreserved) if unreserved is not None else "—"
+        reserved_count = style_num(len(reserved), color=color) if reserved is not None else "—"
+        unreserved_count = style_num(len(unreserved), color=color) if unreserved is not None else "—"
         subtitle_parts.append(f"GPUs {reserved_count} reserved, {unreserved_count} unreserved")
     if type(enabled) is int:
-        subtitle_parts.append(f"{enabled} {'project' if enabled == 1 else 'projects'} enabled")
+        subtitle_parts.append(f"Projects {style_num(enabled, color=color)} enabled")
 
     if version_mismatch and (subtitle_parts or projects):
         lines.append("")
-    lines.extend(wrap_joined_segments(subtitle_parts, width=width, color=color))
+    indent = rail_indent(color=color, ascii_mode=ascii_mode)
+    lines.extend(wrap_joined_segments(subtitle_parts, width=width, color=color, prefix=indent))
 
     lines.extend(_name_mismatch_lines(result))
     scope_lines = _agent_scope_lines(result)
@@ -765,14 +770,24 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
     )
     if projects and not version_mismatch:
         lines.append("")
-    for project in projects:
-        project_id = project["project_id"]
-        path = names.get(project_id, encode_display_text(str(project_id)))
+    raw_project_paths = [
+        names.get(project["project_id"], encode_display_text(str(project["project_id"]))) for project in projects
+    ]
+    if color and not details and raw_project_paths:
+        display_project_paths = format_display_paths(
+            raw_project_paths,
+            max_width=max(32, width - 28),
+            ascii_mode=ascii_mode,
+        )
+    else:
+        display_project_paths = raw_project_paths
+    for project, path in zip(projects, display_project_paths, strict=True):
         state = project.get("state")
         eligibility = (project.get("eligibility") or {}).get("state")
         binding_name = project.get("machine_name")
         fields = []
         plain_fields = []
+        led_state = "enabled"
         if (
             binding_name
             and state != "inventory_only"
@@ -786,14 +801,17 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
             label = "disabled for new work" + (" (draining)" if state == "draining" else "")
             fields.append(style_warning(label, color=color))
             plain_fields.append(label)
+            led_state = "draining" if state == "draining" else "disabled"
         if eligibility in {"expired", "invalid", "revoked"}:
             elig_text = f"registration {eligibility}"
             fields.append(style_error(elig_text, color=color))
             plain_fields.append(elig_text)
+            led_state = "blocked"
         elif state in {"unavailable", "conflicting", "superseded", "retired", "inventory_only"}:
             bind_text = f"binding {state.replace('_', ' ')}"
             fields.append(style_warning(bind_text, color=color))
             plain_fields.append(bind_text)
+            led_state = "degraded" if state == "inventory_only" else "blocked"
         elif state == "enabled":
             status_label = (
                 "ready"
@@ -802,12 +820,17 @@ def _render_agent_status(result: Mapping[str, Any], _presentation: Mapping[str, 
             )
             fields.append(style_state(status_label, color=color))
             plain_fields.append(status_label)
-        plain_line = f"  {path}" + (f" · {' · '.join(plain_fields)}" if plain_fields else "")
+            led_state = status_label
+        row_anchor = (
+            f"  {status_led(led_state, color=True, ascii_mode=False)}" if (color and not ascii_mode) else "  - "
+        )
+        plain_anchor = "  ● " if (color and not ascii_mode) else "  - "
+        plain_line = f"{plain_anchor}{path}" + (f" · {' · '.join(plain_fields)}" if plain_fields else "")
         if fields and _display_width(plain_line) >= width:
-            lines.append(f"  {path}")
+            lines.append(f"{row_anchor}{path}")
             lines.append(f"    {' · '.join(fields)}")
         else:
-            lines.append(f"  {path}" + (f" · {' · '.join(fields)}" if fields else ""))
+            lines.append(f"{row_anchor}{path}" + (f" · {' · '.join(fields)}" if fields else ""))
     for item in result.get("ready_scan_stalls") or ():
         project_id = item["project_id"]
         path = names.get(project_id, encode_display_text(str(project_id)))

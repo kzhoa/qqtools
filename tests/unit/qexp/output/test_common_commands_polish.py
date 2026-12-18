@@ -61,8 +61,9 @@ def test_queue_project_header_wrap_and_dim_next() -> None:
 
     colored = render_queue(payload, {"color": True, "ascii": False, "terminal_width": 50})
     lines = colored.splitlines()
-    assert lines[0] == f"{BOLD}Project:{RESET}"
-    assert lines[1] == f"  {payload['project']['path']}"
+    assert lines[0].startswith(f"{BOLD}Project:{RESET} /very/…/")
+    assert lines[0].endswith("/workspace")
+    assert len(_strip_ansi(lines[0])) < 50
     assert f"{DIM}Next:  qexp machine list{RESET}" in lines
     assert _is_ascii_mode({"ascii": True}) is True
     assert _is_ascii_mode({"ascii": False}) is False
@@ -100,22 +101,24 @@ def test_intake_color_dots_labels_and_plain_invariance() -> None:
     assert plain.splitlines() == [
         "Machine g2 · Ready for scheduling",
         "Project proj · Ready",
-        "Agent  running · heartbeat 3s ago",
+        "Agent · running · heartbeat 3s ago",
         "4 visible GPUs (not a free GPU count) · 1/1 projects ready",
         "Next: qexp ps",
     ]
 
     tty = _render_intake(report, {"color": True, "ascii": False})
     tty_lines = tty.splitlines()
-    assert f"{BOLD}Machine g2{RESET}" in tty_lines[0]
-    assert f"{GREEN}●{RESET} Ready for scheduling" in tty_lines[0]
+    assert tty_lines[0].startswith(f"{GREEN}●{RESET} {BOLD}Machine{RESET} g2")
+    assert "Ready for scheduling" in tty_lines[0]
     assert f"{GREEN}Ready for scheduling" not in tty_lines[0]
-    assert f"{GREEN}●{RESET} running" in tty_lines[2]
+    assert tty_lines[2].startswith(f"{GREEN}●{RESET} {BOLD}Agent{RESET}")
+    assert tty_lines[3].startswith(f"  {BOLD}4{RESET} visible GPUs {DIM}(not a free GPU count){RESET}")
+    assert f"{BOLD}1/1{RESET} projects ready" in tty_lines[3]
     assert f"{DIM}Next: qexp ps{RESET}" in tty_lines[-1]
 
     tty_ascii = _render_intake(report, {"color": True, "ascii": True})
     assert "●" not in tty_ascii
-    assert f"{BOLD}Machine g2{RESET}" in tty_ascii
+    assert f"{BOLD}Machine{RESET} g2" in tty_ascii
     assert "Ready for scheduling" in tty_ascii
 
 
@@ -310,7 +313,7 @@ def test_agent_status_long_paths_and_maintenance_blockers_wrap() -> None:
     }
     rendered = _render_agent_status(payload, {"color": False, "terminal_width": 80})
     lines = rendered.splitlines()
-    assert f"  {long_path}" in lines
+    assert f"  - {long_path}" in lines
     assert "    ready" in lines
     assert f"  {long_path}:" in lines
     assert any(line.startswith("    cleanup target=task-abcdef123456") for line in lines)
@@ -320,10 +323,11 @@ def test_machine_task_list_admin_and_plumbing_polish() -> None:
     long_path = "/inspire/hdd/tenant/global_user/proj/very_long_project_workspace_path"
     machines_out = _render_machines(
         {"machines": []},
-        {"color": True, "terminal_width": 40, "project_path": long_path},
+        {"color": True, "ascii": False, "terminal_width": 40, "project_path": long_path},
     )
-    assert machines_out.splitlines()[0] == f"{BOLD}Project:{RESET}"
-    assert machines_out.splitlines()[1] == f"  {long_path}"
+    assert machines_out.splitlines()[0].startswith(f"{BOLD}Project:{RESET} ")
+    assert "…" in machines_out.splitlines()[0]
+    assert len(_strip_ansi(machines_out.splitlines()[0])) < 40
 
     status_out = _render_status(
         {
@@ -337,9 +341,11 @@ def test_machine_task_list_admin_and_plumbing_polish() -> None:
             "next_actions": [],
             "primary_action": {"command": "qexp ps", "explanation": "Inspect queue."},
         },
-        {"color": True, "terminal_width": 40},
+        {"color": True, "ascii": False, "terminal_width": 40},
     )
-    assert f"{BOLD}Project:{RESET}\n  {long_path}" in status_out
+    assert status_out.splitlines()[0].startswith(f"{BOLD}Project:{RESET} ")
+    assert "…" in status_out.splitlines()[0]
+    assert "(bound as g2 · enabled)" in status_out.splitlines()[0]
     assert f"{DIM}Next: qexp ps{RESET}" in status_out
 
     show_out = _render_machine_show({"machine_name": "g2", "project": long_path, "complete": True}, {"color": True})

@@ -60,6 +60,7 @@ from ..runtime.attempt_logs import log_readiness
 from ..runtime.resources.cpu_lane import get_cpu_lane_policy, set_cpu_lane_capacity
 from ..runtime.upgrade.framework import UpgradeCoordinator
 from ..runtime.writer_capabilities import enable_task_env_writers
+from .activity import ActivityIndicator, format_agent_lifecycle_status
 from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no, is_interactive_session
 from .outcome import CommandOutcome
@@ -485,7 +486,13 @@ def dispatch_local(
         from ..project_drain import drain
 
         try:
-            result, exit_code = drain(MachineRuntime(args.machine_runtime_root), args.path, args.wait, args.timeout)
+            if args.wait:
+                with ActivityIndicator("Waiting for local drain…", args=args, background=True):
+                    result, exit_code = drain(
+                        MachineRuntime(args.machine_runtime_root), args.path, args.wait, args.timeout
+                    )
+            else:
+                result, exit_code = drain(MachineRuntime(args.machine_runtime_root), args.path, args.wait, args.timeout)
         except (OSError, RuntimeError, ValueError) as exc:
             raise CliOperationalError(str(exc)) from exc
         return CommandOutcome(exit_code, CliOutput(OutputKind.PROJECT_OPERATION, result))
@@ -606,14 +613,15 @@ def dispatch_local(
         from ..agent.project_recovery import RecoveryOperationalError, RecoveryUsageError, recover_project
 
         try:
-            result = recover_project(
-                MachineRuntime(args.machine_runtime_root),
-                args.selector,
-                operation_id=args.operation_id,
-                expected=args.expected,
-                authorize_rebind=args.authorize_rebind,
-                confirm_generation=args.confirm_generation,
-            )
+            with ActivityIndicator("Inspecting project recovery…", args=args, background=True):
+                result = recover_project(
+                    MachineRuntime(args.machine_runtime_root),
+                    args.selector,
+                    operation_id=args.operation_id,
+                    expected=args.expected,
+                    authorize_rebind=args.authorize_rebind,
+                    confirm_generation=args.confirm_generation,
+                )
         except RecoveryUsageError as exc:
             raise CliUsageError(str(exc)) from exc
         except (RecoveryOperationalError, MachineRuntimeUninitializedError) as exc:
@@ -627,9 +635,10 @@ def dispatch_local(
         from ..agent.machine_retirement import retire_machine
 
         try:
-            result = retire_machine(
-                MachineRuntime(args.machine_runtime_root), args.path, args.project_machine, args.apply
-            )
+            with ActivityIndicator("Scanning project machine ownership…", args=args, background=True):
+                result = retire_machine(
+                    MachineRuntime(args.machine_runtime_root), args.path, args.project_machine, args.apply
+                )
         except (OSError, RuntimeError, KeyError, ValueError, TypeError) as exc:
             raise CliOperationalError(str(exc)) from exc
         return CommandOutcome(int(result["status"] == "blocked"), CliOutput(OutputKind.PROJECT_OPERATION, result))
@@ -647,12 +656,13 @@ def dispatch_local(
             )
         if handler == "project_register":
             try:
-                result = register_projects(
-                    runtime,
-                    args.paths,
-                    from_pool=args.from_pool,
-                    adopt_existing=args.adopt_existing,
-                )
+                with ActivityIndicator("Registering projects…", args=args, background=True):
+                    result = register_projects(
+                        runtime,
+                        args.paths,
+                        from_pool=args.from_pool,
+                        adopt_existing=args.adopt_existing,
+                    )
             except SetupUsageError as exc:
                 raise CliUsageError(str(exc)) from exc
             except (SetupOperationalError, MachineRuntimeUninitializedError) as exc:
@@ -681,7 +691,9 @@ def dispatch_local(
                 saved_root = _saved_default_project_root()
                 if saved_root is not None:
                     presentation["saved_project_root"] = saved_root
-                return CommandOutcome(0, CliOutput(OutputKind.PROJECT_LIST, list_projects(runtime), presentation))
+                with ActivityIndicator("Loading enrolled projects…", args=args, background=True):
+                    projects_payload = list_projects(runtime)
+                return CommandOutcome(0, CliOutput(OutputKind.PROJECT_LIST, projects_payload, presentation))
             if handler == "project_remove":
                 try:
                     result = remove_project(runtime, args.selector)
@@ -830,15 +842,36 @@ def dispatch_local(
         ready = evaluate_readiness(runtime, snapshot)
         started_process = None
         if not ready["ready"]:
-            try:
-                started_process, _status = ensure_machine_agent_started(runtime)
-            except (MachineAgentStartBlockedError, MachineAgentStartError) as exc:
-                raise _machine_operation_error(runtime, exc, output_format=args.format, status_is_safe=True) from exc
-            except (OSError, RuntimeError, ValueError) as exc:
-                if not _expected_machine_metadata_error(exc):
-                    raise
-                raise _machine_operation_error(runtime, exc, output_format=args.format) from exc
-            ready = wait_for_readiness(runtime, snapshot, timeout_seconds=args.timeout)
+            with ActivityIndicator("Starting local agent…", args=args) as indicator:
+                try:
+                    if indicator.enabled:
+                        on_status = indicator.status_callback(format_agent_lifecycle_status)
+                        started_process, _status = ensure_machine_agent_started(
+                            runtime,
+                            sleep=indicator.sleep,
+                            on_status=on_status,
+                        )
+                    else:
+                        on_status = None
+                        started_process, _status = ensure_machine_agent_started(runtime)
+                except (MachineAgentStartBlockedError, MachineAgentStartError) as exc:
+                    raise _machine_operation_error(
+                        runtime, exc, output_format=args.format, status_is_safe=True
+                    ) from exc
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if not _expected_machine_metadata_error(exc):
+                        raise
+                    raise _machine_operation_error(runtime, exc, output_format=args.format) from exc
+                if indicator.enabled:
+                    ready = wait_for_readiness(
+                        runtime,
+                        snapshot,
+                        timeout_seconds=args.timeout,
+                        sleep=indicator.sleep,
+                        on_status=on_status,
+                    )
+                else:
+                    ready = wait_for_readiness(runtime, snapshot, timeout_seconds=args.timeout)
         if not ready["ready"]:
             return CommandOutcome(2, _start_readiness_output(ready, snapshot))
         action = "started" if started_process is not None else "already_running"
@@ -853,11 +886,12 @@ def dispatch_local(
     if handler == "agent_reservations":
         runtime = MachineRuntime(args.machine_runtime_root)
         try:
-            result = plumbing_commands.inspect_agent_reservations(
-                runtime,
-                lane=args.lane,
-                project_id_filter=args.project_id,
-            )
+            with ActivityIndicator("Checking agent reservations…", args=args, background=True):
+                result = plumbing_commands.inspect_agent_reservations(
+                    runtime,
+                    lane=args.lane,
+                    project_id_filter=args.project_id,
+                )
         except ValueError as exc:
             raise CliUsageError(str(exc)) from exc
         except (
@@ -940,7 +974,8 @@ def dispatch_local(
         runtime = MachineRuntime(args.machine_runtime_root)
         if handler == "agent_status":
             try:
-                status = get_machine_agent_status(runtime)
+                with ActivityIndicator("Checking local agent status…", args=args, background=True):
+                    status = get_machine_agent_status(runtime)
             except (OSError, RuntimeError, ValueError) as exc:
                 if not _expected_machine_metadata_error(exc):
                     raise
@@ -962,7 +997,15 @@ def dispatch_local(
             )
         elif handler == "agent_stop":
             try:
-                stopped = stop_machine_agent(runtime)
+                with ActivityIndicator("Stopping local agent…", args=args) as indicator:
+                    if indicator.enabled:
+                        stopped = stop_machine_agent(
+                            runtime,
+                            sleep=indicator.sleep,
+                            on_status=indicator.status_callback(format_agent_lifecycle_status),
+                        )
+                    else:
+                        stopped = stop_machine_agent(runtime)
             except (MachineAgentStopError, MachineRuntimeUninitializedError) as exc:
                 raise CliOperationalError(str(exc)) from exc
             status = get_machine_agent_status(runtime)
@@ -970,27 +1013,39 @@ def dispatch_local(
             action = "stopped" if stopped else "already_stopped"
             output = CliOutput(OutputKind.AGENT_OPERATION, {"action": action, "outcome": action, **status})
         else:
-            try:
-                process = restart_machine_agent(runtime)
-            except MachineAgentStopError as exc:
-                detail = f"{exc}\nThe stop step failed before a replacement could start."
-                raise _machine_operation_error(
-                    runtime, MachineAgentStopError(detail), output_format=args.format, status_is_safe=True
-                ) from exc
-            except (MachineAgentStartBlockedError, MachineAgentStartError) as exc:
-                raise _machine_operation_error(runtime, exc, output_format=args.format, status_is_safe=True) from exc
-            except (OSError, RuntimeError, ValueError) as exc:
-                if not _expected_machine_metadata_error(exc):
-                    raise
-                raise _machine_operation_error(runtime, exc, output_format=args.format) from exc
-            instance_id = getattr(process, "agent_instance_id", None)
-            options = {"expected_instance_id": instance_id} if instance_id is not None else {}
-            try:
-                status = get_machine_agent_status(runtime, **options)
-            except (OSError, RuntimeError, ValueError) as exc:
-                if not _expected_machine_metadata_error(exc):
-                    raise
-                status = {}
+            with ActivityIndicator("Restarting local agent…", args=args) as indicator:
+                try:
+                    if indicator.enabled:
+                        process = restart_machine_agent(
+                            runtime,
+                            sleep=indicator.sleep,
+                            on_status=indicator.status_callback(format_agent_lifecycle_status),
+                        )
+                    else:
+                        process = restart_machine_agent(runtime)
+                except MachineAgentStopError as exc:
+                    detail = f"{exc}\nThe stop step failed before a replacement could start."
+                    raise _machine_operation_error(
+                        runtime, MachineAgentStopError(detail), output_format=args.format, status_is_safe=True
+                    ) from exc
+                except (MachineAgentStartBlockedError, MachineAgentStartError) as exc:
+                    raise _machine_operation_error(
+                        runtime, exc, output_format=args.format, status_is_safe=True
+                    ) from exc
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if not _expected_machine_metadata_error(exc):
+                        raise
+                    raise _machine_operation_error(runtime, exc, output_format=args.format) from exc
+                if indicator.enabled:
+                    indicator.update("Verifying agent startup…")
+                instance_id = getattr(process, "agent_instance_id", None)
+                options = {"expected_instance_id": instance_id} if instance_id is not None else {}
+                try:
+                    status = get_machine_agent_status(runtime, **options)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if not _expected_machine_metadata_error(exc):
+                        raise
+                    status = {}
             matches = status.get("pid") == process.pid and status.get("is_running") is True
             poll = getattr(process, "poll", None)
             running = poll() is None if poll is not None else matches

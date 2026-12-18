@@ -1132,7 +1132,7 @@ def test_doctor_variants_and_fix_isolate_idle_job_capability(tmp_path, monkeypat
     assert md["capabilities"]["idle_job"]["detail"]["training_admission_impact"] == "may_block"
     assert main(["--machine-runtime-root", str(runtime.root), "doctor"]) == 0
     md_human = capsys.readouterr().out
-    assert "Idle job Blocked" in md_human and "training admission may be blocked" in md_human
+    assert "Idle job · Blocked" in md_human and "training admission may be blocked" in md_human
 
     # 2. project_doctor & --fix: exit 0, findings empty, repair not_requested, human shows Machine idle job
     assert main(["--machine-runtime-root", str(runtime.root), "doctor", "-p", str(project), "--json"]) == 0
@@ -1146,7 +1146,7 @@ def test_doctor_variants_and_fix_isolate_idle_job_capability(tmp_path, monkeypat
     assert pd_fix["findings"] == []
     assert main(["--machine-runtime-root", str(runtime.root), "doctor", "-p", str(project)]) == 0
     pd_human = capsys.readouterr().out
-    assert "Machine idle job Blocked" in pd_human and "training admission may be blocked" in pd_human
+    assert "Machine idle job · Blocked" in pd_human and "training admission may be blocked" in pd_human
 
     # 3. Real machine_doctor --fix and project_doctor --fix repair candidates remain isolated from capability faults
     from qqtools.plugins.qexp.agent.scheduler_diagnostics import SchedulerDiagnosticStore

@@ -39,6 +39,7 @@ class _Selection:
     task_id: str
     attempt_number: int | None
     attempt_id: str | None = None
+    last_phase: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -466,6 +467,7 @@ def _initial_observation(
     unclaimed_cancelled_retry = _is_cancelled_unclaimed_retry_successor(cfg, task)
     if unclaimed_cancelled_retry:
         selection = _Selection(task_id, next_number, None)
+    selection.last_phase = phase
     attempt: AttemptRecord | None = None
     should_read_attempt = (not unclaimed_cancelled_retry) and (
         current_id is not None or (phase in (_TERMINAL_PHASES | {"blocked"}) and current_number is not None)
@@ -530,6 +532,7 @@ def _observe_selected(
 ) -> dict[str, object] | None:
     task = _load_task_checked(cfg, selection.task_id)
     phase, current_id, current_number, next_number = _validate_task_snapshot(task, selection.task_id)
+    selection.last_phase = phase
     expected_number = selection.attempt_number
     if expected_number is None:
         if phase in _TERMINAL_PHASES:
@@ -643,6 +646,18 @@ def _observe_selected(
     )
 
 
+def _emit_wait_status(
+    on_status: Callable[[dict[str, object]], None] | None,
+    payload: dict[str, object],
+) -> None:
+    if on_status is None:
+        return
+    try:
+        on_status(payload)
+    except Exception:
+        return
+
+
 def wait_for_task(
     cfg: RootConfig,
     task_id: str,
@@ -651,6 +666,7 @@ def wait_for_task(
     poll_interval_seconds: float = 2.0,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
+    on_status: Callable[[dict[str, object]], None] | None = None,
 ) -> tuple[dict[str, object], int]:
     """Wait for the lifecycle selected by one coherent Task observation."""
     if not _valid_task_id(task_id):
@@ -686,6 +702,7 @@ def wait_for_task(
         selection, initial = _initial_observation(cfg, task_id)
         if initial is not None:
             return initial, _exit_code(initial["outcome"])
+        _emit_wait_status(on_status, {"mode": "single", "task_id": task_id, "phase": selection.last_phase})
         if timeout_seconds == 0:
             timeout = _result(
                 cfg,
@@ -735,6 +752,7 @@ def wait_for_task(
             observed = _observe_selected(cfg, selection)
             if observed is not None:
                 return observed, _exit_code(observed["outcome"])
+            _emit_wait_status(on_status, {"mode": "single", "task_id": task_id, "phase": selection.last_phase})
     except KeyboardInterrupt:
         number, attempt_id = _selection_values(selection)
         interrupted = _result(
@@ -789,6 +807,7 @@ def wait_for_targets(
     poll_interval_seconds: float = 2.0,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
+    on_status: Callable[[dict[str, object]], None] | None = None,
 ) -> tuple[dict[str, object], int]:
     """Wait for a frozen list of Task IDs under one shared invocation deadline."""
     from ..layout import project_id
@@ -861,6 +880,26 @@ def wait_for_targets(
                 task_result = _problem_result(cfg, task_id, problem, selections[task_id])
                 settled[task_id] = {**task_result, "exit_code": 6}
 
+        def _emit_multi() -> None:
+            if on_status is None:
+                return
+            phase_counts: dict[str, int] = {}
+            for tid in pending:
+                sel = selections.get(tid)
+                if sel is not None and sel.last_phase:
+                    phase_counts[sel.last_phase] = phase_counts.get(sel.last_phase, 0) + 1
+            _emit_wait_status(
+                on_status,
+                {
+                    "mode": "multi",
+                    "settled": len(settled),
+                    "total": len(ordered_ids),
+                    "phase_counts": phase_counts,
+                },
+            )
+
+        if pending:
+            _emit_multi()
         if pending and timeout_seconds == 0:
             _settle_pending_timeouts(cfg, pending, selections, settled)
 
@@ -897,6 +936,8 @@ def wait_for_targets(
                     task_result = _problem_result(cfg, task_id, problem, selection)
                     settled[task_id] = {**task_result, "exit_code": 6}
             pending = still_pending
+            if pending:
+                _emit_multi()
     except KeyboardInterrupt:
         for task_id in ordered_ids:
             if task_id not in settled:

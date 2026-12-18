@@ -96,7 +96,7 @@ def test_two_build_install_mismatch_restart_converges_to_new_version(tmp_path: P
 
         status_ba_human = _run_cli(site_dir, runtime_root, "agent", "status")
         assert status_ba_human.returncode == 0, status_ba_human.stderr
-        assert "qexp agent v1.4.6-buildA  running" in status_ba_human.stdout
+        assert "qexp agent v1.4.6-buildA · running" in status_ba_human.stdout
         assert "CLI is v1.4.7-buildB" in status_ba_human.stdout
         assert "agent restart" in status_ba_human.stdout
 
@@ -120,7 +120,7 @@ def test_two_build_install_mismatch_restart_converges_to_new_version(tmp_path: P
 
         status_bb_human = _run_cli(site_dir, runtime_root, "agent", "status")
         assert status_bb_human.returncode == 0, status_bb_human.stderr
-        assert "qexp agent v1.4.7-buildB  running" in status_bb_human.stdout
+        assert "qexp agent v1.4.7-buildB · running" in status_bb_human.stdout
         assert "agent restart" not in status_bb_human.stdout
 
         # Stop preserves payload isolation and stopped status shows null agent_version + CLI version.
@@ -140,7 +140,7 @@ def test_two_build_install_mismatch_restart_converges_to_new_version(tmp_path: P
 
         stopped_human = _run_cli(site_dir, runtime_root, "agent", "status")
         assert stopped_human.returncode == 0, stopped_human.stderr
-        assert "qexp agent  stopped" in stopped_human.stdout
+        assert "qexp agent · stopped" in stopped_human.stdout
         assert "CLI v1.4.7-buildB" in stopped_human.stdout
         assert "agent restart" not in stopped_human.stdout
     finally:

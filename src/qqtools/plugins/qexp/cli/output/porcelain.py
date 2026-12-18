@@ -77,8 +77,15 @@ def _row_elapsed(row: Mapping[str, Any], *, now: datetime | None = None) -> str:
     return _format_duration(delta if delta >= 0 else None)
 
 
-def _style_project_header(header: str, *, color: bool, width: int = 120) -> str:
-    return format_project_header(header, width=width, color=color, wrap=color)
+def _style_project_header(
+    header: str,
+    *,
+    color: bool,
+    width: int = 120,
+    ascii_mode: bool = False,
+    elide: bool = True,
+) -> str:
+    return format_project_header(header, width=width, color=color, wrap=color, ascii_mode=ascii_mode, elide=elide)
 
 
 def _gpu_slot_lines(
@@ -600,9 +607,12 @@ def _render_project_summary(
 ) -> str:
     width = int(presentation.get("terminal_width") or 120)
     ascii_mode = is_ascii_mode(presentation)
+    details = bool(presentation.get("details"))
     proj_root = _sanitize(proj.get("project_root"))
     project_header = str(presentation.get("project_line") or f"Project: {proj_root}")
-    blocks: list[str] = [_style_project_header(project_header, color=color, width=width)]
+    blocks: list[str] = [
+        _style_project_header(project_header, color=color, width=width, ascii_mode=ascii_mode, elide=not details)
+    ]
 
     bound_name = proj.get("bound_machine_name")
     if show_machine_header:
@@ -872,9 +882,10 @@ def _render_history(result: Mapping[str, Any], presentation: Mapping[str, object
     color = bool(presentation.get("color", False))
     width = int(presentation.get("terminal_width") or 120)
     ascii_mode = is_ascii_mode(presentation)
+    details = bool(presentation.get("details"))
     proj_root = presentation.get("project_root")
     project_header = str(presentation.get("project_line") or f"Project: {_sanitize(proj_root)}")
-    lines = [_style_project_header(project_header, color=color, width=width)]
+    lines = [_style_project_header(project_header, color=color, width=width, ascii_mode=ascii_mode, elide=not details)]
     items = list(result.get("items") or ())
     if not items:
         if presentation.get("continuation_command"):

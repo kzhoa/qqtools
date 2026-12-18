@@ -447,7 +447,7 @@ def test_capability_paths_isolation_and_cli_precedence(runtime, tmp_path, monkey
             },
         )
     healthy_out = run(runtime, capsys, "status")
-    assert "Idle job Healthy (running)" in healthy_out
+    assert "Idle job · Healthy (running)" in healthy_out
     assert "Idle job" not in run(runtime, capsys, "status", "-p", str(proj))
 
     # Blocked (foreign_ownership) while intake is ready: --check still passes (exit 0),
@@ -477,7 +477,7 @@ def test_capability_paths_isolation_and_cli_precedence(runtime, tmp_path, monkey
     assert chk_json["capabilities"]["idle_job"]["detail"]["training_admission_impact"] == "may_block"
 
     blocked_human = run(runtime, capsys, "status")
-    assert "Idle job Blocked" in blocked_human
+    assert "Idle job · Blocked" in blocked_human
     assert "training admission may be blocked" in blocked_human
     assert "Next:" in blocked_human and "agent status --details" in blocked_human
     proj_blocked_human = run(runtime, capsys, "status", "-p", str(proj))
@@ -486,7 +486,7 @@ def test_capability_paths_isolation_and_cli_precedence(runtime, tmp_path, monkey
     with monkeypatch.context() as cwd_patch:
         cwd_patch.chdir(proj)
         cwd_out = run(runtime, capsys, "status")
-        assert "Idle job Blocked" in cwd_out
+        assert "Idle job · Blocked" in cwd_out
         assert json.loads(run(runtime, capsys, "status", "--check", "--json", code=0))["check"]["passed"]
 
     # next_action precedence: intake issue takes priority over capability next_action,

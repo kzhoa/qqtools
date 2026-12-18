@@ -6,6 +6,7 @@ import errno
 import sys
 import time
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, TextIO
 
 from .. import observer
@@ -33,6 +34,7 @@ def watch_task(
     follow_retries: bool = False,
     project_line: str | None = None,
     on_first_frame_rendered: Callable[[], None] | None = None,
+    on_initial_poll: Callable[[], AbstractContextManager[Any]] | None = None,
     stdout: TextIO = sys.stdout,
     stderr: TextIO | None = None,
     sleep: Callable[[float], None] | None = None,
@@ -67,11 +69,15 @@ def watch_task(
             presentation["ascii"] = ascii_mode
         return presentation
 
-    def inspect_watch_task() -> Mapping[str, Any]:
+    def inspect_watch_task(*, is_first_frame: bool = False) -> Mapping[str, Any]:
         nonlocal observation_failures, wait_notice_key
+        first_attempt = is_first_frame
         while True:
+            poll_ctx = on_initial_poll() if (first_attempt and on_initial_poll is not None) else nullcontext()
+            first_attempt = False
             try:
-                payload = observer.inspect_current_task(cfg, task_id)
+                with poll_ctx:
+                    payload = observer.inspect_current_task(cfg, task_id)
             except observer.CurrentObservationError as exc:
                 observation_failures += 1
                 if observation_failures > _FOLLOW_OBSERVATION_RETRIES:
@@ -90,8 +96,10 @@ def watch_task(
             return payload
 
     try:
+        first_frame = True
         while True:
-            payload = inspect_watch_task()
+            payload = inspect_watch_task(is_first_frame=first_frame)
+            first_frame = False
             safe_payload = sanitize_payload_for_frame(payload)
             obs, ver = resolve_task_progress(safe_payload)
             selected = safe_payload.get("selected_attempt")

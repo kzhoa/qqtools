@@ -171,11 +171,11 @@ def test_agent_status_maps_projects_and_preserves_lock_and_log_evidence(columns)
     }
     healthy = render_plain(OutputKind.AGENT_STATUS, payload, columns, default_runtime_root="/runtime")
     assert healthy.splitlines() == [
-        "qexp agent v1.4.7  running  PID 41820",
-        "Machine g3 · GPUs 0 reserved, 1 unreserved · 1 project enabled",
+        "qexp agent v1.4.7 · running · PID 41820",
+        "Machine g3 · GPUs 0 reserved, 1 unreserved · Projects 1 enabled",
         "",
-        "  /shared/a · bound as g2 · ready",
-        "  /shared/b · disabled for new work",
+        "  - /shared/a · bound as g2 · ready",
+        "  - /shared/b · disabled for new work",
     ]
     payload["ready_scan_stalls"] = [
         {"project_id": "raw-project-a", "operation": "gpu", "scope": "shared", "stage": "scan"}

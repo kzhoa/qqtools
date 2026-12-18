@@ -454,6 +454,7 @@ def wait_for_readiness(
     timeout_seconds: float = DEFAULT_START_TIMEOUT_SECONDS,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Wait until readiness or a monotonic deadline without stopping anything."""
     if (
@@ -465,10 +466,30 @@ def wait_for_readiness(
         raise ValueError("agent start timeout must be a positive number of seconds.")
     machine_runtime = runtime if isinstance(runtime, MachineRuntime) else MachineRuntime(runtime)
     deadline = clock() + float(timeout_seconds)
+
+    def _emit(report: dict[str, Any]) -> None:
+        if on_status is None:
+            return
+        rows = report.get("projects") or ()
+        ready_count = sum(1 for row in rows if isinstance(row, dict) and row.get("ready") is True)
+        try:
+            on_status(
+                {
+                    "phase": "readiness",
+                    "ready_count": ready_count,
+                    "total_count": len(rows),
+                    "agent_state": report.get("agent_state"),
+                }
+            )
+        except Exception:
+            return
+
     latest = evaluate_readiness(machine_runtime, snapshot)
+    _emit(latest)
     while not latest["ready"] and clock() < deadline:
         sleep(min(0.05, max(0.0, deadline - clock())))
         latest = evaluate_readiness(machine_runtime, snapshot)
+        _emit(latest)
     if not latest["ready"]:
         latest["timed_out"] = True
     else:

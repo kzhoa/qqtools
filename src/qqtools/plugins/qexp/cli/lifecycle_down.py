@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -17,6 +18,7 @@ from ..agent.setup import set_project_enablement
 from ..runtime.authority_scan import is_path_present
 from ..runtime.records import validate_identifier
 from ..runtime.tasks import load_task
+from .activity import ActivityIndicator, format_agent_lifecycle_status, safe_emit_status
 from .errors import CliOperationalError, CliUsageError, RemediationStep
 from .interaction import ask_yes_no, is_interactive_session
 from .lifecycle_porcelain import _OBSERVATION_ERRORS, _project_root, lifecycle_command
@@ -203,7 +205,18 @@ def dispatch_down(args: argparse.Namespace, *, invocation_cwd: Path) -> CommandO
     reason = None
     if wait and status in {"draining", "unavailable"}:
         try:
-            drain, timed_out = _wait_for_drain(runtime, binding, revision=revision, initial=drain)
+            with ActivityIndicator("Waiting for local drain…", args=args) as indicator:
+                if indicator.enabled:
+                    drain, timed_out = _wait_for_drain(
+                        runtime,
+                        binding,
+                        revision=revision,
+                        initial=drain,
+                        sleep=indicator.sleep,
+                        on_status=indicator.status_callback(format_agent_lifecycle_status),
+                    )
+                else:
+                    drain, timed_out = _wait_for_drain(runtime, binding, revision=revision, initial=drain)
             status = "timeout" if timed_out else "disabled"
         except _OBSERVATION_ERRORS as exc:
             status = "unavailable"
@@ -231,7 +244,17 @@ def dispatch_down(args: argparse.Namespace, *, invocation_cwd: Path) -> CommandO
         if status != "disabled":
             agent_stop = {"status": "blocked", "reason": "project_drain_incomplete", "blockers": drain["blockers"]}
         else:
-            agent_stop = stop_drained_machine_agent(runtime, binding, expected_registry_revision=revision)
+            with ActivityIndicator("Stopping local agent…", args=args) as indicator:
+                if indicator.enabled:
+                    agent_stop = stop_drained_machine_agent(
+                        runtime,
+                        binding,
+                        expected_registry_revision=revision,
+                        sleep=indicator.sleep,
+                        on_status=indicator.status_callback(format_agent_lifecycle_status),
+                    )
+                else:
+                    agent_stop = stop_drained_machine_agent(runtime, binding, expected_registry_revision=revision)
     _label_drain_tasks(binding, drain)
     next_action = (
         lifecycle_command(runtime, "up", project, "--yes")
@@ -280,15 +303,25 @@ def _service_terminal_cleanup(
 
 
 def _wait_for_drain(
-    runtime: MachineRuntime, binding: ProjectBinding, *, revision: int, initial: dict[str, Any]
+    runtime: MachineRuntime,
+    binding: ProjectBinding,
+    *,
+    revision: int,
+    initial: dict[str, Any],
+    sleep: Callable[[float], None] | None = None,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     deadline = time.monotonic() + DRAIN_TIMEOUT_SECONDS
     drain = initial
-    ensure_machine_agent_started(
-        runtime,
-        inspect_projects=False,
-        verify_locked=lambda: _assert_still_disabled(runtime, binding, registry_revision=revision),
-    )
+    start_kwargs: dict[str, Any] = {
+        "inspect_projects": False,
+        "verify_locked": lambda: _assert_still_disabled(runtime, binding, registry_revision=revision),
+    }
+    if sleep is not None:
+        start_kwargs["sleep"] = sleep
+    if on_status is not None:
+        start_kwargs["on_status"] = on_status
+    ensure_machine_agent_started(runtime, **start_kwargs)
     import multiprocessing
 
     from ..runtime.responsibility import responsibility_root
@@ -303,6 +336,8 @@ def _wait_for_drain(
             _assert_still_disabled(runtime, binding, registry_revision=revision)
             if drain["state"] == "drained":
                 return drain, False
+            active_count = sum(int(v) for v in (drain.get("counts") or {}).values() if isinstance(v, int) and v > 0)
+            safe_emit_status(on_status, {"phase": "draining", "active_count": active_count})
             if cleaner is None and (
                 drain["counts"].get("recovery_responsibilities")
                 or (not drain["inspection_complete"] and is_path_present(ledger_root))
@@ -317,7 +352,7 @@ def _wait_for_drain(
                     daemon=True,
                 )
                 cleaner.start()
-            time.sleep(max(0.0, min(DRAIN_POLL_SECONDS, deadline - time.monotonic())))
+            (time.sleep if sleep is None else sleep)(max(0.0, min(DRAIN_POLL_SECONDS, deadline - time.monotonic())))
         return drain, True
     finally:
         if cleaner is not None and cleaner.pid is not None:

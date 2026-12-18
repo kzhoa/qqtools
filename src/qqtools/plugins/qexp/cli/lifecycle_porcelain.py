@@ -7,6 +7,7 @@ import shlex
 import socket
 import sys
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,6 +39,7 @@ from ..runtime.ownership_observation import inspect_machine_active_claims
 from ..runtime.registration_authority import RegistrationIdentity, registration_state
 from ..runtime.registration_protocol import assert_name_unreserved
 from ..saved_context import normalize_project_path
+from .activity import ActivityIndicator, format_agent_lifecycle_status, safe_emit_status
 from .bootstrap import _has_legacy_project_markers
 from .command_format import lifecycle_command
 from .errors import CliOperationalError, CliUsageError, RemediationStep
@@ -467,7 +469,14 @@ def _apply_registration(plan: UpPlan, runtime_id: str) -> ProjectBinding:
     return replace(binding, enabled=True)
 
 
-def apply_up_plan(plan: UpPlan, *, adopt_existing: bool = False, allow_agent_start: bool = True) -> dict[str, Any]:
+def apply_up_plan(
+    plan: UpPlan,
+    *,
+    adopt_existing: bool = False,
+    allow_agent_start: bool = True,
+    sleep: Callable[[float], None] | None = None,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     """Apply an authorized plan, then wait for the exact selected Project."""
     from ..agent.lifecycle import ensure_machine_agent_started
     from ..agent.readiness import capture_readiness_snapshot, wait_for_readiness
@@ -476,6 +485,7 @@ def apply_up_plan(plan: UpPlan, *, adopt_existing: bool = False, allow_agent_sta
         raise _adoption_required(plan)
     plan = _verify_confirmed_plan(plan)
     runtime = plan.runtime
+    safe_emit_status(on_status, {"phase": "preparing"})
     try:
         if plan.needs_init:
             initialize_project(plan.shared_root)
@@ -511,13 +521,23 @@ def apply_up_plan(plan: UpPlan, *, adopt_existing: bool = False, allow_agent_sta
                 raise RuntimeError("The confirmed Project binding changed before startup.")
 
         snapshot["expected_binding"] = prepared.to_dict()
-        process, _status = ensure_machine_agent_started(
-            runtime,
-            inspect_projects=False,
-            verify_locked=verify_prepared,
-            allow_start=allow_agent_start,
-        )
-        readiness = wait_for_readiness(runtime, snapshot)
+        safe_emit_status(on_status, {"phase": "starting"})
+        start_kwargs: dict[str, Any] = {
+            "inspect_projects": False,
+            "verify_locked": verify_prepared,
+            "allow_start": allow_agent_start,
+        }
+        if sleep is not None:
+            start_kwargs["sleep"] = sleep
+        if on_status is not None:
+            start_kwargs["on_status"] = on_status
+        process, _status = ensure_machine_agent_started(runtime, **start_kwargs)
+        readiness_kwargs: dict[str, Any] = {}
+        if sleep is not None:
+            readiness_kwargs["sleep"] = sleep
+        if on_status is not None:
+            readiness_kwargs["on_status"] = on_status
+        readiness = wait_for_readiness(runtime, snapshot, **readiness_kwargs)
     except _OBSERVATION_ERRORS as exc:
         raise CliOperationalError(
             (
@@ -638,5 +658,14 @@ def dispatch_up(args: argparse.Namespace, *, invocation_cwd: Path) -> CommandOut
         if not ask_yes_no(prompt_block, default_yes=default_yes):
             raise CliUsageError("Project activation cancelled.")
         adopt = plan.foreign_generation is not None
-    result = apply_up_plan(plan, adopt_existing=adopt)
+    with ActivityIndicator("Bringing project up…", args=args) as indicator:
+        if indicator.enabled:
+            result = apply_up_plan(
+                plan,
+                adopt_existing=adopt,
+                sleep=indicator.sleep,
+                on_status=indicator.status_callback(format_agent_lifecycle_status),
+            )
+        else:
+            result = apply_up_plan(plan, adopt_existing=adopt)
     return CommandOutcome(0 if result["status"] == "ready" else 1, CliOutput(OutputKind.PROJECT_UP, result))

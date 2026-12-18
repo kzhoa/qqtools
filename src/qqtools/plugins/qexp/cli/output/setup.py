@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..project_presentation import encode_display_text
-from .components import cue_line
+from .components import cue_line, format_display_paths, status_led
 from .core import OutputContract, OutputKind
 from .primitives import (
     _details,
@@ -425,14 +425,17 @@ def _render_project_list(result: Mapping[str, Any], _presentation: Mapping[str, 
         return "\n".join(lines)
 
     color = bool(_presentation.get("color", False))
+    ascii_mode = is_ascii_mode(_presentation)
+    details = bool(_presentation.get("details"))
+    width = int(_presentation.get("terminal_width") or 120)
     saved_root = _normalize_project_root_for_compare(_presentation.get("saved_project_root"))
     lines = [style_bold(f"Enrolled projects ({len(projects)}):", color=color)]
-    row_data: list[tuple[Mapping[str, Any], str, str, str, str, list[str]]] = []
+    row_data: list[tuple[Mapping[str, Any], str, str, str, str, str, list[str]]] = []
     for project in projects:
         proj_path = str(project.get("shared_root", "")).removesuffix("/.qexp")
         proj_dir = encode_display_text(proj_path)
         is_default = saved_root is not None and _normalize_project_root_for_compare(proj_path) == saved_root
-        marker = "*" if is_default else " "
+        marker = "*" if is_default else "-"
         machine = encode_display_text(str(project.get("machine_name") or ""))
         effective = project.get("effective_enabled")
         enabled = (
@@ -447,6 +450,15 @@ def _render_project_list(result: Mapping[str, Any], _presentation: Mapping[str, 
         binding_state = project.get("binding_state")
         if binding_state in {"draining", "retired", "superseded", "unavailable"}:
             enabled = binding_state
+        led_state = enabled if enabled in {"enabled", "disabled", "draining"} else "unknown"
+        if project.get("mount_available") is False or project.get("status") == "conflicting":
+            led_state = "blocked"
+        elif isinstance(project.get("name_mismatch"), Mapping):
+            led_state = "blocked"
+        elif project.get("status") == "inventory_only":
+            led_state = "degraded"
+        elif enabled in {"retired", "superseded", "unavailable"}:
+            led_state = "blocked"
         notes: list[str] = []
         if binding_state == "draining":
             count = project["drain_blocker_count"]
@@ -461,17 +473,39 @@ def _render_project_list(result: Mapping[str, Any], _presentation: Mapping[str, 
         mismatch = project.get("name_mismatch")
         if isinstance(mismatch, Mapping):
             notes.append(f"name mismatch: this machine is {encode_display_text(str(mismatch.get('machine_name')))}")
-        row_data.append((project, marker, proj_dir, machine, enabled, notes))
+        row_data.append((project, marker, led_state, proj_dir, machine, enabled, notes))
 
-    dir_width = max((_display_width(row[2]) for row in row_data), default=0) if len(row_data) > 1 else 0
-    machine_width = max((_display_width(row[3]) for row in row_data), default=0) if len(row_data) > 1 else 0
-    for project, marker, proj_dir, machine, enabled, notes in row_data:
-        styled_marker = style_text("*", GREEN, color=color) if marker == "*" else " "
+    if color and not details and row_data:
+        max_machine = max((_display_width(row[4]) for row in row_data), default=0)
+        max_state = max((_display_width(row[5]) for row in row_data), default=0)
+        max_note = max((_display_width(f"  ({', '.join(row[6])})") if row[6] else 0 for row in row_data), default=0)
+        chrome = 4 + 3 + max_machine + 3 + max_state + max_note + 1
+        path_budget = max(28, width - chrome)
+        elided_dirs = format_display_paths(
+            [row[3] for row in row_data],
+            max_width=path_budget,
+            ascii_mode=ascii_mode,
+        )
+        row_data = [
+            (proj, marker, led_state, elided, machine, enabled, notes)
+            for (proj, marker, led_state, _raw, machine, enabled, notes), elided in zip(
+                row_data, elided_dirs, strict=True
+            )
+        ]
+
+    dir_width = max((_display_width(row[3]) for row in row_data), default=0) if len(row_data) > 1 else 0
+    machine_width = max((_display_width(row[4]) for row in row_data), default=0) if len(row_data) > 1 else 0
+    for project, marker, led_state, proj_dir, machine, enabled, notes in row_data:
+        if color and not ascii_mode:
+            anchor = f"  {status_led(led_state, color=True, ascii_mode=False)}"
+        else:
+            styled_marker = style_text("*", GREEN, color=color) if marker == "*" else "-"
+            anchor = f"  {styled_marker} "
         dir_pad = " " * max(0, dir_width - _display_width(proj_dir))
         mach_pad = " " * max(0, machine_width - _display_width(machine))
         styled_state = style_state(enabled, color=color)
         note_text = style_dim(f"  ({', '.join(notes)})", color=color) if notes else ""
-        lines.append(f"  {styled_marker} {proj_dir}{dir_pad}   {machine}{mach_pad}   {styled_state}{note_text}")
+        lines.append(f"{anchor}{proj_dir}{dir_pad}   {machine}{mach_pad}   {styled_state}{note_text}")
         mismatch = project.get("name_mismatch")
         if isinstance(mismatch, Mapping):
             lines.extend(style_dim(line, color=color) for line in name_mismatch_repair_lines(mismatch, indent="      "))

@@ -11,8 +11,9 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from ..infrastructure.process import record_agent_original_env
 from ..runtime.records import utc_now
@@ -174,6 +175,8 @@ def spawn_machine_agent_process(
     stdin=None,
     stdout=None,
     stderr=None,
+    sleep: Callable[[float], None] | None = None,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
 ) -> subprocess.Popen:
     if loop_interval is not None and loop_interval <= 0:
         raise ValueError("loop_interval must be positive.")
@@ -287,6 +290,11 @@ def spawn_machine_agent_process(
         prepared.close()
 
     try:
+        if on_status is not None:
+            try:
+                on_status({"phase": "handshake", "pid": process.pid})
+            except Exception:
+                pass
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             status_path = machine_runtime.paths["agent"] / "status.json"
@@ -318,7 +326,7 @@ def spawn_machine_agent_process(
                     f"machine agent exited during startup with exit code {exit_code}"
                     f"{_startup_error_details(log_path, startup_log)}."
                 )
-            time.sleep(0.02)
+            (time.sleep if sleep is None else sleep)(0.02)
 
         timeout_at = utc_now()
         publish_launcher_evidence(

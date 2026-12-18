@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sys
 import time
 from collections.abc import Callable, Sequence
-from typing import TextIO
+from typing import Literal, TextIO
 
 from ..project_presentation import encode_display_text
-from .primitives import _display_width, _truncate_text
+from .primitives import _cluster_width, _display_width, _graphemes, _truncate_text
 from .style import BOLD, CYAN, GREEN, RED, YELLOW, style_bold, style_dim, style_text, style_warning
+
+_ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 _LED_BY_STATE: dict[str, tuple[str, str | None]] = {
     "running": ("●", GREEN),
@@ -19,6 +22,7 @@ _LED_BY_STATE: dict[str, tuple[str, str | None]] = {
     "ready": ("●", GREEN),
     "healthy": ("●", GREEN),
     "active": ("●", GREEN),
+    "enabled": ("●", GREEN),
     "online": ("●", GREEN),
     "succeeded": ("✓", GREEN),
     "completed": ("✓", GREEN),
@@ -46,6 +50,136 @@ BRAILLE_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 ASCII_FRAMES: tuple[str, ...] = ("|", "/", "-", "\\")
 SPINNER_GLYPHS: frozenset[str] = frozenset((*BRAILLE_FRAMES, *ASCII_FRAMES))
 SPINNER_INTERVAL_SECONDS: float = 0.12
+
+
+def _visible_width(text: str) -> int:
+    """Return display width ignoring ANSI SGR escape sequences."""
+    return _display_width(_ANSI_SGR_RE.sub("", text))
+
+
+def rail_indent(*, color: bool, ascii_mode: bool) -> str:
+    """Return the 2-space indent matching a column-0 Unicode LED rail, or empty string."""
+    return "  " if (color and not ascii_mode) else ""
+
+
+def style_num(value: object, *, color: bool) -> str:
+    """Emphasize a capacity numeral or ratio using monochrome bold contrast."""
+    return style_bold(str(value), color=color)
+
+
+def _normalize_ascii_text(text: str) -> str:
+    """Replace common Unicode punctuation with ASCII equivalents and keep text 7-bit clean."""
+    normalized = text.replace("…", "...").replace("—", "--").replace("·", "|")
+    return normalized.encode("ascii", "replace").decode("ascii")
+
+
+def _left_truncate_text(text: str, max_width: int, ellipsis: str) -> str:
+    """Keep the right-hand tail of ``text`` within ``max_width`` display columns."""
+    if _display_width(text) <= max_width:
+        return text
+    ellipsis_width = _display_width(ellipsis)
+    if max_width <= ellipsis_width:
+        return ellipsis[:max_width]
+    budget = max_width - ellipsis_width
+    kept: list[str] = []
+    used = 0
+    for cluster in reversed(_graphemes(text)):
+        cw = _cluster_width(cluster)
+        if used + cw > budget:
+            break
+        kept.append(cluster)
+        used += cw
+    kept.reverse()
+    return ellipsis + "".join(kept)
+
+
+def format_display_path(
+    path: str,
+    *,
+    max_width: int | None,
+    mode: Literal["middle", "left"] = "middle",
+    ascii_mode: bool = False,
+) -> str:
+    """Elide a long display path on segment boundaries without crushing its basename.
+
+    Uses segment-aware middle-ellipsis by default (preserving the leading mount root and as
+    many trailing segments as fit) and degrades gracefully to left-ellipsis when narrow.
+    Never truncates when ``max_width`` is ``None`` or non-positive.
+    """
+    text = encode_display_text(path)
+    if max_width is None or max_width <= 0:
+        return text
+    text_width = _display_width(text)
+    if text_width <= max_width:
+        return text
+
+    ellipsis = "..." if ascii_mode else "…"
+    is_abs = text.startswith("/")
+    parts = [part for part in text.split("/") if part]
+    if len(parts) <= 1:
+        candidate = _left_truncate_text(text, max_width, ellipsis)
+        return candidate if _display_width(candidate) < text_width else text
+
+    if mode == "middle" and len(parts) >= 3:
+        left_anchor = f"/{parts[0]}" if is_abs else parts[0]
+        tail: list[str] = []
+        best: str | None = None
+        for seg in reversed(parts[1:]):
+            trial_tail = [seg, *tail]
+            candidate = f"{left_anchor}/{ellipsis}/{'/'.join(trial_tail)}"
+            if _display_width(candidate) <= max_width:
+                tail = trial_tail
+                best = candidate
+            else:
+                break
+        if best is not None and _display_width(best) < text_width:
+            return best
+
+    # Graceful fallback to left-ellipsis so the project basename is preserved.
+    tail = []
+    best = None
+    for seg in reversed(parts):
+        trial_tail = [seg, *tail]
+        candidate = f"{ellipsis}/{'/'.join(trial_tail)}"
+        if _display_width(candidate) <= max_width:
+            tail = trial_tail
+            best = candidate
+        else:
+            break
+    if best is not None and _display_width(best) < text_width:
+        return best
+
+    # Extreme narrow fallback: left-truncate full path safely by grapheme width so ellipsis is never dropped.
+    candidate = _left_truncate_text(text, max_width, ellipsis)
+    return candidate if _display_width(candidate) < text_width else text
+
+
+def format_display_paths(
+    paths: Sequence[str],
+    *,
+    max_width: int | None,
+    mode: Literal["middle", "left"] = "middle",
+    ascii_mode: bool = False,
+) -> list[str]:
+    """Elide a sequence of paths while guaranteeing distinct inputs never collide."""
+    sanitized = [encode_display_text(p) for p in paths]
+    rendered = [format_display_path(p, max_width=max_width, mode=mode, ascii_mode=ascii_mode) for p in sanitized]
+    if max_width is None or max_width <= 0 or len(rendered) <= 1:
+        return rendered
+
+    groups: dict[str, list[int]] = {}
+    for idx, item in enumerate(rendered):
+        groups.setdefault(item, []).append(idx)
+    for indices in groups.values():
+        if len(indices) <= 1:
+            continue
+        distinct_originals = {sanitized[i] for i in indices}
+        if len(distinct_originals) <= 1:
+            continue
+        # Fall back to full sanitized paths for colliding distinct rows so identity is never lost.
+        for i in indices:
+            rendered[i] = sanitized[i]
+    return rendered
 
 
 def format_version_label(version: str) -> str:
@@ -150,13 +284,17 @@ class StatusSpinner:
         ascii_mode: bool = False,
         width: int | None = None,
         interval_seconds: float = SPINNER_INTERVAL_SECONDS,
+        delay_seconds: float = 0.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.message = message
+        self.step: int | None = None
+        self.total: int | None = None
         self.stream = sys.stderr if stream is None else stream
         self.enabled = bool(color)
         self.ascii_mode = ascii_mode
         self.width = width
+        self.delay_seconds = max(0.0, float(delay_seconds))
         self._spinner = Spinner(
             interval_seconds=interval_seconds,
             color=color,
@@ -165,6 +303,16 @@ class StatusSpinner:
         )
         self._clock = clock
         self._rendered = False
+
+    def set_status(self, message: str, *, step: int | None = None, total: int | None = None) -> None:
+        """Update the spinner message and optional deterministic progress without resetting clock."""
+        self.message = message
+        if total is not None and total > 0 and step is not None:
+            self.step = max(0, min(int(total), int(step)))
+            self.total = int(total)
+        else:
+            self.step = None
+            self.total = None
 
     def _columns(self) -> int:
         if isinstance(self.width, int) and self.width > 0:
@@ -178,30 +326,61 @@ class StatusSpinner:
         """Write one single-row carriage-return spinner status line to ``self.stream``."""
         if not self.enabled:
             return
-        step = self._spinner.step(now)
+        current = self._clock() if now is None else now
+        if self.delay_seconds > 0 and (current - self._spinner._started_at) < self.delay_seconds:
+            return
+        frame_step = self._spinner.step(current)
         glyph = spinner_frame(
-            step,
+            frame_step,
             color=True,
             ascii_mode=self.ascii_mode,
             ansi_code=self._spinner.ansi_code,
         )
         if not glyph:
             return
-        raw_glyph = spinner_glyph(step, ascii_mode=self.ascii_mode)
+        raw_glyph = spinner_glyph(frame_step, ascii_mode=self.ascii_mode)
+        columns = self._columns()
         # Keep the status strictly within one physical row (columns - 1) so \r\x1b[2K always erases cleanly.
-        budget = self._columns() - 1 - _display_width(raw_glyph) - 1
+        max_row = columns - 1
+        glyph_width = _display_width(raw_glyph)
+
+        prefix_styled = glyph
+        prefix_width = glyph_width
+
+        if self.step is not None and self.total is not None and self.total > 0:
+            count_text = f"{self.step}/{self.total}"
+            if columns >= 60:
+                bar_styled, bar_width = _format_activity_progress_bar(
+                    self.step,
+                    self.total,
+                    width=10,
+                    color=True,
+                    ascii_mode=self.ascii_mode,
+                )
+                if glyph_width + 1 + bar_width <= max_row:
+                    prefix_styled = f"{glyph} {bar_styled}"
+                    prefix_width = glyph_width + 1 + bar_width
+            else:
+                if glyph_width + 1 + len(count_text) <= max_row:
+                    count_ansi = f"{BOLD}{GREEN if self.step >= self.total else CYAN}"
+                    prefix_styled = f"{glyph} {style_text(count_text, count_ansi, color=True)}"
+                    prefix_width = glyph_width + 1 + len(count_text)
+
+        sep = "  " if (self.step is not None and self.total is not None and self.total > 0 and columns >= 60) else " "
+        budget = max_row - prefix_width - len(sep)
         if budget <= 0:
-            line = glyph
+            line = prefix_styled
         else:
-            display_message, truncated = _truncate_text(self.message, budget)
+            raw_message = _normalize_ascii_text(self.message) if self.ascii_mode else self.message
+            display_message, truncated = _truncate_text(raw_message, budget)
             if truncated and self.ascii_mode and display_message.endswith("…"):
                 display_message = display_message[:-1] + "."
-            line = f"{glyph} {style_dim(display_message, color=True)}"
+            line = f"{prefix_styled}{sep}{style_dim(display_message, color=True)}"
         try:
             self.stream.write(f"\r\x1b[2K{line}")
             self.stream.flush()
             self._rendered = True
-        except OSError:
+        except (OSError, ValueError):
             self.enabled = False
 
     def clear(self) -> None:
@@ -211,7 +390,7 @@ class StatusSpinner:
         try:
             self.stream.write("\r\x1b[2K")
             self.stream.flush()
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
             self._rendered = False
@@ -229,6 +408,52 @@ class StatusSpinner:
             if remaining <= 0:
                 return
             sleep_fn(min(self._spinner.interval_seconds, remaining))
+
+
+def _format_activity_progress_bar(
+    step: int,
+    total: int,
+    *,
+    width: int = 10,
+    color: bool = True,
+    ascii_mode: bool = False,
+) -> tuple[str, int]:
+    """Render an activity step/item progress bar and return ``(styled_text, visible_width)``.
+
+    Prevents a visually full bar while ``step < total`` without altering task percentage bars.
+    """
+    completed = max(0, min(total, step))
+    percent = (completed / total) * 100.0
+    raw_label = f"{completed}/{total}"
+    pct_col = f"{raw_label:>5}"
+    is_complete = completed >= total
+
+    if not ascii_mode:
+        half_steps = round((percent / 100.0) * width * 2)
+        if not is_complete:
+            half_steps = min(half_steps, width * 2 - 1)
+        full_cells, has_half = divmod(max(0, min(width * 2, half_steps)), 2)
+        filled = ("█" * full_cells) + ("▌" if has_half else "")
+        empty = "░" * (width - full_cells - has_half)
+    else:
+        full_cells = round((percent / 100.0) * width)
+        if not is_complete:
+            full_cells = min(full_cells, width - 1)
+        full_cells = max(0, min(width, full_cells))
+        filled = "#" * full_cells
+        empty = "-" * (width - full_cells)
+
+    fill_ansi = GREEN if is_complete else CYAN
+    pct_ansi = f"{BOLD}{fill_ansi}"
+    bar = (
+        f"{style_dim('[', color=color)}"
+        f"{style_text(filled, fill_ansi, color=color)}"
+        f"{style_dim(empty, color=color)}"
+        f"{style_dim(']', color=color)}"
+    )
+    styled_pct_col = style_text(pct_col, pct_ansi, color=color)
+    visible_width = (width + 2) + 1 + len(pct_col)
+    return f"{bar} {styled_pct_col}", visible_width
 
 
 def format_progress_bar(
@@ -283,11 +508,34 @@ def format_project_header(
     width: int = 120,
     color: bool = False,
     wrap: bool = False,
+    ascii_mode: bool = False,
+    elide: bool = True,
 ) -> str:
-    """Format a ``Project:`` header line, optionally wrapping long headers."""
+    """Format a ``Project:`` header line, eliding long paths on interactive TTY or wrapping."""
     if header.startswith("Project: "):
         rest = header[len("Project: ") :]
         if wrap and width > 0 and _display_width(header) >= width:
+            if color and elide:
+                raw_path = rest
+                suffix = ""
+                if rest.endswith(")") and " (" in rest:
+                    candidate_path, candidate_suffix = rest.rsplit(" (", 1)
+                    if "/" in candidate_path:
+                        raw_path = candidate_path
+                        suffix = f" ({candidate_suffix}"
+                if "/" in raw_path:
+                    prefix_width = _display_width("Project: ")
+                    suffix_width = _display_width(suffix)
+                    budget = width - prefix_width - suffix_width - 1
+                    if budget >= 24:
+                        elided = format_display_path(
+                            raw_path,
+                            max_width=budget,
+                            mode="middle",
+                            ascii_mode=ascii_mode,
+                        )
+                        if _display_width(f"Project: {elided}{suffix}") < width:
+                            return f"{style_bold('Project:', color=color)} {elided}{suffix}"
             return f"{style_bold('Project:', color=color)}\n  {rest}"
         return f"{style_bold('Project:', color=color)} {rest}"
     return style_bold(header, color=color)
@@ -371,6 +619,7 @@ def wrap_joined_segments(
     *,
     width: int,
     color: bool,
+    prefix: str = "",
 ) -> list[str]:
     """Join short metadata segments with `` · `` and wrap cleanly on segment boundaries."""
     if not parts:
@@ -378,20 +627,21 @@ def wrap_joined_segments(
     sep_plain = " · "
     sep_styled = style_dim(sep_plain, color=color)
     sep_width = _display_width(sep_plain)
+    prefix_width = _visible_width(prefix)
     lines: list[str] = []
     current: list[str] = []
-    current_width = 0
+    current_width = prefix_width
     for part in parts:
-        part_width = _display_width(part)
+        part_width = _visible_width(part)
         if current and current_width + sep_width + part_width >= width:
-            lines.append(sep_styled.join(current))
+            lines.append(f"{prefix}{sep_styled.join(current)}")
             current = [part]
-            current_width = part_width
+            current_width = prefix_width + part_width
         else:
-            current_width = (current_width + sep_width + part_width) if current else part_width
+            current_width = (current_width + sep_width + part_width) if current else (prefix_width + part_width)
             current.append(part)
     if current:
-        lines.append(sep_styled.join(current))
+        lines.append(f"{prefix}{sep_styled.join(current)}")
     return lines
 
 
@@ -406,18 +656,19 @@ def agent_hero_line(
     color: bool,
     ascii_mode: bool,
 ) -> str:
-    """Render a monochrome-first agent status hero line with a 1-character TTY LED."""
+    """Render a monochrome-first agent status hero line with a column-0 TTY LED rail."""
     version_part = f" {format_version_label(version)}" if version is not None else ""
     state_word = style_dim(state, color=color) if state == "stopped" else state
     dot = status_led(state, color=color, ascii_mode=ascii_mode)
-    parts = [f"{style_bold(subject, color=color)}{version_part}", f"{dot}{state_word}"]
+    sep = style_dim(" · ", color=color)
+    parts = [f"{dot}{style_bold(subject, color=color)}{version_part}", state_word]
     if pid is not None:
         parts.append(style_dim(f"PID {pid}", color=color))
     if unknown_version:
         parts.append(style_dim("(version unknown)", color=color))
     if suffix:
         parts.append(style_dim(suffix, color=color))
-    return "  ".join(parts)
+    return sep.join(parts)
 
 
 __all__ = [
@@ -429,14 +680,18 @@ __all__ = [
     "StatusSpinner",
     "agent_hero_line",
     "cue_line",
+    "format_display_path",
+    "format_display_paths",
     "format_path_prompt_block",
     "format_progress_bar",
     "format_project_header",
     "format_version_label",
+    "rail_indent",
     "spinner_frame",
     "spinner_glyph",
     "status_led",
     "status_marker_glyph",
+    "style_num",
     "version_mismatch_cue_lines",
     "wrap_joined_segments",
 ]

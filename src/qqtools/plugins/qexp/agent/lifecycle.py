@@ -1449,6 +1449,8 @@ def _start_machine_agent_locked(
     stdout=None,
     stderr=None,
     inspect_projects: bool = True,
+    sleep: Callable[[float], None] | None = None,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
 ):
     status_options = {} if inspect_projects else {"inspect_projects": False}
     status = get_machine_agent_status(machine_runtime, **status_options)
@@ -1457,14 +1459,18 @@ def _start_machine_agent_locked(
     _prepare_runtime_inventory_locked(machine_runtime)
     from .process import spawn_machine_agent_process
 
-    return spawn_machine_agent_process(
-        machine_runtime,
-        available_gpus=available_gpus,
-        loop_interval=loop_interval,
-        stdin=stdin,
-        stdout=stdout,
-        stderr=stderr,
-    )
+    spawn_kwargs: dict[str, Any] = {
+        "available_gpus": available_gpus,
+        "loop_interval": loop_interval,
+        "stdin": stdin,
+        "stdout": stdout,
+        "stderr": stderr,
+    }
+    if sleep is not None:
+        spawn_kwargs["sleep"] = sleep
+    if on_status is not None:
+        spawn_kwargs["on_status"] = on_status
+    return spawn_machine_agent_process(machine_runtime, **spawn_kwargs)
 
 
 def start_machine_agent(
@@ -1475,21 +1481,27 @@ def start_machine_agent(
     stdin=None,
     stdout=None,
     stderr=None,
+    sleep: Callable[[float], None] | None = None,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
 ):
     """Spawn the unique persistent machine agent."""
     machine_runtime = runtime if isinstance(runtime, MachineRuntime) else MachineRuntime(runtime)
     machine_runtime.require_initialized()
     if machine_runtime.paths["replacement_transaction"].exists():
         raise MachineAgentStartBlockedError("machine agent start is blocked by a pending machine replacement.")
+    start_kwargs: dict[str, Any] = {
+        "available_gpus": available_gpus,
+        "loop_interval": loop_interval,
+        "stdin": stdin,
+        "stdout": stdout,
+        "stderr": stderr,
+    }
+    if sleep is not None:
+        start_kwargs["sleep"] = sleep
+    if on_status is not None:
+        start_kwargs["on_status"] = on_status
     with machine_runtime.agent_lifecycle_guard():
-        return _start_machine_agent_locked(
-            machine_runtime,
-            available_gpus=available_gpus,
-            loop_interval=loop_interval,
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-        )
+        return _start_machine_agent_locked(machine_runtime, **start_kwargs)
 
 
 def ensure_machine_agent_started(
@@ -1503,6 +1515,8 @@ def ensure_machine_agent_started(
     inspect_projects: bool = True,
     verify_locked: Callable[[], object] | None = None,
     allow_start: bool = True,
+    sleep: Callable[[float], None] | None = None,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
 ):
     """Return the running agent status, starting it atomically when absent."""
     machine_runtime = runtime if isinstance(runtime, MachineRuntime) else MachineRuntime(runtime)
@@ -1522,15 +1536,19 @@ def ensure_machine_agent_started(
                 "The local agent is stopped; starting the machine agent requires explicit confirmation. Run qexp agent start to start it."
             )
         try:
-            process = _start_machine_agent_locked(
-                machine_runtime,
-                available_gpus=available_gpus,
-                loop_interval=loop_interval,
-                stdin=stdin,
-                stdout=stdout,
-                stderr=stderr,
+            start_kwargs: dict[str, Any] = {
+                "available_gpus": available_gpus,
+                "loop_interval": loop_interval,
+                "stdin": stdin,
+                "stdout": stdout,
+                "stderr": stderr,
                 **status_options,
-            )
+            }
+            if sleep is not None:
+                start_kwargs["sleep"] = sleep
+            if on_status is not None:
+                start_kwargs["on_status"] = on_status
+            process = _start_machine_agent_locked(machine_runtime, **start_kwargs)
         except RuntimeError:
             status = get_machine_agent_status(machine_runtime, **status_options)
             if status["is_running"]:
@@ -1560,7 +1578,25 @@ def _require_stale_agent_pid(runtime: MachineRuntime) -> None:
     raise MachineAgentStopError(f"recovery_blocked: cannot verify machine agent ownership of live pid {pid}.")
 
 
-def _stop_machine_agent_locked(machine_runtime: MachineRuntime, *, timeout: float) -> bool:
+def _emit_lifecycle_status(
+    on_status: Callable[[dict[str, Any]], None] | None,
+    payload: dict[str, Any],
+) -> None:
+    if on_status is None:
+        return
+    try:
+        on_status(payload)
+    except Exception:
+        return
+
+
+def _stop_machine_agent_locked(
+    machine_runtime: MachineRuntime,
+    *,
+    timeout: float,
+    sleep: Callable[[float], None] | None = None,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
+) -> bool:
     from ..runtime.resources.idle_job import read_idle_job_ownership
     from .idle_job import DEFAULT_SHUTDOWN_EXTRA_SECONDS, IdleJobSupervisor
     from .idle_job_config import load_idle_job_config
@@ -1583,7 +1619,9 @@ def _stop_machine_agent_locked(machine_runtime: MachineRuntime, *, timeout: floa
                 if identity is None:
                     _require_stale_agent_pid(machine_runtime)
                 if read_idle_job_ownership(machine_runtime.root) is not None:
-                    if not IdleJobSupervisor(machine_runtime).shutdown(timeout_seconds=timeout):
+                    _emit_lifecycle_status(on_status, {"phase": "idle_job_cleanup"})
+                    supervisor_kwargs = {"sleep": sleep} if sleep is not None else {}
+                    if not IdleJobSupervisor(machine_runtime, **supervisor_kwargs).shutdown(timeout_seconds=timeout):
                         raise MachineAgentStopError("recovery_blocked: Idle Job cleanup could not be confirmed.")
                 if identity is None:
                     machine_runtime.paths["pid"].unlink(missing_ok=True)
@@ -1596,6 +1634,7 @@ def _stop_machine_agent_locked(machine_runtime: MachineRuntime, *, timeout: floa
         reclaim_stopped_agent()
         return False
     pid, _instance_id, start_ticks = identity
+    _emit_lifecycle_status(on_status, {"phase": "stopping", "pid": pid})
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -1615,7 +1654,7 @@ def _stop_machine_agent_locked(machine_runtime: MachineRuntime, *, timeout: floa
 
     deadline = time.monotonic() + timeout
     while still_running() and time.monotonic() < deadline:
-        time.sleep(0.05)
+        (time.sleep if sleep is None else sleep)(0.05)
     if still_running():
         health = read_control_plane_health(
             machine_runtime.root,
@@ -1634,12 +1673,23 @@ def _stop_machine_agent_locked(machine_runtime: MachineRuntime, *, timeout: floa
     return True
 
 
-def stop_machine_agent(runtime: MachineRuntime | str | Path | None = None, *, timeout: float = 10.0) -> bool:
+def stop_machine_agent(
+    runtime: MachineRuntime | str | Path | None = None,
+    *,
+    timeout: float = 10.0,
+    sleep: Callable[[float], None] | None = None,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
+) -> bool:
     """Request a graceful machine-agent stop and wait for the process to exit."""
     machine_runtime = runtime if isinstance(runtime, MachineRuntime) else MachineRuntime(runtime)
     machine_runtime.require_initialized()
+    stop_kwargs: dict[str, Any] = {"timeout": timeout}
+    if sleep is not None:
+        stop_kwargs["sleep"] = sleep
+    if on_status is not None:
+        stop_kwargs["on_status"] = on_status
     with machine_runtime.agent_lifecycle_guard():
-        return _stop_machine_agent_locked(machine_runtime, timeout=timeout)
+        return _stop_machine_agent_locked(machine_runtime, **stop_kwargs)
 
 
 _DRAIN_PROJECT_IO_OPERATIONS = frozenset(
@@ -1772,6 +1822,8 @@ def _wait_for_active_writer_capture_completion(
     bindings: Sequence[ProjectBinding],
     *,
     timeout: float,
+    sleep: Callable[[float], None] | None = None,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
     """Let a running daemon finish initial writer-capture enrollment before stopping it."""
     from ..runtime.authority_scan import is_path_present
@@ -1793,7 +1845,8 @@ def _wait_for_active_writer_capture_completion(
                 return
         if not pending or time.monotonic() >= deadline:
             return
-        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        _emit_lifecycle_status(on_status, {"phase": "writer_capture"})
+        (time.sleep if sleep is None else sleep)(min(0.05, max(0.0, deadline - time.monotonic())))
 
 
 def stop_drained_machine_agent(
@@ -1802,6 +1855,8 @@ def stop_drained_machine_agent(
     *,
     expected_registry_revision: int,
     timeout: float = 10.0,
+    sleep: Callable[[float], None] | None = None,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Stop only after a guarded census proves that every binding is disabled and drained."""
     from contextlib import closing
@@ -1838,10 +1893,15 @@ def stop_drained_machine_agent(
                 eligible_project_ids.add(item.project_id)
 
         if _active_machine_identity(runtime) is not None and eligible_project_ids:
+            capture_kwargs: dict[str, Any] = {"timeout": timeout}
+            if sleep is not None:
+                capture_kwargs["sleep"] = sleep
+            if on_status is not None:
+                capture_kwargs["on_status"] = on_status
             _wait_for_active_writer_capture_completion(
                 runtime,
                 [item for item in roster.bindings if item.project_id in eligible_project_ids],
-                timeout=timeout,
+                **capture_kwargs,
             )
 
         with runtime.agent_lifecycle_guard():
@@ -1853,6 +1913,7 @@ def stop_drained_machine_agent(
             if not matches(current) or current.bindings != roster.bindings:
                 return blocked("registry_changed")
 
+            _emit_lifecycle_status(on_status, {"phase": "drain_blockers"})
             blockers = machine_drain_blockers(runtime, current.bindings, timeout=timeout)
             if blockers:
                 return blocked(blockers[0], blockers[1:])
@@ -1861,7 +1922,12 @@ def stop_drained_machine_agent(
                 with exclusive(runtime.paths["scheduler_lock"], blocking=False) as scheduler_stopped:
                     if not scheduler_stopped:
                         return blocked("agent_ownership_unavailable")
-            stopped = _stop_machine_agent_locked(runtime, timeout=timeout)
+            stop_kwargs: dict[str, Any] = {"timeout": timeout}
+            if sleep is not None:
+                stop_kwargs["sleep"] = sleep
+            if on_status is not None:
+                stop_kwargs["on_status"] = on_status
+            stopped = _stop_machine_agent_locked(runtime, **stop_kwargs)
             _retire_drained_terminal_observations(runtime, current.bindings, runtime_id=runtime_id)
             post_stop_blockers = machine_drain_blockers(runtime, current.bindings, timeout=timeout)
             if post_stop_blockers:
@@ -1879,6 +1945,8 @@ def restart_machine_agent(
     stdin=None,
     stdout=None,
     stderr=None,
+    sleep: Callable[[float], None] | None = None,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
 ):
     """Replace a running machine agent without treating it as a cold start."""
     machine_runtime = runtime if isinstance(runtime, MachineRuntime) else MachineRuntime(runtime)
@@ -1888,15 +1956,25 @@ def restart_machine_agent(
             raise MachineAgentStartBlockedError("machine agent restart is blocked by a pending machine replacement.")
         identity = _active_machine_identity(machine_runtime)
         previous_pid = identity[0] if identity is not None else None
-        _stop_machine_agent_locked(machine_runtime, timeout=10.0)
-        process = _start_machine_agent_locked(
-            machine_runtime,
-            available_gpus=available_gpus,
-            loop_interval=loop_interval,
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-        )
+        stop_kwargs: dict[str, Any] = {"timeout": 10.0}
+        if sleep is not None:
+            stop_kwargs["sleep"] = sleep
+        if on_status is not None:
+            stop_kwargs["on_status"] = on_status
+        _stop_machine_agent_locked(machine_runtime, **stop_kwargs)
+        _emit_lifecycle_status(on_status, {"phase": "starting"})
+        start_kwargs: dict[str, Any] = {
+            "available_gpus": available_gpus,
+            "loop_interval": loop_interval,
+            "stdin": stdin,
+            "stdout": stdout,
+            "stderr": stderr,
+        }
+        if sleep is not None:
+            start_kwargs["sleep"] = sleep
+        if on_status is not None:
+            start_kwargs["on_status"] = on_status
+        process = _start_machine_agent_locked(machine_runtime, **start_kwargs)
         process.previous_pid = previous_pid
         return process
 

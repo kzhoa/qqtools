@@ -7,6 +7,7 @@ import sys
 from collections.abc import Callable
 from typing import TextIO
 
+from .activity import suspend_active_activity
 from .errors import CliUsageError
 
 
@@ -28,11 +29,13 @@ def read_prompt(
     stderr: TextIO | None,
 ) -> str:
     if prompt_fn is not None:
-        return prompt_fn(prompt)
+        with suspend_active_activity():
+            return prompt_fn(prompt)
     stream = sys.stderr if stderr is None else stderr
-    stream.write(prompt)
-    stream.flush()
-    raw = sys.stdin.readline()
+    with suspend_active_activity():
+        stream.write(prompt)
+        stream.flush()
+        raw = sys.stdin.readline()
     if raw == "":
         raise CliUsageError("Confirmation cancelled on EOF.")
     return raw

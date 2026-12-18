@@ -81,12 +81,13 @@ def _case_status() -> None:
     _assert_plain_and_ascii_clean(plain, ascii_out)
     assert plain.splitlines() == [
         "Machine gpu-1 · Ready to accept tasks",
-        "Agent v1.4.8  running  PID 4321 · heartbeat 4s ago",
+        "Agent v1.4.8 · running · PID 4321 · heartbeat 4s ago",
         "2 visible GPUs (not a free GPU count) · 1/1 projects ready",
     ]
-    assert f"{BOLD}Machine gpu-1{RESET}" in tty
-    assert f"{GREEN}●{RESET} Ready to accept tasks" in tty
-    assert f"{GREEN}●{RESET} running" in tty
+    assert tty.splitlines()[0].startswith(f"{GREEN}●{RESET} {BOLD}Machine{RESET} gpu-1")
+    assert "Ready to accept tasks" in tty.splitlines()[0]
+    assert tty.splitlines()[1].startswith(f"{GREEN}●{RESET} {BOLD}Agent{RESET} v1.4.8")
+    assert tty.splitlines()[2].startswith(f"  {BOLD}2{RESET} visible GPUs")
 
 
 def _case_doctor() -> None:
@@ -120,17 +121,17 @@ def _case_doctor() -> None:
     ascii_out = _render_doctor(payload, {"color": False, "ascii": True})
     _assert_plain_and_ascii_clean(plain, ascii_out)
     assert plain.splitlines() == [
-        "Project /shared/proj needs attention.",
+        "Project /shared/proj · needs attention",
         "1 Project enabled on this machine.",
-        "Local agent is stopped.",
+        "Local agent · stopped",
         "  ↳ The local agent is stopped.",
         "Start the local agent.",
         "Next: qexp agent start",
     ]
-    assert f"{YELLOW}●{RESET} Project {BOLD}/shared/proj{RESET} needs attention." == tty.splitlines()[0]
+    assert f"{YELLOW}●{RESET} {BOLD}Project{RESET} /shared/proj{DIM} · {RESET}needs attention" == tty.splitlines()[0]
     assert f"  {YELLOW}↳{RESET} The local agent is stopped." == tty.splitlines()[3]
-    assert f"{YELLOW}Project /shared/proj needs attention." not in tty
-    assert f"{DIM}○{RESET} {DIM}stopped{RESET}" in tty.splitlines()[2]
+    assert f"{YELLOW}Project /shared/proj" not in tty
+    assert f"{DIM}○{RESET} {BOLD}Local agent{RESET}{DIM} · {RESET}{DIM}stopped{RESET}" == tty.splitlines()[2]
     assert f"{DIM}Next: qexp agent start{RESET}" == tty.splitlines()[-1]
 
 
@@ -152,13 +153,17 @@ def _case_agent_status() -> None:
     ascii_out = _render_agent_status(payload, {**pres, "color": False, "ascii": True})
     _assert_plain_and_ascii_clean(plain, ascii_out)
     assert plain.splitlines() == [
-        "qexp agent v1.4.6  running  PID 4321",
+        "qexp agent v1.4.6 · running · PID 4321",
         "  ↳ CLI is v1.4.8 — run qexp agent restart to switch",
         "",
-        "Machine gpu-1 · 1 project enabled",
+        "Machine gpu-1 · Projects 1 enabled",
     ]
-    assert f"{BOLD}qexp agent{RESET} v1.4.6  {GREEN}●{RESET} running  {DIM}PID 4321{RESET}" == tty.splitlines()[0]
+    assert (
+        f"{GREEN}●{RESET} {BOLD}qexp agent{RESET} v1.4.6{DIM} · {RESET}running{DIM} · {RESET}{DIM}PID 4321{RESET}"
+        == tty.splitlines()[0]
+    )
     assert f"  {YELLOW}↳{RESET} CLI is {BOLD}v1.4.8{RESET}" in tty.splitlines()[1]
+    assert f"  Machine gpu-1{DIM} · {RESET}Projects {BOLD}1{RESET} enabled" == tty.splitlines()[3]
 
 
 def _case_agent_start() -> None:
@@ -200,12 +205,12 @@ def _case_agent_restart() -> None:
     _assert_plain_and_ascii_clean(plain, ascii_out)
     assert plain.splitlines() == [
         "Agent restarted.",
-        "qexp agent v1.4.8  running  PID 5678  (was PID 4321)",
+        "qexp agent v1.4.8 · running · PID 5678 · (was PID 4321)",
         "MachineRuntime root: /runtime",
         "Mode: daemon",
         "Project readiness verified for 1 enabled Project.",
     ]
-    assert f"{GREEN}●{RESET} running" in tty
+    assert f"{GREEN}●{RESET} {BOLD}qexp agent{RESET} v1.4.8{DIM} · {RESET}running" in tty
 
 
 def _case_agent_stop() -> None:
@@ -214,8 +219,9 @@ def _case_agent_stop() -> None:
     tty = _render_agent_operation(payload, {"color": True, "ascii": False})
     ascii_out = _render_agent_operation(payload, {"color": False, "ascii": True})
     _assert_plain_and_ascii_clean(plain, ascii_out)
-    assert plain.splitlines() == ["qexp agent  stopped", "Machine gpu-1 · previous PID 4321"]
-    assert f"{DIM}○{RESET} {DIM}stopped{RESET}" in tty
+    assert plain.splitlines() == ["qexp agent · stopped", "Machine gpu-1 · previous PID 4321"]
+    assert f"{DIM}○{RESET} {BOLD}qexp agent{RESET}{DIM} · {RESET}{DIM}stopped{RESET}" == tty.splitlines()[0]
+    assert tty.splitlines()[1].startswith("  Machine gpu-1")
 
 
 def _case_gpus() -> None:
@@ -349,15 +355,15 @@ def _case_up() -> None:
     ascii_out = _render_up(payload, {"color": False, "ascii": True})
     _assert_plain_and_ascii_clean(plain, ascii_out)
     assert plain.splitlines() == [
-        "Timed out waiting for Project /shared/proj on gpu-1.",
+        "Project /shared/proj · timed out on gpu-1",
         "The local agent was already running.",
         "Readiness: waiting for snapshot.",
         "  ↳ Other Project /shared/other: unreachable. Idle Job follows local training dispatch.",
         "Next: qexp doctor -p /shared/proj",
     ]
-    assert f"{YELLOW}●{RESET} {BOLD}Timed out waiting for Project /shared/proj on gpu-1.{RESET}" == tty.splitlines()[0]
+    assert f"{YELLOW}●{RESET} {BOLD}Project{RESET} /shared/proj{DIM} · {RESET}timed out on gpu-1" == tty.splitlines()[0]
     assert f"  {YELLOW}↳{RESET} Other Project /shared/other:" in tty.splitlines()[3]
-    assert f"{YELLOW}Timed out waiting" not in tty
+    assert f"{YELLOW}Project /shared/proj" not in tty
     assert f"{DIM}Next: qexp doctor -p /shared/proj{RESET}" == tty.splitlines()[-1]
 
 
@@ -387,7 +393,7 @@ def _case_down() -> None:
     ascii_out = _render_down(payload, {"color": False, "ascii": True})
     _assert_plain_and_ascii_clean(plain, ascii_out)
     assert plain.splitlines() == [
-        "Project /shared/proj is disabled on gpu-1.",
+        "Project /shared/proj · disabled on gpu-1",
         "  ↳ Local work is still draining.",
         "  1 active GPU reservations (task-1)",
         "0 Projects enabled on this machine.",
@@ -395,7 +401,10 @@ def _case_down() -> None:
         "  task-1",
         "Next: qexp down --wait --stop-agent",
     ]
-    assert f"{DIM}○{RESET} {DIM}disabled{RESET}" in tty.splitlines()[0]
+    assert (
+        f"{DIM}○{RESET} {BOLD}Project{RESET} /shared/proj{DIM} · {RESET}{DIM}disabled{RESET} on gpu-1"
+        == tty.splitlines()[0]
+    )
     assert f"  {YELLOW}↳{RESET} Local work is still draining." == tty.splitlines()[1]
     assert f"{YELLOW}Local work is still draining." not in tty
     assert f"  {YELLOW}↳{RESET} Local agent stop blocked by active work." == tty.splitlines()[4]
@@ -816,7 +825,7 @@ def test_dispatch_through_f2_setup_and_f1_agent_stop_receipts(tmp_path: Path, ca
     assert main(["--machine-runtime-root", str(runtime.root), "agent", "stop"]) == 0
     stop_out = capsys.readouterr().out
     assert stop_out.splitlines() == [
-        "qexp agent  stopped  (already stopped)",
+        "qexp agent · stopped · (already stopped)",
         "Machine gpu-1",
     ]
     assert main(["--machine-runtime-root", str(runtime.root), "agent", "stop", "--json"]) == 0

@@ -26,6 +26,7 @@ from ..progress_policy import validate_interval_seconds
 from ..runtime import group_observation_policy
 from ..runtime.group_namespace import GroupNotPublished, GroupPublicationUnavailable, GroupRecordNotFound
 from ..runtime.observation.api import ObservationError
+from .activity import ActivityIndicator
 from .errors import CliOperationalError, CliUsageError
 from .outcome import CommandOutcome
 from .output import CliOutput, OutputKind
@@ -874,18 +875,20 @@ def dispatch_project(
                     )
         return CommandOutcome(0, CliOutput(kind, result))
     if handler == "status":
-        result, warning_instance = status_commands.observe_project_status(
-            cfg,
-            selection_source=selection_source,
-            machine_runtime=execution_context.machine_runtime,
-        )
+        with ActivityIndicator("Checking project status…", args=args, background=True):
+            result, warning_instance = status_commands.observe_project_status(
+                cfg,
+                selection_source=selection_source,
+                machine_runtime=execution_context.machine_runtime,
+            )
         presentation = {"project_line": project_line, "implicit_project": True} if project_line is not None else {}
         presentation["machine_runtime_root"] = str(execution_context.machine_runtime.root)
         presentation["snapshot_warning_instance"] = warning_instance
         return CommandOutcome(0, CliOutput(OutputKind.STATUS, result, presentation))
     if handler in {"machine_list", "machine_show"}:
         if handler == "machine_list":
-            result = observer.list_machines(cfg)
+            with ActivityIndicator("Loading machines…", args=args, background=True):
+                result = observer.list_machines(cfg)
             presentation = {
                 "project_path": str(cfg.project_root),
                 "machine_runtime_root": str(execution_context.machine_runtime.root),
@@ -898,21 +901,23 @@ def dispatch_project(
             return CommandOutcome(0, CliOutput(OutputKind.MACHINE_SHOW, result))
     if handler in {"admin_check", "admin_repair"}:
         context = get_execution_context()
-        result = (
-            verify_integrity(
-                context.local_cfg,
-                reservation_runtime_root=context.reservation_root,
-                project_id=context.project_id,
-                max_work_items=args.max_work_items,
+        label = "Checking project integrity…" if handler == "admin_check" else "Repairing project metadata…"
+        with ActivityIndicator(label, args=args, background=True):
+            result = (
+                verify_integrity(
+                    context.local_cfg,
+                    reservation_runtime_root=context.reservation_root,
+                    project_id=context.project_id,
+                    max_work_items=args.max_work_items,
+                )
+                if handler == "admin_check"
+                else repair_metadata(
+                    context.local_cfg,
+                    reservation_runtime_root=context.reservation_root,
+                    max_work_items=args.max_work_items,
+                    retry_intervention=getattr(args, "retry_intervention", False),
+                )
             )
-            if handler == "admin_check"
-            else repair_metadata(
-                context.local_cfg,
-                reservation_runtime_root=context.reservation_root,
-                max_work_items=args.max_work_items,
-                retry_intervention=getattr(args, "retry_intervention", False),
-            )
-        )
         output_kind = OutputKind.DOCTOR_VERIFY if handler == "admin_check" else OutputKind.DOCTOR_REPAIR
         presentation = {
             "project_path": str(cfg.project_root),
@@ -939,17 +944,18 @@ def dispatch_project(
     if handler == "admin_clean":
         context = get_execution_context()
         try:
-            result = cleanup.clean(
-                context.local_cfg,
-                task_id=args.task_id,
-                group=args.group,
-                older_than_days=args.older_than / 86400,
-                limit=args.limit,
-                dry_run=args.dry_run,
-                max_work_items=args.max_work_items,
-                waive_unregistered_machines=args.waive_unregistered_machines,
-                reservation_runtime_root=context.reservation_root,
-            )
+            with ActivityIndicator("Scanning tasks for cleanup…", args=args, background=True):
+                result = cleanup.clean(
+                    context.local_cfg,
+                    task_id=args.task_id,
+                    group=args.group,
+                    older_than_days=args.older_than / 86400,
+                    limit=args.limit,
+                    dry_run=args.dry_run,
+                    max_work_items=args.max_work_items,
+                    waive_unregistered_machines=args.waive_unregistered_machines,
+                    reservation_runtime_root=context.reservation_root,
+                )
         except ValueError as exc:
             raise CliUsageError(str(exc)) from exc
         operations = result.get("operations")

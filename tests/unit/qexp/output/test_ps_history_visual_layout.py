@@ -223,7 +223,9 @@ def test_ps_layout_margins_alignment_and_narrow_fallback(width: int) -> None:
         "human",
     )
     colored_plain = _strip_ansi(colored)
-    assert "\x1b[1mProject:\x1b[0m\n  " in colored
+    assert colored.splitlines()[0].startswith("\x1b[1mProject:\x1b[0m /inspire/…/")
+    assert colored.splitlines()[0].endswith("/run-01")
+    assert _display_width(colored_plain.splitlines()[0]) < width
     assert "\x1b[1m8mjnp9t5vnpc\x1b[0m  " in colored
     assert "(" not in colored_plain.split("Running (2)", 1)[1].splitlines()[1]  # no outer parens around name
     assert "\x1b[2mpending (not started)\x1b[0m" in colored

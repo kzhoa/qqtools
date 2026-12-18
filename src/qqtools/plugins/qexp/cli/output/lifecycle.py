@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from .components import cue_line, status_led
+from .components import cue_line, format_display_path, status_led, style_num
 from .core import OutputContract, OutputKind
 from .intake import idle_job_healthy_label, idle_job_unhealthy_lines, validate_capabilities
 from .primitives import (
@@ -38,14 +38,22 @@ def _validate_up(payload: Any) -> None:
 def _render_up(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     color = bool(_presentation.get("color", False))
     ascii_mode = is_ascii_mode(_presentation)
+    details = bool(_presentation.get("details"))
+    width = int(_presentation.get("terminal_width") or 120)
     project = _sanitize(result["project"])
+    display_project = (
+        format_display_path(project, max_width=max(36, width - 36), ascii_mode=ascii_mode)
+        if (color and not details)
+        else project
+    )
     machine = _sanitize(result["machine_name"])
+    sep = style_dim(" · ", color=color)
     if result["status"] == "ready":
         dot = status_led("ready", color=color, ascii_mode=ascii_mode)
-        lines = [f"Project {style_bold(project, color=color)} is {dot}ready on {style_bold(machine, color=color)}."]
+        lines = [f"{dot}{style_bold('Project', color=color)} {display_project}{sep}ready on {machine}"]
     else:
         dot = status_led("degraded", color=color, ascii_mode=ascii_mode)
-        lines = [f"{dot}{style_bold(f'Timed out waiting for Project {project} on {machine}.', color=color)}"]
+        lines = [f"{dot}{style_bold('Project', color=color)} {display_project}{sep}timed out on {machine}"]
         lines.append(
             "This request started the local agent."
             if result["agent_started"]
@@ -135,11 +143,19 @@ def _drain_evidence_lines(drain: Mapping[str, Any]) -> list[str]:
 def _render_down(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     color = bool(_presentation.get("color", False))
     ascii_mode = is_ascii_mode(_presentation)
+    details = bool(_presentation.get("details"))
+    width = int(_presentation.get("terminal_width") or 120)
     project = _sanitize(result["project"])
+    display_project = (
+        format_display_path(project, max_width=max(36, width - 36), ascii_mode=ascii_mode)
+        if (color and not details)
+        else project
+    )
     machine = _sanitize(result["machine_name"])
+    sep = style_dim(" · ", color=color)
     dot = status_led("disabled", color=color, ascii_mode=ascii_mode)
     lines = [
-        f"Project {style_bold(project, color=color)} is {dot}{style_dim('disabled', color=color)} on {style_bold(machine, color=color)}."
+        f"{dot}{style_bold('Project', color=color)} {display_project}{sep}{style_dim('disabled', color=color)} on {machine}"
     ]
     status = result["status"]
     if status == "draining":
@@ -157,7 +173,7 @@ def _render_down(result: Mapping[str, Any], _presentation: Mapping[str, object])
     if status != "disabled":
         lines.extend(_drain_evidence_lines(result["drain"]))
     count = result["enabled_project_count"]
-    lines.append(f"{count} {'Project' if count == 1 else 'Projects'} enabled on this machine.")
+    lines.append(f"{style_num(count, color=color)} {'Project' if count == 1 else 'Projects'} enabled on this machine.")
     if result["maintenance"]:
         lines.append("All local Projects are drained and the agent is stopped.")
     agent_stop = result["agent_stop"]
@@ -197,26 +213,36 @@ def _validate_doctor(payload: Any) -> None:
 def _render_doctor(result: Mapping[str, Any], _presentation: Mapping[str, object]) -> str:
     color = bool(_presentation.get("color", False))
     ascii_mode = is_ascii_mode(_presentation)
+    details = bool(_presentation.get("details"))
+    width = int(_presentation.get("terminal_width") or 120)
     project = _sanitize(result["project"])
-    styled_project = style_bold(project, color=color)
+    display_project = (
+        format_display_path(project, max_width=max(36, width - 36), ascii_mode=ascii_mode)
+        if (color and not details)
+        else project
+    )
+    sep = style_dim(" · ", color=color)
+    project_label = f"{style_bold('Project', color=color)} {display_project}"
     heading = {
-        "maintenance": f"{status_led('inactive', color=color, ascii_mode=ascii_mode)}Project {styled_project} is in clean maintenance.",
-        "healthy": f"Project {styled_project} is {status_led('healthy', color=color, ascii_mode=ascii_mode)}healthy.",
-        "blocked": f"{status_led('degraded', color=color, ascii_mode=ascii_mode)}Project {styled_project} needs attention.",
-        "repaired": f"{status_led('completed', color=color, ascii_mode=ascii_mode)}Project {styled_project} repair completed.",
+        "maintenance": f"{status_led('inactive', color=color, ascii_mode=ascii_mode)}{project_label}{sep}in clean maintenance",
+        "healthy": f"{status_led('healthy', color=color, ascii_mode=ascii_mode)}{project_label}{sep}healthy",
+        "blocked": f"{status_led('degraded', color=color, ascii_mode=ascii_mode)}{project_label}{sep}needs attention",
+        "repaired": f"{status_led('completed', color=color, ascii_mode=ascii_mode)}{project_label}{sep}repair completed",
     }
     lines = [heading[result["status"]]]
-    if _presentation.get("details"):
+    if details:
         lines.append("Machine runtime: " + _sanitize(result["machine_runtime_root"]))
         lines.append("Registration: " + _sanitize(result["registration_state"]))
     count = result["enabled_project_count"]
     if count is not None:
-        lines.append(f"{count} {'Project' if count == 1 else 'Projects'} enabled on this machine.")
+        lines.append(
+            f"{style_num(count, color=color)} {'Project' if count == 1 else 'Projects'} enabled on this machine."
+        )
     if result["agent_state"] != "unknown":
         agent_state = str(result["agent_state"])
         agent_dot = status_led(agent_state, color=color, ascii_mode=ascii_mode)
         agent_word = style_dim(agent_state, color=color) if agent_state == "stopped" else agent_state
-        lines.append(f"Local agent is {agent_dot}{agent_word}.")
+        lines.append(f"{agent_dot}{style_bold('Local agent', color=color)}{sep}{agent_word}")
     drain = result["drain"]
     if drain and (drain["state"] in {"draining", "unavailable"} or result["schema_version"] == 6):
         lines.extend(_drain_evidence_lines(drain))

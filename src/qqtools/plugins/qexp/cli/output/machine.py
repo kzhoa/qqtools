@@ -26,6 +26,7 @@ from .primitives import (
     _value,
     format_runtime_action,
     format_shell_command,
+    is_ascii_mode,
 )
 from .readiness import project_readiness_fields
 from .style import style_bold, style_dim, style_lines, style_padded_state, style_state, style_warning
@@ -152,11 +153,25 @@ def _render_machines(result: Any, presentation: Mapping[str, object]) -> str:
     width = int(presentation.get("terminal_width") or 120)
     project = presentation.get("project_path")
     project_line = presentation.get("project_line")
+    ascii_mode = is_ascii_mode(presentation)
+    details = bool(presentation.get("details"))
     if isinstance(project_line, str) and project_line:
-        lines = [format_project_header(project_line, width=width, color=color, wrap=color), ""]
+        lines = [
+            format_project_header(
+                project_line, width=width, color=color, wrap=color, ascii_mode=ascii_mode, elide=not details
+            ),
+            "",
+        ]
     elif isinstance(project, str):
         lines = [
-            format_project_header(f"Project: {encode_display_text(project)}", width=width, color=color, wrap=color),
+            format_project_header(
+                f"Project: {encode_display_text(project)}",
+                width=width,
+                color=color,
+                wrap=color,
+                ascii_mode=ascii_mode,
+                elide=not details,
+            ),
             "",
         ]
     else:
@@ -365,8 +380,12 @@ def _render_status(result: Mapping[str, Any], presentation: Mapping[str, object]
         "unregistered": "not registered",
         "unavailable": "unknown (check the local registry and inventory)",
     }.get(participation_state, participation_state)
+    ascii_mode = is_ascii_mode(presentation)
+    details = bool(presentation.get("details"))
     lines = [
-        format_project_header(project_header, width=width, color=color, wrap=color),
+        format_project_header(
+            project_header, width=width, color=color, wrap=color, ascii_mode=ascii_mode, elide=not details
+        ),
         f"Local enrollment: {enrollment}",
     ]
     binding_impact = None

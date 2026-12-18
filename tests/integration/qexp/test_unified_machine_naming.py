@@ -52,7 +52,7 @@ def test_every_surface_reports_the_registered_machine_name(enrolled, capsys, mon
     assert "Machine: g2" in capsys.readouterr().out
     assert main(_cli(runtime, "agent", "status")) == 0
     agent_status_out = capsys.readouterr().out
-    assert "qexp agent  stopped" in agent_status_out
+    assert "qexp agent · stopped" in agent_status_out
     assert "Machine g2" in agent_status_out
     assert main(_cli(runtime, "admin", "binding", str(project), "--format=json")) == 0
     binding = _json(capsys)
@@ -122,7 +122,7 @@ def test_diverged_binding_is_blocked_with_exact_repair_commands(enrolled, capsys
         if args[:2] == ("project", "list"):
             assert "Next:" not in human
         elif args[:2] == ("agent", "status"):
-            assert "qexp agent  stopped" in human
+            assert "qexp agent · stopped" in human
             assert "Machine g3" in human
 
     assert main(_cli(runtime, "project", "register", str(project), "--format=json")) == 2

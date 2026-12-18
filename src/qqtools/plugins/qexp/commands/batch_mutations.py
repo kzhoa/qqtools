@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -213,12 +213,26 @@ def collect_retry_targets(
     return frozen, is_bulk
 
 
+def _emit_batch_status(
+    on_status: Callable[[dict[str, Any]], None] | None,
+    completed: int,
+    total: int,
+) -> None:
+    if on_status is None:
+        return
+    try:
+        on_status({"phase": "progress", "completed": completed, "total": total})
+    except Exception:
+        return
+
+
 def execute_guarded_cancel(
     cfg: RootConfig,
     execution_context: ExecutionContext,
     frozen_targets: Sequence[FrozenTaskTarget],
     *,
     terminate_running: bool = True,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Revalidate each frozen Task under its authority lock and record cancel outcomes."""
     selected_project_id = project_id(cfg.shared_root)
@@ -227,73 +241,80 @@ def execute_guarded_cancel(
     failed: list[dict[str, str]] = []
     has_observation_failure = False
     ownership_cache: dict[str, MachineLivenessObservation] = {}
+    total = len(frozen_targets)
+    if total > 1:
+        _emit_batch_status(on_status, 0, total)
 
-    for target in frozen_targets:
-        if target.project_id != selected_project_id:
-            skipped.append({"task_id": target.task_id, "reason": "project_identity_mismatch"})
-            continue
-        if target.selected_phases and target.expected_projection not in target.selected_phases:
-            skipped.append({"task_id": target.task_id, "reason": "state_changed_since_preview"})
-            continue
-        if target.expected_projection in {"succeeded", "failed", "cancelled"}:
-            skipped.append({"task_id": target.task_id, "reason": f"already_{target.expected_projection}"})
-            continue
-
-        def check_unchanged(task: TaskRecord, _target: FrozenTaskTarget = target) -> str | None:
-            current_claim = isinstance(task.claim_control.get("active_claim"), dict) and bool(
-                task.claim_control.get("active_claim")
-            )
-            if task.task_id != _target.task_id:
-                return "state_changed_since_preview"
-            if task.meta.get("revision") != _target.expected_revision:
-                return "state_changed_since_preview"
-            if str(task.state.get("projection") or "") != _target.expected_projection:
-                return "state_changed_since_preview"
-            if task.attempt_control.get("current_attempt_id") != _target.expected_attempt_id:
-                return "state_changed_since_preview"
-            if task.attempt_control.get("current_attempt_number") != _target.expected_attempt_number:
-                return "state_changed_since_preview"
-            if current_claim != _target.expected_has_active_claim:
-                return "state_changed_since_preview"
-            return None
-
+    for idx, target in enumerate(frozen_targets, start=1):
         try:
-            updated = cancel_task(
-                cfg,
-                target.task_id,
-                terminate_running=terminate_running,
-                reservation_runtime_root=execution_context.reservation_root,
-                expected_check=check_unchanged,
-            )
-        except ObservationError as exc:
-            failed.append({"task_id": target.task_id, "reason": exc.code})
-            has_observation_failure = True
-            continue
-        except ConditionalMutationSkipped as exc:
-            skipped.append({"task_id": target.task_id, "reason": exc.reason})
-            continue
-        except FileNotFoundError:
-            failed.append({"task_id": target.task_id, "reason": "task_not_found"})
-            continue
-        except (ValueError, OSError, RuntimeError) as exc:
-            failed.append({"task_id": target.task_id, "reason": str(exc)})
-            continue
+            if target.project_id != selected_project_id:
+                skipped.append({"task_id": target.task_id, "reason": "project_identity_mismatch"})
+                continue
+            if target.selected_phases and target.expected_projection not in target.selected_phases:
+                skipped.append({"task_id": target.task_id, "reason": "state_changed_since_preview"})
+                continue
+            if target.expected_projection in {"succeeded", "failed", "cancelled"}:
+                skipped.append({"task_id": target.task_id, "reason": f"already_{target.expected_projection}"})
+                continue
 
-        reason = "cancelled" if updated.state.get("projection") == "cancelled" else "cancellation_requested"
-        entry: dict[str, Any] = {"task_id": target.task_id, "reason": reason}
-        if reason == "cancellation_requested":
-            try:
-                obs = observe_claim_ownership(
-                    cfg,
-                    updated.claim_control.get("active_claim"),
-                    cancellation_requested=True,
-                    machine_cache=ownership_cache,
+            def check_unchanged(task: TaskRecord, _target: FrozenTaskTarget = target) -> str | None:
+                current_claim = isinstance(task.claim_control.get("active_claim"), dict) and bool(
+                    task.claim_control.get("active_claim")
                 )
-            except Exception:
-                obs = None
-            if obs is not None and obs.is_unsupervised:
-                entry["ownership_observation"] = obs.to_dict()
-        accepted.append(entry)
+                if task.task_id != _target.task_id:
+                    return "state_changed_since_preview"
+                if task.meta.get("revision") != _target.expected_revision:
+                    return "state_changed_since_preview"
+                if str(task.state.get("projection") or "") != _target.expected_projection:
+                    return "state_changed_since_preview"
+                if task.attempt_control.get("current_attempt_id") != _target.expected_attempt_id:
+                    return "state_changed_since_preview"
+                if task.attempt_control.get("current_attempt_number") != _target.expected_attempt_number:
+                    return "state_changed_since_preview"
+                if current_claim != _target.expected_has_active_claim:
+                    return "state_changed_since_preview"
+                return None
+
+            try:
+                updated = cancel_task(
+                    cfg,
+                    target.task_id,
+                    terminate_running=terminate_running,
+                    reservation_runtime_root=execution_context.reservation_root,
+                    expected_check=check_unchanged,
+                )
+            except ObservationError as exc:
+                failed.append({"task_id": target.task_id, "reason": exc.code})
+                has_observation_failure = True
+                continue
+            except ConditionalMutationSkipped as exc:
+                skipped.append({"task_id": target.task_id, "reason": exc.reason})
+                continue
+            except FileNotFoundError:
+                failed.append({"task_id": target.task_id, "reason": "task_not_found"})
+                continue
+            except (ValueError, OSError, RuntimeError) as exc:
+                failed.append({"task_id": target.task_id, "reason": str(exc)})
+                continue
+
+            reason = "cancelled" if updated.state.get("projection") == "cancelled" else "cancellation_requested"
+            entry: dict[str, Any] = {"task_id": target.task_id, "reason": reason}
+            if reason == "cancellation_requested":
+                try:
+                    obs = observe_claim_ownership(
+                        cfg,
+                        updated.claim_control.get("active_claim"),
+                        cancellation_requested=True,
+                        machine_cache=ownership_cache,
+                    )
+                except Exception:
+                    obs = None
+                if obs is not None and obs.is_unsupervised:
+                    entry["ownership_observation"] = obs.to_dict()
+            accepted.append(entry)
+        finally:
+            if total > 1:
+                _emit_batch_status(on_status, idx, total)
 
     payload = {
         "schema_version": 1,
@@ -313,6 +334,7 @@ def execute_guarded_retry(
     *,
     is_bulk: bool = False,
     raise_single_historical_error: bool = False,
+    on_status: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Revalidate each frozen Task under its authority lock and retry eligible Tasks."""
     selected_project_id = project_id(cfg.shared_root)
@@ -320,40 +342,47 @@ def execute_guarded_retry(
     skipped: list[dict[str, str]] = []
     failed: list[dict[str, str]] = []
     has_observation_failure = False
+    total = len(frozen_targets)
+    if total > 1:
+        _emit_batch_status(on_status, 0, total)
 
-    for target in frozen_targets:
-        if target.project_id != selected_project_id:
-            skipped.append({"task_id": target.task_id, "reason": "project_identity_mismatch"})
-            continue
-        if is_bulk and target.expected_projection != "failed":
-            skipped.append({"task_id": target.task_id, "reason": f"ineligible_state_{target.expected_projection}"})
-            continue
-
+    for idx, target in enumerate(frozen_targets, start=1):
         try:
-            task_commands.retry(cfg, target.task_id, expected_check=GuardedRetryCheck(target))
-        except _RetryCommittedWithIndexError:
-            accepted.append({"task_id": target.task_id, "reason": "queued_next_attempt_index_recovery"})
-            continue
-        except ObservationError as exc:
-            failed.append({"task_id": target.task_id, "reason": exc.code})
-            has_observation_failure = True
-            continue
-        except ConditionalMutationSkipped as exc:
-            skipped.append({"task_id": target.task_id, "reason": exc.reason})
-            continue
-        except HistoricalRetryError as exc:
-            if raise_single_historical_error and not is_bulk and len(frozen_targets) == 1:
-                raise
-            skipped.append({"task_id": target.task_id, "reason": f"{exc.reason}: {exc}"})
-            continue
-        except ValueError as exc:
-            skipped.append({"task_id": target.task_id, "reason": str(exc)})
-            continue
-        except (FileNotFoundError, OSError, RuntimeError) as exc:
-            failed.append({"task_id": target.task_id, "reason": str(exc)})
-            continue
+            if target.project_id != selected_project_id:
+                skipped.append({"task_id": target.task_id, "reason": "project_identity_mismatch"})
+                continue
+            if is_bulk and target.expected_projection != "failed":
+                skipped.append({"task_id": target.task_id, "reason": f"ineligible_state_{target.expected_projection}"})
+                continue
 
-        accepted.append({"task_id": target.task_id, "reason": "queued_next_attempt"})
+            try:
+                task_commands.retry(cfg, target.task_id, expected_check=GuardedRetryCheck(target))
+            except _RetryCommittedWithIndexError:
+                accepted.append({"task_id": target.task_id, "reason": "queued_next_attempt_index_recovery"})
+                continue
+            except ObservationError as exc:
+                failed.append({"task_id": target.task_id, "reason": exc.code})
+                has_observation_failure = True
+                continue
+            except ConditionalMutationSkipped as exc:
+                skipped.append({"task_id": target.task_id, "reason": exc.reason})
+                continue
+            except HistoricalRetryError as exc:
+                if raise_single_historical_error and not is_bulk and len(frozen_targets) == 1:
+                    raise
+                skipped.append({"task_id": target.task_id, "reason": f"{exc.reason}: {exc}"})
+                continue
+            except ValueError as exc:
+                skipped.append({"task_id": target.task_id, "reason": str(exc)})
+                continue
+            except (FileNotFoundError, OSError, RuntimeError) as exc:
+                failed.append({"task_id": target.task_id, "reason": str(exc)})
+                continue
+
+            accepted.append({"task_id": target.task_id, "reason": "queued_next_attempt"})
+        finally:
+            if total > 1:
+                _emit_batch_status(on_status, idx, total)
 
     payload = {
         "schema_version": 1,

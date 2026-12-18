@@ -399,7 +399,7 @@ def test_capabilities_and_intake_surface_demand_projects_reason_and_last_reset(t
     delay_human = render(
         CliOutput(OutputKind.MACHINE_STATUS, {**machine_payload, "capabilities": {"idle_job": cap_delay}}), "human"
     )
-    assert "Idle job Healthy (waiting for idle delay · last reset: demand census unknown)" in delay_human
+    assert "Idle job · Healthy (waiting for idle delay · last reset: demand census unknown)" in delay_human
 
     # Negative schema checks for new optional detail keys.
     base_detail = {"state": "waiting", "supervision_active": True, "failure_count": 0}

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import math
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -12,15 +13,20 @@ from qqtools.plugins.qexp.cli.output.components import (
     BRAILLE_FRAMES,
     Spinner,
     StatusSpinner,
+    format_display_path,
+    format_display_paths,
     format_path_prompt_block,
     format_progress_bar,
     format_project_header,
+    rail_indent,
     spinner_frame,
     spinner_glyph,
     status_led,
+    style_num,
 )
+from qqtools.plugins.qexp.cli.output.primitives import _display_width, is_ascii_mode
 from qqtools.plugins.qexp.cli.output.primitives import format_progress_bar as primitives_format_progress_bar
-from qqtools.plugins.qexp.cli.output.primitives import is_ascii_mode
+from qqtools.plugins.qexp.cli.output.setup import _render_project_list
 from qqtools.plugins.qexp.cli.output.style import (
     BOLD,
     CYAN,
@@ -123,7 +129,10 @@ def test_format_project_header_responsive_wrap_and_color() -> None:
     assert "\x1b" not in wrapped
 
     wrapped_colored = format_project_header(long_header, width=40, color=True, wrap=True)
-    assert wrapped_colored == f"{style_bold('Project:', color=True)}\n  /very/long/shared/workspace/path/project-alpha"
+    assert wrapped_colored.startswith(f"{style_bold('Project:', color=True)} ")
+    assert "project-alpha" in wrapped_colored
+    assert "…" in wrapped_colored
+    assert "\n" not in wrapped_colored
 
     not_wrapped = format_project_header(long_header, width=40, color=False, wrap=False)
     assert not_wrapped == long_header
@@ -551,3 +560,163 @@ def test_spinner_primitives_status_spinner_and_watch_surfaces() -> None:
         "human",
     )
     assert "⠙" not in other_proj_watch
+
+
+def test_format_display_path_elision_collision_and_project_list_anchors() -> None:
+    long_path = "/inspire/hdd/tenant_predefaa-9a1b-4522-bb10-8850f313be13/global_user/6168-liuweiqi/proj/lieformer"
+    assert format_display_path(long_path, max_width=None) == long_path
+    assert format_display_path("/short/proj", max_width=40) == "/short/proj"
+
+    mid = format_display_path(long_path, max_width=42)
+    assert mid.startswith("/inspire/…/")
+    assert mid.endswith("/proj/lieformer")
+    assert _display_width(mid) <= 42
+
+    mid_ascii = format_display_path(long_path, max_width=42, ascii_mode=True)
+    assert mid_ascii.startswith("/inspire/.../")
+    assert "…" not in mid_ascii
+    assert _display_width(mid_ascii) <= 42
+
+    # Narrow budget degrades gracefully from middle-ellipsis to left-ellipsis without crushing basename.
+    narrow = format_display_path(long_path, max_width=18)
+    assert narrow == "…/proj/lieformer"
+    assert _display_width(narrow) <= 18
+
+    # Extreme narrow fallback keeps leading ellipsis even when bare basename would fit.
+    extreme = format_display_path("/a/verylongbasename", max_width=17)
+    assert extreme.startswith("…")
+    assert _display_width(extreme) <= 17
+    extreme_ascii = format_display_path("/inspire/hdd/proj/lieformer", max_width=11, ascii_mode=True)
+    assert extreme_ascii.startswith("...")
+    assert _display_width(extreme_ascii) <= 11
+
+    # format_project_header respects elide=False (--details) and ascii_mode=True.
+    long_hdr = f"Project: {long_path}"
+    hdr_details = format_project_header(long_hdr, width=60, color=True, wrap=True, elide=False)
+    assert long_path in hdr_details
+    hdr_ascii = format_project_header(long_hdr, width=60, color=True, wrap=True, ascii_mode=True)
+    assert "…" not in hdr_ascii and "..." in hdr_ascii
+
+    # Collision safety: distinct paths that would elide identically fall back to full sanitized paths.
+    p_a = "/inspire/hdd/tenant-aaa-1111111111111111/global_user/proj/lieformer"
+    p_b = "/inspire/hdd/tenant-bbb-2222222222222222/global_user/proj/lieformer"
+    disambiguated = format_display_paths([p_a, p_b], max_width=32)
+    assert disambiguated == [p_a, p_b]
+
+    # Helpers: rail_indent and style_num.
+    assert rail_indent(color=True, ascii_mode=False) == "  "
+    assert rail_indent(color=True, ascii_mode=True) == ""
+    assert rail_indent(color=False, ascii_mode=False) == ""
+    assert style_num(4, color=True) == f"{BOLD}4{RESET}"
+    assert style_num(0, color=False) == "0"
+
+    # project list: semantic LED anchors + middle-elision on colored Unicode TTY; plain/details preserve full paths.
+    payload = {
+        "projects": [
+            {"shared_root": f"{long_path}/.qexp", "machine_name": "g2", "effective_enabled": True, "status": "ok"},
+            {
+                "shared_root": "/inspire/hdd/tenant_predefaa-9a1b-4522-bb10-8850f313be13/global_user/6168-liuweiqi/proj/archive/.qexp",
+                "machine_name": "g2",
+                "effective_enabled": False,
+                "status": "ok",
+            },
+        ]
+    }
+    tty = _render_project_list(payload, {"color": True, "ascii": False, "terminal_width": 80})
+    tty_lines = tty.splitlines()
+    assert f"  {GREEN}●{RESET} " in tty_lines[1]
+    assert "/inspire/…/" in tty_lines[1]
+    assert f"  {DIM}○{RESET} " in tty_lines[2]
+
+    plain = _render_project_list(
+        payload, {"color": False, "ascii": False, "terminal_width": 80, "saved_project_root": long_path}
+    )
+    assert "\x1b[" not in plain
+    assert f"  * {long_path}" in plain.splitlines()[1]
+    assert plain.splitlines()[2].startswith("  - /inspire/hdd/")
+
+    details = _render_project_list(payload, {"color": True, "ascii": False, "terminal_width": 80, "details": True})
+    assert long_path in details
+
+    # Unknown effective_enabled ("—") still gets a 4-column semantic LED anchor in colored Unicode TTY.
+    unknown_payload = {
+        "projects": [{"shared_root": "/shared/unknown/.qexp", "machine_name": "g2", "effective_enabled": None}]
+    }
+    unknown_tty = _render_project_list(unknown_payload, {"color": True, "ascii": False, "terminal_width": 80})
+    assert "●" in unknown_tty.splitlines()[1]
+
+
+def test_status_spinner_delay_progress_bar_width_and_ascii_contract() -> None:
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    now = [100.0]
+    stream = io.StringIO()
+    spinner = StatusSpinner(
+        "Checking project storage…",
+        stream=stream,
+        color=True,
+        ascii_mode=False,
+        width=80,
+        delay_seconds=0.15,
+        clock=lambda: now[0],
+    )
+    # Before delay_seconds elapses: zero bytes written.
+    spinner.render(100.10)
+    assert stream.getvalue() == ""
+    # After delay_seconds elapses: renders cleanly.
+    spinner.set_status("Checking project storage…", step=2, total=4)
+    spinner.render(100.20)
+    out = stream.getvalue()
+    plain = ansi_re.sub("", out.replace("\r\x1b[2K", ""))
+    assert "[█████░░░░░]" in plain
+    assert "2/4" in plain
+    assert _display_width(plain) <= 79
+
+    # Wide counts and incomplete-bar cap (999/1000 must not look 100% full; 1000/1000 is full).
+    for step, total in ((0, 1), (0, 200), (100, 200), (999, 1000), (1000, 1000)):
+        s = io.StringIO()
+        sp = StatusSpinner("Cancelling tasks…", stream=s, color=True, ascii_mode=False, width=80, clock=lambda: 1.0)
+        sp.set_status("Cancelling tasks…", step=step, total=total)
+        sp.render(1.0)
+        rendered = s.getvalue().replace("\r\x1b[2K", "")
+        assert not rendered.endswith("\x1b")  # no torn ANSI escape
+        vis = ansi_re.sub("", rendered)
+        assert _display_width(vis) <= 79
+        assert f"{step}/{total}" in vis
+        if step < total:
+            assert "[██████████]" not in vis
+        else:
+            assert "[██████████]" in vis
+
+    # 59 vs 60 column transition: 59 drops bar to compact k/N; 60 shows bar.
+    s59, s60 = io.StringIO(), io.StringIO()
+    sp59 = StatusSpinner("Checking…", stream=s59, color=True, ascii_mode=False, width=59, clock=lambda: 1.0)
+    sp59.set_status("Checking…", step=2, total=4)
+    sp59.render(1.0)
+    vis59 = ansi_re.sub("", s59.getvalue().replace("\r\x1b[2K", ""))
+    assert "[" not in vis59 and "2/4" in vis59 and _display_width(vis59) <= 58
+
+    sp60 = StatusSpinner("Checking…", stream=s60, color=True, ascii_mode=False, width=60, clock=lambda: 1.0)
+    sp60.set_status("Checking…", step=2, total=4)
+    sp60.render(1.0)
+    vis60 = ansi_re.sub("", s60.getvalue().replace("\r\x1b[2K", ""))
+    assert "[" in vis60 and "2/4" in vis60 and _display_width(vis60) <= 59
+
+    # Strict ASCII mode: zero Unicode whether truncated or untruncated.
+    s_ascii = io.StringIO()
+    sp_ascii = StatusSpinner(
+        "Checking — stage · loading…", stream=s_ascii, color=True, ascii_mode=True, width=80, clock=lambda: 1.0
+    )
+    sp_ascii.set_status("Checking — stage · loading…", step=1, total=4)
+    sp_ascii.render(1.0)
+    vis_ascii = ansi_re.sub("", s_ascii.getvalue().replace("\r\x1b[2K", ""))
+    assert all(ord(ch) < 128 for ch in vis_ascii)
+    assert "[###-------]" in vis_ascii or "[##--------]" in vis_ascii
+    assert "--" in vis_ascii and "|" in vis_ascii and "..." in vis_ascii
+
+    # Closed stream (ValueError) disables cleanly without raising.
+    closed_stream = io.StringIO()
+    closed_stream.close()
+    sp_closed = StatusSpinner("Working…", stream=closed_stream, color=True, clock=lambda: 1.0)
+    sp_closed.render(1.0)
+    assert sp_closed.enabled is False
+    sp_closed.clear()

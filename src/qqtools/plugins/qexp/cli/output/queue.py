@@ -558,11 +558,24 @@ def render_queue(payload: Mapping[str, Any], presentation: Mapping[str, object])
         lines.append(style_warning(stale_banner, color=color))
 
     if isinstance(project_line, str) and project_line:
-        lines.append(format_project_header(project_line, width=width, color=color, wrap=color))
+        lines.append(
+            format_project_header(
+                project_line, width=width, color=color, wrap=color, ascii_mode=ascii_mode, elide=not details
+            )
+        )
     else:
         proj_path = _sanitize((payload.get("project") or {}).get("path"), empty="")
         if proj_path:
-            lines.append(format_project_header(f"Project: {proj_path}", width=width, color=color, wrap=color))
+            lines.append(
+                format_project_header(
+                    f"Project: {proj_path}",
+                    width=width,
+                    color=color,
+                    wrap=color,
+                    ascii_mode=ascii_mode,
+                    elide=not details,
+                )
+            )
 
     completeness = payload.get("completeness")
     group_filter = (payload.get("filters") or {}).get("group")

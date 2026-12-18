@@ -515,6 +515,10 @@ def _finalize_outcome(
                 OutputKind.GROUP_LIST,
                 OutputKind.SUBMISSION,
                 OutputKind.QUEUE,
+                OutputKind.PROJECT_LIST,
+                OutputKind.PROJECT_UP,
+                OutputKind.PROJECT_DOWN,
+                OutputKind.PROJECT_DOCTOR,
             }:
                 presentation["terminal_width"] = shutil.get_terminal_size(fallback=(120, 24)).columns
             elif output.kind in {OutputKind.TASK_LIST, OutputKind.TASK_PAGE} and sys.stdout.isatty():

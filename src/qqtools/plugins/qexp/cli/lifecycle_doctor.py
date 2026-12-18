@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,7 @@ from ..agent.setup import _load_project_identity
 from ..layout import load_root_config
 from ..runtime.ownership_observation import inspect_unsupervised_running_tasks
 from ..runtime.project_format import PROJECT_FORMAT_VERSION
+from .activity import ActivityIndicator, format_agent_lifecycle_status
 from .command_format import lifecycle_command as command
 from .errors import CliOperationalError, CliUsageError
 from .intake import machine_issue_command, next_action, populate_capability_actions, promote_capability_next_action
@@ -61,6 +63,7 @@ def _await_post_repair_intake(
     report: dict[str, Any],
     *,
     deadline: float,
+    sleep: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     """Poll assess_machine boundedly while a freshly repaired agent settles transient intake."""
     machine = assess_machine(runtime)
@@ -78,7 +81,7 @@ def _await_post_repair_intake(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        time.sleep(min(_POST_REPAIR_POLL_INTERVAL_SECONDS, remaining))
+        (time.sleep if sleep is None else sleep)(min(_POST_REPAIR_POLL_INTERVAL_SECONDS, remaining))
         machine = assess_machine(runtime)
     return machine
 
@@ -105,12 +108,22 @@ def _observe_roster(runtime: MachineRuntime) -> tuple[InventoryReconciliation | 
 
 
 def _siblings(
-    runtime: MachineRuntime, bindings: tuple[ProjectBinding, ...], root: Path, *, inspect_drains: bool
+    runtime: MachineRuntime,
+    bindings: tuple[ProjectBinding, ...],
+    root: Path,
+    *,
+    inspect_drains: bool,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> list[dict[str, Any]]:
     outcomes = []
-    for binding in bindings:
-        if binding.shared_root == root:
-            continue
+    eligible = [binding for binding in bindings if binding.shared_root != root]
+    total = len(eligible)
+    for idx, binding in enumerate(eligible, start=1):
+        if on_progress is not None:
+            try:
+                on_progress(idx, total)
+            except Exception:
+                pass
         try:
             with observe_schema_lock(binding.shared_root) as lock:
                 if lock["state"] in {"unavailable", "busy"}:
@@ -248,6 +261,7 @@ def _inspect(
     roster: InventoryReconciliation | None,
     *,
     expect_machine: str | None = None,
+    on_stage: Callable[[int, str], None] | None = None,
 ) -> tuple[dict[str, Any], UpPlan | None, ProjectBinding | None]:
     findings: list[dict[str, Any]] = []
     project = str(root.parent)
@@ -372,6 +386,11 @@ def _inspect(
                 )
             return report, None, None
 
+        if on_stage is not None:
+            try:
+                on_stage(2, "Checking registration and running tasks…")
+            except Exception:
+                pass
         try:
             plan = inspect_up_plan(runtime, root, cwd=root.parent)
         except (CliOperationalError, CliUsageError) as exc:
@@ -557,7 +576,16 @@ def _repair(
         ):
             raise RuntimeError("Project findings changed during confirmation. Rerun doctor.")
         if codes == {"registration_expired"}:
-            result = apply_up_plan(plan, allow_agent_start=starts_agent)
+            with ActivityIndicator("Applying repair…", args=args) as indicator:
+                if indicator.enabled:
+                    result = apply_up_plan(
+                        plan,
+                        allow_agent_start=starts_agent,
+                        sleep=indicator.sleep,
+                        on_status=indicator.status_callback(format_agent_lifecycle_status),
+                    )
+                else:
+                    result = apply_up_plan(plan, allow_agent_start=starts_agent)
             report["repair"] = {
                 "status": "applied" if result["status"] == "ready" else result["status"],
                 "result": result,
@@ -568,7 +596,18 @@ def _repair(
             revision = roster.registry_revision
             _assert_still_disabled(runtime, binding, registry_revision=revision)
             _assert_registration(runtime, binding, runtime_id=binding.runtime_instance_id)
-            drain, timed_out = _wait_for_drain(runtime, binding, revision=revision, initial=report["drain"])
+            with ActivityIndicator("Waiting for local drain…", args=args) as indicator:
+                if indicator.enabled:
+                    drain, timed_out = _wait_for_drain(
+                        runtime,
+                        binding,
+                        revision=revision,
+                        initial=report["drain"],
+                        sleep=indicator.sleep,
+                        on_status=indicator.status_callback(format_agent_lifecycle_status),
+                    )
+                else:
+                    drain, timed_out = _wait_for_drain(runtime, binding, revision=revision, initial=report["drain"])
             _assert_still_disabled(runtime, binding, registry_revision=revision)
             report["drain"] = drain
             report["repair"] = {"status": "timeout" if timed_out else "applied"}
@@ -901,33 +940,49 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path | None) ->
         raise CliUsageError("Pass a positional Project or --project, whichever is convenient.")
     try:
         runtime = MachineRuntime(args.machine_runtime_root)
-        if _assess_machine_with_roster is _DEFAULT_ASSESS_MACHINE_WITH_ROSTER:
-            machine, roster, evidence = _assess_machine_with_evidence(runtime)
-        else:
-            machine, roster = _assess_machine_with_roster(runtime)
-            evidence = None
-        if args.expect_machine and args.expect_machine != machine["machine"]:
-            raise CliUsageError("The local machine does not match --expect-machine.")
-        selector = args.path if args.path is not None else args.project
-        if selector is None:
-            current = match_project(machine["projects"], None, invocation_cwd)
-            if current is None:
-                return _machine_doctor(args, runtime, machine, evidence=evidence)
-            selector = current["path"]
-        if not selector or (invocation_cwd is None and not Path(selector).is_absolute()):
-            raise CliUsageError("Use an absolute registered Project path.")
-        roster_error = None
-        if roster is None:
-            roster, roster_error = _observe_roster(runtime)
-        root, entry = _project_root(
-            selector, entries=roster.entries if roster else (), cwd=invocation_cwd or Path("/"), validate_contract=False
-        )
+        with ActivityIndicator("Checking local machine and agent…", args=args, background=True) as indicator:
+            if _assess_machine_with_roster is _DEFAULT_ASSESS_MACHINE_WITH_ROSTER:
+                machine, roster, evidence = _assess_machine_with_evidence(runtime)
+            else:
+                machine, roster = _assess_machine_with_roster(runtime)
+                evidence = None
+            if args.expect_machine and args.expect_machine != machine["machine"]:
+                raise CliUsageError("The local machine does not match --expect-machine.")
+            selector = args.path if args.path is not None else args.project
+            if selector is None:
+                current = match_project(machine["projects"], None, invocation_cwd)
+                if current is None:
+                    is_machine_only = True
+                else:
+                    is_machine_only = False
+                    selector = current["path"]
+            else:
+                is_machine_only = False
+            if not is_machine_only:
+                if not selector or (invocation_cwd is None and not Path(selector).is_absolute()):
+                    raise CliUsageError("Use an absolute registered Project path.")
+                roster_error = None
+                if roster is None:
+                    roster, roster_error = _observe_roster(runtime)
+                root, entry = _project_root(
+                    selector,
+                    entries=roster.entries if roster else (),
+                    cwd=invocation_cwd or Path("/"),
+                    validate_contract=False,
+                )
+        if is_machine_only:
+            return _machine_doctor(args, runtime, machine, evidence=evidence)
     except EVIDENCE_ERRORS as exc:
         raise CliOperationalError(
             "The selected Project could not be located.", code="project_unavailable", cause=str(exc)
         ) from exc
 
-    report, plan, binding = _inspect(runtime, root, entry, roster, expect_machine=args.expect_machine)
+    with ActivityIndicator("Checking project storage and drain…", args=args, background=True) as indicator:
+        indicator.publish("Checking project storage and drain…", step=1, total=4)
+        inspect_kwargs: dict[str, Any] = {"expect_machine": args.expect_machine}
+        if indicator.enabled:
+            inspect_kwargs["on_stage"] = lambda step, msg: indicator.publish(msg, step=step, total=4)
+        report, plan, binding = _inspect(runtime, root, entry, roster, **inspect_kwargs)
     project_findings = list(report["findings"])
     _check_expected_project_machine(args.expect_machine, report["machine_name"])
     if roster_error and not machine["issues"]:
@@ -994,11 +1049,20 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path | None) ->
     if args.fix and report["repair"]["status"] not in {"declined", "confirmation_required"}:
         _repair(args, runtime, report, plan, binding, roster, project_findings=project_findings)
     if report["repair"]["status"] == "applied":
-        machine = _await_post_repair_intake(
-            runtime,
-            report,
-            deadline=time.monotonic() + float(DEFAULT_START_TIMEOUT_SECONDS),
-        )
+        with ActivityIndicator("Verifying post-repair readiness…", args=args) as indicator:
+            if indicator.enabled:
+                machine = _await_post_repair_intake(
+                    runtime,
+                    report,
+                    deadline=time.monotonic() + float(DEFAULT_START_TIMEOUT_SECONDS),
+                    sleep=indicator.sleep,
+                )
+            else:
+                machine = _await_post_repair_intake(
+                    runtime,
+                    report,
+                    deadline=time.monotonic() + float(DEFAULT_START_TIMEOUT_SECONDS),
+                )
         refreshed_preview = _machine_preview(runtime, machine) if args.project is None and args.path is None else None
         _append_machine_issues(
             runtime,
@@ -1027,9 +1091,16 @@ def dispatch_doctor(args: argparse.Namespace, *, invocation_cwd: Path | None) ->
         )
 
     if roster is not None and (report["schema_lock"] or {}).get("state") not in {"unavailable", "busy"}:
-        report["affected_projects"] = _siblings(
-            runtime, roster.bindings, root, inspect_drains=report["enabled_project_count"] == 0
-        )
+        with ActivityIndicator("Checking sibling projects…", args=args, background=True) as indicator:
+            indicator.publish("Checking sibling projects…", step=3, total=4)
+            sibling_kwargs: dict[str, Any] = {"inspect_drains": report["enabled_project_count"] == 0}
+            if indicator.enabled:
+                sibling_kwargs["on_progress"] = lambda idx, total: indicator.publish(
+                    f"Checking sibling projects ({idx}/{total})…",
+                    step=3,
+                    total=4,
+                )
+            report["affected_projects"] = _siblings(runtime, roster.bindings, root, **sibling_kwargs)
     report["maintenance"] = (
         roster is not None
         and roster.converged
