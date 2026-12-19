@@ -903,21 +903,23 @@ def dispatch_project(
         context = get_execution_context()
         label = "Checking project integrity…" if handler == "admin_check" else "Repairing project metadata…"
         with ActivityIndicator(label, args=args, background=True):
-            result = (
-                verify_integrity(
+            if handler == "admin_check":
+                result = verify_integrity(
                     context.local_cfg,
                     reservation_runtime_root=context.reservation_root,
                     project_id=context.project_id,
                     max_work_items=args.max_work_items,
                 )
-                if handler == "admin_check"
-                else repair_metadata(
+            else:
+                from ..doctor import resolve_context_local_identity
+
+                result = repair_metadata(
                     context.local_cfg,
                     reservation_runtime_root=context.reservation_root,
                     max_work_items=args.max_work_items,
                     retry_intervention=getattr(args, "retry_intervention", False),
+                    local_identity=resolve_context_local_identity(context),
                 )
-            )
         output_kind = OutputKind.DOCTOR_VERIFY if handler == "admin_check" else OutputKind.DOCTOR_REPAIR
         presentation = {
             "project_path": str(cfg.project_root),

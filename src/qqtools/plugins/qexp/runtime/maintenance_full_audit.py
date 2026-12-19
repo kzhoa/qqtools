@@ -54,7 +54,7 @@ CONTEXT_RESOLUTION_OPERATIONS = 24
 PHASE_OPERATION_RESERVATIONS = {
     "descriptor_initialization": 24,
     "submission": 24,
-    "cleanup": 96,
+    "cleanup": 176,
     "group_cancel": 112,
     "orphan_recovery": 128,
     "rank_authority": 112,
@@ -532,6 +532,7 @@ def _advance_operation_phase(
     phase: str,
     *,
     reservation_runtime_root: Path | None,
+    local_identity: dict[str, Any] | None = None,
 ) -> tuple[
     dict[str, Any],
     bool,
@@ -579,6 +580,7 @@ def _advance_operation_phase(
                 pending_id,
                 child_cursor if isinstance(child_cursor, dict) else {},
                 reservation_runtime_root=reservation_runtime_root,
+                local_identity=local_identity,
             )
             if outcome.get("state") == "intervention":
                 blocked.append(pending_id)
@@ -592,16 +594,44 @@ def _advance_operation_phase(
                         "phase": phase,
                         "type": "Intervention",
                     },
-                    None,
+                    {
+                        "pending_operation_id": outcome.get("pending_operation_id") or pending_id,
+                        "pending_task_id": outcome.get("pending_task_id") or pending_task_id,
+                        "observed_cleanup_revision": outcome.get("observed_cleanup_revision"),
+                    },
                 )
             if outcome.get("state") == "completed":
                 repaired.append(pending_id)
                 phase_cursor.pop("pending_operation_id", None)
                 phase_cursor.pop("pending_task_id", None)
                 phase_cursor.pop("cleanup_child", None)
+                phase_result = {
+                    "pending_operation_id": outcome.get("pending_operation_id") or pending_id,
+                    "pending_task_id": outcome.get("pending_task_id") or pending_task_id,
+                    "observed_cleanup_revision": outcome.get("observed_cleanup_revision"),
+                    "meaningful_progress": bool(outcome.get("meaningful_progress")),
+                }
             else:
                 phase_cursor["cleanup_child"] = outcome.get("cursor", child_cursor or {})
-                phase_result = {"state": "waiting"} if outcome.get("state") == "waiting" else None
+                wait_scope = outcome.get("wait_scope")
+                phase_result = {
+                    "pending_operation_id": outcome.get("pending_operation_id") or pending_id,
+                    "pending_task_id": outcome.get("pending_task_id") or pending_task_id,
+                    "observed_cleanup_revision": outcome.get("observed_cleanup_revision"),
+                    "progress_scope": outcome.get("progress_scope"),
+                    "meaningful_progress": bool(outcome.get("meaningful_progress")),
+                }
+                if wait_scope in {"peer_local", "local_blocker"}:
+                    phase_result.update(
+                        {
+                            "state": "waiting",
+                            "wait_scope": wait_scope,
+                            "reason": outcome.get("reason"),
+                            "skip_local_partition_writes": bool(outcome.get("skip_local_partition_writes")),
+                        }
+                    )
+                elif outcome.get("state") == "waiting":
+                    phase_result.update({"state": "waiting", "reason": outcome.get("reason")})
             return phase_cursor, False, repaired, blocked, None, phase_result
 
         operation_path = next(
@@ -915,6 +945,7 @@ def _advance_phase(
     record: dict[str, Any],
     *,
     reservation_runtime_root: Path | None,
+    local_identity: dict[str, Any] | None = None,
 ) -> FullAuditStepResult:
     phase = record["phase"]
     if phase == "submission":
@@ -922,9 +953,10 @@ def _advance_phase(
         return _full_audit_step_result(cursor, done, repaired, blocked, failure, None)
     if phase in {"cleanup", "group_cancel"}:
         cursor, done, repaired, blocked, failure, phase_result = _advance_operation_phase(
-            cfg, record, phase, reservation_runtime_root=reservation_runtime_root
+            cfg, record, phase, reservation_runtime_root=reservation_runtime_root, local_identity=local_identity
         )
-        return _full_audit_step_result(cursor, done, repaired, blocked, failure, phase_result)
+        mp = phase_result.get("meaningful_progress") if isinstance(phase_result, dict) else None
+        return _full_audit_step_result(cursor, done, repaired, blocked, failure, phase_result, meaningful_progress=mp)
     if phase == "orphan_recovery":
         result = _advance_orphan_phase(cfg, record, reservation_runtime_root)
         return _full_audit_step_result(
@@ -1120,6 +1152,7 @@ def advance_full_audit(
     create_successor: bool = True,
     create_successor_on_change: bool = False,
     retry_intervention: bool = False,
+    local_identity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attach to or advance one durable full-project audit within one ledger."""
     if type(max_work_items) is not int or not 1 <= max_work_items <= 64:
@@ -1141,6 +1174,9 @@ def advance_full_audit(
     observations: dict[str, Any] | None = None
     submission_control: dict[str, Any] | None = None
     intervention: dict[str, str] | None = None
+    local_wait: dict[str, Any] | None = None
+    local_progress: dict[str, Any] | None = None
+    cleanup_meta: dict[str, Any] | None = None
     busy = False
     try:
         if exit_reservation is not None:
@@ -1243,6 +1279,7 @@ def advance_full_audit(
                                             cfg,
                                             record,
                                             reservation_runtime_root=reservation_runtime_root,
+                                            local_identity=local_identity,
                                         )
                                         cursor = step.cursor
                                         phase_done = step.completed
@@ -1259,6 +1296,72 @@ def advance_full_audit(
                                                 observations = phase_result
                                             elif record["phase"] == "submission_control":
                                                 submission_control = phase_result
+                                            elif record["phase"] == "cleanup":
+                                                cleanup_meta = {
+                                                    k: phase_result[k]
+                                                    for k in (
+                                                        "pending_operation_id",
+                                                        "pending_task_id",
+                                                        "observed_cleanup_revision",
+                                                    )
+                                                    if k in phase_result
+                                                }
+                                        shared_cursor_changed = previous_phase != record["phase"] or {
+                                            k: v for k, v in cursor.items() if k != "cleanup_child"
+                                        } != {k: v for k, v in previous_cursor.items() if k != "cleanup_child"}
+                                        prev_child = previous_cursor.get("cleanup_child")
+                                        cur_child = cursor.get("cleanup_child")
+                                        is_default_child = (
+                                            not prev_child
+                                            and isinstance(cur_child, dict)
+                                            and set(cur_child) <= {"operation_id", "stage", "offset"}
+                                            and cur_child.get("stage", "await_ack") in {"await_ack", "local"}
+                                            and cur_child.get("offset", 0) == 0
+                                        )
+                                        if (
+                                            failure is None
+                                            and isinstance(phase_result, dict)
+                                            and phase_result.get("wait_scope") in {"peer_local", "local_blocker"}
+                                        ):
+                                            local_wait = {
+                                                "wait_scope": phase_result["wait_scope"],
+                                                "reason": phase_result.get("reason"),
+                                                "pending_operation_id": phase_result.get("pending_operation_id"),
+                                                "pending_task_id": phase_result.get("pending_task_id"),
+                                                "observed_cleanup_revision": phase_result.get(
+                                                    "observed_cleanup_revision"
+                                                ),
+                                                "skip_local_partition_writes": bool(
+                                                    phase_result.get("skip_local_partition_writes")
+                                                ),
+                                                "meaningful_progress": bool(phase_result.get("meaningful_progress")),
+                                            }
+                                            if shared_cursor_changed or (
+                                                cur_child != prev_child and not is_default_child
+                                            ):
+                                                _persist_progress(
+                                                    cfg,
+                                                    record,
+                                                    meaningful_progress=bool(phase_result.get("meaningful_progress")),
+                                                )
+                                            break
+                                        if (
+                                            failure is None
+                                            and isinstance(phase_result, dict)
+                                            and phase_result.get("progress_scope") == "local"
+                                            and not shared_cursor_changed
+                                            and not phase_done
+                                        ):
+                                            local_progress = {
+                                                "progress_scope": "local",
+                                                "meaningful_progress": bool(phase_result.get("meaningful_progress")),
+                                                "pending_operation_id": phase_result.get("pending_operation_id"),
+                                                "pending_task_id": phase_result.get("pending_task_id"),
+                                                "observed_cleanup_revision": phase_result.get(
+                                                    "observed_cleanup_revision"
+                                                ),
+                                            }
+                                            break
                                         cursor_progress = _cursor_made_meaningful_progress(
                                             step,
                                             current_cursor=cursor,
@@ -1351,7 +1454,7 @@ def advance_full_audit(
                             finally:
                                 if phase_lock is not None and phase_lock_entered:
                                     phase_lock.__exit__(None, None, None)
-                            if intervention is not None or record["state"] == "completed":
+                            if intervention is not None or local_wait is not None or record["state"] == "completed":
                                 break
             except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
                 intervention = {
@@ -1389,6 +1492,12 @@ def advance_full_audit(
     if not create_if_missing and is_scope_absent and record is None and intervention is None:
         progress["maintenance_state"] = "idle"
         progress["next_due_at"] = None
+    if cleanup_meta is not None:
+        progress.update(cleanup_meta)
+    if local_progress is not None:
+        progress.update(local_progress)
+    if local_wait is not None:
+        progress.update(local_wait)
     return progress
 
 

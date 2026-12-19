@@ -565,6 +565,13 @@ def test_cleanup_slice_cannot_overwrite_peer_revision(monkeypatch, outcome, winn
     monkeypatch.setattr(maintenance_service, "update_work", peer_advanced)
     monkeypatch.setattr(maintenance_service, "retire_work", peer_advanced)
     result = maintenance_service._advance_outbox(None, reservation_runtime_root=None, max_scan=1)
+    if outcome == "no_budget":
+        assert writes == []
+        assert result["maintenance_state"] == "waiting"
+        assert result["idle_blocking"] is True
+        assert result["more"] is False
+        assert result["next_due_at"] is not None
+        return
     assert writes == [7]
     assert result["maintenance_state"] == winner
     assert result["cursor"] == {"peer": 8}

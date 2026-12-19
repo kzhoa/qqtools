@@ -17,6 +17,9 @@ from ..runtime.cleanup_maintenance import (
     _finalize_cleanup_operation,
     _machine_project_id,
     _reservation_matches_task,
+    drain_local_cleanup_handoff,
+    reconcile_cleanup_acknowledgements_locked,
+    resolve_cleanup_handoff_authority,
 )
 from ..runtime.cleanup_waivers import (
     WAIVED_REASON_UNREGISTERED_MACHINE,
@@ -29,6 +32,7 @@ from ..runtime.cleanup_waivers import (
 from ..runtime.dependency_projection import ProjectionUnavailable, mark_degraded, projected_dependents
 from ..runtime.group_namespace import read_group
 from ..runtime.locks import dependency_lock, group_lock, schema_writer_lock, sorted_group_locks, task_lock, task_locks
+from ..runtime.maintenance_hooks import maintenance_hooks
 from ..runtime.operation_store import (
     active_operation_path,
     iter_active_operation_paths,
@@ -41,8 +45,9 @@ from ..runtime.progress import cleanup_local_progress
 from ..runtime.progress_cleanup_v3 import cleanup_local_progress_v3
 from ..runtime.progress_v2 import cleanup_local_progress_v2
 from ..runtime.records import RECORD_SCHEMA_VERSION, AttemptRecord, TaskRecord, new_id, utc_now
-from ..runtime.responsibility_capture import capture_cleanup_guard, cleanup_runtime_guard
-from ..runtime.store import atomic_replace, iter_json, read_json
+from ..runtime.responsibility_capture import CaptureBusy, capture_cleanup_guard, cleanup_runtime_guard
+from ..runtime.responsibility_store import Conflict
+from ..runtime.store import atomic_replace, iter_json, persisted_json_bytes, read_json
 from ..runtime.tasks import load_task, save_task
 
 
@@ -160,24 +165,14 @@ def _start_cleanup_operation(
                 # refresh maintenance discovery before
                 # repairing Task cleanup ownership from an existing operation.
                 publish_group_locator_for_transition(cfg, task.group_name, "maintenance", "metadata_cleanup")
-            now = utc_now()
-            required = cleanup.get("required_machines", [])
-            acknowledgements = cleanup.setdefault("acknowledgements", {})
-            auto_waived = resolve_automatic_cleanup_waivers(cfg, required, acknowledgements, now=now)
-            manual_waived = apply_unregistered_machine_waivers(
-                cfg, required, acknowledgements, waived_unregistered_machines, now=now
+            reconcile_cleanup_acknowledgements_locked(
+                cfg,
+                operation_path,
+                operation,
+                waived_unregistered_machines=waived_unregistered_machines,
+                task=task,
+                write_operation=atomic_replace,
             )
-            pending = sorted(set(required) - set(acknowledgements))
-            if auto_waived or manual_waived or cleanup.get("pending_machines") != pending:
-                cleanup["pending_machines"] = pending
-                operation["meta"]["revision"] += 1
-                operation["meta"]["updated_at"] = now
-                atomic_replace(operation_path, operation)
-            task.control["cleanup_operation_id"] = cleanup.get("operation_id")
-            task.control["cleanup_state"] = cleanup.get("state")
-            task.meta["revision"] += 1
-            task.meta["updated_at"] = now
-            save_task(cfg, task)
         return operation
     now = utc_now()
     required = _cleanup_required_machines(cfg, task)
@@ -207,6 +202,8 @@ def _start_cleanup_operation(
             "completed_at": None,
         },
     }
+    if len(persisted_json_bytes(operation)) > 1_048_576:
+        raise Conflict("cleanup_operation_oversized")
     operation_path = active_operation_path(cfg, "cleanup", task.task_id)
     if task.group_name:
         from ..runtime.group_discovery.discovery import publish_group_locator_for_transition
@@ -307,17 +304,10 @@ def _finalize_cleanup_if_ready(cfg: RootConfig, operation_path: Path) -> list[st
         cleanup = operation["cleanup"]
         if cleanup.get("state") not in {"preparing", "waiting_ack"}:
             return []
-        required = cleanup.get("required_machines", [])
-        acknowledgements = cleanup.setdefault("acknowledgements", {})
-        now = utc_now()
-        auto_waived = resolve_automatic_cleanup_waivers(cfg, required, acknowledgements, now=now)
-        pending = sorted(set(required) - set(acknowledgements))
-        if auto_waived or cleanup.get("pending_machines") != pending:
-            cleanup["pending_machines"] = pending
-            operation["meta"]["revision"] += 1
-            operation["meta"]["updated_at"] = now
-            atomic_replace(operation_path, operation)
-        if pending:
+        rec = reconcile_cleanup_acknowledgements_locked(
+            cfg, operation_path, operation, sync_task=False, write_operation=atomic_replace
+        )
+        if rec["pending_machines"]:
             return []
         return _finalize_cleanup_operation(cfg, operation)
 
@@ -385,6 +375,52 @@ def reconcile_cleanup_operations(
     )
 
 
+_MAX_SYNC_HANDOFF_SLICES = 256
+
+
+def _cursor_result(
+    op_id: str | None,
+    task_id: str | None,
+    cleanup: dict[str, Any] | None,
+    removed: list[str],
+    blockers: list[str],
+) -> dict[str, Any]:
+    return {
+        "operation_id": op_id,
+        "task_id": task_id,
+        "state": cleanup.get("state", "completed") if cleanup else "waiting_ack",
+        "pending_machines": cleanup.get("pending_machines", []) if cleanup else [],
+        "waived_machines": _extract_waived_machines(cleanup.get("acknowledgements", {})) if cleanup else {},
+        "removed": removed,
+        "blockers": blockers,
+    }
+
+
+def _drain_local_handoff_sync(
+    cfg: RootConfig,
+    operation_id: str,
+    *,
+    cleanup: dict[str, Any] | None = None,
+    reservation_runtime_root: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    removed: list[str] = []
+    for _ in range(_MAX_SYNC_HANDOFF_SLICES):
+        handoff = drain_local_cleanup_handoff(
+            cfg,
+            operation_id,
+            cleanup=cleanup,
+            reservation_runtime_root=reservation_runtime_root,
+            unlink_cursor=True,
+        )
+        removed.extend(handoff.get("removed", []))
+        state = handoff.get("state")
+        if state == "completed":
+            return removed, []
+        if state != "in_progress":
+            return removed, [str(handoff.get("reason") or "local_cleanup_handoff_pending")]
+    return removed, ["local_cleanup_handoff_pending"]
+
+
 def _reconcile_cleanup_operations_guarded(
     cfg: RootConfig,
     *,
@@ -394,19 +430,28 @@ def _reconcile_cleanup_operations_guarded(
     waived_unregistered_machines: Iterable[str] = (),
     waiver_task_ids: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    # Active-operation enumeration writes a local cursor before yielding. Protect
-    # that write too, and validate the binding before a stale caller recreates it.
-    with cleanup_runtime_guard(cfg.runtime_root):
-        capture_roots = cleanup_capture_roots(cfg, reservation_runtime_root)
-        return _reconcile_cleanup_operations(
-            cfg,
-            capture_roots,
-            reservation_runtime_root=reservation_runtime_root,
-            limit=limit,
-            cursor=cursor,
-            waived_unregistered_machines=waived_unregistered_machines,
-            waiver_task_ids=waiver_task_ids,
-        )
+    # Validate managed binding / capture roots before guarding the local runtime
+    # partition so removed bindings still fail closed instead of looking busy.
+    capture_roots = cleanup_capture_roots(cfg, reservation_runtime_root)
+    runtime_root = Path(cfg.runtime_root)
+    if not runtime_root.parent.is_dir():
+        return [_cursor_result(None, None, None, [], ["writer_capture_pending"])]
+    try:
+        with cleanup_runtime_guard(runtime_root):
+            if not runtime_root.is_dir():
+                return [_cursor_result(None, None, None, [], ["writer_capture_pending"])]
+            with maintenance_hooks(capture_roots_resolver=cleanup_capture_roots):
+                return _reconcile_cleanup_operations(
+                    cfg,
+                    capture_roots,
+                    reservation_runtime_root=reservation_runtime_root,
+                    limit=limit,
+                    cursor=cursor,
+                    waived_unregistered_machines=waived_unregistered_machines,
+                    waiver_task_ids=waiver_task_ids,
+                )
+    except CaptureBusy:
+        return [_cursor_result(None, None, None, [], ["writer_capture_pending"])]
 
 
 def _reconcile_cleanup_operations(
@@ -471,35 +516,48 @@ def _reconcile_cleanup_operations(
                     acknowledgements = cleanup.setdefault("acknowledgements", {})
                     removed: list[str] = []
                     blockers: list[str] = [] if can_cleanup else ["writer_capture_pending"]
-                    if can_cleanup and cfg.machine_name in required and cfg.machine_name not in acknowledgements:
+                    needs_local_ack = (
+                        can_cleanup and cfg.machine_name in required and cfg.machine_name not in acknowledgements
+                    )
+                    if needs_local_ack:
                         removed, blockers = _cleanup_local_resources(
                             cfg, cleanup, reservation_runtime_root=reservation_runtime_root
                         )
-                        if not blockers:
-                            acknowledgements[cfg.machine_name] = {"acknowledged_at": utc_now(), "removed": removed}
-                    now = utc_now()
-                    resolve_automatic_cleanup_waivers(cfg, required, acknowledgements, now=now)
-                    if waived_unregistered and (waiver_task_ids is None or task_id in waiver_task_ids):
-                        apply_unregistered_machine_waivers(
-                            cfg, required, acknowledgements, waived_unregistered, now=now
+                    if can_cleanup and not blockers:
+                        handoff_removed, handoff_blockers = _drain_local_handoff_sync(
+                            cfg,
+                            cleanup["operation_id"],
+                            cleanup=cleanup,
+                            reservation_runtime_root=reservation_runtime_root,
                         )
-                    cleanup["state"] = "waiting_ack"
-                    cleanup["pending_machines"] = sorted(required - set(acknowledgements))
-                    if task_file.exists():
-                        task = load_task(cfg, task_id)
-                        if task.control.get("cleanup_operation_id") == cleanup.get("operation_id"):
-                            task.control["cleanup_state"] = cleanup["state"]
-                            task.meta["revision"] += 1
-                            task.meta["updated_at"] = now
-                            save_task(cfg, task)
-                    operation["meta"]["revision"] += 1
-                    operation["meta"]["updated_at"] = now
-                    atomic_replace(operation_path, operation)
+                        removed.extend(handoff_removed)
+                        blockers.extend(handoff_blockers)
+                    now = utc_now()
+                    local_ack = (
+                        (cfg.machine_name, {"acknowledged_at": now, "removed": removed})
+                        if needs_local_ack and not blockers
+                        else None
+                    )
+                    waivers = (
+                        waived_unregistered
+                        if waived_unregistered and (waiver_task_ids is None or task_id in waiver_task_ids)
+                        else None
+                    )
+                    rec = reconcile_cleanup_acknowledgements_locked(
+                        cfg,
+                        operation_path,
+                        operation,
+                        waived_unregistered_machines=waivers,
+                        now=now,
+                        local_ack=local_ack,
+                        target_state="waiting_ack",
+                        write_operation=atomic_replace,
+                    )
                     result = {
                         "operation_id": cleanup["operation_id"],
                         "task_id": task_id,
                         "state": cleanup["state"],
-                        "pending_machines": cleanup.get("pending_machines", []),
+                        "pending_machines": rec["pending_machines"],
                         "waived_machines": _extract_waived_machines(acknowledgements),
                         "removed": removed,
                         "blockers": blockers,
@@ -513,6 +571,42 @@ def _reconcile_cleanup_operations(
                 if isinstance(finalized_acks := finalized.get("acknowledgements"), Mapping):
                     result["waived_machines"] = _extract_waived_machines(finalized_acks)
             results.append(result)
+    results.extend(_drain_archived_local_cleanup_cursors(cfg, reservation_runtime_root=reservation_runtime_root))
+    return results
+
+
+def _drain_archived_local_cleanup_cursors(
+    cfg: RootConfig,
+    *,
+    task_id: str | None = None,
+    reservation_runtime_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    cursor_dir = cfg.runtime_root / "maintenance-cursors"
+    if not cursor_dir.is_dir():
+        return []
+    results: list[dict[str, Any]] = []
+    for cursor_path in sorted(cursor_dir.glob("cleanup-local-*.json")):
+        op_id = cursor_path.stem.removeprefix("cleanup-local-")
+        try:
+            raw = read_json(cursor_path)
+        except FileNotFoundError:
+            continue
+        except (ValueError, TypeError, OSError):
+            raw = None
+        archived_cleanup, err, is_live = resolve_cleanup_handoff_authority(
+            cfg, op_id, raw if isinstance(raw, dict) else None, reservation_runtime_root=reservation_runtime_root
+        )
+        resolved_tid = archived_cleanup.get("task_id") if isinstance(archived_cleanup, dict) else None
+        if (task_id is not None and resolved_tid != task_id) or is_live:
+            continue
+        if err is not None and raw is not None:
+            results.append(_cursor_result(op_id, resolved_tid or task_id, archived_cleanup, [], [err]))
+            continue
+        removed, blockers = _drain_local_handoff_sync(
+            cfg, op_id, cleanup=archived_cleanup, reservation_runtime_root=reservation_runtime_root
+        )
+        if removed or blockers or (task_id is not None and archived_cleanup is not None):
+            results.append(_cursor_result(op_id, resolved_tid or task_id, archived_cleanup, removed, blockers))
     return results
 
 
@@ -549,7 +643,59 @@ def clean(
         param_name="waive_unregistered_machines",
     )
     if task_id:
-        candidates = [load_task(cfg, task_id)]
+        try:
+            candidates = [load_task(cfg, task_id)]
+        except FileNotFoundError:
+            op_path = locate_operation_path(cfg, "cleanup", task_id)
+            if not op_path.exists():
+                raise
+            op_cleanup = read_json(op_path).get("cleanup", {})
+            if op_cleanup.get("state") != "completed":
+                raise
+            drained: list[dict[str, Any]] = []
+            if not dry_run:
+                cleanup_capture_roots(cfg, reservation_runtime_root)
+                runtime_root = Path(cfg.runtime_root)
+                busy = [
+                    _cursor_result(op_cleanup.get("operation_id"), task_id, op_cleanup, [], ["writer_capture_pending"])
+                ]
+                if not runtime_root.parent.is_dir():
+                    drained = busy
+                else:
+                    try:
+                        with cleanup_runtime_guard(runtime_root):
+                            with maintenance_hooks(capture_roots_resolver=cleanup_capture_roots):
+                                drained = (
+                                    busy
+                                    if not runtime_root.is_dir()
+                                    else _drain_archived_local_cleanup_cursors(
+                                        cfg, task_id=task_id, reservation_runtime_root=reservation_runtime_root
+                                    )
+                                )
+                    except CaptureBusy:
+                        drained = busy
+            removed = [path for item in drained for path in item["removed"]]
+            blockers = [blocker for item in drained for blocker in item["blockers"]]
+            return {
+                "dry_run": dry_run,
+                "deletion": "none" if dry_run else "requested",
+                "deletion_performed": bool(removed),
+                "candidates": [task_id],
+                "removed": removed,
+                "skipped": {task_id: blockers} if blockers else {},
+                "removed_task_ids": [],
+                "pending_task_ids": [task_id] if blockers else [],
+                "skipped_task_ids": [],
+                "blocked_task_ids": [task_id] if blockers else [],
+                "waived_unregistered_machines": validated_unregistered_waivers,
+                "operations": {task_id: drained[0]} if drained else {task_id: op_cleanup},
+                "candidate_count": 1,
+                "removed_count": 0,
+                "pending_count": 1 if blockers else 0,
+                "skipped_count": 0,
+                "blocked_count": 1 if blockers else 0,
+                "outcome": "blocked" if blockers else "no_change",
+            }
     else:
         cutoff = datetime.now(timezone.utc) - timedelta(days=older_than_days)
         candidates = []

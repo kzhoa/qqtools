@@ -1926,12 +1926,58 @@ def publish_project_maintenance_blockers_unavailable(
     return snapshot
 
 
+def _load_local_blocker_items(
+    project_dir: Path,
+    shared_root: Path,
+    project_id: str,
+    local_identity: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    from ..runtime.maintenance_service import read_local_eligibility_view
+
+    entries, error_reason = read_local_eligibility_view(
+        project_dir,
+        shared_root,
+        local_identity=dict(local_identity) if isinstance(local_identity, Mapping) else None,
+    )
+    items: list[dict[str, Any]] = []
+    for entry in entries.values():
+        if entry.get("scope") != "local_blocker":
+            continue
+        kind = _safe_token(entry.get("kind"))
+        target_id = _safe_token(entry.get("target_id"))
+        work_generation = _safe_token(entry.get("work_generation"))
+        if kind is None or target_id is None or work_generation is None:
+            continue
+        reason = _safe_token(entry.get("reason")) or "local_blocker"
+        item: dict[str, Any] = {
+            "project_id": project_id,
+            "kind": kind,
+            "target_id": target_id,
+            "work_generation": work_generation,
+            "state": "waiting",
+            "phase": _safe_token(entry.get("phase")),
+            "retry_count": 0,
+            "reason": reason,
+            "failure_code": reason,
+            "wait_scope": "local_blocker",
+        }
+        due_at = _safe_timestamp(entry.get("revisit_at"))
+        if due_at is not None:
+            item["due_at"] = due_at
+        updated_at = _safe_timestamp(entry.get("updated_at"))
+        if updated_at is not None:
+            item["updated_at"] = updated_at
+        items.append(item)
+    return items, error_reason
+
+
 def publish_project_maintenance_blockers(
     runtime_root: Path,
     project_id: str,
     shared_root: Path,
     *,
     progress: Mapping[str, Any] | None = None,
+    local_identity: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Capture bounded maintenance blockers in an isolated worker and publish machine-locally."""
     maint_root = Path(shared_root) / "operations" / "maintenance-v1"
@@ -1973,12 +2019,28 @@ def publish_project_maintenance_blockers(
         extracted = _extract_maintenance_item(progress["descriptor"], default_project_id=project_id)
         if extracted is not None and not _completed_cleanup(progress["descriptor"], shared_root, project_id):
             by_key[_maintenance_dedup_key(extracted)] = extracted
+    local_items, local_error = _load_local_blocker_items(
+        project_dir, shared_root, project_id, local_identity=local_identity
+    )
+    for item in local_items:
+        key = _maintenance_dedup_key(item)
+        existing = by_key.get(key)
+        if existing is not None and existing.get("state") == "intervention":
+            continue
+        by_key[key] = item
     matched = sorted(by_key.values(), key=_maintenance_sort_key)
     shown = matched[:_MAINTENANCE_PROJECT_MAX_ITEMS]
     truncated = active_truncated or retired_truncated or len(matched) > len(shown)
     if active_unavailable and retired_unavailable and not matched:
         coverage = "unavailable"
-    elif active_unavailable or retired_unavailable or truncated or active_skipped > 0 or retired_skipped > 0:
+    elif (
+        active_unavailable
+        or retired_unavailable
+        or local_error is not None
+        or truncated
+        or active_skipped > 0
+        or retired_skipped > 0
+    ):
         coverage = "partial"
     else:
         coverage = "complete"

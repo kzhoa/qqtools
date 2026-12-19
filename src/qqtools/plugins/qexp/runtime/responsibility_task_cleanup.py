@@ -19,7 +19,7 @@ from .responsibility_cleanup import (
     writers_are_quiescent,
 )
 from .responsibility_evidence import RECORD_KEYS, recovery_locator
-from .responsibility_store import BUCKETS, Conflict, Ledger
+from .responsibility_store import BUCKETS, PAGE_SIZE, Conflict, Ledger, Unavailable, identity_key
 from .store import read_json
 from .tasks import load_task
 from .termination import is_retired_termination_record
@@ -139,33 +139,86 @@ def cleanup_unmatched_task_evidence(
         evidence = [paths[name] / f"{identity}.json" for name in FLAT_EVIDENCE]
         evidence.append(paths["termination_decisions"] / identity)
         existing = [path for path in evidence if is_path_present(path)]
-        if ledger is None:
-            with exclusive(cfg.runtime_root / "locks" / "responsibility-initialize.lock"):
-                ledger = Ledger.open_or_create(root)
+        # P2-4: always open via Ledger.open_or_create under init lock before complete_cleanup().
+        with exclusive(cfg.runtime_root / "locks" / "responsibility-initialize.lock"):
+            ledger = Ledger.open_or_create(root)
         if not complete_cleanup(ledger, cfg.runtime_root, request):
             blockers.append(f"local_cleanup_pending:{identity}")
         removed.extend(str(path) for path in existing if not is_path_present(path))
     return removed, blockers, identities
 
 
-def cleanup_unmatched_attempt_evidence(
+_DONE = {"state": "completed", "complete": True, "bucket_page_cursor": None}
+_WAIT = {"state": "waiting", "complete": False, "reason": "unmatched_local_cleanup_pending", "bucket_page_cursor": None}
+
+
+def verify_missing_locator_absent(
+    ledger: Ledger, identity: str, *, bucket_page_cursor: dict | None = None, max_pages: int | None = 1
+) -> tuple[bool, dict | None]:
+    """Scan dense pages of ``identity``'s bucket; raise :class:`Conflict` on missing locator.
+
+    Returns ``(more_pages, next_cursor)``. Restarts from page 0 if bucket revision changed.
+    """
+    key = identity_key(identity)
+    bucket = int(key[0], 16)
+    with ledger._locked(bucket) as directory:
+        header = ledger._header(directory)
+        count, rev = header["count"], header["revision"]
+        total_pages = (count + PAGE_SIZE - 1) // PAGE_SIZE
+        if not total_pages:
+            return False, None
+        cur = bucket_page_cursor if isinstance(bucket_page_cursor, dict) else {}
+        same = (cur.get("instance"), cur.get("bucket"), cur.get("revision")) == (ledger.instance, bucket, rev)
+        pos = cur.get("next_page")
+        next_page = pos if same and type(pos) is int and 0 <= pos < total_pages else 0
+        end = total_pages if max_pages is None else min(total_pages, next_page + max_pages)
+        for page in range(next_page, end):
+            if key in ledger._page(directory, page, count):
+                raise Conflict(f"responsibility ledger dense page contains {identity!r} without locator")
+        if end < total_pages:
+            return True, {"instance": ledger.instance, "bucket": bucket, "revision": rev, "next_page": end}
+        return False, None
+
+
+def _local_evidence_absent(runtime_root: Path, attempt_id: str) -> bool:
+    paths = local_paths(runtime_root)
+    targets = [paths[name] / f"{attempt_id}.json" for name in FLAT_EVIDENCE]
+    targets.append(paths["termination_decisions"] / attempt_id)
+    return not any(is_path_present(path) for path in targets)
+
+
+def _check_absent_after_missing_locator(
+    ledger: Ledger, runtime_root: Path, task_id: str, attempt_id: str, cursor: dict | None, max_pages: int | None
+) -> dict[str, object] | None:
+    more, next_cursor = verify_missing_locator_absent(
+        ledger, attempt_id, bucket_page_cursor=cursor, max_pages=max_pages
+    )
+    if more:
+        return {"state": "in_progress", "complete": False, "bucket_page_cursor": next_cursor}
+    return (
+        (_DONE if writers_are_quiescent(runtime_root, task_id, attempt_id) else _WAIT)
+        if _local_evidence_absent(runtime_root, attempt_id)
+        else None
+    )
+
+
+def cleanup_unmatched_attempt_evidence_step(
     cfg: RootConfig,
     cleanup: dict,
     attempt_id: str,
     payload: dict,
-) -> bool:
-    """Handoff one cursor-selected evidence identity through its durable receipt.
-
-    Unlike :func:`cleanup_unmatched_task_evidence`, this routine never builds
-    an inventory of local evidence or Ledger members.  The caller owns the
-    persisted child cursor and supplies the exact identity discovered in that
-    one child.
-    """
+    *,
+    bucket_page_cursor: dict | None = None,
+    max_pages: int | None = 1,
+    allow_completed_cleanup: bool = False,
+) -> dict[str, object]:
+    """Bounded step version of :func:`cleanup_unmatched_attempt_evidence`."""
     task_id = validate_identifier(cleanup.get("task_id"), "task_id")
     operation_id = validate_identifier(cleanup.get("operation_id"), "operation_id")
     attempt_id = validate_identifier(attempt_id, "attempt_id")
     if (
-        cleanup.get("state") not in {"preparing", "waiting_ack"}
+        cleanup.get("state")
+        not in (("preparing", "waiting_ack", "completed") if allow_completed_cleanup else ("preparing", "waiting_ack"))
         or cleanup.get("terminal_state") not in {"succeeded", "failed", "cancelled"}
         or cfg.machine_name not in cleanup.get("required_machines", [])
         or type(payload) is not dict
@@ -175,7 +228,7 @@ def cleanup_unmatched_attempt_evidence(
     number = payload.get("attempt_number")
     if number is not None and (type(number) is not int or number < 1):
         raise Conflict("unmatched cleanup Attempt number is invalid")
-    if is_path_present(task_path(cfg.shared_root, task_id)):
+    if not allow_completed_cleanup and is_path_present(task_path(cfg.shared_root, task_id)):
         task = load_task(cfg, task_id)
         if (
             task.control.get("cleanup_operation_id") != operation_id
@@ -187,27 +240,24 @@ def cleanup_unmatched_attempt_evidence(
     paths = local_paths(cfg.runtime_root)
     found_payload: dict[str, object] | None = None
     for name, key in RECORD_KEYS.items():
-        evidence_path = (
-            paths[name] / attempt_id / "__maintenance_probe__"
-            if name == "termination_decisions"
-            else (paths[name] / f"{attempt_id}.json")
-        )
-        candidates = (evidence_path,) if name != "termination_decisions" else ()
-        for candidate in candidates:
-            if not validate_evidence_path(candidate, cfg.runtime_root):
-                continue
+        if name == "termination_decisions":
+            continue
+        candidate = paths[name] / f"{attempt_id}.json"
+        if not validate_evidence_path(candidate, cfg.runtime_root):
+            continue
+        try:
             value = read_json(candidate).get(key)
-            if not isinstance(value, dict) or value.get("attempt_id", attempt_id) != attempt_id:
-                raise Conflict("local cleanup evidence does not match its identity")
-            observed = recovery_locator(attempt_id, value)
-            if observed.get("task_id") is not None:
-                if found_payload is not None and found_payload != observed:
-                    raise Conflict("local cleanup evidence has conflicting identity")
-                found_payload = observed
+        except FileNotFoundError:
+            continue
+        if not isinstance(value, dict) or value.get("attempt_id", attempt_id) != attempt_id:
+            raise Conflict("local cleanup evidence does not match its identity")
+        observed = recovery_locator(attempt_id, value)
+        if observed.get("task_id") is not None:
+            if found_payload is not None and found_payload != observed:
+                raise Conflict("local cleanup evidence has conflicting identity")
+            found_payload = observed
 
-    # The current descriptor child itself is sufficient evidence when the
-    # record was already removed by a previous receipt retry.
-    if found_payload is not None and any(payload.get(key) not in (None, value) for key, value in found_payload.items()):
+    if found_payload is not None and any(payload.get(k) not in (None, v) for k, v in found_payload.items()):
         raise Conflict("cleanup child identity changed during receipt handoff")
     exact_payload = {
         "task_id": task_id,
@@ -219,17 +269,31 @@ def cleanup_unmatched_attempt_evidence(
     root = responsibility_root(cfg.runtime_root)
     ledger = Ledger(root) if is_path_present(root) else None
     entry = ledger.find(attempt_id) if ledger is not None else None
+    if entry is None and ledger is not None:
+        absent = _check_absent_after_missing_locator(
+            ledger, cfg.runtime_root, task_id, attempt_id, bucket_page_cursor, max_pages
+        )
+        if absent is not None:
+            return absent
     request = CleanupRequest.from_entry(entry) if entry is not None else None
     if entry is not None and entry.get("payload") != exact_payload:
         if entry.get("stage") != "active" or any(
-            entry.get("payload", {}).get(key) not in (None, value) for key, value in exact_payload.items()
+            entry.get("payload", {}).get(k) not in (None, v) for k, v in exact_payload.items()
         ):
             raise Conflict("cleanup receipt does not match the observed local identity")
     if request is None:
-        if not has_final_observation(cfg.runtime_root, task_id, attempt_id):
-            return False
-        if not writers_are_quiescent(cfg.runtime_root, task_id, attempt_id):
-            return False
+        # P1-5: archived empty-store drain with no Ledger root, no evidence, and quiescent writers.
+        if (
+            allow_completed_cleanup
+            and ledger is None
+            and _local_evidence_absent(cfg.runtime_root, attempt_id)
+            and writers_are_quiescent(cfg.runtime_root, task_id, attempt_id)
+        ):
+            return _DONE
+        if not has_final_observation(cfg.runtime_root, task_id, attempt_id) or not writers_are_quiescent(
+            cfg.runtime_root, task_id, attempt_id
+        ):
+            return _WAIT
         request = CleanupRequest(
             attempt_id,
             exact_payload,
@@ -244,7 +308,23 @@ def cleanup_unmatched_attempt_evidence(
     elif request.receipt.get("basis") == "task_cleanup" and request.receipt["operation_id"] != operation_id:
         raise Conflict("cleanup receipt belongs to another Task cleanup operation")
 
-    if ledger is None:
-        with exclusive(cfg.runtime_root / "locks" / "responsibility-initialize.lock"):
-            ledger = Ledger.open_or_create(root)
-    return complete_cleanup(ledger, cfg.runtime_root, request)
+    # P1-2 / P1-4: always open via Ledger.open_or_create under init lock; in bounded
+    # mode split cold 16-bucket init (~97 ops) from complete_cleanup (~91 ops).
+    was_cold = not is_path_present(root)
+    with exclusive(cfg.runtime_root / "locks" / "responsibility-initialize.lock"):
+        ledger = Ledger.open_or_create(root)
+    if was_cold and max_pages is not None:
+        return {"state": "in_progress", "complete": False, "bucket_page_cursor": None}
+    try:
+        return _DONE if complete_cleanup(ledger, cfg.runtime_root, request) else _WAIT
+    except (Unavailable, FileNotFoundError):
+        if ledger.find(attempt_id) is None:
+            absent = _check_absent_after_missing_locator(ledger, cfg.runtime_root, task_id, attempt_id, None, max_pages)
+            if absent is not None:
+                return absent
+        raise
+
+
+def cleanup_unmatched_attempt_evidence(cfg: RootConfig, cleanup: dict, attempt_id: str, payload: dict) -> bool:
+    """Handoff one cursor-selected evidence identity through its durable receipt."""
+    return bool(cleanup_unmatched_attempt_evidence_step(cfg, cleanup, attempt_id, payload, max_pages=None)["complete"])

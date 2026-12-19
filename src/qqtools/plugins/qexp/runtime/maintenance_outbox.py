@@ -6,6 +6,7 @@ import hashlib
 import json
 import random
 import uuid
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -247,15 +248,70 @@ def _default_queue_state() -> dict[str, Any]:
 
 
 def _parse_utc(value: object) -> datetime | None:
-    if not isinstance(value, str):
-        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else None
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else None
     except ValueError:
         return None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        return None
-    return parsed
+    return parsed if parsed is not None and parsed.tzinfo is not None else None
+
+
+def _effective_slot_due(
+    entry: dict[str, Any], now: datetime, local_eligibility: Mapping[str, Any] | None = None
+) -> tuple[datetime | None, bool]:
+    """Return (effective_due_dt, is_locally_deferred); unknown metadata fails closed as (None, False)."""
+    slot_due = _parse_utc(entry.get("due_at"))
+    if "state" not in entry or slot_due is None:
+        return (None, False)
+    raw = local_eligibility.get(_identity_key(entry["identity"])) if local_eligibility else None
+    revisit = _parse_utc(raw.get("revisit_at") if isinstance(raw, Mapping) else raw)
+    return (max(slot_due, revisit), True) if revisit is not None and revisit > now else (slot_due, False)
+
+
+def _iter_local_order(local_order: Sequence[tuple[int, str | None] | list[Any]] | None) -> list[tuple[int, Any]]:
+    return [
+        (item[0], item[1])
+        for item in (local_order if isinstance(local_order, (list, tuple)) else ())
+        if isinstance(item, (list, tuple)) and len(item) == 2 and type(item[0]) is int
+    ]
+
+
+def _refresh_local_order(
+    active_slots: dict[str, dict[str, Any]],
+    eligible_ready: list[int],
+    local_order: Sequence[tuple[int, str | None] | list[Any]] | None,
+) -> list[list[Any]]:
+    """Keep eligible (or all active when none are eligible) entries with unchanged due_at; append new eligible at tail."""
+    eligible_set = set(eligible_ready) if eligible_ready else None
+    ordered = {
+        pos: saved_due
+        for pos, saved_due in _iter_local_order(local_order)
+        if (eligible_set is None or pos in eligible_set)
+        and (slot := active_slots.get(str(pos))) is not None
+        and slot.get("due_at") == saved_due
+    }
+    for pos in eligible_ready:
+        ordered.setdefault(pos, active_slots[str(pos)].get("due_at"))
+    return [[pos, due] for pos, due in ordered.items()]
+
+
+def rotate_local_order(
+    local_order: Sequence[tuple[int, str | None] | list[Any]] | None,
+    position: int,
+    due_at: str | None,
+    *,
+    active_positions: set[int] | frozenset[int] | None = None,
+) -> list[list[Any]]:
+    """Move position to tail of local_order with its post-step due_at."""
+    updated = [
+        [pos, due]
+        for pos, due in _iter_local_order(local_order)
+        if pos != position and (active_positions is None or pos in active_positions)
+    ]
+    if active_positions is None or position in active_positions:
+        updated.append([position, due_at])
+    return updated
 
 
 def _slot_entry(
@@ -1195,6 +1251,7 @@ def _project_wait_summary_locked(
     now: datetime,
     fallback_due_at: str | None = None,
     fallback_idle_blocking: bool = False,
+    local_eligibility: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Summarize earliest due time, runnable work, and idle-blocking status from queue metadata."""
     idle_blocking = fallback_idle_blocking or _has_idle_blocking_active_work_locked(state)
@@ -1202,20 +1259,19 @@ def _project_wait_summary_locked(
     earliest_due_dt = _parse_utc(fallback_due_at)
     has_runnable = False
     for entry in state["active_slots"].values():
-        due_at = entry.get("due_at")
-        due_dt = _parse_utc(due_at)
-        if due_dt is None:
-            # Conservative fallback for slots written by an older version without due_at metadata.
+        effective_dt, deferred = _effective_slot_due(entry, now, local_eligibility)
+        if effective_dt is None:
+            # Conservative fallback for slots written by an older version without state/due_at metadata.
             has_runnable = True
             if earliest_due_dt is None or now < earliest_due_dt:
                 earliest_due_dt = now
                 earliest_due_at = now.isoformat()
             continue
-        if due_dt <= now:
+        if effective_dt <= now:
             has_runnable = True
-        if earliest_due_dt is None or due_dt < earliest_due_dt:
-            earliest_due_dt = due_dt
-            earliest_due_at = due_at
+        if earliest_due_dt is None or effective_dt < earliest_due_dt:
+            earliest_due_dt = effective_dt
+            earliest_due_at = effective_dt.isoformat() if deferred else entry["due_at"]
     return {
         "next_due_at": earliest_due_at,
         "idle_blocking": idle_blocking,
@@ -1239,11 +1295,71 @@ def _verified_prefix(state: dict[str, Any], positions: list[int]) -> int:
     return count if earliest == state["cycle_min_due"] else 0
 
 
+def _restore_pass(state: dict[str, Any], saved_pass: tuple[Any, Any, Any, Any]) -> None:
+    state["pass_revision"], state["cursor_position"], state["cycle_remaining"], state["cycle_min_due"] = saved_pass
+    if state["pass_revision"] is None:
+        state.pop("pass_revision", None)
+
+
+def _select_result(
+    descriptor: dict[str, Any] | None,
+    next_due_at: str | None,
+    more: bool,
+    *,
+    idle_blocking: bool = False,
+    include_idle_blocking: bool,
+    active_slots: dict[str, dict[str, Any]],
+    include_active_keys: bool,
+    local_order: list[list[Any]],
+    chosen_queue_position: int | None = None,
+    chosen_slot_due_at: str | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {"descriptor": descriptor, "next_due_at": next_due_at, "more": more}
+    if include_idle_blocking:
+        result["idle_blocking"] = idle_blocking
+    if include_active_keys:
+        result.update(
+            active_keys={_identity_key(e["identity"]) for e in active_slots.values()},
+            active_positions={int(p) for p in active_slots},
+            local_order=local_order,
+            chosen_queue_position=chosen_queue_position,
+            chosen_slot_due_at=chosen_slot_due_at,
+        )
+    return result
+
+
+def _classify_ready_slots(
+    active_slots: dict[str, dict[str, Any]],
+    ready: list[int],
+    now: datetime,
+    local_eligibility: Mapping[str, Any] | None,
+) -> tuple[list[int], bool, datetime | None]:
+    eligible_ready: list[int] = []
+    has_local_deferral = False
+    min_effective_due: datetime | None = None
+    if local_eligibility:
+        ready_set = set(ready)
+        scan_keys = ready + [int(k) for k in active_slots if int(k) not in ready_set]
+    else:
+        scan_keys = ready
+    for pos in scan_keys:
+        effective_dt, deferred = _effective_slot_due(active_slots[str(pos)], now, local_eligibility)
+        has_local_deferral |= deferred
+        if effective_dt is None or effective_dt <= now:
+            eligible_ready.append(pos)
+        elif min_effective_due is None or effective_dt < min_effective_due:
+            min_effective_due = effective_dt
+    return eligible_ready, has_local_deferral, min_effective_due
+
+
 def select_due_work(
     cfg: object,
     *,
     max_scan: int = 64,
     include_idle_blocking: bool = False,
+    local_eligibility: Mapping[str, Any] | None = None,
+    local_order: Sequence[tuple[int, str | None] | list[Any]] | None = None,
+    include_active_keys: bool = False,
 ) -> dict[str, Any]:
     """Select one due descriptor in persisted queue order with bounded discovery."""
     if type(max_scan) is not int or max_scan <= 0:
@@ -1251,38 +1367,71 @@ def select_due_work(
     cache_key = Path(cfg.shared_root)
     with exclusive(_lock_path(cfg)):
         state = _load_queue_state_locked(cfg)
+        saved_pass = (
+            state.get("pass_revision"),
+            state["cursor_position"],
+            state["cycle_remaining"],
+            state["cycle_min_due"],
+        )
         now = datetime.now(timezone.utc)
         _refresh_ready_order(state, now)
         active_slots = state["active_slots"]
         ready = state["ready_order"]
-        cached = _SELECT_CACHE.get(cache_key)
+        opts = dict(
+            include_idle_blocking=include_idle_blocking,
+            active_slots=active_slots,
+            include_active_keys=include_active_keys,
+        )
         if not active_slots:
             _SELECT_CACHE[cache_key] = (state["queue_epoch"], state["selection_revision"], None, False)
-            result: dict[str, Any] = {"descriptor": None, "next_due_at": None, "more": False}
-            if include_idle_blocking:
-                result["idle_blocking"] = False
-            return result
+            return _select_result(None, None, False, local_order=[], **opts)
 
-        if not ready and cached is not None and cached[:2] == (state["queue_epoch"], state["selection_revision"]):
-            summary = _project_wait_summary_locked(state, now=now)
+        eligible_ready, has_local_deferral, min_effective_due = _classify_ready_slots(
+            active_slots, ready, now, local_eligibility
+        )
+        need_order = local_order is not None or include_active_keys
+        effective_order = _refresh_local_order(active_slots, eligible_ready, local_order) if need_order else []
+
+        # 1-turn terminating filtered pass: zero descriptor reads, zero queue.json writes.
+        if has_local_deferral and not eligible_ready:
+            return _select_result(
+                None,
+                min_effective_due.isoformat() if min_effective_due is not None else None,
+                False,
+                idle_blocking=_has_idle_blocking_active_work_locked(state),
+                local_order=effective_order,
+                **opts,
+            )
+
+        cached = _SELECT_CACHE.get(cache_key)
+        cache_hit = not has_local_deferral and not ready and cached is not None
+        if cache_hit and cached[:2] == (state["queue_epoch"], state["selection_revision"]):
+            summary = _project_wait_summary_locked(state, now=now, local_eligibility=local_eligibility)
             if not summary["has_runnable"] and summary["next_due_at"] == cached[2]:
-                result = {"descriptor": None, "next_due_at": cached[2], "more": False}
-                if include_idle_blocking:
-                    result["idle_blocking"] = cached[3]
-                return result
+                return _select_result(
+                    None, cached[2], False, idle_blocking=cached[3], local_order=effective_order, **opts
+                )
 
-        positions = ready or sorted(int(pos) for pos in active_slots)
-        prefix = 0 if ready else _verified_prefix(state, positions)
+        eligible_set = set(eligible_ready)
+        positions = (
+            [p for p, _ in effective_order if p in eligible_set]
+            if (local_order is not None and eligible_ready)
+            else (eligible_ready or sorted(int(pos) for pos in active_slots))
+        )
+        prefix = 0 if (eligible_ready or has_local_deferral) else _verified_prefix(state, positions)
         minimum = state["cycle_min_due"] if prefix else None
         minimum_dt = _parse_utc(minimum)
         pass_revision = state["selection_revision"]
-        _reset_pass(state)
+        if not has_local_deferral:
+            _reset_pass(state)
+        queue_dirty = False
         for position in positions[prefix : prefix + max_scan]:
             entry = active_slots.get(str(position))
             if entry is None:
                 continue
             record, position = _candidate_record(cfg, state, position, entry["identity"], entry["filename"])
             if record is None:
+                queue_dirty = True
                 continue
             if record["state"] in _TERMINAL_STATES:
                 _change_work(
@@ -1292,59 +1441,79 @@ def select_due_work(
                     retirement_proof=record.get("retirement_proof") or {"source": "terminal_descriptor_recovery"},
                     queue_state=state,
                 )
+                queue_dirty = True
                 continue
             if entry.get("state") != record["state"] or entry.get("due_at") != record["due_at"]:
                 active_slots[str(position)] = _slot_entry(
-                    entry["identity"],
-                    entry["filename"],
-                    state=record["state"],
-                    due_at=record["due_at"],
+                    entry["identity"], entry["filename"], state=record["state"], due_at=record["due_at"]
                 )
                 state["selection_revision"] += 1
+                queue_dirty = True
             due = _parse_utc(record["due_at"])
             if due is None or due <= datetime.now(timezone.utc):
-                _refresh_ready_order(state, datetime.now(timezone.utc))
-                order = state["ready_order"]
-                if position in order:
-                    order.remove(position)
-                order.append(position)
-                _write_queue_state_locked(cfg, state)
+                if has_local_deferral:
+                    if queue_dirty:
+                        _restore_pass(state, saved_pass)
+                        _write_queue_state_locked(cfg, state)
+                else:
+                    _refresh_ready_order(state, datetime.now(timezone.utc))
+                    order = state["ready_order"]
+                    if position in order:
+                        order.remove(position)
+                    order.append(position)
+                    _write_queue_state_locked(cfg, state)
                 if due is None:
-                    # Keep unverifiable evidence pending without blocking other peers.
-                    result = {"descriptor": None, "next_due_at": None, "more": True}
-                    if include_idle_blocking:
-                        result["idle_blocking"] = False
-                    return result
-                return {"descriptor": record, "next_due_at": None, "more": False}
+                    return _select_result(None, None, True, local_order=effective_order, **opts)
+                return _select_result(
+                    record,
+                    None,
+                    False,
+                    include_idle_blocking=False,
+                    active_slots=active_slots,
+                    include_active_keys=include_active_keys,
+                    local_order=effective_order,
+                    chosen_queue_position=position,
+                    chosen_slot_due_at=record["due_at"],
+                )
             if minimum_dt is None or due < minimum_dt:
-                minimum_dt = due
-                minimum = record["due_at"]
+                minimum_dt, minimum = due, record["due_at"]
             prefix += 1
 
         complete = not active_slots
-        if not ready and pass_revision == state["selection_revision"]:
-            complete = prefix == len(positions)
-            if not complete and prefix:
-                state.update(
-                    pass_revision=pass_revision,
-                    cursor_position=positions[prefix - 1],
-                    cycle_remaining=len(positions) - prefix,
-                    cycle_min_due=minimum,
-                )
-        _write_queue_state_locked(cfg, state)
-        next_due = None
-        idle_blocking = False
+        if has_local_deferral:
+            if queue_dirty:
+                _restore_pass(state, saved_pass)
+                _write_queue_state_locked(cfg, state)
+            complete = complete or prefix == len(positions)
+        else:
+            if not eligible_ready and pass_revision == state["selection_revision"]:
+                complete = prefix == len(positions)
+                if not complete and prefix:
+                    state.update(
+                        pass_revision=pass_revision,
+                        cursor_position=positions[prefix - 1],
+                        cycle_remaining=len(positions) - prefix,
+                        cycle_min_due=minimum,
+                    )
+            _write_queue_state_locked(cfg, state)
+        next_due, idle_blocking = None, False
         if complete:
-            summary = _project_wait_summary_locked(state, now=datetime.now(timezone.utc))
+            summary = _project_wait_summary_locked(
+                state, now=datetime.now(timezone.utc), local_eligibility=local_eligibility
+            )
             complete = not summary["has_runnable"]
             if complete:
-                next_due = summary["next_due_at"]
-                idle_blocking = summary["idle_blocking"]
-                _SELECT_CACHE[cache_key] = (state["queue_epoch"], state["selection_revision"], next_due, idle_blocking)
-        result = {"descriptor": None, "next_due_at": next_due, "more": not complete}
-        if include_idle_blocking:
-            result["idle_blocking"] = idle_blocking
-        return result
+                next_due, idle_blocking = summary["next_due_at"], summary["idle_blocking"]
+                if not has_local_deferral:
+                    _SELECT_CACHE[cache_key] = (
+                        state["queue_epoch"],
+                        state["selection_revision"],
+                        next_due,
+                        idle_blocking,
+                    )
+        return _select_result(
+            None, next_due, not complete, idle_blocking=idle_blocking, local_order=effective_order, **opts
+        )
 
 
 def has_idle_blocking_waiting_work(cfg: object) -> bool:
@@ -1364,6 +1533,7 @@ def project_wait_summary(
     fallback_due_at: str | None = None,
     fallback_idle_blocking: bool = False,
     checked_descriptor: dict[str, Any] | None = None,
+    local_eligibility: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return earliest due time, runnable-work hint, and idle-blocking status across active slots."""
     with exclusive(_lock_path(cfg)):
@@ -1373,6 +1543,7 @@ def project_wait_summary(
             now=datetime.now(timezone.utc),
             fallback_due_at=fallback_due_at,
             fallback_idle_blocking=fallback_idle_blocking,
+            local_eligibility=local_eligibility,
         )
         if checked_descriptor is not None:
             # A just-committed handoff can cover the entire roster in one turn.
@@ -1450,6 +1621,7 @@ __all__ = [
     "project_wait_summary",
     "read_work",
     "retire_work",
+    "rotate_local_order",
     "select_due_work",
     "update_work",
 ]

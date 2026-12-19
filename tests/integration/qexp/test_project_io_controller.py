@@ -2148,10 +2148,10 @@ def test_maintenance_descriptor_worker_uses_project_machine_runtime_and_one_slic
     executor = ProjectIOExecutor(runtime)
     executor.begin_epoch()
     request = executor.prepare_maintenance_descriptor_advance(binding, revision)
-    observed: list[tuple[Path, Path | None, int]] = []
+    observed: list[tuple[Path, Path | None, int, dict[str, object] | None]] = []
 
-    def observe_slice(worker_cfg, *, reservation_runtime_root, max_scan):
-        observed.append((worker_cfg.runtime_root, reservation_runtime_root, max_scan))
+    def observe_slice(worker_cfg, *, reservation_runtime_root, max_scan, local_identity=None):
+        observed.append((worker_cfg.runtime_root, reservation_runtime_root, max_scan, local_identity))
         return {"maintenance_state": "idle", "next_due_at": None, "more": False}
 
     monkeypatch.setattr(maintenance_module, "advance_maintenance_work", observe_slice)
@@ -2168,7 +2168,17 @@ def test_maintenance_descriptor_worker_uses_project_machine_runtime_and_one_slic
         "more": False,
         "idle_blocking": False,
     }
-    assert observed == [(runtime.project_paths(binding.project_id)["root"], runtime.root, 1)]
+    assert observed == [
+        (
+            runtime.project_paths(binding.project_id)["root"],
+            runtime.root,
+            1,
+            {
+                "runtime_id": request.runtime_id,
+                "registration_generation": request.registration_generation,
+            },
+        )
+    ]
     assert observed[0][0] != cfg.runtime_root
     executor.shutdown()
 

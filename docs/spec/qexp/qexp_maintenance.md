@@ -54,13 +54,19 @@ operation and elapsed-time budgets.
 
 Before descriptor or execution-context resolution, the caller admits the first
 semantic step by reserving its worst-case operations together with setup and
-status costs. Outbox service transfers that same reservation to full audit;
-subdivision transfers existing allowance without resetting the deadline or
-increasing the operation limit. Each later semantic step independently reserves
-the maximum operations required for its safe checkpoint. Unused reservations are
-released. After the deadline, no new semantic step is admitted; the already
-admitted first step may finish its work and reserved commit and report an overrun. This is not a hard syscall
-timeout. Indefinitely blocked I/O requires separate execution isolation.
+status costs. In `maintenance_service._advance_maintenance_body()`, the ledger
+and initial `FULL_AUDIT_OPERATION_RESERVATION` admission are acquired before
+group working-set, gather recovery, stale-cursor sweep, and eligibility
+snapshot setup. If local admission is unavailable, the worker returns a
+host-local 5 s `waiting` response (`idle_blocking=True`, `more=False`) without
+writing shared retry state. Outbox service transfers that same reservation to
+full audit; subdivision transfers existing allowance without resetting the
+deadline or increasing the operation limit. Each later semantic step
+independently reserves the maximum operations required for its safe checkpoint.
+Unused reservations are released. After the deadline, no new semantic step is
+admitted; the already admitted first step may finish its work and reserved
+commit and report an overrun. This is not a hard syscall timeout. Indefinitely
+blocked I/O requires separate execution isolation.
 
 An N=1 invocation can advance every phase over repeated calls. It may initialize
 one descriptor, examine one source record and checkpoint its cursor, advance one
@@ -255,3 +261,222 @@ The full phase set covers Submission, cleanup, availability, Group cancellation,
 deadline indexes, orphan recovery, ready audit/build, group-ready members, Task
 observation, Submission control, and final verification. Phase rotation and
 per-phase cursors persist across CLI calls and agent restarts.
+
+## Multi-machine cleanup execution ownership and local eligibility (L1)
+
+Cleanup separates shared coordination truth (`operations/cleanup/active/<task_id>.json`)
+from machine-local continuation, eligibility, and diagnostic snapshots. No
+`maintenance-v1` descriptor schema bump or `ProjectIO` wire-protocol change is
+required.
+
+### Unified execution-outcome scopes
+
+Domain steps across ordinary outbox service and `full_audit` report explicit
+progress and wait scopes:
+
+- `progress_scope="shared"` updates the shared descriptor (`state="running"`,
+  `due_at=now`, `retry_count=0`, `failure=None`, `meaningful_progress=True`).
+- `progress_scope="local"` skips shared `update_work()` when the descriptor is
+  already `running` with `retry_count==0` and `failure is None`, returning
+  `more=True` so the calling host immediately takes its next local slice. In
+  `full_audit`, `progress_scope="local"` slices also skip `_persist_progress()`
+  when shared phase and cursor are unchanged.
+- `wait_scope="peer_local"` leaves the shared descriptor and `full_audit`
+  checkpoint untouched (zero shared backoff and zero vacuous
+  `_persist_progress()`, including an initial default-normalized
+  `cleanup_child` wait). In `full_audit`, cleanup breaks cleanly out of the
+  audit loop and returns `wait_scope` plus `pending_operation_id`,
+  `pending_task_id`, and `observed_cleanup_revision` (CLI `admin repair`
+  reports `complete=false`, `outcome="partial"`, `rerun_required=true`).
+- `wait_scope="local_blocker"` (`writer_capture_pending`,
+  `local_writer_unresolved:*`, `local_cleanup_pending:*`,
+  `unmatched_local_cleanup_pending`, `local_directory_churn_retry`,
+  `cleanup_operation_unavailable`, or `CaptureBusy`) never applies shared
+  backoff and never retires the descriptor into `intervention`.
+- `wait_scope="shared"` (`schema_lock_busy`, `dependency_lock_busy`,
+  `progress_lock_busy`, transient NAS `OSError`) uses standard shared
+  `next_descriptor_retry()`.
+
+### Host-local eligibility store and `local_order` FIFO fairness
+
+Each host persists local scheduling state under
+`<runtime_root>/maintenance-cursors/outbox-eligibility-<project_key>.json`
+(`format: "outbox-eligibility-v1"`), fenced on
+`{machine_name, runtime_id, registration_generation}`:
+
+- Fixed revisit intervals replace exponential local backoff: `15s` for
+  `peer_local` and `5s` for `local_blocker` (or `CaptureBusy` in-memory wait).
+- `local_order` stores per-host `[queue_position, saved_due_at]` pairs using
+  `_refresh_ready_order` semantics scoped to the host: when `eligible_ready` is
+  non-empty, an entry stays in the kept prefix only while it remains in
+  `eligible_ready` and its `queue.json` `due_at` matches `saved_due_at` (so an
+  expired local deferral rejoins the tail rather than retaining stale front
+  priority). Newly eligible retries and arrivals append to the tail in
+  `ready_order` sequence. When `eligible_ready` is empty (a pure filtered
+  sleep turn), existing active entries with unchanged `due_at` are preserved.
+  `select_due_work()` returns the unrotated `effective_order` plus the chosen
+  position/deadline so `maintenance_service` settles rotation once under the
+  eligibility lock.
+- `_effective_slot_due()` is shared by `select_due_work()` and
+  `project_wait_summary()`. When at least one active known-metadata slot is
+  locally deferred, `_SELECT_CACHE` is bypassed and shared negative-pass state
+  is left untouched; when no slots are eligible, selection terminates in one
+  turn (`more=False`, zero descriptor reads, zero `queue.json` writes).
+- `<runtime_root>/locks/maintenance-local-eligibility.lock` is strictly
+  non-nested with shared locks. `_snapshot_eligibility()` performs an O(1)
+  single read of the eligibility file without upfront shared cleanup JSON
+  reads. The eligibility file is retained (never unlinked) when `entries`
+  becomes empty, and `merge_seq` advances on entry mutations, `clear_key` (even
+  when the key is already absent), and `local_order` changes so delayed stale
+  workers holding an older `snap_seq` cannot restore a cleared blocker.
+- When `cur_seq != snap_seq` or `current["local_order"] != snap["local_order"]`,
+  stale merges never replace `current["local_order"]` with `local_order_update`:
+  they compose `rotate_choice` directly onto `current["local_order"]` and apply
+  snapshot-scoped pruning (removing only positions present in
+  `snap["local_order"]` and absent from `active_positions`) so concurrent
+  rotations and newly admitted entries are preserved.
+- `full_audit` post-step eligibility settlement reads the committed outbox
+  descriptor (`due_at` and `progress_revision`) after `advance_full_audit()`,
+  and clears stored blockers only on terminal states, `meaningful_progress`, or
+  an increased `progress_revision`. Local progress slices in `full_audit`
+  propagate `meaningful_progress`, `progress_scope="local"`,
+  `pending_operation_id`, `pending_task_id`, and `observed_cleanup_revision`.
+  At equal `progress_revision`, `clear_key` requires
+  `obs_clean is not None and obs_clean >= stored_clean` (unless
+  `force_clear=True` for terminal outcomes).
+- Registration replacement resets eligibility cleanly when
+  `registration_generation` changes. `cli/project_handlers` forwards resolved
+  `(runtime_id, registration_generation)` into `doctor.repair_metadata()` via
+  optional `local_identity`.
+
+### Entry-to-exit `cleanup_runtime_guard` (`CaptureBusy`) boundary
+
+`cleanup_runtime_guard(cfg.runtime_root)` is acquired before any partition-local
+write: Gather recovery cursor persistence, eligibility lock/read/write, local
+cleanup cursor I/O, and both diagnostic blocker snapshot writers
+(`publish_project_maintenance_blockers()` and its exception fallback
+`publish_project_maintenance_blockers_unavailable()`).
+
+- If `runtime_root.parent` does not exist yet, `advance_maintenance_work()`
+  returns a 5 s `CaptureBusy` `waiting` response (`idle_blocking=True`,
+  `skip_local_partition_writes=True`) immediately without entering the guard or
+  writing locally.
+- If `runtime_root.parent` exists but `runtime_root` itself is absent,
+  shared-only maintenance work (such as `group_cancel`) may still advance with
+  zero local reads, writes, or sweeps (including Gather cursor reads, which
+  return `{}` immediately when `runtime_root` is absent); pending local cleanup,
+  `drain_local_cleanup_handoff()`, and the CLI cleanup reconciler/archived
+  recovery check `runtime_root.is_dir()` inside `cleanup_runtime_guard()` and
+  return `writer_capture_pending` (`wait_scope="local_blocker"`) with zero
+  local writes and no acknowledgement.
+
+`publish_project_maintenance_blockers()` reads active `local_blocker` entries
+through the runtime-owned `read_local_eligibility_view()` helper (1 MiB read
+limit, bounded lazy validation capped at `max_validations=16`, explicit error
+reporting that degrades snapshot coverage to `"partial"` when the eligibility
+file is corrupt, unreadable, or truncated). Beyond 16 validations, remaining
+unvalidated `cleanup`/`full_audit` `local_blocker` entries are skipped rather
+than presented as verified blockers, returning
+`error="eligibility_validation_truncated"`. It shares cleanup-blocker validity
+checks with eligibility loading, invalidating `full_audit` and `cleanup`
+`local_blocker` entries when the underlying `cleanup/<task_id>.json` advances
+in revision, is acknowledged, or completes, while keeping `peer_local` entries
+valid across turns and preserving terminal `intervention` evidence during
+deduplication.
+
+### Fenced local cleanup continuation, downgrade drain, and monotonic snapshots
+
+- Host-local continuation state lives at
+  `<runtime_root>/maintenance-cursors/cleanup-local-<operation_id>.json`
+  (`format: "qexp-cleanup-local-cursor-v1"`), fenced on
+  `{machine_name, runtime_root, runtime_id, registration_generation}` (corrupt
+  JSON fails closed as `intervention: cleanup_local_cursor_corrupt`). Registration
+  replacement on the same `(machine_name, runtime_root)` preserves
+  `active_handoff`, `queued_handoffs`, and `consumed_legacy_handoffs` while
+  resetting traversal hints to `stage="attempts", offset=0`.
+- Known Attempts clean local progress directly by `attempt_id` (`O(1)` fixed
+  paths plus bounded residual mailbox enumeration) and, in maintenance mode,
+  persist a durable `all_versions=True` `progress_artifacts` `active_handoff`
+  before unlinking contexts so a mid-drain downgrade leaves residual artifacts
+  discoverable. Unmatched orphan progress contexts likewise persist
+  `active_handoff` before unlinking the context. Both paths unlink in strict
+  context-first order: `contexts` -> `coordinator` -> bounded mailbox children
+  (`<= 16` unlinks per slice, including crash temporaries) + `rmdir` ->
+  `observed` and `progress-diagnostics` (for v1, v2, and v3). Handoff
+  deduplication compares covered progress versions (`all_versions` vs
+  `(version, extended_progress_version)`).
+- Missing-locator dense-page verification (`verify_missing_locator_absent()`)
+  is bounded to `max_pages=1` per slice even when `max_local_ops=None`, and runs
+  for both unmatched `receipt_child` and known-Attempt cleanup (including
+  `is_replay=True` receipt replays, which also require evidence absence and
+  `writers_are_quiescent()` before completion) whenever `ledger.find(identity)`
+  returns `None` (and always finishes an in-flight `bucket_page_cursor` scan
+  even if evidence disappears mid-scan). All cleanup paths (including
+  synchronous unmatched CLI cleanup) open the Ledger via
+  `Ledger.open_or_create()` under `responsibility-initialize.lock` so
+  interrupted initialization markers recover before mutation. In bounded mode
+  (`max_pages is not None`), cold 16-bucket initialization runs in its own
+  slice (returning `in_progress` before `complete_cleanup()`); when prior scan
+  misses or mailbox unlinks occurred in the current slice, initialization is
+  deferred by enqueuing `known_attempt_verify` while keeping the scan offset
+  advancing. Evidence-free known Attempts with no Ledger root skip cold Ledger
+  deferral, and archived `known_attempt_verify` drains with no Ledger root,
+  absent evidence, and quiescent writers complete directly.
+- After deleting an orphan context or completing an `active_handoff`, local
+  traversal resets `offset=0` and clears `stage_dir_stamp` and
+  `stage_saw_unlink` so the next pass from `offset=0` serves as the single
+  verifying EOF pass — except when finishing a `known_attempt_verify` handoff
+  during the read-only shared `attempts` stage, which intentionally preserves
+  `cursor["offset"]` to avoid re-scanning and livelocking.
+- Under `QQTOOLS-COMPAT-0041`, upgraded hosts preserve legacy `v1.4.10`
+  `cursor["child"]["machine_scope"]` handoffs belonging to another still-pending
+  peer and adopt their own matching handoff (including `receipt_child` and
+  `local_progress_artifacts`, even when a local cursor already exists,
+  queueing deduplicated extras in `queued_handoffs` and recording canonical
+  fingerprints in `consumed_legacy_handoffs` so completed legacy handoffs are
+  never re-adopted). Malformed or mismatched `task_id` payloads fail closed.
+- `resolve_cleanup_handoff_authority()` runs at the top of
+  `_drain_active_handoff()` (shared by ordinary maintenance and standalone
+  drain) using the actual persisted `local_cursor` dict (never a synthetic
+  probe), rejecting any contradiction across `operation_id`,
+  `local_cursor.task_id`, `handoff.operation_id`, `handoff.task_id`, and
+  `handoff.payload.task_id` with `cleanup_handoff_identity_mismatch` while
+  verifying `cfg.machine_name in required_machines` via O(1) direct lookup.
+  `drain_local_cleanup_handoff()` acquires `capture_cleanup_guard()` using
+  `_cleanup_capture_roots()`, reports `"destructive_attempted": bool`, and
+  retains the cursor with `wait_scope="local_blocker"` when unavailable or busy.
+- `advance_maintenance_work()` starts a single `InvocationLedger` and reserves
+  `FULL_AUDIT_OPERATION_RESERVATION` before `_sweep_one_stale_cleanup_cursor()`
+  (`PHASE_OPERATION_RESERVATIONS["cleanup"] = 176`,
+  `FULL_AUDIT_OPERATION_RESERVATION = 212`, `32 + 212 = 244 <= 256`). If the
+  sweep attempts any destructive handoff drain (`destructive_attempted`,
+  `drained`, `waiting`/`in_progress`/`intervention`, non-empty `removed`, or a
+  non-`CaptureBusy` exception), it commits the cleanup reservation and yields
+  immediately (`maintenance_state="running", more=True`) so sweep and
+  descriptor cleanup never stack in one invocation. Malformed `local_order`
+  entries in `outbox-eligibility-<project_key>.json` are strictly discarded
+  during decoding (`error="eligibility_local_order_malformed"`), degrading
+  diagnostic coverage to `"partial"`. The sweep uses bounded `directory_stream`
+  traversal with `cleanup-sweep-offset.json` (inspecting at most 8 raw
+  directory entries per turn). Managed CLI `admin clean` binds
+  `maintenance_hooks(capture_roots_resolver=cleanup_capture_roots)` and loops
+  synchronously across 16-child slices (including archived-operation recovery
+  when Task truth has already been deleted) to drain any residual
+  `active_handoff` before unlinking `cleanup-local-<operation_id>.json`.
+- All-patched finalizers capture `group_discovery_outcome` monotonically across
+  two-step `group_snapshot_task` -> `group_snapshot_attempt` and CLI
+  `_finalize_cleanup_operation()` via a shared helper. To keep
+  `cleanup/<task_id>.json` single-copy and within the exact 1 MiB
+  `persisted_json_bytes` write guard (enforced at initial creation in
+  `_start_cleanup_operation()`, on all active cleanup updates via
+  `_write_operation_checked()`, before advancing into `attempts_delete`, and
+  before Task/projection/event mutation and archival in
+  `_finalize_cleanup_operation()`), the Attempt backup witness is stored in
+  sibling `.qexp/operations/cleanup/witness/<operation_id>.json` (backfilled
+  for pre-existing non-null snapshots and unlinked only after
+  `archive_operation()` succeeds). Post-Task-deletion finalization restores a
+  missing `attempt` snapshot from the sibling witness after validating the full
+  inner `AttemptRecord` (`task_id` and expected `attempt_number`), failing
+  closed with `Conflict("cleanup_attempt_witness_corrupt")` if invalid or
+  corrupt. (`v1.4.10`-only finalization retains its legacy non-monotonic
+  behavior until restarted.)

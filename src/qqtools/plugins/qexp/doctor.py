@@ -564,12 +564,26 @@ def verify_integrity(
     }
 
 
+def resolve_context_local_identity(context: Any) -> dict[str, Any] | None:
+    """Extract optional (runtime_id, registration_generation) from an ExecutionContext or stub."""
+    binding = getattr(context, "binding", None)
+    machine_runtime = getattr(context, "machine_runtime", None)
+    runtime_id = (
+        machine_runtime.observe_instance_id() if machine_runtime is not None and machine_runtime.has_identity else None
+    )
+    registration_generation = binding.registration_generation if binding is not None else None
+    if runtime_id is None and registration_generation is None:
+        return None
+    return {"runtime_id": runtime_id, "registration_generation": registration_generation}
+
+
 def repair_metadata(
     cfg: RootConfig,
     *,
     reservation_runtime_root: Path | None = None,
     max_work_items: int = _MAX_WORK_ITEMS,
     retry_intervention: bool = False,
+    local_identity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if type(max_work_items) is not int or not 1 <= max_work_items <= _MAX_WORK_ITEMS:
         raise ValueError(f"max_work_items must be between 1 and {_MAX_WORK_ITEMS}.")
@@ -594,6 +608,8 @@ def repair_metadata(
                 context = resolve_execution_context(cfg)
                 cfg = context.local_cfg
                 reservation_runtime_root = context.reservation_root
+                if local_identity is None:
+                    local_identity = resolve_context_local_identity(context)
             finally:
                 context_reservation.commit(actual_operations=CONTEXT_RESOLUTION_OPERATIONS)
 
@@ -614,6 +630,7 @@ def repair_metadata(
             ledger=ledger,
             admission=admission,
             retry_intervention=retry_intervention,
+            local_identity=local_identity,
         )
     repaired = list(progress["repaired"])
     blocked = list(progress["blocked"])

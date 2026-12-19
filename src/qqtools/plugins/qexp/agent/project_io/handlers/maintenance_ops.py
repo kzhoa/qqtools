@@ -30,6 +30,10 @@ def _maintenance_descriptor_advance(
     cfg = load_root_config(Path(request.canonical_shared_root), parameters["machine_name"])
     cfg = replace(cfg, runtime_root=machine_project_paths(runtime_root, request.project_id)["root"])
 
+    local_identity = {
+        "runtime_id": request.runtime_id,
+        "registration_generation": request.registration_generation,
+    }
     fence.binding_checker = lambda: claim_binding_is_current(request, runtime_root, cfg)
     fence.require_current()
     with (
@@ -44,27 +48,37 @@ def _maintenance_descriptor_advance(
             cfg,
             reservation_runtime_root=runtime_root,
             max_scan=1,
+            local_identity=local_identity,
         )
-    try:
+    if not progress.get("skip_local_partition_writes") and cfg.runtime_root.is_dir():
+        from ....runtime.responsibility_capture import CaptureBusy, cleanup_runtime_guard
         from ...diagnostics import (
             publish_project_maintenance_blockers,
             publish_project_maintenance_blockers_unavailable,
         )
 
-        publish_project_maintenance_blockers(
-            runtime_root,
-            request.project_id,
-            cfg.shared_root,
-            progress=progress,
-        )
-    except Exception as exc:
         try:
-            publish_project_maintenance_blockers_unavailable(
-                runtime_root,
-                request.project_id,
-                error_type=type(exc).__name__,
-            )
-        except Exception:
+            with cleanup_runtime_guard(cfg.runtime_root):
+                if cfg.runtime_root.is_dir():
+                    try:
+                        publish_project_maintenance_blockers(
+                            runtime_root,
+                            request.project_id,
+                            cfg.shared_root,
+                            progress=progress,
+                            local_identity={"machine_name": cfg.machine_name, **local_identity},
+                        )
+                    except Exception as exc:
+                        if cfg.runtime_root.is_dir():
+                            try:
+                                publish_project_maintenance_blockers_unavailable(
+                                    runtime_root,
+                                    request.project_id,
+                                    error_type=type(exc).__name__,
+                                )
+                            except Exception:
+                                pass
+        except (CaptureBusy, FileNotFoundError):
             pass
     maintenance_state = progress.get("maintenance_state")
     if maintenance_state not in {"idle", "waiting", "pending", "running", "completed", "intervention"}:

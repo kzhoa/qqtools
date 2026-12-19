@@ -1,4 +1,4 @@
-next_id = 41
+next_id = 42
 
 [[items]]
 id = "QQTOOLS-COMPAT-0033"
@@ -168,3 +168,27 @@ marker = "QQTOOLS-COMPAT-0040"
 owner = "torch"
 verification = ["tests/unit/torch/test_qscatter.py"]
 extensions = []
+
+[[items]]
+id = "QQTOOLS-COMPAT-0041"
+component = "qexp.cleanup-legacy-machine-scope"
+kind = "persisted_schema"
+status = "compatibility_active"
+summary = "Preserve legacy v1.4.10 cursor machine_scope handoffs belonging to another still-pending peer and adopt matching local machine_scope handoffs (including receipt_child) into fenced cleanup-local-<operation_id>.json cursors during L1 machine-rolling upgrade."
+introduced_in = "1.4.10"
+legacy_removed_in = "1.5.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0041"
+owner = "qexp"
+verification = ["tests/integration/qexp/test_cleanup_multi_machine_l1.py"]
+extensions = []
+normal_level = "L1"
+recovery_level = "L1"
+source_versions = ["1.4.10"]
+target_version = "1.4.11"
+mixed_version_range = ["1.4.10-1.4.11 across machines sharing a Project during L1 rolling upgrade"]
+normal_commands = ["python -m pip install --upgrade qqtools", "qexp agent restart"]
+machine_status_command = "qexp status --json"
+recovery_command = "qexp agent restart"
+workload_continuity = true
+interruption_budget_seconds = 30.0
