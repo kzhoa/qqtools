@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v1.4.11
+
+- `qexp` (compatibility level L0 / L1):
+  - Replace shared cleanup backoff with per-host local eligibility (`cleanup-local-<operation_id>.json`) and machine-affine cleanup scheduling (`runtime/cleanup_maintenance.py`, `runtime/maintenance_service.py`, `runtime/maintenance_outbox.py`) so unreachable peers no longer starve other machines, while retaining bounded L1 handoff adoption for legacy `v1.4.10` `machine_scope` cursors (`QQTOOLS-COMPAT-0041`, scheduled for removal in `1.6.0`).
+  - Normalize `task_observation` cross-client directory stamps (`runtime/observation/maintenance.py`) by setting device slot `0` to `0`, preventing multi-client NFS/FUSE mounts with differing `st_dev` values from causing repeated full-scan rebuild loops.
+  - Refine CLI visual hierarchy and progressive feedback (`cli/activity.py`, `cli/output/components.py`, `docs/spec/qexp/qexp_cli_design.md`): add a column-0 LED rail with aligned context lines, unified segment-boundary path elision, and delay-gated transient `stderr` spinners/progress bars for slow lifecycle, `doctor`, `wait`, and bulk commands.
+
 ## v1.4.10
 
 - `qexp` (compatibility level L0):
