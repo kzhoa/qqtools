@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +15,13 @@ pytestmark = pytest.mark.integration
 PROJECT_ROOT = Path(__file__).parents[3]
 QEXP_ROOT = PROJECT_ROOT / "src/qqtools/plugins/qexp"
 QEXP_PACKAGE = "qqtools.plugins.qexp"
+
+
+def _import_pool_workers() -> int:
+    cpu_count = max(1, os.cpu_count() or 2)
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        return min(2, max(1, cpu_count // 2))
+    return min(4, cpu_count)
 
 
 def _module_names(layer_name: str) -> list[str]:
@@ -43,7 +51,7 @@ def test_isolated_subprocess_import_of_every_infrastructure_and_runtime_module()
     modules = [*_module_names("infrastructure"), *_module_names("runtime")]
     assert modules
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=_import_pool_workers()) as pool:
         results = list(pool.map(_import_in_isolated_subprocess, modules))
 
     failures = [(name, code, err) for name, code, err in results if code != 0]

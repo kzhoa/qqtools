@@ -29,11 +29,12 @@ def lazy_submodule(*names: str, **aliases: str) -> None:
 
 # first-class instance
 from .version import __version__
-from .qcontext import ctx, use_ctx
+
+lazy_export(".qcontext", "ctx", "use_ctx")
 
 # first-class class
-from .qimport import LazyImport
-from .qdict import qDict
+lazy_export(".qimport", "LazyImport", "import_common")
+lazy_export(".qdict", "qDict")
 
 lazy_export(".data.qdatalist", "qDataList", "qList")
 
@@ -46,7 +47,6 @@ lazy_export(".torch.nn.donothing", "Donothing")
 lazy_submodule("data", "o3", "plugins", "q3g", qdist=".torch.qdist")
 
 # first-class function
-lazy_export(".qimport", "import_common")
 lazy_export(".config.qssert", "batch_assert_type")
 lazy_export(".config.yaml", "dump_yaml", "load_yaml")
 lazy_export(".config.qpickle", "load_pickle", "save_pickle")
@@ -103,7 +103,7 @@ lazy_export(".utils.qtypecheck", "ensure_scala", "ensure_numpy", "str2number", "
 lazy_export(".utils.check", "check_values_allowed", "is_alias_exists")
 
 # attr
-from .utils.qattr import hasattr_safe, getmultiattr, is_override
+lazy_export(".utils.qattr", "hasattr_safe", "getmultiattr", "is_override")
 
 # --- optional dependencies ---
 # net IO rely on `requests`

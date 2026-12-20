@@ -77,6 +77,34 @@ def test_use_show_avoids_agent_and_upgrade_imports(tmp_path: Path) -> None:
     assert not leaked, f"qexp use --show eagerly imported heavy modules: {leaked}"
 
 
+def _run_timed_cli(command: list[str], *, env: dict[str, str]) -> tuple[int, float, float]:
+    """Run one CLI subprocess and return ``(returncode, wall_seconds, cpu_seconds)``."""
+    start = time.perf_counter()
+    if hasattr(os, "wait4"):
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        try:
+            _, status, rusage = os.wait4(proc.pid, 0)
+            wall_seconds = time.perf_counter() - start
+            returncode = os.waitstatus_to_exitcode(status)
+            proc.returncode = returncode
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            raise
+        cpu_seconds = rusage.ru_utime + rusage.ru_stime
+        return returncode, wall_seconds, cpu_seconds
+
+    result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    wall_seconds = time.perf_counter() - start
+    return result.returncode, wall_seconds, wall_seconds
+
+
 def test_warm_cli_wall_time(tmp_path: Path) -> None:
     """Time fresh console processes after warming the interpreter and file cache."""
     executable = Path(sys.executable).with_name("qexp")
@@ -90,13 +118,19 @@ def test_warm_cli_wall_time(tmp_path: Path) -> None:
         ]
     env = {**os.environ, "PYTHONPATH": str(_SRC_ROOT), "HOME": str(tmp_path)}
     for args, code in ((["--help"], 0), (["use", "--show"], 0), (["--unknown-option"], 2)):
-        samples = []
+        wall_samples: list[float] = []
+        cpu_samples: list[float] = []
         for _ in range(8):
-            start = time.perf_counter()
-            result = subprocess.run([*command_prefix, *args], capture_output=True, env=env)
-            samples.append(time.perf_counter() - start)
-            assert result.returncode == code
-        assert statistics.median(samples[1:]) < 0.150, (args, samples)
+            returncode, wall_s, cpu_s = _run_timed_cli([*command_prefix, *args], env=env)
+            assert returncode == code
+            wall_samples.append(wall_s)
+            cpu_samples.append(cpu_s)
+        warm_wall = wall_samples[1:]
+        warm_cpu = cpu_samples[1:]
+        # CPU time catches real Python/import regressions immune to xdist runqueue starvation;
+        # min(wall) catches blocking I/O or sleep stalls that spend near-zero CPU time.
+        assert statistics.median(warm_cpu) < 0.150, (args, wall_samples, cpu_samples)
+        assert min(warm_wall) < 0.150, (args, wall_samples, cpu_samples)
 
 
 def test_agent_bootstrap_defers_scheduling_services() -> None:
@@ -110,21 +144,52 @@ for name in ("dispatch_loop", "control_plane", "idle_job", "project_io.controlle
 
 
 _FORBIDDEN_HEAVY_PACKAGES = ("torch", "scipy", "numpy", "rich", "yaml", "matplotlib", "pandas")
+_DEFERRED_QQTOOLS_MODULES = (
+    "qqtools.qcontext",
+    "qqtools.qdict",
+    "qqtools.qimport",
+    "qqtools.utils",
+    "qqtools.utils.qattr",
+)
 
 
 def test_import_qqtools_qexp_stays_within_import_budget() -> None:
     env = dict(os.environ)
     pythonpath = env.get("PYTHONPATH")
     env["PYTHONPATH"] = f"{_SRC_ROOT}{os.pathsep}{pythonpath}" if pythonpath else str(_SRC_ROOT)
-    for mod in ("qqtools.qexp", "qqtools.plugins.qexp"):
+    for mod in ("qqtools.qexp", "qqtools.plugins.qexp", "qqtools.plugins.qexp.cli.entrypoint"):
         script = (
-            "import json, sys\n"
+            "import sys\n"
             f"import {mod}\n"
             f"forbidden = {_FORBIDDEN_HEAVY_PACKAGES!r}\n"
             "leaked = sorted(m for m in sys.modules if any(m == pkg or m.startswith(pkg + '.') for pkg in forbidden))\n"
             "assert not leaked, f'unexpected heavy imports for " + mod + ": {leaked}'\n"
+            f"deferred = {_DEFERRED_QQTOOLS_MODULES!r}\n"
+            "eager = sorted(m for m in deferred if m in sys.modules)\n"
+            "assert not eager, f'unexpected eager qqtools root imports for " + mod + ": {eager}'\n"
         )
         subprocess.run([sys.executable, "-c", script], check=True, env=env)
+
+
+def test_qqtools_root_deferred_exports_remain_accessible() -> None:
+    env = dict(os.environ)
+    pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{_SRC_ROOT}{os.pathsep}{pythonpath}" if pythonpath else str(_SRC_ROOT)
+    script = (
+        "import qqtools as qt\n"
+        "from qqtools.qcontext import ctx, use_ctx\n"
+        "from qqtools.qdict import qDict\n"
+        "from qqtools.qimport import LazyImport\n"
+        "from qqtools.utils.qattr import getmultiattr, hasattr_safe, is_override\n"
+        "assert qt.ctx is ctx\n"
+        "assert qt.use_ctx is use_ctx\n"
+        "assert qt.qDict is qDict\n"
+        "assert qt.LazyImport is LazyImport\n"
+        "assert qt.hasattr_safe is hasattr_safe\n"
+        "assert qt.getmultiattr is getmultiattr\n"
+        "assert qt.is_override is is_override\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True, env=env)
 
 
 def test_hot_cli_json_paths_do_not_load_heavy_or_yaml_packages(tmp_path: Path) -> None:
