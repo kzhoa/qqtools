@@ -786,8 +786,16 @@ def test_stale_gather_rechecks_only_blocked_edge_before_ranked_resume(tmp_path):
     for parent in parents:
         parent.state["projection"] = "succeeded" if parent is not parents[-1] else "failed"
         save_task(cfg, parent)
-    wide, other = submit_specs(
-        cfg, [dict(spec, requested_gpus=2, depends_on_task_ids=[p.task_id for p in parents]), spec]
+    blocker = submit_specs(cfg, [spec.copy()])[0]
+    blocker.state["projection"] = "failed"
+    save_task(cfg, blocker)
+    wide, _skipped, other = submit_specs(
+        cfg,
+        [
+            dict(spec, requested_gpus=2, depends_on_task_ids=[p.task_id for p in parents]),
+            dict(spec, depends_on_task_ids=[blocker.task_id]),
+            spec,
+        ],
     )
     rebuild_ready_v3(cfg)
     _arm_gather(cfg, wide.task_id)

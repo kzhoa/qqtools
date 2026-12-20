@@ -1692,8 +1692,7 @@ _DRAIN_PROJECT_IO_OPERATIONS = frozenset(
 def inspect_local_project_io_drain(runtime: MachineRuntime, binding: ProjectBinding) -> list[str]:
     """Read durable in-flight work that can create or consume local Attempt evidence."""
     executor = ProjectIOExecutor(runtime, runtime_id=runtime.observe_instance_id())
-    epoch = executor._load_epoch(missing_ok=True)
-    requests, processes, results = executor._scan_records()
+    epoch, requests, processes, results = executor.read_only_snapshot(missing_epoch_ok=True)
     if not requests:
         return []
     if epoch is None or executor._status_from_records(epoch, requests, processes, results)["envelope"] == "unknown":
@@ -1720,8 +1719,7 @@ def machine_drain_blockers(runtime: MachineRuntime, bindings, *, timeout: float 
     from .drain_inspection import inspect_local_drain
 
     executor = ProjectIOExecutor(runtime, runtime_id=runtime.observe_instance_id())
-    epoch = executor._load_epoch(missing_ok=True)
-    requests, processes, results = executor._scan_records()
+    epoch, requests, processes, results = executor.read_only_snapshot(missing_epoch_ok=True)
     if requests and (
         epoch is None or executor._status_from_records(epoch, requests, processes, results)["envelope"] == "unknown"
     ):
@@ -1767,10 +1765,9 @@ def _retire_drained_terminal_observations(
     from .drain_inspection import inspect_local_drain
 
     executor = ProjectIOExecutor(runtime, runtime_id=runtime_id)
-    epoch = executor._load_epoch(missing_ok=True)
+    epoch, requests, _processes, _results = executor.read_only_snapshot(missing_epoch_ok=True)
     if epoch is None or epoch.active:
         return
-    requests, _processes, _results = executor._scan_records()
     if not any(request.operation_kind == "authority_terminal_observe" for request in requests.values()):
         return
     registered = {item.project_id: item for item in bindings}

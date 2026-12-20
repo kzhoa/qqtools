@@ -614,3 +614,111 @@ def test_scheduler_ops_forward_work_budget_and_64_entry_observe_default(
         read_ctx, machine_view, 1, "scheduler_quiescence_probe", work_budget=exhausted_budget
     )
     assert quiesc_res.scheduling_readiness == "pending"
+
+
+def test_bounded_first_fit_scan_reuses_owners_and_phase1_group_cache_per_slice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 1 populates group_cache and owners_doc is reused by Phase 2; Phase 4 still re-reads disk."""
+    from qqtools.plugins.qexp.queue_providers.ranked_v1 import provider as provider_mod
+    from qqtools.plugins.qexp.runtime import group_namespace
+    from qqtools.plugins.qexp.runtime.ready_v3 import traversal
+
+    cfg = _make_project(tmp_path, machine="g1")
+    blocker = submit_specs(
+        cfg,
+        [{"command": ["echo", "block"], "working_directory": str(cfg.project_root), "requested_gpus": 4}],
+    )[0]
+    group_names = [f"grp-cache-{i}" for i in range(5)]
+    for gname in group_names:
+        submit_specs(
+            cfg,
+            [
+                {
+                    "command": ["echo", gname],
+                    "working_directory": str(cfg.project_root),
+                    "requested_gpus": 1,
+                    "depends_on_task_ids": [blocker.task_id],
+                }
+            ],
+            group_name=gname,
+            worker_set={"g1": {"scheduling_role": "primary", "gpu_limit_gpus": 4}},
+        )
+
+    owners_reads = 0
+    group_reads: list[str] = []
+    real_read_owners = traversal.read_ready_v3_owners
+    real_read_group = group_namespace.read_group
+
+    def counting_read_owners(*args, **kwargs):
+        nonlocal owners_reads
+        owners_reads += 1
+        return real_read_owners(*args, **kwargs)
+
+    def counting_read_group(shared_root, group_name, **kwargs):
+        group_reads.append(group_name)
+        return real_read_group(shared_root, group_name, **kwargs)
+
+    monkeypatch.setattr(traversal, "read_ready_v3_owners", counting_read_owners)
+    monkeypatch.setattr(group_namespace, "read_group", counting_read_group)
+    monkeypatch.setattr(provider_mod, "read_group", counting_read_group)
+
+    # Slice that stops before exhaustion (max_evaluations=2): only Phase 1 reads groups (once each),
+    # Phase 2 & Phase 3 reuse group_cache and owners_doc without re-reading disk.
+    sliced = provider_mod.observe_ranked_candidate_raw(
+        cfg,
+        machine_name="g1",
+        lane="gpu",
+        admission_role="primary",
+        free_capacity=1,
+        max_evaluations=2,
+        read_group_fn=counting_read_group,
+    )
+    assert sliced["reason"] == "slice_exhausted"
+    assert owners_reads == 1
+    assert sorted(group_reads) == sorted(group_names)
+
+    # Full scan reaching exhaustion: Phase 1 reads owners+groups once, Phase 2/3 reuse cache,
+    # and Phase 4 post-witness re-reads owners+groups once from disk (2x total, never 3x).
+    owners_reads = 0
+    group_reads.clear()
+    exhausted = provider_mod.observe_ranked_candidate_raw(
+        cfg,
+        machine_name="g1",
+        lane="gpu",
+        admission_role="primary",
+        free_capacity=1,
+        max_evaluations=64,
+        read_group_fn=counting_read_group,
+    )
+    assert exhausted["reason"] == "no_candidate"
+    assert owners_reads == 2
+    assert len(group_reads) == 2 * len(group_names)
+
+    # Pre-populated stale group_cache (e.g. from pre-scan gather resolution) must never
+    # bypass Phase 1 fresh disk reads; Phase 1 overwrites stale entries with current state.
+    stale_cache = {
+        group_names[0]: {
+            "meta": {"revision": 999},
+            "group": {
+                "name": group_names[0],
+                "dispatch_state": "paused",
+                "dispatch_epoch": 999,
+                "worker_set_epoch": 999,
+                "worker_set": {},
+            },
+        }
+    }
+    group_reads.clear()
+    fresh_scan = traversal.bounded_first_fit_scan(
+        cfg,
+        machine_name="g1",
+        lane="gpu",
+        max_width=1,
+        evaluator=lambda _b, _e: "skip",
+        max_evaluations=1,
+        group_cache=stale_cache,
+    )
+    assert fresh_scan["status"] in {"budget_reached", "exhausted"}
+    assert group_names[0] in group_reads
+    assert stale_cache[group_names[0]]["group"]["dispatch_state"] == "active"

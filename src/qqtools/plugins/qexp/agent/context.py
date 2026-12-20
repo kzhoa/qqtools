@@ -1088,13 +1088,17 @@ class MachineRuntime:
         )
 
     def binding_blockers(self, binding: ProjectBinding, *, read_only: bool = False) -> list[str]:
-        from ..runtime.authority_scan import iter_evidence_files
+        from ..runtime.authority_scan import is_path_present, iter_evidence_files
 
         blockers: list[str] = []
         for name in ("provisional", "active", "cpu_provisional", "cpu_active"):
             for path in iter_evidence_files(self.paths[name], recursive=True):
                 try:
                     record = read_json(path)
+                except FileNotFoundError:
+                    if not is_path_present(path):
+                        continue
+                    raise
                 except RecursionError:
                     # The JSON decoder rejects records deeper than its nesting limit.
                     blockers.append(f"reservation_unavailable:{path.stem}")

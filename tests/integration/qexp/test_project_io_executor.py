@@ -3772,7 +3772,7 @@ def test_slow_empty_probe_finishes_only_after_both_watermarks_verify(tmp_path, m
 
     def slow_read_owners(*args, **kwargs):
         nonlocal now
-        now += 30_000_000
+        now += 55_000_000
         return real_read_owners(*args, **kwargs)
 
     monkeypatch.setattr(ready_v3_traversal, "read_ready_v3_owners", slow_read_owners)

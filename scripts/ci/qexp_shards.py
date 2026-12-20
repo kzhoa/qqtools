@@ -39,6 +39,83 @@ EXPECTED_SHARD_JOBS: dict[tuple[str, int], str] = {
 }
 JOB_NAME_TO_SHARD: dict[str, tuple[str, int]] = {job_name: shard for shard, job_name in EXPECTED_SHARD_JOBS.items()}
 
+# Deterministic integer weights (in deciseconds) derived from CI shard timings
+# so heavy daemon/stress tests distribute evenly instead of clustering under
+# unweighted modulo slicing. Unknown tests receive _DEFAULT_SHARD_WEIGHT_DS.
+_DEFAULT_SHARD_WEIGHT_DS = 2
+_SHARD_FILE_WEIGHT_DS: dict[str, int] = {
+    "tests/integration/qexp/test_scheduler_diagnostic_recovery.py": 55,
+    "tests/integration/qexp/test_idle_job_agent.py": 51,
+    "tests/integration/qexp/test_recovery_enrollment.py": 25,
+    "tests/integration/qexp/test_idle_queue_priority.py": 23,
+    "tests/integration/qexp/test_cli_porcelain_journeys.py": 17,
+    "tests/integration/qexp/test_progress_io_isolation.py": 14,
+    "tests/integration/qexp/test_stalled_prelaunch_recovery.py": 14,
+    "tests/integration/qexp/test_project_io_supervision_termination.py": 11,
+    "tests/integration/qexp/test_project_scheduling_readiness.py": 9,
+    "tests/integration/qexp/test_ready_index_dispatch.py": 9,
+    "tests/integration/qexp/test_project_io_controller.py": 7,
+    "tests/integration/qexp/test_registration_io_boundary.py": 7,
+    "tests/integration/qexp/test_project_io_supervision_running.py": 6,
+    "tests/integration/qexp/test_machine_only_daemon.py": 6,
+    "tests/integration/qexp/test_binding_working_set.py": 6,
+    "tests/integration/qexp/test_status_readiness_acceptance.py": 6,
+    "tests/integration/qexp/test_project_io_executor.py": 5,
+    "tests/integration/qexp/test_agent_exit_diagnostics.py": 5,
+    "tests/integration/qexp/test_retained_source_scan.py": 5,
+    "tests/integration/qexp/test_project_io_supervision_terminal.py": 5,
+    "tests/integration/qexp/test_idle_decision_authorization.py": 4,
+}
+_SHARD_NODE_WEIGHT_DS: dict[str, int] = {
+    "tests/integration/qexp/test_stalled_prelaunch_recovery.py::test_public_recovery_allows_exactly_one_replacement_through_machine_dispatch": 192,
+    "tests/integration/qexp/test_project_scheduling_readiness.py::test_empty_queue_dispatch_reports_fault_and_verifies_authorized_successor": 159,
+    "tests/integration/qexp/test_authority_workload.py::test_authority_workload": 130,
+    "tests/integration/qexp/test_scheduler_diagnostic_recovery.py::test_restart_from_project_recovers_full_store_without_foreground_repair": 125,
+    "tests/integration/qexp/test_project_io_controller.py::test_scheduler_observation_progresses_past_sixty_four_empty_projects": 125,
+    "tests/integration/qexp/test_idle_job_agent.py::test_default_stop_waits_for_forced_idle_job_cleanup": 110,
+    "tests/integration/qexp/test_idle_queue_priority.py::test_restart_then_repeated_training_preempts_each_replacement": 108,
+    "tests/integration/qexp/test_recovery_enrollment.py::test_real_global_agent_prepares_registered_roots_before_on_demand_exit": 103,
+    "tests/integration/qexp/test_idle_queue_priority.py::test_authorized_borrow_retries_after_placeholder_cleanup[gpu]": 96,
+    "tests/integration/qexp/test_ready_index_dispatch.py::test_dormant_population_does_not_drive_dispatch_truth_reads": 85,
+    "tests/integration/qexp/test_group_discovery_service.py::test_agent_lifecycle_uses_typed_group_service_and_exits_when_idle": 76,
+    "tests/integration/qexp/test_registration_io_boundary.py::test_prepare_failure_isolated_across_registration_leases": 76,
+    "tests/integration/qexp/test_project_io_controller.py::test_activation_controller_fairly_revisits_more_than_sixty_four_candidates": 75,
+    "tests/integration/qexp/test_machine_only_daemon.py::test_default_on_demand_loop_exits_with_dormant_project": 70,
+    "tests/integration/qexp/test_progress_io_isolation.py::test_progress_failed_scan_checkpoint_does_not_block_other_eviction_candidates": 68,
+    "tests/integration/qexp/test_architecture_layering_imports.py::test_isolated_subprocess_import_of_every_infrastructure_and_runtime_module": 63,
+    "tests/integration/qexp/test_kernel_frame_feasibility.py::test_multi_owner_multi_page_scheduler_observe_full_envelope_under_64kib": 60,
+    "tests/integration/qexp/test_authority_overload.py::test_durable_owners_survive_saturated_discovery_and_clock_loss[bounded-backlog]": 58,
+    "tests/integration/qexp/test_progress_io_isolation.py::test_progress_sampling_deadline_survives_65_binding_eviction": 57,
+    "tests/integration/qexp/test_status_readiness_acceptance.py::test_missing_root_converged_disable_check_and_optional_drain_remove": 56,
+}
+
+
+def _shard_weight_ds(nodeid: str) -> int:
+    node_weight = _SHARD_NODE_WEIGHT_DS.get(nodeid)
+    if node_weight is not None:
+        return node_weight
+    file_path = nodeid.split("::", 1)[0]
+    return _SHARD_FILE_WEIGHT_DS.get(file_path, _DEFAULT_SHARD_WEIGHT_DS)
+
+
+def select_nodeids(nodeids: list[str], index: int, count: int) -> list[str]:
+    """Deterministically partition node IDs across shards via LPT greedy bin-packing.
+
+    Independent of input order; for collections of equal-weight tests this reduces
+    identically to ``sorted(nodeids)[index::count]``.
+    """
+    if count < 1 or not 0 <= index < count:
+        raise ValueError(f"qexp shard requires 0 <= index < count, got {index}/{count}")
+    buckets: list[list[str]] = [[] for _ in range(count)]
+    loads = [0] * count
+    counts = [0] * count
+    for nodeid in sorted(nodeids, key=lambda item: (-_shard_weight_ds(item), item)):
+        target = min(range(count), key=lambda shard_idx: (loads[shard_idx], counts[shard_idx], shard_idx))
+        buckets[target].append(nodeid)
+        loads[target] += _shard_weight_ds(nodeid)
+        counts[target] += 1
+    return sorted(buckets[index])
+
 
 def _strict_positive_int(value: object, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -620,7 +697,7 @@ def _validate_shard(
         if not path.startswith("tests/integration/qexp/") or (path == LIFECYCLE_PATH) != (phase == "lifecycle"):
             raise ValueError(f"{directory}: node outside phase: {nodeid}")
     selected = _read_manifest(directory / f"{phase}-collection.txt")
-    if selected != full[index::count]:
+    if selected != select_nodeids(full, index, count):
         raise ValueError(f"{directory}: selected collection does not match complete partition")
     timing = json.loads((directory / f"{phase}-timing.json").read_text(encoding="utf-8"))
     expected_reports = Counter(

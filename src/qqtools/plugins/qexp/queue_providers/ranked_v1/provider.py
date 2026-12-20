@@ -1174,6 +1174,7 @@ def observe_ranked_candidate_raw(
         budget=budget,
         dep_state=dep_state,
         max_continuation_bytes=max_continuation_bytes,
+        group_cache=group_cache if read_group_fn is read_group else None,
     )
     compaction_needed = bool(scan.get("compaction_needed") is True)
     raw_witness = scan.get("witness")
@@ -1462,6 +1463,7 @@ def probe_ranked_primary_demand_raw(
         budget=budget,
         dep_state=dep_state,
         max_continuation_bytes=max_continuation_bytes,
+        group_cache=group_cache if read_group_fn is read_group else None,
     )
 
     if scan["status"] == "selected" and found_demand is not None:
@@ -1714,6 +1716,7 @@ def probe_ranked_quiescence_raw(
             budget=budget,
             dep_state=dep_state,
             max_continuation_bytes=max_continuation_bytes,
+            group_cache=group_cache if read_group_fn is read_group else None,
         )
         if scan["status"] == "selected":
             return _quiescence_result("active", witness=scan.get("witness") or effective_pinned)

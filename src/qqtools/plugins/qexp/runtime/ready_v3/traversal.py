@@ -408,9 +408,11 @@ def _compute_groups_digest(
     initial_digest: str | None = None,
     allow_checkpoint: bool = True,
     progress_out: dict[str, Any] | None = None,
+    group_cache: dict[str, dict[str, Any]] | None = None,
 ) -> str | None:
     """Compute bounded sha256 digest of eligibility-changing Group metadata for all active group owners."""
     from ..group_namespace import read_group
+    from ..records import normalize_group_record
 
     running_digest: str | None = initial_digest
     last_owner: str | None = after_owner
@@ -438,6 +440,11 @@ def _compute_groups_digest(
         except (FileNotFoundError, OSError, ValueError, RuntimeError):
             # Missing or unreadable referenced Group fails closed (P0-8)
             return None
+        if group_cache is not None and isinstance(gdoc, dict):
+            try:
+                group_cache[group_name] = normalize_group_record(gdoc)
+            except (ValueError, TypeError, KeyError):
+                group_cache.pop(group_name, None)
         group = gdoc.get("group") if isinstance(gdoc, dict) else None
         gmeta = gdoc.get("meta") if isinstance(gdoc, dict) else None
         if not isinstance(group, dict) or not isinstance(gmeta, dict):
@@ -520,6 +527,7 @@ def list_matching_buckets(
     after_owner: str | None = None,
     prior_buckets: list[MatchedBucket] | None = None,
     progress_out: dict[str, Any] | None = None,
+    owners_doc: Mapping[str, Any] | None = None,
 ) -> list[MatchedBucket]:
     """Return populated ready_v3 buckets eligible for *machine_name* on *lane*.
 
@@ -533,8 +541,9 @@ def list_matching_buckets(
         progress_out["after_owner"] = last_completed_owner
         progress_out["buckets"] = list(matched)
 
-    _charge_operation(budget)
-    owners_doc = read_ready_v3_owners(cfg, require_present=True)
+    if owners_doc is None:
+        _charge_operation(budget)
+        owners_doc = read_ready_v3_owners(cfg, require_present=True)
 
     for owner_key, owner_meta in sorted(owners_doc.get("entries", {}).items()):
         if after_owner is not None and owner_key <= after_owner:
@@ -1002,6 +1011,7 @@ def bounded_first_fit_scan(
     budget: Any | None = None,
     dep_state: dict[str, Any] | None = None,
     max_continuation_bytes: int | None = None,
+    group_cache: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Merge matching ready_v3 buckets in signed (queue_rank, task_id) order with bounded budget.
 
@@ -1186,6 +1196,7 @@ def bounded_first_fit_scan(
                 # compare its original digest. Finish a recheck under the hard limit.
                 allow_checkpoint=valid_continuation is None or not valid_continuation.groups_digest,
                 progress_out=w_prog,
+                group_cache=group_cache,
             )
         except _ScanBudgetExceeded:
             prior_cursor_active = bool(valid_continuation.cursor_active) if valid_continuation else False
@@ -1254,6 +1265,7 @@ def bounded_first_fit_scan(
                 after_owner=disc_after,
                 prior_buckets=disc_prior,
                 progress_out=disc_prog,
+                owners_doc=owners_doc,
             )
         except _ScanBudgetExceeded:
             prior_cursor_active = bool(valid_continuation.cursor_active) if valid_continuation else False

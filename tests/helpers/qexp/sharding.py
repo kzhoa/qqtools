@@ -4,10 +4,9 @@ from pathlib import Path
 
 import pytest
 
+from scripts.ci.qexp_shards import select_nodeids
 
-def select_nodeids(nodeids: list[str], index: int, count: int) -> list[str]:
-    """Distribute sorted node IDs evenly, independent of collection order."""
-    return sorted(nodeids)[index::count]
+__all__ = ["CollectionShard", "select_nodeids"]
 
 
 class CollectionShard:

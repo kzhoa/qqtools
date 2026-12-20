@@ -17,7 +17,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, TypeVar
 
-from ...runtime.locks import exclusive
+from ...runtime.locks import exclusive, shared
 from ...runtime.paths import machine_project_paths, machine_runtime_paths
 from ...runtime.records import utc_now, validate_identifier
 from ...runtime.resources.reservations import (
@@ -2994,17 +2994,65 @@ class ProjectIOExecutor:
                 return
         raise ProjectIOProtocolError("resolved history has no space without evicting unreconciled evidence.")
 
+    def read_only_snapshot(
+        self,
+        *,
+        missing_epoch_ok: bool = False,
+        lock_timeout: float = 0.5,
+    ) -> tuple[
+        ProjectIOEpoch | None,
+        dict[str, ProjectIORequest],
+        dict[str, ProjectIOProcess],
+        dict[str, ProjectIOResult],
+    ]:
+        """Read epoch and records consistently without creating files or blocking indefinitely.
+
+        Acquires a non-blocking shared lock on ``project_io_lock`` (when present)
+        with short bounded retries so concurrent writers on sibling projects do not
+        cause transient TOCTOU failures across ``requests/``, ``processes/``, and
+        ``results/``.
+        """
+        lock_path = self.paths["project_io_lock"]
+        deadline = time.monotonic() + max(0.0, lock_timeout)
+        sleep_seconds = 0.001
+        while True:
+            with shared(lock_path, blocking=False, create=False) as acquired:
+                if acquired:
+                    epoch = self._load_epoch(missing_ok=missing_epoch_ok)
+                    requests, processes, results = self._scan_records()
+                    return epoch, requests, processes, results
+            if not lock_path.exists():
+                try:
+                    epoch = self._load_epoch(missing_ok=missing_epoch_ok)
+                    requests, processes, results = self._scan_records()
+                    return epoch, requests, processes, results
+                except (FileNotFoundError, ProjectIOProtocolError):
+                    if time.monotonic() >= deadline or not lock_path.exists():
+                        raise
+            elif time.monotonic() >= deadline:
+                raise ProjectIOProtocolError("project_io_lock remained busy during read-only snapshot.")
+            remaining = deadline - time.monotonic()
+            if remaining > 0.0:
+                time.sleep(min(sleep_seconds, remaining))
+            sleep_seconds = min(sleep_seconds * 1.5, 0.005)
+
     def status_view(self) -> dict[str, Any]:
-        """Return a read-only, bounded status projection without touching Project roots."""
+        """Return a read-only, lock-free bounded status projection without touching Project roots."""
         if self._reconciliation_unknown:
             return self._unknown_status()
-        try:
-            epoch = self._load_epoch()
-            if epoch is None:
+        for attempt in range(3):
+            try:
+                epoch = self._load_epoch()
+                if epoch is None:
+                    return self._unknown_status()
+                return self._status_from_records(epoch, *self._scan_records())
+            except (FileNotFoundError, ProjectIOProtocolError):
+                if attempt == 2:
+                    return self._unknown_status()
+                time.sleep(0.002)
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
                 return self._unknown_status()
-            return self._status_from_records(epoch, *self._scan_records())
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError, ProjectIOProtocolError):
-            return self._unknown_status()
+        return self._unknown_status()
 
     def _has_owned_child_exited(self, request_id: str) -> bool:
         # A zombie retains matching /proc start ticks. Leave reaping to reconciliation.

@@ -61,6 +61,10 @@ def inspect_local_drain(runtime, project_id, shared_root, binding):
                                 },
                             },
                         )
+                except FileNotFoundError as exc:
+                    if is_path_present(path):
+                        unavailable(f"{path}: {exc}")
+                    continue
                 except failures as exc:
                     unavailable(f"{path}: {exc}")
         except failures as exc:

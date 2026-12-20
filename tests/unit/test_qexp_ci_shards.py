@@ -1206,3 +1206,53 @@ def test_fetch_shards_does_not_treat_genuine_rerun_as_carried_forward(
             root=tmp_path / "out",
             token="secret-token",
         )
+
+
+def test_select_nodeids_balances_heavy_tests_deterministically_and_matches_aggregate(tmp_path: Path) -> None:
+    from tests.helpers.qexp.sharding import select_nodeids
+
+    # 1. Equal-weight tests match sorted modulo slicing identically.
+    plain = [f"tests/integration/qexp/test_plain.py::test_case_{i}" for i in range(12)]
+    for index in range(4):
+        assert select_nodeids(list(reversed(plain)), index, 4) == sorted(plain)[index::4]
+
+    # 2. Heaviest weighted tests spread across all 4 shards instead of colliding on one shard.
+    heavy_nodes = sorted(
+        qexp_shards._SHARD_NODE_WEIGHT_DS,
+        key=lambda n: (-qexp_shards._SHARD_NODE_WEIGHT_DS[n], n),
+    )[:4]
+    mixed = plain + heavy_nodes
+    shards = [select_nodeids(mixed, index, 4) for index in range(4)]
+    shards_reversed = [select_nodeids(list(reversed(mixed)), index, 4) for index in range(4)]
+    assert shards == shards_reversed
+    flattened = [nodeid for shard in shards for nodeid in shard]
+    assert sorted(flattened) == sorted(mixed)
+    assert len(flattened) == len(set(flattened))
+    for shard in shards:
+        assert shard == sorted(shard)
+        assert sum(1 for nodeid in shard if nodeid in heavy_nodes) == 1
+
+    # 3. aggregate() validates weighted ordinary partitions identically to CollectionShard.
+    reports = _populate_shard_tree(tmp_path / "weighted-reports")
+    full_ordinary = sorted(mixed)
+    for index in range(4):
+        directory = reports / f"ordinary-{index}"
+        for worker in ("gw0", "gw1"):
+            (directory / f"full-collection-{worker}.txt").write_text("\n".join(full_ordinary) + "\n", encoding="utf-8")
+        selected = select_nodeids(full_ordinary, index, 4)
+        (directory / "ordinary-collection.txt").write_text("\n".join(selected) + "\n", encoding="utf-8")
+        _write_json(
+            directory / "ordinary-timing.json",
+            {
+                "exit_code": 0,
+                "has_skipped": False,
+                "reports": [
+                    {"nodeid": nodeid, "when": when, "outcome": "passed"}
+                    for nodeid in selected
+                    for when in ("setup", "call", "teardown")
+                ],
+            },
+        )
+    summary = qexp_shards.aggregate(reports, "source")
+    assert summary["status"] == "passed"
+    assert summary["case_counts"]["ordinary"] == len(full_ordinary)
