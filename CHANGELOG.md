@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v1.4.12
+
+- `qexp` (compatibility level L2 coordinated agent stop for Wave 1 cutover; L0 for concurrent log progress pull):
+  - Retire active `orphaned` Attempt lifecycle and both orphan recovery pipelines (`attempt_recovery.py`, `orphan_recovery.py`, `authority_orphan_recovery`, and `full_audit` phase `"orphan_recovery"`), bump `full_audit` descriptor schema to v3 (8 phases), and preserve read-only inspection for historical detached `orphaned` records and completed v2 descriptors (owner-approved **L2** cutover: stop all agents, upgrade from `v1.4.11` to `v1.4.12`, then start agents; passive runners and training workloads remain uninterrupted; see `docs/spec/qexp/qexp_upgrade_guide.md`).
+  - Purge five completed compatibility shims (`QQTOOLS-COMPAT-0035` v1-to-v2 `inventory.json` auto-migration, `QQTOOLS-COMPAT-0037` `ranked-queue-v1` transition/auto-activation/wire shim, `QQTOOLS-COMPAT-0038` legacy Idle Job demand and idle-guard worker paths, `QQTOOLS-COMPAT-0039` `task-events-v2` upgrade coordinator and pre-v2 paths, and `QQTOOLS-COMPAT-0041` legacy `machine_scope` cleanup cursor handoff) while retaining permanent decoding for historical terminal Tasks.
+  - Pull fallback Option-D log-tail progress concurrently per task (`progress_pull.py`, `task_list_observation.py`) with bounded daemon workers (`MAX_CONCURRENT_LOG_PULLS = 8`, widened `0.30s` per-task / `1.0s` batch budgets), atomic in-flight deduplication across overlapping polls, and parsing of completed tail reads so slow or stalled shared-FS log files no longer starve sibling tasks into `unavailable (no report yet)`.
+
 ## v1.4.11
 
 - `qexp` (compatibility level L0 / L1):
