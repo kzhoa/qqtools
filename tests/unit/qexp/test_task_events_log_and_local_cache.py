@@ -376,3 +376,228 @@ def test_cache_reloads_snapshot_when_untracked_machine_retired_segments(tmp_path
         cache.sync(epoch)
         assert cache.phase_counts()["queued"] == 1
         assert cache.query_candidates(name="from-b")[0] == ("newmach00001",)
+
+
+def _fake_stat_with(real_stat: os.stat_result, **overrides: int):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        st_mode=overrides.get("st_mode", real_stat.st_mode),
+        st_dev=overrides.get("st_dev", real_stat.st_dev),
+        st_ino=overrides.get("st_ino", real_stat.st_ino),
+        st_mtime_ns=overrides.get("st_mtime_ns", real_stat.st_mtime_ns),
+        st_ctime_ns=overrides.get("st_ctime_ns", real_stat.st_ctime_ns),
+    )
+
+
+def test_observation_rebuild_converges_across_clients_with_different_st_dev(tmp_path: Path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.observation import maintenance
+    from qqtools.plugins.qexp.runtime.paths import shared_paths
+
+    cfg_g1 = _make_cfg(tmp_path, machine="host-a")
+    cfg_g2 = replace(cfg_g1, machine_name="host-b", runtime_root=tmp_path / "rt-host-b")
+    tasks = [submit(cfg_g1, ["true"], working_dir=tmp_path, name=f"t{i}") for i in range(4)]
+    tasks_dir = shared_paths(cfg_g1.shared_root)["tasks"]
+    maintenance.request_rebuild(cfg_g1)
+
+    real_path_stat = Path.stat
+    current_dev = {"value": 101}
+
+    def _stat_with_client_dev(self: Path, *, follow_symlinks: bool = True):
+        real_stat = real_path_stat(self, follow_symlinks=follow_symlinks)
+        if self == tasks_dir and not follow_symlinks:
+            return _fake_stat_with(real_stat, st_dev=current_dev["value"])
+        return real_stat
+
+    monkeypatch.setattr(Path, "stat", _stat_with_client_dev)
+
+    clients = ((cfg_g1, 101), (cfg_g2, 202))
+    seen_reasons: list[str | None] = []
+    seen_processed: list[int] = []
+    seen_slot0: list[int] = []
+
+    for turn in range(40):
+        cfg, dev_id = clients[turn % 2]
+        current_dev["value"] = dev_id
+        owner = maintenance.ObservationMaintenance(cfg)
+        try:
+            result = owner.advance()
+        finally:
+            owner.close()
+        seen_reasons.append(result.get("reason"))
+        state = projection.read_state(cfg_g1)
+        assert state is not None
+        build = state.get("build")
+        if isinstance(build, dict) and "directory" in build:
+            seen_slot0.append(build["directory"][0])
+            seen_processed.append(build["processed"])
+        if result.get("state") == "active" and result.get("reason") == "observation_build_complete":
+            break
+    else:
+        pytest.fail(f"alternating-st_dev rebuild failed to converge; reasons={seen_reasons}")
+
+    assert "task_source_changed" not in seen_reasons
+    assert seen_slot0 and all(slot == 0 for slot in seen_slot0)
+    assert seen_processed == sorted(seen_processed)
+    assert max(seen_processed) >= len(tasks)
+
+    final_state = projection.read_state(cfg_g1)
+    assert final_state is not None
+    assert final_state["state"] == "active"
+    assert final_state["dirty"] is False
+    assert final_state["build"] is None
+    page = observer.list_tasks_page(cfg_g1, page_size=100)
+    assert {item["task_id"] for item in page["items"]} == {task.task_id for task in tasks}
+
+
+def test_observation_rebuild_resets_on_legacy_st_dev_cursor_and_real_directory_mutation(tmp_path: Path, monkeypatch):
+    from qqtools.plugins.qexp.runtime.observation import maintenance
+    from qqtools.plugins.qexp.runtime.paths import shared_paths
+
+    cfg_g1 = _make_cfg(tmp_path, machine="host-a")
+    cfg_g2 = replace(cfg_g1, machine_name="host-b", runtime_root=tmp_path / "rt-host-b")
+    tasks = [submit(cfg_g1, ["true"], working_dir=tmp_path, name=f"t{i}") for i in range(3)]
+    tasks_dir = shared_paths(cfg_g1.shared_root)["tasks"]
+    maintenance.request_rebuild(cfg_g1)
+
+    # Advance past GC into the fresh building generation, then inject a pre-upgrade
+    # cursor whose slot 0 holds a non-zero raw st_dev (e.g. 42 from v1.4.10).
+    for _ in range(20):
+        owner = maintenance.ObservationMaintenance(cfg_g1)
+        try:
+            owner.advance()
+        finally:
+            owner.close()
+        state = projection.read_state(cfg_g1)
+        if state is not None and state["state"] == "building" and state["dirty"] is False:
+            break
+    else:
+        pytest.fail("rebuild did not reach building state")
+
+    real_stat = tasks_dir.stat(follow_symlinks=False)
+    legacy_state = dict(state)
+    legacy_state["revision"] = state["revision"] + 1
+    legacy_state["build"] = {
+        "directory": [42, int(real_stat.st_ino), int(real_stat.st_mtime_ns), int(real_stat.st_ctime_ns)],
+        "offset": 123,
+        "processed": 2,
+    }
+    projection.write_state(cfg_g1, legacy_state)
+
+    real_path_stat = Path.stat
+    stat_overrides: dict[str, int] = {"st_dev": 101}
+
+    def _stat_override(self: Path, *, follow_symlinks: bool = True):
+        st = real_path_stat(self, follow_symlinks=follow_symlinks)
+        if self == tasks_dir and not follow_symlinks:
+            return _fake_stat_with(st, **stat_overrides)
+        return st
+
+    monkeypatch.setattr(Path, "stat", _stat_override)
+
+    # 1. Legacy cursor with non-zero st_dev triggers one clean reset to slot 0 == 0.
+    owner = maintenance.ObservationMaintenance(cfg_g2)
+    try:
+        reset_result = owner.advance()
+    finally:
+        owner.close()
+    assert reset_result == {"state": "building", "reason": "task_source_changed"}
+    after_legacy_reset = projection.read_state(cfg_g1)
+    assert after_legacy_reset is not None
+    assert after_legacy_reset["build"] == {
+        "directory": [0, int(real_stat.st_ino), int(real_stat.st_mtime_ns), int(real_stat.st_ctime_ns)],
+        "offset": 0,
+        "processed": 0,
+    }
+
+    # 2. Advance one real entry, then mutate a real directory field (st_mtime_ns)
+    # and confirm task_source_changed resets (offset=0, processed=0).
+    stat_overrides["st_dev"] = 202
+    owner = maintenance.ObservationMaintenance(cfg_g1)
+    try:
+        step = owner.advance()
+    finally:
+        owner.close()
+    assert step["state"] == "building"
+    assert step["reason"] != "task_source_changed"
+    mid_state = projection.read_state(cfg_g1)
+    assert mid_state is not None and mid_state["build"]["processed"] == 1
+
+    stat_overrides["st_mtime_ns"] = int(real_stat.st_mtime_ns) + 1_000_000
+    owner = maintenance.ObservationMaintenance(cfg_g2)
+    try:
+        mutation_result = owner.advance()
+    finally:
+        owner.close()
+    assert mutation_result == {"state": "building", "reason": "task_source_changed"}
+    after_mutation = projection.read_state(cfg_g1)
+    assert after_mutation is not None
+    assert after_mutation["build"]["offset"] == 0
+    assert after_mutation["build"]["processed"] == 0
+    assert after_mutation["build"]["directory"][0] == 0
+    assert after_mutation["build"]["directory"][2] == int(real_stat.st_mtime_ns) + 1_000_000
+
+    # 3. With stable real fields and alternating st_dev, rebuild finishes cleanly.
+    for turn in range(30):
+        cfg = cfg_g1 if turn % 2 == 0 else cfg_g2
+        stat_overrides["st_dev"] = 101 if turn % 2 == 0 else 202
+        owner = maintenance.ObservationMaintenance(cfg)
+        try:
+            res = owner.advance()
+        finally:
+            owner.close()
+        if res.get("state") == "active" and res.get("reason") == "observation_build_complete":
+            break
+    else:
+        pytest.fail("rebuild did not complete after directory mutation reset")
+
+    page = observer.list_tasks_page(cfg_g1, page_size=100)
+    assert {item["task_id"] for item in page["items"]} == {task.task_id for task in tasks}
+
+
+@pytest.mark.parametrize(
+    "bad_directory",
+    [
+        [0, 1, 2],
+        [0, 1, 2, 3, 4],
+        [-1, 1, 2, 3],
+        ["0", 1, 2, 3],
+        [True, 1, 2, 3],
+    ],
+)
+def test_observation_directory_stamp_rejects_symlink_and_malformed_cursor_degrades(
+    tmp_path: Path, bad_directory: list[object]
+):
+    from qqtools.plugins.qexp.runtime.observation import maintenance
+
+    # Symlink and regular file must be rejected by _directory_stamp.
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+    regular_file = tmp_path / "file.txt"
+    regular_file.write_text("x", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="Task source directory is not a real directory"):
+        maintenance._directory_stamp(link_dir)
+    with pytest.raises(RuntimeError, match="Task source directory is not a real directory"):
+        maintenance._directory_stamp(regular_file)
+
+    # Malformed build["directory"] degrades cleanly via _build_cursor().
+    cfg = _make_cfg(tmp_path / "proj", machine="host-a")
+    state = projection.read_state(cfg)
+    assert state is not None
+    bad_state = dict(state)
+    bad_state["state"] = "building"
+    bad_state["dirty"] = False
+    bad_state["revision"] = state["revision"] + 1
+    bad_state["build"] = {"directory": bad_directory, "offset": 0, "processed": 0}
+    projection.write_state(cfg, bad_state)
+
+    owner = maintenance.ObservationMaintenance(cfg)
+    try:
+        result = owner.advance()
+    finally:
+        owner.close()
+    assert result["state"] == "degraded"
+    assert result["reason"] == "observation build cursor is invalid"

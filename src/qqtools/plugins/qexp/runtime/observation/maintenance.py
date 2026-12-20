@@ -35,12 +35,14 @@ def _schema_path(cfg: RootConfig) -> Path:
 
 
 def _directory_stamp(path: Path) -> list[int]:
-    """Return the identity and mutation stamp for the canonical Task directory."""
+    """Return the cross-client identity and mutation stamp for the canonical Task directory."""
 
     value = path.stat(follow_symlinks=False)
     if stat.S_ISLNK(value.st_mode) or not stat.S_ISDIR(value.st_mode):
         raise RuntimeError("Task source directory is not a real directory")
-    return [int(value.st_dev), int(value.st_ino), int(value.st_mtime_ns), int(value.st_ctime_ns)]
+    # Reserve slot 0 because shared roots may be mounted with different
+    # client-local st_dev values across peer machines.
+    return [0, int(value.st_ino), int(value.st_mtime_ns), int(value.st_ctime_ns)]
 
 
 def _revisioned(record: dict[str, Any], **changes: Any) -> dict[str, Any]:
