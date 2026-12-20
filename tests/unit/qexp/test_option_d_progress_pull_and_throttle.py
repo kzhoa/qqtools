@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -41,7 +43,7 @@ def _sample_task(
     *,
     task_id: str = "task-1",
     projection: str = "running",
-    attempt_id: str = "attempt-1",
+    attempt_id: str | None = "attempt-1",
     attempt_number: int = 1,
 ) -> TaskRecord:
     task = TaskRecord.new_ranked(
@@ -591,3 +593,343 @@ def test_coalesced_offer_isolates_mutable_caller_metrics(tmp_path, monkeypatch, 
     snap = read_advisory_snapshot(v3_path)
     assert snap["activity"]["current"] == 2
     assert snap["metrics"] == {"loss": 0.35}
+
+
+def test_pull_parses_completed_tail_even_after_deadline_elapses(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp import progress_pull
+
+    cfg = SimpleNamespace(shared_root=tmp_path / ".qexp", machine_name="gpu-1")
+    task = _sample_task()
+    attempt = _sample_attempt(task=task)
+
+    ticks = iter([100.0, 100.5])
+    monkeypatch.setattr(progress_pull.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(
+        progress_pull,
+        "read_confined_log_tail",
+        lambda *_args, **_kwargs: (
+            "[Train] Batch 4/10 loss: 0.25 LR: 0.001\n",
+            datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc),
+        ),
+    )
+
+    pulled = pull_progress_from_attempt_log(cfg, task, attempt, timeout_seconds=0.1)
+    assert pulled is not None
+    assert pulled["source"] == "log"
+    assert pulled["progress"]["activity"]["current"] == 4
+    assert pulled["progress"]["activity"]["total"] == 10
+
+
+def _stub_enrichment_env(monkeypatch, tmp_path, task_map, attempt_map):
+    from qqtools.plugins.qexp import task_list_observation
+
+    cfg = SimpleNamespace(shared_root=tmp_path / ".qexp", machine_name="gpu-1")
+    (cfg.shared_root / "project").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(task_list_observation, "load_task", lambda _cfg, task_id: task_map[task_id])
+    monkeypatch.setattr(task_list_observation, "_read_attempt", lambda _cfg, task: (attempt_map[task.task_id], None))
+    monkeypatch.setattr(
+        task_list_observation,
+        "observe_reporting_policies",
+        lambda _cfg, tasks: {t.task_id: {"state": "disabled", "reason": None} for t in tasks},
+    )
+    monkeypatch.setattr(task_list_observation, "_running_registration_generation", lambda _cfg, _m: "gen-1")
+    return cfg
+
+
+def test_enrich_rows_pulls_multiple_tasks_concurrently(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp import task_list_observation
+
+    tasks = [_sample_task(task_id=f"task-{i}", attempt_id=f"attempt-{i}") for i in range(6)]
+    attempts = {t.task_id: _sample_attempt(task=t, attempt_id=f"attempt-{i}") for i, t in enumerate(tasks)}
+    task_map = {t.task_id: t for t in tasks}
+    cfg = _stub_enrichment_env(monkeypatch, tmp_path, task_map, attempts)
+
+    barrier = threading.Barrier(6, timeout=2.0)
+
+    def concurrent_pull(_cfg, task, attempt, **_kwargs):
+        # All 6 workers must enter simultaneously; serial execution would raise BrokenBarrierError.
+        barrier.wait()
+        return parse_progress_from_log_text(
+            f"[Train] Batch {int(task.task_id.split('-')[1]) + 1}/10 loss: 0.2\n",
+            task_id=task.task_id,
+            attempt_id=attempt.attempt_id,
+            attempt_number=attempt.attempt_number,
+            machine_name=attempt.machine_name,
+        )
+
+    monkeypatch.setattr(task_list_observation, "pull_progress_from_attempt_log", concurrent_pull)
+
+    rows = enrich_task_rows(
+        cfg,
+        tasks,
+        [{"task_id": t.task_id} for t in tasks],
+        ["overall-progress", "activity", "summary"],
+    )
+    assert len(rows) == 6
+    for i, row in enumerate(rows):
+        assert row["selected_progress_protocol_version"] == 3
+        assert row["progress_scoped"]["status"] == "available"
+        assert row["progress_scoped"]["progress"]["activity"]["current"] == i + 1
+        assert row["selected_progress"]["status"] == "available"
+
+
+def test_enrich_rows_isolates_hung_pull_and_dedupes_inflight_across_watch_ticks(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp import task_list_observation
+
+    tasks = [_sample_task(task_id=f"task-{i}", attempt_id=f"attempt-{i}") for i in range(6)]
+    attempts = {t.task_id: _sample_attempt(task=t, attempt_id=f"attempt-{i}") for i, t in enumerate(tasks)}
+    task_map = {t.task_id: t for t in tasks}
+    cfg = _stub_enrichment_env(monkeypatch, tmp_path, task_map, attempts)
+
+    monkeypatch.setattr(task_list_observation, "DEFAULT_PULL_BATCH_TIMEOUT_SECONDS", 0.15)
+    monkeypatch.setattr(task_list_observation, "DEFAULT_PULL_TIMEOUT_SECONDS", 0.15)
+
+    hung_entered = threading.Event()
+    release_hung = threading.Event()
+    hung_finished = threading.Event()
+    hung_calls = 0
+    calls_lock = threading.Lock()
+
+    def pull_with_one_hung(_cfg, task, attempt, **_kwargs):
+        nonlocal hung_calls
+        if task.task_id == "task-0":
+            with calls_lock:
+                hung_calls += 1
+                call_no = hung_calls
+            if call_no == 1:
+                hung_entered.set()
+                try:
+                    release_hung.wait(timeout=5.0)
+                finally:
+                    hung_finished.set()
+                return None
+        return parse_progress_from_log_text(
+            "[Train] Batch 7/10 loss: 0.1\n",
+            task_id=task.task_id,
+            attempt_id=attempt.attempt_id,
+            attempt_number=attempt.attempt_number,
+            machine_name=attempt.machine_name,
+        )
+
+    monkeypatch.setattr(task_list_observation, "pull_progress_from_attempt_log", pull_with_one_hung)
+
+    try:
+        started = time.monotonic()
+        rows = enrich_task_rows(
+            cfg,
+            tasks,
+            [{"task_id": t.task_id} for t in tasks],
+            ["overall-progress", "activity", "summary"],
+        )
+        elapsed = time.monotonic() - started
+        assert hung_entered.wait(timeout=1.0)
+        assert elapsed < 1.0
+        # Hung task degrades cleanly while all 5 sibling tasks still populate progress.
+        assert rows[0]["progress_scoped"]["observation_state"] == "no_report"
+        assert rows[0]["progress_scoped"]["reason"] == "no_snapshot"
+        for row in rows[1:]:
+            assert row["progress_scoped"]["status"] == "available"
+            assert row["progress_scoped"]["progress"]["activity"]["current"] == 7
+            assert row["selected_progress"]["status"] == "available"
+
+        # Second watch poll while task-0 is still hung must NOT spawn another pull for task-0.
+        rows_second = enrich_task_rows(
+            cfg,
+            tasks,
+            [{"task_id": t.task_id} for t in tasks],
+            ["overall-progress", "activity"],
+        )
+        assert hung_calls == 1
+        assert rows_second[0]["progress_scoped"]["observation_state"] == "no_report"
+        assert all(row["progress_scoped"]["status"] == "available" for row in rows_second[1:])
+    finally:
+        release_hung.set()
+
+    # Once the hung worker unwinds and clears the in-flight set, task-0 can be pulled again.
+    assert hung_finished.wait(timeout=2.0)
+    deadline = time.monotonic() + 2.0
+    while (str(cfg.shared_root), "task-0", "attempt-0") in task_list_observation._INFLIGHT_LOG_PULLS:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+    rows_recovered = enrich_task_rows(
+        cfg,
+        [tasks[0]],
+        [{"task_id": "task-0"}],
+        ["overall-progress", "activity"],
+    )
+    assert hung_calls == 2
+    assert rows_recovered[0]["progress_scoped"]["status"] == "available"
+
+
+def test_enrich_rows_isolates_worker_exception_and_caps_concurrency(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp import task_list_observation
+
+    tasks = [_sample_task(task_id=f"task-{i}", attempt_id=f"attempt-{i}") for i in range(10)]
+    attempts = {t.task_id: _sample_attempt(task=t, attempt_id=f"attempt-{i}") for i, t in enumerate(tasks)}
+    task_map = {t.task_id: t for t in tasks}
+    cfg = _stub_enrichment_env(monkeypatch, tmp_path, task_map, attempts)
+    monkeypatch.setattr(task_list_observation, "MAX_CONCURRENT_LOG_PULLS", 3)
+
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def bounded_pull(_cfg, task, attempt, **_kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.02)
+            if task.task_id == "task-2":
+                raise RuntimeError("simulated pull crash")
+            return parse_progress_from_log_text(
+                "[Train] Batch 5/10 loss: 0.3\n",
+                task_id=task.task_id,
+                attempt_id=attempt.attempt_id,
+                attempt_number=attempt.attempt_number,
+                machine_name=attempt.machine_name,
+            )
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(task_list_observation, "pull_progress_from_attempt_log", bounded_pull)
+
+    rows = enrich_task_rows(
+        cfg,
+        tasks,
+        [{"task_id": t.task_id} for t in tasks],
+        ["overall-progress", "activity"],
+    )
+    assert 2 <= peak <= 3
+    assert rows[2]["progress_scoped"]["observation_state"] == "no_report"
+    for i, row in enumerate(rows):
+        if i != 2:
+            assert row["progress_scoped"]["status"] == "available"
+
+
+def test_enrich_rows_preserves_revision_fence_and_skips_threads_without_candidates(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp import task_list_observation
+
+    # 1) Queued task spawns zero pull threads.
+    queued_task = _sample_task(task_id="task-q", projection="queued", attempt_id=None, attempt_number=0)
+    cfg = _stub_enrichment_env(monkeypatch, tmp_path, {"task-q": queued_task}, {"task-q": None})
+
+    def fail_if_thread_spawned(*_args, **_kwargs):
+        raise AssertionError("No log-pull thread should spawn when there are no pull candidates")
+
+    monkeypatch.setattr(task_list_observation.threading, "Thread", fail_if_thread_spawned)
+    queued_rows = enrich_task_rows(
+        cfg,
+        [queued_task],
+        [{"task_id": "task-q"}],
+        ["overall-progress", "activity"],
+    )
+    assert queued_rows[0]["progress_scoped"]["observation_state"] == "pending"
+
+    # 2) Task revision changing during async log pull still triggers changed_during_read fence.
+    monkeypatch.undo()
+    running_task = _sample_task(task_id="task-r", projection="running", attempt_id="attempt-r")
+    running_attempt = _sample_attempt(task=running_task, phase="running", attempt_id="attempt-r")
+    mutated_task = _sample_task(task_id="task-r", projection="succeeded", attempt_id="attempt-r")
+    cfg2 = _stub_enrichment_env(monkeypatch, tmp_path, {"task-r": mutated_task}, {"task-r": running_attempt})
+    monkeypatch.setattr(
+        task_list_observation,
+        "pull_progress_from_attempt_log",
+        lambda _cfg, task, attempt, **_kwargs: parse_progress_from_log_text(
+            "[Train] Batch 9/10 loss: 0.05\n",
+            task_id=task.task_id,
+            attempt_id=attempt.attempt_id,
+            attempt_number=attempt.attempt_number,
+            machine_name=attempt.machine_name,
+        ),
+    )
+    fenced_rows = enrich_task_rows(
+        cfg2,
+        [running_task],
+        [{"task_id": "task-r"}],
+        ["overall-progress", "activity", "summary"],
+    )
+    assert fenced_rows[0]["progress_scoped"]["observation_state"] == "unavailable"
+    assert fenced_rows[0]["progress_scoped"]["reason"] == "changed_during_read"
+
+
+def test_overlapping_enrich_calls_dedupe_before_worker_starts_and_release_unstarted(tmp_path, monkeypatch):
+    from qqtools.plugins.qexp import task_list_observation
+
+    # 1) Overlapping calls racing before worker execution must reserve atomically and start only 1 pull.
+    task = _sample_task(task_id="task-overlap", attempt_id="attempt-overlap")
+    attempt = _sample_attempt(task=task, attempt_id="attempt-overlap")
+    cfg = _stub_enrichment_env(monkeypatch, tmp_path, {"task-overlap": task}, {"task-overlap": attempt})
+
+    start_barrier = threading.Barrier(2, timeout=2.0)
+    release_pull = threading.Event()
+    pull_calls = 0
+    calls_lock = threading.Lock()
+
+    def slow_pull(_cfg, t, a, **_kwargs):
+        nonlocal pull_calls
+        with calls_lock:
+            pull_calls += 1
+        release_pull.wait(timeout=2.0)
+        return parse_progress_from_log_text(
+            "[Train] Batch 4/10 loss: 0.2\n",
+            task_id=t.task_id,
+            attempt_id=a.attempt_id,
+            attempt_number=a.attempt_number,
+            machine_name=a.machine_name,
+        )
+
+    monkeypatch.setattr(task_list_observation, "pull_progress_from_attempt_log", slow_pull)
+    monkeypatch.setattr(task_list_observation, "DEFAULT_PULL_TIMEOUT_SECONDS", 0.2)
+
+    results: list[list[dict]] = [[], []]
+
+    def runner(slot: int) -> None:
+        start_barrier.wait()
+        results[slot] = enrich_task_rows(cfg, [task], [{"task_id": task.task_id}], ["overall-progress", "activity"])
+
+    t1 = threading.Thread(target=runner, args=(0,))
+    t2 = threading.Thread(target=runner, args=(1,))
+    t1.start()
+    t2.start()
+    time.sleep(0.05)
+    release_pull.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+    assert pull_calls == 1
+    assert (str(cfg.shared_root), "task-overlap", "attempt-overlap") not in task_list_observation._INFLIGHT_LOG_PULLS
+
+    # 2) Unstarted queued candidates are released from _INFLIGHT_LOG_PULLS when batch deadline expires.
+    tasks = [_sample_task(task_id=f"task-u{i}", attempt_id=f"attempt-u{i}") for i in range(4)]
+    attempts = {t.task_id: _sample_attempt(task=t, attempt_id=f"attempt-u{i}") for i, t in enumerate(tasks)}
+    cfg2 = _stub_enrichment_env(monkeypatch, tmp_path, {t.task_id: t for t in tasks}, attempts)
+    monkeypatch.setattr(task_list_observation, "MAX_CONCURRENT_LOG_PULLS", 1)
+    monkeypatch.setattr(task_list_observation, "DEFAULT_PULL_BATCH_TIMEOUT_SECONDS", 0.08)
+
+    release_first = threading.Event()
+
+    def block_first(_cfg, t, a, **_kwargs):
+        if t.task_id == "task-u0":
+            release_first.wait(timeout=2.0)
+        return None
+
+    monkeypatch.setattr(task_list_observation, "pull_progress_from_attempt_log", block_first)
+    try:
+        enrich_task_rows(cfg2, tasks, [{"task_id": t.task_id} for t in tasks], ["overall-progress", "activity"])
+        # Unstarted items task-u1..u3 must already be cleared while task-u0 is still in-flight.
+        for i in range(1, 4):
+            assert (
+                str(cfg2.shared_root),
+                f"task-u{i}",
+                f"attempt-u{i}",
+            ) not in task_list_observation._INFLIGHT_LOG_PULLS
+    finally:
+        release_first.set()
+
+    deadline = time.monotonic() + 2.0
+    while (str(cfg2.shared_root), "task-u0", "attempt-u0") in task_list_observation._INFLIGHT_LOG_PULLS:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)

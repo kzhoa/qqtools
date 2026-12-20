@@ -19,7 +19,9 @@ from .runtime.paths import shared_paths
 from .runtime.records import AttemptRecord, TaskRecord
 
 DEFAULT_TAIL_MAX_BYTES = 65536
-DEFAULT_PULL_TIMEOUT_SECONDS = 0.05
+DEFAULT_PULL_TIMEOUT_SECONDS = 0.30
+DEFAULT_PULL_BATCH_TIMEOUT_SECONDS = 1.0
+MAX_CONCURRENT_LOG_PULLS = 8
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 _RANK_MARKER_RE = re.compile(r"(?:^|[\[\s(|])rank\s*[:=]?\s*(\d+)\b", re.IGNORECASE)
@@ -551,7 +553,7 @@ def pull_progress_from_attempt_log(
     logs_root, relative = resolved
     deadline = time.monotonic() + timeout_seconds
     tail = read_confined_log_tail(logs_root, relative, max_bytes=max_bytes, deadline=deadline)
-    if tail is None or time.monotonic() >= deadline:
+    if tail is None:
         return None
     text, mtime = tail
     return parse_progress_from_log_text(
@@ -565,8 +567,10 @@ def pull_progress_from_attempt_log(
 
 
 __all__ = [
+    "DEFAULT_PULL_BATCH_TIMEOUT_SECONDS",
     "DEFAULT_PULL_TIMEOUT_SECONDS",
     "DEFAULT_TAIL_MAX_BYTES",
+    "MAX_CONCURRENT_LOG_PULLS",
     "parse_progress_from_log_text",
     "pull_progress_from_attempt_log",
     "read_confined_log_tail",

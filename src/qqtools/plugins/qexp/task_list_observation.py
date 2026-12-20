@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import stat
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
@@ -18,7 +20,12 @@ from typing import Any
 
 from qqtools.qexp._progress_protocol import read_advisory_snapshot
 
-from .progress_pull import DEFAULT_PULL_TIMEOUT_SECONDS, pull_progress_from_attempt_log
+from .progress_pull import (
+    DEFAULT_PULL_BATCH_TIMEOUT_SECONDS,
+    DEFAULT_PULL_TIMEOUT_SECONDS,
+    MAX_CONCURRENT_LOG_PULLS,
+    pull_progress_from_attempt_log,
+)
 from .progress_selection import select_progress_protocol, selected_progress_observation
 from .runtime.paths import attempt_path, submission_path
 from .runtime.progress import _running_registration_generation
@@ -561,6 +568,10 @@ class _ProgressRegistrations:
                     _mark_progress_unavailable(row, reason or "identity_mismatch")
 
 
+_INFLIGHT_LOG_PULLS_LOCK = threading.Lock()
+_INFLIGHT_LOG_PULLS: set[tuple[str, str, str]] = set()
+
+
 def _should_pull_progress_from_log(
     *,
     task: TaskRecord,
@@ -569,10 +580,7 @@ def _should_pull_progress_from_log(
     progress: Mapping[str, Any],
     progress_extended: Mapping[str, Any],
     progress_scoped: Mapping[str, Any],
-    pull_deadline: float | None,
 ) -> bool:
-    if pull_deadline is not None and time.monotonic() >= pull_deadline:
-        return False
     if task.state.get("projection") != "running":
         return False
     if attempt is None or selection_reason is not None or attempt.phase not in {"starting", "running"}:
@@ -585,6 +593,83 @@ def _should_pull_progress_from_log(
     )
 
 
+def _pull_log_progress_isolated(
+    cfg: Any,
+    candidates: Sequence[tuple[int, TaskRecord, AttemptRecord]],
+) -> dict[int, dict[str, Any]]:
+    """Pull fallback log progress concurrently per task without stalling siblings or exit."""
+    if not candidates:
+        return {}
+    shared_root_key = str(cfg.shared_root)
+    work_queue: queue.SimpleQueue[tuple[int, tuple[str, str, str], TaskRecord, AttemptRecord]] = queue.SimpleQueue()
+    admitted = 0
+    with _INFLIGHT_LOG_PULLS_LOCK:
+        for index, task, attempt in candidates:
+            key = (shared_root_key, task.task_id, attempt.attempt_id)
+            if key in _INFLIGHT_LOG_PULLS:
+                continue
+            _INFLIGHT_LOG_PULLS.add(key)
+            work_queue.put((index, key, task, attempt))
+            admitted += 1
+    if admitted == 0:
+        return {}
+
+    batch_timeout = DEFAULT_PULL_TIMEOUT_SECONDS if admitted == 1 else DEFAULT_PULL_BATCH_TIMEOUT_SECONDS
+    batch_deadline = time.monotonic() + max(0.0, batch_timeout)
+    stop_event = threading.Event()
+    results_queue: queue.SimpleQueue[tuple[int, dict[str, Any] | None]] = queue.SimpleQueue()
+
+    def _worker() -> None:
+        while not stop_event.is_set():
+            try:
+                index, key, task, attempt = work_queue.get_nowait()
+            except queue.Empty:
+                return
+            pulled: dict[str, Any] | None = None
+            try:
+                remaining = batch_deadline - time.monotonic()
+                if remaining > 0.0:
+                    pulled = pull_progress_from_attempt_log(cfg, task, attempt, timeout_seconds=remaining)
+            except Exception:
+                pulled = None
+            finally:
+                with _INFLIGHT_LOG_PULLS_LOCK:
+                    _INFLIGHT_LOG_PULLS.discard(key)
+                results_queue.put((index, pulled))
+
+    worker_count = max(1, min(MAX_CONCURRENT_LOG_PULLS, admitted))
+    for _ in range(worker_count):
+        threading.Thread(target=_worker, name="qexp-log-pull", daemon=True).start()
+
+    pulled_by_index: dict[int, dict[str, Any]] = {}
+    received = 0
+    try:
+        while received < admitted:
+            remaining = batch_deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            try:
+                index, pulled = results_queue.get(timeout=remaining)
+            except queue.Empty:
+                break
+            received += 1
+            if pulled is not None:
+                pulled_by_index[index] = pulled
+    finally:
+        stop_event.set()
+        unstarted_keys: list[tuple[str, str, str]] = []
+        while True:
+            try:
+                _, key, _, _ = work_queue.get_nowait()
+            except queue.Empty:
+                break
+            unstarted_keys.append(key)
+        if unstarted_keys:
+            with _INFLIGHT_LOG_PULLS_LOCK:
+                _INFLIGHT_LOG_PULLS.difference_update(unstarted_keys)
+    return pulled_by_index
+
+
 def _enrich_one(
     cfg: Any,
     task: TaskRecord,
@@ -593,41 +678,30 @@ def _enrich_one(
     policy: dict[str, Any] | None,
     scheduling_observer: TaskSchedulingObserver | None,
     registrations: _ProgressRegistrations,
-    *,
-    pull_deadline: float | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], AttemptRecord | None, bool]:
     if not fields & _ENRICHED_FIELDS:
-        return row
+        return row, None, False
 
     attempt, selection_reason = _read_attempt(cfg, task)
     if "location" in fields:
         row["location"] = _location(task, attempt, selection_reason)
     if "summary" in fields:
         row.update(_summary_fields(task, attempt))
+    needs_log_pull = False
     if fields & (_PROGRESS_FIELDS | _SUMMARY_FIELDS):
         effective_policy = policy or _policy_result("unknown", "policy_reference_missing")
         row["reporting_policy"] = dict(effective_policy)
         progress, progress_extended, progress_scoped, selected_version = _progress_observations(
             cfg, task, attempt, selection_reason, effective_policy, registrations, row
         )
-        if _should_pull_progress_from_log(
+        needs_log_pull = _should_pull_progress_from_log(
             task=task,
             attempt=attempt,
             selection_reason=selection_reason,
             progress=progress,
             progress_extended=progress_extended,
             progress_scoped=progress_scoped,
-            pull_deadline=pull_deadline,
-        ):
-            timeout_budget = (
-                min(DEFAULT_PULL_TIMEOUT_SECONDS, max(0.0, pull_deadline - time.monotonic()))
-                if pull_deadline is not None
-                else DEFAULT_PULL_TIMEOUT_SECONDS
-            )
-            pulled = pull_progress_from_attempt_log(cfg, task, attempt, timeout_seconds=timeout_budget)
-            if pulled is not None:
-                progress_scoped = pulled
-                selected_version = 3
+        )
         row["progress"] = progress
         row["progress_extended"] = progress_extended
         row["progress_scoped"] = progress_scoped
@@ -650,7 +724,7 @@ def _enrich_one(
         if scheduling is not None:
             row["scheduling_readiness"] = scheduling
 
-    return row
+    return row, attempt, needs_log_pull
 
 
 def _enrich_rows(
@@ -664,15 +738,11 @@ def _enrich_rows(
 ) -> list[dict[str, Any]]:
     policies = observe_reporting_policies(cfg, tasks) if fields & (_PROGRESS_FIELDS | _SUMMARY_FIELDS) else {}
     registrations = _ProgressRegistrations(cfg)
-    pull_deadline = (
-        time.monotonic() + min(0.5, DEFAULT_PULL_TIMEOUT_SECONDS * len(tasks))
-        if tasks and (fields & (_PROGRESS_FIELDS | _SUMMARY_FIELDS))
-        else None
-    )
-    enriched = []
-    for task, row in zip(tasks, rows, strict=True):
+    enriched: list[dict[str, Any]] = []
+    pull_candidates: list[tuple[int, TaskRecord, AttemptRecord]] = []
+    for index, (task, row) in enumerate(zip(tasks, rows, strict=True)):
         try:
-            view = _enrich_one(
+            view, attempt, needs_log_pull = _enrich_one(
                 cfg,
                 task,
                 dict(row),
@@ -680,14 +750,35 @@ def _enrich_rows(
                 policies.get(task.task_id),
                 scheduling_observer,
                 registrations,
-                pull_deadline=pull_deadline,
             )
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             if not best_effort:
                 raise
             view = dict(row, created_at=None, started_at=None, finished_at=None, exit_code=None, selected_progress=None)
             _mark_progress_unavailable(view, "read_failed")
+            attempt = None
+            needs_log_pull = False
         enriched.append(view)
+        if needs_log_pull and attempt is not None:
+            pull_candidates.append((index, task, attempt))
+    if pull_candidates:
+        pulled_by_index = _pull_log_progress_isolated(cfg, pull_candidates)
+        for index, task, attempt in pull_candidates:
+            pulled = pulled_by_index.get(index)
+            if pulled is None:
+                continue
+            row = enriched[index]
+            row["progress_scoped"] = pulled
+            row["selected_progress_protocol_version"] = 3
+            if "summary" in fields:
+                row["selected_progress"] = selected_progress_observation(
+                    row["progress"],
+                    row["progress_extended"],
+                    pulled,
+                    3,
+                    attempt_id=attempt.attempt_id,
+                    attempt_number=attempt.attempt_number,
+                )
     registrations.validate()
     return enriched
 
