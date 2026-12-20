@@ -6,9 +6,9 @@ from typing import Any
 import pytest
 
 from qqtools.plugins.qexp.agent.bindings import ProjectBinding
-from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
+from qqtools.plugins.qexp.agent.project_io.controller import RECOVERY_IO_OPERATIONS, ProjectIOController
 from qqtools.plugins.qexp.agent.project_io.ledger import OperationLedger
-from qqtools.plugins.qexp.agent.project_io.protocol import ValidationIdentity
+from qqtools.plugins.qexp.agent.project_io.protocol import PROJECT_IO_OPERATIONS, ValidationIdentity
 from qqtools.plugins.qexp.agent.project_io.scheduling.ready_index import ReadyIndexBuildPolicy
 from qqtools.plugins.qexp.agent.project_io.scheduling.rotation import BindingRotation, binding_window
 
@@ -320,3 +320,21 @@ def test_scheduler_observation_rejects_invalid_service_identity_before_mutation(
             lane="gpu",
             admission_role="opportunistic",
         )
+
+
+def test_advance_recovery_io_enforces_closed_operation_set_before_executor_reconciliation() -> None:
+    controller = ProjectIOController(_StubRuntime(), _RejectingExecutor())  # type: ignore[arg-type]
+    assert RECOVERY_IO_OPERATIONS == (
+        "recovery_admission",
+        "recovery_source_hold",
+        "legacy_capture_scan",
+        "legacy_capture_read",
+        "recovery_capture_transition",
+        "recovery_group_authority",
+        "recovery_source_release",
+    )
+    non_recovery = sorted(PROJECT_IO_OPERATIONS - set(RECOVERY_IO_OPERATIONS))
+    assert non_recovery
+    for invalid_kind in (*non_recovery, "", "unknown_recovery_op", None, 123):
+        with pytest.raises(ValueError, match="unsupported recovery Project I/O operation"):
+            controller.advance_recovery_io(invalid_kind, [], 0, {})  # type: ignore[arg-type]

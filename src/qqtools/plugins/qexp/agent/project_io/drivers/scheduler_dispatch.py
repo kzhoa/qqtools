@@ -500,7 +500,7 @@ class SchedulerDispatchDriver:
                 retained_candidates -= 1
                 rotated_full_window = True
             project_group_usage = (resolved_group_usage or {}).get(binding.project_id, {}) if lane == "gpu" else None
-            self._services.offer_new_request(
+            self._services.enqueue_admission_intent(
                 identity,
                 "scheduler_observe",
                 partial(
@@ -594,8 +594,6 @@ class SchedulerDispatchDriver:
         self._services.start_request(request, service_key)
 
     def scheduler_is_quiescent(self, binding: ProjectBinding, registry_revision: int) -> bool:
-        if self._services.scheduler_is_quiescent_hook is not None:
-            return self._services.scheduler_is_quiescent_hook(binding, registry_revision)
         if not isinstance(binding, ProjectBinding):
             raise ValueError("binding must be a ProjectBinding value.")
         if type(registry_revision) is not int or registry_revision < 0:
@@ -674,7 +672,7 @@ class SchedulerDispatchDriver:
                 continue
             if not self._services.service_retry_is_due(key):
                 continue
-            self._services.offer_new_request(
+            self._services.enqueue_admission_intent(
                 identity,
                 "scheduler_quiescence_probe",
                 partial(
@@ -1066,7 +1064,7 @@ class SchedulerDispatchDriver:
             if targets:
                 if verification.single_target:
                     targets = targets[:1]
-                self._services.offer_new_request(
+                self._services.enqueue_admission_intent(
                     anchor_identity,
                     "scheduler_verify_primary_emptiness",
                     partial(
@@ -1153,7 +1151,7 @@ class SchedulerDispatchDriver:
                 if identity in completed or not self._services.service_retry_is_due(key):
                     continue
                 state = round_state.states.get(identity, None)
-                self._services.offer_new_request(
+                self._services.enqueue_admission_intent(
                     identity,
                     "scheduler_primary_probe",
                     partial(
@@ -1522,7 +1520,7 @@ class SchedulerDispatchDriver:
                     break
                 prepare()
                 break
-            self._services.offer_new_request(
+            self._services.enqueue_admission_intent(
                 identity, "scheduler_claim", prepare, lane, admission_role, candidate["attempt_id"]
             )
 
@@ -1755,7 +1753,7 @@ class SchedulerDispatchDriver:
         return pending_projects
 
     def _offer_pending_claim(self, pending: PendingClaimOffer) -> None:
-        self._services.offer_new_request(
+        self._services.enqueue_admission_intent(
             pending.identity,
             "scheduler_claim",
             partial(self._prepare_pending_claim, pending),
@@ -2147,7 +2145,7 @@ class SchedulerDispatchDriver:
                 service_key = self.reservation_reconcile_service_key(identity, reservation.reservation_id)
                 if not self.reservation_reconcile_ledger.retry_is_due(service_key):
                     continue
-                self._services.offer_new_request(
+                self._services.enqueue_admission_intent(
                     identity,
                     "scheduler_reservation_reconcile",
                     partial(
@@ -2375,7 +2373,7 @@ class SchedulerDispatchDriver:
             except (OSError, RuntimeError, ValueError):
                 self._services.record_service_failure(service_key)
                 continue
-            self._services.offer_new_request(
+            self._services.enqueue_admission_intent(
                 identity,
                 "scheduler_launch_authorize",
                 partial(

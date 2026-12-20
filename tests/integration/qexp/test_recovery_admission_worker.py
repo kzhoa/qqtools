@@ -267,7 +267,7 @@ def test_common_arbiter_consumes_recovery_readiness_without_inline_shared_domain
     deadline = time.monotonic() + 5
     completed = {}
     while time.monotonic() < deadline:
-        completed = controller.advance_recovery_admission([binding], revision, {binding.project_id: {}})
+        completed = controller.advance_recovery_io("recovery_admission", [binding], revision, {binding.project_id: {}})
         if binding.project_id in completed:
             break
         time.sleep(0.01)

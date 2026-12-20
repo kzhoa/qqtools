@@ -129,7 +129,7 @@ class MachineHeartbeatRenewalDriver:
             and (not can_start or self._services.service_retry_is_due(self.snapshot_service_key(identity)))
         )
         for identity, parameters, deadline in self.snapshots.due_offers(eligible, inputs, can_start=can_start):
-            self._services.offer_new_request(
+            self._services.enqueue_admission_intent(
                 identity,
                 "machine_snapshot_publish",
                 partial(
@@ -463,7 +463,7 @@ class MachineHeartbeatRenewalDriver:
                 if identity.request_owner in unresolved_owners
                 else "awaiting_admission",
             )
-            self._services.offer_new_request(
+            self._services.enqueue_admission_intent(
                 identity,
                 "registration_renew",
                 partial(

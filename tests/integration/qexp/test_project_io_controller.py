@@ -1675,7 +1675,7 @@ def test_borrow_offer_survives_missed_request_grant_without_reusing_proof(
                         )
                     )
                     controller._admission._arbiter._class_cursor = 3
-                    controller._offer_new_request(
+                    controller._services.enqueue_admission_intent(
                         identity, "maintenance_descriptor_advance", lambda: background.append(True)
                     )
                     for _ in range(2):
@@ -7162,15 +7162,16 @@ def test_group_task_launches_once_while_its_machine_snapshot_intent_is_overdue(t
     runtime.project_io_controller = controller
     snapshot_offered = []
     launch_requests = []
-    original_offer = controller._offer_new_request
+    admission = controller.turn_tracker.admission
+    original_offer = type(admission).offer
     original_start = executor.start
     defer_snapshot = True
 
-    def offer(identity, kind, action, *parts, **options):
-        if kind == "machine_snapshot_publish" and defer_snapshot:
-            snapshot_offered.append(identity)
+    def offer(self, intent, action):
+        if self is admission and intent.operation_kind == "machine_snapshot_publish" and defer_snapshot:
+            snapshot_offered.append(intent)
             return
-        return original_offer(identity, kind, action, *parts, **options)
+        return original_offer(self, intent, action)
 
     def start(request_id, **options):
         process = original_start(request_id, **options)
@@ -7178,7 +7179,7 @@ def test_group_task_launches_once_while_its_machine_snapshot_intent_is_overdue(t
             launch_requests.append(process.request)
         return process
 
-    monkeypatch.setattr(controller, "_offer_new_request", offer)
+    monkeypatch.setattr(type(admission), "offer", offer)
     monkeypatch.setattr(executor, "start", start)
     snapshot = dict(
         instance_id="agent-1",

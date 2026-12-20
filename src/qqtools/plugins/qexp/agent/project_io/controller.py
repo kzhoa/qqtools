@@ -37,6 +37,18 @@ from .turn_tracker import WriteThroughTurnTracker, turn_cleanup
 _MAX_RETAINED_SCHEDULER_INTENTS = MAX_RETAINED_SCHEDULER_INTENTS
 _FailureBackoff = FailureBackoff
 
+# Closed recovery operation set in exact RecoveryEnrollment polling order.
+RECOVERY_IO_OPERATIONS: tuple[str, ...] = (
+    "recovery_admission",
+    "recovery_source_hold",
+    "legacy_capture_scan",
+    "legacy_capture_read",
+    "recovery_capture_transition",
+    "recovery_group_authority",
+    "recovery_source_release",
+)
+_RECOVERY_IO_OPERATION_SET: frozenset[str] = frozenset(RECOVERY_IO_OPERATIONS)
+
 
 def _admission_operation(method: Callable[..., Any]) -> Callable[..., Any]:
     """Run one controller operation inside the shared admission turn."""
@@ -89,10 +101,7 @@ class ProjectIOController:
         )
         self._maintenance_driver = MaintenanceAndUpgradeDriver(self._services)
 
-        self._services.offer_hook = lambda *args, **kwargs: self._offer_new_request(*args, **kwargs)
         self._services.observe_upgrade_idle_hook = self._observe_upgrade_idle
-        self._services.mark_ready_index_needed_hook = self._mark_ready_index_needed
-        self._services.scheduler_is_quiescent_hook = lambda binding, rev: self.scheduler_is_quiescent(binding, rev)
 
     def _on_first_healthy_poll(
         self,
@@ -245,19 +254,6 @@ class ProjectIOController:
     ) -> tuple[dict[str, Any], tuple[ProjectIORequest, ...]]:
         return self.turn_tracker.poll(force_poll=force_poll)
 
-    def _offer_new_request(
-        self,
-        identity: ValidationIdentity,
-        kind: str,
-        action: Callable[[], None],
-        *parts: str,
-        deadline: float | None = None,
-        is_settled_recheck: bool = False,
-    ) -> None:
-        self._services.enqueue_admission_intent(
-            identity, kind, action, *parts, deadline=deadline, is_settled_recheck=is_settled_recheck
-        )
-
     def _binding_identity(
         self, binding: ProjectBinding, registry_revision: int, executor_epoch: str | None
     ) -> ValidationIdentity | None:
@@ -269,14 +265,8 @@ class ProjectIOController:
     def _record_service_failure(self, key: ServiceKey) -> None:
         self._services.record_service_failure(key)
 
-    def _scheduler_quiescence_is_current(self, identity: ValidationIdentity | None) -> bool:
-        return self._scheduler_driver.scheduler_quiescence_is_current(identity)
-
     def _observe_upgrade_idle(self, identity: ValidationIdentity, idle: bool | None) -> None:
         self._maintenance_driver.observe_upgrade_idle(identity, idle)
-
-    def _mark_ready_index_needed(self, identity: ValidationIdentity) -> None:
-        self._scheduler_driver.mark_ready_index_needed(identity)
 
     def _advance_prevalidation_requests(
         self,
@@ -379,12 +369,7 @@ class ProjectIOController:
         )
 
     def scheduler_is_quiescent(self, binding: ProjectBinding, registry_revision: int) -> bool:
-        if not isinstance(binding, ProjectBinding):
-            raise ValueError("binding must be a ProjectBinding value.")
-        if type(registry_revision) is not int or registry_revision < 0:
-            raise ValueError("registry_revision must be a nonnegative integer.")
-        identity = self._binding_identity(binding, registry_revision, self._observed_executor_epoch)
-        return self._scheduler_quiescence_is_current(identity)
+        return self._scheduler_driver.scheduler_is_quiescent(binding, registry_revision)
 
     def group_service_is_quiescent(self, binding: ProjectBinding, registry_revision: int) -> bool:
         return self._activation_driver.group_service_is_quiescent(binding, registry_revision)
@@ -713,80 +698,17 @@ class ProjectIOController:
         )
 
     @_admission_operation
-    def advance_recovery_admission(
+    def advance_recovery_io(
         self,
+        operation_kind: str,
         bindings: Sequence[ProjectBinding],
         registry_revision: int,
         parameters_by_project: Mapping[str, Mapping[str, Any]],
     ) -> dict[str, Mapping[str, Any]]:
+        if not isinstance(operation_kind, str) or operation_kind not in _RECOVERY_IO_OPERATION_SET:
+            raise ValueError(f"unsupported recovery Project I/O operation: {operation_kind!r}.")
         return self._activation_driver.advance_activation_io(
-            "recovery_admission", bindings, registry_revision, parameters_by_project, require_validated=False
-        )
-
-    @_admission_operation
-    def advance_recovery_capture_transitions(
-        self,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        parameters_by_project: Mapping[str, Mapping[str, Any]],
-    ) -> dict[str, Mapping[str, Any]]:
-        return self._activation_driver.advance_activation_io(
-            "recovery_capture_transition", bindings, registry_revision, parameters_by_project, require_validated=False
-        )
-
-    @_admission_operation
-    def advance_recovery_group_authority(
-        self,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        parameters_by_project: Mapping[str, Mapping[str, Any]],
-    ) -> dict[str, Mapping[str, Any]]:
-        return self._activation_driver.advance_activation_io(
-            "recovery_group_authority", bindings, registry_revision, parameters_by_project, require_validated=False
-        )
-
-    @_admission_operation
-    def advance_recovery_source_releases(
-        self,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        parameters_by_project: Mapping[str, Mapping[str, Any]],
-    ) -> dict[str, Mapping[str, Any]]:
-        return self._activation_driver.advance_activation_io(
-            "recovery_source_release", bindings, registry_revision, parameters_by_project, require_validated=False
-        )
-
-    @_admission_operation
-    def advance_recovery_source_holds(
-        self,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        parameters_by_project: Mapping[str, Mapping[str, Any]],
-    ) -> dict[str, Mapping[str, Any]]:
-        return self._activation_driver.advance_activation_io(
-            "recovery_source_hold", bindings, registry_revision, parameters_by_project, require_validated=False
-        )
-
-    @_admission_operation
-    def advance_legacy_capture_scans(
-        self,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        parameters_by_project: Mapping[str, Mapping[str, Any]],
-    ) -> dict[str, Mapping[str, Any]]:
-        return self._activation_driver.advance_activation_io(
-            "legacy_capture_scan", bindings, registry_revision, parameters_by_project, require_validated=False
-        )
-
-    @_admission_operation
-    def advance_legacy_capture_reads(
-        self,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        parameters_by_project: Mapping[str, Mapping[str, Any]],
-    ) -> dict[str, Mapping[str, Any]]:
-        return self._activation_driver.advance_activation_io(
-            "legacy_capture_read", bindings, registry_revision, parameters_by_project, require_validated=False
+            operation_kind, bindings, registry_revision, parameters_by_project, require_validated=False
         )
 
     def advance_progress_work(self, bindings: Sequence[ProjectBinding], registry_revision: int) -> None:

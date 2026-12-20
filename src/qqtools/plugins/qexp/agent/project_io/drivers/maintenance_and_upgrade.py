@@ -237,7 +237,7 @@ class MaintenanceAndUpgradeDriver:
                         self.terminal_cleanup_due[identity] = now + TERMINAL_CLEANUP_PROBE_SECONDS
                         continue
                     self.terminal_cleanup_due[identity] = None
-            self._services.offer_new_request(
+            self._services.enqueue_admission_intent(
                 identity,
                 "upgrade_service",
                 partial(self._prepare_upgrade_request, binding, registry_revision, key, is_settled=is_settled),

@@ -188,8 +188,8 @@ def test_actual_source_worker_reads_without_machine_guards_or_target_writes(tmp_
             deadline = time.monotonic() + 5
             completed = {}
             while time.monotonic() < deadline:
-                completed = controller.advance_legacy_capture_reads(
-                    [binding], revision, {binding.project_id: parameters}
+                completed = controller.advance_recovery_io(
+                    "legacy_capture_read", [binding], revision, {binding.project_id: parameters}
                 )
                 if binding.project_id in completed:
                     break

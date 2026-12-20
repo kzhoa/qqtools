@@ -4801,3 +4801,27 @@ def test_reconcile_fails_closed_on_malformed_current_epoch_record(tmp_path):
         assert executor._record_path("requests", request_id).exists()
     finally:
         executor.shutdown()
+
+
+def test_executor_clean_subprocess_import_isolation() -> None:
+    """Importing project_io.executor in a fresh interpreter must not load operations or handlers."""
+    code = (
+        "import json, sys\n"
+        "import qqtools.plugins.qexp.agent.project_io.executor\n"
+        "loaded = sorted(\n"
+        "    name for name in sys.modules\n"
+        "    if name == 'qqtools.plugins.qexp.agent.project_io.executor'\n"
+        "    or name == 'qqtools.plugins.qexp.agent.project_io.operations'\n"
+        "    or name == 'qqtools.plugins.qexp.agent.project_io.handlers'\n"
+        "    or name.startswith('qqtools.plugins.qexp.agent.project_io.handlers.')\n"
+        ")\n"
+        "print(json.dumps(loaded))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    loaded = json.loads(proc.stdout)
+    assert loaded == ["qqtools.plugins.qexp.agent.project_io.executor"]

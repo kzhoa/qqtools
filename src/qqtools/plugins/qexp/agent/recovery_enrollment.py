@@ -33,20 +33,12 @@ from ..runtime.responsibility_process_capture import RunnerProcessCapture
 from ..runtime.responsibility_store import Conflict, Ledger, Unavailable
 from ..runtime.store import read_json
 from .context import MachineRuntime, ProjectBinding
+from .project_io.controller import RECOVERY_IO_OPERATIONS
 from .recovery_capture import recovery_owner
 from .recovery_transport import decode_capture_locator, decode_source_hold
 
 _MAX_CAPTURES = 64
 _PROJECTS_PER_SLICE = 4
-_OPERATIONS = {
-    "recovery_admission": "advance_recovery_admission",
-    "recovery_source_hold": "advance_recovery_source_holds",
-    "legacy_capture_scan": "advance_legacy_capture_scans",
-    "legacy_capture_read": "advance_legacy_capture_reads",
-    "recovery_capture_transition": "advance_recovery_capture_transitions",
-    "recovery_group_authority": "advance_recovery_group_authority",
-    "recovery_source_release": "advance_recovery_source_releases",
-}
 
 
 @dataclass(slots=True)
@@ -334,13 +326,13 @@ class RecoveryEnrollment:
             self._captures.move_to_end(binding)
         if count:
             self._cursor = (self._cursor + min(_PROJECTS_PER_SLICE, count)) % count
-        for operation, method in _OPERATIONS.items():
+        for operation in RECOVERY_IO_OPERATIONS:
             parameters = {
                 binding.project_id: capture.parameters
                 for binding, capture in self._captures.items()
                 if capture.operation == operation and capture.parameters is not None
             }
-            results = getattr(controller, method)(bindings, registry_revision, parameters)
+            results = controller.advance_recovery_io(operation, bindings, registry_revision, parameters)
             for binding, capture in tuple(self._captures.items()):
                 if capture.operation != operation or binding.project_id not in results:
                     continue

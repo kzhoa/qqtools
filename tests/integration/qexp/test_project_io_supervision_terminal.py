@@ -858,14 +858,15 @@ def test_only_identical_proven_exit_is_offered_as_background_recheck(tmp_path, m
     now = 100.0
     monkeypatch.setattr(project_io_supervision, "time", SimpleNamespace(monotonic=lambda: now))
     offers = []
-    offer = controller._offer_new_request
+    admission = controller.turn_tracker.admission
+    original_offer = type(admission).offer
 
-    def record_offer(identity, kind, action, *parts, **kwargs):
-        if kind == "authority_terminal_observe":
-            offers.append(kwargs.get("is_settled_recheck", False))
-        return offer(identity, kind, action, *parts, **kwargs)
+    def record_offer(self, intent, action):
+        if self is admission and intent.operation_kind == "authority_terminal_observe":
+            offers.append(intent.service_class == "background")
+        return original_offer(self, intent, action)
 
-    monkeypatch.setattr(controller, "_offer_new_request", record_offer)
+    monkeypatch.setattr(type(admission), "offer", record_offer)
 
     def advance():
         return coordinator.advance_terminal_completions([binding], revision)

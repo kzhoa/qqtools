@@ -285,7 +285,9 @@ def test_actual_scan_worker_has_no_machine_guard_or_local_write(case, change):
     if change == "common_arbiter":
         controller = ProjectIOController(runtime, executor)
         while time.monotonic() < deadline:
-            results = controller.advance_legacy_capture_scans([binding], revision, {binding.project_id: parameters})
+            results = controller.advance_recovery_io(
+                "legacy_capture_scan", [binding], revision, {binding.project_id: parameters}
+            )
             if binding.project_id in results:
                 evidence = results[binding.project_id]
                 break
@@ -434,8 +436,8 @@ def test_source_release_worker_uses_exact_local_receipt_without_target_writes(ca
         controller = ProjectIOController(runtime, executor)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            results = controller.advance_recovery_source_releases(
-                [binding], revision, {binding.project_id: {"completion_digest": digest}}
+            results = controller.advance_recovery_io(
+                "recovery_source_release", [binding], revision, {binding.project_id: {"completion_digest": digest}}
             )
             if binding.project_id in results:
                 evidence = results[binding.project_id]
@@ -529,8 +531,8 @@ def test_group_authority_worker_replays_bridge_activation_without_local_effects(
         controller = ProjectIOController(runtime, executor)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            results = controller.advance_recovery_group_authority(
-                [binding], revision, {binding.project_id: {"completion_digest": digest}}
+            results = controller.advance_recovery_io(
+                "recovery_group_authority", [binding], revision, {binding.project_id: {"completion_digest": digest}}
             )
             if binding.project_id in results:
                 evidence = results[binding.project_id]

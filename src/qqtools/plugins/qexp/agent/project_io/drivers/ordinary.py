@@ -176,7 +176,7 @@ class OrdinaryPass:
         deadline: float | None = None,
         is_settled_recheck: bool = False,
     ) -> None:
-        self.services.offer_new_request(
+        self.services.enqueue_admission_intent(
             identity,
             self.kind,
             partial(

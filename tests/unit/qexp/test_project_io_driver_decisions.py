@@ -765,7 +765,7 @@ def test_unknown_executor_poll_preserves_backoff_until_identity_change_is_observ
         executor.begin_epoch()
     with monkeypatch.context() as patch:
         patch.setattr(executor, "admission_snapshot", lambda **_: (executor._unknown_status(), ()))
-        assert controller.advance_recovery_admission([binding], revision, {binding.project_id: {}}) == {}
+        assert controller.advance_recovery_io("recovery_admission", [binding], revision, {binding.project_id: {}}) == {}
         assert not executor.unresolved_requests()
         assert controller._service_backoff == retained
     with controller.admission_turn():
@@ -857,10 +857,16 @@ def test_reservation_reconcile_rotates_bounded_binding_slice(
     ]
     selected: list[str] = []
 
-    def record_offer(identity: Any, _kind: Any, _prepare: Any, *_key: Any) -> None:
-        selected.append(identity.project_id)
+    admission = controller.turn_tracker.admission
+    original_offer = type(admission).offer
 
-    monkeypatch.setattr(controller, "_offer_new_request", record_offer)
+    def record_offer(self: Any, intent: Any, action: Any) -> None:
+        if self is admission:
+            selected.append(intent.owner[1])
+            return
+        original_offer(self, intent, action)
+
+    monkeypatch.setattr(type(admission), "offer", record_offer)
     controller.advance_scheduler_reservation_reconciliations(bindings, revision, reservations=reservations)
     first = tuple(selected)
     assert len(first) == 64

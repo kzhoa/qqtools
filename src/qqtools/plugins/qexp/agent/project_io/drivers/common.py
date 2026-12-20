@@ -157,10 +157,7 @@ class DriverServices:
     utc_clock: Callable[[], str]
     validated: set[ValidationIdentity] = field(default_factory=set)
     max_retained_intents: int = MAX_RETAINED_SCHEDULER_INTENTS
-    offer_hook: Callable[..., None] | None = None
     observe_upgrade_idle_hook: Callable[[ValidationIdentity, bool | None], None] | None = None
-    mark_ready_index_needed_hook: Callable[[ValidationIdentity], None] | None = None
-    scheduler_is_quiescent_hook: Callable[[ProjectBinding, int], bool] | None = None
 
     @property
     def observed_executor_epoch(self) -> str | None:
@@ -182,32 +179,6 @@ class DriverServices:
         return executor_status.get("envelope") != "unknown" and executor_status.get(
             "overdue_worker_count", 0
         ) <= executor_status.get("supported_hang_limit", 0)
-
-    def offer_new_request(
-        self,
-        identity: ValidationIdentity,
-        kind: str,
-        action: Callable[[], None],
-        *parts: str,
-        deadline: float | None = None,
-        is_settled_recheck: bool = False,
-    ) -> None:
-        if self.offer_hook is not None:
-            kwargs: dict[str, Any] = {}
-            if deadline is not None:
-                kwargs["deadline"] = deadline
-            if is_settled_recheck:
-                kwargs["is_settled_recheck"] = is_settled_recheck
-            self.offer_hook(identity, kind, action, *parts, **kwargs)
-            return
-        self.enqueue_admission_intent(
-            identity,
-            kind,
-            action,
-            *parts,
-            deadline=deadline,
-            is_settled_recheck=is_settled_recheck,
-        )
 
     def enqueue_admission_intent(
         self,

@@ -92,6 +92,7 @@ def request_context(kind):
     tracker = SimpleNamespace(
         observed_executor_epoch="epoch",
         started_requests=set(),
+        admission=SimpleNamespace(offer=Mock()),
         poll=Mock(
             return_value=(
                 {
@@ -323,7 +324,7 @@ def test_upgrade_refused_reset_still_attempts_due_request():
 def test_activation_candidate_requires_current_eligible_unprocessed_binding(kind):
     services, request, binding = request_context(kind)
     driver = ActivationWorkingSetDriver(services)
-    services.offer_hook = Mock()
+    offer = services.turn_tracker.admission.offer
     identity = services.request_identity(request)
     key = (
         (identity, kind, "activation", "consumer")
@@ -349,10 +350,10 @@ def test_activation_candidate_requires_current_eligible_unprocessed_binding(kind
     services.turn_tracker.poll.return_value = (status, requests)
     services.executor._load_process.side_effect = None
     collect()
-    services.offer_hook.assert_not_called()
+    offer.assert_not_called()
     services.turn_tracker.poll.return_value = (status, ())
     collect()
-    services.offer_hook.assert_called_once()
+    offer.assert_called_once()
 
 
 @pytest.mark.parametrize("kind", sorted(ALL_KINDS - ACTIVATION))
@@ -500,7 +501,7 @@ def test_background_json_identity_and_detached_completion(reordered):
     executor = services.executor
     executor.load_result.return_value = SimpleNamespace(request=request, status="completed", evidence={})
     executor.consume.return_value = SimpleNamespace(request=request, status="completed", evidence=payload)
-    services.offer_hook = Mock()
+    offer = services.turn_tracker.admission.offer
     result = ActivationWorkingSetDriver(services).advance_activation_io(
         kind, [binding], 1, {"p": {"targets": ["b", "a"] if reordered else ["a", "b"]}}, require_validated=False
     )
@@ -508,10 +509,10 @@ def test_background_json_identity_and_detached_completion(reordered):
         assert result == {}
         executor.resolve_stale_request.assert_called_once_with("id", request)
         executor.consume.assert_not_called()
-        services.offer_hook.assert_called_once()
+        offer.assert_called_once()
     else:
         executor.consume.assert_called_once_with("id", request)
-        services.offer_hook.assert_not_called()
+        offer.assert_not_called()
         assert json.loads(json.dumps(result)) == {"p": {"rows": [{"name": "original"}]}}
         result["p"]["rows"][0]["name"] = "changed"
         assert payload["rows"][0]["name"] == "original"
@@ -523,7 +524,7 @@ def test_background_grant_selects_exact_required_fields(missing):
     services, request, binding = request_context(kind)
     status, _ = services.turn_tracker.poll.return_value
     services.turn_tracker.poll.return_value = (status, ())
-    services.offer_hook = Mock()
+    offer = services.turn_tracker.admission.offer
     prepare = services.executor.prepare_recovery_capture_transition
     prepare.return_value = request
     parameters = {"completion_digest": "digest", "ignored": True}
@@ -532,9 +533,9 @@ def test_background_grant_selects_exact_required_fields(missing):
     ActivationWorkingSetDriver(services).advance_activation_io(
         kind, [binding], 1, {"p": parameters}, require_validated=False
     )
-    services.offer_hook.assert_called_once()
+    offer.assert_called_once()
     prepare.assert_not_called()
-    grant = services.offer_hook.call_args.args[2]
+    grant = offer.call_args.args[1]
     if missing:
         with pytest.raises(KeyError, match="phase"):
             grant()
@@ -578,7 +579,7 @@ def test_ordinary_deferred_grant_loss_and_settlement(kind, suffix, failure):
     status, _ = services.turn_tracker.poll.return_value
     services.turn_tracker.poll.return_value = (status, ())
     services.observed_executor_epoch = "epoch"
-    services.offer_hook = Mock()
+    offer = services.turn_tracker.admission.offer
     getattr(executor, "prepare_" + kind).return_value = req
     if kind == "observation_service":
         driver = ActivationWorkingSetDriver(services)
@@ -607,12 +608,12 @@ def test_ordinary_deferred_grant_loss_and_settlement(kind, suffix, failure):
 
     advance()
     assert watch.reads == [] and not executor.method_calls, (kind, watch.reads)
-    services.offer_hook.assert_called_once()
+    offer.assert_called_once()
     if failure == "start":
         executor.start.side_effect = OSError("start")
     raised = False
     try:
-        services.offer_hook.call_args.args[2]()
+        offer.call_args.args[1]()
     except RuntimeError as exc:
         assert str(exc) == "capture"
         raised = True
@@ -626,7 +627,7 @@ def test_ordinary_deferred_grant_loss_and_settlement(kind, suffix, failure):
     else:
         assert services.started_requests == {"id"}
         services.turn_tracker.poll.return_value = (status, (req,))
-        services.offer_hook.reset_mock()
+        offer.reset_mock()
         if failure == "loss":
             executor.load_result.return_value = None
             advance()
@@ -647,7 +648,7 @@ def test_ordinary_deferred_grant_loss_and_settlement(kind, suffix, failure):
         services.record_service_failure(key)
         assert advance() == {"p": consumed.evidence}
         assert not services.service_ledger.backoffs
-        services.offer_hook.assert_not_called()
+        offer.assert_not_called()
 
 
 @pytest.mark.parametrize("resolved", [False, True])
@@ -682,7 +683,7 @@ def test_ready_index_stops_iterating_at_first_eligible_offer(monkeypatch):
     services.validated.add(identity)
     status, _ = services.turn_tracker.poll.return_value
     services.turn_tracker.poll.return_value = (status, ())
-    services.offer_hook = Mock()
+    offer = services.turn_tracker.admission.offer
     driver = SchedulerDispatchDriver(services)
 
     def candidates(current, *, can_start):
@@ -692,8 +693,16 @@ def test_ready_index_stops_iterating_at_first_eligible_offer(monkeypatch):
 
     monkeypatch.setattr(driver.ready_index_build_policy, "candidates", candidates)
     driver.advance_scheduler_ready_index_builds([binding], 1)
-    services.offer_hook.assert_called_once()
-    assert services.offer_hook.call_args.args[:2] == (identity, request.operation_kind)
+    offer.assert_called_once()
+    intent = offer.call_args.args[0]
+    assert (intent.owner, intent.operation_kind) == (identity.request_owner, request.operation_kind)
+    assert intent.work_key[:5] == (
+        identity.executor_epoch,
+        identity.shared_root,
+        identity.machine_name,
+        identity.runtime_root,
+        str(identity.registry_revision),
+    )
     assert not services.executor.method_calls
 
 
@@ -705,7 +714,7 @@ def test_deferred_start_rechecks_epoch_except_for_event_flush(kind):
     status, _ = services.turn_tracker.poll.return_value
     services.turn_tracker.poll.return_value = (status, ())
     services.runtime.working_set = Mock()
-    services.offer_hook = Mock()
+    offer = services.turn_tracker.admission.offer
     getattr(services.executor, f"prepare_{kind}").return_value = request
     driver = MaintenanceAndUpgradeDriver(services)
     if kind == "maintenance_flush_event":
@@ -714,7 +723,7 @@ def test_deferred_start_rechecks_epoch_except_for_event_flush(kind):
     else:
         driver.advance_maintenance_descriptor_work([binding], 1)
     services.observed_executor_epoch = "replacement"
-    services.offer_hook.call_args.args[2]()
+    offer.call_args.args[1]()
     if kind == "maintenance_flush_event":
         services.executor.start.assert_called_once_with("id")
     else:
@@ -731,7 +740,7 @@ def test_ready_build_can_settle_without_retry_permission(state, admitted):
     driver = SchedulerDispatchDriver(services)
     driver.mark_ready_index_needed(identity)
     executor = services.executor
-    services.offer_hook = Mock()
+    offer = services.turn_tracker.admission.offer
     if state == "running":
         executor._load_process.side_effect = None
     result = SimpleNamespace(
@@ -747,7 +756,7 @@ def test_ready_build_can_settle_without_retry_permission(state, admitted):
     executor.start.assert_not_called()
     executor.reset_ambiguous_scheduler_work.assert_not_called()
     executor.resolve_stale_scheduler_work.assert_not_called()
-    services.offer_hook.assert_not_called()
+    offer.assert_not_called()
     assert not services.service_ledger.backoffs
     if state in {"building", "active"}:
         assert completed == {"p": {"state": state}}
@@ -787,13 +796,39 @@ def test_blocked_build_does_not_delay_eligible_peer():
         identity = services.binding_identity(item, 1, "epoch")
         services.validated.add(identity)
         driver.mark_ready_index_needed(identity)
-    services.offer_hook = Mock()
+    offer = services.turn_tracker.admission.offer
     services.executor.load_result.return_value = None
     driver.advance_scheduler_ready_index_builds(
         [binding, peer], 1, observed_only=True, admission_projects=frozenset({"peer"})
     )
-    services.offer_hook.assert_called_once()
-    assert services.offer_hook.call_args.args[0].project_id == "peer"
+    offer.assert_called_once()
+    assert offer.call_args.args[0].owner[1] == "peer"
     assert not services.service_ledger.backoffs
     services.executor.start.assert_not_called()
     services.executor.resolve_stale_scheduler_work.assert_not_called()
+
+
+def test_standalone_scheduler_driver_is_quiescent_validates_inputs_locally():
+    from qqtools.plugins.qexp.agent.bindings import ProjectBinding
+
+    services, _request, _binding = request_context("scheduler_quiescence_probe")
+    driver = SchedulerDispatchDriver(services)
+    real_binding = ProjectBinding(
+        project_id="p",
+        shared_root="/project",
+        machine_name="gpu",
+        runtime_root="/rt",
+        runtime_instance_id="runtime",
+        registration_generation="gen",
+    )
+    with pytest.raises(ValueError, match="ProjectBinding"):
+        driver.scheduler_is_quiescent(_binding, 1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        driver.scheduler_is_quiescent(real_binding, -1)
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        driver.scheduler_is_quiescent(real_binding, True)  # type: ignore[arg-type]
+    assert driver.scheduler_is_quiescent(real_binding, 1) is False
+    identity = services.binding_identity(real_binding, 1, "epoch")
+    driver.scheduler_quiescence.is_quiescent = Mock(return_value=True)
+    assert driver.scheduler_is_quiescent(real_binding, 1) is True
+    driver.scheduler_quiescence.is_quiescent.assert_called_once_with(identity, services.runtime.working_set)

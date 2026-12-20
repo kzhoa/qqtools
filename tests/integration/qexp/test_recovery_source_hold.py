@@ -111,8 +111,11 @@ def test_common_admission_consumes_source_retention_without_inline_domain_io(cas
     deadline = time.monotonic() + 5
     completed = {}
     while time.monotonic() < deadline:
-        completed = controller.advance_recovery_source_holds(
-            [binding], revision, {binding.project_id: {"capture_id": state["capture_id"]}}
+        completed = controller.advance_recovery_io(
+            "recovery_source_hold",
+            [binding],
+            revision,
+            {binding.project_id: {"capture_id": state["capture_id"]}},
         )
         if binding.project_id in completed:
             break

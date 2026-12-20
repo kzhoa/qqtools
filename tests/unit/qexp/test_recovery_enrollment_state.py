@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from qqtools.plugins.qexp.agent.bindings import ProjectBinding
+from qqtools.plugins.qexp.agent.project_io.controller import RECOVERY_IO_OPERATIONS
 from qqtools.plugins.qexp.agent.recovery_enrollment import RecoveryEnrollment, _Capture
 
 
@@ -25,22 +26,23 @@ def test_65th_binding_cannot_evict_unfinished_work_but_can_replace_a_parked_owne
         _scheduler_authority_pid=os.getpid(),
         load_registry_snapshot=lambda: (0, bindings),
     )
-    controller = SimpleNamespace(executor=SimpleNamespace(unresolved_requests=lambda: ()))
-    for name in (
-        "advance_recovery_admission",
-        "advance_recovery_source_holds",
-        "advance_legacy_capture_scans",
-        "advance_legacy_capture_reads",
-        "advance_recovery_capture_transitions",
-        "advance_recovery_group_authority",
-        "advance_recovery_source_releases",
-    ):
-        setattr(controller, name, lambda *_args: {})
+    polled_operations: list[tuple[str, dict[str, object]]] = []
+
+    def advance_recovery_io(operation, _bindings, _revision, parameters):
+        polled_operations.append((operation, dict(parameters)))
+        return {}
+
+    controller = SimpleNamespace(
+        executor=SimpleNamespace(unresolved_requests=lambda: ()),
+        advance_recovery_io=advance_recovery_io,
+    )
     enrollment = RecoveryEnrollment(runtime)
     monkeypatch.setattr(enrollment, "_owned", lambda *_args: nullcontext())
     for _ in range(34):
         enrollment.advance(controller, bindings, 0)
         assert len(enrollment._captures) <= 64
+    assert [op for op, _params in polled_operations[: len(RECOVERY_IO_OPERATIONS)]] == list(RECOVERY_IO_OPERATIONS)
+    assert any(params == {} for _op, params in polled_operations[: len(RECOVERY_IO_OPERATIONS)])
     assert set(enrollment._captures) == set(bindings[:64])
     enrollment._captures[bindings[0]].is_parked = True
     for _ in range(17):

@@ -181,7 +181,7 @@ class ActivationWorkingSetDriver:
                     continue
                 if not self.validation_backoff.retry_is_due(identity):
                     continue
-                self._services.offer_new_request(
+                self._services.enqueue_admission_intent(
                     identity,
                     "validate_binding",
                     partial(self._prepare_binding_validation_request, identity, binding, registry_revision),
@@ -369,7 +369,7 @@ class ActivationWorkingSetDriver:
             key = (identity, operation_kind, "group", "advance" if operation_kind.endswith("advance") else "census")
             if not self._services.service_retry_is_due(key):
                 continue
-            self._services.offer_new_request(
+            self._services.enqueue_admission_intent(
                 identity,
                 operation_kind,
                 partial(self._prepare_group_service_request, offer, binding, registry_revision, key),

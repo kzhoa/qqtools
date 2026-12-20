@@ -336,14 +336,15 @@ def test_background_preparation_waits_for_migration_then_resumes(tmp_path, monke
     atomic_replace(journal_path, pending)
     with coordinated_enrollment(runtime) as (enrollment, controller):
         observed = []
-        advance = controller.advance_recovery_admission
+        advance = controller.advance_recovery_io
 
-        def capture_result(*args, **kwargs):
-            results = advance(*args, **kwargs)
-            observed.extend(results.values())
+        def capture_result(operation_kind, *args, **kwargs):
+            results = advance(operation_kind, *args, **kwargs)
+            if operation_kind == "recovery_admission":
+                observed.extend(results.values())
             return results
 
-        monkeypatch.setattr(controller, "advance_recovery_admission", capture_result)
+        monkeypatch.setattr(controller, "advance_recovery_io", capture_result)
 
         def migration_deferred():
             advance_coordinated(enrollment, controller)
