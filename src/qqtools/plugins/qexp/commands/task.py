@@ -455,21 +455,22 @@ def edit_dependencies(
         if action in {"add", "replace"} and task.gather_state is not None and not dependency_gate(cfg, edited).is_ready:
             released_overlay = GatherOverlay.from_dict(task.gather_state)
 
-        if released_overlay is None:
+        task.depends_on_task_ids = updated
+        if released_overlay is not None:
+            clear_gather_overlay(task)
+        task.meta["revision"] += 1
+        task.meta["updated_at"] = utc_now()
+
+        def persist_dependency_edit() -> None:
             begin_mutation(cfg)
             with record_task_change(cfg, task, "dependency_edit", details={"action": action}):
-                task.depends_on_task_ids = updated
-                task.meta["revision"] += 1
-                task.meta["updated_at"] = utc_now()
                 save_task(cfg, task)
             synchronize_task_edges(cfg, before, task)
             complete_mutation(cfg)
-            return task
 
-        task.depends_on_task_ids = updated
-        clear_gather_overlay(task)
-        task.meta["revision"] += 1
-        task.meta["updated_at"] = utc_now()
+        if released_overlay is None:
+            persist_dependency_edit()
+            return task
 
         with gather_slot_lock(cfg.shared_root, released_overlay.target_machine):
             if task.is_ranked_queue and task.state.get("projection") == "queued":
@@ -490,14 +491,7 @@ def edit_dependencies(
                 )
 
                 def _commit_dep_and_gather(session: TruthCommitSession) -> None:
-                    def _write() -> None:
-                        begin_mutation(cfg)
-                        with record_task_change(cfg, task, "dependency_edit", details={"action": action}):
-                            save_task(cfg, task)
-                        synchronize_task_edges(cfg, before, task)
-                        complete_mutation(cfg)
-
-                    session.perform_write("save_task", _write)
+                    session.perform_write("save_task", persist_dependency_edit)
 
                 truth_result = None
                 publication_result = None
@@ -516,11 +510,7 @@ def edit_dependencies(
                 if clear_error is not None:
                     raise clear_error
             else:
-                begin_mutation(cfg)
-                with record_task_change(cfg, task, "dependency_edit", details={"action": action}):
-                    save_task(cfg, task)
-                synchronize_task_edges(cfg, before, task)
-                complete_mutation(cfg)
+                persist_dependency_edit()
 
             unlink_gather_slot_if_matches(
                 cfg.shared_root,

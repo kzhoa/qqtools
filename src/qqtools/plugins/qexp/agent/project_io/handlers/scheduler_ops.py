@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from ....layout import RootConfig, load_root_config
-from ....runtime.authority_lock import authority_locks
 from ....runtime.paths import machine_project_paths
 from ....runtime.resources.reservations import ReservationIdentity
 from ....runtime.work_budget import SliceBudget, probe_work_budget_policy
@@ -70,25 +69,12 @@ def _claim_machine_view(request: ProjectIORequest) -> Any:
     )
 
 
-def _committed_claim_evidence(cfg: object, candidate: dict[str, Any], offer: dict[str, Any]) -> dict[str, Any] | None:
-    """Recover only an exact claim that still owns current execution authority."""
-    from ....runtime.tasks import load_task
-    from ....scheduling.project_io_transitions import committed_claim_evidence_locked
-
-    initial = load_task(cfg, candidate["task_id"])
-    with authority_locks(cfg, initial):
-        task = load_task(cfg, candidate["task_id"])
-        return committed_claim_evidence_locked(cfg, candidate, offer, task)
-
-
 def _scheduler_claim(
     request: ProjectIORequest,
     runtime_root: Path,
     fence: MutationFence,
 ) -> dict[str, Any]:
-    from ....runtime.attempt_logs import log_admission_status
-    from ....runtime.tasks import load_task
-    from ....scheduling.project_io_transitions import claim_project_io_candidate
+    from ....scheduling.project_io_transitions import RegistrationCacheCapability, claim_project_io_candidate
 
     parameters = request.parameters
     candidate = parameters["candidate"]
@@ -96,37 +82,12 @@ def _scheduler_claim(
     cfg = load_root_config(Path(request.canonical_shared_root), parameters["machine_name"])
     cfg = replace(cfg, runtime_root=machine_project_paths(runtime_root, request.project_id)["root"])
 
-    task_id = candidate.get("task_id")
-    initial = load_task(cfg, task_id) if isinstance(task_id, str) and task_id else None
-    checked_under_lock = False
-    if initial is not None:
-        claim = initial.claim_control.get("active_claim") or {}
-        if (
-            claim.get("attempt_id") == candidate.get("attempt_id")
-            and claim.get("attempt_number") == candidate.get("attempt_number")
-            and claim.get("reservation_id") == offer.get("reservation_id")
-            and claim.get("fencing_token") == candidate.get("fencing_token")
-        ):
-            checked_under_lock = True
-            committed = _committed_claim_evidence(cfg, candidate, offer)
-            if committed is not None:
-                return committed
+    def _binding_is_current() -> bool:
+        return claim_binding_is_current(request, runtime_root, cfg)
 
+    registration_cache = fence if isinstance(fence, RegistrationCacheCapability) else None
     with fence.registration_cache_scope():
-        if log_admission_status(cfg.shared_root)["state"] != "ready":
-            if not checked_under_lock and initial is not None:
-                committed = _committed_claim_evidence(cfg, candidate, offer)
-                if committed is not None:
-                    return committed
-            return {"outcome": "no_claim", "reason": "attempt_logs_unverified"}
-        if not claim_binding_is_current(request, runtime_root, cfg):
-            if not checked_under_lock and initial is not None:
-                committed = _committed_claim_evidence(cfg, candidate, offer)
-                if committed is not None:
-                    return committed
-            return {"outcome": "no_claim", "reason": "candidate_stale"}
-
-        fence.binding_checker = lambda: claim_binding_is_current(request, runtime_root, cfg)
+        fence.binding_checker = _binding_is_current
         machine_view = _claim_machine_view(request)
         return claim_project_io_candidate(
             cfg,
@@ -137,8 +98,8 @@ def _scheduler_claim(
             admission_role=parameters["admission_role"],
             source_revisions=dict(request.source_revisions),
             mutation_fence=fence.require_current,
-            initial_task=initial,
-            checked_under_lock=checked_under_lock,
+            binding_is_current=_binding_is_current,
+            registration_cache=registration_cache,
             machine_view=machine_view,
         )
 
@@ -175,12 +136,13 @@ def reconcile_fenced_claim(
         return 1
     try:
         from ....runtime.worker_lock_wait import observe_worker_locks
+        from ....scheduling.project_io_transitions import inspect_committed_claim
 
         with observe_worker_locks(paths, request, process):
             cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
             if epoch.executor_epoch == request.executor_epoch and claim_binding_is_current(request, runtime_root, cfg):
                 return 1
-            committed = _committed_claim_evidence(
+            committed = inspect_committed_claim(
                 cfg,
                 request.parameters["candidate"],
                 request.parameters["offer"],

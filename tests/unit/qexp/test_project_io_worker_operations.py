@@ -1074,6 +1074,7 @@ def test_scheduler_claim_epoch_fence_substages_and_reconcile_fenced_claim(tmp_pa
         "cpu_slots": 0,
     }
     from qqtools.plugins.qexp.agent.project_io.handlers import scheduler_ops
+    from qqtools.plugins.qexp.scheduling import project_io_transitions
 
     with (
         patch.object(
@@ -1081,7 +1082,7 @@ def test_scheduler_claim_epoch_fence_substages_and_reconcile_fenced_claim(tmp_pa
             "load_root_config",
             return_value=SimpleNamespace(shared_root=Path(req_reconcile.canonical_shared_root)),
         ),
-        patch.object(scheduler_ops, "_committed_claim_evidence", return_value=committed),
+        patch.object(project_io_transitions, "inspect_committed_claim", return_value=committed),
     ):
         assert worker_module._run(rt_rec, req_reconcile.request_id, reconcile_fenced_claim=True) == 0
     res_rec = ProjectIOResult.from_dict(

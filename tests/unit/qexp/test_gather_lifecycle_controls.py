@@ -600,3 +600,34 @@ def test_group_cancel_interruption_preserves_exact_gather_evidence(
         assert reconcile_gather_slot(cfg, "g1").action == "unlinked_stale_lookup"
         assert read_gather_slot(cfg.shared_root, "g1") is None
     assert recover_dirty_markers(cfg) == 0
+
+
+def test_ordinary_edit_dependencies_edge_sync_failure_keeps_projection_degraded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qqtools.plugins.qexp.commands import task as task_commands
+    from qqtools.plugins.qexp.runtime import dependency_projection as projection
+    from qqtools.plugins.qexp.runtime.locks import dependency_lock
+
+    cfg = _make_cfg(tmp_path)
+    parent = submit(cfg, ["echo", "parent"], requested_gpus=1)
+    child = submit(cfg, ["echo", "child"], requested_gpus=1)
+    sync_error = OSError("edge_sync_failed")
+
+    def fail_sync(*_args, **_kwargs) -> None:
+        raise sync_error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_commands, "synchronize_task_edges", fail_sync)
+        with pytest.raises(OSError) as caught:
+            edit_dependencies(cfg, child.task_id, [parent.task_id], action="add")
+        assert caught.value is sync_error
+
+    assert load_task(cfg, child.task_id).depends_on_task_ids == [parent.task_id]
+    assert projection.read_projection_state(cfg)["state"] == "degraded"
+    for _ in range(20):
+        with dependency_lock(cfg.shared_root):
+            if projection.advance_rebuild(cfg, max_items=1)["state"] == "complete":
+                break
+    assert projection.read_projection_state(cfg)["state"] == "active"
+    assert projection.projected_dependents(cfg, parent.task_id) == [child.task_id]

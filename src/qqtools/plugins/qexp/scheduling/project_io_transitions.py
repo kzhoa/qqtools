@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from ..config_types import RootConfig
 from ..domain.attempt_invariants import (
@@ -307,40 +307,91 @@ def committed_claim_evidence_locked(
     task: TaskRecord,
 ) -> dict[str, Any] | None:
     """Recover only an exact claim that still owns current execution authority under authority_locks."""
-    claim = task.claim_control.get("active_claim") or {}
-    owns_current_authority = (
-        claim.get("attempt_id") == candidate["attempt_id"]
-        and claim.get("attempt_number") == candidate["attempt_number"]
-        and claim.get("reservation_id") == offer["reservation_id"]
-        and claim.get("fencing_token") == candidate["fencing_token"]
-        and task.attempt_control.get("current_attempt_id") == candidate["attempt_id"]
-        and task.attempt_control.get("current_attempt_number") == candidate["attempt_number"]
-    )
-    if not owns_current_authority:
+    raw_claim = task.claim_control.get("active_claim")
+    current_attempt_id = task.attempt_control.get("current_attempt_id")
+    if raw_claim is None:
+        if current_attempt_id == candidate["attempt_id"]:
+            raise RuntimeError("matching shared claim has inconsistent task attempt control")
         return None
-    if claim.get("machine_name") != cfg.machine_name:
+    if not isinstance(raw_claim, dict):
+        raise RuntimeError("active claim has invalid structure")
+    claim = raw_claim
+    claim_attempt_id = claim.get("attempt_id")
+    claim_attempt_number = claim.get("attempt_number")
+    claim_reservation_id = claim.get("reservation_id")
+    claim_fencing_token = claim.get("fencing_token")
+    claim_machine_name = claim.get("machine_name")
+    if (
+        not isinstance(claim_attempt_id, str)
+        or not claim_attempt_id
+        or type(claim_attempt_number) is not int
+        or claim_attempt_number < 1
+        or not isinstance(claim_reservation_id, str)
+        or not claim_reservation_id
+        or type(claim_fencing_token) is not int
+        or claim_fencing_token < 1
+        or not isinstance(claim_machine_name, str)
+        or not claim_machine_name
+    ):
+        raise RuntimeError("active claim has incomplete identity evidence")
+    current_attempt_number = task.attempt_control.get("current_attempt_number")
+    if (
+        current_attempt_id != claim_attempt_id
+        or type(current_attempt_number) is not int
+        or current_attempt_number != claim_attempt_number
+    ):
+        raise RuntimeError("matching shared claim has inconsistent task attempt control")
+    if claim_attempt_id != candidate["attempt_id"] or claim_reservation_id != offer["reservation_id"]:
+        return None
+    if claim_attempt_number != candidate["attempt_number"] or claim_fencing_token != candidate["fencing_token"]:
+        raise RuntimeError("matching shared claim has inconsistent task attempt control")
+    if claim_machine_name != cfg.machine_name:
         raise RuntimeError("matching shared claim belongs to another machine")
 
     path = attempt_path(cfg.shared_root, candidate["task_id"], candidate["attempt_number"])
     try:
-        attempt = read_json(path)["attempt"]
+        raw_doc = read_json(path)
+        if not isinstance(raw_doc.get("attempt"), dict):
+            raise ValueError("attempt payload must be a JSON object")
+        attempt = AttemptRecord.from_dict(raw_doc)
     except FileNotFoundError as exc:
         raise RuntimeError("matching shared claim is not yet durably materialized") from exc
-    if not isinstance(attempt, dict):
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("matching shared claim has invalid attempt evidence") from exc
+    if (
+        type(attempt.attempt_number) is not int
+        or type(attempt.current_fencing_token) is not int
+        or not isinstance(attempt.lease, dict)
+        or not isinstance(attempt.authorization, dict)
+        or not isinstance(attempt.process, dict)
+        or not isinstance(attempt.termination, dict)
+        or not isinstance(attempt.result, dict)
+        or not isinstance(attempt.timestamps, dict)
+        or not isinstance(attempt.assigned_gpus, list)
+        or any(type(g) is not int for g in attempt.assigned_gpus)
+        or not isinstance(attempt.token_history, list)
+        or any(type(v) is not int or v < 1 for v in attempt.token_history)
+        or candidate["fencing_token"] not in attempt.token_history
+        or not has_valid_authority_mode(claim, attempt)
+    ):
         raise RuntimeError("matching shared claim has invalid attempt evidence")
     gpu_ids = list(offer["gpu_ids"])
     exact_attempt = (
-        attempt.get("machine_name") == cfg.machine_name
-        and attempt.get("attempt_id") == candidate["attempt_id"]
-        and attempt.get("task_id") == candidate["task_id"]
-        and attempt.get("attempt_number") == candidate["attempt_number"]
-        and attempt.get("reservation_id") == offer["reservation_id"]
-        and attempt.get("current_fencing_token") == candidate["fencing_token"]
-        and attempt.get("assigned_gpus") == gpu_ids
+        attempt_matches_identity(
+            attempt,
+            task_id=candidate["task_id"],
+            attempt_id=candidate["attempt_id"],
+            attempt_number=candidate["attempt_number"],
+            fencing_token=candidate["fencing_token"],
+            machine_name=cfg.machine_name,
+            reservation_id=offer["reservation_id"],
+            require_reservation_id=True,
+        )
+        and attempt.assigned_gpus == gpu_ids
     )
     if not exact_attempt:
         raise RuntimeError("matching shared claim has inconsistent attempt evidence")
-    if attempt.get("phase") not in {"claimed", "starting", "running"}:
+    if attempt.phase not in {"claimed", "starting", "running"}:
         raise RuntimeError("matching shared claim is awaiting authority reconciliation")
     return {
         "outcome": "claimed",
@@ -353,6 +404,37 @@ def committed_claim_evidence_locked(
     }
 
 
+@runtime_checkable
+class RegistrationCacheCapability(Protocol):
+    """Narrow cache contract allowing claim validation to refresh or invalidate registration cache."""
+
+    def try_cache_registration(
+        self,
+        cfg: object,
+        registration: dict[str, Any],
+        *,
+        require_eligible: bool = True,
+        policy: Any = None,
+    ) -> None: ...
+
+    def invalidate_registration_cache(self) -> None: ...
+
+
+def inspect_committed_claim(
+    cfg: RootConfig,
+    candidate: Mapping[str, Any],
+    offer: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Read-only lookup of exact committed claim evidence under authority locks."""
+    task_id = candidate.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    initial = load_task(cfg, task_id)
+    with authority_locks(cfg, initial):
+        task = load_task(cfg, task_id)
+        return committed_claim_evidence_locked(cfg, candidate, offer, task)
+
+
 def claim_project_io_candidate(
     cfg: RootConfig,
     candidate: dict[str, Any],
@@ -363,8 +445,8 @@ def claim_project_io_candidate(
     admission_role: str,
     source_revisions: dict[str, int],
     mutation_fence: Callable[[], None],
-    initial_task: TaskRecord | None = None,
-    checked_under_lock: bool = False,
+    binding_is_current: Callable[[], bool] | None = None,
+    registration_cache: RegistrationCacheCapability | None = None,
     machine_view: MachineView | None = None,
 ) -> dict[str, Any]:
     """Commit one observed candidate using its already-owned local resource offer.
@@ -374,27 +456,36 @@ def claim_project_io_candidate(
     """
     no_claim = lambda reason: {"outcome": "no_claim", "reason": reason}
     task_id = candidate.get("task_id")
-
-    def pre_lock_no_claim(reason: str) -> dict[str, Any]:
-        if not checked_under_lock and isinstance(task_id, str) and task_id:
-            try:
-                probe_task = initial_task if initial_task is not None else load_task(cfg, task_id)
-            except (FileNotFoundError, KeyError, ValueError):
-                probe_task = None
-            if probe_task is not None and probe_task.task_id == task_id:
-                with authority_locks(cfg, probe_task):
-                    try:
-                        locked_task = load_task(cfg, task_id)
-                    except (FileNotFoundError, KeyError, ValueError):
-                        locked_task = None
-                    if locked_task is not None:
-                        committed = committed_claim_evidence_locked(cfg, candidate, offer, locked_task)
-                        if committed is not None:
-                            return committed
-        return no_claim(reason)
-
     if not isinstance(task_id, str) or not task_id:
         return no_claim("offer_mismatch")
+
+    checked_under_lock = False
+    initial = load_task(cfg, task_id)
+
+    if initial.task_id == task_id:
+        initial_claim = initial.claim_control.get("active_claim") or {}
+        if (
+            initial_claim.get("attempt_id") == candidate.get("attempt_id")
+            and initial_claim.get("attempt_number") == candidate.get("attempt_number")
+            and initial_claim.get("reservation_id") == offer.get("reservation_id")
+            and initial_claim.get("fencing_token") == candidate.get("fencing_token")
+        ):
+            checked_under_lock = True
+            committed = inspect_committed_claim(cfg, candidate, offer)
+            if committed is not None:
+                return committed
+
+    def pre_lock_no_claim(reason: str) -> dict[str, Any]:
+        if not checked_under_lock:
+            committed = inspect_committed_claim(cfg, candidate, offer)
+            if committed is not None:
+                return committed
+        return no_claim(reason)
+
+    if log_admission_status(cfg.shared_root)["state"] != "ready":
+        return pre_lock_no_claim("attempt_logs_unverified")
+    if binding_is_current is not None and not binding_is_current():
+        return pre_lock_no_claim("candidate_stale")
     if admission_role not in {"primary", "borrow"}:
         return pre_lock_no_claim("admission_role_changed")
     if candidate.get("admission_role") != admission_role or (
@@ -420,8 +511,6 @@ def claim_project_io_candidate(
     ):
         return pre_lock_no_claim("offer_mismatch")
 
-    if log_admission_status(cfg.shared_root)["state"] != "ready":
-        return pre_lock_no_claim("attempt_logs_unverified")
     policy = load_lease_policy(cfg)
     capability = clock_capability(cfg, policy)
     authority_mode = "bounded_lease" if capability.is_healthy else "holder_bound"
@@ -431,7 +520,6 @@ def claim_project_io_candidate(
         persist_clock_observation(cfg, capability.observation)
         clock_evidence = _clock_evidence(capability.observation)
 
-    initial = initial_task if initial_task is not None else load_task(cfg, task_id)
     if initial.group_name != candidate.get("group_name"):
         return pre_lock_no_claim("group_changed")
     is_gpu_claim = candidate.get("lane") == "gpu" or not initial.spec.is_cpu_only
@@ -477,14 +565,13 @@ def claim_project_io_candidate(
                     or not _registration_is_current(registration, project_id, cfg)
                 ):
                     return no_claim("candidate_stale")
-                fence_owner = getattr(mutation_fence, "__self__", None)
-                if hasattr(fence_owner, "try_cache_registration") and hasattr(
-                    fence_owner, "invalidate_registration_cache"
-                ):
+                if registration_cache is not None:
                     if authority_mode == "bounded_lease":
-                        fence_owner.try_cache_registration(cfg, registration, require_eligible=True, policy=policy)
+                        registration_cache.try_cache_registration(
+                            cfg, registration, require_eligible=True, policy=policy
+                        )
                     else:
-                        fence_owner.invalidate_registration_cache()
+                        registration_cache.invalidate_registration_cache()
                 if task.group_name != initial.group_name:
                     return no_claim("group_changed")
                 if task.meta.get("revision") != candidate.get("task_revision"):
@@ -1216,9 +1303,11 @@ def commit_project_io_shared_termination(
 
 
 __all__ = [
+    "RegistrationCacheCapability",
     "authorize_project_io_launch",
     "claim_project_io_candidate",
     "commit_project_io_shared_termination",
+    "inspect_committed_claim",
     "is_task_claim_eligible",
     "renew_project_io_attempt_lease",
 ]

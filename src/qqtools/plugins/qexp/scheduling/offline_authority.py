@@ -163,9 +163,12 @@ def cancel_task(
             return task
         claim = task.claim_control.get("active_claim") or {}
         from ..runtime.admission_contexts import LockedMutationContext, WriteHandle
-        from ..runtime.mutation_cleanup import clear_after_attempt
+        from ..runtime.execution_transitions import (
+            commit_prepared_cancellation_locked,
+            retire_gather_sidecar_if_cleared,
+        )
         from ..runtime.mutation_contracts import TaskTransitionKind
-        from ..runtime.mutation_coordinator import MutationCoordinator, TruthWriteStep
+        from ..runtime.mutation_coordinator import MutationCoordinator
         from ..runtime.ready_v3 import task_is_ready_v3_indexable
         from ..runtime.scheduling_mutations import retire_task_scheduling
 
@@ -215,50 +218,10 @@ def cancel_task(
                         before_tasks=[pre_cancel],
                         planned_after_tasks=[task],
                     )
-                    truth_result = None
-                    publication_result = None
-                    clear_error = None
-                    try:
-                        truth_result = coordinator.commit_truth(
-                            locked_ctx,
-                            prepared,
-                            write_steps=[TruthWriteStep("save_task", lambda: save_task(cfg, task))],
-                        )
-                        publication_result = coordinator.publish_locked(locked_ctx, prepared, truth_result)
-                    finally:
-                        clear_error = clear_after_attempt(
-                            coordinator, locked_ctx, prepared, truth_result, publication_result
-                        )
-                    if truth_result.error is not None:
-                        raise truth_result.error
-                    if publication_result is not None and publication_result.error is not None:
-                        raise publication_result.error
-                    if clear_error is not None:
-                        raise clear_error
+                    commit_prepared_cancellation_locked(coordinator, locked_ctx, prepared)
                 else:
                     save_task(cfg, task)
-            pre_gather = pre_cancel.gather_state
-            if isinstance(pre_gather, dict) and task.gather_state is None:
-                from ..runtime.gather import unlink_gather_slot_if_matches
-                from ..runtime.locks import gather_slot_lock
-
-                target_machine = pre_gather.get("target_machine")
-                gather_id = pre_gather.get("gather_id")
-                generation = pre_gather.get("generation")
-                if (
-                    isinstance(target_machine, str)
-                    and isinstance(gather_id, str)
-                    and type(generation) is int
-                    and generation >= 1
-                ):
-                    with gather_slot_lock(cfg.shared_root, target_machine):
-                        unlink_gather_slot_if_matches(
-                            cfg.shared_root,
-                            target_machine,
-                            gather_id=gather_id,
-                            generation=generation,
-                            task_id=task.task_id,
-                        )
+            retire_gather_sidecar_if_cleared(cfg, pre_cancel, task)
     if cancel_result is not None:
         if cancel_result.reservation_id and cancel_result.reservation_machine_name == cfg.machine_name:
             _release_task_reservation(

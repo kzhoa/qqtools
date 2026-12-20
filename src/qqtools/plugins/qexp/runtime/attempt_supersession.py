@@ -9,12 +9,10 @@ from ..config_types import RootConfig
 from .admission_contexts import LockedMutationContext, WriteHandle
 from .authority_lock import authority_locks
 from .claims import archive_claim
-from .gather import unlink_gather_slot_if_matches
+from .execution_transitions import commit_prepared_cancellation_locked, retire_gather_sidecar_if_cleared
 from .group_discovery.changes import record_task_change
-from .locks import gather_slot_lock
-from .mutation_cleanup import clear_after_attempt
 from .mutation_contracts import PublicationOutcome, TaskTransitionKind, TruthOutcome
-from .mutation_coordinator import MutationCoordinator, TruthCommitSession, TruthWriteStep
+from .mutation_coordinator import MutationCoordinator, TruthCommitSession
 from .operation_store import has_cleanup_operation, is_cleanup_blocked
 from .paths import attempt_path
 from .rank_authority import allocate_back
@@ -377,45 +375,10 @@ def _cancel_superseded_locked(
                 before_tasks=[before],
                 planned_after_tasks=[task],
             )
-            truth_result = None
-            publication_result = None
-            clear_error = None
-            try:
-                truth_result = coordinator.commit_truth(
-                    locked_ctx,
-                    prepared,
-                    write_steps=[TruthWriteStep("save_task", lambda: save_task(cfg, task))],
-                )
-                publication_result = coordinator.publish_locked(locked_ctx, prepared, truth_result)
-            finally:
-                clear_error = clear_after_attempt(coordinator, locked_ctx, prepared, truth_result, publication_result)
-            if truth_result.error is not None:
-                raise truth_result.error
-            if publication_result is not None and publication_result.error is not None:
-                raise publication_result.error
-            if clear_error is not None:
-                raise clear_error
+            commit_prepared_cancellation_locked(coordinator, locked_ctx, prepared)
         else:
             save_task(cfg, task)
-    pre_gather = before.gather_state
-    if isinstance(pre_gather, dict) and task.gather_state is None:
-        target_machine = pre_gather.get("target_machine")
-        gather_id = pre_gather.get("gather_id")
-        generation = pre_gather.get("generation")
-        if (
-            isinstance(target_machine, str)
-            and isinstance(gather_id, str)
-            and type(generation) is int
-            and generation >= 1
-        ):
-            with gather_slot_lock(cfg.shared_root, target_machine):
-                unlink_gather_slot_if_matches(
-                    cfg.shared_root,
-                    target_machine,
-                    gather_id=gather_id,
-                    generation=generation,
-                    task_id=task.task_id,
-                )
+    retire_gather_sidecar_if_cleared(cfg, before, task)
 
     execution_started_at = attempt.timestamps.get("process_created_at") or attempt.timestamps.get("running_at")
     project_id = None

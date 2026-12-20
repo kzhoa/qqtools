@@ -8,11 +8,13 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from ..config_types import RootConfig
+from .admission_contexts import LockedMutationContext
 from .admission_factories import open_locked_mutation_context, open_write_handle
 from .claims import archive_claim
 from .gather import unlink_gather_slot_if_matches
 from .group_discovery.task_change_journal import record_task_change
 from .locks import gather_slot_lock
+from .mutation_cleanup import clear_after_attempt
 from .mutation_contracts import MutationFenceCapability, PublicationOutcome, TaskTransitionKind, TruthOutcome
 from .mutation_coordinator import (
     MutationCoordinator,
@@ -20,6 +22,7 @@ from .mutation_coordinator import (
     PreparedTransition,
     TruthCommitResult,
     TruthCommitSession,
+    TruthWriteStep,
 )
 from .ready_v3.store import read_ready_v3_state
 from .records import AttemptRecord, TaskRecord, utc_now
@@ -28,7 +31,7 @@ from .store import atomic_replace
 from .tasks import save_task
 
 
-def _retire_gather_sidecar_if_cleared(
+def retire_gather_sidecar_if_cleared(
     cfg: RootConfig,
     before_task: TaskRecord,
     after_task: TaskRecord,
@@ -60,6 +63,40 @@ def _retire_gather_sidecar_if_cleared(
                 generation=generation,
                 task_id=after_task.task_id,
             )
+
+
+def commit_prepared_cancellation_locked(
+    coordinator: MutationCoordinator,
+    locked_ctx: LockedMutationContext,
+    prepared: PreparedTransition,
+) -> None:
+    """Commit, publish, and clear a prepared single-task cancellation transition."""
+    if prepared.plan.transition_kind is not TaskTransitionKind.QUEUED_CANCELLATION:
+        raise ValueError(f"Expected QUEUED_CANCELLATION prepared transition, got {prepared.plan.transition_kind!r}.")
+    if len(prepared.before_tasks) != 1 or len(prepared.planned_after_tasks) != 1:
+        raise ValueError("Prepared cancellation transition must target exactly one task.")
+    after_task = prepared.planned_after_tasks[0]
+    if prepared.before_tasks[0].task_id != after_task.task_id:
+        raise ValueError("Prepared cancellation before/after tasks must share task_id.")
+    cfg = locked_ctx.config
+    truth_result: TruthCommitResult | None = None
+    publication_result = None
+    clear_error: BaseException | None = None
+    try:
+        truth_result = coordinator.commit_truth(
+            locked_ctx,
+            prepared,
+            write_steps=[TruthWriteStep("save_task", lambda: save_task(cfg, after_task))],
+        )
+        publication_result = coordinator.publish_locked(locked_ctx, prepared, truth_result)
+    finally:
+        clear_error = clear_after_attempt(coordinator, locked_ctx, prepared, truth_result, publication_result)
+    if truth_result is not None and truth_result.error is not None:
+        raise truth_result.error
+    if publication_result is not None and publication_result.error is not None:
+        raise publication_result.error
+    if clear_error is not None:
+        raise clear_error
 
 
 class CallableMutationFence:
@@ -181,7 +218,7 @@ def execute_claim_transition(
         commit_fn=_commit_claim,
     )
     if tx.truth_outcome is TruthOutcome.COMMITTED:
-        _retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
+        retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
     return _result_from_transaction(tx)
 
 
@@ -251,7 +288,7 @@ def execute_prelaunch_requeue_transition(
             commit_fn=_commit_requeue,
         )
         if tx.truth_outcome is TruthOutcome.COMMITTED:
-            _retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
+            retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
         return _result_from_transaction(tx)
 
     plan = coordinator.plan_transition(
@@ -281,7 +318,7 @@ def execute_prelaunch_requeue_transition(
     )
     if truth_result.outcome is TruthOutcome.COMMITTED:
         pub_outcome = PublicationOutcome.PUBLISHED
-        _retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
+        retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
     return ExecutionTransitionResult(
         transition_kind=TaskTransitionKind.PRELAUNCH_REQUEUE,
         truth_outcome=truth_result.outcome,
@@ -384,7 +421,7 @@ def execute_attempt_terminal_transition(
             commit_fn=_commit_terminal,
         )
         if tx.truth_outcome is TruthOutcome.COMMITTED:
-            _retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
+            retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
         return _result_from_transaction(tx)
 
     plan = coordinator.plan_transition(
@@ -414,7 +451,7 @@ def execute_attempt_terminal_transition(
     )
     if truth_result.outcome is TruthOutcome.COMMITTED:
         pub_outcome = PublicationOutcome.PUBLISHED
-        _retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
+        retire_gather_sidecar_if_cleared(cfg, before_task, after_task, slot_lock_held=slot_lock_held)
     return ExecutionTransitionResult(
         transition_kind=TaskTransitionKind.ATTEMPT_TERMINAL,
         truth_outcome=truth_result.outcome,
@@ -446,8 +483,10 @@ __all__ = [
     "CallableMutationFence",
     "ExecutionTransitionResult",
     "coerce_mutation_fence",
+    "commit_prepared_cancellation_locked",
     "execute_attempt_terminal_transition",
     "execute_claim_transition",
     "execute_prelaunch_requeue_transition",
     "raise_transition_error",
+    "retire_gather_sidecar_if_cleared",
 ]

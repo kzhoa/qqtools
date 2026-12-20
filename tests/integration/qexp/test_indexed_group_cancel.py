@@ -449,19 +449,19 @@ def test_journal_member_identity_conflict_blocks_without_advancing_cursor(tmp_pa
 
 def test_cleanup_between_cancel_effect_and_receipt_transfers_proof(tmp_path, monkeypatch):
     from qqtools.plugins.qexp.commands.cleanup import clean
-    from qqtools.plugins.qexp.runtime import group_cancellation as group_commands
+    from qqtools.plugins.qexp.runtime import execution_transitions
 
     cfg = isolated_group(tmp_path, tail=0)
     task = submit(cfg, ["true"], group="experiment")
     discover(cfg)
-    original = group_commands.save_task
+    original = execution_transitions.save_task
 
     def interrupt(*args, **kwargs):
         original(*args, **kwargs)
         raise OSError("cancel Task persisted without receipt")
 
     with monkeypatch.context() as patch:
-        patch.setattr(group_commands, "save_task", interrupt)
+        patch.setattr(execution_transitions, "save_task", interrupt)
         with pytest.raises(OSError, match="without receipt"):
             group_control(cfg, "experiment", "cancel")
     operation_id = read_json(group_path(cfg.shared_root, "experiment"))["cancellation_operation"]["operation_id"]

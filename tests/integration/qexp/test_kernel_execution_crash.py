@@ -390,7 +390,6 @@ def test_lost_result_claim_restart_replays_without_duplicate_attempt(tmp_path: P
         admission_role="primary",
         source_revisions={},
         mutation_fence=lambda: None,
-        checked_under_lock=False,
     )
     assert replayed["outcome"] == "claimed"
     assert replayed["attempt_id"] == cand["attempt_id"]

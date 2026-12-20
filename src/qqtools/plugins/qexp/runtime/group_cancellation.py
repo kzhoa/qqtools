@@ -1438,11 +1438,11 @@ def _apply_group_cancel_locked(
     claim = task.claim_control.get("active_claim") or {}
     if task.state["projection"] == "queued" and not claim:
         from .admission_contexts import LockedMutationContext, WriteHandle
+        from .execution_transitions import commit_prepared_cancellation_locked
         from .gather import unlink_gather_slot_if_matches
         from .locks import gather_slot_lock
-        from .mutation_cleanup import clear_after_attempt
         from .mutation_contracts import TaskTransitionKind
-        from .mutation_coordinator import MutationCoordinator, TruthWriteStep
+        from .mutation_coordinator import MutationCoordinator
         from .scheduling_mutations import GatherOverlay, retire_task_scheduling
 
         pre_cancel = TaskRecord.from_dict(task.to_dict())
@@ -1477,31 +1477,12 @@ def _apply_group_cancel_locked(
                 before_tasks=[pre_cancel],
                 planned_after_tasks=[task],
             )
-            truth_result = None
-            publication_result = None
-            clear_error = None
             with (
                 gather_slot_lock(cfg.shared_root, released_overlay.target_machine)
                 if released_overlay is not None
                 else nullcontext()
             ):
-                try:
-                    truth_result = coordinator.commit_truth(
-                        locked_ctx,
-                        prepared,
-                        write_steps=[TruthWriteStep("save_task", lambda: save_task(cfg, task))],
-                    )
-                    publication_result = coordinator.publish_locked(locked_ctx, prepared, truth_result)
-                finally:
-                    clear_error = clear_after_attempt(
-                        coordinator, locked_ctx, prepared, truth_result, publication_result
-                    )
-                if truth_result.error is not None:
-                    raise truth_result.error
-                if publication_result is not None and publication_result.error is not None:
-                    raise publication_result.error
-                if clear_error is not None:
-                    raise clear_error
+                commit_prepared_cancellation_locked(coordinator, locked_ctx, prepared)
                 if released_overlay is not None:
                     unlink_gather_slot_if_matches(
                         cfg.shared_root,
