@@ -26,7 +26,13 @@ from ..domain.attempt_invariants import (
     valid_utc_timestamp,
     validate_launch_claim_identity,
 )
-from ..domain.policies import group_allows, task_machine_matches
+from ..domain.policies import (
+    group_allows,
+    group_worker_admits,
+    task_local_scheduling_block,
+    task_machine_matches,
+    validate_candidate_group_worker,
+)
 from ..infrastructure.clock import clock_evidence as _clock_evidence
 from ..infrastructure.clock import parse_utc
 from ..launch_policy import validate_launch_handoff_timeout_seconds
@@ -54,7 +60,6 @@ from ..runtime.scheduling_mutations import clear_gather_overlay
 from ..runtime.store import atomic_replace, read_json
 from ..runtime.submission_control import SubmissionControlUnavailable, read_submission_state
 from ..runtime.tasks import load_task, save_task
-from ..runtime.worker_eligibility import fits_worker_gpu_limit
 
 _GATHER_SNAPSHOT_MAX_AGE_SECONDS = 300.0
 _GATHER_SNAPSHOT_FUTURE_SKEW_SECONDS = 5.0
@@ -165,16 +170,12 @@ def _evaluate_active_gather_competitor_barrier(
         else:
             t_group = t_group_doc["group"]
             t_worker = t_group["worker_set"].get(cfg.machine_name)
-            if (
-                has_active_cancellation(cfg, gather_target, t_group_doc)
-                or t_group.get("dispatch_state") != "active"
-                or t_worker is None
-                or t_worker.get("state") != "active"
-                or t_worker.get("scheduling_role") == "borrow"
+            if has_active_cancellation(cfg, gather_target, t_group_doc) or not group_worker_admits(
+                t_group, machine_name=cfg.machine_name, admission_role="primary"
             ):
                 target_structurally_infeasible = True
             else:
-                group_gpu_limit = t_worker.get("gpu_limit_gpus")
+                group_gpu_limit = t_worker.get("gpu_limit_gpus") if t_worker is not None else None
 
     if provided_machine_view is not None:
         machine_view = provided_machine_view
@@ -218,13 +219,7 @@ def _evaluate_active_gather_competitor_barrier(
 
 def is_task_claim_eligible(cfg: RootConfig, task: TaskRecord) -> bool:
     """Return whether *task* is currently eligible to be claimed on *cfg.machine_name*."""
-    if task.state["projection"] != "queued" or task.claim_control.get("active_claim"):
-        return False
-    if is_cleanup_pending_on_task(task):
-        return False
-    if operation_exists(cfg, "cleanup", task.task_id):
-        return False
-    if task.control.get("cancellation_requested_at"):
+    if task_local_scheduling_block(task) is not None or operation_exists(cfg, "cleanup", task.task_id):
         return False
     operation_id = task.submission_operation_id
     if not operation_id:
@@ -239,9 +234,7 @@ def is_task_claim_eligible(cfg: RootConfig, task: TaskRecord) -> bool:
         return task_machine_matches(task, cfg.machine_name)
     try:
         group = read_group(cfg.shared_root, task.group_name)
-        if has_active_cancellation(cfg, task, group):
-            return False
-        return group_allows(group, task, cfg.machine_name)
+        return not has_active_cancellation(cfg, task, group) and group_allows(group, task, cfg.machine_name)
     except FileNotFoundError:
         return False
 
@@ -586,32 +579,18 @@ def claim_project_io_candidate(
                         group_value = normalize_group_record(read_group(cfg.shared_root, task.group_name))
                     except FileNotFoundError:
                         return no_claim("group_changed")
+                    group_reason = validate_candidate_group_worker(
+                        group_value,
+                        candidate,
+                        machine_name=cfg.machine_name,
+                        admission_role=admission_role,
+                        requested_gpus=task.spec.requested_gpus,
+                        check_gpu_limit=not task.spec.is_cpu_only,
+                    )
+                    if group_reason is not None:
+                        return no_claim("group_changed" if group_reason == "group_gpu_limit_reached" else group_reason)
                     group = group_value["group"]
-                    group_meta = group_value.get("meta")
                     worker = group["worker_set"].get(cfg.machine_name)
-                    if (
-                        not isinstance(group_meta, dict)
-                        or group_meta.get("revision") != candidate.get("group_revision")
-                        or group.get("dispatch_epoch") != candidate.get("group_dispatch_epoch")
-                        or group.get("worker_set_epoch") != candidate.get("group_worker_set_epoch")
-                    ):
-                        return no_claim("group_changed")
-                    if (
-                        worker is None
-                        or worker.get("state") != "active"
-                        or worker.get("scheduling_role") != admission_role
-                    ):
-                        return no_claim("admission_role_changed")
-                    if (
-                        worker.get("state_epoch", 0) != candidate.get("worker_state_epoch")
-                        or worker.get("scheduling_role") != candidate.get("worker_scheduling_role")
-                        or worker.get("gpu_limit_gpus") != candidate.get("gpu_limit_gpus")
-                    ):
-                        return no_claim("group_changed")
-                    if not task.spec.is_cpu_only and not fits_worker_gpu_limit(
-                        task.spec.requested_gpus, worker.get("gpu_limit_gpus")
-                    ):
-                        return no_claim("group_changed")
                 elif admission_role != "primary" or candidate.get("admission_role") != "primary":
                     return no_claim("admission_role_changed")
                 if not task_machine_matches(task, cfg.machine_name):
@@ -671,26 +650,16 @@ def claim_project_io_candidate(
                     "group_worker_set_epoch": None,
                 }
                 if task.group_name and group is not None and worker is not None:
-                    claim.update(
-                        {
-                            "group_dispatch_epoch": group["dispatch_epoch"],
-                            "group_worker_set_epoch": group["worker_set_epoch"],
-                            "worker_state_epoch": worker["state_epoch"],
-                            "worker_scheduling_role": worker["scheduling_role"],
-                            "gpu_limit_gpus": worker["gpu_limit_gpus"],
-                            "admitted_as_borrow": admission_role == "borrow",
-                        }
-                    )
-                    attempt.authorization.update(
-                        {
-                            "group_dispatch_epoch": group["dispatch_epoch"],
-                            "group_worker_set_epoch": group["worker_set_epoch"],
-                            "worker_state_epoch": worker["state_epoch"],
-                            "worker_scheduling_role": worker["scheduling_role"],
-                            "gpu_limit_gpus": worker["gpu_limit_gpus"],
-                            "admitted_as_borrow": admission_role == "borrow",
-                        }
-                    )
+                    group_fields = {
+                        "group_dispatch_epoch": group["dispatch_epoch"],
+                        "group_worker_set_epoch": group["worker_set_epoch"],
+                        "worker_state_epoch": worker["state_epoch"],
+                        "worker_scheduling_role": worker["scheduling_role"],
+                        "gpu_limit_gpus": worker["gpu_limit_gpus"],
+                        "admitted_as_borrow": admission_role == "borrow",
+                    }
+                    claim.update(group_fields)
+                    attempt.authorization.update(group_fields)
                 pre_claim_snapshot = TaskRecord.from_dict(task.to_dict())
                 mutation_fence()
                 task.claim_control.update({"fencing_epoch": token, "active_claim": claim})

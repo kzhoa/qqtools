@@ -20,6 +20,11 @@ from typing import Any
 
 from qqtools.qexp._progress_protocol import read_advisory_snapshot
 
+from .domain.attempt_invariants import (
+    TERMINAL_PROJECTIONS,
+    is_cleanup_pending_on_task,
+    validate_current_attempt_identity,
+)
 from .progress_pull import (
     DEFAULT_PULL_BATCH_TIMEOUT_SECONDS,
     DEFAULT_PULL_TIMEOUT_SECONDS,
@@ -40,7 +45,6 @@ from .task_scheduling_readiness import TaskSchedulingObserver
 
 MAX_POLICY_BYTES = 8 * 1024 * 1024
 _MAX_SNAPSHOT_BYTES = 16 * 1024
-_TERMINAL_PHASES = frozenset({"succeeded", "failed", "cancelled"})
 _PROGRESS_FIELDS = frozenset({"overall-progress", "activity", "report-age"})
 _SUMMARY_FIELDS = frozenset({"summary"})
 _ENRICHED_FIELDS = _PROGRESS_FIELDS | _SUMMARY_FIELDS | {"location"}
@@ -83,10 +87,6 @@ def _task_signature(task: TaskRecord) -> tuple[Any, ...]:
         control.get("cleanup_operation_id"),
         control.get("cleanup_state"),
     )
-
-
-def _is_cleanup(task: TaskRecord) -> bool:
-    return bool(task.control.get("cleanup_operation_id") or task.control.get("cleanup_state"))
 
 
 def _reject_json_constant(value: str) -> None:
@@ -236,59 +236,24 @@ def _read_attempt(cfg: Any, task: TaskRecord) -> tuple[AttemptRecord | None, str
     projection = task.state.get("projection")
     current_id = task.attempt_control.get("current_attempt_id")
     number = task.attempt_control.get("current_attempt_number")
-    if _is_cleanup(task):
+    if is_cleanup_pending_on_task(task):
         return None, "cleanup"
-    if projection == "queued" and current_id is None:
+    if (projection == "queued" or (number is None and projection in TERMINAL_PROJECTIONS)) and current_id is None:
         return None, None
-    if number is None:
-        if projection in _TERMINAL_PHASES and current_id is None:
-            return None, None
-        return None, "identity_mismatch"
-    if type(number) is not int or number < 1:
-        return None, "identity_mismatch"
-    if current_id is None and projection not in _TERMINAL_PHASES:
+    if (current_id is None and projection not in TERMINAL_PROJECTIONS) or type(number) is not int or number < 1:
         return None, "identity_mismatch"
     try:
         attempt = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task.task_id, number)))
-    except (FileNotFoundError, OSError, ValueError, TypeError, KeyError, AttributeError):
-        return None, "attempt_unreadable"
     except Exception:
         return None, "attempt_unreadable"
-    if (
-        attempt.task_id != task.task_id
-        or type(attempt.attempt_number) is not int
-        or attempt.attempt_number < 1
-        or attempt.attempt_number != number
-    ):
-        return None, "identity_mismatch"
-    if current_id is not None and attempt.attempt_id != current_id:
-        return None, "identity_mismatch"
-    if projection == "running":
-        claim = task.claim_control.get("active_claim") or {}
-        if (
-            current_id is None
-            or attempt.phase not in {"claimed", "starting", "running"}
-            or claim.get("attempt_id") != attempt.attempt_id
-            or claim.get("attempt_number") != attempt.attempt_number
-            or claim.get("fencing_token") != attempt.current_fencing_token
-            or claim.get("machine_name") != attempt.machine_name
-            or (attempt.phase == "claimed" and claim.get("reservation_id") != attempt.reservation_id)
-        ):
-            return None, "identity_mismatch"
-    elif projection in _TERMINAL_PHASES:
-        if attempt.phase != projection and not (
-            projection == "cancelled" and has_superseded_ownership(cfg.shared_root, task, attempt)
-        ):
-            return None, "identity_mismatch"
-    elif projection == "blocked":
-        if current_id is None:
-            return None, "identity_mismatch"
-        if attempt.phase not in {"claimed", "starting", "running"}:
-            return None, "identity_mismatch"
-    elif projection == "queued":
-        if attempt.phase not in {"claimed", "starting", "running"}:
-            return None, "identity_mismatch"
-    else:
+    ok, _reason = validate_current_attempt_identity(
+        task,
+        attempt,
+        current_number=number,
+        is_superseded=lambda: has_superseded_ownership(cfg.shared_root, task, attempt),
+        require_claimed_reservation_match=True,
+    )
+    if not ok:
         return None, "identity_mismatch"
     try:
         validate_identifier(attempt.attempt_id, "attempt_id")
@@ -308,7 +273,7 @@ def _location(task: TaskRecord, attempt: AttemptRecord | None, selection_reason:
             return _observation("unavailable", "attempt_unreadable")
         return _observation("unavailable", "identity_mismatch")
     projection = task.state.get("projection")
-    if projection in _TERMINAL_PHASES:
+    if projection in TERMINAL_PROJECTIONS:
         return _observation("absent", None)
     if attempt.phase not in {"claimed", "starting", "running"}:
         return _observation("unavailable", "identity_mismatch")
@@ -444,7 +409,7 @@ def _progress_observations(
     registrations: _ProgressRegistrations,
     row: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], int | None]:
-    if _is_cleanup(task):
+    if is_cleanup_pending_on_task(task):
         unavailable = _observation("unavailable", "cleanup")
         return unavailable, dict(unavailable), dict(unavailable), None
     if attempt is None:
@@ -463,7 +428,7 @@ def _progress_observations(
     if projection == "running" and attempt.phase == "claimed":
         pending = _observation("pending", "not_started")
         return pending, dict(pending), dict(pending), None
-    terminal = projection in _TERMINAL_PHASES
+    terminal = projection in TERMINAL_PROJECTIONS
     process = attempt.process if isinstance(attempt.process, Mapping) else {}
     if not terminal and (
         projection != "running"

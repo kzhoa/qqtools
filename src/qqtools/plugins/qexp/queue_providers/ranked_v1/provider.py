@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ...domain.attempt_invariants import is_cleanup_pending_on_task
-from ...domain.policies import group_worker_allows
+from ...domain.policies import (
+    group_worker_admits,
+    group_worker_allows,
+    task_local_scheduling_block,
+    validate_candidate_group_worker,
+)
 from ...runtime.admission_contexts import LockedMutationContext, ProjectReadContext
 from ...runtime.dependencies import DependencyGate, dependency_gate
 from ...runtime.gather import GatherSlotRecord, read_gather_slot
@@ -533,15 +538,12 @@ def _with_gather_dep_progress(
 
 
 def _resolve_active_gather_context(
-    cfg: object,
     *,
     machine_name: str,
     machine_view: MachineView | None,
     free_capacity: int,
     usage: Mapping[str, int],
-    load_task_fn: Callable[[object, str], TaskRecord],
     read_group_fn: Callable[..., dict[str, Any]],
-    operation_exists_fn: Callable[[object, str, str], bool],
     dep_eval: _BoundedDependencyEvaluator,
     submission_cache: dict[str, str],
     group_cache: dict[str, dict[str, Any]],
@@ -549,6 +551,9 @@ def _resolve_active_gather_context(
     gather_cursor: RankedContinuation | None = None,
 ) -> _ActiveGatherContext | None:
     """Resolve and cross-verify the derived Gather slot against Task authority, strictly read-only."""
+    cfg = dep_eval._cfg
+    load_task_fn = dep_eval._load_task_fn
+    operation_exists_fn = dep_eval._operation_exists_fn
     effective_mv = (
         machine_view
         if machine_view is not None
@@ -700,14 +705,13 @@ def _resolve_active_gather_context(
             authority_known = False
         else:
             group = group_doc["group"]
-            if has_active_cancellation(cfg, task, group_doc) or not group_worker_allows(group, task, machine_name):
+            if has_active_cancellation(cfg, task, group_doc) or not group_worker_admits(
+                group, machine_name=machine_name, task=task, admission_role="primary"
+            ):
                 infeasible = True
             else:
                 worker = group["worker_set"].get(machine_name)
-                if worker is None or worker.get("scheduling_role") != "primary":
-                    infeasible = True
-                else:
-                    group_limit = worker.get("gpu_limit_gpus")
+                group_limit = worker.get("gpu_limit_gpus") if worker is not None else None
 
     completed_dependencies = None
     if not infeasible and authority_known:
@@ -776,33 +780,90 @@ def _resolve_active_gather_context(
     )
 
 
-def _build_gather_candidate_payload(
-    task: TaskRecord,
+def _resolve_gather_or_yield(
+    machine_name: str,
+    machine_view: MachineView | None,
+    free_capacity: int,
+    usage: Mapping[str, int],
+    read_group_fn: Callable[..., dict[str, Any]],
+    dep_eval: _BoundedDependencyEvaluator,
+    submission_cache: dict[str, str],
+    group_cache: dict[str, dict[str, Any]],
+    budget: Any | None,
+    gather_cursor: RankedContinuation | None,
+    lane: str,
+    max_continuation_bytes: int | None,
     *,
-    slot: GatherSlotRecord,
+    admission_role: str | None = None,
+    usage_digest: str | None = None,
+    clear_cursor_on_group_yield: bool = False,
+) -> tuple[_ActiveGatherContext | None, bool, RankedContinuation | None]:
+    cfg = dep_eval._cfg
+    cursor = _validated_gather_cursor(cfg, gather_cursor, budget)
+    try:
+        ctx = _resolve_active_gather_context(
+            machine_name=machine_name,
+            machine_view=machine_view,
+            free_capacity=free_capacity,
+            usage=usage,
+            read_group_fn=read_group_fn,
+            dep_eval=dep_eval,
+            submission_cache=submission_cache,
+            group_cache=group_cache,
+            budget=budget,
+            gather_cursor=cursor,
+        )
+        return ctx, False, cursor
+    except _GatherDepBudgetExceeded as exc:
+        _mark_budget_yield(budget, "gather")
+        scoped = getattr(budget, "in_resumable_slice", False)
+        next_cont = _with_gather_dep_progress(
+            cfg,
+            cursor,
+            exc,
+            budget=budget if scoped else None,
+            max_bytes=max_continuation_bytes if scoped else None,
+            lane=lane,
+            free_capacity=free_capacity,
+            admission_role=admission_role,
+            usage_digest=usage_digest,
+        )
+        return None, True, next_cont
+    except _GroupBudgetExceeded:
+        _mark_budget_yield(budget)
+        return None, True, (None if clear_cursor_on_group_yield else cursor)
+
+
+def _build_candidate_payload(
+    task: TaskRecord,
+    kind: str,
+    admission_role: str,
+    lane: str,
+    requested_gpus: int,
+    requested_cpus: int,
     group_doc: dict[str, Any] | None,
     worker: dict[str, Any] | None,
+    extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     next_attempt = int(task.attempt_control["next_attempt_number"])
-    fencing_token = int(task.claim_control["fencing_epoch"]) + 1
     candidate: dict[str, Any] = {
         "scheduling_model": "ranked_queue_v1",
-        "kind": "active_gather_target",
+        "kind": kind,
         "task_id": task.task_id,
         "task_revision": int(task.meta["revision"]),
         "ready_generation": int(task.ready_generation),
         "queue_rank": int(task.queue_rank) if task.queue_rank is not None else 0,
-        "gather_id": slot.gather_id,
-        "gather_generation": int(slot.generation),
         "group_name": task.group_name,
-        "admission_role": "primary",
-        "lane": "gpu",
-        "requested_gpus": int(task.spec.requested_gpus),
-        "requested_cpus": 0,
+        "admission_role": admission_role,
+        "lane": lane,
+        "requested_gpus": requested_gpus,
+        "requested_cpus": requested_cpus,
         "attempt_number": next_attempt,
         "attempt_id": f"{task.task_id}-attempt-{next_attempt}",
-        "fencing_token": fencing_token,
+        "fencing_token": int(task.claim_control["fencing_epoch"]) + 1,
     }
+    if extra:
+        candidate.update(extra)
     if group_doc is not None and worker is not None:
         group = group_doc["group"]
         candidate.update(
@@ -818,6 +879,27 @@ def _build_gather_candidate_payload(
     return candidate
 
 
+def _check_gather_competitor(
+    gather_ctx: _ActiveGatherContext | None,
+    task: TaskRecord,
+    *,
+    requested_gpus: int,
+    machine_view: MachineView,
+) -> str | None:
+    if gather_ctx is None or gather_ctx.decision is None or gather_ctx.task_id == task.task_id:
+        return None
+    comp_decision = evaluate_gather_competitor_admission(
+        gather_ctx.decision,
+        competitor_gpus=requested_gpus,
+        same_group=(task.group_name is not None and task.group_name == gather_ctx.group_name),
+        machine_view=machine_view,
+        competitor_task_id=task.task_id,
+    )
+    if comp_decision.allowed:
+        return None
+    return comp_decision.reason or "held_by_gather"
+
+
 def _group_header_allows_dispatch(
     group_doc: dict[str, Any] | None,
     *,
@@ -830,20 +912,14 @@ def _group_header_allows_dispatch(
     if group_doc is None:
         return False
     group = group_doc["group"]
-    if group.get("dispatch_state") != "active":
-        return False
-    worker = group["worker_set"].get(machine_name)
-    if worker is None or worker.get("state") != "active":
-        return False
-    if worker.get("scheduling_role") != admission_role:
-        return False
-    if lane == "gpu":
-        limit = worker.get("gpu_limit_gpus")
-        if limit is not None:
-            used = group_gpu_usage.get(group["name"], 0)
-            if used >= limit:
-                return False
-    return True
+    return group_worker_admits(
+        group,
+        machine_name=machine_name,
+        admission_role=admission_role,
+        requested_gpus=1 if lane == "gpu" else 0,
+        used_gpus=group_gpu_usage.get(group["name"], 0),
+        check_gpu_limit=(lane == "gpu"),
+    )
 
 
 def _evaluate_primary_candidate_pure(
@@ -873,6 +949,28 @@ def _evaluate_primary_candidate_pure(
     if is_active_gather_target:
         return ("waiting_for_aggregation", "active_gather_target")
     return ("skip", "needs_aggregation")
+
+
+def _observe_result(
+    reason: str,
+    *,
+    outcome: str = "none",
+    candidate: dict[str, Any] | None = None,
+    continuation: RankedContinuation | None = None,
+    witness: dict[str, Any] | None = None,
+    compaction_needed: bool = False,
+    maintenance_hint: Any = None,
+) -> dict[str, Any]:
+    return {
+        "scheduling_model": "ranked_queue_v1",
+        "outcome": outcome,
+        "reason": reason,
+        "candidate": candidate,
+        "continuation": continuation.to_dict() if continuation is not None else None,
+        "witness": witness,
+        "compaction_needed": compaction_needed,
+        "maintenance_hint": maintenance_hint,
+    }
 
 
 def observe_ranked_candidate_raw(
@@ -905,122 +1003,57 @@ def observe_ranked_candidate_raw(
         if recover_dirty:
             recover_dirty_markers(cfg, max_markers=16, mutation_fence=mutation_fence)
         if has_dirty_markers(cfg):
-            return {
-                "scheduling_model": "ranked_queue_v1",
-                "outcome": "none",
-                "reason": "ready_v3_dirty",
-                "candidate": None,
-                "continuation": None,
-                "witness": None,
-                "compaction_needed": False,
-            }
+            return _observe_result("ready_v3_dirty")
 
     rv3_state = read_ready_v3_state(cfg)
     if rv3_state is None or rv3_state.get("state") != "active":
-        return {
-            "scheduling_model": "ranked_queue_v1",
-            "outcome": "none",
-            "reason": (
-                "ready_v3_dirty"
-                if isinstance(rv3_state, dict) and rv3_state.get("state") == "degraded"
-                else "ready_index_inactive"
-            ),
-            "candidate": None,
-            "continuation": None,
-            "witness": None,
-            "compaction_needed": False,
-        }
+        reason = (
+            "ready_v3_dirty"
+            if isinstance(rv3_state, dict) and rv3_state.get("state") == "degraded"
+            else "ready_index_inactive"
+        )
+        return _observe_result(reason)
 
     if free_capacity <= 0:
-        return {
-            "scheduling_model": "ranked_queue_v1",
-            "outcome": "none",
-            "reason": "no_free_capacity",
-            "candidate": None,
-            "continuation": None,
-            "witness": _capture_witness_bounded(cfg, budget=budget, optional=True),
-            "compaction_needed": False,
-        }
+        return _observe_result("no_free_capacity", witness=_capture_witness_bounded(cfg, budget=budget, optional=True))
 
     usage = group_gpu_usage or {}
     usage_digest = compute_group_usage_digest(usage)
-    if continuation is not None:
-        if (
-            (continuation.binding_generation is not None and binding_generation != continuation.binding_generation)
-            or (continuation.lane is not None and lane != continuation.lane)
-            or (continuation.admission_role is not None and admission_role != continuation.admission_role)
-            or (continuation.free_capacity is not None and free_capacity > continuation.free_capacity)
-            or (continuation.group_usage_digest is not None and usage_digest != continuation.group_usage_digest)
-        ):
-            continuation = None
+    if continuation is not None and (
+        (continuation.binding_generation is not None and binding_generation != continuation.binding_generation)
+        or (continuation.lane is not None and lane != continuation.lane)
+        or (continuation.admission_role is not None and admission_role != continuation.admission_role)
+        or (continuation.free_capacity is not None and free_capacity > continuation.free_capacity)
+        or (continuation.group_usage_digest is not None and usage_digest != continuation.group_usage_digest)
+    ):
+        continuation = None
 
     group_cache: dict[str, dict[str, Any]] = {}
     submission_cache: dict[str, str] = {}
     dep_eval = _BoundedDependencyEvaluator(cfg, load_task_fn=load_task_fn, operation_exists_fn=operation_exists_fn)
     gather_ctx: _ActiveGatherContext | None = None
     if lane == "gpu":
-        continuation = _validated_gather_cursor(cfg, continuation, budget)
-        try:
-            gather_ctx = _resolve_active_gather_context(
-                cfg,
-                machine_name=machine_name,
-                machine_view=machine_view,
-                free_capacity=free_capacity,
-                usage=usage,
-                load_task_fn=load_task_fn,
-                read_group_fn=read_group_fn,
-                operation_exists_fn=operation_exists_fn,
-                dep_eval=dep_eval,
-                submission_cache=submission_cache,
-                group_cache=group_cache,
-                budget=budget,
-                gather_cursor=continuation,
-            )
-        except _GatherDepBudgetExceeded as exc:
-            _mark_budget_yield(budget, "gather")
-            next_cont = _with_gather_dep_progress(
-                cfg,
-                continuation,
-                exc,
-                budget=budget if getattr(budget, "in_resumable_slice", False) else None,
-                max_bytes=max_continuation_bytes if getattr(budget, "in_resumable_slice", False) else None,
-                lane=lane,
-                free_capacity=free_capacity,
-                admission_role=admission_role,
-                usage_digest=usage_digest,
-            )
-            return {
-                "scheduling_model": "ranked_queue_v1",
-                "outcome": "none",
-                "reason": "slice_exhausted",
-                "candidate": None,
-                "continuation": next_cont.to_dict() if next_cont is not None else None,
-                "witness": None,
-                "compaction_needed": False,
-            }
-        except _GroupBudgetExceeded:
-            _mark_budget_yield(budget)
-            return {
-                "scheduling_model": "ranked_queue_v1",
-                "outcome": "none",
-                "reason": "slice_exhausted",
-                "candidate": None,
-                "continuation": continuation.to_dict() if continuation is not None else None,
-                "witness": None,
-                "compaction_needed": False,
-            }
+        gather_ctx, yielded, continuation = _resolve_gather_or_yield(
+            machine_name,
+            machine_view,
+            free_capacity,
+            usage,
+            read_group_fn,
+            dep_eval,
+            submission_cache,
+            group_cache,
+            budget,
+            continuation,
+            lane,
+            max_continuation_bytes,
+            admission_role=admission_role,
+            usage_digest=usage_digest,
+        )
+        if yielded:
+            return _observe_result("slice_exhausted", continuation=continuation)
         if gather_ctx is not None and gather_ctx.decision is not None:
             if gather_ctx.decision.state == "unresolved":
-                return {
-                    "scheduling_model": "ranked_queue_v1",
-                    "outcome": "none",
-                    "reason": "candidate_unresolved",
-                    "candidate": None,
-                    "continuation": None,
-                    "witness": None,
-                    "compaction_needed": False,
-                    "maintenance_hint": gather_ctx.maintenance_hint,
-                }
+                return _observe_result("candidate_unresolved", maintenance_hint=gather_ctx.maintenance_hint)
             if (
                 gather_ctx.decision.target_runnable
                 and admission_role == "primary"
@@ -1028,21 +1061,23 @@ def observe_ranked_candidate_raw(
                 and gather_ctx.slot is not None
                 and gather_ctx.task.spec.requested_gpus <= free_capacity
             ):
-                return {
-                    "scheduling_model": "ranked_queue_v1",
-                    "outcome": "candidate",
-                    "reason": "candidate_ready",
-                    "candidate": _build_gather_candidate_payload(
+                return _observe_result(
+                    "candidate_ready",
+                    outcome="candidate",
+                    candidate=_build_candidate_payload(
                         gather_ctx.task,
-                        slot=gather_ctx.slot,
-                        group_doc=gather_ctx.group_doc,
-                        worker=gather_ctx.worker,
+                        "active_gather_target",
+                        "primary",
+                        "gpu",
+                        int(gather_ctx.task.spec.requested_gpus),
+                        0,
+                        gather_ctx.group_doc,
+                        gather_ctx.worker,
+                        {"gather_id": gather_ctx.slot.gather_id, "gather_generation": int(gather_ctx.slot.generation)},
                     ),
-                    "continuation": None,
-                    "witness": _capture_witness_bounded(cfg, budget=budget, optional=True),
-                    "compaction_needed": False,
-                    "maintenance_hint": gather_ctx.maintenance_hint,
-                }
+                    witness=_capture_witness_bounded(cfg, budget=budget, optional=True),
+                    maintenance_hint=gather_ctx.maintenance_hint,
+                )
 
     dep_state = _dependency_scan_state(continuation)
     selected_payload: dict[str, Any] | None = None
@@ -1074,36 +1109,36 @@ def observe_ranked_candidate_raw(
             return "skip" if evidence == "uncommitted" else evidence
         task, group_doc = evidence
         worker: dict[str, Any] | None = None
-        if task_gather_blocks_machine(task, machine_name) or _is_active_gather_target(task, machine_name):
-            return "skip"
-        if not task_machine_matches(task, machine_name):
-            return "skip"
-        if working_directory_reason(task.spec) is not None:
+        if (
+            task_gather_blocks_machine(task, machine_name)
+            or _is_active_gather_target(task, machine_name)
+            or not task_machine_matches(task, machine_name)
+            or working_directory_reason(task.spec) is not None
+        ):
             return "skip"
 
         req_units = (task.spec.requested_cpus or 0) if lane == "cpu" else task.spec.requested_gpus
         if req_units > free_capacity:
             return "skip"
-        if lane == "gpu" and gather_ctx is not None and gather_ctx.decision is not None and req_units > 0:
-            comp_decision = evaluate_gather_competitor_admission(
-                gather_ctx.decision,
-                competitor_gpus=req_units,
-                same_group=(task.group_name is not None and task.group_name == gather_ctx.group_name),
-                machine_view=machine_view,
-                competitor_task_id=task.task_id,
+        if lane == "gpu" and req_units > 0:
+            comp_reason = _check_gather_competitor(
+                gather_ctx, task, requested_gpus=req_units, machine_view=machine_view
             )
-            if not comp_decision.allowed:
-                return "stop_unresolved" if gather_ctx.decision.state == "unresolved" else "skip"
+            if comp_reason is not None:
+                return "stop_unresolved" if comp_reason == "gather_unresolved" else "skip"
 
         if task.group_name is not None:
-            if group_doc is None or not group_worker_allows(group_doc["group"], task, machine_name):
+            if group_doc is None or not group_worker_admits(
+                group_doc["group"],
+                machine_name=machine_name,
+                task=task,
+                admission_role=admission_role,
+                requested_gpus=req_units,
+                used_gpus=usage.get(task.group_name, 0),
+                check_gpu_limit=(lane == "gpu"),
+            ):
                 return "skip"
             worker = group_doc["group"]["worker_set"].get(machine_name)
-            if worker is None or worker.get("scheduling_role") != admission_role:
-                return "skip"
-            if lane == "gpu" and worker.get("gpu_limit_gpus") is not None:
-                if not fits_worker_gpu_limit(req_units, worker["gpu_limit_gpus"], used=usage.get(task.group_name, 0)):
-                    return "skip"
 
         verdict = _entry_dependency_verdict(dep_eval, task, budget, dep_state)
         if verdict == "blocked":
@@ -1111,39 +1146,17 @@ def observe_ranked_candidate_raw(
         if verdict != "ready":
             return verdict
 
-        next_attempt = int(task.attempt_control["next_attempt_number"])
-        fencing_token = int(task.claim_control["fencing_epoch"]) + 1
-        candidate: dict[str, Any] = {
-            "scheduling_model": "ranked_queue_v1",
-            "kind": "ready_v3_bucket_entry",
-            "task_id": task.task_id,
-            "task_revision": int(task.meta["revision"]),
-            "ready_generation": int(task.ready_generation),
-            "queue_rank": int(task.queue_rank) if task.queue_rank is not None else 0,
-            "bucket_key": bucket.bucket_key,
-            "bucket_revision": int(bucket.revision),
-            "group_name": task.group_name,
-            "admission_role": admission_role,
-            "lane": lane,
-            "requested_gpus": task.spec.requested_gpus if lane == "gpu" else 0,
-            "requested_cpus": (task.spec.requested_cpus or 0) if lane == "cpu" else 0,
-            "attempt_number": next_attempt,
-            "attempt_id": f"{task.task_id}-attempt-{next_attempt}",
-            "fencing_token": fencing_token,
-        }
-        if group_doc is not None and worker is not None:
-            group = group_doc["group"]
-            candidate.update(
-                {
-                    "group_revision": int(group_doc["meta"]["revision"]),
-                    "group_dispatch_epoch": group["dispatch_epoch"],
-                    "group_worker_set_epoch": group["worker_set_epoch"],
-                    "worker_state_epoch": worker.get("state_epoch", 0),
-                    "worker_scheduling_role": worker["scheduling_role"],
-                    "gpu_limit_gpus": worker.get("gpu_limit_gpus"),
-                }
-            )
-        selected_payload = candidate
+        selected_payload = _build_candidate_payload(
+            task,
+            "ready_v3_bucket_entry",
+            admission_role,
+            lane,
+            task.spec.requested_gpus if lane == "gpu" else 0,
+            (task.spec.requested_cpus or 0) if lane == "cpu" else 0,
+            group_doc,
+            worker,
+            {"bucket_key": bucket.bucket_key, "bucket_revision": int(bucket.revision)},
+        )
         return "select"
 
     scan = scan_fn(
@@ -1169,21 +1182,18 @@ def observe_ranked_candidate_raw(
         witness["compaction_needed"] = True
     gather_hint = gather_ctx.maintenance_hint if gather_ctx is not None else None
     if scan["status"] == "selected" and selected_payload is not None:
-        return {
-            "scheduling_model": "ranked_queue_v1",
-            "outcome": "candidate",
-            "reason": "candidate_ready",
-            "candidate": selected_payload,
-            "continuation": None,
-            "witness": witness,
-            "compaction_needed": compaction_needed,
-            "maintenance_hint": gather_hint,
-        }
+        return _observe_result(
+            "candidate_ready",
+            outcome="candidate",
+            candidate=selected_payload,
+            witness=witness,
+            compaction_needed=compaction_needed,
+            maintenance_hint=gather_hint,
+        )
     if scan["status"] == "budget_reached":
         cont = scan["continuation"]
-        enriched_cont: RankedContinuation | None = None
-        if cont is not None:
-            enriched_cont = replace(
+        enriched_cont = (
+            replace(
                 cont,
                 binding_generation=binding_generation,
                 lane=lane,
@@ -1191,38 +1201,29 @@ def observe_ranked_candidate_raw(
                 free_capacity=free_capacity,
                 group_usage_digest=usage_digest,
             )
+            if cont is not None
+            else None
+        )
         enriched_cont = _scan_budget_cursor(enriched_cont, gather_ctx, budget, max_continuation_bytes)
-        return {
-            "scheduling_model": "ranked_queue_v1",
-            "outcome": "none",
-            "reason": "slice_exhausted",
-            "candidate": None,
-            "continuation": enriched_cont.to_dict() if enriched_cont is not None else None,
-            "witness": witness,
-            "compaction_needed": compaction_needed,
-            "maintenance_hint": gather_hint,
-        }
+        return _observe_result(
+            "slice_exhausted",
+            continuation=enriched_cont,
+            witness=witness,
+            compaction_needed=compaction_needed,
+            maintenance_hint=gather_hint,
+        )
     if scan["status"] == "exhausted":
-        return {
-            "scheduling_model": "ranked_queue_v1",
-            "outcome": "none",
-            "reason": "no_candidate",
-            "candidate": None,
-            "continuation": None,
-            "witness": witness,
-            "compaction_needed": compaction_needed,
-            "maintenance_hint": gather_hint,
-        }
-    return {
-        "scheduling_model": "ranked_queue_v1",
-        "outcome": "none",
-        "reason": "candidate_unresolved",
-        "candidate": None,
-        "continuation": None,
-        "witness": None,
-        "compaction_needed": compaction_needed,
-        "maintenance_hint": gather_hint,
-    }
+        return _observe_result(
+            "no_candidate",
+            witness=witness,
+            compaction_needed=compaction_needed,
+            maintenance_hint=gather_hint,
+        )
+    return _observe_result(
+        "candidate_unresolved",
+        compaction_needed=compaction_needed,
+        maintenance_hint=gather_hint,
+    )
 
 
 def _continuation_matches_witness(cont: RankedContinuation, witness: Mapping[str, Any] | None) -> bool:
@@ -1236,6 +1237,44 @@ def _continuation_matches_witness(cont: RankedContinuation, witness: Mapping[str
         and cont.activation_epoch == witness.get("activation_epoch")
         and cont.activation_sequence == witness.get("activation_sequence")
         and (not cont.groups_digest or cont.groups_digest == witness.get("groups_digest"))
+    )
+
+
+def _demand_result(
+    demand: str,
+    *,
+    probe_state: dict[str, Any] | None = None,
+    emptiness_witness: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "scheduling_model": "ranked_queue_v1",
+        "demand": demand,
+        "probe_state": probe_state,
+        "emptiness_witness": emptiness_witness,
+    }
+
+
+def _unresolved_demand_result(
+    cont: RankedContinuation | None,
+    min_agg: int | None,
+    min_exceeded: int | None,
+    limit_usage: Mapping[str, int],
+    visible_capacity: int,
+    free_capacity: int,
+    usage_digest: str,
+) -> dict[str, Any]:
+    return _demand_result(
+        "unresolved",
+        probe_state={
+            "scheduling_model": "ranked_queue_v1",
+            "continuation": cont.to_dict() if cont is not None else None,
+            "min_aggregation_needed": min_agg,
+            "min_exceeded_visible_needed": min_exceeded,
+            "limit_blocked_group_usage": dict(limit_usage),
+            "visible_capacity": visible_capacity,
+            "free_capacity": free_capacity,
+            "group_usage_digest": usage_digest,
+        },
     )
 
 
@@ -1300,82 +1339,36 @@ def probe_ranked_primary_demand_raw(
     dep_eval = _BoundedDependencyEvaluator(cfg, load_task_fn=load_task_fn, operation_exists_fn=operation_exists_fn)
     gather_ctx: _ActiveGatherContext | None = None
     if lane == "gpu":
-        continuation = _validated_gather_cursor(cfg, continuation, budget)
-        try:
-            gather_ctx = _resolve_active_gather_context(
-                cfg,
-                machine_name=machine_name,
-                machine_view=machine_view,
-                free_capacity=free_capacity,
-                usage=usage,
-                load_task_fn=load_task_fn,
-                read_group_fn=read_group_fn,
-                operation_exists_fn=operation_exists_fn,
-                dep_eval=dep_eval,
-                submission_cache=submission_cache,
-                group_cache=group_cache,
-                budget=budget,
-                gather_cursor=continuation,
-            )
-        except _GatherDepBudgetExceeded as exc:
-            _mark_budget_yield(budget, "gather")
-            next_cont = _with_gather_dep_progress(
-                cfg,
+        gather_ctx, yielded, continuation = _resolve_gather_or_yield(
+            machine_name,
+            machine_view,
+            free_capacity,
+            usage,
+            read_group_fn,
+            dep_eval,
+            submission_cache,
+            group_cache,
+            budget,
+            continuation,
+            lane,
+            max_continuation_bytes,
+            usage_digest=usage_digest,
+        )
+        if yielded:
+            return _unresolved_demand_result(
                 continuation,
-                exc,
-                budget=budget if getattr(budget, "in_resumable_slice", False) else None,
-                max_bytes=max_continuation_bytes if getattr(budget, "in_resumable_slice", False) else None,
-                lane=lane,
-                free_capacity=free_capacity,
-                usage_digest=usage_digest,
+                prior_min_agg,
+                prior_min_exceeded,
+                prior_limit_usage,
+                visible_capacity,
+                free_capacity,
+                usage_digest,
             )
-            return {
-                "scheduling_model": "ranked_queue_v1",
-                "demand": "unresolved",
-                "probe_state": {
-                    "scheduling_model": "ranked_queue_v1",
-                    "continuation": next_cont.to_dict() if next_cont is not None else None,
-                    "min_aggregation_needed": prior_min_agg,
-                    "min_exceeded_visible_needed": prior_min_exceeded,
-                    "limit_blocked_group_usage": dict(prior_limit_usage),
-                    "visible_capacity": visible_capacity,
-                    "free_capacity": free_capacity,
-                    "group_usage_digest": usage_digest,
-                },
-                "emptiness_witness": None,
-            }
-        except _GroupBudgetExceeded:
-            _mark_budget_yield(budget)
-            return {
-                "scheduling_model": "ranked_queue_v1",
-                "demand": "unresolved",
-                "probe_state": {
-                    "scheduling_model": "ranked_queue_v1",
-                    "continuation": continuation.to_dict() if continuation is not None else None,
-                    "min_aggregation_needed": prior_min_agg,
-                    "min_exceeded_visible_needed": prior_min_exceeded,
-                    "limit_blocked_group_usage": dict(prior_limit_usage),
-                    "visible_capacity": visible_capacity,
-                    "free_capacity": free_capacity,
-                    "group_usage_digest": usage_digest,
-                },
-                "emptiness_witness": None,
-            }
         if gather_ctx is not None and gather_ctx.decision is not None:
             if gather_ctx.decision.state == "unresolved":
-                return {
-                    "scheduling_model": "ranked_queue_v1",
-                    "demand": "unresolved",
-                    "probe_state": None,
-                    "emptiness_witness": None,
-                }
+                return _demand_result("unresolved")
             if gather_ctx.decision.primary_demand in {"runnable_now", "waiting_for_aggregation"}:
-                return {
-                    "scheduling_model": "ranked_queue_v1",
-                    "demand": gather_ctx.decision.primary_demand,
-                    "probe_state": None,
-                    "emptiness_witness": None,
-                }
+                return _demand_result(gather_ctx.decision.primary_demand)
 
     dep_state = _dependency_scan_state(continuation)
     slice_min_agg: int | None = None
@@ -1385,11 +1378,7 @@ def probe_ranked_primary_demand_raw(
 
     def group_predicate(group_name: str) -> bool:
         group_doc = _load_group_cached(cfg, group_name, group_cache, budget=budget, read_group_fn=read_group_fn)
-        group = group_doc["group"]
-        if group.get("dispatch_state") != "active":
-            return False
-        worker = group["worker_set"].get(machine_name)
-        return worker is not None and worker.get("state") == "active" and worker.get("scheduling_role") == "primary"
+        return group_worker_admits(group_doc["group"], machine_name=machine_name, admission_role="primary")
 
     def evaluator(_bucket: MatchedBucket, entry: BucketEntry) -> str:
         nonlocal found_demand, slice_min_agg, slice_min_exceeded
@@ -1405,12 +1394,11 @@ def probe_ranked_primary_demand_raw(
         if isinstance(evidence, str):
             return "stop_unresolved" if evidence == "uncommitted" else evidence
         task, group_doc = evidence
-        if task_gather_blocks_machine(task, machine_name) or (
-            gather_ctx is not None and task.task_id == gather_ctx.task_id
+        if (
+            task_gather_blocks_machine(task, machine_name)
+            or (gather_ctx is not None and task.task_id == gather_ctx.task_id)
+            or not task_machine_matches(task, machine_name)
         ):
-            return "skip"
-        is_eligible = task_machine_matches(task, machine_name)
-        if not is_eligible:
             return "skip"
 
         verdict = _entry_dependency_verdict(dep_eval, task, budget, dep_state)
@@ -1425,17 +1413,17 @@ def probe_ranked_primary_demand_raw(
         if task.group_name is not None:
             if group_doc is None:
                 return "stop_unresolved"
-            worker = group_doc["group"]["worker_set"].get(machine_name)
-            if worker is None or worker.get("state") != "active" or worker.get("scheduling_role") != "primary":
+            if not group_worker_admits(group_doc["group"], machine_name=machine_name, admission_role="primary"):
                 has_primary_worker = False
             elif lane == "gpu":
-                group_limit = worker.get("gpu_limit_gpus")
+                worker = group_doc["group"]["worker_set"].get(machine_name)
+                group_limit = worker.get("gpu_limit_gpus") if worker is not None else None
                 if group_limit is not None:
                     used_gpus = usage.get(task.group_name, 0)
 
         requested_units = (task.spec.requested_cpus or 0) if lane == "cpu" else task.spec.requested_gpus
         outcome, reason = _evaluate_primary_candidate_pure(
-            is_eligible=is_eligible,
+            is_eligible=True,
             has_primary_group_worker=has_primary_worker,
             working_directory_reason=working_directory_reason(task.spec),
             requested_gpus=requested_units,
@@ -1477,12 +1465,7 @@ def probe_ranked_primary_demand_raw(
     )
 
     if scan["status"] == "selected" and found_demand is not None:
-        return {
-            "scheduling_model": "ranked_queue_v1",
-            "demand": found_demand,
-            "probe_state": None,
-            "emptiness_witness": None,
-        }
+        return _demand_result(found_demand)
 
     keep_prior = continuation is not None and (
         _continuation_matches_witness(continuation, scan.get("witness"))
@@ -1501,9 +1484,7 @@ def probe_ranked_primary_demand_raw(
         min_exceeded = _merge_optional_min(prior_min_exceeded, slice_min_exceeded)
         limit_usage = dict(prior_limit_usage)
         for gname, val in slice_limit_usage.items():
-            prev_val = limit_usage.get(gname)
-            if prev_val is None or val < prev_val:
-                limit_usage[gname] = val
+            limit_usage[gname] = min(val, limit_usage[gname]) if gname in limit_usage else val
     else:
         min_agg = slice_min_agg
         min_exceeded = slice_min_exceeded
@@ -1511,21 +1492,9 @@ def probe_ranked_primary_demand_raw(
 
     if scan["status"] == "budget_reached":
         cont = _scan_budget_cursor(scan["continuation"], gather_ctx, budget, max_continuation_bytes)
-        return {
-            "scheduling_model": "ranked_queue_v1",
-            "demand": "unresolved",
-            "probe_state": {
-                "scheduling_model": "ranked_queue_v1",
-                "continuation": cont.to_dict() if cont is not None else None,
-                "min_aggregation_needed": min_agg,
-                "min_exceeded_visible_needed": min_exceeded,
-                "limit_blocked_group_usage": dict(limit_usage),
-                "visible_capacity": visible_capacity,
-                "free_capacity": free_capacity,
-                "group_usage_digest": usage_digest,
-            },
-            "emptiness_witness": None,
-        }
+        return _unresolved_demand_result(
+            cont, min_agg, min_exceeded, limit_usage, visible_capacity, free_capacity, usage_digest
+        )
     if scan["status"] == "exhausted" and scan["witness"] is not None:
         if (
             lane == "gpu"
@@ -1542,18 +1511,8 @@ def probe_ranked_primary_demand_raw(
             "min_exceeded_visible_needed": min_exceeded,
             "limit_blocked_group_usage": dict(limit_usage),
         }
-        return {
-            "scheduling_model": "ranked_queue_v1",
-            "demand": "no_primary_demand",
-            "probe_state": None,
-            "emptiness_witness": witness,
-        }
-    return {
-        "scheduling_model": "ranked_queue_v1",
-        "demand": "unresolved",
-        "probe_state": None,
-        "emptiness_witness": None,
-    }
+        return _demand_result("no_primary_demand", emptiness_witness=witness)
+    return _demand_result("unresolved")
 
 
 def verify_ranked_primary_emptiness_raw(
@@ -1590,6 +1549,12 @@ def _pinned_witness_matches_base(pinned: Mapping[str, Any], base: Mapping[str, A
         and pinned.get("activation_sequence") == base.get("activation_sequence")
         and isinstance(pinned.get("groups_digest"), str)
     )
+
+
+def _quiescence_result(
+    state: str, *, continuation: dict[str, Any] | None = None, witness: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    return {"scheduling_model": "ranked_queue_v1", "state": state, "continuation": continuation, "witness": witness}
 
 
 def probe_ranked_quiescence_raw(
@@ -1639,7 +1604,7 @@ def probe_ranked_quiescence_raw(
     if continuation_lane == "cpu" and isinstance(pinned_witness, Mapping):
         base_header = _capture_base_header_bounded(cfg, budget=budget, mark_yield=True)
         if base_header is None:
-            return {"scheduling_model": "ranked_queue_v1", "state": "pending", "continuation": None, "witness": None}
+            return _quiescence_result("pending")
         base_header.pop("_entries", None)
         can_resume_cpu = _pinned_witness_matches_base(pinned_witness, base_header)
 
@@ -1659,67 +1624,33 @@ def probe_ranked_quiescence_raw(
         active_continuation = None
         gather_ctx: _ActiveGatherContext | None = None
         if lane == "gpu":
-            lane_cont = _validated_gather_cursor(cfg, lane_cont, budget)
-            try:
-                gather_ctx = _resolve_active_gather_context(
-                    cfg,
-                    machine_name=machine_name,
-                    machine_view=machine_view,
-                    free_capacity=int(gpu_capacity) if gpu_capacity is not None else 0,
-                    usage=usage,
-                    load_task_fn=load_task_fn,
-                    read_group_fn=read_group_fn,
-                    operation_exists_fn=operation_exists_fn,
-                    dep_eval=dep_eval,
-                    submission_cache=submission_cache,
-                    group_cache=group_cache,
-                    budget=budget,
-                    gather_cursor=lane_cont,
+            gather_ctx, yielded, lane_cont = _resolve_gather_or_yield(
+                machine_name,
+                machine_view,
+                int(gpu_capacity) if gpu_capacity is not None else 0,
+                usage,
+                read_group_fn,
+                dep_eval,
+                submission_cache,
+                group_cache,
+                budget,
+                lane_cont,
+                "gpu",
+                max_continuation_bytes,
+                clear_cursor_on_group_yield=True,
+            )
+            if yielded:
+                return _quiescence_result(
+                    "pending",
+                    continuation={"lane": "gpu", "cursor": lane_cont.to_dict(), "pinned_witness": None}
+                    if lane_cont is not None
+                    else None,
                 )
-            except _GatherDepBudgetExceeded as exc:
-                _mark_budget_yield(budget, "gather")
-                next_cont = _with_gather_dep_progress(
-                    cfg,
-                    lane_cont,
-                    exc,
-                    budget=budget if getattr(budget, "in_resumable_slice", False) else None,
-                    max_bytes=max_continuation_bytes if getattr(budget, "in_resumable_slice", False) else None,
-                    lane="gpu",
-                    free_capacity=int(gpu_capacity) if gpu_capacity is not None else 0,
-                )
-                return {
-                    "scheduling_model": "ranked_queue_v1",
-                    "state": "pending",
-                    "continuation": (
-                        {"lane": "gpu", "cursor": next_cont.to_dict(), "pinned_witness": None}
-                        if next_cont is not None
-                        else None
-                    ),
-                    "witness": None,
-                }
-            except _GroupBudgetExceeded:
-                _mark_budget_yield(budget)
-                return {
-                    "scheduling_model": "ranked_queue_v1",
-                    "state": "pending",
-                    "continuation": None,
-                    "witness": None,
-                }
             if gather_ctx is not None and gather_ctx.decision is not None:
                 if gather_ctx.decision.state == "unresolved":
-                    return {
-                        "scheduling_model": "ranked_queue_v1",
-                        "state": "pending",
-                        "continuation": None,
-                        "witness": None,
-                    }
+                    return _quiescence_result("pending")
                 if gather_ctx.decision.quiescence == "active":
-                    return {
-                        "scheduling_model": "ranked_queue_v1",
-                        "state": "active",
-                        "continuation": None,
-                        "witness": None,
-                    }
+                    return _quiescence_result("active")
         dep_state = _dependency_scan_state(lane_cont)
 
         def evaluator(_bucket: MatchedBucket, entry: BucketEntry) -> str:
@@ -1741,16 +1672,12 @@ def probe_ranked_quiescence_raw(
             ):
                 return "skip"
             if not task_machine_matches(task, machine_name):
-                if is_readiness_publish:
-                    return "select"
-                return "skip"
+                return "select" if is_readiness_publish else "skip"
             if task.group_name is not None:
                 if group_doc is None:
                     return "stop_unresolved"
                 if not group_worker_allows(group_doc["group"], task, machine_name):
-                    if is_readiness_publish:
-                        return "select"
-                    return "skip"
+                    return "select" if is_readiness_publish else "skip"
                 worker = group_doc["group"]["worker_set"].get(machine_name)
             verdict = _entry_dependency_verdict(dep_eval, task, budget, dep_state)
             if verdict == "blocked":
@@ -1762,14 +1689,15 @@ def probe_ranked_quiescence_raw(
                 if working_directory_reason(task.spec) is not None:
                     return "skip"
                 req_units = (task.spec.requested_cpus or 0) if lane == "cpu" else task.spec.requested_gpus
-                if lane == "gpu" and worker is not None and worker.get("gpu_limit_gpus") is not None:
-                    if not fits_worker_gpu_limit(
-                        req_units, worker["gpu_limit_gpus"], used=usage.get(task.group_name or "", 0)
-                    ):
-                        return "skip"
-                if cap is not None and req_units > cap:
-                    if not _is_active_gather_target(task, machine_name):
-                        return "skip"
+                limit = worker.get("gpu_limit_gpus") if worker is not None else None
+                if (
+                    lane == "gpu"
+                    and limit is not None
+                    and not fits_worker_gpu_limit(req_units, limit, used=usage.get(task.group_name or "", 0))
+                ):
+                    return "skip"
+                if cap is not None and req_units > cap and not _is_active_gather_target(task, machine_name):
+                    return "skip"
             return "select"
 
         scan = scan_fn(
@@ -1788,12 +1716,7 @@ def probe_ranked_quiescence_raw(
             max_continuation_bytes=max_continuation_bytes,
         )
         if scan["status"] == "selected":
-            return {
-                "scheduling_model": "ranked_queue_v1",
-                "state": "active",
-                "continuation": None,
-                "witness": scan.get("witness") or effective_pinned,
-            }
+            return _quiescence_result("active", witness=scan.get("witness") or effective_pinned)
         if scan["status"] == "budget_reached":
             next_cont = _scan_budget_cursor(scan["continuation"], gather_ctx, budget, max_continuation_bytes)
             scan_witness = scan.get("witness")
@@ -1803,44 +1726,32 @@ def probe_ranked_quiescence_raw(
                 and isinstance(scan_witness, Mapping)
                 and dict(scan_witness) != dict(effective_pinned)
             ):
-                return {
-                    "scheduling_model": "ranked_queue_v1",
-                    "state": "pending",
-                    "continuation": None,
-                    "witness": None,
-                }
+                return _quiescence_result("pending")
             next_pinned = effective_pinned if effective_pinned is not None else scan_witness
-            return {
-                "scheduling_model": "ranked_queue_v1",
-                "state": "pending",
-                "continuation": (
-                    {"lane": lane, "cursor": next_cont.to_dict(), "pinned_witness": next_pinned}
-                    if next_cont is not None
-                    else (
-                        {"lane": lane, "cursor": None, "pinned_witness": next_pinned}
-                        if next_pinned is not None
-                        else None
-                    )
-                ),
-                "witness": None,
-            }
+            cont_payload = (
+                {
+                    "lane": lane,
+                    "cursor": next_cont.to_dict() if next_cont is not None else None,
+                    "pinned_witness": next_pinned,
+                }
+                if next_cont is not None or next_pinned is not None
+                else None
+            )
+            return _quiescence_result("pending", continuation=cont_payload)
         if scan["status"] != "exhausted" or scan.get("witness") is None:
-            return {"scheduling_model": "ranked_queue_v1", "state": "pending", "continuation": None, "witness": None}
+            return _quiescence_result("pending")
         if lane == "gpu":
             effective_pinned = scan["witness"]
             if getattr(budget, "at_checkpoint_limit", False):
                 _mark_budget_yield(budget)
-                return {
-                    "scheduling_model": "ranked_queue_v1",
-                    "state": "pending",
-                    "continuation": {"lane": "cpu", "cursor": None, "pinned_witness": effective_pinned},
-                    "witness": None,
-                }
+                return _quiescence_result(
+                    "pending", continuation={"lane": "cpu", "cursor": None, "pinned_witness": effective_pinned}
+                )
         last_witness = scan["witness"]
 
     if last_witness is None or effective_pinned is None or dict(last_witness) != dict(effective_pinned):
-        return {"scheduling_model": "ranked_queue_v1", "state": "pending", "continuation": None, "witness": None}
-    return {"scheduling_model": "ranked_queue_v1", "state": "quiescent", "continuation": None, "witness": last_witness}
+        return _quiescence_result("pending")
+    return _quiescence_result("quiescent", witness=last_witness)
 
 
 def _thaw_json_value(value: Any) -> Any:
@@ -1969,10 +1880,9 @@ def validate_ranked_candidate_evidence_locked(
     verify_gather_slot: bool = True,
 ) -> RankedCandidateEvidenceValidation:
     """Authoritative ranked_v1 ready_v3 / Gather evidence validation under authority locks."""
-    if require_scheduling_model:
-        if queue_evidence.get("scheduling_model") != "ranked_queue_v1":
-            return RankedCandidateEvidenceValidation(valid=False, reason="scheduling_model_mismatch")
-    elif "scheduling_model" in queue_evidence and queue_evidence.get("scheduling_model") != "ranked_queue_v1":
+    if (require_scheduling_model or "scheduling_model" in queue_evidence) and queue_evidence.get(
+        "scheduling_model"
+    ) != "ranked_queue_v1":
         return RankedCandidateEvidenceValidation(valid=False, reason="scheduling_model_mismatch")
 
     if not task.is_ranked_queue:
@@ -1998,8 +1908,7 @@ def validate_ranked_candidate_evidence_locked(
             return RankedCandidateEvidenceValidation(valid=False, reason="ready_changed")
         expected_queue_rank = queue_evidence.get("queue_rank")
         if (
-            task.queue_rank is None
-            or expected_queue_rank is None
+            expected_queue_rank is None
             or task.queue_rank != expected_queue_rank
             or task.ready_generation != expected_ready_generation
         ):
@@ -2110,25 +2019,17 @@ class RankedV1QueueProvider:
             return CandidateValidation(valid=False, reason="task_changed")
         if task.ready_generation != candidate.ready_generation:
             return CandidateValidation(valid=False, reason="ready_changed")
-        if task.attempt_control.get("next_attempt_number") != candidate.attempt_number:
-            return CandidateValidation(valid=False, reason="task_changed")
-        if (
+        if task.attempt_control.get("next_attempt_number") != candidate.attempt_number or (
             candidate.fencing_token is not None
             and task.claim_control.get("fencing_epoch", -1) + 1 != candidate.fencing_token
         ):
             return CandidateValidation(valid=False, reason="task_changed")
-        if not task_is_ready_v3_indexable(task):
+        if task_local_scheduling_block(task, check_paused=True) is not None or operation_exists(
+            cfg, "cleanup", task.task_id
+        ):
             return CandidateValidation(valid=False, reason="candidate_stale")
-        if is_cleanup_pending_on_task(task) or operation_exists(cfg, "cleanup", task.task_id):
+        if _submission_committed_bounded(cfg, task, {}) != "committed":
             return CandidateValidation(valid=False, reason="candidate_stale")
-        op_id = task.submission_operation_id
-        if op_id:
-            try:
-                sub_state = read_submission_state(cfg, op_id, should_request_repair=False)
-            except (FileNotFoundError, OSError, ValueError, RuntimeError, KeyError, TypeError):
-                return CandidateValidation(valid=False, reason="candidate_stale")
-            if sub_state != "committed":
-                return CandidateValidation(valid=False, reason="candidate_stale")
 
         if (
             (candidate.lane == "cpu") != task.spec.is_cpu_only
@@ -2154,32 +2055,29 @@ class RankedV1QueueProvider:
                 group_doc = normalize_group_record(read_group(cfg.shared_root, task.group_name))
             except (FileNotFoundError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
                 return CandidateValidation(valid=False, reason="group_changed", detail=str(exc))
-            group = group_doc["group"]
-            group_meta = group_doc.get("meta")
             if has_active_cancellation(cfg, task, group_doc):
                 return CandidateValidation(valid=False, reason="candidate_stale")
-            if not group_worker_allows(group, task, machine_name):
-                return CandidateValidation(valid=False, reason="group_changed")
-            worker = group["worker_set"].get(machine_name)
-            if worker is None or worker.get("scheduling_role") != candidate.admission_role:
-                return CandidateValidation(valid=False, reason="admission_role_changed")
-            if (
-                not isinstance(group_meta, dict)
-                or (
-                    "group_revision" in queue_evidence
-                    and group_meta.get("revision") != queue_evidence.get("group_revision")
-                )
-                or group.get("dispatch_epoch") != candidate.group_dispatch_epoch
-                or group.get("worker_set_epoch") != candidate.group_worker_set_epoch
-                or worker.get("state_epoch", 0) != candidate.worker_state_epoch
-                or worker.get("scheduling_role") != candidate.worker_scheduling_role
-                or worker.get("gpu_limit_gpus") != candidate.gpu_limit_gpus
-            ):
-                return CandidateValidation(valid=False, reason="group_changed")
-            if candidate.lane == "gpu" and worker.get("gpu_limit_gpus") is not None:
-                used = machine_view.group_gpu_usage.get(task.group_name, 0)
-                if not fits_worker_gpu_limit(candidate.requested_gpus, int(worker["gpu_limit_gpus"]), used=used):
-                    return CandidateValidation(valid=False, reason="group_gpu_limit_reached")
+            group_reason = validate_candidate_group_worker(
+                group_doc,
+                {
+                    **queue_evidence,
+                    "group_dispatch_epoch": candidate.group_dispatch_epoch,
+                    "group_worker_set_epoch": candidate.group_worker_set_epoch,
+                    "worker_state_epoch": candidate.worker_state_epoch,
+                    "worker_scheduling_role": candidate.worker_scheduling_role,
+                    "gpu_limit_gpus": candidate.gpu_limit_gpus,
+                },
+                machine_name=machine_name,
+                admission_role=candidate.admission_role,
+                check_group_revision="group_revision" in queue_evidence,
+                requested_gpus=candidate.requested_gpus,
+                used_gpus=machine_view.group_gpu_usage.get(task.group_name, 0),
+                check_gpu_limit=(candidate.lane == "gpu"),
+                task=task,
+                role_precedes_group_epochs=True,
+            )
+            if group_reason is not None:
+                return CandidateValidation(valid=False, reason=group_reason)
 
         evidence_validation = validate_ranked_candidate_evidence_locked(
             cfg,
@@ -2199,31 +2097,23 @@ class RankedV1QueueProvider:
             and candidate.requested_gpus > 0
         ):
             gather_ctx = _resolve_active_gather_context(
-                cfg,
                 machine_name=machine_name,
                 machine_view=machine_view,
                 free_capacity=machine_view.unreserved_gpu_capacity,
                 usage=machine_view.group_gpu_usage,
-                load_task_fn=load_task,
                 read_group_fn=read_group,
-                operation_exists_fn=operation_exists,
                 dep_eval=_BoundedDependencyEvaluator(cfg),
                 submission_cache={},
                 group_cache={},
             )
-            if gather_ctx is not None and gather_ctx.decision is not None and gather_ctx.task_id != task.task_id:
-                comp_decision = evaluate_gather_competitor_admission(
-                    gather_ctx.decision,
-                    competitor_gpus=candidate.requested_gpus,
-                    same_group=(task.group_name is not None and task.group_name == gather_ctx.group_name),
-                    machine_view=machine_view,
-                    competitor_task_id=task.task_id,
-                )
-                if not comp_decision.allowed:
-                    return CandidateValidation(
-                        valid=False,
-                        reason=comp_decision.reason or "held_by_gather",
-                    )
+            comp_reason = _check_gather_competitor(
+                gather_ctx,
+                task,
+                requested_gpus=candidate.requested_gpus,
+                machine_view=machine_view,
+            )
+            if comp_reason is not None:
+                return CandidateValidation(valid=False, reason=comp_reason)
 
         if not dependency_gate(cfg, task).is_ready:
             return CandidateValidation(valid=False, reason="dependency_not_ready")

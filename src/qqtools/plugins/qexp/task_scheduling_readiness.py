@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .config_types import RootConfig
-from .domain.policies import group_worker_allows
+from .domain.attempt_invariants import is_cleanup_pending_on_task
+from .domain.policies import group_worker_allows, task_local_scheduling_block
 from .layout import project_id
 from .runtime.dependencies import DependencyGate, dependency_gate
 from .runtime.gpu_resources import evaluate_heartbeat_certified_gpu_counts
@@ -25,6 +26,11 @@ _MAX_MACHINE_OBSERVATIONS = 32
 _MAX_TASK_OBSERVATIONS = 50
 _MAX_RESOURCE_RECORD_BYTES = 256 * 1024
 _READ_ERRORS = (AttributeError, KeyError, OSError, RecursionError, RuntimeError, TypeError, ValueError)
+_LOCAL_BLOCK_EXPLANATIONS = {
+    "cleanup_in_progress": "Task cleanup prevents scheduling.",
+    "cancellation_pending": "Task cancellation prevents scheduling.",
+    "task_paused": "Task is paused in queue; resume with `qexp task resume`.",
+}
 
 
 def project_recovery_action(project: str, runtime_root: str, machine_name: str, *, is_recovering: bool) -> str:
@@ -109,7 +115,7 @@ class TaskSchedulingObserver:
         self, task: TaskRecord, *, gate: DependencyGate | None = None, is_committed: bool = False
     ) -> dict[str, Any] | None:
         """Explain a queued Task's wait using the same placement and dependency gates as dispatch."""
-        if task.state["projection"] != "queued" or task.claim_control.get("active_claim"):
+        if task_local_scheduling_block(task) in {"not_queued", "active_claim"}:
             return None
         base = {
             "task_id": task.task_id,
@@ -133,21 +139,10 @@ class TaskSchedulingObserver:
     def _inspect_queued(
         self, task: TaskRecord, base: dict[str, Any], *, gate: DependencyGate | None, is_committed: bool
     ) -> dict[str, Any]:
-        if (
-            task.control.get("cleanup_operation_id")
-            or task.control.get("cleanup_state")
-            or operation_exists(self.cfg, "cleanup", task.task_id)
-        ):
-            return _explain(base, "waiting", "cleanup_in_progress", "Task cleanup prevents scheduling.")
-        if task.control.get("cancellation_requested_at"):
-            return _explain(base, "waiting", "cancellation_pending", "Task cancellation prevents scheduling.")
-        if task.is_paused:
-            return _explain(
-                base,
-                "waiting",
-                "task_paused",
-                "Task is paused in queue; resume with `qexp task resume`.",
-            )
+        has_cleanup_op = not is_cleanup_pending_on_task(task) and operation_exists(self.cfg, "cleanup", task.task_id)
+        local_block = task_local_scheduling_block(task, has_cleanup_op=has_cleanup_op, check_paused=True)
+        if local_block in _LOCAL_BLOCK_EXPLANATIONS:
+            return _explain(base, "waiting", local_block, _LOCAL_BLOCK_EXPLANATIONS[local_block])
         if not is_committed and not self._is_submission_committed(task):
             return _explain(base, "unknown", "submission_unconfirmed", "A committed submission could not be verified.")
         if gate is None and len(task.depends_on_task_ids) > _MAX_MACHINE_OBSERVATIONS:

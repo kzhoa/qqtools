@@ -12,6 +12,7 @@ from typing import Any
 from .agent.bindings import ProjectBinding
 from .agent.context import MachineRuntime
 from .config_types import RootConfig
+from .domain.attempt_invariants import TERMINAL_PROJECTIONS, validate_current_attempt_identity
 from .prelaunch_observation import observe_prelaunch, observe_task_prelaunch
 from .progress_selection import select_progress_protocol, selected_progress_observation
 from .runtime import group_working_set
@@ -33,7 +34,12 @@ from .runtime.tasks import load_task
 from .task_list_observation import enrich_task_rows
 from .task_scheduling_readiness import TaskSchedulingObserver
 
-_TERMINAL_PHASES = frozenset({"succeeded", "failed", "cancelled"})
+_ATTEMPT_IDENTITY_ERROR_MESSAGES = {
+    "attempt_identity_mismatch": "selected Attempt {task_id!r} number {current_number} has mismatched identity.",
+    "attempt_id_mismatch": "selected Attempt {task_id!r} does not match current_attempt_id.",
+    "active_claim_attempt_mismatch": "running Task {task_id!r} has inconsistent active claim or Attempt identity.",
+    "terminal_phase_mismatch": "terminal Task {task_id!r} does not match its preserved Attempt.",
+}
 _GROUP_CURSOR_FIELDS = frozenset({"v", "after", "all_groups", "dispatch", "worker_state", "attention"})
 _GROUP_CURSOR_VERSION = 2
 
@@ -77,17 +83,7 @@ def _task_selection_signature(task: TaskRecord) -> tuple[Any, ...]:
 def _unavailable_current_view(task: TaskRecord, reason: str) -> dict[str, Any]:
     """Build an explicit frame when a Task transition prevents selection."""
     revision = task.meta.get("revision")
-    progress: ProgressObservation = {
-        "status": "unavailable",
-        "observation_state": "unavailable",
-        "reason": "identity_mismatch",
-    }
-    progress_extended = {
-        "status": "unavailable",
-        "observation_state": "unavailable",
-        "reason": "identity_mismatch",
-    }
-    progress_scoped = {
+    unavail: dict[str, Any] = {
         "status": "unavailable",
         "observation_state": "unavailable",
         "reason": "identity_mismatch",
@@ -98,13 +94,13 @@ def _unavailable_current_view(task: TaskRecord, reason: str) -> dict[str, Any]:
         "phase": task.state["projection"],
         "reason": task.state.get("reason"),
         "revision": revision,
-        "terminal": task.state["projection"] in _TERMINAL_PHASES,
+        "terminal": task.state["projection"] in TERMINAL_PROJECTIONS,
         "observation_state": "unavailable",
         "observation_reason": reason,
         "selected_attempt": None,
-        "progress": progress,
-        "progress_extended": progress_extended,
-        "progress_scoped": progress_scoped,
+        "progress": dict(unavail),
+        "progress_extended": dict(unavail),
+        "progress_scoped": dict(unavail),
         "selected_progress_version": None,
         "selected_progress_protocol_version": None,
         "reporting_policy": {"state": "unknown", "reason": "policy_not_collected"},
@@ -124,20 +120,10 @@ def _inspect_progress_candidates(
     progress = enriched.get("progress")
     progress_extended = enriched.get("progress_extended")
     progress_scoped = enriched.get("progress_scoped")
-    if not isinstance(progress, dict):
-        progress = {"status": "unavailable", "observation_state": "unavailable", "reason": "unknown"}
-    if not isinstance(progress_extended, dict):
-        progress_extended = {
-            "status": "unavailable",
-            "observation_state": "unavailable",
-            "reason": "unknown",
-        }
-    if not isinstance(progress_scoped, dict):
-        progress_scoped = {
-            "status": "unavailable",
-            "observation_state": "unavailable",
-            "reason": "unknown",
-        }
+    default_unavail = {"status": "unavailable", "observation_state": "unavailable", "reason": "unknown"}
+    progress = progress if isinstance(progress, dict) else dict(default_unavail)
+    progress_extended = progress_extended if isinstance(progress_extended, dict) else dict(default_unavail)
+    progress_scoped = progress_scoped if isinstance(progress_scoped, dict) else dict(default_unavail)
     expected_attempt_id = attempt.attempt_id if attempt is not None else task.attempt_control.get("current_attempt_id")
     expected_attempt_number = (
         attempt.attempt_number if attempt is not None else task.attempt_control.get("current_attempt_number")
@@ -163,58 +149,30 @@ def _read_current_attempt(cfg: RootConfig, task: TaskRecord) -> tuple[AttemptRec
 
     if projection == "queued" and current_id is None:
         return None, None
-    if current_id is None and projection not in _TERMINAL_PHASES:
-        return None, "identity_mismatch"
-    if type(current_number) is not int or current_number < 1:
+    if (
+        (current_id is None and projection not in TERMINAL_PROJECTIONS)
+        or type(current_number) is not int
+        or current_number < 1
+    ):
         return None, "identity_mismatch"
 
-    path = attempt_path(cfg.shared_root, task.task_id, current_number)
+    prefix = f"selected Attempt {task.task_id!r} number {current_number}"
     try:
-        attempt = AttemptRecord.from_dict(read_json(path))
+        attempt = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task.task_id, current_number)))
     except FileNotFoundError as exc:
-        raise CurrentObservationError(
-            f"selected Attempt {task.task_id!r} number {current_number} was not found."
-        ) from exc
+        raise CurrentObservationError(f"{prefix} was not found.") from exc
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        raise CurrentObservationError(
-            f"selected Attempt {task.task_id!r} number {current_number} is malformed or unreadable."
-        ) from exc
+        raise CurrentObservationError(f"{prefix} is malformed or unreadable.") from exc
 
-    if attempt.task_id != task.task_id or attempt.attempt_number != current_number:
-        raise CurrentObservationError(
-            f"selected Attempt {task.task_id!r} number {current_number} has mismatched identity."
-        )
-    if current_id is not None and attempt.attempt_id != current_id:
-        raise CurrentObservationError(f"selected Attempt {task.task_id!r} does not match current_attempt_id.")
-
-    if projection == "running":
-        claim = task.claim_control.get("active_claim") or {}
-        if (
-            current_id is None
-            or attempt.attempt_id != current_id
-            or attempt.phase not in {"claimed", "starting", "running"}
-            or claim.get("attempt_id") != attempt.attempt_id
-            or claim.get("attempt_number") != attempt.attempt_number
-            or claim.get("fencing_token") != attempt.current_fencing_token
-            or claim.get("machine_name") != attempt.machine_name
-        ):
-            raise CurrentObservationError(
-                f"running Task {task.task_id!r} has inconsistent active claim or Attempt identity."
-            )
-    elif projection in _TERMINAL_PHASES:
-        if attempt.phase != projection and not (
-            projection == "cancelled" and has_superseded_ownership(cfg.shared_root, task, attempt)
-        ):
-            raise CurrentObservationError(f"terminal Task {task.task_id!r} does not match its preserved Attempt.")
-    elif projection == "blocked":
-        if current_id is None:
-            return None, "identity_mismatch"
-        if attempt.phase not in {"claimed", "starting", "running"}:
-            return None, "identity_mismatch"
-    elif projection == "queued":
-        if attempt.phase not in {"claimed", "starting", "running"}:
-            return None, "identity_mismatch"
-    else:
+    ok, reason = validate_current_attempt_identity(
+        task,
+        attempt,
+        current_number=current_number,
+        is_superseded=lambda: has_superseded_ownership(cfg.shared_root, task, attempt),
+    )
+    if not ok:
+        if (error_template := _ATTEMPT_IDENTITY_ERROR_MESSAGES.get(reason or "")) is not None:
+            raise CurrentObservationError(error_template.format(task_id=task.task_id, current_number=current_number))
         return None, "identity_mismatch"
     return attempt, None
 
@@ -307,7 +265,7 @@ def inspect_current_task(cfg: RootConfig, task_id: str) -> dict[str, Any]:
             "phase": latest_task.state["projection"],
             "reason": latest_task.state.get("reason"),
             "revision": latest_task.meta.get("revision"),
-            "terminal": latest_task.state["projection"] in _TERMINAL_PHASES,
+            "terminal": latest_task.state["projection"] in TERMINAL_PROJECTIONS,
             "observation_state": observation["observation_state"],
             "observation_reason": observation.get("reason"),
             "selected_attempt": None,
@@ -350,7 +308,7 @@ def inspect_current_task(cfg: RootConfig, task_id: str) -> dict[str, Any]:
         "phase": latest_task.state["projection"],
         "reason": latest_task.state.get("reason"),
         "revision": latest_task.meta.get("revision"),
-        "terminal": latest_task.state["projection"] in _TERMINAL_PHASES,
+        "terminal": latest_task.state["projection"] in TERMINAL_PROJECTIONS,
         "observation_state": observation["observation_state"],
         "observation_reason": observation.get("reason"),
         "selected_attempt": selected,

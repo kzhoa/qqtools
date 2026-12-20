@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -17,6 +17,7 @@ PROCESS_IDENTITY_FIELDS = (
 )
 LAUNCH_CLAIM_IDENTITY_FIELDS = frozenset({"task_id", "attempt_id", "attempt_number", "fencing_token", "reservation_id"})
 TERMINAL_PROJECTIONS = frozenset({"succeeded", "failed", "cancelled"})
+_ACTIVE_ATTEMPT_PHASES = frozenset({"claimed", "starting", "running"})
 
 
 def valid_utc_timestamp(value: object) -> bool:
@@ -247,6 +248,48 @@ def offer_matches_claim_candidate(
     )
 
 
+def validate_current_attempt_identity(
+    task: TaskRecord,
+    attempt: AttemptRecord,
+    *,
+    current_number: int,
+    is_superseded: bool | Callable[[], bool] = False,
+    require_claimed_reservation_match: bool = False,
+) -> tuple[bool, str | None]:
+    """Validate post-load current-attempt identity against Task truth."""
+    projection, current_id = task.state.get("projection"), task.attempt_control.get("current_attempt_id")
+    n = attempt.attempt_number
+    if attempt.task_id != task.task_id or type(n) is not int or n < 1 or n != current_number:
+        return False, "attempt_identity_mismatch"
+    if current_id is not None and attempt.attempt_id != current_id:
+        return False, "attempt_id_mismatch"
+    if projection == "running":
+        c = task.claim_control.get("active_claim") or {}
+        claim_ok = (
+            current_id is not None
+            and attempt.phase in _ACTIVE_ATTEMPT_PHASES
+            and (c.get("attempt_id"), c.get("attempt_number"), c.get("fencing_token"), c.get("machine_name"))
+            == (attempt.attempt_id, n, attempt.current_fencing_token, attempt.machine_name)
+            and (
+                not require_claimed_reservation_match
+                or attempt.phase != "claimed"
+                or c.get("reservation_id") == attempt.reservation_id
+            )
+        )
+        return (True, None) if claim_ok else (False, "active_claim_attempt_mismatch")
+    if projection in TERMINAL_PROJECTIONS:
+        if attempt.phase != projection:
+            if projection == "cancelled" and (is_superseded() if callable(is_superseded) else is_superseded):
+                return True, "superseded_terminal"
+            return False, "terminal_phase_mismatch"
+        return True, None
+    if (
+        projection == "queued" or (projection == "blocked" and current_id is not None)
+    ) and attempt.phase in _ACTIVE_ATTEMPT_PHASES:
+        return True, None
+    return False, "identity_mismatch"
+
+
 __all__ = [
     "LAUNCH_CLAIM_IDENTITY_FIELDS",
     "PROCESS_IDENTITY_FIELDS",
@@ -263,5 +306,6 @@ __all__ = [
     "process_identity_fields_match",
     "process_identity_matches",
     "valid_utc_timestamp",
+    "validate_current_attempt_identity",
     "validate_launch_claim_identity",
 ]
