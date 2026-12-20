@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from contextlib import nullcontext
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +18,6 @@ from ..domain.attempt_invariants import (
     process_identity_matches,
 )
 from ..domain.policies import group_allows
-from ..infrastructure.clock import clock_evidence as _clock_evidence
 from ..infrastructure.process import terminate_process_group as _terminate_process_group
 from ..lifecycle import TerminalTransition, commit_terminal_transition_locked, dispatch_task_lifecycle_hooks_noexcept
 from ..prelaunch_recovery import expire_standalone_claim
@@ -29,17 +28,7 @@ from ..runtime.durable_ownership import OwnershipTransitionConflict
 from ..runtime.group_cancellation import has_active_cancellation, reconcile_group_cancel_operations
 from ..runtime.group_discovery.changes import record_task_change
 from ..runtime.group_namespace import read_group
-from ..runtime.lease import (
-    AuthorityResolution,
-    AuthorityResolutionOutcome,
-    LeaseFailureDetails,
-    LeaseRenewalOutcome,
-    LeaseRenewalResult,
-    clock_capability,
-    lease_expiry,
-    load_lease_policy,
-    persist_clock_observation,
-)
+from ..runtime.lease import LeaseFailureDetails, LeaseRenewalOutcome, LeaseRenewalResult, clock_capability
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import attempt_path, local_paths, shared_paths
 from ..runtime.process_evidence import inspect_group_identity, inspect_wrapper_identity
@@ -389,13 +378,11 @@ def renew_attempt_lease(
     task_id: str,
     attempt_id: str,
     fencing_token: int,
-    lease_seconds: int | None = None,
     *,
     process_identity: Mapping[str, Any] | None = None,
 ) -> LeaseRenewalResult:
-    """Renew an Attempt lease without collapsing errors into fencing decisions."""
+    """Observe the lease requirement of an Attempt without writing shared state."""
     try:
-        policy = load_lease_policy(cfg)
         task = load_task(cfg, task_id)
         with authority_locks(cfg, task):
             task = load_task(cfg, task_id)
@@ -418,9 +405,7 @@ def renew_attempt_lease(
                 return LeaseRenewalResult(
                     LeaseRenewalOutcome.AUTHORITY_CHANGED, attempt_id, observed_token=attempt.current_fencing_token
                 )
-            if not has_valid_authority_mode(claim, attempt) and claim.get("authority_mode") != attempt.authority_mode:
-                return LeaseRenewalResult(LeaseRenewalOutcome.AUTHORITY_CHANGED, attempt_id)
-            if claim.get("authority_mode") != attempt.authority_mode:
+            if not has_valid_authority_mode(claim, attempt):
                 return LeaseRenewalResult(LeaseRenewalOutcome.AUTHORITY_CHANGED, attempt_id)
             if task.control.get("terminate_running"):
                 if process_identity is not None and not process_identity_matches(attempt, process_identity):
@@ -433,47 +418,13 @@ def renew_attempt_lease(
                 return LeaseRenewalResult(LeaseRenewalOutcome.NOT_REQUIRED, attempt_id, observed_token=fencing_token)
             if process_identity is not None and not process_identity_matches(attempt, process_identity):
                 return LeaseRenewalResult(LeaseRenewalOutcome.AUTHORITY_CHANGED, attempt_id)
-            if claim.get("launch_state") != "claimed" or attempt.phase != "claimed":
-                return LeaseRenewalResult(
-                    LeaseRenewalOutcome.RETRYABLE_ERROR,
-                    attempt_id,
-                    error=LeaseFailureDetails(
-                        "InvalidAuthorityMode",
-                        "post-launch ownership requires a holder-bound Attempt",
-                    ),
-                )
-            capability = clock_capability(cfg, policy)
-            if not capability.is_healthy or capability.observation is None:
-                return LeaseRenewalResult(
-                    LeaseRenewalOutcome.RETRYABLE_ERROR,
-                    attempt_id,
-                    error=LeaseFailureDetails("ClockHealthError", capability.reason),
-                )
-            persist_clock_observation(cfg, capability.observation)
-            evidence = _clock_evidence(capability.observation)
-            expires = (
-                lease_expiry(policy)
-                if lease_seconds is None
-                else (datetime.now(timezone.utc) + timedelta(seconds=lease_seconds))
-                .replace(microsecond=0)
-                .isoformat()
-                .replace("+00:00", "Z")
-            )
-            claim["lease_expires_at"] = expires
-            claim.update(
-                {
-                    "clock_error_bound_seconds": evidence["clock_error_bound_seconds"],
-                    "clock_provider": evidence["provider"],
-                    "clock_observation_id": evidence["observation_id"],
-                }
-            )
-            attempt.lease.update({"renewed_at": utc_now(), "expires_at": expires, "clock_evidence": evidence})
-            atomic_replace(path, attempt.to_dict())
-            task.meta["revision"] += 1
-            task.meta["updated_at"] = utc_now()
-            save_task(cfg, task)
             return LeaseRenewalResult(
-                LeaseRenewalOutcome.RENEWED, attempt_id, observed_token=fencing_token, lease_expires_at=expires
+                LeaseRenewalOutcome.RETRYABLE_ERROR,
+                attempt_id,
+                error=LeaseFailureDetails(
+                    "InvalidAuthorityMode",
+                    "offline lease renewal requires a holder-bound Attempt",
+                ),
             )
     except (OSError, ValueError, RuntimeError) as exc:
         return LeaseRenewalResult(
@@ -481,53 +432,6 @@ def renew_attempt_lease(
             attempt_id,
             error=LeaseFailureDetails(type(exc).__name__, str(exc), getattr(exc, "errno", None)),
         )
-
-
-def resolve_execution_authority(
-    cfg: RootConfig,
-    task_id: str,
-    attempt_id: str,
-    fencing_token: int,
-    decision_id: str,
-    *,
-    reservation_runtime_root: Path | None = None,
-    defer_recovery: bool = False,
-) -> AuthorityResolution:
-    """Perform the final authoritative renewal/recovery decision for a live process."""
-    try:
-        result = renew_attempt_lease(cfg, task_id, attempt_id, fencing_token)
-    except Exception as exc:  # defensive: resolver is the sole fail-closed authority boundary
-        return AuthorityResolution(
-            AuthorityResolutionOutcome.AUTHORITY_UNAVAILABLE,
-            decision_id,
-            attempt_id,
-            fencing_token,
-            reason=type(exc).__name__,
-        )
-    if result.outcome in {LeaseRenewalOutcome.RENEWED, LeaseRenewalOutcome.NOT_REQUIRED}:
-        return AuthorityResolution(
-            AuthorityResolutionOutcome.RENEWED,
-            decision_id,
-            attempt_id,
-            fencing_token,
-            fencing_token,
-            result.lease_expires_at,
-        )
-    if result.outcome is LeaseRenewalOutcome.RETRYABLE_ERROR:
-        return AuthorityResolution(
-            AuthorityResolutionOutcome.AUTHORITY_UNAVAILABLE,
-            decision_id,
-            attempt_id,
-            fencing_token,
-            reason=result.error.error_type if result.error else None,
-        )
-    return AuthorityResolution(
-        AuthorityResolutionOutcome.TERMINATION_REQUIRED,
-        decision_id,
-        attempt_id,
-        fencing_token,
-        reason=result.outcome.value,
-    )
 
 
 def commit_shared_termination(
@@ -852,6 +756,5 @@ __all__ = [
     "finalize_agent_supervised_attempt",
     "reconcile_running_tasks",
     "renew_attempt_lease",
-    "resolve_execution_authority",
     "resume_starting_attempt",
 ]

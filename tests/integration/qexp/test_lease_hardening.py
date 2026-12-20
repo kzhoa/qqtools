@@ -356,6 +356,56 @@ def test_launch_ownership_does_not_use_policy_ttl_after_authorization(tmp_path: 
     assert renewal.outcome is LeaseRenewalOutcome.NOT_REQUIRED
 
 
+def test_offline_renewal_rejects_prelaunch_bounded_lease_without_shared_writes(tmp_path: Path):
+    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
+    task = submit(cfg, ["echo", "ok"])
+    attempt = claim_task(cfg, task.task_id, [0])
+    assert attempt is not None and attempt.authority_mode == "bounded_lease"
+    task_file = cfg.shared_root / "tasks" / f"{task.task_id}.json"
+    attempt_file = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
+    clock_dir = cfg.shared_root / "clock-observations"
+
+    def shared_snapshot() -> tuple[bytes, bytes, dict[str, bytes]]:
+        clock_files = (
+            {str(p.relative_to(clock_dir)): p.read_bytes() for p in sorted(clock_dir.rglob("*")) if p.is_file()}
+            if clock_dir.exists()
+            else {}
+        )
+        return task_file.read_bytes(), attempt_file.read_bytes(), clock_files
+
+    before = shared_snapshot()
+    result = renew_attempt_lease(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+    assert result.outcome is LeaseRenewalOutcome.RETRYABLE_ERROR
+    assert result.error is not None
+    assert result.error.error_type == "InvalidAuthorityMode"
+    assert shared_snapshot() == before
+
+    mismatched = renew_attempt_lease(
+        cfg,
+        task.task_id,
+        attempt.attempt_id,
+        attempt.current_fencing_token,
+        process_identity={
+            "wrapper_pid": None,
+            "wrapper_start_time_ticks": None,
+            "process_group_id": 303,
+            "process_group_start_time_ticks": 404,
+        },
+    )
+    assert mismatched.outcome is LeaseRenewalOutcome.AUTHORITY_CHANGED
+    assert shared_snapshot() == before
+
+    # Mismatched authority_mode between Task claim and Attempt fails closed as AUTHORITY_CHANGED.
+    attempt_doc = read_json(attempt_file)
+    attempt_doc["attempt"]["authority_mode"] = "holder_bound"
+    attempt_doc["attempt"]["lease"]["expires_at"] = None
+    atomic_replace(attempt_file, attempt_doc)
+    after_mode_edit = shared_snapshot()
+    mismatched_mode = renew_attempt_lease(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+    assert mismatched_mode.outcome is LeaseRenewalOutcome.AUTHORITY_CHANGED
+    assert shared_snapshot() == after_mode_edit
+
+
 def test_bounded_signal_progress_preserves_grace_and_restarts_conservatively(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

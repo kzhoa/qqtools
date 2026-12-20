@@ -48,14 +48,6 @@ class LeaseRenewalOutcome(str, Enum):
     INVALID_PROCESS_EVIDENCE = "invalid_process_evidence"
 
 
-class AuthorityResolutionOutcome(str, Enum):
-    RENEWED = "renewed"
-    RECOVERED = "recovered"
-    TERMINATION_REQUIRED = "termination_required"
-    AUTHORITY_UNAVAILABLE = "authority_unavailable"
-    QUARANTINE_REQUIRED = "quarantine_required"
-
-
 @dataclass(frozen=True, slots=True)
 class LeaseFailureDetails:
     error_type: str
@@ -70,17 +62,6 @@ class LeaseRenewalResult:
     observed_token: int | None = None
     lease_expires_at: str | None = None
     error: LeaseFailureDetails | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class AuthorityResolution:
-    outcome: AuthorityResolutionOutcome
-    decision_id: str
-    attempt_id: str
-    previous_token: int
-    effective_token: int | None = None
-    lease_expires_at: str | None = None
-    reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,8 +305,6 @@ def authority_clock_health(cfg: RootConfig, policy: LeasePolicy | None = None) -
 
 __all__ = [
     "AUTHORITY_MODES",
-    "AuthorityResolution",
-    "AuthorityResolutionOutcome",
     "ClockCapability",
     "ClockObservation",
     "LEASE_POLICY_LOCK_FILENAME",
