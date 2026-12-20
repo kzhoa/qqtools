@@ -729,57 +729,6 @@ def test_project_snapshot_publishes_daemon_mode(tmp_path: Path) -> None:
     assert read_json(agent_path)["agent"]["configured_mode"] == "daemon"
 
 
-def test_machine_recovery_retags_global_reservation(tmp_path: Path) -> None:
-    from qqtools.plugins.qexp.runtime.attempt_recovery import recover_running_attempt
-    from tests.helpers.qexp.scheduling import authorize_launch, claim_task
-
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "gpu-1", runtime_root=tmp_path / "legacy-runtime")
-    task = submit(cfg, ["echo", "ok"])
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    context = runtime.execution_context(cfg)
-    attempt = claim_task(
-        context.local_cfg,
-        task.task_id,
-        [0],
-        reservation_runtime_root=runtime.root,
-        project_id=binding.project_id,
-    )
-    assert attempt is not None
-    assert authorize_launch(
-        context.local_cfg,
-        task.task_id,
-        attempt.attempt_id,
-        attempt.current_fencing_token,
-        reservation_runtime_root=runtime.root,
-    )
-    process_path = context.local_cfg.runtime_root / "processes" / f"{attempt.attempt_id}.json"
-    atomic_replace(
-        process_path,
-        {
-            "process": {
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                "fencing_token": attempt.current_fencing_token,
-                "process_group_id": 9876,
-                "observed_state": "running",
-            }
-        },
-    )
-    persist_legacy_orphan(cfg, task.task_id)
-
-    token = recover_running_attempt(
-        context.local_cfg,
-        task.task_id,
-        attempt.attempt_id,
-        attempt.current_fencing_token,
-        reservation_runtime_root=runtime.root,
-    )
-
-    assert token is not None
-    assert active_reservations(runtime.root)[0]["fencing_token"] == token
-
-
 def test_registry_rejects_duplicate_project_id_and_shared_root(tmp_path: Path) -> None:
     runtime = MachineRuntime(tmp_path / "machine-runtime")
     first = init_shared_root(tmp_path / "first" / ".qexp", "gpu-1", runtime_root=tmp_path / "first-runtime")

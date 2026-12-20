@@ -66,48 +66,7 @@ def publish_running_registration(
             or attempt.machine_name != cfg.machine_name
         ):
             return False
-        is_detached = (
-            not claim
-            and task.state.get("projection") == "blocked"
-            and task.state.get("reason") == "orphaned_attempt_requires_recovery"
-            and task.attempt_control.get("current_attempt_id") is None
-            and task.attempt_control.get("next_attempt_number") == number + 1
-            and task.claim_control.get("fencing_epoch") == token
-            and attempt.phase == "orphaned"
-        )
-        if is_detached:
-            # Expiry may beat the asynchronous running publication. Preserve
-            # the exact launch's process evidence, never resurrect its lease.
-            paths = shared_paths(cfg.shared_root)
-            expired_claim = None
-            for directory in ("claim_archive", "claim_pending"):
-                try:
-                    archive = read_json(paths[directory] / task_id / f"{token}.json")["claim_archive"]
-                except FileNotFoundError:
-                    continue
-                if (
-                    archive.get("reason") == "lease_expired"
-                    and archive.get("task_id") == task_id
-                    and archive.get("attempt_id") == attempt_id
-                    and archive.get("fencing_token") == token
-                ):
-                    expired_claim = archive.get("claim")
-                    break
-            launch_id = attempt.authorization.get("launch_id")
-            if (
-                not isinstance(expired_claim, dict)
-                or not isinstance(launch_id, str)
-                or not launch_id
-                or expired_claim.get("launch_id") != launch_id
-                or expired_claim.get("attempt_id") != attempt_id
-                or expired_claim.get("attempt_number") != number
-                or expired_claim.get("fencing_token") != token
-                or expired_claim.get("reservation_id") != reservation_id
-                or expired_claim.get("machine_name") != cfg.machine_name
-                or expired_claim.get("launch_state") not in {"starting", "running"}
-            ):
-                return False
-        elif (
+        if (
             claim.get("attempt_id") != attempt_id
             or claim.get("fencing_token") != token
             or claim.get("reservation_id") != reservation_id
@@ -136,11 +95,10 @@ def publish_running_registration(
         if existing_created is not None and existing_created != created_at:
             return False
         attempt.timestamps["process_created_at"] = created_at
-        if not is_detached and attempt.timestamps.get("running_at") is None:
+        if attempt.timestamps.get("running_at") is None:
             attempt.timestamps["running_at"] = utc_now()
         was_running = attempt.phase == "running"
-        if not is_detached:
-            attempt.phase = "running"
+        attempt.phase = "running"
         attempt_value = attempt.to_dict()
         if attempt_value != original_attempt_value:
             atomic_replace(
@@ -148,8 +106,6 @@ def publish_running_registration(
                 attempt_value,
                 before_replace=(lambda _stat: mutation_fence()) if mutation_fence is not None else None,
             )
-        if is_detached:
-            return False
         if claim.get("launch_state") != "running":
             claim["launch_state"] = "running"
             task.meta["revision"] += 1

@@ -388,7 +388,7 @@ Rules:
   `admin` with single-word subcommands (plus multi-action `admin upgrade`; `admin migrate` was retired and removed in `1.5.0` under `QQTOOLS-COMPAT-0029`):
   - Read-only nouns: `check`, `binding`, `ready`, `operation`, `log`, `attempts`
   - Write single verbs: `repair`, `clean`, `retire`, `rebind`, `unstick`
-  - Lifecycle/upgrade group: `upgrade <status|advance|pause|plan|apply|validate|resume>` (including `advance --enable-ranked-queue` and `--allow-offer-after`)
+  - Lifecycle/upgrade group: `upgrade <status|advance|pause|plan|apply|validate|resume>` (`--enable-ranked-queue`, `--allow-offer-after`, and `--enable-task-events-v2` are retired in `v1.4.12` after completion of `QQTOOLS-COMPAT-0037` and `QQTOOLS-COMPAT-0039`)
 - Always prints preview, confirmation, and replay information where applicable. Never suggested
   by Everyday output except as the `Next:` action of a diagnosed failure.
 

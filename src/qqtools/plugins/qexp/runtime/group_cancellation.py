@@ -869,7 +869,7 @@ def _audit_task_transition(cfg: RootConfig, task: Any, operation_id: str) -> str
         or attempt.attempt_number != attempt_number
     ):
         return "partial_transition"
-    if attempt.phase in _TERMINAL_STATES or attempt.phase == "orphaned":
+    if attempt.phase in _TERMINAL_STATES:
         if (
             claim.get("launch_state") == "claimed"
             and attempt.phase == "cancelled"

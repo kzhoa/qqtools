@@ -40,8 +40,6 @@ class OperationSpec:
     reconcile_flag: str | None = None
     replay_reconciler: Callable[..., Any] | None = None
     supersedes_outcome_unknown: bool = False
-    is_idle_decision_guard: bool = False
-    idle_guard_runner: Callable[..., int] | None = None
 
     def invoke(
         self,
@@ -178,19 +176,6 @@ def _spec_map() -> dict[str, OperationSpec]:
             retryable_error_reason="project_io_scheduler_observation_failed",
         ),
         _spec(
-            "idle_job_probe",
-            _dispatch(scheduler_ops, "_scheduler_quiescence_probe_op"),
-            retryable_error_reason="project_io_idle_job_probe_failed",
-        ),
-        _spec(
-            "idle_decision_guard",
-            None,
-            validate_binding=False,
-            retryable_error_reason="project_io_idle_decision_guard_unavailable",
-            is_idle_decision_guard=True,
-            idle_guard_runner=_dispatch(scheduler_ops, "run_idle_decision_guard"),
-        ),
-        _spec(
             "scheduler_claim",
             _dispatch(scheduler_ops, "_scheduler_claim_op"),
             error_status="outcome_unknown",
@@ -207,12 +192,6 @@ def _spec_map() -> dict[str, OperationSpec]:
             "scheduler_reservation_reconcile",
             _dispatch(scheduler_ops, "_scheduler_reservation_reconcile"),
             retryable_error_reason="project_io_scheduler_reservation_reconcile_failed",
-        ),
-        # QQTOOLS-COMPAT-0037: Bounded L1 worker-side no-op for v1.4.6 scheduler_due_offer requests.
-        _spec(
-            "scheduler_due_offer",
-            _dispatch(scheduler_ops, "_scheduler_due_offer_noop"),
-            retryable_error_reason="project_io_scheduler_due_offer_failed",
         ),
         _spec(
             "scheduler_ready_index_build",
@@ -279,14 +258,6 @@ def _spec_map() -> dict[str, OperationSpec]:
             "authority_renewal",
             _dispatch(authority_ops, "_authority_renewal"),
             retryable_error_reason="project_io_authority_renewal_failed",
-        ),
-        _spec(
-            "authority_orphan_recovery",
-            _dispatch(authority_ops, "_authority_orphan_recovery"),
-            retryable_error_reason="project_io_authority_orphan_recovery_failed",
-            reconcile_flag="reconcile_authority_orphan_recovery",
-            replay_reconciler=_dispatch(authority_ops, "_authority_orphan_recovery"),
-            supersedes_outcome_unknown=True,
         ),
         _spec(
             "authority_termination_commit",

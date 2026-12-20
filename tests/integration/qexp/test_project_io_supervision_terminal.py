@@ -132,10 +132,10 @@ def _detach_attempt(cfg, task, attempt):
     running.meta["revision"] += 1
     save_task(cfg, running)
     historical_path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
-    historical = AttemptRecord.from_dict(read_json(historical_path))
-    historical.phase = "orphaned"
-    historical.timestamps["orphaned_at"] = utc_now()
-    atomic_replace(historical_path, historical.to_dict())
+    historical_doc = read_json(historical_path)
+    historical_doc["attempt"]["phase"] = "orphaned"
+    historical_doc["attempt"]["timestamps"]["orphaned_at"] = utc_now()
+    atomic_replace(historical_path, historical_doc)
     running.state.update(projection="blocked", reason="orphaned_attempt_requires_recovery")
     running.claim_control["active_claim"] = None
     running.attempt_control["current_attempt_id"] = None

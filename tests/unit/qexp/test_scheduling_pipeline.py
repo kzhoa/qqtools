@@ -128,30 +128,19 @@ def test_cancel_running_task_persists_termination_intent_by_default(tmp_path: Pa
     assert cancelled.control["terminate_running"] is True
 
 
-def test_blocked_orphan_retry_supersedes_orphan_and_records_audit_event(tmp_path: Path):
+def test_blocked_orphan_retry_fails_closed_without_mutating_task(tmp_path: Path):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     task = submit(cfg, ["echo", "ok"])
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     persist_legacy_orphan(cfg, task.task_id)
+    before = load_task(cfg, task.task_id).to_dict()
 
-    queued = retry(cfg, task.task_id)
+    with pytest.raises(ValueError, match="orphaned"):
+        retry(cfg, task.task_id)
 
-    current = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)))
-    events = [read_json(path) for path in shared_paths(cfg.shared_root)["events"].glob("*/*.json")]
-    audit_event = next(event for event in events if event["event_type"] == "orphan_superseded_by_retry")
-    assert queued.state == {"phase_changed_at": ANY, "projection": "queued", "reason": "orphan_superseded_by_retry"}
-    assert queued.claim_control["active_claim"] is None
-    assert queued.claim_control["fencing_epoch"] == attempt.current_fencing_token + 1
-    assert queued.attempt_control["current_attempt_id"] is None
-    assert queued.attempt_control["current_attempt_number"] == attempt.attempt_number
-    assert current.phase == "orphaned"
-    assert audit_event["task_id"] == task.task_id
-    assert audit_event["details"]["attempt_id"] == attempt.attempt_id
-    assert audit_event["details"]["fencing_token"] == attempt.current_fencing_token
-    assert audit_event["details"]["operator"] == cfg.machine_name
-    assert isinstance(audit_event["details"]["timestamp"], str)
+    assert load_task(cfg, task.task_id).to_dict() == before
 
 
 def test_agent_does_not_acknowledge_unconfirmed_termination(tmp_path: Path, monkeypatch):

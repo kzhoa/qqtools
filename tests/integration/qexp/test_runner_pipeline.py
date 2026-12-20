@@ -66,7 +66,7 @@ def test_authority_loss_preserves_token_without_implicit_recovery_or_signal(tmp_
     process = {"task_id": "task", "attempt_id": "attempt", "fencing_token": 1}
     monkeypatch.setattr(
         "qqtools.plugins.qexp.authority.renew_attempt_lease",
-        lambda *args, **kwargs: LeaseRenewalResult(LeaseRenewalOutcome.ORPHANED_RECOVERY_REQUIRED, "attempt", 1),
+        lambda *args, **kwargs: LeaseRenewalResult(LeaseRenewalOutcome.AUTHORITY_CHANGED, "attempt", 1),
     )
     monkeypatch.setattr(
         supervisor,

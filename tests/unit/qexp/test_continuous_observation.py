@@ -150,7 +150,7 @@ def test_terminal_selection_uses_preserved_number_with_cleared_id(
 
 
 @pytest.mark.parametrize("retain_id", [True, False])
-def test_blocked_orphan_selection_requires_exact_orphan_evidence(
+def test_blocked_orphan_selection_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retain_id: bool
 ) -> None:
     task, attempt = _records(tmp_path)
@@ -158,19 +158,22 @@ def test_blocked_orphan_selection_requires_exact_orphan_evidence(
     task.claim_control["active_claim"] = None
     if not retain_id:
         task.attempt_control["current_attempt_id"] = None
-    attempt.phase = "orphaned"
+    attempt_doc = attempt.to_dict()
+    attempt_doc["attempt"]["phase"] = "orphaned"
     monkeypatch.setattr(observer, "load_task", lambda *_args: task)
-    monkeypatch.setattr(observer, "read_json", lambda *_args: attempt.to_dict())
+    monkeypatch.setattr(observer, "read_json", lambda *_args: attempt_doc)
     monkeypatch.setattr(
         observer,
         "_inspect_progress_candidates",
         lambda *_args, **_kwargs: _progress_candidates("unavailable", "identity_mismatch"),
     )
 
-    view = observer.inspect_current_task(_cfg(tmp_path), task.task_id)
-
-    assert view["selected_attempt"]["attempt_id"] == attempt.attempt_id
-    assert view["selected_attempt"]["phase"] == "orphaned"
+    if retain_id:
+        with pytest.raises(observer.CurrentObservationError):
+            observer.inspect_current_task(_cfg(tmp_path), task.task_id)
+    else:
+        view = observer.inspect_current_task(_cfg(tmp_path), task.task_id)
+        assert view["selected_attempt"] is None
 
 
 def test_selection_discards_candidate_when_task_changes_during_read(

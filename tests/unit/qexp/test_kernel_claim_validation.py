@@ -29,7 +29,6 @@ from qqtools.plugins.qexp.runtime.queue_contracts import (
     MachineView,
     Selected,
     SelectionContext,
-    is_initial_empty_legacy_probe_state,
     working_directory_reason,
 )
 from qqtools.plugins.qexp.runtime.ready_v3 import ReadyIndex
@@ -373,22 +372,6 @@ def test_deduplicated_helpers_working_directory_probe_state_and_health_finding(
     monkeypatch.setattr(Path, "exists", _raise_oserror)
     assert working_directory_reason(SimpleNamespace(working_directory=str(valid_dir))) == "unreadable"
     monkeypatch.undo()
-
-    # is_initial_empty_legacy_probe_state (re-exported by quiescence)
-    assert quiescence.is_initial_empty_legacy_probe_state is is_initial_empty_legacy_probe_state
-    valid_probe = {
-        "routes": {
-            "shared": {"is_complete": False, "revision": 0, "cursor": None, "recheck": None},
-            "home": {"is_complete": False, "revision": None, "cursor": None, "recheck": None},
-        },
-        "next_recheck_scope": None,
-        "pending_scopes": ["shared", "home"],
-    }
-    assert is_initial_empty_legacy_probe_state(valid_probe) is True
-    assert is_initial_empty_legacy_probe_state({**valid_probe, "scheduling_model": "ranked_queue_v1"}) is False
-    assert is_initial_empty_legacy_probe_state({**valid_probe, "pending_scopes": ["shared", "shared"]}) is False
-    assert is_initial_empty_legacy_probe_state({**valid_probe, "pending_scopes": ["other"]}) is False
-    assert is_initial_empty_legacy_probe_state({**valid_probe, "pending_scopes": ["shared", "home", "shared"]}) is False
 
 
 def test_claim_rejects_none_and_non_int_ready_generation(tmp_path: Path) -> None:

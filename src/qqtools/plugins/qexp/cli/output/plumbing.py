@@ -62,7 +62,7 @@ def _attempt_elapsed(item: Mapping[str, Any], *, now: datetime | None = None) ->
         return _EM_DASH
     end = _parse_iso_timestamp(item.get("finished_at"))
     if end is None:
-        if item.get("phase") not in {"claimed", "starting", "running", "orphaned"}:
+        if item.get("phase") not in {"claimed", "starting", "running"}:
             return _EM_DASH
         end = now if now is not None else datetime.now(timezone.utc)
     delta = (end - start).total_seconds()

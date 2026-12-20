@@ -78,7 +78,6 @@ def ensure_shared_layout(cfg: RootConfig) -> None:
             "upgrade_journal",
             "upgrade_pause_intent",
             "task_dependencies_state",
-            "ranked_queue_activation",
             "scheduling",
             "rank_authority",
             "ready_v3",
@@ -183,7 +182,6 @@ def load_root_config(
     runtime_root: str | Path | None = None,
     *,
     require_initialized: bool = False,
-    allow_activating_fence: bool = False,
 ) -> RootConfig:
     shared_root = Path(shared_root).expanduser().resolve()
     cfg = RootConfig(
@@ -197,10 +195,7 @@ def load_root_config(
     if require_initialized:
         validate_root_contract(cfg)
     elif _schema_path(cfg).exists() and pending_initialization(cfg) is None:
-        from .runtime.project_format import is_ranked_queue_activating
-
-        if not (allow_activating_fence and is_ranked_queue_activating(cfg)):
-            validate_project_format(cfg)
+        validate_project_format(cfg)
     return cfg
 
 

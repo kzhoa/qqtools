@@ -51,7 +51,6 @@ _ALLOWS_DISABLED_BINDING_OPERATIONS = frozenset(
         "scheduler_reservation_reconcile",
         "authority_service",
         "authority_renewal",
-        "authority_orphan_recovery",
         "authority_termination_commit",
         "authority_terminal_observe",
         "authority_terminal_publish",
@@ -296,7 +295,7 @@ def validate_binding(
     *,
     validate_registration: bool = True,
 ) -> dict[str, Any]:
-    if request.operation_kind not in PROJECT_IO_OPERATIONS or request.operation_kind == "idle_decision_guard":
+    if request.operation_kind not in PROJECT_IO_OPERATIONS:
         raise RuntimeError("worker operation is not allowlisted.")
     shared_root = Path(request.canonical_shared_root)
     machine_name = (
@@ -311,62 +310,18 @@ def validate_binding(
         if request.operation_kind == "scheduler_verify_primary_emptiness"
         else request.parameters["machine_name"]
     )
-    is_activating_upgrade = False
-    is_legacy_upgrade = False
-    if request.operation_kind == "upgrade_service":
-        from ...config_types import RootConfig as _RootConfig
-        from ...runtime.project_format import (
-            UnsupportedFormatError,
-            classify_project_activation_state,
-            is_ranked_queue_activating,
-        )
-
-        probe_cfg = _RootConfig(
-            project_root=shared_root.parent,
-            shared_root=shared_root,
-            machine_name=machine_name,
-            runtime_root=runtime_root,
-        )
-        is_activating_upgrade = is_ranked_queue_activating(probe_cfg)
-        if not is_activating_upgrade:
-            try:
-                is_legacy_upgrade = classify_project_activation_state(probe_cfg) == "legacy"
-            except UnsupportedFormatError:
-                is_legacy_upgrade = False
-    if is_legacy_upgrade:
-        from ...config_types import RootConfig as _RootConfig
-        from ...runtime.attempt_logs import log_admission_status
-        from ...runtime.group_discovery.activation import validate_group_service_readiness
-        from ...runtime.group_working_set import require_active_index
-        from ...runtime.project_contract import validate_project_layout
-
-        cfg = _RootConfig.from_canonical_paths(
-            shared_root=shared_root,
-            project_root=shared_root.parent,
-            machine_name=machine_name,
-            runtime_root=runtime_root,
-        )
-        validate_project_layout(cfg)
-        readiness = log_admission_status(cfg.shared_root)
-        if readiness["state"] != "ready" and readiness.get("reason") != "current_attempt_log_unavailable":
-            raise RuntimeError(f"Project Attempt log readiness is unverified ({readiness['reason']}).")
-        require_active_index(cfg.shared_root)
-        validate_group_service_readiness(cfg.shared_root)
-    else:
-        cfg = load_root_config(
-            shared_root,
-            machine_name,
-            require_initialized=False,
-            allow_activating_fence=is_activating_upgrade,
-        )
-        if request.operation_kind == "activation_consumer_retire" and cfg.shared_root != shared_root:
-            raise ValueError("Project shared root was redirected before activation consumer retirement.")
-        # Claim replay reads existing evidence before enforcing log admission for a new claim.
-        validate_root_contract(
-            cfg,
-            check_attempt_logs=request.operation_kind != "scheduler_claim",
-            allow_activating_fence=is_activating_upgrade,
-        )
+    cfg = load_root_config(
+        shared_root,
+        machine_name,
+        require_initialized=False,
+    )
+    if request.operation_kind == "activation_consumer_retire" and cfg.shared_root != shared_root:
+        raise ValueError("Project shared root was redirected before activation consumer retirement.")
+    # Claim replay reads existing evidence before enforcing log admission for a new claim.
+    validate_root_contract(
+        cfg,
+        check_attempt_logs=request.operation_kind != "scheduler_claim",
+    )
     project_identity = read_json_limited(
         shared_paths(shared_root)["project"] / "identity.json",
         max_bytes=PROJECT_IO_MAX_RECORD_BYTES,

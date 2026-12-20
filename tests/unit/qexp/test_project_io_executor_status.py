@@ -45,7 +45,6 @@ def _request_facts(
     has_result: bool = False,
     process_identity_state: str | None = None,
     process_state: str | None = None,
-    idle_guard_observed_at: float | None = None,
 ) -> RequestStatusFacts:
     return RequestStatusFacts(
         request_id=f"{index:032x}",
@@ -56,7 +55,6 @@ def _request_facts(
         has_result=has_result,
         process_identity_state=process_identity_state,  # type: ignore[arg-type]
         process_state=process_state,
-        idle_guard_observed_at=idle_guard_observed_at,
     )
 
 
@@ -240,38 +238,6 @@ def test_require_reconciled_marks_absent_unresolved_process_unknown() -> None:
 
     assert status["envelope"] == "unknown"
     assert status["blocking_project_ids"] == ["project-0"]
-
-
-def test_idle_decision_guard_uses_observed_at_when_live_running_in_active_epoch() -> None:
-    observed_at = _BASE_SECONDS + 100.0
-    healthy_facts = ExecutorStatusFacts(
-        executor_epoch=_EPOCH,
-        epoch_active=True,
-        now=observed_at + PROJECT_IO_OVERDUE_SECONDS,
-        requests=(
-            _request_facts(
-                0,
-                operation_kind="idle_decision_guard",
-                process_identity_state="live",
-                process_state="running",
-                idle_guard_observed_at=observed_at,
-            ),
-        ),
-        free_slot_count=PROJECT_IO_CAPACITY - 1,
-    )
-    overdue_facts = ExecutorStatusFacts(
-        executor_epoch=_EPOCH,
-        epoch_active=True,
-        now=observed_at + PROJECT_IO_OVERDUE_SECONDS + 1.0,
-        requests=healthy_facts.requests,
-        free_slot_count=PROJECT_IO_CAPACITY - 1,
-    )
-
-    assert project_executor_status(healthy_facts)["envelope"] == "healthy"
-    overdue_status = project_executor_status(overdue_facts)
-    assert overdue_status["envelope"] == "degraded"
-    assert overdue_status["overdue_worker_count"] == 1
-    assert overdue_status["oldest_overdue_at"] == "2026-09-28T00:01:40Z"
 
 
 def test_blocking_project_ids_deduplicates_and_caps_at_capacity() -> None:

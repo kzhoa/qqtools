@@ -105,7 +105,8 @@ def _cleanup_required_machines(cfg: RootConfig, task: TaskRecord) -> list[str]:
     machines = {cfg.machine_name, *base_placement(task).machines}
     attempts_dir = shared_paths(cfg.shared_root)["attempts"] / task.task_id
     for path in iter_json(attempts_dir):
-        machines.add(AttemptRecord.from_dict(read_json(path)).machine_name)
+        attempt = AttemptRecord.from_dict_for_task(read_json(path), task=task)
+        machines.add(attempt.machine_name)
     return sorted(machine for machine in machines if machine)
 
 
@@ -257,8 +258,10 @@ def _cleanup_local_resources_guarded(
     blockers: list[str] = []
     attempt_ids: set[str] = set()
     known_attempts: dict[str, AttemptRecord] = {}
+    t_path = task_path(cfg.shared_root, task_id)
+    owner_task = TaskRecord.from_dict(read_json(t_path)) if t_path.exists() else None
     for path in iter_json(shared_paths(cfg.shared_root)["attempts"] / task_id):
-        attempt = AttemptRecord.from_dict(read_json(path))
+        attempt = AttemptRecord.from_dict_for_task(read_json(path), task=owner_task)
         if attempt.task_id != task_id:
             raise ValueError(f"Attempt {attempt.attempt_id!r} belongs to another Task")
         attempt_ids.add(attempt.attempt_id)

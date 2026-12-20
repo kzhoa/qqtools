@@ -351,10 +351,11 @@ def test_validate_unregistered_machine_waiver_allows_legacy_and_missing_dirs_and
         clock_evidence=None,
         attempt_id="abcdefghjkm0-attempt-1",
     )
-    orphan.phase = "orphaned"
+    orphan_doc = orphan.to_dict()
+    orphan_doc["attempt"]["phase"] = "orphaned"
     task.attempt_control = {
         "next_attempt_number": 2,
-        "current_attempt_id": orphan.attempt_id,
+        "current_attempt_id": None,
         "current_attempt_number": 1,
     }
     task.claim_control = {"fencing_epoch": 2, "active_claim": None}
@@ -362,11 +363,84 @@ def test_validate_unregistered_machine_waiver_allows_legacy_and_missing_dirs_and
     save_task(cfg, task)
     orphan_path = attempt_path(cfg.shared_root, task.task_id, 1)
     orphan_path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_replace(orphan_path, orphan.to_dict())
+    atomic_replace(orphan_path, orphan_doc)
 
     assert validate_unregistered_machine_waiver(cfg, " g8 ") == "g8"
     assert validate_unregistered_machine_waiver(cfg, "g9") == "g9"
     assert not (shared_paths(cfg.shared_root)["machines"] / "g9").exists()
+
+
+@pytest.mark.parametrize(
+    ("projection", "reason", "has_successor", "should_allow"),
+    [
+        ("blocked", "orphaned_attempt_requires_recovery", False, False),
+        ("cancelled", "cancelled_by_user", False, True),
+        ("queued", "orphan_superseded_by_retry", False, True),
+        ("queued", None, True, True),
+    ],
+)
+def test_validate_unregistered_machine_waiver_requires_explicit_detachment_proof(
+    tmp_path: Path,
+    projection: str,
+    reason: str | None,
+    has_successor: bool,
+    should_allow: bool,
+) -> None:
+    """Codex P1-2: missing active claim + higher fencing epoch alone must NOT waive an unresolved orphan."""
+    cfg, _ = _make_project(tmp_path, local_machine="g1")
+    task = TaskRecord.new_ranked(task_id="orphanproof1", machine="g9", spec=_spec(), queue_rank=1)
+    orphan = AttemptRecord.claimed(
+        task,
+        "g9",
+        [0],
+        "res-orphan-1",
+        1,
+        authority_mode="holder_bound",
+        clock_evidence=None,
+        attempt_id="orphanproof1-attempt-1",
+    )
+    orphan_doc = orphan.to_dict()
+    orphan_doc["attempt"]["phase"] = "orphaned"
+    orphan_path = attempt_path(cfg.shared_root, task.task_id, 1)
+    orphan_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_replace(orphan_path, orphan_doc)
+
+    if has_successor:
+        successor = AttemptRecord.claimed(
+            task,
+            "g9",
+            [0],
+            "res-orphan-2",
+            2,
+            authority_mode="holder_bound",
+            clock_evidence=None,
+            attempt_id="orphanproof1-attempt-2",
+        )
+        successor.attempt_number = 2
+        successor.phase = "failed"
+        successor.authority_mode = None
+        atomic_replace(attempt_path(cfg.shared_root, task.task_id, 2), successor.to_dict())
+        task.attempt_control = {
+            "next_attempt_number": 3,
+            "current_attempt_id": None,
+            "current_attempt_number": 2,
+        }
+        task.claim_control = {"fencing_epoch": 3, "active_claim": None}
+    else:
+        task.attempt_control = {
+            "next_attempt_number": 2,
+            "current_attempt_id": None,
+            "current_attempt_number": 1,
+        }
+        task.claim_control = {"fencing_epoch": 2, "active_claim": None}
+    task.state = {"projection": projection, "reason": reason, "phase_changed_at": "2026-12-13T19:00:00Z"}
+    save_task(cfg, task)
+
+    if should_allow:
+        assert validate_unregistered_machine_waiver(cfg, "g9") == "g9"
+    else:
+        with pytest.raises(ValueError, match="orphanproof1-attempt-1"):
+            validate_unregistered_machine_waiver(cfg, "g9")
 
 
 def test_validate_unregistered_machine_waiver_allows_committed_superseded_ownership_attempt(tmp_path: Path) -> None:

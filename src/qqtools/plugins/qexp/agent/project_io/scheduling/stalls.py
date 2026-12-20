@@ -16,9 +16,7 @@ if TYPE_CHECKING:
 
 SCAN_YIELD_REQUEST_ENV = "QEXP_PROJECT_IO_SCAN_YIELD_REQUEST"
 
-SCAN_OPERATIONS = frozenset(
-    {"scheduler_observe", "scheduler_primary_probe", "scheduler_quiescence_probe", "idle_job_probe"}
-)
+SCAN_OPERATIONS = frozenset({"scheduler_observe", "scheduler_primary_probe", "scheduler_quiescence_probe"})
 
 
 @dataclass(frozen=True, slots=True)

@@ -38,7 +38,6 @@ class PublishDecisionFacts:
     spec_supersedes_outcome_unknown: bool
     spec_outcome_unknown_reason: str | None
     reconcile_fenced_claim: bool = False
-    reconcile_authority_orphan_recovery: bool = False
     reconcile_authority_termination_commit: bool = False
     reconcile_authority_terminal_publish: bool = False
     reconciliation_epoch: str | None = None
@@ -90,8 +89,7 @@ def classify_publish_decision(facts: PublishDecisionFacts) -> PublishDecision:
         and facts.epoch_runtime_id == facts.request_runtime_id
         and facts.epoch_executor_epoch == facts.reconciliation_epoch
         and (
-            (facts.reconcile_authority_orphan_recovery and facts.request_operation_kind == "authority_orphan_recovery")
-            or (
+            (
                 facts.reconcile_authority_termination_commit
                 and facts.request_operation_kind == "authority_termination_commit"
             )
@@ -139,11 +137,7 @@ def classify_publish_decision(facts: PublishDecisionFacts) -> PublishDecision:
                 clear_evidence=clear_evidence,
             )
         if not (
-            (
-                facts.reconcile_authority_orphan_recovery
-                or facts.reconcile_authority_termination_commit
-                or facts.reconcile_authority_terminal_publish
-            )
+            (facts.reconcile_authority_termination_commit or facts.reconcile_authority_terminal_publish)
             and facts.existing_status in _SUPERSEDABLE_EXISTING_STATUSES
         ):
             return PublishDecision(

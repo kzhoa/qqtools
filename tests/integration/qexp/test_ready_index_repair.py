@@ -109,5 +109,7 @@ def test_corrupt_task_truth_is_visible_and_blocks_ready_v3_repair(tmp_path: Path
     repaired = _finish_repair(cfg)
 
     assert repaired["outcome"] == "blocked"
-    assert "maintenance_phase_failed" in repaired["blocked"]
+    assert "rank_authority" in repaired["blocked"]
+    assert repaired["failure"]["code"] == "task_record_corrupt"
+    assert repaired["failure"]["phase"] == "rank_authority"
     assert read_json(state_path)["ready_v3"]["state"] == "invalid_state_token"

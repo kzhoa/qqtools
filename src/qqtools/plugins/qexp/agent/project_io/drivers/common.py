@@ -38,7 +38,6 @@ AUTHORITY_OPERATION_KINDS = frozenset(
     {
         "authority_service",
         "authority_renewal",
-        "authority_orphan_recovery",
         "authority_terminal_observe",
         "authority_termination_commit",
         "authority_terminal_publish",
@@ -47,7 +46,6 @@ AUTHORITY_OPERATION_KINDS = frozenset(
 )
 AUTHORITY_MUTATION_OPERATION_KINDS = frozenset(
     {
-        "authority_orphan_recovery",
         "authority_termination_commit",
         "authority_terminal_publish",
         "authority_running_publish",
@@ -72,10 +70,7 @@ VALIDATION_INDEPENDENT_RECONCILIATION_OPERATION_KINDS = frozenset(
         "scheduler_primary_probe",
         "scheduler_verify_primary_emptiness",
         "scheduler_quiescence_probe",
-        "idle_job_probe",
-        "idle_decision_guard",
         "scheduler_claim",
-        "scheduler_due_offer",  # QQTOOLS-COMPAT-0037: L1 v1.4.6-controller worker no-op
         "scheduler_ready_index_build",
         "maintenance_descriptor_advance",
         "maintenance_flush_event",
@@ -89,7 +84,6 @@ PREVALIDATION_RESOLVER_NAMES = {
     "machine_snapshot_publish": "resolve_stale_machine_snapshot",
     "authority_terminal_observe": "resolve_stale_authority_terminal_observe",
     "authority_renewal": "resolve_stale_authority_renewal",
-    "authority_orphan_recovery": "resolve_stale_authority_orphan_recovery",
     "authority_termination_commit": "resolve_stale_authority_termination_commit",
     "authority_terminal_publish": "resolve_stale_authority_terminal_publish",
     "authority_running_publish": "resolve_stale_authority_running_publish",
@@ -133,7 +127,6 @@ SERVICE_CLASS_BY_OPERATION_KIND = {
     "registration_renew": "authority",
     "authority_service": "authority",
     "authority_renewal": "authority",
-    "authority_orphan_recovery": "authority",
     "authority_terminal_observe": "authority",
     "authority_termination_commit": "authority",
     "authority_terminal_publish": "authority",
@@ -144,7 +137,6 @@ SERVICE_CLASS_BY_OPERATION_KIND = {
     "scheduler_claim": "primary",
     "scheduler_launch_authorize": "primary",
     "scheduler_reservation_reconcile": "primary",
-    "scheduler_due_offer": "background",  # QQTOOLS-COMPAT-0037
     "scheduler_quiescence_probe": "primary",
     "scheduler_ready_index_build": "background",
     "maintenance_descriptor_advance": "background",
@@ -274,9 +266,7 @@ class DriverServices:
         )
 
     def request_identity(self, request: ProjectIORequest) -> ValidationIdentity:
-        if request.operation_kind == "idle_decision_guard":
-            machine_name = request.project_id
-        elif request.operation_kind == "scheduler_verify_primary_emptiness":
+        if request.operation_kind == "scheduler_verify_primary_emptiness":
             machine_name = request.parameters["targets"][0]["machine_name"]
         else:
             machine_name = request.parameters["machine_name"]

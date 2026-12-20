@@ -459,7 +459,7 @@ def test_evidence_consumers_do_not_import_scheduler_private_process_helpers():
         }
         assert not scheduling_imports & forbidden, scheduling_path.name
 
-    for relative_path in ("authority.py", "doctor.py", "runtime/attempt_recovery.py"):
+    for relative_path in ("authority.py", "doctor.py"):
         tree = ast.parse((source_root / relative_path).read_text(encoding="utf-8"))
         imported = {
             alias.name

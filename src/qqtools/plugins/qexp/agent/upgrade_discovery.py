@@ -368,105 +368,7 @@ class MachineUpgradeWorker:
             self.runtime.upgrade_next_pass_at = time.monotonic() + self.budget.min_pass_interval_seconds
 
 
-# QQTOOLS-COMPAT-0037: Automatic L1 discovery and activation of legacy cursor_v1 and activating Projects.
-def _load_activation_recovery_config(binding: ProjectBinding) -> tuple[Any, str]:
-    """Return (recovery_cfg, activation_state) for 'legacy'/'activating' bindings, else (None, state)."""
-    from dataclasses import replace
-    from pathlib import Path
-
-    from ..config_types import RootConfig
-    from ..layout import load_machine_record
-    from ..runtime.project_activation import read_project_id
-    from ..runtime.project_contract import pending_initialization
-    from ..runtime.project_format import read_project_schema, schema_version_path, validate_ranked_activation_schema
-
-    probe_cfg = RootConfig(
-        shared_root=binding.shared_root,
-        project_root=binding.shared_root.parent,
-        machine_name=binding.machine_name,
-        runtime_root=Path(binding.runtime_root) if binding.runtime_root else binding.shared_root,
-    )
-    if not schema_version_path(probe_cfg).exists():
-        return None, "unverified"
-    if pending_initialization(probe_cfg) is not None:
-        return None, "initializing"
-    schema = read_project_schema(probe_cfg)
-    activation_state = validate_ranked_activation_schema(schema)
-    if activation_state == "ranked":
-        return None, "ranked"
-
-    actual_pid = read_project_id(binding.shared_root)
-    if actual_pid != binding.project_id:
-        raise RuntimeError(
-            f"Project identity mismatch for {binding.shared_root}: expected {binding.project_id!r}, got {actual_pid!r}."
-        )
-    record = load_machine_record(probe_cfg) or {}
-    machine = record.get("machine")
-    runtime_root = machine.get("runtime_root") if isinstance(machine, dict) else binding.runtime_root
-    if not isinstance(runtime_root, str) or not runtime_root:
-        raise RuntimeError(
-            f"machine {binding.machine_name!r} has no valid standalone runtime_root in {binding.shared_root}."
-        )
-    return replace(probe_cfg, runtime_root=Path(runtime_root)), activation_state
-
-
-# QQTOOLS-COMPAT-0037: Peer-capability-gated status classification for legacy cursor_v1 activation.
-def _ranked_queue_activation_discovery_status(
-    binding: ProjectBinding,
-    rec_cfg: Any,
-    activation_state: str,
-) -> dict[str, Any]:
-    from ..runtime.upgrade.ranked_queue_activation import _verify_active_peers_ranked_capable
-
-    if activation_state == "activating":
-        return {
-            "project_id": binding.project_id,
-            "shared_root": str(binding.shared_root),
-            "root_state": "activating",
-            "state": "runnable",
-            "phase": "activation",
-            "source_protocol": "cursor_v1",
-            "target_protocol": "ranked_queue_v1",
-            "blockers": [],
-            "pending": True,
-            "can_run": True,
-            "admission_blocked": True,
-            "migration_blocked": False,
-            "last_progress_at": None,
-            "next_probe_at": None,
-            "pause": None,
-            "repair": None,
-            "migrations": [],
-        }
-
-    missing_peers = _verify_active_peers_ranked_capable(rec_cfg)
-    can_activate = not missing_peers
-    blockers = [] if can_activate else [f"peers_missing_ranked_queue_v1:{','.join(missing_peers)}"]
-    return {
-        "project_id": binding.project_id,
-        "shared_root": str(binding.shared_root),
-        "root_state": "legacy",
-        "state": "runnable" if can_activate else "waiting",
-        "phase": "activation",
-        "source_protocol": "cursor_v1",
-        "target_protocol": "ranked_queue_v1",
-        "blockers": blockers,
-        "pending": True,
-        "can_run": can_activate,
-        "admission_blocked": True,
-        "migration_blocked": False,
-        "last_progress_at": None,
-        "next_probe_at": None,
-        "pause": None,
-        "repair": None,
-        "migrations": [],
-    }
-
-
 def _inspect_binding_upgrade_status(binding: ProjectBinding, *, discover_when_idle: bool) -> dict[str, Any]:
-    rec_cfg, activation_state = _load_activation_recovery_config(binding)
-    if rec_cfg is not None:
-        return _ranked_queue_activation_discovery_status(binding, rec_cfg, activation_state)
     b_cfg = binding.root_config(require_initialized=False)
     coordinator = UpgradeCoordinator(b_cfg)
     status = coordinator.status()
@@ -680,32 +582,6 @@ def _advance_registered_upgrades_locked(
     discovery = _discover_registered_upgrades_locked(runtime, force=force_discovery)
     _revision, bindings = runtime.load_registry()
 
-    # QQTOOLS-COMPAT-0037: Re-probe cached legacy projects awaiting peer capability during explicit advance passes.
-    if not force_discovery:
-        discovered_by_id = {
-            item.get("project_id"): item
-            for item in discovery.get("projects", ())
-            if isinstance(item.get("project_id"), str)
-        }
-        reprobed = 0
-        for binding in bindings:
-            if reprobed >= budget.max_projects:
-                break
-            cached_item = discovered_by_id.get(binding.project_id)
-            if not isinstance(cached_item, dict) or cached_item.get("root_state") != "legacy":
-                continue
-            if cached_item.get("state") != "waiting":
-                continue
-            reprobed += 1
-            try:
-                refreshed = _inspect_binding_upgrade_status(binding, discover_when_idle=True)
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-                continue
-            refreshed["project_id"] = binding.project_id
-            _update_discovery_summary_project(runtime, refreshed)
-        if reprobed:
-            discovery = _cached_discovery_result(runtime)
-
     pending_ids: set[str] = set(discovery.get("pending_project_ids", ()))
     discovered_projects = list(discovery.get("projects", ()))
     inaccessible_projects = list(discovery.get("inaccessible_projects", ()))
@@ -744,130 +620,40 @@ def _advance_registered_upgrades_locked(
             break
         # A project can only start a slice when its declared bounds fit the remaining machine
         # budget.  This preserves a hard per-pass cap independent of registered-root count.
-        activation_outcome: dict[str, Any] | None = None
-        rec_cfg: Any = None
-        activation_state = "ranked"
         try:
-            # QQTOOLS-COMPAT-0037: Peer-gated automatic activation of legacy cursor_v1 & recovery of activating Projects.
-            rec_cfg, activation_state = _load_activation_recovery_config(binding)
+            b_cfg = binding.root_config()
+            status = UpgradeCoordinator(b_cfg).status()
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-            rec_cfg = None
-            activation_state = "error"
-            activation_error = exc
-        else:
-            activation_error = None
-
-        if rec_cfg is not None:
-            from ..layout import load_machine_record
-            from ..runtime.admission_factories import PeersMissingCapabilityError, authorize_admin_recovery_context
-            from ..runtime.project_activation import read_project_id
-            from ..runtime.upgrade.ranked_queue_activation import activate_ranked_queue
-            from .project_io.fence import CallableMutationFence
-
-            if (
-                records_used + 1 > budget.max_records
-                or metadata_ops_used + 1 > budget.max_metadata_ops
-                or io_bytes_used + 1 > budget.max_io_bytes
-            ):
-                continue
-
-            def _verify_discovery_binding() -> None:
-                if read_project_id(binding.shared_root) != binding.project_id:
-                    raise RuntimeError(
-                        f"Project identity mismatch for {binding.shared_root}: expected {binding.project_id!r}."
-                    )
-                if load_machine_record(rec_cfg) is None:
-                    raise RuntimeError(f"machine {binding.machine_name!r} has no machine record.")
-
-            try:
-                recovery_ctx = authorize_admin_recovery_context(
-                    shared_root=rec_cfg.shared_root,
-                    project_root=rec_cfg.project_root,
-                    machine_name=rec_cfg.machine_name,
-                    runtime_root=rec_cfg.runtime_root,
-                    expected_project_id=binding.project_id,
-                    fence=CallableMutationFence(check=_verify_discovery_binding),
-                    canonical_paths=False,
-                    resume_only=(activation_state == "activating"),
-                    check_peer_capabilities=True,
-                )
-                activation_outcome = activate_ranked_queue(recovery_ctx)
+            status = {"migrations": [], "error": str(exc)}
+            b_cfg = None
+        active = next((item for item in status.get("migrations", ()) if item.get("state") != "completed"), {})
+        if (
+            records_used + int(active.get("max_records_per_slice", 1)) > budget.max_records
+            or metadata_ops_used + int(active.get("max_metadata_ops_per_slice", 1)) > budget.max_metadata_ops
+            or io_bytes_used + int(active.get("max_io_bytes_per_slice", 1)) > budget.max_io_bytes
+        ):
+            continue
+        try:
+            if b_cfg is None:
                 b_cfg = binding.root_config()
-                result = UpgradeCoordinator(b_cfg).advance()
-                result["ranked_queue"] = activation_outcome
-                if not result.get("pending") and result.get("state") == "idle":
-                    result["state"] = "completed"
-            except PeersMissingCapabilityError:
-                waiting_status = _ranked_queue_activation_discovery_status(binding, rec_cfg, "legacy")
-                _update_discovery_summary_project(runtime, waiting_status, update_runtime_sets=False)
-                next_runnable_waiting = set(getattr(runtime, "upgrade_runnable_projects", set()))
-                next_runnable_waiting.discard(binding.project_id)
-                runtime.upgrade_runnable_projects = next_runnable_waiting
-                runnable_ids.discard(binding.project_id)
-                pending_ids.add(binding.project_id)
-                continue
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-                if activation_state == "legacy" and "registered peers lack" in str(exc):
-                    waiting_status = _ranked_queue_activation_discovery_status(binding, rec_cfg, "legacy")
-                    _update_discovery_summary_project(runtime, waiting_status, update_runtime_sets=False)
-                    runnable_ids.discard(binding.project_id)
-                    pending_ids.add(binding.project_id)
-                    continue
-                result = {
-                    "project_id": binding.project_id,
-                    "shared_root": str(binding.shared_root),
-                    "state": "repair_required",
-                    "pending": True,
-                    "can_run": False,
-                    "admission_blocked": True,
-                    "migration_blocked": True,
-                    "phase": "activation",
-                    "source_protocol": "cursor_v1",
-                    "target_protocol": "ranked_queue_v1",
-                    "last_progress_at": None,
-                    "blockers": [str(exc)],
-                    "migrations": [],
-                    "pause": None,
-                    "repair": None,
-                }
-            active = {}
-        else:
-            try:
-                if activation_error is not None:
-                    raise activation_error
-                b_cfg = binding.root_config()
-                status = UpgradeCoordinator(b_cfg).status()
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-                status = {"migrations": [], "error": str(exc)}
-                b_cfg = None
-            active = next((item for item in status.get("migrations", ()) if item.get("state") != "completed"), {})
-            if (
-                records_used + int(active.get("max_records_per_slice", 1)) > budget.max_records
-                or metadata_ops_used + int(active.get("max_metadata_ops_per_slice", 1)) > budget.max_metadata_ops
-                or io_bytes_used + int(active.get("max_io_bytes_per_slice", 1)) > budget.max_io_bytes
-            ):
-                continue
-            try:
-                if b_cfg is None:
-                    b_cfg = binding.root_config()
-                result = UpgradeCoordinator(b_cfg).advance()
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-                result = {
-                    "project_id": binding.project_id,
-                    "shared_root": str(binding.shared_root),
-                    "state": "repair_required",
-                    "pending": True,
-                    "admission_blocked": True,
-                    "migration_blocked": True,
-                    "phase": None,
-                    "source_protocol": None,
-                    "target_protocol": None,
-                    "last_progress_at": None,
-                    "blockers": [str(exc)],
-                    "migrations": [],
-                    "pause": None,
-                    "repair": None,
-                }
+            result = UpgradeCoordinator(b_cfg).advance()
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            result = {
+                "project_id": binding.project_id,
+                "shared_root": str(binding.shared_root),
+                "state": "repair_required",
+                "pending": True,
+                "admission_blocked": True,
+                "migration_blocked": True,
+                "phase": None,
+                "source_protocol": None,
+                "target_protocol": None,
+                "last_progress_at": None,
+                "blockers": [str(exc)],
+                "migrations": [],
+                "pause": None,
+                "repair": None,
+            }
         results.append(result)
         records_used += int(active.get("max_records_per_slice", 1))
         metadata_ops_used += int(active.get("max_metadata_ops_per_slice", 1))

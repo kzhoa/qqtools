@@ -248,12 +248,21 @@ def is_attempt_superseded_by_cancel(root: Path, task: TaskRecord, attempt: Attem
 
 def is_attempt_detached_from_task(root: Path, task: TaskRecord, attempt: AttemptRecord) -> bool:
     """Return whether a non-terminal Attempt is durably detached from Task authority."""
+    fencing_epoch = task.claim_control.get("fencing_epoch")
+    current_attempt_number = task.attempt_control.get("current_attempt_number")
     if attempt.phase == "orphaned" and (
-        task.claim_control["active_claim"] is None
-        and task.claim_control["fencing_epoch"] > attempt.current_fencing_token
+        task.claim_control.get("active_claim") is None
+        and task.attempt_control.get("current_attempt_id") != attempt.attempt_id
+        and type(fencing_epoch) is int
+        and type(attempt.current_fencing_token) is int
+        and fencing_epoch > attempt.current_fencing_token
         and (
-            task.state["reason"] in {"cancelled_by_user", "orphan_superseded_by_retry"}
-            or (task.attempt_control["current_attempt_number"] or 0) > attempt.attempt_number
+            task.state.get("reason") in {"cancelled_by_user", "orphan_superseded_by_retry"}
+            or (
+                type(current_attempt_number) is int
+                and type(attempt.attempt_number) is int
+                and current_attempt_number > attempt.attempt_number
+            )
         )
     ):
         return True

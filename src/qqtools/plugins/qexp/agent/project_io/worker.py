@@ -48,7 +48,6 @@ _POOL_REQUEST_MAX_BYTES = 4096
 _DESCRIPTOR_SIZE = array("i").itemsize
 _RECONCILE_FLAGS = (
     "reconcile_fenced_claim",
-    "reconcile_authority_orphan_recovery",
     "reconcile_authority_termination_commit",
     "reconcile_authority_terminal_publish",
 )
@@ -163,7 +162,6 @@ def _publish_result(
     evidence: dict[str, Any],
     *,
     reconcile_fenced_claim: bool = False,
-    reconcile_authority_orphan_recovery: bool = False,
     reconcile_authority_termination_commit: bool = False,
     reconcile_authority_terminal_publish: bool = False,
     reconciliation_epoch: str | None = None,
@@ -220,7 +218,6 @@ def _publish_result(
                 spec_supersedes_outcome_unknown=spec.supersedes_outcome_unknown if spec is not None else False,
                 spec_outcome_unknown_reason=spec.outcome_unknown_reason if spec is not None else None,
                 reconcile_fenced_claim=reconcile_fenced_claim,
-                reconcile_authority_orphan_recovery=reconcile_authority_orphan_recovery,
                 reconcile_authority_termination_commit=reconcile_authority_termination_commit,
                 reconcile_authority_terminal_publish=reconcile_authority_terminal_publish,
                 reconciliation_epoch=reconciliation_epoch,
@@ -264,34 +261,17 @@ def _run(
     request_id: str,
     *,
     reconcile_fenced_claim: bool = False,
-    reconcile_authority_orphan_recovery: bool = False,
     reconcile_authority_termination_commit: bool = False,
     reconcile_authority_terminal_publish: bool = False,
-    idle_guard_fd: int | None = None,
 ) -> int:
-    """Run one durable request, taking ownership of any supplied guard descriptor."""
-    channel = None
-    if idle_guard_fd is not None:
-        try:
-            channel = socket.socket(fileno=idle_guard_fd)
-        except OSError:
-            with suppress(OSError):
-                os.close(idle_guard_fd)
-            return 1
-    try:
-        return _run_request(
-            root,
-            request_id,
-            reconcile_fenced_claim=reconcile_fenced_claim,
-            reconcile_authority_orphan_recovery=reconcile_authority_orphan_recovery,
-            reconcile_authority_termination_commit=reconcile_authority_termination_commit,
-            reconcile_authority_terminal_publish=reconcile_authority_terminal_publish,
-            idle_guard_channel=channel,
-        )
-    finally:
-        # A refused handshake or fenced request can return before the guard serves.
-        if channel is not None and channel.fileno() != -1:
-            channel.close()
+    """Run one durable request."""
+    return _run_request(
+        root,
+        request_id,
+        reconcile_fenced_claim=reconcile_fenced_claim,
+        reconcile_authority_termination_commit=reconcile_authority_termination_commit,
+        reconcile_authority_terminal_publish=reconcile_authority_terminal_publish,
+    )
 
 
 def _run_request(
@@ -299,10 +279,8 @@ def _run_request(
     request_id: str,
     *,
     reconcile_fenced_claim: bool,
-    reconcile_authority_orphan_recovery: bool,
     reconcile_authority_termination_commit: bool,
     reconcile_authority_terminal_publish: bool,
-    idle_guard_channel: socket.socket | None,
 ) -> int:
     from ...runtime.paths import machine_runtime_paths
 
@@ -323,12 +301,9 @@ def _run_request(
     spec = OPERATION_SPECS.get(request.operation_kind)
     if spec is None:
         raise ProjectIOProtocolError("worker operation is not implemented by this version.")
-    if idle_guard_channel is not None and not spec.is_idle_decision_guard:
-        return 1
 
     reconcile_flags = {
         "reconcile_fenced_claim": reconcile_fenced_claim,
-        "reconcile_authority_orphan_recovery": reconcile_authority_orphan_recovery,
         "reconcile_authority_termination_commit": reconcile_authority_termination_commit,
         "reconcile_authority_terminal_publish": reconcile_authority_terminal_publish,
     }
@@ -351,7 +326,6 @@ def _run_request(
     replay_authority_mutation = any(
         reconcile_flags[flag]
         for flag in (
-            "reconcile_authority_orphan_recovery",
             "reconcile_authority_termination_commit",
             "reconcile_authority_terminal_publish",
         )
@@ -369,17 +343,6 @@ def _run_request(
                 {},
             )
             else 1
-        )
-    if spec.is_idle_decision_guard:
-        assert spec.idle_guard_runner is not None
-        return spec.idle_guard_runner(
-            root,
-            paths,
-            request,
-            process,
-            idle_guard_channel,
-            matching_handshake=_matching_handshake,
-            publish_result=_publish_result,
         )
 
     fence = MutationFence(request=request, runtime_root=root, paths=paths)
@@ -537,7 +500,7 @@ def _receive_pool_request(channel: socket.socket) -> tuple[str, dict[str, bool],
             descriptors.extend(received)
             if not complete_size or complete_size != len(data):
                 valid = False
-        if not valid or len(descriptors) > 1:
+        if not valid or descriptors:
             raise ValueError("invalid Project I/O pool request packet")
         if not packet and not descriptors:
             return None
@@ -554,7 +517,7 @@ def _receive_pool_request(channel: socket.socket) -> tuple[str, dict[str, bool],
             or len(reconcile_flags) != len(set(reconcile_flags))
         ):
             raise ValueError("invalid Project I/O pool request flags")
-        return request_id, dict.fromkeys(reconcile_flags, True), descriptors.pop() if descriptors else None
+        return request_id, dict.fromkeys(reconcile_flags, True), None
     finally:
         for descriptor in descriptors:
             with suppress(OSError):
@@ -568,10 +531,10 @@ def _serve_pool(root: Path, channel: socket.socket) -> int:
     channel.setblocking(True)
     os.environ.pop(SCAN_YIELD_REQUEST_ENV, None)
     while (received := _receive_pool_request(channel)) is not None:
-        request_id, reconcile_flags, guard_fd = received
+        request_id, reconcile_flags, _guard_fd = received
         os.environ[SCAN_YIELD_REQUEST_ENV] = request_id
         try:
-            code = Context().run(_run, root, request_id, idle_guard_fd=guard_fd, **reconcile_flags)
+            code = Context().run(_run, root, request_id, **reconcile_flags)
         finally:
             os.environ.pop(SCAN_YIELD_REQUEST_ENV, None)
         if code != 0:

@@ -42,7 +42,6 @@ from .lease_and_running import (
     _MAX_AUTHORITY_SCAN_STATES,
     advance_authority_renewals,
 )
-from .orphan_recovery import OrphanRecovery
 from .process_watch import _AuthorityQuiescenceCensus, _DirectoryMutationWatch, _InotifyMux
 from .process_watch import binding_prefix as _authority_due_binding_prefix
 from .process_watch import binding_signature as _authority_binding_signature
@@ -105,7 +104,6 @@ _SUPERVISION_OPERATION_KINDS = frozenset(
     {
         "authority_service",
         "authority_renewal",
-        "authority_orphan_recovery",
         "authority_terminal_observe",
         "authority_termination_commit",
         "authority_terminal_publish",
@@ -129,7 +127,6 @@ class AttemptSupervisionCoordinator:
         self._termination_states: dict[tuple[str, ...], _TerminationBindingState] = {}
         self._termination_candidates: dict[tuple[str, str], _TerminationCandidate] = {}
         self._termination_binding_offset = 0
-        self._orphan_recovery = OrphanRecovery(runtime, controller)
         self._initial_reconciliation_scans: dict[tuple[str, ...], dict[str, EvidenceScan]] = {}
         self._initial_termination_scans: dict[tuple[str, ...], dict[str, EvidenceScan]] = {}
         self._initial_termination_top_complete: set[tuple[str, ...]] = set()
@@ -159,7 +156,6 @@ class AttemptSupervisionCoordinator:
         self._termination_states.clear()
         self._termination_candidates.clear()
         self._termination_binding_offset = 0
-        self._orphan_recovery.close()
         for scans in self._initial_reconciliation_scans.values():
             for scan in scans.values():
                 scan.close()
@@ -219,8 +215,6 @@ class AttemptSupervisionCoordinator:
             and (candidate.convergence is None or candidate.convergence.state != "converged")
             for candidate in self._termination_candidates.values()
         ):
-            return True
-        if self._orphan_recovery.has_pending(signature):
             return True
         if signature in self._initial_deferred_lanes:
             return True
@@ -932,10 +926,6 @@ class AttemptSupervisionCoordinator:
             (
                 "terminations",
                 lambda: self.advance_terminations(bindings, registry_revision),
-            ),
-            (
-                "orphan_recoveries",
-                lambda: self.advance_orphan_recoveries(bindings, registry_revision),
             ),
         )
         for name, advance in lanes:
@@ -1786,14 +1776,6 @@ class AttemptSupervisionCoordinator:
                     return "deferred"
         except _TERMINATION_SOURCE_ERRORS:
             return "deferred"
-
-    def advance_orphan_recoveries(
-        self,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-    ) -> dict[str, Mapping[str, Any]]:
-        """Advance the machine-local orphan recovery lane."""
-        return self._orphan_recovery.advance(bindings, registry_revision)
 
     def _advance_termination_commit_proofs(
         self,

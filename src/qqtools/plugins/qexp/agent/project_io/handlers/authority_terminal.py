@@ -39,7 +39,7 @@ def observe_project_io_terminal_state(
 ) -> dict[str, Any]:
     """Read one exact active or detached Attempt snapshot under authority locks."""
 
-    def read_attempt() -> tuple[AttemptRecord | None, str | None]:
+    def read_attempt(task: TaskRecord | None = None) -> tuple[AttemptRecord | None, str | None]:
         try:
             raw = attempt_path(cfg.shared_root, task_id, attempt_number).read_bytes()
         except FileNotFoundError:
@@ -47,7 +47,10 @@ def observe_project_io_terminal_state(
         value = json.loads(raw.decode("utf-8"))
         if not isinstance(value, dict):
             raise ValueError("Attempt record must contain a JSON object.")
-        return AttemptRecord.from_dict(value), hashlib.sha256(raw).hexdigest()
+        return (
+            AttemptRecord.from_dict_for_task(value, task=task),
+            hashlib.sha256(raw).hexdigest(),
+        )
 
     def evidence(
         outcome: str,
@@ -92,7 +95,7 @@ def observe_project_io_terminal_state(
         task = load_task(cfg, task_id)
         if task.depends_on_task_ids != initial.depends_on_task_ids:
             raise RuntimeError("Task dependency identity changed while Project-I/O locks were acquired.")
-        attempt, attempt_digest = read_attempt()
+        attempt, attempt_digest = read_attempt(task)
         if attempt is None:
             return evidence("stale", "attempt_missing", task, None, None)
         if not attempt_matches_identity(
@@ -190,7 +193,7 @@ def publish_project_io_terminal_transition(
 ) -> dict[str, Any]:
     """Publish one digest-bound terminal transition and its shared lifecycle evidence."""
 
-    def read_attempt() -> tuple[AttemptRecord | None, str | None]:
+    def read_attempt(task: TaskRecord | None = None) -> tuple[AttemptRecord | None, str | None]:
         try:
             raw = attempt_path(cfg.shared_root, task_id, attempt_number).read_bytes()
         except FileNotFoundError:
@@ -198,7 +201,10 @@ def publish_project_io_terminal_transition(
         value = json.loads(raw.decode("utf-8"))
         if not isinstance(value, dict):
             raise ValueError("Attempt record must contain a JSON object.")
-        return AttemptRecord.from_dict(value), hashlib.sha256(raw).hexdigest()
+        return (
+            AttemptRecord.from_dict_for_task(value, task=task),
+            hashlib.sha256(raw).hexdigest(),
+        )
 
     def evidence(
         outcome: str,
@@ -264,7 +270,7 @@ def publish_project_io_terminal_transition(
         task = load_task(cfg, task_id)
         if task.depends_on_task_ids != initial.depends_on_task_ids:
             raise RuntimeError("Task dependency identity changed while Project-I/O locks were acquired.")
-        attempt, attempt_digest = read_attempt()
+        attempt, attempt_digest = read_attempt(task)
         if attempt is None:
             return evidence("stale", "attempt_missing", task, None, None)
         if (

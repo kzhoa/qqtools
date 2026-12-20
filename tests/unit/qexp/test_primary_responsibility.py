@@ -519,11 +519,8 @@ def test_materialized_manifest_is_supervised_before_candidate_ack(qualified, mon
         supervisor.close()
 
 
-@pytest.mark.parametrize("kind", ["supervision", "recovery"])
 @pytest.mark.parametrize("cache_limit", [0, 256])
-def test_occupied_control_slot_requires_each_initial_candidate_to_finish(qualified, monkeypatch, kind, cache_limit):
-    from qqtools.plugins.qexp.runtime import attempt_recovery
-
+def test_occupied_control_slot_requires_each_initial_candidate_to_finish(qualified, monkeypatch, cache_limit):
     cfg, owner, ledger = qualified
     identities = [f"task-{n}-attempt-1" for n in range(1000) if identity_key(f"task-{n}-attempt-1")[0] == "f"][:2]
     for identity in identities:
@@ -542,26 +539,12 @@ def test_occupied_control_slot_requires_each_initial_candidate_to_finish(qualifi
     completed = set()
 
     def steps(identity):
-        if kind == "recovery" and identity in completed:
-            return
         yield
         yield
         completed.add(identity)
 
-    if kind == "supervision":
-        monkeypatch.setattr(supervisor, "supervision_steps", lambda process: steps(process["attempt_id"]))
-        monkeypatch.setattr(supervisor, "_supervise", work.supervise)
-    else:
-        monkeypatch.setattr(
-            attempt_recovery, "recovery_steps", lambda cfg, task, identity, token, **kw: steps(identity)
-        )
-        # Successful recovery changes authority truth; the real supervisor no
-        # longer queues recovery for that Attempt on each subsequent discovery.
-        monkeypatch.setattr(
-            supervisor,
-            "_supervise",
-            lambda process: None if process["attempt_id"] in completed else work.recover(process),
-        )
+    monkeypatch.setattr(supervisor, "supervision_steps", lambda process: steps(process["attempt_id"]))
+    monkeypatch.setattr(supervisor, "_supervise", work.supervise)
     reader = work._responsibilities
     try:
         for _ in range(200):

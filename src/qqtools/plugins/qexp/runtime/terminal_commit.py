@@ -173,7 +173,10 @@ def _commit_terminal_transition_locked(
 
     path = attempt_path(cfg.shared_root, transition.task_id, transition.attempt_number)
     try:
-        attempt = AttemptRecord.from_dict(read_json(path))
+        attempt = AttemptRecord.from_dict(
+            read_json(path),
+            allow_historical_orphaned=("orphaned" in transition.allowed_attempt_phases),
+        )
     except FileNotFoundError:
         if not _can_commit_missing_attempt(transition):
             return TerminalCommitResult("rejected", reason="attempt_missing")
@@ -218,7 +221,7 @@ def _commit_terminal_transition_locked(
         )
     )
     if attempt_target_matches and task_target_matches:
-        if transition.claim_mode == "active":
+        if transition.claim_mode in {"active", "detached"}:
             reservation_id = attempt.reservation_id
             reservation_machine = attempt.machine_name
         if mutation_fence is None:

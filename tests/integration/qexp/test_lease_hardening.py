@@ -11,7 +11,6 @@ from qqtools.plugins.qexp.authority import AuthoritySupervisor
 from qqtools.plugins.qexp.commands.group import create_group
 from qqtools.plugins.qexp.infrastructure.clock import ClockCapability
 from qqtools.plugins.qexp.infrastructure.process import process_start_time_ticks as _process_start_time_ticks
-from qqtools.plugins.qexp.runtime.attempt_recovery import recover_running_attempt
 from qqtools.plugins.qexp.runtime.lease import LeasePolicy, LeaseRenewalOutcome, save_lease_policy
 from qqtools.plugins.qexp.runtime.paths import attempt_path
 from qqtools.plugins.qexp.runtime.process_evidence import ProcessEvidence
@@ -86,7 +85,6 @@ def test_unqualified_clock_creates_local_safe_claim_and_blocks_expiry(tmp_path: 
     renewal = renew_attempt_lease(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
     assert renewal.outcome is LeaseRenewalOutcome.NOT_REQUIRED
     assert not expire_claim(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    assert recover_running_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token) is None
 
 
 def test_shared_termination_commitment_rejects_renewal(tmp_path: Path):
@@ -329,7 +327,7 @@ def test_expired_prelaunch_claim_requeues_without_creating_an_orphan(tmp_path: P
     assert expired.phase == "cancelled"
     assert expired.result["reason"] == "lease_expired_before_launch"
     assert expired.timestamps["finished_at"] is not None
-    assert expired.timestamps["orphaned_at"] is None
+    assert "orphaned_at" not in expired.timestamps
     assert current.state["projection"] == "queued"
     assert current.claim_control["active_claim"] is None
     assert not expire_claim(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)

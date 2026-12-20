@@ -28,7 +28,6 @@ from qqtools.plugins.qexp.runtime.records import TaskRecord, TaskSpec
 from qqtools.plugins.qexp.runtime.scheduling_mutations import GatherOverlay, build_placement, build_scheduling
 from qqtools.plugins.qexp.runtime.store import atomic_replace
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 
 
 def _make_cfg(tmp_path: Path, machine_name: str = "g2") -> RootConfig:
@@ -37,7 +36,6 @@ def _make_cfg(tmp_path: Path, machine_name: str = "g2") -> RootConfig:
         machine_name,
         runtime_root=(tmp_path / "machine" / machine_name).resolve(),
     )
-    activate_ranked_queue(cfg)
     return cfg
 
 

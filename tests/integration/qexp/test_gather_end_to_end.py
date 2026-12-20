@@ -38,7 +38,6 @@ from qqtools.plugins.qexp.runtime.records import TaskRecord, utc_now
 from qqtools.plugins.qexp.runtime.resources.reservations import release, reserve
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 from tests.helpers.qexp.resources import track_and_shutdown_project_io_executors
 from tests.helpers.qexp.scheduling import attached_project_io_executor
 from tests.helpers.qexp.worker_diagnostics import describe_project_io_workers
@@ -444,8 +443,6 @@ def test_gather_e2e_capacity_matrix_and_external_vram_suspension(
     initialize_machine(rt_peer, "g2", agent_mode="daemon")
     cfg_other = init_shared_root((tmp_path / "p_other" / ".qexp").resolve(), "g1", runtime_root=rt_g1.root)
     cfg_gather = init_shared_root((tmp_path / "p_gather" / ".qexp").resolve(), "g1", runtime_root=rt_g1.root)
-    activate_ranked_queue(cfg_other)
-    activate_ranked_queue(cfg_gather)
 
     b_other = rt_g1.add_binding(cfg_other.shared_root, "g1")
     b_gather = rt_g1.add_binding(cfg_gather.shared_root, "g1")
@@ -717,7 +714,6 @@ def test_gather_e2e_worker_group_quota_matrix(
 
     cfg = init_shared_root((tmp_path / "p_quota" / ".qexp").resolve(), "g1", runtime_root=rt_g1.root)
     init_shared_root(cfg.shared_root, "g2", runtime_root=rt_g2.root)
-    activate_ranked_queue(cfg)
 
     b_g1 = rt_g1.add_binding(cfg.shared_root, "g1")
     b_g2 = rt_g2.add_binding(cfg.shared_root, "g2")
@@ -860,7 +856,6 @@ def test_gather_e2e_non_destructive_overlay_borrow_and_idle_job(
 
     cfg = init_shared_root((tmp_path / "p_pool" / ".qexp").resolve(), "g1", runtime_root=rt_g1.root)
     init_shared_root(cfg.shared_root, "g2", runtime_root=rt_g2.root)
-    activate_ranked_queue(cfg)
 
     b_g1 = rt_g1.add_binding(cfg.shared_root, "g1")
     b_g2 = rt_g2.add_binding(cfg.shared_root, "g2")

@@ -8,6 +8,7 @@ import json
 import re
 import secrets
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -19,7 +20,7 @@ MACHINE_PATTERN = TASK_ID_PATTERN
 GROUP_PATTERN = TASK_ID_PATTERN
 
 TASK_PHASES = ("queued", "running", "succeeded", "failed", "cancelled", "blocked")
-ATTEMPT_PHASES = ("claimed", "starting", "running", "succeeded", "failed", "cancelled", "orphaned")
+ATTEMPT_PHASES = ("claimed", "starting", "running", "succeeded", "failed", "cancelled")
 QUEUE_SCOPES = ("home", "shared")
 SHARING_MODES = ("private", "spillover")
 RANKED_PLACEMENT_MODES = ("group", "machines")
@@ -29,6 +30,11 @@ WORKER_STATES = ("active", "draining", "removing")
 WORKER_ROLES = ("primary", "borrow")
 SUBMISSION_STATES = ("preparing", "committing", "committed", "aborted", "blocked")
 AUTHORITY_MODES = ("bounded_lease", "holder_bound")
+
+_ALLOW_HISTORICAL_ORPHANED_READ: ContextVar[bool] = ContextVar(
+    "_allow_historical_orphaned_read",
+    default=False,
+)
 
 
 def utc_now() -> str:
@@ -444,7 +450,7 @@ class TaskRecord:
         return {"meta": self.meta, "task": body}
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any], *, allow_legacy_non_terminal: bool = False) -> "TaskRecord":
+    def from_dict(cls, data: dict[str, Any]) -> "TaskRecord":
         if not isinstance(data, dict) or set(data) != {"meta", "task"}:
             raise ValueError("task document must contain exact top-level keys {'meta', 'task'}.")
         task = data["task"]
@@ -478,13 +484,6 @@ class TaskRecord:
                     task["placement_policy"],
                     group_name=task.get("group_name"),
                 )
-                scheduling = None
-            elif allow_legacy_non_terminal:
-                # QQTOOLS-COMPAT-0037: Activation-only decode of live cursor_v1 Tasks during L1 upgrade.
-                _validate_legacy_placement_fields(task["placement_policy"], task["placement_runtime"])
-                placement_policy = task["placement_policy"]
-                placement_runtime = task["placement_runtime"]
-                placement = None
                 scheduling = None
             else:
                 raise ValueError(
@@ -550,8 +549,9 @@ class AttemptRecord:
         validate_identifier(self.attempt_id, "attempt_id")
         validate_identifier(self.task_id, "task_id")
         validate_identifier(self.machine_name, "machine_name")
-        if self.phase not in ATTEMPT_PHASES:
-            raise ValueError("attempt phase is invalid.")
+        allow_historical = self.phase == "orphaned" and _ALLOW_HISTORICAL_ORPHANED_READ.get()
+        if self.phase not in ATTEMPT_PHASES and not allow_historical:
+            raise ValueError(f"Unsupported Attempt phase: {self.phase!r}.")
         if self.authority_mode is None:
             if self.phase not in {"succeeded", "failed", "cancelled"}:
                 raise ValueError("Only a terminal Attempt may have no execution authority.")
@@ -610,7 +610,6 @@ class AttemptRecord:
                 "launch_authorized_at": None,
                 "process_created_at": None,
                 "running_at": None,
-                "orphaned_at": None,
                 "recovered_at": None,
                 "finished_at": None,
             },
@@ -619,6 +618,8 @@ class AttemptRecord:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        if self.phase not in ATTEMPT_PHASES:
+            raise ValueError(f"Unsupported Attempt phase for write: {self.phase!r}.")
         values = {
             key: getattr(self, key)
             for key in (
@@ -640,12 +641,36 @@ class AttemptRecord:
                 "result",
             )
         }
+        timestamps = values["timestamps"]
+        if isinstance(timestamps, dict) and "orphaned_at" in timestamps and timestamps["orphaned_at"] is None:
+            values["timestamps"] = {k: v for k, v in timestamps.items() if k != "orphaned_at"}
         return {"meta": self.meta, "attempt": values}
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "AttemptRecord":
+    def from_dict(cls, data: dict[str, Any], *, allow_historical_orphaned: bool = False) -> "AttemptRecord":
         value = dict(data["attempt"])
+        if allow_historical_orphaned and value.get("phase") == "orphaned":
+            token = _ALLOW_HISTORICAL_ORPHANED_READ.set(True)
+            try:
+                return cls(meta=data["meta"], **value)
+            finally:
+                _ALLOW_HISTORICAL_ORPHANED_READ.reset(token)
         return cls(meta=data["meta"], **value)
+
+    @classmethod
+    def from_dict_for_task(cls, data: dict[str, Any], *, task: TaskRecord | None) -> "AttemptRecord":
+        """Decode an Attempt with Task-aware historical ``orphaned`` tolerance.
+
+        A persisted ``orphaned`` Attempt is readable read-only only when it is
+        NOT ``task.attempt_control["current_attempt_id"]`` (or when ``task`` is
+        ``None`` after Task deletion). Active/current ``orphaned`` Attempts
+        always fail closed.
+        """
+        attempt = cls.from_dict(data, allow_historical_orphaned=True)
+        if attempt.phase == "orphaned" and task is not None:
+            if attempt.attempt_id == task.attempt_control.get("current_attempt_id"):
+                raise ValueError(f"Active current Attempt {attempt.attempt_id!r} has retired phase 'orphaned'.")
+        return attempt
 
 
 def validate_gpu_limit(value: Any, label: str = "gpu_limit_gpus") -> int | None:

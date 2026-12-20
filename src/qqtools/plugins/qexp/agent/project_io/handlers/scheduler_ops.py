@@ -157,11 +157,6 @@ def _scheduler_claim_op(
     claim_evidence = _scheduler_claim(request, runtime_root, fence)
     outcome = claim_evidence.get("outcome")
     if outcome in {"claimed", "no_claim"}:
-        # QQTOOLS-COMPAT-0037: v1.4.6 controllers send cursor=None and do not accept
-        # new Gather claim rejection reasons (held_by_gather, gather_unresolved).
-        if outcome == "no_claim" and "cursor" in request.parameters:
-            if claim_evidence.get("reason") in {"held_by_gather", "gather_unresolved"}:
-                claim_evidence = {**claim_evidence, "reason": "gather_changed"}
         return {**claim_evidence, "cursor_routes": None}
     raise ProjectIOProtocolError("scheduler_claim returned an unsupported outcome.")
 
@@ -308,17 +303,6 @@ def _scheduler_reservation_reconcile(
         "target_attempt_id": result.attempt_id,
         "target_fencing_token": result.fencing_token,
     }
-
-
-# QQTOOLS-COMPAT-0037: Bounded L1 worker-side no-op for v1.4.6 scheduler_due_offer requests.
-def _scheduler_due_offer_noop(
-    _request: ProjectIORequest,
-    _runtime_root: Path,
-    _paths: dict[str, Path],
-    _fence: MutationFence,
-) -> dict[str, Any]:
-    """Return a bounded noop for v1.4.6-controller scheduler_due_offer requests."""
-    return {"outcome": "noop", "reason": "no_due_deadline", "task_id": None}
 
 
 def _probe_slice_budget() -> SliceBudget:
@@ -495,33 +479,24 @@ def _quiescence_probe_slice(
 ) -> dict[str, Any]:
     from ....runtime.admission_factories import open_read_context
     from ..protocol.queue_adapter import unfreeze_mapping
-    from ..protocol.quiescence import is_initial_empty_legacy_probe_state
 
     wire_model = _wire_model_name(provider.provider_name)
     cfg = load_root_config(Path(request.canonical_shared_root), request.parameters["machine_name"])
     read_ctx = open_read_context(cfg)
-    # QQTOOLS-COMPAT-0038: an old daemon may launch this worker before its restart.
-    is_idle = request.operation_kind == "idle_job_probe"
     raw_ps = probe_state if probe_state is not None else request.parameters.get("probe_state")
     continuation: Mapping[str, Any] | None = None
     if isinstance(raw_ps, Mapping) and raw_ps.get("scheduling_model") == wire_model:
         raw_c = raw_ps.get("continuation")
         if isinstance(raw_c, Mapping):
             continuation = raw_c
-    elif is_initial_empty_legacy_probe_state(raw_ps):
-        # QQTOOLS-COMPAT-0037: Accept initial empty legacy probe_state on slice 1 from v1.4.6 controller.
-        pass
     elif raw_ps is not None:
         raise ValueError("cross-model quiescence probe continuation rejected.")
 
-    gpu_cap = request.parameters.get("gpu_capacity") if is_idle else None
-    cpu_cap = request.parameters.get("cpu_capacity") if is_idle else None
-    free_cap = int(gpu_cap) if gpu_cap is not None else 0
     machine_view = _build_machine_view_from_request(
         request,
         machine_name=cfg.machine_name,
-        free_gpu_cap=free_cap,
-        free_cpu_cap=int(cpu_cap) if cpu_cap is not None else 0,
+        free_gpu_cap=0,
+        free_cpu_cap=0,
     )
     quiescence_kwargs: dict[str, Any] = {"continuation": continuation}
     if _supports_kwarg(provider.probe_quiescence, "work_budget"):
@@ -529,7 +504,7 @@ def _quiescence_probe_slice(
     activity = provider.probe_quiescence(
         read_ctx,
         machine_view,
-        free_cap,
+        0,
         request.operation_kind,
         **quiescence_kwargs,
     )
@@ -557,7 +532,6 @@ def _scheduler_primary_probe(request: ProjectIORequest, _runtime_root: Path) -> 
 def _primary_probe_slice(request: ProjectIORequest, provider: Any, budget: SliceBudget) -> dict[str, Any]:
     from ....runtime.admission_factories import open_read_context
     from ..protocol.queue_adapter import unfreeze_mapping
-    from ..protocol.quiescence import is_initial_empty_legacy_probe_state
 
     wire_model = _wire_model_name(provider.provider_name)
     parameters = request.parameters
@@ -565,9 +539,6 @@ def _primary_probe_slice(request: ProjectIORequest, provider: Any, budget: Slice
     read_ctx = open_read_context(cfg)
     lane = parameters["lane"]
     ranked_probe_state = parameters.get("probe_state")
-    if isinstance(ranked_probe_state, Mapping) and is_initial_empty_legacy_probe_state(ranked_probe_state):
-        # QQTOOLS-COMPAT-0037: Accept initial empty legacy probe_state on slice 1 from v1.4.6 controller.
-        ranked_probe_state = None
     visible_cap = (
         int(parameters["visible_capacity"])
         if "visible_capacity" in parameters
@@ -624,7 +595,6 @@ def _primary_probe_slice(request: ProjectIORequest, provider: Any, budget: Slice
         "scheduling_model": wire_model,
         "demand": demand,
         "probe_state": next_state,
-        "route_revisions": None,  # QQTOOLS-COMPAT-0037: L1 v1.4.6 wire-envelope shim
         **({"emptiness_witness": emptiness_witness} if emptiness_witness is not None else {}),
     }
 
@@ -773,51 +743,3 @@ def _scheduler_quiescence_probe_op(
     request: ProjectIORequest, runtime_root: Path, _paths: dict[str, Path], _fence: MutationFence
 ) -> dict[str, Any]:
     return _scheduler_quiescence_probe(request, runtime_root)
-
-
-def run_idle_decision_guard(
-    root: Path,
-    paths: dict[str, Path],
-    request: ProjectIORequest,
-    process: ProjectIOProcess,
-    channel: socket.socket | None,
-    *,
-    matching_handshake: Callable[..., Any],
-    publish_result: Callable[..., bool],
-) -> int:
-    """Serve the dedicated AF_UNIX SCM_RIGHTS lock-FD handoff guard."""
-    from ...idle_guard_worker import serve_idle_decision_guard
-
-    def is_worker_current() -> bool:
-        current = matching_handshake(
-            paths, request.request_id, request.runtime_id, process.pid, process.start_time_ticks
-        )
-        return bool(
-            current
-            and current[0] == request
-            and current[2].active
-            and current[2].executor_epoch == request.executor_epoch
-        )
-
-    try:
-        if channel is None:
-            raise ValueError("Idle Job guard requires its live channel.")
-        with channel:
-            if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET:
-                raise ValueError("Idle Job guard requires a Unix seqpacket socket.")
-            if request.canonical_shared_root != str(root):
-                raise ValueError("Idle Job guard request identifies a different machine runtime root.")
-            serve_idle_decision_guard(
-                channel,
-                request,
-                root,
-                read_registry=lambda: read_worker_registry(root, allow_uninitialized_empty=True),
-                is_worker_current=is_worker_current,
-            )
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-        published = publish_result(
-            root, paths, request, process, "retryable_error", "project_io_idle_decision_guard_unavailable", {}
-        )
-    else:
-        published = publish_result(root, paths, request, process, "completed", None, {"closed": True})
-    return 0 if published else 1

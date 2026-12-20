@@ -32,7 +32,6 @@ def _shared_paths(root: Path) -> dict[str, Path]:
         "upgrade_journal": root / "operations" / "upgrades" / "journal.json",
         "upgrade_pause_intent": root / "operations" / "upgrades" / "pause-intent.json",
         "upgrade_repairs": root / "operations" / "upgrades" / "repairs",
-        "ranked_queue_activation": root / "operations" / "upgrades" / "ranked-queue-activation.json",
         "scheduling": root / "scheduling",
         "gathers": root / "scheduling" / "gathers",
         "rank_authority": root / "scheduling" / "rank-authority.json",

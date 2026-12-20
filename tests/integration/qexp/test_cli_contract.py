@@ -42,10 +42,10 @@ def _base_args(cfg) -> list[str]:
 def _mark_legacy_orphaned(cfg, task, attempt) -> None:
     """Build the supported historical orphan image without expiring new durable ownership."""
     path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
-    stored_attempt = AttemptRecord.from_dict(read_json(path))
-    stored_attempt.phase = "orphaned"
-    stored_attempt.timestamps["orphaned_at"] = "2026-10-01T00:00:00Z"
-    atomic_replace(path, stored_attempt.to_dict())
+    stored_attempt = read_json(path)
+    stored_attempt["attempt"]["phase"] = "orphaned"
+    stored_attempt["attempt"]["timestamps"]["orphaned_at"] = "2026-10-01T00:00:00Z"
+    atomic_replace(path, stored_attempt)
     stored_task = load_task(cfg, task.task_id)
     stored_task.state = {"projection": "blocked", "reason": "orphaned_attempt_requires_recovery"}
     stored_task.claim_control["active_claim"] = None
@@ -118,7 +118,7 @@ def test_blocked_orphan_cancel_reports_blocked_recovery_state(tmp_path: Path, ca
     assert load_task(cfg, task.task_id).state["projection"] == "blocked"
 
 
-def test_task_retry_accepts_blocked_orphan_without_acknowledgement(tmp_path: Path, monkeypatch, capsys):
+def test_task_retry_rejects_blocked_orphan_fail_closed(tmp_path: Path, monkeypatch, capsys):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     task = submit(cfg, ["echo", "ok"])
     attempt = claim_task(cfg, task.task_id, [0])
@@ -129,21 +129,19 @@ def test_task_retry_accepts_blocked_orphan_without_acknowledgement(tmp_path: Pat
         "qqtools.plugins.qexp.cli.porcelain_handlers.ensure_local_agent_active", lambda *_args, **_kwargs: False
     )
 
-    assert main([*_base_args(cfg), "retry", "--yes", task.task_id]) == 0
-
-    output = capsys.readouterr().out
-    assert task.task_id in output
-    assert "retried" in output.lower()
-    assert load_task(cfg, task.task_id).state["projection"] == "queued"
+    assert main([*_base_args(cfg), "retry", "--yes", task.task_id]) != 0
+    assert load_task(cfg, task.task_id).state["projection"] == "blocked"
 
 
 def test_task_retry_quiet_preserves_task_id_only_output(tmp_path: Path, monkeypatch, capsys) -> None:
+    from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
+
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     task = submit(cfg, ["echo", "ok"])
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    _mark_legacy_orphaned(cfg, task, attempt)
+    assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "test_failure")
     monkeypatch.setattr(
         "qqtools.plugins.qexp.cli.porcelain_handlers.ensure_local_agent_active", lambda *_args, **_kwargs: False
     )
@@ -702,7 +700,7 @@ def test_group_retry_failed_skips_blocked_orphans_and_requests_activation(tmp_pa
     output = capsys.readouterr().out
     assert "Retried: 1" in output
     assert failed_task.task_id in output
-    assert "Orphaned: 1" in output
+    assert "Blocked: 1" in output
 
 
 def test_agent_stop_returns_structured_status(tmp_path: Path, monkeypatch, capsys):

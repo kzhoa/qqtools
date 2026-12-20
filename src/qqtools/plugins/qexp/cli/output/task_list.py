@@ -212,8 +212,6 @@ def _location_value(row: Mapping[str, object], context: _RenderContext) -> str:
     if assigned:
         gpu_text = ",".join(text for _number, text in assigned)
         machine = f"{machine} · GPU{gpu_text}"
-    if location.get("orphaned") is True:
-        machine += " (orphaned)"
     return machine
 
 

@@ -149,25 +149,6 @@ class AuthorityWork:
         self._pending_started = None
         self._pending_kind = None
 
-    def recover(self, process: dict[str, object]) -> None:
-        """Queue at most one locked recovery inventory; other Attempts retry later."""
-        if self._pending_control is not None:
-            if self._responsibilities.discovery_mode == "primary":
-                raise RuntimeError("recovery candidate deferred while another control is pending")
-            return
-        from .runtime.attempt_recovery import recovery_steps
-
-        self._pending_attempt = process["attempt_id"]
-        self._pending_started = time.monotonic()
-        self._pending_kind = "recovery"
-        self._pending_control = recovery_steps(
-            self.supervisor.cfg,
-            process["task_id"],
-            process["attempt_id"],
-            process["fencing_token"],
-            reservation_runtime_root=self.supervisor.reservation_runtime_root,
-        )
-
     def supervise(self, process: dict[str, object]) -> None:
         """Finish a short inventory now, or retain one long inventory per project."""
         steps = self.supervisor.supervision_steps(process)

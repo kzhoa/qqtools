@@ -146,17 +146,12 @@ def machine_project_readiness(
 
 
 def _reconcile_readiness(runtime: MachineRuntime) -> InventoryReconciliation:
-    from .inventory_migration import migrate_v1_inventory_locked
-
     with runtime.agent_lifecycle_guard(), runtime.config_guard(), runtime.inventory_guard(), runtime.registry_guard():
         # Repair may initialize absent records, which cannot prove an empty roster.
         for name in ("inventory", "registry"):
             path = runtime.paths[name]
             if not S_ISREG(path.lstat().st_mode):
                 raise RuntimeError(f"MachineRuntime roster record is not a regular file: {path}")
-        migration = migrate_v1_inventory_locked(runtime)
-        if migration.status == "failed":
-            raise RuntimeError(migration.error or "Local v1 inventory migration failed.")
         return reconcile_live_bindings_locked(runtime)
 
 

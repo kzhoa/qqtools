@@ -34,7 +34,6 @@ from qqtools.plugins.qexp.runtime.store import atomic_replace
 from qqtools.plugins.qexp.runtime.submission import submit_specs
 from qqtools.plugins.qexp.runtime.task_queue_controls import move_tasks, pause_tasks, set_task_placement
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 from qqtools.plugins.qexp.task_list_fields import FIELD_HEADINGS, VIEWS, resolve_task_fields
 
 
@@ -72,7 +71,6 @@ def _setup_ranked_cluster(
         cfg = RootConfig.from_canonical_paths(shared_root, project_root, machine, rt_root)
         if idx == 0:
             initialize_shared_root(cfg)
-            activate_ranked_queue(cfg)
         register_project(rt, shared_root, machine)
         cfgs[machine] = cfg
 

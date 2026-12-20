@@ -258,7 +258,7 @@ capture. The flag does not reinterpret the legacy cursor or discard Task and
 Attempt truth.
 
 The full phase set covers Submission, cleanup, availability, Group cancellation,
-deadline indexes, orphan recovery, ready audit/build, group-ready members, Task
+deadline indexes, ready audit/build, group-ready members, Task
 observation, Submission control, and final verification. Phase rotation and
 per-phase cursors persist across CLI calls and agent restarts.
 
@@ -273,6 +273,14 @@ required.
 
 Domain steps across ordinary outbox service and `full_audit` report explicit
 progress and wait scopes:
+
+- `full_audit` schema v3 (`v1.4.12`): `DESCRIPTOR_SCHEMA_VERSION = 3` (8 phases;
+  `"orphan_recovery"` is retired). Completed schema-v2 descriptors (frozen
+  9-phase v2 layout) are recognized as valid read-only historical ancestors for
+  atomic v2→v3 supersession; non-terminal v2 descriptors fail closed with
+  guidance to settle the audit under `v1.4.11` before upgrading to `v1.4.12`.
+  Pointer repair writes the target descriptor's own `schema_version`
+  rather than stamping the global version.
 
 - `progress_scope="shared"` updates the shared descriptor (`state="running"`,
   `due_at=now`, `retry_count=0`, `failure=None`, `meaningful_progress=True`).
@@ -428,13 +436,11 @@ deduplication.
   verifying EOF pass — except when finishing a `known_attempt_verify` handoff
   during the read-only shared `attempts` stage, which intentionally preserves
   `cursor["offset"]` to avoid re-scanning and livelocking.
-- Under `QQTOOLS-COMPAT-0041`, upgraded hosts preserve legacy `v1.4.10`
-  `cursor["child"]["machine_scope"]` handoffs belonging to another still-pending
-  peer and adopt their own matching handoff (including `receipt_child` and
-  `local_progress_artifacts`, even when a local cursor already exists,
-  queueing deduplicated extras in `queued_handoffs` and recording canonical
-  fingerprints in `consumed_legacy_handoffs` so completed legacy handoffs are
-  never re-adopted). Malformed or mismatched `task_id` payloads fail closed.
+- Legacy `v1.4.10` `cursor["child"]["machine_scope"]` / `consumed_legacy_handoffs`
+  adoption (`QQTOOLS-COMPAT-0041`) is retired in `v1.4.12`. Active per-host
+  `active_handoff`, `queued_handoffs`, and `receipt_child` (including
+  `local_progress_artifacts`) remain intact, and malformed or mismatched
+  `task_id` payloads fail closed.
 - `resolve_cleanup_handoff_authority()` runs at the top of
   `_drain_active_handoff()` (shared by ordinary maintenance and standalone
   drain) using the actual persisted `local_cursor` dict (never a synthetic

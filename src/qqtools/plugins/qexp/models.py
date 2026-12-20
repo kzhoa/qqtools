@@ -24,7 +24,6 @@ PHASE_CANCELLED = "cancelled"
 PHASE_BLOCKED = "blocked"
 PHASE_DISPATCHING = "running"
 PHASE_STARTING = "running"
-PHASE_ORPHANED = "blocked"
 
 AGENT_MODE_ON_DEMAND = "on_demand"
 AGENT_MODE_DAEMON = "daemon"

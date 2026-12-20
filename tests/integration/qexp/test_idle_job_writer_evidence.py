@@ -2,61 +2,12 @@
 
 import pytest
 
-from qqtools.plugins.qexp import init_shared_root, submit
-from qqtools.plugins.qexp.agent import idle_guard_worker
+from qqtools.plugins.qexp import init_shared_root
 from qqtools.plugins.qexp.agent.context import MachineRuntime
 from qqtools.plugins.qexp.agent.setup import initialize_machine
-from qqtools.plugins.qexp.commands.group import create_group, group_control
-from qqtools.plugins.qexp.runtime import project_activation
-from qqtools.plugins.qexp.runtime.paths import group_path
 from qqtools.plugins.qexp.runtime.store import read_json
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
-
-
-@pytest.mark.parametrize("writer", ["group_resume", "submission"])
-def test_commit_with_unfinished_checkpoint_cannot_reuse_idle_proof(tmp_path, monkeypatch, writer):
-    runtime = MachineRuntime(tmp_path / "machine")
-    initialize_machine(runtime, "test", agent_mode="daemon")
-    cfg = init_shared_root(tmp_path / "project" / ".qexp", "test")
-    binding = runtime.add_binding(cfg.shared_root, "test")
-    if writer == "group_resume":
-        create_group(cfg, "jobs")
-        group_control(cfg, "jobs", "pause")
-    old, _ = idle_guard_worker._read_checkpoint(binding)
-    replace = project_activation.atomic_replace
-    reason = "group_dispatch_change" if writer == "group_resume" else "submission_commit"
-    truth = []
-
-    def fail_checkpoint(path, value):
-        if (
-            path == project_activation.activation_checkpoint_path(cfg.shared_root)
-            and value["project_activation"]["reason"] == reason
-        ):
-            if writer == "group_resume":
-                assert read_json(group_path(cfg.shared_root, "jobs"))["group"]["dispatch_state"] == "active"
-            else:
-                from qqtools.plugins.qexp.runtime.paths import shared_paths
-
-                files = shared_paths(cfg.shared_root)["submissions"].glob("*.json")
-                assert any(read_json(file)["submission"]["state"] == "committed" for file in files)
-            with pytest.raises(RuntimeError, match="pending Project activation"):
-                idle_guard_worker._read_checkpoint(binding)
-            truth.append(True)
-            raise OSError("checkpoint unavailable after business commit")
-        return replace(path, value)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(project_activation, "atomic_replace", fail_checkpoint)
-        if writer == "group_resume":
-            with pytest.raises(OSError, match="checkpoint unavailable after business commit"):
-                group_control(cfg, "jobs", "resume")
-        else:
-            # submit reconciles ambiguous success from committed business truth.
-            submit(cfg, ["true"], working_dir=tmp_path)
-    assert truth
-    project_activation.recover_project_activation(cfg.shared_root)
-    assert idle_guard_worker._read_checkpoint(binding)[0] != old
 
 
 def test_cutover_rejects_replaced_project_identity(tmp_path):

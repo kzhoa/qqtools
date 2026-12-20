@@ -454,7 +454,7 @@ def list_task_attempts(
     for number in page_numbers:
         path = attempt_path(cfg.shared_root, task_id, number)
         try:
-            record = AttemptRecord.from_dict(read_json(path))
+            record = AttemptRecord.from_dict_for_task(read_json(path), task=task)
         except FileNotFoundError as exc:
             items.append(
                 _attempt_unavailable_view(
@@ -515,7 +515,7 @@ def show_task_attempt(cfg: RootConfig, task_id: str, attempt_number: int) -> dic
     path = attempt_path(cfg.shared_root, task_id, attempt_number)
     if not path.is_file():
         raise FileNotFoundError(f"Attempt #{attempt_number} for Task {task_id!r} was not found.")
-    attempt = AttemptRecord.from_dict(read_json(path))
+    attempt = AttemptRecord.from_dict_for_task(read_json(path), task=task)
     if attempt.task_id != task_id or attempt.attempt_number != attempt_number:
         raise ValueError(f"Attempt record identity does not match Task {task_id!r} number {attempt_number}.")
     return _attempt_view(cfg, task, attempt, include_raw=True)
@@ -541,7 +541,7 @@ def read_task_log_range(
     if attempt_number is not None:
         path = attempt_path(cfg.shared_root, task_id, attempt_number)
         try:
-            attempt = AttemptRecord.from_dict(read_json(path))
+            attempt = AttemptRecord.from_dict_for_task(read_json(path), task=task)
         except FileNotFoundError as exc:
             raise LogUnavailableError(
                 f"Attempt #{attempt_number} record for Task {task_id!r} was not found.",

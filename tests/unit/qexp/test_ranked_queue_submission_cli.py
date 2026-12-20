@@ -43,9 +43,7 @@ from qqtools.plugins.qexp.runtime.paths import (
 )
 from qqtools.plugins.qexp.runtime.project_format import (
     PROJECT_FORMAT_VERSION,
-    RANKED_QUEUE_ACTIVATING_FENCE,
     RANKED_QUEUE_CAPABILITY,
-    is_ranked_queue_project,
     schema_version_path,
 )
 from qqtools.plugins.qexp.runtime.rank_authority import (
@@ -68,11 +66,6 @@ from qqtools.plugins.qexp.runtime.submission import (
 from qqtools.plugins.qexp.runtime.submission_plan import SubmissionTargetInvalid
 from qqtools.plugins.qexp.runtime.task_queue_controls import move_tasks, pause_tasks, resume_tasks, set_task_placement
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import (
-    activate_ranked_queue,
-    activation_journal_path,
-    migrated_claim_provenance_path,
-)
 from qqtools.plugins.qexp.scheduling.ranked_dispatch import observe_ranked_candidate
 from tests.helpers.qexp.scheduling import claim_task
 
@@ -199,133 +192,6 @@ def _strict_decode_legacy_resolved_context(operation: dict) -> dict:
         raise RuntimeError("3e22b186 strict decoder rejected resolved_context_digest mismatch")
     assert "scheduling_model" not in submission
     return context
-
-
-def test_legacy_cli_submission_strict_decode_and_resumed_private_placement(
-    tmp_path: Path,
-) -> None:
-    """P0-1 (L1 / B3): legacy v1.4.6 submissions omit default_grouped_placement and keep private placement across activation."""
-    from qqtools.plugins.qexp.runtime.paths import idempotency_path
-    from qqtools.plugins.qexp.runtime.submission import reconcile_submission, semantic_digest
-    from qqtools.plugins.qexp.runtime.submission_plan import (
-        encode_submission_plan,
-        normalize_submission_request,
-        prepare_submission_plan,
-    )
-
-    runtime = MachineRuntime(tmp_path / "rt-legacy-p01")
-    initialize_machine(runtime, "g1", agent_mode="daemon")
-    cfg_shared = init_shared_root(tmp_path / "legacy_p01" / ".qexp", "g1")
-    binding = register_project(runtime, cfg_shared.shared_root, "g1").binding
-    cfg = replace(cfg_shared, runtime_root=runtime.project_paths(binding.project_id)["root"])
-    publish_machine_snapshots(
-        cfg,
-        instance_id=binding.runtime_instance_id,
-        pid=12345,
-        agent_mode="daemon",
-        observed_state="active",
-        active_attempt_ids=[],
-        visible_gpu_ids=[0, 1],
-        reserved_gpu_ids=[],
-        heartbeat_interval_seconds=10.0,
-        started_at=utc_now(),
-        idle_since_at=None,
-    )
-    agent_file = shared_paths(cfg.shared_root)["machines"] / "g1" / "state" / "agent.json"
-    agent_doc = read_json(agent_file)
-    agent_doc["agent"]["registration_generation"] = binding.generation
-    atomic_replace(agent_file, agent_doc)
-
-    # 1. Construct a persisted v1.4.6 legacy cursor_v1 submission (without default_grouped_placement)
-    #    interrupted mid-commit (1 staged legacy Task, 1 unstaged) before ranked-queue-v1 activation.
-    req = normalize_submission_request(
-        [
-            {"command": ["echo", "t1"], "working_directory": str(tmp_path), "requested_gpus": 1},
-            {"command": ["echo", "t2"], "working_directory": str(tmp_path), "requested_gpus": 1},
-        ],
-        group_name="gLegacy",
-        kind="bulk",
-        worker_set=["g1"],
-        default_grouped_placement=None,
-    )
-    plan = prepare_submission_plan(cfg, req, idempotency_key="k-unfinished-across-act")
-    unfinished_doc = encode_submission_plan(plan)
-    unfinished_op_id = plan.operation_id
-    unfinished_doc["submission"]["state"] = "committing"
-    unfinished_doc["submission"]["commit_plan"] = {
-        "group_membership_sequences": [1, 2],
-        "pending_group_revision": None,
-        "allocated_ranks": None,
-    }
-    assert "default_grouped_placement" not in _strict_decode_legacy_resolved_context(unfinished_doc)
-    t1_id, t2_id = unfinished_doc["submission"]["resolved_context"]["task_ids"]
-
-    # Persist submission, idempotency mapping, and 1 staged legacy Task; downgrade schema to cursor_v1
-    atomic_replace(submission_path(cfg.shared_root, unfinished_op_id), unfinished_doc)
-    atomic_replace(
-        idempotency_path(
-            cfg.shared_root, semantic_digest({"project": str(cfg.shared_root), "key": "k-unfinished-across-act"})
-        ),
-        {"operation_id": unfinished_op_id},
-    )
-    t1_ranked = TaskRecord.new_ranked(
-        task_id=t1_id,
-        machine="g1",
-        spec=TaskSpec(command=["echo", "t1"], working_directory=str(tmp_path), requested_gpus=1),
-        queue_rank=1,
-        group_name="gLegacy",
-        operation_id=unfinished_op_id,
-        placement_mode="machines",
-        placement_machines=["g1"],
-    ).to_dict()
-    t1_ranked["task"].pop("placement", None)
-    t1_ranked["task"].pop("scheduling", None)
-    t1_ranked["task"]["placement_policy"] = {
-        "home_machine": "g1",
-        "sharing_mode": "private",
-        "fallback_constraint": "group",
-        "offer_after_seconds": None,
-    }
-    t1_ranked["task"]["placement_runtime"] = {"queue_scope": "home", "shared_ready_at": None}
-    t1_ranked["task"]["group_membership_sequence"] = 1
-    atomic_replace(task_path(cfg.shared_root, t1_id), t1_ranked)
-
-    schema_file = schema_version_path(cfg)
-    schema_doc = read_json(schema_file)
-    schema_doc["schema"]["required_capabilities"] = ["task-events-v2"]
-    atomic_replace(schema_file, schema_doc)
-    shutil.rmtree(cfg.shared_root / "indexes" / "ready_v3", ignore_errors=True)
-    assert task_path(cfg.shared_root, t1_id).exists()
-    assert not task_path(cfg.shared_root, t2_id).exists()
-
-    # 2. Activate ranked-queue-v1 and resume the unfinished legacy submission
-    act = activate_ranked_queue(cfg)
-    assert act["status"] == "activated"
-    assert is_ranked_queue_project(cfg) is True
-
-    assert reconcile_submission(cfg, unfinished_op_id) == "committed"
-    t1_after = load_task(cfg, t1_id)
-    t2_after = load_task(cfg, t2_id)
-    assert t1_after.is_ranked_queue is True
-    assert t2_after.is_ranked_queue is True
-    assert t1_after.placement == {"mode": "machines", "machines": ["g1"]}
-    assert t2_after.placement == {"mode": "machines", "machines": ["g1"]}
-
-    # 3. Historical v1.4.6 idempotency replay succeeds without IdempotencyConflict
-    replay_res = submit_specs(
-        cfg,
-        [
-            {"command": ["echo", "t1"], "working_directory": str(tmp_path), "requested_gpus": 1},
-            {"command": ["echo", "t2"], "working_directory": str(tmp_path), "requested_gpus": 1},
-        ],
-        group_name="gLegacy",
-        idempotency_key="k-unfinished-across-act",
-        kind="bulk",
-        worker_set=["g1"],
-        default_grouped_placement="group",
-    )
-    assert replay_res.is_replay is True
-    assert [t.task_id for t in replay_res] == [t1_id, t2_id]
 
 
 def test_ranked_idempotency_distinguishes_group_pool_and_explicit_private(
@@ -464,165 +330,6 @@ def test_ranked_idempotency_distinguishes_group_pool_and_explicit_private(
     assert load_task(cfg, tid_priv).placement == {"mode": "machines", "machines": ["g1"]}
 
 
-def test_crash_after_schema_swap_with_oversized_activating_journal_recovers_migrated_claim(
-    tmp_path: Path,
-) -> None:
-    """P0-6 (S2): crash after ranked-queue-v1 swap before journal completion (with >1 MiB journal) recovers migrated prelaunch claim."""
-    runtime = MachineRuntime(tmp_path / "rt-g1")
-    initialize_machine(runtime, "g1", agent_mode="daemon")
-    cfg_shared = init_shared_root(tmp_path / "proj-p06" / ".qexp", "g1")
-    binding = register_project(runtime, cfg_shared.shared_root, "g1").binding
-    cfg = replace(cfg_shared, runtime_root=runtime.project_paths(binding.project_id)["root"])
-
-    stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    observation = ClockObservation(
-        "a" * 32,
-        "linux_adjtimex",
-        stamp,
-        time.monotonic(),
-        Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-        -0.001,
-        0.001,
-        0.0,
-        0.001,
-    )
-    atomic_replace(
-        local_paths(cfg.runtime_root)["clock_health"],
-        {
-            "clock_capability": {
-                "status": "healthy",
-                "providers": ["linux_adjtimex"],
-                "observation": asdict(observation),
-            }
-        },
-    )
-    publish_machine_snapshots(
-        cfg,
-        instance_id=binding.runtime_instance_id,
-        pid=12345,
-        agent_mode="daemon",
-        observed_state="active",
-        active_attempt_ids=[],
-        visible_gpu_ids=[0, 1],
-        reserved_gpu_ids=[],
-        heartbeat_interval_seconds=10.0,
-        started_at=utc_now(),
-        idle_since_at=None,
-    )
-    # Ensure agent.json carries registration_generation matching binding.generation
-    agent_file = shared_paths(cfg.shared_root)["machines"] / "g1" / "state" / "agent.json"
-    agent_doc = read_json(agent_file)
-    agent_doc["agent"]["registration_generation"] = binding.generation
-    atomic_replace(agent_file, agent_doc)
-
-    # Create a real legacy prelaunch claim (queue_origin="home") before activation!
-    legacy_task = submit(cfg, ["echo", "migrated_prelaunch"], requested_gpus=1, working_dir=tmp_path)
-    attempt = claim_task(
-        cfg,
-        legacy_task.task_id,
-        [0],
-        project_id=binding.project_id,
-        reservation_runtime_root=runtime.root,
-    )
-    assert attempt is not None and attempt.authority_mode == "bounded_lease"
-    res_list = active_reservations(runtime.root)
-    assert len(res_list) == 1
-    identity = ReservationIdentity.from_record(res_list[0])
-
-    # Expire the bounded lease so it becomes eligible for prelaunch recovery
-    expired_at = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
-    claimed_at = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
-    t_live = load_task(cfg, legacy_task.task_id)
-    t_live.claim_control["active_claim"].update(queue_origin="home", lease_expires_at=expired_at, claimed_at=claimed_at)
-    t_live_doc = t_live.to_dict()
-    t_live_doc["task"].pop("placement", None)
-    t_live_doc["task"].pop("scheduling", None)
-    t_live_doc["task"]["placement_policy"] = {
-        "home_machine": "g1",
-        "sharing_mode": "private",
-        "fallback_constraint": "group",
-        "offer_after_seconds": None,
-    }
-    t_live_doc["task"]["placement_runtime"] = {"queue_scope": "home", "shared_ready_at": None}
-    atomic_replace(task_path(cfg.shared_root, t_live.task_id), t_live_doc)
-    attempt.lease.update(expires_at=expired_at, claimed_at=claimed_at, renewed_at=claimed_at)
-    atomic_replace(attempt_path(cfg.shared_root, t_live.task_id, attempt.attempt_number), attempt.to_dict())
-    schema_file = schema_version_path(cfg)
-    schema_doc = read_json(schema_file)
-    schema_doc["schema"]["required_capabilities"] = ["task-events-v2"]
-    atomic_replace(schema_file, schema_doc)
-    shutil.rmtree(cfg.shared_root / "indexes" / "ready_v3", ignore_errors=True)
-
-    # Inject crash RIGHT AFTER final ranked-queue-v1 schema swap and BEFORE completed journal write,
-    # AND bloat ranked-queue-activation.json > 1.2 MiB while still in state="activating"!
-    journal_file = activation_journal_path(cfg.shared_root)
-
-    def _crash_after_final_schema_swap() -> None:
-        assert is_ranked_queue_project(cfg) is True
-        jdoc = read_json(journal_file)
-        assert jdoc["ranked_queue_activation"]["state"] == "activating"
-        huge_ranks = {f"padtask{i:06d}": i + 10 for i in range(60000)}
-        huge_ranks[legacy_task.task_id] = 1
-        jdoc["ranked_queue_activation"]["task_ranks"] = huge_ranks
-        atomic_replace(journal_file, jdoc)
-        assert journal_file.stat().st_size > 1024 * 1024
-        raise RuntimeError("simulated crash after final schema swap before completed journal")
-
-    with pytest.raises(RuntimeError, match="simulated crash after final schema swap"):
-        activate_ranked_queue(cfg, before_journal_complete_hook=_crash_after_final_schema_swap)
-
-    # Verify schema is ranked-queue-v1, journal is STILL "activating" AND > 1 MiB,
-    # and compact per-Task provenance record exists (< 1 KiB)!
-    assert is_ranked_queue_project(cfg) is True
-    assert read_json(journal_file)["ranked_queue_activation"]["state"] == "activating"
-    assert journal_file.stat().st_size > 1024 * 1024
-    prov_file = migrated_claim_provenance_path(cfg.shared_root, legacy_task.task_id)
-    assert prov_file.is_file() and prov_file.stat().st_size < 1024
-
-    # Run REAL reconcile_prelaunch(..., apply=True) using production 1 MiB _read_record reader!
-    healthy_cap = ClockCapability(
-        status="healthy",
-        reason="ok",
-        observation=ClockObservation(
-            "b" * 32,
-            "linux_adjtimex",
-            datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            time.monotonic(),
-            Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-            -0.001,
-            0.001,
-            0.0,
-            0.001,
-        ),
-        providers=("linux_adjtimex",),
-    )
-    recovery_res = prelaunch_recovery.reconcile_prelaunch(
-        cfg,
-        identity,
-        runtime_root=runtime.root,
-        runtime_id=binding.runtime_instance_id,
-        apply=True,
-        _acquire_clock=lambda _c, _p: healthy_cap,
-    )
-    assert recovery_res["reason"] == "lease_expired_before_launch"
-    assert recovery_res["project_outcome"] == "requeued"
-    assert recovery_res["machine_outcome"] == "released"
-    assert recovery_res["attempt_phase"] == "cancelled"
-
-    requeued = load_task(cfg, legacy_task.task_id)
-    assert requeued.is_ranked_queue is True
-    assert requeued.state["projection"] == "queued"
-    assert requeued.claim_control["active_claim"] is None
-    obs = observe_ranked_candidate(cfg, machine_name="g1", lane="gpu", admission_role="primary", free_capacity=1)
-    assert obs["outcome"] == "candidate"
-    assert obs["candidate"]["task_id"] == legacy_task.task_id
-
-    # Subsequent activate_ranked_queue returns already_active AND idempotently finalizes journal to completed!
-    post_act = activate_ranked_queue(cfg)
-    assert post_act["status"] == "already_active"
-    assert read_json(journal_file)["ranked_queue_activation"]["state"] == "completed"
-
-
 def test_malformed_post_commit_verification_envelope_raises_unknown_and_preserves_tasks(
     tmp_path: Path,
 ) -> None:
@@ -714,74 +421,6 @@ def test_implicit_group_pool_submission_from_non_member_machine_succeeds_at_comm
         )
 
 
-def test_strict_rank_block_validation_and_preparing_rank_authority_repair(
-    tmp_path: Path,
-) -> None:
-    """P1-5 (S8): reject partial/malformed allocated_ranks & missing commit_plan in activation; include preparing in rank repair."""
-    # 1. Missing commit_plan on preparing submission rejected during activation
-    cfg_no_plan, _ = _init_project(tmp_path / "no_plan", machine="g1", ranked=False)
-    atomic_replace(
-        submission_path(cfg_no_plan.shared_root, "sub_no_plan"),
-        {
-            "submission": {
-                "operation_id": "sub_no_plan",
-                "state": "preparing",
-                "resolved_context": {"task_ids": ["task00000001"]},
-            }
-        },
-    )
-    with pytest.raises(RuntimeError, match="commit_plan"):
-        activate_ranked_queue(cfg_no_plan)
-
-    # 2. Partial/malformed allocated_ranks rejected during activation recovery
-    for idx, bad_ranks in enumerate(([10], [10, "bad"], [True, 11], [10, 10])):
-        cfg_bad, _ = _init_project(tmp_path / f"bad_alloc_{idx}", machine="g1", ranked=False)
-        schema = read_json(schema_version_path(cfg_bad))
-        schema["schema"]["required_capabilities"] = ["task-events-v2", RANKED_QUEUE_ACTIVATING_FENCE]
-        atomic_replace(schema_version_path(cfg_bad), schema)
-        atomic_replace(
-            submission_path(cfg_bad.shared_root, "sub_bad_ranks"),
-            {
-                "submission": {
-                    "operation_id": "sub_bad_ranks",
-                    "state": "committing",
-                    "resolved_context": {"task_ids": ["task00000001", "task00000002"]},
-                    "commit_plan": {
-                        "group_membership_sequences": None,
-                        "pending_group_revision": None,
-                        "allocated_ranks": bad_ranks,
-                    },
-                }
-            },
-        )
-        with pytest.raises(RuntimeError, match="allocated_ranks"):
-            activate_ranked_queue(cfg_bad)
-
-    # 3. Rank-authority repair includes preparing submissions' reserved rank blocks!
-    cfg_rep, _ = _init_project(tmp_path / "repair_prep", machine="g1", ranked=True)
-    atomic_replace(
-        submission_path(cfg_rep.shared_root, "sub_prep_reserved"),
-        {
-            "submission": {
-                "operation_id": "sub_prep_reserved",
-                "state": "preparing",
-                "resolved_context": {"task_ids": ["prep00000001", "prep00000002"]},
-                "commit_plan": {
-                    "group_membership_sequences": None,
-                    "pending_group_revision": None,
-                    "allocated_ranks": [-15, 77],
-                },
-            }
-        },
-    )
-    (shared_paths(cfg_rep.shared_root)["rank_authority"]).unlink()
-    repaired = repair_rank_authority(cfg_rep)
-    assert repaired["min_rank"] == -15
-    assert repaired["max_rank"] == 77
-    assert allocate_front(cfg_rep, 1) == [-16]
-    assert allocate_back(cfg_rep, 1) == [78]
-
-
 def test_queued_handle_fails_closed_on_missing_submission_and_rejects_uncommitted_tasks(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -865,39 +504,6 @@ def test_queued_handle_fails_closed_on_missing_submission_and_rejects_uncommitte
     c_missing_exp, _o3, err_missing_exp = _run_cli([*prefix, "task", "pause", uncommitted_tid], capsys=capsys)
     assert c_missing_exp == 6
     assert "submission" in err_missing_exp.lower()
-
-
-def test_activation_heartbeat_rejects_future_timestamp_missing_machine_and_invalid_intervals(
-    tmp_path: Path,
-) -> None:
-    """P1-10 (S1): activation peer check rejects missing machine_name, future heartbeat_at, bool interval, and unbounded interval."""
-    cfg, _rt = _init_project(tmp_path / "p110", machine="g1", ranked=False)
-    agent_file = shared_paths(cfg.shared_root)["machines"] / "g1" / "state" / "agent.json"
-    valid_agent = read_json(agent_file)["agent"]
-
-    future_ts = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
-    invalid_variants = [
-        {**valid_agent, "machine_name": None},
-        {k: v for k, v in valid_agent.items() if k != "machine_name"},
-        {**valid_agent, "machine_name": "g_other"},
-        {**valid_agent, "heartbeat_at": future_ts},
-        {**valid_agent, "heartbeat_interval_seconds": True},
-        {**valid_agent, "heartbeat_interval_seconds": False},
-        {**valid_agent, "heartbeat_interval_seconds": 100000.0},
-        {**valid_agent, "heartbeat_interval_seconds": 0.0},
-        {**valid_agent, "heartbeat_interval_seconds": -10.0},
-    ]
-    for bad_agent in invalid_variants:
-        atomic_replace(agent_file, {"agent": bad_agent})
-        with pytest.raises(RuntimeError, match="g1"):
-            activate_ranked_queue(cfg)
-        assert is_ranked_queue_project(cfg) is False
-
-    # Restore valid heartbeat -> activation succeeds cleanly
-    atomic_replace(agent_file, {"agent": {**valid_agent, "heartbeat_at": utc_now()}})
-    res = activate_ranked_queue(cfg)
-    assert res["status"] == "activated"
-    assert is_ranked_queue_project(cfg) is True
 
 
 def test_retry_supersession_and_prelaunch_recovery_respect_subset_cap(tmp_path: Path) -> None:
@@ -1147,3 +753,29 @@ def test_retry_supersession_and_prelaunch_recovery_respect_subset_cap(tmp_path: 
     assert (
         not any(ready_v3_dirty_dir(cfg.shared_root).iterdir()) if ready_v3_dirty_dir(cfg.shared_root).exists() else True
     )
+
+
+def test_rank_authority_repair_includes_preparing_submission_reserved_ranks(tmp_path: Path) -> None:
+    """Rank-authority repair must include reserved rank extrema from preparing submissions."""
+    cfg_rep, _ = _init_project(tmp_path / "repair_prep", machine="g1", ranked=True)
+    atomic_replace(
+        submission_path(cfg_rep.shared_root, "sub_prep_reserved"),
+        {
+            "submission": {
+                "operation_id": "sub_prep_reserved",
+                "state": "preparing",
+                "resolved_context": {"task_ids": ["prep00000001", "prep00000002"]},
+                "commit_plan": {
+                    "group_membership_sequences": None,
+                    "pending_group_revision": None,
+                    "allocated_ranks": [-15, 77],
+                },
+            }
+        },
+    )
+    (shared_paths(cfg_rep.shared_root)["rank_authority"]).unlink()
+    repaired = repair_rank_authority(cfg_rep)
+    assert repaired["min_rank"] == -15
+    assert repaired["max_rank"] == 77
+    assert allocate_front(cfg_rep, 1) == [-16]
+    assert allocate_back(cfg_rep, 1) == [78]

@@ -58,7 +58,6 @@ from qqtools.plugins.qexp.runtime.records import (
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.submission import submit_specs
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 from qqtools.plugins.qexp.runtime.worker_eligibility import dispatch_blocker, ranked_worker_error
 from qqtools.plugins.qexp.runtime.worker_removal import reconcile_worker_removal
 from qqtools.plugins.qexp.runtime.worker_removal_discovery import (
@@ -72,7 +71,6 @@ def _make_ranked_project(tmp_path: Path, machine: str = "g1") -> RootConfig:
     shared_root = project_root / ".qexp"
     runtime_root = tmp_path / "runtime"
     cfg = init_shared_root(shared_root, machine, runtime_root=runtime_root)
-    activate_ranked_queue(cfg)
     return cfg
 
 
@@ -234,9 +232,6 @@ def test_task_record_gather_target_and_non_terminal_constraints(tmp_path: Path) 
     )
     with pytest.raises(ValueError, match="Non-terminal legacy cursor_v1 TaskRecord"):
         TaskRecord.from_dict(legacy_queued_raw)
-    decoded_legacy = TaskRecord.from_dict(legacy_queued_raw, allow_legacy_non_terminal=True)
-    assert decoded_legacy.placement_policy is not None
-    assert decoded_legacy.placement is None
 
 
 def test_ranked_retry_accepts_decoded_historical_terminal_task(tmp_path: Path) -> None:
@@ -775,7 +770,6 @@ def test_recursive_frozen_payload_round_trips_ready_v3_and_project_io_codecs(tmp
             "machine_name": "g1",
             "lane": "gpu",
             "admission_role": "primary",
-            "cursor_namespace": "ns_1",
             "free_capacity": 2,
             "group_gpu_usage": {"exp": 1},
             "ranked_continuation": cont.to_dict(),
@@ -818,14 +812,12 @@ def test_recursive_frozen_payload_round_trips_ready_v3_and_project_io_codecs(tmp
     )
     assert ProjectIOResult.from_dict(_freeze_json(obs_res.to_dict())) == obs_res
 
-    # 3b) scheduler_quiescence_probe & idle_job_probe with ranked_queue_v1 probe_state
-    for q_kind in ("scheduler_quiescence_probe", "idle_job_probe"):
+    # 3b) scheduler_quiescence_probe with ranked_queue_v1 probe_state
+    for q_kind in ("scheduler_quiescence_probe",):
         q_params: dict[str, object] = {
             "machine_name": "g1",
             "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": cont.to_dict()},
         }
-        if q_kind == "idle_job_probe":
-            q_params.update({"gpu_capacity": 2, "cpu_capacity": 4})
         q_req = ProjectIORequest(**base_meta, operation_kind=q_kind, parameters=q_params)
         assert ProjectIORequest.from_dict(_freeze_json(q_req.to_dict())) == q_req
         q_res = ProjectIOResult(
@@ -873,13 +865,11 @@ def test_recursive_frozen_payload_round_trips_ready_v3_and_project_io_codecs(tmp
             "scheduling_model": "ranked_queue_v1",
             "demand": "no_primary_demand",
             "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": None},
-            "route_revisions": None,
             "emptiness_witness": {
                 **witness,
                 "min_aggregation_needed": None,
                 "min_exceeded_visible_needed": None,
                 "limit_blocked_group_usage": {"exp": 1},
-                "earliest_offer_deadline_utc": None,
             },
         },
     )
@@ -960,7 +950,6 @@ def test_recursive_frozen_payload_round_trips_ready_v3_and_project_io_codecs(tmp
                 "gpu_limit_gpus": None,
                 "admitted_as_borrow": False,
             },
-            "cursor": None,
         },
     )
     assert ProjectIORequest.from_dict(_freeze_json(claim_req.to_dict())) == claim_req

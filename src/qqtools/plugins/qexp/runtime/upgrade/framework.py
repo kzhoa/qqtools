@@ -185,10 +185,8 @@ def _current_protocol(cfg: RootConfig) -> str:
 
 def has_empty_upgrade_state(cfg: RootConfig) -> bool:
     """Observe empty online state on an already validated binding without writing."""
-    from ..project_format import is_ranked_queue_activating, validate_project_format
+    from ..project_format import validate_project_format
 
-    if is_ranked_queue_activating(cfg):
-        return False
     if DEFAULT_MIGRATIONS.values():
         return False
     paths = shared_paths(cfg.shared_root)

@@ -30,7 +30,6 @@ PROJECT_IO_MAX_RESOLVED_RECORDS = 256
 PROJECT_IO_MAX_RESOLVED_BYTES = 8 * 1024 * 1024
 PROJECT_IO_OVERDUE_SECONDS = 10.0
 PROJECT_IO_STOP_GRACE_SECONDS = 2.0
-IDLE_DECISION_GUARD_PROJECT_ID = "@idle-decision"
 
 PROJECT_IO_OPERATIONS = frozenset(
     {
@@ -52,11 +51,9 @@ PROJECT_IO_OPERATIONS = frozenset(
         "scheduler_primary_probe",
         "scheduler_verify_primary_emptiness",
         *quiescence.OPERATIONS,
-        "idle_decision_guard",
         "scheduler_claim",
         "scheduler_launch_authorize",
         "scheduler_reservation_reconcile",
-        "scheduler_due_offer",  # QQTOOLS-COMPAT-0037: L1 v1.4.6-controller worker no-op
         "scheduler_ready_index_build",
         "maintenance_descriptor_advance",
         "maintenance_flush_event",
@@ -69,7 +66,6 @@ PROJECT_IO_OPERATIONS = frozenset(
         "scheduling_readiness_publish",
         "authority_service",
         "authority_renewal",
-        "authority_orphan_recovery",
         "authority_termination_commit",
         "authority_terminal_observe",
         "authority_terminal_publish",
@@ -187,7 +183,6 @@ _AUTHORITY_SERVICE_REASONS = frozenset(
     }
 )
 _AUTHORITY_RENEWAL_OUTCOMES = frozenset({"renewed", "not_required", "observed_stale", "termination_requested"})
-_AUTHORITY_ORPHAN_RECOVERY_OUTCOMES = frozenset({"recovered", "already_recovered", "stale"})
 _PROJECT_IO_TERMINAL_PHASES = frozenset({"succeeded", "failed", "cancelled"})
 _PROJECT_IO_TERMINAL_MODES = frozenset({"active", "detached_orphan"})
 _PROJECT_IO_STALE_REASONS = frozenset(
@@ -531,12 +526,7 @@ def _request_fields(value: object) -> dict[str, Any]:
     operation_kind = payload["operation_kind"]
     if operation_kind not in PROJECT_IO_OPERATIONS:
         raise ValueError("operation_kind is not supported by this protocol version.")
-    if operation_kind == "idle_decision_guard":
-        if payload["project_id"] != IDLE_DECISION_GUARD_PROJECT_ID:
-            raise ValueError("idle_decision_guard requires the reserved machine-scoped identity.")
-        project_id = IDLE_DECISION_GUARD_PROJECT_ID
-    else:
-        project_id = _require_identifier(payload["project_id"], "project_id")
+    project_id = _require_identifier(payload["project_id"], "project_id")
     canonical_root = _require_text(payload["canonical_shared_root"], "canonical_shared_root", maximum=4096)
     root_path = Path(canonical_root)
     # This parser runs in the controller for poll/status/replay. Canonicality
@@ -577,23 +567,6 @@ def _request_fields(value: object) -> dict[str, Any]:
         attempt_digest = revisions["attempt_digest"]
         if not isinstance(attempt_digest, str) or not _SHA256_DIGEST.fullmatch(attempt_digest):
             raise ValueError("source_revisions.attempt_digest is invalid.")
-    elif operation_kind == "authority_orphan_recovery":
-        _require_exact_keys(
-            revisions,
-            frozenset({"task", "attempt_digest"}),
-            "authority_orphan_recovery source_revisions",
-        )
-        task_revision = revisions["task"]
-        attempt_digest = revisions["attempt_digest"]
-        # The first request is built from machine-local evidence and may bind
-        # the shared source revision only after the worker acquires authority
-        # locks. A populated pair remains a strict CAS for replay/tests.
-        if task_revision is None and attempt_digest is None:
-            pass
-        else:
-            revisions["task"] = _require_nonnegative_int(task_revision, "source_revisions.task")
-            if not isinstance(attempt_digest, str) or not _SHA256_DIGEST.fullmatch(attempt_digest):
-                raise ValueError("source_revisions.attempt_digest is invalid.")
     elif operation_kind == "authority_termination_commit":
         _validate_authority_source_revision_pair(
             revisions,
@@ -640,10 +613,6 @@ def _request_fields(value: object) -> dict[str, Any]:
         _require_exact_keys(revisions, frozenset(), f"{operation_kind} source_revisions")
     if operation_kind in quiescence.OPERATIONS:
         quiescence.validate_source(operation_kind, revisions, offer_id)
-    if operation_kind == "idle_decision_guard":
-        _require_exact_keys(revisions, frozenset(), "idle_decision_guard source_revisions")
-        if registration_generation != runtime_id or offer_id is not None:
-            raise ValueError("idle_decision_guard has an invalid machine-scoped identity.")
     if operation_kind in {"group_service_probe", "group_service_advance"}:
         _require_exact_keys(revisions, frozenset(), f"{operation_kind} source_revisions")
         if offer_id is not None:
@@ -849,12 +818,9 @@ class ProjectIOResult:
             "project_io_recovery_group_authority_failed",
             "project_io_recovery_capture_transition_failed",
             "project_io_scheduler_observation_failed",
-            "project_io_idle_job_probe_failed",
-            "project_io_idle_decision_guard_unavailable",
             "project_io_scheduler_claim_failed_before_commit",
             "project_io_scheduler_launch_authorize_failed",
             "project_io_scheduler_reservation_reconcile_failed",
-            "project_io_scheduler_due_offer_failed",  # QQTOOLS-COMPAT-0037
             "project_io_scheduler_ready_index_build_failed",
             "project_io_maintenance_descriptor_advance_failed",
             "project_io_maintenance_flush_event_failed",
@@ -867,7 +833,6 @@ class ProjectIOResult:
             "project_io_scheduling_readiness_publish_failed",
             "project_io_authority_service_failed",
             "project_io_authority_renewal_failed",
-            "project_io_authority_orphan_recovery_failed",
             "project_io_authority_termination_commit_failed",
             "project_io_authority_terminal_observe_failed",
             "project_io_authority_terminal_publish_failed",

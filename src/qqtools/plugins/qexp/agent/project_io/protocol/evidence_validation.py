@@ -20,7 +20,6 @@ from ...recovery_transport import (
 from . import quiescence, scheduler
 from .fields import _require_exact_keys, _require_identifier, _require_nonnegative_int, _require_text
 from .records import (
-    _AUTHORITY_ORPHAN_RECOVERY_OUTCOMES,
     _AUTHORITY_RENEWAL_OUTCOMES,
     _AUTHORITY_SERVICE_OUTCOMES,
     _AUTHORITY_SERVICE_REASONS,
@@ -146,8 +145,6 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
             ):
                 raise ValueError("required_capabilities evidence is invalid.")
             evidence["required_capabilities"] = list(capabilities)
-        elif request.operation_kind == "scheduler_due_offer":
-            scheduler.validate_due_offer_evidence(evidence)
         elif request.operation_kind == "scheduler_ready_index_build":
             scheduler.validate_ready_index_build_evidence(evidence)
         elif request.operation_kind == "maintenance_descriptor_advance":
@@ -180,19 +177,13 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                     )
             elif next_due_at is not None:
                 raise ValueError("maintenance_descriptor_advance next_due_at must be null outside waiting state.")
-        elif request.operation_kind == "idle_decision_guard":
-            _require_exact_keys(evidence, frozenset({"closed"}), "idle_decision_guard evidence")
-            if evidence["closed"] is not True:
-                raise ValueError("idle_decision_guard durable evidence only describes session closure.")
         elif request.operation_kind in quiescence.OPERATIONS:
             quiescence.validate_evidence(evidence)
         elif request.operation_kind == "scheduler_primary_probe":
             if evidence.get("scheduling_model") != "ranked_queue_v1":
                 raise ValueError("scheduler_primary_probe evidence must declare scheduling_model='ranked_queue_v1'.")
-            allowed_ranked = frozenset(
-                {"scheduling_model", "demand", "probe_state", "route_revisions", "emptiness_witness"}
-            )
-            required_ranked = frozenset({"scheduling_model", "demand", "probe_state", "route_revisions"})
+            allowed_ranked = frozenset({"scheduling_model", "demand", "probe_state", "emptiness_witness"})
+            required_ranked = frozenset({"scheduling_model", "demand", "probe_state"})
             actual_keys = frozenset(evidence)
             if not required_ranked.issubset(actual_keys) or not actual_keys.issubset(allowed_ranked):
                 raise ValueError("ranked scheduler_primary_probe evidence keys are invalid.")
@@ -203,9 +194,6 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                 "unresolved",
             }:
                 raise ValueError("primary probe demand is invalid.")
-            # QQTOOLS-COMPAT-0037: L1 v1.4.6 wire-envelope shim emits route_revisions=None.
-            if evidence["route_revisions"] is not None:
-                raise ValueError("ranked primary probe route_revisions must be null.")
             if evidence["probe_state"] is not None:
                 ps = _require_mapping(evidence["probe_state"], "primary probe_state")
                 if ps.get("scheduling_model") != "ranked_queue_v1":
@@ -236,7 +224,6 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                             "min_aggregation_needed",
                             "min_exceeded_visible_needed",
                             "limit_blocked_group_usage",
-                            "earliest_offer_deadline_utc",
                         }
                     ),
                     "ranked emptiness_witness",
@@ -264,9 +251,6 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
                     _require_identifier(g_name, "limit_blocked_group_usage group_name")
                     _require_nonnegative_int(g_used, "limit_blocked_group_usage value")
                 witness["limit_blocked_group_usage"] = w_usage
-                # QQTOOLS-COMPAT-0037: L1 v1.4.6 wire-envelope shim emits earliest_offer_deadline_utc=None.
-                if witness["earliest_offer_deadline_utc"] is not None:
-                    raise ValueError("ranked emptiness_witness earliest_offer_deadline_utc must be null.")
                 evidence["emptiness_witness"] = witness
         elif request.operation_kind == "scheduler_verify_primary_emptiness":
             _require_exact_keys(
@@ -936,90 +920,6 @@ def _validate_evidence(request: ProjectIORequest, status: str, value: Mapping[st
             if not isinstance(evidence["local_effects"], list | tuple) or evidence["local_effects"]:
                 raise ValueError("authority_renewal worker cannot return local effects.")
             evidence["local_effects"] = []
-            evidence["committed_revisions"] = committed
-        elif request.operation_kind == "authority_orphan_recovery":
-            _require_exact_keys(
-                evidence,
-                frozenset(
-                    {
-                        "outcome",
-                        "reason",
-                        "machine_name",
-                        "task_id",
-                        "attempt_id",
-                        "attempt_number",
-                        "fencing_token",
-                        "reservation_id",
-                        "process_identity",
-                        "binding_signature",
-                        "source_revisions",
-                        "committed_revisions",
-                        "recovered_fencing_token",
-                        "lease_expires_at",
-                        "authority_granted",
-                        "local_effects",
-                    }
-                ),
-                "authority_orphan_recovery evidence",
-            )
-            parameters = request.parameters
-            for field in (
-                "machine_name",
-                "task_id",
-                "attempt_id",
-                "attempt_number",
-                "fencing_token",
-                "reservation_id",
-                "process_identity",
-            ):
-                if evidence[field] != parameters[field]:
-                    raise ValueError(f"authority_orphan_recovery evidence {field} differs from its request.")
-            if list(evidence["binding_signature"]) != list(parameters["binding_signature"]):
-                raise ValueError("authority_orphan_recovery evidence binding_signature differs from its request.")
-            outcome = evidence["outcome"]
-            reason = evidence["reason"]
-            if outcome not in _AUTHORITY_ORPHAN_RECOVERY_OUTCOMES:
-                raise ValueError("authority_orphan_recovery outcome is invalid.")
-            if (outcome == "stale" and reason not in _PROJECT_IO_STALE_REASONS) or (
-                outcome != "stale" and reason is not None
-            ):
-                raise ValueError("authority_orphan_recovery reason is invalid.")
-            source = _validate_observed_authority_revisions(
-                evidence["source_revisions"], "authority_orphan_recovery.source_revisions"
-            )
-            committed = _validate_observed_authority_revisions(
-                evidence["committed_revisions"], "authority_orphan_recovery.committed_revisions"
-            )
-            if outcome != "stale" and (
-                source["task"] is None
-                or source["attempt_digest"] is None
-                or committed["task"] is None
-                or committed["attempt_digest"] is None
-            ):
-                raise ValueError("recovered orphan evidence requires exact revisions.")
-            token = evidence["recovered_fencing_token"]
-            if outcome == "stale":
-                if token is not None or evidence["lease_expires_at"] is not None:
-                    raise ValueError("stale orphan recovery evidence cannot contain a target lease.")
-            else:
-                token = _require_nonnegative_int(token, "recovered_fencing_token", positive=True)
-                if token <= parameters["fencing_token"]:
-                    raise ValueError("recovered_fencing_token must advance the expired token.")
-                _require_timestamp(evidence["lease_expires_at"], "authority_orphan_recovery.lease_expires_at")
-            signature = evidence["binding_signature"]
-            if (
-                not isinstance(signature, list | tuple)
-                or not 1 <= len(signature) <= 16
-                or any(not isinstance(item, str) or not item or len(item) > 4096 for item in signature)
-            ):
-                raise ValueError("authority_orphan_recovery evidence binding_signature is invalid.")
-            if evidence["authority_granted"] is not False:
-                raise ValueError("orphan recovery cannot grant reusable authority.")
-            if not isinstance(evidence["local_effects"], list | tuple) or evidence["local_effects"]:
-                raise ValueError("orphan recovery cannot return local effects.")
-            evidence["binding_signature"] = list(signature)
-            evidence["local_effects"] = []
-            evidence["source_revisions"] = source
             evidence["committed_revisions"] = committed
         elif request.operation_kind == "authority_termination_commit":
             parameters = request.parameters

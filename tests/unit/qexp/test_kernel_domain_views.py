@@ -31,12 +31,10 @@ from qqtools.plugins.qexp.runtime.scheduling_mutations import (
     update_task_placement,
 )
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 
 
 def _make_project(tmp_path: Path, machine: str = "g1") -> RootConfig:
     cfg = init_shared_root(tmp_path / "proj" / ".qexp", machine, runtime_root=tmp_path / "runtime")
-    activate_ranked_queue(cfg)
     return cfg
 
 

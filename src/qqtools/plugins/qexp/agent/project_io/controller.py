@@ -661,12 +661,6 @@ class ProjectIOController:
         return self._activation_driver.advance_authority_renewals(bindings, registry_revision, observations)
 
     @_admission_operation
-    def advance_authority_orphan_recoveries(
-        self, bindings: Sequence[ProjectBinding], registry_revision: int, attempts: Mapping[str, Mapping[str, Any]]
-    ) -> dict[str, Mapping[str, Any]]:
-        return self._activation_driver.advance_authority_orphan_recoveries(bindings, registry_revision, attempts)
-
-    @_admission_operation
     def advance_authority_terminal_observations(
         self,
         bindings: Sequence[ProjectBinding],

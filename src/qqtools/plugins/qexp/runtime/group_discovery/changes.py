@@ -37,7 +37,7 @@ _OWNERS = frozenset(
 _TERMINAL_PHASES = frozenset({"succeeded", "failed", "cancelled"})
 _ACTIVE_ATTEMPT_PHASES = frozenset({"claimed", "starting", "running"})
 _LAUNCH_ATTEMPT_PHASES = frozenset({"starting", "running"})
-_CLAIM_LOSS_ATTEMPT_PHASES = frozenset({"orphaned", "cancelled", "succeeded", "failed"})
+_CLAIM_LOSS_ATTEMPT_PHASES = frozenset({"cancelled", "succeeded", "failed"})
 _EVENT_KEYS = frozenset(
     {
         "generation",
@@ -176,7 +176,7 @@ def _exact_before_state(
     task: TaskRecord,
     evidence: dict[str, Any],
 ) -> bool:
-    _attempt, attempt_digest = _read_attempt(cfg, task.task_id, evidence["attempt_number"])
+    _attempt, attempt_digest = _read_attempt(cfg, task, evidence["attempt_number"])
     return _task_digest(task) == evidence["task_before"] and attempt_digest == evidence["attempt_before"]
 
 
@@ -311,24 +311,7 @@ def _coherent_successor(
         return True
     if _coherent_recovered_successor(task, attempt, attempt_id, attempt_number, fencing_token, evidence):
         return True
-    return (
-        task.state.get("projection") == "blocked"
-        and task.state.get("reason") == "orphaned_attempt_requires_recovery"
-        and not task.claim_control.get("active_claim")
-        and task.attempt_control.get("current_attempt_id") is None
-        and task.attempt_control.get("current_attempt_number") == attempt_number
-        and attempt.task_id == task.task_id
-        and attempt.attempt_id == attempt_id
-        and attempt.attempt_number == attempt_number
-        and attempt.phase == "orphaned"
-        and type(attempt.current_fencing_token) is int
-        and (
-            attempt.current_fencing_token == fencing_token
-            or (attempt.current_fencing_token > fencing_token and fencing_token in attempt.token_history)
-        )
-        and type(task.claim_control.get("fencing_epoch")) is int
-        and task.claim_control["fencing_epoch"] >= attempt.current_fencing_token
-    )
+    return False
 
 
 def _is_later_ready_supersession(
@@ -437,7 +420,7 @@ def _settle_claim(
     attempt_id, attempt_number, fencing_token, _launch_id = identity
 
     if _exact_before_state(cfg, task, evidence):
-        proposed_attempt, _digest = _read_attempt(cfg, task.task_id, attempt_number)
+        proposed_attempt, _digest = _read_attempt(cfg, task, attempt_number)
         if proposed_attempt is None:
             return _resolve(journal, event, "aborted")
         return False
@@ -445,7 +428,7 @@ def _settle_claim(
     if _settle_withdrawn_claim(cfg, journal, event, task, identity):
         return True
 
-    attempt, _attempt_digest = _read_attempt(cfg, task.task_id, attempt_number)
+    attempt, _attempt_digest = _read_attempt(cfg, task, attempt_number)
     claim = task.claim_control.get("active_claim") or {}
     if (
         attempt is None
@@ -501,7 +484,7 @@ def _settle_launch(
     if _exact_before_state(cfg, task, evidence):
         return _resolve(journal, event, "aborted")
 
-    attempt, _attempt_digest = _read_attempt(cfg, task.task_id, attempt_number)
+    attempt, _attempt_digest = _read_attempt(cfg, task, attempt_number)
     claim = task.claim_control.get("active_claim") or {}
     current_launch_id = claim.get("launch_id")
     attempt_launch_id = attempt.authorization.get("launch_id") if attempt is not None else None
@@ -611,6 +594,11 @@ def _deserialize_terminal_transition(
         or raw.get("claim_mode") not in {"active", "detached"}
         or (raw.get("termination_result") is not None and type(raw["termination_result"]) is not str)
         or ("allow_missing_attempt" in raw and type(raw["allow_missing_attempt"]) is not bool)
+        or (
+            "project_io_publication_id" in raw
+            and raw.get("project_io_publication_id") is not None
+            and (type(raw.get("project_io_publication_id")) is not str or not raw["project_io_publication_id"])
+        )
     ):
         return None
     cancellation_operation_id = details.get("cancellation_operation_id")
@@ -633,6 +621,7 @@ def _deserialize_terminal_transition(
             raw["claim_mode"],
             raw.get("termination_result"),
             raw.get("allow_missing_attempt", False),
+            raw.get("project_io_publication_id"),
         )
     except (TypeError, ValueError):
         return None
@@ -672,7 +661,7 @@ def _settle_terminal(
     if _exact_before_state(cfg, task, evidence):
         return _resolve(journal, event, "aborted")
 
-    attempt, _attempt_digest = _read_attempt(cfg, task.task_id, transition.attempt_number)
+    attempt, _attempt_digest = _read_attempt(cfg, task, transition.attempt_number)
     active_claim = task.claim_control.get("active_claim") or {}
     if attempt is None:
         if (
@@ -683,6 +672,14 @@ def _settle_terminal(
         ):
             return _resolve(journal, event, "committed")
         return False
+    if transition.project_io_publication_id is not None and _coherent_terminal_attempt(
+        task, attempt, transition.attempt_id, transition.attempt_number, transition.fencing_token
+    ):
+        if (
+            task.control.get("project_io_publication_id") != transition.project_io_publication_id
+            or attempt.termination.get("project_io_publication_id") != transition.project_io_publication_id
+        ):
+            return False
     if _coherent_successor(
         task, attempt, transition.attempt_id, transition.attempt_number, transition.fencing_token, evidence
     ):
@@ -695,6 +692,11 @@ def _settle_terminal(
         or attempt.phase != transition.phase
     ):
         return False
+    if (
+        transition.project_io_publication_id is not None
+        and attempt.termination.get("project_io_publication_id") != transition.project_io_publication_id
+    ):
+        return False
 
     current_number = task.attempt_control.get("current_attempt_number")
     if (
@@ -702,6 +704,11 @@ def _settle_terminal(
         and not active_claim
         and current_number == transition.attempt_number
     ):
+        if (
+            transition.project_io_publication_id is not None
+            and task.control.get("project_io_publication_id") != transition.project_io_publication_id
+        ):
+            return False
         return _resolve(journal, event, "committed")
 
     current_epoch = task.claim_control.get("fencing_epoch")
@@ -778,7 +785,7 @@ def _settle_claim_loss(
             return _resolve(journal, event, "committed")
         return False
     if type(expected_attempt_id) is str and type(expected_fencing_token) is int and expected_fencing_token >= 0:
-        successor, _digest = _read_attempt(cfg, task.task_id, evidence["attempt_number"])
+        successor, _digest = _read_attempt(cfg, task, evidence["attempt_number"])
         if successor is not None and _coherent_successor(
             task, successor, expected_attempt_id, evidence["attempt_number"], expected_fencing_token, evidence
         ):
@@ -793,7 +800,7 @@ def _settle_claim_loss(
         or task.state.get("projection") not in {"queued", "blocked", *_TERMINAL_PHASES}
     ):
         return False
-    attempt, _attempt_digest = _read_attempt(cfg, task.task_id, evidence["attempt_number"])
+    attempt, _attempt_digest = _read_attempt(cfg, task, evidence["attempt_number"])
     if (
         attempt is None
         or attempt.attempt_id != expected_attempt_id
@@ -841,7 +848,7 @@ def _settle_recovery(
         return False
     claim = task.claim_control.get("active_claim") or {}
     current_number = task.attempt_control.get("current_attempt_number")
-    attempt, _attempt_digest = _read_attempt(cfg, task.task_id, current_number)
+    attempt, _attempt_digest = _read_attempt(cfg, task, current_number)
     if attempt is not None and _coherent_successor(
         task, attempt, expected_attempt_id, event["evidence"]["attempt_number"], expired_token, event["evidence"]
     ):

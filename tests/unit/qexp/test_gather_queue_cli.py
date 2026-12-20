@@ -30,7 +30,6 @@ from qqtools.plugins.qexp.runtime.records import utc_now
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.submission import submit_specs
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 
 
 def _tree_digest(root: Path) -> dict[str, tuple[int, str]]:
@@ -86,7 +85,6 @@ def _setup_gather_cluster(tmp_path: Path) -> tuple[RootConfig, MachineRuntime, R
     initialize_agent_config(rt1, "m1")
     cfg1 = RootConfig.from_canonical_paths(shared_root, project_root, "m1", rt1_root)
     initialize_shared_root(cfg1)
-    activate_ranked_queue(cfg1)
     register_project(rt1, shared_root, "m1")
 
     rt2_root = tmp_path / "rt-m2"

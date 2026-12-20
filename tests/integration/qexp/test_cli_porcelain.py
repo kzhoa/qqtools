@@ -151,7 +151,7 @@ def _mark_task_phase(
             clock_evidence={"source": "local", "authority": "local"},
             attempt_id=f"att-{attempt_number:03d}",
         )
-        attempt.phase = (
+        attempt_phase = (
             "failed"
             if phase == "failed"
             else "succeeded"
@@ -164,18 +164,20 @@ def _mark_task_phase(
         )
         now = datetime.now(timezone.utc).replace(microsecond=0)
         attempt.timestamps["running_at"] = (now - timedelta(seconds=10)).isoformat()
-        if attempt.phase in {"failed", "succeeded", "cancelled"}:
+        if attempt_phase in {"failed", "succeeded", "cancelled"}:
             attempt.timestamps["finished_at"] = now.isoformat()
-            attempt.result["exit_code"] = 0 if attempt.phase == "succeeded" else exit_code
-            attempt.result["category"] = "completed" if attempt.phase == "succeeded" else "failed"
+            attempt.result["exit_code"] = 0 if attempt_phase == "succeeded" else exit_code
+            attempt.result["category"] = "completed" if attempt_phase == "succeeded" else "failed"
         att_path = cfg.shared_root / "attempts" / task_id / f"{attempt_number}.json"
         log = cfg.shared_root / "logs" / task_id / f"{attempt.attempt_id}.log"
         log.parent.mkdir(exist_ok=True)
         log.touch()
         attempt.process["log_references"] = [str(log)]
-        atomic_replace(att_path, attempt.to_dict())
+        attempt_doc = attempt.to_dict()
+        attempt_doc["attempt"]["phase"] = attempt_phase
+        atomic_replace(att_path, attempt_doc)
         task.attempt_control["current_attempt_number"] = attempt_number
-        task.attempt_control["current_attempt_id"] = attempt.attempt_id
+        task.attempt_control["current_attempt_id"] = None if attempt_phase == "orphaned" else attempt.attempt_id
         task.attempt_control["next_attempt_number"] = attempt_number + 1
     if phase == "running":
         task.claim_control["active_claim"] = {

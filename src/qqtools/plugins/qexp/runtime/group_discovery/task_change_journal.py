@@ -37,7 +37,7 @@ def _task_digest(task: TaskRecord) -> str:
 
 def _read_attempt(
     cfg: RootConfig,
-    task_id: str,
+    task: TaskRecord,
     attempt_number: int | None,
 ) -> tuple[AttemptRecord | None, str | None]:
     """Read one Attempt and hash its exact persisted JSON bytes."""
@@ -45,7 +45,7 @@ def _read_attempt(
         return None, None
     if type(attempt_number) is not int or attempt_number < 1:
         raise ValueError("attempt number must be a positive integer or null")
-    path = attempt_path(cfg.shared_root, task_id, attempt_number)
+    path = attempt_path(cfg.shared_root, task.task_id, attempt_number)
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -53,7 +53,7 @@ def _read_attempt(
     value = json.loads(raw.decode("utf-8"))
     if not isinstance(value, dict):
         raise ValueError("Attempt record must contain a JSON object")
-    return AttemptRecord.from_dict(value), _sha256(raw)
+    return AttemptRecord.from_dict_for_task(value, task=task), _sha256(raw)
 
 
 def _current_attempt_number(task: TaskRecord) -> int | None:
@@ -71,7 +71,7 @@ def _before_evidence(
     details: dict[str, Any],
 ) -> dict[str, Any]:
     attempt_number = _current_attempt_number(persisted_task)
-    _attempt, attempt_digest = _read_attempt(cfg, persisted_task.task_id, attempt_number)
+    _attempt, attempt_digest = _read_attempt(cfg, persisted_task, attempt_number)
     return {
         "task_before": _task_digest(persisted_task),
         "attempt_before": attempt_digest,

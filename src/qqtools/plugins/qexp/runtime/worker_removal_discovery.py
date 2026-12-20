@@ -22,7 +22,7 @@ from .paths import attempt_path
 from .placement import base_placement, post_transition_eligibility
 from .records import AttemptRecord, TaskRecord, utc_now, validate_identifier
 from .store import read_json
-from .supersession import has_superseded_ownership
+from .supersession import is_attempt_detached_from_task
 from .tasks import load_task, save_task
 from .terminal_commit import TerminalCommitResult
 
@@ -607,23 +607,12 @@ def _classify_locked(
         if projection in _TERMINAL_STATES:
             if claim:
                 raise _BlockedStep("terminal_task_has_claim", retain=True, classification="partial_transition")
-            is_superseded_orphan = (
-                attempt is not None
-                and attempt.phase == "orphaned"
-                and projection == "cancelled"
-                and task.state.get("reason") == "cancelled_by_user"
-                and task.claim_control.get("fencing_epoch", 0) > attempt.current_fencing_token
-            )
             is_superseded_attempt = (
                 attempt is not None
                 and projection == "cancelled"
-                and has_superseded_ownership(cfg.shared_root, task, attempt)
+                and is_attempt_detached_from_task(cfg.shared_root, task, attempt)
             )
-            if (
-                attempt is not None
-                and attempt.phase not in _TERMINAL_STATES
-                and not (is_superseded_orphan or is_superseded_attempt)
-            ):
+            if attempt is not None and attempt.phase not in _TERMINAL_STATES and not is_superseded_attempt:
                 raise _BlockedStep("task_attempt_coherence_invalid", retain=True, classification="partial_transition")
             discovery["sensitive"].pop(str(member.sequence), None)
             return
@@ -634,31 +623,22 @@ def _classify_locked(
         if projection == "running":
             raise _BlockedStep("task_claim_missing", retain=True, classification="partial_transition")
         if projection == "queued":
-            is_superseded_orphan = (
-                attempt is not None
-                and attempt.phase == "orphaned"
-                and task.state.get("reason") == "orphan_superseded_by_retry"
-                and task.claim_control.get("fencing_epoch", 0) > attempt.current_fencing_token
-            )
             is_withdrawn_claim = (
                 task.attempt_control.get("current_attempt_id") is None
                 and task.state.get("reason") == "attempt_materialization_failed"
             )
-            is_superseded_attempt = attempt is not None and has_superseded_ownership(cfg.shared_root, task, attempt)
+            is_superseded_attempt = attempt is not None and is_attempt_detached_from_task(
+                cfg.shared_root, task, attempt
+            )
             if (
                 attempt is not None
                 and attempt.phase not in _TERMINAL_STATES
-                and not (is_superseded_orphan or is_withdrawn_claim or is_superseded_attempt)
+                and not (is_withdrawn_claim or is_superseded_attempt)
             ):
                 raise _BlockedStep(
                     "queued_task_has_nonterminal_attempt", retain=True, classification="partial_transition"
                 )
             _classify_queued(cfg, control, data, discovery, member, task)
-            return
-        if projection == "blocked" and attempt is not None and attempt.phase == "orphaned":
-            # An orphan is detached from shared execution authority. Explicit retry
-            # or locally proven recovery is a fresh journaled transition.
-            discovery["sensitive"].pop(str(member.sequence), None)
             return
         if projection in {"blocked", "starting", "claimed"}:
             _set_sensitive(discovery, member, task, "nonterminal", True, attempt)
@@ -773,7 +753,10 @@ def _current_attempt(cfg: RootConfig, task: TaskRecord) -> AttemptRecord | None:
     if current_id is not None and (type(current_id) is not str or not current_id):
         raise _BlockedStep("task_attempt_identity_invalid", retain=True, classification="partial_transition")
     try:
-        attempt = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task.task_id, current_number)))
+        attempt = AttemptRecord.from_dict_for_task(
+            read_json(attempt_path(cfg.shared_root, task.task_id, current_number)),
+            task=task,
+        )
     except FileNotFoundError:
         if (
             current_id is None

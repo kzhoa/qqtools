@@ -24,7 +24,6 @@ from qqtools.plugins.qexp.runtime.paths import machine_path, machine_registratio
 from qqtools.plugins.qexp.runtime.project_activation import read_project_id
 from qqtools.plugins.qexp.runtime.project_format import RANKED_QUEUE_CAPABILITY
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 
 
 def _setup_project_env(
@@ -35,7 +34,6 @@ def _setup_project_env(
     project_root = shared_root.parent
     initialize_machine(runtime_root, machine_name)
     cfg = init_shared_root(shared_root, machine_name, runtime_root=runtime_root)
-    activate_ranked_queue(cfg)
     register_project(runtime_root, shared_root, machine_name)
     _register_online_machine(cfg, machine_name=machine_name, runtime_root=runtime_root)
     monkeypatch.setenv("QEXP_MACHINE_RUNTIME_ROOT", str(runtime_root))

@@ -47,30 +47,9 @@ def _queue_retry_locked(
     before: TaskRecord,
     *,
     selection: object = None,
-    orphan: AttemptRecord | None = None,
     receipt: dict[str, Any] | None = None,
 ) -> TaskRecord:
     """Prepare and commit one successor under the original authority locks."""
-    on_before_commit = None
-    if receipt is None and orphan is not None:
-
-        def _emit_orphan_event() -> None:
-            from ..events import write_event
-
-            write_event(
-                cfg,
-                "orphan_superseded_by_retry",
-                task_id=before.task_id,
-                details={
-                    "attempt_id": orphan.attempt_id,
-                    "fencing_token": orphan.current_fencing_token,
-                    "operator": cfg.machine_name,
-                    "timestamp": utc_now(),
-                },
-            )
-
-        on_before_commit = _emit_orphan_event
-
     wrap_index_error = (
         (lambda _exc: _RetryCommittedWithIndexError())
         if isinstance(selection, (GuardedRetryCheck, _GroupRetrySelection))
@@ -79,9 +58,7 @@ def _queue_retry_locked(
     return queue_retry_locked(
         cfg,
         before,
-        orphan=orphan,
         receipt=receipt,
-        on_before_commit=on_before_commit,
         wrap_committed_index_error=wrap_index_error,
     )
 
@@ -358,7 +335,7 @@ def retry(
     group_selection: _GroupRetrySelection | None = None,
     expected_check: Any = None,
 ) -> TaskRecord:
-    """Queue the next Attempt after a failed or orphaned current Attempt."""
+    """Queue the next Attempt after a failed current Attempt."""
     if supersede_attempt is not None:
         if group_selection is not None:
             raise ValueError("Group retry cannot supersede an active Attempt.")
@@ -431,9 +408,7 @@ def retry(
             group_selection.require_current_attempt(current)
         if task.state["projection"] == "failed" and current.phase == "failed":
             return _queue_retry_locked(cfg, task, selection=group_selection or expected_check)
-        if task.state["projection"] == "blocked" and current.phase == "orphaned":
-            return _queue_retry_locked(cfg, task, orphan=current, selection=expected_check)
-        raise ValueError("only a failed Task or a blocked Task with an orphaned current Attempt can be retried.")
+        raise ValueError("only a failed Task can be retried.")
 
 
 def edit_dependencies(

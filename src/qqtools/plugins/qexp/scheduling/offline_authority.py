@@ -22,8 +22,6 @@ from ..infrastructure.clock import clock_evidence as _clock_evidence
 from ..infrastructure.process import terminate_process_group as _terminate_process_group
 from ..lifecycle import TerminalTransition, commit_terminal_transition_locked, dispatch_task_lifecycle_hooks_noexcept
 from ..prelaunch_recovery import expire_standalone_claim
-from ..runtime.attempt_recovery import finalize_orphaned_attempt as _finalize_orphaned_attempt
-from ..runtime.attempt_recovery import recover_running_attempt
 from ..runtime.authority_lock import authority_locks as authority_locks
 from ..runtime.authority_scan import is_path_present
 from ..runtime.dependencies import is_committed_submission_task
@@ -444,8 +442,6 @@ def renew_attempt_lease(
                     LeaseRenewalOutcome.AUTHORITY_CHANGED, attempt_id, observed_token=claim.get("fencing_token")
                 )
             if claim.get("attempt_id") != attempt_id:
-                if task.state.get("projection") == "blocked":
-                    return LeaseRenewalResult(LeaseRenewalOutcome.ORPHANED_RECOVERY_REQUIRED, attempt_id)
                 return LeaseRenewalResult(
                     LeaseRenewalOutcome.AUTHORITY_CHANGED, attempt_id, observed_token=claim.get("fencing_token")
                 )
@@ -553,33 +549,6 @@ def resolve_execution_authority(
             fencing_token,
             fencing_token,
             result.lease_expires_at,
-        )
-    if result.outcome is LeaseRenewalOutcome.ORPHANED_RECOVERY_REQUIRED:
-        if defer_recovery:
-            return AuthorityResolution(
-                AuthorityResolutionOutcome.AUTHORITY_UNAVAILABLE,
-                decision_id,
-                attempt_id,
-                fencing_token,
-                reason="recovery_deferred",
-            )
-        token = recover_running_attempt(
-            cfg,
-            task_id,
-            attempt_id,
-            fencing_token,
-            reservation_runtime_root=reservation_runtime_root,
-        )
-        if token is not None:
-            return AuthorityResolution(
-                AuthorityResolutionOutcome.RECOVERED, decision_id, attempt_id, fencing_token, token
-            )
-        return AuthorityResolution(
-            AuthorityResolutionOutcome.TERMINATION_REQUIRED,
-            decision_id,
-            attempt_id,
-            fencing_token,
-            reason="lease_recovery_rejected",
         )
     if result.outcome is LeaseRenewalOutcome.RETRYABLE_ERROR:
         return AuthorityResolution(
@@ -771,29 +740,6 @@ def finalize_agent_supervised_attempt(
     return True
 
 
-def finalize_orphaned_attempt(
-    cfg: RootConfig,
-    task_id: str,
-    attempt_id: str,
-    fencing_token: int,
-    *,
-    exit_code: int | None,
-    was_terminated: bool,
-    reservation_runtime_root: Path | None = None,
-) -> bool:
-    """Resolve a blocked orphan after local evidence confirms its process is absent."""
-    return _finalize_orphaned_attempt(
-        cfg,
-        task_id,
-        attempt_id,
-        fencing_token,
-        exit_code=exit_code,
-        was_terminated=was_terminated,
-        reservation_runtime_root=reservation_runtime_root,
-        on_lifecycle_event=dispatch_task_lifecycle_hooks_noexcept,
-    )
-
-
 def reconcile_running_tasks(
     cfg: RootConfig, *, executor: object | None = None, reservation_runtime_root: Path | None = None
 ) -> list[str]:
@@ -825,37 +771,7 @@ def reconcile_running_tasks(
                 if attempt is not None and attempt.attempt_id == attempt_id
                 else "unknown"
             )
-            if task.state["projection"] == "blocked" and evidence_state == "alive":
-                recovered = recover_running_attempt(
-                    cfg,
-                    task_id,
-                    attempt_id,
-                    token,
-                    manifest=data,
-                    reservation_runtime_root=reservation_runtime_root,
-                )
-            elif task.state["projection"] == "blocked" and attempt is not None and evidence_state == "absent":
-                was_terminated = bool(task.control.get("terminate_running"))
-                if finalize_orphaned_attempt(
-                    cfg,
-                    task_id,
-                    attempt_id,
-                    attempt.current_fencing_token,
-                    exit_code=data.get("exit_code"),
-                    was_terminated=was_terminated,
-                    reservation_runtime_root=reservation_runtime_root,
-                ):
-                    data.update(
-                        {
-                            "fencing_token": attempt.current_fencing_token,
-                            "observed_state": "exited",
-                            "termination_confirmed_at": utc_now() if was_terminated else None,
-                        }
-                    )
-                    atomic_replace(manifest, {"process": data})
-                    reconciled.append(task_id)
-                    recovered = attempt.current_fencing_token
-            elif evidence_state == "alive" and claim.get("attempt_id") == attempt_id:
+            if evidence_state == "alive" and claim.get("attempt_id") == attempt_id:
                 if attempt and attempt.current_fencing_token == claim.get("fencing_token"):
                     data.update(
                         {
@@ -971,7 +887,6 @@ __all__ = [
     "expire_claim",
     "fail_attempt",
     "finalize_agent_supervised_attempt",
-    "finalize_orphaned_attempt",
     "reconcile_running_tasks",
     "renew_attempt_lease",
     "resolve_execution_authority",

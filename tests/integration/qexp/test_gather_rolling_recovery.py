@@ -37,7 +37,6 @@ from qqtools.plugins.qexp.runtime.scheduling_mutations import (
 )
 from qqtools.plugins.qexp.runtime.store import atomic_replace
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 
 
 def _setup_peer_runtime(tmp_path: Path, peer_name: str = "g2") -> tuple[MachineRuntime, RootConfig, Any, int]:
@@ -47,7 +46,6 @@ def _setup_peer_runtime(tmp_path: Path, peer_name: str = "g2") -> tuple[MachineR
         (tmp_path / "project" / ".qexp").resolve(),
         peer_name,
     )
-    activate_ranked_queue(cfg)
     binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
     revision, _bindings = runtime.load_registry()
     return runtime, cfg, binding, revision

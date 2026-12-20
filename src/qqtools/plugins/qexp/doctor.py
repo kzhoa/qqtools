@@ -367,11 +367,15 @@ def verify_integrity(
             if not attempt_file or not attempt_file.exists():
                 _issue(issues, "orphan_reservation_attempt_missing", task_file, "critical")
             else:
-                attempt = AttemptRecord.from_dict(read_json(attempt_file))
-                if attempt.reservation_id != reservation[
-                    "reservation_id"
-                ] or attempt.current_fencing_token != reservation.get("fencing_token"):
-                    _issue(issues, "orphan_reservation_attempt_mismatch", task_file, "critical")
+                try:
+                    attempt = AttemptRecord.from_dict_for_task(read_json(attempt_file), task=task)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    _issue(issues, "attempt_invalid", attempt_file, "high", str(exc))
+                else:
+                    if attempt.reservation_id != reservation[
+                        "reservation_id"
+                    ] or attempt.current_fencing_token != reservation.get("fencing_token"):
+                        _issue(issues, "orphan_reservation_attempt_mismatch", task_file, "critical")
         elif claim.get("reservation_id") != reservation["reservation_id"] or claim.get(
             "fencing_token"
         ) != reservation.get("fencing_token"):
@@ -383,21 +387,32 @@ def verify_integrity(
                 if number is not None:
                     attempt_file = attempt_path(cfg.shared_root, task.task_id, number)
                     if attempt_file.exists():
-                        historical = AttemptRecord.from_dict(read_json(attempt_file))
-                        is_superseded = (
-                            historical.attempt_id == attempt_id
-                            and historical.reservation_id == reservation["reservation_id"]
-                            and historical.current_fencing_token == reservation.get("fencing_token")
-                            and has_superseded_ownership(cfg.shared_root, task, historical)
-                        )
+                        try:
+                            historical = AttemptRecord.from_dict_for_task(read_json(attempt_file), task=task)
+                        except (OSError, ValueError, KeyError, TypeError) as exc:
+                            _issue(issues, "attempt_invalid", attempt_file, "high", str(exc))
+                        else:
+                            is_superseded = (
+                                historical.attempt_id == attempt_id
+                                and historical.reservation_id == reservation["reservation_id"]
+                                and historical.current_fencing_token == reservation.get("fencing_token")
+                                and has_superseded_ownership(cfg.shared_root, task, historical)
+                            )
             if not is_superseded:
                 _issue(issues, "reservation_claim_mismatch", task_file, "critical")
     for task_attempts_dir in sorted(paths["attempts"].iterdir() if paths["attempts"].exists() else []):
         if not task_attempts_dir.is_dir():
             continue
+        owner_task_file = task_path(cfg.shared_root, task_attempts_dir.name)
+        owner_task = None
+        if owner_task_file.exists():
+            try:
+                owner_task = TaskRecord.from_dict(read_json(owner_task_file))
+            except (OSError, ValueError, KeyError, TypeError):
+                owner_task = None
         for attempt_file in iter_json(task_attempts_dir):
             try:
-                attempt = AttemptRecord.from_dict(read_json(attempt_file))
+                attempt = AttemptRecord.from_dict_for_task(read_json(attempt_file), task=owner_task)
             except Exception as exc:
                 _issue(issues, "attempt_invalid", attempt_file, "high", str(exc))
                 continue
@@ -449,7 +464,11 @@ def verify_integrity(
         if not attempt_file.exists():
             _issue(issues, "process_manifest_attempt_missing", manifest_path, "critical")
             continue
-        attempt = AttemptRecord.from_dict(read_json(attempt_file))
+        try:
+            attempt = AttemptRecord.from_dict_for_task(read_json(attempt_file), task=task)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            _issue(issues, "attempt_invalid", attempt_file, "high", str(exc))
+            continue
         matches_attempt = process.get("attempt_id") == attempt.attempt_id
         if not matches_attempt:
             proc_attempt_id = process.get("attempt_id")
@@ -459,12 +478,16 @@ def verify_integrity(
                 if proc_number is not None:
                     proc_file = attempt_path(cfg.shared_root, task.task_id, proc_number)
                     if proc_file.exists():
-                        historical = AttemptRecord.from_dict(read_json(proc_file))
-                        if historical.attempt_id == proc_attempt_id and has_superseded_ownership(
-                            cfg.shared_root, task, historical
-                        ):
-                            attempt = historical
-                            matches_attempt = True
+                        try:
+                            historical = AttemptRecord.from_dict_for_task(read_json(proc_file), task=task)
+                        except (OSError, ValueError, KeyError, TypeError) as exc:
+                            _issue(issues, "attempt_invalid", proc_file, "high", str(exc))
+                        else:
+                            if historical.attempt_id == proc_attempt_id and has_superseded_ownership(
+                                cfg.shared_root, task, historical
+                            ):
+                                attempt = historical
+                                matches_attempt = True
         if not matches_attempt:
             _issue(issues, "process_manifest_attempt_mismatch", manifest_path, "critical")
         if process.get("fencing_token") not in attempt.token_history:
@@ -688,11 +711,9 @@ def repair_metadata(
 
 
 def repair_orphans(cfg: RootConfig, *, reservation_runtime_root: Path | None = None) -> dict[str, Any]:
-    from .runtime.attempt_recovery import recover_running_attempt
-    from .scheduling.offline_authority import finalize_orphaned_attempt
-
+    del reservation_runtime_root
     repaired: list[str] = []
-    blocked: list[dict[str, str]] = []
+    blocked: list[dict[str, str] | str] = []
     for task_file in iter_json(shared_paths(cfg.shared_root)["tasks"]):
         task = TaskRecord.from_dict(read_json(task_file))
         if task.state["projection"] != "blocked":
@@ -705,56 +726,7 @@ def repair_orphans(cfg: RootConfig, *, reservation_runtime_root: Path | None = N
         if not attempt_file.exists():
             blocked.append({"task_id": task.task_id, "reason": "attempt_truth_missing"})
             continue
-        attempt = AttemptRecord.from_dict(read_json(attempt_file))
-        if attempt.machine_name != cfg.machine_name:
-            blocked.append({"task_id": task.task_id, "reason": "owning_machine_remote"})
-            continue
-        manifest_path = cfg.runtime_root / "processes" / f"{attempt.attempt_id}.json"
-        if not manifest_path.exists():
-            blocked.append({"task_id": task.task_id, "reason": "process_evidence_missing"})
-            continue
-        process = read_json(manifest_path).get("process", {})
-        if process.get("task_id") != task.task_id or process.get("attempt_id") != attempt.attempt_id:
-            blocked.append({"task_id": task.task_id, "reason": "process_identity_mismatch"})
-            continue
-        evidence = inspect_group_identity(attempt.process, process)
-        if evidence.state == "alive":
-            token = recover_running_attempt(
-                cfg,
-                task.task_id,
-                attempt.attempt_id,
-                attempt.current_fencing_token,
-                manifest=process,
-                reservation_runtime_root=reservation_runtime_root,
-            )
-            if token is not None:
-                repaired.append(task.task_id)
-            else:
-                blocked.append({"task_id": task.task_id, "reason": "recovery_cas_rejected"})
-        elif evidence.state == "absent":
-            is_terminated = bool(task.control.get("terminate_running"))
-            if finalize_orphaned_attempt(
-                cfg,
-                task.task_id,
-                attempt.attempt_id,
-                attempt.current_fencing_token,
-                exit_code=process.get("exit_code"),
-                was_terminated=is_terminated,
-                reservation_runtime_root=reservation_runtime_root,
-            ):
-                process["observed_state"] = "exited"
-                process["reconciled_at"] = utc_now()
-                atomic_replace(manifest_path, {"process": process})
-                repaired.append(task.task_id)
-            else:
-                blocked.append({"task_id": task.task_id, "reason": "finalize_cas_rejected"})
-        else:
-            blocked.append(
-                {
-                    "task_id": task.task_id,
-                    "reason": _process_identity_issue(evidence) or "process_identity_unverifiable",
-                }
-            )
+        blocked.append({"task_id": task.task_id, "reason": "orphan_recovery_retired"})
     submission_control = inspect_submission_control(cfg)
     if submission_control["state"] == "unavailable":
         try:
@@ -767,7 +739,7 @@ def repair_orphans(cfg: RootConfig, *, reservation_runtime_root: Path | None = N
     return {
         "repaired": repaired,
         "blocked": blocked,
-        "message": "Local orphan evidence reconciled where authority was provable.",
+        "message": "Active orphan recovery is retired; blocked Tasks require manual inspection.",
     }
 
 

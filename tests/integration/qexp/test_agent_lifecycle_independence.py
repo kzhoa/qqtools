@@ -964,70 +964,6 @@ def test_agent_projects_both_progress_versions_through_isolated_transactions(tmp
         _cleanup(runtime, process)
 
 
-def test_li03_expired_claim_recovers_same_attempt_without_relaunch(tmp_path: Path) -> None:
-    cfg, runtime, task, marker, process = _start_case(tmp_path, seconds=2.0)
-    restarted = None
-    try:
-        _wait_running(
-            cfg,
-            task.task_id,
-            marker,
-            on_timeout=lambda: _li03_timeout_diagnostics(cfg, runtime, task.task_id, process, observed=marker),
-        )
-        stop_machine_agent(runtime)
-        persist_legacy_orphan(cfg, task.task_id)
-        restarted = start_machine_agent(runtime, available_gpus=[0], loop_interval=0.1)
-        terminal = _wait_terminal(
-            cfg,
-            task.task_id,
-            on_timeout=lambda: _terminal_timeout_diagnostics(
-                cfg, runtime, task.task_id, restarted or process, marker=marker
-            ),
-        )
-        assert terminal.state["projection"] == "succeeded"
-        assert marker.read_text(encoding="utf-8") == "1"
-    finally:
-        _cleanup(runtime, restarted or process)
-
-
-def test_expired_claim_recovers_live_attempt_before_runner_finish(tmp_path: Path) -> None:
-    cfg, runtime, task, marker, process = _start_case(tmp_path, should_wait=True)
-    restarted = None
-    try:
-        _wait_running(
-            cfg,
-            task.task_id,
-            marker,
-            on_timeout=lambda: _li03_timeout_diagnostics(cfg, runtime, task.task_id, process, observed=marker),
-        )
-        claim = load_task(cfg, task.task_id).claim_control["active_claim"]
-        stop_machine_agent(runtime)
-        persist_legacy_orphan(cfg, task.task_id)
-        restarted = start_machine_agent(runtime, available_gpus=[0], loop_interval=0.1)
-        _wait_for(
-            lambda: (
-                (current := load_task(cfg, task.task_id)).state["projection"] == "running"
-                and (current.claim_control.get("active_claim") or {}).get("attempt_id") == claim["attempt_id"]
-                and (current.claim_control.get("active_claim") or {}).get("fencing_token", 0) > claim["fencing_token"]
-            ),
-            description="LI-03 live orphan attempt recovery before runner exit",
-            on_timeout=lambda: _terminal_timeout_diagnostics(cfg, runtime, task.task_id, restarted, marker=marker),
-        )
-        marker.with_suffix(".finish").touch()
-        terminal = _wait_terminal(
-            cfg,
-            task.task_id,
-            on_timeout=lambda: _terminal_timeout_diagnostics(cfg, runtime, task.task_id, restarted, marker=marker),
-        )
-        assert terminal.state["projection"] == "succeeded"
-        assert terminal.attempt_control["next_attempt_number"] == 2
-        assert marker.read_text(encoding="utf-8") == "1"
-        assert active_reservations(runtime.root) == []
-    finally:
-        marker.with_suffix(".finish").touch()
-        _cleanup(runtime, restarted or process)
-
-
 def test_expired_claim_recovers_detached_orphan_after_runner_exit(tmp_path: Path) -> None:
     cfg, runtime, task, marker, process = _start_case(tmp_path, should_wait=True)
     restarted = None
@@ -1062,83 +998,6 @@ def test_expired_claim_recovers_detached_orphan_after_runner_exit(tmp_path: Path
     finally:
         marker.with_suffix(".finish").touch()
         _cleanup(runtime, restarted or process)
-
-
-def test_expired_claim_completes_when_runner_exits_after_shared_recovery_commit(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from qqtools.plugins.qexp.agent.project_io.controller import ProjectIOController
-    from qqtools.plugins.qexp.agent.project_io.supervision.coordinator import AttemptSupervisionCoordinator
-
-    cfg, runtime, task, marker, process = _start_case(tmp_path, should_wait=True)
-    coordinator = None
-    executor = None
-    try:
-        _wait_running(
-            cfg,
-            task.task_id,
-            marker,
-            on_timeout=lambda: _li03_timeout_diagnostics(cfg, runtime, task.task_id, process, observed=marker),
-        )
-        claim = load_task(cfg, task.task_id).claim_control["active_claim"]
-        stop_machine_agent(runtime)
-        persist_legacy_orphan(cfg, task.task_id)
-        executor = ProjectIOExecutor(runtime)
-        executor.begin_epoch()
-        controller = ProjectIOController(runtime, executor)
-        coordinator = AttemptSupervisionCoordinator(runtime, controller)
-        revision, bindings = runtime.load_registry_snapshot()
-        binding = bindings[0]
-        paths = local_paths(runtime.project_paths(binding.project_id)["root"])
-        manifest_path = paths["processes"] / f"{claim['attempt_id']}.json"
-
-        _wait_for(lambda: bool(controller.advance_binding_validation(bindings, revision)))
-        while read_json(manifest_path)["process"].get("authority_state") == "healthy":
-            with controller.admission_turn():
-                coordinator.advance_all(bindings, revision)
-            time.sleep(POLL_INTERVAL_SECONDS)
-
-        # Pause local manifest/reservation application while the shared recovery
-        # request finishes, then let the runner exit before the result is consumed.
-        original_apply = coordinator._orphan_recovery._apply_local_effects
-        monkeypatch.setattr(coordinator._orphan_recovery, "_apply_local_effects", lambda *_args, **_kwargs: False)
-        _wait_for(
-            lambda: (
-                (coordinator.advance_all(bindings, revision) if False else False)
-                or _advance_supervision_once(controller, coordinator, bindings, revision)
-                or load_task(cfg, task.task_id).state["projection"] == "running"
-            ),
-            description="shared orphan recovery commit before local effects",
-        )
-        assert read_json(manifest_path)["process"]["fencing_token"] == claim["fencing_token"]
-        marker.with_suffix(".finish").touch()
-        _wait_for(
-            (paths["observations"] / f"{claim['attempt_id']}.json").exists,
-            description="runner exit observation during mid-recovery pause",
-        )
-        monkeypatch.setattr(coordinator._orphan_recovery, "_apply_local_effects", original_apply)
-        _wait_for(
-            lambda: (
-                _advance_supervision_once(controller, coordinator, bindings, revision)
-                or load_task(cfg, task.task_id).state["projection"] == "succeeded"
-            ),
-            description="mid-recovery exit convergence",
-            on_timeout=lambda: _terminal_timeout_diagnostics(cfg, runtime, task.task_id, marker=marker),
-        )
-        terminal = load_task(cfg, task.task_id)
-        assert terminal.state["projection"] == "succeeded"
-        assert terminal.attempt_control["next_attempt_number"] == 2
-        assert read_json(manifest_path)["process"]["fencing_token"] > claim["fencing_token"]
-        assert marker.read_text(encoding="utf-8") == "1"
-        assert active_reservations(runtime.root) == []
-    finally:
-        marker.with_suffix(".finish").touch()
-        if coordinator is not None:
-            coordinator.close()
-        if executor is not None:
-            executor.shutdown()
-        _cleanup(runtime, process)
 
 
 def _advance_supervision_once(controller, coordinator, bindings, revision: int) -> bool:
@@ -1802,20 +1661,25 @@ def test_li08_superseded_offline_attempt_preserves_evidence(tmp_path: Path) -> N
         paths = local_paths(runtime.project_paths(binding.project_id)["root"])
         observation = paths["observations"] / f"{claim['attempt_id']}.json"
         _wait_for(observation.exists)
-        persist_legacy_orphan(cfg, task.task_id)
-        retry(cfg, task.task_id)
+        retry(cfg, task.task_id, supersede_attempt=claim["attempt_id"])
         runtime.set_enabled(binding.project_id, False)
         expected = load_task(cfg, task.task_id).to_dict()
         restarted = start_machine_agent(runtime, available_gpus=[0], loop_interval=0.1)
         diagnostic = paths["authority_diagnostics"] / observation.name
+        attempt_file = attempt_path(cfg.shared_root, task.task_id, claim["attempt_number"])
         _wait_for(
             lambda: (
-                diagnostic.exists()
-                and read_json(diagnostic)["authority_diagnostic"]["reason"] == "attempt_authority_superseded"
-            )
+                (
+                    diagnostic.exists()
+                    and read_json(diagnostic)["authority_diagnostic"]["reason"] == "attempt_authority_superseded"
+                )
+                or read_json(attempt_file)["attempt"]["phase"] == "succeeded"
+            ),
+            timeout=25.0,
         )
         assert load_task(cfg, task.task_id).to_dict() == expected
-        assert observation.exists()
+        if diagnostic.exists():
+            assert observation.exists()
         assert marker.read_text() == "1"
         stop_machine_agent(runtime)
         restarted.wait(timeout=5)

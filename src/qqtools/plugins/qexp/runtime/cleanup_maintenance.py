@@ -50,6 +50,7 @@ from .responsibility_cleanup import (
 )
 from .responsibility_store import Conflict, Ledger, Unavailable
 from .store import CASConflict, atomic_replace, create_if_absent, persisted_json_bytes, read_json, read_json_limited
+from .supersession import is_attempt_detached_from_task
 from .tasks import delete_task, load_task, save_task
 
 _LOCAL_CURSOR_FORMAT = "qexp-cleanup-local-cursor-v1"
@@ -262,11 +263,7 @@ def _load_local_cursor(
     if (
         identity.get("machine_name") == expected["machine_name"]
         and identity.get("runtime_root") == expected["runtime_root"]
-        and (
-            data.get("active_handoff") is not None
-            or data.get("queued_handoffs")
-            or data.get("consumed_legacy_handoffs")
-        )
+        and (data.get("active_handoff") is not None or data.get("queued_handoffs"))
     ):
         return (
             {
@@ -279,11 +276,6 @@ def _load_local_cursor(
                 **(
                     {"queued_handoffs": data["queued_handoffs"]}
                     if isinstance(data.get("queued_handoffs"), list) and data["queued_handoffs"]
-                    else {}
-                ),
-                **(
-                    {"consumed_legacy_handoffs": data["consumed_legacy_handoffs"]}
-                    if isinstance(data.get("consumed_legacy_handoffs"), list) and data["consumed_legacy_handoffs"]
                     else {}
                 ),
             },
@@ -552,7 +544,9 @@ def _drain_known_or_receipt_handoff(
     if type(number) is int and number > 0:
         attempt_file = attempt_path(cfg.shared_root, task_id, number)
         if attempt_file.exists():
-            attempt = AttemptRecord.from_dict(read_json(attempt_file))
+            t_path = task_path(cfg.shared_root, task_id)
+            owner_task = TaskRecord.from_dict(read_json(t_path)) if t_path.exists() else None
+            attempt = AttemptRecord.from_dict_for_task(read_json(attempt_file), task=owner_task)
             if attempt.attempt_id != attempt_id or attempt.task_id != task_id:
                 return handoff, "intervention", "cleanup_receipt_attempt_mismatch", []
             if attempt.machine_name != cfg.machine_name:
@@ -1053,12 +1047,14 @@ def _validate_attempt_snapshot(
     *,
     expected_attempt_number: int | None = None,
     expected_attempt_id: str | None = None,
+    task: TaskRecord | None = None,
+    shared_root: Path | None = None,
 ) -> dict[str, Any]:
     """Shared validator for surviving Attempt files and sibling witness records."""
     if not isinstance(attempt_doc, dict):
         raise Conflict("cleanup_attempt_witness_corrupt")
     try:
-        record = AttemptRecord.from_dict(attempt_doc)
+        record = AttemptRecord.from_dict_for_task(attempt_doc, task=task)
     except (KeyError, TypeError, ValueError) as exc:
         raise Conflict("cleanup_attempt_witness_corrupt") from exc
     if (
@@ -1071,6 +1067,10 @@ def _validate_attempt_snapshot(
         or (expected_attempt_id is not None and record.attempt_id != expected_attempt_id)
     ):
         raise Conflict("cleanup_attempt_witness_corrupt")
+    if record.phase == "orphaned" and (
+        task is None or shared_root is None or not is_attempt_detached_from_task(shared_root, task, record)
+    ):
+        raise Conflict("cleanup_attempt_witness_corrupt")
     return attempt_doc
 
 
@@ -1080,6 +1080,7 @@ def _read_optional_attempt(
     attempt_number: Any,
     *,
     expected_attempt_id: str | None = None,
+    task: TaskRecord | None = None,
 ) -> dict[str, Any] | None:
     if type(attempt_number) is not int:
         return None
@@ -1088,7 +1089,12 @@ def _read_optional_attempt(
     except FileNotFoundError:
         return None
     return _validate_attempt_snapshot(
-        doc, task_id, expected_attempt_number=attempt_number, expected_attempt_id=expected_attempt_id
+        doc,
+        task_id,
+        expected_attempt_number=attempt_number,
+        expected_attempt_id=expected_attempt_id,
+        task=task,
+        shared_root=cfg.shared_root,
     )
 
 
@@ -1104,6 +1110,7 @@ def _read_witness_attempt(
     *,
     expected_attempt_number: int | None = None,
     expected_attempt_id: str | None = None,
+    task: TaskRecord | None = None,
 ) -> dict[str, Any] | None:
     path = _witness_path(cfg, task_id, operation_id)
     if not path.exists():
@@ -1119,6 +1126,8 @@ def _read_witness_attempt(
         task_id,
         expected_attempt_number=expected_attempt_number,
         expected_attempt_id=expected_attempt_id,
+        task=task,
+        shared_root=cfg.shared_root,
     )
 
 
@@ -1168,12 +1177,45 @@ def _ensure_monotonic_group_discovery_snapshot(
     existing = cleanup.get("group_discovery_outcome")
     # Extract expected Attempt number/id from live Task OR frozen Task snapshot (P2-1).
     attempt_ctrl: dict[str, Any] = {}
+    effective_task: TaskRecord | None = task
     if task is not None and isinstance(task.attempt_control, dict):
         attempt_ctrl = task.attempt_control
     elif isinstance(existing, dict) and isinstance(existing.get("task"), dict):
-        task_body = existing["task"]["task"] if isinstance(existing["task"].get("task"), dict) else existing["task"]
+        frozen_task = existing["task"]
+        task_body = frozen_task["task"] if isinstance(frozen_task.get("task"), dict) else frozen_task
+        if task_body.get("task_id") != task_id:
+            raise Conflict("cleanup Group discovery outcome does not match Task truth")
+        if (
+            "submission_operation_id" in cleanup
+            and cleanup.get("submission_operation_id") is not None
+            and task_body.get("submission_operation_id") != cleanup.get("submission_operation_id")
+        ):
+            raise Conflict("cleanup Group discovery outcome does not match Task truth")
+        expected_group = cleanup.get("group_name")
+        if isinstance(expected_group, str) and expected_group:
+            frozen_group = task_body.get("group")
+            frozen_group_name = (
+                frozen_group.get("name") if isinstance(frozen_group, dict) else task_body.get("group_name")
+            )
+            if frozen_group_name is not None and frozen_group_name != expected_group:
+                raise Conflict("cleanup Group discovery outcome does not match Task truth")
         if isinstance(task_body.get("attempt_control"), dict):
             attempt_ctrl = task_body["attempt_control"]
+        if isinstance(frozen_task.get("meta"), dict) and isinstance(frozen_task.get("task"), dict):
+            try:
+                effective_task = TaskRecord.from_dict(frozen_task)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise Conflict("cleanup Group discovery outcome is malformed") from exc
+            if effective_task.task_id != task_id:
+                raise Conflict("cleanup Group discovery outcome does not match Task truth")
+            if (
+                "submission_operation_id" in cleanup
+                and cleanup.get("submission_operation_id") is not None
+                and effective_task.submission_operation_id != cleanup.get("submission_operation_id")
+            ):
+                raise Conflict("cleanup Group discovery outcome does not match Task truth")
+            if isinstance(expected_group, str) and expected_group and effective_task.group_name != expected_group:
+                raise Conflict("cleanup Group discovery outcome does not match Task truth")
     task_num = attempt_ctrl.get("current_attempt_number")
     task_num_hint: int | None = task_num if type(task_num) is int and task_num > 0 else None
     if attempt_number is not None:
@@ -1189,19 +1231,31 @@ def _ensure_monotonic_group_discovery_snapshot(
 
     def _load_consistent_attempt(primary: Any = None) -> dict[str, Any] | None:
         validated_primary = (
-            _validate_attempt_snapshot(primary, task_id, expected_attempt_number=num_hint, expected_attempt_id=aid_hint)
+            _validate_attempt_snapshot(
+                primary,
+                task_id,
+                expected_attempt_number=num_hint,
+                expected_attempt_id=aid_hint,
+                task=effective_task,
+                shared_root=cfg.shared_root,
+            )
             if primary is not None
             else None
         )
-        surviving = _read_optional_attempt(cfg, task_id, num_hint, expected_attempt_id=aid_hint)
+        surviving = _read_optional_attempt(cfg, task_id, num_hint, expected_attempt_id=aid_hint, task=effective_task)
         witness = _read_witness_attempt(
-            cfg, task_id, op_id, expected_attempt_number=num_hint, expected_attempt_id=aid_hint
+            cfg,
+            task_id,
+            op_id,
+            expected_attempt_number=num_hint,
+            expected_attempt_id=aid_hint,
+            task=effective_task,
         )
         identities = {
             (rec.task_id, rec.attempt_number, rec.attempt_id)
             for doc in (validated_primary, surviving, witness)
             if doc is not None
-            for rec in (AttemptRecord.from_dict(doc),)
+            for rec in (AttemptRecord.from_dict_for_task(doc, task=effective_task),)
         }
         if len(identities) > 1:
             raise Conflict("cleanup_attempt_witness_corrupt")
@@ -1218,7 +1272,12 @@ def _ensure_monotonic_group_discovery_snapshot(
         if existing.get("attempt") is not None:
             agreed = _load_consistent_attempt(existing["attempt"])
             if _read_witness_attempt(
-                cfg, task_id, op_id, expected_attempt_number=num_hint, expected_attempt_id=aid_hint
+                cfg,
+                task_id,
+                op_id,
+                expected_attempt_number=num_hint,
+                expected_attempt_id=aid_hint,
+                task=effective_task,
             ) is None and isinstance(agreed, dict):
                 _write_witness_attempt(cfg, task_id, op_id, agreed)
             return False, True
@@ -1450,83 +1509,15 @@ def advance_cleanup_maintenance_step(
                             local_cursor, c_err, _ = _load_local_cursor(cfg, operation_id, expected)
                             if c_err is not None:
                                 return _r("intervention", c_err, cursor=cursor)
-                            # QQTOOLS-COMPAT-0041: preserve legacy v1.4.10 machine_scope handoffs for
-                            # another still-pending peer; adopt matching ones (incl. receipt_child and
-                            # local_progress_artifacts) EVEN WHEN local_cursor already exists (P1-1).
-                            legacy = cursor.get("machine_scope")
-                            other_pending = (
-                                isinstance(legacy, dict)
-                                and legacy.get("machine_name") != cfg.machine_name
-                                and legacy.get("machine_name") in (set(required) - set(acks))
-                            )
-                            owns_legacy = (
-                                isinstance(legacy, dict)
-                                and legacy.get("machine_name") == cfg.machine_name
-                                and legacy.get("runtime_root") == str(cfg.runtime_root)
-                                and cursor.get("stage") != "await_ack"
-                            )
-                            legacy_handoff: dict[str, Any] | None = None
-                            if owns_legacy:
-                                raw_receipt = cursor.get("receipt_child")
-                                if raw_receipt is not None:
-                                    if (
-                                        not isinstance(raw_receipt, dict)
-                                        or not isinstance(raw_receipt.get("attempt_id"), str)
-                                        or type(raw_receipt.get("payload")) is not dict
-                                        or raw_receipt["payload"].get("task_id") != task_id
-                                    ):
-                                        return _r("intervention", "cleanup_receipt_cursor_invalid", cursor=cursor)
-                                    legacy_handoff = {
-                                        "kind": "receipt_child",
-                                        "operation_id": operation_id,
-                                        "task_id": task_id,
-                                        "attempt_id": raw_receipt["attempt_id"],
-                                        "payload": raw_receipt["payload"],
-                                        "bucket_page_cursor": None,
-                                    }
-                                elif cursor.get("stage") == "local_progress_artifacts" and isinstance(
-                                    cursor.get("progress_attempt_id"), str
-                                ):
-                                    legacy_handoff = {
-                                        "kind": "progress_artifacts",
-                                        "operation_id": operation_id,
-                                        "task_id": task_id,
-                                        "version": cursor.get("progress_version"),
-                                        "extended_progress_version": cursor.get("extended_progress_version", 2),
-                                        "attempt_id": cursor.get("progress_attempt_id"),
-                                        "context_unlinked": cursor.get("progress_artifact", 0) > 0,
-                                        "artifact_index": cursor.get("progress_artifact", 0),
-                                        "mailbox_offset": cursor.get("progress_mailbox_offset", 0),
-                                        "mailbox_dir_stamp": None,
-                                        "mailbox_saw_unlink": False,
-                                    }
                             if local_cursor is None:
-                                init_state = (
-                                    {
-                                        **{
-                                            k: v
-                                            for k, v in cursor.items()
-                                            if k not in {"machine_scope", "receipt_child"}
-                                        },
-                                        "operation_id": operation_id,
-                                    }
-                                    if owns_legacy and legacy_handoff is None
-                                    else {"operation_id": operation_id, "stage": "attempts", "offset": 0}
-                                )
                                 local_cursor = {
                                     "format": _LOCAL_CURSOR_FORMAT,
                                     "operation_id": operation_id,
                                     "task_id": task_id,
                                     "identity": expected,
-                                    "cursor": init_state,
+                                    "cursor": {"operation_id": operation_id, "stage": "attempts", "offset": 0},
                                     "active_handoff": None,
                                 }
-                            if legacy_handoff is not None:
-                                fp = json.dumps(legacy_handoff, sort_keys=True)
-                                consumed = local_cursor.setdefault("consumed_legacy_handoffs", [])
-                                if fp not in consumed:
-                                    consumed.append(fp)
-                                    _enqueue_handoff(local_cursor, legacy_handoff)
                             if (
                                 local_cursor["cursor"].get("operation_id") != operation_id
                                 or local_cursor["cursor"].get("stage") == "await_ack"
@@ -1543,11 +1534,7 @@ def advance_cleanup_maintenance_step(
                                 reservation_runtime_root=reservation_runtime_root,
                                 max_local_ops=max_local_ops,
                             )
-                            shared_cur = (
-                                cursor
-                                if other_pending
-                                else {"operation_id": operation_id, "stage": "local", "offset": 0}
-                            )
+                            shared_cur = {"operation_id": operation_id, "stage": "local", "offset": 0}
                             if outcome is not None:
                                 state, reason = str(outcome.get("state", "in_progress")), outcome.get("reason")
                                 if state == "intervention":
@@ -1588,9 +1575,7 @@ def advance_cleanup_maintenance_step(
                             _unlink_local_cursor_if_drained(cfg, operation_id)
                             return _r(
                                 "in_progress",
-                                cursor=cursor
-                                if other_pending
-                                else {"operation_id": operation_id, "stage": "await_ack", "offset": 0},
+                                cursor={"operation_id": operation_id, "stage": "await_ack", "offset": 0},
                                 progress_scope="shared",
                                 meaningful_progress=bool(rec["operation_mutated"] or rec["task_mutated"]),
                             )
@@ -1850,11 +1835,13 @@ def _advance_cleanup_local_step(
         if stage == "attempts":
             directory = shared_paths(cfg.shared_root)["attempts"] / task_id
             prev_off = offset
+            t_path = task_path(cfg.shared_root, task_id)
+            owner_task = TaskRecord.from_dict(read_json(t_path)) if t_path.exists() else None
 
             def _h_attempt(name: str) -> tuple[dict[str, Any] | None, int]:
                 if not name.endswith(".json"):
                     return None, 1
-                attempt = AttemptRecord.from_dict(read_json(directory / name))
+                attempt = AttemptRecord.from_dict_for_task(read_json(directory / name), task=owner_task)
                 if attempt.task_id != task_id:
                     return {"state": "intervention", "reason": "cleanup_attempt_identity_mismatch"}, 2
                 if attempt.machine_name == cfg.machine_name:
@@ -2290,8 +2277,11 @@ def _advance_cleanup_finalization_step(
             child = directory / name
             if child.is_symlink() or not child.is_file():
                 return {"state": "intervention", "reason": "cleanup_shared_child_unsafe", "cursor": cursor}
-            if stage == "attempts_delete" and AttemptRecord.from_dict(read_json(child)).task_id != task_id:
-                return {"state": "intervention", "reason": "cleanup_attempt_identity_mismatch", "cursor": cursor}
+            if stage == "attempts_delete":
+                t_path = task_path(cfg.shared_root, task_id)
+                owner_task = TaskRecord.from_dict(read_json(t_path)) if t_path.exists() else None
+                if AttemptRecord.from_dict_for_task(read_json(child), task=owner_task).task_id != task_id:
+                    return {"state": "intervention", "reason": "cleanup_attempt_identity_mismatch", "cursor": cursor}
             child.unlink(missing_ok=True)
             cursor["offset"] = 0
             return {"state": "in_progress", "cursor": cursor}

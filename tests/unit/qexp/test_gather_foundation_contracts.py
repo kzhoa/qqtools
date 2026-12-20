@@ -58,7 +58,6 @@ from qqtools.plugins.qexp.runtime.queue_contracts import (
 from qqtools.plugins.qexp.runtime.records import TaskRecord, TaskSpec
 from qqtools.plugins.qexp.runtime.scheduling_mutations import GatherOverlay, pause_task_scheduling, set_gather_overlay
 from qqtools.plugins.qexp.runtime.store import atomic_replace
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 
 
 def _freeze_json(value: Any) -> Any:
@@ -75,7 +74,6 @@ def _make_cfg(tmp_path: Path, machine_name: str = "g1") -> RootConfig:
         machine_name,
         runtime_root=(tmp_path / "machine" / machine_name).resolve(),
     )
-    activate_ranked_queue(cfg)
     return cfg
 
 
@@ -493,7 +491,6 @@ def test_dev05_no_primary_demand_requires_emptiness_witness() -> None:
         "scheduling_model": "ranked_queue_v1",
         "demand": "no_primary_demand",
         "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": None},
-        "route_revisions": None,
     }
     with pytest.raises(ValueError, match="emptiness_witness"):
         ProjectIOResult(
@@ -507,7 +504,6 @@ def test_dev05_no_primary_demand_requires_emptiness_witness() -> None:
         "scheduling_model": "ranked_queue_v1",
         "demand": "no_primary_demand",
         "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": None},
-        "route_revisions": None,
         "emptiness_witness": {
             "scheduling_model": "ranked_queue_v1",
             "index_revision": 0,
@@ -520,7 +516,6 @@ def test_dev05_no_primary_demand_requires_emptiness_witness() -> None:
             "min_aggregation_needed": None,
             "min_exceeded_visible_needed": None,
             "limit_blocked_group_usage": {},
-            "earliest_offer_deadline_utc": None,
         },
     }
     good_res = ProjectIOResult(
@@ -558,7 +553,6 @@ def test_dev08_budget_exhausted_none_continuation_round_trips(tmp_path: Path) ->
             "machine_name": "g1",
             "lane": "gpu",
             "admission_role": "primary",
-            "cursor_namespace": "ns-1",
             "free_capacity": 4,
             "group_gpu_usage": {},
             "ranked_continuation": None,
@@ -651,7 +645,6 @@ def test_dev12_and_dev13_active_gather_target_wire_roundtrip_and_group_validatio
             "machine_name": "g1",
             "lane": "gpu",
             "admission_role": "primary",
-            "cursor_namespace": "ns-1",
             "free_capacity": 4,
             "group_gpu_usage": {},
             "ranked_continuation": None,
@@ -675,7 +668,6 @@ def test_dev12_and_dev13_active_gather_target_wire_roundtrip_and_group_validatio
             "machine_name": "g1",
             "lane": "gpu",
             "admission_role": "primary",
-            "cursor": None,
             "candidate": frozen_res.evidence["candidate"],
             "offer": {
                 "offer_id": "0" * 16,

@@ -160,15 +160,10 @@ def _read_current_attempt(cfg: RootConfig, task: TaskRecord) -> tuple[AttemptRec
     projection = task.state.get("projection")
     current_id = task.attempt_control.get("current_attempt_id")
     current_number = task.attempt_control.get("current_attempt_number")
-    reason = task.state.get("reason")
 
     if projection == "queued" and current_id is None:
         return None, None
-    if (
-        current_id is None
-        and projection not in _TERMINAL_PHASES
-        and not (projection == "blocked" and reason == "orphaned_attempt_requires_recovery")
-    ):
+    if current_id is None and projection not in _TERMINAL_PHASES:
         return None, "identity_mismatch"
     if type(current_number) is not int or current_number < 1:
         return None, "identity_mismatch"
@@ -212,9 +207,9 @@ def _read_current_attempt(cfg: RootConfig, task: TaskRecord) -> tuple[AttemptRec
         ):
             raise CurrentObservationError(f"terminal Task {task.task_id!r} does not match its preserved Attempt.")
     elif projection == "blocked":
-        if current_id is None and attempt.phase != "orphaned":
+        if current_id is None:
             return None, "identity_mismatch"
-        if attempt.phase not in {"claimed", "starting", "running", "orphaned"}:
+        if attempt.phase not in {"claimed", "starting", "running"}:
             return None, "identity_mismatch"
     elif projection == "queued":
         if attempt.phase not in {"claimed", "starting", "running"}:

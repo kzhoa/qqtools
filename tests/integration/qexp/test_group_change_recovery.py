@@ -638,3 +638,492 @@ def test_retry_missing_publication_result_is_not_confirmation(tmp_path, monkeypa
     assert payload["accepted"] == []
     assert payload["failed"] == [{"task_id": before.task_id, "reason": "no result"}]
     assert journal.read(journal.snapshot(), 1)["state"] == "in_flight"
+
+
+def _persist_retried_historical_orphan(cfg, group_name: str = "experiment"):
+    """Submit, claim, and convert Attempt #1 to a detached historical pre-upgrade orphan."""
+    from qqtools.plugins.qexp.runtime.paths import attempt_path
+    from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+    from qqtools.plugins.qexp.runtime.tasks import save_task
+
+    task = submit(cfg, ["echo", "hist"], group=group_name)
+    attempt1 = claim_task(cfg, task.task_id, [0])
+    assert attempt1 is not None
+    path1 = attempt_path(cfg.shared_root, task.task_id, 1)
+    raw1 = read_json(path1)
+    raw1["attempt"]["phase"] = "orphaned"
+    raw1["attempt"]["timestamps"]["orphaned_at"] = "2026-12-01T00:00:00Z"
+    atomic_replace(path1, raw1)
+
+    queued = load_task(cfg, task.task_id)
+    queued.claim_control["active_claim"] = None
+    queued.claim_control["fencing_epoch"] = attempt1.current_fencing_token + 1
+    queued.attempt_control["current_attempt_id"] = None
+    queued.state.update({"projection": "queued", "reason": "orphan_superseded_by_retry"})
+    save_task(cfg, queued)
+    return queued, attempt1
+
+
+def test_interrupted_grouped_detached_terminal_settles_with_task_aware_reader(tmp_path, monkeypatch):
+    """P1-1: interrupted grouped detached_orphan publication preserves publication_id across Group settle and replay."""
+    import hashlib
+
+    from qqtools.plugins.qexp.agent.project_io.handlers.authority_terminal import publish_project_io_terminal_transition
+    from qqtools.plugins.qexp.agent.project_io.protocol.records import authority_terminal_transition_digest
+    from qqtools.plugins.qexp.runtime.paths import attempt_path
+    from qqtools.plugins.qexp.runtime.records import AttemptRecord
+    from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+    from qqtools.plugins.qexp.runtime.tasks import save_task
+
+    cfg = isolated_group(tmp_path, tail=0)
+    task = submit(cfg, ["true"], group="experiment")
+    attempt = claim_task(cfg, task.task_id, [0])
+    assert attempt is not None
+    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+
+    # Persist a pre-upgrade legacy detached orphan on Attempt #1.
+    a_path = attempt_path(cfg.shared_root, task.task_id, 1)
+    raw_attempt = read_json(a_path)
+    raw_attempt["attempt"]["phase"] = "orphaned"
+    raw_attempt["attempt"]["timestamps"]["orphaned_at"] = "2026-12-01T00:00:00Z"
+    atomic_replace(a_path, raw_attempt)
+    orphan = load_task(cfg, task.task_id)
+    orphan.claim_control["active_claim"] = None
+    orphan.attempt_control["current_attempt_id"] = None
+    orphan.state.update({"projection": "blocked", "reason": "lease_expired_orphan"})
+    orphan.meta["revision"] += 1
+    save_task(cfg, orphan)
+
+    attempt_rec = AttemptRecord.from_dict_for_task(read_json(a_path), task=orphan)
+    attempt_digest = hashlib.sha256(a_path.read_bytes()).hexdigest()
+    expected_task_rev = orphan.meta["revision"]
+    pub_id = "pub-grouped-detached-001"
+
+    semantic = {
+        "task_id": task.task_id,
+        "attempt_id": attempt_rec.attempt_id,
+        "attempt_number": attempt_rec.attempt_number,
+        "fencing_token": attempt_rec.current_fencing_token,
+        "reservation_id": attempt_rec.reservation_id,
+        "process_identity": {
+            "wrapper_pid": attempt_rec.process.get("wrapper_pid"),
+            "wrapper_start_time_ticks": attempt_rec.process.get("wrapper_start_time_ticks"),
+            "process_group_id": attempt_rec.process.get("process_group_id"),
+            "process_group_start_time_ticks": attempt_rec.process.get("process_group_start_time_ticks"),
+        },
+        "mode": "detached_orphan",
+        "phase": "succeeded",
+        "reason": "completed",
+        "exit_code": 0,
+        "termination_result": None,
+    }
+    transition_digest = authority_terminal_transition_digest(machine_name=cfg.machine_name, **semantic)
+
+    journal = GroupRechecks(cfg.shared_root, "experiment")
+    with authority_locks(cfg, load_task(cfg, task.task_id)):
+        journal.snapshot(initialize=True)
+
+    def interrupt_after_attempt_write() -> None:
+        if AttemptRecord.from_dict_for_task(read_json(a_path), task=orphan).phase == "succeeded":
+            raise RuntimeError("simulated crash before Task save")
+
+    with pytest.raises(RuntimeError, match="simulated crash before Task save"):
+        publish_project_io_terminal_transition(
+            cfg,
+            request_id=pub_id,
+            machine_name=cfg.machine_name,
+            **semantic,
+            expected_task_revision=expected_task_rev,
+            expected_attempt_digest=attempt_digest,
+            transition_digest=transition_digest,
+            mutation_fence=interrupt_after_attempt_write,
+        )
+
+    assert load_task(cfg, task.task_id).state["projection"] == "blocked"
+    assert (
+        AttemptRecord.from_dict_for_task(read_json(a_path), task=orphan).termination["project_io_publication_id"]
+        == pub_id
+    )
+
+    event = journal.read(journal.snapshot(), 1)
+    assert event["state"] == "in_flight"
+    assert event["evidence"]["details"]["project_io_publication_id"] == pub_id
+
+    # Counterexample: conflicting project_io_publication_id MUST NOT settle.
+    from qqtools.plugins.qexp.runtime.group_discovery.changes import _settle_terminal
+
+    conflicting_event = {
+        **event,
+        "evidence": {
+            **event["evidence"],
+            "details": {**event["evidence"]["details"], "project_io_publication_id": "pub-conflict-999"},
+        },
+    }
+    conflict_results = []
+    with authority_locks(cfg, load_task(cfg, task.task_id)):
+        conflict_settled = _settle_terminal(
+            cfg, journal, conflicting_event, load_task(cfg, task.task_id), conflict_results
+        )
+    assert conflict_settled is False
+    assert conflict_results == []
+    assert load_task(cfg, task.task_id).state["projection"] == "blocked"
+    assert journal.read(journal.snapshot(), 1)["state"] == "in_flight"
+
+    # Legitimate Group journal settlement preserves project_io_publication_id onto the Task.
+    with authority_locks(cfg, load_task(cfg, task.task_id)):
+        settled, results = settle_task_change(cfg, event)
+    assert settled
+    assert len(results) == 1
+    assert results[0].outcome == "committed"
+    assert journal.read(journal.snapshot(), 1)["state"] == "committed"
+
+    settled_task = load_task(cfg, task.task_id)
+    settled_attempt = AttemptRecord.from_dict_for_task(read_json(a_path), task=settled_task)
+    assert settled_task.state["projection"] == "succeeded"
+    assert settled_task.control.get("project_io_publication_id") == pub_id
+    assert settled_attempt.termination.get("project_io_publication_id") == pub_id
+
+    # Replay the original authority terminal publish request -> exact already_committed convergence.
+    replay = publish_project_io_terminal_transition(
+        cfg,
+        request_id=pub_id,
+        machine_name=cfg.machine_name,
+        **semantic,
+        expected_task_revision=expected_task_rev,
+        expected_attempt_digest=attempt_digest,
+        transition_digest=transition_digest,
+        mutation_fence=lambda: None,
+    )
+    assert replay["outcome"] == "already_committed"
+
+    # Replay with a conflicting publication ID MUST NOT report already_committed.
+    conflicting_replay = publish_project_io_terminal_transition(
+        cfg,
+        request_id="pub-conflict-999",
+        machine_name=cfg.machine_name,
+        **semantic,
+        expected_task_revision=expected_task_rev,
+        expected_attempt_digest=attempt_digest,
+        transition_digest=transition_digest,
+        mutation_fence=lambda: None,
+    )
+    assert conflicting_replay["outcome"] == "stale"
+
+
+@pytest.mark.parametrize("expected_outcome", ["aborted", "committed"])
+def test_interrupted_successor_claim_after_historical_orphan_settles(tmp_path, monkeypatch, expected_outcome):
+    """P1-1: interrupted successor claim following historical orphan retry settles both aborted and committed."""
+    from tests.helpers.qexp import scheduling as test_scheduling
+
+    cfg = isolated_group(tmp_path, tail=0)
+    queued, _attempt1 = _persist_retried_historical_orphan(cfg, "experiment")
+    journal = GroupRechecks(cfg.shared_root, "experiment")
+    with authority_locks(cfg, queued):
+        journal.snapshot(initialize=True)
+
+    if expected_outcome == "aborted":
+
+        def abort_before_task_write(*args, **kwargs):
+            raise OSError("crash before successor Task write")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(test_scheduling, "save_task", abort_before_task_write)
+            with pytest.raises(OSError, match="before successor Task write"):
+                claim_task(cfg, queued.task_id, [1])
+    else:
+
+        def crash_before_journal_complete(*args, **kwargs):
+            raise RuntimeError("crash after Task and Attempt commit before journal finalize")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(GroupRechecks, "resolve", crash_before_journal_complete)
+            with pytest.raises(RuntimeError, match="before journal finalize"):
+                claim_task(cfg, queued.task_id, [1])
+
+    event = journal.read(journal.snapshot(), 1)
+    assert event["state"] == "in_flight"
+    current = load_task(cfg, queued.task_id)
+    with authority_locks(cfg, current):
+        settled, results = settle_task_change(cfg, event)
+    assert settled
+    assert results == []
+    assert journal.read(journal.snapshot(), 1)["state"] == expected_outcome
+    after = load_task(cfg, queued.task_id)
+    if expected_outcome == "aborted":
+        assert after.state["projection"] == "queued"
+        assert after.claim_control["active_claim"] is None
+    else:
+        assert after.state["projection"] == "running"
+        assert after.claim_control["active_claim"] is not None
+        assert after.attempt_control["current_attempt_number"] == 2
+
+
+@pytest.mark.parametrize(
+    ("task_pub_id", "attempt_pub_id", "expect_settled"),
+    [
+        ("pub-coherent-A", "pub-coherent-A", True),
+        ("pub-coherent-A", "pub-coherent-B", False),
+        ("pub-coherent-B", "pub-coherent-A", False),
+        (None, "pub-coherent-A", False),
+        (None, None, False),
+        ("pub-coherent-B", "pub-coherent-B", False),
+    ],
+    ids=[
+        "matching-A-A",
+        "task-A-attempt-B",
+        "task-B-attempt-A",
+        "task-missing-attempt-A",
+        "both-missing",
+        "both-B",
+    ],
+)
+def test_coherent_terminal_settlement_enforces_publication_identity(
+    tmp_path, task_pub_id, attempt_pub_id, expect_settled
+):
+    """In-flight publication-bound terminal ticket checks both markers before coherent-successor settlement."""
+    import hashlib
+
+    from qqtools.plugins.qexp.agent.project_io.handlers.authority_terminal import publish_project_io_terminal_transition
+    from qqtools.plugins.qexp.agent.project_io.protocol.records import authority_terminal_transition_digest
+    from qqtools.plugins.qexp.runtime.paths import attempt_path
+    from qqtools.plugins.qexp.runtime.records import AttemptRecord
+    from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+    from qqtools.plugins.qexp.runtime.tasks import save_task
+
+    cfg = isolated_group(tmp_path, tail=0)
+    task = submit(cfg, ["true"], group="experiment")
+    attempt = claim_task(cfg, task.task_id, [0])
+    assert attempt is not None
+    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
+
+    a_path = attempt_path(cfg.shared_root, task.task_id, 1)
+    raw_attempt = read_json(a_path)
+    raw_attempt["attempt"]["phase"] = "orphaned"
+    raw_attempt["attempt"]["timestamps"]["orphaned_at"] = "2026-12-01T00:00:00Z"
+    atomic_replace(a_path, raw_attempt)
+    orphan = load_task(cfg, task.task_id)
+    orphan.claim_control["active_claim"] = None
+    orphan.attempt_control["current_attempt_id"] = None
+    orphan.state.update({"projection": "blocked", "reason": "lease_expired_orphan"})
+    orphan.meta["revision"] += 1
+    save_task(cfg, orphan)
+
+    attempt_rec = AttemptRecord.from_dict_for_task(read_json(a_path), task=orphan)
+    attempt_digest = hashlib.sha256(a_path.read_bytes()).hexdigest()
+    expected_task_rev = orphan.meta["revision"]
+    event_pub_id = "pub-coherent-A"
+
+    semantic = {
+        "task_id": task.task_id,
+        "attempt_id": attempt_rec.attempt_id,
+        "attempt_number": attempt_rec.attempt_number,
+        "fencing_token": attempt_rec.current_fencing_token,
+        "reservation_id": attempt_rec.reservation_id,
+        "process_identity": {
+            "wrapper_pid": attempt_rec.process.get("wrapper_pid"),
+            "wrapper_start_time_ticks": attempt_rec.process.get("wrapper_start_time_ticks"),
+            "process_group_id": attempt_rec.process.get("process_group_id"),
+            "process_group_start_time_ticks": attempt_rec.process.get("process_group_start_time_ticks"),
+        },
+        "mode": "detached_orphan",
+        "phase": "succeeded",
+        "reason": "completed",
+        "exit_code": 0,
+        "termination_result": None,
+    }
+    transition_digest = authority_terminal_transition_digest(machine_name=cfg.machine_name, **semantic)
+
+    journal = GroupRechecks(cfg.shared_root, "experiment")
+    with authority_locks(cfg, load_task(cfg, task.task_id)):
+        journal.snapshot(initialize=True)
+
+    # Interrupt AFTER the Task write and BEFORE journal resolution.
+    original_resolve = GroupRechecks.resolve
+
+    def crash_before_resolve(self, *args, **kwargs):
+        raise RuntimeError("simulated crash after Task write before journal resolve")
+
+    GroupRechecks.resolve = crash_before_resolve
+    try:
+        with pytest.raises(RuntimeError, match="simulated crash after Task write"):
+            publish_project_io_terminal_transition(
+                cfg,
+                request_id=event_pub_id,
+                machine_name=cfg.machine_name,
+                **semantic,
+                expected_task_revision=expected_task_rev,
+                expected_attempt_digest=attempt_digest,
+                transition_digest=transition_digest,
+                mutation_fence=lambda: None,
+            )
+    finally:
+        GroupRechecks.resolve = original_resolve
+
+    # Rewrite Task and Attempt publication markers to simulate each case.
+    terminal_task = load_task(cfg, task.task_id)
+    assert terminal_task.state["projection"] == "succeeded"
+    assert terminal_task.meta["revision"] > expected_task_rev
+    if task_pub_id is None:
+        terminal_task.control.pop("project_io_publication_id", None)
+    else:
+        terminal_task.control["project_io_publication_id"] = task_pub_id
+    save_task(cfg, terminal_task)
+
+    raw_terminal_attempt = read_json(a_path)
+    termination = raw_terminal_attempt["attempt"].setdefault("termination", {})
+    if attempt_pub_id is None:
+        termination.pop("project_io_publication_id", None)
+    else:
+        termination["project_io_publication_id"] = attempt_pub_id
+    atomic_replace(a_path, raw_terminal_attempt)
+
+    event = journal.read(journal.snapshot(), 1)
+    assert event["state"] == "in_flight"
+    assert event["evidence"]["details"]["project_io_publication_id"] == event_pub_id
+    before_rev = load_task(cfg, task.task_id).meta["revision"]
+
+    with authority_locks(cfg, load_task(cfg, task.task_id)):
+        settled, results = settle_task_change(cfg, event)
+
+    assert settled is expect_settled
+    assert results == []
+    after_task = load_task(cfg, task.task_id)
+    assert after_task.meta["revision"] == before_rev
+    if expect_settled:
+        assert journal.read(journal.snapshot(), 1)["state"] == "committed"
+    else:
+        assert journal.read(journal.snapshot(), 1)["state"] == "in_flight"
+
+
+def test_coherent_terminal_settlement_preserves_legacy_and_later_successor(tmp_path):
+    """Legacy (None publication ID) and later-successor Attempts still settle committed."""
+    import hashlib
+
+    from qqtools.plugins.qexp.agent.project_io.handlers.authority_terminal import publish_project_io_terminal_transition
+    from qqtools.plugins.qexp.agent.project_io.protocol.records import authority_terminal_transition_digest
+    from qqtools.plugins.qexp.runtime.paths import attempt_path
+    from qqtools.plugins.qexp.runtime.records import AttemptRecord
+    from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
+    from qqtools.plugins.qexp.runtime.tasks import save_task
+
+    cfg = isolated_group(tmp_path, tail=0)
+    task = submit(cfg, ["true"], group="experiment")
+    attempt1 = claim_task(cfg, task.task_id, [0])
+    assert attempt1 is not None
+    assert authorize_launch(cfg, task.task_id, attempt1.attempt_id, attempt1.current_fencing_token)
+
+    a1_path = attempt_path(cfg.shared_root, task.task_id, 1)
+    raw1 = read_json(a1_path)
+    raw1["attempt"]["phase"] = "orphaned"
+    raw1["attempt"]["timestamps"]["orphaned_at"] = "2026-12-01T00:00:00Z"
+    atomic_replace(a1_path, raw1)
+    orphan = load_task(cfg, task.task_id)
+    orphan.claim_control["active_claim"] = None
+    orphan.attempt_control["current_attempt_id"] = None
+    orphan.state.update({"projection": "blocked", "reason": "lease_expired_orphan"})
+    orphan.meta["revision"] += 1
+    save_task(cfg, orphan)
+
+    attempt_rec = AttemptRecord.from_dict_for_task(read_json(a1_path), task=orphan)
+    attempt_digest = hashlib.sha256(a1_path.read_bytes()).hexdigest()
+    expected_task_rev = orphan.meta["revision"]
+    semantic = {
+        "task_id": task.task_id,
+        "attempt_id": attempt_rec.attempt_id,
+        "attempt_number": attempt_rec.attempt_number,
+        "fencing_token": attempt_rec.current_fencing_token,
+        "reservation_id": attempt_rec.reservation_id,
+        "process_identity": {
+            "wrapper_pid": attempt_rec.process.get("wrapper_pid"),
+            "wrapper_start_time_ticks": attempt_rec.process.get("wrapper_start_time_ticks"),
+            "process_group_id": attempt_rec.process.get("process_group_id"),
+            "process_group_start_time_ticks": attempt_rec.process.get("process_group_start_time_ticks"),
+        },
+        "mode": "detached_orphan",
+        "phase": "succeeded",
+        "reason": "completed",
+        "exit_code": 0,
+        "termination_result": None,
+    }
+    transition_digest = authority_terminal_transition_digest(machine_name=cfg.machine_name, **semantic)
+
+    journal = GroupRechecks(cfg.shared_root, "experiment")
+    with authority_locks(cfg, load_task(cfg, task.task_id)):
+        journal.snapshot(initialize=True)
+
+    original_resolve = GroupRechecks.resolve
+
+    def crash_before_resolve(self, *args, **kwargs):
+        raise RuntimeError("simulated crash after Task write before journal resolve")
+
+    GroupRechecks.resolve = crash_before_resolve
+    try:
+        with pytest.raises(RuntimeError, match="simulated crash after Task write"):
+            publish_project_io_terminal_transition(
+                cfg,
+                request_id="pub-old-A",
+                machine_name=cfg.machine_name,
+                **semantic,
+                expected_task_revision=expected_task_rev,
+                expected_attempt_digest=attempt_digest,
+                transition_digest=transition_digest,
+                mutation_fence=lambda: None,
+            )
+    finally:
+        GroupRechecks.resolve = original_resolve
+
+    base_event = journal.read(journal.snapshot(), 1)
+    assert base_event["state"] == "in_flight"
+
+    # Strip markers and set project_io_publication_id=None to simulate a legacy transition.
+    t1 = load_task(cfg, task.task_id)
+    t1.control.pop("project_io_publication_id", None)
+    save_task(cfg, t1)
+    raw_terminal = read_json(a1_path)
+    raw_terminal["attempt"].setdefault("termination", {}).pop("project_io_publication_id", None)
+    atomic_replace(a1_path, raw_terminal)
+
+    legacy_evidence = {
+        **base_event["evidence"],
+        "details": {**base_event["evidence"]["details"], "project_io_publication_id": None},
+    }
+    with authority_locks(cfg, load_task(cfg, task.task_id)):
+        legacy_ticket = journal.begin(
+            task.task_id,
+            t1.submission_operation_id,
+            base_event["membership_sequence"],
+            base_event["owner"],
+            legacy_evidence,
+        )
+        assert legacy_ticket is not None
+        legacy_event = journal.read(journal.snapshot(), legacy_ticket.sequence)
+        settled_legacy, results_legacy = settle_task_change(cfg, legacy_event)
+    assert settled_legacy is True
+    assert results_legacy == []
+    assert journal.read(journal.snapshot(), legacy_ticket.sequence)["state"] == "committed"
+
+    # Later-successor Attempt (current_attempt_number > transition.attempt_number) still settles committed.
+    raw_a1_pub = read_json(a1_path)
+    raw_a1_pub["attempt"].setdefault("termination", {})["project_io_publication_id"] = "pub-old-A"
+    atomic_replace(a1_path, raw_a1_pub)
+    t2 = load_task(cfg, task.task_id)
+    t2.attempt_control["current_attempt_number"] = 2
+    t2.claim_control["fencing_epoch"] = attempt1.current_fencing_token + 1
+    t2.control["project_io_publication_id"] = "pub-successor-Z"
+    t2.meta["revision"] += 1
+    save_task(cfg, t2)
+
+    with authority_locks(cfg, load_task(cfg, task.task_id)):
+        ticket = journal.begin(
+            task.task_id,
+            t2.submission_operation_id,
+            base_event["membership_sequence"],
+            base_event["owner"],
+            base_event["evidence"],
+        )
+        assert ticket is not None
+        successor_event = journal.read(journal.snapshot(), ticket.sequence)
+        settled_successor, results_successor = settle_task_change(cfg, successor_event)
+    assert settled_successor is True
+    assert results_successor == []
+    assert journal.read(journal.snapshot(), ticket.sequence)["state"] == "committed"

@@ -40,7 +40,6 @@ from ...runtime.queue_contracts import (
     SelectionResult,
     Unresolved,
     WitnessVerification,
-    is_initial_empty_legacy_probe_state,
     working_directory_reason,
 )
 from ...runtime.rank_authority import allocate_back
@@ -1277,27 +1276,24 @@ def probe_ranked_primary_demand_raw(
     prior_limit_usage: dict[str, int] = {}
 
     if probe_state is not None:
-        if is_initial_empty_legacy_probe_state(probe_state):  # QQTOOLS-COMPAT-0037
-            pass
-        elif probe_state.get("scheduling_model") != "ranked_queue_v1":
+        if probe_state.get("scheduling_model") != "ranked_queue_v1":
             raise ValueError("cross-model primary probe continuation rejected.")
-        else:
-            raw_cont = probe_state.get("continuation")
-            if raw_cont is not None:
-                parsed = RankedContinuation.from_dict(raw_cont)
-                prev_vis = probe_state.get("visible_capacity")
-                prev_free = probe_state.get("free_capacity")
-                prev_udig = probe_state.get("group_usage_digest")
-                capacity_or_usage_changed = (
-                    (prev_vis is not None and prev_vis != visible_capacity)
-                    or (prev_free is not None and free_capacity > int(prev_free))
-                    or (prev_udig is not None and prev_udig != usage_digest)
-                )
-                if not capacity_or_usage_changed:
-                    continuation = parsed
-                    prior_min_agg = probe_state.get("min_aggregation_needed")
-                    prior_min_exceeded = probe_state.get("min_exceeded_visible_needed")
-                    prior_limit_usage = dict(probe_state.get("limit_blocked_group_usage") or {})
+        raw_cont = probe_state.get("continuation")
+        if raw_cont is not None:
+            parsed = RankedContinuation.from_dict(raw_cont)
+            prev_vis = probe_state.get("visible_capacity")
+            prev_free = probe_state.get("free_capacity")
+            prev_udig = probe_state.get("group_usage_digest")
+            capacity_or_usage_changed = (
+                (prev_vis is not None and prev_vis != visible_capacity)
+                or (prev_free is not None and free_capacity > int(prev_free))
+                or (prev_udig is not None and prev_udig != usage_digest)
+            )
+            if not capacity_or_usage_changed:
+                continuation = parsed
+                prior_min_agg = probe_state.get("min_aggregation_needed")
+                prior_min_exceeded = probe_state.get("min_exceeded_visible_needed")
+                prior_limit_usage = dict(probe_state.get("limit_blocked_group_usage") or {})
 
     group_cache: dict[str, dict[str, Any]] = {}
     submission_cache: dict[str, str] = {}
@@ -1545,7 +1541,6 @@ def probe_ranked_primary_demand_raw(
             "min_aggregation_needed": min_agg,
             "min_exceeded_visible_needed": min_exceeded,
             "limit_blocked_group_usage": dict(limit_usage),
-            "earliest_offer_deadline_utc": None,  # QQTOOLS-COMPAT-0037: L1 v1.4.6 wire-envelope shim
         }
         return {
             "scheduling_model": "ranked_queue_v1",

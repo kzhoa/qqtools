@@ -184,7 +184,6 @@ _RAW_PLACEMENT_ATTRS = frozenset({"placement_policy", "placement_runtime"})
 _RAW_PLACEMENT_ACCESS_ALLOWLIST = frozenset(
     {
         "runtime/records.py",
-        "runtime/upgrade/ranked_queue_activation.py",
     }
 )
 
@@ -284,11 +283,8 @@ def test_synthetic_ready_v3_import_in_queue_contracts_fails_ast_check(tmp_path: 
 
 def test_synthetic_raw_legacy_placement_access_fails_ast_check(tmp_path: Path) -> None:
     fake_qexp = tmp_path / "qexp"
-    (fake_qexp / "runtime" / "upgrade").mkdir(parents=True)
+    (fake_qexp / "runtime").mkdir(parents=True)
     (fake_qexp / "runtime" / "records.py").write_text("x = task.placement_policy\n", encoding="utf-8")
-    (fake_qexp / "runtime" / "upgrade" / "ranked_queue_activation.py").write_text(
-        "y = task.placement_runtime\n", encoding="utf-8"
-    )
     (fake_qexp / "bad_access.py").write_text(
         "def f(task, d):\n"
         "    a = task.placement_policy\n"
@@ -314,7 +310,6 @@ _TASK_PERSISTENCE_ACCESS_ALLOWLIST = frozenset(
         "runtime/scheduling_mutations.py",
         "runtime/placement.py",
         "runtime/ready_v3/layout.py",
-        "runtime/upgrade/ranked_queue_activation.py",
     }
 )
 

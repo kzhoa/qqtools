@@ -195,37 +195,6 @@ def test_missing_attempt_claim_can_settle_after_existing_prelaunch_cancellation(
     assert settle(cfg, event) == (True, [])
 
 
-def test_interrupted_launch_obligation_accepts_fenced_recovery_successor(tmp_path):
-    from qqtools.plugins.qexp.runtime.attempt_recovery import recover_running_attempt
-    from qqtools.plugins.qexp.runtime.store import atomic_replace
-
-    cfg, task, journal = prepare(tmp_path)
-    attempt = test_scheduling.claim_task(cfg, task.task_id, [0])
-    before_tail = journal.snapshot().tail
-    run_crash(cfg, task.task_id, "launch", "after_attempt")
-    event = journal.read(journal.snapshot(), before_tail + 1)
-    assert event["state"] == "in_flight"
-    manifest_path = cfg.runtime_root / "processes" / f"{attempt.attempt_id}.json"
-    atomic_replace(
-        manifest_path,
-        {
-            "process": {
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                "fencing_token": attempt.current_fencing_token,
-                "process_group_id": 9876,
-                "observed_state": "running",
-            }
-        },
-    )
-    persist_legacy_orphan(cfg, task.task_id)
-    token = recover_running_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    assert token == attempt.current_fencing_token + 1
-    assert settle(cfg, event) == (True, [])
-    assert journal.read(journal.snapshot(), before_tail + 1)["state"] == "committed"
-    assert load_task(cfg, task.task_id).claim_control["active_claim"]["fencing_token"] == token
-
-
 def test_claim_materialization_failure_does_not_leave_permanent_obligation(tmp_path, monkeypatch):
     cfg, task, journal = prepare(tmp_path)
     original = test_scheduling.atomic_replace
@@ -272,25 +241,6 @@ def running_attempt(cfg, task):
     return attempt
 
 
-def recover(cfg, task, attempt):
-    from qqtools.plugins.qexp.runtime.attempt_recovery import recover_running_attempt
-    from qqtools.plugins.qexp.runtime.store import atomic_replace
-
-    atomic_replace(
-        cfg.runtime_root / "processes" / f"{attempt.attempt_id}.json",
-        {
-            "process": {
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                "fencing_token": attempt.current_fencing_token,
-                "process_group_id": 9876,
-                "observed_state": "running",
-            }
-        },
-    )
-    return recover_running_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-
-
 def test_prelaunch_cancel_crash_has_reachable_terminal_owner(tmp_path, monkeypatch):
     from qqtools.plugins.qexp.runtime import terminal_commit as lifecycle
 
@@ -313,72 +263,3 @@ def test_prelaunch_cancel_crash_has_reachable_terminal_owner(tmp_path, monkeypat
     assert event["state"] == "in_flight"
     assert settle(cfg, event)[0]
     assert load_task(cfg, task.task_id).state["projection"] == "cancelled"
-
-
-@pytest.mark.parametrize("owner", ["terminal", "claim_loss", "recovery"])
-def test_old_obligation_accepts_identified_recovery_and_terminal_successors(tmp_path, monkeypatch, owner):
-    from qqtools.plugins.qexp.runtime import terminal_commit as lifecycle
-
-    cfg, task, journal = prepare(tmp_path)
-    attempt = running_attempt(cfg, task)
-    if owner == "terminal":
-        # Stop before the first Attempt write. A later recovered owner supersedes
-        # the abandoned terminal request; its requested effect must not replay.
-        original = lifecycle.atomic_replace
-
-        def stop_before_attempt(path, value, **kwargs):
-            if path == attempt_path(cfg.shared_root, task.task_id, 1):
-                raise ProcessStopped
-            return original(path, value, **kwargs)
-
-        tail = journal.snapshot().tail
-        with monkeypatch.context() as patch:
-            patch.setattr(lifecycle, "atomic_replace", stop_before_attempt)
-            with pytest.raises(ProcessStopped):
-                offline_authority.fail_attempt(
-                    cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "old"
-                )
-        persist_legacy_orphan(cfg, task.task_id)
-        token = recover(cfg, task, attempt)
-    elif owner == "claim_loss":
-        tail = journal.snapshot().tail
-        with monkeypatch.context() as patch:
-            interrupt_resolution(patch, owner)
-            with pytest.raises(ProcessStopped):
-                persist_legacy_orphan(cfg, task.task_id)
-        token = recover(cfg, task, attempt)
-    else:
-        persist_legacy_orphan(cfg, task.task_id)
-        tail = journal.snapshot().tail
-        with monkeypatch.context() as patch:
-            interrupt_resolution(patch, owner)
-            with pytest.raises(ProcessStopped):
-                recover(cfg, task, attempt)
-        token = load_task(cfg, task.task_id).claim_control["active_claim"]["fencing_token"]
-        assert offline_authority.fail_attempt(cfg, task.task_id, attempt.attempt_id, token, "new_owner")
-    event = journal.read(journal.snapshot(), tail + 1)
-    assert event["owner"] == owner and event["state"] == "in_flight"
-    before = load_task(cfg, task.task_id).to_dict()
-    assert settle(cfg, event) == (True, [])
-    assert load_task(cfg, task.task_id).to_dict() == before
-    assert token == attempt.current_fencing_token + 1
-
-
-@pytest.mark.parametrize("owner", ["claim", "launch"])
-def test_interrupted_obligation_accepts_detached_orphan(tmp_path, owner):
-    cfg, task, journal = prepare(tmp_path)
-    if owner == "claim":
-        tail = journal.snapshot().tail
-        run_crash(cfg, task.task_id, owner, "after_attempt")
-        claim = load_task(cfg, task.task_id).claim_control["active_claim"]
-        assert test_scheduling.authorize_launch(cfg, task.task_id, claim["attempt_id"], claim["fencing_token"])
-    else:
-        test_scheduling.claim_task(cfg, task.task_id, [0])
-        tail = journal.snapshot().tail
-        run_crash(cfg, task.task_id, owner, "after_attempt")
-        claim = load_task(cfg, task.task_id).claim_control["active_claim"]
-    persist_legacy_orphan(cfg, task.task_id)
-    assert load_task(cfg, task.task_id).state["projection"] == "blocked"
-    event = journal.read(journal.snapshot(), tail + 1)
-    assert event["owner"] == owner and event["state"] == "in_flight"
-    assert settle(cfg, event) == (True, [])

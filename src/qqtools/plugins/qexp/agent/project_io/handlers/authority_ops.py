@@ -251,10 +251,13 @@ def _authority_terminal_publish_partial_target_matches(
         return False
     try:
         attempt = AttemptRecord.from_dict(
-            read_json(attempt_path(cfg.shared_root, parameters["task_id"], parameters["attempt_number"]))
+            read_json(attempt_path(cfg.shared_root, parameters["task_id"], parameters["attempt_number"])),
+            allow_historical_orphaned=parameters["mode"] == "detached_orphan",
         )
     except FileNotFoundError:
         return False
+    if attempt.phase == "orphaned" and attempt.attempt_id == task.attempt_control.get("current_attempt_id"):
+        raise ValueError(f"Active current Attempt {attempt.attempt_id!r} has retired phase 'orphaned'.")
     if (
         not attempt_matches_identity(
             attempt,
@@ -307,47 +310,6 @@ def _authority_terminal_publish_partial_target_matches(
         and task.attempt_control.get("current_attempt_number") == parameters["attempt_number"]
         and task.attempt_control.get("next_attempt_number") == parameters["attempt_number"] + 1
     )
-
-
-def _authority_orphan_recovery(
-    request: ProjectIORequest,
-    runtime_root: Path,
-    _paths: dict[str, Path],
-    fence: MutationFence,
-    *,
-    replay_only: bool = False,
-    active_executor_epoch: str | None = None,
-) -> dict[str, Any]:
-    """Commit shared orphan recovery; MachineRuntime effects stay in controller."""
-    parameters = request.parameters
-    cfg = load_root_config(Path(request.canonical_shared_root), parameters["machine_name"])
-    cfg = replace(cfg, runtime_root=machine_project_paths(runtime_root, request.project_id)["root"])
-    if replay_only and active_executor_epoch is not None:
-        fence.expected_epoch = active_executor_epoch
-    fence.binding_checker = None if replay_only else (lambda: claim_binding_is_current(request, runtime_root, cfg))
-
-    from ....scheduling.project_io_transitions import recover_project_io_orphaned_attempt
-
-    source = request.source_revisions
-    with fence.scope(cfg.shared_root):
-        result = recover_project_io_orphaned_attempt(
-            cfg,
-            machine_name=parameters["machine_name"],
-            task_id=parameters["task_id"],
-            attempt_id=parameters["attempt_id"],
-            attempt_number=parameters["attempt_number"],
-            fencing_token=parameters["fencing_token"],
-            reservation_id=parameters["reservation_id"],
-            process_identity=parameters["process_identity"],
-            binding_signature=parameters["binding_signature"],
-            expected_task_revision=source.get("task"),
-            expected_attempt_digest=source.get("attempt_digest"),
-            mutation_fence=fence.before_write,
-            replay_only=replay_only or parameters["replay_only"],
-        )
-    if not replay_only:
-        fence.require_current()
-    return result
 
 
 def _authority_termination_commit(

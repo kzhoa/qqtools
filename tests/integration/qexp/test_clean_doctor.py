@@ -724,51 +724,7 @@ def test_doctor_does_not_probe_process_for_mismatched_attempt_identity(tmp_path:
     assert "process_manifest_attempt_mismatch" in codes
 
 
-@pytest.mark.parametrize(
-    ("evidence_reason", "diagnostic"),
-    [("identity_mismatch", "process_identity_mismatch"), ("read_failed", "process_identity_unverifiable")],
-)
-def test_repair_orphan_keeps_blocked_on_unknown_identity(tmp_path: Path, monkeypatch, evidence_reason, diagnostic):
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "ok"])
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
-    attempt_data = read_json(path)
-    attempt_data["attempt"]["process"].update({"process_group_id": 111, "process_group_start_time_ticks": 10})
-    atomic_replace(path, attempt_data)
-    manifest_path = cfg.runtime_root / "processes" / f"{attempt.attempt_id}.json"
-    atomic_replace(
-        manifest_path,
-        {
-            "process": {
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                "fencing_token": attempt.current_fencing_token,
-                "process_group_id": 222 if evidence_reason == "identity_mismatch" else 111,
-                "process_group_start_time_ticks": 20 if evidence_reason == "identity_mismatch" else 10,
-            }
-        },
-    )
-    persist_legacy_orphan(cfg, task.task_id)
-    if evidence_reason != "identity_mismatch":
-        evidence = ProcessEvidence(state="unknown", reason=evidence_reason)
-        monkeypatch.setattr(
-            "qqtools.plugins.qexp.scheduling.offline_authority.inspect_group_identity", lambda *_args: evidence
-        )
-        monkeypatch.setattr("qqtools.plugins.qexp.doctor.inspect_group_identity", lambda *_args: evidence)
-    reconcile_running_tasks(cfg)
-    assert load_task(cfg, task.task_id).state["projection"] == "blocked"
-    assert reserved_gpu_ids(cfg.runtime_root) == {0}
-    assert diagnostic in {issue["code"] for issue in verify_integrity(cfg)["issues"]}
-    result = repair_orphans(cfg)
-    assert result["blocked"] == [{"task_id": task.task_id, "reason": diagnostic}]
-    assert load_task(cfg, task.task_id).state["projection"] == "blocked"
-    assert reserved_gpu_ids(cfg.runtime_root) == {0}
-
-
-def test_repair_orphan_finalizes_identity_matched_absent_process(tmp_path: Path, monkeypatch):
+def test_repair_orphan_fails_closed_when_active_orphan_recovery_is_retired(tmp_path: Path, monkeypatch):
     cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
     task = submit(cfg, ["echo", "ok"])
     attempt = claim_task(cfg, task.task_id, [0])
@@ -798,9 +754,10 @@ def test_repair_orphan_finalizes_identity_matched_absent_process(tmp_path: Path,
         lambda *_args: ProcessEvidence(state="absent"),
     )
     result = repair_orphans(cfg)
-    assert result["repaired"] == [task.task_id]
-    assert load_task(cfg, task.task_id).state["projection"] == "failed"
-    assert reserved_gpu_ids(cfg.runtime_root) == set()
+    assert result["repaired"] == []
+    assert result["blocked"] == [{"task_id": task.task_id, "reason": "orphan_recovery_retired"}]
+    assert load_task(cfg, task.task_id).state["projection"] == "blocked"
+    assert reserved_gpu_ids(cfg.runtime_root) == {0}
 
 
 def test_admin_repair_progresses_pending_managed_cleanup_with_distinct_reservation_root(
@@ -864,67 +821,6 @@ def test_admin_repair_progresses_pending_managed_cleanup_with_distinct_reservati
     assert not attempt_file.exists()
     assert not task_path(cfg.shared_root, task.task_id).exists()
     assert read_json(cleanup_path)["cleanup"]["state"] == "completed"
-
-
-def test_repair_metadata_finalizing_absent_orphan_fires_lifecycle_hook(tmp_path: Path, monkeypatch) -> None:
-    from qqtools.plugins.qexp import lifecycle
-    from qqtools.plugins.qexp.runtime import maintenance_steps
-
-    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "ok"])
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
-    attempt_data = read_json(path)
-    attempt_data["attempt"]["process"].update({"process_group_id": 111, "process_group_start_time_ticks": 10})
-    atomic_replace(path, attempt_data)
-    manifest_path = cfg.runtime_root / "processes" / f"{attempt.attempt_id}.json"
-    atomic_replace(
-        manifest_path,
-        {
-            "process": {
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                "fencing_token": attempt.current_fencing_token,
-                "process_group_id": 111,
-                "process_group_start_time_ticks": 10,
-                "exit_code": None,
-            }
-        },
-    )
-    persist_legacy_orphan(cfg, task.task_id)
-    monkeypatch.setattr(
-        maintenance_steps,
-        "inspect_group_identity",
-        lambda *_args: ProcessEvidence(state="absent"),
-    )
-    events = []
-    monkeypatch.setattr(
-        lifecycle,
-        "dispatch_task_lifecycle_hooks_noexcept",
-        lambda _cfg, event: events.append(event),
-    )
-
-    repaired_ids: list[str] = []
-    result: dict = {}
-    for _ in range(512):
-        result = repair_metadata(cfg)
-        repaired_ids.extend(result["repaired"])
-        assert result["outcome"] != "blocked", result
-        if result["complete"]:
-            break
-    else:
-        raise AssertionError("bounded repair did not converge within 512 slices")
-
-    assert result["complete"] is True
-    assert task.task_id in repaired_ids
-    assert load_task(cfg, task.task_id).state["projection"] == "failed"
-    assert reserved_gpu_ids(cfg.runtime_root) == set()
-    assert len(events) == 1
-    assert events[0].task_id == task.task_id
-    assert events[0].attempt_id == attempt.attempt_id
-    assert events[0].phase == "failed"
 
 
 def test_reconcile_running_tasks_group_cancel_fires_lifecycle_hook(tmp_path: Path, monkeypatch) -> None:

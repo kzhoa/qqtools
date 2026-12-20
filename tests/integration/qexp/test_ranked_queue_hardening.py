@@ -33,8 +33,6 @@ from qqtools.plugins.qexp.runtime.project_format import (
     RANKED_QUEUE_CAPABILITY,
     TASK_EVENTS_CAPABILITY,
     UnsupportedFormatError,
-    is_ranked_queue_activating,
-    is_ranked_queue_project,
     schema_version_path,
     validate_project_format,
 )
@@ -72,7 +70,6 @@ from qqtools.plugins.qexp.runtime.submission_plan import (
 )
 from qqtools.plugins.qexp.runtime.task_queue_controls import move_tasks, pause_tasks, resume_tasks, set_task_placement
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 from qqtools.plugins.qexp.scheduling.ranked_dispatch import observe_ranked_candidate, probe_ranked_quiescence
 
 
@@ -159,69 +156,6 @@ def _init_project(
     return cfg
 
 
-def test_upgrade_recovery_loader_and_peer_identity_checks(tmp_path: Path) -> None:
-    """P0-1 & P1-1: interrupted activation recovers via binding.upgrade_recovery_root_config() + rejects mismatched peers."""
-    cfg = _init_project(tmp_path / "p1", ranked=False)
-    # Give peer g1 ranked capability so activation starts, then crash right after fence
-    atomic_replace(
-        _agent_state_path(cfg.shared_root, "g1"),
-        {
-            "agent": {
-                "machine_name": "g1",
-                "registration_generation": "gen-1",
-                "observed_state": "active",
-                "heartbeat_at": utc_now(),
-                "heartbeat_interval_seconds": 10.0,
-                "writer_capabilities": ["ready-v2", "group-ready-members-v1", RANKED_QUEUE_CAPABILITY],
-            }
-        },
-    )
-
-    def _crash_after_fence() -> None:
-        raise RuntimeError("simulated crash after fence")
-
-    with pytest.raises(RuntimeError, match="simulated crash after fence"):
-        activate_ranked_queue(cfg, after_fence_hook=_crash_after_fence)
-    assert is_ranked_queue_activating(cfg) is True
-
-    binding = ProjectBinding(
-        project_id="fedcba9876543210",
-        shared_root=cfg.shared_root,
-        machine_name="g1",
-        registration_generation="gen-1",
-        runtime_root=str(cfg.runtime_root),
-    )
-    # Ordinary root_config() MUST reject activating fence, while upgrade_recovery_root_config() succeeds!
-    with pytest.raises(Exception):
-        binding.root_config()
-    recovery_cfg = binding.upgrade_recovery_root_config()
-    res = activate_ranked_queue(recovery_cfg, resume_only=True, expected_project_id=binding.project_id)
-    assert res["status"] == "activated"
-    assert is_ranked_queue_project(cfg) is True
-
-    # P1-1: Mismatched expected_project_id fails closed
-    with pytest.raises(RuntimeError, match="Project identity mismatch"):
-        activate_ranked_queue(cfg, expected_project_id="0000000000000000")
-
-    # P1-1: Mismatched registration_generation on active peer blocks activation
-    cfg2 = _init_project(tmp_path / "p2", ranked=False)
-    atomic_replace(
-        _agent_state_path(cfg2.shared_root, "g1"),
-        {
-            "agent": {
-                "machine_name": "g1",
-                "registration_generation": "stale-gen",
-                "observed_state": "active",
-                "heartbeat_at": utc_now(),
-                "heartbeat_interval_seconds": 10.0,
-                "writer_capabilities": ["ready-v2", "group-ready-members-v1", RANKED_QUEUE_CAPABILITY],
-            }
-        },
-    )
-    with pytest.raises(RuntimeError, match="g1"):
-        activate_ranked_queue(cfg2)
-
-
 def test_frozen_mappingproxy_probes_and_cross_lane_quiescence(tmp_path: Path) -> None:
     """P0-2 & P1-7: frozen MappingProxyType ProjectIORequest works across slices & CPU resume restarts on GPU arrival."""
     cfg = _init_project(tmp_path / "p_frozen", ranked=True)
@@ -248,7 +182,7 @@ def test_frozen_mappingproxy_probes_and_cross_lane_quiescence(tmp_path: Path) ->
     atomic_replace(task_path(cfg.shared_root, t_run.task_id), t_run.to_dict())
     rebuild_ready_v3(cfg)
 
-    # 1. Initial empty legacy probe_state frozen in ProjectIORequest succeeds on ranked Project (L1 shim, P0-2)
+    # 1. Retired initial empty legacy probe_state is rejected; canonical ranked_queue_v1 probe_state succeeds.
     initial_legacy_probe_state = {
         "routes": {
             "home": {"is_complete": False, "revision": None, "cursor": None, "recheck": None},
@@ -256,6 +190,32 @@ def test_frozen_mappingproxy_probes_and_cross_lane_quiescence(tmp_path: Path) ->
         },
         "next_recheck_scope": None,
     }
+    base_params = {
+        "machine_name": "g1",
+        "lane": "gpu",
+        "round_id": "a" * 32,
+        "phase": "scan",
+        "capacity_digest": "b" * 64,
+        "visible_capacity": 2,
+        "free_capacity": 2,
+        "group_gpu_usage": {},
+    }
+    with pytest.raises(ValueError, match="ranked_queue_v1"):
+        ProjectIORequest(
+            protocol_version=PROJECT_IO_PROTOCOL_VERSION,
+            runtime_id="0" * 64,
+            executor_epoch="1" * 32,
+            request_id="2" * 32,
+            operation_kind="scheduler_primary_probe",
+            project_id="fedcba9876543210",
+            canonical_shared_root=str(cfg.shared_root),
+            registration_generation="gen-1",
+            registry_revision=1,
+            source_revisions={},
+            provisional_offer_id=None,
+            prepared_at=utc_now(),
+            parameters={**base_params, "probe_state": initial_legacy_probe_state},
+        )
     req_primary = ProjectIORequest(
         protocol_version=PROJECT_IO_PROTOCOL_VERSION,
         runtime_id="0" * 64,
@@ -269,17 +229,7 @@ def test_frozen_mappingproxy_probes_and_cross_lane_quiescence(tmp_path: Path) ->
         source_revisions={},
         provisional_offer_id=None,
         prepared_at=utc_now(),
-        parameters={
-            "machine_name": "g1",
-            "lane": "gpu",
-            "round_id": "a" * 32,
-            "phase": "scan",
-            "capacity_digest": "b" * 64,
-            "visible_capacity": 2,
-            "free_capacity": 2,
-            "group_gpu_usage": {},
-            "probe_state": initial_legacy_probe_state,
-        },
+        parameters={**base_params, "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": None}},
     )
     res_primary = _scheduler_primary_probe(req_primary, cfg.runtime_root)
     assert res_primary["demand"] == "runnable_now"
@@ -709,7 +659,7 @@ def test_prelaunch_queue_origin_and_group_discovery_ready_v3(tmp_path: Path) -> 
     atomic_replace(task_path(cfg.shared_root, t_p07.task_id), t_p07.to_dict())
     atomic_replace(attempt_path(cfg.shared_root, t_p07.task_id, 1), att.to_dict())
 
-    # S2: Unverified queue_origin="home" (absent from activation journal migrated_claims) MUST be rejected
+    # S2: Unverified queue_origin="home" MUST be rejected.
     res_unverified: dict[str, object] = {"expected_target": "t-p07"}
     with (
         patch("qqtools.plugins.qexp.prelaunch_recovery._binding_current", return_value=True),
@@ -732,24 +682,8 @@ def test_prelaunch_queue_origin_and_group_discovery_ready_v3(tmp_path: Path) -> 
         )
     assert res_unverified.get("reason") == "launch_evidence_conflict"
 
-    # When recorded in ranked_queue_activation.json migrated_claims, pre-activation queue_origin="home" is accepted
-    atomic_replace(
-        shared_paths(cfg.shared_root)["ranked_queue_activation"],
-        {
-            "ranked_queue_activation": {
-                "state": "completed",
-                "migrated_claims": [
-                    {
-                        "task_id": "p07_task",
-                        "attempt_id": "att-p07-1",
-                        "reservation_id": "res-p07",
-                        "fencing_token": 1,
-                        "queue_origin": "home",
-                    }
-                ],
-            }
-        },
-    )
+    # Canonical queue_origin="ranked_v3" is accepted.
+    t_p07.claim_control["active_claim"]["queue_origin"] = "ranked_v3"
     res: dict[str, object] = {"expected_target": "t-p07"}
     with (
         patch("qqtools.plugins.qexp.prelaunch_recovery._binding_current", return_value=True),

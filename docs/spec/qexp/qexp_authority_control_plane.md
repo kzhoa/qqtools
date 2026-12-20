@@ -56,9 +56,11 @@ Ineligible bindings use resumable one-entry process probes before recovery or
 reactivation. Disabled bindings use bounded local evidence probes so retained
 execution can still drain. Reservation-only draining belongs to machine maintenance:
 its disabled/draining selection and reservation reconciliation run before authority
-readiness gates admission. Expired provisional and identity-verified orphaned
-active reservations therefore drain even without local execution evidence or an
-authority supervisor. Superseded registrations do not run a supervisor.
+readiness gates admission. Expired provisional active reservations therefore
+drain even without local execution evidence or an authority supervisor; active
+`orphaned` Attempt recovery (`authority_orphan_recovery`) is retired in
+`v1.4.12` (see [qexp_upgrade_guide.md](qexp_upgrade_guide.md)). Superseded
+registrations do not run a supervisor.
 Write eligibility is revalidated independently of cached supervisor existence.
 When no process manifest is found or reactivation is unavailable, a non-superseded
 binding still reconciles up to eight local exit observations. This may release

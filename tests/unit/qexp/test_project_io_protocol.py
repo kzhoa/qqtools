@@ -246,12 +246,10 @@ def _quiescence_request(tmp_path: Path, kind: str) -> ProjectIORequest:
         "machine_name": "gpu-1",
         "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": None},
     }
-    if kind == "idle_job_probe":
-        parameters.update(gpu_capacity=0, cpu_capacity=2)
     return replace(_request(tmp_path), operation_kind=kind, source_revisions={}, parameters=parameters)
 
 
-@pytest.mark.parametrize("kind", ["scheduler_quiescence_probe", "idle_job_probe"])
+@pytest.mark.parametrize("kind", ["scheduler_quiescence_probe"])
 def test_quiescence_probe_has_closed_non_authorizing_parameters(tmp_path, kind):
     request = _quiescence_request(tmp_path, kind)
     assert ProjectIORequest.from_dict(request.to_dict()) == request
@@ -263,7 +261,7 @@ def test_quiescence_probe_has_closed_non_authorizing_parameters(tmp_path, kind):
         replace(request, parameters={**request.parameters, "lane": "gpu"})
 
 
-@pytest.mark.parametrize("kind", ["scheduler_quiescence_probe", "idle_job_probe"])
+@pytest.mark.parametrize("kind", ["scheduler_quiescence_probe"])
 def test_quiescence_probe_rejects_primary_rechecks_in_requests_and_results(tmp_path, kind):
     request = _quiescence_request(tmp_path, kind)
     parameters = request.to_dict()["project_io_request"]["parameters"]
@@ -287,7 +285,7 @@ def test_quiescence_probe_rejects_primary_rechecks_in_requests_and_results(tmp_p
         )
 
 
-@pytest.mark.parametrize("kind", ["scheduler_quiescence_probe", "idle_job_probe"])
+@pytest.mark.parametrize("kind", ["scheduler_quiescence_probe"])
 def test_quiescence_proof_requires_ranked_queue_v1_envelope(tmp_path, kind):
     request = _quiescence_request(tmp_path, kind)
     state = {"scheduling_model": "ranked_queue_v1", "continuation": {"lane": "gpu", "cursor": None}}
@@ -309,13 +307,6 @@ def test_quiescence_proof_requires_ranked_queue_v1_envelope(tmp_path, kind):
         result("quiescent", probe_state={"routes": {}})
     complete = result("quiescent", probe_state={"scheduling_model": "ranked_queue_v1", "continuation": None})
     assert ProjectIOResult.from_dict(complete.to_dict()) == complete
-
-
-@pytest.mark.parametrize("field,value", [("gpu_capacity", True), ("cpu_capacity", -1)])
-def test_idle_job_probe_requires_nonnegative_integer_capacity(tmp_path, field, value):
-    request = _quiescence_request(tmp_path, "idle_job_probe")
-    with pytest.raises(ValueError, match=field):
-        replace(request, parameters={**request.parameters, field: value})
 
 
 def test_primary_probe_request_round_trips_with_closed_continuation(tmp_path):
@@ -347,7 +338,7 @@ def test_primary_probe_request_rejects_invalid_inputs(tmp_path, field, value):
         replace(request, parameters=parameters)
 
 
-def test_primary_absence_requires_ranked_emptiness_witness_and_null_route_revisions(tmp_path):
+def test_primary_absence_requires_ranked_emptiness_witness_and_rejects_legacy_route_revisions(tmp_path):
     request = _primary_probe_request(tmp_path)
     state = {"scheduling_model": "ranked_queue_v1", "continuation": None}
     witness = {
@@ -362,24 +353,30 @@ def test_primary_absence_requires_ranked_emptiness_witness_and_null_route_revisi
         "min_aggregation_needed": None,
         "min_exceeded_visible_needed": None,
         "limit_blocked_group_usage": {},
-        "earliest_offer_deadline_utc": None,
     }
     evidence = {
         "scheduling_model": "ranked_queue_v1",
         "demand": "no_primary_demand",
         "probe_state": state,
-        "route_revisions": None,
         "emptiness_witness": witness,
     }
     result = ProjectIOResult(request, "completed", None, "2026-09-28T00:00:01Z", evidence)
     assert ProjectIOResult.from_dict(result.to_dict()) == result
-    with pytest.raises(ValueError, match="route_revisions must be null"):
+    with pytest.raises(ValueError, match="evidence keys are invalid"):
         ProjectIOResult(
             request,
             "completed",
             None,
             "2026-09-28T00:00:01Z",
-            {**evidence, "route_revisions": {"home": 2, "shared": 3}},
+            {**evidence, "route_revisions": None},
+        )
+    with pytest.raises(ValueError, match="ranked emptiness_witness"):
+        ProjectIOResult(
+            request,
+            "completed",
+            None,
+            "2026-09-28T00:00:01Z",
+            {**evidence, "emptiness_witness": {**witness, "earliest_offer_deadline_utc": None}},
         )
     with pytest.raises(ValueError, match="non-absence primary probe"):
         ProjectIOResult(
@@ -1158,36 +1155,6 @@ def test_scheduler_reservation_reconcile_accepts_exact_cpu_identity(tmp_path: Pa
     restored = ProjectIORequest.from_dict(request)
     assert restored.parameters["reservation_identity"]["gpu_ids"] is None
     assert restored.parameters["reservation_identity"]["cpu_slots"] == 2
-
-
-def test_scheduler_due_offer_protocol_is_closed_and_non_authorizing(tmp_path: Path) -> None:
-    request = replace(
-        _request(tmp_path),
-        operation_kind="scheduler_due_offer",
-        source_revisions={},
-        parameters={"machine_name": "gpu-1"},
-    )
-    assert ProjectIORequest.from_dict(request.to_dict()) == request
-    result = ProjectIOResult(
-        request=request,
-        status="completed",
-        reason_code=None,
-        completed_at="2026-09-28T00:00:01Z",
-        evidence={"outcome": "offered", "reason": "offered", "task_id": "task-a"},
-    )
-    assert ProjectIOResult.from_dict(result.to_dict()) == result
-
-    with pytest.raises(ValueError, match="parameters"):
-        replace(request, parameters={"machine_name": "gpu-1", "task_id": "task-a"})
-    with pytest.raises(ValueError, match="source_revisions"):
-        replace(request, source_revisions={"task": 1})
-    with pytest.raises(ValueError, match="outcome and reason"):
-        replace(result, evidence={"outcome": "noop", "reason": "offered", "task_id": "task-a"})
-    with pytest.raises(ValueError, match="cannot name"):
-        replace(
-            result,
-            evidence={"outcome": "noop", "reason": "no_due_deadline", "task_id": "task-a"},
-        )
 
 
 def test_scheduler_ready_index_build_protocol_is_closed_and_non_authorizing(tmp_path: Path) -> None:

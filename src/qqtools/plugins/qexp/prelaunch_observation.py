@@ -310,7 +310,7 @@ def _observe_reservation(
         "already_released",
     }:
         return None
-    if result.get("attempt_phase") in {"starting", "running", "orphaned"}:
+    if result.get("attempt_phase") in {"starting", "running"}:
         return None
     result["machine_name"] = binding.machine_name
     result["reservation_verified"] = result.get("reason") not in {"runtime_binding_changed", "reservation_unavailable"}

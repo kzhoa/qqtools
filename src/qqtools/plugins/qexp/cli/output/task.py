@@ -82,7 +82,7 @@ def _attempt_elapsed_seconds(attempt: Mapping[str, Any], *, now: datetime | None
         return None
     end = _parse_iso_timestamp(timestamps.get("finished_at"))
     if end is None:
-        if attempt.get("phase") not in {"claimed", "starting", "running", "orphaned"}:
+        if attempt.get("phase") not in {"claimed", "starting", "running"}:
             return None
         end = now if now is not None else datetime.now(timezone.utc)
     delta = (end - start).total_seconds()

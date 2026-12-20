@@ -22,7 +22,6 @@ from qqtools.plugins.qexp.doctor import repair_metadata
 from qqtools.plugins.qexp.executor import LaunchHandle, LaunchHandoff
 from qqtools.plugins.qexp.project_maintenance import classify_reservation, reconcile_project_reservations
 from qqtools.plugins.qexp.runner import run_attempt
-from qqtools.plugins.qexp.runtime.attempt_recovery import recover_running_attempt
 from qqtools.plugins.qexp.runtime.claims import archive_claim
 from qqtools.plugins.qexp.runtime.maintenance import advance_maintenance_work
 from qqtools.plugins.qexp.runtime.maintenance_outbox import activate_work, prepare_work, read_work
@@ -84,53 +83,6 @@ def _repair_until(cfg, predicate, *, reservation_runtime_root=None, limit: int =
         if predicate():
             return {**result, "repaired": repaired, "blocked": blocked}
     pytest.fail(f"repair predicate was not reached in {limit} bounded slices")
-
-
-def _mark_legacy_orphaned(cfg, task_id: str) -> AttemptRecord:
-    """Build the supported historical image produced by pre-1.3.26 expiry."""
-    task = load_task(cfg, task_id)
-    claim = task.claim_control["active_claim"]
-    attempt_file = attempt_path(cfg.shared_root, task_id, task.attempt_control["current_attempt_number"])
-    attempt = AttemptRecord.from_dict(read_json(attempt_file))
-    source = claim.get("ownership_transition", {}).get("source_active_lease_evidence", {})
-    attempt.phase = "orphaned"
-    attempt.authority_mode = "bounded_lease"
-    if isinstance(source.get("attempt"), dict):
-        attempt.lease = source["attempt"]
-    attempt.result.update({"exit_code": None, "signal": None, "category": None, "reason": None})
-    attempt.timestamps["orphaned_at"] = utc_now()
-    atomic_replace(attempt_file, attempt.to_dict())
-    legacy_claim = dict(claim)
-    legacy_claim["authority_mode"] = "bounded_lease"
-    if isinstance(source.get("claim"), dict):
-        legacy_claim.update(source["claim"])
-    archive_claim(cfg, task_id, legacy_claim, "lease_expired")
-    task.state.update({"projection": "blocked", "reason": "orphaned_attempt_requires_recovery"})
-    task.claim_control["active_claim"] = None
-    task.attempt_control["current_attempt_id"] = None
-    task.meta["revision"] += 1
-    task.meta["updated_at"] = utc_now()
-    save_task(cfg, task)
-    work = prepare_work(
-        cfg,
-        kind="orphan_recovery",
-        target_id=attempt.attempt_id,
-        work_generation=f"fencing-{attempt.current_fencing_token}",
-        phase="attempt_recovery",
-        cursor={
-            "stage": "process",
-            "task_id": task_id,
-            "attempt_number": attempt.attempt_number,
-            "attempt_id": attempt.attempt_id,
-            "fencing_token": attempt.current_fencing_token,
-            "attempt_process_identity": {
-                key: attempt.process.get(key) for key in ("process_group_id", "process_group_start_time_ticks")
-            },
-            "was_terminated": False,
-        },
-    )
-    activate_work(cfg, work)
-    return attempt
 
 
 class RecordingExecutor:
@@ -625,7 +577,7 @@ def test_authorized_attempt_does_not_expire_or_rotate_fencing_token(tmp_path: Pa
     assert recovered.current_fencing_token == attempt.current_fencing_token
     assert recovered.authority_mode == "holder_bound"
     assert recovered.phase == "starting"
-    assert recovered.timestamps["orphaned_at"] is None
+    assert "orphaned_at" not in recovered.timestamps
     assert recovered.timestamps["finished_at"] is None
     reconcile_project_reservations(cfg)
     assert reserved_gpu_ids(cfg.runtime_root) == {0}
@@ -657,319 +609,6 @@ def test_shared_reservation_classifier_never_releases_blocked_or_malformed_claim
     with pytest.raises(ValueError, match="active claim"):
         classify_reservation(cfg, identity)
     assert ReservationIdentity.from_record(active_reservations(cfg.runtime_root)[0]) == identity
-
-
-def test_resident_accepts_supported_historical_orphan_handoff(tmp_path: Path):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "ok"])
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    _mark_legacy_orphaned(cfg, task.task_id)
-    generation = f"fencing-{attempt.current_fencing_token}"
-    prepared = read_work(
-        cfg,
-        kind="orphan_recovery",
-        target_id=attempt.attempt_id,
-        work_generation=generation,
-    )
-    assert prepared is not None and prepared["state"] == "pending"
-    result = advance_maintenance_work(cfg, reservation_runtime_root=cfg.runtime_root)
-    assert result["maintenance_state"] in {"completed", "progressed", "waiting"}
-
-
-def test_blocked_orphan_with_missing_process_finalizes_and_releases_gpu(tmp_path: Path, monkeypatch):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    manifest_path = cfg.runtime_root / "processes" / f"{attempt.attempt_id}.json"
-    atomic_replace(
-        manifest_path,
-        {
-            "process": {
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                "fencing_token": attempt.current_fencing_token,
-                "process_group_id": 9876,
-                "observed_state": "running",
-                "exit_code": None,
-            }
-        },
-    )
-    _mark_legacy_orphaned(cfg, task.task_id)
-    orphaned = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)))
-    assert orphaned.phase == "orphaned"
-    assert orphaned.timestamps["orphaned_at"] is not None
-    assert orphaned.timestamps["finished_at"] is None
-    monkeypatch.setattr(
-        offline_authority,
-        "inspect_group_identity",
-        lambda *_args: ProcessEvidence(state="absent"),
-    )
-    reconcile_running_tasks(cfg)
-    stored = load_task(cfg, task.task_id)
-    assert stored.state == {"phase_changed_at": ANY, "projection": "failed", "reason": "process_exited_without_status"}
-    assert reserved_gpu_ids(cfg.runtime_root) == set()
-
-
-def test_orphan_partial_terminal_replays_persisted_result(tmp_path: Path, monkeypatch):
-    from qqtools.plugins.qexp.runtime import terminal_commit as lifecycle
-    from qqtools.plugins.qexp.scheduling.offline_authority import finalize_orphaned_attempt
-
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    task = submit(cfg, ["echo", "ok"])
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    _mark_legacy_orphaned(cfg, task.task_id)
-    original = lifecycle.save_task
-
-    def unavailable(*args, **kwargs):
-        raise OSError("Task publication interrupted")
-
-    monkeypatch.setattr(lifecycle, "save_task", unavailable)
-    with pytest.raises(OSError, match="publication interrupted"):
-        finalize_orphaned_attempt(
-            cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, exit_code=0, was_terminated=False
-        )
-    monkeypatch.setattr(lifecycle, "save_task", original)
-    assert not finalize_orphaned_attempt(
-        cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token + 1, exit_code=9, was_terminated=True
-    )
-    assert load_task(cfg, task.task_id).state["projection"] == "blocked"
-    assert finalize_orphaned_attempt(
-        cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, exit_code=9, was_terminated=True
-    )
-    assert load_task(cfg, task.task_id).state["projection"] == "succeeded"
-    stored = read_json(attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number))["attempt"]
-    assert stored["result"]["exit_code"] == 0
-    assert not reserved_gpu_ids(cfg.runtime_root)
-
-
-def test_partial_recovery_finalize_preserves_monotonic_fencing_epoch(tmp_path: Path, monkeypatch):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    manifest_path = cfg.runtime_root / "processes" / f"{attempt.attempt_id}.json"
-    atomic_replace(
-        manifest_path,
-        {
-            "process": {
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                "fencing_token": attempt.current_fencing_token,
-                "process_group_id": 9876,
-                "observed_state": "running",
-                "exit_code": None,
-            }
-        },
-    )
-    _mark_legacy_orphaned(cfg, task.task_id)
-    path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
-    attempt_data = read_json(path)
-    recovered_token = attempt.current_fencing_token + 1
-    attempt_data["attempt"]["phase"] = "running"
-    attempt_data["attempt"]["current_fencing_token"] = recovered_token
-    attempt_data["attempt"]["token_history"].append(recovered_token)
-    atomic_replace(path, attempt_data)
-    monkeypatch.setattr(
-        offline_authority,
-        "inspect_group_identity",
-        lambda *_args: ProcessEvidence(state="absent"),
-    )
-    reconcile_running_tasks(cfg)
-    stored = load_task(cfg, task.task_id)
-    assert stored.state["projection"] == "failed"
-    assert stored.claim_control["fencing_epoch"] == recovered_token
-
-
-def test_reconcile_finishes_recovery_when_manifest_write_was_interrupted(tmp_path: Path, monkeypatch):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    manifest_path = cfg.runtime_root / "processes" / f"{attempt.attempt_id}.json"
-    atomic_replace(
-        manifest_path,
-        {
-            "process": {
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                "fencing_token": attempt.current_fencing_token,
-                "process_group_id": 9876,
-                "observed_state": "running",
-            }
-        },
-    )
-    _mark_legacy_orphaned(cfg, task.task_id)
-    token = recover_running_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    manifest = read_json(manifest_path)
-    manifest["process"]["fencing_token"] = attempt.current_fencing_token
-    atomic_replace(manifest_path, manifest)
-    calls: list[tuple[int, int]] = []
-    monkeypatch.setattr(
-        offline_authority,
-        "inspect_group_identity",
-        lambda *_args: ProcessEvidence(state="alive"),
-    )
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.infrastructure.process.os.killpg", lambda pid, sig: calls.append((pid, sig))
-    )
-    reconcile_running_tasks(cfg)
-    repaired_manifest = read_json(manifest_path)["process"]
-    assert repaired_manifest["fencing_token"] == token
-    assert repaired_manifest["supervisor"] == "agent"
-    assert calls == []
-
-
-@pytest.mark.parametrize(
-    ("boundary", "exit_code"),
-    [("task", None), ("manifest", 0), ("task", 1)],
-    ids=["task-none", "manifest-0", "task-1"],
-)
-def test_authority_restart_finishes_interrupted_recovery(tmp_path: Path, monkeypatch, boundary, exit_code):
-    from qqtools.plugins.qexp.runtime import attempt_recovery
-
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    old_token = attempt.current_fencing_token
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, old_token)
-    path = cfg.runtime_root / "processes" / f"{attempt.attempt_id}.json"
-    atomic_replace(
-        path,
-        {
-            "process": {
-                "protocol_version": 1,
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                "fencing_token": old_token,
-                "process_group_id": 9876,
-                "process_group_start_time_ticks": 123,
-                "observed_state": "running",
-                "supervisor": "agent",
-            }
-        },
-    )
-    stored_path = attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number)
-    record = read_json(stored_path)
-    record["attempt"]["process"].update(process_group_id=9876, process_group_start_time_ticks=123)
-    atomic_replace(stored_path, record)
-    _mark_legacy_orphaned(cfg, task.task_id)
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.authority.inspect_group_identity",
-        lambda *_args: ProcessEvidence(state="alive"),
-    )
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.authority.inspect_local_group_identity",
-        lambda *_args: ProcessEvidence(state="alive"),
-    )
-
-    class RecoveryCrash(BaseException):
-        pass
-
-    with monkeypatch.context() as crash:
-        if boundary == "task":
-
-            def fail_save(*args):
-                raise RecoveryCrash()
-
-            crash.setattr(attempt_recovery, "save_task", fail_save)
-        else:
-            original = attempt_recovery.atomic_replace
-
-            def fail_manifest(target, value):
-                if target == path:
-                    raise RecoveryCrash()
-                return original(target, value)
-
-            crash.setattr(attempt_recovery, "atomic_replace", fail_manifest)
-        first = AuthoritySupervisor(cfg)
-        with pytest.raises(RecoveryCrash):
-            first.recover_startup()
-    assert read_json(path)["process"]["fencing_token"] == old_token
-    new_token = read_json(stored_path)["attempt"]["current_fencing_token"]
-    assert new_token > old_token
-    with monkeypatch.context() as mismatch:
-        mismatch.setattr(
-            "qqtools.plugins.qexp.authority.inspect_group_identity",
-            lambda *_args: ProcessEvidence(state="unknown", reason="identity_mismatch"),
-        )
-        rejected = AuthoritySupervisor(cfg)
-        rejected.recover_startup()
-        rejected.tick()
-        assert read_json(path)["process"]["fencing_token"] == old_token
-    if exit_code is not None:
-        monkeypatch.setattr(
-            "qqtools.plugins.qexp.authority.inspect_group_identity",
-            lambda *_args: ProcessEvidence(state="absent"),
-        )
-        observation_path = cfg.runtime_root / "process-observations" / f"{attempt.attempt_id}.json"
-        observation = {
-            "protocol_version": 1,
-            "task_id": task.task_id,
-            "attempt_id": "wrong-attempt",
-            "observed_exit_code": exit_code,
-        }
-        atomic_replace(observation_path, {"exit_observation": observation})
-        rejected = AuthoritySupervisor(cfg)
-        rejected.recover_startup()
-        rejected.tick()
-        assert read_json(path)["process"]["fencing_token"] == old_token
-        expected_projection = "blocked" if boundary == "task" else "running"
-        assert load_task(cfg, task.task_id).state["projection"] == expected_projection
-        observation["attempt_id"] = attempt.attempt_id
-        atomic_replace(observation_path, {"exit_observation": observation})
-    renewed = []
-    from qqtools.plugins.qexp import authority
-
-    original_renew = authority.renew_attempt_lease
-
-    def record_renewal(*args, **kwargs):
-        renewed.append(args[3])
-        return original_renew(*args, **kwargs)
-
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.authority.renew_attempt_lease",
-        record_renewal,
-    )
-    restarted = AuthoritySupervisor(cfg)
-    restarted.recover_startup()
-    restarted.tick()
-    if exit_code is None:
-        assert read_json(path)["process"]["fencing_token"] == new_token
-        assert load_task(cfg, task.task_id).claim_control["active_claim"]["fencing_token"] == new_token
-    if exit_code is not None:
-        if boundary == "manifest":
-            restarted.tick()
-        expected_phase = "succeeded" if exit_code == 0 else "failed"
-        assert load_task(cfg, task.task_id).state["projection"] == expected_phase
-        assert not load_task(cfg, task.task_id).claim_control.get("active_claim")
-        assert read_json(stored_path)["attempt"]["phase"] == expected_phase
-        assert read_json(stored_path)["attempt"]["token_history"] == [old_token, new_token]
-        restarted.tick()
-        assert load_task(cfg, task.task_id).state["projection"] == expected_phase
-        if boundary == "manifest":
-            assert not path.exists()
-        else:
-            # No claim was published for the recovered token in this window.
-            # Terminal reconciliation retains the exited manifest as evidence.
-            process = read_json(path)["process"]
-            assert process["observed_state"] == "exited"
-            assert process["observed_exit_code"] == exit_code
-        return
-    assert renewed == [new_token]
-    assert read_json(stored_path)["attempt"]["token_history"] == [old_token, new_token]
 
 
 def test_terminal_accounting_read_failure_remains_pending(tmp_path: Path, monkeypatch):
@@ -1020,39 +659,6 @@ def test_terminal_accounting_transient_failure_retries_next_tick(tmp_path: Path,
     supervisor.tick()
     assert renewed == [attempt.current_fencing_token]
     assert path.exists()
-
-
-def test_agent_supervises_recovered_child_without_runner(tmp_path: Path, monkeypatch):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    manifest_path = cfg.runtime_root / "processes" / f"{attempt.attempt_id}.json"
-    atomic_replace(
-        manifest_path,
-        {
-            "process": {
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                "fencing_token": attempt.current_fencing_token,
-                "process_group_id": 9876,
-                "observed_state": "running",
-            }
-        },
-    )
-    _mark_legacy_orphaned(cfg, task.task_id)
-    assert recover_running_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    renewed: list[int] = []
-    monkeypatch.setattr(
-        offline_authority,
-        "inspect_group_identity",
-        lambda *_args: ProcessEvidence(state="alive"),
-    )
-    monkeypatch.setattr(offline_authority, "renew_attempt_lease", lambda *args: renewed.append(args[3]) or True)
-    reconcile_running_tasks(cfg)
-    assert renewed == [load_task(cfg, task.task_id).claim_control["active_claim"]["fencing_token"]]
 
 
 def test_worker_removal_drains_before_reporting_home_queue_blocker(tmp_path: Path):
@@ -1158,31 +764,6 @@ def test_group_cancel_persists_snapshot_operation(tmp_path: Path):
     operation_path = cfg.shared_root / "operations" / "group-control" / f"{operation['operation_id']}.json"
     assert operation_path.exists()
     assert operation["membership_high_watermark"] == 1
-
-
-def test_default_group_cancel_does_not_block_authorized_attempt_recovery(tmp_path: Path):
-    cfg = init_shared_root(tmp_path / ".qexp", "g1", runtime_root=tmp_path / "rt")
-    _existing_group(cfg)
-    task = submit(cfg, ["echo", "ok"], group="exp", placement={"mode": "group", "machines": []})
-    attempt = claim_task(cfg, task.task_id, [0])
-    assert attempt is not None
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    manifest_path = cfg.runtime_root / "processes" / f"{attempt.attempt_id}.json"
-    atomic_replace(
-        manifest_path,
-        {
-            "process": {
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                "fencing_token": attempt.current_fencing_token,
-                "process_group_id": 9876,
-                "observed_state": "running",
-            }
-        },
-    )
-    _mark_legacy_orphaned(cfg, task.task_id)
-    group_control(cfg, "exp", "cancel")
-    assert recover_running_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
 
 
 def test_doctor_replays_terminating_group_cancel_intent(tmp_path: Path):
@@ -1789,7 +1370,7 @@ def test_explicit_drain_after_removing_allows_fresh_removal(tmp_path, monkeypatc
     assert removed["worker_control"]["operation_id"] != first_id
 
 
-@pytest.mark.parametrize("phase", ["failed", "orphaned"])
+@pytest.mark.parametrize("phase", ["failed"])
 def test_repeated_removal_rechecks_tasks_retried_after_completion(tmp_path, phase):
     from qqtools.plugins.qexp.commands.task import retry
     from qqtools.plugins.qexp.scheduling.offline_authority import fail_attempt
@@ -1801,10 +1382,7 @@ def test_repeated_removal_rechecks_tasks_retried_after_completion(tmp_path, phas
     attempt = claim_task(cfg, task.task_id, [0])
     assert attempt is not None
     assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    if phase == "failed":
-        assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "test_failure")
-    else:
-        _mark_legacy_orphaned(cfg, task.task_id)
+    assert fail_attempt(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token, "test_failure")
     first = change_worker(cfg, "exp", "g1", "remove")["worker_control"]
     first = _converge_worker_removal(cfg, first)
     assert first["state"] == "completed"

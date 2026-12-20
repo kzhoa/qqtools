@@ -792,7 +792,7 @@ def test_primary_probe_reuses_capacity_policy_in_fresh_worker(tmp_path, requeste
         assert result.status == "completed"
         assert result.evidence["scheduling_model"] == "ranked_queue_v1"
         assert result.evidence["demand"] == demand
-        assert result.evidence["route_revisions"] is None
+        assert "route_revisions" not in result.evidence
         assert ("emptiness_witness" in result.evidence) == (demand == "no_primary_demand")
         assert _project_snapshot(cfg.shared_root) == before
         assert _wait_for_consumed(executor, request) == result
@@ -1048,7 +1048,7 @@ def test_probe_does_not_inherit_dispatch_cursor_suffix(tmp_path, operation):
             assert result.evidence["state"] == "active"
         else:
             assert result.evidence["demand"] == "runnable_now"
-            assert result.evidence["route_revisions"] is None
+            assert "route_revisions" not in result.evidence
         assert _project_snapshot(cfg.shared_root) == before
     finally:
         executor.shutdown()
@@ -3441,7 +3441,7 @@ def test_dependency_scan_advances_dispatch_and_keeps_incomplete_probes_open(tmp_
     assert partial["demand"] == "unresolved"
     primary.parameters["probe_state"] = partial["probe_state"]
     assert worker._scheduler_primary_probe(primary, runtime.root)["demand"] == "runnable_now"
-    for kind in ("idle_job_probe", "scheduler_quiescence_probe"):
+    for kind in ("scheduler_quiescence_probe",):
         probe = probe_request(kind, gpu_capacity=1, cpu_capacity=1)
         partial = worker._scheduler_quiescence_probe(probe, runtime.root)
         assert partial["state"] == "pending"
@@ -3696,7 +3696,7 @@ def test_primary_scan_resumes_past_a_full_operation_budget(tmp_path, monkeypatch
     for tick in range(2):
         request = replace(request, parameters={**request.parameters, "probe_state": state})
         result = worker._scheduler_primary_probe(request, runtime.root)
-        assert result["route_revisions"] is None
+        assert "route_revisions" not in result
         assert slices[-1].operations_used <= 256 and slices[-1].records_used <= 64
         state = result["probe_state"]
         if tick == 0:
@@ -3747,7 +3747,7 @@ def test_primary_lookup_at_hard_limit_retains_the_unexamined_slot(tmp_path):
     assert selected_ids == [task.task_id]
 
 
-@pytest.mark.parametrize("kind", ["scheduler_primary_probe", "scheduler_quiescence_probe", "idle_job_probe"])
+@pytest.mark.parametrize("kind", ["scheduler_primary_probe", "scheduler_quiescence_probe"])
 def test_slow_empty_probe_finishes_only_after_both_watermarks_verify(tmp_path, monkeypatch, kind):
     from types import SimpleNamespace
 
@@ -3807,7 +3807,7 @@ def test_slow_empty_probe_finishes_only_after_both_watermarks_verify(tmp_path, m
             if finished:
                 assert result["emptiness_witness"]["index_revision"] == initial_rev + 1
             else:
-                assert result["route_revisions"] is None
+                assert "route_revisions" not in result
                 assert "emptiness_witness" not in result
         else:
             result = worker._scheduler_quiescence_probe(request, runtime.root)
@@ -4329,5 +4329,475 @@ if 'qqtools.plugins.qexp.agent.project_io_worker' in sys.orig_argv:
         resumed = run(result.evidence["continuation"])
         assert resumed.evidence["candidate"]["task_id"] == task.task_id
         assert not executor.scan_stalls.active()
+    finally:
+        executor.shutdown()
+
+
+def _write_raw_prior_epoch_record(
+    executor: ProjectIOExecutor,
+    lane: str,
+    record_type: str,
+    request_id: str,
+    payload: dict[str, object],
+) -> Path:
+    path = executor._record_path(lane, request_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_replace(path, {record_type: payload})
+    return path
+
+
+def _v1411_request_payload(
+    *,
+    runtime_id: str,
+    executor_epoch: str,
+    request_id: str,
+    operation_kind: str,
+    project_id: str,
+    canonical_shared_root: str,
+    registration_generation: str,
+    registry_revision: int,
+    parameters: dict[str, object],
+    source_revisions: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Build a genuinely flattened v1.4.11 project_io_request payload."""
+    return {
+        "protocol_version": project_io_executor_module.PROJECT_IO_PROTOCOL_VERSION,
+        "runtime_id": runtime_id,
+        "executor_epoch": executor_epoch,
+        "request_id": request_id,
+        "operation_kind": operation_kind,
+        "project_id": project_id,
+        "canonical_shared_root": canonical_shared_root,
+        "registration_generation": registration_generation,
+        "registry_revision": registry_revision,
+        "source_revisions": {} if source_revisions is None else source_revisions,
+        "provisional_offer_id": None,
+        "prepared_at": utc_now(),
+        "parameters": parameters,
+    }
+
+
+def _v1411_result_payload(req_payload: dict[str, object], evidence: dict[str, object]) -> dict[str, object]:
+    """Build a genuinely flattened v1.4.11 project_io_result payload (no nested 'request')."""
+    return {
+        **req_payload,
+        "status": "completed",
+        "reason_code": None,
+        "completed_at": utc_now(),
+        "evidence": evidence,
+    }
+
+
+def _v1411_legacy_case(case: str, binding: object) -> tuple[str, str, dict[str, object], dict[str, object]]:
+    """Return (operation_kind, project_id, parameters, result_evidence) for each v1.4.11 case."""
+    if case == "scheduler_primary_probe_legacy_null_keys":
+        return (
+            "scheduler_primary_probe",
+            binding.project_id,
+            {
+                "machine_name": binding.machine_name,
+                "lane": "gpu",
+                "round_id": "a" * 32,
+                "phase": "scan",
+                "capacity_digest": "b" * 64,
+                "visible_capacity": 4,
+                "free_capacity": 4,
+                "group_gpu_usage": {},
+                "probe_state": None,
+            },
+            {
+                "scheduling_model": "ranked_queue_v1",
+                "demand": "no_primary_demand",
+                "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": None},
+                "route_revisions": None,
+                "emptiness_witness": {
+                    "scheduling_model": "ranked_queue_v1",
+                    "index_revision": 1,
+                    "rebuild_generation": 1,
+                    "owners_revision": 1,
+                    "owners_digest": "a" * 64,
+                    "groups_digest": "b" * 64,
+                    "activation_epoch": None,
+                    "activation_sequence": None,
+                    "min_aggregation_needed": None,
+                    "min_exceeded_visible_needed": None,
+                    "limit_blocked_group_usage": {},
+                    "earliest_offer_deadline_utc": None,
+                },
+            },
+        )
+    if case == "authority_orphan_recovery":
+        process_identity = {
+            "wrapper_pid": 999999,
+            "wrapper_start_time_ticks": 12345,
+            "process_group_id": 999999,
+            "process_group_start_time_ticks": 12345,
+        }
+        binding_signature = ["sig-legacy-1"]
+        attempt_digest = "c" * 64
+        committed_digest = "d" * 64
+        return (
+            "authority_orphan_recovery",
+            binding.project_id,
+            {
+                "machine_name": binding.machine_name,
+                "task_id": "t-legacy",
+                "attempt_id": "t-legacy-attempt-1",
+                "attempt_number": 1,
+                "fencing_token": 1,
+                "reservation_id": "res-legacy-0001",
+                "process_identity": process_identity,
+                "binding_signature": binding_signature,
+                "replay_only": False,
+            },
+            {
+                "outcome": "recovered",
+                "reason": None,
+                "machine_name": binding.machine_name,
+                "task_id": "t-legacy",
+                "attempt_id": "t-legacy-attempt-1",
+                "attempt_number": 1,
+                "fencing_token": 1,
+                "reservation_id": "res-legacy-0001",
+                "process_identity": process_identity,
+                "binding_signature": binding_signature,
+                "source_revisions": {"task": 2, "attempt_digest": attempt_digest},
+                "committed_revisions": {"task": 3, "attempt_digest": committed_digest},
+                "recovered_fencing_token": 2,
+                "lease_expires_at": "2026-12-20T00:00:00Z",
+                "authority_granted": False,
+                "local_effects": [],
+            },
+        )
+    if case == "idle_job_probe":
+        return (
+            "idle_job_probe",
+            binding.project_id,
+            {
+                "machine_name": binding.machine_name,
+                "gpu_capacity": 4,
+                "cpu_capacity": 2,
+                "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": None},
+            },
+            {
+                "state": "quiescent",
+                "scheduling_model": "ranked_queue_v1",
+                "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": None},
+            },
+        )
+    if case == "idle_decision_guard":
+        return (
+            "idle_decision_guard",
+            "@idle-decision",
+            {},
+            {"closed": True},
+        )
+    return (
+        "scheduler_due_offer",
+        binding.project_id,
+        {"machine_name": binding.machine_name},
+        {"outcome": "noop", "reason": "no_due_deadline", "task_id": None},
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "scheduler_primary_probe_legacy_null_keys",
+        "authority_orphan_recovery",
+        "idle_job_probe",
+        "idle_decision_guard",
+        "scheduler_due_offer",
+    ],
+)
+@pytest.mark.parametrize("shape", ["request_only", "request_and_result", "result_only_interrupted_unlink"])
+def test_begin_epoch_retires_dead_prior_epoch_legacy_records(tmp_path, case, shape):
+    """Verify dead prior-epoch flattened v1.4.11 leftover records are retired without trapping startup."""
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, f"legacy-{case}-{shape}", runtime)
+    executor = ProjectIOExecutor(runtime)
+    prior_epoch = executor.begin_epoch()
+    executor.shutdown()
+
+    request_id = uuid.uuid4().hex
+    operation_kind, project_id, params, result_evidence = _v1411_legacy_case(case, binding)
+    req_payload = _v1411_request_payload(
+        runtime_id=executor.runtime_id,
+        executor_epoch=prior_epoch,
+        request_id=request_id,
+        operation_kind=operation_kind,
+        project_id=project_id,
+        canonical_shared_root=str(binding.shared_root),
+        registration_generation=(
+            executor.runtime_id if operation_kind == "idle_decision_guard" else binding.registration_generation
+        ),
+        registry_revision=revision,
+        parameters=params,
+        source_revisions=(
+            {"task": 2, "attempt_digest": "c" * 64} if operation_kind == "authority_orphan_recovery" else {}
+        ),
+    )
+    if shape in {"request_only", "request_and_result"}:
+        _write_raw_prior_epoch_record(executor, "requests", "project_io_request", request_id, req_payload)
+    if shape in {"request_and_result", "result_only_interrupted_unlink"}:
+        _write_raw_prior_epoch_record(
+            executor,
+            "results",
+            "project_io_result",
+            request_id,
+            _v1411_result_payload(req_payload, result_evidence),
+        )
+
+    restarted = ProjectIOExecutor(runtime)
+    try:
+        new_epoch = restarted.begin_epoch()
+        assert new_epoch != prior_epoch
+        status = restarted.status_view()
+        assert status["envelope"] == "healthy"
+        assert not restarted._record_path("requests", request_id).exists()
+        assert not restarted._record_path("results", request_id).exists()
+    finally:
+        restarted.shutdown()
+
+
+def test_begin_epoch_retires_dead_prior_epoch_legacy_record_with_dead_process(tmp_path):
+    """A flattened prior-epoch record with an absent worker process is cleanly retired."""
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "legacy-dead-proc", runtime)
+    executor = ProjectIOExecutor(runtime)
+    prior_epoch = executor.begin_epoch()
+    executor.shutdown()
+
+    request_id = uuid.uuid4().hex
+    operation_kind, project_id, params, result_evidence = _v1411_legacy_case("authority_orphan_recovery", binding)
+    req_payload = _v1411_request_payload(
+        runtime_id=executor.runtime_id,
+        executor_epoch=prior_epoch,
+        request_id=request_id,
+        operation_kind=operation_kind,
+        project_id=project_id,
+        canonical_shared_root=str(binding.shared_root),
+        registration_generation=(
+            executor.runtime_id if operation_kind == "idle_decision_guard" else binding.registration_generation
+        ),
+        registry_revision=revision,
+        parameters=params,
+        source_revisions=(
+            {"task": 2, "attempt_digest": "c" * 64} if operation_kind == "authority_orphan_recovery" else {}
+        ),
+    )
+    _write_raw_prior_epoch_record(executor, "requests", "project_io_request", request_id, req_payload)
+    _write_raw_prior_epoch_record(
+        executor,
+        "results",
+        "project_io_result",
+        request_id,
+        _v1411_result_payload(req_payload, result_evidence),
+    )
+    _write_raw_prior_epoch_record(
+        executor,
+        "processes",
+        "project_io_process",
+        request_id,
+        {
+            **req_payload,
+            "pid": 2_000_000_000,
+            "start_time_ticks": 1,
+            "started_at": utc_now(),
+            "state": "running",
+        },
+    )
+
+    restarted = ProjectIOExecutor(runtime)
+    try:
+        restarted.begin_epoch()
+        assert restarted.status_view()["envelope"] == "healthy"
+        assert not restarted._record_path("requests", request_id).exists()
+        assert not restarted._record_path("results", request_id).exists()
+        assert not restarted._record_path("processes", request_id).exists()
+    finally:
+        restarted.shutdown()
+
+
+def test_begin_epoch_fails_closed_on_prior_epoch_unverified_process_or_conflicting_identities(tmp_path, monkeypatch):
+    """Unverified process identity or conflicting epoch across lanes must fail closed to unknown."""
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "legacy-conflict", runtime)
+    executor = ProjectIOExecutor(runtime)
+    prior_epoch = executor.begin_epoch()
+    executor.shutdown()
+
+    # Case 1: Conflicting executor_epoch between flattened request and result envelopes.
+    req_id_conflict = uuid.uuid4().hex
+    operation_kind, project_id, params, result_evidence = _v1411_legacy_case("idle_job_probe", binding)
+    req_payload = _v1411_request_payload(
+        runtime_id=executor.runtime_id,
+        executor_epoch=prior_epoch,
+        request_id=req_id_conflict,
+        operation_kind=operation_kind,
+        project_id=project_id,
+        canonical_shared_root=str(binding.shared_root),
+        registration_generation=binding.registration_generation,
+        registry_revision=revision,
+        parameters=params,
+        source_revisions=(
+            {"task": 2, "attempt_digest": "c" * 64} if operation_kind == "authority_orphan_recovery" else {}
+        ),
+    )
+    _write_raw_prior_epoch_record(executor, "requests", "project_io_request", req_id_conflict, req_payload)
+    _write_raw_prior_epoch_record(
+        executor,
+        "results",
+        "project_io_result",
+        req_id_conflict,
+        _v1411_result_payload({**req_payload, "executor_epoch": uuid.uuid4().hex}, result_evidence),
+    )
+    restarted = ProjectIOExecutor(runtime)
+    try:
+        restarted.begin_epoch()
+        assert restarted.status_view()["envelope"] == "unknown"
+        assert restarted._record_path("requests", req_id_conflict).exists()
+        assert restarted._record_path("results", req_id_conflict).exists()
+    finally:
+        restarted.shutdown()
+
+    # Clean up conflicting records and test unverified process identity.
+    executor._record_path("requests", req_id_conflict).unlink()
+    executor._record_path("results", req_id_conflict).unlink()
+    req_id_unverified = uuid.uuid4().hex
+    req_payload_u = _v1411_request_payload(
+        runtime_id=executor.runtime_id,
+        executor_epoch=prior_epoch,
+        request_id=req_id_unverified,
+        operation_kind=operation_kind,
+        project_id=project_id,
+        canonical_shared_root=str(binding.shared_root),
+        registration_generation=binding.registration_generation,
+        registry_revision=revision,
+        parameters=params,
+        source_revisions=(
+            {"task": 2, "attempt_digest": "c" * 64} if operation_kind == "authority_orphan_recovery" else {}
+        ),
+    )
+    _write_raw_prior_epoch_record(executor, "requests", "project_io_request", req_id_unverified, req_payload_u)
+    _write_raw_prior_epoch_record(
+        executor,
+        "processes",
+        "project_io_process",
+        req_id_unverified,
+        {
+            **req_payload_u,
+            "pid": 12345,
+            "start_time_ticks": 67890,
+            "started_at": utc_now(),
+            "state": "running",
+        },
+    )
+    monkeypatch.setattr(
+        project_io_executor_module,
+        "inspect_process_identity",
+        lambda _pid, _ticks: project_io_executor_module._PROCESS_UNVERIFIED,
+    )
+    restarted_u = ProjectIOExecutor(runtime)
+    try:
+        restarted_u.begin_epoch()
+        assert restarted_u.status_view()["envelope"] == "unknown"
+        assert restarted_u._record_path("requests", req_id_unverified).exists()
+        assert restarted_u._record_path("processes", req_id_unverified).exists()
+    finally:
+        restarted_u.shutdown()
+
+
+def test_begin_epoch_fails_closed_when_prior_epoch_legacy_record_has_live_process(tmp_path):
+    """A malformed prior-epoch record with a live worker process attached must fail closed to unknown."""
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "legacy-live", runtime)
+    executor = ProjectIOExecutor(runtime)
+    prior_epoch = executor.begin_epoch()
+    executor.shutdown()
+
+    request_id = uuid.uuid4().hex
+    operation_kind, project_id, params, _ = _v1411_legacy_case("authority_orphan_recovery", binding)
+    req_payload = _v1411_request_payload(
+        runtime_id=executor.runtime_id,
+        executor_epoch=prior_epoch,
+        request_id=request_id,
+        operation_kind=operation_kind,
+        project_id=project_id,
+        canonical_shared_root=str(binding.shared_root),
+        registration_generation=(
+            executor.runtime_id if operation_kind == "idle_decision_guard" else binding.registration_generation
+        ),
+        registry_revision=revision,
+        parameters=params,
+        source_revisions=(
+            {"task": 2, "attempt_digest": "c" * 64} if operation_kind == "authority_orphan_recovery" else {}
+        ),
+    )
+    _write_raw_prior_epoch_record(executor, "requests", "project_io_request", request_id, req_payload)
+    _write_raw_prior_epoch_record(
+        executor,
+        "processes",
+        "project_io_process",
+        request_id,
+        {
+            **req_payload,
+            "pid": os.getpid(),
+            "start_time_ticks": project_io_worker_module._process_start_time_ticks(os.getpid()),
+            "started_at": utc_now(),
+            "state": "running",
+        },
+    )
+
+    restarted = ProjectIOExecutor(runtime)
+    try:
+        restarted.begin_epoch()
+        assert restarted.status_view()["envelope"] == "unknown"
+        assert restarted._record_path("requests", request_id).exists()
+        assert restarted._record_path("processes", request_id).exists()
+    finally:
+        restarted.shutdown()
+
+
+def test_reconcile_fails_closed_on_malformed_current_epoch_record(tmp_path):
+    """A malformed current-epoch record must never be retired and must fail closed to unknown."""
+    runtime = MachineRuntime(tmp_path / "machine")
+    initialize_machine(runtime, "gpu-1")
+    _, binding, revision = _registered(tmp_path, "current-malformed", runtime)
+    executor = ProjectIOExecutor(runtime)
+    current_epoch = executor.begin_epoch()
+    try:
+        request_id = uuid.uuid4().hex
+        operation_kind, project_id, params, result_evidence = _v1411_legacy_case(
+            "scheduler_primary_probe_legacy_null_keys", binding
+        )
+        req_payload = _v1411_request_payload(
+            runtime_id=executor.runtime_id,
+            executor_epoch=current_epoch,
+            request_id=request_id,
+            operation_kind=operation_kind,
+            project_id=project_id,
+            canonical_shared_root=str(binding.shared_root),
+            registration_generation=binding.registration_generation,
+            registry_revision=revision,
+            parameters=params,
+        )
+        _write_raw_prior_epoch_record(executor, "requests", "project_io_request", request_id, req_payload)
+        _write_raw_prior_epoch_record(
+            executor,
+            "results",
+            "project_io_result",
+            request_id,
+            _v1411_result_payload(req_payload, result_evidence),
+        )
+        assert executor.status_view()["envelope"] == "unknown"
+        with exclusive(executor.paths["project_io_lock"]):
+            with pytest.raises(ValueError):
+                executor._reconcile_locked(epoch=executor._load_epoch())
+        assert executor._record_path("requests", request_id).exists()
     finally:
         executor.shutdown()

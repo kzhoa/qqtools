@@ -81,7 +81,7 @@ def test_ungrouped_submission_rechecks_after_waiting_for_schema_fence(cfg, monke
         thread.join(5)
     assert not thread.is_alive()
     assert len(outcomes) == 1 and isinstance(outcomes[0], RuntimeError), outcomes
-    assert ("expected schema 7" if gate == "required" else "fenced") in str(outcomes[0])
+    assert "expected schema 7" in str(outcomes[0])
     assert not list((cfg.shared_root / "tasks").glob("*.json"))
 
 

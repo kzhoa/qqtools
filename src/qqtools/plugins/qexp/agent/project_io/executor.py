@@ -105,7 +105,6 @@ ACTIVATION_RESET_OPERATIONS = frozenset(
         "activation_consumer_ack",
         "activation_consumer_register",
         "activation_consumer_retire",
-        "authority_orphan_recovery",
         "authority_running_publish",
         "authority_terminal_publish",
         "authority_termination_commit",
@@ -127,20 +126,6 @@ _SERVICE_RESET_OPERATIONS = ACTIVATION_RESET_OPERATIONS | frozenset(
         "maintenance_descriptor_advance",
         "maintenance_flush_event",
         "scheduler_launch_authorize",
-    }
-)
-
-# QQTOOLS-COMPAT-0037: Prior-incarnation v1.4.6 operation kinds tolerated during restart recovery.
-_LEGACY_V146_OPERATIONS = frozenset(
-    {
-        "scheduler_cursor_commit",
-        "scheduler_observe",
-        "scheduler_claim",
-        "scheduler_primary_probe",
-        "scheduler_verify_primary_emptiness",
-        "scheduler_quiescence_probe",
-        "idle_job_probe",
-        "scheduler_due_offer",
     }
 )
 
@@ -564,7 +549,6 @@ class ProjectIOExecutor:
         *,
         lane: str,
         admission_role: str,
-        cursor_namespace: str | None = None,
         source_revisions: Mapping[str, object] | None = None,
         free_capacity: int | None = None,
         group_gpu_usage: Mapping[str, int] | None = None,
@@ -577,8 +561,6 @@ class ProjectIOExecutor:
             "lane": lane,
             "admission_role": admission_role,
         }
-        if cursor_namespace is not None:
-            params["cursor_namespace"] = cursor_namespace
         if free_capacity is not None:
             params["free_capacity"] = int(free_capacity)
         if group_gpu_usage is not None:
@@ -1327,40 +1309,6 @@ class ProjectIOExecutor:
             source_revisions=source_revisions,
         )
 
-    def prepare_authority_orphan_recovery(
-        self,
-        binding: object,
-        registry_revision: int,
-        *,
-        task_id: str,
-        attempt_id: str,
-        attempt_number: int,
-        fencing_token: int,
-        reservation_id: str | None,
-        process_identity: Mapping[str, object],
-        binding_signature: Sequence[str],
-        source_revisions: Mapping[str, object] | None = None,
-        replay_only: bool = False,
-    ) -> ProjectIORequest:
-        """Prepare one shared-only live orphan recovery CAS."""
-        return self._prepare_request(
-            binding,
-            registry_revision,
-            "authority_orphan_recovery",
-            {
-                "machine_name": getattr(binding, "machine_name", None),
-                "task_id": task_id,
-                "attempt_id": attempt_id,
-                "attempt_number": attempt_number,
-                "fencing_token": fencing_token,
-                "reservation_id": reservation_id,
-                "process_identity": dict(process_identity),
-                "binding_signature": list(binding_signature),
-                "replay_only": replay_only,
-            },
-            source_revisions=source_revisions or {"task": None, "attempt_digest": None},
-        )
-
     def prepare_authority_termination_commit(
         self,
         binding: object,
@@ -1783,20 +1731,6 @@ class ProjectIOExecutor:
             raise ValueError("stale resolution requires authority_renewal.")
         return self._resolve_stale_request(request_id, current_request)
 
-    def resolve_stale_authority_orphan_recovery(
-        self,
-        request_id: str,
-        current_request: ProjectIORequest,
-    ) -> bool:
-        """Replay an ambiguous orphan CAS before archiving its result."""
-        if current_request.operation_kind != "authority_orphan_recovery" or current_request.request_id != request_id:
-            raise ValueError("stale resolution requires authority_orphan_recovery.")
-        result = self.load_result(request_id)
-        if result is None or result.status in {"outcome_unknown", "retryable_error"}:
-            self.start(request_id, reconcile_authority_orphan_recovery=True)
-            return False
-        return self._resolve_stale_request(request_id, current_request)
-
     def prepare_closed_request(
         self,
         binding: object,
@@ -1885,7 +1819,6 @@ class ProjectIOExecutor:
         request_id: str,
         *,
         reconcile_fenced_claim: bool = False,
-        reconcile_authority_orphan_recovery: bool = False,
         reconcile_authority_termination_commit: bool = False,
         reconcile_authority_terminal_publish: bool = False,
     ) -> ProjectIOProcess | None:
@@ -1905,19 +1838,12 @@ class ProjectIOExecutor:
                 self._notify_tracker_invalidated("request_missing_on_start")
                 raise ProjectIOProtocolError("prepared request does not exist.")
             is_fenced_claim_reconciliation = reconcile_fenced_claim and request.operation_kind == "scheduler_claim"
-            is_authority_orphan_reconciliation = (
-                reconcile_authority_orphan_recovery and request.operation_kind == "authority_orphan_recovery"
-            )
             is_authority_termination_reconciliation = (
                 reconcile_authority_termination_commit and request.operation_kind == "authority_termination_commit"
             )
             is_authority_terminal_reconciliation = (
                 reconcile_authority_terminal_publish and request.operation_kind == "authority_terminal_publish"
             )
-            if reconcile_authority_orphan_recovery and not is_authority_orphan_reconciliation:
-                raise ProjectIOProtocolError(
-                    "authority orphan recovery reconciliation requires authority_orphan_recovery."
-                )
             if reconcile_authority_termination_commit and not is_authority_termination_reconciliation:
                 raise ProjectIOProtocolError(
                     "authority termination reconciliation requires authority_termination_commit."
@@ -1927,7 +1853,6 @@ class ProjectIOExecutor:
             if (
                 request.executor_epoch != epoch.executor_epoch
                 and not is_fenced_claim_reconciliation
-                and not is_authority_orphan_reconciliation
                 and not is_authority_termination_reconciliation
                 and not is_authority_terminal_reconciliation
             ):
@@ -1937,11 +1862,7 @@ class ProjectIOExecutor:
                 self._notify_tracker_started(request, active_request_ids=requests.keys())
                 return processes.get(request_id)
             if request_id in results and not (
-                (
-                    is_authority_orphan_reconciliation
-                    or is_authority_termination_reconciliation
-                    or is_authority_terminal_reconciliation
-                )
+                (is_authority_termination_reconciliation or is_authority_terminal_reconciliation)
                 and results[request_id].status in {"outcome_unknown", "retryable_error"}
             ):
                 self._notify_tracker_invalidated("start_saw_terminal_result")
@@ -1976,7 +1897,6 @@ class ProjectIOExecutor:
                     name
                     for name, enabled in (
                         ("reconcile_fenced_claim", is_fenced_claim_reconciliation),
-                        ("reconcile_authority_orphan_recovery", is_authority_orphan_reconciliation),
                         ("reconcile_authority_termination_commit", is_authority_termination_reconciliation),
                         ("reconcile_authority_terminal_publish", is_authority_terminal_reconciliation),
                     )
@@ -2056,8 +1976,8 @@ class ProjectIOExecutor:
                 raise ProjectIOProtocolError("executor epoch changed while reading unresolved requests.")
             return tuple(sorted(requests.values(), key=lambda request: request.request_id))
 
-    def _retire_prior_incarnation_v146_records_locked(self, epoch: ProjectIOEpoch) -> bool:
-        """QQTOOLS-COMPAT-0037: Retire dead prior-epoch v1.4.6 envelopes on restart."""
+    def _retire_dead_prior_epoch_records_locked(self, epoch: ProjectIOEpoch) -> bool:
+        """Retire unparseable or legacy prior-epoch records when no live worker process is attached."""
         from ...runtime.worker_lock_wait import clear_worker_wait
 
         request_ids, requests_overflow = self._directory_ids(
@@ -2090,6 +2010,7 @@ class ProjectIOExecutor:
             except ValueError:
                 pass
             envelopes: dict[str, dict[str, Any]] = {}
+            prior_epoch: str | None = None
             for lane, record_type, present in (
                 ("requests", "project_io_request", request_id in req_set),
                 ("processes", "project_io_process", request_id in proc_set),
@@ -2110,18 +2031,19 @@ class ProjectIOExecutor:
                 if not isinstance(raw, dict) or set(raw) != {record_type} or not isinstance(raw[record_type], dict):
                     return False
                 env = raw[record_type]
-                req_part = env.get("request") if lane == "results" else env
+                env_epoch = env.get("executor_epoch")
                 if (
-                    not isinstance(req_part, dict)
-                    or req_part.get("protocol_version") != PROJECT_IO_PROTOCOL_VERSION
-                    or req_part.get("runtime_id") != self.runtime_id
-                    or req_part.get("request_id") != request_id
-                    or not isinstance(req_part.get("executor_epoch"), str)
-                    or not req_part.get("executor_epoch")
-                    or req_part.get("executor_epoch") == epoch.executor_epoch
-                    or req_part.get("operation_kind") not in _LEGACY_V146_OPERATIONS
+                    type(env.get("protocol_version")) is not int
+                    or env.get("protocol_version") != PROJECT_IO_PROTOCOL_VERSION
+                    or env.get("runtime_id") != self.runtime_id
+                    or env.get("request_id") != request_id
+                    or not isinstance(env_epoch, str)
+                    or not env_epoch
+                    or env_epoch == epoch.executor_epoch
+                    or (prior_epoch is not None and env_epoch != prior_epoch)
                 ):
                     return False
+                prior_epoch = env_epoch
                 envelopes[lane] = env
             if "processes" in envelopes:
                 proc_env = envelopes["processes"]
@@ -2157,7 +2079,7 @@ class ProjectIOExecutor:
                             }
                         )
                         if classify_executor_offer(self.runtime.root, offer_identity) == "matching_provisional":
-                            release_executor_offer(self.runtime.root, offer_identity, "prior_incarnation_v146_stale")
+                            release_executor_offer(self.runtime.root, offer_identity, "prior_epoch_stale")
                     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
                         pass
             for lane in ("processes", "results", "requests"):
@@ -2186,7 +2108,7 @@ class ProjectIOExecutor:
             try:
                 requests, processes, results = self._scan_records(discard_temporaries=True)
             except ValueError:
-                if not replay_archives or not self._retire_prior_incarnation_v146_records_locked(epoch):
+                if not replay_archives or not self._retire_dead_prior_epoch_records_locked(epoch):
                     raise
                 requests, processes, results = self._scan_records(discard_temporaries=True)
         except BaseException:
@@ -2275,11 +2197,8 @@ class ProjectIOExecutor:
                         archived = self._find_resolution(request_id, request)
                         receipt = archived
                     except ValueError:
-                        # QQTOOLS-COMPAT-0037: Tolerate prior-epoch v1.4.6 resolved archive mismatch.
-                        if (
-                            request.executor_epoch != epoch.executor_epoch
-                            and request.operation_kind in _LEGACY_V146_OPERATIONS
-                        ):
+                        # Tolerate prior-epoch resolved archive schema mismatch when no live worker is attached.
+                        if request.executor_epoch != epoch.executor_epoch:
                             archived = ("stale", None)
                             receipt = None
                         else:
@@ -3097,45 +3016,15 @@ class ProjectIOExecutor:
         except ChildProcessError:
             return True
 
-    def _idle_guard_observed_at(
-        self,
-        request: ProjectIORequest,
-        now: float,
-        *,
-        has_live_process: bool,
-    ) -> float | None:
-        if not has_live_process or request.operation_kind != "idle_decision_guard":
-            return None
-        try:
-            record = self._read_record(
-                self.paths["project_io_root"] / "idle-guard-response.json", "idle_guard_response"
-            )
-        except (OSError, ValueError, ProjectIOProtocolError):
-            return None
-        observed_at = record.get("observed_at")
-        if (
-            record.get("request_id") == request.request_id
-            and record.get("executor_epoch") == request.executor_epoch
-            and type(observed_at) in (int, float)
-            and _timestamp_seconds(request.prepared_at) <= observed_at <= now
-        ):
-            return observed_at
-        return None
-
     def _process_identity_state(
         self,
         request: ProjectIORequest,
         process: ProjectIOProcess | None,
     ) -> ProcessIdentityState | None:
+        del request
         if process is None:
             return None
         state = inspect_process_identity(process.pid, process.start_time_ticks)
-        if (
-            state == _PROCESS_LIVE
-            and request.operation_kind == "idle_decision_guard"
-            and self._has_owned_child_exited(request.request_id)
-        ):
-            state = _PROCESS_ABSENT
         if state == _PROCESS_LIVE:
             return "live"
         if state == _PROCESS_UNVERIFIED:
@@ -3170,18 +3059,8 @@ class ProjectIOExecutor:
         for request_id, request in requests.items():
             process = processes.get(request_id)
             identity_state = self._process_identity_state(request, process)
-            has_live_process = (
-                identity_state == "live"
-                and process is not None
-                and process.state == "running"
-                and epoch.active
-                and request.executor_epoch == epoch.executor_epoch
-            )
-            observed_at = self._idle_guard_observed_at(request, now, has_live_process=has_live_process)
             if pending_since is not None and request_id not in results:
-                pending_since[request_id] = (
-                    observed_at if observed_at is not None else _timestamp_seconds(request.prepared_at)
-                )
+                pending_since[request_id] = _timestamp_seconds(request.prepared_at)
             request_facts.append(
                 RequestStatusFacts(
                     request_id=request_id,
@@ -3192,7 +3071,6 @@ class ProjectIOExecutor:
                     has_result=request_id in results,
                     process_identity_state=identity_state,
                     process_state=process.state if process is not None else None,
-                    idle_guard_observed_at=observed_at,
                 )
             )
         return project_executor_status(

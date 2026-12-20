@@ -2,16 +2,13 @@
 
 from typing import Any, Mapping
 
-from ....runtime.queue_contracts import is_initial_empty_legacy_probe_state
 from .fields import _require_exact_keys, _require_identifier, _require_nonnegative_int, _require_text
 
 _OPERATION_LABELS = {
     "scheduler_quiescence_probe": "scheduler quiescence probe",
-    "idle_job_probe": "idle job probe",
 }
 OPERATIONS = frozenset(_OPERATION_LABELS)
 _PROBE_FIELDS = frozenset({"machine_name", "probe_state"})
-_IDLE_JOB_FIELDS = _PROBE_FIELDS | {"gpu_capacity", "cpu_capacity"}
 OPTIONAL_CAPACITY_FIELDS = frozenset(
     {
         "visible_gpus",
@@ -78,9 +75,6 @@ def _probe_state(value: object, recheck_error: str) -> dict[str, Any]:
     if isinstance(value, Mapping) and value.get("scheduling_model") == "ranked_queue_v1":
         _require_exact_keys(value, frozenset({"scheduling_model", "continuation"}), "ranked quiescence probe_state")
         return _copy_json(value)
-    # QQTOOLS-COMPAT-0037: Accept initial empty legacy probe_state on slice 1 from v1.4.6 controller.
-    if is_initial_empty_legacy_probe_state(value):
-        return _copy_json(value)
     if isinstance(value, Mapping) and isinstance(value.get("routes"), Mapping):
         routes = value["routes"]
         if any(isinstance(r, Mapping) and r.get("recheck") is not None for r in routes.values()):
@@ -89,8 +83,7 @@ def _probe_state(value: object, recheck_error: str) -> dict[str, Any]:
 
 
 def validate_parameters(kind: str, parameters: dict[str, Any]) -> None:
-    is_idle_job = kind == "idle_job_probe"
-    required = _IDLE_JOB_FIELDS if is_idle_job else _PROBE_FIELDS
+    required = _PROBE_FIELDS
     allowed = required | OPTIONAL_CAPACITY_FIELDS
     if not required.issubset(parameters) or not set(parameters).issubset(allowed):
         raise ValueError(f"{kind} parameters have missing or unknown fields.")
@@ -98,9 +91,6 @@ def validate_parameters(kind: str, parameters: dict[str, Any]) -> None:
     parameters["probe_state"] = _probe_state(
         parameters["probe_state"], f"{_OPERATION_LABELS[kind]} cannot carry primary dependency rechecks."
     )
-    if is_idle_job:
-        for field in ("gpu_capacity", "cpu_capacity"):
-            parameters[field] = _require_nonnegative_int(parameters[field], field)
     validate_optional_capacity_params(parameters)
 
 

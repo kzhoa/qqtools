@@ -68,7 +68,7 @@ def retained_tasks(root, history_count):
 
 
 def build_observation(cfg, expected):
-    """Construct an active task-events-v1 epoch for a quiescent fixture truth set."""
+    """Construct an active legacy observation epoch for a quiescent fixture truth set."""
     state = projection.new_state(cfg, state="active")
     initial_tasks: dict[str, dict[str, object]] = {}
     for identifier in sorted(expected):

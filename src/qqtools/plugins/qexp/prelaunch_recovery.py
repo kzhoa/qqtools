@@ -431,71 +431,6 @@ def _release_expired(
     result.update(reason="cleanup_pending", machine_outcome="cleanup_pending")
 
 
-# QQTOOLS-COMPAT-0037: Pre-activation migrated-claim provenance reader for L1 rolling upgrades.
-def _is_verified_migrated_claim(cfg: RootConfig, task_id: str, claim: Mapping[str, Any], read: _RecordReader) -> bool:
-    """Return True iff *claim* matches verified pre-activation claim provenance (P0-6 / S2).
-
-    Consults the compact bounded per-Task migrated-claim provenance record written
-    before the final ``ranked-queue-v1`` schema swap so neither a crash before
-    activation-journal finalization nor a >1 MiB activation rank-map journal can
-    strand a legitimate legacy-origin prelaunch claim. Falls back to completed
-    ``ranked-queue-activation.json`` only when no per-Task provenance record exists.
-    """
-    from .runtime.paths import shared_paths
-    from .runtime.upgrade.ranked_queue_activation import (
-        MIGRATED_CLAIM_PROVENANCE_VERSION,
-        migrated_claim_provenance_path,
-    )
-
-    origin = claim.get("queue_origin")
-    if origin not in {"home", "shared"}:
-        return False
-    try:
-        prov_path = migrated_claim_provenance_path(cfg.shared_root, task_id)
-    except (TypeError, ValueError):
-        return False
-    try:
-        prov_doc = read(prov_path)
-    except FileNotFoundError:
-        prov_doc = None
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-    if prov_doc is not None:
-        item = prov_doc.get("ranked_queue_migrated_claim") if isinstance(prov_doc, dict) else None
-        return (
-            isinstance(item, dict)
-            and type(item.get("schema_version")) is int
-            and item.get("schema_version") == MIGRATED_CLAIM_PROVENANCE_VERSION
-            and item.get("task_id") == task_id
-            and item.get("attempt_id") == claim.get("attempt_id")
-            and item.get("reservation_id") == claim.get("reservation_id")
-            and type(item.get("fencing_token")) is int
-            and item.get("fencing_token") == claim.get("fencing_token")
-            and item.get("queue_origin") == origin
-        )
-
-    journal_file = shared_paths(cfg.shared_root)["ranked_queue_activation"]
-    try:
-        jdoc = read(journal_file).get("ranked_queue_activation")
-    except (FileNotFoundError, OSError, ValueError, KeyError, TypeError):
-        return False
-    if not isinstance(jdoc, dict) or jdoc.get("state") != "completed":
-        return False
-    migrated = jdoc.get("migrated_claims")
-    if not isinstance(migrated, list):
-        return False
-    return any(
-        isinstance(item, dict)
-        and item.get("task_id") == task_id
-        and item.get("attempt_id") == claim.get("attempt_id")
-        and item.get("reservation_id") == claim.get("reservation_id")
-        and type(item.get("fencing_token")) is int
-        and item.get("fencing_token") == claim.get("fencing_token")
-        and item.get("queue_origin") == origin
-        for item in migrated
-    )
-
-
 def _evaluate(
     cfg: RootConfig,
     task: TaskRecord | None,
@@ -612,13 +547,8 @@ def _evaluate(
     if state != "active":
         result["reason"] = "reservation_identity_changed" if state != "absent" else "reservation_missing"
         return False
-    # QQTOOLS-COMPAT-0037: Prelaunch claims created before ranked-queue-v1 activation retain verified
-    # pre-activation queue_origin ("home" / "shared") ONLY when proven by activation journal provenance (S2).
     origin = claim.get("queue_origin")
-    origin_matches = task.is_ranked_queue and (
-        origin == "ranked_v3"
-        or (origin in {"home", "shared"} and _is_verified_migrated_claim(cfg, task.task_id, claim, read))
-    )
+    origin_matches = task.is_ranked_queue and origin == "ranked_v3"
     if (
         claim.get("launch_state") != "claimed"
         or (attempt.phase != "claimed" and not (is_cancelled and archive is not None))

@@ -38,7 +38,6 @@ from qqtools.plugins.qexp.runtime.submission import (
 )
 from qqtools.plugins.qexp.runtime.submission_plan import decode_submission_plan, semantic_digest
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 from qqtools.plugins.qexp.scheduling.ranked_dispatch import observe_ranked_candidate
 
 
@@ -52,7 +51,6 @@ def _make_ranked_project(tmp_path: Path, *, machines: tuple[str, ...] = ("g1",))
         peer_cfg = replace(cfg, machine_name=peer, runtime_root=tmp_path / f"rt-{peer}")
         ensure_machine_layout(peer_cfg)
         save_machine_config(peer_cfg, agent_mode="on_demand")
-    activate_ranked_queue(cfg)
     return cfg
 
 

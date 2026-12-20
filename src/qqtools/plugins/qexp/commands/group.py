@@ -511,10 +511,7 @@ def _select_group_retries(
                     current_attempt = attempt
 
         if projection == "blocked":
-            classification = (
-                "orphaned" if current_attempt is not None and current_attempt.phase == "orphaned" else "blocked"
-            )
-            skipped[classification].append(task.task_id)
+            skipped["blocked"].append(task.task_id)
         elif current_attempt is not None and current_attempt.phase == "failed":
             selected.append(
                 _GroupRetrySelection(
@@ -579,7 +576,7 @@ def group_retry_failed(cfg: RootConfig, name: str) -> dict[str, Any]:
             pass
         except (FileNotFoundError, OSError, KeyError, TypeError, ValueError, RuntimeError):
             # A concurrent transition is deliberately not reclassified as a
-            # newly eligible blocked/orphaned Task.
+            # newly eligible blocked Task.
             skipped["other"].append(task_id)
             continue
         retried_task_ids.append(task_id)

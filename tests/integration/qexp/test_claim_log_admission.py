@@ -111,9 +111,7 @@ def test_project_io_claim_rechecks_log_admission_after_task_authority_wait(tmp_p
     executor = ProjectIOExecutor(runtime)
     try:
         epoch = executor.begin_epoch()
-        observe = executor.prepare_scheduler_observe(
-            binding, revision, lane="gpu", admission_role="primary", cursor_namespace="scheduler-primary-gpu"
-        )
+        observe = executor.prepare_scheduler_observe(binding, revision, lane="gpu", admission_role="primary")
         observed = _consume(executor, observe)
         candidate = dict(observed["candidate"])
         assert candidate["task_id"] == task.task_id

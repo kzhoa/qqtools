@@ -172,9 +172,7 @@ def _validate_offer(value: object) -> dict[str, Any]:
 
 def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
     parameters = dict(_require_mapping(value, f"{operation_kind} parameters"))
-    if operation_kind == "idle_decision_guard":
-        _require_exact_keys(parameters, frozenset(), "idle_decision_guard parameters")
-    elif operation_kind == "validate_binding":
+    if operation_kind == "validate_binding":
         _require_exact_keys(parameters, frozenset({"machine_name"}), "validate_binding parameters")
         parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
     elif operation_kind == "registration_renew":
@@ -309,9 +307,6 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
                     "ranked scheduling_readiness_publish probe_state",
                 )
                 parameters["probe_state"] = _json_copy(raw_ps)
-            elif quiescence.is_initial_empty_legacy_probe_state(raw_ps):
-                # QQTOOLS-COMPAT-0037: Accept initial empty legacy probe_state from v1.4.6 controller.
-                parameters["probe_state"] = _json_copy(raw_ps)
             else:
                 raise ValueError("scheduling_readiness_publish probe_state must use ranked_queue_v1.")
         if parameters["retired_at"] is not None:
@@ -399,52 +394,6 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
         parameters["process_identity"] = _validate_supervised_process_identity(
             parameters["process_identity"], "authority_renewal process_identity"
         )
-    elif operation_kind == "authority_orphan_recovery":
-        parameters.setdefault("replay_only", False)
-        _require_exact_keys(
-            parameters,
-            frozenset(
-                {
-                    "machine_name",
-                    "task_id",
-                    "attempt_id",
-                    "attempt_number",
-                    "fencing_token",
-                    "reservation_id",
-                    "process_identity",
-                    "binding_signature",
-                    "replay_only",
-                }
-            ),
-            "authority_orphan_recovery parameters",
-        )
-        if type(parameters["replay_only"]) is not bool:
-            raise ValueError("authority_orphan_recovery replay_only must be a boolean.")
-        parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")
-        parameters["task_id"] = _require_identifier(parameters["task_id"], "task_id")
-        parameters["attempt_id"] = _require_identifier(parameters["attempt_id"], "attempt_id")
-        parameters["attempt_number"] = _require_nonnegative_int(
-            parameters["attempt_number"], "attempt_number", positive=True
-        )
-        parameters["fencing_token"] = _require_nonnegative_int(
-            parameters["fencing_token"], "fencing_token", positive=True
-        )
-        if parameters["attempt_id"] != f"{parameters['task_id']}-attempt-{parameters['attempt_number']}":
-            raise ValueError("authority_orphan_recovery Attempt identity is inconsistent.")
-        reservation_id = parameters["reservation_id"]
-        if reservation_id is not None:
-            parameters["reservation_id"] = _require_identifier(reservation_id, "reservation_id")
-        parameters["process_identity"] = _validate_supervised_process_identity(
-            parameters["process_identity"], "authority_orphan_recovery process_identity"
-        )
-        signature = parameters["binding_signature"]
-        if (
-            not isinstance(signature, list | tuple)
-            or not 1 <= len(signature) <= 16
-            or any(not isinstance(item, str) or not item or len(item) > 4096 or "\x00" in item for item in signature)
-        ):
-            raise ValueError("authority_orphan_recovery binding_signature is invalid.")
-        parameters["binding_signature"] = list(signature)
     elif operation_kind == "authority_termination_commit":
         required = frozenset(
             {
@@ -737,18 +686,13 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
         raw_ps = parameters["probe_state"]
         if isinstance(raw_ps, Mapping) and raw_ps.get("scheduling_model") == "ranked_queue_v1":
             parameters["probe_state"] = _json_copy(raw_ps)
-        elif quiescence.is_initial_empty_legacy_probe_state(raw_ps):
-            # QQTOOLS-COMPAT-0037: Accept initial empty legacy probe_state on slice 1 from v1.4.6 controller.
-            parameters["probe_state"] = _json_copy(raw_ps)
         elif raw_ps is not None:
             raise ValueError("scheduler_primary_probe probe_state must use ranked_queue_v1.")
         quiescence.validate_optional_capacity_params(parameters)
     elif operation_kind == "scheduler_observe":
         required_obs = frozenset({"machine_name", "lane", "admission_role"})
-        # QQTOOLS-COMPAT-0037: Optional cursor_namespace accepted from v1.4.6 controller.
         optional_obs = (
-            frozenset({"free_capacity", "group_gpu_usage", "ranked_continuation", "cursor_namespace"})
-            | quiescence.OPTIONAL_CAPACITY_FIELDS
+            frozenset({"free_capacity", "group_gpu_usage", "ranked_continuation"}) | quiescence.OPTIONAL_CAPACITY_FIELDS
         )
         if not required_obs.issubset(parameters) or not set(parameters).issubset(required_obs | optional_obs):
             raise ValueError("scheduler_observe parameters have missing or unknown fields.")
@@ -757,15 +701,12 @@ def _request_parameters(operation_kind: str, value: object) -> dict[str, Any]:
             raise ValueError("scheduler_observe lane is invalid.")
         if parameters["admission_role"] not in {"primary", "borrow"}:
             raise ValueError("scheduler_observe admission_role is invalid.")
-        if "cursor_namespace" in parameters and parameters["cursor_namespace"] is not None:
-            parameters["cursor_namespace"] = _require_identifier(parameters["cursor_namespace"], "cursor_namespace")
         if "free_capacity" in parameters and parameters["free_capacity"] is not None:
             parameters["free_capacity"] = _require_nonnegative_int(parameters["free_capacity"], "free_capacity")
         quiescence.validate_optional_capacity_params(parameters)
     elif operation_kind == "scheduler_claim":
         required_claim = frozenset({"machine_name", "lane", "admission_role", "candidate", "offer"})
-        # QQTOOLS-COMPAT-0037: Optional "cursor": None accepted from v1.4.6 controller.
-        optional_claim = frozenset({"cursor", "group_gpu_usage"}) | quiescence.OPTIONAL_CAPACITY_FIELDS
+        optional_claim = frozenset({"group_gpu_usage"}) | quiescence.OPTIONAL_CAPACITY_FIELDS
         if not required_claim.issubset(parameters) or not set(parameters).issubset(required_claim | optional_claim):
             raise ValueError("scheduler_claim parameters have missing or unknown fields.")
         parameters["machine_name"] = _require_identifier(parameters["machine_name"], "machine_name")

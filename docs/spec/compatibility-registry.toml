@@ -29,33 +29,6 @@ verification = ["tests/unit/torch/qdataset/test_qsubview.py"]
 extensions = []
 
 [[items]]
-id = "QQTOOLS-COMPAT-0035"
-component = "qexp.inventory-v1-migration"
-kind = "cli_and_local_state"
-status = "legacy_removed"
-summary = "Automatic L1 machine-local inventory v1 to v2 migration for provably equivalent entries during agent start, restart, and run, with private byte-exact backup and read-only status/doctor diagnosis (plus guarded doctor --fix for enablement mirror divergence)."
-introduced_in = "1.4.0"
-legacy_removed_in = "1.4.3"
-transition_purged_in = "1.5.0"
-marker = "QQTOOLS-COMPAT-0035"
-owner = "qexp"
-verification = [
-    "tests/unit/qexp/test_inventory_v1_migration.py",
-    "tests/integration/qexp/test_inventory_v1_to_v2_migration.py",
-]
-extensions = []
-normal_level = "L1"
-recovery_level = "L2"
-source_versions = ["1.4.0", "1.4.1", "1.4.2", "1.4.3"]
-target_version = "1.4.4"
-mixed_version_range = ["1.4.0-1.4.4 across machines sharing a format-7 Project"]
-normal_commands = ["python -m pip install --upgrade qqtools", "qexp agent restart"]
-machine_status_command = "qexp status --json"
-recovery_command = "qexp doctor --fix"
-workload_continuity = true
-interruption_budget_seconds = 30.0
-
-[[items]]
 id = "QQTOOLS-COMPAT-0036"
 component = "torch.nn"
 kind = "public_api"
@@ -70,92 +43,6 @@ verification = ["tests/unit/torch/nn/test_nn_compat_imports.py"]
 extensions = []
 
 [[items]]
-id = "QQTOOLS-COMPAT-0037"
-component = "qexp.ranked-queue-v1"
-kind = "persisted_schema"
-status = "legacy_removed"
-summary = "Phase 3 L1 legacy_removed cutover to ranked-queue-v1 scheduling: retains ranked_queue_activation.py, peer-gated automatic legacy activation hooks in upgrade_discovery.py and upgrade_ops.py, prelaunch_recovery.py migrated-claim provenance reader, and the bounded single-host v1.4.6-controller/v1.4.7-worker wire-envelope shim until final purge in 1.6.0."
-introduced_in = "1.4.6"
-legacy_removed_in = "1.4.7"
-transition_purged_in = "1.6.0"
-marker = "QQTOOLS-COMPAT-0037"
-owner = "qexp"
-verification = [
-    "tests/unit/qexp/test_ranked_queue_core.py",
-    "tests/unit/qexp/test_ranked_queue_doctor_and_auto_activation.py",
-    "tests/unit/qexp/test_ranked_queue_l1_wire_shim.py",
-    "tests/unit/qexp/test_ranked_queue_runtime_purge.py",
-    "tests/integration/qexp/test_ranked_queue_activation.py",
-]
-extensions = []
-normal_level = "L1"
-recovery_level = "L1"
-source_versions = ["1.4.6"]
-target_version = "1.4.7"
-mixed_version_range = ["1.4.6-1.4.7 across machines during L1 rolling upgrade (peer-gated automatic ranked-queue-v1 activation and single-host v1.4.6-controller/v1.4.7-worker wire-envelope shim)"]
-normal_commands = ["python -m pip install --upgrade qqtools", "qexp agent restart"]
-machine_status_command = "qexp status --json"
-recovery_command = "qexp admin upgrade advance --project PATH --enable-ranked-queue"
-workload_continuity = true
-interruption_budget_seconds = 30.0
-
-
-[[items]]
-id = "QQTOOLS-COMPAT-0038"
-component = "qexp.idle-job-worker"
-kind = "runtime_protocol"
-status = "compatibility_active"
-summary = "Accept legacy idle_job_probe and idle_decision_guard payloads from a running daemon after package replacement. Retain worker handlers, wire validation and old response timestamps through the L1 restart window. New controllers never issue either operation."
-introduced_in = "1.4.7"
-legacy_removed_in = "1.5.0"
-transition_purged_in = "1.6.0"
-marker = "QQTOOLS-COMPAT-0038"
-owner = "qexp"
-verification = [
-    "tests/integration/qexp/test_idle_queue_upgrade.py",
-    "tests/integration/qexp/test_idle_job_demand.py",
-]
-extensions = []
-normal_level = "L1"
-recovery_level = "L1"
-source_versions = ["1.4.7"]
-target_version = "1.4.8"
-mixed_version_range = ["1.4.7 controller with updated workers until local agent restart"]
-normal_commands = ["python -m pip install --upgrade qqtools", "qexp agent restart"]
-machine_status_command = "qexp status --json"
-recovery_command = "qexp agent restart"
-workload_continuity = true
-interruption_budget_seconds = 30.0
-
-[[items]]
-id = "QQTOOLS-COMPAT-0039"
-component = "qexp.task-events-v2"
-kind = "persisted_schema"
-status = "compatibility_active"
-summary = "Owner-approved L2 machine coordinator replaces task-events-v1 or a missing observation capability with task-events-v2. Source writers cannot preserve the new publication contract. Only the coordinator admits source formats for conversion, while passive runners retain local exit evidence."
-introduced_in = "1.4.8"
-legacy_removed_in = "1.5.0"
-transition_purged_in = "1.6.0"
-marker = "QQTOOLS-COMPAT-0039"
-owner = "qexp"
-verification = [
-    "tests/integration/qexp/test_task_events_upgrade.py",
-    "tests/unit/qexp/test_writer_capability_fence.py",
-    "tests/integration/qexp/test_agent_lifecycle_independence.py",
-]
-extensions = []
-normal_level = "L2"
-recovery_level = "L2"
-source_versions = ["1.4.7"]
-target_version = "1.4.8"
-mixed_version_range = ["No mixed active agents or shared Project writers. Running 1.4.7 passive runners may finish and publish machine-local exit evidence for 1.4.8 reconciliation."]
-normal_commands = ["qexp agent stop", "python -m pip install --upgrade qqtools==1.4.8", "qexp admin upgrade advance --enable-task-events-v2", "qexp agent start"]
-machine_status_command = "qexp admin upgrade status --format json"
-recovery_command = "qexp admin upgrade advance --enable-task-events-v2"
-workload_continuity = true
-interruption_budget_seconds = 30.0
-
-[[items]]
 id = "QQTOOLS-COMPAT-0040"
 component = "torch.qscatter.softmax"
 kind = "public_api"
@@ -168,27 +55,3 @@ marker = "QQTOOLS-COMPAT-0040"
 owner = "torch"
 verification = ["tests/unit/torch/test_qscatter.py"]
 extensions = []
-
-[[items]]
-id = "QQTOOLS-COMPAT-0041"
-component = "qexp.cleanup-legacy-machine-scope"
-kind = "persisted_schema"
-status = "compatibility_active"
-summary = "Preserve legacy v1.4.10 cursor machine_scope handoffs belonging to another still-pending peer and adopt matching local machine_scope handoffs (including receipt_child) into fenced cleanup-local-<operation_id>.json cursors during L1 machine-rolling upgrade."
-introduced_in = "1.4.10"
-legacy_removed_in = "1.5.0"
-transition_purged_in = "1.6.0"
-marker = "QQTOOLS-COMPAT-0041"
-owner = "qexp"
-verification = ["tests/integration/qexp/test_cleanup_multi_machine_l1.py"]
-extensions = []
-normal_level = "L1"
-recovery_level = "L1"
-source_versions = ["1.4.10"]
-target_version = "1.4.11"
-mixed_version_range = ["1.4.10-1.4.11 across machines sharing a Project during L1 rolling upgrade"]
-normal_commands = ["python -m pip install --upgrade qqtools", "qexp agent restart"]
-machine_status_command = "qexp status --json"
-recovery_command = "qexp agent restart"
-workload_continuity = true
-interruption_budget_seconds = 30.0

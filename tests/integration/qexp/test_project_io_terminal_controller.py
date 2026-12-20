@@ -141,9 +141,11 @@ def test_terminal_controller_observes_real_detached_orphan_identity(
     assert orphaned.state["projection"] == "blocked"
     assert orphaned.attempt_control["current_attempt_id"] is None
     if attempt_phase != "orphaned":
-        inconsistent = AttemptRecord.from_dict(read_json(attempt_file))
-        inconsistent.phase = attempt_phase
-        atomic_replace(attempt_file, inconsistent.to_dict())
+        inconsistent_doc = read_json(attempt_file)
+        inconsistent_doc["attempt"]["phase"] = attempt_phase
+        if attempt_phase == "running":
+            inconsistent_doc["attempt"]["timestamps"].pop("orphaned_at", None)
+        atomic_replace(attempt_file, inconsistent_doc)
     revision, bindings = runtime.load_registry()
     identity = {
         "task_id": task.task_id,

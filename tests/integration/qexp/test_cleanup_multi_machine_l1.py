@@ -356,67 +356,6 @@ def test_l1_two_machine_healthy_cleanup_low_revision_and_zero_local_update_work(
 # ---------------------------------------------------------------------------
 
 
-def test_l1_v1410_interop_preserves_other_peer_and_adopts_own_machine_scope(tmp_path: Path) -> None:
-    g1, cfgs = _make_project(tmp_path, machines=("g1", "g2", "g3"))
-    g2 = cfgs["g2"]
-
-    # Case A: legacy v1.4.10 machine_scope belongs to another still-pending peer g3.
-    peer_cursor = {
-        "operation_id": "op-legacy-peer",
-        "stage": "local_progress_artifacts",
-        "offset": 12,
-        "machine_scope": {"machine_name": "g3", "runtime_root": str(cfgs["g3"].runtime_root)},
-    }
-    _register_terminal_task_and_cleanup(
-        g1,
-        task_id="task-legacy-peer",
-        operation_id="op-legacy-peer",
-        required_machines=["g1", "g2", "g3"],
-        acknowledgements={"g1": {"acknowledged_at": utc_now(), "removed": []}},
-        cursor=peer_cursor,
-    )
-    _populate_v3_contexts(g2.runtime_root, 5)
-
-    out = cleanup_maintenance.advance_cleanup_maintenance_step(
-        g2,
-        "task-legacy-peer",
-        "op-legacy-peer",
-        dict(peer_cursor),
-        reservation_runtime_root=g2.runtime_root,
-        max_local_ops=32,
-        local_identity=_local_identity(g2),
-    )
-    assert out["state"] in {"in_progress", "waiting"}
-    assert out["cursor"].get("machine_scope") == peer_cursor["machine_scope"]
-
-    # Case B: legacy v1.4.10 machine_scope belongs to g2 itself -> upgraded g2 adopts it.
-    own_cursor = {
-        "operation_id": "op-legacy-own",
-        "stage": "local_progress_v2",
-        "offset": 0,
-        "machine_scope": {"machine_name": "g2", "runtime_root": str(g2.runtime_root)},
-    }
-    _register_terminal_task_and_cleanup(
-        g1,
-        task_id="task-legacy-own",
-        operation_id="op-legacy-own",
-        required_machines=["g1", "g2"],
-        acknowledgements={"g1": {"acknowledged_at": utc_now(), "removed": []}},
-        cursor=own_cursor,
-    )
-    out_own = cleanup_maintenance.advance_cleanup_maintenance_step(
-        g2,
-        "task-legacy-own",
-        "op-legacy-own",
-        dict(own_cursor),
-        reservation_runtime_root=g2.runtime_root,
-        max_local_ops=32,
-        local_identity=_local_identity(g2),
-    )
-    assert out_own["state"] in {"in_progress", "waiting", "completed"}
-    assert "machine_scope" not in (out_own.get("cursor") or {})
-
-
 def test_l1_mid_orphan_handoff_downgrade_sweep_drains_before_unlink(tmp_path: Path) -> None:
     g1, cfgs = _make_project(tmp_path, machines=("g1", "g2"))
     g2 = cfgs["g2"]
@@ -929,53 +868,14 @@ def _v1410_cleanup_source() -> str | None:
     return proc.stdout if proc.returncode == 0 and proc.stdout else None
 
 
-def test_l1_v1410_receipt_child_adoption_and_witness_recovery(tmp_path: Path) -> None:
+def test_l1_v1410_witness_recovery(tmp_path: Path) -> None:
     v1410_src = _v1410_cleanup_source()
     if v1410_src is not None:
-        # Confirm real v1.4.10 source exhibits the exact mixed-version behaviors tested below.
         assert 'cleanup["group_discovery_outcome"] = {"task": task.to_dict(), "attempt": None}' in v1410_src
-        assert '"machine_scope": scope' in v1410_src
 
-    g1, cfgs = _make_project(tmp_path, machines=("g1", "g2"))
-    g2 = cfgs["g2"]
+    g1, _cfgs = _make_project(tmp_path, machines=("g1", "g2"))
 
-    # Part A: Legacy v1.4.10 receipt_child cursor adopted by patched host into active_handoff.
-    rc_task, rc_op = "task-rc-adopt", "op-rc-adopt"
-    rc_cursor = {
-        "operation_id": rc_op,
-        "stage": "local_progress_v2",
-        "offset": 0,
-        "machine_scope": {"machine_name": "g2", "runtime_root": str(g2.runtime_root)},
-        "receipt_child": {
-            "attempt_id": f"{rc_task}-attempt-1",
-            "payload": {"task_id": rc_task, "attempt_number": 1},
-        },
-    }
-    _register_terminal_task_and_cleanup(
-        g1,
-        task_id=rc_task,
-        operation_id=rc_op,
-        required_machines=["g1", "g2"],
-        acknowledgements={"g1": {"acknowledged_at": utc_now(), "removed": []}},
-        attempt_number=1,
-        attempt_machine="g2",
-        cursor=rc_cursor,
-    )
-    out = cleanup_maintenance.advance_cleanup_maintenance_step(
-        g2,
-        rc_task,
-        rc_op,
-        dict(rc_cursor),
-        reservation_runtime_root=g2.runtime_root,
-        max_local_ops=32,
-        local_identity=_local_identity(g2),
-    )
-    assert out["state"] != "intervention"
-    op_after = read_json(active_operation_path(g1, "cleanup", rc_task))
-    # Must adopt receipt_child safely (never drop it with premature intervention).
-    assert op_after["cleanup"]["operation_id"] == rc_op
-
-    # Part B: Patched host records group_discovery_attempt_witness; v1.4.10 overwrites
+    # Patched host records group_discovery_attempt_witness; v1.4.10 overwrites
     # group_discovery_outcome.attempt = None after attempts_dir is deleted; patched host
     # recovers the missing attempt snapshot from the backup witness.
     w_task, w_op, w_group = "task-witness", "op-witness", "grp-witness"

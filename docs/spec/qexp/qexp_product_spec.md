@@ -13,15 +13,11 @@ New Projects use Project format 7 with `required_capabilities: ["task-events-v2"
 `<project>/.qexp/scheduling/rank-authority.json`, and the `<project>/.qexp/ready_v3/` First-Fit
 bucket index initialized in `active` state (with no legacy `.qexp/indexes/ready/` or
 `.qexp/operations/availability/` scaffolding). Opening an unsupported or un-activated `cursor_v1`
-Project fails closed before mutation. Existing 1.4.7 Projects require the
+Project fails closed before mutation. Existing 1.4.7 Projects required the pre-cutover
 [coordinated observation upgrade](qexp_upgrade_guide.md#coordinated-observation-upgrade-from-147-to-148)
-before ordinary access. Stop agents across the fleet, keep training running and
-advance all registered Projects on each machine with
-`qexp admin upgrade advance --enable-task-events-v2`. Restart agents after all
-machines complete the cutover. Old writers fail the capability check. Background
-repair rebuilds indexed observations from committed Tasks. Queries may report an
-unavailable or building index during recovery. The earlier ranked queue activation
-remains peer-gated after the observation upgrade. The retired `1.4.0` offline Task ID
+under `v1.4.11` before upgrading to `v1.4.12`; the `--enable-task-events-v2` activation path is
+retired in `v1.4.12`. Background repair rebuilds indexed observations from committed Tasks.
+Queries may report an unavailable or building index during recovery. The retired `1.4.0` offline Task ID
 converter (`qexp admin migrate`) is removed in `1.5.0`. Task, Group, and Attempt metadata keeps
 record schema 6. Shared registrations use version 1 with a boolean `recovery_prepared`. Enrollment
 publishes a new eligible registration as unprepared until the local rollback journal has been retired
@@ -153,7 +149,7 @@ unreadable records. Human output reports the same reason and next action.
 
 Exit code, heartbeat age, missing cancellation fields, and manually inserted
 receipts never grant retry authority. Missing cause history alone does not block
-safe cleanup or admission of unrelated work. Ordinary failed/orphaned retry and
+safe cleanup or admission of unrelated work. Ordinary failed retry and
 explicit active-Attempt supersession retain their existing contracts.
 
 ## 1. Purpose
@@ -662,11 +658,16 @@ Attempt owns:
 - start and finish timestamps
 - exit code, signal, and terminal reason
 
-Attempt phases are:
+Attempt phases (6 active phases in `v1.4.12+`) are:
 
 ```text
-claimed | starting | running | succeeded | failed | cancelled | orphaned
+claimed | starting | running | succeeded | failed | cancelled
 ```
+
+Active/current `orphaned` Attempts and new `orphaned` writes are retired in `v1.4.12` and fail
+closed. Already-recovered `running`/`succeeded`/`failed`/`cancelled` Attempts retaining historical
+`orphaned_at`+`recovered_at`, and detached non-current historical `orphaned` Attempts left by prior
+`qexp retry`, remain read-only inspectable (see [qexp_upgrade_guide.md](qexp_upgrade_guide.md)).
 
 `claimed` is pre-launch and revocable through the fenced control protocol. `starting` means
 the final launch gate has committed and local process creation is authorized.
@@ -1450,8 +1451,9 @@ supported legacy records. At the launch authorization commit, execution ownershi
 retains the process and reservation in `isolated` state until shared authority is available again.
 Quarantine remains disabled.
 
-qexp must not automatically start a replacement. For legacy records already made `orphaned`, the
-ordinary `qexp retry <task-id>` contract remains available without an additional flag. For a
+qexp must not automatically start a replacement. In `v1.4.12+`, active/current `orphaned`
+Attempts and the orphan recovery CAS/pipeline are retired and fail closed (see
+[qexp_upgrade_guide.md](qexp_upgrade_guide.md)). For a
 current durable `starting` or `running` Attempt, the explicit operator escape hatch is:
 
 ```bash
@@ -1463,24 +1465,10 @@ write external outputs. It does not signal that process or claim it stopped. The
 remains held until its owning machine proves exact process and wrapper absence; a successor must
 use independent available capacity. Group retry never performs this operation.
 
-A live process may recover the same Attempt only through a recovery CAS requiring:
-
-- the Task is still `blocked`
-- the current Attempt is the same `orphaned` Attempt
-- no successor Attempt or newer token exists
-- the agent presents the expired token recorded for that Attempt
-
-Grouped recovery also respects current Group control:
-
-- pause allows recovery because the Attempt was already running
-- claimable workers may recover
-- a draining worker may recover only the same Attempt when launch authorization predates
-  the drain request
-- removing or removed workers cannot recover execution authority
-- applicable Group or Task termination intent rejects recovery and follows its explicit stop
-  semantics; loss of authority alone never signals the old process
-
-This recovery CAS is retained for historical `orphaned` records. Ordinary durable-owner restart
+In `v1.4.12+`, active/current `orphaned` recovery CAS (`attempt_recovery.py` /
+`authority_orphan_recovery`) is retired; active/current `orphaned` records fail closed and must be
+cleared under `v1.4.11` before upgrading. Already-recovered non-`claimed` Attempts retaining
+historical `orphaned_at`+`recovered_at` remain valid and readable. Ordinary durable-owner restart
 keeps the original Attempt and fencing token and reconciles it directly; elapsed time alone never
 makes the process obsolete or authorizes termination.
 
@@ -1684,27 +1672,16 @@ Retry rules:
 - Task ID remains stable
 - Task totals do not increase
 - historical Attempts remain auditable
-- retry is allowed when no active claim exists and either the Task projection and current
-  Attempt are both failed, or the Task is blocked and its current Attempt is orphaned
+- retry is allowed when no active claim exists and the Task projection and current
+  Attempt are both failed (`v1.4.12+` retires active/current `orphaned` Attempts; see pre-cutover
+  audit in [qexp_upgrade_guide.md](qexp_upgrade_guide.md))
 - retry reserves the next attempt number; claim materializes the concrete Attempt record
 - stale historical failures are not retried after a newer Attempt exists
 
-For blocked orphaned work, the ordinary manual retry command is itself the explicit operator
-decision:
-
-```bash
-qexp retry <task-id>
-```
-
-Under the Task lock, retry verifies that no active claim exists, increments the fencing epoch,
-records an `orphan_superseded_by_retry` audit event, preserves the orphaned Attempt as historical
-truth, clears the current Attempt reference, and queues the same Task. The next claim creates a
-new Attempt with a higher fencing token.
-
-Retry supersedes the old Attempt's qexp execution authority. It does not inspect the old machine,
-claim that the old process stopped, or undo external side effects. No additional duplicate-risk
-acknowledgement flag is required. `qexp group retry` remains limited to failed Tasks and
-never selects blocked or orphaned work.
+In `v1.4.12+`, orphan retry and active/current `orphaned` Attempts are retired; `qexp retry`
+accepts only failed Task/Attempt pairs (ordinary `qexp retry <task-id>` or `qexp group retry`).
+Detached non-current historical `orphaned` Attempts remain read-only inspectable and any
+pre-`v1.4.12` `orphan_superseded_by_retry` event remains historical audit evidence only.
 
 For an active durable Attempt, `--supersede-attempt <attempt-id>` is a distinct exact-ID operation
 available on both `qexp retry` and `qexp cancel`. It accepts only the current `holder_bound` Attempt
@@ -2650,7 +2627,7 @@ shell-safe continuation command.
 - `qexp admin repair --project PATH [--retry-intervention]`
 - `qexp admin clean --project PATH`
 - `qexp admin operation REFERENCE --project PATH`
-- `qexp admin upgrade status | advance [--project PATH] [--enable-ranked-queue] [--allow-offer-after] [--enable-task-env-writers] [--enable-idle-job-activation-writers]`
+- `qexp admin upgrade status | advance [--project PATH] [--enable-task-env-writers] [--enable-idle-job-activation-writers]`
 - `qexp admin upgrade pause | plan | apply | validate | resume --project PATH`
 - Bridge 1.3.35 only: `qexp admin migrate schema --project PATH --to-schema 6`
 - Bridge 1.3.35 only: `qexp admin migrate schema6 {check|start|status|attest|resume} --project PATH [--group-ready-members]`
@@ -2859,8 +2836,9 @@ validation-failed and admission-blocked states retain precedence and next action
 - [ ] Open settled Groups may accept later control experiments.
 - [ ] Sealed Groups reject additions until reopened.
 - [ ] Heartbeat loss alone never authorizes silent duplicate execution.
-- [ ] Historical orphaned Attempts use recovery CAS; durable launch-authorized Attempts do not
-      expire and resume supervision without token rotation.
+- [ ] Orphan recovery CAS is retired in `v1.4.12+` (detached non-current historical `orphaned` Attempts
+      remain read-only); durable launch-authorized Attempts do not expire and resume supervision
+      without token rotation.
 - [ ] Grouped recovery respects Worker Set drain/removal and applicable termination intent;
   pause alone does not block the same Attempt from recovering.
 - [ ] Terminating Group cancellation preserves pending-machine acknowledgements across CLI

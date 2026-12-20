@@ -591,7 +591,6 @@ def test_isolated_dispatch_advances_complete_attempt_supervision_and_readiness(
         (coordinator.running_publications, "advance"),
         (coordinator, "advance_terminal_completions"),
         (coordinator, "advance_terminations"),
-        (coordinator, "advance_orphan_recoveries"),
     ):
         original = getattr(owner, name)
 
@@ -620,7 +619,6 @@ def test_isolated_dispatch_advances_complete_attempt_supervision_and_readiness(
             "advance",
             "advance_terminal_completions",
             "advance_terminations",
-            "advance_orphan_recoveries",
         }
         assert runtime.load_registry()[0] == revision
     finally:
@@ -699,11 +697,11 @@ def test_initial_reconciliation_is_fenced_by_registry_revision(tmp_path: Path) -
     coordinator = AttemptSupervisionCoordinator(runtime, controller)
     try:
         signature = coordinator._initial_reconciliation_signature(binding, revision)
-        coordinator._orphan_recovery._entries[binding.project_id] = {"binding_signature": signature}
+        coordinator._terminal_candidates[binding.project_id] = SimpleNamespace(binding_signature=signature)
         for _ in range(3):
             coordinator._advance_initial_reconciliation([binding], revision)
             assert not coordinator.initially_reconciled(binding, revision)
-        coordinator._orphan_recovery.close()
+        coordinator._terminal_candidates.pop(binding.project_id, None)
         coordinator._advance_initial_reconciliation([binding], revision)
         coordinator._advance_initial_reconciliation([binding], revision)
         assert coordinator.initially_reconciled(binding, revision)
@@ -6781,7 +6779,6 @@ def test_prevalidation_resolver_failure_is_isolated_by_owner(
     ("operation_kind", "resolver_name"),
     [
         ("authority_renewal", "resolve_stale_authority_renewal"),
-        ("authority_orphan_recovery", "resolve_stale_authority_orphan_recovery"),
         ("authority_termination_commit", "resolve_stale_authority_termination_commit"),
         ("authority_terminal_publish", "resolve_stale_authority_terminal_publish"),
     ],
@@ -6816,14 +6813,6 @@ def test_same_epoch_authority_mutation_reconciles_when_validation_is_lost(
         source_revisions = {"task": 0, "attempt_digest": "a" * 64}
         if operation_kind == "authority_renewal":
             request = executor.prepare_authority_renewal(binding, revision, **common, source_revisions=source_revisions)
-        elif operation_kind == "authority_orphan_recovery":
-            request = executor.prepare_authority_orphan_recovery(
-                binding,
-                revision,
-                **common,
-                binding_signature=["synthetic-binding"],
-                source_revisions=source_revisions,
-            )
         elif operation_kind == "authority_termination_commit":
             request = executor.prepare_authority_termination_commit(
                 binding,

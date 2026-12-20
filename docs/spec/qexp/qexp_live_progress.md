@@ -399,8 +399,10 @@ are deterministic and unwrapped. Numbered legends distinguish unavailable
 observations from failed Tasks, deduplicate the reason and provide a read-only
 next action. Existing blocked/failed Task reasons need no log reads.
 
-Location is the selected current Attempt's physical machine/GPU allocation,
-with an orphaned suffix when appropriate. A claim machine is not allocation
+Location is the selected current Attempt's physical machine/GPU allocation.
+In `v1.4.12+`, active/current `orphaned` Attempts are retired and fail closed
+(historical detached non-current `orphaned` records remain read-only inspectable
+in offline audit views only). A claim machine is not allocation
 evidence; terminal placement is historical and is omitted. Missing evidence
 never causes history fallback. Only explicitly requested dependencies are read.
 Enriched views require a limit from 1 through 1000 or pagination.

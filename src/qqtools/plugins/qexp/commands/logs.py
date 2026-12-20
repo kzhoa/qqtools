@@ -43,7 +43,7 @@ def _latest_attempt_for_logs(cfg: RootConfig, task: TaskRecord, *, attempt_numbe
     if number is not None:
         path = attempt_path(cfg.shared_root, task.task_id, number)
         try:
-            return AttemptRecord.from_dict(read_json(path))
+            return AttemptRecord.from_dict_for_task(read_json(path), task=task)
         except FileNotFoundError as exc:
             raise LogUnavailableError(
                 f"Attempt #{number} record for Task {task.task_id!r} was not found.",
@@ -51,7 +51,7 @@ def _latest_attempt_for_logs(cfg: RootConfig, task: TaskRecord, *, attempt_numbe
                 code="attempt_not_found",
             ) from exc
     attempts_dir = shared_paths(cfg.shared_root)["attempts"] / task.task_id
-    attempts = [AttemptRecord.from_dict(read_json(path)) for path in iter_json(attempts_dir)]
+    attempts = [AttemptRecord.from_dict_for_task(read_json(path), task=task) for path in iter_json(attempts_dir)]
     if not attempts:
         raise LogUnavailableError(
             f"Task {task.task_id!r} has no Attempt records yet.",

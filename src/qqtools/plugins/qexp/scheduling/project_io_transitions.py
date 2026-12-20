@@ -33,7 +33,6 @@ from ..launch_policy import validate_launch_handoff_timeout_seconds
 from ..layout import load_machine_registration
 from ..queue_providers.ranked_v1.provider import validate_ranked_candidate_evidence_locked
 from ..runtime.attempt_logs import claim_log_admission, log_admission_status
-from ..runtime.attempt_recovery import recover_orphaned_attempt_shared
 from ..runtime.authority_lock import authority_locks
 from ..runtime.claims import archive_claim
 from ..runtime.dependencies import dependency_gate
@@ -1247,45 +1246,10 @@ def commit_project_io_shared_termination(
         return evidence("committed", None, task, attempt, attempt_digest, "committed")
 
 
-def recover_project_io_orphaned_attempt(
-    cfg: RootConfig,
-    *,
-    machine_name: str,
-    task_id: str,
-    attempt_id: str,
-    attempt_number: int,
-    fencing_token: int,
-    reservation_id: str | None,
-    process_identity: Mapping[str, Any],
-    binding_signature: list[str] | tuple[str, ...],
-    expected_task_revision: int | None,
-    expected_attempt_digest: str | None,
-    mutation_fence: Callable[[], None],
-    replay_only: bool = False,
-) -> dict[str, Any]:
-    """Run the shared-only orphan recovery transaction for Project I/O."""
-    return recover_orphaned_attempt_shared(
-        cfg,
-        machine_name=machine_name,
-        task_id=task_id,
-        attempt_id=attempt_id,
-        attempt_number=attempt_number,
-        expired_token=fencing_token,
-        reservation_id=reservation_id,
-        process_identity=process_identity,
-        binding_signature=binding_signature,
-        expected_task_revision=expected_task_revision,
-        expected_attempt_digest=expected_attempt_digest,
-        mutation_fence=mutation_fence,
-        replay_only=replay_only,
-    )
-
-
 __all__ = [
     "authorize_project_io_launch",
     "claim_project_io_candidate",
     "commit_project_io_shared_termination",
     "is_task_claim_eligible",
-    "recover_project_io_orphaned_attempt",
     "renew_project_io_attempt_lease",
 ]

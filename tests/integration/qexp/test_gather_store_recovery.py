@@ -17,7 +17,6 @@ from qqtools.plugins.qexp.runtime.gather import (
 )
 from qqtools.plugins.qexp.runtime.locks import gather_slot_lock
 from qqtools.plugins.qexp.runtime.paths import gather_slot_path
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 
 
 def _mp_allocate_and_write(shared_root_str: str, machine: str, worker_idx: int, results_queue: object) -> None:
@@ -52,7 +51,6 @@ def test_gather_slot_arming_active_listing_and_corrupt_diagnostics(tmp_path: Pat
     cfg = init_shared_root(
         (tmp_path / "proj" / ".qexp").resolve(), "g1", runtime_root=(tmp_path / "machine" / "g1").resolve()
     )
-    activate_ranked_queue(cfg)
     shared_root = cfg.shared_root
 
     with gather_slot_lock(shared_root, "g1"):

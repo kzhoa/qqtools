@@ -39,7 +39,6 @@ from qqtools.plugins.qexp.runtime.records import TaskRecord, utc_now
 from qqtools.plugins.qexp.runtime.store import atomic_replace
 from qqtools.plugins.qexp.runtime.task_queue_controls import arm_task_gather
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 from tests.integration.qexp.kernel_test_support import FileEventBarrier, run_with_crash_injection
 
 pytestmark = [pytest.mark.integration, pytest.mark.qexp_fast_io]
@@ -61,8 +60,7 @@ def _setup_cluster(
     m0 = machines[0]
     rt0 = MachineRuntime(tmp_path.resolve() / f"runtime_{m0}")
     initialize_machine(rt0, m0)
-    cfg0 = init_shared_root(shared, m0, runtime_root=rt0.root)
-    activate_ranked_queue(cfg0)
+    init_shared_root(shared, m0, runtime_root=rt0.root)
     b0 = rt0.add_binding(shared, m0)
     project_id = b0.project_id
 

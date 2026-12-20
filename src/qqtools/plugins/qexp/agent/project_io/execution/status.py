@@ -46,7 +46,6 @@ class RequestStatusFacts:
     has_result: bool
     process_identity_state: ProcessIdentityState | None = None
     process_state: str | None = None
-    idle_guard_observed_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,14 +99,7 @@ def _overdue_since(
     has_live_process: bool,
     overdue_seconds: float,
 ) -> str | None:
-    if (
-        has_live_process
-        and request.operation_kind == "idle_decision_guard"
-        and request.idle_guard_observed_at is not None
-    ):
-        if now - request.idle_guard_observed_at <= overdue_seconds:
-            return None
-        return datetime.fromtimestamp(request.idle_guard_observed_at, timezone.utc).isoformat().replace("+00:00", "Z")
+    del has_live_process
     prepared_at = timestamp_seconds(request.prepared_at)
     return request.prepared_at if now - prepared_at > overdue_seconds else None
 

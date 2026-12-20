@@ -149,7 +149,6 @@ def test_classify_publish_decision_claim_replay_requires_active_epoch() -> None:
 @pytest.mark.parametrize(
     ("operation_kind", "flag"),
     [
-        ("authority_orphan_recovery", "reconcile_authority_orphan_recovery"),
         ("authority_termination_commit", "reconcile_authority_termination_commit"),
         ("authority_terminal_publish", "reconcile_authority_terminal_publish"),
     ],
@@ -341,7 +340,6 @@ def test_classify_publish_decision_existing_result_handling() -> None:
 @pytest.mark.parametrize(
     "flag",
     [
-        "reconcile_authority_orphan_recovery",
         "reconcile_authority_termination_commit",
         "reconcile_authority_terminal_publish",
     ],

@@ -212,7 +212,7 @@ def validate_task_attempt_ownership(task: TaskRecord, attempts: dict[int, Attemp
             current is None
             or attempt_id != current.attempt_id
             or phase != "running"
-            or current.phase not in {"claimed", "starting", "running", "orphaned"}
+            or current.phase not in {"claimed", "starting", "running"}
             or (
                 current.machine_name,
                 current.attempt_id,
@@ -260,7 +260,7 @@ def scan_shared_machine_ownership(
         for file in entries(directory) if directory is not None else ():
             if not stat.S_ISREG(file.lstat().st_mode):
                 raise ValueError(f"Invalid Attempt evidence: {file}")
-            attempt = AttemptRecord.from_dict(read_json(file))
+            attempt = AttemptRecord.from_dict_for_task(read_json(file), task=task)
             if (
                 type(attempt.attempt_number) is not int
                 or attempt.attempt_number < 1

@@ -45,11 +45,6 @@ def test_shared_maintenance_steps_have_narrow_named_contracts() -> None:
         "cfg",
         "cursor",
     )
-    assert tuple(inspect.signature(maintenance_steps.advance_orphan_recovery_step).parameters) == (
-        "cfg",
-        "cursor",
-        "reservation_runtime_root",
-    )
 
     assert tuple(maintenance_steps.RankAuthorityStepResult.__dataclass_fields__) == (
         "cursor",
@@ -80,14 +75,6 @@ def test_shared_maintenance_steps_have_narrow_named_contracts() -> None:
         "cursor",
         "completed",
         "detail",
-        "failure",
-        "meaningful_progress",
-    )
-    assert tuple(maintenance_steps.OrphanRecoveryStepResult.__dataclass_fields__) == (
-        "cursor",
-        "completed",
-        "repaired",
-        "blocked",
         "failure",
         "meaningful_progress",
     )
@@ -216,57 +203,6 @@ def test_ready_v3_step_copies_caller_owned_continuation(monkeypatch) -> None:
     assert result.prior_degraded_reasons == ("existing",)
     assert cursor == {"mode": "audit", "offset": 7}
     assert degraded_reasons == ["existing"]
-
-
-def test_orphan_step_copies_caller_owned_nested_continuation(monkeypatch) -> None:
-    from qqtools.plugins.qexp.runtime import maintenance_steps
-
-    cursor = {"orphan": {"stage": "attempt", "task_id": "task", "attempt_number": 1}}
-    monkeypatch.setattr(Path, "exists", lambda _path: False)
-
-    result = maintenance_steps.advance_orphan_recovery_step(
-        SimpleNamespace(shared_root=Path("/unused")),
-        cursor=cursor,
-        reservation_runtime_root=None,
-    )
-
-    assert result.failure == {
-        "code": "attempt_truth_missing",
-        "phase": "orphan_recovery",
-        "type": "Intervention",
-    }
-    assert result.meaningful_progress is False
-    assert cursor == {"orphan": {"stage": "attempt", "task_id": "task", "attempt_number": 1}}
-
-
-def test_orphan_attempt_step_preserves_baseline_progress_semantics(monkeypatch) -> None:
-    from qqtools.plugins.qexp.runtime import maintenance_steps
-
-    cursor = {"orphan": {"stage": "attempt", "task_id": "task", "attempt_number": 1}}
-    monkeypatch.setattr(Path, "exists", lambda _path: True)
-    monkeypatch.setattr(maintenance_steps, "read_json_limited", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(
-        maintenance_steps.AttemptRecord,
-        "from_dict",
-        lambda _value: SimpleNamespace(
-            task_id="task",
-            attempt_number=1,
-            machine_name="machine",
-            attempt_id="attempt",
-            current_fencing_token=3,
-            process={"process_group_id": 12, "process_group_start_time_ticks": 34},
-        ),
-    )
-
-    result = maintenance_steps.advance_orphan_recovery_step(
-        SimpleNamespace(shared_root=Path("/unused"), machine_name="machine"),
-        cursor=cursor,
-        reservation_runtime_root=None,
-    )
-
-    assert result.cursor["orphan"]["stage"] == "process"
-    assert result.meaningful_progress is False
-    assert cursor == {"orphan": {"stage": "attempt", "task_id": "task", "attempt_number": 1}}
 
 
 def test_orphan_progress_override_survives_checkpoint_failure_path() -> None:
@@ -578,3 +514,299 @@ def test_cleanup_slice_cannot_overwrite_peer_revision(monkeypatch, outcome, winn
     assert result["idle_blocking"] is (winner == "waiting")
     if winner == "waiting":
         assert result["next_due_at"] == "2030-01-01T00:00:00Z"
+
+
+def _write_full_audit_state(
+    cfg,
+    *,
+    generation: str,
+    schema_version: int,
+    state: str,
+    completed_phases: list[str],
+    phase: str,
+    progress_revision: int,
+    pointer_schema_version: int | None = None,
+    pointer_progress_revision: int | None = None,
+    failure: dict[str, str] | None = None,
+) -> tuple[Path, Path, dict, dict]:
+    from qqtools.plugins.qexp.runtime import maintenance_full_audit
+    from qqtools.plugins.qexp.runtime.project_format import project_id
+    from qqtools.plugins.qexp.runtime.records import utc_now
+    from qqtools.plugins.qexp.runtime.store import atomic_replace
+
+    now = utc_now()
+    pid = project_id(cfg.shared_root)
+    identity = {
+        "project_id": pid,
+        "kind": "full_audit",
+        "target_id": "project",
+        "work_generation": generation,
+    }
+    record = {
+        "schema_version": schema_version,
+        "identity": identity,
+        "capture_id": generation,
+        "source_capture": {"identity": pid, "epoch": None, "sequence": None},
+        "source_revision": None,
+        "build_identity": None,
+        "state": state,
+        "phase": phase,
+        "cursor": {},
+        "progress_revision": progress_revision,
+        "completed_phases": list(completed_phases),
+        "phase_evidence": {name: {"completed_at": now} for name in completed_phases},
+        "prior_degraded_reasons": [],
+        "last_progress_at": now,
+        "meaningful_progress_at": now,
+        "created_at": now,
+        "due_at": now,
+        "retry_count": 0,
+        "failure": failure,
+    }
+    pointer = {
+        "schema_version": schema_version if pointer_schema_version is None else pointer_schema_version,
+        "identity": identity,
+        "descriptor_file": f"{generation}.json",
+        "progress_revision": progress_revision if pointer_progress_revision is None else pointer_progress_revision,
+    }
+    root = maintenance_full_audit._maintenance_root(cfg)
+    root.mkdir(parents=True, exist_ok=True)
+    descriptor_path = root / f"{generation}.json"
+    pointer_path = root / "full-audit.current.json"
+    atomic_replace(descriptor_path, record)
+    atomic_replace(pointer_path, pointer)
+    return pointer_path, descriptor_path, pointer, record
+
+
+def test_full_audit_schema_v3_removes_orphan_recovery_phase() -> None:
+    from qqtools.plugins.qexp.runtime import maintenance_full_audit
+
+    assert maintenance_full_audit.DESCRIPTOR_SCHEMA_VERSION == 3
+    assert maintenance_full_audit.V2_DESCRIPTOR_SCHEMA_VERSION == 2
+    assert len(maintenance_full_audit.PHASES) == 8
+    assert "orphan_recovery" not in maintenance_full_audit.PHASES
+    assert len(maintenance_full_audit.V2_PHASES) == 9
+    assert "orphan_recovery" in maintenance_full_audit.V2_PHASES
+    assert "orphan_recovery" not in maintenance_full_audit.PHASE_OPERATION_RESERVATIONS
+
+
+def test_completed_v2_descriptor_is_readable_and_superseded_by_v3(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp import init_shared_root
+    from qqtools.plugins.qexp.runtime import maintenance_full_audit
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    pointer_path, v2_path, v2_pointer, v2_record = _write_full_audit_state(
+        cfg,
+        generation="legacy-v2-done",
+        schema_version=2,
+        state="completed",
+        completed_phases=list(maintenance_full_audit.V2_PHASES),
+        phase="final_verification",
+        progress_revision=12,
+    )
+
+    inspected = maintenance_full_audit.advance_full_audit(
+        cfg,
+        reservation_runtime_root=cfg.runtime_root,
+        max_work_items=1,
+        create_successor=False,
+    )
+    assert inspected["complete"] is True
+    assert inspected["maintenance_state"] == "completed"
+    assert inspected["intervention"] is None
+    assert inspected["scope"]["work_generation"] == "legacy-v2-done"
+    assert read_json(pointer_path) == v2_pointer
+    assert read_json(v2_path) == v2_record
+
+    superseded = maintenance_full_audit.advance_full_audit(
+        cfg,
+        reservation_runtime_root=cfg.runtime_root,
+        max_work_items=1,
+        create_successor=True,
+    )
+    assert superseded["intervention"] is None
+    new_generation = superseded["scope"]["work_generation"]
+    assert new_generation != "legacy-v2-done"
+    new_pointer = read_json(pointer_path)
+    assert new_pointer["schema_version"] == 3
+    assert new_pointer["descriptor_file"] == f"{new_generation}.json"
+    new_descriptor = read_json(pointer_path.parent / new_pointer["descriptor_file"])
+    assert new_descriptor["schema_version"] == 3
+    assert "orphan_recovery" not in new_descriptor["completed_phases"]
+    assert read_json(v2_path) == v2_record
+
+
+@pytest.mark.parametrize("state", ["pending", "running", "waiting", "intervention"])
+def test_nonterminal_v2_descriptor_fails_closed_without_migration(tmp_path: Path, state: str) -> None:
+    from qqtools.plugins.qexp import init_shared_root
+    from qqtools.plugins.qexp.runtime import maintenance_full_audit
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    failure = {"code": "orphan_recovery_stalled", "phase": "orphan_recovery", "type": "Intervention"}
+    pointer_path, v2_path, v2_pointer, v2_record = _write_full_audit_state(
+        cfg,
+        generation=f"legacy-v2-{state}",
+        schema_version=2,
+        state=state,
+        completed_phases=list(maintenance_full_audit.V2_PHASES[:3]),
+        phase="orphan_recovery",
+        progress_revision=5,
+        failure=failure if state == "intervention" else None,
+    )
+
+    progress = maintenance_full_audit.advance_full_audit(
+        cfg,
+        reservation_runtime_root=cfg.runtime_root,
+        max_work_items=1,
+        create_successor=True,
+    )
+    assert progress["complete"] is False
+    assert progress["maintenance_state"] == "intervention"
+    assert progress["blocked"] == ["maintenance_descriptor_v2_nonterminal"]
+    assert progress["intervention"]["code"] == "maintenance_descriptor_v2_nonterminal"
+    assert "v1.4.11" in progress["intervention"]["message"]
+    assert "v1.4.12" in progress["intervention"]["message"]
+    assert "fresh v3 audit" not in progress["intervention"]["message"]
+    assert read_json(pointer_path) == v2_pointer
+    assert read_json(v2_path) == v2_record
+
+
+@pytest.mark.parametrize("schema_version", [2, 3])
+@pytest.mark.parametrize("drift", ["stale_revision", "mismatched_schema"])
+def test_stale_pointer_repair_preserves_target_descriptor_schema_version(
+    tmp_path: Path, schema_version: int, drift: str
+) -> None:
+    from qqtools.plugins.qexp import init_shared_root
+    from qqtools.plugins.qexp.runtime import maintenance_full_audit
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    phases = maintenance_full_audit.V2_PHASES if schema_version == 2 else maintenance_full_audit.PHASES
+    pointer_schema = schema_version if drift == "stale_revision" else (3 if schema_version == 2 else 2)
+    pointer_revision = 8 if drift == "stale_revision" else 9
+    pointer_path, _descriptor_path, _pointer, record = _write_full_audit_state(
+        cfg,
+        generation=f"repair-v{schema_version}-{drift}",
+        schema_version=schema_version,
+        state="completed",
+        completed_phases=list(phases),
+        phase="final_verification",
+        progress_revision=9,
+        pointer_schema_version=pointer_schema,
+        pointer_progress_revision=pointer_revision,
+    )
+
+    with maintenance_full_audit._repair_lock(cfg) as acquired:
+        assert acquired
+        pointer = maintenance_full_audit._read_pointer(cfg)
+        assert pointer is not None
+        loaded = maintenance_full_audit._load_descriptor(cfg, pointer)
+
+    assert loaded == record
+    repaired_pointer = read_json(pointer_path)
+    assert repaired_pointer["schema_version"] == schema_version
+    assert repaired_pointer["progress_revision"] == 9
+    assert pointer["schema_version"] == schema_version
+    assert pointer["progress_revision"] == 9
+
+
+def test_corrupt_schema_v2_descriptor_with_terminal_phases_remains_untrusted(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp import init_shared_root
+    from qqtools.plugins.qexp.runtime import maintenance_full_audit
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    _write_full_audit_state(
+        cfg,
+        generation="legacy-v2-corrupt",
+        schema_version=2,
+        state="running",
+        completed_phases=list(maintenance_full_audit.V2_PHASES),
+        phase="final_verification",
+        progress_revision=9,
+    )
+
+    progress = maintenance_full_audit.advance_full_audit(
+        cfg,
+        reservation_runtime_root=cfg.runtime_root,
+        max_work_items=1,
+        create_successor=True,
+    )
+    assert progress["complete"] is False
+    assert progress["maintenance_state"] == "intervention"
+    assert progress["blocked"] == ["maintenance_descriptor_untrusted"]
+    assert progress["intervention"]["code"] == "maintenance_descriptor_untrusted"
+
+
+@pytest.mark.parametrize("interrupt_at", ["before_descriptor", "before_pointer"])
+def test_v2_to_v3_successor_recovers_after_publication_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt_at: str
+) -> None:
+    """Crash between work publication, v3 descriptor write, and pointer swap recovers cleanly."""
+    from qqtools.plugins.qexp import init_shared_root
+    from qqtools.plugins.qexp.runtime import maintenance_full_audit
+    from qqtools.plugins.qexp.runtime.store import read_json
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    pointer_path, v2_path, v2_pointer, v2_record = _write_full_audit_state(
+        cfg,
+        generation="legacy-v2-done",
+        schema_version=2,
+        state="completed",
+        completed_phases=list(maintenance_full_audit.V2_PHASES),
+        phase="final_verification",
+        progress_revision=9,
+    )
+
+    real_write_record = maintenance_full_audit._write_record
+    real_publish_pointer = maintenance_full_audit._publish_pointer
+    written_descriptors: list[Path] = []
+    if interrupt_at == "before_descriptor":
+
+        def crash_before_descriptor(path: Path, record: dict[str, object]) -> None:
+            raise RuntimeError("simulated crash after work publication before v3 descriptor write")
+
+        monkeypatch.setattr(maintenance_full_audit, "_write_record", crash_before_descriptor)
+    else:
+
+        def track_and_write(path: Path, record: dict[str, object]) -> None:
+            written_descriptors.append(path)
+            real_write_record(path, record)
+
+        def crash_before_pointer(target_cfg: object, record: dict[str, object]) -> None:
+            raise RuntimeError("simulated crash after v3 descriptor write before pointer swap")
+
+        monkeypatch.setattr(maintenance_full_audit, "_write_record", track_and_write)
+        monkeypatch.setattr(maintenance_full_audit, "_publish_pointer", crash_before_pointer)
+
+    interrupted = maintenance_full_audit.advance_full_audit(
+        cfg,
+        reservation_runtime_root=cfg.runtime_root,
+        max_work_items=1,
+        create_successor=True,
+    )
+    assert interrupted["blocked"] == ["maintenance_descriptor_failed"]
+
+    assert read_json(pointer_path) == v2_pointer
+    assert read_json(v2_path) == v2_record
+    if interrupt_at == "before_pointer":
+        assert len(written_descriptors) == 1
+        assert written_descriptors[0].exists()
+        assert written_descriptors[0] != v2_path
+
+    monkeypatch.setattr(maintenance_full_audit, "_write_record", real_write_record)
+    monkeypatch.setattr(maintenance_full_audit, "_publish_pointer", real_publish_pointer)
+
+    recovered = maintenance_full_audit.advance_full_audit(
+        cfg,
+        reservation_runtime_root=cfg.runtime_root,
+        max_work_items=1,
+        create_successor=True,
+    )
+    assert "maintenance_descriptor_untrusted" not in recovered["blocked"]
+    assert recovered["scope"]["work_generation"] != "legacy-v2-done"
+    new_pointer = read_json(pointer_path)
+    assert new_pointer["schema_version"] == 3
+    assert new_pointer["identity"]["work_generation"] == recovered["scope"]["work_generation"]
+    assert read_json(v2_path) == v2_record

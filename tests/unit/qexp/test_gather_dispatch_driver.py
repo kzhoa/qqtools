@@ -275,7 +275,6 @@ def _valid_witness(groups_digest: str = "a" * 16) -> dict[str, Any]:
         "min_aggregation_needed": None,
         "min_exceeded_visible_needed": None,
         "limit_blocked_group_usage": {},
-        "earliest_offer_deadline_utc": None,
     }
 
 
@@ -499,7 +498,6 @@ def test_dev05_missing_or_invalid_emptiness_witness_denied_at_driver_boundary(tm
             "scheduling_model": "ranked_queue_v1",
             "demand": "no_primary_demand",
             "probe_state": None,
-            "route_revisions": None,
             "emptiness_witness": _valid_witness(),
         },
     )
@@ -522,7 +520,6 @@ def test_dev05_missing_or_invalid_emptiness_witness_denied_at_driver_boundary(tm
                 "scheduling_model": "ranked_queue_v1",
                 "demand": "no_primary_demand",
                 "probe_state": None,
-                "route_revisions": None,
             },
         )
 
@@ -533,7 +530,6 @@ def test_dev05_missing_or_invalid_emptiness_witness_denied_at_driver_boundary(tm
             "scheduling_model": "ranked_queue_v1",
             "demand": "no_primary_demand",
             "probe_state": None,
-            "route_revisions": None,
         },
         bypass_wire_validation=True,
     )
@@ -611,7 +607,6 @@ def test_waiting_for_aggregation_blocks_borrow_without_synthetic_reservations(tm
             "scheduling_model": "ranked_queue_v1",
             "demand": "waiting_for_aggregation",
             "probe_state": None,
-            "route_revisions": None,
         },
     )
     with controller.admission_turn():

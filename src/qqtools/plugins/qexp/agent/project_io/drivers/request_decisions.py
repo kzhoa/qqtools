@@ -26,7 +26,6 @@ BACKGROUND_ACTIVATION = frozenset(kind for kind, _ in BACKGROUND_FIELDS)
 
 PREVALIDATION_ACTIVATION = frozenset(
     {
-        "authority_orphan_recovery",
         "authority_renewal",
         "authority_running_publish",
         "authority_terminal_observe",

@@ -70,7 +70,7 @@ def _row_elapsed(row: Mapping[str, Any], *, now: datetime | None = None) -> str:
         return _EM_DASH
     end = _parse_iso_timestamp(row.get("finished_at"))
     if end is None:
-        if row.get("phase") not in {"running", "claimed", "starting", "orphaned"}:
+        if row.get("phase") not in {"running", "claimed", "starting"}:
             return _EM_DASH
         end = now if now is not None else datetime.now(timezone.utc)
     delta = (end - start).total_seconds()

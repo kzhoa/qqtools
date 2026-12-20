@@ -44,7 +44,6 @@ class LeaseRenewalOutcome(str, Enum):
     NOT_REQUIRED = "not_required"
     RETRYABLE_ERROR = "retryable_error"
     AUTHORITY_CHANGED = "authority_changed"
-    ORPHANED_RECOVERY_REQUIRED = "orphaned_recovery_required"
     TERMINATION_REQUESTED = "termination_requested"
     INVALID_PROCESS_EVIDENCE = "invalid_process_evidence"
 

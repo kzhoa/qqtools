@@ -239,11 +239,7 @@ def _read_attempt(cfg: Any, task: TaskRecord) -> tuple[AttemptRecord | None, str
         return None, "identity_mismatch"
     if type(number) is not int or number < 1:
         return None, "identity_mismatch"
-    if (
-        current_id is None
-        and projection not in _TERMINAL_PHASES
-        and not (projection == "blocked" and task.state.get("reason") == "orphaned_attempt_requires_recovery")
-    ):
+    if current_id is None and projection not in _TERMINAL_PHASES:
         return None, "identity_mismatch"
     try:
         attempt = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task.task_id, number)))
@@ -278,9 +274,9 @@ def _read_attempt(cfg: Any, task: TaskRecord) -> tuple[AttemptRecord | None, str
         ):
             return None, "identity_mismatch"
     elif projection == "blocked":
-        if current_id is None and attempt.phase != "orphaned":
+        if current_id is None:
             return None, "identity_mismatch"
-        if attempt.phase not in {"claimed", "starting", "running", "orphaned"}:
+        if attempt.phase not in {"claimed", "starting", "running"}:
             return None, "identity_mismatch"
     elif projection == "queued":
         if attempt.phase not in {"claimed", "starting", "running"}:
@@ -307,12 +303,10 @@ def _location(task: TaskRecord, attempt: AttemptRecord | None, selection_reason:
     projection = task.state.get("projection")
     if projection in _TERMINAL_PHASES:
         return _observation("absent", None)
-    if attempt.phase not in {"claimed", "starting", "running", "orphaned"}:
+    if attempt.phase not in {"claimed", "starting", "running"}:
         return _observation("unavailable", "identity_mismatch")
     if attempt.phase == "claimed":
         return _observation("unavailable", "reservation_unverified")
-    if attempt.phase == "orphaned" and projection != "blocked":
-        return _observation("unavailable", "identity_mismatch")
     gpus = attempt.assigned_gpus
     if type(gpus) is not list or any(type(gpu) is not int or gpu < 0 for gpu in gpus):
         return _observation("unavailable", "identity_mismatch")
@@ -321,7 +315,6 @@ def _location(task: TaskRecord, attempt: AttemptRecord | None, selection_reason:
         None,
         machine_name=attempt.machine_name,
         assigned_gpus=sorted(gpus),
-        orphaned=attempt.phase == "orphaned",
     )
 
 

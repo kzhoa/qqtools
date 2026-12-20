@@ -13,7 +13,6 @@ from typing import Any
 from ....config_types import RootConfig
 from ....infrastructure.clock import parse_utc
 from ....layout import load_root_config
-from ....runtime.admission_factories import PeersMissingCapabilityError, authorize_admin_recovery_context
 from ....runtime.paths import machine_project_paths
 from ....runtime.store import atomic_replace, authorized_migration_json_io
 from ....runtime.upgrade.contracts import PHASES
@@ -136,74 +135,16 @@ def _upgrade_service(
     """Use the shared upgrade journal as the sole recovery authority."""
     from ....migration_inspection import RECORD_ERRORS
     from ....project_drain import DRAIN_DIAGNOSTIC, cleanup_pass
-    from ....runtime.project_format import UnsupportedFormatError
     from ....runtime.upgrade.framework import (
         DeterministicUpgradeError,
         UpgradeCoordinator,
         pending_upgrade_requires_completion,
         upgrade_blocks_idle_census,
     )
-    from ....runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 
     shared_root = Path(request.canonical_shared_root)
     machine_name = request.parameters["machine_name"]
-    try:
-        cfg = load_root_config(shared_root, machine_name)
-    except UnsupportedFormatError:
-
-        def _bind_recovery_fence(recovery_cfg: Any) -> MutationFence:
-            fence.authorize_io = authorized_migration_json_io
-            fence.binding_checker = lambda: claim_binding_is_current(request, runtime_root, recovery_cfg)
-            return fence
-
-        try:
-            recovery_ctx = authorize_admin_recovery_context(
-                shared_root=shared_root,
-                project_root=shared_root.parent,
-                machine_name=machine_name,
-                runtime_root=machine_project_paths(runtime_root, request.project_id)["root"],
-                expected_project_id=request.project_id,
-                fence_builder=_bind_recovery_fence,
-                canonical_paths=True,
-                check_peer_capabilities=True,
-            )
-        except PeersMissingCapabilityError as exc:
-            return {
-                "state": "waiting",
-                "pending": True,
-                "can_run": False,
-                "admission_blocked": True,
-                "idle_blocking": True,
-                "next_probe_at": None,
-                "migration": {
-                    "name": "ranked_queue_activation",
-                    "phase": "activation",
-                    "state": "waiting",
-                    "blocker": "peers_missing_ranked_queue_v1",
-                    "machines": list(exc.missing_peers[:3]),
-                },
-            }
-        with fence.scope(recovery_ctx.config.shared_root):
-            try:
-                activate_ranked_queue(recovery_ctx)
-            except (RuntimeError, ValueError) as exc:
-                if not recovery_ctx.resume_only and "registered peers lack" in str(exc):
-                    return {
-                        "state": "waiting",
-                        "pending": True,
-                        "can_run": False,
-                        "admission_blocked": True,
-                        "idle_blocking": True,
-                        "next_probe_at": None,
-                        "migration": {
-                            "name": "ranked_queue_activation",
-                            "phase": "activation",
-                            "state": "waiting",
-                            "blocker": "peers_missing_ranked_queue_v1",
-                        },
-                    }
-                raise
-        cfg = load_root_config(shared_root, machine_name)
+    cfg = load_root_config(shared_root, machine_name)
     # Authority reads are worker fencing, not migration-owned record I/O.
     fence.authorize_io = authorized_migration_json_io
     fence.binding_checker = lambda: claim_binding_is_current(request, runtime_root, cfg)

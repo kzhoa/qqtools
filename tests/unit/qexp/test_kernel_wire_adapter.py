@@ -117,7 +117,7 @@ def _sample_queue_evidence(*, kind: str = "ready_v3_bucket_entry") -> MappingPro
     )
 
 
-def test_request_to_selection_context_and_continuation_with_compat_0037(tmp_path: Path) -> None:
+def test_request_to_selection_context_and_continuation(tmp_path: Path) -> None:
     req = _observe_request(
         tmp_path,
         lane="gpu",
@@ -126,7 +126,6 @@ def test_request_to_selection_context_and_continuation_with_compat_0037(tmp_path
             "free_capacity": 3,
             "group_gpu_usage": freeze_mapping({"grp-a": 1, "grp-b": 2}),
             "ranked_continuation": freeze_mapping({"after_rank": 100, "tags": ("a", "b")}),
-            "cursor_namespace": "scheduler-proj-1-borrow-gpu",
         },
     )
     budget = SliceBudget(max_buckets=8, max_pages=16, max_entries=64, max_bytes=4096)

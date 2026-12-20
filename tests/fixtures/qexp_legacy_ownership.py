@@ -20,9 +20,13 @@ def persist_legacy_orphan(cfg, task_id: str) -> AttemptRecord:
     if isinstance(history.get("attempt"), dict):
         attempt.lease = history["attempt"]
     claim["authority_mode"] = attempt.authority_mode = "bounded_lease"
+    raw = attempt.to_dict()
     attempt.phase = "orphaned"
     attempt.result.update(exit_code=None, signal=None, category=None, reason=None)
     attempt.timestamps["orphaned_at"] = utc_now()
+    raw["attempt"]["phase"] = "orphaned"
+    raw["attempt"]["result"] = dict(attempt.result)
+    raw["attempt"]["timestamps"] = dict(attempt.timestamps)
     with record_task_change(
         cfg,
         task,
@@ -33,7 +37,7 @@ def persist_legacy_orphan(cfg, task_id: str) -> AttemptRecord:
             "reserved_generation": None,
         },
     ):
-        atomic_replace(path, attempt.to_dict())
+        atomic_replace(path, raw)
         archive_claim(cfg, task_id, claim, "lease_expired")
         task.claim_control["active_claim"] = None
         task.attempt_control["current_attempt_id"] = None

@@ -258,9 +258,7 @@ def queue_retry_locked(
     cfg: RootConfig,
     before: TaskRecord,
     *,
-    orphan: AttemptRecord | None = None,
     receipt: dict[str, Any] | None = None,
-    on_before_commit: Callable[[], None] | None = None,
     wrap_committed_index_error: Callable[[Exception], Exception] | None = None,
 ) -> TaskRecord:
     """Prepare and commit one queued retry successor under the original authority locks."""
@@ -279,9 +277,6 @@ def queue_retry_locked(
     if receipt is not None:
         task.attempt_control["last_supersession"] = receipt
         reason = "attempt_superseded_by_retry"
-    elif orphan is not None:
-        reason = "orphan_superseded_by_retry"
-    if reason is not None:
         task.claim_control["fencing_epoch"] += 1
     task.state = {"projection": "queued", "reason": reason}
     reset_task_for_retry(task)
@@ -311,8 +306,6 @@ def queue_retry_locked(
         with record_task_change(cfg, before, "retry", details=details):
             if receipt is not None:
                 archive_claim(cfg, task.task_id, before.claim_control["active_claim"], "attempt_superseded_by_retry")
-            elif on_before_commit is not None:
-                on_before_commit()
             commit_started = True
             truth = coordinator.commit_truth(locked_ctx, prepared, commit_fn=commit)
             publication = coordinator.publish_locked(locked_ctx, prepared, truth)
@@ -473,7 +466,10 @@ def supersede_active_attempt(
             number = canonical_attempt_number(owner, requested_attempt_id)
             if number is not None:
                 try:
-                    historical = AttemptRecord.from_dict(read_json(attempt_path(cfg.shared_root, task_id, number)))
+                    historical = AttemptRecord.from_dict_for_task(
+                        read_json(attempt_path(cfg.shared_root, task_id, number)),
+                        task=task,
+                    )
                 except FileNotFoundError:
                     historical = None
                 if historical is not None and historical.attempt_id == requested_attempt_id:

@@ -20,14 +20,9 @@ archived_at:
 `required_capabilities` (`SUPPORTED_REQUIRED_CAPABILITIES = {"task-events-v2", "ranked-queue-v1"}`)
 for all ordinary readers and writers. Opening an un-activated `cursor_v1` Project or a Project
 carrying the `"ranked-queue-activating-v1"` activation fence fails closed with `UnsupportedFormatError`
-before any mutation. Exclusive activation and recovery entrypoints (`ranked_queue_activation.py`,
-`agent/upgrade_discovery.py`, `commands/upgrade_ops.py`) validate `schema/version.json` through
-`validate_ranked_activation_schema()`, classifying roots into `"legacy"`, `"activating"`, or
-`"ranked"` and advancing ranked activation after the L2 observation upgrade once all active peers
-advertise `"ranked-queue-v1"` (or explicitly via
-`qexp admin upgrade advance --project PATH --enable-ranked-queue`). The `1.4.0` offline Task ID
-converter (`task_id_migration.py` / `qexp admin migrate`, `QQTOOLS-COMPAT-0029`) is retired and
-removed in `1.5.0`.
+before any mutation. The `v1.4.11` ranked-queue activation entrypoint (`ranked_queue_activation.py` /
+`--enable-ranked-queue`) and the `1.4.0` offline Task ID converter (`task_id_migration.py` /
+`qexp admin migrate`, `QQTOOLS-COMPAT-0029`) are retired and removed in `v1.4.12` / `1.5.0`.
 
 Task, Group, and Attempt metadata keeps record schema 6. Shared registrations use version 1 with a
 boolean `recovery_prepared`. Enrollment publishes a new eligible registration as unprepared until the
@@ -142,7 +137,7 @@ was intentionally destructive:
 
 - no Batch-era truth is read or migrated
 - no Batch-era Task, retry-lineage, index, claim, or operation record is imported
-- no mixed-schema runtime is supported outside registered L1 rolling-upgrade boundaries (`QQTOOLS-COMPAT-0037`)
+- no mixed-schema runtime is supported; prior `QQTOOLS-COMPAT-0037` L1 rolling-upgrade boundaries were retired in `v1.4.12`
 - an unsupported or un-activated `.qexp` schema fails before any ordinary reader or mutating command proceeds
 - on the released 1.3.35 bridge, a drained schema-5 root could be upgraded with `qexp admin migrate schema --project PATH --to-schema 6`; pre-format-7 offline conversion (`QQTOOLS-COMPAT-0029`) was retired and removed in `1.5.0`
 
@@ -376,9 +371,9 @@ A restart must resolve that uncertainty before launching a successor.
 `qexp project register` resolves confirmed inventory intent and may create or renew only the
 current runtime's shared registration. It never uses the recovery-adoption path for image-clone
 expansion. Legacy registry bindings become inventory entries; re-enrollment uses `agent.name`.
-`project enable` revalidates current registration authority before enabling admission. Legacy
-`cursor_v1` Project metadata activates `ranked-queue-v1` through peer-gated upgrade discovery or
-`qexp admin upgrade advance --project PATH --enable-ranked-queue`.
+`project enable` revalidates current registration authority before enabling admission.
+Historical pre-1.4.12 `cursor_v1` Project metadata activated `ranked-queue-v1` through
+peer-gated upgrade discovery; the `--enable-ranked-queue` flag is retired in 1.4.12.
 
 ### 3.1 Registry-authoritative enablement convergence
 
@@ -741,9 +736,8 @@ schema:
 
 `validate_project_schema()` requires exact `version: 7`, `minimum_reader_version: 7`, unique string
 capabilities matching exactly `{"task-events-v2", "ranked-queue-v1"}`.
-During fenced ranked queue activation (`QQTOOLS-COMPAT-0037`), `"ranked-queue-activating-v1"`
-temporarily fences ordinary readers and writers until `ready_v3` and `rank-authority.json` are active
-and `"ranked-queue-v1"` is atomically published.
+Projects carrying `"ranked-queue-activating-v1"` fail closed in `v1.4.12+` (the fenced activation
+compatibility shim `QQTOOLS-COMPAT-0037` is retired).
 
 `project/identity.json` contains a stable project ID and canonical shared-root identity.
 Every local runtime root is namespaced by that project ID so two projects using the same
@@ -907,7 +901,7 @@ Task codec, placement, and invariant rules:
 - Task has no `batch_id`; Task identity (`task_id`) and command specification (`spec`) survive retries and in-place queue controls
 - `TaskRecord.new_ranked(...)` is the sole runtime constructor; `TaskRecord.to_dict()` emits ONLY canonical Fork B+ `placement` and `scheduling`
 - **Permanent terminal codec rule (`TaskRecord.from_dict`):**
-  - Non-terminal (`queued`, `running`, `blocked`) legacy `cursor_v1` `TaskRecord`s (`placement_policy` / `placement_runtime`) are rejected unconditionally by ordinary `TaskRecord.from_dict()` (`allow_legacy_non_terminal=False`; `allow_legacy_non_terminal=True` is restricted strictly to `ranked_queue_activation.py` under `QQTOOLS-COMPAT-0037`).
+  - Non-terminal (`queued`, `running`, `blocked`) legacy `cursor_v1` `TaskRecord`s (`placement_policy` / `placement_runtime`) are rejected unconditionally by `TaskRecord.from_dict()` (`allow_legacy_non_terminal=False`; the `ranked_queue_activation.py` opt-in under `QQTOOLS-COMPAT-0037` is retired in `v1.4.12`).
   - Historical terminal (`succeeded`, `failed`, `cancelled`) `cursor_v1` `TaskRecord`s on upgraded Projects decode in memory into canonical Fork B+ `placement` (`sharing_mode == "spillover"` with `fallback_constraint == "group"` on a grouped Task -> `{"mode": "group", "machines": []}`; explicit spillover fallback list -> `{"mode": "machines", "machines": sorted({home_machine, *fallback})}`; otherwise -> `{"mode": "machines", "machines": [home_machine]}`) with `scheduling = None`, avoiding any offline history rewrite.
   - Mixed-shape documents combining `placement_policy`/`placement_runtime` with `placement`/`scheduling` are always rejected.
 - **Canonical placement domain queries (`runtime/placement.py`):**
@@ -1030,7 +1024,7 @@ attempt:
   attempt_id: str
   task_id: str
   attempt_number: int
-  phase: claimed | starting | running | succeeded | failed | cancelled | orphaned
+  phase: claimed | starting | running | succeeded | failed | cancelled  # 6 active phases in v1.4.12+
   machine_name: str
   assigned_gpus: list[int]
   reservation_id: str
@@ -1083,8 +1077,8 @@ Attempt rules:
 - `process_created_at` is written once by the passive Runner immediately after guardian process creation, in its immutable local registration
 - `running_at` is written once by the owning Agent when it accepts that registration and commits shared `running` truth
 - a terminal Attempt never returns to an active phase
-- `orphaned` records historical ambiguous process ownership imported from supported older sources
-- a recovery CAS may issue a new token for the same orphaned Attempt
+- active/current `orphaned` Attempts, new `orphaned` writes, and the recovery CAS/pipeline are retired in `v1.4.12` and fail closed; already-recovered non-`claimed` Attempts retaining historical `orphaned_at`+`recovered_at` and detached non-current historical `orphaned` Attempts remain read-only inspectable
+- `claimed` Attempts with non-null `orphaned_at` remain blocked from auto-requeue (`launch_evidence_conflict`)
 - every older token remains in immutable history and loses write authority
 
 ### 8.4.1 Cancelled Attempt retry diagnostics
@@ -1871,21 +1865,11 @@ process-table inspection, resource-offer allocation, result consumption, diagnos
 lifecycle remain in the controller. Launch retains its asynchronous handoff; any shared Project
 validation before launch is isolated.
 
-During the L1 machine rolling upgrade, an outgoing daemon can still start a
-newly installed worker for `idle_job_probe` or `idle_decision_guard`. Retain
-the operation identities, request validation, probe handler and guard protocol
-(including the synthetic `@idle-decision` identity and digest) for this overlap.
-Only a live session can supply guard evidence to the outgoing daemon. A stored
-result cannot authorize launch. For the outgoing daemon, the guard binds the
-enabled roster to an exact registry revision, runtime and executor epoch.
-It yields to training within the four worker slots and exits on disconnect
-or after 15 seconds without a check. Only the verified response timestamp
-for this request and active epoch informs the 10-second overdue assessment.
-Missing diagnostics grant no extra time. Current daemons issue neither request.
-Ordinary epoch reconciliation retains live or unverifiable workers and retries
-after verified exit. Archive processless prior-epoch read-only requests as
-stale, replaying an existing archive after interruption before unlink.
-See the [compatibility registry](../compatibility-registry.toml) for retirement.
+`idle_job_probe` and `idle_decision_guard` are retired in `v1.4.12` under the owner-approved L2
+cutover. Dead prior-epoch records left by a stopped `v1.4.11` agent are retired during
+`begin_epoch()` only after verifying process absence; live or unverifiable workers are retained
+until verified exit. Ordinary epoch reconciliation archives processless prior-epoch read-only
+requests as stale, replaying an existing archive after interruption before unlink.
 
 Each request runs in a persistent pooled worker via `python -m qqtools.plugins.qexp.agent.project_io_worker --pool-fd ... --slot-fd ...`.
 This module name is stable across package upgrades so the outgoing agent can publish its final
@@ -2280,26 +2264,9 @@ unattached-provisional TTL expiry while the outcome is ambiguous. Existing reser
 reconciliation releases it only after proving that no matching shared claim committed, or attaches
 or compensates it after exact shared evidence identifies the committed claim.
 
-Elapsed home-queue offer maintenance uses the closed `scheduler_due_offer` operation. The
-controller admits at most one fairly rotated enabled, validated binding per advancement; the
-worker processes at most one durable offer-deadline entry and reuses the existing deadline-index
-repair and `offer(..., reason="elapsed")` transaction. It rechecks the executor epoch and exact
-current binding immediately before deadline-index mutation and again before the offer transaction.
-Its bounded `offered | noop` result names only a stable reason and nullable Task ID, grants no
-claim or local capacity authority, and requires no machine-local effect. Missing, stale, fenced,
-or outcome-unknown results are retried from durable deadline and Task truth; disabled or replaced
-bindings start no new due-offer request. The isolated production dispatch does not call the
-synchronous whole-Project maintenance entry to preserve this behavior.
-An empty due-offer scan yields for one monotonic second before polling again, so it
-does not repeatedly consume worker slots needed by startup and finite service closure.
-Admission starts at most one due-offer scan per machine pass. A binding's scan also
-yields while that binding has due authority work, a finite scheduler claim/launch
-chain, or an authorized launch handoff in progress, preserving its serialized Project
-I/O slot for finite work without starving deadline discovery behind ordinary service.
-Ready-route quiescence does not suppress due-offer scans on a resident binding:
-another machine's home-queued Task may become runnable here only after its deadline
-is offered. The due-offer family receives an ordinary background turn before
-service-lane closure; final binding retirement stops new scans for dormant Projects.
+Historical note: `scheduler_due_offer` (home-queue offer maintenance) was retired in `v1.4.12`
+under the owner-approved L2 wire purge; any processless prior-epoch `scheduler_due_offer` records
+are retired during `begin_epoch()` (see the `v1.4.12` L2 Wire Purge section below).
 
 Initial ready-index activation uses the closed `scheduler_ready_index_build` operation. A request
 names only the exact enabled, validated binding; it carries no source revision or provisional
@@ -2482,14 +2449,10 @@ the exact local registration and manifest identity. Successful processing, sourc
 exit or binding replacement retires the cached intent; the shared transaction still decides
 whether any lifecycle publication is current.
 
-`authority_orphan_recovery` keeps shared recovery commitment separate from exact local
-reservation retagging and process-manifest application. A process exit between these steps
-does not discard committed recovery evidence. The controller may finish that exact local
-identity change, including after restart, with its immutable exit observation still intact.
-For a manifest no longer locally live, the operation sets `replay_only` (default false):
-the shared handler may return or finish an existing exact recovery marker, but cannot create
-a new lease or recovery commitment for an exited process. Ordinary terminal supervision then
-uses the recovered token. Local liveness never substitutes for the shared commitment proof.
+`authority_orphan_recovery` is retired in `v1.4.12` under the owner-approved L2 cutover
+(see [qexp_upgrade_guide.md](qexp_upgrade_guide.md)). Residual stopped-agent prior-epoch
+`authority_orphan_recovery` records on disk are quarantined/retired during `begin_epoch()`
+reconciliation when no live worker process is attached, and fail closed otherwise.
 Registration renewal is an authority-class service for every enabled binding, whether resident
 or dormant. Bounded fair selection and its renewal horizon do not depend on background snapshot
 publication or on a Project reaching idle; short registration leases must remain serviceable
@@ -2784,22 +2747,17 @@ diagnostics use
 operation, and relevant source revisions. Resolution requires safe consumption, fencing plus shared
 reconciliation, or proven process absence.
 
-#### Bounded `v1.4.6`-controller / `v1.5.0`-worker L1 wire-envelope compatibility (`QQTOOLS-COMPAT-0037`)
+#### `v1.4.12` L2 Wire Purge & Dead Prior-Epoch Quarantine (replaces `QQTOOLS-COMPAT-0037` shim)
 
-During an `L1` machine-rolling upgrade (`python -m pip install --upgrade qqtools` followed by
-`qexp agent restart`), an already-running `v1.4.6` agent controller process on the local host can
-spawn a newly installed `v1.5.0` `project_io_worker` subprocess before `qexp agent restart` runs,
-and the restarted `v1.5.0` `ProjectIOExecutor` can observe prior-epoch `v1.4.6` request/result
-records on disk. To guarantee zero crash loops across this window (until purged in `1.6.0`):
-
-1. `project_io_protocol.py` and `project_io_worker.py` accept legacy `v1.4.6` wire request keys
-   (`scheduling_model == "cursor_v1"`, `probe_state`, and legacy cursor fields) strictly at the
-   wire-envelope validation boundary: for already-activated `ranked-queue-v1` Projects the worker
-   executes native `ranked_queue_v1` transitions; for un-activated `cursor_v1` Projects it returns a
-   bounded structured non-fatal rejection/error envelope without executing purged `cursor_v1`
-   dispatch code.
-2. `ProjectIOExecutor` tolerates prior-epoch `v1.4.6` persisted request/result fields during restart
-   reconciliation and archival, fencing stale epochs cleanly without failing startup readiness.
+`QQTOOLS-COMPAT-0037` (`scheduler_due_offer` and legacy `route_revisions=None` /
+`earliest_offer_deadline_utc=None` wire-envelope shims) is purged in `v1.4.12` under the
+owner-approved **L2** cutover (all agents stopped during upgrade; no mixed-version active agent
+window). During `begin_epoch()` startup reconciliation, `ProjectIOExecutor` atomically
+quarantines/retires dead prior-epoch leftover `v1.4.11` local `project_io` records
+(`scheduler_primary_probe` with legacy null keys, `authority_orphan_recovery`, `idle_job_probe`,
+`idle_decision_guard`, `scheduler_due_offer`) when **no live worker process is attached**. If a
+live worker process is still attached or current-epoch records are malformed, reconciliation fails
+closed (`unknown`).
 
 ### 9.8 Control-plane heartbeat health and publication diagnostics
 
@@ -4225,8 +4183,9 @@ receipt to `holder_bound`, after exact process, reservation, launch, control, an
 A mismatched token, Attempt, machine, or agent authority is rejected.
 
 Schema-6 renewal returns a tagged outcome rather than a boolean. `renewed`,
-`retryable_error`, `authority_changed`, `orphaned_recovery_required`, and
-`termination_requested` have distinct required handling. A retryable error enters local
+`retryable_error`, `authority_changed`, and `termination_requested` have distinct required
+handling. (Pre-1.4.12 builds also returned `orphaned_recovery_required`, which is retired in
+1.4.12.) A retryable error enters local
 `suspect`, retains the reservation, records a durable diagnostic event, and retries only
 before the holder safe deadline. It is not evidence that the token changed.
 
@@ -4294,13 +4253,15 @@ isolates shared writes without extending the old lease. A retained Project-I/O r
 finish only the companion Attempt projection of an exact Task commit and immutable clock plan
 that already exist. It cannot create a new clock plan or renew the Task again.
 
-### 15.4 Recovery CAS
+### 15.4 Recovery CAS (Retired in `v1.4.12`)
 
-This section applies only to historical `orphaned` records created by supported older sources.
-Local `healthy` and holder-bound `local_safe` process manifests are current supervision
-evidence, not orphan-recovery candidates; repeated recovery probes must not block startup readiness.
-A returning machine with a verified live orphaned process cannot perform ordinary renewal. A
-grouped Task acquires Group then Task lock; an ungrouped Task acquires only Task lock.
+The orphan recovery CAS and both recovery pipelines (`attempt_recovery.py`, `orphan_recovery.py`,
+`authority_orphan_recovery`) are retired in `v1.4.12` under the owner-approved L2 cutover (see
+[qexp_upgrade_guide.md](qexp_upgrade_guide.md)). Active/current `orphaned` Attempts and new
+`orphaned` writes fail closed. Already-recovered non-`claimed` Attempts retaining historical
+`orphaned_at`+`recovered_at` and detached non-current historical `orphaned` Attempts remain
+read-only inspectable. The historical rules below are retained solely for pre-`v1.4.12` audit
+reference:
 
 For a grouped Task, recovery first reconciles any pending Group submission commit and
 verifies:
@@ -4398,10 +4359,10 @@ an obsolete process.
 
 ## 16. Retry Protocol
 
-`qexp retry <task-id>` is accepted only when no active claim exists and either:
-
-- the Task projection and current Attempt are both `failed`; or
-- the Task projection is `blocked` and the current Attempt is `orphaned`.
+`qexp retry <task-id>` is accepted only when no active claim exists and the Task projection
+and current Attempt are both `failed`. In `v1.4.12+`, active/current `orphaned` Attempts,
+orphan retry, and the orphan recovery CAS/pipeline are retired; detached non-current historical
+`orphaned` Attempts remain read-only inspectable (see [qexp_upgrade_guide.md](qexp_upgrade_guide.md)).
 
 For a failed Task, under the Task lock it:
 
@@ -4423,28 +4384,9 @@ high watermark can locate Tasks. A busy, partial or unusable prefix falls back t
 scan. Retry verifies the selected Task revision, membership and failed Attempt identity under the
 Task authority locks before applying the transition.
 
-For a blocked Task whose current Attempt is orphaned, the same manual retry command is the
-explicit operator decision. Under the Task lock it atomically:
-
-1. validates no active claim exists
-2. validates the Task projection is `blocked` and the current Attempt is `orphaned`
-3. increments the Task fencing epoch
-4. records an `orphan_superseded_by_retry` audit event containing the old Attempt ID, old
-   fencing token, operator, and timestamp
-5. clears `current_attempt_id` while preserving the old Attempt number, record, and expired
-   token history
-6. restores queue scope according to the preserved placement runtime contract and changes
-   the Task projection to `queued`
-
-The next winning claim creates a new Attempt with a higher fencing token. The old Attempt
-remains `orphaned`, and every late write carrying its obsolete authority is rejected.
-
-Retry supersedes the old Attempt's qexp execution authority. It does not inspect the old
-machine, assert physical process termination, or undo external side effects. The manual retry
-command requires no additional duplicate-risk acknowledgement flag. The retired
-`--acknowledge-duplicate-risk` argument is rejected and cannot change the transition. Automatic
-retry and `qexp group retry` never
-select blocked or orphaned work.
+The retired `--acknowledge-duplicate-risk` argument is rejected and cannot change the
+transition. Automatic retry and `qexp group retry` never select blocked or orphaned work.
+Pre-`v1.4.12` `orphan_superseded_by_retry` records remain historical audit data only.
 
 `qexp retry <task-id> --supersede-attempt <attempt-id>` and
 `qexp cancel <task-id> --supersede-attempt <attempt-id>` share one unified active-owner supersession
@@ -4490,9 +4432,10 @@ checks across both GPU and CPU lanes after a `max(15s, 3 * interval)` grace wind
 Stopping or losing only the machine agent does not signal, detach, or relaunch an already
 authorized runner, guardian, or process group. The runner writes an immutable exit
 observation containing the Attempt and Task identity. On the next agent start, startup
-reconciliation validates that identity, then either performs the recovery CAS for a verified live
-legacy orphan, restores supervision of the same durable owner without token rotation, or publishes
-the recorded exit through the original Attempt. A mismatched or incomplete
+reconciliation validates that identity, then either restores supervision of the same durable
+owner without token rotation or publishes the recorded exit through the original Attempt.
+(Pre-1.4.12 builds also ran an orphan recovery CAS for live legacy orphans; that path is
+retired in 1.4.12.) A mismatched or incomplete
 observation remains in the machine-local evidence partition with a diagnostic blocker; it is not
 interpreted as success and is not reclaimed by elapsed downtime.
 
@@ -4931,7 +4874,7 @@ retention does not change the active projection gate.
 | CW-10 | Process exits before terminal publish | Owning agent republishes terminal result idempotently |
 | CW-11 | Lease expires before launch authorization | Claim returns safely to its previous queue scope |
 | CW-12 | Old deadline elapses after launch authorization | Same holder-bound Attempt and reservation remain; no signal, orphaning, or replacement |
-| CW-13 | Old machine returns with current durable owner | Supervision resumes for the same Attempt and token; historical orphans retain recovery CAS |
+| CW-13 | Old machine returns with current durable owner | Supervision resumes for the same Attempt and token; orphan recovery CAS is retired in `v1.4.12` (detached non-current historical `orphaned` Attempts are read-only) |
 | CW-14 | Old machine returns after explicit supersession | Stale scheduler writes are rejected; old execution is observed historically and is not implicitly killed |
 | CW-15 | Worker removal races with submission or claim | Group lock yields one order; removal cannot strand queued work |
 | CW-16 | Pause/cancel races with launch | Exactly one Group-lock order wins and defines running semantics |
@@ -4971,11 +4914,12 @@ The runtime implementation is not releasable until tests demonstrate:
 - heartbeat staleness does not trigger an unsupported early offer
 - pre-launch expiry requeues safely
 - post-authorization deadlines preserve the same durable Attempt and never signal or retry
-- legacy recovery CAS issues a new token only for the same historical orphaned Attempt
-- grouped recovery obeys Group-then-Task lock order, Worker Set state, and termination
+- grouped operations obey Group-then-Task lock order, Worker Set state, and termination
   barriers while allowing pause semantics
-- manual retry can supersede an unclaimed blocked/orphaned Attempt without an additional risk
-  flag, issues a higher fencing epoch, and remains excluded from Group retry
+- manual retry is accepted only when no active claim exists and the Task projection and
+  current Attempt are both `failed`, and remains excluded from Group retry (pre-1.4.12
+  builds also supported manual retry of unclaimed blocked or `orphaned` Attempts and
+  legacy orphan recovery CAS, retired in 1.4.12)
 - exact `--supersede-attempt` records one idempotent transition for active durable work, warns of
   duplicate execution, retains the old reservation, and never signals or retargets a successor
 - Group cancellation progress and pending acknowledgements survive process restart

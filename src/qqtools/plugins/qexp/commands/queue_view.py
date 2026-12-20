@@ -42,12 +42,7 @@ from ..runtime.observation.event_log import EventLogCorruptionError, decode_fram
 from ..runtime.operation_store import operation_exists
 from ..runtime.paths import local_paths, machine_registration_path, shared_paths, task_path
 from ..runtime.placement import base_placement, task_machine_matches
-from ..runtime.project_format import (
-    RANKED_QUEUE_ACTIVATING_FENCE,
-    RANKED_QUEUE_CAPABILITY,
-    UnsupportedFormatError,
-    schema_version_path,
-)
+from ..runtime.project_format import RANKED_QUEUE_CAPABILITY, UnsupportedFormatError, schema_version_path
 from ..runtime.project_format import project_id as compute_project_id
 from ..runtime.queue_contracts import MachineView
 from ..runtime.ready_v3 import (
@@ -473,17 +468,8 @@ def _detect_scheduling_model(cfg: RootConfig, budget: QueueObservationBudget) ->
     caps = schema.get("required_capabilities")
     if not isinstance(caps, list) or not all(isinstance(item, str) for item in caps):
         raise UnsupportedFormatError(dict(schema))
-    if RANKED_QUEUE_ACTIVATING_FENCE in caps:
-        raise UnsupportedFormatError(dict(schema))
     if RANKED_QUEUE_CAPABILITY not in caps:
-        raise UnsupportedFormatError(
-            dict(schema),
-            message=(
-                f"Project has not activated {RANKED_QUEUE_CAPABILITY!r}; "
-                "wait for automatic peer activation or run "
-                "`qexp admin upgrade advance --project PATH --enable-ranked-queue`."
-            ),
-        )
+        raise UnsupportedFormatError(dict(schema))
     features = schema.get("active_features")
     if isinstance(features, list) and all(isinstance(item, str) for item in features):
         active_features = list(features)

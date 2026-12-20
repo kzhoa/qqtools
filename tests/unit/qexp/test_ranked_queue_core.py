@@ -15,15 +15,12 @@ from qqtools.plugins.qexp.runtime.paths import group_path, shared_paths, submiss
 from qqtools.plugins.qexp.runtime.project_activation import activation_pending_path, publish_project_activation
 from qqtools.plugins.qexp.runtime.project_format import (
     PROJECT_FORMAT_VERSION,
-    RANKED_QUEUE_ACTIVATING_FENCE,
     RANKED_QUEUE_CAPABILITY,
     SUPPORTED_REQUIRED_CAPABILITIES,
     UnsupportedFormatError,
-    is_ranked_queue_project,
     schema_version_path,
     validate_project_format,
     validate_project_schema,
-    validate_project_schema_for_activation,
 )
 from qqtools.plugins.qexp.runtime.rank_authority import (
     allocate_back,
@@ -173,9 +170,8 @@ def _add_ranked_task(
 def test_capability_fence_and_contradictory_schema_rejected(tmp_path: Path) -> None:
     cfg = _make_ranked_project(tmp_path)
     validate_project_format(cfg)
-    assert is_ranked_queue_project(cfg)
 
-    # Activating fence must be rejected by ordinary validate_project_format
+    # Unsupported/retired activating fence capability must be rejected by validate_project_format.
     atomic_replace(
         schema_version_path(cfg),
         {
@@ -184,35 +180,23 @@ def test_capability_fence_and_contradictory_schema_rejected(tmp_path: Path) -> N
                 "version": PROJECT_FORMAT_VERSION,
                 "minimum_reader_version": PROJECT_FORMAT_VERSION,
                 "created_at": utc_now(),
-                "required_capabilities": [RANKED_QUEUE_ACTIVATING_FENCE],
+                "required_capabilities": ["ranked-queue-activating-v1"],
             }
         },
     )
     with pytest.raises(UnsupportedFormatError, match="ranked-queue-activating-v1"):
         validate_project_format(cfg)
-    assert (
-        validate_project_schema_for_activation(
-            {
-                "name": "qexp-runtime",
-                "version": PROJECT_FORMAT_VERSION,
-                "minimum_reader_version": PROJECT_FORMAT_VERSION,
-                "created_at": utc_now(),
-                "required_capabilities": [RANKED_QUEUE_ACTIVATING_FENCE],
-            }
-        )
-        == "activating"
-    )
 
-    # Contradictory both capabilities must be rejected everywhere
-    contradictory = {
+    # Missing required capabilities must fail closed.
+    missing = {
         "name": "qexp-runtime",
         "version": PROJECT_FORMAT_VERSION,
         "minimum_reader_version": PROJECT_FORMAT_VERSION,
         "created_at": utc_now(),
-        "required_capabilities": [RANKED_QUEUE_ACTIVATING_FENCE, RANKED_QUEUE_CAPABILITY],
+        "required_capabilities": [RANKED_QUEUE_CAPABILITY],
     }
-    with pytest.raises(UnsupportedFormatError, match="Contradictory"):
-        validate_project_schema_for_activation(contradictory)
+    with pytest.raises(UnsupportedFormatError, match="task-events-v2"):
+        validate_project_schema(missing)
 
 
 def test_task_record_closed_union_dual_shape_validation(tmp_path: Path) -> None:
@@ -233,17 +217,12 @@ def test_task_record_closed_union_dual_shape_validation(tmp_path: Path) -> None:
         "offer_eligible_at": None,
         "offer_clock_evidence": None,
     }
-    legacy = TaskRecord.from_dict(legacy_raw, allow_legacy_non_terminal=True)
+    with pytest.raises(ValueError, match="Non-terminal legacy cursor_v1 TaskRecord"):
+        TaskRecord.from_dict(legacy_raw)
 
-    # Context-aware validation
-    validate_task_record_for_project(legacy, ranked_queue=False)
     validate_task_record_for_project(ranked, ranked_queue=True)
-
     with pytest.raises(ValueError, match="legacy cursor_v1 Project"):
         validate_task_record_for_project(ranked, ranked_queue=False)
-
-    with pytest.raises(ValueError, match="legacy cursor_v1 non-terminal"):
-        validate_task_record_for_project(legacy, ranked_queue=True)
 
     # Legacy terminal Task decodes into Fork B+ placement and is directly readable on ranked-queue-v1
     legacy_raw["task"]["state"]["projection"] = "succeeded"
@@ -252,7 +231,7 @@ def test_task_record_closed_union_dual_shape_validation(tmp_path: Path) -> None:
 
     # Mixed-shape rejected on from_dict
     mixed = ranked.to_dict()
-    mixed["task"]["placement_policy"] = legacy.placement_policy
+    mixed["task"]["placement_policy"] = legacy_raw["task"]["placement_policy"]
     with pytest.raises(ValueError, match="invalid or mixed"):
         TaskRecord.from_dict(mixed)
 

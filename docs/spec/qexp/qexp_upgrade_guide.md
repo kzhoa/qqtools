@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-17
+updated_at: 2026-12-20
 archived_at:
 ---
 
@@ -10,6 +10,73 @@ archived_at:
 The observation upgrade operates on the machine registry. Commands that explicitly
 select a Project use its Project path. Historical pre-1.4.0 bridge procedures
 (`1.3.35` and earlier) are archived in git history (`v1.4.8` and earlier releases).
+
+## Wave 1 Cutover: `v1.4.11 -> v1.4.12` (Owner-Approved L2)
+
+`v1.4.12` retires active `orphaned` Attempt lifecycle and both orphan recovery
+pipelines (`attempt_recovery.py`, `orphan_recovery.py`, `authority_orphan_recovery`,
+and `full_audit` phase `"orphan_recovery"`), bumps `full_audit` descriptor schema
+to **v3** (8 phases), and completes the owner-approved early purge of five completed
+compatibility shims (`QQTOOLS-COMPAT-0035`, `0037`, `0038`, `0039`, `0041`).
+
+Three mixed-version (`1.4.11 <-> 1.4.12`) couplings make rolling L1 unsafe without
+temporary bridges: running `1.4.11` controllers require `route_revisions=None` and
+`earliest_offer_deadline_utc=None` in `scheduler_primary_probe`; running `1.4.11`
+agents/`qexp admin repair` reject `full_audit` schema v3 and can still write v2;
+and running `1.4.11` daemons can emit `authority_orphan_recovery` from local
+manifest state. Therefore, **L2 is locked and owner-approved**:
+
+- **Normal & recovery level:** **L2** (coordinated agent stop, training uninterrupted)
+- **New compatibility IDs:** None (`next_id` stays `42`; no `0042` bridge)
+- **Supported source version:** `1.4.11` only
+- **Mixed-version active agent window:** None (all agents stopped during upgrade; passive runners continue uninterrupted)
+- **Workload continuity & interruption budget:** `workload_continuity = true`; `interruption_budget_seconds = 30.0` (control-plane restart only)
+- **Normal commands:** `qexp agent stop` (all machines) -> `python -m pip install --upgrade qqtools==1.4.12` -> `qexp agent start`
+- **Status / recovery commands:** `qexp status --json`, `qexp agent start`, and read-only `qexp doctor`
+
+### Pre-cutover read-only audit checklist (run under `v1.4.11`)
+
+Inspect **all discoverable Projects** on every participating machine: live
+registered Projects, disabled Projects, and registration-transaction-journaled
+Projects. Any unreadable, inaccessible, or corrupt root **fails closed** (never
+counted as zero). Confirm all of the following before stopping agents to upgrade:
+
+1. **Zero active/current `orphaned` Attempts** (`task.attempt_control.current_attempt_id == attempt.attempt_id` and `attempt.phase == "orphaned"`).
+2. **Zero unfinished orphan recovery transactions:**
+   - Attempt recovery markers
+   - Task `active_claim` recovery IDs
+   - Standalone `kind == "orphan_recovery"` maintenance descriptors
+   - `group_discovery` recovery journals
+   - Pending `authority_orphan_recovery` Project I/O requests
+   - Local reservation/manifest token mismatches
+3. **Zero unactivated `ranked-queue-v1` Projects.**
+4. **Zero open migrated prelaunch claims.**
+5. **Zero Projects lacking `task-events-v2`.**
+6. **Zero pending legacy `machine_scope` cleanup cursors.**
+7. **Zero in-progress `full_audit` v2 descriptors** (settle via `qexp admin repair` under `v1.4.11` before upgrading).
+
+### Rollout steps
+
+1. Run the pre-cutover read-only audit above on every participating machine and settle any findings under `v1.4.11`.
+2. Stop agents on **all** participating machines: `qexp agent stop` (passive runners and training processes continue uninterrupted).
+3. Upgrade every machine: `python -m pip install --upgrade qqtools==1.4.12`.
+4. Start agents on all machines: `qexp agent start` (startup reconciliation atomically quarantines/retires dead prior-epoch leftover `v1.4.11` local `project_io` envelopes when no live worker process is attached, and fails closed if a live worker process is attached or current-epoch records are malformed).
+5. Verify with `qexp status --json` and `qexp doctor`.
+
+### Rollback boundary
+
+- **Safe downgrade point (L2):** With all agents stopped, downgrading machines back to `v1.4.11` is safe **only until** the first `v1.4.12` agent or CLI writes a schema-v3 `full_audit` descriptor to `full-audit.current.json`.
+- **Post-v3 forward-only point:** Once a Project writes a schema-v3 `full_audit` descriptor, `v1.4.11` rejects v3; recovery is forward-only (`v1.4.12`).
+
+### Historical & fail-closed record guarantees in `v1.4.12`
+
+- Active/current `orphaned` Attempts, new `orphaned` writes, and unknown Attempt phases **fail closed**.
+- Retired historical non-current `orphaned` Attempts detached by prior `qexp retry` remain **read-only inspectable** in offline audit views without crashing unrelated Tasks.
+- Already-recovered `running`/`succeeded`/`failed`/`cancelled` Attempts retaining historical `orphaned_at` + `recovered_at` remain **valid and readable**.
+- Normal `v1.4.11` Attempts with `orphaned_at: None` are accepted transparently (omitted on new writes).
+- `claimed` Attempts with non-null `orphaned_at` remain **blocked from auto-requeue** (`launch_evidence_conflict`).
+- Historical terminal Tasks with legacy `placement_policy`/`placement_runtime` remain **permanently decoded and retryable** (`qexp_runtime_spec.md` permanent terminal codec rule).
+- Completed `full_audit` schema-v2 descriptors (frozen 9-phase v2 layout) are recognized as valid read-only ancestors for atomic v2->v3 supersession; pointer repair writes each descriptor's own `schema_version`.
 
 ## Rolling upgrade note for `qexp cancel --supersede-attempt` (L1)
 

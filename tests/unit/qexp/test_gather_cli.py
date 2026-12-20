@@ -21,7 +21,6 @@ from qqtools.plugins.qexp.runtime.project_activation import read_project_id
 from qqtools.plugins.qexp.runtime.project_format import RANKED_QUEUE_CAPABILITY
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 
 
 def _fs_inventory(root: Path) -> dict[str, tuple[int, int]]:
@@ -95,7 +94,6 @@ def _setup_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[RootCon
     project_root = shared_root.parent
     initialize_machine(rt_g1, "g1")
     cfg = init_shared_root(shared_root, "g1", runtime_root=rt_g1)
-    activate_ranked_queue(cfg)
     register_project(rt_g1, shared_root, "g1")
     _register_machine(cfg, machine_name="g1", runtime_root=rt_g1)
     _register_machine(

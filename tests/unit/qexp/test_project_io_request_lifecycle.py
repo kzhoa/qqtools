@@ -33,7 +33,6 @@ ACTIVATION_RESET = {
     "activation_consumer_register",
     "activation_consumer_ack",
     "activation_consumer_retire",
-    "authority_orphan_recovery",
     "authority_termination_commit",
     "authority_terminal_publish",
     "authority_running_publish",
@@ -56,16 +55,13 @@ SPECIAL = {
     "scheduler_primary_probe",
     "scheduler_verify_primary_emptiness",
     "scheduler_quiescence_probe",
-    "scheduler_due_offer",
-    "idle_job_probe",
-    "idle_decision_guard",
 }
 ALL_KINDS = SHARED | SPECIAL
 
 
 def test_complete_request_inventory():
     assert ALL_KINDS == set(PROJECT_IO_OPERATIONS)
-    assert (len(ALL_KINDS), len(ACTIVATION), len(SHARED), len(ACTIVATION_RESET)) == (41, 22, 26, 17)
+    assert (len(ALL_KINDS), len(ACTIVATION), len(SHARED), len(ACTIVATION_RESET)) == (37, 21, 25, 16)
 
 
 def request_context(kind):

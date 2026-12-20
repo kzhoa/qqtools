@@ -616,78 +616,7 @@ class AuthoritySupervisor:
         if getattr(task, "state", {}).get("projection") != "blocked":
             self._record_diagnostic(process, "attempt_authority_superseded")
             return
-        claim = getattr(task, "claim_control", {}).get("active_claim") or {}
-        if claim:
-            self._record_diagnostic(process, "attempt_authority_superseded")
-            return
-        number = getattr(task, "attempt_control", {}).get("current_attempt_number")
-        if not isinstance(number, int):
-            return
-        try:
-            attempt = AttemptRecord.from_dict(read_json(attempt_path(self.cfg.shared_root, task_id, number)))
-        except (FileNotFoundError, KeyError, TypeError, ValueError):
-            self._record_diagnostic(process, "orphan_attempt_unreadable")
-            return
-        if attempt.attempt_id != attempt_id or attempt.phase not in {
-            "orphaned",
-            "running",
-            "succeeded",
-            "failed",
-            "cancelled",
-        }:
-            return
-
-        paths = local_paths(self.cfg.runtime_root)
-        observation_path_value = paths["observations"] / f"{attempt_id}.json"
-        if observation_path_value.exists():
-            try:
-                is_valid, exit_code = self._read_exit_observation(observation_path_value, task_id, attempt_id, process)
-                if not is_valid:
-                    return
-                from .scheduling.offline_authority import finalize_orphaned_attempt
-
-                if finalize_orphaned_attempt(
-                    self.cfg,
-                    task_id,
-                    attempt_id,
-                    attempt.current_fencing_token,
-                    exit_code=exit_code,
-                    was_terminated=bool(getattr(task, "control", {}).get("terminate_running")),
-                    reservation_runtime_root=self.reservation_runtime_root,
-                ):
-                    process.update(
-                        {
-                            "observed_state": "exited",
-                            "observed_exit_code": exit_code,
-                            "observed_exited_at": utc_now(),
-                        }
-                    )
-                    atomic_replace(paths["processes"] / f"{attempt_id}.json", {"process": process})
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-                self._record_diagnostic(process, "orphan_terminal_reconciliation_failed")
-            return
-
-        try:
-            from .runtime.attempt_recovery import recover_running_attempt
-
-            if inspect_group_identity(attempt.process, process).state != "alive":
-                return
-            if self._work is not None:
-                self._work.recover(process)
-                return
-            recovered_token = recover_running_attempt(
-                self.cfg,
-                task_id,
-                attempt_id,
-                process["fencing_token"],
-                manifest=process,
-                reservation_runtime_root=self.reservation_runtime_root,
-            )
-            if recovered_token is not None:
-                process["fencing_token"] = recovered_token
-                atomic_replace(paths["processes"] / f"{attempt_id}.json", {"process": process})
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            self._record_diagnostic(process, "orphan_live_recovery_failed")
+        self._record_diagnostic(process, "orphan_recovery_retired")
 
     def _repair_recovered_manifest(self, process: dict[str, object], task_id: str, attempt_id: str) -> None:
         """Finish local publication after shared recovery committed."""

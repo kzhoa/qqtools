@@ -625,41 +625,6 @@ class ActivationWorkingSetDriver:
             require_validated=True,
         )
 
-    def advance_authority_orphan_recoveries(
-        self,
-        bindings: Sequence[ProjectBinding],
-        registry_revision: int,
-        attempts: Mapping[str, Mapping[str, Any]],
-    ) -> dict[str, Mapping[str, Any]]:
-        if not isinstance(attempts, Mapping):
-            raise ValueError("attempts must be a mapping by project_id.")
-        parameters: dict[str, dict[str, Any]] = {}
-        expected = {
-            "task_id",
-            "attempt_id",
-            "attempt_number",
-            "fencing_token",
-            "reservation_id",
-            "process_identity",
-            "binding_signature",
-            "source_revisions",
-            "replay_only",
-        }
-        for project_id, value in attempts.items():
-            validate_identifier(project_id, "project_id")
-            if isinstance(value, Mapping):
-                value = {"replay_only": False, **value}
-            if not isinstance(value, Mapping) or set(value) != expected:
-                raise ValueError("authority orphan recovery Attempt fields are invalid.")
-            parameters[project_id] = dict(value)
-        return self.advance_activation_io(
-            "authority_orphan_recovery",
-            bindings,
-            registry_revision,
-            parameters,
-            require_validated=True,
-        )
-
     def advance_authority_terminal_observations(
         self,
         bindings: Sequence[ProjectBinding],

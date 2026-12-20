@@ -188,11 +188,9 @@ def test_project_io_gather_non_target_conservative_fallback_and_active_gather_ro
 
     q_g1 = _make_request(
         cfg,
-        op_kind="idle_job_probe",
+        op_kind="scheduler_quiescence_probe",
         params={
             "machine_name": "g1",
-            "gpu_capacity": 4,
-            "cpu_capacity": 0,
             "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": None},
         },
         req_id="4" * 32,
@@ -279,11 +277,9 @@ def test_dev07_primary_and_quiescence_continuations_stay_bounded_across_many_gro
 
     q_req = _make_request(
         cfg,
-        op_kind="idle_job_probe",
+        op_kind="scheduler_quiescence_probe",
         params={
             "machine_name": "g1",
-            "gpu_capacity": 1,
-            "cpu_capacity": 0,
             "probe_state": {"scheduling_model": "ranked_queue_v1", "continuation": None},
         },
         req_id="6" * 32,
@@ -496,20 +492,3 @@ def test_f10_historical_claim_request_translates_gather_rejection_to_gather_chan
     modern_out = scheduler_ops._scheduler_claim_op(modern_req, cfg.runtime_root, {}, _FakeFence())  # type: ignore[arg-type]
     assert modern_out["outcome"] == "no_claim"
     assert modern_out["reason"] == "held_by_gather"
-
-    # Historical v1.4.6 controller sends cursor=None and receives v1.4.6-accepted "gather_changed".
-    hist_params = {
-        **base_params,
-        "cursor": None,
-        "offer": {**offer_payload, "request_id": "3" * 32},
-    }
-    hist_req = _make_request(
-        cfg,
-        op_kind="scheduler_claim",
-        params=hist_params,
-        req_id="3" * 32,
-        provisional_offer_id="d" * 16,
-    )
-    hist_out = scheduler_ops._scheduler_claim_op(hist_req, cfg.runtime_root, {}, _FakeFence())  # type: ignore[arg-type]
-    assert hist_out["outcome"] == "no_claim"
-    assert hist_out["reason"] == "gather_changed"

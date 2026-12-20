@@ -35,7 +35,6 @@ from qqtools.plugins.qexp.runtime.task_queue_controls import (
     ungather_task,
 )
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 from qqtools.plugins.qexp.runtime.worker_removal import reconcile_worker_removal
 
 
@@ -45,7 +44,6 @@ def _make_cfg(tmp_path: Path, machine_name: str = "g1") -> RootConfig:
         machine_name,
         runtime_root=(tmp_path / "machine" / machine_name).resolve(),
     )
-    activate_ranked_queue(cfg)
     return cfg
 
 

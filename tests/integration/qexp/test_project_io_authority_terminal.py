@@ -737,6 +737,7 @@ def test_binding_validation_drains_cross_epoch_terminal_replay(tmp_path: Path) -
         assert load_task(running.cfg, running.task_id).state["projection"] == "succeeded"
         assert restarted.unresolved_requests() == ()
     finally:
+        restarted._record_path("processes", request.request_id).unlink(missing_ok=True)
         restarted.shutdown()
 
 
@@ -810,6 +811,7 @@ def test_cross_epoch_terminal_intent_without_committed_marker_cannot_publish(tmp
         assert task_file.read_bytes() == original_task
         assert running.attempt_file.read_bytes() == original_attempt
     finally:
+        restarted._record_path("processes", request.request_id).unlink(missing_ok=True)
         restarted.shutdown()
 
 
@@ -829,7 +831,7 @@ def test_detached_terminal_publish_cross_epoch_replays_attempt_first_write(
     orphan = load_task(running.cfg, running.task_id)
     assert orphan.state["projection"] == "blocked"
     assert orphan.attempt_control["current_attempt_id"] is None
-    assert AttemptRecord.from_dict(read_json(running.attempt_file)).phase == "orphaned"
+    assert AttemptRecord.from_dict(read_json(running.attempt_file), allow_historical_orphaned=True).phase == "orphaned"
 
     executor = ProjectIOExecutor(running.runtime)
     executor.begin_epoch()
@@ -854,7 +856,10 @@ def test_detached_terminal_publish_cross_epoch_replays_attempt_first_write(
     )
 
     def interrupt_after_attempt_write() -> None:
-        if AttemptRecord.from_dict(read_json(running.attempt_file)).phase == "succeeded":
+        if (
+            AttemptRecord.from_dict(read_json(running.attempt_file), allow_historical_orphaned=True).phase
+            == "succeeded"
+        ):
             raise RuntimeError("simulated detached worker loss")
 
     with pytest.raises(RuntimeError, match="simulated detached worker loss"):
@@ -890,37 +895,171 @@ def test_detached_terminal_publish_cross_epoch_replays_attempt_first_write(
         assert executor.load_result(request.request_id) is None
         assert not executor._record_path("processes", request.request_id).exists()
 
+    executor.shutdown()
     restarted = ProjectIOExecutor(running.runtime)
     restarted.begin_epoch()
-    assert request in restarted.unresolved_requests()
-    pid = os.getpid()
-    ticks = project_io_worker_module._process_start_time_ticks(pid)
-    assert ticks is not None
-    restarted._write_record(
-        restarted._record_path("processes", request.request_id),
+    try:
+        assert request in restarted.unresolved_requests()
+        pid = os.getpid()
+        ticks = project_io_worker_module._process_start_time_ticks(pid)
+        assert ticks is not None
+        restarted._write_record(
+            restarted._record_path("processes", request.request_id),
+            ProjectIOProcess(
+                request=request,
+                pid=pid,
+                start_time_ticks=ticks,
+                started_at=datetime.now(timezone.utc).isoformat(),
+                state="running",
+            ).to_dict(),
+            "project_io_process",
+        )
+        assert (
+            project_io_worker_module._run(
+                running.runtime.root,
+                request.request_id,
+                reconcile_authority_terminal_publish=True,
+            )
+            == 0
+        )
+        completed = restarted.load_result(request.request_id)
+        assert completed is not None
+        assert completed.status == "completed"
+    finally:
+        restarted._record_path("processes", request.request_id).unlink(missing_ok=True)
+        restarted.shutdown()
+    assert completed.evidence["outcome"] == "committed"
+    assert completed.evidence["mode"] == "detached_orphan"
+    assert load_task(running.cfg, running.task_id).state["projection"] == "succeeded"
+
+
+@pytest.mark.parametrize("stage", ["before_attempt_write", "after_attempt_write", "after_task_write"])
+def test_detached_terminal_publish_replay_convergence_across_stages(tmp_path: Path, stage: str) -> None:
+    """Cross-epoch replay converges before Attempt write, after Attempt write, and after Task write."""
+    running = _running_attempt(tmp_path)
+    task = load_task(running.cfg, running.task_id)
+    task.claim_control["active_claim"].update(
+        lease_expires_at="2000-01-01T00:00:00Z",
+        clock_error_bound_seconds=0.0,
+    )
+    task.meta["revision"] += 1
+    save_task(running.cfg, task)
+    persist_legacy_orphan(running.cfg, running.task_id)
+    task_file = running.cfg.shared_root / "tasks" / f"{running.task_id}.json"
+    original_task_bytes = task_file.read_bytes()
+    original_attempt_bytes = running.attempt_file.read_bytes()
+
+    executor = ProjectIOExecutor(running.runtime)
+    executor.begin_epoch()
+    source_revisions = running.source_revisions
+    semantic = {
+        **_attempt_parameters(running),
+        "mode": "detached_orphan",
+        "phase": "succeeded",
+        "reason": "completed",
+        "exit_code": 0,
+        "termination_result": None,
+    }
+    request = executor.prepare_authority_terminal_publish(
+        running.binding,
+        running.registry_revision,
+        **semantic,
+        source_revisions=source_revisions,
+        transition_digest=authority_terminal_transition_digest(
+            machine_name=running.binding.machine_name,
+            **semantic,
+        ),
+    )
+
+    if stage == "after_attempt_write":
+
+        def interrupt_after_attempt_write() -> None:
+            if (
+                AttemptRecord.from_dict(read_json(running.attempt_file), allow_historical_orphaned=True).phase
+                == "succeeded"
+            ):
+                raise RuntimeError("simulated worker loss after attempt write")
+
+        with pytest.raises(RuntimeError, match="simulated worker loss after attempt write"):
+            publish_project_io_terminal_transition(
+                running.cfg,
+                request_id=request.request_id,
+                machine_name=running.binding.machine_name,
+                **semantic,
+                expected_task_revision=source_revisions["task"],
+                expected_attempt_digest=source_revisions["attempt_digest"],
+                transition_digest=request.parameters["transition_digest"],
+                mutation_fence=interrupt_after_attempt_write,
+            )
+        assert load_task(running.cfg, running.task_id).state["projection"] == "blocked"
+        assert AttemptRecord.from_dict(read_json(running.attempt_file)).phase == "succeeded"
+    elif stage == "after_task_write":
+        committed = publish_project_io_terminal_transition(
+            running.cfg,
+            request_id=request.request_id,
+            machine_name=running.binding.machine_name,
+            **semantic,
+            expected_task_revision=source_revisions["task"],
+            expected_attempt_digest=source_revisions["attempt_digest"],
+            transition_digest=request.parameters["transition_digest"],
+            mutation_fence=lambda: None,
+        )
+        assert committed["outcome"] == "committed"
+        assert load_task(running.cfg, running.task_id).state["projection"] == "succeeded"
+        assert AttemptRecord.from_dict(read_json(running.attempt_file)).phase == "succeeded"
+
+    executor._write_record(
+        executor._record_path("processes", request.request_id),
         ProjectIOProcess(
             request=request,
-            pid=pid,
-            start_time_ticks=ticks,
+            pid=2_000_000_000,
+            start_time_ticks=1,
             started_at=datetime.now(timezone.utc).isoformat(),
             state="running",
         ).to_dict(),
         "project_io_process",
     )
-    assert (
-        project_io_worker_module._run(
-            running.runtime.root,
-            request.request_id,
-            reconcile_authority_terminal_publish=True,
+    executor.shutdown()
+    restarted = ProjectIOExecutor(running.runtime)
+    restarted.begin_epoch()
+    try:
+        assert request in restarted.unresolved_requests()
+        pid = os.getpid()
+        ticks = project_io_worker_module._process_start_time_ticks(pid)
+        assert ticks is not None
+        restarted._write_record(
+            restarted._record_path("processes", request.request_id),
+            ProjectIOProcess(
+                request=request,
+                pid=pid,
+                start_time_ticks=ticks,
+                started_at=datetime.now(timezone.utc).isoformat(),
+                state="running",
+            ).to_dict(),
+            "project_io_process",
         )
-        == 0
-    )
-    completed = restarted.load_result(request.request_id)
-    assert completed is not None
-    assert completed.status == "completed"
-    assert completed.evidence["outcome"] == "committed"
-    assert completed.evidence["mode"] == "detached_orphan"
-    assert load_task(running.cfg, running.task_id).state["projection"] == "succeeded"
+        assert (
+            project_io_worker_module._run(
+                running.runtime.root,
+                request.request_id,
+                reconcile_authority_terminal_publish=True,
+            )
+            == 0
+        )
+        completed = restarted.load_result(request.request_id)
+        assert completed is not None
+        assert completed.status == "completed"
+        if stage == "before_attempt_write":
+            assert completed.evidence["outcome"] == "stale"
+            assert task_file.read_bytes() == original_task_bytes
+            assert running.attempt_file.read_bytes() == original_attempt_bytes
+        else:
+            assert completed.evidence["outcome"] in {"committed", "already_committed"}
+            assert load_task(running.cfg, running.task_id).state["projection"] == "succeeded"
+            assert AttemptRecord.from_dict(read_json(running.attempt_file)).phase == "succeeded"
+    finally:
+        restarted._record_path("processes", request.request_id).unlink(missing_ok=True)
+        restarted.shutdown()
 
 
 @pytest.mark.parametrize("has_committed_before_hook,is_replaced", [(False, False), (True, False), (True, True)])

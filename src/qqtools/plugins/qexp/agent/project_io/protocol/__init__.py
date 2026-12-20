@@ -3,7 +3,6 @@
 from .identity import ValidationIdentity
 from .json_data import copy_json_data
 from .records import (
-    IDLE_DECISION_GUARD_PROJECT_ID,
     PROJECT_IO_CAPACITY,
     PROJECT_IO_MAX_RECORD_BYTES,
     PROJECT_IO_MAX_RESOLVED_BYTES,
@@ -22,7 +21,6 @@ from .records import (
 )
 
 __all__ = [
-    "IDLE_DECISION_GUARD_PROJECT_ID",
     "PROJECT_IO_CAPACITY",
     "PROJECT_IO_MAX_RECORD_BYTES",
     "PROJECT_IO_MAX_RESOLVED_BYTES",

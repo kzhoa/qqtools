@@ -44,7 +44,6 @@ from qqtools.plugins.qexp.runtime.paths import (
 from qqtools.plugins.qexp.runtime.project_activation import activation_checkpoint_path
 from qqtools.plugins.qexp.runtime.project_format import (
     PROJECT_FORMAT_VERSION,
-    RANKED_QUEUE_ACTIVATING_FENCE,
     RANKED_QUEUE_CAPABILITY,
     schema_version_path,
 )
@@ -83,7 +82,6 @@ from qqtools.plugins.qexp.runtime.resources.reservations import ReservationIdent
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.submission import SubmissionUnknown, submit_specs
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 from qqtools.plugins.qexp.runtime.work_budget import SliceBudget, WorkBudgetPolicy
 from qqtools.plugins.qexp.scheduling.project_io_transitions import claim_project_io_candidate
 from qqtools.plugins.qexp.scheduling.ranked_dispatch import (
@@ -298,47 +296,6 @@ def _legacy_task_dict(task_id: str, machine: str, spec: TaskSpec, *, ready_gener
     return raw
 
 
-def test_gate_02_project_io_upgrade_worker_recovers_activating_fence_with_mixed_projects(tmp_path: Path) -> None:
-    """Scenario 2 (B2, S1): genuine ProjectIOExecutor upgrade_service worker finishes ranked-queue-activating-v1."""
-    runtime = MachineRuntime(tmp_path / "runtime-g1")
-    initialize_machine(runtime, "g1")
-    cfg = init_shared_root(tmp_path / "activating" / ".qexp", "g1")
-    binding = runtime.add_binding(cfg.shared_root, cfg.machine_name)
-    # Create legacy queued Task and place Project into ranked-queue-activating-v1 fence (simulating post-fence crash)
-    spec = TaskSpec(command=["echo", "legacy"], working_directory=str(tmp_path), requested_gpus=1)
-    legacy_task_dict = _legacy_task_dict("act_t1", "g1", spec, ready_generation=1)
-    atomic_replace(task_path(cfg.shared_root, "act_t1"), legacy_task_dict)
-
-    schema = read_json(schema_version_path(cfg))
-    schema["schema"]["required_capabilities"] = ["task-events-v2", RANKED_QUEUE_ACTIVATING_FENCE]
-    atomic_replace(schema_version_path(cfg), schema)
-
-    rev, _bindings = runtime.load_registry()
-
-    executor = ProjectIOExecutor(runtime)
-    executor.begin_epoch()
-    try:
-        request = executor.prepare_upgrade_service(binding, rev)
-        executor.start(request.request_id)
-        deadline = time.monotonic() + 15.0
-        result = None
-        while time.monotonic() < deadline:
-            result = executor.consume(request.request_id, request)
-            if result is not None:
-                break
-            time.sleep(0.05)
-        assert result is not None
-        assert result.status == "completed", result.error
-    finally:
-        executor.shutdown()
-
-    # Fence removed and ranked-queue-v1 active!
-    caps = set(read_json(schema_version_path(cfg))["schema"]["required_capabilities"])
-    assert RANKED_QUEUE_CAPABILITY in caps
-    assert RANKED_QUEUE_ACTIVATING_FENCE not in caps
-    assert load_task(cfg, "act_t1").is_ranked_queue is True
-
-
 def test_gate_03_legacy_private_manifest_and_clone_outside_group_after_activation(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -510,7 +467,6 @@ def test_gate_05_missing_active_metadata_read_only_observe_and_fenced_build(tmp_
             "machine_name": "g1",
             "lane": "gpu",
             "admission_role": "primary",
-            "cursor_namespace": "scheduler-fedcba9876543210-primary-gpu",
             "free_capacity": 1,
         },
     )
@@ -712,7 +668,7 @@ def test_gate_07_strict_depends_on_and_transient_quiescence_primary_proof(tmp_pa
     load_task(cfg, tid)
 
 
-def test_gate_08_real_claim_validation_settlement_interruption_and_migrated_claim(tmp_path: Path) -> None:
+def test_gate_08_real_claim_validation_settlement_interruption(tmp_path: Path) -> None:
     """Scenario 9 & 11 (S2, S3/S4, S6): real claim rejects dirty/mismatched/absent entry; settlement leaves no ready/."""
     cfg, runtime = _init_registered_project(tmp_path, machine="g1", ranked=True, bind_runtime=True)
     grp = new_group("gSettle", "g1")
@@ -805,32 +761,6 @@ def test_gate_08_real_claim_validation_settlement_interruption_and_migrated_clai
     )
     assert has_dirty_markers(cfg) is False
     assert not any((cfg.shared_root / "ready").rglob("*.json")) if (cfg.shared_root / "ready").exists() else True
-
-
-def test_gate_09_partial_activation_absent_journal_rank_recovery_and_corrupt_sub(tmp_path: Path) -> None:
-    """Scenario 13 (S8): activating Project with absent journal reconstructs next_rank; corrupt submission fails closed."""
-    cfg, _rt = _init_registered_project(tmp_path / "rec_ok", machine="g1", ranked=False)
-    spec = TaskSpec(command=["echo", "r"], working_directory=str(tmp_path), requested_gpus=1)
-    t_ranked = TaskRecord.new_ranked(task_id="pre_t1", machine="g1", spec=spec, queue_rank=42)
-    t_legacy = _legacy_task_dict("pre_t2", "g1", spec)
-    atomic_replace(task_path(cfg.shared_root, t_ranked.task_id), t_ranked.to_dict())
-    atomic_replace(task_path(cfg.shared_root, "pre_t2"), t_legacy)
-    schema = read_json(schema_version_path(cfg))
-    schema["schema"]["required_capabilities"] = ["task-events-v2", RANKED_QUEUE_ACTIVATING_FENCE]
-    atomic_replace(schema_version_path(cfg), schema)
-
-    # Absent ranked_queue_activation.json -> reconstructs max assigned rank (42) -> pre_t2 receives rank 43!
-    activate_ranked_queue(cfg)
-    assert load_task(cfg, "pre_t1").queue_rank == 42
-    assert load_task(cfg, "pre_t2").queue_rank == 43
-
-    # Corrupt unfinished submission during activation fails closed instead of skipping rank allocation!
-    cfg_bad, _rt2 = _init_registered_project(tmp_path / "rec_bad", machine="g1", ranked=False)
-    bad_sub_path = submission_path(cfg_bad.shared_root, "sub_corrupt")
-    bad_sub_path.parent.mkdir(parents=True, exist_ok=True)
-    bad_sub_path.write_text("{corrupt json", encoding="utf-8")
-    with pytest.raises((RuntimeError, ValueError)):
-        activate_ranked_queue(cfg_bad)
 
 
 def test_gate_10_capacity_expansion_continuation_10k_deps_budget_and_compaction_crash(tmp_path: Path) -> None:

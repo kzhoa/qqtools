@@ -990,33 +990,6 @@ def test_j_cli_reconciliation_noop_does_not_inflate_task_or_operation_revision(t
 # ---------------------------------------------------------------------------
 
 
-def test_regression_finding1_legacy_receipt_child_adopted_into_active_handoff(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    g1, _ = _make_project(tmp_path, machines=("g1",))
-    _, op_path = _register_terminal_task_and_cleanup(
-        g1, task_id="task-f1", operation_id="op-f1", required_machines=["g1"], enqueue_outbox=False
-    )
-    legacy_cursor = {
-        "operation_id": "op-f1",
-        "stage": "local_evidence",
-        "offset": 0,
-        "machine_scope": {"machine_name": "g1", "runtime_root": str(g1.runtime_root)},
-        "receipt_child": {
-            "attempt_id": "task-f1-attempt-1",
-            "payload": {"task_id": "task-f1", "attempt_number": 1},
-        },
-    }
-    monkeypatch.setattr(responsibility_task_cleanup, "writers_are_quiescent", lambda *a, **kw: False)
-    res = cleanup_maintenance.advance_cleanup_maintenance_step(g1, "task-f1", "op-f1", legacy_cursor)
-    assert res["state"] == "waiting"
-    assert "g1" not in read_json(op_path)["cleanup"].get("acknowledgements", {})
-    local_cursor_file = g1.runtime_root / "maintenance-cursors" / "cleanup-local-op-f1.json"
-    assert local_cursor_file.exists()
-    handoff = read_json(local_cursor_file).get("active_handoff")
-    assert isinstance(handoff, dict) and handoff.get("kind") == "receipt_child"
-
-
 def test_regression_finding2_missing_runtime_partition_no_writes_no_ack(tmp_path: Path) -> None:
     g1, _ = _make_project(tmp_path, machines=("g1",))
     _, op_path = _register_terminal_task_and_cleanup(
@@ -1284,50 +1257,6 @@ def test_regression_finding14_oversized_and_corrupt_eligibility_and_dotted_task_
 # ---------------------------------------------------------------------------
 # Astra Round-2 Regressions (P1-1, P1-3, P1-4, P1-5, P1-6, P1-7, P1-8, P2-2..4)
 # ---------------------------------------------------------------------------
-
-
-def test_p1_1_existing_local_cursor_plus_legacy_handoff_queues_both_before_ack(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    g1, _ = _make_project(tmp_path, machines=("g1",))
-    _, op_path = _register_terminal_task_and_cleanup(
-        g1, task_id="task-r2-p11", operation_id="op-r2-p11", required_machines=["g1"], enqueue_outbox=False
-    )
-    existing_cp = g1.runtime_root / "maintenance-cursors" / "cleanup-local-op-r2-p11.json"
-    existing_cp.parent.mkdir(parents=True, exist_ok=True)
-    atomic_replace(
-        existing_cp,
-        {
-            "format": cleanup_maintenance._LOCAL_CURSOR_FORMAT,
-            "operation_id": "op-r2-p11",
-            "task_id": "task-r2-p11",
-            "identity": cleanup_maintenance.build_local_identity(g1),
-            "cursor": {"operation_id": "op-r2-p11", "stage": "attempts", "offset": 0},
-            "active_handoff": {
-                "kind": "receipt_child",
-                "operation_id": "op-r2-p11",
-                "attempt_id": "task-r2-p11-attempt-1",
-                "payload": {"task_id": "task-r2-p11", "attempt_number": 1},
-            },
-        },
-    )
-    legacy_shared = {
-        "operation_id": "op-r2-p11",
-        "stage": "local_evidence",
-        "offset": 0,
-        "machine_scope": {"machine_name": "g1", "runtime_root": str(g1.runtime_root)},
-        "receipt_child": {
-            "attempt_id": "task-r2-p11-attempt-2",
-            "payload": {"task_id": "task-r2-p11", "attempt_number": 2},
-        },
-    }
-    monkeypatch.setattr(responsibility_task_cleanup, "writers_are_quiescent", lambda *a, **kw: False)
-    res = cleanup_maintenance.advance_cleanup_maintenance_step(g1, "task-r2-p11", "op-r2-p11", legacy_shared)
-    assert res["state"] == "waiting"
-    assert "g1" not in read_json(op_path)["cleanup"].get("acknowledgements", {})
-    saved = read_json(existing_cp)
-    queued = saved.get("queued_handoffs") or []
-    assert any(h.get("attempt_id") == "task-r2-p11-attempt-2" for h in queued)
 
 
 def test_p1_3_cold_ledger_deferred_after_prior_attempt_misses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1722,40 +1651,6 @@ def test_r3_p1_1_cold_ledger_deferral_completes_without_livelock(
     assert "g1" in read_json(op_path)["cleanup"].get("acknowledgements", {})
 
 
-def test_r3_p1_2_consumed_legacy_handoff_not_readopted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    g1, _ = _make_project(tmp_path, machines=("g1",))
-    _, op_path = _register_terminal_task_and_cleanup(
-        g1, task_id="task-r3-p12", operation_id="op-r3-p12", required_machines=["g1"], enqueue_outbox=False
-    )
-    legacy_shared = {
-        "operation_id": "op-r3-p12",
-        "stage": "local_evidence",
-        "offset": 0,
-        "machine_scope": {"machine_name": "g1", "runtime_root": str(g1.runtime_root)},
-        "receipt_child": {
-            "attempt_id": "task-r3-p12-attempt-1",
-            "payload": {"task_id": "task-r3-p12", "attempt_number": 1},
-        },
-    }
-    monkeypatch.setattr(responsibility_task_cleanup, "has_final_observation", lambda *a, **kw: True)
-    monkeypatch.setattr(responsibility_task_cleanup, "writers_are_quiescent", lambda *a, **kw: True)
-
-    # Drain legacy receipt_child and ack on g1.
-    for _ in range(10):
-        cleanup_maintenance.advance_cleanup_maintenance_step(
-            g1, "task-r3-p12", "op-r3-p12", legacy_shared, max_local_ops=32
-        )
-        if "g1" in read_json(op_path)["cleanup"].get("acknowledgements", {}):
-            break
-    assert "g1" in read_json(op_path)["cleanup"].get("acknowledgements", {})
-
-    # Re-calling with unchanged legacy_shared must NOT re-adopt the consumed fingerprint.
-    cp = g1.runtime_root / "maintenance-cursors" / "cleanup-local-op-r3-p12.json"
-    if cp.exists():
-        saved = read_json(cp)
-        assert saved.get("consumed_legacy_handoffs")
-
-
 def test_r3_p1_3_ordinary_dispatch_rejects_contradictory_handoffs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1811,14 +1706,12 @@ def test_r3_p1_4_generation_change_preserves_handoffs_and_version_dedup(tmp_path
             "queued_handoffs": [
                 {"kind": "progress_artifacts", "attempt_id": "a1", "version": 2, "extended_progress_version": 3}
             ],
-            "consumed_legacy_handoffs": ["fp-1"],
         },
     )
     loaded, err, _ = cleanup_maintenance._load_local_cursor(g1, "op-r3-p14", new_id)
     assert err is None and loaded is not None
     assert loaded["active_handoff"]["version"] == 1
     assert loaded["queued_handoffs"][0]["extended_progress_version"] == 3
-    assert loaded["consumed_legacy_handoffs"] == ["fp-1"]
     assert loaded["cursor"]["stage"] == "attempts" and loaded["cursor"]["offset"] == 0
 
     # Enqueuing v1 and v3 for same attempt retains both!

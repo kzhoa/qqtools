@@ -1,4 +1,4 @@
-"""Regression tests for quiescence/idle_job_probe slice budget on slow shared storage."""
+"""Regression tests for scheduler_quiescence_probe slice budget on slow shared storage."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def _probe_request(cfg, project_id: str, kind: str) -> SimpleNamespace:
     )
 
 
-@pytest.mark.parametrize("kind", ["idle_job_probe", "scheduler_quiescence_probe"])
+@pytest.mark.parametrize("kind", ["scheduler_quiescence_probe"])
 def test_quiescence_probe_completes_empty_routes_on_slow_shared_storage(tmp_path, monkeypatch, kind):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")
@@ -60,7 +60,7 @@ def test_quiescence_probe_completes_empty_routes_on_slow_shared_storage(tmp_path
     assert result["scheduling_model"] == "ranked_queue_v1"
 
 
-@pytest.mark.parametrize("kind", ["idle_job_probe", "scheduler_quiescence_probe"])
+@pytest.mark.parametrize("kind", ["scheduler_quiescence_probe"])
 def test_quiescence_probe_still_yields_and_resumes_past_probe_deadline(tmp_path, monkeypatch, kind):
     runtime = MachineRuntime(tmp_path / "machine")
     initialize_machine(runtime, "gpu-1")

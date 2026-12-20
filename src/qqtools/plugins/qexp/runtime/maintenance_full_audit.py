@@ -30,6 +30,18 @@ PHASES = (
     "submission",
     "cleanup",
     "group_cancel",
+    "rank_authority",
+    "ready_v3",
+    "task_observation",
+    "submission_control",
+    "final_verification",
+)
+
+V2_DESCRIPTOR_SCHEMA_VERSION = 2
+V2_PHASES = (
+    "submission",
+    "cleanup",
+    "group_cancel",
     "orphan_recovery",
     "rank_authority",
     "ready_v3",
@@ -38,7 +50,8 @@ PHASES = (
     "final_verification",
 )
 
-DESCRIPTOR_SCHEMA_VERSION = 2
+DESCRIPTOR_SCHEMA_VERSION = 3
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({V2_DESCRIPTOR_SCHEMA_VERSION, DESCRIPTOR_SCHEMA_VERSION})
 DESCRIPTOR_MAX_BYTES = 64 * 1024
 _MAX_SOURCE_RECORD_BYTES = maintenance_steps.SOURCE_RECORD_MAX_BYTES
 _MAX_CURSOR_BYTES = 8 * 1024
@@ -56,7 +69,6 @@ PHASE_OPERATION_RESERVATIONS = {
     "submission": 24,
     "cleanup": 176,
     "group_cancel": 112,
-    "orphan_recovery": 128,
     "rank_authority": 112,
     "ready_v3": 176,
     "task_observation": 112,
@@ -160,13 +172,22 @@ def _read_bounded_record(path: Path, record_type: str) -> dict[str, Any]:
     return read_json_limited(path, max_bytes=DESCRIPTOR_MAX_BYTES, record_type=record_type)
 
 
+class _LegacyDescriptorNonTerminalError(ValueError):
+    """Non-terminal schema-v2 full_audit descriptor cannot be resumed under schema v3."""
+
+
 def _read_pointer(cfg: RootConfig) -> dict[str, Any] | None:
     path = _current_path(cfg)
     try:
         pointer = _read_bounded_record(path, "maintenance_current")
     except FileNotFoundError:
         return None
-    if set(pointer) != _POINTER_FIELDS or pointer.get("schema_version") != DESCRIPTOR_SCHEMA_VERSION:
+    schema_version = pointer.get("schema_version")
+    if (
+        set(pointer) != _POINTER_FIELDS
+        or type(schema_version) is not int
+        or schema_version not in _SUPPORTED_SCHEMA_VERSIONS
+    ):
         raise ValueError("maintenance current pointer is malformed.")
     identity = _validate_identity(pointer.get("identity"), cfg=cfg)
     if pointer.get("descriptor_file") != f"{identity['work_generation']}.json":
@@ -178,8 +199,14 @@ def _read_pointer(cfg: RootConfig) -> dict[str, Any] | None:
 
 
 def _validate_record(value: dict[str, Any], *, cfg: RootConfig, identity: dict[str, str]) -> dict[str, Any]:
-    if set(value) != _RECORD_FIELDS or value.get("schema_version") != DESCRIPTOR_SCHEMA_VERSION:
+    schema_version = value.get("schema_version")
+    if (
+        set(value) != _RECORD_FIELDS
+        or type(schema_version) is not int
+        or schema_version not in _SUPPORTED_SCHEMA_VERSIONS
+    ):
         raise ValueError("maintenance descriptor schema is invalid.")
+    phases = V2_PHASES if schema_version == V2_DESCRIPTOR_SCHEMA_VERSION else PHASES
     record_identity = _validate_identity(value.get("identity"), cfg=cfg)
     if record_identity != identity or value.get("capture_id") != identity["work_generation"]:
         raise ValueError("maintenance descriptor identity does not match its current target.")
@@ -187,7 +214,7 @@ def _validate_record(value: dict[str, Any], *, cfg: RootConfig, identity: dict[s
     if state not in {"pending", "running", "waiting", "completed", "intervention"}:
         raise ValueError("maintenance descriptor state is invalid.")
     phase = value.get("phase")
-    if phase not in PHASES:
+    if phase not in phases:
         raise ValueError("maintenance descriptor phase is invalid.")
     cursor = value.get("cursor")
     if type(cursor) is not dict:
@@ -199,12 +226,17 @@ def _validate_record(value: dict[str, Any], *, cfg: RootConfig, identity: dict[s
     completed = value.get("completed_phases")
     if type(completed) is not list or not all(type(item) is str for item in completed):
         raise ValueError("maintenance descriptor completion evidence is invalid.")
-    if completed != list(PHASES[: len(completed)]) or len(completed) > len(PHASES):
+    if completed != list(phases[: len(completed)]) or len(completed) > len(phases):
         raise ValueError("maintenance descriptor completion evidence is not a phase prefix.")
-    if state == "completed" and completed != list(PHASES):
+    if state == "completed" and completed != list(phases):
         raise ValueError("completed maintenance descriptor lacks full phase evidence.")
-    if state != "completed" and len(completed) >= len(PHASES):
+    if state != "completed" and len(completed) >= len(phases):
         raise ValueError("nonterminal maintenance descriptor has terminal phase evidence.")
+    if schema_version == V2_DESCRIPTOR_SCHEMA_VERSION and state != "completed":
+        raise _LegacyDescriptorNonTerminalError(
+            "non-terminal schema v2 full_audit descriptor cannot be resumed under schema v3; "
+            "settle it under v1.4.11 before upgrading to v1.4.12."
+        )
     evidence = value.get("phase_evidence")
     if type(evidence) is not dict or set(evidence) != set(completed):
         raise ValueError("maintenance descriptor phase evidence is invalid.")
@@ -282,9 +314,9 @@ def _load_descriptor(cfg: RootConfig, pointer: dict[str, Any]) -> dict[str, Any]
     revision = record["progress_revision"]
     if revision not in (pointer["progress_revision"], pointer["progress_revision"] + 1):
         raise ValueError("maintenance current pointer revision does not match its descriptor.")
-    if pointer["progress_revision"] != revision:
+    if pointer["progress_revision"] != revision or pointer["schema_version"] != record["schema_version"]:
         _publish_pointer(cfg, record)
-        pointer.update(schema_version=DESCRIPTOR_SCHEMA_VERSION, progress_revision=revision)
+        pointer.update(schema_version=record["schema_version"], progress_revision=revision)
     return record
 
 
@@ -296,7 +328,7 @@ def _write_record(path: Path, record: dict[str, Any]) -> None:
 def _publish_pointer(cfg: RootConfig, record: dict[str, Any]) -> None:
     identity = record["identity"]
     pointer = {
-        "schema_version": DESCRIPTOR_SCHEMA_VERSION,
+        "schema_version": record["schema_version"],
         "identity": identity,
         "descriptor_file": f"{identity['work_generation']}.json",
         "progress_revision": record["progress_revision"],
@@ -871,18 +903,6 @@ def _advance_submission_phase(
     )
 
 
-def _advance_orphan_phase(
-    cfg: RootConfig,
-    record: dict[str, Any],
-    reservation_runtime_root: Path | None,
-) -> maintenance_steps.OrphanRecoveryStepResult:
-    return maintenance_steps.advance_orphan_recovery_step(
-        cfg,
-        cursor=record["cursor"],
-        reservation_runtime_root=reservation_runtime_root,
-    )
-
-
 def _advance_rank_authority_phase(cfg: RootConfig, record: dict[str, Any]) -> maintenance_steps.RankAuthorityStepResult:
     return maintenance_steps.advance_rank_authority_step(cfg, cursor=record["cursor"])
 
@@ -957,17 +977,6 @@ def _advance_phase(
         )
         mp = phase_result.get("meaningful_progress") if isinstance(phase_result, dict) else None
         return _full_audit_step_result(cursor, done, repaired, blocked, failure, phase_result, meaningful_progress=mp)
-    if phase == "orphan_recovery":
-        result = _advance_orphan_phase(cfg, record, reservation_runtime_root)
-        return _full_audit_step_result(
-            result.cursor,
-            result.completed,
-            result.repaired,
-            result.blocked,
-            result.failure,
-            None,
-            result.meaningful_progress,
-        )
     if phase == "rank_authority":
         result = _advance_rank_authority_phase(cfg, record)
         return _full_audit_step_result(
@@ -1202,6 +1211,14 @@ def advance_full_audit(
                         else:
                             try:
                                 record = _load_descriptor(cfg, pointer)
+                            except _LegacyDescriptorNonTerminalError as exc:
+                                intervention = {
+                                    "code": "maintenance_descriptor_v2_nonterminal",
+                                    "phase": "descriptor_resolution",
+                                    "type": type(exc).__name__,
+                                    "message": str(exc),
+                                }
+                                blocked.append(intervention["code"])
                             except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
                                 intervention = {
                                     "code": "maintenance_descriptor_untrusted",

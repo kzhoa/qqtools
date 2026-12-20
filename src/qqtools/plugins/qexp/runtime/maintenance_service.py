@@ -699,101 +699,6 @@ def _advance_projection_work(
             "reason": result.failure["code"] if result.failure else result.detail.get("reason"),
             "meaningful_progress": result.meaningful_progress,
         }
-    if kind == "orphan_recovery":
-        cursor = descriptor["cursor"]
-        task_id = cursor.get("task_id")
-        attempt_id = descriptor["identity"]["target_id"]
-        attempt_number = cursor.get("attempt_number")
-        fencing_token = cursor.get("fencing_token")
-        if (
-            not isinstance(task_id, str)
-            or cursor.get("attempt_id") != attempt_id
-            or type(attempt_number) is not int
-            or attempt_number < 0
-            or type(fencing_token) is not int
-            or fencing_token < 0
-        ):
-            return {"state": "intervention", "reason": "orphan_attempt_descriptor_invalid"}
-        attempt_path_value = shared_paths(cfg.shared_root)["attempts"] / task_id / f"{attempt_number}.json"
-        try:
-            attempt = AttemptRecord.from_dict(
-                read_json_limited(
-                    attempt_path_value,
-                    max_bytes=maintenance_steps.SOURCE_RECORD_MAX_BYTES,
-                    record_type="maintenance_known_attempt",
-                )
-            )
-            task = TaskRecord.from_dict(
-                read_json_limited(
-                    task_path(cfg.shared_root, task_id),
-                    max_bytes=maintenance_steps.SOURCE_RECORD_MAX_BYTES,
-                    record_type="maintenance_known_attempt_task",
-                )
-            )
-        except FileNotFoundError:
-            return {"state": "intervention", "reason": "orphan_attempt_truth_missing"}
-        if attempt.task_id != task_id or attempt.attempt_number != attempt_number or attempt.attempt_id != attempt_id:
-            return {"state": "intervention", "reason": "orphan_attempt_identity_mismatch"}
-        active_claim = task.claim_control.get("active_claim") or {}
-        if attempt.phase != "orphaned":
-            if (
-                task.state.get("projection") == "running"
-                and active_claim.get("attempt_id") != attempt_id
-                and type(active_claim.get("fencing_token")) is int
-                and active_claim["fencing_token"] > fencing_token
-            ):
-                return {
-                    "state": "completed",
-                    "proof": {
-                        "source": "attempt_recovery_superseded",
-                        "attempt_id": attempt_id,
-                        "fencing_token": active_claim["fencing_token"],
-                    },
-                }
-            return {"state": "intervention", "reason": "orphan_attempt_truth_not_committed"}
-        if (
-            task.attempt_control.get("current_attempt_number") != attempt_number
-            or task.state.get("projection") != "blocked"
-            or active_claim
-        ):
-            return {"state": "intervention", "reason": "orphan_task_authority_mismatch"}
-        child = {
-            key: cursor[key]
-            for key in (
-                "stage",
-                "task_id",
-                "attempt_number",
-                "attempt_id",
-                "fencing_token",
-                "attempt_process_identity",
-                "was_terminated",
-            )
-            if key in cursor
-        }
-        result = maintenance_steps.advance_orphan_recovery_step(
-            cfg,
-            cursor={"orphan": child},
-            reservation_runtime_root=reservation_runtime_root,
-        )
-        child_after = result.cursor.get("orphan")
-        if result.failure is not None:
-            return {"state": "intervention", "reason": result.failure["code"]}
-        if result.completed or child_after is None:
-            return {
-                "state": "completed",
-                "proof": {
-                    "source": "known_attempt_fence",
-                    "attempt_id": attempt_id,
-                    "repaired": list(result.repaired),
-                },
-                "meaningful_progress": True,
-            }
-        return {
-            "state": "running",
-            "cursor": {**cursor, **child_after},
-            "reason": "known_attempt_recovery_pending",
-            "meaningful_progress": result.meaningful_progress,
-        }
     return {"state": "intervention", "reason": "maintenance_descriptor_kind_unknown"}
 
 
@@ -826,37 +731,6 @@ def _prepared_truth_committed(cfg: RootConfig, descriptor: dict[str, Any]) -> bo
         return status.get("state") in {"building", "degraded"} or bool(status.get("dirty"))
     if kind == "submission_control":
         return inspect_submission_control(cfg).get("state") in {"building", "degraded"}
-    if kind == "orphan_recovery":
-        cursor = descriptor["cursor"]
-        task_id = cursor.get("task_id")
-        attempt_number = cursor.get("attempt_number")
-        if not isinstance(task_id, str) or type(attempt_number) is not int:
-            return False
-        try:
-            attempt = AttemptRecord.from_dict(
-                read_json_limited(
-                    shared_paths(cfg.shared_root)["attempts"] / task_id / f"{attempt_number}.json",
-                    max_bytes=maintenance_steps.SOURCE_RECORD_MAX_BYTES,
-                )
-            )
-            task = TaskRecord.from_dict(
-                read_json_limited(
-                    task_path(cfg.shared_root, task_id),
-                    max_bytes=maintenance_steps.SOURCE_RECORD_MAX_BYTES,
-                )
-            )
-        except FileNotFoundError:
-            return False
-        return (
-            attempt.attempt_id == identity["target_id"]
-            and attempt.attempt_number == attempt_number
-            and attempt.phase == "orphaned"
-            and task.attempt_control.get("current_attempt_number") == attempt_number
-            and task.attempt_control.get("current_attempt_id") is None
-            and task.state.get("projection") == "blocked"
-            and task.state.get("reason") == "orphaned_attempt_requires_recovery"
-            and not task.claim_control.get("active_claim")
-        )
     return kind in {"rank_authority", "full_audit"}
 
 

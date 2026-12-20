@@ -1986,21 +1986,6 @@ def _add_admin_parser(commands: argparse._SubParsersAction) -> None:
                 action="store_true",
                 help="Enable task_env_v1 per-Task environment support after bound machines are upgraded.",
             )
-            action.add_argument(
-                "--enable-task-events-v2",
-                action="store_true",
-                help="After stopping all agents, upgrade observation for every registered Project, including disabled ones.",
-            )
-            action.add_argument(
-                "--enable-ranked-queue",
-                action="store_true",
-                help="Activate ranked-queue-v1 scheduling on the selected Project after verifying all active peers.",
-            )
-            action.add_argument(
-                "--allow-offer-after",
-                action="store_true",
-                help="Allow activating ranked-queue-v1 even when live Tasks carry legacy offer_after > 0.",
-            )
         _add_output_format(action)
         bind_command(
             action,

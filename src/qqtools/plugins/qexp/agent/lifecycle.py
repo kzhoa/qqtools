@@ -558,12 +558,6 @@ def run_machine_agent_loop(
                 with machine_runtime.registry_guard():
                     machine_runtime.load_registry_uncached()
                     machine_runtime.registration.rollback_pending_locked()
-                    if lifecycle_acquired:
-                        from .inventory_migration import migrate_v1_inventory_locked
-
-                        outcome = migrate_v1_inventory_locked(machine_runtime)
-                        if outcome.status == "failed":
-                            raise MachineAgentStartError(outcome.error or "Local v1 inventory migration failed.")
     agent_config = load_agent_config(machine_runtime)
     instance_id = instance_id or uuid.uuid4().hex
     if effective_log_max_bytes is None:
@@ -1428,18 +1422,6 @@ def run_machine_agent_loop(
             raise MachineAgentStopError("machine agent cleanup failed in step(s): " + ", ".join(cleanup_failures))
 
 
-def _prepare_runtime_inventory_locked(machine_runtime: MachineRuntime) -> None:
-    """Convert an eligible local v1 inventory before spawning the agent."""
-    from .inventory_migration import migrate_v1_inventory_locked
-
-    with machine_runtime.config_guard():
-        with machine_runtime.inventory_guard():
-            with machine_runtime.registry_guard():
-                outcome = migrate_v1_inventory_locked(machine_runtime)
-    if outcome.status == "failed":
-        raise MachineAgentStartError(outcome.error or "Local v1 inventory migration failed.")
-
-
 def _start_machine_agent_locked(
     machine_runtime: MachineRuntime,
     *,
@@ -1456,7 +1438,6 @@ def _start_machine_agent_locked(
     status = get_machine_agent_status(machine_runtime, **status_options)
     if status["is_running"]:
         raise RuntimeError(f"machine agent is already running with pid {status['pid']}.")
-    _prepare_runtime_inventory_locked(machine_runtime)
     from .process import spawn_machine_agent_process
 
     spawn_kwargs: dict[str, Any] = {
@@ -1699,7 +1680,6 @@ _DRAIN_PROJECT_IO_OPERATIONS = frozenset(
         "scheduler_reservation_reconcile",
         "authority_service",
         "authority_renewal",
-        "authority_orphan_recovery",
         "authority_termination_commit",
         "authority_terminal_observe",
         "authority_terminal_publish",
@@ -1749,8 +1729,6 @@ def machine_drain_blockers(runtime: MachineRuntime, bindings, *, timeout: float 
     registered = {item.project_id: item for item in bindings}
     for request in requests.values():
         owner = registered.get(request.project_id)
-        if request.project_id == "@idle-decision" and request.operation_kind == "idle_decision_guard":
-            continue
         if (
             owner is None
             or request.registration_generation != owner.generation

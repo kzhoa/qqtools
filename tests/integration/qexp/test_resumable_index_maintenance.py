@@ -1073,3 +1073,94 @@ def test_active_operation_cursor_finishes_a_cycle_without_scanning_archive(tmp_p
     assert list(iter_active_operation_paths(cfg, kind, limit=1, cursor=cursor)) == []
     assert cursor["cycle"] == 1
     assert list(iter_active_operation_paths(cfg, kind, limit=1, cursor=cursor)) == [active]
+
+
+def test_full_audit_supersedes_completed_v2_and_repairs_crashed_pointers(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.runtime.project_format import project_id
+    from qqtools.plugins.qexp.runtime.records import utc_now
+
+    cfg = init_shared_root(tmp_path / ".qexp", "gpu-1", runtime_root=tmp_path / "rt")
+    now = utc_now()
+    pid = project_id(cfg.shared_root)
+    v2_generation = "historical-v2-audit"
+    v2_identity = {
+        "project_id": pid,
+        "kind": "full_audit",
+        "target_id": "project",
+        "work_generation": v2_generation,
+    }
+    root = maintenance_full_audit._maintenance_root(cfg)
+    root.mkdir(parents=True, exist_ok=True)
+    v2_descriptor_path = root / f"{v2_generation}.json"
+    pointer_path = root / "full-audit.current.json"
+    v2_record = {
+        "schema_version": 2,
+        "identity": v2_identity,
+        "capture_id": v2_generation,
+        "source_capture": {"identity": pid, "epoch": None, "sequence": None},
+        "source_revision": None,
+        "build_identity": None,
+        "state": "completed",
+        "phase": "final_verification",
+        "cursor": {},
+        "progress_revision": 10,
+        "completed_phases": list(maintenance_full_audit.V2_PHASES),
+        "phase_evidence": {name: {"completed_at": now} for name in maintenance_full_audit.V2_PHASES},
+        "prior_degraded_reasons": [],
+        "last_progress_at": now,
+        "meaningful_progress_at": now,
+        "created_at": now,
+        "due_at": now,
+        "retry_count": 0,
+        "failure": None,
+    }
+    atomic_replace(v2_descriptor_path, v2_record)
+    # Simulate a crash after writing the completed v2 descriptor at rev 10 while pointer lagged at rev 9.
+    atomic_replace(
+        pointer_path,
+        {
+            "schema_version": 2,
+            "identity": v2_identity,
+            "descriptor_file": f"{v2_generation}.json",
+            "progress_revision": 9,
+        },
+    )
+
+    inspected = maintenance_full_audit.advance_full_audit(
+        cfg,
+        reservation_runtime_root=cfg.runtime_root,
+        max_work_items=1,
+        create_successor=False,
+    )
+    assert inspected["complete"] is True
+    assert inspected["intervention"] is None
+    repaired_v2_pointer = read_json(pointer_path)
+    assert repaired_v2_pointer["schema_version"] == 2
+    assert repaired_v2_pointer["progress_revision"] == 10
+
+    superseded = maintenance_full_audit.advance_full_audit(
+        cfg,
+        reservation_runtime_root=cfg.runtime_root,
+        max_work_items=1,
+        create_successor=True,
+    )
+    assert superseded["intervention"] is None
+    v3_generation = superseded["scope"]["work_generation"]
+    assert v3_generation != v2_generation
+    v3_pointer = read_json(pointer_path)
+    assert v3_pointer["schema_version"] == 3
+    v3_descriptor_path = root / v3_pointer["descriptor_file"]
+    v3_record = read_json(v3_descriptor_path)
+    assert v3_record["schema_version"] == 3
+    assert read_json(v2_descriptor_path) == v2_record
+
+    # Simulate a crash after advancing the v3 descriptor while its pointer lagged behind.
+    stale_v3_revision = v3_record["progress_revision"]
+    atomic_replace(v3_descriptor_path, {**v3_record, "progress_revision": stale_v3_revision + 1})
+    with maintenance_full_audit._repair_lock(cfg) as acquired:
+        assert acquired
+        recovered_v3 = maintenance_full_audit._load_descriptor(cfg, maintenance_full_audit._read_pointer(cfg))
+    assert recovered_v3["progress_revision"] == stale_v3_revision + 1
+    repaired_v3_pointer = read_json(pointer_path)
+    assert repaired_v3_pointer["schema_version"] == 3
+    assert repaired_v3_pointer["progress_revision"] == stale_v3_revision + 1

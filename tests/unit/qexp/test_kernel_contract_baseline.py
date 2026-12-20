@@ -358,24 +358,6 @@ def test_recursive_mapping_proxy_type_accepted_at_protocol_boundaries() -> None:
     assert decoded.evidence["witness"]["compaction_needed"] is True
 
 
-def test_compat_0037_registry_metadata_frozen_baseline() -> None:
-    repo_root = Path(__file__).resolve().parents[3]
-    registry = tomllib.loads((repo_root / "docs/spec/compatibility-registry.toml").read_text(encoding="utf-8"))
-    items = {item["id"]: item for item in registry["items"]}
-    entry = items["QQTOOLS-COMPAT-0037"]
-    assert entry["component"] == "qexp.ranked-queue-v1"
-    assert entry["kind"] == "persisted_schema"
-    assert entry["status"] == "legacy_removed"
-    assert entry["introduced_in"] == "1.4.6"
-    assert entry["legacy_removed_in"] == "1.4.7"
-    assert entry["transition_purged_in"] == "1.6.0"
-    assert entry["normal_level"] == "L1"
-    assert entry["recovery_level"] == "L1"
-    assert entry["source_versions"] == ["1.4.6"]
-    assert entry["target_version"] == "1.4.7"
-    assert "tests/unit/qexp/test_ranked_queue_l1_wire_shim.py" in entry["verification"]
-
-
 def test_six_transition_kinds_generation_revision_and_retry_rank_baseline(tmp_path: Path) -> None:
     cfg, reg_gen = _make_ranked_project(tmp_path)
     proj_id = compute_project_id(cfg.shared_root)

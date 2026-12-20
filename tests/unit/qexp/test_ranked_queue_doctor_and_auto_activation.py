@@ -50,12 +50,9 @@ from qqtools.plugins.qexp.runtime.project_format import (
     PROJECT_FORMAT_VERSION,
     RANKED_QUEUE_CAPABILITY,
     TASK_EVENTS_CAPABILITY,
-    is_ranked_queue_activating,
-    is_ranked_queue_project,
     project_id,
     read_project_schema,
     schema_version_path,
-    validate_project_schema_for_activation,
 )
 from qqtools.plugins.qexp.runtime.rank_authority import (
     initialize_rank_authority,
@@ -86,7 +83,6 @@ from qqtools.plugins.qexp.runtime.records import (
 from qqtools.plugins.qexp.runtime.store import atomic_replace, read_json
 from qqtools.plugins.qexp.runtime.submission_control import initialize_empty as initialize_submission_control_empty
 from qqtools.plugins.qexp.runtime.tasks import load_task
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import activate_ranked_queue
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 OWNED_SOURCE_FILES = (
@@ -382,7 +378,6 @@ def test_owned_modules_have_zero_legacy_ready_availability_or_raw_placement_read
         "submission",
         "cleanup",
         "group_cancel",
-        "orphan_recovery",
         "rank_authority",
         "ready_v3",
         "task_observation",
@@ -684,226 +679,3 @@ def test_cleanup_handles_ranked_and_historical_terminal_tasks_without_legacy_rea
     assert not task_path(cfg.shared_root, "hist_done01").exists()
     assert not (cfg.shared_root / "indexes" / "ready").exists()
     assert verify_integrity(cfg, reservation_runtime_root=cfg.runtime_root)["healthy"] is True
-
-
-# ---------------------------------------------------------------------------
-# 5. agent/upgrade_discovery.py L1 peer-gated automatic activation of legacy cursor_v1 Projects
-# ---------------------------------------------------------------------------
-
-
-def test_upgrade_discovery_skips_legacy_project_until_all_active_peers_advertise_ranked_queue(tmp_path: Path) -> None:
-    cfg = _make_full_ranked_project(tmp_path / "legacy_proj", machine="g1")
-    runtime = MachineRuntime(tmp_path / "machine-runtime")
-    initialize_machine(runtime, "g1", agent_mode="on_demand")
-    binding = runtime.add_binding(cfg.shared_root, "g1")
-
-    # Simulate an existing registered Project on disk prior to machine-rolling upgrade to 1.5.0
-    shutil.rmtree(cfg.shared_root / "indexes" / "ready_v3", ignore_errors=True)
-    rank_authority_path(cfg.shared_root).unlink(missing_ok=True)
-    atomic_replace(
-        schema_version_path(cfg),
-        {
-            "schema": {
-                "name": "qexp-runtime",
-                "version": PROJECT_FORMAT_VERSION,
-                "minimum_reader_version": PROJECT_FORMAT_VERSION,
-                "created_at": utc_now(),
-                "required_capabilities": [TASK_EVENTS_CAPABILITY],
-            }
-        },
-    )
-    _add_group(cfg, "grp", ["g1", "g2"], next_seq=3)
-
-    # Populate 2 live queued cursor_v1 tasks + 1 historical failed cursor_v1 task
-    _write_committed_submission(cfg, "sub_leg", ["leg_live_1", "leg_live_2", "leg_hist_1"])
-    spec = TaskSpec(command=["echo", "leg"], working_directory=str(cfg.project_root), requested_gpus=1)
-    t_live_1_raw = _legacy_task_doc(task_id="leg_live_1", machine="g1", spec=spec, operation_id="sub_leg")
-    t_live_2_raw = _legacy_task_doc(
-        task_id="leg_live_2",
-        machine="g1",
-        spec=spec,
-        group_name="grp",
-        group_seq=1,
-        operation_id="sub_leg",
-        sharing_mode="spillover",
-        fallback_machines=["g2"],
-    )
-    t_hist_1_raw = _legacy_task_doc(
-        task_id="leg_hist_1",
-        machine="g1",
-        spec=spec,
-        operation_id="sub_leg",
-        phase="failed",
-    )
-    t_hist_1 = TaskRecord.from_dict(t_hist_1_raw)
-    hist_attempt = AttemptRecord.claimed(
-        t_hist_1,
-        "g1",
-        [0],
-        "res-leg-1",
-        1,
-        authority_mode="holder_bound",
-        clock_evidence=None,
-        attempt_id="leg_hist_1-attempt-1",
-    )
-    hist_attempt.phase = "failed"
-    hist_attempt.authority_mode = None
-    t_hist_1_raw["task"]["attempt_control"].update(
-        {"next_attempt_number": 2, "current_attempt_id": None, "current_attempt_number": 1}
-    )
-    atomic_replace(task_path(cfg.shared_root, "leg_live_1"), t_live_1_raw)
-    atomic_replace(task_path(cfg.shared_root, "leg_live_2"), t_live_2_raw)
-    atomic_replace(task_path(cfg.shared_root, "leg_hist_1"), t_hist_1_raw)
-    atomic_replace(attempt_path(cfg.shared_root, "leg_hist_1", 1), hist_attempt.to_dict())
-
-    # Publish fresh agent.json for bound local machine g1 (ranked-capable),
-    # active peer g2 (lacking ranked-queue-v1), and retired peer g_old (lacking ranked-queue-v1).
-    atomic_replace(
-        shared_paths(cfg.shared_root)["machines"] / "g1" / "state" / "agent.json",
-        {
-            "agent": {
-                "machine_name": "g1",
-                "registration_generation": binding.registration_generation,
-                "observed_state": "active",
-                "heartbeat_at": utc_now(),
-                "heartbeat_interval_seconds": 30.0,
-                "writer_capabilities": [TASK_EVENTS_CAPABILITY, RANKED_QUEUE_CAPABILITY],
-            }
-        },
-    )
-    _register_peer_on_project(
-        cfg,
-        "g2",
-        caps=["ready-v2", "group-ready-members-v1"],
-    )
-    _register_peer_on_project(
-        cfg,
-        "g_old",
-        caps=["ready-v2"],
-        state="retired",
-    )
-
-    # Phase 1: While active peer g2 lacks ranked-queue-v1, discovery & advance MUST skip activation!
-    inspected = inspect_registered_upgrades(runtime)
-    assert inspected["aggregate_state"] == "pending"
-    assert inspected["pending_project_ids"] == [binding.project_id]
-    upg_status = inspected["projects"][0]["upgrade"]
-    assert upg_status["root_state"] == "legacy"
-    assert upg_status["state"] == "waiting"
-    assert upg_status["can_run"] is False
-    assert upg_status["admission_blocked"] is True
-    assert upg_status["blockers"] == ["peers_missing_ranked_queue_v1:g2"]
-
-    disc_waiting = discover_registered_upgrades(runtime)
-    assert disc_waiting["pending_project_ids"] == [binding.project_id]
-    assert disc_waiting["runnable_project_ids"] == []
-    assert binding.project_id in runtime.upgrade_admission_blocked_projects
-
-    adv_waiting = advance_registered_upgrades(runtime)
-    assert adv_waiting["slices"] == 0
-    assert adv_waiting["pending_project_ids"] == [binding.project_id]
-    assert adv_waiting["all_roots_complete"] is False
-    assert is_ranked_queue_project(cfg) is False
-    assert validate_project_schema_for_activation(read_project_schema(cfg)) == "legacy"
-
-    # Phase 2: Peer g2 upgrades and advertises ranked-queue-v1 -> automatic activation converges!
-    _register_peer_on_project(
-        cfg,
-        "g2",
-        caps=[TASK_EVENTS_CAPABILITY, RANKED_QUEUE_CAPABILITY],
-    )
-
-    # Call advance_registered_upgrades WITHOUT force_discovery=True to verify automatic re-probe of waiting legacy project
-    adv_done = advance_registered_upgrades(runtime)
-    assert adv_done["slices"] == 1
-    assert adv_done["pending_project_ids"] == []
-    assert adv_done["aggregate_state"] == "complete"
-    assert adv_done["all_roots_complete"] is True
-    assert runtime.upgrade_pending_projects == set()
-    assert runtime.upgrade_admission_blocked_projects == set()
-
-    assert is_ranked_queue_project(cfg) is True
-    assert validate_project_schema_for_activation(read_project_schema(cfg)) == "ranked"
-
-    # Live tasks converted to Fork B+ ranked-queue-v1 and indexed in ready_v3
-    conv_1 = load_task(cfg, "leg_live_1")
-    conv_2 = load_task(cfg, "leg_live_2")
-    assert conv_1.is_ranked_queue is True
-    assert conv_1.placement == {"mode": "machines", "machines": ["g1"]}
-    assert conv_2.is_ranked_queue is True
-    assert conv_2.placement == {"mode": "machines", "machines": ["g1", "g2"]}
-    assert {conv_1.queue_rank, conv_2.queue_rank} == {1, 2}
-    assert len(list_matching_buckets(cfg, machine_name="g1", lane="gpu")) == 2
-
-    # Historical terminal task raw JSON remained untouched on disk and decodes cleanly
-    raw_hist = read_json(task_path(cfg.shared_root, "leg_hist_1"))["task"]
-    assert "placement_policy" in raw_hist
-    decoded_hist = load_task(cfg, "leg_hist_1")
-    assert decoded_hist.placement == {"mode": "machines", "machines": ["g1"]}
-    assert decoded_hist.scheduling is None
-
-    # doctor.verify_integrity passes on the auto-activated Project with zero issues!
-    report = verify_integrity(cfg, reservation_runtime_root=cfg.runtime_root)
-    assert report["healthy"] is True, report
-    assert report["issues"] == []
-
-
-def test_upgrade_discovery_resumes_interrupted_activating_project(tmp_path: Path) -> None:
-    cfg = _make_full_ranked_project(tmp_path / "fenced_proj", machine="g1")
-    runtime = MachineRuntime(tmp_path / "machine-runtime-fenced")
-    initialize_machine(runtime, "g1", agent_mode="on_demand")
-    binding = runtime.add_binding(cfg.shared_root, "g1")
-
-    shutil.rmtree(cfg.shared_root / "indexes" / "ready_v3", ignore_errors=True)
-    rank_authority_path(cfg.shared_root).unlink(missing_ok=True)
-    atomic_replace(
-        schema_version_path(cfg),
-        {
-            "schema": {
-                "name": "qexp-runtime",
-                "version": PROJECT_FORMAT_VERSION,
-                "minimum_reader_version": PROJECT_FORMAT_VERSION,
-                "created_at": utc_now(),
-                "required_capabilities": [TASK_EVENTS_CAPABILITY],
-            }
-        },
-    )
-    _write_committed_submission(cfg, "sub_fenced", ["fenced_live_1"])
-    spec = TaskSpec(command=["echo", "fenced"], working_directory=str(cfg.project_root), requested_gpus=1)
-    t_live_raw = _legacy_task_doc(task_id="fenced_live_1", machine="g1", spec=spec, operation_id="sub_fenced")
-    atomic_replace(task_path(cfg.shared_root, "fenced_live_1"), t_live_raw)
-    atomic_replace(
-        shared_paths(cfg.shared_root)["machines"] / "g1" / "state" / "agent.json",
-        {
-            "agent": {
-                "machine_name": "g1",
-                "registration_generation": binding.registration_generation,
-                "observed_state": "active",
-                "heartbeat_at": utc_now(),
-                "heartbeat_interval_seconds": 30.0,
-                "writer_capabilities": [TASK_EVENTS_CAPABILITY, RANKED_QUEUE_CAPABILITY],
-            }
-        },
-    )
-
-    def _crash_after_fence() -> None:
-        raise RuntimeError("simulated crash after activating fence")
-
-    try:
-        activate_ranked_queue(cfg, after_fence_hook=_crash_after_fence)
-    except RuntimeError:
-        pass
-    assert is_ranked_queue_activating(cfg) is True
-
-    disc = discover_registered_upgrades(runtime)
-    assert disc["pending_project_ids"] == [binding.project_id]
-    assert disc["runnable_project_ids"] == [binding.project_id]
-    assert disc["projects"][0]["root_state"] == "activating"
-
-    adv = advance_registered_upgrades(runtime)
-    assert adv["slices"] == 1
-    assert adv["pending_project_ids"] == []
-    assert adv["all_roots_complete"] is True
-    assert is_ranked_queue_project(cfg) is True
-    assert is_ranked_queue_activating(cfg) is False
-    assert load_task(cfg, "fenced_live_1").queue_rank == 1

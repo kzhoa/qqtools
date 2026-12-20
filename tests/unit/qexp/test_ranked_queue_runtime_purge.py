@@ -39,7 +39,6 @@ from qqtools.plugins.qexp.runtime.paths import (
 from qqtools.plugins.qexp.runtime.placement import base_placement, task_machine_matches
 from qqtools.plugins.qexp.runtime.project_format import (
     PROJECT_FORMAT_VERSION,
-    RANKED_QUEUE_ACTIVATING_FENCE,
     RANKED_QUEUE_CAPABILITY,
     TASK_EVENTS_CAPABILITY,
     UnsupportedFormatError,
@@ -47,7 +46,6 @@ from qqtools.plugins.qexp.runtime.project_format import (
     read_project_schema,
     schema_version_path,
     validate_project_schema,
-    validate_project_schema_for_activation,
 )
 from qqtools.plugins.qexp.runtime.rank_authority import read_rank_authority
 from qqtools.plugins.qexp.runtime.ready_v3 import ReadyIndex, list_matching_buckets, read_ready_v3_state
@@ -73,11 +71,6 @@ from qqtools.plugins.qexp.runtime.task_queue_controls import move_tasks, pause_t
 from qqtools.plugins.qexp.runtime.tasks import load_task, save_task
 from qqtools.plugins.qexp.runtime.terminal_commit import TerminalTransition, commit_terminal_transition_locked
 from qqtools.plugins.qexp.runtime.upgrade.framework import UpgradeCoordinator, has_empty_upgrade_state
-from qqtools.plugins.qexp.runtime.upgrade.ranked_queue_activation import (
-    MIGRATED_CLAIM_PROVENANCE_VERSION,
-    activate_ranked_queue,
-    migrated_claim_provenance_path,
-)
 from qqtools.plugins.qexp.runtime.worker_removal_discovery import (
     advance_removal_discovery_locked,
     initialize_removal_discovery,
@@ -186,7 +179,6 @@ def test_init_shared_root_creates_ranked_v3_without_legacy_scaffolding(tmp_path:
     schema = read_project_schema(cfg)
     assert RANKED_QUEUE_CAPABILITY in schema["required_capabilities"]
     assert TASK_EVENTS_CAPABILITY in schema["required_capabilities"]
-    assert validate_project_schema_for_activation(schema) == "ranked"
     validate_project_schema(schema)
 
     ra = read_rank_authority(cfg)
@@ -213,20 +205,18 @@ def test_validate_project_schema_fails_closed_without_ranked_queue_capability(tm
         "created_at": utc_now(),
         "required_capabilities": [TASK_EVENTS_CAPABILITY],
     }
-    assert validate_project_schema_for_activation(legacy_schema) == "legacy"
     with pytest.raises(UnsupportedFormatError, match="ranked-queue-v1"):
         validate_project_schema(legacy_schema)
 
     activating_schema = {
         **legacy_schema,
-        "required_capabilities": [TASK_EVENTS_CAPABILITY, RANKED_QUEUE_ACTIVATING_FENCE],
+        "required_capabilities": [TASK_EVENTS_CAPABILITY, "ranked-queue-activating-v1"],
     }
-    assert validate_project_schema_for_activation(activating_schema) == "activating"
-    with pytest.raises(UnsupportedFormatError, match="qexp admin upgrade advance"):
+    with pytest.raises(UnsupportedFormatError, match="ranked-queue-activating-v1"):
         validate_project_schema(activating_schema)
 
 
-def test_task_record_rejects_non_terminal_legacy_while_normalizing_terminal_and_activation_decode(
+def test_task_record_rejects_non_terminal_legacy_while_normalizing_terminal(
     tmp_path: Path,
 ) -> None:
     assert not hasattr(TaskRecord, "new")
@@ -235,11 +225,6 @@ def test_task_record_rejects_non_terminal_legacy_while_normalizing_terminal_and_
         raw = _legacy_task_dict(tmp_path, task_id=f"leg_{non_terminal}", phase=non_terminal)
         with pytest.raises(ValueError, match="Non-terminal legacy cursor_v1 TaskRecord"):
             TaskRecord.from_dict(raw)
-
-        # Activation-only opt-in continues to decode live cursor_v1 records cleanly.
-        decoded_for_activation = TaskRecord.from_dict(raw, allow_legacy_non_terminal=True)
-        assert decoded_for_activation.placement_policy is not None
-        assert decoded_for_activation.placement is None
 
     for terminal in ("succeeded", "failed", "cancelled"):
         raw_term = _legacy_task_dict(
@@ -262,76 +247,60 @@ def test_task_record_rejects_non_terminal_legacy_while_normalizing_terminal_and_
         assert serialized["task"]["placement"] == {"mode": "machines", "machines": ["g1", "g2"]}
 
 
-def test_ranked_queue_activation_end_to_end_with_live_legacy_tasks(tmp_path: Path) -> None:
-    project_root = tmp_path / "leg_proj"
-    shared_root = project_root / ".qexp"
-    runtime_root = tmp_path / "leg_rt"
-    cfg = RootConfig(shared_root=shared_root, project_root=project_root, machine_name="g1", runtime_root=runtime_root)
-    ensure_shared_layout(cfg)
-    pid = project_id(shared_root)
-    assert initialize_empty_log_inventory(shared_root, pid)
-    atomic_replace(
-        shared_paths(shared_root)["project"] / "identity.json",
-        {"project": {"project_id": pid, "shared_root": str(shared_root)}},
+def test_historical_legacy_placement_failed_task_decodes_and_retries(tmp_path: Path) -> None:
+    """Permanent Historical Terminal Task Placement Codec: legacy failed Task decodes and retries via qexp retry."""
+    from qqtools.plugins.qexp.commands.task import retry
+
+    cfg = _make_ranked_root(tmp_path, machine="g1")
+    task_id = "legacy_fail_01"
+    raw_failed = _legacy_task_dict(
+        tmp_path,
+        task_id=task_id,
+        phase="failed",
+        sharing_mode="spillover",
+        fallback_constraint=["g1"],
+        queue_scope="shared",
     )
-    atomic_replace(
-        schema_version_path(cfg),
+    raw_failed["task"]["state"]["reason"] = "exit_nonzero"
+    raw_failed["task"]["attempt_control"] = {
+        "next_attempt_number": 2,
+        "current_attempt_id": f"{task_id}-attempt-1",
+        "current_attempt_number": 1,
+    }
+    atomic_replace(task_path(cfg.shared_root, task_id), raw_failed)
+    decoded = load_task(cfg, task_id)
+    attempt = AttemptRecord.claimed(
+        decoded,
+        "g1",
+        [0],
+        f"res-{task_id}",
+        1,
+        authority_mode="bounded_lease",
+        clock_evidence={"clock_error_bound_seconds": 0.0, "provider": "test", "observation_id": "obs_hist"},
+        attempt_id=f"{task_id}-attempt-1",
+    )
+    attempt_doc = attempt.to_dict()
+    attempt_doc["attempt"].update(
         {
-            "schema": {
-                "name": "qexp-runtime",
-                "version": PROJECT_FORMAT_VERSION,
-                "minimum_reader_version": PROJECT_FORMAT_VERSION,
-                "created_at": utc_now(),
-                "required_capabilities": [TASK_EVENTS_CAPABILITY],
-            }
-        },
+            "attempt_number": 1,
+            "phase": "failed",
+        }
     )
-    initialize_empty_projection(cfg)
-    initialize_group_authority(shared_root, pid)
-    initialize_empty_group_service(cfg)
-    initialize_group_working_set(shared_root)
-    initialize_observation_empty(cfg)
-    initialize_submission_control_empty(cfg)
-    atomic_replace(shared_paths(shared_root)["lease_policy"], default_lease_policy_document())
+    atomic_replace(attempt_path(cfg.shared_root, task_id, 1), attempt_doc)
 
-    live_raw = _legacy_task_dict(tmp_path, task_id="act_live_001", phase="queued")
-    term_raw = _legacy_task_dict(tmp_path, task_id="act_term_001", phase="succeeded")
-    atomic_replace(
-        submission_path(shared_root, "sub_act_live_001"),
-        {
-            "submission": {
-                "operation_id": "sub_act_live_001",
-                "state": "committed",
-                "resolved_context": {"task_ids": ["act_live_001"]},
-            }
-        },
-    )
-    atomic_replace(
-        submission_path(shared_root, "sub_act_term_001"),
-        {
-            "submission": {
-                "operation_id": "sub_act_term_001",
-                "state": "committed",
-                "resolved_context": {"task_ids": ["act_term_001"]},
-            }
-        },
-    )
-    atomic_replace(task_path(shared_root, "act_live_001"), live_raw)
-    atomic_replace(task_path(shared_root, "act_term_001"), term_raw)
+    assert decoded.state["projection"] == "failed"
+    assert decoded.placement_policy is None
+    assert decoded.placement_runtime is None
+    assert decoded.placement == {"mode": "machines", "machines": ["g1"]}
 
-    result = activate_ranked_queue(cfg)
-    assert result["status"] == "activated"
-    assert result["converted_tasks"] == 1
-    assert validate_project_schema_for_activation(read_project_schema(cfg)) == "ranked"
-
-    loaded_live = load_task(cfg, "act_live_001")
-    assert loaded_live.is_ranked_queue is True
-    assert loaded_live.queue_rank == 1
-    assert loaded_live.placement == {"mode": "machines", "machines": ["g1"]}
-
-    loaded_term = load_task(cfg, "act_term_001")
-    assert loaded_term.placement == {"mode": "machines", "machines": ["g1"]}
-    assert loaded_term.scheduling is None
+    retried = retry(cfg, task_id)
+    assert retried.state["projection"] == "queued"
+    assert retried.is_ranked_queue is True
+    assert retried.queue_rank is not None and retried.queue_rank >= 1
+    assert retried.placement == {"mode": "machines", "machines": ["g1"]}
+    persisted = read_json(task_path(cfg.shared_root, task_id))["task"]
+    assert "placement_policy" not in persisted
+    assert "placement_runtime" not in persisted
 
 
 def test_submission_v146_idempotency_compatibility_and_queue_controls(tmp_path: Path) -> None:
@@ -505,7 +474,7 @@ def test_task_scheduling_observer_machine_state_and_prelaunch_migrated_claim(tmp
     assert obs["reason"] != "scheduling_evidence_unavailable"
     assert obs["candidates"][0]["placement"] == "machines"
 
-    # Prelaunch expiry using # QQTOOLS-COMPAT-0037 migrated-claim provenance (without runtime/ready/).
+    # Prelaunch expiry rejects legacy queue_origin="home" and accepts canonical "ranked_v3".
     past = (
         (datetime.now(timezone.utc) - timedelta(seconds=600)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     )
@@ -576,19 +545,6 @@ def test_task_scheduling_observer_machine_state_and_prelaunch_migrated_claim(tmp
     }
     task.meta["revision"] += 1
     save_task(cfg, task)
-    atomic_replace(
-        migrated_claim_provenance_path(cfg.shared_root, task.task_id),
-        {
-            "ranked_queue_migrated_claim": {
-                "schema_version": MIGRATED_CLAIM_PROVENANCE_VERSION,
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                "reservation_id": ident.reservation_id,
-                "fencing_token": 1,
-                "queue_origin": "home",
-            }
-        },
-    )
 
     from qqtools.plugins.qexp.infrastructure.clock import ClockCapability, ClockObservation
 
@@ -607,6 +563,21 @@ def test_task_scheduling_observer_machine_state_and_prelaunch_migrated_claim(tmp
         ),
         reason=None,
     )
+    # Legacy queue_origin="home" is rejected after 0037 purge.
+    conflict = reconcile_prelaunch(
+        cfg,
+        ident,
+        runtime_root=cfg.runtime_root,
+        runtime_id="",
+        apply=True,
+        _acquire_clock=healthy_clock,
+    )
+    assert conflict["reason"] == "launch_evidence_conflict", conflict
+
+    # Canonical queue_origin="ranked_v3" is reclaimed cleanly.
+    task.claim_control["active_claim"]["queue_origin"] = "ranked_v3"
+    task.meta["revision"] += 1
+    save_task(cfg, task)
     outcome = reconcile_prelaunch(
         cfg,
         ident,

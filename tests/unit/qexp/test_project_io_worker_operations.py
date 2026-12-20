@@ -22,7 +22,6 @@ from qqtools.plugins.qexp.agent.project_io import worker as worker_module
 from qqtools.plugins.qexp.agent.project_io.fence import BindingAuthorityChanged, ExecutorEpochFenced, MutationFence
 from qqtools.plugins.qexp.agent.project_io.operations import OPERATION_SPECS
 from qqtools.plugins.qexp.agent.project_io.protocol import (
-    IDLE_DECISION_GUARD_PROJECT_ID,
     PROJECT_IO_OPERATIONS,
     PROJECT_IO_PROTOCOL_VERSION,
     ProjectIOEpoch,
@@ -52,9 +51,9 @@ def _make_request(tmp_path: Path, operation_kind: str) -> ProjectIORequest:
         "executor_epoch": _VALID_EPOCH,
         "request_id": request_id,
         "operation_kind": operation_kind,
-        "project_id": IDLE_DECISION_GUARD_PROJECT_ID if operation_kind == "idle_decision_guard" else "project-a",
-        "canonical_shared_root": str(tmp_path / "machine" if operation_kind == "idle_decision_guard" else shared_root),
-        "registration_generation": _RUNTIME_ID if operation_kind == "idle_decision_guard" else "gen-1",
+        "project_id": "project-a",
+        "canonical_shared_root": str(shared_root),
+        "registration_generation": "gen-1",
         "registry_revision": 1,
         "source_revisions": {},
         "provisional_offer_id": None,
@@ -75,8 +74,6 @@ def _make_request(tmp_path: Path, operation_kind: str) -> ProjectIORequest:
         "reservation_id": "a" * 16,
     }
 
-    if operation_kind == "idle_decision_guard":
-        return ProjectIORequest(**common, parameters={})
     if operation_kind == "validate_binding":
         return ProjectIORequest(**common, parameters={"machine_name": "gpu-1"})
     if operation_kind == "activation_observe":
@@ -87,7 +84,6 @@ def _make_request(tmp_path: Path, operation_kind: str) -> ProjectIORequest:
     if operation_kind in {
         "upgrade_service",
         "observation_service",
-        "scheduler_due_offer",
         "scheduler_ready_index_build",
         "maintenance_descriptor_advance",
         "recovery_admission",
@@ -199,7 +195,6 @@ def _make_request(tmp_path: Path, operation_kind: str) -> ProjectIORequest:
                 "machine_name": "gpu-1",
                 "lane": "gpu",
                 "admission_role": "primary",
-                "cursor_namespace": "scheduler-primary-gpu",
             },
         )
     if operation_kind == "scheduler_primary_probe":
@@ -244,11 +239,6 @@ def _make_request(tmp_path: Path, operation_kind: str) -> ProjectIORequest:
         return ProjectIORequest(
             **common,
             parameters={"machine_name": "gpu-1", "probe_state": probe_state},
-        )
-    if operation_kind == "idle_job_probe":
-        return ProjectIORequest(
-            **common,
-            parameters={"machine_name": "gpu-1", "probe_state": probe_state, "gpu_capacity": 4, "cpu_capacity": 2},
         )
     if operation_kind == "scheduler_claim":
         common["source_revisions"] = {"task": 1}
@@ -431,18 +421,6 @@ def _make_request(tmp_path: Path, operation_kind: str) -> ProjectIORequest:
                 **extra,
             },
         )
-    if operation_kind == "authority_orphan_recovery":
-        common["source_revisions"] = {"task": None, "attempt_digest": None}
-        return ProjectIORequest(
-            **common,
-            parameters={
-                "machine_name": "gpu-1",
-                **claim_identity,
-                "process_identity": process_identity,
-                "binding_signature": ["project-a", str(shared_root), "gpu-1", "gen-1", _RUNTIME_ID, str(tmp_path)],
-                "replay_only": False,
-            },
-        )
     if operation_kind == "authority_terminal_observe":
         return ProjectIORequest(
             **common,
@@ -560,18 +538,15 @@ def _completed_evidence(operation_kind: str, request: ProjectIORequest) -> dict[
             "scheduling_model": "ranked_queue_v1",
             "demand": "unresolved",
             "probe_state": request.parameters["probe_state"],
-            "route_revisions": None,
         }
     if operation_kind == "scheduler_verify_primary_emptiness":
         return {"verified_project_ids": ["project-a"], "stale_project_ids": []}
-    if operation_kind in {"scheduler_quiescence_probe", "idle_job_probe"}:
+    if operation_kind == "scheduler_quiescence_probe":
         return {
             "scheduling_model": "ranked_queue_v1",
             "state": "pending",
             "probe_state": request.parameters["probe_state"],
         }
-    if operation_kind == "idle_decision_guard":
-        return {"closed": True}
     if operation_kind == "scheduler_claim":
         return {
             "outcome": "claimed",
@@ -597,8 +572,6 @@ def _completed_evidence(operation_kind: str, request: ProjectIORequest) -> dict[
             "target_attempt_id": None,
             "target_fencing_token": None,
         }
-    if operation_kind == "scheduler_due_offer":
-        return {"outcome": "noop", "reason": "no_due_deadline", "task_id": None}
     if operation_kind == "scheduler_ready_index_build":
         return {"state": "active", "revision": 1, "build_id": None, "phase": None}
     if operation_kind == "maintenance_descriptor_advance":
@@ -666,25 +639,6 @@ def _completed_evidence(operation_kind: str, request: ProjectIORequest) -> dict[
             "committed_revisions": {"task": None, "attempt_digest": None},
             "lease_expires_at": None,
             "renew_after_seconds": None,
-            "authority_granted": False,
-            "local_effects": [],
-        }
-    if operation_kind == "authority_orphan_recovery":
-        return {
-            "outcome": "stale",
-            "reason": "task_missing",
-            "machine_name": "gpu-1",
-            "task_id": request.parameters["task_id"],
-            "attempt_id": request.parameters["attempt_id"],
-            "attempt_number": request.parameters["attempt_number"],
-            "fencing_token": request.parameters["fencing_token"],
-            "reservation_id": request.parameters["reservation_id"],
-            "process_identity": dict(request.parameters["process_identity"]),
-            "binding_signature": list(request.parameters["binding_signature"]),
-            "source_revisions": dict(request.source_revisions),
-            "committed_revisions": {"task": None, "attempt_digest": None},
-            "recovered_fencing_token": None,
-            "lease_expires_at": None,
             "authority_granted": False,
             "local_effects": [],
         }
@@ -865,11 +819,6 @@ def test_operation_specs_partition_and_preserve_non_uniform_contracts() -> None:
                 parts = [part for part in module.split(".") if part]
                 assert not any(part in forbidden for part in parts), f"{path.name}:{node.lineno} imports from {module}"
 
-    idle_spec = OPERATION_SPECS["idle_decision_guard"]
-    assert idle_spec.is_idle_decision_guard is True
-    assert idle_spec.validate_binding is False
-    assert idle_spec.idle_guard_runner is not None
-
     claim_spec = OPERATION_SPECS["scheduler_claim"]
     assert claim_spec.epoch_fence_policy == "reconcile_completed_claim"
     assert claim_spec.reconcile_flag == "reconcile_fenced_claim"
@@ -877,7 +826,6 @@ def test_operation_specs_partition_and_preserve_non_uniform_contracts() -> None:
     assert claim_spec.error_status == "outcome_unknown"
 
     for kind, flag in (
-        ("authority_orphan_recovery", "reconcile_authority_orphan_recovery"),
         ("authority_termination_commit", "reconcile_authority_termination_commit"),
         ("authority_terminal_publish", "reconcile_authority_terminal_publish"),
     ):
@@ -938,17 +886,9 @@ def test_all_42_operations_normal_retryable_and_epoch_fenced(tmp_path: Path, ope
     expected = _completed_evidence(operation_kind, req_ok)
     with ExitStack() as stack:
         stack.enter_context(patch.object(worker_module, "validate_binding", return_value=expected))
-        if spec.is_idle_decision_guard:
-            sock_a, sock_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-            sock_a.close()
-            stack.enter_context(
-                patch("qqtools.plugins.qexp.agent.idle_guard_worker.serve_idle_decision_guard", return_value=None)
-            )
-            code = worker_module._run(rt_ok, req_ok.request_id, idle_guard_fd=sock_b.detach())
-        else:
-            patched_spec = replace(spec, handler=lambda *_args, **_kw: dict(expected))
-            stack.enter_context(patch.dict(OPERATION_SPECS, {operation_kind: patched_spec}))
-            code = worker_module._run(rt_ok, req_ok.request_id)
+        patched_spec = replace(spec, handler=lambda *_args, **_kw: dict(expected))
+        stack.enter_context(patch.dict(OPERATION_SPECS, {operation_kind: patched_spec}))
+        code = worker_module._run(rt_ok, req_ok.request_id)
     assert code == 0
     res_ok = ProjectIOResult.from_dict(
         worker_module.read_json_limited(
@@ -965,16 +905,13 @@ def test_all_42_operations_normal_retryable_and_epoch_fenced(tmp_path: Path, ope
     rt_err, paths_err, _proc_err = _setup_worker_runtime(tmp_path / "err", req_err, active=True)
     with ExitStack() as stack:
         stack.enter_context(patch.object(worker_module, "validate_binding", return_value=expected))
-        if spec.is_idle_decision_guard:
-            code = worker_module._run(rt_err, req_err.request_id, idle_guard_fd=None)
-        else:
 
-            def _raise_boom(*_args, **_kw):
-                raise OSError("boom")
+        def _raise_boom(*_args, **_kw):
+            raise OSError("boom")
 
-            patched_spec = replace(spec, handler=_raise_boom)
-            stack.enter_context(patch.dict(OPERATION_SPECS, {operation_kind: patched_spec}))
-            code = worker_module._run(rt_err, req_err.request_id)
+        patched_spec = replace(spec, handler=_raise_boom)
+        stack.enter_context(patch.dict(OPERATION_SPECS, {operation_kind: patched_spec}))
+        code = worker_module._run(rt_err, req_err.request_id)
     assert code == 0
     res_err = ProjectIOResult.from_dict(
         worker_module.read_json_limited(
@@ -993,12 +930,7 @@ def test_all_42_operations_normal_retryable_and_epoch_fenced(tmp_path: Path, ope
     # 3. Pre-write epoch fence -> fenced
     req_fenced = _make_request(tmp_path / "fenced", operation_kind)
     rt_fenced, paths_fenced, _proc_fenced = _setup_worker_runtime(tmp_path / "fenced", req_fenced, active=False)
-    if spec.is_idle_decision_guard:
-        sock_a, sock_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        sock_a.close()
-        code = worker_module._run(rt_fenced, req_fenced.request_id, idle_guard_fd=sock_b.detach())
-    else:
-        code = worker_module._run(rt_fenced, req_fenced.request_id)
+    code = worker_module._run(rt_fenced, req_fenced.request_id)
     assert code == 0
     res_fenced = ProjectIOResult.from_dict(
         worker_module.read_json_limited(

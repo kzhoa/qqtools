@@ -12,7 +12,6 @@ from .status import ProcessIdentityState
 _AUTHORITY_RETENTION_OPERATIONS = frozenset(
     {
         "authority_termination_commit",
-        "authority_orphan_recovery",
         "authority_terminal_publish",
     }
 )
