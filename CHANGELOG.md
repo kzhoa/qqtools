@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v1.4.13
+
+- `qexp` (compatibility level L0):
+  - Consolidate scheduling eligibility predicates, attempt-identity checks, the cancellation commit protocol, and claim replay across `domain/policies.py`, `domain/attempt_invariants.py`, `ranked_v1/provider.py`, `runtime/execution_transitions.py`, `runtime/attempt_supersession.py`, `runtime/group_cancellation.py`, `scheduling/project_io_transitions.py`, `scheduling/offline_authority.py`, and `observer.py`.
+  - Retire offline pre-launch lease renewal writes and the unused `resolve_execution_authority` resolver (`scheduling/offline_authority.py`, `runtime/lease.py`), and remove redundant `DriverServices` hooks while unifying recovery I/O entry (`agent/project_io/controller.py`, `drivers/`, `agent/recovery_enrollment.py`).
+  - Harden read-only snapshot observation (`ProjectIOExecutor.read_only_snapshot` and transient missing-file handling in `binding_blockers` / `inspect_local_drain`), reuse `owners_doc` and group metadata during `ready_v3` bounded scans, and balance `qexp` CI shards with deterministic timing weights (`scripts/ci/qexp_shards.py`).
+- `qqtools` core (compatibility level L0):
+  - Defer top-level root exports (`ctx`, `use_ctx`, `LazyImport`, `qDict`, `hasattr_safe`, `getmultiattr`, `is_override`) via `lazy_export` in `src/qqtools/__init__.py` to reduce CLI cold-start overhead and stabilize the `qexp` startup budget test.
+
 ## v1.4.12
 
 - `qexp` (compatibility level L2 coordinated agent stop for Wave 1 cutover; L0 for concurrent log progress pull):
