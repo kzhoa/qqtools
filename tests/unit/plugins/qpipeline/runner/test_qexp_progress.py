@@ -73,7 +73,7 @@ def test_broken_isatty_is_noninteractive(monkeypatch):
 
 
 def _observer(monkeypatch, *, rank=0, max_steps=15000, max_epochs=10, detail="1"):
-    monkeypatch.setenv("QEXP_PROGRESS_V3_PATH", "/unused")
+    monkeypatch.setenv("QEXP_PROGRESS_PATH", "/unused")
     if detail is None:
         monkeypatch.delenv("QEXP_PROGRESS_DETAIL", raising=False)
     else:
@@ -95,7 +95,7 @@ def test_nonzero_rank_does_not_create_plugin(monkeypatch, rank):
 
 
 def test_adapter_absent_outside_qexp(monkeypatch):
-    monkeypatch.delenv("QEXP_PROGRESS_V3_PATH", raising=False)
+    monkeypatch.delenv("QEXP_PROGRESS_PATH", raising=False)
     assert qexp_progress.qexp_progress_factory(ObservationContext(rank=0, max_steps=10, max_epochs=2)) is None
 
 
@@ -275,7 +275,7 @@ def test_invalid_counts_do_not_claim_batch_completion(monkeypatch, batch_index, 
     assert sink.updates[-1]["current"] is None
 
 
-@pytest.mark.parametrize("max_steps", [None, 0, -1, True, 4, 2**63])
+@pytest.mark.parametrize("max_steps", [0, -1, True, 4, 2**63])
 def test_overall_unknown_limits_do_not_reject_activity(monkeypatch, max_steps):
     sink = Sink()
     monkeypatch.setattr(progress_api, "_offer_managed_progress", sink.offer)
@@ -285,6 +285,147 @@ def test_overall_unknown_limits_do_not_reject_activity(monkeypatch, max_steps):
     assert offer["total"] is None
     assert offer["overall"] == progress_api.Counter(current=5, unit="step", label="Training")
     assert progress_api.validate_update(**offer) == ()
+
+
+def test_overall_unknown_limits_without_max_steps_or_max_epochs(monkeypatch):
+    sink = Sink()
+    monkeypatch.setattr(progress_api, "_offer_managed_progress", sink.offer)
+    observer = _observer(monkeypatch, max_steps=None, max_epochs=None)
+    observer.on_epoch_start(EpochStartedFact(global_step=5, epoch=0, total_batches=10, max_epochs=None))
+    offer = sink.updates[-1]
+    assert offer["total"] is None
+    assert offer["overall"] == progress_api.Counter(current=5, unit="step", label="Training")
+    assert progress_api.validate_update(**offer) == ()
+
+
+def test_epoch_mode_estimates_global_overall_across_train_eval_and_epoch_end(monkeypatch):
+    sink = Sink()
+    monkeypatch.setattr(progress_api, "_offer_managed_progress", sink.offer)
+    observer = _observer(monkeypatch, max_steps=None, max_epochs=4)
+    callbacks = dict(observer.subscriptions)
+
+    callbacks["epoch_started"](EpochStartedFact(global_step=0, epoch=0, total_batches=10, max_epochs=4))
+    assert sink.updates[-1]["overall"] == progress_api.Counter(current=0, total=40, unit="batch", label="Training")
+    assert progress_api.validate_update(**sink.updates[-1]) == ()
+
+    callbacks["train_boundary"](
+        TrainBoundaryCommittedFact(
+            global_step=5,
+            epoch=0,
+            batch_index=4,
+            total_batches=10,
+            did_optimizer_step=True,
+            batch_metrics={},
+            lr=None,
+        )
+    )
+    assert sink.updates[-1]["overall"] == progress_api.Counter(current=5, total=40, unit="batch", label="Training")
+
+    callbacks["evaluation_started"](
+        EvaluationStartedFact(
+            epoch=0,
+            global_step=5,
+            total_batches=4,
+            evaluation_stage="val",
+            loader_name="val",
+            loader_index=0,
+            model_variant="standard",
+        )
+    )
+    assert sink.updates[-1]["overall"] == progress_api.Counter(current=5, total=40, unit="batch", label="Training")
+    callbacks["evaluation_batch_committed"](
+        EvaluationBatchCommittedFact(stage=Stage.VAL, epoch=0, global_step=5, batch_index=1, total_batches=4)
+    )
+    assert sink.updates[-1]["overall"] == progress_api.Counter(current=5, total=40, unit="batch", label="Training")
+
+    callbacks["epoch_committed"](EpochCommittedFact(completed_epoch=0, next_epoch=1, global_step=10, epoch_metrics={}))
+    assert sink.updates[-1]["overall"] == progress_api.Counter(current=10, total=40, unit="batch", label="Training")
+
+    callbacks["epoch_started"](EpochStartedFact(global_step=30, epoch=3, total_batches=10, max_epochs=4))
+    callbacks["epoch_committed"](EpochCommittedFact(completed_epoch=3, next_epoch=4, global_step=40, epoch_metrics={}))
+    assert sink.updates[-1]["overall"] == progress_api.Counter(current=40, total=40, unit="batch", label="Training")
+
+    # Huge max_epochs * total_batches falls back cleanly to epoch unit without int64 overflow.
+    huge_epochs = 2**62
+    overflow_obs = _observer(monkeypatch, max_steps=None, max_epochs=huge_epochs)
+    overflow_obs.on_epoch_start(EpochStartedFact(global_step=0, epoch=1, total_batches=10, max_epochs=huge_epochs))
+    assert sink.updates[-1]["overall"] == progress_api.Counter(
+        current=1, total=huge_epochs, unit="epoch", label="Training"
+    )
+    assert progress_api.validate_update(**sink.updates[-1]) == ()
+
+
+def test_plain_progress_emits_epoch_and_step_parsable_by_pull_log():
+    from qqtools.plugins.qexp.app.progress.pull_log import parse_progress_from_log_text
+    from qqtools.plugins.qpipeline.runner.contracts import ProgressTickFact
+    from qqtools.plugins.qpipeline.runner.runner_utils.progress import PlainProgress
+
+    messages: list[str] = []
+    logger = SimpleNamespace(info=messages.append)
+
+    # EPOCH mode plain log includes 1-based Epoch X/Y and Batch cur/tot.
+    epoch_plain = PlainProgress(logger)
+    epoch_plain.on_epoch_start(EpochStartedFact(global_step=0, epoch=1, total_batches=10, max_epochs=5))
+    epoch_plain.on_table_update(
+        ProgressTickFact(
+            stage=Stage.TRAIN,
+            epoch=1,
+            global_step=14,
+            batch_index=3,
+            total_batches=10,
+            batch_metrics={"loss": 0.25},
+            average_metrics={},
+            lr=0.001,
+        )
+    )
+    assert messages[-1].startswith("[Train] Epoch 2/5 Batch 4/10 ")
+    parsed_epoch = parse_progress_from_log_text(
+        f"[2026-12-22T08:00:00Z] {messages[-1]}\n",
+        task_id="0123456789ab",
+        attempt_id="0123456789ab-attempt-1",
+        attempt_number=1,
+        machine_name="gpu-01",
+    )
+    assert parsed_epoch is not None
+    assert parsed_epoch["progress"]["overall"] == {
+        "current": 14,
+        "total": 50,
+        "unit": "batch",
+        "label": "Training",
+    }
+
+    # STEP mode plain log includes Step cur/tot and parses into step-unit overall.
+    step_plain = PlainProgress(logger)
+    step_plain.on_epoch_start(
+        EpochStartedFact(global_step=40, epoch=2, total_batches=10, max_epochs=None, max_steps=200)
+    )
+    step_plain.on_table_update(
+        ProgressTickFact(
+            stage=Stage.TRAIN,
+            epoch=2,
+            global_step=45,
+            batch_index=4,
+            total_batches=10,
+            batch_metrics={"loss": 0.12},
+            average_metrics={},
+            lr=0.0005,
+        )
+    )
+    assert messages[-1].startswith("[Train] Epoch 3 Batch 5/10 Step 45/200 ")
+    parsed_step = parse_progress_from_log_text(
+        f"[2026-12-22T08:00:00Z] {messages[-1]}\n",
+        task_id="0123456789ab",
+        attempt_id="0123456789ab-attempt-1",
+        attempt_number=1,
+        machine_name="gpu-01",
+    )
+    assert parsed_step is not None
+    assert parsed_step["progress"]["overall"] == {
+        "current": 45,
+        "total": 200,
+        "unit": "step",
+        "label": "Training",
+    }
 
 
 def test_evaluation_carries_committed_step_but_new_run_does_not(monkeypatch):

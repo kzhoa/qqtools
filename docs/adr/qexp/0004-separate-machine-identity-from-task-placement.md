@@ -2,7 +2,7 @@
 doc_type: adr
 adr_id: ADR-QEXP-0004
 status: accepted
-updated_at: 2026-08-31
+updated_at: 2026-12-23
 archived_at:
 supersedes: []
 superseded_by:
@@ -162,6 +162,15 @@ fields retain their meanings.
   definition, so this does not meet the requirement that only g4 may execute the Task.
 - **Use a one-Task batch manifest as the ordinary interface.** The runtime may share the normalized
   TaskSpec pipeline, but single-Task submission must remain YAML-free.
+
+## Format-7 Note
+
+Under Format-7 ([ADR-QEXP-0013](0013-format7-clean-break-layered-architecture.md)), the core
+separation of local machine identity from Task placement remains unchanged:
+`--expect-machine` and `QEXP_MACHINE` remain active fail-closed identity assertions on operational
+paths (conflicting CLI and environment values fail before mutation), while retired
+`QEXP_RUNTIME_ROOT` and legacy `--home-machine` / `--sharing` flags have been removed in favor of
+`--worker` and `placement: {mode: group | machines, machines: [...]}`.
 
 ## References
 

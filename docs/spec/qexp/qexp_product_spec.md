@@ -1,32 +1,30 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-16
+updated_at: 2026-12-23
 archived_at:
 ---
 
 # qexp Product Spec
 
-## Project format in 1.5.0 (`ranked-queue-v1`)
+## Format-7 Clean-Break Cutover (Owner-Approved L3)
 
-New Projects use Project format 7 with `required_capabilities: ["task-events-v2", "ranked-queue-v1"]`,
-`<project>/.qexp/scheduling/rank-authority.json`, and the `<project>/.qexp/ready_v3/` First-Fit
-bucket index initialized in `active` state (with no legacy `.qexp/indexes/ready/` or
-`.qexp/operations/availability/` scaffolding). Opening an unsupported or un-activated `cursor_v1`
-Project fails closed before mutation. Existing 1.4.7 Projects required the pre-cutover
-[coordinated observation upgrade](qexp_upgrade_guide.md#coordinated-observation-upgrade-from-147-to-148)
-under `v1.4.11` before upgrading to `v1.4.12`; the `--enable-task-events-v2` activation path is
-retired in `v1.4.12`. Background repair rebuilds indexed observations from committed Tasks.
-Queries may report an unavailable or building index during recovery. The retired `1.4.0` offline Task ID
-converter (`qexp admin migrate`) is removed in `1.5.0`. Task, Group, and Attempt metadata keeps
-record schema 6. Shared registrations use version 1 with a boolean `recovery_prepared`. Enrollment
-publishes a new eligible registration as unprepared until the local rollback journal has been retired
-durably. A Project can be inspected or accept unactivated submissions before this machine registers.
+The current `qqtools.plugins.qexp` runtime implements the clean-break Format-7 architecture
+(`name: "qexp-runtime"`, `format: 7`, `minimum_reader_format: 7` in flat `schema/version.json`)
+with zero legacy Format 5/6 or nested-Format-7 runtime fallbacks. Legacy roots fail closed before
+mutation (`FailClosedError`); see
+[Format-7 Clean-Break Cutover (Owner-Approved L3)](qexp_upgrade_guide.md#format-7-clean-break-cutover-owner-approved-l3)
+for the mandatory stop/drain/snapshot/re-init cutover runbook and
+[qexp CLI Design §6.4](qexp_cli_design.md#64-visual-language-and-core-command-surface) for the
+current CLI surface and visual language.
 
-Historical terminal (`succeeded`, `failed`, `cancelled`) `cursor_v1` Task records remain directly
-readable on disk without an offline rewrite, normalizing in memory to Fork B+ `placement` with
-`scheduling = None`. Terminal Attempts with no execution authority store a null authority mode,
-preserving their attribution, outcome, and retry restrictions.
+New Projects initialize flat Format-7 truth (`schema/version.json`, `scheduling/rank-authority/`,
+`indexes/ready/`, `indexes/dependency/`, `indexes/observation/`, `obligations/`, and `groups/`/`tasks/`).
+Multi-writer shared filesystems require two-endpoint Class A mount qualification via
+`qexp admin qualify-mount` (`project/mount-qualification.json`) before multi-host writes are admitted.
+All read-only observation queries run over 6-view shared-FS CoW shards (`obs:00..0f`, zero SQLite)
+and fail closed when a projection is unbuilt or degraded; `qexp admin repair` rebuilds projections
+from authoritative truth.
 
 ## One machine name per MachineRuntime
 
@@ -70,30 +68,6 @@ When every named target machine differs from the submitting machine and its shar
 missing, expired, superseded, or retired, `--dry-run` reports it in `preview.evidence_gaps` and a
 committed submission warns with actionable remediation to restore scheduling or retarget placement.
 The submission JSON keeps `schema_version` 1.
-
-## One-time registration protocol downtime exception
-
-For the registration protocol upgrade from qqtools 1.3.27 only, the owner approved
-a coordinated downtime deployment on 2026-11-02. Before upgrading, the operator
-stops training and **all** old qexp processes across participating machines,
-including agents, independent CLI/recovery commands, and residual Project I/O
-workers. No old process may restart during the upgrade or write converted state
-afterward. Upgrade all packages before starting any new agent. Agents can then
-start at different times and automatically convert discoverable registered roots.
-No per-Project conversion or activation command is required; `qexp admin upgrade
-status` is optional inspection.
-
-This is an explicit deployment precondition, not a remote-process detection
-guarantee. Source registration rollback does not honor a new protocol marker;
-stopping only agents or replacing package files cannot exclude old writers.
-The exception does not change other rolling-upgrade promises. Durable unfinished effects remain recovery
-obligations even when their processes have exited. Unavailable roots retry when
-accessible; unknown or damaged state blocks conversion without resetting it.
-Each newly started machine prepares its own local registration journal before
-shared mutations; a shared activation cannot certify another machine's journal.
-New Projects use the target protocol directly. Delivery requires released-source
-fixtures, crash/retry tests, and actual stop/upgrade/start verification; this
-contract alone is not evidence that those checks have passed.
 
 ## Retiring an expired peer registration
 
@@ -212,31 +186,18 @@ pitch or delivery change description, with explicit approval.
 
 ## Protected workflows
 
-- For 1.4.0 the owner retired direct rolling upgrades from earlier releases on
-  2026-12-04. Existing Projects and machines must complete the released 1.3.35
-  procedures before the package switch. Close or finish historical migration work
-  on the bridge. New installations start directly with the current format.
-
-- Machine-rolling upgrade observation: `qexp admin upgrade status` observes locally
-  registered Projects and `qexp admin upgrade advance` attempts bounded shared
-  Project work. Optional progress is observational and never a prerequisite for
-  activation, compatible admission, or running-workload continuity. A slice can
-  inventory one entry, advance part of a large source, or change a stage; it does
-  not promise one completed record.
-
-- Agent lifecycle independence: submit and launch a Task, stop or crash only the machine agent,
+- **Agent lifecycle independence:** submit and launch a Task, stop or crash only the machine agent,
   allow the real runner to finish, then start the agent and observe the original Task/Attempt
   terminal outcome without manual repair or a successor launch.
-
-- New project activation: `qexp agent init --machine NAME -> qexp project init -> qexp project register -> qexp agent start`
-  (Owner-approved surface simplification for `v1.4.3`: replaces top-level `qexp init` with `qexp agent init`.)
-- New project submission and observation:
+- **New project activation:**
+  `qexp agent init --machine NAME -> qexp project init -> qexp project register -> qexp agent start`
+- **New project submission and observation:**
   `qexp agent init --machine NAME -> qexp project init -> qexp project register -> qexp run -- <command> -> qexp ps / qexp show @last / qexp logs @last`
-  (Owner-approved surface simplification for `v1.4.3`: replaces `qexp init` -> `qexp agent init` and `qexp submit` -> `qexp run`; `qexp run` accepts `-- COMMAND...` or direct `qexp run python ...` / `qexp run -f MANIFEST`; see [`qexp_cli_design.md`](qexp_cli_design.md) §2.4)
-- Legacy Project migration uses the released 1.3.35 bridge: run
-  `qexp admin migrate agent --project PATH --machine NAME` there, verify the
-  binding and original Attempt outcome, then upgrade to 1.4.0. The owner
-  approved retiring this entry point from 1.4.0 on 2026-12-04.
+  (`qexp run` accepts `-- COMMAND...`, direct `qexp run python ...`, or `qexp run -f MANIFEST`;
+  see [`qexp_cli_design.md`](qexp_cli_design.md) §2.4).
+- **Format-7 `admin upgrade` inspection boundary:** Without `-p/--project`, `qexp admin upgrade status`
+  returns a static `NoActiveUpgrade` response; with an explicit `-p/--project`, it inspects the
+  target Project root and fails closed on missing, corrupt, or non-Format-7 roots.
 
 `agent init --machine NAME` initializes or deliberately replaces only the local MachineRuntime identity
 and global agent configuration. `project init [PATH]` creates shared Project truth, and `project
@@ -246,28 +207,9 @@ enrolls a Project. After MachineRuntime initialization, daemon mode permits star
 enabled, registered Projects. On-demand mode still requires at least one enabled, registered
 Project. Machine-only daemon startup is independent of optional idle work.
 
-The owner-approved compatibility decision of 2026-11-03 relaxes the protected activation
-workflow's registration prerequisite for daemon startup only. Machine-only readiness requires
-current singleton ownership and completed machine-local ownership/recovery reconciliation.
-Unknown registry or ownership evidence cannot establish an empty, ready machine. Existing
-Project readiness checks remain required whenever enabled Projects are present.
-
 Unless `--no-activate` is supplied, `run` activates the local agent for an existing binding
 and submitted work eventually converges through its normal scheduling lifecycle. `--no-activate`
 is an explicit non-activation exception, not an additional prerequisite for the main workflow.
-
-On 1.3.35, `admin migrate agent` handles only a project carrying legacy metadata. It verifies and stops the old
-agent, imports that project's local evidence, and enables its binding. If a prior registration from
-another machine runtime remains, migration may replace it only after that registration's shared
-write eligibility expires; local PID or runtime-path observations cannot shorten this interval. A
-failed migration must not mark the project migrated or release or overwrite resources belonging to
-another project.
-
-For the 1.3.35 historical bridge, importing a drained schema-6 Project which
-still needs the 1.3.15 capabilities establishes the machine binding and defers
-agent startup. Run the participant-attested activation on that binding. The
-read-only check can report blockers without replaying local registration work.
-Normal enrollment continues to require a supported active Project.
 
 ## Machine setup, Project enrollment, and image reuse
 
@@ -364,14 +306,14 @@ daemon binding selects daemon, otherwise enabled bindings select on-demand; stor
 fallback and an empty inventory selects daemon.
 
 The running agent may make an idle registered binding dormant after every service
-lane proves quiescence against the same durable Project activation checkpoint.
+lane proves quiescence against the same durable Project activity/scope state.
 Dormancy only evicts hot machine-local service context. New shared work advances
-the checkpoint and is found by a fair cold poll with a budget of four dormant
-bindings per scheduler cycle. After the observation interval (five seconds for daemons, 60 seconds for on-demand agents), the fallback revisit envelope is
-`ceil(dormant_bindings / 4)` cycles plus filesystem latency. A stopped agent is
-not remotely awakened. New borrow claims remain blocked whenever an enabled
-binding is omitted from primary-demand inspection. See the
-[binding working-set contract](qexp_working_set.md).
+hints and is found by a fair cold poll with a budget of four dormant bindings per
+scheduler cycle. After the observation interval (five seconds for daemons, 60 seconds
+for on-demand agents), the fallback revisit envelope is `ceil(dormant_bindings / 4)`
+cycles plus filesystem latency. A stopped agent is not remotely awakened. New borrow
+claims remain blocked whenever an enabled binding is omitted from primary-demand
+inspection. See [Binding working set and residency](qexp_runtime_spec.md#binding-working-set-and-residency).
 
 Activation delivery is per registration generation. Each consumer advances a
 contiguous shared cursor only after all local service lanes have persisted their
@@ -403,22 +345,11 @@ Recommended reading order:
 
 ## Breaking Schema Cutover
 
-The Group/Task/Attempt model intentionally does not provide backward compatibility for
-Batch-era control data.
+Format-7 is a clean-break L3 cutover:
 
-Rules:
-
-- Batch-era control data is not migrated
-- the new implementation does not provide legacy readers or compatibility commands
-- unsupported schemas fail before any agent or mutating command starts
-- the implementation should fail fast on an unsupported schema instead of partially
-  interpreting old truth
-- the released 1.3.35 bridge upgrades a drained schema-5 root using `qexp admin migrate schema --project PATH --to-schema 6`; it must have
-  no active claim or running Attempt, and no mixed-schema runtime is supported
-
-Loss of Batch-era qexp scheduling metadata is a known and accepted product risk. The schema-5
-to schema-6 migration is a one-way control-root upgrade, not Batch-era compatibility, export,
-or a legacy reader.
+- legacy Batch-era, schema-5, schema-6, and nested-Format-7 roots are not migrated in place
+- unsupported or malformed schemas fail closed before any agent or mutating command starts
+- see [Format-7 Clean-Break Cutover (Owner-Approved L3)](qexp_upgrade_guide.md#format-7-clean-break-cutover-owner-approved-l3) for the drained cutover procedure
 
 ## 3. Product Summary
 
@@ -441,7 +372,7 @@ and Attempt logs.
 It cooperates across machines through ranked First-Fit scheduling:
 
 - Tasks receive monotonic `scheduling.queue_rank` values at submission time (total order `(queue_rank, task_id)`)
-- idle eligible agents pull fitting queued Tasks from `ready_v3` in ranked First-Fit order
+- idle eligible agents pull fitting queued Tasks from the Format-7 `ready` CoW projection in ranked First-Fit order
 - operators can reorder, pause/resume, or retarget unclaimed queued Tasks in place (`qexp task move`, `qexp task pause|resume`, `qexp task placement set`)
 - one globally exclusive claim decides who executes
 
@@ -1602,7 +1533,7 @@ Rules:
   resolved Fork B+ placement (`placement_mode`, `placement_machines`), and the submission's Worker Set additions
 - a retry loads the existing operation before resolving machine-relative values
 - the same key and canonical raw request reuse the first operation's resolved context and
-  converge even when retried from another machine (including across `1.4.6 -> 1.5.0` ranked submission upgrades)
+  converge even when retried from another machine
 - retry never reinterprets `current`, regenerates Task IDs, reallocates `queue_rank` once planned, or recomputes Worker Set additions
   against newer Group state
 - the same key with a different canonical raw request fails with an idempotency conflict
@@ -1959,20 +1890,27 @@ visible reserved unreserved
 The extended live view is opt-in observation for new Tasks. It never changes the
 submitted command's `output_mode`, stdout/stderr descriptors, training control,
 or cancellation authority. The application may report progress without an
-observer, and exiting a viewer leaves training running. Existing progress-v1 and
-Attempt logs remain available. A Task without structured reports keeps its log
+observer, and exiting a viewer leaves training running. Attempt logs remain
+available alongside structured progress reports. A Task without structured reports keeps its log
 view; attachment does not instrument an already running process.
 
 `qexp run --live-progress` and `--no-live-progress` are mutually exclusive
 for command and file input. Omission inherits. A manifest accepts exact boolean
 or null at `defaults.live_progress` and `tasks[].live_progress`; omission and
-null inherit. Strings, numbers, and duplicate YAML keys are errors. Resolution
-order is invocation, Task, manifest default, Group default, then false. The
-choice is frozen with the first preparing Submission Operation and survives
-replay, queuing, and retries. Explicit submission choices never mutate a Group.
-Changing a Group default affects only new submissions. A missing Group created
-by submission starts with false; unavailable optional policy freezes false for
-inheriting Tasks with a bounded diagnostic, while explicit Task choices survive.
+null inherit. New and unconfigured Groups default to `live_progress_mode = "off"`
+(`effective_live_progress = false`); `qexp group set GROUP --live-progress` sets
+`"on"`. Resolution order is invocation > Task > manifest default > Group default >
+false. Explicit submission intent (`--live-progress` / `--no-live-progress`,
+Task-level, or manifest default) becomes durable in the `PREPARED` manifest,
+while an inheriting grouped submission freezes the Group's authoritative
+`effective_live_progress` under `SharedLockRank.GROUP` (`40`) when continuation
+records `Group.pending_submission` and persists it on the `COMMITTED` manifest
+(surviving materialization, finalization recovery, queuing, and retries). At
+launch, the frozen per-Task boolean is emitted as `QEXP_PROGRESS_DETAIL` (`"1"` / `"0"`)
+whenever a launch receives a `QEXP_PROGRESS_PATH` mailbox. Explicit submission choices never mutate a Group, and changing a Group
+default affects only new submissions. At launch time, malformed or timed-out
+`project/progress-policy.json` reads (or unsafe/symlinked local `evidence/` paths)
+fail closed with no progress mailbox while allowing the Attempt to launch normally.
 
 For an existing published Group, `qexp group show GROUP --progress` reports
 the effective boolean, policy revision, source (`default` or `configured`), and
@@ -1987,14 +1925,15 @@ finite compact progress portion. `--details` prints all accepted current metrics
 and completeness information once; `--watch` refreshes a compact human view;
 `--watch --details` refreshes the detailed view. Details change presentation
 only, never collection. `--watch --format` and redirected watch output remain
-invalid. Finite JSON stays a single ANSI-free structured result: its existing
-`progress` field keeps the v1 shape, with separate `progress_extended` and
-`selected_progress_version` (`1`, `2`, or null) fields. A missing extension is
-unavailable, not a fabricated empty metric set.
+invalid. Finite JSON stays a single ANSI-free structured result: Format-7 emits wire
+`protocol_version = 3` progress via `progress_scoped` and
+`selected_progress_protocol_version`, keeping legacy `progress`,
+`progress_extended`, and `selected_progress_version` envelope keys as
+unavailable/null. A missing extension is unavailable, not a fabricated empty
+metric set.
 
-The legacy JSON selector chooses v1/v2 by accepted report time, preferring v2
-on a tie. Human viewers use the cross-version same-source selector defined
-below, including v3. They never join old metrics to newer progress. The compact view shows stage, current/total/unit, message, and report
+Human viewers use the same-source wire `protocol_version = 3` selector defined
+below and never join old metrics to newer progress. The compact view shows stage, current/total/unit, message, and report
 age; details show every accepted metric and omission reason. Unknown totals do
 not create a percentage. An old report retains its original absolute time and
 age; the 2-second viewer refresh does not imply a new report. No countdown,
@@ -2161,12 +2100,15 @@ Equal `--expect-machine` values at multiple command levels are accepted. Conflic
 fail before dispatch. `agent init --machine NAME` names the machine-global identity that every Project
 registration uses, and `admin retire PATH --machine NAME` selects an expired peer.
 
-Ordinary Project commands resolve `--project PATH`, `QEXP_SHARED_ROOT`, the nearest initialized
-Project in the current-directory ancestry, then saved context. A directory and its `.qexp` control
-directory normalize to the same Project. An explicit, environmental, or discovered malformed
-target fails instead of falling through; read-only discovery creates nothing. Common options may
-occur before or after the command path, before a submission payload separator. Equal duplicates
-normalize to one value and conflicting duplicates fail. Tokens after `run --` (or the command positional) remain literal.
+Ordinary Project commands resolve `-p/--project PATH`, `QEXP_SHARED_ROOT`, the nearest initialized
+Project in the current-directory ancestry (`cwd_ancestor`, read-only `git`-style upward search),
+saved context (`<machine_runtime_root>/cli/saved-context.json`), then the sole enabled registered
+Project in `projects-registry.json`. File/manifest input (`run -f`) checks `manifest_ancestor`
+before `cwd_ancestor`. A directory and its `.qexp` control directory normalize to the same Project.
+An explicit, environmental, or discovered malformed `.qexp` target fails closed instead of falling
+through; read-only discovery creates nothing. Common options may occur before or after the command
+path, before a submission payload separator. Equal duplicates normalize to one value and conflicting
+duplicates fail. Tokens after `run --` (or the command positional) remain literal.
 
 After a valid implicit selection, a command operating on that one Project presents
 `Project: <canonical-project-directory>` once before binding-dependent work. Environment, parent
@@ -2459,16 +2401,20 @@ arbitrary application I/O.
 
 Per-Task environment overrides (`qexp run -e KEY=VALUE` / `--env`, leading `KEY=VALUE`, manifest
 `defaults.env` and `tasks[i].env` where `null` unsets a default, `--no-inherit-env`, and
-`--inherit-local-env`) are stored in an immutable top-level `operation["task_env"]` namespace on the
-Submission Operation (not on `TaskRecord`), alongside the 15-key curated `resolve_task_env()`
-capture allowlist and 64-hex `submitting_runtime_id`. Reserved keys (`CUDA_VISIBLE_DEVICES`,
+`--inherit-local-env`) are captured on the Format-7 submission payload alongside the curated 15-key
+`resolve_task_env()` submit-time capture allowlist (`submitting_runtime_id`, `captured_present`,
+`captured_unset`): `--no-inherit-env` (`inherit_mode="none"`) skips submitter capture so the
+executing agent environment remains the base; `--inherit-local-env` (`inherit_mode="local"`) forces
+applying the submitter's captured curated `TOOLCHAIN_ENV_KEYS` and `PORTABLE_ENV_KEYS` (plus
+`captured_unset` except `PATH`) even across runtimes; `auto` applies toolchain+portable keys on the
+same runtime and drops foreign toolchain keys on cross-runtime spillover (applying portable
+`captured_present` keys only). Reserved keys (`CUDA_VISIBLE_DEVICES`,
 `NVIDIA_VISIBLE_DEVICES`, `QEXP_*`, including `env` wrapper smuggling) are rejected while
-`PYTHONPATH` is permitted; previews redact values to `env_keys` only; non-empty explicit `env` or
-non-default inheritance requires `task_env_v1` in `<project>/.qexp/project/writer-capabilities.json`
-(enabled on fresh Projects or via `qexp admin upgrade advance --project PATH --enable-task-env-writers`).
-Runner launch resolves `task_env` synchronously after launch intent (failing closed with guardian
-exit `78`), resolves `argv[0]` against the resolved child `PATH` (exiting `127` if missing), and
-injects read-only `QEXP_TASK_ID`, `QEXP_GROUP_NAME` (`""` if ungrouped), and `QEXP_ATTEMPT_NUMBER`.
+`PYTHONPATH` is permitted; previews redact values to `env_keys` only. Runner launch resolves
+`task_env` synchronously after launch intent (failing closed on error), resolves `argv[0]` against
+the resolved child `PATH` (exiting `127` if missing), strips stale inherited `QEXP_*` values, and
+injects verified read-only `QEXP_TASK_ID`, `QEXP_GROUP_NAME` (`""` if ungrouped), and
+`QEXP_ATTEMPT_NUMBER` on every launch.
 
 The launch-handoff policy defaults to 10 seconds and accepts finite values from 1 through
 300 seconds. It applies to subsequent launch and retry Attempts and is frozen when the local
@@ -2540,12 +2486,9 @@ leave downstream work waiting, while upstream failure or cancellation blocks rat
 the downstream Task. Cleanup rejects a Task while any direct dependent remains anywhere in the
 Project.
 
-Fresh Projects activate both `task-dependencies-v1` and `task-dependencies-v2`. Existing Projects
-continue evaluating existing same-Group dependencies during the machine-rolling upgrade. In 1.3.30,
-new dependency declarations and edits wait for v2 activation and audited reverse coverage. Missing or damaged
-coverage blocks cleanup and is repaired from Task truth; it does not change dependency-gate or
-claim behavior. A process that does not support the activated v2 capability rejects the Project
-before mutation or scheduling.
+Format-7 Projects always enable Project-wide Task dependencies with an active reverse dependency
+projection. Missing or damaged coverage blocks cleanup and is repaired from Task truth; it does not
+change dependency-gate or claim behavior.
 
 `task list --name NAME` uses case-sensitive exact matching inside one bounded indexed candidate
 page. Names do not become mutation identifiers. An empty result with a continuation cursor means
@@ -2627,11 +2570,8 @@ shell-safe continuation command.
 - `qexp admin repair --project PATH [--retry-intervention]`
 - `qexp admin clean --project PATH`
 - `qexp admin operation REFERENCE --project PATH`
-- `qexp admin upgrade status | advance [--project PATH] [--enable-task-env-writers] [--enable-idle-job-activation-writers]`
-- `qexp admin upgrade pause | plan | apply | validate | resume --project PATH`
-- Bridge 1.3.35 only: `qexp admin migrate schema --project PATH --to-schema 6`
-- Bridge 1.3.35 only: `qexp admin migrate schema6 {check|start|status|attest|resume} --project PATH [--group-ready-members]`
-- Bridge 1.3.35 only: `qexp admin migrate log --project PATH --machine NAME --task-id TASK --attempt-number NUMBER`
+- `qexp admin qualify-mount --project PATH --mode two_endpoint --role {alpha,beta} --probe-run-id ID`
+- `qexp admin upgrade {status,advance,pause,plan,apply,validate,resume} [--project PATH]` *(Format-7 static `NoActiveUpgrade` shell; explicit `-p/--project` on `admin upgrade status` inspects the target root and fails closed if missing, corrupt, or non-Format-7)*
 
 Project repair follows the durable full-audit contract in
 [qexp resumable maintenance](qexp_maintenance.md). `admin repair` keeps its
@@ -2724,38 +2664,6 @@ use the guarded mutation contract described below; they are not forwards for ret
 spellings. The target CLI does not promise aliases for the old flat `list`, `inspect`, or
 hyphenated Group command spellings.
 
-### Upgrade progress and contention
-
-Upgrade progress describes shared Project metadata for all participating machines.
-The invoking machine's registry determines discovery scope, not a private shard of
-migration work. Status reads committed metadata without enumerating source history.
-
-The optional version-1 `progress` envelope reports a stage, scan epoch, completed
-sources, inventoried entries, nullable total, remaining stages, and the time of
-last committed semantic progress. Inventory counts are separate from completed
-work. Only `total_kind=snapshot_exact` permits a percentage, and an empty exact
-stage displays `0/0` without a percentage. An exact total describes the last
-committed revision-bound snapshot; status does not detect subsequent source changes.
-The next advancing slice checks the binding. Directory changes or cursor restarts
-start a new epoch and discard the old numerator and denominator. During bounded
-ordinal reconstruction the completed count is unavailable.
-
-Large Submission sources may report validated byte checkpoints. Several byte
-slices count as one source only after validation and required locator publication.
-Source replacement restarts byte progress. Inventory and reconstruction never
-refresh `progress.last_progress_at`; the existing top-level journal-update time
-retains its diagnostic meaning. Missing, old, or invalid progress displays
-`Progress: unavailable` while ordinary state, blockers, and next actions remain.
-
-Advance adds an invocation result separate from durable state. It identifies
-whether this invocation committed a slice, an upgrade or schema lock miss, a
-probe deadline, and any own semantic delta. Lock contention is waiting, and does
-not identify a holder or prove progress. Only comparable snapshots captured by
-that invocation can establish that another coordinator advanced shared Project
-work. Unchanged or unavailable evidence means progress is unconfirmed. A single
-status read cannot prove a stall. Repair-required, paused, inaccessible,
-validation-failed and admission-blocked states retain precedence and next actions.
-
 ## 17. Acceptance Checklist
 
 - [ ] Shared mode requires explicit machine identity.
@@ -2791,9 +2699,9 @@ validation-failed and admission-blocked states retain precedence and next action
   while verified absent local capacity may be released independently of shared finalization.
 - [ ] Single Task submission remains YAML-free.
 - [ ] New submissions create no public Batch identity.
-- [ ] Unsupported or un-activated `cursor_v1` schema fails fast and is not read or mutated by ordinary commands until `ranked-queue-v1` is activated.
+- [ ] Pre-Format-7 or unsupported Project schema fails closed and is not read or mutated by ordinary commands.
 - [ ] Multiple machine-local submissions can populate one Group.
-- [ ] Fresh Projects initialize `"ranked-queue-v1"`, `scheduling/rank-authority.json`, and `ready_v3/` directly without legacy `.qexp/indexes/ready/` or `.qexp/operations/availability/`.
+- [ ] Fresh Format-7 Projects initialize flat `schema/version.json` (`format: 7`), `scheduling/rank-authority.json`, and CoW `indexes/ready/` directly without legacy activation markers or migration bridges.
 - [ ] Ungrouped submissions default to `placement = {mode: "machines", machines: [<verified_submitting_machine>]}` and grouped submissions default to `placement = {mode: "group", machines: []}`.
 - [ ] `qexp run [--front] [--group G] [--workers g1,g2] [--worker g1 ...]`, `qexp clone`, and
       `qexp run -f manifest.yaml [--front]` allocate monotonic `queue_rank` blocks using Fork B+
@@ -2822,13 +2730,13 @@ validation-failed and admission-blocked states retain precedence and next action
 - [ ] Every CLI leaf is classified as finite, raw, continuous, or compatibility diagnostic;
       raw and continuous leaves reject structured format selection before domain work begins.
 - [ ] Finite JSON and human output use the same canonical result and preserve the same exit code.
-- [ ] Idle eligible agents pull fitting queued Tasks from `ready_v3` through a globally exclusive claim.
+- [ ] Idle eligible agents pull fitting queued Tasks from the CoW Ready index (`indexes/ready/`) through a globally exclusive claim.
 - [ ] Agents do not pre-claim more work than they can promptly execute.
 - [ ] Worker Set expansion and drain work during active execution.
 - [ ] Worker removal cannot strand queued Tasks (`post_transition_eligibility` over durable base placement).
 - [ ] Pause (both Group dispatch pause and single-Task queued pause) and cancellation linearize against the final launch gate.
 - [ ] Every failed claim or launch path releases provisional GPU capacity idempotently.
-- [ ] Bulk submission exposes and enforces an explicit idempotency-key contract (including `1.4.6 -> 1.5.0` ranked submission digest replay compatibility).
+- [ ] Bulk submission exposes and enforces an explicit idempotency-key contract.
 - [ ] Cross-machine retry with the same key reuses the first operation's resolved
   submission context instead of reinterpreting `current`.
 - [ ] Running work is never migrated by clearing its claim.
@@ -2881,9 +2789,11 @@ Continuations must supply the same filters; empty filters mean unfiltered.
 Page size may change between requests.
 
 JSON pages contain `items`, `next_cursor`, `consistency: "live"`,
-`index_generation`, and `stop_reason` (`page_full`, `budget_exhausted`, or
-`exhausted`). Items retain the Task summary and complete dependency fields.
-There is no exact count. Follow a non-null cursor even after an empty page.
+`index_generation`, and `stop_reason` (`page_full`, `budget_exhausted`,
+`candidate_limit`, or `exhausted`). Items retain the Task summary and complete
+dependency fields. Multi-page residual-filtered continuations keep
+`total_matched = None` (never synthesizing a running sum across live pages).
+Follow a non-null cursor even after an empty page.
 A full final page may require another request to discover the end.
 
 Each candidate is checked against current Task truth. A valid cursor chain returns
@@ -3019,11 +2929,11 @@ most 64 bytes. Invalid arguments return False without channel writes.
 in signature order without I/O or runtime configuration. Metric omission is
 valid input. Empty errors do not prove publication.
 
-V3 adds separate overall and activity scopes. Human finite/show/watch viewers
-read the v3 Push channel (with on-demand log-tail Pull fallback when absent).
+Wire `protocol_version = 3` separates overall and activity scopes. Human finite/show/watch viewers
+read the Push channel (with on-demand log-tail Pull fallback when absent).
 JSON show exposes `progress_scoped` and `selected_progress_protocol_version`,
 retaining the `progress`, `progress_extended`, and `selected_progress_version`
-envelope keys as unavailable/null when v1/v2 snapshots are absent.
+envelope keys as unavailable/null.
 
 qPipeline reports committed training steps as overall labeled Training, retaining
 them during evaluation using its valid start fact or last committed training
@@ -3145,7 +3055,7 @@ rebind, resume, confirmation and agent startup commands.
 Surface rules, target/option grammar, and human-output contracts
 are governed by [`qexp_cli_design.md`](qexp_cli_design.md).
 
-`qexp` exposes one canonical command tree organized into Everyday commands (`ps`, `queue`, `history`, `run`, `clone`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`, `use`, `completion`, `up`, `down`, `status`, `doctor`), Management resources (`project`, `agent`, `task`, `group`, `machine`), and single-word `admin` diagnostics/recovery commands (`check`, `repair`, `clean`, `binding`, `ready`, `operation`, `log`, `attempts`, `retire`, `rebind`, `unstick`, `upgrade`; `migrate` was retired in `1.5.0`). Bare `qexp` prints grouped help split across Everyday, Management, and Admin & Recovery commands without side effects. Common aliases are command-local: `--json` is equivalent to `--format json`, `-p` aliases `--project`, `-q` aliases `--quiet` where submission or `retry` supports quiet IDs, `-y` aliases `--yes` on confirming mutations and initialization, and `-w` aliases `--watch` on `ps`, `queue`, and `show`. Raw/continuous commands (`logs`, `show --watch`, `ps --watch`, `queue --watch`, `agent run`) reject both `--format` and `--json` before performing domain work, while redirected log output preserves application bytes verbatim including non-UTF-8 sequences.
+`qexp` exposes one canonical command tree organized into Everyday commands (`ps`, `queue`, `history`, `run`, `clone`, `show`, `why`, `logs`, `cancel`, `retry`, `wait`, `gpus`, `cpus`, `notify`, `use`, `completion`, `up`, `down`, `status`, `doctor`), Management resources (`project`, `agent`, `task`, `group`, `machine`), and single-word `admin` diagnostics/recovery commands (`qualify-mount`, `check`, `repair`, `clean`, `binding`, `ready`, `operation`, `log`, `attempts`, `retire`, `rebind`, `unstick`, `upgrade`). Bare `qexp` prints grouped help split across Everyday, Management, and Admin & Recovery commands without side effects. Common aliases are command-local: `--json` is equivalent to `--format json`, `-p` aliases `--project`, `-q` aliases `--quiet` where submission or `retry` supports quiet IDs, `-y` aliases `--yes` on confirming mutations and initialization, and `-w` aliases `--watch` on `ps`, `queue`, and `show`. Raw/continuous commands (`logs`, `show --watch`, `ps --watch`, `queue --watch`, `agent run`) reject both `--format` and `--json` before performing domain work, while redirected log output preserves application bytes verbatim including non-UTF-8 sequences.
 
 After a freshly committed `run` or `clone` (never on `--dry-run`, failed
 submissions, or idempotent key replays), `qexp` serializes and atomically records
@@ -3221,7 +3131,7 @@ When the Task index is rebuilding, `ps` reports partial counts if the directory
 scan reaches its budget. Group wait requires a complete selection and returns
 exit 6 if its fallback scan cannot establish membership within budget.
 
-### Local binding drain and retired 1.4.0 offline migration
+### Local binding drain and Format-7 cutover
 
 `qexp project drain PATH [--wait] [--timeout SECONDS]` services terminal cleanup on a disabled
 local binding. Disable local admission before draining. A completed drain exits 0; a pending or
@@ -3229,6 +3139,5 @@ timed-out drain exits 2; enabled admission or unreadable evidence exits 1. Local
 separate GPU and CPU reservation lanes and recovery evidence, including representative identities
 and inspection completeness.
 
-The `1.4.0` single-Project offline Task ID migration command (`qexp admin migrate`,
-`QQTOOLS-COMPAT-0029`) was retired and removed in `1.5.0`. See the
-[upgrade guide](qexp_upgrade_guide.md#ranked-queue-activation-after-the-observation-upgrade).
+Pre-Format-7 migration commands (`qexp admin migrate`, `QQTOOLS-COMPAT-0029`) are retired. See the
+[Format-7 upgrade guide](qexp_upgrade_guide.md#format-7-clean-break-cutover-owner-approved-l3).

@@ -1,7 +1,7 @@
 ---
 doc_type: adr
 status: accepted
-updated_at: 2026-09-05
+updated_at: 2026-12-23
 archived_at:
 adr_id: ADR-QEXP-0007
 supersedes: []
@@ -62,6 +62,13 @@ Tasks run on the same Machine, but neither lane's admission consumes or gates th
   cancel Tasks, remove reservations, or terminate processes.
 - Mixed GPU-plus-CPU Task requests, CPU affinity, cgroup enforcement, dynamic CPU utilization
   inference, Group CPU quotas, and general multi-resource scheduling remain out of scope.
+
+## Format-7 CLI Note
+
+The mutually exclusive GPU/CPU lane isolation and machine-local `cpu_only_capacity` default (`0`)
+remain unchanged in Format-7. The CLI surface evolved from `--gpus 0 --cpus N` and
+`init --cpu-lane-capacity N` to `qexp run --cpu` / `--cpus N` and `qexp cpus <N>` (stored at
+`<MachineRuntime>/cpu-policy.json`).
 
 ## References
 

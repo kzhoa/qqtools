@@ -70,7 +70,7 @@ def _rank_run(rank: int, directory: str, modes: tuple[str, ...]) -> None:
                     observers.bind("evaluation_committed", tracker.on_eval_end)
                 if rank == 0 and mode != "disabled":
                     if mode in {"qexp", "qexp_detail"}:
-                        os.environ["QEXP_PROGRESS_V3_PATH"] = str(root / "progress.json")
+                        os.environ["QEXP_PROGRESS_PATH"] = str(root / "progress.json")
                         os.environ["QEXP_PROGRESS_DETAIL"] = "1" if mode == "qexp_detail" else "0"
                         factories = (qexp_progress_factory,)
                     elif mode == "factory_failure":

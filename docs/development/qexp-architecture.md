@@ -1,84 +1,83 @@
 # qexp architecture
 
-Decision-ownership map and extension checklists for `qexp`. Authoritative contracts: [product spec](../spec/qexp/qexp_product_spec.md) (protected workflows) and [runtime spec](../spec/qexp/qexp_runtime_spec.md) (§4 invariants, §9.7 Project I/O, §17 Agent lifecycle).
+Format-7 layered architecture, decision-ownership map, lock-rank summary, and extension checklists for `qexp`. Authoritative contracts: [product spec](../spec/qexp/qexp_product_spec.md) (protected workflows), [runtime spec](../spec/qexp/qexp_runtime_spec.md) (§4 invariants, storage/isolation/agent lifecycle), [maintenance spec](../spec/qexp/qexp_maintenance.md), and [ADR-QEXP-0013](../adr/qexp/0013-format7-clean-break-layered-architecture.md).
 
-**Core rule — coordinate from current facts:** events and derived indexes only prompt work; every commit boundary re-verifies current authority under its own fence. A queue entry, free GPU, or live process observation never substitutes for committed Attempt launch authorization.
+**Core rule — coordinate from current facts:** events, activity hints, and derived CoW projections only prompt work; every commit boundary re-verifies current authority under its own lock order and fencing token. A ready entry, free GPU, or live process observation never substitutes for committed Attempt launch authorization.
 
-## Task lifecycle flow
+## Layered DAG (L0–L4)
 
-```text
-CLI submission ──► shared Project ──► ready projection ──► ranked provider
-                   │ Task + Submission                     │ candidate
-                   │                                       ▼
-                   │                 Machine Agent ──► fenced claim
-                   │                 local capacity        │
-                   │                                       ▼
-                   │                            launch authorization
-                   │                                       │
-                   │                                       ▼
-                   ◄── terminal publication ◄── local evidence ◄── runner
-                   │
-                   └──► observation events ──► local query cache ──► CLI
+`src/qqtools/plugins/qexp/` is organized into 10 packages across five strictly acyclic layers, paired with the 3-file pure-stdlib progress SDK under [src/qqtools/qexp/](../../src/qqtools/qexp/):
+
+```mermaid
+flowchart TD
+    L4["L4: app/ & entry/ (CLI, commands, queries, progress, notifications, thin entrypoints)"]
+    L3["L3: agent/ (daemon, reactor, dispatch, local_lanes, idle_controller, working_set)"]
+    L2_EX["L2: execution/ (launch_gate, launcher, runner, guardian, supervisor, reconciliation)"]
+    L2_PR["L2: projections/ (coverage CoW, ready, dependencies, observation, runner/audit)"]
+    L1_P["L1: project/ (Format-7 truth, ScopeFence, tx, group_control 6-mod, obligations)"]
+    L1_M["L1: machine/ (identity, registry, capacity, responsibilities, gpu_policy, idle_config)"]
+    L1_I["L1: isolation/ (QXP2 AF_UNIX SOCK_STREAM 4-slot pool, worker, oneshot, contracts)"]
+    L0_S["L0: storage/ (O_NOFOLLOW dir-fd store, cas_cell, locks, journal, mount_qual)"]
+    L0_K["L0: kernel/ (pure typed IDs, models, policies, clock, budget, algebra, errors)"]
+
+    L4 --> L3 & L2_EX & L2_PR & L1_P & L1_M & L1_I & L0_S & L0_K
+    L3 --> L2_EX & L2_PR & L1_M & L1_I & L0_S & L0_K
+    L2_EX --> L1_M & L0_S & L0_K
+    L2_PR --> L1_P & L0_S & L0_K
+    L1_P --> L0_S & L0_K
+    L1_M --> L0_S & L0_K
+    L1_I --> L0_S & L0_K
+    L0_S -. "0 imports" .- L0_K
 ```
 
-One Machine Agent supervises multiple registered Projects on one host; each Project may be shared across Machines. Isolated Project I/O workers carry binding and request identity across that boundary so stalled shared storage cannot block the Agent loop.
+- **Strict layer boundaries** (enforced by [test_layer_dag.py](../../tests/unit/qexp/gates/test_layer_dag.py) and [test_l4_boundaries.py](../../tests/unit/qexp/gates/test_l4_boundaries.py)): `kernel/` is pure stdlib; `storage/` never imports `kernel/`; `execution/` never imports `project/` or `isolation/` (hexagonal DTOs in [execution/ports.py](../../src/qqtools/plugins/qexp/execution/ports.py)); `agent/` accesses shared Project truth exclusively through `isolation/` workers (never imports `project/`); `entry/worker.py` never imports `machine/` or `app/`; `entry/cli.py` remains an isolated fast-path launcher.
+- **Test-only port boundary:** `InProcessProjectPort` lives under [tests/helpers/qexp/in_process_port.py](../../tests/helpers/qexp/in_process_port.py) (not production `isolation/`), sharing `dispatch_handler_fenced()` with [isolation/worker.py](../../src/qqtools/plugins/qexp/isolation/worker.py).
 
-1. **Visibility:** Staged Task files become visible only on owning Submission Operation commit. Rebuilt indexes must check the same commit condition.
-2. **Selection:** [ranked provider](../../src/qqtools/plugins/qexp/queue_providers/ranked_v1/provider.py) scans a bounded region and returns candidate + validation evidence. [claim](../../src/qqtools/plugins/qexp/runtime/claims.py) rechecks current authority before committing; budget exhaustion != empty queue ([claim validation tests](../../tests/unit/qexp/test_kernel_claim_validation.py)).
-3. **Execution:** Claim binds Attempt + fencing token; separate fenced `claimed → starting` commits launch authorization. Post-launch lease expiry alone never authorizes a replacement runner.
-4. **Recovery & Agent ownership:** Reconcile local reservations, process identity (PID + start ticks), and exit evidence against the original Attempt; retain local evidence until terminal cleanup conditions hold. Agent replacement separates signaling a process from runtime takeover: unreadable status / missing PID file is ambiguous evidence, not absence; replacement holds scheduler exclusion across final checks and publication ([Agent ownership tests](../../tests/integration/qexp/test_agent_ownership.py)).
-5. **Observation:** Writers durably invalidate the observation generation *before* mutating visible truth (watermark unchanged != no missed write). [query path](../../src/qqtools/plugins/qexp/runtime/observation/api.py) serves indexed queries only from clean projections—failing closed with `index_not_ready` (absent/building) or `index_unavailable` (dirty/corrupt/degraded); repair stays outside reads. Live pagination resumes after the last inspected key even on all-filtered pages ([publication tests](../../tests/integration/qexp/test_observation_publication.py)).
+## Subsystem and decision ownership map
 
-## Decision ownership map
-
-| Decision | Code entry | Proof still required |
+| Concern / Decision | Format-7 Owner(s) | Authority / Proof Required |
 | --- | --- | --- |
-| Next candidate | [queue_contracts.py](../../src/qqtools/plugins/qexp/runtime/queue_contracts.py), [registry.py](../../src/qqtools/plugins/qexp/queue_providers/registry.py) | Current eligibility at claim |
-| Agent replacement | [lifecycle.py](../../src/qqtools/plugins/qexp/agent/lifecycle.py), [setup.py](../../src/qqtools/plugins/qexp/agent/setup.py) | Runtime exclusion + predecessor identity evidence |
-| I/O result consumption | [ordinary.py](../../src/qqtools/plugins/qexp/agent/project_io/drivers/ordinary.py), [executor.py](../../src/qqtools/plugins/qexp/agent/project_io/executor.py) | Matching request, binding, and operation evidence |
-| Exact count / absence | [projection.py](../../src/qqtools/plugins/qexp/runtime/observation/projection.py), [dashboard.py](../../src/qqtools/plugins/qexp/runtime/observation/dashboard.py) | Complete coverage of claimed view |
-| Maintenance sleep | [maintenance_outbox.py](../../src/qqtools/plugins/qexp/runtime/maintenance_outbox.py), [maintenance_service.py](../../src/qqtools/plugins/qexp/runtime/maintenance_service.py) | Verified coverage of current work + wakeup for later changes |
+| Flat Format-7 schema & Class A mount qualification | [project/format.py](../../src/qqtools/plugins/qexp/project/format.py), [project/config.py](../../src/qqtools/plugins/qexp/project/config.py), [storage/mount_qual.py](../../src/qqtools/plugins/qexp/storage/mount_qual.py) | Flat `schema/version.json` (`format: 7`), 2-endpoint Class A checks for multi-writer roots |
+| Authoritative Task, Claim, Submission, Dependencies, Gather | [project/store.py](../../src/qqtools/plugins/qexp/project/store.py), [project/_common.py](../../src/qqtools/plugins/qexp/project/_common.py), [project/task_cell.py](../../src/qqtools/plugins/qexp/project/task_cell.py), [project/execution_claim.py](../../src/qqtools/plugins/qexp/project/execution_claim.py), [project/submission.py](../../src/qqtools/plugins/qexp/project/submission.py), [project/gather.py](../../src/qqtools/plugins/qexp/project/gather.py) | `ScopeFence` pre-write pending mark before `VersionedCasCell` CAS; post-lock `ProjectionSink` dispatch |
+| Group lifecycle, cancel barrier & worker removal (6-module Tier 3D DAG) | [project/group_control.py](../../src/qqtools/plugins/qexp/project/group_control.py) (facade), [project/_group_control_types.py](../../src/qqtools/plugins/qexp/project/_group_control_types.py) (pure DTO/cursor), [project/_group_control_tx.py](../../src/qqtools/plugins/qexp/project/_group_control_tx.py), [project/_group_control_scan.py](../../src/qqtools/plugins/qexp/project/_group_control_scan.py), [project/_group_control_cancel.py](../../src/qqtools/plugins/qexp/project/_group_control_cancel.py), [project/_group_control_worker_removal.py](../../src/qqtools/plugins/qexp/project/_group_control_worker_removal.py) | Disjoint `_tx`/`_scan` and `_cancel`/`_worker_removal` siblings ([test_group_control_boundaries.py](../../tests/unit/qexp/project/test_group_control_boundaries.py)); AB-01 guard under `10(SH)->40(EX)` |
+| Ready selection & continuation | [projections/ready/index.py](../../src/qqtools/plugins/qexp/projections/ready/index.py), [projections/ready/selector.py](../../src/qqtools/plugins/qexp/projections/ready/selector.py), [projections/ready/inspect.py](../../src/qqtools/plugins/qexp/projections/ready/inspect.py) | Two-phase `CoverageProof` + claim-time authority recheck; budget exhaustion != empty queue |
+| Bounded Format-7 Observation (zero SQLite) | [projections/observation/layout.py](../../src/qqtools/plugins/qexp/projections/observation/layout.py), [projections/observation/index.py](../../src/qqtools/plugins/qexp/projections/observation/index.py), [projections/observation/query_store.py](../../src/qqtools/plugins/qexp/projections/observation/query_store.py), [projections/coverage/cow_pages.py](../../src/qqtools/plugins/qexp/projections/coverage/cow_pages.py) | 6 key-prefixed CoW views (`0` primary, `1` `by_group`, `2` `by_history`, `3` `by_active`, `4` `by_name`, `5` `deletion_floors`) inside 16 `obs:00..0f` shards; `ObservationCursor` + `WorkBudget`; read-only safe (`chmod 0555`) |
+| Obligations, maintenance & full audit | [project/obligations.py](../../src/qqtools/plugins/qexp/project/obligations.py), [projections/runner/engine.py](../../src/qqtools/plugins/qexp/projections/runner/engine.py), [projections/runner/audit.py](../../src/qqtools/plugins/qexp/projections/runner/audit.py), [projections/runner/local_eligibility.py](../../src/qqtools/plugins/qexp/projections/runner/local_eligibility.py) | 4-phase obligation stepping, `OutboxTailProof`, 11-phase `FullAuditCoordinator`, host-local eligibility |
+| Machine capacity, 10-state responsibility & Idle Job | [machine/capacity.py](../../src/qqtools/plugins/qexp/machine/capacity.py), [machine/responsibilities.py](../../src/qqtools/plugins/qexp/machine/responsibilities.py), [machine/registry.py](../../src/qqtools/plugins/qexp/machine/registry.py), [machine/idle_config.py](../../src/qqtools/plugins/qexp/machine/idle_config.py) | `LocalLockRank.LOCAL_ADMISSION` (40); single-file `responsibilities/<acq>.json` & Option C `preemptible-lease.json` |
+| Isolated Project I/O (`QXP2`) | [isolation/contracts.py](../../src/qqtools/plugins/qexp/isolation/contracts.py), [isolation/pool.py](../../src/qqtools/plugins/qexp/isolation/pool.py), [isolation/worker.py](../../src/qqtools/plugins/qexp/isolation/worker.py), [isolation/oneshot.py](../../src/qqtools/plugins/qexp/isolation/oneshot.py), [isolation/sandbox.py](../../src/qqtools/plugins/qexp/isolation/sandbox.py), [entry/worker.py](../../src/qqtools/plugins/qexp/entry/worker.py) | `AF_UNIX SOCK_STREAM` `QXP2` 4-slot pool, executor epoch + binding authority fence, explicit `OperationContract` |
+| Launch, supervision, env & progress SDK | [execution/launch_gate.py](../../src/qqtools/plugins/qexp/execution/launch_gate.py), [execution/env.py](../../src/qqtools/plugins/qexp/execution/env.py), [execution/supervisor.py](../../src/qqtools/plugins/qexp/execution/supervisor.py), [entry/runner.py](../../src/qqtools/plugins/qexp/entry/runner.py), [src/qqtools/qexp/progress.py](../../src/qqtools/qexp/progress.py) | Fenced `claimed -> starting`, 15-key submit capture + `QEXP_TASK_ID`/`QEXP_GROUP_NAME`/`QEXP_ATTEMPT_NUMBER`, `QEXP_PROGRESS_PATH` (wire v3, fail-closed policy read) |
+| Daemon, reactor & CLI surface | [agent/daemon.py](../../src/qqtools/plugins/qexp/agent/daemon.py), [agent/reactor.py](../../src/qqtools/plugins/qexp/agent/reactor.py), [agent/working_set.py](../../src/qqtools/plugins/qexp/agent/working_set.py), [app/cli/spec.py](../../src/qqtools/plugins/qexp/app/cli/spec.py), [app/commands/context.py](../../src/qqtools/plugins/qexp/app/commands/context.py) | Resident/dormant working set; Core CLI families & ancestor discovery (`-p` > `QEXP_SHARED_ROOT` > `manifest_ancestor` > `cwd_ancestor` > saved context > sole enabled) |
 
-## Kernel and Project I/O boundaries
+## Layer and isolation boundaries
 
-- **Queue kernel vs provider:** Kernel owns typed observations and validation boundaries; provider owns ranking, traversal, and continuation. Registry selects a built-in provider statically (scoped override is test-only; no third-party runtime plugin loading).
-- **Project I/O lifecycle vs drivers:** Executor owns request preparation, consumption, and centralized mutation/worker-exit policy. Ordinary services share one `OrdinaryPass` per visit (unified stale retirement, backoff, retry); each driver owns input selection, handler execution, and outcome interpretation (e.g., source retirement). Special proof-order ops (`scheduler_launch_authorize`) stay outside `OrdinaryPass`.
-- **Budget admission vs local progress:** Ranked scans and maintenance share budget accounting (`InvocationLedger.admitted()`) while keeping separate ordering/checkpoint proofs. Rationale and rejected unified-driver prototypes: [ADR-QEXP-0012](../adr/qexp/0012-shared-work-admission-and-local-progress.md).
+- **Queue projection vs claim authority:** `projections/ready/` selects bounded candidates with `CoverageProof` and `WorkBudget`; `project/execution_claim.py` re-verifies Task, Group, registration, and Gather authority under lock before committing a claim.
+- **Isolation pool vs agent reactor:** `isolation/` owns `QXP2` framed transport, epoch/binding fencing, and worker reclamation (`pool.py`, `oneshot.py`, `arbiter.py`, `send_gate.py`). `agent/reactor.py` and `agent/dispatch.py` interpret `PortEvent` results and never touch shared filesystem paths directly (`forbid_root_io_guard`).
+- **Budget admission vs service-local progress:** `kernel/budget.py` (`WorkBudget`) provides shared bounded op/byte/time accounting across ranked selection, Format-7 Observation queries, Group-control scans, and obligation maintenance, while each service retains its own ordering and completion proof (see [ADR-QEXP-0012](../adr/qexp/0012-shared-work-admission-and-local-progress.md)).
 
-## Extending qexp
+## Lock-rank summary (15 shared + 9 local)
 
-Before adding state or an operation, trace what a second process must do if the first crashes immediately after the business effect commits—that defines the durable record, fence, and reconciliation path.
+Enforced by [test_lock_ranks.py](../../tests/unit/qexp/gates/test_lock_ranks.py) against [manifests.py](../../tests/unit/qexp/gates/manifests.py). Shared and local domains are strictly disjoint; acquire strictly ascending within one domain and never hold a local lock across unbounded shared I/O.
 
-### Add an ordinary Project I/O operation
+- **Shared Project ranks (15):** `10 SCHEMA` → `20 IDEMPOTENCY` → `30 DEPENDENCY_GRAPH` → `40 GROUP` → `50 TASK` → `60 GATHER` → `65 RANK_AUTHORITY` → `66 REGISTRATIONS` → `67 MACHINE` → `69 PROJECT_CONFIG` → `70 OBLIGATIONS` → `75 PROGRESS_PROJECTION` → `80 SCOPE_ROOT` → `81 SCOPE_SHARD` → `90 PROJECTION_LEAF`.
+- **Machine-local ranks (9):** `10 SCHEDULER_AUTHORITY` → `15 AGENT_LIFECYCLE` → `20 CONFIG` → `30 REGISTRY` → `40 LOCAL_ADMISSION` → `50 LAUNCH_GATE` → `60 ATTEMPT_CONTROL` → `70 NOTIFICATION_POLICY` → `80 MAINTENANCE_LOCAL_ELIGIBILITY`. *(Local Rank `90 LOCAL_CACHE` was removed alongside SQLite `LocalObservationCache`.)*
 
-Reference example: `maintenance_flush_event` under [agent/project_io/](../../src/qqtools/plugins/qexp/agent/project_io/) (paths below are relative to it).
+## Extension checklists
 
-| Step | Files | Requirement |
+Before adding durable state or an operation, trace what a second process must do if the first crashes immediately after the business effect commits—that defines the durable cell, fence, and reconciliation path.
+
+| Extension | Primary Files & Contracts | Required Invariants & Gate Updates |
 | --- | --- | --- |
-| Request schema | `protocol/records.py`, `protocol/request_params.py` | Register kind + exact input validation; driver supplies domain inputs, preparation adds `machine_name` from binding |
-| Result binding | `protocol/evidence_validation.py` | Validate outcome + reason together; reject mismatched event/digest |
-| Failure policy | `protocol/operation_policy.py`, `operations.py` | Declare mutation policy once; register handler + replay/validation rules (mutating worker loss -> `outcome_unknown`) |
-| Handler | `handlers/maintenance_ops.py` | Execute fenced effect, return evidence, define safe repeated-request behavior |
-| Preparation | `executor.py` | Add `prepare_<kind>` matching driver grant args (looked up by name) |
-| Routing | `drivers/request_decisions.py`, `drivers/common.py`, `drivers/ordinary.py` | Assign service class, stale handling, and single retry scope (binding tuple / background routing / separate prevalidation authority) |
-| Interpretation | `drivers/maintenance_and_upgrade.py` | Decide source retirement, failure-state clearing, and retry |
+| New `isolation` `OperationKind` | [isolation/contracts.py](../../src/qqtools/plugins/qexp/isolation/contracts.py), [isolation/codec.py](../../src/qqtools/plugins/qexp/isolation/codec.py), [entry/worker.py](../../src/qqtools/plugins/qexp/entry/worker.py) | Declare `OperationContract` (`EffectModel`, `BindingPolicy`, payload caps, allowed delegators); validate request/response strictly under 128 KiB / 256 KiB frame bounds; return explicit `HandlerResult`; update [test_codec_and_contracts.py](../../tests/unit/qexp/isolation/test_codec_and_contracts.py). |
+| New or modified derived projection | [projections/coverage/publisher.py](../../src/qqtools/plugins/qexp/projections/coverage/publisher.py), [projections/coverage/cow_pages.py](../../src/qqtools/plugins/qexp/projections/coverage/cow_pages.py), [projections/runner/audit.py](../../src/qqtools/plugins/qexp/projections/runner/audit.py) | Mark `ScopeFence` pending pre-write before truth CAS; verify two-phase `CoverageProof`; preserve read-only (`chmod 0555`) query paths; update semantic `check_health_readonly` and `rebuild_shard`; see [runtime §4.1](../spec/qexp/qexp_runtime_spec.md#41-coverage-of-derived-data). |
+| New module or lock rank | [tests/unit/qexp/gates/manifests.py](../../tests/unit/qexp/gates/manifests.py) | Register every new Python file in `LANDED_FILES` and any new rank in `EXPECTED_*_LOCK_RANKS` / `LANDED_LOCK_RANK_OWNERS` without widening L4 allowlists or violating layer DAG. |
+| Persisted format or CLI change | [compatibility-governance.md](compatibility-governance.md), [qexp_cli_design.md](../spec/qexp/qexp_cli_design.md#64-visual-language-and-core-command-surface) | Declare operational compatibility level (**L0–L3**, default ceiling **L1**); register temporary shims in [compatibility-registry.toml](../spec/compatibility-registry.toml); update affected specs, Core CLI tests, and [qexp_configuration_spec.md](../spec/qexp/qexp_configuration_spec.md). |
 
-- **Ambiguous reset grant:** Trace `result_for_consumption` (`drivers/common.py`) -> `executor.py` service/activation reset allowlists. Omitting a grant leaves ambiguous requests unresolved; grant generic reset only when exact-request retry is safe, else implement dedicated reconciliation. Cover admitted & rejected kinds in [test_project_io_request_lifecycle.py](../../tests/unit/qexp/test_project_io_request_lifecycle.py).
-- **Driver visit (`OrdinaryPass`):** (1) build enabled validated binding map and drain `completed()` before fresh work; (2) interpret each result before requesting next (e.g., retire local source only on `flushed` or explicit retirable reason; retry if retirement fails); (3) if executor can start work, check `due()`, select one input, call `offer()`.
-- **Special ops & wire compat:** Launch/ownership-replacement ops stay outside `OrdinaryPass`. New wire kinds require mixed-version assessment under [compatibility governance](compatibility-governance.md).
-- **Verification** (test invalid input, stale binding, worker loss post-effect, delayed result, next retry):
+## Architecture and contract verification gates
 
 ```bash
-./scripts/dev test tests/unit/qexp/test_project_io_request_lifecycle.py \
-  tests/unit/qexp/test_project_io_worker_operations.py \
-  tests/unit/qexp/test_project_io_driver_decisions.py
+./scripts/dev test tests/unit/qexp/gates/ tests/unit/qexp/project/test_group_control_boundaries.py
+./scripts/dev test tests/unit/qexp/
+python3 scripts/qexp_integration_gate.py
 ```
 
-### Other extension points
-
-| Extension | Entry & tests | Required invariants & test cases | Spec |
-| --- | --- | --- | --- |
-| Scheduling policy | [QueueProviderProtocol](../../src/qqtools/plugins/qexp/runtime/queue_contracts.py), [scoped override](../../src/qqtools/plugins/qexp/queue_providers/registry.py), [ranked progress tests](../../tests/unit/qexp/test_kernel_ranked_progress.py) | Keep selection, validation, primary demand, quiescence, witness consistent; return bounded continuation on budget exhaustion; keep claim/launch rechecks; test mid-claim pause & higher-priority arrival | [runtime §4](../spec/qexp/qexp_runtime_spec.md#4-runtime-invariants) |
-| Derived index | [publication tests](../../tests/integration/qexp/test_observation_publication.py) | Define authority, visibility commit point, all writers (incl. recovery); invalidate before mutation; withhold exact negative answers on interrupted publish; test truncated tails & empty pages with continuation | [runtime §4.1](../spec/qexp/qexp_runtime_spec.md#41-coverage-of-derived-data) |
-| Background maintenance | [rotation tests](../../tests/integration/qexp/test_maintenance_rotation.py) | Charge selection + execution to one ledger; reserve checkpoint cost; reject stale progress overwrites; verify coverage before sleep (test 1-item budget + continuous arrivals + mid-scan due transition) | [maintenance spec](../spec/qexp/qexp_maintenance.md#runtime-ownership-boundaries) |
-| Persistent state | [upgrade guide](../spec/qexp/qexp_upgrade_guide.md#rolling-changes-to-maintenance-queue-ordering) | Define identity, writer, lock order, commit point, retirement; trace crash before/after each write; verify older readers *and* writers (field stripping / size expansion on downgrade); register level/shims | [compatibility governance](compatibility-governance.md) |
+For full preflight profiles and test governance, see [test-governance.md](test-governance.md) and [qexp_acceptance.md](../spec/qexp/qexp_acceptance.md#current-gate-scope).

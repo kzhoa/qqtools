@@ -74,6 +74,7 @@ class EpochStartedFact:
     global_step: int
     total_batches: int
     max_epochs: Optional[int] = None
+    max_steps: Optional[int] = None
 
 
 @dataclass(kw_only=True, frozen=True, slots=True)

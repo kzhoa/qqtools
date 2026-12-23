@@ -25,8 +25,8 @@ from typing import Any
 
 _PROFILES = {
     "baseline_v1": ("v1", "QEXP_PROGRESS_PATH", None),
-    "candidate_basic": ("v3", "QEXP_PROGRESS_V3_PATH", "0"),
-    "candidate_detail": ("v3", "QEXP_PROGRESS_V3_PATH", "1"),
+    "candidate_basic": ("v3", "QEXP_PROGRESS_PATH", "0"),
+    "candidate_detail": ("v3", "QEXP_PROGRESS_PATH", "1"),
 }
 _MIN_CANDIDATE_SNAPSHOT_REPLACEMENTS = 3
 _THROUGHPUT_TARGET_PERCENT = 3.0

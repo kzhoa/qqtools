@@ -710,9 +710,10 @@ def test_release_preflight_rejects_missing_skipped_or_unexecuted_stages(entry, m
 
 def test_feature_qexp_checks_share_one_process_and_release_source_does_not_repeat_them():
     paths = {
-        "tests/integration/qexp/test_resource_isolation.py",
-        "tests/integration/qexp/test_store_crash_boundaries.py",
-        "tests/integration/qexp/test_machine_lab.py",
+        "tests/integration/qexp/test_entrypoint_isolation.py",
+        "tests/integration/qexp/p0/test_storage_cas_and_mount.py",
+        "tests/integration/qexp/p0/test_project_truth_and_protocols.py",
+        "tests/integration/qexp/p0/test_agent_protocols.py",
     }
     feature = run_preflight._commands("feature", None, None, None)
     selected = [command for command in feature if paths.intersection(command)]
@@ -925,19 +926,74 @@ def test_preflight_rejects_incomplete_environment_without_installing(entry, monk
     assert entry.main(["preflight", "--full"]) == 1
 
 
-def test_optional_profile_maps_to_profiles_dir_and_is_rejected_by_preflight(entry, monkeypatch, tmp_path, capsys):
+def test_optional_profile_maps_to_profiles_dir_and_runs_preflight(entry, monkeypatch, tmp_path):
     _write_synthetic_profiles(tmp_path)
     monkeypatch.setattr(entry, "ROOT", tmp_path)
     monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
     monkeypatch.setenv("QQTOOLS_DEV_PROFILE", "cu132")
+    monkeypatch.setattr(entry, "check_prerequisites", lambda: None)
     assert entry.unit_python().parent.parent == tmp_path / "profiles" / "cu132"
-    monkeypatch.setattr(entry, "run", lambda _: pytest.fail("preflight must not run for optional profile"))
-    assert entry.main(["preflight"]) == 1
-    assert "default profile ('cu128')" in capsys.readouterr().err
+    calls = []
+    monkeypatch.setattr(entry, "run", lambda cmd: (calls.append(cmd), 0)[1])
+    assert entry.main(["preflight"]) == 0
+    assert calls == [[str(entry.unit_python()), "scripts/ci/run_preflight.py"]]
 
     # Explicit default profile name maps to shared unit/
     monkeypatch.setenv("QQTOOLS_DEV_PROFILE", "cu128")
     assert entry.unit_python().parent.parent == tmp_path / "unit"
+
+
+def test_preflight_warns_on_profile_recipe_drift_but_fails_closed_on_missing_pyproject_deps(
+    entry, monkeypatch, tmp_path, capsys
+):
+    _write_synthetic_profiles(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "qqtools"\ndependencies = ["pyyaml>=6.0"]\n'
+        '[project.optional-dependencies]\nfull = ["torch>=2.0"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(entry, "ROOT", tmp_path)
+    monkeypatch.setenv("QQTOOLS_TOX_WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(entry, "profile_matches_platform", lambda _profile: True)
+    monkeypatch.setattr(
+        entry.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=0),
+    )
+    python = tmp_path / "unit" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+
+    # Different torch/CUDA recipe than starter profile 'cu128' warns and succeeds when pyproject deps are satisfied.
+    monkeypatch.setattr(
+        entry,
+        "inspect_environment_metadata",
+        lambda _py, reqs=(): EnvironmentMetadata(
+            installed={
+                "pyyaml": "6.0.2",
+                "pytest-xdist": "3.8.0",
+                "torch": "2.8.0+cu128",
+                "triton": "3.4.0",
+                "cuda-toolkit": "13.0.3.0",
+                "nvidia-cuda-runtime-cu12": "12.8.90",
+            },
+            markers={r: True for r in reqs},
+        ),
+    )
+    assert entry.full_dependencies_ready(python) is True
+    assert "starter profile 'cu128'" in capsys.readouterr().err
+
+    # Missing required pyproject.toml dependency still fails closed.
+    monkeypatch.setattr(
+        entry,
+        "inspect_environment_metadata",
+        lambda _py, reqs=(): EnvironmentMetadata(
+            installed={"torch": "2.9.1", "triton": "3.5.1"},
+            markers={r: True for r in reqs},
+        ),
+    )
+    assert entry.full_dependencies_ready(python) is False
+    assert "pyyaml>=6.0" in capsys.readouterr().err
 
 
 def test_explicit_optional_profile_fails_closed_on_mismatched_platform(entry, monkeypatch, tmp_path, capsys):

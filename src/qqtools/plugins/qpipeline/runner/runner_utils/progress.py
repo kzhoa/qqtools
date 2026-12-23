@@ -462,9 +462,23 @@ class PlainProgress:
         self.logger = logger
         self.print_freq = print_freq
         self.current_stage = None
+        self._max_epochs: Optional[int] = None
+        self._max_steps: Optional[int] = None
 
     def on_epoch_start(self, context: EpochStartedFact):
         self.current_stage = "train"
+        self._max_epochs = (
+            context.max_epochs
+            if isinstance(context.max_epochs, int)
+            and not isinstance(context.max_epochs, bool)
+            and context.max_epochs > 0
+            else None
+        )
+        self._max_steps = (
+            context.max_steps
+            if isinstance(context.max_steps, int) and not isinstance(context.max_steps, bool) and context.max_steps > 0
+            else None
+        )
 
     def on_progress_tick(
         self,
@@ -474,8 +488,29 @@ class PlainProgress:
 
     def on_table_update(self, context: ProgressTickFact):
         stage = context.stage.value or self.current_stage or "training"
+        total_batches = int(context.total_batches or 0)
+        completed_batch = (
+            min((context.batch_index or 0) + 1, total_batches) if total_batches > 0 else (context.batch_index or 0) + 1
+        )
+        epoch_num = (context.epoch or 0) + 1
+        if self._max_epochs is not None and self._max_epochs > 0:
+            epoch_part = f"Epoch {epoch_num}/{self._max_epochs} "
+        else:
+            epoch_part = f"Epoch {epoch_num} "
+        step_part = ""
+        if (
+            self._max_steps is not None
+            and self._max_steps > 0
+            and isinstance(context.global_step, int)
+            and not isinstance(context.global_step, bool)
+            and 0 <= context.global_step <= self._max_steps
+        ):
+            step_part = f"Step {context.global_step}/{self._max_steps} "
         msg_parts = [f"{k}: {v:.4f}" for k, v in context.batch_metrics.items() if isinstance(v, (int, float))]
-        msg = f"[{stage.capitalize()}] Batch {context.batch_index}/{context.total_batches} " + " ".join(msg_parts)
+        header = (
+            f"[{stage.capitalize()}] {epoch_part}Batch {completed_batch}/{context.total_batches} {step_part}".rstrip()
+        )
+        msg = f"{header} {' '.join(msg_parts)}" if msg_parts else header
         if context.lr is not None:
             msg += f" LR: {context.lr:.6f}"
         self.logger.info(msg)

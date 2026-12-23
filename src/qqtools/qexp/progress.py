@@ -1,530 +1,588 @@
-"""Best-effort single-writer progress reporting for arbitrary applications.
+"""Pure-stdlib single-writer progress reporter for qexp wire v3.
 
-Applications normally use only :func:`update` and :func:`flush`. The process
-owns one bounded latest-value slot and one daemon file writer. Outside qexp this
-module is a safe no-op. Progress never participates in task authority.
+When ``QEXP_PROGRESS_PATH`` is unset, :func:`update` returns ``False`` with
+zero overhead and zero threads started. Never creates parent directories.
 """
 
 from __future__ import annotations
 
 import atexit
-import hashlib
+import errno
 import math
 import os
-import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from types import FunctionType
-from typing import Any, Callable
+from typing import Any
 
-from ._progress_arguments import Counter, _valid_text, _validate_update, normalize_overall, validate_update
-from ._progress_protocol import replace_advisory_snapshot
-from ._progress_protocol_v2 import MAX_METRICS, capture_metrics
-from ._progress_protocol_v3 import MAX_PAYLOAD_V3_BYTES, fit_payload_v3, semantic_key_v3
+from ._wire_v3 import (
+    MAX_LABEL_BYTES,
+    MAX_MESSAGE_BYTES,
+    MAX_PAYLOAD_V3_BYTES,
+    MAX_STAGE_BYTES,
+    MAX_UNIT_BYTES,
+    PROGRESS_SEQ_STRIDE,
+    capture_metrics,
+    fit_payload_v3,
+    replace_advisory_snapshot,
+    semantic_key_v3,
+    valid_int64_nonnegative,
+    valid_text,
+)
 
-__all__ = ["Counter", "flush", "tqdm", "update", "validate_update"]
+__all__ = ("Counter", "_detail_enabled", "flush", "tqdm", "update", "validate_update")
 
-DEFAULT_PROGRESS_INTERVAL_SECONDS = 30
-_INITIAL_RETRY_DELAY_SECONDS = 1.0
-_MAX_RETRY_DELAY_SECONDS = 60.0
+DEFAULT_PROGRESS_INTERVAL_SECONDS = 30.0
+_INITIAL_RETRY_DELAY = 1.0
+_MAX_RETRY_DELAY = 60.0
+_RANK_ENV_VARS = ("RANK", "SLURM_PROCID", "OMPI_COMM_WORLD_RANK")
 
-
-def _safe_interval(value: Any) -> float:
-    if type(value) not in (int, float) or value < 1:
-        return float(DEFAULT_PROGRESS_INTERVAL_SECONDS)
-    try:
-        interval = float(value)
-    except OverflowError:
-        interval = float("inf")
-    if isinstance(value, float) and not math.isfinite(value):
-        return float(DEFAULT_PROGRESS_INTERVAL_SECONDS)
-    return interval
-
-
-def _environment_interval() -> float:
-    raw = os.environ.get("QEXP_PROGRESS_INTERVAL_SECONDS")
-    if raw is None:
-        return float(DEFAULT_PROGRESS_INTERVAL_SECONDS)
-    text = raw.strip()
-    try:
-        value: int | float = int(text, 10)
-    except (TypeError, ValueError):
-        try:
-            value = float(text)
-        except (TypeError, ValueError):
-            return float(DEFAULT_PROGRESS_INTERVAL_SECONDS)
-    return _safe_interval(value)
-
-
-def _detail_enabled() -> bool:
-    # Older runners supplied a v3 path without a detail setting.
-    return os.environ.get("QEXP_PROGRESS_DETAIL", "1") == "1"
-
-
-_MessageAtom = str | int | None
-_MessageParts = tuple[_MessageAtom, ...]
+_MessageParts = tuple[str | int | None, ...]
 _MessageRenderer = Callable[[_MessageParts], str | None]
 
 
-def _valid_message_parts(parts: object) -> bool:
-    if type(parts) is not tuple or len(parts) > 16:
-        return False
-    for atom in parts:
-        if atom is None:
-            continue
-        if type(atom) is int:
-            if not 0 <= atom <= 2**63 - 1:
-                return False
-        elif not _valid_text(atom, 256):
-            return False
-    return True
+@dataclass(frozen=True, slots=True)
+class Counter:
+    """Producer-declared completed-work counter for ``overall`` progress."""
+
+    current: int
+    total: int | None = None
+    unit: str = "steps"
+    label: str | None = None
 
 
-def _same_pending_update(
-    pending: dict[str, Any] | None,
-    candidate: dict[str, Any],
-) -> bool:
-    if pending is None or any(
-        pending[name] != candidate[name]
-        for name in ("stage", "current", "total", "unit", "_overall", "_metrics", "_completeness", "_message_parts")
-    ):
-        return False
-    if candidate["_message_parts"] is None:
-        return pending["message"] == candidate["message"]
-    return pending["_render_message"] is candidate["_render_message"]
+def _norm_str(value: object) -> object:
+    return str.__str__(value) if isinstance(value, str) else value
 
 
-def _path_offset(path: Path, interval: float) -> float:
-    digest = hashlib.sha256(os.fsencode(path)).digest()
-    return int.from_bytes(digest[:8], "big") / 2**64 * interval
-
-
-def _next_deadline(deadline: float, now: float, interval: float) -> float:
-    if not math.isfinite(deadline):
-        return float("inf")
-    target = now + interval
-    if not math.isfinite(target):
-        return float("inf")
-    ratio = (target - deadline) / interval
-    rounded = round(ratio)
-    steps = max(
-        1,
-        rounded if math.isclose(ratio, rounded, rel_tol=1e-12, abs_tol=1e-12) else math.ceil(ratio),
-    )
-    candidate = deadline + steps * interval
-    if not math.isfinite(candidate):
-        return float("inf")
-    return max(candidate, target)
-
-
-_NON_CPU_METRIC_SENTINEL = object()
-_INVALID_METRICS_SENTINEL = object()
-
-
-def _snapshot_coalesced_metrics(metrics: object) -> object:
-    """Copy up to bounded scalar entries without retaining mutable dicts or non-CPU tensors."""
-    if metrics is None:
+def _norm_counter(value: Counter | None) -> dict[str, Any] | None:
+    if value is None:
         return None
-    if not isinstance(metrics, Mapping):
-        return _INVALID_METRICS_SENTINEL
-    torch_mod = sys.modules.get("torch")
-    torch_tensor = getattr(torch_mod, "Tensor", None) if torch_mod is not None else None
-    snapshot: dict[Any, Any] = {}
-    for index, (key, value) in enumerate(metrics.items()):
-        if index > MAX_METRICS:
-            break
-        if torch_tensor is not None and isinstance(value, torch_tensor):
-            if getattr(getattr(value, "device", None), "type", None) != "cpu":
-                snapshot[key] = _NON_CPU_METRIC_SENTINEL
-                continue
-        snapshot[key] = value
-    return snapshot
+    return {
+        "current": value.current,
+        "total": value.total,
+        "unit": _norm_str(value.unit),
+        "label": _norm_str(value.label),
+    }
+
+
+def _validate_fields(
+    *,
+    stage: object,
+    current: object = None,
+    total: object = None,
+    unit: object = None,
+    message: object = None,
+    overall: object = None,
+    normalize: bool,
+) -> tuple[str, ...]:
+    if normalize:
+        stage, unit, message = _norm_str(stage), _norm_str(unit), _norm_str(message)
+    errors: list[str] = []
+    if not valid_text(stage, MAX_STAGE_BYTES):
+        errors.append(f"stage: nonempty str <= {MAX_STAGE_BYTES} UTF-8 bytes")
+    cur_ok = valid_int64_nonnegative(current, optional=True)
+    tot_ok = valid_int64_nonnegative(total, optional=True)
+    if not cur_ok:
+        errors.append("current: nonnegative int64 or None")
+    if not tot_ok:
+        errors.append("total: nonnegative int64 or None")
+    if cur_ok and tot_ok and current is not None and total is not None and current > total:
+        errors.append("current: must not exceed total")
+    if not valid_text(unit, MAX_UNIT_BYTES, optional=True):
+        errors.append(f"unit: None or nonempty str <= {MAX_UNIT_BYTES} UTF-8 bytes")
+    if not valid_text(message, MAX_MESSAGE_BYTES, optional=True):
+        errors.append(f"message: None or str <= {MAX_MESSAGE_BYTES} UTF-8 bytes")
+    if overall is not None:
+        if type(overall) is not Counter:
+            errors.append("overall: must be a Counter or None")
+        else:
+            norm = _norm_counter(overall)
+            assert norm is not None
+            oc, ot, ou, ol = norm["current"], norm["total"], norm["unit"], norm["label"]
+            oc_ok = valid_int64_nonnegative(oc)
+            ot_ok = valid_int64_nonnegative(ot, optional=True)
+            if not oc_ok:
+                errors.append("overall.current: nonnegative int64")
+            if not ot_ok:
+                errors.append("overall.total: nonnegative int64 or None")
+            if oc_ok and ot_ok and ot is not None and oc > ot:
+                errors.append("overall.current: must not exceed overall.total")
+            if not valid_text(ou, MAX_UNIT_BYTES):
+                errors.append(f"overall.unit: nonempty str <= {MAX_UNIT_BYTES} UTF-8 bytes")
+            if not valid_text(ol, MAX_LABEL_BYTES, optional=True) or ol == "":
+                errors.append(f"overall.label: None or nonempty str <= {MAX_LABEL_BYTES} UTF-8 bytes")
+    return tuple(errors)
+
+
+def validate_update(
+    *,
+    stage: str,
+    current: int | None = None,
+    total: int | None = None,
+    unit: str | None = None,
+    message: str | None = None,
+    metrics: object = None,
+    overall: Counter | None = None,
+) -> tuple[str, ...]:
+    """Return bounded, field-qualified errors without reading runtime state."""
+    del metrics
+    return _validate_fields(
+        stage=stage, current=current, total=total, unit=unit, message=message, overall=overall, normalize=True
+    )
+
+
+def _safe_interval(value: Any, *, min_value: float = 1.0) -> float:
+    if type(value) not in (int, float) or value < min_value:
+        return DEFAULT_PROGRESS_INTERVAL_SECONDS
+    try:
+        interval = float(value)
+    except OverflowError:
+        return DEFAULT_PROGRESS_INTERVAL_SECONDS
+    return interval if math.isfinite(interval) else DEFAULT_PROGRESS_INTERVAL_SECONDS
+
+
+def _env_interval() -> float:
+    raw = os.environ.get("QEXP_PROGRESS_INTERVAL_SECONDS")
+    if raw is None:
+        return DEFAULT_PROGRESS_INTERVAL_SECONDS
+    text = raw.strip()
+    for parser in (lambda s: int(s, 10), float):
+        try:
+            return _safe_interval(parser(text), min_value=1.0)
+        except (TypeError, ValueError):
+            continue
+    return DEFAULT_PROGRESS_INTERVAL_SECONDS
+
+
+def _detail_enabled() -> bool:
+    return os.environ.get("QEXP_PROGRESS_DETAIL", "1") == "1"
 
 
 def _is_primary() -> bool:
-    for name in ("RANK", "SLURM_PROCID", "OMPI_COMM_WORLD_RANK"):
+    for name in _RANK_ENV_VARS:
         value = os.environ.get(name)
         if value is not None:
             return value == "0"
     return True
 
 
+def _same_candidate(left: dict[str, Any] | None, right: dict[str, Any]) -> bool:
+    if left is None:
+        return False
+    return all(
+        left[k] == right[k]
+        for k in (
+            "stage",
+            "current",
+            "total",
+            "unit",
+            "message",
+            "_message_parts",
+            "_overall",
+            "_metrics",
+            "_completeness",
+        )
+    )
+
+
+_seq_high_water: dict[str, int] = {}
+_seq_lock = threading.Lock()
+
+
 class _Reporter:
-    """One process-local latest-value writer.
+    """Single background daemon writer with timer-drained coalescing and immediate bypass."""
 
-    Filesystem I/O happens only on the daemon writer. ``update`` uses a
-    non-blocking state lock. The first accepted update may pay normal Python
-    daemon-thread startup cost, but never waits for mailbox filesystem I/O.
-    """
-
-    def __init__(
-        self,
-        path: str | Path,
-        *,
-        interval_seconds: float = DEFAULT_PROGRESS_INTERVAL_SECONDS,
-        detail: bool = True,
-    ) -> None:
-        self.path = Path(path)
+    def __init__(self, path: Path, *, interval_seconds: float, detail: bool) -> None:
+        self.path = path
+        self._path_key = os.fspath(path)
         self._detail = detail
-        self._interval = _safe_interval(interval_seconds)
+        self._interval = _safe_interval(interval_seconds, min_value=0.001)
         self._pid = os.getpid()
         self._lock = threading.Lock()
-        self._wake = threading.Event()
-        self._close_requested = threading.Event()
+        self._cond = threading.Condition(self._lock)
+        self._close_requested = False
+        self._managed = False
         self._pending: dict[str, Any] | None = None
+        self._coalesced: dict[str, Any] | None = None
+        self._fast_slot: tuple[Any, ...] | None = None
         self._inflight: dict[str, Any] | None = None
         self._last_written_source: dict[str, Any] | None = None
         self._last_written_key: tuple[Any, ...] | None = None
+        self._seq_exhausted = False
         self._next_due = float("-inf")
         self._retry_due = float("-inf")
-        self._failure_delay_seconds = _INITIAL_RETRY_DELAY_SECONDS
-        self._final_exception_available = True
-        self._closing_failures = 0
+        self._retry_delay = _INITIAL_RETRY_DELAY
+        self._had_write_error = False
         self._thread: threading.Thread | None = None
-        self._managed = False
-        self._next_offer_monotonic = 0.0
-        self._last_offered_stage: str | None = None
-        self._coalesced_offer: tuple[Any, ...] | None = None
+        self._last_stage: str | None = None
 
-    def _can_coalesce_fast_path(
+    def _build_candidate(
         self,
         *,
         stage: object,
-        current: object,
-        total: object,
-    ) -> bool:
-        """Return whether an offer is inside the active throttle window and can be coalesced."""
-        if self._next_offer_monotonic == 0.0:
-            return False
-        if not isinstance(stage, str) or str.__str__(stage) != self._last_offered_stage:
-            return False
-        if (
-            current is not None
-            and total is not None
-            and type(current) is int
-            and type(total) is int
-            and current == total
+        current: int | None,
+        total: int | None,
+        unit: object,
+        message: object,
+        metrics: object,
+        overall: Counter | None,
+        metrics_source_count: int | None,
+        message_parts: _MessageParts | None,
+        render_message: _MessageRenderer | None,
+    ) -> dict[str, Any] | None:
+        ns, nu, nm = _norm_str(stage), _norm_str(unit), _norm_str(message)
+        if _validate_fields(
+            stage=ns, current=current, total=total, unit=nu, message=nm, overall=overall, normalize=False
         ):
-            return False
-        return time.monotonic() < self._next_offer_monotonic
+            return None
+        assert type(ns) is str
+        cap_m, comp = capture_metrics(metrics, source_count=metrics_source_count) if self._detail else (None, None)
+        return {
+            "stage": ns,
+            "current": current,
+            "total": total,
+            "unit": nu,
+            "message": nm,
+            "_message_parts": message_parts,
+            "_render_message": render_message,
+            "_overall": _norm_counter(overall) if self._detail else None,
+            "_metrics": cap_m,
+            "_completeness": comp,
+        }
 
-    def _record_offer_throttle(self, *, stage: object) -> None:
-        normalized_stage = str.__str__(stage) if isinstance(stage, str) else None
-        self._last_offered_stage = normalized_stage
-        self._next_offer_monotonic = time.monotonic() + self._interval
-        self._coalesced_offer = None
-
-    def _reset_offer_throttle(self) -> None:
-        self._next_offer_monotonic = 0.0
-        self._last_offered_stage = None
-        self._coalesced_offer = None
-
-    def _flush_coalesced_offer(self) -> None:
-        offer = self._coalesced_offer
-        self._coalesced_offer = None
-        if offer is None or self._close_requested.is_set():
-            return
-        if os.getpid() != self._pid or not _is_primary():
-            return
-        (
-            managed,
-            stage,
-            current,
-            total,
-            unit,
-            message,
-            metrics,
-            overall,
-            metrics_source_count,
-            message_parts,
-            render_message,
-        ) = offer
-        if managed:
-            accepted = self.update(
-                stage=stage,
-                current=current,
-                total=total,
-                unit=unit,
-                metrics=metrics,
-                overall=overall,
-                _metrics_source_count=metrics_source_count,
-                _message_parts=message_parts,
-                _render_message=render_message,
-            )
-            if accepted:
-                self._managed = True
-        else:
-            self.update(
-                stage=stage,
-                current=current,
-                total=total,
-                unit=unit,
-                message=message,
-                metrics=metrics,
-                overall=overall,
-            )
-
-    def update(
+    def offer(
         self,
         *,
-        stage: str,
-        current: int | None = None,
-        total: int | None = None,
-        unit: str | None = None,
-        message: str | None = None,
-        metrics: object = None,
-        overall: Counter | None = None,
-        _metrics_source_count: int | None = None,
-        _message_parts: _MessageParts | None = None,
-        _render_message: _MessageRenderer | None = None,
+        stage: object,
+        current: int | None,
+        total: int | None,
+        unit: object,
+        message: object,
+        metrics: object,
+        overall: Counter | None,
+        metrics_source_count: int | None = None,
+        message_parts: _MessageParts | None = None,
+        render_message: _MessageRenderer | None = None,
+        managed: bool = False,
     ) -> bool:
-        if os.getpid() != self._pid or not _is_primary():
+        if os.getpid() != self._pid or _forked_child or not _is_primary():
+            return False
+        if self._close_requested or self._seq_exhausted:
             return False
         try:
-            if _message_parts is None:
-                if _render_message is not None:
-                    return False
-                # Use built-in strings without invoking subclass overrides.
-                stage = str.__str__(stage) if isinstance(stage, str) else stage
-                unit = str.__str__(unit) if isinstance(unit, str) else unit
-                message = str.__str__(message) if isinstance(message, str) else message
-            elif not _valid_message_parts(_message_parts) or type(_render_message) is not FunctionType:
-                return False
-            else:
-                message = None
-            if _validate_update(
-                stage=stage,
-                current=current,
-                total=total,
-                unit=unit,
-                message=message,
-                overall=overall,
-                normalize_activity=False,
+            # Validate bounded activity and Counter fields up front without capturing metrics or locking.
+            ns, nu, nm = _norm_str(stage), _norm_str(unit), _norm_str(message)
+            if _validate_fields(
+                stage=ns, current=current, total=total, unit=nu, message=nm, overall=overall, normalize=False
             ):
                 return False
-
-            captured_metrics = completeness = None
-            if self._detail:
-                captured_metrics, completeness = capture_metrics(metrics)
-                if _metrics_source_count is not None:
-                    if (
-                        type(_metrics_source_count) is not int
-                        or _metrics_source_count < len(captured_metrics)
-                        or _metrics_source_count.bit_length() > 63
-                    ):
-                        return False
-                    omitted = _metrics_source_count - len(captured_metrics)
-                    reasons = list(completeness["reasons"])
-                    if _metrics_source_count > MAX_METRICS and "metric_limit" not in reasons:
-                        reasons.append("metric_limit")
-                    if omitted > 0 and not reasons:
-                        reasons.append("invalid_metrics")
-                    if omitted == 0 and reasons:
-                        return False
-                    completeness = {
-                        "complete": omitted == 0,
-                        "omitted_metrics": omitted,
-                        "reasons": reasons,
-                    }
-            candidate = {
-                "stage": stage,
-                "current": current,
-                "total": total,
-                "unit": unit,
-                "message": message,
-                "_overall": normalize_overall(overall) if self._detail else None,
-                "_message_parts": _message_parts,
-                "_render_message": _render_message,
-                "_metrics": captured_metrics,
-                "_completeness": completeness,
-            }
+            assert type(ns) is str
+            is_complete = type(current) is int and type(total) is int and current == total
+            last_stage = self._last_stage
+            if (
+                last_stage is not None
+                and ns == last_stage
+                and not is_complete
+                and self._thread is not None
+                and time.monotonic() < self._next_due
+            ):
+                if managed:
+                    self._managed = True
+                self._fast_slot = (
+                    ns,
+                    current,
+                    total,
+                    nu,
+                    nm,
+                    metrics,
+                    overall,
+                    metrics_source_count,
+                    message_parts,
+                    render_message,
+                )
+                return True
+            cand = self._build_candidate(
+                stage=ns,
+                current=current,
+                total=total,
+                unit=nu,
+                message=nm,
+                metrics=metrics,
+                overall=overall,
+                metrics_source_count=metrics_source_count,
+                message_parts=message_parts,
+                render_message=render_message,
+            )
+            if cand is None:
+                return False
+            ns = cand["stage"]
             if not self._lock.acquire(blocking=False):
                 return False
             try:
-                if self._close_requested.is_set():
+                if self._close_requested or self._seq_exhausted:
                     return False
-                if _same_pending_update(self._pending, candidate):
-                    return True
+                if managed:
+                    self._managed = True
+                self._fast_slot = None
+                is_first = self._last_stage is None
+                stage_changed = (not is_first) and (ns != self._last_stage)
+                is_complete = type(current) is int and type(total) is int and current == total
+                immediate = is_first or stage_changed or is_complete
+                cand["_immediate"] = immediate
+
                 active = self._inflight if self._inflight is not None else self._last_written_source
-                if _same_pending_update(active, candidate):
-                    # The current fact supersedes any queued change.
-                    self._pending = None
+                if not immediate and self._pending is not None:
+                    # Preserve any queued immediate frame; coalesce same-stage update for timer drain.
+                    self._coalesced = None if _same_candidate(self._pending, cand) else cand
+                    self._last_stage = ns
                     return True
-                wake = self._pending is None
+                if self._pending is None and _same_candidate(active, cand):
+                    self._coalesced = None
+                    return True
+                if _same_candidate(self._pending, cand):
+                    return True
                 if self._thread is None:
-                    # Serialize startup with close without holding the state lock across I/O.
-                    thread = threading.Thread(target=self._run, name="qexp-progress-writer", daemon=True)
-                    thread.start()
-                    self._thread = thread
-                self._pending = candidate
-                if wake:
-                    self._wake.set()
+                    self._thread = threading.Thread(target=self._run, name="qexp-progress-writer", daemon=True)
+                    self._thread.start()
+                if not immediate and time.monotonic() < self._next_due:
+                    self._coalesced = cand
+                    self._last_stage = ns
+                    self._cond.notify()
+                    return True
+                self._pending = cand
+                self._coalesced = None
+                self._last_stage = ns
+                self._cond.notify()
             finally:
                 self._lock.release()
             return True
         except Exception:
             return False
 
-    def request_managed_close(self) -> None:
-        """Signal shutdown without taking either reporter lock or joining the writer."""
-        if os.getpid() != self._pid:
-            return
-        self._close_requested.set()
-        self._wake.set()
+    def _next_local_seq(self) -> int:
+        with _seq_lock:
+            return _seq_high_water.get(self._path_key, 0) + 1
 
-    def _build_payload(self, pending: dict[str, Any]) -> dict[str, Any] | None:
-        renderer = pending["_render_message"]
-        return fit_payload_v3(
-            update_id=uuid.uuid4().hex,
-            stage=pending["stage"],
-            current=pending["current"],
-            total=pending["total"],
-            unit=pending["unit"],
-            message=renderer(pending["_message_parts"]) if renderer is not None else pending["message"],
-            overall=pending["_overall"],
-            metrics=pending["_metrics"] or {},
-            completeness=pending["_completeness"] or {"complete": True, "omitted_metrics": 0, "reasons": []},
-        )
+    def _commit_local_seq(self, seq: int) -> None:
+        with _seq_lock:
+            if seq > _seq_high_water.get(self._path_key, 0):
+                _seq_high_water[self._path_key] = seq
+
+    def _promote_fast_slot_locked(self) -> None:
+        raw = self._fast_slot
+        if raw is None:
+            return
+        self._fast_slot = None
+        try:
+            cand = self._build_candidate(
+                stage=raw[0],
+                current=raw[1],
+                total=raw[2],
+                unit=raw[3],
+                message=raw[4],
+                metrics=raw[5],
+                overall=raw[6],
+                metrics_source_count=raw[7],
+                message_parts=raw[8],
+                render_message=raw[9],
+            )
+        except Exception:
+            cand = None
+        if cand is not None:
+            cand["_immediate"] = False
+            self._coalesced = cand
 
     def _run(self) -> None:
-        delay: float | None = None
         while True:
-            self._wake.wait(None if delay is None else min(delay, threading.TIMEOUT_MAX))
-            self._wake.clear()
-            with self._lock:
-                pending = self._pending
-                closing = self._close_requested.is_set()
-                if closing and (not self._final_exception_available or self._closing_failures >= 3):
+            with self._cond:
+                while True:
+                    closing = self._close_requested
+                    now = time.monotonic()
+                    if self._fast_slot is not None and (closing or now >= max(self._retry_due, self._next_due)):
+                        self._promote_fast_slot_locked()
+                    if self._pending is None and self._coalesced is not None:
+                        if closing or now >= max(self._retry_due, self._next_due):
+                            self._pending = self._coalesced
+                            self._coalesced = None
+                        else:
+                            wait_s = max(self._retry_due, self._next_due) - now
+                            self._cond.wait(timeout=min(wait_s, threading.TIMEOUT_MAX))
+                            continue
+                    pending = self._pending
+                    if pending is not None and _same_candidate(self._last_written_source, pending):
+                        self._pending = pending = None
+                        continue
+                    if pending is None:
+                        if closing:
+                            return
+                        if now < self._next_due:
+                            self._cond.wait(timeout=min(self._next_due - now, threading.TIMEOUT_MAX))
+                            continue
+                        self._cond.wait()
+                        continue
+                    immediate = bool(pending.get("_immediate"))
+                    deadline = self._retry_due if (closing or immediate) else max(self._retry_due, self._next_due)
+                    if now < deadline:
+                        self._cond.wait(timeout=min(deadline - now, threading.TIMEOUT_MAX))
+                        continue
+                    next_seq = self._next_local_seq()
+                    if next_seq >= PROGRESS_SEQ_STRIDE:
+                        self._seq_exhausted = True
+                        self._pending = None
+                        self._coalesced = None
+                        if closing:
+                            return
+                        continue
                     self._pending = None
-                    return
-                if pending is not None and _same_pending_update(self._last_written_source, pending):
-                    self._pending = pending = None
-                if pending is None:
-                    if closing:
-                        return
-                    delay = None
-                    continue
-                deadline = self._retry_due if closing else max(self._retry_due, self._next_due)
-                now = time.monotonic()
-                if now < deadline:
-                    delay = deadline - now
-                    continue
-                self._pending = None
-                self._inflight = pending
+                    self._inflight = pending
+                    break
 
-            materialized = pending.get("_materialized")
-            if materialized is None:
-                try:
-                    payload = self._build_payload(pending)
-                    key = semantic_key_v3(payload) if payload is not None else None
-                except Exception:
-                    pass
-                else:
-                    pending["_materialized"] = materialized = payload, key
-            payload, key = materialized if materialized is not None else (None, None)
+            try:
+                rendered_msg = pending["message"]
+                if rendered_msg is None and pending["_render_message"] is not None:
+                    parts = pending["_message_parts"]
+                    rendered_msg = pending["_render_message"](parts if parts is not None else ())
+                    if rendered_msg is not None and not valid_text(rendered_msg, MAX_MESSAGE_BYTES):
+                        rendered_msg = None
+                payload = fit_payload_v3(
+                    update_id=uuid.uuid4().hex,
+                    stage=pending["stage"],
+                    current=pending["current"],
+                    total=pending["total"],
+                    unit=pending["unit"],
+                    message=rendered_msg,
+                    overall=pending["_overall"],
+                    metrics=pending["_metrics"] or {},
+                    completeness=pending["_completeness"] or {"complete": True, "omitted_metrics": 0, "reasons": []},
+                    local_seq=next_seq,
+                )
+                key = semantic_key_v3(payload) if payload is not None else None
+            except Exception:
+                payload = key = None
 
-            write = payload is not None and key != self._last_written_key
-            failed = False
-            if write:
+            should_write = payload is not None and key != self._last_written_key
+            failed = terminal = False
+            if should_write:
                 try:
                     replace_advisory_snapshot(self.path, payload, max_bytes=MAX_PAYLOAD_V3_BYTES)
+                except (FileNotFoundError, NotADirectoryError, ValueError):
+                    failed = terminal = True
+                except OSError as exc:
+                    failed = True
+                    terminal = exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT)
                 except Exception:
                     failed = True
 
-            with self._lock:
+            with self._cond:
                 self._inflight = None
                 if failed:
-                    retry_delay = self._failure_delay_seconds
-                    self._failure_delay_seconds = min(retry_delay * 2, _MAX_RETRY_DELAY_SECONDS)
-                    self._retry_due = time.monotonic() + retry_delay
-                    if closing:
-                        self._closing_failures += 1
-                    if self._pending is None and self._closing_failures < 3:
-                        self._pending = pending
-                elif materialized is not None:
-                    pending.pop("_materialized")
-                    self._last_written_source = pending
-                    if write:
-                        succeeded_at = time.monotonic()
-                        if self._last_written_key is None:
-                            self._next_due = succeeded_at + self._interval + _path_offset(self.path, self._interval)
-                        elif not closing:
-                            self._next_due = _next_deadline(self._next_due, succeeded_at, self._interval)
-                        self._last_written_key = key
+                    self._had_write_error = True
+                    if terminal or self._close_requested:
+                        self._pending = None
+                        self._coalesced = None
                         self._retry_due = float("-inf")
-                        self._failure_delay_seconds = _INITIAL_RETRY_DELAY_SECONDS
-                        if closing:
-                            self._final_exception_available = False
-                delay = 0.0 if self._pending is not None or self._close_requested.is_set() else None
+                        if self._close_requested:
+                            return
+                    else:
+                        self._retry_due = time.monotonic() + self._retry_delay
+                        self._retry_delay = min(self._retry_delay * 2, _MAX_RETRY_DELAY)
+                        if self._pending is None:
+                            self._pending = pending
+                elif payload is not None:
+                    self._last_written_source = pending
+                    self._had_write_error = False
+                    if should_write:
+                        self._commit_local_seq(next_seq)
+                        self._last_written_key = key
+                        self._next_due = time.monotonic() + self._interval
+                        self._retry_due = float("-inf")
+                        self._retry_delay = _INITIAL_RETRY_DELAY
+                if (
+                    self._close_requested
+                    and self._pending is None
+                    and self._coalesced is None
+                    and self._fast_slot is None
+                ):
+                    return
 
-    def close(self, *, timeout: float = 0.1) -> None:
-        """Request shutdown immediately and wait only within the supplied budget."""
-        if os.getpid() != self._pid:
+    def request_managed_close(self) -> None:
+        """Signal close without blocking the caller when the writer is busy."""
+        if os.getpid() != self._pid or _forked_child:
             return
-        self._close_requested.set()
-        self._wake.set()
+        self._close_requested = True
+        if self._lock.acquire(blocking=False):
+            try:
+                self._cond.notify_all()
+            finally:
+                self._lock.release()
+
+    def close(self, *, timeout: float) -> bool:
+        if os.getpid() != self._pid or _forked_child:
+            return False
+        deadline = time.monotonic() + timeout
+        if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            return False
         try:
-            budget = max(0.0, min(float(timeout), 1.0))
-        except (TypeError, ValueError):
-            budget = 0.1
-        deadline = time.monotonic() + budget
-        remaining = max(0.0, deadline - time.monotonic())
-        try:
-            if not self._lock.acquire(timeout=remaining):
-                return
-        except Exception:
-            return
-        try:
+            self._close_requested = True
+            self._cond.notify_all()
             thread = self._thread
         finally:
             self._lock.release()
-        if thread is None:
-            return
-        remaining = max(0.0, deadline - time.monotonic())
-        try:
-            thread.join(timeout=remaining)
-        except RuntimeError:
-            pass
+        if thread is not None:
+            try:
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            except RuntimeError:
+                return False
+            if thread.is_alive():
+                return False
+        return (
+            not self._had_write_error and self._pending is None and self._coalesced is None and self._fast_slot is None
+        )
 
     def replaceable(self) -> bool:
-        """Whether a new singleton can be created without overlapping writers."""
-        thread = self._thread
-        if thread is None:
-            return self._close_requested.is_set()
-        return not thread.is_alive()
+        return self._close_requested if self._thread is None else not self._thread.is_alive()
 
 
 _reporter: _Reporter | None = None
 _reporter_lock = threading.Lock()
+_forked_child = False
+
+
+def _reset_after_fork() -> None:
+    global _reporter, _reporter_lock, _forked_child, _seq_lock
+    _forked_child = True
+    _reporter = None
+    _reporter_lock = threading.Lock()
+    _seq_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def _get_reporter() -> _Reporter | None:
     global _reporter
-    path = os.environ.get("QEXP_PROGRESS_V3_PATH")
-    if not path or not _is_primary():
+    if _forked_child:
         return None
-    desired_path = Path(path)
+    raw_path = os.environ.get("QEXP_PROGRESS_PATH")
+    if not raw_path or not _is_primary():
+        return None
+    desired = Path(raw_path)
     pid = os.getpid()
-    current = _reporter
-    if current is not None:
-        if current._pid != pid:
-            return None
-        if not current.replaceable():
-            # A later Attempt cannot use a still-running writer for an older path.
-            return current if current.path == desired_path else None
+    cur = _reporter
+    if cur is not None and (cur._pid != pid or not cur.replaceable()):
+        return cur if cur._pid == pid and cur.path == desired else None
     if not _reporter_lock.acquire(blocking=False):
         return None
     try:
-        current = _reporter
-        if current is not None:
-            if current._pid != pid:
-                return None
-            if not current.replaceable():
-                return current if current.path == desired_path else None
-        _reporter = _Reporter(desired_path, interval_seconds=_environment_interval(), detail=_detail_enabled())
+        cur = _reporter
+        if cur is not None and (cur._pid != pid or not cur.replaceable()):
+            return cur if cur._pid == pid and cur.path == desired else None
+        _reporter = _Reporter(desired, interval_seconds=_env_interval(), detail=_detail_enabled())
         return _reporter
     finally:
         _reporter_lock.release()
@@ -540,48 +598,16 @@ def update(
     metrics: object = None,
     overall: Counter | None = None,
 ) -> bool:
-    """Offer progress to the current qexp Attempt, or safely do nothing."""
+    """Offer progress to the current qexp Attempt, or safely return ``False``."""
     try:
-        if validate_update(
-            stage=stage,
-            current=current,
-            total=total,
-            unit=unit,
-            message=message,
-            metrics=metrics,
-            overall=overall,
-        ):
+        if _forked_child:
             return False
         reporter = _get_reporter()
-        if reporter is None or reporter._close_requested.is_set():
+        if reporter is None or reporter._close_requested:
             return False
-        if reporter._can_coalesce_fast_path(stage=stage, current=current, total=total):
-            reporter._coalesced_offer = (
-                False,
-                stage,
-                current,
-                total,
-                unit,
-                message,
-                _snapshot_coalesced_metrics(metrics),
-                overall,
-                None,
-                None,
-                None,
-            )
-            return True
-        accepted = reporter.update(
-            stage=stage,
-            current=current,
-            total=total,
-            unit=unit,
-            message=message,
-            metrics=metrics,
-            overall=overall,
+        return reporter.offer(
+            stage=stage, current=current, total=total, unit=unit, message=message, metrics=metrics, overall=overall
         )
-        if accepted:
-            reporter._record_offer_throttle(stage=stage)
-        return accepted
     except Exception:
         return False
 
@@ -598,9 +624,14 @@ def _offer_managed_progress(
     overall: Counter | None = None,
     _metrics_source_count: int | None = None,
 ) -> bool:
-    """Offer bounded primitive progress data for formatting by the writer."""
+    """Offer bounded primitive progress data for formatting on the writer thread."""
     try:
-        if _validate_update(
+        if _forked_child:
+            return False
+        reporter = _get_reporter()
+        if reporter is None or reporter._close_requested:
+            return False
+        return reporter.offer(
             stage=stage,
             current=current,
             total=total,
@@ -608,83 +639,48 @@ def _offer_managed_progress(
             message=None,
             metrics=metrics,
             overall=overall,
-            normalize_activity=False,
-        ):
-            return False
-        reporter = _get_reporter()
-        if reporter is None or reporter._close_requested.is_set():
-            return False
-        if reporter._can_coalesce_fast_path(stage=stage, current=current, total=total):
-            reporter._coalesced_offer = (
-                True,
-                stage,
-                current,
-                total,
-                unit,
-                None,
-                _snapshot_coalesced_metrics(metrics),
-                overall,
-                _metrics_source_count,
-                message_parts,
-                render_message,
-            )
-            return True
-        accepted = reporter.update(
-            stage=stage,
-            current=current,
-            total=total,
-            unit=unit,
-            metrics=metrics,
-            overall=overall,
-            _metrics_source_count=_metrics_source_count,
-            _message_parts=message_parts,
-            _render_message=render_message,
+            metrics_source_count=_metrics_source_count,
+            message_parts=message_parts,
+            render_message=render_message,
+            managed=True,
         )
-        if accepted:
-            reporter._managed = True
-            reporter._record_offer_throttle(stage=stage)
-        return accepted
     except Exception:
         return False
 
 
-def flush(*, timeout: float = 0.1) -> None:
-    """Close the process writer; reset only after its daemon has actually exited."""
+def flush(timeout: float = 2.0) -> bool:
+    """Close and wait up to ``timeout`` seconds for the background writer to finish."""
     global _reporter
+    if _forked_child:
+        return False
     reporter = _reporter
-    if reporter is not None and reporter._pid != os.getpid():
-        return
+    if reporter is None:
+        return True
+    if reporter._pid != os.getpid():
+        return False
     try:
-        budget = max(0.0, min(float(timeout), 1.0))
+        budget = max(0.0, min(float(timeout), 30.0))
     except (TypeError, ValueError):
-        budget = 0.1
+        budget = 2.0
     deadline = time.monotonic() + budget
-    remaining = max(0.0, deadline - time.monotonic())
-    try:
-        if not _reporter_lock.acquire(timeout=remaining):
-            return
-    except Exception:
-        return
+    if not _reporter_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        return False
     try:
         reporter = _reporter
-        if reporter is not None:
-            reporter._flush_coalesced_offer()
-            reporter._reset_offer_throttle()
-            reporter.close(timeout=max(0.0, deadline - time.monotonic()))
-            # A writer blocked in the filesystem remains the singleton sentinel.
-            # The independent close-request Event guarantees it eventually exits.
-            if reporter.replaceable():
-                _reporter = None
+        if reporter is None:
+            return True
+        ok = reporter.close(timeout=max(0.0, deadline - time.monotonic()))
+        if reporter.replaceable():
+            _reporter = None
+        return ok
     finally:
         _reporter_lock.release()
 
 
 def _close_managed_progress() -> None:
-    """Request automatic managed shutdown without waiting on either reporter lock."""
+    """Request automatic managed shutdown without waiting on a blocked writer."""
     reporter = _reporter
     if reporter is not None and reporter._managed:
-        reporter._flush_coalesced_offer()
-        reporter._reset_offer_throttle()
         reporter.request_managed_close()
 
 
@@ -796,13 +792,15 @@ class tqdm:
 
 
 def _close_at_exit() -> None:
+    if _forked_child:
+        return
     reporter = _reporter
-    if reporter is not None and reporter._managed:
-        reporter._flush_coalesced_offer()
-        reporter._reset_offer_throttle()
+    if reporter is None:
+        return
+    if reporter._managed:
         reporter.request_managed_close()
     else:
-        flush()
+        flush(timeout=0.5)
 
 
 atexit.register(_close_at_exit)

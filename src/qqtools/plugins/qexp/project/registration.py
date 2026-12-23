@@ -1,0 +1,944 @@
+"""Machine registration lifecycle, replacement reservations, and state snapshots.
+
+Owns ``SharedRegistrationLockRank.REGISTRATIONS = 66`` and ``MACHINE = 67``.
+All registration generations use ``kernel.Incarnation`` (string, never ``Generation``).
+"""
+
+from __future__ import annotations
+
+import os
+import secrets
+import stat
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, fields
+from datetime import datetime, timedelta, timezone
+from enum import IntEnum
+from pathlib import Path
+from typing import Any, Final, Literal
+
+from .. import kernel, storage
+from ..kernel import Digest, HostId, Incarnation, MachineName, OperationId, ReasonRef, Revision, RuntimeId, TaskId
+from ..storage import DurableStore, MutationFence, StagingArea, VersionedCasCell
+from . import layout as lay
+from .events import ProjectReasonCode as RC
+from .events import project_reason
+from .format import FORMAT_VERSION, canonicalize_shared_root
+from .locks import LockSpec, ProjectLockManager
+
+RegistrationStatus = Literal["eligible", "retired", "superseded"]
+RegistrationOutcomeStatus = Literal[
+    "valid", "renewed", "not_registered", "generation_mismatch", "runtime_mismatch", "retired", "superseded"
+]
+_Actor = kernel.VerifiedActor | None
+_Fence = MutationFence | None
+_MAX_REASON: Final = 512
+_STATUSES: Final = frozenset({"eligible", "retired", "superseded"})
+_ACTOR_KEYS: Final = frozenset({"principal", "machine_name", "runtime_id"})
+_REG_DROP: Final = frozenset({"rev", "cell_incarnation"})
+_OPT_REG: Final = frozenset({"host_id", "registration_generation", "reservation_id"})
+_LIMITS: Final[dict[str, int]] = {
+    "agent": lay.MACHINE_STATE_AGENT_MAX_BYTES,
+    "gpu": lay.MACHINE_STATE_GPU_MAX_BYTES,
+    "summary": lay.MACHINE_STATE_SUMMARY_MAX_BYTES,
+}
+_FIELD_TYPES: Final[dict[str, type[Any]]] = {
+    "machine_name": MachineName,
+    "runtime_id": RuntimeId,
+    "reserved_for_runtime_id": RuntimeId,
+    "successor_runtime_id": RuntimeId,
+    "host_id": HostId,
+    "reservation_id": OperationId,
+    "registration_generation": Incarnation,
+    "previous_generation": Incarnation,
+    "successor_generation": Incarnation,
+    "expected_generation": Incarnation,
+    "superseded_by_generation": Incarnation,
+    "rev": Revision,
+    "cell_incarnation": Incarnation,
+}
+_ID_TYPES: Final = (MachineName, RuntimeId, HostId, OperationId, Incarnation)
+_REG_DEFAULTS: Final[dict[str, Any]] = {
+    "schema_format": FORMAT_VERSION,
+    "lease_expires_at": None,
+    "retired_at": None,
+    "retirement_reason": None,
+    "superseded_by_generation": None,
+}
+
+
+class SharedRegistrationLockRank(IntEnum):
+    """Shared lock ranks owned exclusively by ``project/registration.py``."""
+
+    REGISTRATIONS = 66
+    MACHINE = 67
+
+
+def _fail(code: str, msg: str, rc: RC = RC.INVARIANT_VIOLATION) -> kernel.FailClosedError:
+    return kernel.FailClosedError(code, msg, reason=project_reason(rc))
+
+
+def _conflict(code: str, msg: str, rc: RC = RC.CAS_CONFLICT) -> kernel.ConflictError:
+    return kernel.ConflictError(code, msg, reason=project_reason(rc))
+
+
+def _check_ids(obj: object, opt: frozenset[str] = frozenset()) -> None:
+    for f in fields(obj):  # type: ignore[arg-type]
+        exp = _FIELD_TYPES.get(f.name)
+        val = getattr(obj, f.name) if exp is not None else None
+        if exp is not None and not (f.name in opt and val is None) and type(val) is not exp:
+            raise kernel.ValidationError(f"invalid_{f.name}", f"{f.name} must be {exp.__name__}.")
+
+
+def _check_header(obj: object, root: object | None, *utc_names: str) -> None:
+    if kernel.require_strict_int(getattr(obj, "schema_format"), "schema_format") != FORMAT_VERSION:
+        raise _fail("unsupported_project_format", f"Need Format-{FORMAT_VERSION}.", RC.SCHEMA_VERSION_MISMATCH)
+    bad_root = root is not None and (
+        type(root) is not str or not root.startswith("/") or os.fspath(lay.lexical_absolute_path(root)) != root
+    )
+    if bad_root:
+        raise kernel.ValidationError("invalid_canonical_shared_root", f"Unnormalized path: {root!r}.")
+    for name in utc_names:
+        val = getattr(obj, name)
+        if val is not None and not kernel.is_valid_utc_timestamp(val):
+            raise kernel.ValidationError(f"invalid_{name}", f"{name} must be strict UTC: {val!r}.")
+
+
+def _check_cap(actor: _Actor, op: str) -> None:
+    if actor is not None:
+        if type(actor) is not kernel.VerifiedActor:
+            raise kernel.ValidationError("invalid_actor", "actor must be VerifiedActor.")
+        actor.require(kernel.PrincipalCapabilities.MUTATE_REGISTRATION, operation=op)
+
+
+def _now_and_expiry(now_utc: datetime | None, ttl_sec: float | None = None) -> tuple[datetime, str, str | None]:
+    if now_utc is None:
+        dt = datetime.now(timezone.utc)
+    elif type(now_utc) is datetime and now_utc.tzinfo is timezone.utc:
+        dt = now_utc
+    else:
+        raise kernel.ValidationError("invalid_now_utc", "now_utc must be UTC-aware datetime.")
+    exp = None
+    if ttl_sec is not None:
+        ttl = kernel.require_finite_float(ttl_sec, "lease_ttl_seconds")
+        if ttl <= 0.0:
+            raise kernel.ValidationError("invalid_lease_ttl", f"lease_ttl_seconds must be > 0, got {ttl}.")
+        exp = kernel.format_utc_seconds(dt + timedelta(seconds=ttl))
+    return dt, kernel.format_utc_seconds(dt), exp
+
+
+def _exact_keys(data: object, expected: frozenset[str], rec_type: str) -> Mapping[str, Any]:
+    try:
+        return storage.require_mapping_exact_keys(data, expected, record_type=rec_type)
+    except storage.StrictJsonError as exc:
+        raise _fail("corrupt_registration_record", str(exc)) from exc
+
+
+def _enc(val: object) -> object:
+    return val.value if isinstance(val, _ID_TYPES) else val
+
+
+def _parse_ids(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: _FIELD_TYPES[k](v) if k in _FIELD_TYPES and v is not None else v for k, v in mapping.items()}
+
+
+def _match(
+    rec: RegistrationRecord | None, rt: RuntimeId, gen: Incarnation
+) -> tuple[RegistrationOutcomeStatus | None, ReasonRef | None]:
+    if rec is None:
+        return "not_registered", project_reason(RC.VALIDATION_FAILED)
+    if rec.status in ("retired", "superseded"):
+        return rec.status, project_reason(RC.INVARIANT_VIOLATION)
+    if rec.runtime_id != rt:
+        return "runtime_mismatch", project_reason(RC.VALIDATION_FAILED)
+    if rec.registration_generation != gen:
+        return "generation_mismatch", project_reason(RC.CAS_CONFLICT)
+    return None, None
+
+
+def _payload(base: RegistrationRecord | None, actor: _Actor, ts: str, **kw: Any) -> dict[str, Any]:
+    items = (
+        _REG_DEFAULTS
+        if base is None
+        else {f.name: _enc(getattr(base, f.name)) for f in fields(base) if f.name not in _REG_DROP}
+    )
+    data: dict[str, Any] = {**items, **{k: _enc(v) for k, v in kw.items()}, "kind": "registration", "updated_at": ts}
+    rid = None if actor is None or actor.runtime_id is None else actor.runtime_id.value
+    data["actor"] = (
+        None
+        if actor is None
+        else {"principal": actor.principal.value, "machine_name": actor.machine_name.value, "runtime_id": rid}
+    )
+    return data
+
+
+class _DictRecord:
+    def to_dict(self) -> dict[str, object]:
+        return {f.name: _enc(getattr(self, f.name)) for f in fields(self)}  # type: ignore[arg-type]
+
+    @classmethod
+    def from_dict(cls, data: object) -> Any:
+        mapping = _exact_keys(data, frozenset(f.name for f in fields(cls)), cls.__name__)  # type: ignore[arg-type]
+        try:
+            return cls(**_parse_ids(mapping))
+        except kernel.ValidationError as exc:
+            raise _fail(f"corrupt_{cls.__name__}", str(exc)) from exc
+
+
+@dataclass(frozen=True, slots=True)
+class MachineDeclaration(_DictRecord):
+    machine_name: MachineName
+    runtime_id: RuntimeId
+    host_id: HostId | None
+    canonical_shared_root: str
+    created_at: str
+    updated_at: str
+    schema_format: int = FORMAT_VERSION
+
+    def __post_init__(self) -> None:
+        _check_ids(self, frozenset({"host_id"}))
+        _check_header(self, self.canonical_shared_root, "created_at", "updated_at")
+
+
+@dataclass(frozen=True, slots=True)
+class RegistrationReservation(_DictRecord):
+    machine_name: MachineName
+    reservation_id: OperationId
+    reserved_for_runtime_id: RuntimeId
+    previous_generation: Incarnation | None
+    created_at: str
+    expires_at: str
+    schema_format: int = FORMAT_VERSION
+
+    def __post_init__(self) -> None:
+        _check_ids(self, frozenset({"previous_generation"}))
+        _check_header(self, None, "created_at", "expires_at")
+        if kernel.parse_utc_strict(self.expires_at) <= kernel.parse_utc_strict(self.created_at):
+            raise kernel.ValidationError("invalid_reservation_window", "expires_at must be > created_at.")
+
+    def is_active_at(self, now_dt: datetime) -> bool:
+        return now_dt < kernel.parse_utc_strict(self.expires_at)
+
+
+@dataclass(frozen=True, slots=True)
+class RegistrationRecord:
+    rev: Revision
+    cell_incarnation: Incarnation
+    schema_format: int
+    machine_name: MachineName
+    runtime_id: RuntimeId
+    registration_generation: Incarnation
+    canonical_shared_root: str
+    status: RegistrationStatus
+    registered_at: str
+    last_renewed_at: str
+    lease_expires_at: str | None
+    retired_at: str | None
+    retirement_reason: str | None
+    superseded_by_generation: Incarnation | None
+    updated_at: str
+
+    def __post_init__(self) -> None:
+        _check_ids(self, frozenset({"superseded_by_generation"}))
+        _check_header(
+            self,
+            self.canonical_shared_root,
+            "registered_at",
+            "last_renewed_at",
+            "updated_at",
+            "lease_expires_at",
+            "retired_at",
+        )
+        if type(self.status) is not str or self.status not in _STATUSES:
+            raise kernel.ValidationError("invalid_registration_status", f"Invalid status: {self.status!r}.")
+        if self.retirement_reason is not None:
+            kernel.require_bounded_utf8(self.retirement_reason, "retirement_reason", max_bytes=_MAX_REASON)
+        bad_ret = self.status == "retired" and self.retired_at is None
+        bad_sup = self.status == "superseded" and self.superseded_by_generation is None
+        if bad_ret or bad_sup:
+            raise kernel.ValidationError("invalid_registration_state", f"Incomplete {self.status!r} fields.")
+
+    @classmethod
+    def from_snapshot(cls, snap: storage.CellSnapshot) -> RegistrationRecord:
+        exp = (frozenset(f.name for f in fields(cls)) - _REG_DROP) | {"kind", "actor"}
+        m = _exact_keys(snap.payload, exp, "registration")
+        if m["kind"] != "registration":
+            raise _fail("corrupt_registration_record", f"Unexpected kind: {m['kind']!r}.")
+        if m["actor"] is not None:
+            _exact_keys(m["actor"], _ACTOR_KEYS, "registration.actor")
+        kw = _parse_ids({k: v for k, v in m.items() if k not in ("kind", "actor")})
+        try:
+            return cls(rev=Revision(snap.rev), cell_incarnation=Incarnation(snap.cell_incarnation), **kw)
+        except kernel.ValidationError as exc:
+            raise _fail("corrupt_registration_record", str(exc)) from exc
+
+
+@dataclass(frozen=True, slots=True)
+class RegisterMachineRequest:
+    machine_name: MachineName
+    runtime_id: RuntimeId
+    shared_root: Path | str
+    host_id: HostId | None = None
+    registration_generation: Incarnation | None = None
+    reservation_id: OperationId | None = None
+    supersede_existing: bool = False
+    lease_ttl_seconds: float | None = None
+    now_utc: datetime | None = None
+
+    def __post_init__(self) -> None:
+        _check_ids(self, _OPT_REG)
+        if not isinstance(self.shared_root, (Path, str)):
+            raise kernel.ValidationError("invalid_shared_root", "shared_root must be Path or str.")
+        kernel.require_strict_bool(self.supersede_existing, "supersede_existing")
+
+
+@dataclass(frozen=True, slots=True)
+class RegistrationRenewRequest:
+    machine_name: MachineName
+    runtime_id: RuntimeId
+    registration_generation: Incarnation
+    validate_only: bool = False
+    lease_ttl_seconds: float | None = None
+    now_utc: datetime | None = None
+
+    def __post_init__(self) -> None:
+        _check_ids(self)
+        kernel.require_strict_bool(self.validate_only, "validate_only")
+
+
+@dataclass(frozen=True, slots=True)
+class RegistrationOutcome:
+    status: RegistrationOutcomeStatus
+    record: RegistrationRecord | None
+    reason: ReasonRef | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MachineSnapshotRequest:
+    machine_name: MachineName
+    runtime_id: RuntimeId
+    registration_generation: Incarnation
+    section: lay.MachineStateSection
+    payload: Mapping[str, Any]
+    updated_at: datetime | str | None = None
+
+    def __post_init__(self) -> None:
+        _check_ids(self)
+        if type(self.section) is not str or self.section not in _LIMITS or not isinstance(self.payload, Mapping):
+            raise kernel.ValidationError("invalid_snapshot_request", f"Invalid section/payload: {self.section!r}.")
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotPublishOutcome:
+    published: bool
+    machine_name: MachineName
+    section: lay.MachineStateSection
+    digest: Digest | None = None
+    reason: ReasonRef | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RetirementEvidenceReport:
+    machine_name: MachineName
+    record: RegistrationRecord | None
+    can_retire: bool
+    active_task_ids: tuple[TaskId, ...]
+    blockers: tuple[ReasonRef, ...]
+    inspected_at: str
+    clock_observation_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SuccessorPrecheckRequest:
+    machine_name: MachineName
+    previous_generation: Incarnation
+    successor_runtime_id: RuntimeId
+    successor_generation: Incarnation
+    shared_root: Path | str
+
+    def __post_init__(self) -> None:
+        _check_ids(self)
+        if not isinstance(self.shared_root, (Path, str)):
+            raise kernel.ValidationError("invalid_shared_root", "shared_root must be Path or str.")
+
+
+@dataclass(frozen=True, slots=True)
+class SuccessorPrecheckResult:
+    passed: bool
+    machine_name: MachineName
+    previous_generation: Incarnation
+    successor_generation: Incarnation
+    canonical_shared_root: str | None
+    precheck_digest: Digest
+    checked_at: str
+    failure_reasons: tuple[ReasonRef, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RetireMachineRequest:
+    machine_name: MachineName
+    expected_generation: Incarnation
+    reason: str
+    active_task_ids_observed: tuple[TaskId, ...] = ()
+    now_utc: datetime | None = None
+
+    def __post_init__(self) -> None:
+        _check_ids(self)
+        kernel.require_bounded_utf8(self.reason, "reason", max_bytes=_MAX_REASON)
+        obs = self.active_task_ids_observed
+        if type(obs) is not tuple or any(type(t) is not TaskId for t in obs):
+            raise kernel.ValidationError("invalid_active_task_ids", "Expected tuple[TaskId].")
+
+
+class RegistrationStore:
+    """Shared authority store for machine declarations, registrations, reservations, and state."""
+
+    def __init__(
+        self,
+        root: lay.ProjectLayout | Path,
+        *,
+        storage: DurableStore,
+        locks: ProjectLockManager | None = None,
+        staging: StagingArea | None = None,
+    ) -> None:
+        self._layout = root if type(root) is lay.ProjectLayout else lay.ProjectLayout(root)
+        if not isinstance(storage, DurableStore):
+            raise kernel.ValidationError("invalid_storage", "Expected DurableStore.")
+        self._storage = storage
+        self._locks = locks or ProjectLockManager(self._layout)
+        self._staging = staging or StagingArea(self._layout.tmp_dir, "project", "registration")
+
+    def _cell(self, name: MachineName) -> VersionedCasCell:
+        return VersionedCasCell(
+            self._layout.machine_registration_dir(name),
+            self._staging,
+            max_bytes=lay.REGISTRATION_MAX_BYTES,
+            lock_key=self._locks.machine_key(name),
+        )
+
+    @contextmanager
+    def _locked(self, name: MachineName, *, write: bool, global_reg: bool) -> Iterator[bool]:
+        held = {k.canonical_path for k, _ in self._locks.held_locks() if k.domain == "shared"}
+        sk, rk, mk = self._locks.schema_key(), self._locks.registrations_key(), self._locks.machine_key(name)
+        if mk.canonical_path in held:
+            self._locks.assert_held(sk, min_mode="shared")
+            if global_reg:
+                self._locks.assert_held(rk, min_mode="exclusive")
+            self._locks.assert_held(mk, min_mode="exclusive" if write else "shared")
+            yield True
+            return
+        if global_reg and rk.canonical_path in held:
+            self._locks.assert_held(sk, min_mode="shared")
+            self._locks.assert_held(rk, min_mode="exclusive")
+            specs = [LockSpec(mk, mode="exclusive" if write else "shared", create=write)]
+        else:
+            if sk.canonical_path in held:
+                self._locks.assert_held(sk, min_mode="shared")
+                specs = []
+            else:
+                specs = [LockSpec(sk, mode="shared", create=False)]
+            if global_reg:
+                specs.append(LockSpec(rk, mode="exclusive", create=True))
+            specs.append(LockSpec(mk, mode="exclusive" if write else "shared", create=write))
+        with ExitStack() as stack:
+            missed = [a for a in stack.enter_context(self._locks.acquire_specs(specs)) if not a.acquired]
+            if missed and not write and all(a.is_missing for a in missed):
+                yield False
+                return
+            if missed:
+                raise _fail(
+                    "registration_lock_unavailable",
+                    f"Lock {missed[0].key.canonical_path}: {missed[0].reason}.",
+                    RC.LOCK_CONTENDED,
+                )
+            yield True
+
+    def _marker_path(self, name: MachineName, gen: Incarnation) -> Path:
+        return self._layout.machine_registration_dir(name) / "retired-generations" / f"{gen.value}.json"
+
+    def _has_gen_marker(self, name: MachineName, gen: Incarnation) -> bool:
+        path = self._marker_path(name, gen)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            raise _fail("corrupt_generation_marker", f"Invalid generation marker file: {path}.")
+        return True
+
+    def _write_gen_marker(
+        self,
+        name: MachineName,
+        gen: Incarnation,
+        *,
+        status: RegistrationStatus,
+        ts: str,
+        runtime_id: RuntimeId,
+        successor: Incarnation | None = None,
+        reason: str | None = None,
+    ) -> None:
+        path = self._marker_path(name, gen)
+        self._storage.ensure_directory(path.parent, mode=0o755)
+        marker: dict[str, Any] = {
+            "schema_format": FORMAT_VERSION,
+            "machine_name": name.value,
+            "generation": gen.value,
+            "runtime_id": runtime_id.value,
+            "status": status,
+            "recorded_at": ts,
+            "superseded_by_generation": None if successor is None else successor.value,
+            "reason": reason,
+        }
+        try:
+            self._storage.create_if_absent_json(path, marker, max_bytes=lay.REGISTRATION_MAX_BYTES)
+        except storage.AlreadyExistsError:
+            self._storage.ensure_file_and_parent_durable(path, max_bytes=lay.REGISTRATION_MAX_BYTES)
+        self._storage.fsync_directory(path.parent)
+
+    def _read_cell(self, name: MachineName, *, durable: bool = False) -> RegistrationRecord | None:
+        res = self._cell(name).read_latest(ensure_durable=durable)
+        if isinstance(res, storage.CellReadEmpty):
+            return None
+        if isinstance(res, storage.CellReadIndeterminate):
+            raise _fail("registration_indeterminate", res.reason, RC.TX_INDETERMINATE)
+        rec = RegistrationRecord.from_snapshot(res.snapshot)
+        if rec.machine_name != name:
+            raise _fail("corrupt_registration_record", f"machine_name mismatch for {name.value}.")
+        return rec
+
+    def _read_file(self, path: Path, limit: int, kind: str, cls: type[Any], name: MachineName) -> Any:
+        try:
+            rec = cls.from_dict(self._storage.read_json_limited(path, max_bytes=limit, record_type=kind))
+        except FileNotFoundError:
+            return None
+        if rec.machine_name != name:
+            raise _fail(f"corrupt_{kind}", f"machine_name mismatch for {name.value}.")
+        return rec
+
+    def _read_locked(self, name: MachineName, fn: Any) -> Any:
+        with self._locked(name, write=False, global_reg=False) as ok:
+            return fn() if ok else None
+
+    def _decl(self, name: MachineName) -> MachineDeclaration | None:
+        return self._read_file(
+            self._layout.machine_record_file(name),
+            lay.MACHINE_DECLARATION_MAX_BYTES,
+            "machine_declaration",
+            MachineDeclaration,
+            name,
+        )
+
+    def _res(self, name: MachineName) -> RegistrationReservation | None:
+        return self._read_file(
+            self._layout.registration_reservation_file(name),
+            lay.RESERVATION_MAX_BYTES,
+            "registration_reservation",
+            RegistrationReservation,
+            name,
+        )
+
+    def _unlink_res(self, name: MachineName) -> bool:
+        p = self._layout.registration_reservation_file(name)
+        st = os.lstat(p)
+        return self._storage.unlink_if_same_inode(p, st.st_dev, st.st_ino, sync_parent=True)
+
+    def _publish(self, name: MachineName, exp_rev: int, payload: Mapping[str, Any]) -> RegistrationRecord:
+        cell, target = self._cell(name), exp_rev + 1
+        out = cell.cas_publish(
+            exp_rev,
+            payload,
+            tx_id=f"reg-{secrets.token_hex(8)}",
+            commit_nonce=secrets.token_hex(16),
+            causal_chain_verifier=lambda hr, _t, n: cell.verify_hash_chain_membership(hr, target, n),
+        )
+        if isinstance(out, storage.Won):
+            rb = cell.read_version(out.proof.rev, ensure_durable=True)
+            if isinstance(rb, storage.CellReadPresent):
+                return RegistrationRecord.from_snapshot(rb.snapshot)
+            raise _fail("registration_post_write_missing", f"Missing rev {out.proof.rev}.", RC.DURABILITY_UNKNOWN)
+        if isinstance(out, storage.Lost):
+            raise _conflict("registration_cas_lost", f"Lost CAS at rev {exp_rev} to {out.winner_rev}.")
+        raise _fail("registration_cas_unknown", f"{out.stage}: {out.reason}", RC.TX_INDETERMINATE)
+
+    def read_machine_record(self, machine_name: MachineName) -> MachineDeclaration | None:
+        return self._read_locked(machine_name, lambda: self._decl(machine_name))
+
+    def read_machine_registration(
+        self, machine_name: MachineName, *, ensure_durable: bool = False
+    ) -> RegistrationRecord | None:
+        kernel.require_strict_bool(ensure_durable, "ensure_durable")
+        return self._read_locked(machine_name, lambda: self._read_cell(machine_name, durable=ensure_durable))
+
+    def read_machine_state(
+        self, machine_name: MachineName, section: lay.MachineStateSection
+    ) -> Mapping[str, Any] | None:
+        if type(section) is not str or section not in _LIMITS:
+            raise kernel.ValidationError("invalid_machine_state_section", f"Unknown section: {section!r}.")
+
+        def _load() -> Mapping[str, Any] | None:
+            try:
+                return self._storage.read_json_limited(
+                    self._layout.machine_state_file(machine_name, section),
+                    max_bytes=_LIMITS[section],
+                    record_type=f"machine_state.{section}",
+                )
+            except FileNotFoundError:
+                return None
+
+        return self._read_locked(machine_name, _load)
+
+    def read_reservation(self, machine_name: MachineName) -> RegistrationReservation | None:
+        return self._read_locked(machine_name, lambda: self._res(machine_name))
+
+    def inspect_retirement_evidence(
+        self,
+        machine_name: MachineName,
+        *,
+        reclaimer_clock: kernel.ClockObservation,
+        active_task_ids: Sequence[TaskId] = (),
+        now_utc: datetime | None = None,
+    ) -> RetirementEvidenceReport:
+        if type(reclaimer_clock) is not kernel.ClockObservation:
+            raise kernel.ValidationError("invalid_reclaimer_clock", "Expected ClockObservation.")
+        tasks = tuple(active_task_ids)
+        if any(type(t) is not TaskId for t in tasks):
+            raise kernel.ValidationError("invalid_active_task_ids", "Expected TaskId sequence.")
+        _, ts, _ = _now_and_expiry(now_utc)
+        rec = self.read_machine_registration(machine_name)
+        blockers = (
+            [project_reason(RC.VALIDATION_FAILED if rec is None else RC.INVARIANT_VIOLATION)]
+            if (rec is None or rec.status != "eligible")
+            else []
+        )
+        if tasks:
+            blockers.append(project_reason(RC.INVARIANT_VIOLATION))
+        return RetirementEvidenceReport(
+            machine_name, rec, not blockers, tasks, tuple(blockers), ts, reclaimer_clock.observation_id
+        )
+
+    def precheck_successor_registration(
+        self, req: SuccessorPrecheckRequest, *, now_utc: datetime | None = None
+    ) -> SuccessorPrecheckResult:
+        _, ts, _ = _now_and_expiry(now_utc)
+        canon_str: str | None = None
+        try:
+            canon = canonicalize_shared_root(req.shared_root)
+            canon_str = os.fspath(canon) if canon == self._layout.shared_root else None
+        except (storage.SymlinkRejectedError, storage.InvalidFileTypeError, kernel.ValidationError, OSError):
+            pass
+        fails = [project_reason(RC.UNCANONICAL_SHARED_ROOT)] if canon_str is None else []
+        if req.successor_generation == req.previous_generation:
+            fails.append(project_reason(RC.VALIDATION_FAILED))
+        cur = self.read_machine_registration(req.machine_name)
+        if self._has_gen_marker(req.machine_name, req.successor_generation):
+            fails.append(project_reason(RC.CAS_CONFLICT))
+        if cur is not None and cur.status == "eligible":
+            fails.append(project_reason(RC.INVARIANT_VIOLATION))
+        elif cur is not None and cur.registration_generation != req.previous_generation:
+            fails.append(project_reason(RC.CAS_CONFLICT))
+        src = {
+            "machine_name": req.machine_name.value,
+            "previous_generation": req.previous_generation.value,
+            "successor_runtime_id": req.successor_runtime_id.value,
+            "successor_generation": req.successor_generation.value,
+            "canonical_shared_root": canon_str,
+            "passed": not fails,
+            "failure_reasons": [r.qualified for r in fails],
+        }
+        return SuccessorPrecheckResult(
+            not fails,
+            req.machine_name,
+            req.previous_generation,
+            req.successor_generation,
+            canon_str,
+            Digest(storage.canonical_json_digest(src)),
+            ts,
+            tuple(fails),
+        )
+
+    def reserve_registration(
+        self,
+        machine_name: MachineName,
+        *,
+        reservation_id: OperationId,
+        reserved_for_runtime_id: RuntimeId,
+        previous_generation: Incarnation | None = None,
+        ttl_seconds: float = 300.0,
+        now_utc: datetime | None = None,
+        actor: _Actor = None,
+        mutation_fence: _Fence = None,
+    ) -> RegistrationReservation:
+        _check_cap(actor, "reserve_registration")
+        dt, ts, exp = _now_and_expiry(now_utc, ttl_seconds)
+        assert exp is not None
+        cand = RegistrationReservation(
+            machine_name, reservation_id, reserved_for_runtime_id, previous_generation, ts, exp
+        )
+        with storage.fenced_mutations(mutation_fence), self._locked(machine_name, write=True, global_reg=True):
+            cur = self._res(machine_name)
+            if (
+                cur is not None
+                and cur.is_active_at(dt)
+                and (cur.reservation_id != reservation_id or cur.reserved_for_runtime_id != reserved_for_runtime_id)
+            ):
+                raise _conflict("registration_reserved", f"Active reservation blocks {machine_name.value}.")
+            self._storage.atomic_replace_json(
+                self._layout.registration_reservation_file(machine_name),
+                cand.to_dict(),
+                max_bytes=lay.RESERVATION_MAX_BYTES,
+            )
+        return cand
+
+    def release_reservation(
+        self,
+        machine_name: MachineName,
+        *,
+        reservation_id: OperationId,
+        actor: _Actor = None,
+        mutation_fence: _Fence = None,
+    ) -> bool:
+        _check_cap(actor, "release_reservation")
+        with storage.fenced_mutations(mutation_fence), self._locked(machine_name, write=True, global_reg=True):
+            cur = self._res(machine_name)
+            if cur is None:
+                return False
+            if cur.reservation_id != reservation_id:
+                raise _conflict("reservation_id_mismatch", f"Reservation {reservation_id.value} mismatch.")
+            return self._unlink_res(machine_name)
+
+    def register_machine(
+        self, req: RegisterMachineRequest, *, actor: _Actor = None, mutation_fence: _Fence = None
+    ) -> RegistrationRecord:
+        _check_cap(actor, "register_machine")
+        canon = canonicalize_shared_root(req.shared_root)
+        if canon != self._layout.shared_root:
+            raise _conflict("shared_root_mismatch", "shared_root mismatch.", RC.UNCANONICAL_SHARED_ROOT)
+        canon_str = os.fspath(canon)
+        dt, ts, lease_exp = _now_and_expiry(req.now_utc, req.lease_ttl_seconds)
+        new_gen = req.registration_generation or Incarnation(secrets.token_hex(16))
+        with storage.fenced_mutations(mutation_fence), self._locked(req.machine_name, write=True, global_reg=True):
+            active = self._res(req.machine_name)
+            matching = active if active is not None and active.is_active_at(dt) else None
+            if matching is not None and (
+                matching.reserved_for_runtime_id != req.runtime_id or req.reservation_id != matching.reservation_id
+            ):
+                raise _conflict("registration_reserved", f"Reservation blocks {req.machine_name.value}.")
+            if matching is None and req.reservation_id is not None:
+                raise _conflict("reservation_not_active", f"No active reservation {req.reservation_id.value}.")
+            if self._has_gen_marker(req.machine_name, new_gen):
+                raise _conflict(
+                    "generation_already_used",
+                    f"Generation {new_gen.value} is already retired or superseded.",
+                    RC.INVARIANT_VIOLATION,
+                )
+            cur = self._read_cell(req.machine_name, durable=True)
+            exp_rev, reg_at = (0 if cur is None else cur.rev.value), ts
+            if cur is not None and cur.status == "eligible":
+                if cur.runtime_id == req.runtime_id and cur.registration_generation == new_gen:
+                    reg_at = cur.registered_at
+                elif cur.registration_generation == new_gen:
+                    raise _conflict(
+                        "generation_already_used",
+                        f"Cannot reuse generation {new_gen.value} across runtime identities.",
+                        RC.INVARIANT_VIOLATION,
+                    )
+                elif not req.supersede_existing and matching is None:
+                    raise _conflict("machine_already_registered", f"{req.machine_name.value} already eligible.")
+                elif matching is not None and matching.previous_generation not in (None, cur.registration_generation):
+                    raise _conflict("reservation_generation_mismatch", "Existing generation != reserved previous.")
+                else:
+                    self._write_gen_marker(
+                        req.machine_name,
+                        cur.registration_generation,
+                        status="superseded",
+                        ts=ts,
+                        runtime_id=cur.runtime_id,
+                        successor=new_gen,
+                    )
+                    sup = _payload(
+                        cur, actor, ts, status="superseded", lease_expires_at=None, superseded_by_generation=new_gen
+                    )
+                    exp_rev = self._publish(req.machine_name, exp_rev, sup).rev.value
+            elif cur is not None and cur.registration_generation == new_gen:
+                raise _conflict(
+                    "generation_already_used", f"Cannot reuse {cur.status} generation.", RC.INVARIANT_VIOLATION
+                )
+            prev_decl = self._decl(req.machine_name)
+            decl = MachineDeclaration(
+                req.machine_name,
+                req.runtime_id,
+                req.host_id,
+                canon_str,
+                ts if prev_decl is None else prev_decl.created_at,
+                ts,
+            )
+            self._storage.atomic_replace_json(
+                self._layout.machine_record_file(req.machine_name),
+                decl.to_dict(),
+                max_bytes=lay.MACHINE_DECLARATION_MAX_BYTES,
+            )
+            payload = _payload(
+                None,
+                actor,
+                ts,
+                machine_name=req.machine_name,
+                runtime_id=req.runtime_id,
+                registration_generation=new_gen,
+                canonical_shared_root=canon_str,
+                status="eligible",
+                registered_at=reg_at,
+                last_renewed_at=ts,
+                lease_expires_at=lease_exp,
+            )
+            rec = self._publish(req.machine_name, exp_rev, payload)
+            if matching is not None:
+                self._unlink_res(req.machine_name)
+            return rec
+
+    def _transition(
+        self,
+        name: MachineName,
+        exp_gen: Incarnation,
+        target: RegistrationStatus,
+        now_utc: datetime | None,
+        actor: _Actor,
+        fence: _Fence,
+        **kw: Any,
+    ) -> RegistrationRecord:
+        _, ts, _ = _now_and_expiry(now_utc)
+        with storage.fenced_mutations(fence), self._locked(name, write=True, global_reg=True):
+            cur = self._read_cell(name, durable=True)
+            if cur is None:
+                raise _fail("machine_not_registered", f"{name.value} is not registered.")
+            if cur.registration_generation != exp_gen:
+                raise _conflict("registration_generation_mismatch", f"Generation mismatch for {name.value}.")
+            same_sup = cur.status == "superseded" and cur.superseded_by_generation == kw.get("superseded_by_generation")
+            if cur.status == target and (target == "retired" or same_sup):
+                return cur
+            if cur.status != "eligible":
+                raise _conflict(
+                    "registration_not_eligible", f"Cannot transition {cur.status!r}.", RC.INVARIANT_VIOLATION
+                )
+            self._write_gen_marker(
+                name,
+                cur.registration_generation,
+                status=target,
+                ts=ts,
+                runtime_id=cur.runtime_id,
+                successor=kw.get("superseded_by_generation"),
+                reason=kw.get("retirement_reason"),
+            )
+            return self._publish(
+                name, cur.rev.value, _payload(cur, actor, ts, status=target, lease_expires_at=None, **kw)
+            )
+
+    def supersede_registration(
+        self,
+        machine_name: MachineName,
+        *,
+        expected_generation: Incarnation,
+        superseded_by_generation: Incarnation,
+        now_utc: datetime | None = None,
+        actor: _Actor = None,
+        mutation_fence: _Fence = None,
+    ) -> RegistrationRecord:
+        _check_cap(actor, "supersede_registration")
+        if superseded_by_generation == expected_generation:
+            raise kernel.ValidationError("invalid_successor_generation", "superseded_by_generation must differ.")
+        return self._transition(
+            machine_name,
+            expected_generation,
+            "superseded",
+            now_utc,
+            actor,
+            mutation_fence,
+            superseded_by_generation=superseded_by_generation,
+        )
+
+    def retire_machine(
+        self,
+        req: RetireMachineRequest,
+        *,
+        reclaimer_clock: kernel.ClockObservation,
+        actor: _Actor = None,
+        mutation_fence: _Fence = None,
+    ) -> RegistrationRecord:
+        _check_cap(actor, "retire_machine")
+        if type(reclaimer_clock) is not kernel.ClockObservation:
+            raise kernel.ValidationError("invalid_reclaimer_clock", "Expected ClockObservation.")
+        if req.active_task_ids_observed:
+            raise _conflict(
+                "machine_has_active_tasks", f"{req.machine_name.value} has active tasks.", RC.INVARIANT_VIOLATION
+            )
+        _, ts, _ = _now_and_expiry(req.now_utc)
+        return self._transition(
+            req.machine_name,
+            req.expected_generation,
+            "retired",
+            req.now_utc,
+            actor,
+            mutation_fence,
+            retired_at=ts,
+            retirement_reason=req.reason,
+        )
+
+    def validate_and_renew_registration(
+        self, req: RegistrationRenewRequest, *, actor: _Actor = None, mutation_fence: _Fence = None
+    ) -> RegistrationOutcome:
+        if req.validate_only:
+            rec = self._read_locked(req.machine_name, lambda: self._read_cell(req.machine_name))
+            st, reason = _match(rec, req.runtime_id, req.registration_generation)
+            return RegistrationOutcome(st or "valid", rec, reason)
+        _check_cap(actor, "validate_and_renew_registration")
+        _, ts, exp = _now_and_expiry(req.now_utc, req.lease_ttl_seconds)
+        with storage.fenced_mutations(mutation_fence), self._locked(req.machine_name, write=True, global_reg=False):
+            rec = self._read_cell(req.machine_name, durable=True)
+            st, reason = _match(rec, req.runtime_id, req.registration_generation)
+            if st is not None:
+                return RegistrationOutcome(st, rec, reason)
+            assert rec is not None
+            payload = _payload(
+                rec,
+                actor,
+                ts,
+                status="eligible",
+                last_renewed_at=ts,
+                lease_expires_at=rec.lease_expires_at if exp is None else exp,
+            )
+            return RegistrationOutcome("renewed", self._publish(req.machine_name, rec.rev.value, payload))
+
+    def publish_machine_snapshot(
+        self, req: MachineSnapshotRequest, *, actor: _Actor = None, mutation_fence: _Fence = None
+    ) -> SnapshotPublishOutcome:
+        _check_cap(actor, "publish_machine_snapshot")
+        target = self._layout.machine_state_file(req.machine_name, req.section)
+        with storage.fenced_mutations(mutation_fence), self._locked(req.machine_name, write=True, global_reg=False):
+            rec = self._read_cell(req.machine_name, durable=True)
+            st, reason = _match(rec, req.runtime_id, req.registration_generation)
+            if st is not None:
+                return SnapshotPublishOutcome(False, req.machine_name, req.section, reason=reason)
+            encoded = storage.canonical_json_bytes(
+                req.payload, max_bytes=_LIMITS[req.section], record_type=f"machine_state.{req.section}"
+            )
+            self._storage.atomic_replace_bytes(target, encoded, mode=0o644)
+            return SnapshotPublishOutcome(True, req.machine_name, req.section, Digest(storage.sha256_bytes(encoded)))
+
+
+__all__ = (
+    "MachineDeclaration",
+    "MachineSnapshotRequest",
+    "RegisterMachineRequest",
+    "RegistrationOutcome",
+    "RegistrationOutcomeStatus",
+    "RegistrationRecord",
+    "RegistrationRenewRequest",
+    "RegistrationReservation",
+    "RegistrationStatus",
+    "RegistrationStore",
+    "RetireMachineRequest",
+    "RetirementEvidenceReport",
+    "SharedRegistrationLockRank",
+    "SnapshotPublishOutcome",
+    "SuccessorPrecheckRequest",
+    "SuccessorPrecheckResult",
+)

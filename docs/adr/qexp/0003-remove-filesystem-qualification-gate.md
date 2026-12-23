@@ -1,11 +1,11 @@
 ---
 doc_type: adr
 adr_id: ADR-QEXP-0003
-status: accepted
-updated_at: 2026-08-31
+status: superseded
+updated_at: 2026-12-23
 archived_at:
 supersedes: []
-superseded_by:
+superseded_by: ADR-QEXP-0013
 ---
 
 # ADR-QEXP-0003: Remove Filesystem Qualification Gate

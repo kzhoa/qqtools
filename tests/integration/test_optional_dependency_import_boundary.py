@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_qexp_runner_defers_download_configuration_imports() -> None:
     code = """
 import sys
-import qqtools.plugins.qexp.runner
+import qqtools.plugins.qexp.entry.runner
 import qqtools
 
 assert 'yaml' not in sys.modules

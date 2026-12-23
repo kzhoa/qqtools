@@ -205,6 +205,7 @@ def test_qexp_integration_gate_adapts_phase_workers(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("QQTOOLS_TEST_WORKERS", "1")
     serial = dict(qexp_integration_gate._phase_commands([], tmp_path))
     assert "-n" not in serial["ordinary"] and "--dist" not in serial["ordinary"]
+    assert serial["epoch_io"][-2:] == ["-n", "0"] and "--dist" not in serial["epoch_io"]
     assert "-n" not in serial["lifecycle"] and "--dist" not in serial["lifecycle"]
 
     monkeypatch.delenv("QQTOOLS_TEST_WORKERS", raising=False)
@@ -212,6 +213,7 @@ def test_qexp_integration_gate_adapts_phase_workers(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(test_workers, "_cgroup_quota_cpus", lambda **_kw: None)
     capped = dict(qexp_integration_gate._phase_commands([], tmp_path))
     assert capped["ordinary"][capped["ordinary"].index("-n") + 1] == "4"
+    assert capped["epoch_io"][-2:] == ["-n", "0"] and "--dist" not in capped["epoch_io"]
     assert capped["lifecycle"][capped["lifecycle"].index("-n") + 1] == "4"
 
 

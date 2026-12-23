@@ -1,33 +1,36 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-16
+updated_at: 2026-12-23
 archived_at:
 ---
 
 # qexp Runtime Spec
 
-## Project format in 1.5.0 (`ranked-queue-v1`)
+## Format-7 Clean-Break Cutover (Owner-Approved L3)
 
-`initialize_shared_root` (`layout.py`) initializes new Projects at Project format `7` with:
+The live `qqtools.plugins.qexp` runtime implements the L0–L4 layered architecture (`kernel`,
+`storage`, `machine`, `isolation`, `project`, `execution`, `projections`, `agent`, `app`, `entry`)
+with flat Format-7 `schema/version.json` (`name: "qexp-runtime"`, `format: 7`,
+`minimum_reader_format: 7`), `ProjectStore.initialize_project` (`project/format.py`), and the
+3-file pure-stdlib `qqtools.qexp` progress SDK. Legacy Format 5/6 and nested-Format-7 roots fail
+closed before mutation (`FailClosedError`). See
+[Format-7 Clean-Break Cutover (Owner-Approved L3)](qexp_upgrade_guide.md#format-7-clean-break-cutover-owner-approved-l3)
+for the L3 operational cutover, rollback boundary, and forward-recovery procedure, and
+[qexp-architecture.md](../../development/qexp-architecture.md) for the package DAG and file map.
 
-- `schema/version.json` carrying `required_capabilities: ["task-events-v2", "ranked-queue-v1"]`
-- `scheduling/rank-authority.json` initialized at `{min_rank: 0, max_rank: 0, revision: 0}`
-- `ready_v3/` initialized in `state: "active"` (with no legacy `.qexp/indexes/ready/`,
-  `.qexp/indexes/offer-deadlines/`, or `.qexp/operations/availability/` directories)
+### Invariant ownership consolidation (Format-7)
 
-`validate_project_schema` (`runtime/project_format.py`) requires both capabilities in
-`required_capabilities` (`SUPPORTED_REQUIRED_CAPABILITIES = {"task-events-v2", "ranked-queue-v1"}`)
-for all ordinary readers and writers. Opening an un-activated `cursor_v1` Project or a Project
-carrying the `"ranked-queue-activating-v1"` activation fence fails closed with `UnsupportedFormatError`
-before any mutation. The `v1.4.11` ranked-queue activation entrypoint (`ranked_queue_activation.py` /
-`--enable-ranked-queue`) and the `1.4.0` offline Task ID converter (`task_id_migration.py` /
-`qexp admin migrate`, `QQTOOLS-COMPAT-0029`) are retired and removed in `v1.4.12` / `1.5.0`.
+Surviving Format-7 runtime invariants from four retired pre-Format-7 specialty specifications have
+been consolidated directly into this document (while resumable maintenance and obligations remain in
+[qexp_maintenance.md](qexp_maintenance.md)):
 
-Task, Group, and Attempt metadata keeps record schema 6. Shared registrations use version 1 with a
-boolean `recovery_prepared`. Enrollment publishes a new eligible registration as unprepared until the
-local rollback journal has been retired durably. A Project can be inspected or accept unactivated
-submissions before this machine registers. MachineRuntime storage is unchanged.
+| Retired Specialty Spec | Format-7 Surviving Invariants & Owner Section Here |
+| --- | --- |
+| `qexp_local_responsibility.md` | Single-file 10-state `LocalResponsibilityRecord` (`responsibilities/<acquisition_id>.json`), `LOCAL_ADMISSION` (Rank 40), launch/evidence retention & writer-quiescence cleanup proofs → [§18 Events, Local Responsibility, and Derived Data](#18-events-and-derived-data) |
+| `qexp_group_service_quiescence.md` | 6-module `group_control` Tier 3D DAG, `ScopeFence`/AB-01 header guards (`10->40`), Breakpoint 1B vs `PREPARED` preservation, single ownership intent durability & obligation-driven quiescence → [§11.3.1 Format-7 Group Control and Quiescence](#1131-format-7-group-control-and-quiescence) |
+| `qexp_authority_control_plane.md` | Bounded per-project control-plane rotation, nonblocking SIGTERM/SIGKILL monotonic grace deadlines, and snapshot write suppression → [§18 Events, Local Responsibility, and Derived Data](#18-events-and-derived-data) |
+| `qexp_working_set.md` | Resident/dormant binding keying `(runtime_id, project_id, registration_generation)`, `hints/activity.json` cold-poll budget (4/cycle, 64 renewals/heartbeat), `PrimaryEmptinessProof` borrow guard, and stopped-agent non-wakeup → [Binding working set and residency](#binding-working-set-and-residency) |
 
 ## Registration replacement protocol design
 
@@ -107,18 +110,18 @@ final schema-6 configuration was staged; old pre-format-7 roots are not runtime-
 
 ## 1. Purpose and Authority
 
-This document defines the runtime contract for `qexp` on Project format `7` (`ranked-queue-v1`),
-covering Experiment Group, flat Task, Attempt, `rank-authority`, and `ready_v3` truth.
+This document defines the runtime contract for `qexp` on Project format `7`,
+covering Experiment Group, flat Task, Attempt, `rank-authority`, and CoW `indexes/{ready,dependencies,observation}` truth.
 
 It owns:
 
 - shared and machine-local storage boundaries
-- authoritative record shapes and permanent historical-terminal decoding rules
+- authoritative record shapes and fail-closed schema validation rules
 - lock ordering and atomic transition requirements
-- Submission Operation commit and idempotency mechanics (including `1.4.6 -> 1.5.0` digest replay)
-- Fork B+ placement, monotonic `queue_rank`, `ReadyIndex` (`ready_v3`) First-Fit, claim, lease, fencing, and launch protocols
+- Submission Operation commit and idempotency mechanics
+- Fork B+ placement, monotonic `queue_rank`, CoW `ReadyIndex` (`indexes/ready/`) First-Fit, claim, lease, fencing, and launch protocols
 - local GPU and CPU reservation compensation
-- crash recovery, automatic peer-gated L1 `ranked-queue-v1` activation, and `doctor` convergence
+- crash recovery and `doctor` convergence
 - schema validation and fail-closed admission behavior
 
 User-facing concepts, command names, and product behavior belong in
@@ -263,19 +266,32 @@ non-authoritative compatibility inputs.
 
 ### 3.4 MachineRuntime Root and Project Registry
 
-Machine-agent hot service follows the binding residency and durable activation
-contract in [qexp_working_set.md](qexp_working_set.md). Dormancy is scoped to one
-runtime, Project, and registration generation; it does not alter registration,
-enablement, placement, reservations, or shared truth. Readiness retains its
-current-generation validation even when a binding is dormant.
+#### Binding working set and residency
 
-The shared activation journal uses a recoverable pending/event/checkpoint
-transaction. Consumer membership and bounded snapshot compaction share its
-Project lock; a snapshot is durable before its event prefix is deleted. Machine
-registry parsing reuses an immutable tuple while the file witness and revision
-remain unchanged, and resident loops do not enumerate dormant bindings on that
-steady-state path. See the working-set contract for the exact replay, retirement,
-fallback polling, and stopped-agent guarantees.
+The machine agent (`agent/working_set.py`) maintains a process-local working set keyed by
+`(runtime_id, project_id, registration_generation)`, so a Project may be resident on one host and
+dormant on another without disabling, unregistering, or revoking its binding:
+
+- **Resident vs. dormant:** Active execution, local reservations, launch handoffs, progress
+  mailboxes, unresolved recovery, or unreadable state keep a binding resident. Dormancy releases
+  hot in-memory service sessions only after all local service lanes prove quiescence against the
+  same durable Project state; a checkpoint or `hints/activity.json` change during handoff rejects
+  dormancy.
+- **Bounded cold budgets:** Steady-state loops reuse an immutable registry tuple while the
+  `projects-registry.json` witness and revision are unchanged and enumerate resident bindings only.
+  The scheduler cold-polls at most **4 dormant enabled bindings per scheduler cycle** (revisit
+  envelope `ceil(dormant_enabled_bindings / 4)` cycles plus filesystem latency; 5 s daemon /
+  60 s on-demand interval) and renews at most **64 dormant registrations per heartbeat**.
+- **Borrow safety (`PrimaryEmptinessProof`):** Dormancy alone never proves absence of primary
+  demand. A dormant enabled binding authorizes borrow admission only with a verified
+  `PrimaryEmptinessProof` confirming unchanged durable watermarks; missing or unreadable state
+  denies new borrow claims while existing Attempts continue under their normal fences.
+- **Stopped-agent non-wakeup:** A stopped `on_demand` agent has no remote wake promise; the next
+  explicit start performs full readiness and initial reconciliation before reporting ready or
+  returning to dormancy.
+- **Binding removal:** Removal atomically persists a local retirement intent before updating
+  `projects-registry.json`; a pending intent forces same-runtime re-registration to allocate a
+  fresh generation. See [Working-set acceptance](qexp_acceptance.md#working-set-scale).
 
 Machine-agent operation adds one disposable, user-local `MachineRuntime` per qexp Machine. Its
 root is `QEXP_MACHINE_RUNTIME_ROOT` when set, otherwise:
@@ -538,159 +554,140 @@ lock solely from wall-clock age.
 
 ### 5.2 Lock Order
 
-All implementations use this global lock hierarchy:
+Format-7 enforces two strictly disjoint lock domains (**15 shared Project ranks** and **9
+machine-local ranks**), verified statically by `tests/unit/qexp/gates/test_lock_ranks.py`. Acquire
+locks strictly in ascending rank order within one domain; never acquire a shared lock while holding
+a machine-local lock across unbounded I/O:
+
+**Shared Project lock ranks (`15`):**
 
 ```text
-schema_lock (exclusive for schema/capability activation and rank-authority repair; shared via schema_writer_lock for active narrow writers)
-  -> idempotency_lock (submission only)
-  -> dependency_lock (dependency writers and Task cleanup only)
-  -> sorted Group locks, ordered lexicographically by Group name
-       -> sorted Task locks, ordered lexicographically by task_id
-            -> sorted Gather slot locks (locks/gathers/<machine>.lock), ordered lexicographically by machine_name
-                 -> rank_authority.lock (leaf lock; never held while acquiring Group, Task, or Gather locks)
-                 -> ready_v3_catalog.lock
-                      -> sorted ready_v3_owner.<owner_key>.lock
-                           -> sorted ready_v3_bucket.<bucket_hash>.lock
-                                -> task-observation.lock
+10  SCHEMA              (locks/schema.lock) — SH for ordinary writers; EX for schema/rank-authority repair
+20  IDEMPOTENCY         (locks/idempotency/<key_digest>.lock)
+30  DEPENDENCY_GRAPH    (locks/dependency-graph.lock)
+40  GROUP               (locks/groups/<group_name>.lock, lexicographical order)
+50  TASK                (locks/tasks/<task_id>.lock, lexicographical order)
+60  GATHER              (locks/gathers/<machine>.lock, lexicographical order)
+65  RANK_AUTHORITY      (locks/rank-authority.lock)
+66  REGISTRATIONS       (locks/registrations.lock)
+67  MACHINE             (locks/machines/<machine>.lock)
+69  PROJECT_CONFIG      (locks/project-config.lock; SH inserted by ProjectTx when Class A multi-writer check is active)
+70  OBLIGATIONS         (locks/obligations.lock)
+75  PROGRESS_PROJECTION (locks/progress/<task_id>.lock)
+80  SCOPE_ROOT          (locks/scopes/{dependency/graph,ready/catalog}.lock)
+81  SCOPE_SHARD         (locks/scopes/{dependency/<00..0f>,observation/<00..0f>,ready/{gather.<machine>,<owner_key>}}.lock)
+90  PROJECTION_LEAF     (locks/projections/{dependency/<00..0f>,observation/<00..0f>,ready/<owner_key>}.lock)
+```
+
+**Machine-local lock ranks (`9`; Local Rank `90 LOCAL_CACHE` deleted with `LocalObservationCache`):**
+
+```text
+10  SCHEDULER_AUTHORITY           (locks/scheduler.lock)
+15  AGENT_LIFECYCLE               (locks/agent_lifecycle.lock)
+20  CONFIG                        (locks/config.lock)
+30  REGISTRY                      (locks/registry.lock)
+40  LOCAL_ADMISSION               (locks/local_admission.lock — GPU/CPU capacity, responsibilities, preemptible-lease.json)
+50  LAUNCH_GATE                   (locks/launch-<project_id>-<attempt_id>.lock)
+60  ATTEMPT_CONTROL               (locks/attempt-control-<project_id>-<attempt_id>.lock)
+70  NOTIFICATION_POLICY           (notifications/policy.lock)
+80  MAINTENANCE_LOCAL_ELIGIBILITY (locks/maintenance-local-eligibility.lock)
 ```
 
 Rules:
 
-- active `ranked-queue-v1` narrow writers acquire `schema_writer_lock(cfg, require_narrow=True)` (shared side of `schema.lock`) before any identity, Group, Task, or leaf lock; schema/capability activation and `rank-authority.json` repair acquire exclusive `schema_lock`
-- a grouped Task control operation acquires Group then Task; an ungrouped Task operation acquires only the Task lock
-- submission acquires its keyed `idempotency_lock` before `dependency_lock` (when applicable) and before any Group or Task lock; same-key retries serialize on that lock while unrelated keys do not
-- dependency submission and editing, reverse-dependency projection repair, and Task-cleanup start acquire Project `dependency_lock` before every affected Group and Task lock
-- operations that cover several Groups acquire each non-null Group lock in stable lexicographical name order; an ungrouped Task contributes no Group lock
-- a multi-Task operation acquires Task locks in sorted `task_id` order
-- no code path may acquire `dependency_lock` or a Group lock while holding a Task lock
-- `rank_authority.lock` and the `ready_v3` locks (`ready_v3_catalog.lock -> sorted ready_v3_owner -> sorted ready_v3_bucket`) are leaf locks: no holder of `rank_authority.lock` or any `ready_v3` lock may wait on a Group, Task, or Gather slot lock
-- Gather slot locks (`locks/gathers/<machine>.lock`) sit strictly between `sorted Task locks` and `rank_authority.lock` / `ready_v3` locks. No code path may acquire an old occupant Task's lock while holding a new Task's lock or a Gather slot lock; slot reconciliation must pre-read `scheduling/gathers/<machine>.json` unlocked to discover any prior occupant `T_old`, compute the full sorted affected Group and Task lock set (`{T_new, T_old}`), acquire locks in global order, and re-read under lock (retrying up to a bounded limit if the occupant changed)
-- Task cleanup holds `schema_writer_lock -> [dependency_lock ->] [group_lock ->] task_lock` and
-  must never acquire `registrations.lock` or `machine_lock` (which pre-launch recovery and machine
-  retirement acquire outside Group/Task or schema locks); cleanup waiver checks read peer
-  `machines/<peer>/registration.json` lock-free via atomic `read_registration_document` validation
-  and fail closed on missing, unreadable, corrupt, `eligible`, or `expired` records
-- machine-local reservation locks are outside the shared lock order and must not be held while waiting indefinitely for a shared lock
-
-The Group lock linearizes dispatch barriers, membership sequence allocation, Worker Set
-changes, and grouped launch authorization. The Task lock linearizes claim, queue-rank/pause/placement
-mutations, retry, cancel, lease, and current-Attempt transitions.
+- ordinary shared writers acquire `SCHEMA(10, SH)` before any domain lock; schema initialization
+  and rank-authority repair acquire `SCHEMA(10, EX)`
+- multi-Group, multi-Task, and multi-Gather operations acquire sibling keys in strict lexicographical
+  order; no path acquires `DEPENDENCY_GRAPH(30)` or `GROUP(40)` while holding `TASK(50)`
+- `PROJECT_CONFIG(69, SH)` is inserted in rank order by `ProjectTx` when Class A multi-writer
+  qualification enforcement is enabled; direct acquisitions (`OBLIGATIONS(70)`, AB-01 `10->40`,
+  budgeted `10->50`) do not acquire Rank `69`
+- `SCOPE_ROOT(80)`, `SCOPE_SHARD(81)`, and `PROJECTION_LEAF(90)` are leaf projection locks;
+  writers mark `ScopeFence` pending under `80`/`81` *before* committing authoritative CAS truth and
+  dispatch `ProjectionSink` only after releasing locks
+- `PROGRESS_PROJECTION(75)` serializes advisory progress writes and Task cleanup directory removal
+  without ever nesting Task or lease locks
+- `LOCAL_ADMISSION(40)` serializes local GPU/CPU capacity, `LocalResponsibilityRecord` transitions,
+  and Option C `preemptible-lease.json` transitions without ever waiting on shared storage
 
 ## 6. Shared Directory Layout
 
-The canonical `ranked-queue-v1` shared layout is:
+The canonical Format-7 shared layout (`project/layout.py`) is:
 
 ```text
 <shared-root>/
   schema/
-    version.json
-    group-authority.json
-    attempt-log-generation.json
-    attempt-log-readiness.json
+    version.json                      # flat {"name":"qexp-runtime","format":7,"minimum_reader_format":7,"created_at":...}
   project/
     identity.json
-    writer-capabilities.json
     lease-policy.json
-  groups-v2/
-    <group-name>.json
-  tasks/
-    <task-id>.json
-  attempts/
-    <task-id>/
-      <attempt-number>.json
+    launch-handoff-policy.json
+    progress-policy.json
+    mount-qualification.json          # Class A 2-endpoint qualification report (required for multi-writer)
+    registration-reservations/<machine>.json
+  groups/<group-name>/                # VersionedCasCell + intervals/
+  tasks/<task-id>/                    # VersionedCasCell + lease.<token>.json + decisions/ + detached/ + releases/
+  attempts/<task-id>/<attempt>.json   # immutable Attempt archives
+  claims/archive/<task-id>/           # immutable archived claims
+  tombstones/<task-id>.json           # permanent cleaned-Task ID reservation
+  blobs/<digest>.json                 # content-addressed immutable blobs
+  idempotency/submissions/<digest>.json
+  operations/submissions/<op-id>/{manifest/,pages/}
+  obligations/{outbox/,items/<op-id>/,retired/,intents/}
   scheduling/
-    rank-authority.json
-    gathers/
-      <machine-name>.json
-      generations/
-        <machine-name>.json
-  ready_v3/
-    state.json
-    owners.json
-    dirty/
-      <op-id>.json
-    owners/
-      <owner-key>/
-        manifest.json
-        subsets.json
-        buckets/
-          <bucket-name>/
-            pages/
-              <page-index>.json
-  operations/
-    submissions/
-      <operation-id>.json
-    group-control/
-      active/<operation-id>.json
-      <operation-id>.json
-    cleanup/
-      active/<task-id>.json
-      <task-id>.json
-    upgrades/
-      ranked-queue-activation.json
-      ranked-queue-migrated-claims/
-        <task-id>.<fencing-token>.json
-  idempotency/
-    submissions/
-      <key-digest>.json
-  claims/
-    archive/
-      <task-id>/
-        <fencing-token>.json
-    pending/
-      <task-id>/
-        <fencing-token>.json
-  machines/
-    <machine-name>/
-      machine.json
-      registration.json
-      state/
-        agent.json
-        gpu.json
-        summary.json
-      events/
-        <date>/
-          <event-id>.json
-  locks/
-    schema.lock
-    rank_authority.lock
-    ready_v3_catalog.lock
-    ready_v3_owner.<owner-key>.lock
-    ready_v3_bucket.<bucket-hash>.lock
-    task-observation.lock
-    groups/
-      <group-name>.lock
-    tasks/
-      <task-id>.lock
-    gathers/
-      <machine-name>.lock
-    idempotency/
-      <key-digest>.lock
-  events/
-    <date>/
-      <event-id>.json
+    rank-authority/
+    dependency-graph/{tx/,pages/}
+    gathers/<machine-name>/
+    scopes/<scope-name>/
   indexes/
-    task-dependencies/
-      state.json
-      generations/<generation>/records/<prerequisite-task-id>.json
-    task-observation/
-      state.json
-  logs/
-    <task-id>/
-      <attempt-id>.log
+    ready/
+    dependency/{scopes/,shards/<00..0f>/}
+    observation/{scopes/,shards/<00..0f>/}   # 6-view CoW Format-7 Observation (zero SQLite)
+  machines/<machine-name>/{machine.json,registration/,state/{agent,gpu,summary}.json}
+  clock-observations/<machine-name>/
+  hints/activity.json                 # advisory wake hint
+  events/
+  logs/<task-id>/<attempt-id>.log
+  progress-v3/<task-id>/<attempt-id>.json
+  notifications/
+  locks/
+    schema.lock, dependency-graph.lock, rank-authority.lock, registrations.lock,
+    project-config.lock, obligations.lock,
+    idempotency/, groups/, tasks/, gathers/, machines/, progress/,
+    scopes/{ready,observation,dependency}/
+```
+
+Local `MachineRuntime` (`machine/paths.py`, default `~/.qqtools/qexp-machine`, `schema_version: 2`):
+
+```text
+<MachineRuntime>/
+  identity.json, current-generation.json, replacement-transaction.json
+  config.json, gpu-policy.json, cpu-policy.json, projects-registry.json
+  preemptible-lease.json              # Option C single-file Idle Job lease
+  responsibilities/<acquisition_id>.json  # 10-state single-file LocalResponsibilityRecord
+  evidence/<project_id>/<attempt_id>/     # launch/process/exit evidence + progress.json (QEXP_PROGRESS_PATH)
+  idle-job/{config.json,status.json,instances/<id>/}
+  isolation/epoch.json                # QXP2 worker executor epoch
+  project-recovery/{ops/,receipts/}
+  agent/lifecycle.json
+  diagnostics/{instance.json,control-plane-health.json,faults.json}
+  notifications/{policy-global.json,policy-project-<id>.json,credentials/}
+  cli/saved-context.json
+  locks/                              # 9 local lock ranks (10..80)
+  archives/
 ```
 
 Layout rules:
 
-- legacy `.qexp/indexes/ready/`, `.qexp/indexes/offer-deadlines/`, and `.qexp/operations/availability/` are retired and never created on `ranked-queue-v1` Projects (including during `doctor` / `admin repair`)
-- object truth is organized by object type, not by experiment directory
-- active claim truth is embedded in the Task record, not split across machine-private claim directories
-- archived claim records are immutable audit history
-- pending claim records retain an archive retry payload; they must be reconciled before Task cleanup deletes the corresponding Attempt truth
-- machine state is writable only by that machine, except repair metadata explicitly written by `doctor`
-- `ready_v3`, `indexes/task-dependencies/`, and `indexes/task-observation/` are rebuildable sidecar projections; Task, Group, Attempt, and Submission truth remain authoritative
-- unfinished Group control and cleanup truth lives below its type-specific `active/` directory; completed truth is published at the stable history path before active truth is removed
-- captured Attempt stdout/stderr logs are shared observability artifacts; process evidence, PIDs, reservations, wrappers, and locks remain machine-local
+- all shared paths are accessed via pinned `O_NOFOLLOW` directory file descriptors (`storage/store.py`)
+- object truth is organized by object type, not by experiment directory; mutable cells use
+  causal-chain `VersionedCasCell` (`storage/cas_cell.py`)
+- `indexes/ready/`, `indexes/dependency/`, and `indexes/observation/` are pure shared-FS CoW
+  projections rebuildable from authoritative truth (zero SQLite caches, zero `ready_v3/` or
+  `groups-v2/` legacy namespaces)
+- captured Attempt stdout/stderr logs live under `logs/<task-id>/<attempt-id>.log`; process
+  evidence, PIDs, reservations, responsibilities, progress mailboxes (`progress.json`), and local
+  locks stay strictly under `<MachineRuntime>`
 
 ## 7. Common Record Envelope
 
@@ -721,39 +718,28 @@ Rules:
 
 ### 8.1 Schema and Project Identity
 
-`schema/version.json` contains:
+Flat `schema/version.json` (`project/format.py`) contains:
 
-```yaml
-schema:
-  name: qexp-runtime
-  version: 7
-  minimum_reader_version: 7
-  created_at: str
-  required_capabilities:
-    - task-events-v2
-    - ranked-queue-v1
+```json
+{
+  "name": "qexp-runtime",
+  "format": 7,
+  "minimum_reader_format": 7,
+  "created_at": "2026-12-23T00:00:00Z"
+}
 ```
 
-`validate_project_schema()` requires exact `version: 7`, `minimum_reader_version: 7`, unique string
-capabilities matching exactly `{"task-events-v2", "ranked-queue-v1"}`.
-Projects carrying `"ranked-queue-activating-v1"` fail closed in `v1.4.12+` (the fenced activation
-compatibility shim `QQTOOLS-COMPAT-0037` is retired).
+Any missing, malformed, legacy Format 5/6, or nested-Format-7 schema fails closed before mutation
+(`FailClosedError` / `UnsupportedFormatError`).
 
-`project/identity.json` contains a stable project ID and canonical shared-root identity.
-Every local runtime root is namespaced by that project ID so two projects using the same
-machine name cannot share reservations or process manifests.
+`project/identity.json` contains a stable `project_id` and canonical `shared_root` identity.
+Every local evidence namespace is keyed by `project_id` so two Projects using the same machine name
+cannot collide on local responsibilities, reservations, or evidence.
 
-`project/writer-capabilities.json` (L1) records the Project-wide one-way writer capability ledger:
-
-```yaml
-version: 1
-task_env_v1: bool # fresh v1.5.0+ Projects initialize true; upgraded older Projects require explicit advance
-```
-
-When `task_env_v1` is `false` or absent, submitters reject explicit `-e`/`--env` or non-`auto`
-environment inheritance before mutating Project state; advancing it to `true` via
-`qexp admin upgrade advance --project PATH --enable-task-env-writers` is a one-way switch once
-participating machines have upgraded.
+Multi-writer shared Projects require Class A qualification evidence persisted at
+`project/mount-qualification.json` (`qualification_mode: "two_endpoint"`, 2 distinct endpoints, and
+all 5 `REQUIRED_CLASS_A_CHECKS` passing: `atomic_link_excl`, `fsync_durability_path`,
+`flock_cross_endpoint_mutex`, `flock_handoff_visibility`, `class_a_exclusive_isolation`).
 
 ### 8.2 Group Truth
 
@@ -915,8 +901,7 @@ Task codec, placement, and invariant rules:
 
 ### 8.3.1 Project-wide Task dependency protocol
 
-The permanent `task-dependencies-v2` capability expands the dependency graph from one Group to
-the complete Project. A grouped or ungrouped downstream Task may reference a grouped or ungrouped
+Format-7 scopes the dependency graph across the complete Project. A grouped or ungrouped downstream Task may reference a grouped or ungrouped
 prerequisite in the same Project. An ID absent from the selected Project is missing; dependency
 validation never searches another Project. Both committed Tasks and candidates in the same atomic
 Submission may be referenced. The complete candidate overlay is visible to validation, and the
@@ -986,19 +971,11 @@ projection mismatch degrades coverage and blocks deletion. The same check and fe
 Task deletion, so a new edge and cleanup start cannot both commit. Deleting a downstream Task also
 removes its outgoing reverse memberships before coverage returns to active.
 
-`task-dependencies-v2` is additive to `task-dependencies-v1`. Fresh roots install both and an empty
-active reverse projection before admission. Existing roots evaluate durable v1 dependencies until
-the machine-rolling coordinator proves every eligible writer meets the v2 writer floor, builds and
-audits the projection, and installs the v2 required capability. Running Attempts continue during
-this L1 rollout. New dependency declarations and edits in 1.3.30 require v2, while replay of
-already durable submissions retains its original protocol. The activation turn owns exclusive schema exclusion, which drains admitted
-schema-reader writers, and owns the dependency fence from its final projection check through the
-capability write. Every later mutation reacquires the schema reader fence and validates the full
-required-capability set; unfinished recovery and CLI operations therefore cannot cross the
-activation boundary on cached v1 admission. Once installed, an older process rejects the unknown
-capability before mutation or scheduling. Activation is forward-only; recovery resumes the same
-build or rebuild, while rollback requires restoring a pre-activation root snapshot and compatible
-process set.
+Format-7 Projects always enable Project-wide Task dependencies and initialize an empty active
+reverse dependency projection before admission. Every mutation reacquires the schema reader fence
+and validates the flat Format-7 schema identity (`format: 7`). Missing or damaged reverse coverage
+blocks cleanup until repaired from authoritative Task truth without affecting claim or scheduling
+safety.
 - `ready_generation` is non-negative and monotonic; additive schema-6 records without the field
   read as generation zero until a ready-producing transition or the ready builder assigns one
 
@@ -1123,17 +1100,23 @@ It is an internal diagnostic object, not a daily CLI resource.
 Required logical shape:
 
 ```yaml
-live_progress_selection: object # frozen live-progress policy per task_id
-task_env: # L1 additive top-level namespace; absent on historical operations -> legacy environment
-  version: 1
-  submitting_runtime_id: str | null # 64-hex runtime_instance_id when available
-  captured_present: dict[str, str] # allowlisted submitting environment entries (keys/values bounded, never on TaskRecord)
-  captured_unset: list[str] # allowlisted keys explicitly unset at submit time
-  tasks:
-    - task_id: str
-      inherit_mode: auto | inherit | none
-      explicit_env: dict[str, str | null] # null unsets inherited key
-  env_digest: str # SHA-256 over canonical task_env body (version..tasks)
+# Per-Task explicit live_progress (bool | null) is persisted on immutable submission plan items;
+# for inheriting grouped Tasks, continuation freezes the Group's authoritative policy under
+# SharedLockRank.GROUP (40) on Group.pending_submission and persists it as
+# `resolved_group_live_progress` on the COMMITTED SubmissionManifest.
+resolved_group_live_progress: bool | null # optional; persisted on COMMITTED grouped manifests
+# Format-7 per-Task environment persistence lives on each Task's spec payload
+# (`spec.env` inline or spilled blob via `spec.env_ref` / blob-backed `spec_ref`):
+task_spec_env:
+  inherit_mode: auto | local | none
+  explicit_env: dict[str, str] # validated explicit overrides (reserved/sensitive keys rejected)
+  env_digest: str # SHA-256 over canonical persisted env fields (verified fail-closed on read)
+  submitting_runtime_id: str | null # optional 64-hex RuntimeId when submitter capture is present
+  captured_present: dict[str, str] # optional allowlisted 15-key submit-time values (absent when inherit_mode == none)
+  captured_unset: list[str] # optional sorted allowlisted keys unset at submit time
+# At launch, entry/runner.py constructs the canonical v2 launch DTO (`schema_version: 2`,
+# `submitting_runtime_id`, `captured_present`, `captured_unset`, `tasks`, `env_digest`)
+# verified and resolved by execution/env.py `resolve_task_env()`.
 submission:
   operation_id: str
   kind: single | bulk
@@ -1178,13 +1161,7 @@ It maps one project-scoped key to one operation ID and is created exclusively.
 Submission rules:
 
 - the canonical raw request covers normalized Fork B+ `placement: {"mode": "group" | "machines", "machines": [...]}` (or CLI placement intent), `position_intent: "front"`, `default_grouped_placement: "group"`, manifest content, and submission-affecting CLI arguments
-- legacy 1.4.x `task_observation` metadata on historical operations is ignored by 1.5.0 readers
-  without compatibility shims (L1 read-tolerant); similarly legacy `AttemptRecord.process["tmux_reference"]`
-  and `<project>/.qexp/tmux-policy.json` are tolerated without crashing
-- `task_env` (L1) is stored at top level outside `resolved_context` and `TaskSpec`:
-  - absent on historical operations -> launch resolves the legacy environment path
-  - present but malformed (invalid version, digest mismatch, missing task entry, reserved key, or invalid mode) -> runner launch fails closed with exit `78` (`EX_CONFIG`), never `launch_unverifiable`
-  - compaction preserves `task_env` (including malformed `task_env` records rather than silently dropping them) so fail-closed launch semantics remain intact
+- per-Task environment settings (`spec.env` inline or spilled via `spec_ref.blob_ref`, storing `inherit_mode`, `explicit_env`, `env_digest`, and optional curated 15-key submit-time capture fields) are validated fail-closed on decode and at runner launch (malformed records or digest mismatches fail closed with exit `78` / `EX_CONFIG`, never `launch_unverifiable`)
 - YAML formatting, key order, and manifest path are not semantic input
 - explicit `--group` overrides manifest `group.name`; omission of both selects no Group
 - `--expect-machine` and `QEXP_MACHINE` assert the verified local binding. Conflicting flag or
@@ -1200,11 +1177,9 @@ Submission rules:
 - either input mode may create a missing Group; without a Worker declaration the exact initial
   Worker Set is the verified submitting machine, while an explicit declaration is exact
 - retries load the existing operation before resolving machine-relative values
-- `submission_request_matches_existing()` verifies `raw_request_digest` across machines and across
-  `1.4.6 -> 1.5.0` upgrades (matching both native `1.5.0` Fork B+ digests and semantically identical
-  `1.4.6` persisted SHA-256 raw-request envelopes via `_matches_v146_persisted_digest()`, while still
-  rejecting any semantic difference with `IdempotencyConflict`; see
-  [qexp_upgrade_guide.md](qexp_upgrade_guide.md#submission-schema-lock-and-146---150-idempotency-replay))
+- the submission store checks the existing idempotency binding across machines, accepting replay
+  when either `semantic_digest` or `raw_request_digest` matches and rejecting only when both differ
+  (`idempotency_key_conflict`)
 - retries never reinterpret `current`, regenerate Task IDs, reallocate `commit_plan.allocated_ranks` once reserved, or recompute Worker Set changes
 - supported whole-operation writers retain unknown additive fields without temporary dual-format writers
 
@@ -2226,15 +2201,10 @@ same durable position. Live, ambiguous, or identity-unverified workers retain
 their transport ownership until the existing exact-exit rules permit consumption.
 
 Latency accounting includes slot wait, all dependent worker invocations (including startup and
-exit), result consumption, intervening grants, and successor wakeups. The
-[product latency qualification](qexp_product_spec.md#blocking-project-io-isolation) requires both
-primary claim/admission and applied renewal for one recovered healthy peer while two other bindings
-remain blocked. Its baseline request chains are observation/local offer/shared claim/local
-application and authority observation/shared renewal/local application. Additional requests or
-background contention count toward the same measured budget. No global 15-second promise follows
-from four worker slots or two-second individual requests. Multi-Project qualification must check
-positive progress of every class and binding under finite competing demand and new arrivals,
-including rosters larger than the 64-intent pass limit.
+exit), result consumption, intervening grants, and successor wakeups. Isolation qualification
+verifies both primary claim/admission and applied renewal for a healthy peer while sibling bindings
+remain blocked on slow shared storage, using bounded `QXP2` `AF_UNIX SOCK_STREAM` worker slots.
+No global 15-second promise follows from four worker slots or two-second individual requests.
 
 Result archival and local application are separate crash boundaries. Existing durable transaction
 and recovery evidence must support idempotent exact-identity application or fresh reconciliation
@@ -2862,26 +2832,44 @@ its first Task. Recovery resumes by offset. Existing cursors derive the order fr
 
 ### 10.2 Prepare
 
-Submission executes under `schema_writer_lock(cfg, require_narrow=True)` (which requires Project
-format `7` with `"ranked-queue-v1"` in `required_capabilities`) and its keyed `idempotency_lock`:
+Submission preparation (`prepare_submission`) executes under the Format-7 shared schema lock
+(`SharedLockRank.SCHEMA`, validating flat `schema/version.json` with `format: 7`) and, when an
+idempotency key is supplied, its keyed idempotency lock (`SharedLockRank.IDEMPOTENCY`), without
+acquiring `SharedLockRank.GROUP` (`40`) or reading Group/Task cells:
 
 1. parse and normalize the complete raw request, including resolved
    working directories, Project path/source, effective Group source, Fork B+ `placement`, and explicit overrides
-2. derive `raw_request_digest`
-3. exclusively create or load the idempotency mapping
-4. if existing, validate the request via `submission_request_matches_existing()` (including `1.4.6 -> 1.5.0` digest replay compatibility) and reuse its stored resolved context
-5. if new, acquire the Group lock when grouped
-6. resolve Task IDs, `"current"` placement tokens, Fork B+ `placement` (`placement_mode`, `placement_machines`), and explicit Worker Set additions against the planned claimable Worker Set; either mode may plan a missing Group, defaulting a declaration-absent new Group to the verified submitting machine
-7. persist the Submission Operation in `preparing`
-8. release the Group lock
+2. derive `raw_request_digest` and `semantic_digest`
+3. exclusively check or create the idempotency binding under `SharedLockRank.IDEMPOTENCY`
+4. if an idempotency binding already exists, accept replay when either `semantic_digest` or
+   `raw_request_digest` matches the binding (rejecting with `idempotency_key_conflict` only when
+   both differ) and reuse its persisted `SubmissionManifest` and immutable plan pages
+5. if new, verify no requested Task ID is permanently tombstoned and persist the `PREPARED`
+   `SubmissionManifest`, immutable plan pages, and idempotency binding
+6. during continuation (`continue_submission`), execute strictly separated lock scopes matching the
+   lock-rank DAG:
+   - **Rank reservation (`SharedLockRank.SCHEMA` [10 SH] → `SharedLockRank.RANK_AUTHORITY` [65 EX]):**
+     reserve the monotonic `queue_rank` block and release Rank `65` completely before acquiring any
+     Group, Dependency, or Task locks
+   - **Group pending mark (`SharedLockRank.GROUP` [40 EX]):** for grouped submissions, reconcile any
+     prior pending submission, validate Group state, reserve Group membership sequences, freeze
+     `resolved_group_live_progress` on `Group.pending_submission`, and release Rank `40`
+   - **Draft Task cells & dependency edges:** publish draft Task cells (invisible until manifest
+     commit) and, when dependencies exist, register edges in the dependency graph (taking
+     `SharedLockRank.GROUP` [40 EX] alongside dependency registration for grouped submissions to
+     revalidate `Group.pending_submission`)
+   - **Single commit point (`SharedLockRank.SCHEMA` [10 SH]):** `SubmissionPagesStore.transition_manifest_state()`
+     separately acquires the schema read lock and CAS-transitions the `SubmissionManifest` from
+     `PREPARED` to `COMMITTED` (persisting `allocated_rank_range`, `group_seq_range`,
+     `resolved_group_live_progress`, and `dependency_graph_rev`)
 
 Every authoritative Task or Group writer—including submission, scheduler claim/launch/terminal
 transitions, in-place queue controls, Group control, dependency edits, and cleanup reconciliation—acquires
 `schema_writer_lock(cfg, require_narrow=True)` before its identity, Group, Task, or leaf locks.
 Schema/capability activation and `rank-authority.json` repair hold the exclusive `schema_lock`,
 waiting for all narrow writers and preventing schema mutation from overtaking an in-flight writer.
-After acquiring either side of the writer fence, writers validate the complete
-`required_capabilities` set (`"ranked-queue-v1"` and `"task-events-v2"` required). Nested writer scopes reuse the outer
+After acquiring either side of the writer fence, writers validate the flat Format-7 schema identity
+(`format: 7`). Nested writer scopes reuse the outer
 validation while retaining its schema lock.
 
 The operation exists before Task or provisional Group publication, so `doctor` can recover a
@@ -3182,161 +3170,46 @@ command to establish a new bound operation. This compatibility change was
 explicitly approved; it is not a required step for agent restart or running-work
 recovery.
 
-### 11.3.1 Canonical Group namespace and rolling activation
+### 11.3.1 Format-7 Group Control and Quiescence
 
-Current roots require a completed Group authority journal and its matching
-`groups-v2/` directory identity. Pre-isolation roots and unfinished namespace
-activation are unsupported. Complete their conversion on the released 1.3.35
-bridge before installing 1.4.0. Fresh initialization publishes the isolated
-namespace directly. Current enrollment verifies activation rather than migrating it.
+Format-7 retires the pre-cutover `groups-v2/` namespace migration and `group-service-v1` locator
+shards. Group truth lives directly in `groups/<group-name>/` (`VersionedCasCell` + interval pages),
+and all Group control operations execute through the 6-module Tier 3D DAG under `project/`:
 
-Machine agent status exposes `group_authority` separately from local
-`recovery_capture`. Reading status verifies fixed activation metadata without
-advancing migration. Capture and retained-source release remain independent
-recovery obligations; a completed namespace does not certify either one.
+- `_group_control_types.py` (100% pure DTOs, HMAC-signed `_ScanCursor`, `_ScanStepState`, intent
+  validator — zero filesystem I/O);
+- `_group_control_tx.py` (ownership intents under `obligations/intents/<id>.json`, pending
+  submission reconciliation, Group `ScopeFence` + CAS publication);
+- `_group_control_scan.py` (disjoint from `_tx`; fail-closed sizing, `WorkBudget` read reservations,
+  B-tree submission index traversal, locked `10->40->50->81` Task cancellation);
+- `_group_control_cancel.py` & `_group_control_worker_removal.py` (disjoint state machines) behind
+  the public facade `group_control.py`.
 
-Shared recovery registration publication and root admission fencing have one
-domain implementation, independent of MachineRuntime construction and capture.
-Local ownership first retires any registration rollback snapshot durably; the
-shared registration transaction then preserves its exact generation while
-publishing `recovery_prepared: true`. Root admission acquires shared registration
-ownership before nonblocking schema exclusion, verifies the Project format,
-and synchronizes participant fences. Replay repeats the directory durability
-barrier after an uncertain commit. Capture completion requires its own proof.
+Surviving Group control and quiescence invariants:
 
-The local process census compares the canonical absolute roots carried by the
-supported runner launch protocol; it does not resolve Project or foreign runner
-paths while holding its capture checkpoint. MachineRuntime retention and legacy
-source retention remain separate ownership domains.
-
-Capture-completion validation reads only target-local fixed metadata and its
-ledger identity marker. A retained source's canonical spelling is validated
-lexically, without resolving or probing that source; source retention and release
-must obtain their own exact evidence. Completion publication therefore does not
-reintroduce source filesystem access under local capture exclusion.
-
-Registration CLIs capture shared rollback snapshots and durably publish their
-local transaction journal under the same shared registration exclusion. A
-shared-only recovery publisher checks journal absence under that exclusion and
-completes the fixed local journal-directory durability barrier before converting
-version 1. This barrier changes no local records and holds no MachineRuntime
-guard. A pending transaction defers conversion until the isolated recovery worker
-replays it under machine migration and registry exclusion; it is never ignored or
-interpreted as completed recovery. Thus a CLI either snapshots the prepared
-registration or publishes a journal that prevents concurrent preparation and is
-automatically restored by the restarted agent.
-
-Target checkpoint preparation may retain local metadata before source retention,
-but cannot observe writers or certify coverage in that interval. The source hold
-transaction owns only the source parent exclusion and source durability effects;
-it neither opens the target ledger nor writes target capture. Local process
-observation consumes an exact source/target/instance/capture identity and replays
-writer intent using target-local I/O only. Completion and generation-transition
-checks remain mandatory on every local observation. Hold replay synchronizes the
-source directory again; a missing hold after observations cannot be recreated as
-if it were an initial enrollment. These boundaries retain the existing capture
-and source-hold formats and do not grant admission, cleanup or completion authority.
-
-The runtime validates the shared Project format at the root boundary. The
-offline migrator alone interprets historical capabilities and manifest
-fingerprints. Upgrade status verifies the current root contract even when
-no migration plugin is installed. Binding validation and registration renewal can certify
-an empty online upgrade state in the isolated worker. The controller binds that observation
-to the exact registration, registry revision and executor epoch. A later observation of a
-journal invalidates cached idle state and schedules coordinator discovery. Unavailable
-plugins with unfinished work preserve the journal and block admission to that Project.
-
-The selected transition boundaries are:
-
-| Transition / entry | Guards before effects | Durable result and recovery owner |
-| --- | --- | --- |
-| Recovery admission / `fence_recovery_admission` | Scheduler authority, registration ownership and schema exclusion; participant validation | Shared capability fence; enrollment retries until all participants qualify |
-| Capture start/completion / `RecoveryCapture.advance` | Scheduler, registry, binding and schema guards around retention/publication; intermediate slices use retained-storage guards | Capture proof bound to source and generation; capture replay resumes it without releasing the source |
-| Group authority / `activate_group_authority` | Current binding ownership, schema exclusion and completed namespace identity | Verification of the existing completed activation; unfinished conversion requires the bridge |
-| Source release / `release_source` | Local scheduler and registry ownership, exact capture proof, source-parent guards and responsibility retirement | Existing release intent/receipt precedes hold deletion; source maintenance retries without changing Group truth |
-| Group removal / `begin_worker_removal_locked` and replay | Schema/Group locks, canonical namespace identity and worker operation binding | Preparing intent precedes draining; removing precedes operation archive; the shared reconciler resumes or supersedes the operation |
-| Attempt terminal transition / `commit_terminal_transition_locked` | Caller-held authority locks and exact Task/Attempt/token applicability | Attempt result precedes claim archive and Task terminal projection; lifecycle reconciliation/doctor repairs partial persistence |
-
-These interfaces are not a universal transaction layer. In particular, Task-save
-validation is later than some terminal effects and cannot replace admission
-checks at the enclosing transition. Released cached writers do not acquire new
-Python guards; their enforced boundary remains the qualified namespace and
-writer-floor protocol.
-
-Current isolated roots require the `ready-v2` writer floor; Task persistence
-rejects ready state below that floor. Ready repair and empty-index reconstruction derive the minimum writer floor from
-durable schema/Group activation metadata, including after loss of ready state. Missing ready state after the ready-v2 schema
-publication rejects current Task writes. This is a Task-record persistence fence, not a
-general fence for every historical Attempt, claim or cleanup writer.
-
-The 1.3.35 bridge records its directory move in `schema/group-authority.json`.
-The exclusive offline migrator verifies its completed phase, Project identity and
-directory UUID. Format 7 pins that UUID in `project/group-directory.json` and compares it
-with `groups-v2/.authority-identity` and the Project identity. Fresh initialization creates
-the same directory and pin directly. A missing or mismatched pin blocks access.
-Released writers may have left a shadow `groups/` directory. Group operations use
-the pinned directory under existing schema and Group locks.
-
-Initialization, validation, doctor, scheduling and observation use the canonical
-namespace. Shared operation records grant no authority by themselves: cancellation
-requires the exact canonical barrier, grouped submission finalization requires
-the exact pending submission, and versioned removal requires its per-worker and
-directory binding. Released cached Group writers cannot mutate the moved truth.
+1. **AB-01 stale Phase-2 isolation:** Phase-2 cancel and worker-removal steps evaluate their domain
+   guard (`barrier.state == "active"` or `(state == "draining", removal_obligation_id, state_epoch)`)
+   under `SCHEMA(10, SH) -> GROUP(40, EX)` *before* reading `ObligationRecord`, intents, or cold
+   submission pages, returning `noop_stale` with zero business/cell/scope/obligation mutations.
+2. **Breakpoint 1B vs. `PREPARED` preservation:** `begin_group_cancel` pins only
+   `pending_submission.op_id` under lock and aborts that manifest if `PREPARED`; `begin_worker_removal`
+   and simple Group mutations reconcile `COMMITTED`/`ABORTED` while preserving `PREPARED`.
+3. **Single ownership intent durability & replay idempotency:** `obligations/intents/<id>.json` is
+   created via `create_if_absent_json` under `fenced_mutations(fence)` with `ensure_file_and_parent_durable`.
+   In-lock active-then-retired lookup prevents re-draining a re-added worker; post-CAS `conflict`
+   compensates via guarded `_cleanup_orphan_barrier` / `_rollback_unlinked_worker_removal`.
+4. **Obligation-driven quiescence:** Active Group cancellation and worker-removal obligations are
+   stepped cooperatively via `ObligationStore` (`SharedLockRank.OBLIGATIONS = 70`) under
+   `WorkBudget` without scanning retained Group or Task history. A Group with no active obligation
+   retains zero hot service sessions and does not block `on_demand` idle exit.
 
 ### 11.3.2 Background membership discovery and recovery
 
-Group membership discovery derives locators from committed Submission truth in
-the isolated canonical Group namespace. Its identity includes project identity,
-canonical Group directory identity, and Group name. It does not authorize Task
-mutation, launch, cancellation, or resource release. Those operations retain
-current truth checks and their existing authority fences.
-
-The background service projects and qualifies one source incrementally. Recovery
-uses three durable boundaries:
-
-- The parser checkpoint retains the source revision, parsing progress and event
-  spool. An interrupted, unconfirmed uniqueness audit may restart from the
-  completed spool; previously confirmed sources need not be parsed again.
-- A source receipt becomes reusable only after validation and referenced output
-  durability. Reopening checks the exact source and output revisions. A replaced
-  source or invalid receipt cannot count as confirmed membership.
-- Each member locator is durable before its publication cursor advances. Replaying
-  a member after interruption is idempotent. A conflicting mapping makes coverage
-  unavailable instead of replacing the earlier mapping.
-
-Coverage advances only through consecutive verified sequence numbers. Directory
-EOF alone proves nothing. Current Group membership tail and pending Submission
-finalization determine whether the known prefix covers the required range;
-missing members and conflicts remain explicit incomplete states. A locator can
-refer to a cleaned Task and does not establish current Task existence or state.
-
-Before committed Submission finalization clears its Group pending locator, it
-publishes discoverable membership debt. Submission does not wait for historical
-backfill. Before `group-service-v1` activation, background discovery retains its
-historical Group and Submission sweeps. The fenced activation in
-[the Group service quiescence protocol](qexp_group_service_quiescence.md) performs
-the final resumable history capture. After the activation record becomes
-`active`, ordinary discovery consumes only the fixed-shard Group service locators
-and per-Group debt; it never recreates the historical Submission sweep. Interrupted
-debt consumption retains either the debt or an already durable publication.
-Source confirmation uses byte/operation slices, while membership publication
-uses bounded per-row record operations.
-
-The service runs outside scheduling and renewal paths and does not independently
-keep an otherwise idle on-demand agent alive. Stopping the agent requests source
-cleanup without affecting running Tasks. Group cancellation and Worker removal
-consume this coverage in the canonical namespace. The single Group service
-thread visits activated lanes in the repeating ratio two control turns, one
-membership turn, and one maintenance turn. It retains at most 64 Group sessions,
-16 parser or recovery owners, 16 closing owners, 64 candidates per source, and
-256 service descriptors. Excess work stays in the durable locators and is
-revisited fairly. Repeated failures back off through 1, 2, 4, 8, 16 and 32 seconds,
-capped at 60 seconds. Removed or disabled bindings release owned resources
-cooperatively.
-
-One machine turn admits at most one locator, advances one bounded Group operation,
-and advances one cooperative close. Source steps retain their 256 KiB,
-32-operation and 20 ms soft-deadline limits; Group publication retains its existing
+Group membership discovery and interval scans consume committed Submission interval pages bound to
+each Group under `WorkBudget`. Coverage advances strictly across verified consecutive intervals;
+`WorkBudget` exhaustion yields a signed continuation cursor (`_ScanCursor`) rather than inferring
+an empty Group or dropping remaining members. All shared obligation work is governed by
+[qexp_maintenance.md](qexp_maintenance.md).
 per-record bounds. No Group receives a dedicated thread. These are cooperative
 work limits, not a bound on blocking filesystem calls or fsync latency.
 
@@ -3735,8 +3608,7 @@ no successful claim, it persists the successor of the starting binding.
 
 After ready-index activation on legacy `cursor_v1` Projects, project selection uses a persistent
 project cursor and candidate selection uses one persistent cursor for each project and queue scope.
-On `ranked-queue-v1` Projects (gated by `required_capabilities: ["task-events-v2", "ranked-queue-v1"]` and fenced
-during opt-in activation by `"ranked-queue-activating-v1"`), candidate selection uses the sidecar
+On Format-7 Projects, candidate selection uses the sidecar
 `<project>/.qexp/ready_v3/` `(owner_key, eligibility_key, lane, width)` bucket index ordered by
 numeric signed `(queue_rank, task_id)` with byte-bounded (<64 KiB) pages, `<project>/.qexp/scheduling/rank-authority.json`
 guarded by leaf lock `rank_authority.lock` (repaired under exclusive `schema_lock`), lock-owned
@@ -3802,7 +3674,7 @@ The durable index state has one revisioned record:
 ready_index:
   schema_version: 1
   state: absent | building | active | degraded
-  writer_capability: ready-v2  # null only while absent
+  writer_format: 7  # Format-7 ready index
   revision: int
   build:
     build_id: str
@@ -4641,17 +4513,29 @@ Attempt, claim, reservation, or runner state.
 
 ## 18. Events and Derived Data
 
-The [local recovery membership](qexp_local_responsibility.md) provides direct
-Attempt discovery. Machine-owned bounded supervision replaces its flat evidence
-inventory only after exact-generation retained capture qualification and an
-acknowledged initial active traversal. Unqualified and synchronous APIs retain
-their existing evidence scans. Membership never authorizes execution.
-Current Executors and runners require durable membership before creating their
-respective process; publication failure cannot be ignored at either boundary.
-Already running wrappers can still publish their final observations when the
-membership store is unavailable. Publication alone does not certify old-writer
-completeness; the separate retained capture, shared admission fence and discovery
-qualification establish coverage for the bounded authority path.
+### Single-file `LocalResponsibility` and control-plane fairness (Format-7)
+
+Format-7 replaces the retired 16-bucket local membership store and synchronous multi-lane authority
+sweeps with:
+
+1. **Single-file 10-state `LocalResponsibilityRecord` (`machine/responsibilities.py`):** Each local
+   acquisition lives at `<MachineRuntime>/responsibilities/<acquisition_id>.json`, serialized under
+   `LocalLockRank.LOCAL_ADMISSION = 40` (`locks/local_admission.lock`) alongside GPU/CPU capacity
+   and Option C single-file `<MachineRuntime>/preemptible-lease.json` (`machine/capacity.py`).
+   Missing or corrupt records fail closed and never prove absence or authorize replacement launches.
+2. **Evidence retention & writer-quiescence cleanup proof:** Local evidence under
+   `<MachineRuntime>/evidence/<project_id>/<attempt_id>/` (launch intent, process registration,
+   exit observation, `progress.json` mailbox) is never expired by agent downtime. Local cleanup
+   (`LocalCleanupPort` / `execution/cleanup.py`) verifies terminal Task/Attempt identity, wrapper
+   PID/start-tick and process-group absence, and durable `LocalCleanupAckEvidence` before deleting
+   evidence or retiring responsibility.
+3. **Bounded control-plane rotation & nonblocking termination:** The agent reactor
+   (`agent/reactor.py`, `agent/local_lanes.py`) rotates fairly across resident bindings without
+   holding `ATTEMPT_CONTROL(60)` across sleeps: SIGTERM is durably recorded before tracking the
+   grace period with a process-local monotonic deadline (`SIGKILL` is never sent early, and restart
+   grants a fresh grace period rather than inferring absence from elapsed time). Heartbeat
+   snapshots (`agent.json`, `gpu.json`, `summary.json`) suppress redundant replacements when
+   persisted content is unchanged, while authority commits never suppress durable writes.
 
 Project events include:
 
@@ -4969,293 +4853,98 @@ Mock-only tests are insufficient for the coordination release gate.
 
 ## Live-progress selection and Group policy
 
-The optional Group default is separate from authoritative Group truth at
-`<shared-root>/group-observation/<group-name>.json`. Its version-1 JSON object
-has exactly `version`, `revision`, `group_identity`, and `live_progress`, with a
-4 KiB encoded/read limit. `version` is exact integer 1; `revision` is a positive
-signed-64-bit integer; `live_progress` is an exact boolean. `group_identity` has
-exactly `name`, immutable `meta.created_at`, and nullable
-`creation_operation_id` copied from the published Group. A stale identity is
-ignored with a diagnostic; a missing record means false. A malformed record is
-an error for Group configuration commands and an unavailable advisory default
-for submission. There is no eager migration or policy scan.
+Group live-progress policy is stored on the Group's `GroupObservationPolicy` (`project/group_cell.py`,
+`live_progress_mode in {"off", "on"}`, defaulting to `"off"` / `effective_live_progress = false` for
+new and unconfigured Groups; legacy `"auto"` reads as `"off"`). `qexp group set <NAME> --live-progress`
+sets `"on"` and `--no-live-progress` sets `"off"`.
 
-Setters serialize on a dedicated per-Group policy lock, read the currently
-published Group, validate the existing record, increment its revision (or begin
-at one for a new identity), revalidate the published identity, and durably
-replace the policy record. Revision overflow rejects the set. The setter reports
-the identity/revision it changed. A concurrent replacement can obsolete that
-write but cannot apply it to the next Group incarnation. Task cleanup retains
-the default. Any later policy cleanup compares stored identity under the policy
-lock and never performs policy I/O while holding an authoritative lock. Neither
-sets nor reads modify `dispatch_epoch`, `worker_set_epoch`, Group `meta.revision`,
-or submission admission preconditions.
+Per-Task `live_progress` follows strict precedence
+(`invocation > task > manifest defaults > Group default > false`). Explicit submission choices
+(`--live-progress` / `--no-live-progress`, Task-level, or manifest defaults) become durable in the
+`PREPARED` submission pages/manifest; for inheriting grouped Tasks, continuation reads the Group's
+authoritative `GroupObservationPolicy.effective_live_progress` under `SharedLockRank.GROUP` (`40`),
+freezes it on `Group.pending_submission`, and persists `resolved_group_live_progress` on the
+`COMMITTED` `SubmissionManifest` so materialization, finalizer recovery, and retries produce the
+exact same frozen `TaskAggregate.live_progress` boolean (defaulting to `false` for ungrouped Tasks;
+`TaskSpec.live_progress` records the optional `bool | null` submission intent and remains `null`
+when inheriting from the Group).
+At launch time, `entry/runner.py` validates `<shared-root>/project/progress-policy.json` (default
+`DEFAULT_PROGRESS_INTERVAL_SECONDS = 30.0` across Project config, App policy, and SDK fallback) and
+the local `<MachineRuntime>/evidence/` directory:
 
-A fresh submission with inheriting Tasks takes one policy snapshot before any
-authoritative submission, Group, or Task lock. The read has a 100 ms submitting
-thread wait budget for the whole batch. Blocking filesystem work runs in at
-most one outstanding daemon read worker per submitting process; a blocked slot
-is never replaced or joined at exit. A timeout, occupied slot, or read failure
-freezes false for all inheriting Tasks, with bounded diagnostic. Explicit
-requests skip the read. During Group resolution, a snapshot applies only when
-its identity equals the resolved Group; a mismatch freezes false. A successful
-read sees one complete atomic revision. Policy commit order and submission
-commit order need not coincide. Dry-run previews only and reserves no revision.
+- On valid enabled policy, the runner injects `QEXP_PROGRESS_PATH`
+  (`<MachineRuntime>/evidence/<project_id>/<attempt_id>/progress.json`),
+  `QEXP_PROGRESS_INTERVAL_SECONDS`, and `QEXP_PROGRESS_DETAIL` (`"1"` if the Task's frozen
+  `live_progress` is true, else `"0"`), stripping any inherited `QEXP_PROGRESS_*` vars.
+- On disabled policy, policy read timeout/malformed JSON, or unsafe/symlinked local `evidence/`
+  path, launch **fails closed with no progress mailbox** (omitting `QEXP_PROGRESS_PATH`) while
+  allowing the Attempt itself to launch normally. See [qexp_live_progress.md](qexp_live_progress.md).
 
-The first `preparing` Submission Operation atomically stores a top-level
-`live_progress_selection` object. Version 1 has exactly `version`, `selection_digest`, and `tasks`.
-Each ordered Task entry has exactly `task_id`, nullable `requested`, boolean
-`enabled`, `source` (`explicit`, `group`, `default`, or `unavailable`), and nullable
-`group_policy`. The latter is non-null only for `group` and contains exact
-`group_identity` and positive `revision`. Explicit entries equal their request;
-all other sources require null request, and default/unavailable entries disable
-observation. The ordered IDs exactly match resolved Task IDs without duplicates.
-The lowercase SHA-256 digest covers UTF-8 JSON of only the tasks array, with
-sorted keys, compact separators, `ensure_ascii=False`, and no nonfinite values.
-The namespace is immutable after preparation and follows Operation retention.
-Unknown fields/versions, bad types, mismatched identities, or a bad digest turn
-only this advisory selection off with a bounded diagnostic. Historical missing
-metadata is off and is never resampled from today's Group default. Task truth and
-the strict resolved-context digest remain unchanged.
+## Task observation publication and bounded Format-7 Observation (Pure Shared-FS CoW, Zero SQLite)
 
-Canonical raw submission input contains each non-null explicit
-`live_progress` request after CLI/manifest precedence and omits null. Group
-policy, revision, and resolved booleans never enter the raw digest. Thus a
-changed explicit request conflicts under the same idempotency key, while a
-later Group default does not. Reuse an existing Operation before reading policy.
-Recheck under the keyed lock; if another caller won, discard a speculative
-snapshot and use the winner's stored selection. A crash before durable
-preparation may resample; recovery after it and Task retries cannot. No progress
-snapshot participates in submission recovery. Supported old writers must retain
-this additive namespace when updating an Operation; mixed versions may lose
-richer observation but cannot change training eligibility.
+Task cells remain authoritative. `indexes/observation/shards/<00..0f>/` (`projections/observation/`)
+stores a pure shared-FS CoW projection behind `ScopeFence` CAS with **zero SQLite**
+(`LocalObservationCache` and Local Lock Rank `90` are deleted). All read-only query paths run
+strictly read-only (`storage.read_only_guard(process_wide=True)` and `chmod 0555` safe) with zero
+lock creation or local cache writes.
 
-Frozen-enabled Tasks alone may receive separate optional v2 and v3 contexts and
-mailboxes outside authoritative launch locks. Channel failure or delay cannot
-block valid training launch. Provisioning must not wait synchronously for
-observation I/O, and viewer/window creation cannot delay heartbeat, lease, or
-dispatch. Off Tasks add no extended runtime context, callbacks, scan, or viewer.
-The existing detached runner, log descriptors, guardian, and cancellation
-authority remain unchanged. The agent samples locally and projects snapshots
-through isolated shared transactions; failed, stale, or missing progress is
-never execution truth.
+### 6-view CoW layout (`obs:00..0f`, `obs_layout_version = 1`)
 
-The local progress coordinator keeps at most 64 cached Project owners, samples
-at most 16 bindings per pass, and counts at most eight local directory entries
-per sampled binding, rotating the v1, v2 and v3 context directories. Names that
-are invalid, irrelevant, or have no mailbox still consume this budget. Evicting
-an idle owner parks its directory cookies, protocol alternation, and retry time
-in atomic advisory JSON at `<project-runtime>/progress-coordinator/scan.json`.
-Successful observations and consumed publications checkpoint only the Attempt's
-sampling/publication deadlines and initial/final allowances at
-`progress-coordinator/v<protocol>/<attempt-id>.json`. Projector payloads remain
-bounded in memory; existing local and freshly observed shared snapshots restore
-payload/publication facts. A reloaded owner rereads the mailbox rather than
-trusting an evicted candidate. Thus a roster larger than the cache cannot reset
-a finite context census or continually postpone a successful sampling deadline.
+Every shard `obs:<00..0f>` packs six strictly non-overlapping key-prefixed CoW views inside one
+`CowPageStore` manifest (capped at `COW_MANIFEST_MAX_BYTES = 65_536`, promoting transparently to
+2-level `page_dir_refs`; page cap `49_152 B`):
 
-These checkpoints are disposable MachineRuntime coordination, not shared truth
-or a transport protocol. They are bounded reads, matched to exact context and
-registration generation, and accepted only within the creating coordinator's
-clock scope. Restart never trusts a previous process's monotonic deadlines and
-uses existing snapshot recovery instead. Missing or malformed checkpoints are
-ignored. A checkpoint write failure retains the current owner rather than
-resetting its successfully advanced cadence; pending progress requests and
-unconsumed projections are never eviction candidates. Failed scan-checkpoint
-writes keep that owner, defer its parking retry for one second, and allow other
-eligible eviction candidates to proceed. Unchanged scan positions need no
-replacement write. Retiring an Attempt removes its cadence checkpoint; terminal
-Task cleanup also removes it when the context has already retired, without
-changing persisted cleanup cursor numbering. No upgrade command or shared
-schema change is required for these optional caches.
+| Tag | View | Sort Key | Payload & Purpose |
+| :---: | --- | --- | --- |
+| `"0"` | `primary` | `("0", task_id)` | Full `ObservationRow`; unfiltered `list_tasks`, `TaskId` prefix scan, batched hydration |
+| `"1"` | `by_group` | `("1", group_name, task_id)` | Compact `GroupMemberRow` (stable key across phase transitions); 16-stream Group wait (`M1-a`), `group_ops`, `show_group`, `_group_settled`, `list_tasks(group=G)` |
+| `"2"` | `by_history` | `("2", terminal_phase, inv_utc_us, task_id)` | Compact `HistoryIndexRow` (terminal-only, `dt.toordinal()` inverted UTC microseconds); unified resumable `list_history` & dashboard recent terminal/failed samples |
+| `"3"` | `by_active` | `("3", active_bucket, task_id)` | Compact `ActiveIndexRow` (active-only); `query_paused_queued`, active `list_tasks`, dashboard `active_sample` (zero terminal reads) |
+| `"4"` | `by_name` | `("4", name, task_id)` | Compact `{"name", "task_id"}`; `lookup_prefix` & `list_tasks(name=...)` (zero writes on phase transitions) |
+| `"5"` | `deletion_floors` | `("5", task_id)` | Compact `{"task_id", "rev", "tombstone_bit"}` (0 pages in steady state); finite 2-level resurrection guard while pending intents exist, failing closed with `PROJECTION_CAPACITY_EXCEEDED` at manifest cap |
 
-Required evidence covers one-revision batch selection, set/read and identity
-replacement races, timeout with a blocked filesystem read, one worker slot and
-late result discard, same-key replay and crash recovery, old metadata fallback,
-Task retry, and absence of policy I/O under authority locks. Policy revision
-must not invalidate an otherwise valid submission commit.
+### Coverage, `ObservationCursor`, `WorkBudget`, and `ScopeFence` compaction
 
-## Task observation publication and indexed traversal
-
-Task JSON remains authoritative. `indexes/task-observation` contains only a
-rebuildable query projection; scheduling, leases and process ownership do not use
-it as authorization. Lifecycle states are absent, building, active and degraded.
-Only active clean state may serve pages. Missing/building state returns
-`index_not_ready`; corrupt, dirty or degraded state returns `index_unavailable`.
-Reads do not trigger repair or fall back to an inventory.
-
-Each generation identifies a shared `indexes/task-events/<epoch>/` snapshot
-and per-machine framed event streams. A local SQLite cache replays the snapshot
-and subsequent frames. Replay and compaction work are separate from the candidate
-budget. Each request normally inspects at most `max(page_size, 256)` candidates
-(maximum 1000). Explicit candidate limits use the same 1–1000 range. Ordered SQL
-seeks use one lookahead row. A continuation resumes strictly after the last
-inspected key, including stale and deleted candidates. Task IDs use the existing
-ASCII identifier syntax and fit the 250-byte filename stem limit.
-
-A Submission publishes all members at its durable commit. Staging writes no
-visible upserts. Replay includes previously staged files. Rebuild checks the
-owning Submission before indexing a member and stops on unverifiable evidence.
-Direct Task listings, inspection and bounded selector fallbacks also verify the
-Submission. An unknown outcome cannot certify a unique match. A writer that
-cannot verify membership can persist recovery truth only after invalidation and
-leaves the generation unavailable for repair.
-
-The commit and rebuild slice use the same observation fence so a member skipped
-during staging is covered by the batch append or a subsequent rebuild.
-
-The lock order is schema, optional Group, Task, then observation. Ordinary
-membership changes, deletes and Submission commits serialize with rebuild.
-The writer advances the revision and durably marks a clean active or building
-generation degraded and dirty under a Project activation transaction before
-changing visible truth. Failure to invalidate prevents that change. Only this
-writer can restore its clean state, after durable event append. Unchanged
-memberships need no publication. An absent or already invalid generation stays
-unavailable across later writes until capture from truth. A failed append never
-undoes truth. Agent observation maintenance detects interrupted publication
-without needing a final action from the failed writer.
-
-Published stream boundaries are a permanent, additive feature of task-events-v2.
-On the Project format 7 development line (package metadata 1.4.7, targeting
-1.5.0), normal deployment and recovery are L1. Install the package and restart
-the global Agent one machine at a time. Training continues. No Project
-conversion or fleet barrier is required. Mixed operation with the preceding
-format 7 implementation is supported throughout rollout and rollback.
-
-Each publishing writer and rebuild capture records a version 1 `committed.json`
-inside its machine stream. Under the stream lock it durably replaces this
-bounded record after the batch fsync and before clean publication or capture
-progress. The Project ID, epoch and machine bind a segment sequence and a
-complete byte offset. Raw appends never lower that minimum. Compaction may
-retire it after a durable snapshot covers the position. Readers, repair and
-append reject a missing or shortened covered segment without snapshot evidence.
-An extra unfinished suffix beyond that position remains recoverable.
-Agent maintenance checks the local machine stream. A resumable full audit
-checks one machine stream per slice, persisting its generation and directory
-offset. A shortfall must still be present in that generation under the schema
-and observation locks before it triggers a rebuild. Before rollback, repair
-known shortfalls and verify their counts and pages with the updated reader.
-
-Older readers ignore the file. Older writers need not create or advance it.
-Missing evidence remains supported indefinitely and confers no proof.
-Detection covers witnessed suffix loss on an existing machine stream.
-It cannot certify a legacy append, a lost witness, a missing stream directory,
-equal-length rewrites, or bytes overwritten by an older writer before inspection.
-The check adds no lock to warm reads and no scan of Task truth.
-
-A cache sync calculates replay offsets and applies updates in one write
-transaction. Before consuming rows, pin one SQLite read view, match the epoch and
-watermark and recheck the shared generation, revision and clean state. A partial
-trailing frame never qualifies for warm cache reuse. Before querying candidates,
-a synchronization conflict permits one fresh view if the same generation is
-clean and active at a strictly higher shared revision. Dashboard shares this
-retry with enrichment. I/O errors, corrupted frames and unavailable generations
-do not qualify. Release the view before Task hydration. ID and history pages check the clean generation and stream
-watermark again before enrichment. Concurrent publication may return
-`index_unavailable`. Missing truth skips a candidate. Unreadable or malformed
-truth fails the page. Cursors bind Project identity, normalized filters, order,
-generation and last inspected key. Cursor values never become filesystem paths.
-
-Unfiltered traversal retains cursor version 1 unchanged. An exact Task-name filter uses cursor
-version 2 and adds the case-sensitive name to the bound filters. A version-1 cursor cannot acquire
-a name filter, and a version-2 cursor cannot change or remove it. Name filtering happens after one
-bounded candidate-page read and before dependency evaluation; nonmatching candidates still advance
-the cursor, and the query never reads more pages merely to fill the requested result size.
-
-New roots initialize an empty active generation. The [L2 machine coordinator](qexp_upgrade_guide.md#coordinated-observation-upgrade-from-147-to-148)
-invalidates the previous generation before publishing `task-events-v2` under
-the exclusive schema lock. This prevents reuse of pre-upgrade stale negatives. The global agent advances repairs across
-registered Projects independently of scheduling. Writers publish while
-building. Durable bounded directory capture and namespace revision checks prevent
-activation from overtaking uncaptured truth. Concurrent namespace replacement can
-defer completion without disabling compatible scheduling.
-
-Interrupted in-place publication invalidates its generation. Background repair
-builds another generation from truth and expires old cursors. Cleanup advances in
-bounded deletion steps and does not follow symlinks or delete the current
-generation. A malformed authoritative source remains degraded until repaired;
-doctor requests a new build without completing a history scan inside a page query.
-Performance qualification, including dependency reads and shared-storage costs,
-is separate from these structural protocol bounds.
+- **Two-phase `CoverageProof` & `WorkBudget`:** Queries verify clean two-phase `CoverageProof` over
+  the 16 `obs:00..0f` fences under unified `_BudgetedIo` admission (`phase2_hold` reserved before
+  data reads; `VersionedCasCell.read_latest` admits every CAS attempt and 16-entry `scandir` batch
+  with zero `storage -> kernel` imports). Budget exhaustion emits verified short/sparse pages when
+  forward progress was made (`stop_reason="budget_exhausted"`, safe `scan_watermark` never skipping
+  buffered matches) or fails closed `INCOMPLETE` (`BUDGET_EXHAUSTED`) with `0` progress.
+- **`ObservationCursor` & live `total_matched`:** `OBSERVATION_CURSOR_SCHEMA_VERSION = 1` binds filters,
+  `candidate_limit`, and `emitted_count`. Multi-page residual-filtered continuations keep
+  `total_matched = None`; CLI JSON surfaces `stop_reason` (`exhausted`, `page_full`,
+  `budget_exhausted`, `candidate_limit`).
+- **Tombstone-aware rebuild & View `"5"` floor carryover:** `rebuild_shard` inspects pending intents and
+  tombstones, carries validated View `"5"` deletion floors for remaining pending intents (including
+  coalesced `entity_kind="gather"` intents), and prunes unrelated historical floors.
+  `check_health_readonly` verifies exact key-and-payload equality of Views `"1".."4"` against View `"0"`.
+- **Maintenance-only fence compaction:** `ScopeFenceStore._publish` never calls `cell.compact()`.
+  Fence compaction runs exclusively on maintenance paths (`compact_cells` GC and `qexp admin repair`),
+  maintaining the operational envelope of `<= 128` retained versions/fence.
+- **Paginated Group wait (`#3 ObserveScopeState`):** Timed isolated `qexp wait --group G` uses
+  single-page-per-RPC paginated `#3 ObserveScopeState` (up to 512 `ObservedTaskState` entries per
+  reply, well inside the 128 KiB payload / 256 KiB frame cap), pinning exact
+  `CoverageProof.proof_digest` across all pages of a sweep so Groups `> 200` tasks complete cleanly.
 
 ### Dashboard counts and phase recency
 
-Each Task stores `state.phase_changed_at` as a UTC timestamp at second resolution.
-The Task writer publishes it atomically with the phase on creation or a phase
-change, including retry. A same-phase save preserves the durable timestamp.
-Recency is best-effort wall-clock order across machines. Task ID ascending
-breaks ties within a second.
-
-Phase counts and recency samples come from live rows in the same SQLite view.
-History cursors encode twelve digits of seconds until 9999-12-31T23:59:59Z, a
-hyphen and the Task ID. Rebuild derives counts and order from committed truth.
-
-`observer.read_dashboard_summary` copies counts and sample identities (Task ID,
-phase and phase-change timestamp) under one generation and revision. Only a
-clean active generation supplies exact counts. An unavailable index returns
-empty count evidence and `counts_exact=false`. Enrichment outside the lock
-reads current Task and Attempt information. A revision change permits one retry
-using the remaining candidate-read budget. When the budget is spent the caller
-gets the snapshot phase, even if the Task has since moved. Overlapping failed
-and terminal samples share enrichment within a snapshot.
+Each Task stores `state.phase_changed_at` as a UTC timestamp. `dashboard_summary(group=None)` reads
+exact phase counts directly from the 16 shard manifests (zero data pages when all limits are `0`),
+exact `active_sample` from View `"3"`, and recent failed/terminal samples from View `"2"`, batch-
+hydrating only final selected rows from View `"0"`. `dashboard_summary(group=G)` scans only `G`'s
+compact range in View `"1"`.
 
 ## Scoped progress v3 and bounded list observations
 
-Progress v3 is the canonical advisory writer and reader for Attempts. Frozen
-live-progress selection controls detailed authorization and rendering. Basic
-activity uses v3 even when detail is disabled. The v1/v2 read-only rollout
-transition has been purged. The writer uses QEXP_PROGRESS_V3_PATH, local progress/<attempt>/latest-v3.json,
-progress-v3-contexts/, progress-v3-observed/, shared progress-v3/<task>/<attempt>.json,
-and progress-coordinator/v3/<attempt>.json. No Task/Attempt schema changes.
-Context and snapshot envelopes retain exact v2 identity fields with version 3.
-Payload keys are exactly protocol_version, update_id, activity, overall, metrics,
-completeness. Activity has exactly stage/current/total/unit/message. Nullable
-overall has exactly current/total/unit/label. Snapshot progress excludes update_id.
-V2 text, metric, completeness, 8 KiB payload and 16 KiB snapshot bounds apply.
-Semantic deduplication includes all values; advanced_at changes only for
-activity stage/counter/unit or overall counter/unit, not label/message/metrics.
-Independent channel retries retain one source update ID and cannot block
-execution or another channel.
-Cleanup shares the Task progress lock without renumbering durable cursor stages.
-
-Observation policy resolution is distinct from safe-off launch resolution.
-Use the already-read Task submission_operation_id, validate Operation identity,
-ordered resolved task_ids and strict live_progress_selection including digest
-and Group identity. Return enabled, disabled or unknown. Unknown reasons are
-policy_reference_missing, policy_operation_missing, policy_selection_missing,
-policy_identity_mismatch, policy_invalid, policy_oversized, policy_read_failed.
-Read at most 8 MiB plus one byte before decode; cache success/failure once per
-Operation per command, retaining only returned Task selections. No Group reads.
-Disabled skips v2 and exposes only basic activity and snapshot metadata from a
-valid v3 observation. The reader returns null overall, empty metrics, and
-completeness with `complete: true`, zero omitted metrics, and no reasons.
-Unknown keeps all channels eligible.
-
-Dependency fields in a list or page share prerequisite Task reads and the dependency schema
-capability within that query. Cleanup operation checks and the indexed page revision check remain live.
-
-List enrichment shares one Attempt read and at most three snapshot reads per row. A successful
-registration read opens an observation window for active rows on that machine. One registration
-reread closes the window after snapshot collection. An opening failure applies to that row and a
-later row may retry. A changed or unreadable closing generation invalidates participating progress
-observations. Each enriched row retains its final Task reread. Across
-N rows and U referenced Operations this is at most 7N+U <= 8N record reads beyond
-initial query and separately requested dependency checks. Basic/location-only
-views do no Operation reads. Cleanup/no-Attempt truth skips unnecessary reads.
-Final Task selection signature includes revision, projection, submission
-Operation, Attempt ID/number, claim identity/token/machine and cleanup. Any
-change marks all enrichment changed_during_read. Required Task reread failure
-remains a command error. Registration changes invalidate progress identity.
-Task-wide identity/cleanup errors override candidates. Otherwise available
-candidates win; absent any, unavailable precedence is identity_mismatch,
-invalid_snapshot, read_failed. Pure renderers do no domain I/O.
-
-V1/v2 remain permanently supported. L1 rollout installs the package and restarts
-the global agent machine by machine without interrupting running training,
-Project migration or a fleet barrier. Existing producers retain original
-channels. New Attempts receive v3 with detail controlled by frozen selection. Released-source
-coexistence must cover old cleanup/writers, supervision, scheduling and final
-outcome recovery separately from new-Attempt activation.
+Progress uses wire `protocol_version = 3` JSON via `QEXP_PROGRESS_PATH`
+(`<MachineRuntime>/evidence/<project_id>/<attempt_id>/progress.json`), shared snapshots at
+`<shared-root>/progress-v3/<task>/<attempt>.json` (under `SharedLockRank.PROGRESS_PROJECTION = 75`),
+and submission-frozen `QEXP_PROGRESS_DETAIL` (`"1"` / `"0"`). Payload keys are strictly
+`protocol_version`, `update_id`, `activity`, `overall`, `metrics`, and `completeness` (8 KiB
+mailbox cap, 16 KiB snapshot cap, 32 metrics cap). Readers enforce **Accepted Push > On-Demand Pull
+(`<= 64 KiB` symlink-safe log tail) > No report yet** without mixing sources. See
+[qexp_live_progress.md](qexp_live_progress.md) for the complete SDK and viewer contract.
 
 ## Machine Idle Job ownership and admission
 
@@ -5342,15 +5031,15 @@ Both CPU and GPU reservation admission acquire the outer machine-local
 Idle Job admission guard. Once existing resource/policy checks prove training
 eligible, admission publishes a demand revision and requests an owned Idle Job's
 stop. It must not grant a training reservation until ownership is released.
-New launches persist a v2 intent and publish v2 ownership in phase
+New launches persist an intent and publish ownership in phase
 `prepared` under machine admission exclusion. Successful durable publication
 (`T_owner`) assigns cleanup responsibility to that instance. Admission treats
 every retained phase as occupied. A failed directory sync after replace can
 leave a visible owner. Reconcile using the exact identity and process evidence
 before releasing resources. Helpers may start during preparation but must await
 a private, process-bound, one-shot permit. A prepared instance appears as
-`waiting/preparing` until authorized or stopped. On recovery, v1 launching,
-running and stopping records retain their original interpretation and version.
+`waiting/preparing` until authorized or stopped. On recovery, launching,
+running, and stopping records retain their durable phase interpretation.
 GPU and CPU reservation locks are never nested. Idle Job consumes no Task
 reservation IDs, and its occupancy is not subtracted from training eligibility.
 
@@ -5426,7 +5115,7 @@ GO, including when training published demand and then failed to write the stop
 record. Expiry applies through GO. Earlier effective
 revocation suppresses execution. After GO, admission waits for confirmed cleanup,
 including when the command has yet to publish process evidence. A guardian
-registration alone proves preparation. A v2 running report additionally
+registration alone proves preparation. A running report additionally
 requires a command-start witness. Closing the permit channel or restarting the
 controller cannot recreate launch authority from durable ownership.
 
@@ -5675,13 +5364,15 @@ lock path and elapsed time. Holder identity is unknown. Release, process exit
 or replacement ends the live diagnosis.
 
 
-### Persistent Project I/O workers
+### Persistent Project I/O workers (`QXP2` `AF_UNIX SOCK_STREAM`)
 
-The agent prewarms one local worker and dispatches requests over a Unix
-sequenced-packet socket. The worker publishes the existing durable result and
-acknowledges the exact request only after it returns to its request boundary.
-The controller reuses the PID only after verifying a completed result, that
-acknowledgement, and the current executor epoch. Failures close the worker
-channel and retain the existing PID-absence reconciliation path. Machine-local
-slot locks survive a controller exit while the process holds them. The active
-and abandoned process budget is four workers.
+The agent maintains up to four isolated worker slots (`isolation/pool.py`, `entry/worker.py`) over
+`AF_UNIX SOCK_STREAM` using the length-prefixed `QXP2` frame protocol (`isolation/codec.py`,
+`256 KiB` global frame cap, `64 KiB` / `128 KiB` per-operation payload caps). Every operation is
+governed by an explicit `OperationContract` (`isolation/contracts.py`) specifying `EffectModel`,
+`BindingPolicy`, and allowed delegators. Workers enforce both executor epoch fencing
+(`isolation/epoch.json`) and `StorageBindingAuthorityGuard` (`projects-registry.json` decoded with
+pure `storage` + `kernel` so `entry/worker.py` never imports `machine/` or `app/`), sharing
+`_dispatch_handler_fenced()` with the test-only `InProcessProjectPort` under `tests/helpers/qexp/`.
+Failures close the worker channel and trigger deterministic process reclamation without leaking
+authority to stale epochs.

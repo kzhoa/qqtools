@@ -195,35 +195,20 @@ class _LifecycleGate:
     )
     full_names = representative_names | frozenset(
         {
-            "test_real_agent_healthy_binding_scale_preserves_incumbent_progress[3-window-2]",
             "test_li03_real_peer_cannot_expire_durable_execution[False]",
             "test_li03_real_peer_cannot_expire_durable_execution[True]",
-            "test_li05_launch_boundary_has_no_duplicate_authorized_process[before_authorization]",
-            "test_li05_launch_boundary_has_no_duplicate_authorized_process[after_authorization]",
-            "test_li05_agent_crash_between_process_creation_and_registration",
-            "test_li06_terminal_publication_is_idempotent[False-attempt]",
-            "test_li06_terminal_publication_is_idempotent[False-task]",
-            "test_li06_terminal_publication_is_idempotent[False-reservation]",
-            "test_li06_terminal_publication_is_idempotent[True-attempt]",
-            "test_li06_terminal_publication_is_idempotent[True-task]",
-            "test_li06_terminal_publication_is_idempotent[True-reservation]",
-            "test_li07_cold_start_bindings_keep_identity_and_reservations_separate",
-            "test_li07_running_agent_discovers_dynamic_bindings",
-            "test_li08_mismatched_exit_evidence_is_retained_as_blocker",
-            "test_li08_missing_exit_observation_is_diagnosed",
-            "test_li08_superseded_offline_attempt_preserves_evidence",
-            "test_li08_cancellation_while_agent_offline_is_honored",
+            "test_li05_launch_boundary_has_no_duplicate_authorized_process",
+            "test_li05_crash_before_and_after_authorization_recovers_without_stranding[before_auth]",
+            "test_li05_crash_before_and_after_authorization_recovers_without_stranding[before_auth_valid_lease]",
+            "test_li05_crash_before_and_after_authorization_recovers_without_stranding[before_auth_expired_no_peer]",
+            "test_li05_crash_before_and_after_authorization_recovers_without_stranding[after_auth_before_local_intent]",
+            "test_li05_crash_between_process_creation_and_registration_no_duplicate_launch",
+            "test_li06_terminal_publication_is_idempotent",
+            "test_li06_crash_during_terminal_publication_is_idempotent",
+            "test_li07_cold_start_and_dynamic_bindings_isolate_identity",
+            "test_li08_offline_cancellation_is_honored",
             "test_global_idle_policy_uses_machine_global_config[on_demand]",
             "test_global_idle_policy_uses_machine_global_config[daemon]",
-            "test_finished_process_releases_capacity_while_publication_is_unavailable[terminal_observe]",
-            "test_finished_process_releases_capacity_while_publication_is_unavailable[terminal_publish]",
-            "test_finished_process_releases_capacity_while_publication_is_unavailable[worker_start]",
-            "test_global_idle_waits_for_unresolved_demand",
-            "test_failed_binding_is_not_consumed_for_idle_exit",
-            "test_global_idle_does_not_reenter_registration_wait",
-            "test_pending_repair_prevents_idle_exit[availability]",
-            "test_pending_repair_prevents_idle_exit[group_control]",
-            "test_pending_repair_prevents_idle_exit[cleanup]",
         }
     )
 
@@ -319,35 +304,6 @@ def _select_test_tmp_base(
 
 TEST_TMP_BASE = _select_test_tmp_base()
 TMP_ROOT = TEST_TMP_BASE / f"qqtools-pytest-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-
-
-@pytest.fixture
-def qexp_healthy_clock(monkeypatch):
-    """Provide the bounded-clock deployment prerequisite to qexp tests."""
-    from qqtools.plugins.qexp.infrastructure.clock import ClockCapability, ClockObservation
-
-    observation = ClockObservation(
-        "test-observation",
-        "chrony",
-        "2026-08-06T00:00:00Z",
-        time.monotonic(),
-        "test-boot",
-        -0.001,
-        0.001,
-        0.0,
-        0.0,
-    )
-    capability = ClockCapability("healthy", "healthy", observation, ("chrony",))
-    # Patch each imported binding: collection order must not select the host clock.
-    for module in (
-        "runtime.lease",
-        "scheduling.project_io_transitions",
-        "scheduling.offline_authority",
-        "runtime.submission_plan",
-        "doctor",
-    ):
-        monkeypatch.setattr(f"qqtools.plugins.qexp.{module}.clock_capability", lambda *_args: capability)
-    monkeypatch.setattr("tests.helpers.qexp.scheduling.clock_capability", lambda *_args: capability)
 
 
 @pytest.fixture

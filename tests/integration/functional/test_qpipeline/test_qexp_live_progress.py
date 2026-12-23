@@ -1,34 +1,99 @@
-"""Cross-plugin qPipeline progress integration through a real qexp attempt."""
+"""Cross-plugin qPipeline progress integration through a real Format-7 qexp attempt."""
+
+from __future__ import annotations
 
 import os
-import subprocess
 import sys
+import tempfile
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from qqtools.plugins.qexp import init_shared_root, submit
-from qqtools.plugins.qexp.agent.context import MachineRuntime
-from qqtools.plugins.qexp.authority import AuthoritySupervisor
-from qqtools.plugins.qexp.observer import inspect_task
-from qqtools.plugins.qexp.progress_pull import pull_progress_from_attempt_log
-from qqtools.plugins.qexp.runner import run_attempt
-from qqtools.plugins.qexp.runtime import submission as submission_runtime
-from qqtools.plugins.qexp.runtime.paths import attempt_path
-from qqtools.plugins.qexp.runtime.progress_v3 import ProgressV3Projector
-from qqtools.plugins.qexp.runtime.records import AttemptRecord
-from qqtools.plugins.qexp.runtime.resources.cpu_lane import set_cpu_lane_capacity
-from qqtools.plugins.qexp.runtime.store import read_json
-from qqtools.plugins.qexp.runtime.tasks import load_task
-from tests.helpers.qexp.scheduling import authorize_launch, claim_task
+from qqtools.plugins.qexp.agent.progress_mailbox import LiveAttemptRef, ProgressMailboxReader
+from qqtools.plugins.qexp.agent.telemetry import FaultStore
+from qqtools.plugins.qexp.app.progress.projector import publish_v3_snapshot
+from qqtools.plugins.qexp.app.progress.reader import observe_task_progress, progress_snapshot_path
+from qqtools.plugins.qexp.app.queries import inspect_task
+from qqtools.plugins.qexp.app.queries.facade import QueryFacade
+from qqtools.plugins.qexp.entry.runner import ProjectRunnerLaunchGatePort, build_guardian_argv
+from qqtools.plugins.qexp.execution.evidence import attempt_evidence_dir, progress_mailbox_path, read_exit
+from qqtools.plugins.qexp.execution.process_probe import current_process_identity_parts
+from qqtools.plugins.qexp.execution.runner import run_attempt
+from qqtools.plugins.qexp.execution.runner_port import RunnerClaimantSeed
+from qqtools.plugins.qexp.isolation.contracts import PublishProgressRequestPayload
+from qqtools.plugins.qexp.kernel import (
+    AcquisitionId,
+    AuthorityMode,
+    ClockObservation,
+    ClockProviderKind,
+    Digest,
+    Epoch,
+    ExpectedRevision,
+    Incarnation,
+    Lane,
+    LaunchId,
+    MachineName,
+    PlacementMode,
+    PrincipalKind,
+    ProjectId,
+    RuntimeId,
+    TaskEnvSpec,
+    TaskPlacement,
+    TxId,
+    VerifiedActor,
+)
+from qqtools.plugins.qexp.machine import MachinePaths
+from qqtools.plugins.qexp.project.config import ProgressPolicy
+from qqtools.plugins.qexp.project.execution_claim import AuthorizeLaunchRequest, CommitClaimRequest
+from qqtools.plugins.qexp.project.registration import RegisterMachineRequest
+from qqtools.plugins.qexp.project.store import ProjectStore
+from qqtools.plugins.qexp.project.submission import SubmissionItemInput, SubmissionRequest
+from qqtools.plugins.qexp.storage.codec import StrictJsonCodec, thaw_json_value
+from qqtools.plugins.qexp.storage.store import DurableStore
 
 pytestmark = pytest.mark.integration
 
+_PROJECT_ID = ProjectId("proj-qpipeline-progress")
+_RUNTIME_ID = RuntimeId("e" * 64)
+_MACHINE = MachineName("cpu-host")
+_BINDING_GEN = Incarnation("bind-gen-qp-0001")
+_CODEC = StrictJsonCodec(max_depth=16)
+
+
+def _clock_obs(suffix: str = "default") -> ClockObservation:
+    _host_id, boot_id, _pid_ns, _pid, _ticks = current_process_identity_parts()
+    return ClockObservation(
+        observation_id=f"obs-qpipeline-progress-{suffix}",
+        provider=ClockProviderKind.CHRONY,
+        observed_at=datetime.now(timezone.utc),
+        monotonic_observed_at=time.monotonic(),
+        boot_id=boot_id,
+        lower_error_seconds=-0.002,
+        upper_error_seconds=0.002,
+        max_drift_rate=1e-6,
+        provider_margin_seconds=0.001,
+    )
+
+
+def _cli_actor() -> VerifiedActor:
+    return VerifiedActor.for_principal(PrincipalKind.CLI, machine_name=_MACHINE)
+
+
+def _agent_actor() -> VerifiedActor:
+    return VerifiedActor.for_principal(
+        PrincipalKind.LIVE_AGENT,
+        machine_name=_MACHINE,
+        runtime_id=_RUNTIME_ID,
+        executor_epoch=Epoch(1),
+        registration_generation=_BINDING_GEN,
+    )
+
 
 @pytest.fixture(autouse=True)
-def _qexp_integration_prerequisites(qexp_healthy_clock, qexp_resource_scope, monkeypatch):
+def _qexp_integration_prerequisites(qexp_resource_scope, monkeypatch):
     """Retain qexp's process and filesystem isolation outside its test subtree."""
-    del qexp_healthy_clock
     environment = qexp_resource_scope.child_environment()
     monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.delenv("TMUX_PANE", raising=False)
@@ -43,107 +108,221 @@ def _qexp_integration_prerequisites(qexp_healthy_clock, qexp_resource_scope, mon
         "QEXP_MACHINE_RUNTIME_ROOT",
     ):
         monkeypatch.setenv(name, environment[name])
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.agent.context.tempfile.gettempdir",
-        lambda: str(qexp_resource_scope.local_temp_root),
+
+
+def _run_fixture_attempt(
+    store: ProjectStore,
+    shared_root: Path,
+    runtime_root: Path,
+    workdir: Path,
+    fixture: Path,
+    *,
+    source_root: str,
+    live_progress: bool,
+    suffix: str,
+):
+    cli_actor = _cli_actor()
+    agent_actor = _agent_actor()
+    policy = ProgressPolicy(
+        enabled=True,
+        sample_interval_seconds=1.0,
+        live_progress_mode="auto",
     )
+    store.save_progress_policy(policy, actor=cli_actor)
+
+    prepared = store.prepare_submission(
+        SubmissionRequest(
+            items=(
+                SubmissionItemInput(
+                    command=(sys.executable, str(fixture)),
+                    working_directory=str(workdir),
+                    lane=Lane.CPU,
+                    requested_cpus=1,
+                    env=TaskEnvSpec(
+                        inherit_mode="local",
+                        explicit_env={"PYTHONPATH": source_root + os.pathsep + os.environ.get("PYTHONPATH", "")},
+                    ),
+                    placement=TaskPlacement(mode=PlacementMode.MACHINES, machines=(_MACHINE,)),
+                    live_progress=live_progress,
+                ),
+            ),
+            idempotency_key=f"qp-live-progress-{suffix}",
+        ),
+        actor=cli_actor,
+    )
+    submitted = store.continue_submission(
+        prepared.operation_id, ExpectedRevision(prepared.prepared_rev), actor=cli_actor
+    )
+    task_id = submitted.task_ids[0]
+    acq_id = AcquisitionId(f"acq-qp-{suffix}")
+    launch_id = LaunchId(f"lnch-qp-{suffix}-0001")
+    obs = _clock_obs(suffix)
+
+    claim = store.commit_claim(
+        CommitClaimRequest(
+            task_id=task_id,
+            tx_id=TxId(f"tx-claim-qp-{suffix}"),
+            machine_name=_MACHINE,
+            acquisition_id=acq_id,
+            assigned_gpus=(),
+            assigned_cpus=1,
+            authority_mode=AuthorityMode.BOUNDED_LEASE,
+            clock_observation=obs,
+        ),
+        actor=agent_actor,
+    )
+    assert claim.status == "committed" and claim.active_claim is not None
+    attempt_id = claim.active_claim.attempt_id
+    attempt_number = claim.active_claim.attempt_number
+    fencing_token = claim.active_claim.fencing_token
+
+    auth = store.authorize_launch(
+        AuthorizeLaunchRequest(
+            task_id=task_id,
+            tx_id=TxId(f"tx-auth-qp-{suffix}"),
+            attempt_id=attempt_id,
+            fencing_token=fencing_token,
+            machine_name=_MACHINE,
+            acquisition_id=acq_id,
+            launch_id=launch_id,
+            caller_clock=obs,
+        ),
+        actor=agent_actor,
+    )
+    assert auth.status == "authorized"
+
+    ev_dir = attempt_evidence_dir(runtime_root, _PROJECT_ID, attempt_id)
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    log_path = store.layout.attempt_log_file(task_id, attempt_id)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    seed = RunnerClaimantSeed(
+        runtime_id=_RUNTIME_ID,
+        project_id=_PROJECT_ID,
+        binding_gen=_BINDING_GEN,
+        acquisition_id=acq_id,
+        task_id=task_id,
+        attempt_id=attempt_id,
+        attempt_number=attempt_number,
+        fencing_token=fencing_token,
+        launch_id=launch_id,
+    )
+    gate_port = ProjectRunnerLaunchGatePort(
+        shared_root=shared_root,
+        runtime_root=runtime_root,
+        machine_name=_MACHINE,
+        store=store,
+    )
+    outcome = run_attempt(
+        machine_root=runtime_root,
+        seed=seed,
+        gate_port=gate_port,
+        guardian_command_builder=build_guardian_argv,
+    )
+    assert outcome.exit_code == 0, f"runner outcome failed: {outcome}"
+    exit_rec = read_exit(runtime_root, _PROJECT_ID, attempt_id)
+    assert exit_rec is not None and exit_rec.observed_exit_code == 0
+    return task_id, attempt_id, fencing_token, progress_mailbox_path(runtime_root, _PROJECT_ID, attempt_id)
 
 
 @pytest.mark.slow
-def test_unchanged_qpipeline_command_reaches_task_show_progress(tmp_path, monkeypatch):
+def test_unchanged_qpipeline_command_reaches_task_show_progress(monkeypatch):
     if not sys.platform.startswith("linux"):
-        pytest.skip("qexp process guardian requires Linux")
-    cfg = init_shared_root(tmp_path / ".qexp", "cpu-host", runtime_root=tmp_path / "rt")
-    binding = MachineRuntime(tmp_path / "machine").add_binding(cfg.shared_root, cfg.machine_name)
-    set_cpu_lane_capacity(cfg.runtime_root, capacity=1)
+        pytest.fail("qexp process guardian requires Linux")
+
     source_root = str(Path(__file__).resolve().parents[4] / "src")
     monkeypatch.setenv("PYTHONPATH", source_root + os.pathsep + os.environ.get("PYTHONPATH", ""))
     fixture = Path(__file__).resolve().parents[3] / "fixtures" / "qexp_progress_qpipeline.py"
 
-    class BoundedChild:
-        def __init__(self, *args, **kwargs):
-            self.child = subprocess.Popen(*args, **kwargs)
-            self.pid = self.child.pid
+    with tempfile.TemporaryDirectory(prefix="qexp-qpipeline-live-", dir="/tmp") as raw_dir:
+        base = Path(raw_dir)
+        shared_root = base / "proj" / ".qexp"
+        runtime_root = base / "rt"
+        workdir = base / "work"
+        shared_root.mkdir(parents=True, exist_ok=True)
+        runtime_root.mkdir(parents=True, exist_ok=True)
+        workdir.mkdir(parents=True, exist_ok=True)
 
-        def wait(self):
-            try:
-                return self.child.wait(timeout=180)
-            except subprocess.TimeoutExpired:
-                os.killpg(self.pid, 9)
-                self.child.wait(timeout=5)
-                raise
-
-    # 1. Default submission (no --live-progress): zero Push writes, Pull parses log cleanly.
-    default_task = submit(cfg, [sys.executable, str(fixture)], requested_gpus=0, requested_cpus=1)
-    default_attempt = claim_task(cfg, default_task.task_id, [])
-    assert authorize_launch(
-        cfg, default_task.task_id, default_attempt.attempt_id, default_attempt.current_fencing_token
-    )
-    default_launch_id = read_json(attempt_path(cfg.shared_root, default_task.task_id, default_attempt.attempt_number))[
-        "attempt"
-    ]["authorization"]["launch_id"]
-    assert (
-        run_attempt(
-            cfg,
-            default_task.task_id,
-            default_attempt.attempt_id,
-            default_attempt.current_fencing_token,
-            default_launch_id,
-            popen_factory=BoundedChild,
+        durable = DurableStore(codec=_CODEC)
+        store = ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=False)
+        store.initialize_project(actor=_cli_actor(), project_id=_PROJECT_ID)
+        host_id, _boot_id, _pid_ns, _pid, _ticks = current_process_identity_parts()
+        store.register_machine(
+            RegisterMachineRequest(
+                machine_name=_MACHINE,
+                runtime_id=_RUNTIME_ID,
+                shared_root=shared_root,
+                host_id=host_id,
+                registration_generation=_BINDING_GEN,
+            ),
+            actor=_cli_actor(),
         )
-        == 0
-    )
-    AuthoritySupervisor(cfg).tick()
-    assert not (cfg.shared_root / "progress-v3" / default_task.task_id).exists()
-    pulled = pull_progress_from_attempt_log(
-        cfg,
-        load_task(cfg, default_task.task_id),
-        AttemptRecord.from_dict(
-            read_json(attempt_path(cfg.shared_root, default_task.task_id, default_attempt.attempt_number))
-        ),
-    )
-    assert pulled is not None
-    assert pulled["source"] == "log"
-    assert pulled["progress"]["activity"]["stage"] == "train"
+        paths = MachinePaths.resolve(runtime_root, allow_volatile_for_test=False)
+        paths.ensure_layout()
 
-    # 2. Opted-in submission (--live-progress): emits Push v3 progress cleanly.
-    task = submission_runtime.submit_specs(
-        cfg,
-        [
-            {
-                "command": [sys.executable, str(fixture)],
-                "requested_gpus": 0,
-                "requested_cpus": 1,
-                "working_directory": str(Path.cwd()),
-                "live_progress": True,
-            }
-        ],
-    )[0]
-    attempt = claim_task(cfg, task.task_id, [])
-    assert authorize_launch(cfg, task.task_id, attempt.attempt_id, attempt.current_fencing_token)
-    launch_id = read_json(attempt_path(cfg.shared_root, task.task_id, attempt.attempt_number))["attempt"][
-        "authorization"
-    ]["launch_id"]
-
-    assert (
-        run_attempt(
-            cfg,
-            task.task_id,
-            attempt.attempt_id,
-            attempt.current_fencing_token,
-            launch_id,
-            popen_factory=BoundedChild,
+        # 1. Default submission (live_progress=False): zero Push writes, Pull parses log cleanly.
+        default_tid, default_aid, _default_ft, default_mb = _run_fixture_attempt(
+            store,
+            shared_root,
+            runtime_root,
+            workdir,
+            fixture,
+            source_root=source_root,
+            live_progress=False,
+            suffix="default",
         )
-        == 0
-    )
-    AuthoritySupervisor(cfg).tick()
-    projector = ProgressV3Projector(cfg, registration_generation=binding.registration_generation)
-    projector.tick()
-    projector.close()
-    view = inspect_task(cfg, task.task_id)
+        assert not default_mb.exists()
+        assert not progress_snapshot_path(store.layout, default_tid, default_aid).exists()
+        default_task = store.reader.read_task(default_tid, ensure_durable=True)
+        assert default_task is not None
+        pulled = observe_task_progress(store.layout, default_task, enable_pull=True)
+        assert pulled["status"] == "available"
+        assert pulled["source"] == "log"
+        assert pulled["progress"]["activity"]["stage"] == "train"
 
-    assert view["selected_progress_protocol_version"] == 3
-    assert view["progress_scoped"]["observation_state"] == "available"
-    activity = view["progress_scoped"]["progress"]["activity"]
-    assert activity["stage"] == "train"
-    assert "Epoch 1" in activity["message"]
+        # 2. Opted-in submission (live_progress=True): emits Push v3 progress cleanly and surfaces in task show.
+        tid, aid, ft, mailbox = _run_fixture_attempt(
+            store,
+            shared_root,
+            runtime_root,
+            workdir,
+            fixture,
+            source_root=source_root,
+            live_progress=True,
+            suffix="optin",
+        )
+        assert mailbox.is_file()
+        reader = ProgressMailboxReader(paths, startup_sequence=1, fault_store=FaultStore())
+        samples = reader.poll_batch((LiveAttemptRef(_PROJECT_ID, tid, aid, ft, mailbox),))
+        assert len(samples) == 1
+        sample = samples[0]
+        thawed = thaw_json_value(sample.payload)
+        raw_json = _CODEC.encode_canonical_bytes(thawed).decode("utf-8")
+        digest = Digest(_CODEC.digest(thawed))
+        pub = publish_v3_snapshot(
+            store,
+            PublishProgressRequestPayload(
+                task_id=tid,
+                attempt_id=aid,
+                fencing_token=ft,
+                producer_context_id="qpipeline-test:1",
+                progress_seq=sample.progress_seq,
+                payload_json=raw_json,
+                payload_digest=digest,
+            ),
+            actor=_agent_actor(),
+            registration_generation=_BINDING_GEN,
+        )
+        assert pub.superseded is False
+        assert pub.accepted_progress_seq == sample.progress_seq
+
+        facade = QueryFacade(runtime_root=runtime_root, shared_root=shared_root)
+        view = inspect_task(facade, tid)
+        assert view.progress is not None
+        assert view.progress.status == "available"
+        assert view.progress.source == "push"
+        assert view.progress.protocol_version == 3
+        activity = view.progress.activity
+        assert activity is not None
+        assert activity["stage"] == "train"
+        assert "Epoch 1" in (activity.get("message") or "")

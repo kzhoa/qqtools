@@ -1,11 +1,11 @@
 ---
 doc_type: adr
-status: accepted
-updated_at: 2026-09-05
+status: superseded
+updated_at: 2026-12-23
 archived_at:
 adr_id: ADR-QEXP-0009
 supersedes: [ADR-QEXP-0008]
-superseded_by:
+superseded_by: ADR-QEXP-0013
 ---
 
 # ADR-QEXP-0009: Activate Existing Roots with the 1.3.15 CPU Lane Release

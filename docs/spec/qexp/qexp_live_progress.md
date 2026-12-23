@@ -1,12 +1,13 @@
 # qexp live application progress
 
-New Attempts publish v3 activity progress. The frozen live-progress selection
-authorizes additional scoped and metric reports. The public Python API remains
-`update`, `flush` and `Counter`. Producers using the wire format write only to
-`QEXP_PROGRESS_V3_PATH`; see [V3 storage and whole-report selection](#v3-storage-and-whole-report-selection).
+New Attempts publish wire `protocol_version = 3` activity progress. The submission-frozen
+`live_progress` selection authorizes additional scoped and metric reports via
+`QEXP_PROGRESS_DETAIL` (`"1"` / `"0"`). The public Python API (`qqtools.qexp.progress`) remains
+`update`, `flush`, and `Counter`. Producers using the wire format write only to
+`QEXP_PROGRESS_PATH` (`<MachineRuntime>/evidence/<project_id>/<attempt_id>/progress.json`); see
+[V3 storage and whole-report selection](#v3-storage-and-whole-report-selection).
 
-Live agents and viewers observe only the v3 progress channel; the `1.4.0–1.4.1`
-v1/v2 read-only transition bridge was purged.
+Live agents and viewers observe only wire `protocol_version = 3` progress records.
 
 ## Wire bounds and completeness contract
 
@@ -47,9 +48,11 @@ This implements Phase 0 (TTY-aware automatic qPipeline rendering) and Phase 1
 observation**, never execution truth. It cannot renew a lease, change a claim,
 retry/cancel a Task, publish terminal truth, or release resources.
 
-No Task/Attempt schema, required capability, CI workflow, or default `task list`
-format changes. Old readers ignore the additional namespace; commands without an
-accepted report show `Progress status: no_report` with a short explanation.
+`TaskAggregate.live_progress` (frozen per-Task boolean) and `GroupObservationPolicy`
+(`live_progress_mode: "off" | "on"`, `source: "default" | "configured"`) are part of the
+single pre-release Format-7 L3 clean-break schema (`feat/qexp-v2-clean-break`). No required
+capability, CI workflow, or default `task list` format changes are introduced; commands
+without an accepted report show `Progress status: no_report` with a short explanation.
 
 ```text
 application -> machine-local mailbox -> agent observation thread
@@ -59,10 +62,12 @@ stdout/stderr -------------------------------------------------> attempt log
 
 The runner validates launch authority first, releases launch authority locks,
 then provisions only machine-local progress state. It never creates or writes a
-shared progress path. The application receives `QEXP_PROGRESS_V3_PATH` and the frozen
-`QEXP_PROGRESS_INTERVAL_SECONDS`; nested submissions have inherited progress
-variables removed. Producers never choose a
-Task ID, Attempt ID, fencing token, or machine registration generation.
+shared progress path. When policy validation succeeds, the application receives
+`QEXP_PROGRESS_PATH`, the frozen `QEXP_PROGRESS_INTERVAL_SECONDS`, and
+`QEXP_PROGRESS_DETAIL` (`"1"` or `"0"` from the Task's submission-frozen
+`live_progress` boolean); nested submissions have inherited `QEXP_PROGRESS_*`
+variables stripped. Producers never choose a Task ID, Attempt ID, fencing token,
+or machine registration generation.
 
 The agent observation thread is the sole shared progress writer. Shared progress
 writes are fenced independently from Task/Attempt authority and cannot delay the
@@ -80,8 +85,9 @@ progress.flush()
 ```
 
 The supported application surface is `update()` and `flush()`. The implementation
-is standard-library-only and does not import qexp scheduling or a training
-framework. Without `QEXP_PROGRESS_V3_PATH`, `update()` is a no-op returning `False`.
+is standard-library-only (`src/qqtools/qexp/progress.py` and `_wire_v3.py`) and
+does not import qexp scheduling or a training framework. Without
+`QEXP_PROGRESS_PATH`, `update()` is a no-op returning `False`.
 String fields accept strings and string subclasses (including `StrEnum`); the
 producer extracts plain text without invoking overridden conversion methods.
 Arbitrary objects are not implicitly converted to text.
@@ -122,7 +128,7 @@ reporter is disabled after fork. This is not a multi-writer election protocol.
 Shared readers consume:
 
 ```text
-<shared-root>/progress/<task-id>/<attempt-id>.json
+<shared-root>/progress-v3/<task-id>/<attempt-id>.json
 ```
 
 The runner never creates this namespace. Immediately before a shared write the
@@ -173,10 +179,12 @@ Attempt number and its AttemptRecord.
 
 ## Polling and I/O behavior
 
-The progress observation loop is a dedicated daemon thread. Before it touches any
-shared machine-registration state, it checks the project-local runtime for a real
-producer mailbox (`progress/*/latest.json`). Projects that have never emitted a
-progress update therefore add no progress-specific shared registration polling.
+The progress observation loop runs as a bounded agent lane (`agent/progress_mailbox.py`).
+Before it touches any shared machine-registration state, it checks the local
+evidence directory for a real producer mailbox
+(`<MachineRuntime>/evidence/<project_id>/<attempt_id>/progress.json`). Projects
+that have never emitted a progress update therefore add no progress-specific
+shared registration polling.
 
 Projects are rotated and local contexts are processed with bounded work per
 cycle. Cheap machine-local file signatures avoid reparsing unchanged producer
@@ -286,14 +294,21 @@ qexp project config show progress
 qexp project config set progress --interval 30
 ```
 
-The dedicated `<shared-root>/progress-policy.json` record has version 1 and one
-finite numeric `interval_seconds` value greater than or equal to 1. Missing
-configuration resolves to the 30-second default. `show` reports the effective
-value, whether its source is `default` or `configured`, and
-`applies_to: new_launches`. Explicit commands reject malformed or unreadable
-configuration; launch-time consumption falls back to 30 with a bounded local
-diagnostic so advisory configuration cannot prevent execution. Configuration
-writes use a dedicated lock and durable atomic replacement.
+The dedicated `<shared-root>/project/progress-policy.json` record carries
+`schema_format: 7`, `enabled` / `live_progress_mode`, and one finite numeric
+`sample_interval_seconds` value greater than or equal to `1`. Missing
+configuration resolves to the `30.0`-second default (`DEFAULT_PROGRESS_INTERVAL_SECONDS = 30.0`
+across Project config, App policy, and SDK fallback; explicit values such as `5.0s`
+remain valid). `show` reports the effective value, whether its source is `default`
+or `configured`, and `applies_to: new_launches`. Explicit commands reject malformed
+or unreadable configuration. At launch time, `entry/runner.py` enforces **fail-closed
+no-mailbox** semantics: if reading or validating `project/progress-policy.json`
+times out or encounters malformed data, or if the local
+`<MachineRuntime>/evidence/` directory fails symlink/safety checks, the runner
+omits `QEXP_PROGRESS_PATH` (granting no progress mailbox rather than risking a
+silent override of a `disabled` policy or unsafe local path) while allowing the
+Attempt itself to launch normally. Configuration writes use `SharedLockRank.PROJECT_CONFIG`
+(`locks/project-config.lock`) and durable atomic replacement.
 
 The runner freezes the effective value at first successful provisioning of each
 new Attempt. Changes apply to later launches, including retries, but never rewrite
@@ -322,49 +337,18 @@ existing dependency fallbacks. This does not redesign plain-log verbosity.
 
 ## Validation
 
-Run the focused feature suite:
+Run the focused live-progress suite:
 
 ```bash
 ./scripts/dev test \
-  tests/unit/qexp/test_progress_policy.py \
-  tests/unit/qexp/test_progress_protocol.py \
-  tests/unit/qexp/test_progress_producer.py \
-  tests/unit/qexp/test_progress_projector.py \
+  tests/unit/qexp/app/test_formatting_and_progress.py \
   tests/unit/plugins/qpipeline/runner/test_runner_contracts.py \
   tests/unit/plugins/qpipeline/runner/test_observation_plugins.py \
   tests/unit/plugins/qpipeline/runner/test_qexp_progress.py \
-  tests/integration/qexp/test_live_progress.py \
-  tests/integration/qexp/test_output_format.py \
-  tests/integration/functional/test_runner/test_multi_eval_loaders.py \
-  tests/integration/functional/test_runner/test_observation_collectives.py \
-  tests/integration/functional/test_runner/test_progress_render_mode.py
+  tests/integration/qexp/app/test_progress_sdk.py \
+  tests/integration/qexp/entry/test_entry_runner.py \
+  tests/integration/functional/test_qpipeline/test_qexp_live_progress.py
 ```
-
-Then run the related regression surface:
-
-```bash
-./scripts/dev test \
-  tests/unit/qexp \
-  tests/integration/qexp \
-  tests/integration/functional/test_runner
-```
-
-Delivery status was reconciled on 2026-09-20 against dev commit
-`3a5b39bebdf5f97958b0d15f6ab72374cb025630`, which includes the producer
-concurrency hardening. All 10 live-progress Integration cases passed in the
-retained full qexp run. That broader run had two unrelated test-boundary failures;
-it is not reported as wholly green. Complete candidate preflight subsequently
-passed (2,766 tests, two unrelated conditional skips), including Unit and
-non-qexp Integration coverage. The promoted commit's
-[Dev Preflight](https://github.com/kzhoa/qqtools/actions/runs/35488255866)
-also passed. This closes the earlier pending post-hardening verification note;
-it does not claim implementation of the deferred features below.
-
-For the reporting-policy and usability extension, the focused suite passed 137
-tests on 2026-09-20. Independent review found four cadence, large-value,
-integration-fixture, and documentation defects; all were repaired, and follow-up
-review reported no findings. The complete candidate preflight remains the
-promotion gate rather than being claimed by this focused evidence.
 
 Delivered observation: `qexp show TASK_ID --watch` repeatedly presents the existing
 Attempt-scoped snapshot with refreshed relative ages. It does not change reporting cadence,
@@ -400,17 +384,23 @@ observations from failed Tasks, deduplicate the reason and provide a read-only
 next action. Existing blocked/failed Task reasons need no log reads.
 
 Location is the selected current Attempt's physical machine/GPU allocation.
-In `v1.4.12+`, active/current `orphaned` Attempts are retired and fail closed
-(historical detached non-current `orphaned` records remain read-only inspectable
-in offline audit views only). A claim machine is not allocation
-evidence; terminal placement is historical and is omitted. Missing evidence
-never causes history fallback. Only explicitly requested dependencies are read.
-Enriched views require a limit from 1 through 1000 or pagination.
+Active/current `orphaned` Attempts are retired and fail closed. A claim machine
+is not allocation evidence; terminal placement is historical and is omitted.
+Missing evidence never causes history fallback. Only explicitly requested
+dependencies are read. Enriched views require a limit from 1 through 1000 or
+pagination.
 
 ### Producer integration
 
-Select `--live-progress` for a new submission, or configure the Group default
-before submission, and report explicit overall counters from the application:
+New and unconfigured Groups default to `live_progress_mode = "off"`
+(`effective_live_progress = false`). Opt in per submission with `--live-progress`,
+or enable the Group default beforehand with `qexp group set <NAME> --live-progress`
+(`"on"`). Explicit submission intent freezes in the `PREPARED` manifest while
+inheriting grouped submissions freeze the authoritative Group default under
+`SharedLockRank.GROUP` (`40`) on `Group.pending_submission` and the `COMMITTED`
+manifest (`invocation > task > manifest defaults > Group default > false`,
+surviving finalization recovery and retries), then emit `QEXP_PROGRESS_DETAIL`
+(`"1"` / `"0"`) whenever a launch receives a mailbox. Report explicit overall counters from the application:
 
 ```python
 from qqtools.qexp.progress import Counter, update, validate_update
@@ -473,27 +463,27 @@ rank-0 non-TTY lines and `(2) tqdm` bars. Detailed views (`show --details`,
 
 ### V3 storage and whole-report selection
 
-V3 retains the exact v2 context/snapshot identity envelope with version 3.
-The producer payload has protocol_version/update_id/activity/overall/metrics/
-completeness. Activity has the existing stage/current/total/unit/message fields;
-nullable overall has current/total/unit/label. Every key is required, unknown
-keys reject, and metrics retain v2 omission semantics and bounds. Payloads
-are limited to 8 KiB, snapshots to 16 KiB, metrics to 32. The local environment
-variable is QEXP_PROGRESS_V3_PATH; mailbox progress/<attempt>/latest-v3.json,
-context progress-v3-contexts/, cache progress-v3-observed/, shared snapshot
-progress-v3/<task>/<attempt>.json and cadence progress-coordinator/v3/.
+The producer payload carries wire `protocol_version = 3` JSON with required keys
+`protocol_version`, `update_id`, `activity`, `overall`, `metrics`, and
+`completeness`. `activity` carries `stage`, `current`, `total`, `unit`, and
+`message`; nullable `overall` carries `current`, `total`, `unit`, and `label`.
+Every key is required, unknown keys reject, and metrics retain omission semantics
+and bounds. Payloads are limited to 8 KiB, shared snapshots to 16 KiB, and
+metrics to 32. The local environment variable is `QEXP_PROGRESS_PATH`, pointing
+to `<MachineRuntime>/evidence/<project_id>/<attempt_id>/progress.json`; shared
+snapshots live at `<shared-root>/progress-v3/<task-id>/<attempt-id>.json`
+(serialized by `SharedLockRank.PROGRESS_PROJECTION = 75` at `locks/progress/<task-id>.lock`).
 
-New offers write to the v3 channel. Overall-only
-changes advance semantic observation; label/message/metric-only changes retain
-advanced_at. V3 shares the v2 cadence state machine and the coordinator's
-unchanged total work budget. Cleanup uses the existing Task progress lock and
-retains existing durable cursor stages and artifact positions.
+New offers write to the `QEXP_PROGRESS_PATH` mailbox. Overall-only changes advance
+semantic observation; label/message/metric-only changes retain `advanced_at`.
+Cleanup uses `SharedLockRank.PROGRESS_PROJECTION` and removes local evidence
+under `LocalCleanupPort` before retiring the Task.
 
-Human views select the authorized v3 report (or on-demand log-tail fallback when
-no Push report is present). Additive `progress_scoped` and
-`selected_progress_protocol_version` expose v3 without changing list JSON.
+Human views select the authorized wire-v3 report (or on-demand log-tail fallback
+when no Push report is present). Additive `progress_scoped` and
+`selected_progress_protocol_version` expose wire v3 without changing list JSON.
 
-New Attempts receive v3, including basic progress with detail disabled. The
-1.4.0–1.4.1 v1/v2 read-only transition readers have been purged. Restart and
-reconciliation boundaries follow
+New Attempts receive wire-v3 reporting whenever `project/progress-policy.json`
+permits it, including basic progress with detail disabled (`QEXP_PROGRESS_DETAIL=0`).
+Restart and reconciliation boundaries follow
 [startup reconciliation](qexp_runtime_spec.md#173-agent-startup-reconciliation).

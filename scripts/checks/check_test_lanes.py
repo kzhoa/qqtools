@@ -223,7 +223,7 @@ def _check_tox_boundaries(repo_root: Path) -> list[str]:
         errors.append("complete qexp integration lane is absent")
     else:
         if "python scripts/qexp_integration_gate.py --budget-seconds 600" not in qexp_commands:
-            errors.append("qexp integration must use the bounded two-phase aggregate gate")
+            errors.append("qexp integration must use the bounded aggregate gate")
 
     return errors
 

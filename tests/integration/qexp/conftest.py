@@ -1,50 +1,24 @@
-import os
+"""Isolated integration fixtures for ``qqtools.plugins.qexp``.
+
+Overrides ``_qexp_integration_prerequisites`` from ``tests/integration/qexp/conftest.py``
+so v2 integration tests retain ``qexp_resource_scope`` teardown and isolated temp roots
+without pulling in legacy ``qqtools.plugins.qexp`` fixtures or monkeypatching ``os.fsync``.
+"""
+
+from __future__ import annotations
+
+import tempfile
 from pathlib import Path
 
 import pytest
 
 
-@pytest.fixture(scope="session")
-def _qexp_shim_bin() -> Path:
-    from tests.conftest import TMP_ROOT
-
-    shim_dir = TMP_ROOT / "qexp-shim-bin"
-    shim_dir.mkdir(parents=True, exist_ok=True)
-    chronyc = shim_dir / "chronyc"
-    chronyc.write_text(
-        "#!/bin/sh\ncat <<'CLOCK'\n"
-        "System time : 0.000001 seconds slow of NTP time\n"
-        "Root delay : 0.000002 seconds\n"
-        "Root dispersion : 0.000001 seconds\n"
-        "Skew : 0.001 ppm\n"
-        "Leap status : Normal\nCLOCK\n",
-        encoding="utf-8",
-    )
-    chronyc.chmod(0o755)
-    nvidia_smi = shim_dir / "nvidia-smi"
-    # Exit 0 with empty stdout so discover_gpu_inventory() resolves immediately
-    # without falling back to a ~2.7s `import torch` probe on GPU dev hosts.
-    nvidia_smi.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    nvidia_smi.chmod(0o755)
-    return shim_dir
-
-
-@pytest.fixture
-def qexp_subprocess_bounded_clock(_qexp_shim_bin: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Provide deterministic clock and empty-GPU shims via PATH for both
-    # the pytest process and child processes while letting per-test PATH overrides win.
-    monkeypatch.setenv("PATH", str(_qexp_shim_bin) + os.pathsep + os.environ["PATH"])
-
-
 @pytest.fixture(autouse=True)
 def _qexp_integration_prerequisites(
-    qexp_healthy_clock,
-    qexp_subprocess_bounded_clock,
     qexp_resource_scope,
-    monkeypatch,
-    request,
-):
-    """Use deterministic clock proof and honor the explicit fast-I/O marker."""
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Isolate process environment and temp roots via ``qexp_resource_scope``."""
     environment = qexp_resource_scope.child_environment()
     monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.delenv("TMUX_PANE", raising=False)
@@ -61,9 +35,40 @@ def _qexp_integration_prerequisites(
         "QEXP_MACHINE_RUNTIME_ROOT",
     ):
         monkeypatch.setenv(name, environment[name])
-    monkeypatch.setattr(
-        "qqtools.plugins.qexp.agent.context.tempfile.gettempdir",
-        lambda: str(qexp_resource_scope.local_temp_root),
-    )
-    if request.node.get_closest_marker("qexp_fast_io") is not None:
-        monkeypatch.setattr(os, "fsync", lambda _descriptor: None)
+
+    for dir_key in ("XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        Path(environment[dir_key]).mkdir(parents=True, exist_ok=True)
+
+    local_temp_root = str(qexp_resource_scope.local_temp_root)
+    monkeypatch.setattr(tempfile, "tempdir", local_temp_root)
+
+    original_mkdtemp = tempfile.mkdtemp
+
+    def _scoped_mkdtemp(suffix=None, prefix=None, dir=None):
+        resolved_dir = local_temp_root if dir is None else dir
+        return original_mkdtemp(suffix=suffix, prefix=prefix, dir=resolved_dir)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", _scoped_mkdtemp)
+
+    original_temp_dir = tempfile.TemporaryDirectory
+
+    class _ScopedTemporaryDirectory(original_temp_dir):
+        def __init__(
+            self,
+            suffix=None,
+            prefix=None,
+            dir=None,
+            ignore_cleanup_errors=False,
+            *,
+            delete=True,
+        ):
+            resolved_dir = local_temp_root if dir is None else dir
+            super().__init__(
+                suffix=suffix,
+                prefix=prefix,
+                dir=resolved_dir,
+                ignore_cleanup_errors=ignore_cleanup_errors,
+                delete=delete,
+            )
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", _ScopedTemporaryDirectory)

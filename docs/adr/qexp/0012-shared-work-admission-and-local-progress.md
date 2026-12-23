@@ -2,7 +2,7 @@
 doc_type: adr
 adr_id: ADR-QEXP-0012
 status: accepted
-updated_at: 2026-12-17
+updated_at: 2026-12-23
 archived_at:
 supersedes: []
 superseded_by:
@@ -33,29 +33,28 @@ advantage nor protection against a filesystem call that never returns.
 
 ## Decision
 
-Share [work budget](../../../src/qqtools/plugins/qexp/runtime/work_budget.py)
-accounting through `InvocationLedger.admitted()`. Ranked work uses
-`SliceBudget.resumable()` to check soft deadlines at meaningful boundaries while
-retaining hard operation limits. Maintenance transfers existing allowance to a
-delegated step so a child cannot refresh the parent's budget.
+Share bounded work-budget accounting through
+[kernel/budget.py](../../../src/qqtools/plugins/qexp/kernel/budget.py) (`WorkBudget`, superseding
+the pre-Format-7 `InvocationLedger.admitted()` / `SliceBudget.resumable()` prototype). Ranked
+selection, Observation queries, Group-control scans, and obligation maintenance share the same
+operation, byte, and soft-deadline admission primitive without refreshing a parent's budget.
 
 Each service retains its own progress and ordering contract: ranked traversal
 validates continuation and candidate evidence, whereas maintenance rotates
 eligible entries and separately verifies full coverage before sleeping (seeing
 one future entry does not prove its peers are also waiting). The
-[Project I/O request lifecycle](../../development/qexp-architecture.md#kernel-and-project-io-boundaries)
-remains independent of both ordering policies.
+[layer and isolation boundaries](../../development/qexp-architecture.md#layer-and-isolation-boundaries)
+remain independent of both ordering policies.
 
 ## Consequences and reconsideration
 
 Forward progress still depends on continued service turns, returning I/O
-dependencies, and stability of the relevant facts; legacy writers can reset
-maintenance order (see the
+dependencies, and stability of the relevant facts (see the
 [maintenance contract](../../spec/qexp/qexp_maintenance.md#retry-and-service-rules)).
 
 Revisit a wider shared driver only when another real service can remove its own
 loop under the same progress contract. Compare total code including adapters,
 budget charges, and checkpoint writes, and retest
-[slow ranked traversal](../../../tests/unit/qexp/test_kernel_ranked_progress.py)
-and [maintenance rotation](../../../tests/integration/qexp/test_maintenance_rotation.py)
+[ranked selector continuation](../../../tests/integration/qexp/projections/test_ready_selector_continuation.py)
+and [runner engine and audit](../../../tests/integration/qexp/projections/test_runner_engine_and_audit.py)
 under late arrivals, interrupted work, and stale evidence.

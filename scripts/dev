@@ -246,18 +246,33 @@ def full_dependencies_ready(
     if meta is None:
         print(f"Failed to inspect installed packages in {python}.", file=sys.stderr)
         return False
-    report = evaluate_profile_compatibility(
+    req_report = evaluate_profile_compatibility(
         meta.installed,
         profile,
         marker_results=meta.markers,
-        apply_constraints=apply_constraints,
+        apply_constraints=False,
         required_packages=requirements,
     )
-    if not report.is_ready:
-        _print_compatibility_errors(profile, report, recovery_hint=report.has_conflicts)
-        if not report.has_conflicts:
+    if not req_report.is_ready:
+        _print_compatibility_errors(profile, req_report, recovery_hint=req_report.has_conflicts)
+        if not req_report.has_conflicts:
             print("Run ./scripts/dev env before preflight.", file=sys.stderr)
         return False
+    if apply_constraints:
+        drift_report = evaluate_profile_compatibility(
+            meta.installed,
+            profile,
+            marker_results=meta.markers,
+            apply_constraints=True,
+            required_packages=(),
+        )
+        if drift_report.has_conflicts:
+            details = [*drift_report.stack_errors, *drift_report.incompatible, *drift_report.forbidden]
+            print(
+                f"Warning: environment differs from starter profile '{profile.name}' ({'; '.join(details)}). "
+                "Continuing because pyproject.toml dependencies are satisfied.",
+                file=sys.stderr,
+            )
     return (
         subprocess.run(["uv", "pip", "check", "--python", str(python), "--offline"], cwd=ROOT, check=False).returncode
         == 0
@@ -323,8 +338,7 @@ def _warn_on_test_profile_drift(python: Path, profile: ProfileConfig, *, apply_c
     if report.has_conflicts:
         details = [*report.stack_errors, *report.incompatible, *report.forbidden]
         print(
-            f"Warning: shared environment differs from profile '{profile.name}' ({'; '.join(details)}). "
-            "Preflight requires a matching default environment.",
+            f"Warning: environment differs from starter profile '{profile.name}' ({'; '.join(details)}).",
             file=sys.stderr,
         )
 
@@ -867,7 +881,7 @@ def prepare_env(*, no_wait: bool = False) -> int:
     if dev_rc != 0:
         return dev_rc
 
-    if is_default and sys.platform == "linux":
+    if sys.platform == "linux":
         return _prepare_qexp_minimal_venv(get_qexp_minimal_profile(catalog), no_wait=no_wait)
     return 0
 
@@ -1063,15 +1077,20 @@ def _feature_full_stage_commands(report_dir: Path | None = None) -> tuple[list[s
     )
 
 
-def _run_feature_full_preflight(dev_profile: ProfileConfig, qexp_profile: ProfileConfig) -> int:
+def _run_feature_full_preflight(
+    dev_profile: ProfileConfig,
+    qexp_profile: ProfileConfig,
+    *,
+    is_default: bool = True,
+) -> int:
     source_cmd = [
-        str(unit_python(dev_profile, is_default=True)),
+        str(unit_python(dev_profile, is_default=is_default)),
         "scripts/ci/run_preflight.py",
         "--profile",
         "feature",
         "--include-slow-integration",
     ]
-    source_rc = _run_dev_stage(source_cmd, dev_profile, is_default=True)
+    source_rc = _run_dev_stage(source_cmd, dev_profile, is_default=is_default)
     if source_rc != 0:
         return source_rc
     return _run_qexp_integration_stage(qexp_profile)
@@ -1083,13 +1102,15 @@ def _release_stage_commands(
     release_actor: str,
     *,
     report_dir: Path | None = None,
+    dev_profile: ProfileConfig | None = None,
+    is_default: bool = True,
 ) -> tuple[tuple[str, tuple[list[str], ...]], ...]:
     return (
         (
             "release-source",
             (
                 [
-                    str(unit_python()),
+                    str(unit_python(dev_profile, is_default=is_default)),
                     "scripts/ci/run_preflight.py",
                     "--profile",
                     "release-source",
@@ -1110,6 +1131,7 @@ def _run_release_preflight(
     stages: tuple[tuple[str, tuple[list[str], ...]], ...],
     *,
     dev_profile: ProfileConfig | None = None,
+    is_default: bool = True,
     qexp_profile: ProfileConfig | None = None,
 ) -> int:
     stage_names = tuple(name for name, _ in stages)
@@ -1126,7 +1148,7 @@ def _run_release_preflight(
             return 1
         if name == "release-source":
             if dev_profile is not None:
-                venv = dev_venv_dir(dev_profile, is_default=True)
+                venv = dev_venv_dir(dev_profile, is_default=is_default)
                 lock_path = _lock_path_for_venv(venv)
                 try:
                     with cooperative_environment_lock(lock_path, exclusive=False):
@@ -1256,13 +1278,6 @@ def main(argv: list[str] | None = None) -> int:
     except ProfileConfigError as exc:
         print(f"profile error: {exc}", file=sys.stderr)
         return 1
-    if not is_default:
-        print(
-            f"preflight requires the default profile ({catalog.default_profile!r}); "
-            f"optional profile {dev_profile.name!r} is only supported with ./scripts/dev env and test.",
-            file=sys.stderr,
-        )
-        return 1
     error = check_prerequisites()
     if error:
         print(error, file=sys.stderr)
@@ -1270,11 +1285,11 @@ def main(argv: list[str] | None = None) -> int:
     qexp_profile = get_qexp_minimal_profile(catalog)
     if preflight_args.profile == "feature":
         if preflight_args.full:
-            return _run_feature_full_preflight(dev_profile, qexp_profile)
+            return _run_feature_full_preflight(dev_profile, qexp_profile, is_default=is_default)
         return _run_dev_stage(
-            [str(unit_python(dev_profile, is_default=True)), "scripts/ci/run_preflight.py"],
+            [str(unit_python(dev_profile, is_default=is_default)), "scripts/ci/run_preflight.py"],
             dev_profile,
-            is_default=True,
+            is_default=is_default,
         )
     try:
         release_base, release_head, release_actor = resolve_release_identity(
@@ -1285,8 +1300,19 @@ def main(argv: list[str] | None = None) -> int:
     except ReleasePreflightError as exc:
         print(f"release preflight error: {exc}", file=sys.stderr)
         return 1
-    stages = _release_stage_commands(release_base, release_head, release_actor)
-    return _run_release_preflight(stages, dev_profile=dev_profile, qexp_profile=qexp_profile)
+    stages = _release_stage_commands(
+        release_base,
+        release_head,
+        release_actor,
+        dev_profile=dev_profile,
+        is_default=is_default,
+    )
+    return _run_release_preflight(
+        stages,
+        dev_profile=dev_profile,
+        is_default=is_default,
+        qexp_profile=qexp_profile,
+    )
 
 
 if __name__ == "__main__":

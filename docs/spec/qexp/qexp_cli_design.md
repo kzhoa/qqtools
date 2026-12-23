@@ -1,6 +1,6 @@
 # qexp CLI Design Specification
 
-Status: Normative (updated for v1.5.0 ranked-queue-v1 single-canonical-command surface)
+Status: Normative (Format-7 single-canonical-command surface)
 Authority: This specification owns *how* the `qexp` command surface is shaped, evaluated, and
 changed—including story-line evaluation, concept tiers, Everyday/Management/Admin surface rules,
 option and target grammar, human-output rules, help contracts, and conformance tests.
@@ -345,7 +345,7 @@ These commands use existing registration, reservation and recovery records. The 
 | --- | --- | --- |
 | 1 (daily) | Project, Task, Group, machine, agent, GPU, CPU slot, log, progress | All human output |
 | 2 (operator) | placement (group pool / machine set), queue rank, paused Task, worker, dependency, Attempt, drain, idle job, notification scope | Porcelain when the user opted in, plus Plumbing |
-| 3 (internal) | MachineRuntime, runtime ID, binding, registration generation, revision, fencing token, lease, lane, snapshot, `ready_v3` index, rank authority, Submission Operation, idempotency key | Plumbing/Admin human output, `--details`, JSON, or error diagnostics accompanied by a `Next:` action |
+| 3 (internal) | MachineRuntime, runtime ID, binding, registration generation, revision, fencing token, lease, lane, snapshot, `ready` CoW projection, `ScopeFence`, rank authority, Submission Operation, idempotency key | Plumbing/Admin human output, `--details`, JSON, or error diagnostics accompanied by a `Next:` action |
 
 Rules:
 - Porcelain default human output uses Tier 1, plus Tier 2 when the command directly addresses a
@@ -365,7 +365,7 @@ Rules:
   `gpus`, `cpus`, `notify`, `use`, `completion`, `up`, `down`, `status`, `doctor`. (`__complete` is a hidden `OutputMode.RAW`, `CommandAudience.DEBUG` leaf backing shell tab completion.)
 - **Capabilities:** Each everyday command carries both human-friendly defaults/targets and the full
   machine-contract options (such as `run` / `clone` `--worker` (repeatable), `--front`, `--workers`, and `--idempotency-key`; `clone --name` / `--unset-env` / `--no-group`; `queue --worker` / `--group` / `--watch` / `--details`; `cancel --supersede-attempt`; `retry --quiet` / `--supersede-attempt`;
-  `wait --json`; `gpus --expected-revision`; and `notify set`/`reset`). Legacy `cursor_v1` placement flags (`--home-machine`, `--sharing`, `--offer-after`, `--fallback-machines`, `--fallback-group`) are retired in `1.5.0`.
+  `wait --json`; `gpus --expected-revision`; and `notify set`/`reset`). Legacy `cursor_v1` placement flags (`--home-machine`, `--sharing`, `--offer-after`, `--fallback-machines`, `--fallback-group`) are retired.
 - **Stability:** Command names, option names, JSON payloads, exit codes, and stdout byte streams
   are stable. Human wording follows §6.
 
@@ -374,7 +374,7 @@ Rules:
 - **Purpose:** Resource-scoped setup, inspection, and batch/topology operations (5 resource nouns):
   - `project`: `init`, `register`, `list`, `status`, `config <show|set|reset>`, `enable`, `disable`, `drain`, `remove`
   - `agent`: `init`, `start`, `stop`, `restart`, `status`, `run`, `name`, `config <show|set|idle-job>`, `reservations`, `diagnostics <active|history|repair>`
-  - `task`: `list` (`--view {default,progress,placement,overall}`, `--fields` with Fork B+ `placement`, `queue-rank`, `paused`), `move` (`--front|--back`), `pause`, `resume`, `placement set` (`--group-pool|--worker`), `gather <TASK_ID> --worker <MACHINE>` (`--dry-run`, `--format {human,json}`), `ungather <TASK_ID>` (`--dry-run`, `--format {human,json}`), `dependencies <show|replace|add|remove>` (legacy `availability set` and `home`/`queue` list fields are retired in `1.5.0`; there is no `qexp run --gather`)
+  - `task`: `list` (`--view {default,progress,placement,overall}`, `--fields` with `placement`, `queue-rank`, `paused`; JSON includes `stop_reason`), `move` (`--front|--back`), `pause`, `resume`, `placement set` (`--group-pool|--worker`), `gather <TASK_ID> --worker <MACHINE>` (`--dry-run`, `--format {human,json}`), `ungather <TASK_ID>` (`--dry-run`, `--format {human,json}`), `dependencies <show|replace|add|remove>` (there is no `qexp run --gather`)
   - `group`: `create`, `list`, `show`, `set`, `pause`, `resume`, `retry`, `cancel`, `wake`, `worker <list|set|drain|resume|remove>`
   - `machine`: `list`, `show`
 - **Naming rule (retained from product spec §16):** Create work with `run`; operate an existing
@@ -384,18 +384,18 @@ Rules:
 
 ### 4.3 Admin Commands
 
-- **Purpose:** Recovery, upgrade, repair, and maintenance (S9, S10). Lives under
-  `admin` with single-word subcommands (plus multi-action `admin upgrade`; `admin migrate` was retired and removed in `1.5.0` under `QQTOOLS-COMPAT-0029`):
+- **Purpose:** Recovery, qualification, repair, and maintenance (S9, S10). Lives under
+  `admin` with single-word subcommands (plus multi-action `admin upgrade`):
   - Read-only nouns: `check`, `binding`, `ready`, `operation`, `log`, `attempts`
-  - Write single verbs: `repair`, `clean`, `retire`, `rebind`, `unstick`
-  - Lifecycle/upgrade group: `upgrade <status|advance|pause|plan|apply|validate|resume>` (`--enable-ranked-queue`, `--allow-offer-after`, and `--enable-task-events-v2` are retired in `v1.4.12` after completion of `QQTOOLS-COMPAT-0037` and `QQTOOLS-COMPAT-0039`)
+  - Write single verbs: `qualify-mount`, `repair`, `clean`, `retire`, `rebind`, `unstick`
+  - Lifecycle/upgrade group: `upgrade <status|advance|pause|plan|apply|validate|resume>` (Format-7 static `NoActiveUpgrade` shell; passing explicit `-p/--project` to `admin upgrade status` inspects the target root and fails closed if missing, corrupt, or non-Format-7)
 - Always prints preview, confirmation, and replay information where applicable. Never suggested
   by Everyday output except as the `Next:` action of a diagnosed failure.
 
 ### 4.4 Canonical Operation Pairs
 
-The parity lint (§9) checks the retained Task/Group operation pairs listed in
-`tests/unit/qexp/test_cli_conformance_lint.py`:
+The parser/conformance checks (`tests/unit/qexp/app/test_cli_parser_and_completion.py`) verify the
+retained Task/Group operation pairs:
 
 | Task command | Group command | Documented option differences |
 | --- | --- | --- |
@@ -436,7 +436,7 @@ other meanings.
 | `--dry-run` | Validate and preview without writing |
 | `--limit N`, `--cursor TOKEN` | Bounded paging |
 | `-a, --all` | Widen scope to everything visible to this command (all Projects, all phases, or including history). Never "include more dangerous targets"; use an explicit flag such as `--include-running` for that. |
-| `--expect-machine NAME` | Assert local machine identity |
+| `--expect-machine NAME` | Assert local machine identity (also honored via `QEXP_MACHINE`; conflicting CLI vs env values fail closed before mutation) |
 
 ### 5.3 Values
 
@@ -526,7 +526,8 @@ A complete, idle Project shows up to five recent terminal Tasks in `ps`. Partial
 observation reports unavailable counts. In a multi-Project overview each history
 hint selects its own Project. `history --page-size N` merges terminal phases by
 newest transition, retains the selected phase and Group in its continuation,
-and reports no exact total. An empty page with a cursor still has more to inspect.
+reports `stop_reason` in `--json`, and reports no exact total on multi-page
+residual-filtered continuations. An empty page with a cursor still has more to inspect.
 
 For example, an empty history in the current Project renders as follows.
 
@@ -557,8 +558,8 @@ Human output across `qexp`'s high-frequency commands follows one restrained visu
    and `Next:` hints). Avoid full-line yellow or red prose blocks; reserve color for punctual
    signals.
 2. **Column-0 LED rail, list anchors, and path elision:** Shared visual components live in
-   [components.py](../../../src/qqtools/plugins/qexp/cli/output/components.py) alongside the
-   framed progress bar:
+   [components.py](../../../src/qqtools/plugins/qexp/app/cli/output/components.py) alongside the
+   framed progress bar (pure stdlib ANSI, zero `rich` dependency):
    - **Stacked status & lifecycle heroes (`status`, `doctor`, `agent status|stop|restart`, `up`,
      `down`)** place a static 1-character status LED at column 0 (`●` green for
      running/ready/healthy/active/enabled/online, cyan for starting, yellow for
@@ -572,7 +573,7 @@ Human output across `qexp`'s high-frequency commands follows one restrained visu
    - **Unified path elision (`format_display_path` / `format_display_paths`)** elides overly long
      project paths on segment boundaries using middle-ellipsis (`/mount/…/proj/name`, degrading to
      left-ellipsis `…/proj/name` when narrow, collision-safe in multi-row lists) on interactive
-     colored TTY views with per-surface `terminal_width` budgets. Copyable commands (`Next:`, `↳`),
+     colored TTY views with per-surface `terminal_width` budgets. Copyable commands (`Next:`, `›`),
      confirmation prompts, `--details`, `--json`, and non-TTY output never truncate paths.
    - **Completed states (`succeeded`/`completed`)** use a green checkmark (`✓`, degrading to `[ok]`
      in colored ASCII TTY) instead of a live dot.
@@ -585,16 +586,18 @@ Human output across `qexp`'s high-frequency commands follows one restrained visu
      around interactive prompts/notices, and erase (`\r\x1b[2K`) before final `stdout`.
    - Keep state text monochrome or understated, and omit decorative markers and spinners in
      non-TTY / `NO_COLOR` output.
-3. **Understated `↳` cues:** Surface secondary advisories (such as CLI/Agent version mismatch,
-   unsupervised running claims in `ps` or `--adopt-existing` adoption notices, or actionable
-   attention) on a dedicated indented cue line (`  ↳ ...`, ASCII `  -> ...`) where only the `↳`
-   arrow carries accent color, prose stays dim/regular, and any copyable command remains crisp and
-   wraps cleanly onto an indented line when narrow. Healthy `ps` rows remain unchanged; `why`,
-   `show`, `doctor`, and ordinary `cancel` surface copyable
+3. **Understated `›` cues:** Surface secondary advisories (such as CLI/Agent version mismatch,
+   unsupervised running claims in `ps` or `--adopt-existing` adoption notices, progress/note lines,
+   or actionable attention) on a dedicated indented cue line (`  › ...`, ASCII `  -> ...`) where
+   only the `›` glyph carries accent color, prose stays dim/regular, and any copyable command
+   remains crisp and wraps cleanly onto an indented line when narrow (`width < 70` using
+   display-width-aware wrapping). Healthy `ps` rows use the phase-grouped borderless aligned layout
+   (`● Running (N)`, `◌ Queued (N)`, `◇ Blocked (N)`, `✕ Failed (N)`) with optional `›` 2nd-line
+   progress/note cues; `why`, `show`, `doctor`, and ordinary `cancel` surface copyable
    `qexp cancel <task-id> --supersede-attempt <attempt-id>` actions when an active claim is
    unsupervised.
 4. **Conversational hero-first layout over key-value forms:** Default Core views lead with a single
-   conversational hero line (subject, state, key scalar), followed by optional `↳` cue(s), a
+   conversational hero line (subject, state, key scalar), followed by optional `›` cue(s), a
    `·`-joined context line (e.g., `Machine gpu-1 · ...`), concise grouped items, and copyable
    `Next:` lines. Padded key-value dumps belong under `--details` or Admin/Expert commands.
 
@@ -603,7 +606,7 @@ Good vs. bad default output:
 ```text
 # Good: column-0 LED rail, bold nouns & numerals, restrained cue, parallel Machine context
 ● qexp agent v1.4.6 · running · PID 4321
-  ↳ CLI is v1.4.7 — run qexp agent restart to switch
+  › CLI is v1.4.7 — run qexp agent restart to switch
 
   Machine gpu-1 · GPUs 0 reserved, 1 unreserved · Projects 2 enabled
 
@@ -616,7 +619,7 @@ Action required              # <-- whole line painted yellow
 
 **High-Frequency ("Core") Command Surface:** The single executable authority for `qexp`'s
 high-frequency commands is `CORE_COMMAND_FAMILIES` in
-[command_spec.py](../../../src/qqtools/plugins/qexp/cli/command_spec.py), grouped into four review
+[spec.py](../../../src/qqtools/plugins/qexp/app/cli/spec.py), grouped into four review
 families:
 
 - **Agent & Machine Health (`agent_health`)** — `status`, `doctor`, `agent status|start|restart|stop`, `gpus`, `cpus`, `machine list`
@@ -705,8 +708,8 @@ that have not yet had a dedicated HCI pass.
 
 | Command | Tier | Coverage / Notes |
 | --- | --- | --- |
-| `qexp ps` | Porcelain | State-grouped summary (`Running`/`Queued`/`Failed`), 24-hour recent-failed window reconciling heading vs. settled-footer failure counts, suppression of >24h retry/why hints on idle Projects, project binding-name header alignment, inline queue/failure hints, `history` link, and repair options for a machine-name mismatch (`test_cli_human_polish.py`, `test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
-| `qexp queue` | Everyday | Strictly zero-side-effect L0 spatial queue view over `ranked_queue_v1` / `ready_v3` showing per-machine GPU occupancy, ranked waiting order (`queue_rank`), Gather carriage (`◆` / ASCII `[*]`, `Gathering (this Project) · needs N GPUs · M usable`, `held_by_gather` with `held_by_task_id`, additive `gather` JSON summary, and gated `Next: qexp task gather <full_task_id> --worker <MACHINE>` suppressed when arming preconditions are unverified or observation is incomplete), paused/dependency/capacity HoL obstructions, guarded shared-track collapse, responsive 120/80/<70-col + ASCII/`NO_COLOR` layouts, `--watch` TTY/non-TTY refresh, and copyable Task IDs / `Next:` hints (`test_ranked_queue_view_and_observation.py`, `test_queue_output_snapshots.py`, `test_queue_cli.py`). |
+| `qexp ps` | Porcelain | Phase-grouped borderless aligned summary (`Running`/`Queued`/`Blocked`/`Failed`), bounded read-only enrichment (`started_at`, push-v3 progress bar/note on indented `›` cue lines, `depends_on`, `phase_reason`), compact settled footer, inline project header, and 40/60/80/120-col Unicode + 0-leak ASCII layouts (`test_cli_views_core.py`, `test_queries_tasks_and_summary.py`). |
+| `qexp queue` | Everyday | Strictly zero-side-effect spatial queue view over Format-7 `ready` projections showing a unified `Queue` hero, aggregate GPU availability chip (`[ ■■■□ 1/4 free ]` / `[ ? GPUs ]`), aligned `◀═` carriage lanes with selective yellow `◆` on Gather (`Gathering (this Project) · needs N GPUs · M usable`, `held_by_gather`), disjoint paused/matched/shared-pool counts, honest incomplete/unverified coverage notices, responsive 40/60/80/120-col + ASCII/`NO_COLOR` layouts, pure-stdlib `--watch` refresh, and unclipped copyable Task IDs (`test_cli_views_core.py`, `test_queries_queue_and_groups.py`). |
 | `qexp history` | Porcelain | Newest-first terminal task list with cursor continuation and empty-page hint (`test_cli_human_polish.py`). |
 | `qexp run` / `qexp run --dry-run` | Porcelain | Concise submission confirmation, multi-line dry-run preview, Fork B+ placement (`--worker`, `--front`, group-pool defaults), Porcelain activation-failure guidance, warnings and follow-up for ineligible target workers, and grouped `--help` at 80/120 cols (`test_cli_human_polish.py`, `test_unified_machine_naming.py`). |
 | `qexp clone` / `qexp clone --dry-run` | Porcelain | Provenance `Cloned <src> -> <new>` receipt, dry-run `cloned from:` + compact redacted `overrides:` summary, non-blocking paused-group and uncopied-dependency notes, and grouped `--help` (`test_qexp_clone_unit.py`, `test_qexp_clone.py`). |
@@ -718,7 +721,8 @@ that have not yet had a dedicated HCI pass.
 | `qexp project list` | Plumbing | Compact list hiding internal revision/convergence columns by default and surfacing `draining` when blockers remain. Both the compact view and `--details` show repair options for name mismatches (`test_cli_human_polish.py`, `test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
 | `qexp project enable` / `disable` / `register` / `remove` | Plumbing | Symlink/basename/cwd selection and guided expired-registration remediation. Registration lists compact failure reasons and shows name repairs below the table (`test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
 | `qexp project drain` | Plumbing | Bounded local drain report separating reservation lanes, recovery evidence, cleanup counts, and exit codes (`test_project_io_executor.py`). |
-| `qexp agent status` | Plumbing | Concise `qexp agent` hero line with verified Agent/CLI version reporting, single-character TTY status LED (`●`/`○`), understated mismatch cue (`↳`) with scoped `agent restart` wrapping, `Machine <name>` context subtitle, Project binding summary (showing `bound as` on mismatches), lock waits, heartbeat and renewal diagnostics, process-log details, and repair guidance for legacy naming records (`test_human_output_audit.py`, `test_families.py`, `test_unified_machine_naming.py`, `test_agent_status_version.py`, `test_agent_status_version_switch.py`). |
+| `qexp agent status` | Plumbing | Concise `qexp agent` hero line with verified Agent/CLI version reporting, single-character TTY status LED (`●`/`○`), understated mismatch cue (`›`) with scoped `agent restart` wrapping, `Machine <name>` context subtitle, Project binding summary, lock waits, heartbeat and renewal diagnostics, and process-log details (`test_cli_views_core.py`, `test_cli_views_lifecycle_admin.py`). |
+| `qexp admin qualify-mount` | Admin | Two-endpoint Class A shared-filesystem mount qualification (`--project`, `--mode`, `--endpoint`) emitting `OutputKind.MOUNT_QUALIFICATION` (`mount-qualification`) and persisting `MountQualificationRecord` for multi-writer Projects (`test_cli_views_lifecycle_admin.py`, `test_commands_lifecycle_ctl_and_admin.py`). |
 | `qexp admin binding` | Admin | Binding name, convergence, enablement, and write eligibility with scoped renewal, inspection or name-repair hints, and three-source JSON evidence (`test_human_output_audit.py`, `test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
 | `qexp machine list` | Management | Compact peer observations, heartbeat age, stale capacity suppression, and a scoped inspection hint (`test_human_output_audit.py`, `test_resource_views.py`). |
 | `qexp project status` | Management | Bounded enrollment and scheduling evidence, verified binding name, and replay-safe runtime hints (`test_human_output_audit.py`, `test_project_status_binding.py`). |

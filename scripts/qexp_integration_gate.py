@@ -1,4 +1,4 @@
-"""Run both qexp integration phases with a soft budget and hard timeout."""
+"""Run qexp integration phases (parallel ordinary, serial epoch_io, lifecycle) with a soft budget and hard timeout."""
 
 from __future__ import annotations
 
@@ -38,15 +38,46 @@ def ensure_minimal_qexp_environment() -> None:
         raise SystemExit(1)
 
 
+_GATE_FLAG_OPTIONS = frozenset({"--check-minimal-env", "-h", "--help"})
+_GATE_VALUE_OPTIONS = frozenset({"--budget-seconds", "--hard-timeout-seconds", "--report-dir"})
+
+
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-minimal-env", action="store_true")
     parser.add_argument("--budget-seconds", type=float, default=DEFAULT_BUDGET_SECONDS)
     parser.add_argument("--hard-timeout-seconds", type=float, default=DEFAULT_HARD_TIMEOUT_SECONDS)
     parser.add_argument("--report-dir", type=Path, default=None)
-    parser.add_argument("pytest_args", nargs=argparse.REMAINDER)
-    args, extra = parser.parse_known_args(argv)
-    args.pytest_args = [*args.pytest_args, *extra]
+
+    gate_argv: list[str] = []
+    pytest_args: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            pytest_args.extend(argv[idx:])
+            break
+        if arg in _GATE_FLAG_OPTIONS:
+            gate_argv.append(arg)
+            idx += 1
+            continue
+        if arg in _GATE_VALUE_OPTIONS:
+            gate_argv.append(arg)
+            if idx + 1 < len(argv):
+                gate_argv.append(argv[idx + 1])
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if any(arg.startswith(f"{opt}=") for opt in _GATE_VALUE_OPTIONS):
+            gate_argv.append(arg)
+            idx += 1
+            continue
+        pytest_args.append(arg)
+        idx += 1
+
+    args = parser.parse_args(gate_argv)
+    args.pytest_args = pytest_args
     return args
 
 
@@ -59,6 +90,11 @@ def _report_dir(value: Path | None) -> Path:
         "ordinary-stderr.log",
         "ordinary-collection.txt",
         "ordinary-timing.json",
+        "epoch_io-junit.xml",
+        "epoch_io-stdout.log",
+        "epoch_io-stderr.log",
+        "epoch_io-collection.txt",
+        "epoch_io-timing.json",
         "lifecycle-junit.xml",
         "lifecycle-stdout.log",
         "lifecycle-stderr.log",
@@ -105,6 +141,36 @@ def _print_failure_log_tails(phases: list[dict[str, object]], report_dir: Path) 
             print(content, file=sys.stderr, end="" if content.endswith("\n") else "\n")
 
 
+REQUIRED_EPOCH_IO_BENCHMARK_NODEID = (
+    "tests/integration/qexp/isolation/test_epoch_io.py::test_epoch_io_cold_start_wall_time_under_105ms"
+)
+
+
+def _epoch_io_serial_args(extra: list[str]) -> list[str]:
+    """Strip forwarded xdist flags before ``--`` and enforce ``-n 0`` before any ``--`` separator."""
+    if "--" in extra:
+        sep_idx = extra.index("--")
+        before_sep = extra[:sep_idx]
+        sep_and_after = extra[sep_idx:]
+    else:
+        before_sep = extra
+        sep_and_after = []
+
+    cleaned: list[str] = []
+    idx = 0
+    while idx < len(before_sep):
+        arg = before_sep[idx]
+        if arg in {"-n", "--numprocesses", "--dist"}:
+            idx += 2
+            continue
+        if arg.startswith(("--numprocesses=", "--dist=")) or (arg.startswith("-n") and len(arg) > 2):
+            idx += 1
+            continue
+        cleaned.append(arg)
+        idx += 1
+    return [*cleaned, "-n", "0", *sep_and_after]
+
+
 def _phase_evidence_errors(name: str, report_dir: Path) -> list[str]:
     errors: list[str] = []
     junit_path = report_dir / f"{name}-junit.xml"
@@ -118,9 +184,15 @@ def _phase_evidence_errors(name: str, report_dir: Path) -> list[str]:
             errors.append(f"incomplete JUnit report {junit_path}")
     except (ET.ParseError, OSError) as exc:
         errors.append(f"invalid JUnit report {junit_path}: {exc}")
+    collection_nodeids: set[str] = set()
     try:
-        if not collection_path.read_text(encoding="utf-8").strip():
+        collection_lines = [
+            line.strip() for line in collection_path.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+        if not collection_lines:
             errors.append(f"empty collection manifest {collection_path}")
+        else:
+            collection_nodeids = set(collection_lines)
     except OSError as exc:
         errors.append(f"invalid collection manifest {collection_path}: {exc}")
     try:
@@ -130,14 +202,20 @@ def _phase_evidence_errors(name: str, report_dir: Path) -> list[str]:
         else:
             reports = timing.get("reports")
             skipped_nodeids: list[str] = []
+            passed_call_nodeids: set[str] = set()
             if isinstance(reports, list):
                 seen_skipped: set[str] = set()
                 for entry in reports:
-                    if isinstance(entry, dict) and entry.get("outcome") == "skipped":
-                        nodeid = entry.get("nodeid")
+                    if not isinstance(entry, dict):
+                        continue
+                    nodeid = entry.get("nodeid")
+                    outcome = entry.get("outcome")
+                    if outcome == "skipped":
                         if isinstance(nodeid, str) and nodeid not in seen_skipped:
                             seen_skipped.add(nodeid)
                             skipped_nodeids.append(nodeid)
+                    elif isinstance(nodeid, str) and entry.get("when") == "call" and outcome == "passed":
+                        passed_call_nodeids.add(nodeid)
             if timing.get("has_skipped") or skipped_nodeids:
                 if skipped_nodeids:
                     preview = ", ".join(skipped_nodeids[:10])
@@ -150,6 +228,15 @@ def _phase_evidence_errors(name: str, report_dir: Path) -> list[str]:
                     errors.append(f"skipped test reports are forbidden in qexp integration gate ({timing_path})")
             if timing.get("exit_code") != 0 or not reports:
                 errors.append(f"incomplete timing report {timing_path}")
+            if name == "epoch_io":
+                if REQUIRED_EPOCH_IO_BENCHMARK_NODEID not in collection_nodeids:
+                    errors.append(
+                        f"missing mandatory epoch_io benchmark in collection manifest: {REQUIRED_EPOCH_IO_BENCHMARK_NODEID}"
+                    )
+                if REQUIRED_EPOCH_IO_BENCHMARK_NODEID not in passed_call_nodeids:
+                    errors.append(
+                        f"missing passed call report for mandatory epoch_io benchmark: {REQUIRED_EPOCH_IO_BENCHMARK_NODEID}"
+                    )
     except (json.JSONDecodeError, OSError) as exc:
         errors.append(f"invalid timing report {timing_path}: {exc}")
     return errors
@@ -198,11 +285,23 @@ def _phase_commands(extra: list[str], report_dir: Path) -> list[tuple[str, list[
         "tests/integration/qexp",
         "-q",
         "--ignore=tests/integration/qexp/test_agent_lifecycle_independence.py",
+        "--ignore=tests/integration/qexp/isolation/test_epoch_io.py",
         *xdist_args(ordinary_workers, dist="load"),
         f"--junitxml={report_dir / 'ordinary-junit.xml'}",
         f"--qexp-collection-manifest={report_dir / 'ordinary-collection.txt'}",
         f"--qexp-timing-json={report_dir / 'ordinary-timing.json'}",
         *extra,
+    ]
+    epoch_io = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "tests/integration/qexp/isolation/test_epoch_io.py",
+        "-q",
+        f"--junitxml={report_dir / 'epoch_io-junit.xml'}",
+        f"--qexp-collection-manifest={report_dir / 'epoch_io-collection.txt'}",
+        f"--qexp-timing-json={report_dir / 'epoch_io-timing.json'}",
+        *_epoch_io_serial_args(extra),
     ]
     lifecycle = [
         sys.executable,
@@ -217,7 +316,7 @@ def _phase_commands(extra: list[str], report_dir: Path) -> list[tuple[str, list[
         f"--qexp-timing-json={report_dir / 'lifecycle-timing.json'}",
         *extra,
     ]
-    return [("ordinary", ordinary), ("lifecycle", lifecycle)]
+    return [("ordinary", ordinary), ("epoch_io", epoch_io), ("lifecycle", lifecycle)]
 
 
 def _run_phase(

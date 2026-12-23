@@ -1,0 +1,1264 @@
+"""Machine runtime setup, Format-7 project lifecycle, ``up``, ``down``, and ``CLI_DRAIN``."""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import socket
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Final
+
+from ..._pkg import module_path
+from ...execution.ports import (
+    CompletedTransitionEvent,
+    ExecutionSyncResult,
+    SyncOperationKey,
+    SyncTicket,
+    TransitionAppliedImmediate,
+    TransitionRejectedImmediate,
+)
+from ...execution.supervisor import AttemptSupervisor
+from ...isolation.contracts import (
+    BindingKey,
+    IsolationReasonCode,
+    ObserveScopeStateRequestPayload,
+    OperationKind,
+    PortRequest,
+)
+from ...isolation.oneshot import OneShotIsolatedPort
+from ...kernel import (
+    AcquisitionId,
+    AuthorityStatus,
+    ConflictError,
+    EffectStatus,
+    ExpectedRevision,
+    FailClosedError,
+    Incarnation,
+    InstanceId,
+    MachineName,
+    OperationId,
+    PrincipalCapabilities,
+    PrincipalKind,
+    ProjectId,
+    ProofVerdict,
+    ReasonRef,
+    RequestId,
+    Revision,
+    RuntimeId,
+    ScopeKey,
+    TxId,
+    ValidationError,
+    VerifiedActor,
+    WorkBudget,
+    WorkBudgetPolicy,
+    effective_capabilities,
+    format_utc_seconds,
+)
+from ...machine import (
+    AgentConfig,
+    AgentLifecycleStore,
+    AgentMode,
+    BusyLockYield,
+    CapacityLedger,
+    CensusSnapshot,
+    LocalResponsibilityRecord,
+    MachineConfigStore,
+    MachineError,
+    MachineIdentity,
+    MachinePaths,
+    ProjectBinding,
+    ProjectRegistry,
+    RecordUnlinked,
+    RegistrySnapshot,
+    ResponsibilityTransition,
+    TransitionApplied,
+    TransitionCasConflict,
+    TransitionNotFound,
+)
+from ...project import (
+    FORMAT_VERSION,
+    ProjectLayout,
+    ProjectStore,
+    RegisterMachineRequest,
+    canonicalize_shared_root,
+    read_project_identity,
+    validate_project_schema,
+)
+from ...projections.observation.index import ObservationIndex
+from ...storage import DurableStore, LockHierarchy, StorageError, os_env
+from ..queries.facade import QueryFacade
+from .context import resolve_project
+from .models import (
+    DownOutcome,
+    DownResult,
+    DrainOutcome,
+    DrainResult,
+    OperationalError,
+    ProjectResolution,
+    RemediationStep,
+    UpPlan,
+    UpResult,
+    UsageError,
+)
+
+_MACHINE_NAME_BAD_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]+")
+_DRAIN_BUDGET_OPS: Final[int] = 256
+_DRAIN_POLL_SLEEP_S: Final[float] = 0.05
+
+
+def _utc_now() -> str:
+    return format_utc_seconds(datetime.now(timezone.utc))
+
+
+def _coerce_machine_name(machine_name: MachineName | str | None) -> MachineName:
+    if machine_name is None:
+        raw = _MACHINE_NAME_BAD_RE.sub("-", socket.gethostname()).strip("-._") or "local"
+        return MachineName(raw[:64])
+    return machine_name if type(machine_name) is MachineName else MachineName(machine_name)
+
+
+def _coerce_shared_root(shared_root: Path | str) -> Path:
+    raw = Path(os.path.abspath(os.path.expanduser(os.fspath(shared_root))))
+    return raw if raw.name == ".qexp" else raw / ".qexp"
+
+
+def _resolve_paths(
+    runtime_root: Path | str, *, env: Mapping[str, str] | None = None, allow_volatile_for_test: bool = False
+) -> MachinePaths:
+    try:
+        return MachinePaths.resolve(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    except (MachineError, ValidationError) as exc:
+        raise OperationalError(f"Invalid machine runtime root: {exc}", code="invalid_runtime_root") from exc
+
+
+def _cli_actor(
+    name: MachineName, *, runtime_id: RuntimeId | None = None, reg_gen: Incarnation | None = None
+) -> VerifiedActor:
+    return VerifiedActor.for_principal(
+        PrincipalKind.CLI, machine_name=name, runtime_id=runtime_id, registration_generation=reg_gen
+    )
+
+
+def _unwrap_busy(result: Any, operation: str) -> Any:
+    if isinstance(result, BusyLockYield):
+        raise OperationalError(
+            f"Local lock {result.lock_name!r} is busy during {operation}; retry shortly.",
+            code="local_lock_busy",
+            reason=result.reason,
+        )
+    return result
+
+
+def _project_res(
+    shared_root: Path | str, project_id: ProjectId | None, machine_name: MachineName | None
+) -> ProjectResolution:
+    path = Path(shared_root)
+    return ProjectResolution(path, path.parent, project_id, "cli", machine_name)
+
+
+def _make_oneshot(
+    paths: MachinePaths,
+    runtime_id: RuntimeId,
+    factory: Callable[[Path, RuntimeId], Any] | None,
+) -> Any:
+    if factory is not None:
+        return factory(paths.root, runtime_id)
+    return OneShotIsolatedPort(paths.root, runtime_id=runtime_id, worker_module=module_path("entry.worker"))
+
+
+class _DrainResponsibilitySink:
+    """Thin ``ResponsibilitySink`` delegating strictly to ``CapacityLedger`` for ``CLI_DRAIN``."""
+
+    def __init__(self, ledger: CapacityLedger) -> None:
+        self._ledger = ledger
+
+    def read_census(self, *, max_records: int = 4096, blocking: bool = False) -> Any:
+        return self._ledger.read_census(max_records=max_records, blocking=blocking)
+
+    def iter_responsibilities(self) -> Iterator[LocalResponsibilityRecord] | BusyLockYield:
+        return self._ledger.list_responsibilities(blocking=False)
+
+    def read_responsibility(self, acquisition_id: AcquisitionId) -> LocalResponsibilityRecord | None:
+        return self._ledger.get_responsibility(acquisition_id)
+
+    def submit_transition(
+        self,
+        acquisition_id: AcquisitionId,
+        expected_rev: ExpectedRevision,
+        transition: ResponsibilityTransition,
+        *,
+        capabilities: PrincipalCapabilities,
+        op_id: OperationId,
+        request_id: RequestId | None = None,
+    ) -> TransitionAppliedImmediate | TransitionRejectedImmediate:
+        outcome = self._ledger.apply_transition(
+            acquisition_id, expected_rev, transition, capabilities=capabilities, blocking=False
+        )
+        if isinstance(outcome, BusyLockYield):
+            return TransitionRejectedImmediate(op_id, acquisition_id, outcome.reason, outcome.lock_name)
+        if isinstance(outcome, (TransitionApplied, RecordUnlinked, TransitionCasConflict, TransitionNotFound)):
+            return TransitionAppliedImmediate(op_id, outcome)
+        return TransitionRejectedImmediate(op_id, acquisition_id, ReasonRef("machine", "transition_rejected"))
+
+    def poll_completed_transitions(self) -> Sequence[CompletedTransitionEvent]:
+        return ()
+
+
+class _NullSyncSink:
+    """No-op ``ExecutionSyncSink`` for offline ``CLI_DRAIN`` (never emits online RPCs)."""
+
+    def _reject(self, *_args: Any, **_kwargs: Any) -> SyncTicket:
+        raise OperationalError("CLI_DRAIN does not submit online sync operations.", code="sync_forbidden")
+
+    submit_sync_running = submit_close_unconsumed_launch = submit_commit_termination_signal = _reject
+    submit_commit_terminal = submit_observe_attempt = submit_ack_release_due = submit_reconcile_tx = _reject
+
+    def poll_results(self, *, max_items: int = 64) -> Sequence[ExecutionSyncResult]:
+        return ()
+
+    def inflight_keys(self) -> frozenset[SyncOperationKey]:
+        return frozenset()
+
+
+def init_agent_runtime(
+    runtime_root: Path | str,
+    *,
+    machine_name: MachineName | str | None = None,
+    agent_mode: AgentMode | None = None,
+    loop_interval_s: float = 5.0,
+    detach_old_runtime: bool = False,
+    seed: str | None = None,
+    now_iso: str | None = None,
+    env: Mapping[str, str] | None = None,
+    allow_volatile_for_test: bool = False,
+) -> dict[str, Any]:
+    """Initialize a fresh or existing ``<MachineRuntime>`` layout, identity, lifecycle, and config."""
+    eff_mode: AgentMode = "on_demand" if agent_mode is None else agent_mode
+    if eff_mode not in ("daemon", "on_demand"):
+        raise UsageError(f"Unsupported agent_mode: {eff_mode!r}.", code="invalid_agent_mode")
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    resolved_name, timestamp = _coerce_machine_name(machine_name), (_utc_now() if now_iso is None else now_iso)
+    paths.ensure_layout()
+    identity = MachineIdentity(paths).load_or_initialize(now_iso=timestamp, seed=seed)
+
+    # Lifecycle must initialize before config/registry writes so fresh-runtime checks pass.
+    lifecycle_store = AgentLifecycleStore(paths)
+    if paths.agent_lifecycle_file.exists():
+        lifecycle = lifecycle_store.read_lifecycle_readonly()
+        if lifecycle is None:
+            raise OperationalError("Agent lifecycle record is unreadable.", code="lifecycle_missing")
+    else:
+        lifecycle = _unwrap_busy(
+            lifecycle_store.initialize_fresh(
+                runtime_id=identity.runtime_id, registry_revision=Revision(0), now_iso=timestamp
+            ),
+            "initialize_lifecycle",
+        )
+
+    cfg_store = MachineConfigStore(paths)
+    config = cfg_store.load_readonly()
+    if config is None:
+        cfg = AgentConfig(2, Revision(1), resolved_name, eff_mode, float(loop_interval_s), timestamp)
+        config = _unwrap_busy(cfg_store.save_config(cfg), "save_agent_config")
+    else:
+        if machine_name is not None and resolved_name != config.machine_name:
+            config = _unwrap_busy(
+                cfg_store.rename_machine(resolved_name, registry=ProjectRegistry(paths), now_iso=timestamp),
+                "rename_agent_machine",
+            )
+        if agent_mode is not None and agent_mode != config.agent_mode:
+            updated_cfg = AgentConfig(
+                2,
+                Revision(config.revision.value + 1),
+                config.machine_name,
+                agent_mode,
+                config.loop_interval_s,
+                timestamp,
+            )
+            config = _unwrap_busy(cfg_store.save_config(updated_cfg), "update_agent_mode")
+
+    if detach_old_runtime:
+        reg = ProjectRegistry(paths)
+        snap_existing = reg.load_uncached()
+        for binding in snap_existing.bindings:
+            _unwrap_busy(reg.remove_binding(binding.project_id), "detach_old_runtime")
+
+    ledger = CapacityLedger(paths, runtime_id=identity.runtime_id, runtime_generation=1)
+    if not ledger.observe_preemptible_lease_readonly().present:
+        _unwrap_busy(
+            ledger.initialize_preemptible_lease_slot(
+                runtime_generation=1, capabilities=PrincipalCapabilities.MUTATE_CAPACITY
+            ),
+            "initialize_preemptible_lease",
+        )
+    snapshot = ProjectRegistry(paths).load_uncached()
+    return {
+        "runtime_root": str(paths.root),
+        "runtime_id": identity.runtime_id.value,
+        "machine_name": config.machine_name.value,
+        "agent_mode": config.agent_mode,
+        "lifecycle_state": lifecycle.state,
+        "registry_revision": snapshot.revision.value,
+        "binding_count": len(snapshot.bindings),
+    }
+
+
+def init_project(
+    shared_root: Path | str,
+    *,
+    project_id: ProjectId | str | None = None,
+    machine_name: MachineName | str | None = None,
+    storage: DurableStore | None = None,
+    created_at: datetime | None = None,
+) -> ProjectResolution:
+    """Initialize a Format-7 ``.qexp`` shared root via ``ProjectStore.initialize_project``."""
+    control_root = _coerce_shared_root(shared_root)
+    try:
+        canonical = canonicalize_shared_root(control_root)
+    except (StorageError, OSError, ValidationError) as exc:
+        raise OperationalError(f"Invalid shared root {control_root}: {exc}", code="invalid_project_path") from exc
+    name = _coerce_machine_name(machine_name)
+    durable = storage if storage is not None else DurableStore()
+    pstore = ProjectStore(canonical, storage=durable)
+    actor = _cli_actor(name)
+    try:
+        identity = pstore.initialize_project(actor=actor, project_id=project_id, updated_at=created_at)
+        obs_index = ObservationIndex(pstore.layout, storage=durable, locks=pstore.locks, project_store=pstore)
+        for shard_idx in range(16):
+            obs_index.bootstrap_shard_if_missing(f"{shard_idx:02x}", actor=actor)
+    except (StorageError, ValidationError, ConflictError, OSError) as exc:
+        raise OperationalError(
+            f"Failed to initialize project at {canonical}: {exc}", code="project_init_failed"
+        ) from exc
+    return _project_res(canonical, identity.project_id, name)
+
+
+def _require_initialized_runtime(paths: MachinePaths) -> tuple[Any, AgentConfig]:
+    ident, cfg = MachineIdentity(paths).load_readonly(), MachineConfigStore(paths).load_readonly()
+    if ident is None or cfg is None:
+        raise OperationalError(
+            f"Machine runtime at {paths.root} is not initialized.",
+            code="runtime_not_initialized",
+            remediation=(RemediationStep("Initialize local runtime", "qexp agent init"),),
+        )
+    return ident, cfg
+
+
+def _validate_format7_root(control_root: Path, *, storage: DurableStore) -> tuple[Path, Any]:
+    """Validate canonical Format-7 root while preserving ``unsupported_project_format`` guidance."""
+    try:
+        canonical = canonicalize_shared_root(control_root)
+    except (StorageError, OSError, ValidationError) as exc:
+        raise OperationalError(f"Invalid shared root {control_root}: {exc}", code="invalid_project_path") from exc
+    if not ProjectLayout(canonical).schema_version_file.exists():
+        raise OperationalError(
+            f"Project root is not initialized: {canonical}",
+            code="project_not_initialized",
+            remediation=(RemediationStep("Initialize a Format-7 project", f"qexp project init {canonical}"),),
+            details={"shared_root": str(canonical)},
+        )
+    try:
+        validate_project_schema(canonical, storage=storage)
+        identity = read_project_identity(canonical, storage=storage)
+    except FailClosedError as exc:
+        rem = (
+            (RemediationStep("Upgrade legacy projects with the external offline migration tool"),)
+            if exc.code == "unsupported_project_format"
+            else ()
+        )
+        raise OperationalError(
+            f"Project validation failed at {canonical}: {exc.message}",
+            code=exc.code,
+            remediation=rem,
+            details={"shared_root": str(canonical), "expected_format": FORMAT_VERSION},
+        ) from exc
+    except (StorageError, ValidationError, OSError) as exc:
+        raise OperationalError(
+            f"Failed to read project metadata at {canonical}: {exc}", code="corrupt_project_schema"
+        ) from exc
+    if identity.canonical_shared_root != os.fspath(canonical):
+        raise OperationalError(
+            f"Project identity root mismatch at {canonical}: {identity.canonical_shared_root}",
+            code="project_root_mismatch",
+            details={"shared_root": str(canonical), "identity_root": identity.canonical_shared_root},
+        )
+    return canonical, identity
+
+
+def register_project(
+    runtime_root: Path | str,
+    shared_root: Path | str,
+    *,
+    enabled: bool = True,
+    machine_name: MachineName | str | None = None,
+    registration_generation: Incarnation | str | None = None,
+    allow_supersede: bool = False,
+    allow_volatile_for_test: bool = False,
+    storage: DurableStore | None = None,
+    env: Mapping[str, str] | None = None,
+) -> ProjectBinding:
+    """Validate Format-7 identity, register machine in shared store, and upsert local binding."""
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    ident, cfg = _require_initialized_runtime(paths)
+    name = cfg.machine_name if machine_name is None else _coerce_machine_name(machine_name)
+    store = storage if storage is not None else DurableStore()
+    canonical, project_identity = _validate_format7_root(_coerce_shared_root(shared_root), storage=store)
+
+    registry = ProjectRegistry(paths)
+    existing = next((b for b in registry.load_uncached().bindings if b.project_id == project_identity.project_id), None)
+    gen = (
+        registration_generation
+        if type(registration_generation) is Incarnation
+        else Incarnation(registration_generation)
+        if registration_generation is not None
+        else existing.binding_generation
+        if existing is not None
+        else Incarnation(f"gen-{secrets.token_hex(6)}")
+    )
+    pstore = ProjectStore(canonical, storage=store)
+    shared_reg = pstore.reader.read_machine_registration(name, ensure_durable=False)
+    if shared_reg is None or shared_reg.runtime_id != ident.runtime_id or shared_reg.status != "eligible":
+        other_eligible = [m for m in pstore.reader.list_eligible_machine_names(ensure_durable=False) if m != name]
+        if other_eligible:
+            try:
+                pstore.validate_project_contract(check_multiwriter_qualification=True)
+            except (FailClosedError, StorageError, ValidationError) as exc:
+                raise OperationalError(
+                    f"Cannot register second machine {name.value!r} in multi-writer project {canonical}: {exc}",
+                    code=getattr(exc, "code", "mount_unqualified"),
+                    remediation=(
+                        RemediationStep(
+                            f"Run qexp admin qualify-mount --project {canonical} --mode two_endpoint on both hosts before registering a second machine."
+                        ),
+                    ),
+                ) from exc
+        actor = _cli_actor(name, runtime_id=ident.runtime_id, reg_gen=gen)
+        try:
+            reg = pstore.register_machine(
+                RegisterMachineRequest(
+                    machine_name=name,
+                    runtime_id=ident.runtime_id,
+                    shared_root=canonical,
+                    host_id=ident.host_id,
+                    registration_generation=gen,
+                    supersede_existing=allow_supersede,
+                ),
+                actor=actor,
+            )
+        except (ConflictError, FailClosedError, StorageError, ValidationError) as exc:
+            code = getattr(exc, "code", "registration_conflict")
+            rem = (
+                (RemediationStep("Retire the old registration or pass explicit allow_supersede=True"),)
+                if code == "machine_already_registered"
+                else ()
+            )
+            raise OperationalError(
+                f"Failed to register machine {name.value!r} in {canonical}: {exc}", code=code, remediation=rem
+            ) from exc
+        gen = reg.registration_generation
+    else:
+        gen = shared_reg.registration_generation
+
+    binding = ProjectBinding(
+        project_id=project_identity.project_id,
+        shared_root=os.fspath(canonical),
+        machine_name=name,
+        enabled=enabled,
+        binding_generation=gen,
+        runtime_id=ident.runtime_id,
+        runtime_root=os.fspath(paths.root),
+    )
+    _unwrap_busy(registry.upsert_binding(binding), "upsert_binding")
+    return binding
+
+
+def _lookup_binding(
+    registry: ProjectRegistry, selector: Path | str, *, snapshot: RegistrySnapshot | None = None
+) -> ProjectBinding:
+    snap: RegistrySnapshot = registry.load_uncached() if snapshot is None else snapshot
+    raw = os.fspath(selector)
+    if os.sep in raw:
+        candidate = os.fspath(_coerce_shared_root(raw))
+        for binding in snap.bindings:
+            if binding.shared_root == candidate:
+                return binding
+    try:
+        return registry.resolve_selector(snap, selector)
+    except MachineError as exc:
+        raise OperationalError(
+            f"Project binding not found for {selector!r}: {exc}", code="project_not_registered"
+        ) from exc
+
+
+def _set_project_enabled(
+    runtime_root: Path | str,
+    selector: Path | str,
+    enabled: bool,
+    *,
+    allow_volatile_for_test: bool,
+    env: Mapping[str, str] | None,
+) -> ProjectBinding:
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    registry = ProjectRegistry(paths)
+    binding = _lookup_binding(registry, selector)
+    op = "enable_project" if enabled else "disable_project"
+    return _unwrap_busy(
+        registry.set_enabled(binding.project_id, enabled, expected_machine_name=binding.machine_name), op
+    )[1]
+
+
+def enable_project(
+    runtime_root: Path | str,
+    project_selector: Path | str,
+    *,
+    allow_volatile_for_test: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> ProjectBinding:
+    """Enable scheduling admission for a registered local project binding."""
+    return _set_project_enabled(
+        runtime_root, project_selector, True, allow_volatile_for_test=allow_volatile_for_test, env=env
+    )
+
+
+def disable_project(
+    runtime_root: Path | str,
+    project_selector: Path | str,
+    *,
+    allow_volatile_for_test: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> ProjectBinding:
+    """Disable scheduling admission for a registered local project binding."""
+    return _set_project_enabled(
+        runtime_root, project_selector, False, allow_volatile_for_test=allow_volatile_for_test, env=env
+    )
+
+
+def remove_project(
+    runtime_root: Path | str,
+    project_selector: Path | str,
+    *,
+    allow_volatile_for_test: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> ProjectBinding:
+    """Remove a registered local binding only after local responsibilities are fully drained."""
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    registry = ProjectRegistry(paths)
+    snap = registry.load_uncached()
+    binding = _lookup_binding(registry, project_selector, snapshot=snap)
+    ledger = CapacityLedger(paths)
+
+    def _probe(pid: ProjectId) -> Sequence[ReasonRef]:
+        blockers = list(ledger.binding_blockers(pid, read_only=True))
+        if binding.enabled:
+            blockers.append(ReasonRef("machine", "binding_still_enabled"))
+        return tuple(blockers)
+
+    try:
+        return _unwrap_busy(
+            registry.remove_binding(
+                binding.project_id,
+                blocker_probe=_probe,
+                expected_revision=ExpectedRevision(snap.revision),
+            ),
+            "remove_project",
+        )[1]
+    except MachineError as exc:
+        raise OperationalError(
+            f"Cannot remove project {binding.project_id.value!r} while active responsibilities remain: {exc}",
+            code=exc.code,
+            reason=exc.reason,
+        ) from exc
+
+
+def plan_up(
+    runtime_root: Path | str,
+    shared_root: Path | str,
+    *,
+    machine_name: MachineName | str | None = None,
+    allow_volatile_for_test: bool = False,
+    env: Mapping[str, str] | None = None,
+    facade: QueryFacade | None = None,
+) -> UpPlan:
+    """Build a strictly read-only preview of actions ``execute_up`` will perform."""
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    qfacade = facade if facade is not None else QueryFacade(paths.root, process_wide_guard=False)
+    control_root = _coerce_shared_root(shared_root)
+
+    def _inspect() -> UpPlan:
+        steps: list[str] = []
+        warnings: list[str] = []
+        ident, cfg = MachineIdentity(paths).load_readonly(), MachineConfigStore(paths).load_readonly()
+        resolved_name = cfg.machine_name if cfg is not None else _coerce_machine_name(machine_name)
+        if ident is None or cfg is None:
+            steps.append("init_agent_runtime")
+
+        need_init_project = not ProjectLayout(control_root).schema_version_file.exists()
+        resolved_pid: ProjectId | None = None
+        if need_init_project:
+            steps.append("init_project")
+            warnings.append("Project schema is absent; execute_up will initialize Format-7.")
+        else:
+            resolved_pid = resolve_project(
+                project_arg=control_root,
+                runtime_root=paths.root,
+                env=env,
+                storage=qfacade.store,
+                allow_volatile_for_test=allow_volatile_for_test,
+            ).project_id
+
+        snap = ProjectRegistry(paths).load_uncached()
+        binding = next(
+            (
+                b
+                for b in snap.bindings
+                if (
+                    b.project_id == resolved_pid
+                    if resolved_pid is not None
+                    else b.shared_root == os.fspath(control_root)
+                )
+            ),
+            None,
+        )
+        need_register, need_enable = (binding is None), (binding is not None and not binding.enabled)
+        if need_register:
+            steps.append("register_project")
+        elif need_enable:
+            steps.append("enable_project")
+
+        lifecycle = AgentLifecycleStore(paths).read_lifecycle_readonly()
+        owner = lifecycle.owner if lifecycle is not None else None
+        owner_alive = (
+            owner is not None
+            and os_env.observe_exact_process(owner.pid, owner.start_ticks, expected_boot_id=owner.boot_id.value).state
+            == "alive"
+        )
+        start_agent = lifecycle is None or lifecycle.state != "ACTIVE" or not owner_alive
+        if start_agent:
+            steps.append("start_agent")
+        return UpPlan(
+            project=_project_res(control_root, resolved_pid, resolved_name),
+            runtime_root=str(paths.root),
+            init_project=need_init_project,
+            register_project=need_register,
+            enable_project=need_enable,
+            start_agent=start_agent,
+            steps=tuple(steps),
+            warnings=tuple(warnings),
+        )
+
+    return qfacade.run_read_only(_inspect)
+
+
+def _observe_isolated(
+    paths: MachinePaths,
+    runtime_id: RuntimeId,
+    binding: ProjectBinding,
+    *,
+    scope_kind: str,
+    delegator: PrincipalKind,
+    capabilities: PrincipalCapabilities,
+    registry_revision: Revision,
+    timeout_seconds: float,
+    oneshot_port_factory: Callable[[Path, RuntimeId], Any] | None,
+    require_enabled_binding: bool = False,
+) -> Any:
+    port = _make_oneshot(paths, runtime_id, oneshot_port_factory)
+    prefix = "up" if delegator is PrincipalKind.CLI else "drain"
+    req = PortRequest(
+        request_id=RequestId(f"{prefix}-{secrets.token_hex(8)}"),
+        tx_id=TxId(f"tx-{prefix}-{secrets.token_hex(8)}"),
+        operation_kind=OperationKind.OBSERVE_SCOPE_STATE,
+        binding_key=BindingKey(runtime_id, binding.project_id, binding.binding_generation),
+        canonical_shared_root=binding.shared_root,
+        registry_revision=registry_revision,
+        delegator_principal=delegator,
+        actor_capabilities=capabilities,
+        binding_enabled=binding.enabled,
+        source_revisions={},
+        payload=ObserveScopeStateRequestPayload(scope_kind=scope_kind, require_enabled_binding=require_enabled_binding),  # type: ignore[arg-type]
+    )
+    return port.execute(req, timeout_seconds=timeout_seconds)
+
+
+def _extract_activation_outcome(act_res: Any) -> tuple[bool, str | None, str]:
+    outcome = getattr(act_res, "outcome", None)
+    if outcome is None and isinstance(act_res, Mapping) and "outcome" in act_res:
+        outcome = act_res.get("outcome")
+    if outcome is not None:
+        text = str(outcome)
+        detail = str(
+            getattr(act_res, "detail", "") or (act_res.get("detail", "") if isinstance(act_res, Mapping) else "")
+        )
+        return text in ("started", "already_running", "handed_over"), text, detail
+    if isinstance(act_res, Mapping) and "status" in act_res:
+        text = str(act_res.get("status"))
+        return text in ("active", "started", "already_running", "handed_over"), text, ""
+    return True, "started", ""
+
+
+def _extract_stop_outcome(stop_res: Any) -> tuple[bool, str, str]:
+    if stop_res is None:
+        return True, "stopped", ""
+    outcome = getattr(stop_res, "outcome", None)
+    if outcome is None and isinstance(stop_res, Mapping) and "outcome" in stop_res:
+        outcome = stop_res.get("outcome")
+    if outcome is not None:
+        text = str(outcome)
+        detail = str(
+            getattr(stop_res, "detail", "") or (stop_res.get("detail", "") if isinstance(stop_res, Mapping) else "")
+        )
+        return text in ("stopped", "already_stopped"), text, detail
+    return True, "stopped", ""
+
+
+def _is_verified_observe_event(event: Any, *, scope_kind: str) -> bool:
+    payload = getattr(event, "payload", None)
+    return (
+        event.authority_status is AuthorityStatus.CURRENT
+        and event.effect_status is not EffectStatus.UNKNOWN
+        and payload is not None
+        and getattr(payload, "scope_kind", None) == scope_kind
+        and getattr(payload, "verdict", None) is ProofVerdict.VERIFIED
+    )
+
+
+def _check_local_quiescence(ledger: CapacityLedger, quiescence: Any) -> tuple[bool, ReasonRef | None]:
+    if not ledger.census_summary().census_complete:
+        boot = ledger.run_cold_start_census(blocking=False)
+        if isinstance(boot, BusyLockYield):
+            return False, boot.reason
+    census = ledger.read_census(blocking=False)
+    if isinstance(census, BusyLockYield):
+        return False, census.reason
+    if not isinstance(census, CensusSnapshot):
+        return False, ReasonRef("machine", "census_unavailable")
+    summary = census.summary
+    if not summary.census_complete:
+        return False, ReasonRef("machine", "census_incomplete")
+    if summary.capacity_uncertain:
+        return False, ReasonRef("machine", "capacity_uncertain")
+    if summary.corrupt_files:
+        return False, ReasonRef("machine", "corrupt_responsibilities")
+    if summary.backpressure_active:
+        return False, ReasonRef("machine", "backpressure_active")
+    if quiescence is not None and getattr(quiescence, "quiescent", None) is not True:
+        return False, ReasonRef("machine", "local_not_quiescent")
+    if quiescence is None and summary.total_records > 0:
+        return False, ReasonRef("machine", "local_not_quiescent")
+    return True, None
+
+
+def execute_up(
+    runtime_root: Path | str,
+    shared_root: Path | str,
+    *,
+    machine_name: MachineName | str | None = None,
+    agent_mode: AgentMode = "on_demand",
+    timeout_seconds: float | None = None,
+    allow_volatile_for_test: bool = False,
+    env: Mapping[str, str] | None = None,
+    activate_cb: Callable[..., Any] | None = None,
+    oneshot_port_factory: Callable[[Path, RuntimeId], Any] | None = None,
+) -> UpResult:
+    """Execute ``plan_up`` actions, activate the local agent, and optionally probe readiness."""
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    plan = plan_up(
+        paths.root, shared_root, machine_name=machine_name, allow_volatile_for_test=allow_volatile_for_test, env=env
+    )
+    completed: list[str] = []
+    warnings = list(plan.warnings)
+
+    if "init_agent_runtime" in plan.steps:
+        init_agent_runtime(
+            paths.root,
+            machine_name=machine_name,
+            agent_mode=agent_mode,
+            env=env,
+            allow_volatile_for_test=allow_volatile_for_test,
+        )
+        completed.append("init_agent_runtime")
+    if plan.init_project:
+        init_project(plan.project.shared_root, machine_name=machine_name)
+        completed.append("init_project")
+    if plan.register_project:
+        binding = register_project(
+            paths.root,
+            plan.project.shared_root,
+            enabled=True,
+            machine_name=machine_name,
+            allow_volatile_for_test=allow_volatile_for_test,
+            env=env,
+        )
+        completed.append("register_project")
+    elif plan.enable_project:
+        binding = enable_project(
+            paths.root, plan.project.shared_root, allow_volatile_for_test=allow_volatile_for_test, env=env
+        )
+        completed.append("enable_project")
+    else:
+        binding = _lookup_binding(ProjectRegistry(paths), plan.project.shared_root)
+
+    agent_started = False
+    agent_status: str | None = None
+    outcome = "ready"
+    if activate_cb is not None:
+        act_res = activate_cb(paths.root)
+    else:
+        from .activation import ensure_local_agent_active
+
+        act_res = ensure_local_agent_active(paths.root, allow_volatile_for_test=allow_volatile_for_test)
+    ok_act, agent_status, act_detail = _extract_activation_outcome(act_res)
+    if not ok_act:
+        outcome = "failed"
+        msg = f"Local agent activation failed ({agent_status})"
+        warnings.append(f"{msg}: {act_detail}" if act_detail else msg)
+    else:
+        completed.append("start_agent")
+        agent_started = True
+
+    if outcome == "ready" and timeout_seconds is not None:
+        ident, _ = _require_initialized_runtime(paths)
+        event = _observe_isolated(
+            paths,
+            ident.runtime_id,
+            binding,
+            scope_kind="primary_demand",
+            delegator=PrincipalKind.CLI,
+            capabilities=PrincipalCapabilities.OBSERVE,
+            registry_revision=ProjectRegistry(paths).load_uncached().revision,
+            timeout_seconds=timeout_seconds,
+            oneshot_port_factory=oneshot_port_factory,
+            require_enabled_binding=True,
+        )
+        if not _is_verified_observe_event(event, scope_kind="primary_demand"):
+            outcome = "partial"
+            reason_text = event.reason.qualified if event.reason else "unverified_observation"
+            warnings.append(f"Readiness probe incomplete: {reason_text}")
+
+    updated_plan = UpPlan(
+        project=_project_res(binding.shared_root, binding.project_id, binding.machine_name),
+        runtime_root=str(paths.root),
+        init_project=plan.init_project,
+        register_project=plan.register_project,
+        enable_project=plan.enable_project,
+        start_agent=plan.start_agent,
+        steps=plan.steps,
+        warnings=tuple(warnings),
+    )
+    return UpResult(outcome, updated_plan, tuple(completed), agent_started, agent_status, tuple(warnings))  # type: ignore[arg-type]
+
+
+def _poll_drain_once(
+    paths: MachinePaths,
+    runtime_id: RuntimeId,
+    binding: ProjectBinding,
+    *,
+    registry_revision: Revision,
+    remaining_seconds: float,
+    oneshot_port_factory: Callable[[Path, RuntimeId], Any] | None,
+) -> tuple[str, ReasonRef | None]:
+    if remaining_seconds <= 0.0:
+        return "timeout", IsolationReasonCode.ONESHOT_TIMEOUT.to_ref()
+    caps = PrincipalCapabilities.OBSERVE | PrincipalCapabilities.RECONCILE_SETTLED_CLEANUP
+    event = _observe_isolated(
+        paths,
+        runtime_id,
+        binding,
+        scope_kind="drain_status",
+        delegator=PrincipalKind.CLI_DRAIN,
+        capabilities=caps,
+        registry_revision=registry_revision,
+        timeout_seconds=remaining_seconds,
+        oneshot_port_factory=oneshot_port_factory,
+    )
+    if event.reason == IsolationReasonCode.ONESHOT_TIMEOUT.to_ref():
+        return "timeout", event.reason
+    if not _is_verified_observe_event(event, scope_kind="drain_status"):
+        return "unavailable", event.reason or ReasonRef("isolation", "unverified_observation")
+    quiescent = getattr(event.payload, "quiescent", None)
+    if quiescent is True:
+        return "drained", None
+    if quiescent is False:
+        return "pending", event.reason
+    return "unavailable", event.reason or ReasonRef("isolation", "unverified_observation")
+
+
+def _poll_drain_shared(
+    paths: MachinePaths,
+    runtime_id: RuntimeId,
+    binding: ProjectBinding,
+    *,
+    registry_revision: Revision,
+    deadline: float,
+    oneshot_port_factory: Callable[[Path, RuntimeId], Any] | None,
+) -> tuple[bool, ReasonRef | None]:
+    while True:
+        status, reason = _poll_drain_once(
+            paths,
+            runtime_id,
+            binding,
+            registry_revision=registry_revision,
+            remaining_seconds=deadline - time.monotonic(),
+            oneshot_port_factory=oneshot_port_factory,
+        )
+        if status == "drained":
+            return True, None
+        if status in ("timeout", "unavailable"):
+            return False, reason
+        sleep_s = min(_DRAIN_POLL_SLEEP_S, max(0.0, deadline - time.monotonic()))
+        if sleep_s <= 0.0:
+            return False, IsolationReasonCode.ONESHOT_TIMEOUT.to_ref()
+        time.sleep(sleep_s)
+
+
+def _drain_budget(deadline: float | None) -> WorkBudget:
+    soft_ms = 5_000 if deadline is None else max(1, min(5_000, int(max(0.001, deadline - time.monotonic()) * 1000)))
+    return WorkBudget(
+        WorkBudgetPolicy(items_limit=_DRAIN_BUDGET_OPS, operations_limit=_DRAIN_BUDGET_OPS, soft_deadline_ms=soft_ms),
+        clock_ns=time.monotonic_ns,
+    )
+
+
+def drain_project(
+    runtime_root: Path | str,
+    shared_root: Path | str,
+    *,
+    wait: bool = False,
+    timeout_seconds: float | None = None,
+    allow_volatile_for_test: bool = False,
+    env: Mapping[str, str] | None = None,
+    oneshot_port_factory: Callable[[Path, RuntimeId], Any] | None = None,
+    _deadline: float | None = None,
+) -> DrainResult:
+    """Disable admission, run ``CLI_DRAIN`` settled cleanup via ``AttemptSupervisor``, and optionally poll."""
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    registry = ProjectRegistry(paths)
+    binding = _lookup_binding(registry, shared_root)
+    ident, _ = _require_initialized_runtime(paths)
+    snap, disabled = _unwrap_busy(
+        registry.set_enabled(binding.project_id, False, expected_machine_name=binding.machine_name), "disable_for_drain"
+    )
+    ledger = CapacityLedger(paths)
+    supervisor = AttemptSupervisor(
+        machine_root=paths.root,
+        instance_id=InstanceId(secrets.token_hex(16)),
+        capabilities=effective_capabilities(PrincipalKind.CLI_DRAIN),
+        responsibilities=_DrainResponsibilitySink(ledger),
+        sync_sink=_NullSyncSink(),
+        launcher=None,
+        locks=LockHierarchy(),
+        storage=DurableStore(),
+    )
+    check_shared = wait or timeout_seconds is not None
+    deadline = (
+        _deadline
+        if _deadline is not None
+        else (
+            time.monotonic() + (30.0 if timeout_seconds is None else float(timeout_seconds)) if check_shared else None
+        )
+    )
+    total_retired = 0
+    total_cleanups = 0
+    total_deferred = 0
+    last_skipped = 0
+    last_quiescence: Any = None
+    proj_res = _project_res(disabled.shared_root, disabled.project_id, disabled.machine_name)
+
+    def _timeout_or_unavail(reason: ReasonRef | None, msg: str) -> DrainResult:
+        is_timeout = reason is not None and reason.code in ("oneshot_timeout", "timeout")
+        out_state: DrainOutcome = "timed_out" if is_timeout else "partial"
+        det: dict[str, Any] = {
+            "cleanups_advanced": total_cleanups,
+            "retired_count": total_retired,
+            "skipped_active_count": last_skipped,
+            "deferred_lock_busy": total_deferred,
+            "local_quiescent": False if last_quiescence is None else last_quiescence.quiescent,
+            "state": "unavailable",
+            "reason": {
+                "namespace": reason.namespace if reason is not None else "isolation",
+                "code": "timeout" if is_timeout else (reason.code if reason is not None else "unavailable"),
+            },
+        }
+        if reason is not None:
+            det["isolation_reason"] = reason.code
+        rem = 0 if last_quiescence is None else last_quiescence.total_records
+        return DrainResult(out_state, proj_res, total_retired, rem, (), (msg,), det)
+
+    while True:
+        budget = _drain_budget(deadline)
+        boot = ledger.run_cold_start_census(blocking=False)
+        if isinstance(boot, BusyLockYield):
+            total_deferred += 1
+            if not check_shared:
+                details = {
+                    "cleanups_advanced": total_cleanups,
+                    "retired_count": total_retired,
+                    "skipped_active_count": last_skipped,
+                    "deferred_lock_busy": total_deferred,
+                    "local_quiescent": False,
+                    "state": "draining",
+                    "reason": {"namespace": boot.reason.namespace, "code": boot.reason.code},
+                }
+                return DrainResult("partial", proj_res, total_retired, 0, (), (), details)
+            assert deadline is not None
+            sleep_s = min(_DRAIN_POLL_SLEEP_S, max(0.0, deadline - time.monotonic()))
+            if sleep_s <= 0.0:
+                return _timeout_or_unavail(IsolationReasonCode.ONESHOT_TIMEOUT.to_ref(), "Drain convergence timed out.")
+            time.sleep(sleep_s)
+            continue
+        supervisor.cold_start_census(budget)
+        drain_step = supervisor.drain_settled(project_id=disabled.project_id, budget=budget)
+        last_quiescence = supervisor.quiescence_summary(project_id=disabled.project_id)
+        total_cleanups += drain_step.cleanups_advanced
+        total_retired += drain_step.retired_count
+        total_deferred += drain_step.deferred_lock_busy
+        last_skipped = drain_step.skipped_active_count
+        local_ok, local_reason = _check_local_quiescence(ledger, last_quiescence)
+        if not check_shared:
+            outcome: DrainOutcome = "drained" if local_ok and drain_step.skipped_active_count == 0 else "partial"
+            details: dict[str, Any] = {
+                "cleanups_advanced": total_cleanups,
+                "retired_count": total_retired,
+                "skipped_active_count": last_skipped,
+                "deferred_lock_busy": total_deferred,
+                "local_quiescent": local_ok,
+                "state": "drained" if outcome == "drained" else "draining",
+            }
+            if local_reason is not None:
+                details["reason"] = {"namespace": local_reason.namespace, "code": local_reason.code}
+            return DrainResult(outcome, proj_res, total_retired, last_quiescence.total_records, (), (), details)
+
+        assert deadline is not None
+        shared_status, shared_reason = _poll_drain_once(
+            paths,
+            ident.runtime_id,
+            disabled,
+            registry_revision=snap.revision,
+            remaining_seconds=deadline - time.monotonic(),
+            oneshot_port_factory=oneshot_port_factory,
+        )
+        if shared_status in ("timeout", "unavailable"):
+            msg = (
+                "Shared drain verification timed out."
+                if shared_status == "timeout"
+                else "Shared drain verification unavailable."
+            )
+            return _timeout_or_unavail(shared_reason, msg)
+        if local_ok and shared_status == "drained" and last_skipped == 0:
+            details = {
+                "cleanups_advanced": total_cleanups,
+                "retired_count": total_retired,
+                "skipped_active_count": last_skipped,
+                "deferred_lock_busy": total_deferred,
+                "local_quiescent": True,
+                "state": "drained",
+            }
+            return DrainResult("drained", proj_res, total_retired, last_quiescence.total_records, (), (), details)
+        sleep_s = min(_DRAIN_POLL_SLEEP_S, max(0.0, deadline - time.monotonic()))
+        if sleep_s <= 0.0:
+            return _timeout_or_unavail(IsolationReasonCode.ONESHOT_TIMEOUT.to_ref(), "Drain convergence timed out.")
+        time.sleep(sleep_s)
+
+
+def execute_down(
+    runtime_root: Path | str,
+    shared_root: Path | str | None = None,
+    *,
+    wait: bool = False,
+    stop_agent: bool = False,
+    timeout_seconds: float | None = None,
+    allow_volatile_for_test: bool = False,
+    env: Mapping[str, str] | None = None,
+    stop_cb: Callable[..., Any] | None = None,
+    oneshot_port_factory: Callable[[Path, RuntimeId], Any] | None = None,
+) -> DownResult:
+    """Disable admission, optionally drain, and guard ``stop_agent`` against undrained projects."""
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    registry = ProjectRegistry(paths)
+    drain_res: DrainResult | None = None
+    proj_res: ProjectResolution | None = None
+    drained_binding_key: tuple[str, str, str, str] | None = None
+    disabled = False
+    deadline = (
+        time.monotonic() + (30.0 if timeout_seconds is None else float(timeout_seconds))
+        if (wait or stop_agent or timeout_seconds is not None)
+        else None
+    )
+
+    if shared_root is not None:
+        binding = _lookup_binding(registry, shared_root)
+        _unwrap_busy(
+            registry.set_enabled(binding.project_id, False, expected_machine_name=binding.machine_name),
+            "disable_for_down",
+        )
+        disabled = True
+        proj_res = _project_res(binding.shared_root, binding.project_id, binding.machine_name)
+        if wait or timeout_seconds is not None:
+            drained_binding_key = (
+                binding.runtime_id.value,
+                binding.project_id.value,
+                binding.binding_generation.value,
+                binding.shared_root,
+            )
+            drain_res = drain_project(
+                paths.root,
+                binding.shared_root,
+                wait=wait,
+                timeout_seconds=timeout_seconds,
+                allow_volatile_for_test=allow_volatile_for_test,
+                env=env,
+                oneshot_port_factory=oneshot_port_factory,
+                _deadline=deadline,
+            )
+
+    agent_stopped = False
+    stop_failure: tuple[str, str] | None = None
+    if stop_agent:
+        if drain_res is not None and drain_res.outcome != "drained":
+            raise OperationalError(
+                f"Refusing to stop local agent after incomplete drain ({drain_res.outcome}).",
+                code="agent_stop_refused",
+                details={"drain_outcome": drain_res.outcome, "drain_details": dict(drain_res.details)},
+                remediation=(RemediationStep("Retry drain until quiescent", "qexp project drain <project> --wait"),),
+            )
+        snap = registry.load_uncached()
+        still_enabled = [b.project_id.value for b in snap.bindings if b.enabled]
+        if still_enabled:
+            raise OperationalError(
+                f"Refusing to stop local agent while enabled project(s) remain: {', '.join(still_enabled)}.",
+                code="agent_stop_refused",
+                details={"enabled_projects": still_enabled},
+                remediation=(RemediationStep("Disable and drain all projects first", "qexp project drain <project>"),),
+            )
+        ledger = CapacityLedger(paths)
+        local_ok, local_reason = _check_local_quiescence(ledger, None)
+        if not local_ok:
+            raise OperationalError(
+                "Refusing to stop local agent while local responsibilities remain undrained or uncertain.",
+                code="agent_stop_refused",
+                reason=local_reason,
+                details={"local_reason": local_reason.qualified if local_reason else "unknown"},
+            )
+        already_verified_key = (
+            drained_binding_key
+            if (drain_res is not None and drain_res.outcome == "drained" and (wait or timeout_seconds is not None))
+            else None
+        )
+        pending_bindings = [
+            b
+            for b in snap.bindings
+            if (b.runtime_id.value, b.project_id.value, b.binding_generation.value, b.shared_root)
+            != already_verified_key
+        ]
+        if pending_bindings:
+            assert deadline is not None
+            ident, _ = _require_initialized_runtime(paths)
+            for sibling in pending_bindings:
+                s_ok, s_reason = _poll_drain_shared(
+                    paths,
+                    ident.runtime_id,
+                    sibling,
+                    registry_revision=snap.revision,
+                    deadline=deadline,
+                    oneshot_port_factory=oneshot_port_factory,
+                )
+                if not s_ok:
+                    raise OperationalError(
+                        f"Refusing to stop local agent: project {sibling.project_id.value!r} shared drain unverified.",
+                        code="agent_stop_refused",
+                        reason=s_reason,
+                        details={
+                            "project_id": sibling.project_id.value,
+                            "shared_reason": s_reason.qualified if s_reason else "unavailable",
+                        },
+                    )
+        snap_after = registry.load_uncached()
+        reenabled = [b.project_id.value for b in snap_after.bindings if b.enabled]
+        if reenabled:
+            raise OperationalError(
+                f"Refusing to stop local agent: project(s) re-enabled during drain: {', '.join(reenabled)}.",
+                code="agent_stop_refused",
+                details={"enabled_projects": reenabled},
+            )
+        verified_identities = {
+            (b.runtime_id.value, b.project_id.value, b.binding_generation.value, b.shared_root, b.enabled)
+            for b in snap.bindings
+        }
+        changed_bindings = [
+            b.project_id.value
+            for b in snap_after.bindings
+            if (b.runtime_id.value, b.project_id.value, b.binding_generation.value, b.shared_root, b.enabled)
+            not in verified_identities
+        ]
+        if changed_bindings:
+            raise OperationalError(
+                f"Refusing to stop local agent: project binding(s) changed during drain: {', '.join(changed_bindings)}.",
+                code="agent_stop_refused",
+                details={"unverified_projects": changed_bindings},
+            )
+        final_census = ledger.read_census(blocking=False, require_lock=True)
+        if isinstance(final_census, BusyLockYield):
+            raise OperationalError(
+                "Refusing to stop local agent: local admission lock busy during final quiescence check.",
+                code="agent_stop_refused",
+                reason=final_census.reason,
+            )
+        fs = final_census.summary
+        if (
+            not fs.census_complete
+            or fs.capacity_uncertain
+            or bool(fs.corrupt_files)
+            or fs.backpressure_active
+            or fs.total_records > 0
+        ):
+            raise OperationalError(
+                "Refusing to stop local agent: local responsibilities appeared or became uncertain during drain.",
+                code="agent_stop_refused",
+                details={"remaining_responsibilities": fs.total_records, "capacity_uncertain": fs.capacity_uncertain},
+            )
+        if stop_cb is not None:
+            stop_res = stop_cb(paths.root)
+        else:
+            from .activation import stop_local_agent
+
+            stop_res = stop_local_agent(paths.root, allow_volatile_for_test=allow_volatile_for_test)
+        ok_stop, stop_status, stop_detail = _extract_stop_outcome(stop_res)
+        if ok_stop:
+            agent_stopped = True
+        else:
+            stop_failure = (stop_status, stop_detail)
+
+    warnings = list(drain_res.warnings) if drain_res is not None else []
+    if stop_failure is not None:
+        outcome: DownOutcome = "failed"
+        msg = f"Local agent stop failed ({stop_failure[0]})"
+        warnings.append(f"{msg}: {stop_failure[1]}" if stop_failure[1] else msg)
+    elif agent_stopped:
+        outcome = "stopped"
+    elif drain_res is not None and drain_res.outcome == "drained":
+        outcome = "drained"
+    elif drain_res is not None and drain_res.outcome in ("partial", "timed_out"):
+        outcome = "partial"
+    elif disabled:
+        outcome = "disabled"
+    else:
+        outcome = "stopped"
+    return DownResult(outcome, proj_res, agent_stopped, disabled, drain_res, tuple(warnings))
+
+
+__all__ = (
+    "disable_project",
+    "drain_project",
+    "enable_project",
+    "execute_down",
+    "execute_up",
+    "init_agent_runtime",
+    "init_project",
+    "plan_up",
+    "register_project",
+    "remove_project",
+)

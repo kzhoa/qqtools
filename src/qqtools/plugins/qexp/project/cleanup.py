@@ -1,0 +1,2439 @@
+"""Shared Format-7 task cleanup protocol, ack verification, and closed GC primitives.
+
+Owns ``CleanupService`` and the per-machine cleanup request/outcome contracts.
+Declares zero lock-rank ``IntEnum`` constants; never imports peer service modules,
+``machine/``, ``execution/``, or legacy ``qexp``; never accepts unverified ``none_present``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import secrets
+import stat
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Final, Literal, NoReturn
+
+from .. import kernel, storage
+from ._common import DECISION_INDEX_PAGE_MAX_BYTES as _DECISION_INDEX_PAGE_MAX_BYTES
+from ._common import MAX_PLAN_RETRIES as _MAX_PLAN_RETRIES
+from ._common import empty_mapping as _empty_mapping
+from ._common import fail_closed as _fail
+from ._common import normalize_utc as _normalize_utc
+from ._common import require_type as _require_type
+from .blobs import ProjectBlobStore, format_blob_ref
+from .config import ProjectConfigStore
+from .dependency_graph import DependencyGraphStore
+from .events import (
+    NULL_PROJECTION_SINK,
+    DomainEvent,
+    ProjectionSink,
+    ProjectReasonCode,
+    TaskCleanedEvent,
+    project_reason,
+    write_activity_hint_monotonic,
+)
+from .format import FORMAT_VERSION
+from .layout import (
+    ATTEMPT_ARCHIVE_MAX_BYTES,
+    CLAIM_ARCHIVE_MAX_BYTES,
+    DEPENDENCY_GRAPH_MAX_BYTES,
+    GATHER_SLOT_MAX_BYTES,
+    GROUP_MAX_BYTES,
+    OBLIGATION_ITEM_MAX_BYTES,
+    OBLIGATION_OUTBOX_MAX_BYTES,
+    RANK_AUTHORITY_MAX_BYTES,
+    REGISTRATION_MAX_BYTES,
+    SCOPE_FENCE_MAX_BYTES,
+    TASK_MAX_BYTES,
+    ProjectLayout,
+    dependency_shard_index,
+    dependency_shard_scope_key,
+    observation_shard_scope_key,
+    ready_owner_scope_key,
+)
+from .locks import LockSpec, ProjectLockManager
+from .obligations import (
+    TERMINAL_OBLIGATION_STATES,
+    CommitObligationStepRequest,
+    ObligationBusinessStepResult,
+    ObligationRecord,
+    ObligationStore,
+)
+from .registration import RegistrationStore
+from .scope_fence import ScopeFenceStore, ScopeTouch
+from .task_cell import PageChainRoot, TaskActor, TaskAggregate, TaskCellStore, TaskTombstone, TxDecisionRecord
+from .tx import ProjectTx
+
+CleanupProofKind = Literal["cleanup_receipt", "verified_no_local_residue"]
+CleanupAckStatus = Literal["recorded", "already_recorded", "rejected"]
+CompactCellKind = Literal[
+    "task",
+    "group",
+    "gather",
+    "dependency_graph",
+    "rank_authority",
+    "obligation_outbox",
+    "obligation_item",
+    "registration",
+    "scope",
+]
+
+_LOGGER = logging.getLogger(__name__)
+_VALID_PROOF_KINDS: Final[frozenset[str]] = frozenset({"cleanup_receipt", "verified_no_local_residue"})
+_EXEMPT_REGISTRATION_STATUSES: Final[frozenset[str]] = frozenset({"retired", "superseded"})
+_ORPHAN_SUBDIRS: Final[frozenset[str]] = frozenset({"detached", "releases", "decisions"})
+_CLEANUP_DIR_LABELS: Final[frozenset[str]] = frozenset({"attempts", "claims_archive", "logs", "progress_v3", "task"})
+_CLEANUP_PLAN_KIND: Final[str] = "task_cleanup_plan"
+_CLEANUP_PLAN_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema_format",
+        "kind",
+        "task_id",
+        "obligation_id",
+        "group_name",
+        "required_machines",
+        "expected_attempt_ids_by_machine",
+        "exempted_machines",
+        "last_attempt_number",
+        "fencing_epoch",
+        "submission_op_id",
+        "previous_ready_owner",
+    }
+)
+_MAX_RECEIPT_ID_BYTES: Final[int] = 128
+_MAX_WAIVER_REASON_BYTES: Final[int] = 512
+_MAX_ACK_RETRIES: Final[int] = 4
+
+_PREPARE_CAPABILITIES: Final[kernel.PrincipalCapabilities] = (
+    kernel.PrincipalCapabilities.MUTATE_QUEUE_CONTROL | kernel.PrincipalCapabilities.ADVANCE_OBLIGATION
+)
+_ACK_ANY_CAPABILITIES: Final[kernel.PrincipalCapabilities] = (
+    kernel.PrincipalCapabilities.CLEANUP_RECEIPT
+    | kernel.PrincipalCapabilities.RECONCILE_SETTLED_CLEANUP
+    | kernel.PrincipalCapabilities.ADVANCE_OBLIGATION
+)
+_FINALIZE_ANY_CAPABILITIES: Final[kernel.PrincipalCapabilities] = (
+    kernel.PrincipalCapabilities.ADVANCE_OBLIGATION | kernel.PrincipalCapabilities.RECONCILE_SETTLED_CLEANUP
+)
+
+
+def _conflict(code: str, message: str, reason: ProjectReasonCode = ProjectReasonCode.INVARIANT_VIOLATION) -> NoReturn:
+    raise kernel.ConflictError(code, message, reason=project_reason(reason))
+
+
+def _require_actor(actor: object) -> kernel.VerifiedActor:
+    if type(actor) is not kernel.VerifiedActor:
+        raise kernel.ValidationError("invalid_actor", f"Expected VerifiedActor, got {type(actor).__name__}.")
+    return actor
+
+
+def _require_any_capability(
+    actor: kernel.VerifiedActor,
+    allowed: kernel.PrincipalCapabilities,
+    *,
+    fallback_required: kernel.PrincipalCapabilities,
+    operation: str,
+) -> kernel.VerifiedActor:
+    checked = _require_actor(actor)
+    if (checked.capabilities.value & allowed.value) == 0:
+        checked.require(fallback_required, operation=operation)
+    return checked
+
+
+def _validate_receipt_id(raw: object) -> str:
+    text = kernel.require_bounded_utf8(raw, "receipt_id", max_bytes=_MAX_RECEIPT_ID_BYTES, allow_empty=False)
+    if not text.strip():
+        raise kernel.ValidationError("invalid_receipt_id", "receipt_id must not be blank or whitespace-only.")
+    return text
+
+
+def _validate_safe_segment(raw: object, name: str) -> str:
+    if type(raw) is not str or not raw or raw in {".", ".."} or "/" in raw or "\\" in raw or "\x00" in raw:
+        raise kernel.ValidationError(f"invalid_{name}", f"{name} must be a safe single path segment: {raw!r}.")
+    return raw
+
+
+def _derive_bounded_id(prefix: str, value: str) -> str:
+    candidate = f"{prefix}-{value}"
+    if len(candidate) <= kernel.ProtocolBounds.MAX_IDENTIFIER_LENGTH:
+        return candidate
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
+    return f"{prefix}-{digest}"
+
+
+def _new_tx_id(prefix: str) -> kernel.TxId:
+    return kernel.TxId(f"{prefix}-{secrets.token_hex(10)}")
+
+
+def _freeze_attempt_map(
+    raw: Mapping[str, frozenset[kernel.AttemptId]],
+    task_id: kernel.TaskId,
+) -> Mapping[str, frozenset[kernel.AttemptId]]:
+    if not isinstance(raw, Mapping):
+        raise kernel.ValidationError(
+            "invalid_expected_attempt_ids_by_machine",
+            "expected_attempt_ids_by_machine must be a Mapping.",
+        )
+    frozen: dict[str, frozenset[kernel.AttemptId]] = {}
+    for machine_key, attempt_ids in sorted(raw.items()):
+        name = kernel.MachineName(machine_key).value
+        if type(attempt_ids) is not frozenset or any(type(aid) is not kernel.AttemptId for aid in attempt_ids):
+            raise kernel.ValidationError(
+                "invalid_expected_attempt_ids_by_machine",
+                f"Expected frozenset[AttemptId] for machine {name!r}.",
+            )
+        for aid in attempt_ids:
+            if aid.task_id != task_id:
+                raise kernel.ValidationError(
+                    "attempt_task_mismatch",
+                    f"Attempt {aid.value!r} does not belong to task {task_id.value!r}.",
+                )
+        frozen[name] = attempt_ids
+    return MappingProxyType(frozen)
+
+
+def _freeze_waivers(raw: Mapping[str, str]) -> Mapping[str, str]:
+    if not isinstance(raw, Mapping):
+        raise kernel.ValidationError(
+            "invalid_operator_waived_unregistered_machine",
+            "operator_waived_unregistered_machine must be a Mapping.",
+        )
+    frozen: dict[str, str] = {}
+    for machine_key, reason in sorted(raw.items()):
+        name = kernel.MachineName(machine_key).value
+        checked = kernel.require_bounded_utf8(
+            reason,
+            "waiver_reason",
+            max_bytes=_MAX_WAIVER_REASON_BYTES,
+            allow_empty=False,
+        )
+        if not checked.strip():
+            raise kernel.ValidationError(
+                "invalid_waiver_reason",
+                f"Waiver reason for machine {name!r} must be non-empty.",
+            )
+        frozen[name] = checked
+    return MappingProxyType(frozen)
+
+
+def _freeze_exemptions(raw: Mapping[str, Mapping[str, Any]]) -> Mapping[str, Mapping[str, Any]]:
+    if not isinstance(raw, Mapping):
+        raise kernel.ValidationError("invalid_exempted_machines", "exempted_machines must be a Mapping.")
+    frozen: dict[str, Mapping[str, Any]] = {}
+    for machine_key, info in sorted(raw.items()):
+        name = kernel.MachineName(machine_key).value
+        if not isinstance(info, Mapping):
+            raise kernel.ValidationError("invalid_exempted_machines", f"Exemption for {name!r} must be a Mapping.")
+        frozen[name] = MappingProxyType(dict(info))
+    return MappingProxyType(frozen)
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupPrepareRequest:
+    """Request to freeze participating machines and enqueue a ``task_cleanup`` obligation."""
+
+    task_id: kernel.TaskId
+    obligation_id: kernel.OperationId | None = None
+    tx_id: kernel.TxId | None = None
+    participating_machines: tuple[kernel.MachineName, ...] = ()
+    expected_attempt_ids_by_machine: Mapping[str, frozenset[kernel.AttemptId]] = field(default_factory=_empty_mapping)
+    operator_waived_unregistered_machine: Mapping[str, str] = field(default_factory=_empty_mapping)
+    due_at: datetime | str | None = None
+
+    def __post_init__(self) -> None:
+        _require_type("task_id", self.task_id, kernel.TaskId)
+        _require_type("obligation_id", self.obligation_id, kernel.OperationId, optional=True)
+        _require_type("tx_id", self.tx_id, kernel.TxId, optional=True)
+        if isinstance(self.participating_machines, (str, bytes, bytearray)) or not isinstance(
+            self.participating_machines, Sequence
+        ):
+            raise kernel.ValidationError(
+                "invalid_participating_machines", "participating_machines must be a sequence of MachineName."
+            )
+        machines = tuple(self.participating_machines)
+        if any(type(m) is not kernel.MachineName for m in machines):
+            raise kernel.ValidationError("invalid_participating_machines", "Expected MachineName entries.")
+        object.__setattr__(self, "participating_machines", tuple(sorted(set(machines))))
+        object.__setattr__(
+            self,
+            "expected_attempt_ids_by_machine",
+            _freeze_attempt_map(self.expected_attempt_ids_by_machine, self.task_id),
+        )
+        object.__setattr__(
+            self,
+            "operator_waived_unregistered_machine",
+            _freeze_waivers(self.operator_waived_unregistered_machine),
+        )
+        if self.due_at is not None:
+            object.__setattr__(self, "due_at", _normalize_utc(self.due_at, "due_at"))
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupPrepared:
+    """Result returned by ``CleanupService.prepare_task_cleanup``."""
+
+    obligation_id: kernel.OperationId
+    task_id: kernel.TaskId
+    final_task_rev: kernel.Revision
+    required_machines: tuple[kernel.MachineName, ...]
+    expected_attempt_ids_by_machine: Mapping[str, frozenset[kernel.AttemptId]] = field(default_factory=_empty_mapping)
+    exempted_machines: Mapping[str, Mapping[str, Any]] = field(default_factory=_empty_mapping)
+    all_required_acknowledged: bool = False
+    created: bool = True
+    tx_id: kernel.TxId | None = None
+
+    def __post_init__(self) -> None:
+        _require_type("obligation_id", self.obligation_id, kernel.OperationId)
+        _require_type("task_id", self.task_id, kernel.TaskId)
+        _require_type("final_task_rev", self.final_task_rev, kernel.Revision)
+        _require_type("tx_id", self.tx_id, kernel.TxId, optional=True)
+        if type(self.required_machines) is not tuple or any(
+            type(m) is not kernel.MachineName for m in self.required_machines
+        ):
+            raise kernel.ValidationError("invalid_required_machines", "Expected tuple[MachineName, ...].")
+        kernel.require_strict_bool(self.all_required_acknowledged, "all_required_acknowledged")
+        kernel.require_strict_bool(self.created, "created")
+        object.__setattr__(
+            self,
+            "expected_attempt_ids_by_machine",
+            _freeze_attempt_map(self.expected_attempt_ids_by_machine, self.task_id),
+        )
+        object.__setattr__(self, "exempted_machines", _freeze_exemptions(self.exempted_machines))
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupAckRequest:
+    """Strongly evidenced per-machine cleanup acknowledgement request."""
+
+    obligation_id: kernel.OperationId
+    task_id: kernel.TaskId
+    machine_name: kernel.MachineName
+    proof_kind: CleanupProofKind
+    receipt_id: str
+    receipt_digest: kernel.Digest
+    verified_attempt_ids: frozenset[kernel.AttemptId]
+    acknowledged_at: str
+
+    def __post_init__(self) -> None:
+        _require_type("obligation_id", self.obligation_id, kernel.OperationId)
+        _require_type("task_id", self.task_id, kernel.TaskId)
+        _require_type("machine_name", self.machine_name, kernel.MachineName)
+        if type(self.proof_kind) is not str or self.proof_kind not in _VALID_PROOF_KINDS:
+            raise kernel.ValidationError(
+                "invalid_cleanup_proof_kind",
+                f"proof_kind must be one of {sorted(_VALID_PROOF_KINDS)}, got {self.proof_kind!r}.",
+            )
+        _validate_receipt_id(self.receipt_id)
+        _require_type("receipt_digest", self.receipt_digest, kernel.Digest)
+        if type(self.verified_attempt_ids) is not frozenset or any(
+            type(aid) is not kernel.AttemptId for aid in self.verified_attempt_ids
+        ):
+            raise kernel.ValidationError(
+                "invalid_verified_attempt_ids",
+                "verified_attempt_ids must be a frozenset of AttemptId.",
+            )
+        for aid in self.verified_attempt_ids:
+            if aid.task_id != self.task_id:
+                raise kernel.ValidationError(
+                    "attempt_task_mismatch",
+                    f"Attempt {aid.value!r} does not belong to task {self.task_id.value!r}.",
+                )
+        if not kernel.is_valid_utc_timestamp(self.acknowledged_at):
+            raise kernel.ValidationError(
+                "invalid_acknowledged_at",
+                f"acknowledged_at must be strict UTC ISO-8601, got {self.acknowledged_at!r}.",
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupAckOutcome:
+    """Outcome returned by ``CleanupService.record_cleanup_ack``."""
+
+    status: CleanupAckStatus
+    obligation_id: kernel.OperationId
+    machine_name: kernel.MachineName
+    all_required_acknowledged: bool
+    reason: kernel.ReasonRef | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.status) is not str or self.status not in {"recorded", "already_recorded", "rejected"}:
+            raise kernel.ValidationError("invalid_cleanup_ack_status", f"Invalid status: {self.status!r}.")
+        _require_type("obligation_id", self.obligation_id, kernel.OperationId)
+        _require_type("machine_name", self.machine_name, kernel.MachineName)
+        kernel.require_strict_bool(self.all_required_acknowledged, "all_required_acknowledged")
+        _require_type("reason", self.reason, kernel.ReasonRef, optional=True)
+
+
+@dataclass(frozen=True, slots=True)
+class FinalizeTaskCleanupStepRequest:
+    """Request to run one bounded B6 tombstone-first cleanup step."""
+
+    obligation_id: kernel.OperationId
+    task_id: kernel.TaskId
+    tx_id: kernel.TxId | None = None
+    cleaned_at: datetime | str | None = None
+
+    def __post_init__(self) -> None:
+        _require_type("obligation_id", self.obligation_id, kernel.OperationId)
+        _require_type("task_id", self.task_id, kernel.TaskId)
+        _require_type("tx_id", self.tx_id, kernel.TxId, optional=True)
+        if self.cleaned_at is not None:
+            object.__setattr__(self, "cleaned_at", _normalize_utc(self.cleaned_at, "cleaned_at"))
+
+
+def _ack_proof_signature(entry: Mapping[str, Any]) -> tuple[str, str, str, tuple[str, ...]]:
+    return (
+        str(entry["proof_kind"]),
+        str(entry["receipt_id"]),
+        str(entry["receipt_digest"]),
+        tuple(sorted(str(x) for x in entry["verified_attempt_ids"])),
+    )
+
+
+def _extract_machine_and_attempt(
+    doc: Mapping[str, Any],
+    task_id: kernel.TaskId,
+    *,
+    record_type: str,
+    label: str,
+) -> tuple[kernel.MachineName | None, kernel.AttemptId | None, int | None]:
+    nested = doc.get("claim")
+    source = nested if isinstance(nested, Mapping) else doc
+    raw_machine = doc.get("machine_name")
+    if raw_machine is None and source is not doc:
+        raw_machine = source.get("machine_name")
+    machine: kernel.MachineName | None = None
+    if raw_machine is not None:
+        if type(raw_machine) is not str or not raw_machine:
+            _fail(
+                "cleanup_archive_corrupt",
+                f"Invalid machine_name {raw_machine!r} in {record_type} {label!r} for task {task_id.value!r}.",
+            )
+        try:
+            machine = kernel.MachineName(raw_machine)
+        except kernel.ValidationError as exc:
+            raise kernel.FailClosedError(
+                "cleanup_archive_corrupt",
+                f"Invalid machine_name {raw_machine!r} in {record_type} {label!r}: {exc}",
+                reason=project_reason(ProjectReasonCode.INVARIANT_VIOLATION),
+            ) from exc
+
+    raw_attempt = doc.get("attempt_id")
+    if raw_attempt is None and source is not doc:
+        raw_attempt = source.get("attempt_id")
+    raw_num = doc.get("attempt_number")
+    if raw_num is None and source is not doc:
+        raw_num = source.get("attempt_number")
+
+    attempt_num: int | None = None
+    if raw_num is not None:
+        if type(raw_num) is not int or raw_num < 1:
+            _fail(
+                "cleanup_archive_corrupt",
+                f"Invalid attempt_number {raw_num!r} in {record_type} {label!r} for task {task_id.value!r}.",
+            )
+        attempt_num = raw_num
+
+    attempt_id: kernel.AttemptId | None = None
+    if raw_attempt is not None:
+        if type(raw_attempt) is not str or not raw_attempt:
+            _fail(
+                "cleanup_archive_corrupt",
+                f"Invalid attempt_id {raw_attempt!r} in {record_type} {label!r} for task {task_id.value!r}.",
+            )
+        try:
+            parsed = kernel.AttemptId.parse(raw_attempt)
+        except kernel.ValidationError as exc:
+            raise kernel.FailClosedError(
+                "cleanup_archive_corrupt",
+                f"Malformed attempt_id {raw_attempt!r} in {record_type} {label!r}: {exc}",
+                reason=project_reason(ProjectReasonCode.INVARIANT_VIOLATION),
+            ) from exc
+        if parsed.task_id != task_id:
+            _fail(
+                "cleanup_archive_corrupt",
+                f"Cross-task attempt_id {parsed.value!r} in {record_type} {label!r} for task {task_id.value!r}.",
+            )
+        if attempt_num is not None and parsed.attempt_number != attempt_num:
+            _fail(
+                "cleanup_archive_corrupt",
+                f"attempt_id {parsed.value!r} disagrees with attempt_number={attempt_num} in {record_type} {label!r}.",
+            )
+        attempt_id = parsed
+    elif attempt_num is not None:
+        attempt_id = kernel.AttemptId(task_id=task_id, attempt_number=attempt_num)
+
+    if record_type == "attempt_archive" and attempt_id is None:
+        _fail(
+            "cleanup_archive_corrupt",
+            f"Attempt archive {label!r} for task {task_id.value!r} lacks attempt_id and attempt_number.",
+        )
+
+    raw_token = doc.get("fencing_token")
+    if raw_token is None and source is not doc:
+        raw_token = source.get("fencing_token")
+    token: int | None = None
+    if raw_token is not None:
+        if type(raw_token) is not int or raw_token < 1:
+            _fail(
+                "cleanup_archive_corrupt",
+                f"Invalid fencing_token {raw_token!r} in {record_type} {label!r} for task {task_id.value!r}.",
+            )
+        token = raw_token
+    return machine, attempt_id, token
+
+
+def _validate_plan_compatibility(
+    plan: Mapping[str, Any],
+    req: CleanupPrepareRequest,
+    *,
+    plan_label: str,
+) -> None:
+    """Reject caller inputs incompatible with an already frozen cleanup plan."""
+    frozen_required = {str(m) for m in plan.get("required_machines", ())}
+    frozen_exempted = {str(m) for m in plan.get("exempted_machines", ())}
+    frozen_all = frozen_required | frozen_exempted
+    frozen_attempts = {
+        str(m): {str(aid) for aid in aids} for m, aids in plan.get("expected_attempt_ids_by_machine", {}).items()
+    }
+    for supplied_machine in req.participating_machines:
+        if supplied_machine.value not in frozen_all:
+            _conflict(
+                "cleanup_plan_mismatch",
+                f"Machine {supplied_machine.value!r} is not part of frozen cleanup plan {plan_label}.",
+            )
+    for m_str, aids in req.expected_attempt_ids_by_machine.items():
+        if m_str not in frozen_all or not {aid.value for aid in aids}.issubset(frozen_attempts.get(m_str, set())):
+            _conflict(
+                "cleanup_plan_mismatch",
+                f"Expected attempts for {m_str!r} conflict with frozen cleanup plan {plan_label}.",
+            )
+    for waived_name in req.operator_waived_unregistered_machine:
+        if waived_name in frozen_required:
+            _conflict(
+                "cleanup_plan_mismatch",
+                f"Cannot waive required machine {waived_name!r} in frozen cleanup plan {plan_label}.",
+            )
+
+
+def _parse_orphan_artifact_ref(task_id: kernel.TaskId, artifact_ref: str) -> tuple[str, str]:
+    """Validate strict project-relative ``tasks/<task_id>/{detached,releases,decisions}/<leaf>``."""
+    if type(artifact_ref) is not str or not artifact_ref or "\x00" in artifact_ref or "\\" in artifact_ref:
+        raise kernel.ValidationError("invalid_artifact_ref", f"Invalid artifact_ref: {artifact_ref!r}.")
+    if artifact_ref.startswith("/"):
+        raise kernel.ValidationError("invalid_artifact_ref", f"Absolute artifact_ref rejected: {artifact_ref!r}.")
+    parts = artifact_ref.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise kernel.ValidationError("invalid_artifact_ref", f"Traversal artifact_ref rejected: {artifact_ref!r}.")
+    if len(parts) != 4 or parts[0] != "tasks" or parts[1] != task_id.value or parts[2] not in _ORPHAN_SUBDIRS:
+        raise kernel.ValidationError(
+            "invalid_artifact_ref",
+            f"artifact_ref must match 'tasks/{task_id.value}/{{detached,releases,decisions}}/<file>', "
+            f"got {artifact_ref!r}.",
+        )
+    return parts[2], parts[3]
+
+
+def _task_ready_owner(task: TaskAggregate) -> kernel.ScopeKey:
+    return ready_owner_scope_key(task.placement, group_name=task.group_name)
+
+
+def _check_ancestor_dirs_no_symlink(parts: Sequence[Path]) -> bool:
+    """Return ``True`` if every existing path in ``parts`` is a non-symlink directory, else ``False`` if absent."""
+    for candidate in parts:
+        storage.check_io_boundary(candidate)
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            raise storage.SymlinkRejectedError(f"symlink rejected for cleanup directory: {candidate}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise storage.InvalidFileTypeError(f"expected directory for cleanup path: {candidate}")
+    return True
+
+
+def _assert_before_delete(path: Path) -> None:
+    storage.check_io_boundary(path)
+    storage.assert_writable(path)
+    storage.check_mutation_fence(path)
+
+
+def _validate_subpath_components(raw: object) -> tuple[str, ...]:
+    """Validate a persisted relative subpath cursor (reject traversal, separators, and NUL)."""
+    if raw is None:
+        return ()
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Sequence):
+        raise kernel.ValidationError("invalid_active_subpath", "active_subpath must be a sequence of segment strings.")
+    return tuple(_validate_safe_segment(part, "active_subpath") for part in raw)
+
+
+def _resolve_existing_subpath(directory: Path, start_relpath: tuple[str, ...]) -> list[str]:
+    """Walk ``start_relpath`` under ``directory`` rejecting symlinks/non-dirs; trim vanished tail."""
+    active: list[str] = []
+    current = directory
+    for part in start_relpath:
+        nxt = current / part
+        storage.check_io_boundary(nxt)
+        try:
+            st = os.lstat(nxt)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(st.st_mode):
+            raise storage.SymlinkRejectedError(f"symlink rejected for cleanup subpath: {nxt}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise storage.InvalidFileTypeError(f"expected directory for cleanup subpath: {nxt}")
+        active.append(part)
+        current = nxt
+    return active
+
+
+def _unlink_tree_within_budget(
+    directory: Path,
+    *,
+    budget: kernel.WorkBudget,
+    parent_to_sync: Path,
+    durable: storage.DurableStore,
+    start_relpath: tuple[str, ...] = (),
+) -> tuple[bool, bool, tuple[str, ...]]:
+    """Delete entries under ``directory`` bottom-up within ``budget`` with a resumable subpath cursor.
+
+    Enumerates lazily via ``os.scandir`` (never materializing full directories),
+    charges directory descents and disappeared entries against ``budget``,
+    enforces per-write ``MutationFence`` checks for every ``unlink`` and ``rmdir``,
+    and returns ``(removed_all, budget_exhausted, next_relpath)``.
+    """
+    validated_rel = _validate_subpath_components(start_relpath)
+    storage.check_io_boundary(directory)
+    try:
+        st = os.lstat(directory)
+    except FileNotFoundError:
+        return True, False, ()
+    if stat.S_ISLNK(st.st_mode):
+        raise storage.SymlinkRejectedError(f"symlink rejected for cleanup directory: {directory}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise storage.InvalidFileTypeError(f"expected directory for cleanup target: {directory}")
+
+    active = _resolve_existing_subpath(directory, validated_rel)
+    while True:
+        current = directory.joinpath(*active) if active else directory
+        changed = False
+        descended = False
+        try:
+            with storage.open_directory_nofollow(current) as dir_fd:
+                try:
+                    with os.scandir(dir_fd) as it:
+                        for entry in it:
+                            res = budget.reserve(max_operations=1)
+                            if res is None:
+                                return False, True, tuple(active)
+                            name = entry.name
+                            try:
+                                entry_stat = os.lstat(name, dir_fd=dir_fd)
+                            except FileNotFoundError:
+                                # Charge disappeared entry traversal against budget.
+                                budget.consume_item()
+                                budget.commit(res, actual_operations=1)
+                                if not budget.can_admit(max_operations=1):
+                                    return False, True, tuple(active)
+                                continue
+                            if stat.S_ISDIR(entry_stat.st_mode) and not stat.S_ISLNK(entry_stat.st_mode):
+                                # Charge recursive directory descent and jump straight to child on resume.
+                                budget.consume_item()
+                                budget.commit(res, actual_operations=1)
+                                active.append(name)
+                                if not budget.can_admit(max_operations=1):
+                                    return False, True, tuple(active)
+                                descended = True
+                                break
+                            try:
+                                deleted = durable.unlink_if_same_inode(
+                                    current / name,
+                                    entry_stat.st_dev,
+                                    entry_stat.st_ino,
+                                    sync_parent=False,
+                                )
+                            except BaseException:
+                                budget.release(res)
+                                raise
+                            if deleted:
+                                changed = True
+                            budget.consume_item()
+                            budget.commit(res, actual_operations=1)
+                            if not budget.can_admit(max_operations=1):
+                                return False, True, tuple(active)
+                finally:
+                    if changed:
+                        os.fsync(dir_fd)
+        except FileNotFoundError:
+            if not active:
+                return True, False, ()
+            active.pop()
+            continue
+
+        if descended:
+            continue
+
+        res = budget.reserve(max_operations=1)
+        if res is None:
+            return False, True, tuple(active)
+        try:
+            with storage.open_directory_nofollow(current.parent) as p_fd:
+                _assert_before_delete(current)
+                try:
+                    os.rmdir(current.name, dir_fd=p_fd)
+                except FileNotFoundError:
+                    pass
+                os.fsync(p_fd)
+        except FileNotFoundError:
+            pass
+        except BaseException:
+            budget.release(res)
+            raise
+        budget.consume_item()
+        budget.commit(res, actual_operations=1)
+        if not active:
+            if parent_to_sync.exists():
+                durable.fsync_directory(parent_to_sync)
+            return True, False, ()
+        active.pop()
+        if not budget.can_admit(max_operations=1):
+            return False, True, tuple(active)
+
+
+class CleanupService:
+    """Format-7 shared task cleanup orchestrator and closed GC primitives."""
+
+    def __init__(
+        self,
+        layout: ProjectLayout | Path,
+        *,
+        project_id: kernel.ProjectId | str,
+        storage: storage.DurableStore | None = None,
+        locks: ProjectLockManager | None = None,
+        scope_fences: ScopeFenceStore | None = None,
+        blob_store: ProjectBlobStore | None = None,
+        config_store: ProjectConfigStore | None = None,
+        task_store: TaskCellStore | None = None,
+        registration_store: RegistrationStore | None = None,
+        obligation_store: ObligationStore | None = None,
+        dependency_graph: DependencyGraphStore | None = None,
+        project_tx: ProjectTx | None = None,
+        projection_sink: ProjectionSink = NULL_PROJECTION_SINK,
+        require_class_a_for_multiwriter: bool = True,
+        staging: storage.StagingArea | None = None,
+    ) -> None:
+        self._layout = layout if type(layout) is ProjectLayout else ProjectLayout(layout)
+        self._project_id = project_id if type(project_id) is kernel.ProjectId else kernel.ProjectId(project_id)
+        self._storage = storage if storage is not None else _default_storage()
+        self._locks = locks if locks is not None else ProjectLockManager(self._layout)
+        self._staging = staging if staging is not None else _default_staging(self._layout)
+        self._scope_fences = (
+            scope_fences
+            if scope_fences is not None
+            else ScopeFenceStore(self._layout, project_id=self._project_id, storage=self._storage, locks=self._locks)
+        )
+        self._blobs = (
+            blob_store
+            if blob_store is not None
+            else ProjectBlobStore(self._layout, storage=self._storage, locks=self._locks)
+        )
+        self._config = (
+            config_store
+            if config_store is not None
+            else ProjectConfigStore(self._layout, storage=self._storage, locks=self._locks)
+        )
+        self._tx = (
+            project_tx
+            if project_tx is not None
+            else ProjectTx(
+                self._layout,
+                project_id=self._project_id,
+                storage=self._storage,
+                locks=self._locks,
+                scope_fences=self._scope_fences,
+                config_store=self._config,
+                projection_sink=projection_sink,
+                require_class_a_for_multiwriter=require_class_a_for_multiwriter,
+            )
+        )
+        self._tasks = (
+            task_store
+            if task_store is not None
+            else TaskCellStore(
+                self._layout,
+                storage=self._storage,
+                locks=self._locks,
+                blob_store=self._blobs,
+                staging=self._staging,
+            )
+        )
+        self._registrations = (
+            registration_store
+            if registration_store is not None
+            else RegistrationStore(self._layout, storage=self._storage, locks=self._locks, staging=self._staging)
+        )
+        self._obligations = (
+            obligation_store
+            if obligation_store is not None
+            else ObligationStore(self._layout, storage=self._storage, locks=self._locks, staging=self._staging)
+        )
+        self._deps = (
+            dependency_graph
+            if dependency_graph is not None
+            else DependencyGraphStore(
+                self._layout,
+                project_id=self._project_id,
+                storage_store=self._storage,
+                locks=self._locks,
+                task_store=self._tasks,
+                project_tx=self._tx,
+                staging=self._staging,
+            )
+        )
+
+    def _emit_post_lock(self, events: Sequence[DomainEvent], *, tx_id: kernel.TxId, updated_at: str) -> None:
+        self._locks.assert_stack_empty()
+        if not events:
+            return
+        event_tuple = tuple(events)
+        try:
+            self._tx.projection_sink.on_committed_events(event_tuple)
+        except Exception:
+            _LOGGER.exception("ProjectionSink failed after cleanup tx_id=%s; durable state preserved.", tx_id.value)
+        try:
+            write_activity_hint_monotonic(
+                self._layout.shared_root,
+                storage=self._storage,
+                tx_id=tx_id,
+                updated_at=updated_at,
+                domain_events=event_tuple,
+            )
+        except Exception:
+            _LOGGER.exception("Activity hint update failed after cleanup tx_id=%s.", tx_id.value)
+
+    def _scan_archive_dir(
+        self,
+        directory: Path,
+        *,
+        max_bytes: int,
+        record_type: str,
+        task_id: kernel.TaskId,
+    ) -> list[tuple[kernel.MachineName | None, kernel.AttemptId | None, int | None, str]]:
+        if not _check_ancestor_dirs_no_symlink((directory,)):
+            return []
+        found: list[tuple[kernel.MachineName | None, kernel.AttemptId | None, int | None, str]] = []
+        with storage.open_directory_nofollow(directory) as dir_fd:
+            with os.scandir(dir_fd) as it:
+                names = sorted(entry.name for entry in it if entry.name.endswith(".json"))
+            for name in names:
+                try:
+                    raw = self._storage.read_bytes_limited_at(
+                        dir_fd, name, max_bytes=max_bytes, record_type=record_type
+                    )
+                    doc = storage.decode_strict_json_object(raw, max_bytes=max_bytes, record_type=record_type)
+                except (storage.StorageError, OSError, kernel.ValidationError) as exc:
+                    _fail(
+                        "cleanup_archive_corrupt",
+                        f"Failed reading {record_type} {directory / name}: {exc}",
+                        ProjectReasonCode.DURABILITY_UNKNOWN,
+                    )
+                machine, attempt_id, token = _extract_machine_and_attempt(
+                    doc, task_id, record_type=record_type, label=name
+                )
+                found.append((machine, attempt_id, token, name))
+        return found
+
+    def _collect_participation(
+        self,
+        task: TaskAggregate,
+        req: CleanupPrepareRequest,
+    ) -> tuple[tuple[kernel.MachineName, ...], dict[str, set[kernel.AttemptId]]]:
+        machines: set[kernel.MachineName] = set(req.participating_machines)
+        attempts_by_machine: dict[str, set[kernel.AttemptId]] = {}
+        for m_str, aids in req.expected_attempt_ids_by_machine.items():
+            m_name = kernel.MachineName(m_str)
+            machines.add(m_name)
+            attempts_by_machine.setdefault(m_str, set()).update(aids)
+
+        claim_records = self._scan_archive_dir(
+            self._layout.task_claim_archive_dir(task.task_id),
+            max_bytes=CLAIM_ARCHIVE_MAX_BYTES,
+            record_type="claim_archive",
+            task_id=task.task_id,
+        )
+        attempt_records = self._scan_archive_dir(
+            self._layout.attempt_archive_dir(task.task_id),
+            max_bytes=ATTEMPT_ARCHIVE_MAX_BYTES,
+            record_type="attempt_archive",
+            task_id=task.task_id,
+        )
+        token_to_machine: dict[int, kernel.MachineName] = {}
+
+        def _register_claim(
+            machine: kernel.MachineName | None,
+            attempt_id: kernel.AttemptId | None,
+            token: int | None,
+            label: str,
+        ) -> None:
+            if machine is None:
+                _fail(
+                    "cleanup_machine_unresolvable",
+                    f"Claim archive {label!r} for task {task.task_id.value!r} lacks machine_name.",
+                )
+            machines.add(machine)
+            if token is not None:
+                prior = token_to_machine.get(token)
+                if prior is not None and prior != machine:
+                    _fail(
+                        "cleanup_archive_corrupt",
+                        f"Conflicting machines ({prior.value!r} vs {machine.value!r}) for fencing_token={token} "
+                        f"of task {task.task_id.value!r}.",
+                    )
+                token_to_machine[token] = machine
+            if attempt_id is not None:
+                attempts_by_machine.setdefault(machine.value, set()).add(attempt_id)
+
+        for machine, attempt_id, token, name in claim_records:
+            _register_claim(machine, attempt_id, token, name)
+
+        if task.last_archive_ref is not None:
+            loaded_last: dict[str, Mapping[str, Any]] = {}
+            for ref, max_bytes, rec_type, expected_prefix in (
+                (
+                    task.last_archive_ref.claim_ref,
+                    CLAIM_ARCHIVE_MAX_BYTES,
+                    "claim_archive",
+                    f"claims/archive/{task.task_id.value}/",
+                ),
+                (
+                    task.last_archive_ref.attempt_ref,
+                    ATTEMPT_ARCHIVE_MAX_BYTES,
+                    "attempt_archive",
+                    f"attempts/{task.task_id.value}/",
+                ),
+            ):
+                if not ref.startswith(expected_prefix) or ".." in ref.split("/"):
+                    _fail(
+                        "cleanup_archive_invalid",
+                        f"Invalid last_archive_ref {ref!r} for task {task.task_id.value!r}.",
+                    )
+                path = self._layout.shared_root / ref
+                try:
+                    doc = self._storage.read_json_limited(path, max_bytes=max_bytes, record_type=rec_type)
+                except FileNotFoundError as exc:
+                    raise kernel.FailClosedError(
+                        "cleanup_archive_missing",
+                        f"Authoritative last_archive_ref {ref!r} missing for task {task.task_id.value!r}.",
+                        reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+                    ) from exc
+                except (storage.StorageError, OSError, kernel.ValidationError) as exc:
+                    raise kernel.FailClosedError(
+                        "cleanup_archive_corrupt",
+                        f"Authoritative last_archive_ref {ref!r} unreadable for task {task.task_id.value!r}: {exc}",
+                        reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+                    ) from exc
+                loaded_last[rec_type] = doc
+
+            expected_pair_digest = storage.canonical_json_digest(
+                {
+                    "attempt_ref": task.last_archive_ref.attempt_ref,
+                    "claim_ref": task.last_archive_ref.claim_ref,
+                    "attempt_digest": storage.canonical_json_digest(loaded_last["attempt_archive"]),
+                    "claim_digest": storage.canonical_json_digest(loaded_last["claim_archive"]),
+                }
+            )
+            if expected_pair_digest != task.last_archive_ref.digest.value:
+                _fail(
+                    "cleanup_archive_corrupt",
+                    f"last_archive_ref digest mismatch for task {task.task_id.value!r}.",
+                    ProjectReasonCode.DURABILITY_UNKNOWN,
+                )
+
+            c_machine, c_attempt, c_token = _extract_machine_and_attempt(
+                loaded_last["claim_archive"],
+                task.task_id,
+                record_type="claim_archive",
+                label=task.last_archive_ref.claim_ref,
+            )
+            _register_claim(c_machine, c_attempt, c_token, task.last_archive_ref.claim_ref)
+            a_machine, a_attempt, a_token = _extract_machine_and_attempt(
+                loaded_last["attempt_archive"],
+                task.task_id,
+                record_type="attempt_archive",
+                label=task.last_archive_ref.attempt_ref,
+            )
+            attempt_records.append((a_machine, a_attempt, a_token, task.last_archive_ref.attempt_ref))
+
+        for machine, attempt_id, token, label in attempt_records:
+            claim_machine = None if token is None else token_to_machine.get(token)
+            if machine is not None and claim_machine is not None and machine != claim_machine:
+                _fail(
+                    "cleanup_archive_corrupt",
+                    f"Conflicting machines ({machine.value!r} vs claim {claim_machine.value!r}) "
+                    f"for fencing_token={token} in attempt archive {label!r} of task {task.task_id.value!r}.",
+                )
+            resolved_machine = machine if machine is not None else claim_machine
+            if resolved_machine is None:
+                _fail(
+                    "cleanup_machine_unresolvable",
+                    f"Attempt archive {label!r} (token={token!r}) for task {task.task_id.value!r} "
+                    "cannot be resolved to any machine_name.",
+                )
+            if attempt_id is None:
+                _fail(
+                    "cleanup_archive_corrupt",
+                    f"Attempt archive {label!r} for task {task.task_id.value!r} lacks attempt_id.",
+                )
+            machines.add(resolved_machine)
+            attempts_by_machine.setdefault(resolved_machine.value, set()).add(attempt_id)
+
+        return tuple(sorted(machines)), attempts_by_machine
+
+    def _classify_machines(
+        self,
+        participating: Sequence[kernel.MachineName],
+        waivers: Mapping[str, str],
+        *,
+        ensure_durable: bool = False,
+    ) -> tuple[tuple[kernel.MachineName, ...], dict[str, dict[str, Any]]]:
+        """Classify participating machines (call under ``MACHINE(67, SH)`` for authoritative checks)."""
+        to_inspect = sorted(set(participating) | {kernel.MachineName(m) for m in waivers})
+        reg_status: dict[str, str | None] = {}
+        for machine in to_inspect:
+            reg = self._registrations.read_machine_registration(machine, ensure_durable=ensure_durable)
+            reg_status[machine.value] = None if reg is None else reg.status
+
+        for waived_name in sorted(waivers):
+            if reg_status.get(waived_name) == "eligible":
+                _conflict(
+                    "cannot_waive_eligible_machine",
+                    f"Cannot waive live eligible registered machine {waived_name!r}.",
+                )
+
+        required: list[kernel.MachineName] = []
+        exempted: dict[str, dict[str, Any]] = {}
+        for machine in sorted(set(participating)):
+            status = reg_status.get(machine.value)
+            if status in _EXEMPT_REGISTRATION_STATUSES:
+                exempted[machine.value] = {"reason": status, "waiver_reason": None}
+            elif status is None and machine.value in waivers:
+                exempted[machine.value] = {
+                    "reason": "operator_waived_unregistered_machine",
+                    "waiver_reason": waivers[machine.value],
+                }
+            else:
+                required.append(machine)
+        return tuple(required), exempted
+
+    def _validate_task_cleanable_fields(self, task: TaskAggregate) -> None:
+        if task.phase not in kernel.TERMINAL_TASK_PHASES:
+            _conflict(
+                "task_not_terminal",
+                f"Task {task.task_id.value!r} phase {task.phase!r} is not terminal.",
+            )
+        if task.active_claim is not None:
+            _conflict("task_has_active_claim", f"Task {task.task_id.value!r} still has an active claim.")
+        if task.current_attempt is not None:
+            _conflict("task_has_current_attempt", f"Task {task.task_id.value!r} still has a live current attempt.")
+        if task.detached_live_attempts.total_live_count != 0:
+            _conflict(
+                "task_has_detached_live_attempts",
+                f"Task {task.task_id.value!r} still has {task.detached_live_attempts.total_live_count} detached "
+                "live attempt(s).",
+            )
+        if task.pending_releases.total_pending_count != 0:
+            _conflict(
+                "task_has_pending_releases",
+                f"Task {task.task_id.value!r} still has {task.pending_releases.total_pending_count} pending "
+                "release(s).",
+            )
+
+    def _validate_task_cleanable_locked(self, task: TaskAggregate) -> None:
+        self._validate_task_cleanable_fields(task)
+        if self._deps.has_live_dependents(task.task_id, ensure_durable=True):
+            _conflict(
+                "task_has_live_dependents",
+                f"Task {task.task_id.value!r} still has direct dependents in the dependency graph.",
+            )
+
+    def _find_prepare_cleanup_decision(
+        self,
+        task: TaskAggregate,
+        obligation_id: kernel.OperationId,
+    ) -> TxDecisionRecord:
+        for rec in task.tx_decisions.hot.values():
+            if rec.op_kind == "prepare_task_cleanup" and rec.summary.get("obligation_id") == obligation_id.value:
+                return rec
+        cursor = task.tx_decisions.cold_index_root
+        seen: set[str] = set()
+        base_dir = self._layout.task_dir(task.task_id)
+        while cursor is not None:
+            if cursor.page_ref in seen:
+                _fail("decision_index_cycle", f"Cycle in decision index chain for {task.task_id.value!r}.")
+            seen.add(cursor.page_ref)
+            raw_page = storage.read_immutable_page(
+                base_dir / cursor.page_ref,
+                max_bytes=_DECISION_INDEX_PAGE_MAX_BYTES,
+                expected_sha256=cursor.digest.value,
+                ensure_durable=True,
+            )
+            items = raw_page.get("items")
+            if type(items) is not list:
+                _fail("corrupt_decision_index", f"Invalid items in {cursor.page_ref}.")
+            for item in items:
+                if not isinstance(item, Mapping) or type(item.get("tx_id")) is not str:
+                    _fail("corrupt_decision_index", f"Invalid entry in {cursor.page_ref}.")
+                rec = self._tasks.lookup_tx_decision(
+                    task.task_id,
+                    kernel.TxId(item["tx_id"]),
+                    snapshot=task,
+                    ensure_durable=True,
+                )
+                if (
+                    rec is not None
+                    and rec.op_kind == "prepare_task_cleanup"
+                    and rec.summary.get("obligation_id") == obligation_id.value
+                ):
+                    return rec
+            prev_raw = raw_page.get("prev_page")
+            if prev_raw is None:
+                cursor = None
+            else:
+                if not isinstance(prev_raw, Mapping):
+                    _fail("corrupt_decision_index", f"Invalid prev_page in {cursor.page_ref}.")
+                cursor = _page_ref_cursor(prev_raw)
+        _fail(
+            "cleanup_plan_missing",
+            f"Missing prepare_task_cleanup decision for task {task.task_id.value!r} "
+            f"and obligation {obligation_id.value!r}.",
+            ProjectReasonCode.DURABILITY_UNKNOWN,
+        )
+
+    def _recover_frozen_cleanup_plan(
+        self,
+        task: TaskAggregate,
+        obligation_id: kernel.OperationId,
+        req: CleanupPrepareRequest,
+    ) -> dict[str, Any]:
+        decision = self._find_prepare_cleanup_decision(task, obligation_id)
+        plan_blob_ref = decision.summary.get("plan_blob_ref")
+        plan_digest_raw = decision.summary.get("plan_digest")
+        if type(plan_blob_ref) is not str or type(plan_digest_raw) is not str:
+            _fail(
+                "cleanup_plan_missing",
+                f"prepare_task_cleanup decision for {task.task_id.value!r} lacks frozen plan_blob_ref/plan_digest.",
+                ProjectReasonCode.DURABILITY_UNKNOWN,
+            )
+        plan_digest = kernel.Digest(plan_digest_raw)
+        raw_plan = self._blobs.read_json(plan_blob_ref, expected_digest=plan_digest)
+        try:
+            plan = storage.require_mapping_exact_keys(raw_plan, _CLEANUP_PLAN_KEYS, record_type="task_cleanup_plan")
+        except storage.StrictJsonError as exc:
+            raise kernel.FailClosedError(
+                "cleanup_plan_corrupt",
+                str(exc),
+                reason=project_reason(ProjectReasonCode.INVARIANT_VIOLATION),
+            ) from exc
+        if (
+            plan["schema_format"] != FORMAT_VERSION
+            or plan["kind"] != _CLEANUP_PLAN_KIND
+            or plan["task_id"] != req.task_id.value
+            or plan["obligation_id"] != obligation_id.value
+        ):
+            _fail("cleanup_plan_corrupt", f"Frozen cleanup plan header mismatch for {req.task_id.value!r}.")
+
+        _validate_plan_compatibility(plan, req, plan_label=plan_blob_ref)
+
+        return {
+            "task_id": str(plan["task_id"]),
+            "group_name": plan["group_name"],
+            "required_machines": [str(m) for m in plan["required_machines"]],
+            "expected_attempt_ids_by_machine": {
+                str(m): [str(aid) for aid in aids] for m, aids in plan["expected_attempt_ids_by_machine"].items()
+            },
+            "exempted_machines": {str(m): dict(info) for m, info in plan["exempted_machines"].items()},
+            "last_attempt_number": int(plan["last_attempt_number"]),
+            "fencing_epoch": int(plan["fencing_epoch"]),
+            "submission_op_id": plan["submission_op_id"],
+            "previous_ready_owner": plan["previous_ready_owner"],
+            "plan_blob_ref": plan_blob_ref,
+            "plan_digest": plan_digest.value,
+        }
+
+    def _prepared_from_obligation(
+        self,
+        record: ObligationRecord,
+        *,
+        created: bool,
+        tx_id: kernel.TxId | None,
+    ) -> CleanupPrepared:
+        payload = record.payload
+        task_id = kernel.TaskId(str(payload["task_id"]))
+        required = tuple(kernel.MachineName(str(m)) for m in payload.get("required_machines", ()))
+        raw_attempts = payload.get("expected_attempt_ids_by_machine", {})
+        expected_map = {
+            str(m): frozenset(kernel.AttemptId.parse(str(aid)) for aid in aids) for m, aids in raw_attempts.items()
+        }
+        exempted = {str(m): dict(info) for m, info in payload.get("exempted_machines", {}).items()}
+        acks = payload.get("acknowledgements", {})
+        all_acked = all(m.value in acks or m.value in exempted for m in required)
+        return CleanupPrepared(
+            obligation_id=record.obligation_id,
+            task_id=task_id,
+            final_task_rev=kernel.Revision(int(payload["final_task_rev"])),
+            required_machines=required,
+            expected_attempt_ids_by_machine=expected_map,
+            exempted_machines=exempted,
+            all_required_acknowledged=all_acked,
+            created=created,
+            tx_id=tx_id,
+        )
+
+    def prepare_task_cleanup(
+        self,
+        req: CleanupPrepareRequest,
+        *,
+        actor: kernel.VerifiedActor,
+        updated_at: datetime | str | None = None,
+        fence: storage.MutationFence | None = None,
+    ) -> CleanupPrepared:
+        """Validate cleanability, freeze participating machines, set ``cleanup_pending``, and enqueue obligation."""
+        _require_type("req", req, CleanupPrepareRequest)
+        checked_actor = _require_actor(actor)
+        checked_actor.require(_PREPARE_CAPABILITIES, operation="prepare_task_cleanup")
+        _require_type("fence", fence, storage.MutationFence, optional=True)
+        self._locks.assert_stack_empty()
+
+        resolved_obl_id = (
+            req.obligation_id
+            if req.obligation_id is not None
+            else kernel.OperationId(_derive_bounded_id("cleanup", req.task_id.value))
+        )
+        tx_id = req.tx_id if req.tx_id is not None else _new_tx_id("prep-clean")
+        now_str = _normalize_utc(updated_at)
+        due_str = now_str if req.due_at is None else str(req.due_at)
+
+        existing_obl = self._obligations.read_obligation_item(resolved_obl_id, ensure_durable=False)
+        if existing_obl is not None:
+            if existing_obl.obligation_kind != "task_cleanup" or existing_obl.target_id != req.task_id.value:
+                _conflict(
+                    "obligation_id_conflict",
+                    f"Obligation {resolved_obl_id.value!r} already exists for another kind/target.",
+                )
+            if existing_obl.state in TERMINAL_OBLIGATION_STATES:
+                _conflict(
+                    "cleanup_obligation_terminal",
+                    f"Cleanup obligation {resolved_obl_id.value!r} is already {existing_obl.state}.",
+                )
+            _validate_plan_compatibility(
+                existing_obl.payload,
+                req,
+                plan_label=str(existing_obl.payload.get("plan_blob_ref", resolved_obl_id.value)),
+            )
+            return self._prepared_from_obligation(existing_obl, created=False, tx_id=None)
+
+        obl_payload: dict[str, Any] | None = None
+        final_task_rev: kernel.Revision | None = None
+        marked_task = False
+
+        for _attempt in range(_MAX_PLAN_RETRIES):
+            if self._tasks.has_tombstone(req.task_id):
+                _conflict(
+                    "task_cleaned",
+                    f"Task {req.task_id.value!r} has already been cleaned.",
+                    ProjectReasonCode.TASK_CLEANED,
+                )
+            pre_task = self._tasks.read_task(req.task_id, ensure_durable=False)
+            if pre_task is None:
+                _fail("task_not_found", f"Task {req.task_id.value!r} not found.", ProjectReasonCode.TASK_NOT_FOUND)
+            if pre_task.control.cleanup_pending:
+                if pre_task.control.cleanup_op_id not in (None, resolved_obl_id):
+                    _conflict(
+                        "task_cleanup_already_prepared",
+                        f"Task {req.task_id.value!r} is pending cleanup under {pre_task.control.cleanup_op_id!r}.",
+                    )
+                pre_machines: tuple[kernel.MachineName, ...] = ()
+                machines_to_lock: tuple[kernel.MachineName, ...] = ()
+            else:
+                pre_machines, _ = self._collect_participation(pre_task, req)
+                self._classify_machines(pre_machines, req.operator_waived_unregistered_machine, ensure_durable=False)
+                machines_to_lock = tuple(
+                    sorted(
+                        set(pre_machines) | {kernel.MachineName(m) for m in req.operator_waived_unregistered_machine}
+                    )
+                )
+            pre_owner = _task_ready_owner(pre_task)
+            obs_scope = observation_shard_scope_key(req.task_id)
+            lock_specs: list[LockSpec] = [
+                LockSpec(self._locks.schema_key(), mode="shared", create=False),
+                LockSpec(self._locks.dependency_graph_key(), mode="exclusive"),
+            ]
+            if pre_task.group_name is not None:
+                lock_specs.append(LockSpec(self._locks.group_key(pre_task.group_name), mode="exclusive"))
+            lock_specs.append(LockSpec(self._locks.task_key(req.task_id), mode="exclusive"))
+            # Serialize machine registrations against concurrent register_machine (66 -> 67 EX).
+            for machine in machines_to_lock:
+                lock_specs.append(LockSpec(self._locks.machine_key(machine), mode="shared", create=True))
+            if self._tx.require_class_a_for_multiwriter:
+                lock_specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
+            lock_specs.append(LockSpec(self._locks.scope_key(pre_owner), mode="exclusive"))
+            if obs_scope != pre_owner:
+                lock_specs.append(LockSpec(self._locks.scope_key(obs_scope), mode="exclusive"))
+
+            replan = False
+            with storage.fenced_mutations(fence), ExitStack() as stack:
+                if self._tx.require_class_a_for_multiwriter:
+                    self._config.require_multiwriter_qualified()
+                acqs = stack.enter_context(self._locks.acquire_specs(lock_specs))
+                failed = next((item for item in acqs if not item.acquired), None)
+                if failed is not None:
+                    _fail(
+                        "lock_unavailable",
+                        f"Failed acquiring {failed.key.canonical_path}: {failed.reason}",
+                        ProjectReasonCode.LOCK_CONTENDED,
+                    )
+                if self._tx.require_class_a_for_multiwriter:
+                    self._config.require_multiwriter_qualified()
+                if self._tasks.has_tombstone(req.task_id):
+                    _conflict(
+                        "task_cleaned",
+                        f"Task {req.task_id.value!r} has already been cleaned.",
+                        ProjectReasonCode.TASK_CLEANED,
+                    )
+                task = self._tasks.read_task(req.task_id, ensure_durable=True)
+                if task is None:
+                    _fail("task_not_found", f"Task {req.task_id.value!r} not found.", ProjectReasonCode.TASK_NOT_FOUND)
+                if task.rev is None or task.cell_incarnation is None:
+                    _fail("corrupt_task_record", f"Task {req.task_id.value!r} missing rev/cell_incarnation.")
+                if task.group_name != pre_task.group_name or _task_ready_owner(task) != pre_owner:
+                    replan = True
+                elif task.control.cleanup_pending:
+                    if task.control.cleanup_op_id not in (None, resolved_obl_id):
+                        _conflict(
+                            "task_cleanup_already_prepared",
+                            f"Task {req.task_id.value!r} is pending cleanup under {task.control.cleanup_op_id!r}.",
+                        )
+                    recovered = self._recover_frozen_cleanup_plan(task, resolved_obl_id, req)
+                    final_task_rev = task.rev
+                    obl_payload = {
+                        **recovered,
+                        "final_task_rev": final_task_rev.value,
+                        "acknowledgements": {},
+                    }
+                else:
+                    if pre_task.control.cleanup_pending:
+                        replan = True
+                    else:
+                        self._validate_task_cleanable_locked(task)
+                        locked_machines, expected_by_machine = self._collect_participation(task, req)
+                        if not set(locked_machines).issubset(set(machines_to_lock)):
+                            replan = True
+                        else:
+                            # Authoritative revalidation under held MACHINE(67, SH) locks.
+                            locked_required, locked_exempted = self._classify_machines(
+                                locked_machines,
+                                req.operator_waived_unregistered_machine,
+                                ensure_durable=True,
+                            )
+                            expected_frozen = {m: frozenset(aids) for m, aids in sorted(expected_by_machine.items())}
+                            plan_body: dict[str, Any] = {
+                                "schema_format": FORMAT_VERSION,
+                                "kind": _CLEANUP_PLAN_KIND,
+                                "task_id": req.task_id.value,
+                                "obligation_id": resolved_obl_id.value,
+                                "group_name": None if task.group_name is None else task.group_name.value,
+                                "required_machines": [m.value for m in locked_required],
+                                "expected_attempt_ids_by_machine": {
+                                    m: sorted(aid.value for aid in aids) for m, aids in sorted(expected_frozen.items())
+                                },
+                                "exempted_machines": locked_exempted,
+                                "last_attempt_number": task.next_attempt_number - 1,
+                                "fencing_epoch": task.fencing_epoch,
+                                "submission_op_id": (
+                                    None if task.submission_op_id is None else task.submission_op_id.value
+                                ),
+                                "previous_ready_owner": pre_owner.value,
+                            }
+                            plan_blob = self._blobs.put_json(plan_body, mutation_fence=fence)
+                            plan_blob_ref = format_blob_ref(plan_blob.sha256)
+                            plan_digest = kernel.Digest(plan_blob.sha256)
+                            target_rev = task.rev.value + 1
+                            nonce = secrets.token_hex(16)
+                            input_digest = kernel.Digest(
+                                storage.canonical_json_digest(
+                                    {
+                                        "task_id": req.task_id.value,
+                                        "obligation_id": resolved_obl_id.value,
+                                        "plan_blob_ref": plan_blob_ref,
+                                        "plan_digest": plan_digest.value,
+                                    }
+                                )
+                            )
+                            decision = TxDecisionRecord(
+                                tx_id=tx_id,
+                                subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                                op_kind="prepare_task_cleanup",
+                                outcome="committed",
+                                commit_nonce=nonce,
+                                input_digest=input_digest,
+                                rev=target_rev,
+                                summary={
+                                    "obligation_id": resolved_obl_id.value,
+                                    "plan_blob_ref": plan_blob_ref,
+                                    "plan_digest": plan_digest.value,
+                                    "required_count": len(locked_required),
+                                    "exempted_count": len(locked_exempted),
+                                },
+                            )
+                            updated_control = replace(
+                                task.control,
+                                cleanup_pending=True,
+                                cleanup_op_id=resolved_obl_id,
+                            )
+                            bounded_task, pre_commit = self._tasks.prepare_overflows(
+                                task,
+                                tx_id=tx_id,
+                                add_decisions=(decision,),
+                                updated_at=now_str,
+                                control=updated_control,
+                                actor=TaskActor.from_verified(checked_actor),
+                            )
+                            for scope_key in dict.fromkeys((pre_owner, obs_scope)):
+                                self._scope_fences.mark_pending_pre_write(
+                                    ScopeTouch(
+                                        scope_key=scope_key,
+                                        entity_kind="task",
+                                        subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                                        subject_id=req.task_id.value,
+                                        min_source_rev=target_rev,
+                                        op_kind="prepare_task_cleanup",
+                                    ),
+                                    tx_id=tx_id,
+                                    updated_at=now_str,
+                                    actor=checked_actor,
+                                )
+                            pre_commit()
+                            cas_outcome = self._tasks.cell(req.task_id).cas_publish(
+                                task.rev.value,
+                                bounded_task.to_payload(),
+                                tx_id=tx_id.value,
+                                commit_nonce=nonce,
+                                causal_chain_verifier=self._tasks.build_causal_chain_verifier(req.task_id),
+                                expected_incarnation=task.cell_incarnation.value,
+                            )
+                            if isinstance(cas_outcome, storage.Lost):
+                                replan = True
+                            elif isinstance(cas_outcome, storage.Unknown):
+                                _fail(
+                                    "cleanup_prepare_indeterminate",
+                                    cas_outcome.reason,
+                                    ProjectReasonCode.TX_INDETERMINATE,
+                                )
+                            else:
+                                final_task_rev = kernel.Revision(cas_outcome.proof.rev)
+                                obl_payload = {
+                                    "task_id": plan_body["task_id"],
+                                    "group_name": plan_body["group_name"],
+                                    "final_task_rev": final_task_rev.value,
+                                    "required_machines": plan_body["required_machines"],
+                                    "expected_attempt_ids_by_machine": plan_body["expected_attempt_ids_by_machine"],
+                                    "exempted_machines": plan_body["exempted_machines"],
+                                    "acknowledgements": {},
+                                    "last_attempt_number": plan_body["last_attempt_number"],
+                                    "fencing_epoch": plan_body["fencing_epoch"],
+                                    "submission_op_id": plan_body["submission_op_id"],
+                                    "previous_ready_owner": plan_body["previous_ready_owner"],
+                                    "plan_blob_ref": plan_blob_ref,
+                                    "plan_digest": plan_digest.value,
+                                }
+                                marked_task = True
+            self._locks.assert_stack_empty()
+            if not replan:
+                break
+        else:
+            _conflict("cleanup_prepare_conflict", f"Exceeded retries preparing cleanup for {req.task_id.value!r}.")
+
+        assert obl_payload is not None and final_task_rev is not None
+        all_ready = not obl_payload["required_machines"]
+        initial_phase = "ready_to_finalize" if all_ready else "awaiting_acks"
+        enqueue_outcome = self._obligations.enqueue_obligation(
+            obligation_id=resolved_obl_id,
+            obligation_kind="task_cleanup",
+            target_id=req.task_id.value,
+            tx_id=_new_tx_id("obl-clean"),
+            actor=checked_actor,
+            phase=initial_phase,
+            cursor={"stage": initial_phase, "fences_pushed": False, "remaining_dirs": []},
+            payload=obl_payload,
+            state="PENDING" if all_ready else "WAITING",
+            due_at=due_str,
+            draining_eligible=True,
+            idle_blocking=all_ready,
+            wait_scope=None if all_ready else kernel.WaitScope.PEER_LOCAL,
+            dedup_active_target=True,
+            created_at=now_str,
+            mutation_fence=fence,
+        )
+        if enqueue_outcome.status != "committed" or enqueue_outcome.record is None:
+            if (
+                req.obligation_id is None
+                and enqueue_outcome.status == "conflict"
+                and enqueue_outcome.record is not None
+                and enqueue_outcome.record.obligation_kind == "task_cleanup"
+                and enqueue_outcome.record.target_id == req.task_id.value
+                and enqueue_outcome.record.state not in TERMINAL_OBLIGATION_STATES
+            ):
+                _validate_plan_compatibility(
+                    enqueue_outcome.record.payload,
+                    req,
+                    plan_label=str(
+                        enqueue_outcome.record.payload.get("plan_blob_ref", enqueue_outcome.record.obligation_id.value)
+                    ),
+                )
+                return self._prepared_from_obligation(enqueue_outcome.record, created=False, tx_id=None)
+            _conflict(
+                "cleanup_enqueue_failed",
+                f"Failed to enqueue task_cleanup obligation {resolved_obl_id.value!r}: {enqueue_outcome.status}",
+                ProjectReasonCode.OBLIGATION_CONFLICT,
+            )
+        return self._prepared_from_obligation(
+            enqueue_outcome.record,
+            created=marked_task,
+            tx_id=tx_id if marked_task else None,
+        )
+
+    def record_cleanup_ack(
+        self,
+        req: CleanupAckRequest,
+        *,
+        actor: kernel.VerifiedActor,
+        fence: storage.MutationFence | None = None,
+    ) -> CleanupAckOutcome:
+        """Record a strongly evidenced per-machine cleanup acknowledgement idempotently."""
+        _require_type("req", req, CleanupAckRequest)
+        checked_actor = _require_any_capability(
+            actor,
+            _ACK_ANY_CAPABILITIES,
+            fallback_required=kernel.PrincipalCapabilities.RECONCILE_SETTLED_CLEANUP,
+            operation="record_cleanup_ack",
+        )
+        _require_type("fence", fence, storage.MutationFence, optional=True)
+        self._locks.assert_stack_empty()
+
+        # Defense-in-depth in case a caller bypassed dataclass __post_init__.
+        if (
+            type(req.proof_kind) is not str
+            or req.proof_kind not in _VALID_PROOF_KINDS
+            or type(req.receipt_id) is not str
+            or not req.receipt_id.strip()
+            or len(req.receipt_id.encode("utf-8")) > _MAX_RECEIPT_ID_BYTES
+            or type(req.receipt_digest) is not kernel.Digest
+            or type(req.verified_attempt_ids) is not frozenset
+            or any(type(aid) is not kernel.AttemptId for aid in req.verified_attempt_ids)
+        ):
+            return CleanupAckOutcome(
+                status="rejected",
+                obligation_id=req.obligation_id,
+                machine_name=req.machine_name,
+                all_required_acknowledged=False,
+                reason=project_reason(ProjectReasonCode.VALIDATION_FAILED),
+            )
+
+        # Bind acknowledgement machine identity strictly to actor.machine_name.
+        if checked_actor.machine_name != req.machine_name:
+            all_acked_cur = False
+            cur_obl = self._obligations.read_obligation_item(req.obligation_id, ensure_durable=False)
+            if cur_obl is not None and cur_obl.obligation_kind == "task_cleanup":
+                cur_req = [str(m) for m in cur_obl.payload.get("required_machines", ())]
+                cur_ex = cur_obl.payload.get("exempted_machines", {})
+                cur_acks = cur_obl.payload.get("acknowledgements", {})
+                all_acked_cur = all(m in cur_acks or m in cur_ex for m in cur_req)
+            return CleanupAckOutcome(
+                status="rejected",
+                obligation_id=req.obligation_id,
+                machine_name=req.machine_name,
+                all_required_acknowledged=all_acked_cur,
+                reason=project_reason(ProjectReasonCode.INVARIANT_VIOLATION),
+            )
+
+        incoming_entry: dict[str, Any] = {
+            "proof_kind": req.proof_kind,
+            "receipt_id": req.receipt_id,
+            "receipt_digest": req.receipt_digest.value,
+            "verified_attempt_ids": sorted(aid.value for aid in req.verified_attempt_ids),
+            "acknowledged_at": req.acknowledged_at,
+        }
+        incoming_sig = _ack_proof_signature(incoming_entry)
+
+        for _attempt in range(_MAX_ACK_RETRIES):
+            record = self._obligations.read_obligation_item(req.obligation_id, ensure_durable=True)
+            if record is None or record.state in TERMINAL_OBLIGATION_STATES:
+                return CleanupAckOutcome(
+                    status="rejected",
+                    obligation_id=req.obligation_id,
+                    machine_name=req.machine_name,
+                    all_required_acknowledged=False,
+                    reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+                )
+            if record.obligation_kind != "task_cleanup" or record.target_id != req.task_id.value:
+                return CleanupAckOutcome(
+                    status="rejected",
+                    obligation_id=req.obligation_id,
+                    machine_name=req.machine_name,
+                    all_required_acknowledged=False,
+                    reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+                )
+
+            payload = record.payload
+            required_list = [str(m) for m in payload.get("required_machines", ())]
+            exempted_map = payload.get("exempted_machines", {})
+            acks_raw = payload.get("acknowledgements", {})
+            acks = {str(m): dict(entry) for m, entry in acks_raw.items()}
+            all_acked_before = all(m in acks or m in exempted_map for m in required_list)
+
+            if req.machine_name.value not in required_list:
+                return CleanupAckOutcome(
+                    status="rejected",
+                    obligation_id=req.obligation_id,
+                    machine_name=req.machine_name,
+                    all_required_acknowledged=all_acked_before,
+                    reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+                )
+
+            expected_raw = payload.get("expected_attempt_ids_by_machine", {}).get(req.machine_name.value, ())
+            expected_ids = frozenset(kernel.AttemptId.parse(str(aid)) for aid in expected_raw)
+            if not (req.verified_attempt_ids >= expected_ids):
+                return CleanupAckOutcome(
+                    status="rejected",
+                    obligation_id=req.obligation_id,
+                    machine_name=req.machine_name,
+                    all_required_acknowledged=all_acked_before,
+                    reason=project_reason(ProjectReasonCode.VALIDATION_FAILED),
+                )
+
+            existing = acks.get(req.machine_name.value)
+            if existing is not None:
+                if _ack_proof_signature(existing) == incoming_sig:
+                    return CleanupAckOutcome(
+                        status="already_recorded",
+                        obligation_id=req.obligation_id,
+                        machine_name=req.machine_name,
+                        all_required_acknowledged=all_acked_before,
+                    )
+                return CleanupAckOutcome(
+                    status="rejected",
+                    obligation_id=req.obligation_id,
+                    machine_name=req.machine_name,
+                    all_required_acknowledged=all_acked_before,
+                    reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+                )
+
+            acks[req.machine_name.value] = incoming_entry
+            all_acked_after = all(m in acks or m in exempted_map for m in required_list)
+            next_phase = "ready_to_finalize" if all_acked_after else "awaiting_acks"
+            commit_req = CommitObligationStepRequest(
+                expected_key=record.key,
+                tx_id=_new_tx_id("ack-clean"),
+                next_state="PENDING" if all_acked_after else "WAITING",
+                next_phase=next_phase,
+                next_cursor={"stage": next_phase, "fences_pushed": False, "remaining_dirs": []},
+                next_due_at=req.acknowledged_at,
+                idle_blocking=all_acked_after,
+                wait_scope=None if all_acked_after else kernel.WaitScope.PEER_LOCAL,
+                payload_updates={"acknowledgements": acks},
+                updated_at=req.acknowledged_at,
+            )
+            step_outcome = self._obligations.commit_obligation_step(
+                commit_req,
+                actor=checked_actor,
+                mutation_fence=fence,
+            )
+            if step_outcome.status == "committed":
+                return CleanupAckOutcome(
+                    status="recorded",
+                    obligation_id=req.obligation_id,
+                    machine_name=req.machine_name,
+                    all_required_acknowledged=all_acked_after,
+                )
+            if step_outcome.status != "conflict":
+                return CleanupAckOutcome(
+                    status="rejected",
+                    obligation_id=req.obligation_id,
+                    machine_name=req.machine_name,
+                    all_required_acknowledged=all_acked_before,
+                    reason=step_outcome.reason or project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+                )
+
+        return CleanupAckOutcome(
+            status="rejected",
+            obligation_id=req.obligation_id,
+            machine_name=req.machine_name,
+            all_required_acknowledged=False,
+            reason=project_reason(ProjectReasonCode.CAS_CONFLICT),
+        )
+
+    def _ensure_tombstone_first(
+        self,
+        req: FinalizeTaskCleanupStepRequest,
+        *,
+        obligation: ObligationRecord,
+        actor: kernel.VerifiedActor,
+        cleaned_at_str: str,
+        fence: storage.MutationFence | None,
+    ) -> TaskTombstone:
+        payload = obligation.payload
+        required = tuple(kernel.MachineName(str(m)) for m in payload.get("required_machines", ()))
+        acks = {str(m): dict(entry) for m, entry in payload.get("acknowledgements", {}).items()}
+        lock_specs = (
+            LockSpec(self._locks.schema_key(), mode="shared", create=False),
+            LockSpec(self._locks.task_key(req.task_id), mode="exclusive"),
+        )
+        with storage.fenced_mutations(fence), self._locks.acquire_specs(lock_specs) as acqs:
+            failed = next((item for item in acqs if not item.acquired), None)
+            if failed is not None:
+                _fail(
+                    "lock_unavailable",
+                    f"Failed acquiring {failed.key.canonical_path}: {failed.reason}",
+                    ProjectReasonCode.LOCK_CONTENDED,
+                )
+            existing = self._tasks.read_tombstone(req.task_id, ensure_durable=True)
+            if existing is not None:
+                if existing.cleanup_obligation_id != req.obligation_id:
+                    _conflict(
+                        "tombstone_obligation_mismatch",
+                        f"Existing tombstone for {req.task_id.value!r} belongs to "
+                        f"{existing.cleanup_obligation_id.value!r}.",
+                    )
+                return existing
+            # Derive final_task_rev from the latest durable Task head under TASK(50, EX).
+            task = self._tasks.read_task(req.task_id, ensure_durable=True)
+            if task is None:
+                _fail(
+                    "cleanup_task_missing",
+                    f"Task {req.task_id.value!r} missing before tombstone creation.",
+                    ProjectReasonCode.TASK_NOT_FOUND,
+                )
+            if task.rev is None:
+                _fail("corrupt_task_record", f"Task {req.task_id.value!r} missing rev.")
+            if not task.control.cleanup_pending or task.control.cleanup_op_id not in (None, req.obligation_id):
+                _conflict(
+                    "task_cleanup_not_pending",
+                    f"Task {req.task_id.value!r} is not pending cleanup for {req.obligation_id.value!r}.",
+                )
+            self._validate_task_cleanable_fields(task)
+            tombstone = TaskTombstone(
+                task_id=req.task_id,
+                cleanup_obligation_id=req.obligation_id,
+                cleaned_at=cleaned_at_str,
+                cleaned_by_machine=actor.machine_name,
+                final_task_rev=task.rev,
+                required_machines=required,
+                last_attempt_number=task.next_attempt_number - 1,
+                fencing_epoch=task.fencing_epoch,
+                group_name=task.group_name,
+                submission_op_id=task.submission_op_id,
+                acknowledgements=acks,
+            )
+            self._tasks.write_tombstone(tombstone, mutation_fence=fence)
+            verified = self._tasks.read_tombstone(req.task_id, ensure_durable=True)
+            if verified is None:
+                _fail(
+                    "tombstone_durability_failed",
+                    f"Tombstone missing after durable write for {req.task_id.value!r}.",
+                    ProjectReasonCode.DURABILITY_UNKNOWN,
+                )
+            return verified
+
+    def _remove_edges_and_push_fences(
+        self,
+        task_id: kernel.TaskId,
+        *,
+        final_task_rev: kernel.Revision,
+        previous_ready_owner: kernel.ScopeKey | None,
+        tx_id: kernel.TxId,
+        cleaned_at_str: str,
+        actor: kernel.VerifiedActor,
+        fence: storage.MutationFence | None,
+    ) -> DomainEvent | None:
+        dep_graph_pre = self._deps.read_dependency_graph(ensure_durable=False)
+        target_shard_idx = dependency_shard_index(task_id)
+        dep_shards: set[kernel.ScopeKey] = {dependency_shard_scope_key(task_id)}
+        shard_key = f"{target_shard_idx:02x}"
+        if shard_key in dep_graph_pre.edge_shards:
+            # Read outgoing prereqs without mutating so we fence every affected dep shard.
+            cursor = dep_graph_pre.edge_shards[shard_key]
+            seen_refs: set[str] = set()
+            while cursor is not None and cursor.ref not in seen_refs:
+                seen_refs.add(cursor.ref)
+                page = self._deps.read_dependency_edge_page(
+                    cursor.ref, expected_digest=cursor.digest, ensure_durable=False
+                )
+                for entry in page.items:
+                    if entry.task_id == task_id:
+                        for prereq in entry.depends_on:
+                            dep_shards.add(dependency_shard_scope_key(prereq))
+                cursor = page.prev_page
+
+        obs_scope = observation_shard_scope_key(task_id)
+        dep_graph_scope = kernel.ScopeKey("dep:graph")
+        permanent_scopes = [
+            *([] if previous_ready_owner is None else [previous_ready_owner]),
+            obs_scope,
+            *sorted(dep_shards, key=lambda sk: sk.value),
+        ]
+        lock_specs: list[LockSpec] = [
+            LockSpec(self._locks.schema_key(), mode="shared", create=False),
+            LockSpec(self._locks.dependency_graph_key(), mode="exclusive"),
+            LockSpec(self._locks.scope_key(dep_graph_scope), mode="exclusive"),
+        ]
+        if self._tx.require_class_a_for_multiwriter:
+            lock_specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
+        for sk in dict.fromkeys(permanent_scopes):
+            lock_specs.append(LockSpec(self._locks.scope_key(sk), mode="exclusive"))
+
+        dep_event: DomainEvent | None = None
+        with storage.fenced_mutations(fence), self._locks.acquire_specs(lock_specs) as acqs:
+            failed = next((item for item in acqs if not item.acquired), None)
+            if failed is not None:
+                _fail(
+                    "lock_unavailable",
+                    f"Failed acquiring {failed.key.canonical_path}: {failed.reason}",
+                    ProjectReasonCode.LOCK_CONTENDED,
+                )
+            if self._tx.require_class_a_for_multiwriter:
+                self._config.require_multiwriter_qualified()
+            has_outgoing_edges = False
+            graph_now = self._deps.read_dependency_graph(ensure_durable=True)
+            if shard_key in graph_now.edge_shards:
+                cursor = graph_now.edge_shards[shard_key]
+                seen_refs_now: set[str] = set()
+                while cursor is not None and cursor.ref not in seen_refs_now and not has_outgoing_edges:
+                    seen_refs_now.add(cursor.ref)
+                    page = self._deps.read_dependency_edge_page(
+                        cursor.ref, expected_digest=cursor.digest, ensure_durable=True
+                    )
+                    if any(entry.task_id == task_id for entry in page.items):
+                        has_outgoing_edges = True
+                        break
+                    cursor = page.prev_page
+
+            for sk in dict.fromkeys(permanent_scopes):
+                self._scope_fences.mark_pending_pre_write(
+                    ScopeTouch(
+                        scope_key=sk,
+                        entity_kind="task",
+                        subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                        subject_id=task_id.value,
+                        min_source_rev=final_task_rev.value,
+                        op_kind="task_cleanup",
+                        permanent_delete=True,
+                    ),
+                    tx_id=tx_id,
+                    updated_at=cleaned_at_str,
+                    actor=actor,
+                )
+            if has_outgoing_edges:
+                target_graph_rev = graph_now.graph_rev + 1
+                self._scope_fences.mark_pending_pre_write(
+                    ScopeTouch(
+                        scope_key=dep_graph_scope,
+                        entity_kind="dependency",
+                        subject_id="dependency-graph",
+                        min_source_rev=target_graph_rev,
+                        expected_graph_rev=target_graph_rev,
+                        op_kind="task_cleanup",
+                    ),
+                    tx_id=tx_id,
+                    updated_at=cleaned_at_str,
+                    actor=actor,
+                )
+            _next_graph_snap, dep_event = self._deps.remove_task_edges_locked(
+                task_id,
+                tx_id=tx_id,
+                op_kind="task_cleanup",
+                updated_at=cleaned_at_str,
+                mutation_fence=fence,
+            )
+        self._locks.assert_stack_empty()
+        return dep_event
+
+    def _clean_task_directories(
+        self,
+        task_id: kernel.TaskId,
+        *,
+        budget: kernel.WorkBudget,
+        fence: storage.MutationFence | None,
+        active_dir: str | None = None,
+        active_subpath: tuple[str, ...] = (),
+    ) -> tuple[list[str], bool, str | None, tuple[str, ...]]:
+        """Clean task artifact dirs in exact B6 order; ``tasks/<id>/`` strictly last."""
+        targets: tuple[tuple[str, Path, Path, bool], ...] = (
+            ("attempts", self._layout.attempt_archive_dir(task_id), self._layout.attempts_dir, False),
+            ("claims_archive", self._layout.task_claim_archive_dir(task_id), self._layout.claims_archive_dir, False),
+            ("logs", self._layout.task_logs_dir(task_id), self._layout.logs_dir, False),
+            ("progress_v3", self._layout.task_progress_dir(task_id), self._layout.progress_dir, True),
+            ("task", self._layout.task_dir(task_id), self._layout.tasks_dir, False),
+        )
+        remaining: list[str] = []
+        exhausted = False
+        next_active_dir: str | None = None
+        next_active_subpath: tuple[str, ...] = ()
+        for label, target_dir, parent_dir, needs_progress_lock in targets:
+            if exhausted:
+                if _check_ancestor_dirs_no_symlink((parent_dir, target_dir)):
+                    remaining.append(label)
+                continue
+            if not _check_ancestor_dirs_no_symlink((parent_dir, target_dir)):
+                continue
+            start_rel = active_subpath if active_dir == label else ()
+            lock_specs: list[LockSpec] = [
+                LockSpec(self._locks.schema_key(), mode="shared", create=False),
+                LockSpec(self._locks.task_key(task_id), mode="exclusive"),
+            ]
+            if needs_progress_lock:
+                # Strictly ascending: SCHEMA(10, SH) -> TASK(50, EX) -> PROGRESS_PROJECTION(75, EX).
+                lock_specs.append(LockSpec(self._locks.progress_projection_key(task_id), mode="exclusive"))
+            with storage.fenced_mutations(fence), self._locks.acquire_specs(lock_specs) as acqs:
+                failed = next((item for item in acqs if not item.acquired), None)
+                if failed is not None:
+                    _fail(
+                        "lock_unavailable",
+                        f"Failed acquiring {failed.key.canonical_path}: {failed.reason}",
+                        ProjectReasonCode.LOCK_CONTENDED,
+                    )
+                done, dir_exhausted, next_rel = _unlink_tree_within_budget(
+                    target_dir,
+                    budget=budget,
+                    parent_to_sync=parent_dir,
+                    durable=self._storage,
+                    start_relpath=start_rel,
+                )
+            self._locks.assert_stack_empty()
+            if not done:
+                remaining.append(label)
+                exhausted = dir_exhausted
+                if next_active_dir is None:
+                    next_active_dir = label
+                    next_active_subpath = next_rel
+        return remaining, exhausted, next_active_dir, next_active_subpath
+
+    def finalize_task_cleanup_step(
+        self,
+        req: FinalizeTaskCleanupStepRequest,
+        *,
+        budget: kernel.WorkBudget,
+        actor: kernel.VerifiedActor,
+        fence: storage.MutationFence | None = None,
+        failpoint: Callable[[str], None] | None = None,
+    ) -> ObligationBusinessStepResult:
+        """Finalize a fully acknowledged ``task_cleanup`` obligation tombstone-first within ``budget``."""
+        _require_type("req", req, FinalizeTaskCleanupStepRequest)
+        _require_type("budget", budget, kernel.WorkBudget)
+        checked_actor = _require_any_capability(
+            actor,
+            _FINALIZE_ANY_CAPABILITIES,
+            fallback_required=kernel.PrincipalCapabilities.ADVANCE_OBLIGATION,
+            operation="finalize_task_cleanup_step",
+        )
+        _require_type("fence", fence, storage.MutationFence, optional=True)
+        if failpoint is not None and not callable(failpoint):
+            raise kernel.ValidationError("invalid_failpoint", "failpoint must be callable or None.")
+        self._locks.assert_stack_empty()
+
+        obligation = self._obligations.read_obligation_item(req.obligation_id, ensure_durable=True)
+        if obligation is None or obligation.state in TERMINAL_OBLIGATION_STATES:
+            return ObligationBusinessStepResult(
+                status="noop_stale",
+                reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+            )
+        if obligation.obligation_kind != "task_cleanup" or obligation.target_id != req.task_id.value:
+            return ObligationBusinessStepResult(
+                status="intervention",
+                reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+            )
+
+        payload = obligation.payload
+        required = tuple(kernel.MachineName(str(m)) for m in payload.get("required_machines", ()))
+        exempted = payload.get("exempted_machines", {})
+        acks = payload.get("acknowledgements", {})
+        if any(m.value not in acks and m.value not in exempted for m in required):
+            return ObligationBusinessStepResult(
+                status="waiting",
+                next_phase="awaiting_acks",
+                next_cursor=obligation.cursor,
+                wait_scope=kernel.WaitScope.PEER_LOCAL,
+                idle_blocking=False,
+                reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+            )
+
+        tx_id = (
+            req.tx_id if req.tx_id is not None else kernel.TxId(_derive_bounded_id("cleanup-fin", req.task_id.value))
+        )
+        cleaned_at_str = _normalize_utc(req.cleaned_at, "cleaned_at")
+        prev_owner_raw = payload.get("previous_ready_owner")
+        previous_ready_owner = None if prev_owner_raw is None else kernel.ScopeKey(str(prev_owner_raw))
+
+        # Step 1 (B6 HARD ORDER): persist immutable tombstone BEFORE deleting any task artifact.
+        tombstone = self._ensure_tombstone_first(
+            req,
+            obligation=obligation,
+            actor=checked_actor,
+            cleaned_at_str=cleaned_at_str,
+            fence=fence,
+        )
+        if failpoint is not None:
+            failpoint("after_tombstone")
+
+        # Step 2: push permanent_delete=True ScopeFence intents and remove outgoing dep edges.
+        dep_event: DomainEvent | None = None
+        if not obligation.cursor.get("fences_pushed"):
+            dep_event = self._remove_edges_and_push_fences(
+                req.task_id,
+                final_task_rev=tombstone.final_task_rev,
+                previous_ready_owner=previous_ready_owner,
+                tx_id=tx_id,
+                cleaned_at_str=tombstone.cleaned_at,
+                actor=checked_actor,
+                fence=fence,
+            )
+
+        # Step 3: bounded directory cleanup with resumable subpath cursor (never touches locks/).
+        raw_active_dir = obligation.cursor.get("active_dir")
+        if raw_active_dir is not None and (
+            type(raw_active_dir) is not str or raw_active_dir not in _CLEANUP_DIR_LABELS
+        ):
+            _fail("corrupt_cleanup_cursor", f"Invalid active_dir cursor value: {raw_active_dir!r}.")
+        active_subpath = _validate_subpath_components(obligation.cursor.get("active_subpath"))
+        remaining, _exhausted, next_active_dir, next_active_subpath = self._clean_task_directories(
+            req.task_id,
+            budget=budget,
+            fence=fence,
+            active_dir=raw_active_dir,
+            active_subpath=active_subpath,
+        )
+        if remaining:
+            if dep_event is not None:
+                self._emit_post_lock((dep_event,), tx_id=tx_id, updated_at=tombstone.cleaned_at)
+            return ObligationBusinessStepResult(
+                status="progressed",
+                next_phase="cleaning_artifacts",
+                next_cursor={
+                    "stage": "cleaning_artifacts",
+                    "fences_pushed": True,
+                    "remaining_dirs": remaining,
+                    "active_dir": next_active_dir,
+                    "active_subpath": list(next_active_subpath),
+                },
+                next_due_at=cleaned_at_str,
+                wait_scope=kernel.WaitScope.BUDGET_EXHAUSTED,
+                idle_blocking=True,
+            )
+
+        # Step 4: all artifacts removed; emit post-lock TaskCleanedEvent and complete obligation.
+        events: list[DomainEvent] = []
+        if dep_event is not None:
+            events.append(dep_event)
+        events.append(
+            TaskCleanedEvent(
+                task_id=req.task_id,
+                final_task_rev=tombstone.final_task_rev,
+                tx_id=tx_id,
+                previous_ready_owner=previous_ready_owner,
+            )
+        )
+        self._emit_post_lock(events, tx_id=tx_id, updated_at=tombstone.cleaned_at)
+        return ObligationBusinessStepResult(
+            status="completed",
+            next_phase="cleaned",
+            next_cursor={
+                "stage": "cleaned",
+                "fences_pushed": True,
+                "remaining_dirs": [],
+                "active_dir": None,
+                "active_subpath": [],
+            },
+            retirement_proof={
+                "tombstone_ref": f"tombstones/{req.task_id.value}.json",
+                "final_task_rev": tombstone.final_task_rev.value,
+                "tx_id": tx_id.value,
+                "cleaned_at": tombstone.cleaned_at,
+            },
+        )
+
+    def gc_unreferenced_blob(
+        self,
+        blob_ref: str,
+        *,
+        audit_proof: Any,
+        expected_stat: tuple[int, int, int] | os.stat_result,
+        expected_submissions_dir_stamp: storage.DirectoryStamp,
+        actor: kernel.VerifiedActor,
+        fence: storage.MutationFence | None = None,
+    ) -> bool:
+        """Delete an unreferenced blob via ``ProjectBlobStore`` (``SCHEMA(10, EX)`` recheck)."""
+        _require_actor(actor).require(kernel.PrincipalCapabilities.ADVANCE_OBLIGATION, operation="gc_unreferenced_blob")
+        outcome = self._blobs.gc_unreferenced_blob(
+            blob_ref,
+            audit_proof=audit_proof,
+            expected_stat=expected_stat,
+            expected_submissions_dir_stamp=expected_submissions_dir_stamp,
+            mutation_fence=fence,
+        )
+        return outcome.status == "deleted"
+
+    def _collect_referenced_task_artifacts(self, head: TaskAggregate, subdir: str) -> set[str]:
+        """Collect all task-relative references currently reachable from winning ``head``."""
+        refs: set[str] = set()
+        if subdir == "detached":
+            cursor = head.detached_live_attempts.detached_attempts_root
+            seen: set[str] = set()
+            while cursor is not None:
+                if cursor.page_ref in seen:
+                    _fail("detached_page_cycle", f"Cycle in detached chain for {head.task_id.value!r}.")
+                seen.add(cursor.page_ref)
+                refs.add(cursor.page_ref)
+                page = self._tasks.read_detached_attempts_page(
+                    head.task_id, cursor.page_ref, expected_digest=cursor.digest, ensure_durable=True
+                )
+                cursor = page.prev_page
+            return refs
+
+        if subdir == "releases":
+            cursor = head.pending_releases.pending_releases_root
+            seen = set()
+            while cursor is not None:
+                if cursor.page_ref in seen:
+                    _fail("release_page_cycle", f"Cycle in releases chain for {head.task_id.value!r}.")
+                seen.add(cursor.page_ref)
+                refs.add(cursor.page_ref)
+                page = self._tasks.read_pending_releases_page(
+                    head.task_id, cursor.page_ref, expected_digest=cursor.digest, ensure_durable=True
+                )
+                cursor = page.prev_page
+            return refs
+
+        # subdir == "decisions": protect hot tx_ids, cold index pages, and indexed cold decision files.
+        for hot_tx_id in head.tx_decisions.hot:
+            refs.add(f"decisions/{hot_tx_id}.json")
+        cursor = head.tx_decisions.cold_index_root
+        seen = set()
+        base_dir = self._layout.task_dir(head.task_id)
+        while cursor is not None:
+            if cursor.page_ref in seen:
+                _fail("decision_index_cycle", f"Cycle in decision index chain for {head.task_id.value!r}.")
+            seen.add(cursor.page_ref)
+            refs.add(cursor.page_ref)
+            raw_page = storage.read_immutable_page(
+                base_dir / cursor.page_ref,
+                max_bytes=_DECISION_INDEX_PAGE_MAX_BYTES,
+                expected_sha256=cursor.digest.value,
+                ensure_durable=True,
+            )
+            items = raw_page.get("items")
+            if type(items) is not list:
+                _fail("corrupt_decision_index", f"Invalid items in {cursor.page_ref}.")
+            for item in items:
+                if not isinstance(item, Mapping) or type(item.get("tx_id")) is not str:
+                    _fail("corrupt_decision_index", f"Invalid entry in {cursor.page_ref}.")
+                refs.add(f"decisions/{item['tx_id']}.json")
+            prev_raw = raw_page.get("prev_page")
+            if prev_raw is None:
+                cursor = None
+            else:
+                if not isinstance(prev_raw, Mapping):
+                    _fail("corrupt_decision_index", f"Invalid prev_page in {cursor.page_ref}.")
+                cursor = _page_ref_cursor(prev_raw)
+        return refs
+
+    def gc_orphan_task_artifact(
+        self,
+        task_id: kernel.TaskId,
+        artifact_ref: str,
+        *,
+        actor: kernel.VerifiedActor,
+        fence: storage.MutationFence | None = None,
+    ) -> bool:
+        """Delete an unreferenced file under ``tasks/<id>/{detached,releases,decisions}/``."""
+        _require_actor(actor).require(
+            kernel.PrincipalCapabilities.ADVANCE_OBLIGATION, operation="gc_orphan_task_artifact"
+        )
+        _require_type("task_id", task_id, kernel.TaskId)
+        _require_type("fence", fence, storage.MutationFence, optional=True)
+        subdir, leaf = _parse_orphan_artifact_ref(task_id, artifact_ref)
+        rel_key = f"{subdir}/{leaf}"
+
+        task_dir = self._layout.task_dir(task_id)
+        subdir_dir = task_dir / subdir
+        target_path = subdir_dir / leaf
+        lock_specs = (
+            LockSpec(self._locks.schema_key(), mode="shared", create=False),
+            LockSpec(self._locks.task_key(task_id), mode="exclusive"),
+        )
+        with storage.fenced_mutations(fence), self._locks.acquire_specs(lock_specs) as acqs:
+            failed = next((item for item in acqs if not item.acquired), None)
+            if failed is not None:
+                _fail(
+                    "lock_unavailable",
+                    f"Failed acquiring {failed.key.canonical_path}: {failed.reason}",
+                    ProjectReasonCode.LOCK_CONTENDED,
+                )
+            tombstoned = self._tasks.has_tombstone(task_id)
+            head = self._tasks.read_task(task_id, ensure_durable=True)
+            if head is None and not tombstoned:
+                return False
+            if head is not None and rel_key in self._collect_referenced_task_artifacts(head, subdir):
+                return False
+            if not _check_ancestor_dirs_no_symlink((self._layout.tasks_dir, task_dir, subdir_dir)):
+                return False
+            with storage.open_directory_nofollow(subdir_dir) as dir_fd:
+                try:
+                    st = os.lstat(leaf, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    return False
+                if stat.S_ISLNK(st.st_mode):
+                    raise storage.SymlinkRejectedError(f"symlink rejected for orphan artifact: {target_path}")
+                if not stat.S_ISREG(st.st_mode):
+                    raise storage.InvalidFileTypeError(f"non-regular orphan artifact: {target_path}")
+            return self._storage.unlink_if_same_inode(target_path, st.st_dev, st.st_ino, sync_parent=True)
+
+    def _resolve_compact_target(self, cell_kind: str, entity_id: str) -> tuple[storage.LockKey, Path, int]:
+        if cell_kind == "task":
+            tid = kernel.TaskId(entity_id)
+            return self._locks.task_key(tid), self._layout.task_dir(tid), TASK_MAX_BYTES
+        if cell_kind == "group":
+            gn = kernel.GroupName(entity_id)
+            return self._locks.group_key(gn), self._layout.group_dir(gn), GROUP_MAX_BYTES
+        if cell_kind == "gather":
+            mn = kernel.MachineName(entity_id)
+            return self._locks.gather_key(mn), self._layout.gather_dir(mn), GATHER_SLOT_MAX_BYTES
+        if cell_kind == "dependency_graph":
+            return (
+                self._locks.dependency_graph_key(),
+                self._layout.dependency_graph_dir,
+                DEPENDENCY_GRAPH_MAX_BYTES,
+            )
+        if cell_kind == "rank_authority":
+            return (
+                self._locks.rank_authority_key(),
+                self._layout.rank_authority_dir,
+                RANK_AUTHORITY_MAX_BYTES,
+            )
+        if cell_kind == "obligation_outbox":
+            return (
+                self._locks.obligations_key(),
+                self._layout.obligation_outbox_dir,
+                OBLIGATION_OUTBOX_MAX_BYTES,
+            )
+        if cell_kind == "obligation_item":
+            oid = kernel.OperationId(entity_id)
+            return (
+                self._locks.obligations_key(),
+                self._layout.obligation_item_dir(oid),
+                OBLIGATION_ITEM_MAX_BYTES,
+            )
+        if cell_kind == "registration":
+            mn = kernel.MachineName(entity_id)
+            return (
+                self._locks.machine_key(mn),
+                self._layout.machine_registration_dir(mn),
+                REGISTRATION_MAX_BYTES,
+            )
+        if cell_kind == "scope":
+            sk = kernel.ScopeKey(entity_id)
+            return self._locks.scope_key(sk), self._layout.scope_dir(sk), SCOPE_FENCE_MAX_BYTES
+        raise kernel.ValidationError("invalid_cell_kind", f"Unsupported cell_kind for compaction: {cell_kind!r}.")
+
+    def compact_authority_cell(
+        self,
+        cell_kind: CompactCellKind | str,
+        entity_id: str,
+        *,
+        budget: kernel.WorkBudget,
+        actor: kernel.VerifiedActor,
+        fence: storage.MutationFence | None = None,
+    ) -> int:
+        """Compact obsolete versions of one authority ``VersionedCasCell`` within ``budget``."""
+        _require_actor(actor).require(
+            kernel.PrincipalCapabilities.ADVANCE_OBLIGATION, operation="compact_authority_cell"
+        )
+        _require_type("budget", budget, kernel.WorkBudget)
+        _require_type("fence", fence, storage.MutationFence, optional=True)
+        if type(cell_kind) is not str or type(entity_id) is not str:
+            raise kernel.ValidationError("invalid_compact_args", "cell_kind and entity_id must be strings.")
+        entity_lock_key, cell_dir, max_bytes = self._resolve_compact_target(cell_kind, entity_id)
+        lock_specs = (
+            LockSpec(self._locks.schema_key(), mode="shared", create=False),
+            LockSpec(entity_lock_key, mode="exclusive", create=False),
+        )
+        swept_total = 0
+        with storage.fenced_mutations(fence), self._locks.acquire_specs(lock_specs) as acqs:
+            if any(acq.is_missing for acq in acqs):
+                return 0
+            failed = next((item for item in acqs if not item.acquired), None)
+            if failed is not None:
+                _fail(
+                    "lock_unavailable",
+                    f"Failed acquiring {failed.key.canonical_path}: {failed.reason}",
+                    ProjectReasonCode.LOCK_CONTENDED,
+                )
+            cell = storage.VersionedCasCell(
+                cell_dir,
+                self._staging,
+                max_bytes=max_bytes,
+                lock_key=entity_lock_key,
+            )
+            first = True
+            while True:
+                res = budget.reserve(max_operations=1)
+                if res is None:
+                    break
+                comp = cell.compact(max_unlink=1, verify_head_durable=first)
+                first = False
+                if not comp.swept_revs:
+                    budget.commit(res, actual_operations=1)
+                    break
+                swept_total += len(comp.swept_revs)
+                budget.consume_item()
+                budget.commit(res, actual_operations=1)
+                if comp.remaining_eligible == 0:
+                    break
+        return swept_total
+
+    def gc_closed_tmp_generation(
+        self,
+        runtime_id: kernel.RuntimeId | str,
+        build_gen: str,
+        *,
+        budget: kernel.WorkBudget,
+        actor: kernel.VerifiedActor,
+        fence: storage.MutationFence | None = None,
+    ) -> int:
+        """Delete files in ``.tmp/<runtime_id>/<build_gen>/`` within ``budget`` and rmdir if empty."""
+        _require_actor(actor).require(
+            kernel.PrincipalCapabilities.ADVANCE_OBLIGATION, operation="gc_closed_tmp_generation"
+        )
+        _require_type("budget", budget, kernel.WorkBudget)
+        _require_type("fence", fence, storage.MutationFence, optional=True)
+        rt_seg = (
+            runtime_id.value
+            if type(runtime_id) is kernel.RuntimeId
+            else _validate_safe_segment(runtime_id, "runtime_id")
+        )
+        gen_seg = _validate_safe_segment(build_gen, "build_gen")
+
+        rt_dir = self._layout.tmp_dir / rt_seg
+        gen_dir = rt_dir / gen_seg
+        if not _check_ancestor_dirs_no_symlink((self._layout.tmp_dir, rt_dir, gen_dir)):
+            return 0
+
+        removed = 0
+        saw_remaining = False
+        with storage.fenced_mutations(fence):
+            with storage.open_directory_nofollow(gen_dir) as dir_fd:
+                try:
+                    with os.scandir(dir_fd) as it:
+                        for entry in it:
+                            res = budget.reserve(max_operations=1)
+                            if res is None:
+                                saw_remaining = True
+                                break
+                            name = entry.name
+                            try:
+                                st = os.lstat(name, dir_fd=dir_fd)
+                            except FileNotFoundError:
+                                # Charge disappeared entry traversal against budget.
+                                budget.consume_item()
+                                budget.commit(res, actual_operations=1)
+                                if not budget.can_admit(max_operations=1):
+                                    saw_remaining = True
+                                    break
+                                continue
+                            if stat.S_ISLNK(st.st_mode):
+                                budget.release(res)
+                                raise storage.SymlinkRejectedError(
+                                    f"symlink rejected in tmp generation: {gen_dir / name}"
+                                )
+                            if not stat.S_ISREG(st.st_mode):
+                                budget.release(res)
+                                raise storage.InvalidFileTypeError(
+                                    f"non-regular entry in tmp generation: {gen_dir / name}"
+                                )
+                            try:
+                                deleted = self._storage.unlink_if_same_inode(
+                                    gen_dir / name,
+                                    st.st_dev,
+                                    st.st_ino,
+                                    sync_parent=False,
+                                )
+                            except BaseException:
+                                budget.release(res)
+                                raise
+                            if deleted:
+                                removed += 1
+                            budget.consume_item()
+                            budget.commit(res, actual_operations=1)
+                            if not budget.can_admit(max_operations=1):
+                                saw_remaining = True
+                                break
+                finally:
+                    if removed > 0:
+                        os.fsync(dir_fd)
+
+            if not saw_remaining:
+                rmdir_res = budget.reserve(max_operations=1)
+                if rmdir_res is not None:
+                    try:
+                        with storage.open_directory_nofollow(rt_dir) as rt_fd:
+                            _assert_before_delete(gen_dir)
+                            try:
+                                os.rmdir(gen_seg, dir_fd=rt_fd)
+                            except OSError:
+                                pass
+                            else:
+                                os.fsync(rt_fd)
+                    except FileNotFoundError:
+                        pass
+                    except BaseException:
+                        budget.release(rmdir_res)
+                        raise
+                    budget.consume_item()
+                    budget.commit(rmdir_res, actual_operations=1)
+        return removed
+
+
+def _default_storage() -> storage.DurableStore:
+    return storage.DurableStore()
+
+
+def _default_staging(layout: ProjectLayout) -> storage.StagingArea:
+    return storage.StagingArea(layout.tmp_dir, "project", "cleanup")
+
+
+def _page_ref_cursor(prev_raw: Mapping[str, Any]) -> PageChainRoot:
+    return PageChainRoot(
+        page_ref=str(prev_raw["page_ref"]),
+        page_index=int(prev_raw["page_index"]),
+        digest=kernel.Digest(str(prev_raw["digest"])),
+        total_live=1,
+    )
+
+
+__all__ = (
+    "CleanupAckOutcome",
+    "CleanupAckRequest",
+    "CleanupAckStatus",
+    "CleanupPrepareRequest",
+    "CleanupPrepared",
+    "CleanupProofKind",
+    "CleanupService",
+    "CompactCellKind",
+    "FinalizeTaskCleanupStepRequest",
+)

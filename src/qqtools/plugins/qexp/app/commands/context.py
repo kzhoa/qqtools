@@ -1,0 +1,664 @@
+"""Project resolution, saved CLI context, ``@last`` pointer, and unified target resolver."""
+
+from __future__ import annotations
+
+import os
+import posixpath
+import stat
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+from pathlib import Path
+from typing import Any, Final, Literal
+
+from ...kernel import FailClosedError, GroupName, MachineName, ProjectId, TaskId, ValidationError, format_utc_seconds
+from ...machine.errors import MachineError
+from ...machine.paths import MachinePaths
+from ...machine.registry import ProjectBinding, ProjectRegistry, RegistrySnapshot
+from ...project.format import FORMAT_VERSION, read_project_identity, validate_project_schema
+from ...project.layout import ProjectLayout, lexical_absolute_path, validate_no_symlink_components
+from ...projections.coverage import CoverageState
+from ...projections.observation import ObservationQueryStore, ObservationRow
+from ...storage import (
+    DurableStore,
+    InvalidFileTypeError,
+    RecordSizeError,
+    StrictJsonError,
+    SymlinkRejectedError,
+    require_mapping_exact_keys,
+    require_strict_int,
+    require_strict_str,
+)
+from ..formatting import encode_display_text
+from .models import (
+    AmbiguousTargetError,
+    LastPointerRecord,
+    OperationalError,
+    ProjectResolution,
+    ProjectSource,
+    RemediationStep,
+    SavedContextRecord,
+    TargetCandidate,
+    TargetResolution,
+    UsageError,
+)
+
+SAVED_CONTEXT_MAX_BYTES: Final[int] = 4_096
+LAST_POINTER_MAX_BYTES: Final[int] = 4_096
+SHARED_ROOT_ENV: Final[str] = "QEXP_SHARED_ROOT"
+PHASE_HANDLES: Final[frozenset[str]] = frozenset({"@queued", "@running", "@blocked", "@failed", "@active"})
+_DEFAULT_CANDIDATE_LIMIT: Final[int] = 20
+_DEFAULT_SCAN_LIMIT: Final[int] = 100
+_MAX_ANCESTOR_DEPTH: Final[int] = 4_096
+_SAVED_CONTEXT_KEYS: Final[frozenset[str]] = frozenset({"schema_version", "shared_root", "project_id", "updated_at"})
+_LAST_POINTER_KEYS: Final[frozenset[str]] = frozenset(
+    {"schema_version", "project_id", "task_id", "group_name", "updated_at"}
+)
+_GLOB_CHARS: Final[frozenset[str]] = frozenset({"*", "?", "["})
+_READ_ERRORS = (SymlinkRejectedError, InvalidFileTypeError, RecordSizeError, StrictJsonError, OSError)
+
+
+def _disp(value: object) -> str:
+    return encode_display_text(str(value))
+
+
+def _utc_now() -> str:
+    return format_utc_seconds(datetime.now(timezone.utc))
+
+
+def _runtime_path(runtime_root: Path | str) -> Path:
+    return lexical_absolute_path(os.path.expanduser(os.fspath(runtime_root)))
+
+
+def _cwd_path(invocation_cwd: Path | str | None) -> Path:
+    return lexical_absolute_path(os.getcwd()) if invocation_cwd is None else lexical_absolute_path(invocation_cwd)
+
+
+def _read_local_json(
+    target: Path,
+    *,
+    store: DurableStore,
+    max_bytes: int,
+    record_type: str,
+    expected_keys: frozenset[str],
+    error_code: str,
+    remediation: tuple[RemediationStep, ...] = (),
+) -> Mapping[str, Any] | None:
+    try:
+        raw = store.read_json_limited(target, max_bytes=max_bytes, record_type=record_type)
+        return require_mapping_exact_keys(raw, expected_keys, record_type=record_type)
+    except FileNotFoundError:
+        return None
+    except _READ_ERRORS as exc:
+        raise OperationalError(
+            f"Local {record_type} at {_disp(target)} is invalid: {_disp(exc)}", code=error_code, remediation=remediation
+        ) from exc
+
+
+def _normalize_shared_root(value: str | Path, *, invocation_cwd: Path) -> Path:
+    raw = os.path.expanduser(os.fspath(value))
+    if not raw or "\x00" in raw:
+        raise UsageError("Project path must be non-empty without NUL bytes.", code="invalid_project_path")
+    joined = raw if posixpath.isabs(raw) else posixpath.join(os.fspath(invocation_cwd), raw)
+    raw_clean = joined.rstrip("/") or "/"
+    raw_control = raw_clean if posixpath.basename(raw_clean) == ".qexp" else f"{raw_clean}/.qexp"
+    try:
+        validate_no_symlink_components(raw_control)
+    except (SymlinkRejectedError, InvalidFileTypeError, ValidationError) as exc:
+        raise OperationalError(
+            f"Project path failed canonical validation: {_disp(exc)}",
+            code="invalid_project_path",
+            remediation=(RemediationStep("Use a real directory path with no symlink components"),),
+        ) from exc
+    return lexical_absolute_path(raw_control)
+
+
+def _load_schema_and_identity(
+    shared_root: Path,
+    *,
+    source: ProjectSource,
+    store: DurableStore,
+    machine_name: MachineName | None = None,
+    expected_project_id: ProjectId | None = None,
+) -> ProjectResolution:
+    layout = ProjectLayout(shared_root)
+    if not layout.schema_version_file.exists():
+        raise OperationalError(
+            f"Project root (source: {source}) is not initialized: {_disp(shared_root)}",
+            code="project_not_initialized",
+            remediation=(RemediationStep("Initialize a Format-7 project", f"qexp project init {_disp(shared_root)}"),),
+            details={"shared_root": str(shared_root), "source": source},
+        )
+    try:
+        validate_project_schema(shared_root, storage=store)
+        identity = read_project_identity(shared_root, storage=store)
+    except FailClosedError as exc:
+        rem = (
+            (RemediationStep("Upgrade legacy projects with the external offline migration tool"),)
+            if exc.code == "unsupported_project_format"
+            else ()
+        )
+        raise OperationalError(
+            f"Project validation failed at {_disp(shared_root)}: {_disp(exc.message)}",
+            code=exc.code,
+            remediation=rem,
+            details={"shared_root": str(shared_root), "source": source, "expected_format": FORMAT_VERSION},
+        ) from exc
+    except _READ_ERRORS as exc:
+        raise OperationalError(
+            f"Failed to read project metadata at {_disp(shared_root)}: {_disp(exc)}",
+            code="corrupt_project_schema",
+            details={"shared_root": str(shared_root), "source": source},
+        ) from exc
+
+    if identity.canonical_shared_root != os.fspath(shared_root):
+        raise OperationalError(
+            f"Project identity root mismatch at {_disp(shared_root)}: {_disp(identity.canonical_shared_root)}",
+            code="project_root_mismatch",
+            details={"shared_root": str(shared_root), "identity_root": identity.canonical_shared_root},
+        )
+    if expected_project_id is not None and identity.project_id != expected_project_id:
+        raise OperationalError(
+            f"Project identity mismatch at {_disp(shared_root)}: expected {expected_project_id.value}, got {identity.project_id.value}.",
+            code="project_id_mismatch",
+            details={"expected_project_id": expected_project_id.value, "actual_project_id": identity.project_id.value},
+        )
+    return ProjectResolution(shared_root, shared_root.parent, identity.project_id, source, machine_name)
+
+
+def _load_registry_snapshot(
+    runtime_root: Path | str | None, *, env: Mapping[str, str] | None, allow_volatile_for_test: bool
+) -> RegistrySnapshot | None:
+    if runtime_root is None:
+        return None
+    try:
+        paths = MachinePaths.resolve(
+            _runtime_path(runtime_root), env=env, allow_volatile_for_test=allow_volatile_for_test
+        )
+        return ProjectRegistry(paths).load_snapshot()
+    except MachineError as exc:
+        raise OperationalError(
+            f"Failed to load machine project registry: {_disp(exc)}", code="registry_unavailable"
+        ) from exc
+
+
+def saved_context_path(runtime_root: Path | str) -> Path:
+    """Return ``<runtime_root>/cli/saved-context.json`` without dereferencing symlinks."""
+    return _runtime_path(runtime_root) / "cli" / "saved-context.json"
+
+
+def _coerce(value: Any, cls: type[Any]) -> Any:
+    return value if type(value) is cls else cls(value)
+
+
+def _opt_str(data: Mapping[str, Any], key: str, validator: type[Any] | None = None) -> str | None:
+    if data[key] is None:
+        return None
+    val = require_strict_str(data[key], field_name=key)
+    if validator is not None:
+        validator(val)
+    return val
+
+
+def _write_local_json(store: DurableStore, target: Path, payload: Mapping[str, Any], max_bytes: int) -> Path:
+    store.ensure_directory(target.parent, mode=0o700, private=True)
+    store.atomic_replace_json(target, payload, max_bytes=max_bytes, mode=0o600, private=True)
+    return target
+
+
+def save_context(
+    runtime_root: Path | str,
+    shared_root: str | Path,
+    *,
+    project_id: ProjectId | str | None = None,
+    storage: DurableStore | None = None,
+    invocation_cwd: Path | None = None,
+) -> Path:
+    """Persist the default project context atomically via ``DurableStore``."""
+    store = storage if storage is not None else DurableStore()
+    canonical = _normalize_shared_root(shared_root, invocation_cwd=_cwd_path(invocation_cwd))
+    pid_val = None if project_id is None else _coerce(project_id, ProjectId).value
+    record = SavedContextRecord(shared_root=str(canonical), project_id=pid_val, updated_at=_utc_now())
+    return _write_local_json(store, saved_context_path(runtime_root), record.to_dict(), SAVED_CONTEXT_MAX_BYTES)
+
+
+def load_saved_context(runtime_root: Path | str, *, storage: DurableStore | None = None) -> SavedContextRecord | None:
+    """Load the persisted default project context, returning ``None`` when absent."""
+    store = storage if storage is not None else DurableStore()
+    target = saved_context_path(runtime_root)
+    rem = (RemediationStep("Reset saved project context", "qexp use --clear"),)
+    data = _read_local_json(
+        target,
+        store=store,
+        max_bytes=SAVED_CONTEXT_MAX_BYTES,
+        record_type="saved_context",
+        expected_keys=_SAVED_CONTEXT_KEYS,
+        error_code="corrupt_saved_context",
+        remediation=rem,
+    )
+    if data is None:
+        return None
+    try:
+        ver = require_strict_int(data["schema_version"], field_name="schema_version", min_value=1, max_value=1)
+        shared_root = require_strict_str(data["shared_root"], field_name="shared_root")
+        if not shared_root:
+            raise StrictJsonError("invalid_field_value", "saved_context", "shared_root must be non-empty.")
+        return SavedContextRecord(
+            shared_root, _opt_str(data, "project_id", ProjectId), _opt_str(data, "updated_at"), ver
+        )
+    except (StrictJsonError, ValidationError) as exc:
+        raise OperationalError(
+            f"Saved CLI context at {_disp(target)} is malformed: {_disp(exc)}",
+            code="corrupt_saved_context",
+            remediation=rem,
+        ) from exc
+
+
+def clear_saved_context(runtime_root: Path | str, *, storage: DurableStore | None = None) -> bool:
+    """Delete ``<runtime_root>/cli/saved-context.json`` if present (same-inode safe)."""
+    store = storage if storage is not None else DurableStore()
+    target = saved_context_path(runtime_root)
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise OperationalError(
+            f"Saved CLI context at {_disp(target)} is not a regular file.", code="corrupt_saved_context"
+        )
+    return store.unlink_if_same_inode(target, st.st_dev, st.st_ino)
+
+
+def last_pointer_path(runtime_root: Path | str, project_id: ProjectId | str) -> Path:
+    """Return ``<runtime_root>/cli/last-submitted/<project_id>.json``."""
+    return _runtime_path(runtime_root) / "cli" / "last-submitted" / f"{_coerce(project_id, ProjectId).value}.json"
+
+
+def save_last_pointer(
+    runtime_root: Path | str,
+    project_id: ProjectId | str,
+    task_id: TaskId | str,
+    *,
+    group_name: GroupName | str | None = None,
+    storage: DurableStore | None = None,
+) -> Path:
+    """Atomically save the per-project ``@last`` pointer via ``DurableStore``."""
+    store = storage if storage is not None else DurableStore()
+    pid = _coerce(project_id, ProjectId)
+    grp_val = None if group_name is None else _coerce(group_name, GroupName).value
+    record = LastPointerRecord(pid.value, _coerce(task_id, TaskId).value, _utc_now(), grp_val)
+    return _write_local_json(store, last_pointer_path(runtime_root, pid), record.to_dict(), LAST_POINTER_MAX_BYTES)
+
+
+def load_last_pointer(
+    runtime_root: Path | str, project_id: ProjectId | str, *, storage: DurableStore | None = None
+) -> LastPointerRecord | None:
+    """Load the per-project ``@last`` pointer, returning ``None`` when absent."""
+    store = storage if storage is not None else DurableStore()
+    pid = _coerce(project_id, ProjectId)
+    target = last_pointer_path(runtime_root, pid)
+    data = _read_local_json(
+        target,
+        store=store,
+        max_bytes=LAST_POINTER_MAX_BYTES,
+        record_type="last_pointer",
+        expected_keys=_LAST_POINTER_KEYS,
+        error_code="target_unavailable",
+    )
+    if data is None:
+        return None
+    try:
+        ver = require_strict_int(data["schema_version"], field_name="schema_version", min_value=1, max_value=1)
+        stored_pid = require_strict_str(data["project_id"], field_name="project_id")
+        if stored_pid != pid.value:
+            raise ValidationError("project_id_mismatch", f"Expected project_id {pid.value!r}, got {stored_pid!r}.")
+        tid = require_strict_str(data["task_id"], field_name="task_id")
+        TaskId(tid)
+        return LastPointerRecord(
+            stored_pid,
+            tid,
+            require_strict_str(data["updated_at"], field_name="updated_at"),
+            _opt_str(data, "group_name", GroupName),
+            ver,
+        )
+    except (StrictJsonError, ValidationError) as exc:
+        raise OperationalError(
+            f"Local @last pointer at {_disp(target)} is invalid: {_disp(exc)}", code="target_unavailable"
+        ) from exc
+
+
+def _parse_optional_pid(raw: object) -> ProjectId | None:
+    if raw is None or type(raw) is ProjectId:
+        return raw
+    if type(raw) is str:
+        try:
+            return ProjectId(raw)
+        except ValidationError as exc:
+            raise OperationalError(
+                f"Invalid expected project_id {_disp(raw)!r}: {_disp(exc)}", code="corrupt_saved_context"
+            ) from exc
+    raise OperationalError(f"Invalid expected project_id type: {type(raw).__name__}.", code="corrupt_saved_context")
+
+
+def _resolve_manifest_path(manifest_path: str | Path, *, invocation_cwd: Path) -> Path:
+    raw = os.path.expanduser(os.fspath(manifest_path))
+    if not raw or "\x00" in raw:
+        raise UsageError("Manifest path must be non-empty without NUL bytes.", code="invalid_manifest_path")
+    joined = raw if posixpath.isabs(raw) else posixpath.join(os.fspath(invocation_cwd), raw)
+    return lexical_absolute_path(joined)
+
+
+def _discover_ancestor_project(start_dir: Path) -> Path | None:
+    """Walk ``start_dir`` and its lexical ancestors read-only to find the nearest ``.qexp`` entry."""
+    current = lexical_absolute_path(start_dir)
+    visited: set[Path] = set()
+    for _ in range(_MAX_ANCESTOR_DEPTH):
+        if current in visited:
+            break
+        visited.add(current)
+        candidate = current if current.name == ".qexp" else current / ".qexp"
+        try:
+            os.lstat(candidate)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as exc:
+            raise OperationalError(
+                f"Project ancestor discovery failed at {_disp(candidate)}: {_disp(exc)}",
+                code="invalid_project_path",
+            ) from exc
+        else:
+            return candidate
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return None
+
+
+def resolve_project(
+    *,
+    project_arg: str | Path | None = None,
+    manifest_path: str | Path | None = None,
+    runtime_root: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    invocation_cwd: Path | str | None = None,
+    saved_context: SavedContextRecord | Mapping[str, str] | str | Path | None = None,
+    storage: DurableStore | None = None,
+    allow_volatile_for_test: bool = False,
+) -> ProjectResolution:
+    """Resolve one Format-7 project fail-closed: CLI > env > manifest ancestor > cwd ancestor > saved > sole registered."""
+    store = storage if storage is not None else DurableStore()
+    env_map: Mapping[str, str] = os.environ if env is None else env
+    cwd = _cwd_path(invocation_cwd)
+    resolved_manifest = None if manifest_path is None else _resolve_manifest_path(manifest_path, invocation_cwd=cwd)
+
+    def _open(
+        raw: str | Path, src: ProjectSource, mach: MachineName | None = None, pid: ProjectId | None = None
+    ) -> ProjectResolution:
+        return _load_schema_and_identity(
+            _normalize_shared_root(raw, invocation_cwd=cwd),
+            source=src,
+            store=store,
+            machine_name=mach,
+            expected_project_id=pid,
+        )
+
+    if project_arg is not None:
+        raw_arg = os.fspath(project_arg)
+        if not raw_arg.strip():
+            raise UsageError("Explicit --project value cannot be empty.", code="invalid_project_arg")
+        binding: ProjectBinding | None = None
+        if runtime_root is not None and os.sep not in raw_arg:
+            try:
+                ProjectId(raw_arg)
+            except ValidationError:
+                pass
+            else:
+                snap = _load_registry_snapshot(
+                    runtime_root, env=env_map, allow_volatile_for_test=allow_volatile_for_test
+                )
+                binding = (
+                    None if snap is None else next((b for b in snap.bindings if b.project_id.value == raw_arg), None)
+                )
+        return (
+            _open(binding.shared_root, "cli", binding.machine_name, binding.project_id)
+            if binding is not None
+            else _open(raw_arg, "cli")
+        )
+
+    if env_root := env_map.get(SHARED_ROOT_ENV):
+        return _open(env_root, "environment")
+
+    if resolved_manifest is not None:
+        if discovered_manifest := _discover_ancestor_project(resolved_manifest.parent):
+            return _open(discovered_manifest, "manifest_ancestor")
+
+    if discovered_cwd := _discover_ancestor_project(cwd):
+        return _open(discovered_cwd, "cwd_ancestor")
+
+    saved_root: str | Path | None = None
+    saved_pid: ProjectId | None = None
+    if isinstance(saved_context, SavedContextRecord):
+        saved_root, saved_pid = saved_context.shared_root, _parse_optional_pid(saved_context.project_id)
+    elif isinstance(saved_context, Mapping):
+        raw_saved = saved_context.get("shared_root") or saved_context.get("project")
+        saved_root = raw_saved if isinstance(raw_saved, (str, Path)) else None
+        saved_pid = _parse_optional_pid(saved_context.get("project_id"))
+    elif isinstance(saved_context, (str, Path)):
+        saved_root = saved_context
+    elif runtime_root is not None and (loaded := load_saved_context(runtime_root, storage=store)) is not None:
+        saved_root, saved_pid = loaded.shared_root, _parse_optional_pid(loaded.project_id)
+    if saved_root is not None:
+        return _open(saved_root, "saved", pid=saved_pid)
+
+    snapshot = _load_registry_snapshot(runtime_root, env=env_map, allow_volatile_for_test=allow_volatile_for_test)
+    enabled = [b for b in snapshot.bindings if b.enabled] if snapshot is not None else []
+    if len(enabled) == 1:
+        b = enabled[0]
+        return _open(b.shared_root, "sole_registered", b.machine_name, b.project_id)
+    rem = (
+        RemediationStep("Select a default project", "qexp use <project>"),
+        RemediationStep("List registered projects", "qexp project list"),
+    )
+    if len(enabled) > 1:
+        options = [f"{b.project_id.value} ({_disp(b.shared_root)})" for b in enabled]
+        raise OperationalError(
+            f"Multiple enabled projects are registered ({len(enabled)}); select one explicitly.",
+            code="ambiguous_project",
+            remediation=rem,
+            details={"projects": options},
+        )
+    raise OperationalError(
+        "No project could be resolved. Specify --project, set QEXP_SHARED_ROOT, or run 'qexp use <project>'.",
+        code="no_project_configured",
+        remediation=rem,
+    )
+
+
+def _candidate_from_row(row: ObservationRow) -> TargetCandidate:
+    return TargetCandidate(TaskId(row.task_id), row.name, row.phase, row.group_name, row.created_at)
+
+
+def _task_dir_exists(layout: ProjectLayout, task_id: TaskId) -> bool:
+    try:
+        st = os.lstat(layout.task_dir(task_id))
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+
+
+def _require_verified_coverage(state: CoverageState, selector: str, *, reason_code: str | None = None) -> None:
+    if state in {CoverageState.UNVERIFIED, CoverageState.INCOMPLETE}:
+        raise OperationalError(
+            f"Cannot safely resolve target {_disp(selector)!r} while observation coverage is {state.value}.",
+            code="coverage_unverified",
+            remediation=(RemediationStep("Verify observation index health", "qexp doctor"),),
+            details={"selector": selector, "coverage_state": state.value, "reason": reason_code},
+        )
+
+
+def resolve_target(
+    selector: str,
+    *,
+    shared_root: Path | str | None = None,
+    runtime_root: Path | str | None = None,
+    project_id: ProjectId | str | None = None,
+    query_store: ObservationQueryStore | None = None,
+    storage: DurableStore | None = None,
+    mode: Literal["read", "write", "plumbing"] = "read",
+    allow_phase_handle: bool = False,
+    candidate_limit: int = _DEFAULT_CANDIDATE_LIMIT,
+    scan_limit: int = _DEFAULT_SCAN_LIMIT,
+) -> TargetResolution:
+    """Resolve exact ``TaskId``, unique prefix, ``@last``, phase handle, or read-only name/glob."""
+    if type(selector) is not str or not selector.strip():
+        raise UsageError("Task target cannot be empty.", code="empty_target")
+    target = selector.strip()
+
+    if target in PHASE_HANDLES:
+        if not allow_phase_handle:
+            raise UsageError(
+                f"Phase handle {_disp(target)!r} is only valid for bulk commands.", code="phase_handle_not_allowed"
+            )
+        return TargetResolution(selector=target, kind="phase_handle", phase_handle=target)
+
+    if target == "@last":
+        if runtime_root is None or project_id is None:
+            raise OperationalError(
+                "Cannot resolve @last without runtime_root and project_id.", code="target_unavailable"
+            )
+        pointer = load_last_pointer(runtime_root, project_id, storage=storage)
+        if pointer is None:
+            raise OperationalError(
+                "No local @last submission is recorded for this project.",
+                code="target_unavailable",
+                remediation=(RemediationStep("Submit a task first", "qexp run -- <cmd>"),),
+            )
+        tid = TaskId(pointer.task_id)
+        if shared_root is not None and not _task_dir_exists(ProjectLayout(lexical_absolute_path(shared_root)), tid):
+            raise OperationalError(
+                f"Local @last task {tid.value} no longer exists in this project.", code="target_unavailable"
+            )
+        return TargetResolution(selector=target, kind="last_pointer", task_id=tid, task_ids=(tid,))
+
+    if target.startswith("@"):
+        raise UsageError(f"Unknown target handle {_disp(target)!r}.", code="invalid_target_handle")
+
+    try:
+        exact_tid: TaskId | None = TaskId(target)
+    except ValidationError:
+        exact_tid = None
+    if (
+        exact_tid is not None
+        and shared_root is not None
+        and _task_dir_exists(ProjectLayout(lexical_absolute_path(shared_root)), exact_tid)
+    ):
+        return TargetResolution(selector=target, kind="exact_id", task_id=exact_tid, task_ids=(exact_tid,))
+
+    is_glob = any(ch in _GLOB_CHARS for ch in target)
+    if query_store is not None and not is_glob:
+        prefix_res = query_store.lookup_prefix(target, limit=candidate_limit)
+        reason_code = None if prefix_res.coverage.reason is None else prefix_res.coverage.reason.code
+        state = CoverageState.UNVERIFIED if prefix_res.status == "unverified" else prefix_res.coverage.state
+        _require_verified_coverage(state, target, reason_code=reason_code)
+        if prefix_res.status == "unique" and prefix_res.match is not None:
+            if mode != "read" and not prefix_res.match.task_id.startswith(target):
+                raise UsageError(
+                    f"Target {_disp(target)!r} matched a name, not a TaskId prefix.", code="invalid_mutation_target"
+                )
+            tid = TaskId(prefix_res.match.task_id)
+            return TargetResolution(
+                selector=target, kind="unique_prefix", task_id=tid, task_ids=(tid,), coverage=prefix_res.coverage
+            )
+        if prefix_res.status == "ambiguous":
+            cands = (
+                prefix_res.matches
+                if mode == "read"
+                else tuple(r for r in prefix_res.matches if r.task_id.startswith(target))
+            )
+            if mode != "read" and not cands:
+                raise UsageError(
+                    f"Target {_disp(target)!r} did not match a TaskId prefix.", code="invalid_mutation_target"
+                )
+            raise AmbiguousTargetError(
+                target,
+                tuple(_candidate_from_row(r) for r in cands),
+                truncated=prefix_res.truncated,
+                remediation=(RemediationStep("Pass a longer TaskId prefix or full TaskId"),),
+            )
+
+    if mode != "read":
+        if exact_tid is not None and mode == "plumbing":
+            return TargetResolution(selector=target, kind="exact_id", task_id=exact_tid, task_ids=(exact_tid,))
+        raise UsageError(
+            f"Target {_disp(target)!r} did not match an exact TaskId, proven-unique prefix, or @last.",
+            code="invalid_mutation_target",
+        )
+
+    if query_store is None:
+        raise OperationalError(
+            f"Task {_disp(target)!r} was not found (observation query store unavailable).", code="task_not_found"
+        )
+    page = query_store.list_tasks(page_size=scan_limit)
+    _require_verified_coverage(
+        page.coverage.state, target, reason_code=None if page.coverage.reason is None else page.coverage.reason.code
+    )
+
+    exact_rows = [row for row in page.items if row.name == target]
+    if exact_rows:
+        matched_rows, kind = exact_rows, "exact_name"
+    elif is_glob:
+        matched_rows, kind = [row for row in page.items if fnmatchcase(row.name, target)], "glob"
+    else:
+        needle = target.lower()
+        matched_rows, kind = [row for row in page.items if needle in row.name.lower()], "substring"
+
+    if page.has_more and len(matched_rows) <= 1:
+        details: dict[str, Any] = {"selector": target, "truncated": True}
+        if matched_rows:
+            details["candidates"] = [_candidate_from_row(matched_rows[0]).to_dict()]
+        raise OperationalError(
+            f"Search for {_disp(target)!r} was truncated after {scan_limit} tasks; result is incomplete.",
+            code="search_incomplete",
+            remediation=(RemediationStep("Pass the full TaskId or narrow the search"),),
+            details=details,
+        )
+    if len(matched_rows) == 1:
+        tid = TaskId(matched_rows[0].task_id)
+        return TargetResolution(
+            selector=target,
+            kind=kind,
+            task_id=tid,
+            task_ids=(tid,),
+            candidates=(_candidate_from_row(matched_rows[0]),),
+            coverage=page.coverage,
+        )
+    if len(matched_rows) > 1:
+        raise AmbiguousTargetError(
+            target,
+            tuple(_candidate_from_row(r) for r in matched_rows[:candidate_limit]),
+            truncated=page.has_more or len(matched_rows) > candidate_limit,
+            remediation=(RemediationStep("Refine the selector or pass an exact TaskId"),),
+        )
+    raise OperationalError(
+        f"Task {_disp(target)!r} was not found.",
+        code="task_not_found",
+        remediation=(RemediationStep("List recent tasks", "qexp ps"),),
+    )
+
+
+__all__ = (
+    "LAST_POINTER_MAX_BYTES",
+    "PHASE_HANDLES",
+    "SAVED_CONTEXT_MAX_BYTES",
+    "SHARED_ROOT_ENV",
+    "clear_saved_context",
+    "last_pointer_path",
+    "load_last_pointer",
+    "load_saved_context",
+    "resolve_project",
+    "resolve_target",
+    "save_context",
+    "save_last_pointer",
+    "saved_context_path",
+)

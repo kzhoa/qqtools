@@ -1,0 +1,620 @@
+"""Integration tests for ``qexp_v2.projections.dependencies`` (G2-PR03)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from contextlib import ExitStack
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from qqtools.plugins.qexp import kernel, project, storage
+from qqtools.plugins.qexp.project.dependency_graph import DependencyEditRequest, DependencyGraphStore
+from qqtools.plugins.qexp.project.layout import DEPENDENCY_SHARD_COUNT, ready_owner_scope_key
+from qqtools.plugins.qexp.project.task_cell import (
+    TaskActor,
+    TaskAggregate,
+    TaskCellStore,
+    TaskSchedulingState,
+    TaskSpecRef,
+    TaskTombstone,
+)
+from qqtools.plugins.qexp.project.tx import ProjectTx
+from qqtools.plugins.qexp.projections.coverage import (
+    COW_PAGE_MAX_BYTES,
+    CoverageState,
+    MonotonicDelta,
+    ProjectionUnavailableError,
+    default_leaf_base_dir,
+)
+from qqtools.plugins.qexp.projections.dependencies import (
+    DEPENDENCY_OUT_DEGREE_OVERFLOW_LIMIT,
+    DEPENDENCY_PAGE_MAX_BYTES,
+    DEPENDENCY_PAGE_MAX_ENTRIES,
+    DependencyIndex,
+    DependencyReverseEntry,
+    dependency_shard_hex,
+    dependency_shard_scope_key,
+)
+
+_UTC = datetime(2026, 12, 21, 17, 30, 0, tzinfo=timezone.utc)
+_UTC_STR = "2026-12-21T17:30:00Z"
+_PROJECT_ID = kernel.ProjectId("proj-dep-idx")
+_MACHINE_A = kernel.MachineName("gpu-01")
+_MACHINE_B = kernel.MachineName("gpu-02")
+_GROUP = kernel.GroupName("train-grp")
+_RUNTIME_ID = kernel.RuntimeId("a" * 64)
+_DEP_GRAPH_SCOPE = kernel.ScopeKey("dep:graph")
+
+
+def _actor(principal: kernel.PrincipalKind = kernel.PrincipalKind.LIVE_AGENT) -> kernel.VerifiedActor:
+    caps = kernel.effective_capabilities(principal)
+    needs_claim = kernel.PrincipalCapabilities.CLAIM_AND_RENEW in caps
+    return kernel.VerifiedActor(
+        principal=principal,
+        machine_name=_MACHINE_A,
+        capabilities=caps,
+        runtime_id=_RUNTIME_ID if needs_claim else None,
+        executor_epoch=kernel.Epoch(1) if needs_claim else None,
+        registration_generation=kernel.Incarnation("reg-gen-1") if needs_claim else None,
+    )
+
+
+def _task_id(seed: int) -> kernel.TaskId:
+    return kernel.TaskId.from_entropy(seed.to_bytes(8, "big"))
+
+
+def _digest(label: str) -> kernel.Digest:
+    return kernel.Digest(storage.canonical_json_digest({"label": label}))
+
+
+def _setup_env(
+    tmp_path: Path,
+) -> tuple[
+    project.ProjectLayout,
+    storage.DurableStore,
+    project.ProjectStore,
+    TaskCellStore,
+    ProjectTx,
+    DependencyGraphStore,
+    DependencyIndex,
+]:
+    store = storage.DurableStore()
+    root = tmp_path / "shared" / ".qexp"
+    proj_store = project.ProjectStore(root, storage=store, require_class_a_for_multiwriter=False)
+    proj_store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
+    layout = proj_store.layout
+    locks = proj_store.locks
+    fences = project.ScopeFenceStore(layout, project_id=_PROJECT_ID, storage=store, locks=locks)
+    task_store = TaskCellStore(layout, storage=store, locks=locks)
+    ptx = ProjectTx(
+        layout,
+        project_id=_PROJECT_ID,
+        storage=store,
+        locks=locks,
+        scope_fences=fences,
+        require_class_a_for_multiwriter=False,
+    )
+    dep_graph = DependencyGraphStore(
+        layout,
+        project_id=_PROJECT_ID,
+        storage_store=store,
+        locks=locks,
+        task_store=task_store,
+        project_tx=ptx,
+    )
+    dep_index = DependencyIndex(
+        layout,
+        project_id=_PROJECT_ID,
+        storage=store,
+        locks=locks,
+        project_store=proj_store,
+    )
+    return layout, store, proj_store, task_store, ptx, dep_graph, dep_index
+
+
+def _put_task(
+    task_store: TaskCellStore,
+    project_tx: ProjectTx,
+    task_id: kernel.TaskId,
+    *,
+    group_name: kernel.GroupName | None = None,
+    machine: kernel.MachineName | None = _MACHINE_A,
+    phase: str = "queued",
+    depends_on: tuple[kernel.TaskId, ...] = (),
+    dependency_graph_rev: int = 0,
+) -> TaskAggregate:
+    if group_name is not None:
+        placement = kernel.TaskPlacement(mode=kernel.PlacementMode.GROUP)
+    else:
+        assert machine is not None
+        placement = kernel.TaskPlacement(mode=kernel.PlacementMode.MACHINES, machines=(machine,))
+    agg = TaskAggregate(
+        task_id=task_id,
+        name=f"t-{task_id.value}",
+        group_name=group_name,
+        phase=phase,  # type: ignore[arg-type]
+        placement=placement,
+        spec_ref=TaskSpecRef(
+            lane=kernel.Lane.GPU,
+            requested_gpus=1,
+            requested_cpus=None,
+            working_directory="/tmp/work",
+            spec_digest=_digest(task_id.value),
+            inline_spec={"cmd": ["echo", task_id.value]},
+        ),
+        actor=TaskActor(principal=kernel.PrincipalKind.CLI, machine_name=_MACHINE_A),
+        scheduling=TaskSchedulingState(ready_generation=1, queue_rank=10),
+        depends_on_task_ids=tuple(sorted(depends_on)),
+        dependency_graph_rev=dependency_graph_rev,
+        phase_changed_at=_UTC_STR,
+        created_at=_UTC_STR,
+        updated_at=_UTC_STR,
+    )
+    res = task_store.publish_task_via_tx(
+        project_tx,
+        task_id,
+        expected_rev=kernel.ExpectedRevision(kernel.Revision(0)),
+        tx_id=kernel.TxId(f"seed-{task_id.value}"),
+        build_update=lambda _cur: (agg, lambda: None, ()),
+        actor=_actor(kernel.PrincipalKind.CLI),
+        updated_at=_UTC_STR,
+    )
+    assert res.outcome == "won" and res.task is not None
+    return res.task
+
+
+def _bump_scope(
+    proj_store: project.ProjectStore,
+    scope_key: kernel.ScopeKey,
+    tx_name: str,
+    *,
+    min_source_rev: int = 1,
+    expected_graph_rev: int | None = None,
+) -> project.ScopeFenceSnapshot:
+    tx_id = kernel.TxId(tx_name)
+    touch = project.ScopeTouch(
+        scope_key=scope_key,
+        entity_kind="dependency",
+        subject_id=scope_key.value,
+        min_source_rev=min_source_rev,
+        expected_graph_rev=expected_graph_rev,
+        op_kind="edit_dependencies",
+    )
+    snaps = proj_store.bump_scope_fences(
+        project.BumpScopeFencesRequest(touches=(touch,), tx_id=tx_id, updated_at=_UTC),
+        actor=_actor(),
+    )
+    snap = next((item for item in snaps if item.scope_key == scope_key), None)
+    assert snap is not None
+    return snap
+
+
+def _mark_dep_graph_clean(
+    proj_store: project.ProjectStore,
+    *,
+    graph_rev: int,
+    tx_name: str = "dep-graph-clean",
+) -> project.ScopeFenceSnapshot:
+    current = proj_store.reader.read_scope_fence(_DEP_GRAPH_SCOPE, ensure_durable=True)
+    expected_rev = kernel.ExpectedRevision(kernel.Revision(0 if current is None else current.rev.value))
+    covered_rev = (0 if current is None else current.rev.value) + 1
+    clear_ids: tuple[kernel.TxId, ...] = ()
+    if current is not None:
+        clear_ids = tuple(intent.tx_id for intent in current.pending.values())
+    with proj_store.locks.shared(proj_store.locks.schema_key(), create=False):
+        with proj_store.locks.exclusive(proj_store.locks.scope_key(_DEP_GRAPH_SCOPE)):
+            return proj_store.commit_scope_rebuild(
+                project.CommitScopeRebuildRequest(
+                    scope_key=_DEP_GRAPH_SCOPE,
+                    expected_rev=expected_rev,
+                    tx_id=kernel.TxId(tx_name),
+                    covered_rev=covered_rev,
+                    domain_meta={"covered_graph_rev": graph_rev},
+                    clear_tx_ids=clear_ids,
+                    updated_at=_UTC,
+                ),
+                actor=_actor(),
+            )
+
+
+def _reverse_delta(
+    tx_name: str,
+    prereq: kernel.TaskId,
+    *,
+    graph_rev: int,
+    task_rev: int,
+    deps: tuple[kernel.TaskId, ...] = (),
+    tombstone_bit: int = 0,
+    op: str = "upsert",
+) -> MonotonicDelta:
+    if op == "delete":
+        return MonotonicDelta(
+            tx_id=kernel.TxId(tx_name),
+            entity_id=prereq.value,
+            source_rev=(graph_rev, task_rev, tombstone_bit),
+            op="delete",
+            tombstone_bit=tombstone_bit,  # type: ignore[arg-type]
+        )
+    entry = DependencyReverseEntry(
+        prereq_task_id=prereq,
+        source_graph_rev=graph_rev,
+        source_task_rev=task_rev,
+        tombstone_bit=0,
+        dependent_task_ids=deps,
+    )
+    return MonotonicDelta(
+        tx_id=kernel.TxId(tx_name),
+        entity_id=prereq.value,
+        source_rev=(graph_rev, task_rev, 0),
+        op="upsert",
+        tombstone_bit=0,
+        payload=entry.to_dict(),
+    )
+
+
+def test_16_shard_determinism_across_hash_seeds() -> None:
+    sample_ids = [_task_id(idx) for idx in range(1, 201)]
+    expected = [dependency_shard_hex(tid) for tid in sample_ids]
+    assert all(len(hx) == 2 and 0 <= int(hx, 16) < DEPENDENCY_SHARD_COUNT for hx in expected)
+    assert len(set(expected)) == DEPENDENCY_SHARD_COUNT
+    for tid, hx in zip(sample_ids, expected, strict=True):
+        assert int(hx, 16) == kernel.stable_shard_index(tid.value, DEPENDENCY_SHARD_COUNT)
+        assert dependency_shard_scope_key(tid) == kernel.ScopeKey(f"dep:{hx}")
+        assert dependency_shard_scope_key(tid) == project.dependency_shard_scope_key(tid)
+
+    script = (
+        "from qqtools.plugins.qexp import kernel\n"
+        "from qqtools.plugins.qexp.projections.dependencies import dependency_shard_hex\n"
+        "ids = [kernel.TaskId.from_entropy(i.to_bytes(8, 'big')) for i in range(1, 201)]\n"
+        "print(','.join(dependency_shard_hex(t) for t in ids))\n"
+    )
+    for seed in ("1", "42", "99999"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
+        assert proc.stdout.strip().split(",") == expected
+
+
+def test_monotonic_publish_and_resolve_wakeup_targets_readonly(tmp_path: Path) -> None:
+    layout, store, proj_store, task_store, ptx, _dep_graph, dep_index = _setup_env(tmp_path)
+    prereq = _task_id(10)
+    dep_a = _task_id(11)
+    dep_b = _task_id(12)
+    _put_task(task_store, ptx, prereq)
+    _put_task(task_store, ptx, dep_a, machine=_MACHINE_B)
+    _put_task(task_store, ptx, dep_b, group_name=_GROUP)
+
+    shard_scope = dependency_shard_scope_key(prereq)
+    actor = _actor()
+    _mark_dep_graph_clean(proj_store, graph_rev=0)
+
+    # First publish newer (graph=0, task=3, 0), then stale (graph=0, task=2, 0) while both pending.
+    _bump_scope(proj_store, shard_scope, "tx-v3", min_source_rev=0)
+    _bump_scope(proj_store, shard_scope, "tx-v2", min_source_rev=0)
+
+    out_new = dep_index.apply_graph_delta(
+        shard_scope,
+        kernel.TxId("tx-v3"),
+        (_reverse_delta("tx-v3", prereq, graph_rev=0, task_rev=3, deps=(dep_b, dep_a)),),
+        covered_graph_rev=0,
+        actor=actor,
+    )
+    assert out_new == "published"
+
+    out_stale = dep_index.apply_graph_delta(
+        shard_scope,
+        kernel.TxId("tx-v2"),
+        (_reverse_delta("tx-v2", prereq, graph_rev=0, task_rev=2, deps=(dep_a,)),),
+        covered_graph_rev=0,
+        actor=actor,
+    )
+    assert out_stale == "noop_monotonic"
+
+    with storage.read_only_guard("test_wakeup_readonly"):
+        targets = dep_index.resolve_wakeup_targets(prereq)
+
+    assert not targets.fallback_bump_catalog
+    assert targets.coverage.state is CoverageState.VERIFIED
+    assert targets.coverage.verdict is kernel.ProofVerdict.VERIFIED
+    assert targets.dependent_task_ids == tuple(sorted((dep_a, dep_b)))
+    expected_scopes = tuple(
+        sorted(
+            (
+                ready_owner_scope_key(kernel.TaskPlacement(mode=kernel.PlacementMode.MACHINES, machines=(_MACHINE_B,))),
+                ready_owner_scope_key(kernel.TaskPlacement(mode=kernel.PlacementMode.GROUP), group_name=_GROUP),
+            )
+        )
+    )
+    assert targets.ready_scope_keys == expected_scopes
+
+    # Tombstone tie-breaker (0, 3, 1) suppresses (0, 3, 0) and clears all floors when pending empties.
+    # The final tx-resurrect returns "published" only because clear_all_floors=True clears deletion_floors.
+    _bump_scope(proj_store, shard_scope, "tx-del", min_source_rev=0)
+    _bump_scope(proj_store, shard_scope, "tx-resurrect", min_source_rev=0)
+    assert (
+        dep_index.apply_graph_delta(
+            shard_scope,
+            kernel.TxId("tx-del"),
+            (_reverse_delta("tx-del", prereq, graph_rev=0, task_rev=3, tombstone_bit=1, op="delete"),),
+            covered_graph_rev=0,
+            actor=actor,
+        )
+        == "published"
+    )
+    assert dep_index.apply_graph_delta(
+        shard_scope,
+        kernel.TxId("tx-resurrect"),
+        (_reverse_delta("tx-resurrect", prereq, graph_rev=0, task_rev=3, deps=(dep_a,)),),
+        covered_graph_rev=0,
+        actor=actor,
+    ) in ("published", "noop_monotonic")
+    fence = proj_store.reader.read_scope_fence(shard_scope, ensure_durable=True)
+    assert fence is not None and fence.pending_empty and fence.view_root is not None
+    cow = default_leaf_base_dir(layout, shard_scope)
+    manifest = storage.StrictJsonCodec().decode_object(
+        store.read_bytes_limited(cow / fence.view_root, max_bytes=65_536, record_type="cow_manifest"),
+        max_bytes=65_536,
+        record_type="cow_manifest",
+    )
+    assert manifest["deletion_floors"] == {}
+    with storage.read_only_guard("test_wakeup_after_delete"):
+        after_del = dep_index.resolve_wakeup_targets(prereq)
+    assert not after_del.fallback_bump_catalog
+    assert after_del.dependent_task_ids == ()
+    assert after_del.ready_scope_keys == ()
+
+
+def test_dirty_corrupt_missing_lock_and_unreadable_dep_fallback(tmp_path: Path) -> None:
+    layout, _store, proj_store, task_store, _ptx, _dep_graph, dep_index = _setup_env(tmp_path)
+    prereq = _task_id(20)
+    missing_dep = _task_id(21)
+    shard_scope = dependency_shard_scope_key(prereq)
+    actor = _actor()
+    _mark_dep_graph_clean(proj_store, graph_rev=0)
+
+    # 1. Dirty/pending shard -> fallback_bump_catalog=True with explicit CoverageEnvelope.
+    _bump_scope(proj_store, shard_scope, "tx-dirty", min_source_rev=0)
+    with storage.read_only_guard("test_wakeup_dirty"):
+        dirty_targets = dep_index.resolve_wakeup_targets(prereq)
+    assert dirty_targets.fallback_bump_catalog is True
+    assert dirty_targets.dependent_task_ids == ()
+    assert dirty_targets.ready_scope_keys == ()
+    assert dirty_targets.coverage.state is CoverageState.INCOMPLETE
+    assert dirty_targets.coverage.verdict is kernel.ProofVerdict.INCOMPLETE
+
+    # 2. Publish an entry referencing a missing (non-tombstoned) dependent -> fallback_bump_catalog=True.
+    dep_index.apply_graph_delta(
+        shard_scope,
+        kernel.TxId("tx-dirty"),
+        (_reverse_delta("tx-dirty", prereq, graph_rev=0, task_rev=1, deps=(missing_dep,)),),
+        covered_graph_rev=0,
+        actor=actor,
+    )
+    with storage.read_only_guard("test_wakeup_missing_dep"):
+        unresolvable = dep_index.resolve_wakeup_targets(prereq)
+    assert unresolvable.fallback_bump_catalog is True
+    assert unresolvable.dependent_task_ids == (missing_dep,)
+    assert unresolvable.ready_scope_keys == ()
+
+    # 3. Corrupt shard page file -> fallback_bump_catalog=True with CORRUPT verdict.
+    leaf_dir = default_leaf_base_dir(layout, shard_scope)
+    page_files = sorted((leaf_dir / "pages").glob("p*.json"))
+    assert page_files
+    page_files[0].write_bytes(b"{corrupt")
+    with storage.read_only_guard("test_wakeup_corrupt"):
+        corrupt_targets = dep_index.resolve_wakeup_targets(prereq)
+    assert corrupt_targets.fallback_bump_catalog is True
+    assert corrupt_targets.dependent_task_ids == ()
+    assert corrupt_targets.coverage.state is CoverageState.UNVERIFIED
+    assert corrupt_targets.coverage.verdict is kernel.ProofVerdict.CORRUPT
+
+    # 4. Missing shard lock file under read_only_guard -> zero creation, fallback_bump_catalog=True.
+    lock_path = layout.scope_lock_file(shard_scope)
+    lock_path.unlink()
+    with storage.read_only_guard("test_wakeup_missing_lock"):
+        missing_lock_targets = dep_index.resolve_wakeup_targets(prereq)
+    assert not lock_path.exists()
+    assert missing_lock_targets.fallback_bump_catalog is True
+    assert missing_lock_targets.coverage.state is CoverageState.UNVERIFIED
+
+
+def test_high_out_degree_overflow_page_round_trip(tmp_path: Path) -> None:
+    layout, store, proj_store, task_store, ptx, _dep_graph, dep_index = _setup_env(tmp_path)
+    prereq = _task_id(100)
+    dep_ids = tuple(sorted(_task_id(1000 + i) for i in range(300)))
+    assert len(dep_ids) > DEPENDENCY_OUT_DEGREE_OVERFLOW_LIMIT
+
+    _put_task(task_store, ptx, prereq)
+    for dep_id in dep_ids:
+        _put_task(task_store, ptx, dep_id, depends_on=(prereq,), dependency_graph_rev=0)
+
+    shard_scope = dependency_shard_scope_key(prereq)
+    _mark_dep_graph_clean(proj_store, graph_rev=0)
+    _bump_scope(proj_store, shard_scope, "tx-overflow", min_source_rev=0)
+
+    assert (
+        dep_index.apply_graph_delta(
+            shard_scope,
+            kernel.TxId("tx-overflow"),
+            (_reverse_delta("tx-overflow", prereq, graph_rev=0, task_rev=1, deps=dep_ids),),
+            covered_graph_rev=0,
+            actor=_actor(),
+        )
+        == "published"
+    )
+
+    leaf_dir = default_leaf_base_dir(layout, shard_scope)
+    regular_pages = sorted((leaf_dir / "pages").glob("p*.json"))
+    overflow_pages = sorted((leaf_dir / "pages").glob(f"dep_overflow.{prereq.value}.r*.json"))
+    assert len(regular_pages) == 1
+    assert len(overflow_pages) == 1
+    assert regular_pages[0].stat().st_size <= DEPENDENCY_PAGE_MAX_BYTES
+    assert overflow_pages[0].stat().st_size <= COW_PAGE_MAX_BYTES
+
+    codec = storage.StrictJsonCodec()
+    reg_doc = codec.decode_object(
+        store.read_bytes_limited(regular_pages[0], max_bytes=DEPENDENCY_PAGE_MAX_BYTES, record_type="cow_page"),
+        max_bytes=DEPENDENCY_PAGE_MAX_BYTES,
+        record_type="cow_page",
+    )
+    assert len(reg_doc["entries"]) <= DEPENDENCY_PAGE_MAX_ENTRIES
+    assert reg_doc["entries"][0]["dependent_task_ids"] == []
+    assert reg_doc["entries"][0]["overflow_page_rel"] == f"pages/{overflow_pages[0].name}"
+
+    with storage.read_only_guard("test_overflow_wakeup"):
+        targets = dep_index.resolve_wakeup_targets(prereq)
+    assert not targets.fallback_bump_catalog
+    assert targets.dependent_task_ids == dep_ids
+    assert targets.ready_scope_keys == (
+        ready_owner_scope_key(kernel.TaskPlacement(mode=kernel.PlacementMode.MACHINES, machines=(_MACHINE_A,))),
+    )
+
+    with ExitStack() as stack:
+        stack.enter_context(proj_store.locks.shared(proj_store.locks.schema_key(), create=False))
+        stack.enter_context(proj_store.locks.exclusive(proj_store.locks.dependency_graph_key()))
+        live = dep_index.prove_dependents_for_cleanup(prereq)
+    assert live == dep_ids
+
+
+def test_prove_dependents_for_cleanup_locks_staleness_and_live_check(tmp_path: Path) -> None:
+    layout, store, proj_store, task_store, ptx, dep_graph, dep_index = _setup_env(tmp_path)
+    prereq_live = _task_id(200)
+    prereq_zero = _task_id(201)
+    dep_live = _task_id(202)
+    dep_cleaned = _task_id(203)
+    _put_task(task_store, ptx, prereq_live)
+    _put_task(task_store, ptx, prereq_zero)
+    _put_task(task_store, ptx, dep_live)
+    _put_task(task_store, ptx, dep_cleaned)
+
+    # 1. Must reject when caller does NOT hold DEPENDENCY_GRAPH(30).
+    with pytest.raises(storage.LockOrderViolationError):
+        dep_index.prove_dependents_for_cleanup(prereq_live)
+
+    actor = _actor(kernel.PrincipalKind.CLI)
+    dep_graph.edit_dependencies(
+        DependencyEditRequest(task_id=dep_live, depends_on_task_ids=(prereq_live,)),
+        actor=actor,
+    )
+    dec = dep_graph.edit_dependencies(
+        DependencyEditRequest(task_id=dep_cleaned, depends_on_task_ids=(prereq_live,)),
+        actor=actor,
+    )
+    graph_rev = dec.graph_rev.value
+
+    # 2. Unverified/pending dep:graph -> raises ProjectionUnavailableError.
+    with ExitStack() as stack:
+        stack.enter_context(proj_store.locks.shared(proj_store.locks.schema_key(), create=False))
+        stack.enter_context(proj_store.locks.exclusive(proj_store.locks.dependency_graph_key()))
+        with pytest.raises(ProjectionUnavailableError):
+            dep_index.prove_dependents_for_cleanup(prereq_live)
+
+    # Mark dep:graph clean, rebuild shard for prereq_live and prereq_zero.
+    _mark_dep_graph_clean(proj_store, graph_rev=graph_rev)
+    shard_live = dependency_shard_hex(prereq_live)
+    shard_zero = dependency_shard_hex(prereq_zero)
+
+    # 3. Rebuild prereq_live shard stale (covered_graph_rev=0 < graph_rev) -> raises ProjectionUnavailableError.
+    _bump_scope(proj_store, kernel.ScopeKey(f"dep:{shard_live}"), "tx-stale-rev", min_source_rev=0)
+    dep_index.apply_graph_delta(
+        kernel.ScopeKey(f"dep:{shard_live}"),
+        kernel.TxId("tx-stale-rev"),
+        (_reverse_delta("tx-stale-rev", prereq_live, graph_rev=0, task_rev=1, deps=(dep_live,)),),
+        covered_graph_rev=0,
+        actor=_actor(),
+    )
+    # Clear any remaining pending intents from edit_dependencies so scope fence is clean but covered_graph_rev is behind.
+    dep_index.rebuild_shard(
+        shard_live,
+        actor=_actor(),
+        graph_snapshot=project.DependencyGraphSnapshot(graph_rev=0),
+    )
+    with ExitStack() as stack:
+        stack.enter_context(proj_store.locks.shared(proj_store.locks.schema_key(), create=False))
+        stack.enter_context(proj_store.locks.exclusive(proj_store.locks.dependency_graph_key()))
+        with pytest.raises(ProjectionUnavailableError):
+            dep_index.prove_dependents_for_cleanup(prereq_live)
+
+    # 4. Rebuild current shards; simulate tombstoning dep_cleaned while still listed in index.
+    dep_index.rebuild_shard(shard_live, actor=_actor())
+    if shard_zero != shard_live:
+        dep_index.rebuild_shard(shard_zero, actor=_actor())
+
+    # Write tombstone for dep_cleaned so live re-verification filters it out.
+    tombstone = TaskTombstone(
+        task_id=dep_cleaned,
+        cleanup_obligation_id=kernel.OperationId("op-clean-dep"),
+        cleaned_at=_UTC_STR,
+        cleaned_by_machine=_MACHINE_A,
+        final_task_rev=kernel.Revision(2),
+        required_machines=(_MACHINE_A,),
+        last_attempt_number=0,
+        fencing_epoch=0,
+    )
+    store.create_if_absent_json(layout.tombstone_file(dep_cleaned), tombstone.to_dict(), max_bytes=8_192)
+
+    with ExitStack() as stack:
+        stack.enter_context(proj_store.locks.shared(proj_store.locks.schema_key(), create=False))
+        stack.enter_context(proj_store.locks.exclusive(proj_store.locks.dependency_graph_key()))
+        assert dep_index.prove_dependents_for_cleanup(prereq_live) == (dep_live,)
+        assert dep_index.prove_dependents_for_cleanup(prereq_zero) == ()
+
+
+def test_rebuild_shard_new_incarnation_and_health_readonly(tmp_path: Path) -> None:
+    layout, _store, proj_store, task_store, ptx, dep_graph, dep_index = _setup_env(tmp_path)
+    prereq = _task_id(300)
+    dep_a = _task_id(301)
+    dep_b = _task_id(302)
+    _put_task(task_store, ptx, prereq)
+    _put_task(task_store, ptx, dep_a)
+    _put_task(task_store, ptx, dep_b)
+
+    actor_cli = _actor(kernel.PrincipalKind.CLI)
+    dep_graph.edit_dependencies(DependencyEditRequest(task_id=dep_a, depends_on_task_ids=(prereq,)), actor=actor_cli)
+    dec = dep_graph.edit_dependencies(
+        DependencyEditRequest(task_id=dep_b, depends_on_task_ids=(prereq,)), actor=actor_cli
+    )
+    _mark_dep_graph_clean(proj_store, graph_rev=dec.graph_rev.value)
+
+    hx = dependency_shard_hex(prereq)
+    scope_key = kernel.ScopeKey(f"dep:{hx}")
+    before_fence = proj_store.reader.read_scope_fence(scope_key, ensure_durable=True)
+    old_incarnation = None if before_fence is None else before_fence.scope_incarnation
+
+    # Health is unhealthy before rebuild (pending intents from edit_dependencies).
+    with storage.read_only_guard("test_health_before_rebuild"):
+        unhealthy = dep_index.check_health_readonly(hx)
+    assert len(unhealthy) == 1
+    assert unhealthy[0].scope_key == scope_key
+    assert unhealthy[0].healthy is False
+
+    rebuilt = dep_index.rebuild_shard(hx, actor=_actor())
+    assert rebuilt.scope_key == scope_key
+    assert rebuilt.scope_incarnation != old_incarnation
+    assert rebuilt.view_root is not None
+    # Deterministic rebuild from the same authoritative graph produces identical incarnation.
+    rebuilt_again = dep_index.rebuild_shard(hx, actor=_actor())
+    assert rebuilt_again.scope_incarnation == rebuilt.scope_incarnation
+    rebuilt = rebuilt_again
+
+    with storage.read_only_guard("test_health_after_rebuild"):
+        health = dep_index.check_health_readonly(hx)
+        targets = dep_index.resolve_wakeup_targets(prereq)
+    assert len(health) == 1
+    assert health[0].healthy is True
+    assert health[0].covered_graph_rev == dec.graph_rev.value
+    assert health[0].entry_count == 1
+    assert health[0].coverage.state is CoverageState.VERIFIED
+    assert not targets.fallback_bump_catalog
+    assert targets.dependent_task_ids == tuple(sorted((dep_a, dep_b)))
+
+    # Corrupting shard manifest turns check_health_readonly unhealthy without raising.
+    manifest_path = default_leaf_base_dir(layout, scope_key) / rebuilt.view_root
+    manifest_path.write_bytes(b"{bad")
+    with storage.read_only_guard("test_health_corrupt"):
+        corrupt_health = dep_index.check_health_readonly(hx)
+    assert corrupt_health[0].healthy is False
+    assert corrupt_health[0].coverage.verdict is kernel.ProofVerdict.CORRUPT

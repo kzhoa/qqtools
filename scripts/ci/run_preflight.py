@@ -92,9 +92,10 @@ def _feature_tail_commands() -> tuple[tuple[str, ...], ...]:
             PYTHON,
             "-m",
             "pytest",
-            "tests/integration/qexp/test_resource_isolation.py",
-            "tests/integration/qexp/test_store_crash_boundaries.py",
-            "tests/integration/qexp/test_machine_lab.py",
+            "tests/integration/qexp/test_entrypoint_isolation.py",
+            "tests/integration/qexp/p0/test_storage_cas_and_mount.py",
+            "tests/integration/qexp/p0/test_project_truth_and_protocols.py",
+            "tests/integration/qexp/p0/test_agent_protocols.py",
             "-q",
         ),
         (

@@ -224,6 +224,7 @@ class RunningAgent:
                 global_step=self.state.global_step,
                 total_batches=total_batches,
                 max_epochs=self.config.max_epochs,
+                max_steps=self.config.max_steps,
             ),
         )
 

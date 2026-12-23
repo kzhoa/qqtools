@@ -2,7 +2,7 @@
 doc_type: adr
 adr_id: ADR-QEXP-0001
 status: accepted
-updated_at: 2026-08-31
+updated_at: 2026-12-23
 archived_at:
 supersedes: []
 superseded_by:
@@ -65,6 +65,9 @@ Attempt from starting. There is no boolean override for cross-machine dispatch.
 
 ## Later Decision
 
-The deployment qualification gate described here was removed by
-[ADR-QEXP-0003](0003-remove-filesystem-qualification-gate.md). The remaining locking, atomic-write,
-revision, and fencing decisions continue to apply.
+The deployment qualification gate described here was temporarily removed by
+[ADR-QEXP-0003](0003-remove-filesystem-qualification-gate.md) and subsequently reinstated for
+multi-writer Format-7 shared Projects (via `VersionedCasCell`, pinned `O_NOFOLLOW` primitives,
+and two-endpoint Class A qualification at `project/mount-qualification.json`) by
+[ADR-QEXP-0013](0013-format7-clean-break-layered-architecture.md). The foundational locking,
+atomic-write, revision, and fencing decisions continue to apply.

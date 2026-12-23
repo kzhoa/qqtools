@@ -91,7 +91,7 @@ import qqtools.qexp.progress as progress
 progress.update(stage="train", current=step, metrics={"loss": loss_value})
 ```
 
-Custom producers can atomically replace the injected `QEXP_PROGRESS_V3_PATH` mailbox using the v3 wire format and honor `QEXP_PROGRESS_INTERVAL_SECONDS`. Progress reports are advisory and do not change training output or control. During a machine-rolling upgrade, upgraded agents and viewers can still read progress from outgoing Attempts; older viewers may omit basic progress from newly launched v3 Attempts until their package is upgraded.
+Custom producers can atomically replace the injected `QEXP_PROGRESS_PATH` mailbox using the v3 wire format and honor `QEXP_PROGRESS_INTERVAL_SECONDS`. Progress reports are advisory and do not change training output or control. During a machine-rolling upgrade, upgraded agents and viewers can still read progress from outgoing Attempts; older viewers may omit basic progress from newly launched v3 Attempts until their package is upgraded.
 
 ### Viewer Semantics
 

@@ -95,23 +95,19 @@ Training submitted from another machine can commit during local ownership
 writes. Training admission on this machine may still wait for local storage
 and verified cleanup.
 
-## Rolling upgrade and rollback
+## Format-7 Lease Ownership and Cutover
 
-Restart agents one machine at a time (L1). This change needs no shared
-schema upgrade or training drain. Older agents still check all enabled
-Projects and may withhold Idle Job while activation writers are missing.
-Keep existing writer and migration safeguards in place. Current agents
-use ordinary dispatch and do not require a separate Idle Job writer check.
+In Format-7 (`MachineRuntime` schema v2), Idle Job ownership is stored in the
+single atomic lease file `<machine-runtime>/preemptible-lease.json` under
+`LocalLockRank.LOCAL_ADMISSION` (`locks/local_admission.lock`). Starting,
+stopping, and releasing the Idle Job are serialized with GPU and CPU training
+admission so preemption completes cleanly before training claims proceed.
 
-To return to the previous release, restart the machine agent on that
-package with local records intact. The previous agent checks Projects
-again and starts a fresh idle interval.
-
-Before rolling back to an agent that reads only v1 ownership, disable Idle Job
-with the newer binary, wait for `disabled`, and verify that `idle-job/ownership.json`
-has been released. Older binaries reject a v2 owner. If cleanup is blocked,
-keep the newer binary available to reconcile it. Upgrading with an existing v1
-owner preserves that owner's format through cleanup.
+Upgrading from pre-Format-7 installations (which stored `idle-job/ownership.json`)
+follows the drained L3 clean-break cutover in the
+[upgrade guide](../spec/qexp/qexp_upgrade_guide.md#format-7-clean-break-cutover-owner-approved-l3):
+disable Idle Job, wait for `disabled`, stop the legacy agent, archive the legacy
+`MachineRuntime`, and initialize a fresh Format-7 `MachineRuntime`.
 
 ## Status and troubleshooting
 

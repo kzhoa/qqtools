@@ -184,8 +184,11 @@ class QexpProgressObserver:
         self._progress_api = progress_api
         self._detail = _detail_enabled()
         self._max_epochs = _as_int(context.max_epochs)
+        self._max_steps_configured = context.max_steps is not None
         self._max_steps = _as_int(context.max_steps)
         self._last_committed_training_step: int | None = None
+        self._last_total_batches: int | None = None
+        self._last_training_overall: Counter | None = None
         self._training_context: _TrainingContext | None = None
         self._evaluation_context: _EvaluationContext | None = None
         self.subscriptions = (
@@ -203,9 +206,43 @@ class QexpProgressObserver:
             return None
         return total
 
-    def _overall_counter(self, step: object) -> Counter | None:
+    def _epoch_overall_counter(self, context: _TrainingContext) -> Counter | None:
+        max_epochs = self._max_epochs
+        if max_epochs is None or max_epochs <= 0 or context.epoch is None:
+            return None
+        batches = (
+            context.total_batches
+            if context.total_batches is not None and context.total_batches > 0
+            else self._last_total_batches
+        )
+        if batches is not None and batches > 0:
+            est_total = max_epochs * batches
+            if est_total <= _MAX_PROGRESS_INTEGER:
+                if context.is_completed:
+                    est_current = min((context.epoch + 1) * batches, est_total)
+                else:
+                    completed_in_epoch = min(context.batch_index + 1, batches) if context.batch_index is not None else 0
+                    est_current = min(context.epoch * batches + completed_in_epoch, est_total)
+                return Counter(current=est_current, total=est_total, unit="batch", label="Training")
+        completed_epochs = min(context.epoch + (1 if context.is_completed else 0), max_epochs)
+        return Counter(current=completed_epochs, total=max_epochs, unit="epoch", label="Training")
+
+    def _overall_counter(
+        self,
+        step: object,
+        *,
+        training_context: _TrainingContext | None = None,
+    ) -> Counter | None:
         if not self._detail:
             return None
+        if not self._max_steps_configured and self._max_epochs is not None and self._max_epochs > 0:
+            if training_context is not None:
+                counter = self._epoch_overall_counter(training_context)
+                if counter is not None:
+                    self._last_training_overall = counter
+                    return counter
+            elif self._last_training_overall is not None:
+                return self._last_training_overall
         current = _as_int(step)
         if current is None:
             return None
@@ -241,7 +278,7 @@ class QexpProgressObserver:
             current=context.global_step,
             total=self._activity_total(context.global_step),
             unit="step",
-            overall=self._overall_counter(step),
+            overall=self._overall_counter(step, training_context=context),
             message_parts=self._training_parts(context),
             render_message=_render_message,
             **metrics_kwargs,
@@ -282,11 +319,14 @@ class QexpProgressObserver:
         global_step = _as_int(fact.global_step)
         if global_step is not None:
             self._last_committed_training_step = global_step
+        total_batches = _as_int(fact.total_batches)
+        if total_batches is not None and total_batches > 0:
+            self._last_total_batches = total_batches
         self._training_context = _TrainingContext(
             epoch=_as_position(fact.epoch),
             global_step=global_step,
             batch_index=None,
-            total_batches=_as_int(fact.total_batches),
+            total_batches=total_batches,
         )
         self._emit_training()
 
@@ -297,11 +337,14 @@ class QexpProgressObserver:
         global_step = _as_int(fact.global_step)
         if global_step is not None:
             self._last_committed_training_step = global_step
+        total_batches = _as_int(fact.total_batches)
+        if total_batches is not None and total_batches > 0:
+            self._last_total_batches = total_batches
         self._training_context = _TrainingContext(
             epoch=_as_position(fact.epoch),
             global_step=global_step,
             batch_index=_as_position(fact.batch_index),
-            total_batches=_as_int(fact.total_batches),
+            total_batches=total_batches,
         )
         self._emit_training(metrics=metrics, metrics_source_count=source_count)
 
@@ -386,7 +429,7 @@ class QexpProgressObserver:
 def qexp_progress_factory(context: ObservationContext) -> QexpProgressObserver | None:
     """Create the connector only for an opted-in primary-rank progress channel."""
     if (
-        not os.environ.get("QEXP_PROGRESS_V3_PATH")
+        not os.environ.get("QEXP_PROGRESS_PATH")
         or not _detail_enabled()
         or type(context.rank) is not int
         or context.rank != 0

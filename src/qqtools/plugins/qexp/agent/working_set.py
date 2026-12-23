@@ -1,1182 +1,725 @@
-"""Process-local binding residency coordinated by Project activation checkpoints."""
+"""Single-writer working set, 4-lane quiescence proofs, and exit/training signals.
+
+Zero locks, zero filesystem I/O, zero ``subprocess``/``multiprocessing``.
+``QuiescenceProof`` is owned exclusively by ``qexp.agent`` (never in ``kernel/``).
+"""
 
 from __future__ import annotations
 
-import math
-import time
-import uuid
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
-from pathlib import Path
-from threading import RLock
-from typing import TYPE_CHECKING, Any
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, Final, Literal
 
-from ..runtime.project_activation_consumers import ACTIVATION_CONSUMER_GENERATION_RETIRED
-from ..runtime.records import utc_now
-from ..runtime.store import atomic_replace
-from .bindings import ProjectBinding
+from .. import kernel as _k
+from ..execution import ExecutionQuiescenceSummary
+from ..isolation import BindingKey
+from ..machine import HandoffFenceSnapshot, PreemptibleLeaseObservation, ProjectBinding
+from .state import BindingRuntimeState, LaneQuiescence, LaneQuiescenceState, MachineTimer, QuiescenceLane, ReactorState
 
-if TYPE_CHECKING:
-    from .context import MachineRuntime
-
-SERVICE_LANES = ("scheduler", "authority", "group", "observation", "submission", "maintenance")
-_RECORD_VERSION = 1
-_MAX_REASON_BYTES = 128
-_COLD_RECONCILE_SECONDS = 60.0
-_OBSERVATION_INTERVAL_SECONDS = 5.0
-_monotonic = time.monotonic
-_CheckpointSignature = tuple[str, int] | None
-_Identity = tuple[str, str, str | None]
-
-
-@dataclass(frozen=True, slots=True)
-class BindingTurn:
-    """One service lane's observation of a binding activation checkpoint."""
-
-    runtime_id: str
-    project_id: str
-    registration_generation: str | None
-    shared_root: Path
-    lane: str
-    checkpoint: _CheckpointSignature
-    unknown: bool = False
-    wake_generation: int = 0
-
-    @property
-    def identity(self) -> _Identity:
-        return self.runtime_id, self.project_id, self.registration_generation
-
-
-@dataclass(frozen=True, slots=True)
-class ActivationObservationIntent:
-    """Exact durable cursor handed to one asynchronous activation observation."""
-
-    binding: ProjectBinding
-    replay_epoch: str | None
-    replay_sequence: int
-    expected_checkpoint: _CheckpointSignature
+DORMANT_COLD_PROBES_PER_CYCLE: Final[int] = 4
+DAEMON_COLD_RESCAN_SECONDS: Final[float] = 5.0
+ON_DEMAND_COLD_RESCAN_SECONDS: Final[float] = 60.0
+ALL_QUIESCENCE_LANES: Final[tuple[QuiescenceLane, ...]] = (
+    QuiescenceLane.SCHEDULER,
+    QuiescenceLane.AUTHORITY,
+    QuiescenceLane.OBLIGATIONS,
+    QuiescenceLane.PUBLICATION,
+)
+_LANE_SET: Final[frozenset[QuiescenceLane]] = frozenset(ALL_QUIESCENCE_LANES)
+_LANE_STATES: Final[frozenset[str]] = frozenset({"quiescent", "active", "unknown"})
+_COLD_MODES: Final[frozenset[str]] = frozenset({"daemon", "on_demand"})
+_SIGNAL_STATES: Final[frozenset[str]] = frozenset({"busy", "idle", "unknown"})
+_EXEC_FIELDS: Final[tuple[tuple[str, str], ...]] = (
+    ("total_records", "responsibility_records_present"),
+    ("hot_count", "hot_responsibilities_present"),
+    ("exit_awaiting_shared_count", "exit_awaiting_shared_present"),
+    ("shared_settled_count", "shared_settled_present"),
+    ("cleanup_receipt_issued_count", "cleanup_receipt_issued_present"),
+    ("launch_unverifiable_count", "launch_unverifiable_present"),
+    ("pending_handoff_count", "execution_pending_handoff_present"),
+)
+_EXIT_FLAGS: Final[tuple[str, ...]] = (
+    "cold_census_complete no_pending_local_cleanups no_handoff_in_flight no_in_flight_local_commits "
+    "no_unfinished_port_work no_active_preemptible_lease all_enabled_bindings_quiescent "
+    "no_pending_wake_or_registry_drift"
+).split()
+ColdProbeMode = Literal["daemon", "on_demand"]
+TrainingSignalState = Literal["busy", "idle", "unknown"]
+_Timers = Sequence[MachineTimer] | Mapping[str, MachineTimer]
 
 
-@dataclass(frozen=True, slots=True)
-class ActivationAcknowledgementIntent:
-    """Exact replay acknowledgement and local quiescence snapshot for one binding."""
-
-    binding: ProjectBinding
-    epoch: str
-    sequence: int
-    reconstructed_floor: int | None
-    require_current: bool
-    checkpoint: _CheckpointSignature
-    wake_generation: int
-    lane_revision: int
+def _req(value: object, expected: type[Any], name: str, *, opt: bool = False) -> Any:
+    if opt and value is None:
+        return None
+    if type(value) is not expected:
+        raise _k.ValidationError(f"invalid_{name}", f"{name} must be {expected.__name__}, got {type(value).__name__}.")
+    return value
 
 
-@dataclass(slots=True)
-class _BindingState:
-    binding: ProjectBinding
-    state: str = "resident"
-    checkpoint: _CheckpointSignature = None
-    acknowledged_lanes: set[str] = field(default_factory=set)
-    reason: str = "startup"
-    updated_at: str = field(default_factory=utc_now)
-    unknown: bool = False
-    next_cold_reconcile_at: float = 0.0
-    consumer_registered: bool = False
-    replay_epoch: str | None = None
-    replay_sequence: int = 0
-    activation_observed: bool = False
-    is_replay_complete: bool = False
-    consumer_retired_at: str | None = None
-    readiness_probe_activation: dict[str, Any] | None = None
-    readiness_probe_state: dict[str, Any] | None = None
-    next_readiness_check_at: float = 0.0
-    replay_proposal: tuple[str, int, int | None, bool] | None = None
-    acknowledgement_intent: ActivationAcknowledgementIntent | None = None
-    demand_generation: int = 0
-    lane_revision: int = 0
-    next_observation_at: float = 0.0
-    observation_due: bool = True
-    snapshot_instance_id: str | None = None
+def _req_mono(value: object, name: str) -> float:
+    return _k.require_finite_float(value, name, min_value=0.0)
 
 
-class BindingWorkingSet:
-    """Track resident bindings until every service lane proves quiescence."""
+def _req_bool(val: object, name: str) -> None:
+    _k.require_strict_bool(val, name)
 
-    def __init__(self, runtime: MachineRuntime, *, process_fence: str | None = None) -> None:
-        self._runtime = runtime
-        self._runtime_id: str | None = None
-        if process_fence is not None and (not isinstance(process_fence, str) or not process_fence):
-            raise ValueError("process_fence must be a nonempty string when supplied.")
-        self._process_fence = process_fence or uuid.uuid4().hex
-        self._lock = RLock()
-        self._states: dict[_Identity, _BindingState] = {}
-        self._resident_members: dict[_Identity, None] = {}
-        self._readiness_roster: OrderedDict[_Identity, None] = OrderedDict()
-        self._dormant_roster: OrderedDict[_Identity, None] = OrderedDict()
-        self._dormant_renewal_roster: OrderedDict[_Identity, None] = OrderedDict()
-        self._registry_revision: int | None = None
-        self._reconcile_target_revision: int | None = None
-        self._wake_generations: dict[_Identity, int] = {}
-        self._reconcile_generation = 0
-        self._activation_offsets: dict[str, int] = {}
-        self._cold_probes = 0
-        self._activations = 0
-        self._snapshot_instance_id: str | None = None
 
-    def reconcile(self, bindings: Sequence[ProjectBinding], *, revision: int | None = None) -> None:
-        """Replace stale generations and make newly observed bindings resident."""
-        with self._lock:
-            if revision is not None and self._registry_revision is not None and revision <= self._registry_revision:
-                return
-        current: dict[_Identity, ProjectBinding] = {}
-        for binding in bindings:
-            identity = self._identity(binding)
-            previous = current.get(identity)
-            if previous is not None and previous.shared_root != binding.shared_root:
-                raise ValueError("the working set cannot reconcile one binding identity to multiple roots.")
-            current[identity] = binding
+def _req_all_bools(values: tuple[object, ...], name: str) -> None:
+    if any(type(v) is not bool for v in values):
+        raise _k.ValidationError(f"invalid_{name}", f"{name} flags must be strict bool.")
 
-        with self._lock:
-            if revision is not None and (
-                (self._registry_revision is not None and revision <= self._registry_revision)
-                or (self._reconcile_target_revision is not None and revision <= self._reconcile_target_revision)
-            ):
-                return
-            if revision is not None:
-                self._reconcile_target_revision = revision
-            self._reconcile_generation += 1
-            reconcile_generation = self._reconcile_generation
-            additions = [
-                (identity, binding)
-                for identity, binding in current.items()
-                if (state := self._states.get(identity)) is None or state.binding.shared_root != binding.shared_root
-            ]
 
-        with self._lock:
-            if reconcile_generation != self._reconcile_generation:
-                return
-            if revision is not None and self._registry_revision is not None and revision <= self._registry_revision:
-                return
+def _reasons(*pairs: tuple[bool, str]) -> list[str]:
+    return [r for cond, r in pairs if cond]
 
-            retained = {
-                identity: state
-                for identity, state in self._states.items()
-                if identity in current and state.binding.shared_root == current[identity].shared_root
-            }
-            self._readiness_roster = OrderedDict.fromkeys(current)
-            self._states = retained
-            self._resident_members.clear()
-            self._dormant_roster.clear()
-            self._dormant_renewal_roster.clear()
-            revision_advanced = (
-                revision is not None and self._registry_revision is not None and revision > self._registry_revision
-            )
-            for identity in current:
-                state = retained.get(identity)
-                if state is None:
-                    continue
-                previous_enabled = state.binding.enabled
-                if state.binding != current[identity]:
-                    state.next_readiness_check_at = 0.0
-                    state.readiness_probe_state = None
-                state.binding = current[identity]
-                if not previous_enabled and state.binding.enabled:
-                    state.snapshot_instance_id = None
-                if state.state == "dormant":
-                    self._add_dormant_locked(identity)
-                    if not previous_enabled and state.binding.enabled:
-                        self._wake_locked(identity, state, reason="binding_enabled", unknown=False)
-                    elif revision_advanced and state.binding.enabled:
-                        self._wake_locked(identity, state, reason="registry_revision_changed", unknown=False)
-                else:
-                    self._add_resident_locked(identity)
-                    if not previous_enabled and state.binding.enabled:
-                        self._wake_locked(identity, state, reason="binding_enabled", unknown=state.unknown)
-                    elif revision_advanced and state.binding.enabled:
-                        self._wake_locked(identity, state, reason="registry_revision_changed", unknown=state.unknown)
-            self._wake_generations = {
-                identity: generation for identity, generation in self._wake_generations.items() if identity in retained
-            }
-            for identity, binding in additions:
-                if identity in retained:
-                    continue
-                state = _BindingState(
-                    binding=binding,
-                    unknown=True,
-                    consumer_registered=False,
-                )
-                state.reason = "startup_activation_unknown"
-                self._states[identity] = state
-                self._add_resident_locked(identity)
-                self._persist_locked(identity, state)
-            self._registry_revision = revision
-            if revision is not None and self._reconcile_target_revision == revision:
-                self._reconcile_target_revision = None
 
-    def resident_bindings(self, bindings: Sequence[ProjectBinding] | None = None) -> list[ProjectBinding]:
-        """Return current resident bindings in the caller's registry order."""
-        with self._lock:
-            if bindings is None:
-                return [
-                    state.binding
-                    for identity in self._resident_members
-                    if (state := self._states.get(identity)) is not None and state.state == "resident"
-                ]
-            return [
-                state.binding
-                for binding in bindings
-                if (state := self._states.get(self._identity(binding))) is not None
-                and state.binding == binding
-                and state.state == "resident"
-            ]
+def _req_str_tuple(value: object, name: str) -> None:
+    if type(value) is not tuple or any(type(i) is not str or not i for i in value):
+        raise _k.ValidationError(f"invalid_{name}", f"{name} must be a tuple of non-empty str.")
 
-    @property
-    def is_reconciled(self) -> bool:
-        """Return whether this process has consumed a durable registry revision."""
-        with self._lock:
-            return self._registry_revision is not None
 
-    def has_dormant_enabled_binding(self) -> bool:
-        """Return whether borrow proof omits any enabled dormant binding."""
-        with self._lock:
-            return bool(self._dormant_roster)
+def _check_exec(s: ExecutionQuiescenceSummary | None) -> list[str]:
+    if s is None:
+        return ["execution_quiescence_missing"]
+    _req(s, ExecutionQuiescenceSummary, "execution_quiescence")
+    out = _reasons((not s.quiescent, "execution_not_quiescent"))
+    out += [r for a, r in _EXEC_FIELDS if getattr(s, a) > 0]
+    out += [f"responsibility_state:{k}" for k, n in sorted(s.state_counts.items()) if n > 0]
+    return out
 
-    def dormant_enabled_project_ids(self) -> list[str]:
-        """Return sorted project IDs for enabled bindings currently dormant."""
-        with self._lock:
-            return sorted({project_id for _, project_id, _ in self._dormant_roster})
 
-    def begin_snapshot_instance(self, instance_id: str) -> None:
-        """Require a persisted snapshot receipt for this agent instance before dormancy."""
-        if not isinstance(instance_id, str) or not instance_id:
-            raise ValueError("instance_id must be a nonempty string.")
-        with self._lock:
-            if self._snapshot_instance_id == instance_id:
-                return
-            self._snapshot_instance_id = instance_id
-            for identity, state in self._states.items():
-                if state.binding.enabled and state.state == "dormant" and state.snapshot_instance_id != instance_id:
-                    self._wake_locked(identity, state, reason="snapshot_observation_missing", unknown=False)
-
-    def record_snapshot_published(
-        self,
-        *,
-        runtime_id: str,
-        project_id: str,
-        registration_generation: str | None,
-        instance_id: str,
-    ) -> None:
-        """Record a durably committed local snapshot receipt for the exact current binding."""
-        if not isinstance(instance_id, str) or not instance_id:
-            return
-        with self._lock:
-            if self._snapshot_instance_id is not None and instance_id != self._snapshot_instance_id:
-                return
-            state = self._states.get((runtime_id, project_id, registration_generation))
-            if state is None or not state.binding.enabled:
-                return
-            state.snapshot_instance_id = instance_id
-            if state.state == "resident" and self._all_lanes_acknowledged(state) and state.consumer_registered:
-                state.observation_due = True
-
-    def snapshot_required_bindings(self) -> list[ProjectBinding]:
-        """Return enabled resident bindings plus any enabled dormant binding missing a current snapshot receipt."""
-        with self._lock:
-            bindings = [
-                state.binding
-                for identity in self._resident_members
-                if (state := self._states.get(identity)) is not None
-                and state.state == "resident"
-                and state.binding.enabled
-            ]
-            if self._snapshot_instance_id is None:
-                return bindings
-            seen = {self._identity(binding) for binding in bindings}
-            for identity, state in self._states.items():
-                if (
-                    identity not in seen
-                    and state.binding.enabled
-                    and state.snapshot_instance_id != self._snapshot_instance_id
-                ):
-                    bindings.append(state.binding)
-            return bindings
-
-    @property
-    def process_fence(self) -> str:
-        """Return this process's stable activation-consumer fence."""
-        return self._process_fence
-
-    def select_dormant_registration_renewals(
-        self,
-        *,
-        limit: int = 64,
-        heartbeat_interval_seconds: float = 5.0,
-    ) -> tuple[tuple[ProjectBinding, ...], float]:
-        """Select a bounded fair dormant slice without touching Project storage."""
-        if type(limit) is not int or limit < 1:
-            raise ValueError("limit must be a positive integer.")
-        if (
-            not isinstance(heartbeat_interval_seconds, (int, float))
-            or isinstance(heartbeat_interval_seconds, bool)
-            or not math.isfinite(heartbeat_interval_seconds)
-            or heartbeat_interval_seconds <= 0
-        ):
-            raise ValueError("heartbeat_interval_seconds must be a finite positive number.")
-        selected: list[ProjectBinding] = []
-        with self._lock:
-            roster_size = len(self._dormant_renewal_roster)
-            rounds_to_revisit = max(1, math.ceil(roster_size / limit))
-            renewal_horizon = (rounds_to_revisit + 1) * heartbeat_interval_seconds
-            for _ in range(min(limit, roster_size)):
-                identity, _marker = self._dormant_renewal_roster.popitem(last=False)
-                self._dormant_renewal_roster[identity] = None
-                state = self._states.get(identity)
-                if state is not None and state.state == "dormant" and state.binding.enabled:
-                    selected.append(state.binding)
-        return tuple(selected), renewal_horizon
-
-    def select_registration_renewals(
-        self,
-        *,
-        limit: int = 64,
-        heartbeat_interval_seconds: float = 5.0,
-    ) -> tuple[tuple[ProjectBinding, ...], float]:
-        """Select enabled registrations fairly, independent of Project work state."""
-        if (
-            type(heartbeat_interval_seconds) not in {int, float}
-            or not math.isfinite(heartbeat_interval_seconds)
-            or heartbeat_interval_seconds <= 0
-        ):
-            raise ValueError("heartbeat_interval_seconds must be a finite positive number.")
-        with self._lock:
-            selected = self._fair_states_locked("registration_renewal", lambda state: state.binding.enabled, limit)
-            count = sum(state.binding.enabled for state in self._states.values())
-            rounds_to_revisit = max(1, math.ceil(count / limit))
-            horizon = (rounds_to_revisit + 1) * heartbeat_interval_seconds
-            return tuple(state.binding for _identity, state in selected), horizon
-
-    def select_activation_registrations(self, *, limit: int = 64) -> tuple[ProjectBinding, ...]:
-        """Select enabled unregistered bindings fairly without Project I/O."""
-        with self._lock:
-            selected = self._fair_states_locked(
-                "registration",
-                lambda state: (
-                    state.binding.enabled and not state.consumer_registered and state.consumer_retired_at is None
-                ),
-                limit,
-            )
-            return tuple(state.binding for _identity, state in selected)
-
-    def apply_activation_registrations(
-        self,
-        bindings: Sequence[ProjectBinding],
-        results: Mapping[str, Mapping[str, Any]],
-    ) -> None:
-        """Apply exact isolated consumer-registration completions locally."""
-        by_project = {binding.project_id: binding for binding in bindings}
-        with self._lock:
-            for project_id, evidence in results.items():
-                binding = by_project.get(project_id)
-                if binding is None:
-                    continue
-                identity = self._identity(binding)
-                state = self._states.get(identity)
-                if state is None or state.binding != binding or state.consumer_retired_at is not None:
-                    continue
-                if evidence.get("outcome") == "retired":
-                    self._mark_consumer_retired_locked(identity, state, evidence["retired_at"])
-                    continue
-                if evidence.get("outcome") != "registered":
-                    continue
-                acknowledgement = evidence.get("acknowledgement")
-                state.consumer_registered = True
-                if acknowledgement is None:
-                    state.replay_epoch = None
-                    state.replay_sequence = 0
-                elif self._is_checkpoint_record(acknowledgement):
-                    state.replay_epoch = acknowledgement["epoch"]
-                    state.replay_sequence = acknowledgement["sequence"]
-                else:
-                    continue
-                state.activation_observed = False
-                state.is_replay_complete = False
-                state.replay_proposal = None
-                state.observation_due = True
-                state.reason = "consumer_registered"
-                state.updated_at = utc_now()
-                self._persist_locked(identity, state)
-
-    def select_activation_observations(self, *, limit: int = 64) -> tuple[ActivationObservationIntent, ...]:
-        """Select due observation cursors fairly without touching Project storage."""
-        now = _monotonic()
-        with self._lock:
-            selected = self._fair_states_locked(
-                "observation",
-                lambda state: (
-                    state.binding.enabled
-                    and state.consumer_registered
-                    and (state.observation_due or (state.state == "resident" and now >= state.next_observation_at))
-                ),
-                limit,
-            )
-            return tuple(
-                ActivationObservationIntent(
-                    binding=state.binding,
-                    replay_epoch=state.replay_epoch,
-                    replay_sequence=state.replay_sequence,
-                    expected_checkpoint=state.checkpoint,
-                )
-                for _identity, state in selected
-            )
-
-    def retain_activation_observation_intent(
-        self,
-        binding: ProjectBinding,
-        *,
-        replay_epoch: str | None,
-        replay_sequence: int,
-    ) -> ActivationObservationIntent | None:
-        """Rebuild an exact still-current intent for unresolved worker ownership."""
-        identity = self._identity(binding)
-        with self._lock:
-            state = self._states.get(identity)
-            if (
-                state is None
-                or state.binding != binding
-                or state.replay_epoch != replay_epoch
-                or state.replay_sequence != replay_sequence
-            ):
-                return None
-            return ActivationObservationIntent(binding, replay_epoch, replay_sequence, state.checkpoint)
-
-    def is_activation_observation_due(
-        self,
-        binding: ProjectBinding,
-        *,
-        replay_epoch: str | None,
-        replay_sequence: int,
-    ) -> bool:
-        """Revalidate a collected observation intent immediately before grant."""
-        now = _monotonic()
-        with self._lock:
-            state = self._states.get(self._identity(binding))
-            return bool(
-                state is not None
-                and state.binding == binding
-                and state.binding.enabled
-                and state.consumer_registered
-                and state.replay_epoch == replay_epoch
-                and state.replay_sequence == replay_sequence
-                and (state.observation_due or (state.state == "resident" and now >= state.next_observation_at))
-            )
-
-    def apply_activation_observations(
-        self,
-        intents: Sequence[ActivationObservationIntent],
-        results: Mapping[str, Mapping[str, Any]],
-    ) -> list[ProjectBinding]:
-        """Return bindings whose accepted checkpoint changed, independent of replay lag."""
-        changed = []
-        by_project = {intent.binding.project_id: intent for intent in intents}
-        now = _monotonic()
-        with self._lock:
-            for project_id, evidence in results.items():
-                intent = by_project.get(project_id)
-                if intent is None:
-                    continue
-                binding = intent.binding
-                identity = self._identity(binding)
-                state = self._states.get(identity)
-                if (
-                    state is None
-                    or state.binding != binding
-                    or state.consumer_retired_at is not None
-                    or state.replay_epoch != intent.replay_epoch
-                    or state.replay_sequence != intent.replay_sequence
-                ):
-                    continue
-                if evidence.get("outcome") != "observed":
-                    self._wake_locked(identity, state, reason="checkpoint_unreadable", unknown=True)
-                    continue
-                checkpoint_record = evidence.get("checkpoint")
-                if checkpoint_record is None:
-                    checkpoint = None
-                    proposal = None
-                else:
-                    replay = evidence.get("replay")
-                    if not self._is_checkpoint_record(checkpoint_record) or not isinstance(replay, Mapping):
-                        continue
-                    if (
-                        replay.get("epoch") != checkpoint_record["epoch"]
-                        or type(replay.get("sequence")) is not int
-                        or replay["sequence"] < 1
-                        or type(replay.get("complete")) is not bool
-                    ):
-                        continue
-                    floor = replay.get("reconstructed_floor")
-                    if floor is not None and (type(floor) is not int or floor < 1 or floor > replay["sequence"]):
-                        continue
-                    checkpoint = (checkpoint_record["epoch"], checkpoint_record["sequence"])
-                    proposal = (replay["epoch"], replay["sequence"], floor, replay["complete"])
-                previous_checkpoint = state.checkpoint
-                was_dormant = state.state == "dormant"
-                if checkpoint != previous_checkpoint:
-                    changed.append(binding)
-                    self._wake_locked(
-                        identity,
-                        state,
-                        reason="checkpoint_changed",
-                        unknown=False,
-                        checkpoint=checkpoint,
-                    )
-                elif was_dormant and now >= state.next_cold_reconcile_at:
-                    self._wake_locked(
-                        identity, state, reason="cold_reconciliation", unknown=False, demand_changed=False
-                    )
-                elif was_dormant:
-                    # An unchanged checkpoint needs no new ack. Keep the original
-                    # deadline for the periodic full reconciliation.
-                    state.observation_due = False
-                    state.next_observation_at = now + _OBSERVATION_INTERVAL_SECONDS
-                    continue
-                if checkpoint is not None and state.replay_epoch is not None and state.replay_epoch != checkpoint[0]:
-                    # register_consumer is the mutation that deliberately clears
-                    # a durable acknowledgement from an obsolete epoch.  Do not
-                    # attempt to acknowledge the replacement epoch until that
-                    # fenced mutation has completed in an isolated worker.
-                    state.consumer_registered = False
-                    state.activation_observed = False
-                    state.is_replay_complete = False
-                    state.replay_proposal = None
-                    state.observation_due = True
-                    state.unknown = True
-                    state.reason = "activation_epoch_registration_pending"
-                    state.updated_at = utc_now()
-                    self._persist_locked(identity, state)
-                    continue
-                state.activation_observed = True
-                state.is_replay_complete = proposal is None or proposal[3]
-                state.replay_proposal = proposal
-                state.observation_due = False
-                state.next_observation_at = now + _OBSERVATION_INTERVAL_SECONDS
-                state.unknown = not state.consumer_registered
-                state.updated_at = utc_now()
-                all_acknowledged = self._all_lanes_acknowledged(state)
-                if all_acknowledged and checkpoint is None and state.consumer_registered:
-                    if self._snapshot_satisfied_locked(state):
-                        self._enter_dormant_locked(identity, state)
-                    else:
-                        state.reason = "snapshot_observation_pending"
-                        self._persist_locked(identity, state)
-                else:
-                    self._persist_locked(identity, state)
-
-        return changed
-
-    def select_activation_acknowledgements(
-        self,
-        *,
-        limit: int = 64,
-    ) -> tuple[ActivationAcknowledgementIntent, ...]:
-        """Select exact replay acknowledgements after every lane is quiescent."""
-        with self._lock:
-            selected = self._fair_states_locked(
-                "acknowledgement",
-                lambda state: (
-                    state.binding.enabled
-                    and state.consumer_registered
-                    and state.checkpoint is not None
-                    and self._all_lanes_acknowledged(state)
-                    and (state.acknowledgement_intent is not None or state.replay_proposal is not None)
-                ),
-                limit,
-            )
-            intents: list[ActivationAcknowledgementIntent] = []
-            for identity, state in selected:
-                intent = state.acknowledgement_intent
-                if intent is None:
-                    proposal = state.replay_proposal
-                    if proposal is None or state.checkpoint is None:
-                        continue
-                    epoch, sequence, floor, complete = proposal
-                    intent = ActivationAcknowledgementIntent(
-                        binding=state.binding,
-                        epoch=epoch,
-                        sequence=sequence,
-                        reconstructed_floor=floor,
-                        require_current=bool(complete and state.checkpoint == (epoch, sequence)),
-                        checkpoint=state.checkpoint,
-                        wake_generation=self._wake_generations.get(identity, 0),
-                        lane_revision=state.lane_revision,
-                    )
-                    state.acknowledgement_intent = intent
-                intents.append(intent)
-            return tuple(intents)
-
-    def retain_activation_acknowledgement_intent(
-        self,
-        binding: ProjectBinding,
-        *,
-        epoch: str,
-        sequence: int,
-        reconstructed_floor: int | None,
-        require_current: bool,
-    ) -> ActivationAcknowledgementIntent | None:
-        """Return the local intent still owning one unresolved shared ack."""
-        identity = self._identity(binding)
-        with self._lock:
-            state = self._states.get(identity)
-            intent = None if state is None or state.binding != binding else state.acknowledgement_intent
-            if (
-                intent is None
-                or intent.epoch != epoch
-                or intent.sequence != sequence
-                or intent.reconstructed_floor != reconstructed_floor
-                or intent.require_current != require_current
-            ):
-                return None
-            return intent
-
-    def apply_activation_acknowledgements(
-        self,
-        intents: Sequence[ActivationAcknowledgementIntent],
-        results: Mapping[str, Mapping[str, Any]],
-    ) -> None:
-        """Absorb monotonic shared progress; only exact current completions retire."""
-        by_project = {intent.binding.project_id: intent for intent in intents}
-        with self._lock:
-            for project_id, evidence in results.items():
-                intent = by_project.get(project_id)
-                acknowledgement = evidence.get("acknowledgement")
-                if intent is None:
-                    continue
-                identity = self._identity(intent.binding)
-                state = self._states.get(identity)
-                if state is None or state.binding != intent.binding or state.consumer_retired_at is not None:
-                    continue
-                if evidence.get("outcome") == "retired":
-                    self._mark_consumer_retired_locked(identity, state, evidence["retired_at"])
-                    continue
-                if (
-                    evidence.get("outcome") != "acknowledged"
-                    or not self._is_checkpoint_record(acknowledgement)
-                    or acknowledgement != {"epoch": intent.epoch, "sequence": intent.sequence}
-                ):
-                    if state.acknowledgement_intent == intent:
-                        state.acknowledgement_intent = None
-                        state.replay_proposal = None
-                        state.observation_due = True
-                        state.unknown = True
-                        if evidence.get("reason") == "process_fence":
-                            state.consumer_registered = False
-                            state.activation_observed = False
-                            state.is_replay_complete = False
-                        state.reason = "activation_ack_unavailable"
-                        state.updated_at = utc_now()
-                        self._persist_locked(identity, state)
-                    continue
-                # The shared cursor is monotonic durable truth even when local
-                # service turns changed while the worker was running.
-                current_epoch = state.checkpoint[0] if state.checkpoint is not None else None
-                if state.replay_epoch == intent.epoch and state.replay_sequence <= intent.sequence:
-                    state.replay_sequence = intent.sequence
-                elif state.replay_epoch is None or current_epoch == intent.epoch:
-                    state.replay_epoch = intent.epoch
-                    state.replay_sequence = intent.sequence
-                is_exact = state.acknowledgement_intent == intent
-                if is_exact:
-                    state.acknowledgement_intent = None
-                    state.replay_proposal = None
-                ready_for_dormancy = (
-                    is_exact
-                    and intent.require_current
-                    and state.checkpoint == intent.checkpoint == (intent.epoch, intent.sequence)
-                    and self._wake_generations.get(identity, 0) == intent.wake_generation
-                    and state.lane_revision == intent.lane_revision
-                    and self._all_lanes_acknowledged(state)
-                )
-                if ready_for_dormancy and self._snapshot_satisfied_locked(state):
-                    self._enter_dormant_locked(identity, state)
-                elif ready_for_dormancy:
-                    state.observation_due = False
-                    state.next_observation_at = _monotonic() + _OBSERVATION_INTERVAL_SECONDS
-                    state.reason = "snapshot_observation_pending"
-                    state.updated_at = utc_now()
-                    self._persist_locked(identity, state)
-                else:
-                    state.observation_due = True
-                    state.reason = "activation_replay_pending"
-                    state.updated_at = utc_now()
-                    self._persist_locked(identity, state)
-
-    def begin_turn(self, binding: ProjectBinding, lane: str) -> BindingTurn:
-        """Capture one lane turn using only the latest isolated observation."""
-        if lane not in SERVICE_LANES:
-            raise ValueError(f"unknown working-set service lane: {lane!r}")
-        identity = self._identity(binding)
-        runtime_id = identity[0]
-        with self._lock:
-            state = self._states.get(identity)
-            if state is None or state.binding.shared_root != binding.shared_root:
-                return BindingTurn(
-                    runtime_id,
-                    binding.project_id,
-                    binding.registration_generation,
-                    binding.shared_root,
-                    lane,
-                    None,
-                    unknown=True,
-                )
-            if state.state == "dormant":
-                self._wake_locked(identity, state, reason="service_turn", unknown=state.unknown)
-            state.state = "resident"
-            state.acknowledged_lanes.discard(lane)
-            state.lane_revision += 1
-            state.reason = "service_turn"
-            state.updated_at = utc_now()
-            self._add_resident_locked(identity)
-            self._persist_locked(identity, state)
-            return BindingTurn(
-                runtime_id,
-                binding.project_id,
-                binding.registration_generation,
-                binding.shared_root,
-                lane,
-                state.checkpoint,
-                state.unknown or not state.activation_observed or not state.consumer_registered,
-                self._wake_generations.get(identity, 0),
-            )
-
-    def is_current_turn(self, turn: BindingTurn) -> bool:
-        """Check local proof identity without waking a binding or advancing a lane."""
-        with self._lock:
-            state = self._states.get(turn.identity)
-            return bool(
-                state is not None
-                and state.binding.shared_root == turn.shared_root
-                and turn.lane in SERVICE_LANES
-                and turn.wake_generation == self._wake_generations.get(turn.identity, 0)
-                and turn.checkpoint == state.checkpoint
-                and not turn.unknown
-                and not state.unknown
-                and state.consumer_registered
-            )
-
-    def covers_idle_demand(self, turn: BindingTurn) -> bool:
-        """Only a completed empty scan can span unchanged periodic service sweeps."""
-        with self._lock:
-            state = self._states.get(turn.identity)
-            return bool(
-                state is not None
-                and turn.lane == "scheduler"
-                and state.binding.shared_root == turn.shared_root
-                and state.demand_generation <= turn.wake_generation <= self._wake_generations.get(turn.identity, 0)
-                and turn.checkpoint == state.checkpoint
-                and not turn.unknown
-                and not state.unknown
-                and state.consumer_registered
-                and state.activation_observed
-            )
-
-    def has_current_activation(self, binding: ProjectBinding) -> bool:
-        """Return whether service turns can bind to a fully observed activation."""
-        with self._lock:
-            state = self._states.get(self._identity(binding))
-            return bool(
-                state is not None
-                and state.binding == binding
-                and not state.unknown
-                and state.consumer_registered
-                and state.activation_observed
-            )
-
-    def activation_consumer_retired_at(self, binding: ProjectBinding) -> str | None:
-        """Return the first terminal consumer observation for this exact local binding."""
-        with self._lock:
-            state = self._states.get(self._identity(binding))
-            return state.consumer_retired_at if state is not None and state.binding == binding else None
-
-    def due_readiness_bindings(self, pending: Sequence[_Identity], limit: int = 64) -> tuple[ProjectBinding, ...]:
-        """Retain unresolved owners and rotate a bounded slice of the roster."""
-        now = _monotonic()
-        with self._lock:
-            selected = dict.fromkeys(identity for identity in pending if identity in self._states)
-            for _ in range(min(limit - len(selected), len(self._readiness_roster))):
-                identity, _ = self._readiness_roster.popitem(last=False)
-                self._readiness_roster[identity] = None
-                if self._states[identity].next_readiness_check_at <= now:
-                    selected[identity] = None
-            return tuple(self._states[identity].binding for identity in selected)
-
-    def scheduling_readiness_deadline(self, binding: ProjectBinding) -> float | None:
-        with self._lock:
-            state = self._states.get(self._identity(binding))
-            return state.next_readiness_check_at if state is not None and state.binding == binding else None
-
-    def scheduling_readiness_activation(self, binding: ProjectBinding) -> dict[str, Any] | None:
-        """Return positively applied current replay, including a verified empty journal."""
-        with self._lock:
-            state = self._states.get(self._identity(binding))
-            if not self.has_current_activation(binding) or state is None or not state.is_replay_complete:
-                return None
-            checkpoint = state.checkpoint
-            return {"checkpoint": {"epoch": checkpoint[0], "sequence": checkpoint[1]} if checkpoint else None}
-
-    def scheduling_readiness_cursor(
-        self, binding: ProjectBinding, activation: dict[str, Any] | None
-    ) -> dict[str, Any] | None:
-        with self._lock:
-            state = self._states.get(self._identity(binding))
-            if (
-                activation is None
-                or state is None
-                or state.binding != binding
-                or state.readiness_probe_activation != activation
-            ):
-                return None
-            return state.readiness_probe_state
-
-    def apply_scheduling_readiness_check(
-        self,
-        binding: ProjectBinding,
-        *,
-        retired_at: str | None,
-        interval_seconds: float,
-        activation: dict[str, Any] | None,
-        probe_state: dict[str, Any] | None,
-    ) -> None:
-        """Schedule the next check and apply any positively verified terminal state."""
-        identity = self._identity(binding)
-        with self._lock:
-            state = self._states.get(identity)
-            if state is None or state.binding != binding:
-                return
-            if retired_at is not None and state.consumer_retired_at is None:
-                self._mark_consumer_retired_locked(identity, state, retired_at)
-            state.readiness_probe_activation = activation
-            state.readiness_probe_state = probe_state
-            state.next_readiness_check_at = _monotonic() + (1.0 if probe_state else interval_seconds)
-
-    def _mark_consumer_retired_locked(self, identity: _Identity, state: _BindingState, retired_at: str) -> None:
-        state.consumer_retired_at = retired_at
-        state.consumer_registered = False
-        state.activation_observed = False
-        state.is_replay_complete = False
-        state.acknowledgement_intent = None
-        state.next_readiness_check_at = 0.0
-        self._wake_locked(identity, state, reason=ACTIVATION_CONSUMER_GENERATION_RETIRED, unknown=True)
-
-    def retains_dormant_turn(self, turn: BindingTurn) -> bool:
-        """Check whether a completed service proof belongs to a settled, omitted binding."""
-        with self._lock:
-            state = self._states.get(turn.identity)
-            return bool(
-                state
-                and state.state == "dormant"
-                and self.is_current_turn(turn)
-                and state.activation_observed
-                and self._all_lanes_acknowledged(state)
-            )
-
-    def is_lane_quiescent(self, binding: ProjectBinding, lane: str) -> bool:
-        """Recognize a settled lane without certifying final activation replay."""
-        if lane not in SERVICE_LANES:
-            raise ValueError("unknown binding service lane.")
-        with self._lock:
-            state = self._states.get(self._identity(binding))
-            return bool(
-                state is not None
-                and state.binding == binding
-                and not state.unknown
-                and state.consumer_registered
-                and lane in state.acknowledged_lanes
-            )
-
-    def is_turn_observation_pending(self, turn: BindingTurn) -> bool:
-        """Recognize an unchanged unknown turn without certifying quiescence."""
-        with self._lock:
-            state = self._states.get(turn.identity)
-            return bool(
-                state is not None
-                and state.binding.shared_root == turn.shared_root
-                and turn.lane in SERVICE_LANES
-                and turn.wake_generation == self._wake_generations.get(turn.identity, 0)
-                and turn.checkpoint == state.checkpoint
-                and turn.unknown
-                and (state.unknown or not state.activation_observed or not state.consumer_registered)
-            )
-
-    def acknowledge(self, turn: BindingTurn, *, quiescent: bool) -> bool:
-        """Record local quiescence; shared acknowledgement is asynchronous."""
-        identity = turn.identity
-        with self._lock:
-            state = self._states.get(identity)
-            if (
-                state is None
-                or state.binding.shared_root != turn.shared_root
-                or turn.lane not in SERVICE_LANES
-                or turn.runtime_id != identity[0]
-                or turn.wake_generation != self._wake_generations.get(identity, 0)
-                or turn.checkpoint != state.checkpoint
-            ):
-                return False
-            if turn.unknown or state.unknown or not state.activation_observed or not state.consumer_registered:
-                state.observation_due = True
-                state.reason = "activation_observation_pending"
-                state.updated_at = utc_now()
-                self._persist_locked(identity, state)
-                return False
-            if not quiescent:
-                state.acknowledged_lanes.discard(turn.lane)
-                state.lane_revision += 1
-                state.state = "resident"
-                state.reason = "lane_active"
-                state.updated_at = utc_now()
-                self._add_resident_locked(identity)
-                self._persist_locked(identity, state)
-                return False
-
-            state.acknowledged_lanes.add(turn.lane)
-            state.lane_revision += 1
-            state.reason = "quiescent"
-            state.updated_at = utc_now()
-            state.state = "resident"
-            self._add_resident_locked(identity)
-            if self._all_lanes_acknowledged(state):
-                state.reason = "activation_ack_pending"
-                if state.checkpoint is None:
-                    # A final isolated observation must confirm that no
-                    # checkpoint appeared after the service turns.
-                    state.activation_observed = False
-                    state.replay_proposal = None
-                    state.observation_due = True
-            self._persist_locked(identity, state)
-            return False
-
-    def poll_dormant(
-        self,
-        bindings: Sequence[ProjectBinding] | None = None,
-        *,
-        limit: int = 4,
-        poll_checkpoints: bool = False,
-    ) -> list[ProjectBinding]:
-        """Queue due reconciliation and, for daemons, earlier checkpoint checks."""
-        if type(limit) is not int or limit < 1:
-            raise ValueError("limit must be a positive integer.")
-        if bindings is not None and not bindings:
-            return []
-        now = _monotonic()
-
-        eligibility: dict[_Identity, dict[Path, ProjectBinding]] | None = None
-        if bindings is not None:
-            eligibility = {}
-            for binding in bindings:
-                identity = self._identity(binding)
-                eligibility.setdefault(identity, {})[binding.shared_root] = binding
-
-        with self._lock:
-            for _ in range(min(limit, len(self._dormant_roster))):
-                identity, _marker = self._dormant_roster.popitem(last=False)
-                self._dormant_roster[identity] = None
-                state = self._states.get(identity)
-                if state is None or state.state != "dormant":
-                    continue
-                if now < state.next_cold_reconcile_at and (not poll_checkpoints or now < state.next_observation_at):
-                    continue
-                roots = eligibility.get(identity) if eligibility is not None else None
-                binding = (
-                    state.binding if eligibility is None else roots.get(state.binding.shared_root) if roots else None
-                )
-                if eligibility is None and binding is not None and not binding.enabled:
-                    continue
-                if binding is not None:
-                    state.observation_due = True
-                    self._cold_probes += 1
-        # Observation completion, not selection, decides whether to wake.
+def _check_lease(obs: PreemptibleLeaseObservation | None) -> list[str]:
+    if obs is None:
         return []
-
-    def activate(self, binding: ProjectBinding, reason: str) -> None:
-        """Restore exact current binding residency after local work appears."""
-        self._validate_reason(reason)
-        identity = self._identity(binding)
-        with self._lock:
-            state = self._states.get(identity)
-            if state is None or state.binding.shared_root != binding.shared_root:
-                raise ValueError("cannot activate a stale or mismatched project binding.")
-            self._wake_locked(identity, state, reason=reason, unknown=state.unknown or reason.startswith("discovery_"))
-
-    def snapshot(self) -> dict[str, int]:
-        """Return bounded coordinator counters for diagnostics and tests."""
-        with self._lock:
-            return {
-                "dormant_bindings": sum(state.state == "dormant" for state in self._states.values()),
-                "startup_pending_bindings": sum(state.state == "resident" for state in self._states.values()),
-                "unknown_bindings": sum(state.unknown for state in self._states.values()),
-                "cold_probes": self._cold_probes,
-                "activations": self._activations,
-            }
-
-    def _fair_states_locked(
-        self,
-        service: str,
-        predicate: Any,
-        limit: int,
-    ) -> list[tuple[_Identity, _BindingState]]:
-        if type(limit) is not int or limit < 1 or limit > 64:
-            raise ValueError("activation selection limit must be an integer from 1 to 64.")
-        candidates = [(identity, state) for identity, state in self._states.items() if predicate(state)]
-        if not candidates:
-            self._activation_offsets.pop(service, None)
-            return []
-        offset = self._activation_offsets.get(service, 0) % len(candidates)
-        ordered = candidates[offset:] + candidates[:offset]
-        selected = ordered[:limit]
-        self._activation_offsets[service] = (offset + len(selected)) % len(candidates)
-        return selected
-
-    @staticmethod
-    def _is_checkpoint_record(value: object) -> bool:
-        if not isinstance(value, Mapping) or set(value) != {"epoch", "sequence"}:
-            return False
-        epoch = value.get("epoch")
-        try:
-            parsed = uuid.UUID(hex=epoch) if isinstance(epoch, str) else None
-        except ValueError:
-            return False
-        return bool(
-            parsed is not None
-            and parsed.int != 0
-            and parsed.hex == epoch
-            and type(value.get("sequence")) is int
-            and value["sequence"] >= 1
+    _req(obs, PreemptibleLeaseObservation, "preemptible_lease")
+    if not obs.valid:
+        return ["preemptible_lease_invalid"]
+    if not obs.present:
+        return _reasons(
+            (obs.slot is not None, "preemptible_lease_unexpected_slot"),
+            (obs.reason is not None, "preemptible_lease_uncertain"),
+            (obs.matches_bound_generation is False, "preemptible_lease_foreign_generation"),
         )
+    if obs.slot is None:
+        return ["preemptible_lease_missing_slot"]
+    out = _reasons(
+        (obs.reason is not None, "preemptible_lease_uncertain"),
+        (obs.matches_bound_generation is not True, "preemptible_lease_generation_unverified"),
+    )
+    return out + ([f"preemptible_lease_active:{obs.slot.lease.phase}"] if obs.slot.lease is not None else [])
 
-    def _snapshot_satisfied_locked(self, state: _BindingState) -> bool:
-        if self._snapshot_instance_id is None or not state.binding.enabled:
-            return True
-        return state.snapshot_instance_id == self._snapshot_instance_id
 
-    @staticmethod
-    def _all_lanes_acknowledged(state: _BindingState) -> bool:
-        return state.acknowledged_lanes == set(SERVICE_LANES)
+def _check_lanes(raw: object) -> Mapping[QuiescenceLane, LaneQuiescence]:
+    if not isinstance(raw, Mapping):
+        raise _k.ValidationError("invalid_lane_states", "lane_states must be a Mapping.")
+    copied: dict[QuiescenceLane, LaneQuiescence] = {}
+    for lane, st in raw.items():
+        if not isinstance(lane, QuiescenceLane):
+            raise _k.ValidationError("invalid_quiescence_lane", f"Invalid lane key: {lane!r}.")
+        copied[lane] = _req(st, LaneQuiescence, f"lane_states[{lane.value}]")
+    if frozenset(copied) != _LANE_SET:
+        raise _k.ValidationError(
+            "incomplete_quiescence_lanes",
+            f"Missing quiescence lanes: {sorted(x.value for x in _LANE_SET - frozenset(copied))}.",
+        )
+    if bad := [ln.value for ln, st in sorted(copied.items(), key=lambda p: p[0].value) if st.state != "quiescent"]:
+        raise _k.ValidationError("non_quiescent_lanes", f"Non-quiescent lanes: {bad}.")
+    return MappingProxyType(copied)
 
-    def _enter_dormant_locked(self, identity: _Identity, state: _BindingState) -> None:
-        state.state = "dormant"
-        state.unknown = False
-        state.reason = "quiescent"
-        state.updated_at = utc_now()
-        state.next_cold_reconcile_at = _monotonic() + _COLD_RECONCILE_SECONDS
-        if self._persist_locked(identity, state):
-            self._add_dormant_locked(identity)
 
-    def _identity(self, binding: ProjectBinding) -> _Identity:
-        with self._lock:
-            if self._runtime_id is None:
-                self._runtime_id = self._runtime.instance_id
-            return self._runtime_id, binding.project_id, binding.registration_generation
+@dataclass(frozen=True, slots=True)
+class QuiescenceProof:
+    """Exclusive 4-lane binding quiescence proof (never placed in ``kernel/``)."""
 
-    @staticmethod
-    def _validate_reason(reason: str) -> None:
-        if type(reason) is not str or not reason.strip():
-            raise ValueError("working-set reason must be a nonempty string.")
-        try:
-            encoded = reason.encode("utf-8")
-        except UnicodeEncodeError as exc:
-            raise ValueError("working-set reason must be valid UTF-8.") from exc
-        if len(encoded) > _MAX_REASON_BYTES or any(ord(char) < 0x20 or ord(char) == 0x7F for char in reason):
-            raise ValueError("working-set reason must be at most 128 bytes without control characters.")
+    runtime_id: _k.RuntimeId
+    project_id: _k.ProjectId
+    binding_gen: _k.Incarnation
+    registry_revision: _k.Revision
+    local_wake_turn: int
+    scope_vector_digest: _k.Digest
+    lane_states: Mapping[QuiescenceLane, LaneQuiescence]
+    outbox_more: bool
+    idle_blocking: bool
+    verified_at_mono: float
 
-    def _progress_path(self, binding: ProjectBinding) -> Path:
-        return self._runtime.project_paths(binding.project_id)["root"] / "working-set-v1.json"
-
-    def _wake_locked(
-        self,
-        identity: _Identity,
-        state: _BindingState,
-        *,
-        reason: str,
-        unknown: bool,
-        checkpoint: _CheckpointSignature | object = ...,
-        demand_changed: bool = True,
-    ) -> None:
-        self._advance_wake_generation_locked(identity, demand_changed=demand_changed)
-        was_dormant = state.state == "dormant"
-        state.state = "resident"
-        state.acknowledged_lanes.clear()
-        state.lane_revision += 1
-        state.reason = reason
-        state.unknown = unknown
-        state.updated_at = utc_now()
-        if checkpoint is not ...:
-            state.checkpoint = checkpoint  # type: ignore[assignment]
-        state.replay_proposal = None
-        state.observation_due = True
-        if was_dormant:
-            self._activations += 1
-        self._add_resident_locked(identity)
-        self._persist_locked(identity, state)
-
-    def _advance_wake_generation_locked(self, identity: _Identity, *, demand_changed: bool = True) -> None:
-        self._wake_generations[identity] = self._wake_generations.get(identity, 0) + 1
-        if demand_changed:
-            self._states[identity].demand_generation = self._wake_generations[identity]
-
-    def _add_dormant_locked(self, identity: _Identity) -> None:
-        self._resident_members.pop(identity, None)
-        state = self._states.get(identity)
-        if state is not None and state.binding.enabled:
-            self._dormant_roster.setdefault(identity, None)
-            self._dormant_renewal_roster.setdefault(identity, None)
-        else:
-            self._dormant_roster.pop(identity, None)
-            self._dormant_renewal_roster.pop(identity, None)
-
-    def _add_resident_locked(self, identity: _Identity) -> None:
-        self._remove_dormant_locked(identity)
-        self._resident_members[identity] = None
-
-    def _remove_dormant_locked(self, identity: _Identity) -> None:
-        self._dormant_roster.pop(identity, None)
-        self._dormant_renewal_roster.pop(identity, None)
-
-    def _persist_locked(self, identity: _Identity, state: _BindingState) -> bool:
-        path = self._progress_path(state.binding)
-        checkpoint = self._signature_record(state.checkpoint)
-        acknowledgements = {lane: checkpoint if lane in state.acknowledged_lanes else None for lane in SERVICE_LANES}
-        try:
-            atomic_replace(
-                path,
-                {
-                    "working_set": {
-                        "version": _RECORD_VERSION,
-                        "identity": {
-                            "runtime_id": identity[0],
-                            "project_id": identity[1],
-                            "registration_generation": identity[2],
-                        },
-                        "process_fence": self._process_fence,
-                        "state": state.state,
-                        "checkpoint": checkpoint,
-                        "acknowledgements": acknowledgements,
-                        "acknowledged_lanes": sorted(state.acknowledged_lanes),
-                        "reason": state.reason,
-                        "updated_at": state.updated_at,
-                    }
-                },
+    def __post_init__(self) -> None:
+        _req(self.runtime_id, _k.RuntimeId, "runtime_id")
+        _req(self.project_id, _k.ProjectId, "project_id")
+        _req(self.binding_gen, _k.Incarnation, "binding_gen")
+        _req(self.registry_revision, _k.Revision, "registry_revision")
+        _req(self.scope_vector_digest, _k.Digest, "scope_vector_digest")
+        _k.require_strict_int(self.local_wake_turn, "local_wake_turn", min_value=0)
+        _req_bool(self.outbox_more, "outbox_more")
+        _req_bool(self.idle_blocking, "idle_blocking")
+        if self.outbox_more or self.idle_blocking:
+            raise _k.ValidationError(
+                "quiescence_outbox_more" if self.outbox_more else "quiescence_idle_blocking",
+                "Requires outbox_more=False and idle_blocking=False.",
             )
-        except (OSError, RuntimeError, ValueError, TypeError):
-            state.state = "resident"
-            state.acknowledged_lanes.clear()
-            state.reason = "local_progress_unavailable"
-            state.unknown = True
-            state.updated_at = utc_now()
-            self._add_resident_locked(identity)
-            return False
+        object.__setattr__(self, "lane_states", _check_lanes(self.lane_states))
+        object.__setattr__(self, "verified_at_mono", _req_mono(self.verified_at_mono, "verified_at_mono"))
+
+    @property
+    def binding_key(self) -> BindingKey:
+        return BindingKey(self.runtime_id, self.project_id, self.binding_gen)
+
+    @property
+    def is_quiescent(self) -> bool:
         return True
 
-    @staticmethod
-    def _signature_record(signature: _CheckpointSignature) -> dict[str, Any] | None:
-        if signature is None:
+    def matches(
+        self,
+        *,
+        binding_key: BindingKey,
+        registry_revision: _k.Revision,
+        local_wake_turn: int,
+        scope_vector_digest: _k.Digest,
+    ) -> bool:
+        return (self.binding_key, self.registry_revision, self.local_wake_turn, self.scope_vector_digest) == (
+            binding_key,
+            registry_revision,
+            local_wake_turn,
+            scope_vector_digest,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class IdleExitProof:
+    """Full 8-condition ``on_demand`` idle exit proof for ``daemon.try_commit_idle_exit``."""
+
+    cold_census_complete: bool
+    no_pending_local_cleanups: bool
+    no_handoff_in_flight: bool
+    no_in_flight_local_commits: bool
+    no_unfinished_port_work: bool
+    no_active_preemptible_lease: bool
+    all_enabled_bindings_quiescent: bool
+    no_pending_wake_or_registry_drift: bool
+    can_exit: bool
+    blocking_reasons: tuple[str, ...] = ()
+    registry_revision: _k.Revision | None = None
+    local_wake_turn: int = 0
+    instance_id: _k.InstanceId | None = None
+    executor_epoch: _k.Epoch | None = None
+    proven_at_mono: float = 0.0
+
+    def __post_init__(self) -> None:
+        for nm in (*_EXIT_FLAGS, "can_exit"):
+            _req_bool(getattr(self, nm), nm)
+        _req_str_tuple(self.blocking_reasons, "blocking_reasons")
+        _req(self.registry_revision, _k.Revision, "registry_revision", opt=True)
+        _req(self.instance_id, _k.InstanceId, "instance_id", opt=True)
+        _req(self.executor_epoch, _k.Epoch, "executor_epoch", opt=True)
+        _k.require_strict_int(self.local_wake_turn, "local_wake_turn", min_value=0)
+        object.__setattr__(self, "proven_at_mono", _req_mono(self.proven_at_mono, "proven_at_mono"))
+        if self.can_exit != (all(getattr(self, n) for n in _EXIT_FLAGS) and not self.blocking_reasons):
+            raise _k.ValidationError(
+                "inconsistent_idle_exit_proof", f"can_exit={self.can_exit} disagrees with {self.blocking_reasons!r}."
+            )
+
+    def matches_lifecycle(
+        self,
+        *,
+        instance_id: _k.InstanceId | None = None,
+        registry_revision: _k.Revision,
+        local_wake_turn: int,
+        executor_epoch: _k.Epoch | None = None,
+    ) -> bool:
+        return (
+            self.registry_revision == registry_revision
+            and self.local_wake_turn == local_wake_turn
+            and instance_id in (None, self.instance_id)
+            and executor_epoch in (None, self.executor_epoch)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TrainingSignal:
+    """Training-only signal strictly excluding maintenance, snapshot timeout, and Gather blocks."""
+
+    state: TrainingSignalState
+    reasons: tuple[str, ...] = ()
+    observed_at_mono: float = 0.0
+
+    def __post_init__(self) -> None:
+        if type(self.state) is not str or self.state not in _SIGNAL_STATES:
+            raise _k.ValidationError("invalid_training_signal", f"Invalid state: {self.state!r}.")
+        _req_str_tuple(self.reasons, "reasons")
+        object.__setattr__(self, "observed_at_mono", _req_mono(self.observed_at_mono, "observed_at_mono"))
+
+    @property
+    def is_busy(self) -> bool:
+        return self.state == "busy"
+
+    @property
+    def is_idle(self) -> bool:
+        return self.state == "idle"
+
+    @property
+    def is_unknown(self) -> bool:
+        return self.state == "unknown"
+
+
+class WorkingSetManager:
+    """Pure single-writer working-set state machine (zero locks, zero I/O)."""
+
+    def __init__(
+        self,
+        *,
+        registry_revision: _k.Revision | None = None,
+        local_wake_turn: int = 0,
+        state: ReactorState | None = None,
+    ) -> None:
+        _req(registry_revision, _k.Revision, "registry_revision", opt=True)
+        _k.require_strict_int(local_wake_turn, "local_wake_turn", min_value=0)
+        _req(state, ReactorState, "state", opt=True)
+        self._state = state
+        self._bindings: dict[BindingKey, BindingRuntimeState] = state.bindings if state is not None else {}
+        self._by_project = {k.project_id: k for k in self._bindings}
+        self._proofs: dict[BindingKey, QuiescenceProof] = {}
+        self._outbox_tail: dict[BindingKey, tuple[bool, bool]] = {}
+        self._dormant_roster: OrderedDict[BindingKey, None] = OrderedDict(
+            (k, None) for k, e in self._bindings.items() if e.residency == "dormant" and e.binding.enabled
+        )
+        self._registry_revision = (
+            registry_revision if registry_revision is not None else (state.registry_revision if state else None)
+        )
+        self._local_wake_turn = local_wake_turn if local_wake_turn or state is None else state.local_wake_turn
+        self._cold_probes_total = self._activations_total = 0
+
+    @property
+    def registry_revision(self) -> _k.Revision | None:
+        return self._registry_revision
+
+    @property
+    def local_wake_turn(self) -> int:
+        return self._local_wake_turn
+
+    @property
+    def resident_count(self) -> int:
+        return sum(1 for e in self._bindings.values() if e.residency == "resident")
+
+    @property
+    def dormant_count(self) -> int:
+        return sum(1 for e in self._bindings.values() if e.residency == "dormant")
+
+    @property
+    def cold_probe_count(self) -> int:
+        return self._cold_probes_total
+
+    @property
+    def activation_count(self) -> int:
+        return self._activations_total
+
+    @property
+    def dormant_keys(self) -> tuple[BindingKey, ...]:
+        return tuple(self._dormant_roster)
+
+    def get_binding_state(self, project_id: _k.ProjectId) -> BindingRuntimeState | None:
+        return self._bindings.get(k) if (k := self._by_project.get(project_id)) is not None else None
+
+    def get_proof(self, project_id: _k.ProjectId) -> QuiescenceProof | None:
+        return self._proofs.get(k) if (k := self._by_project.get(project_id)) is not None else None
+
+    def _proof_matches(self, key: BindingKey, entry: BindingRuntimeState) -> bool:
+        p, rev, dig = self._proofs.get(key), self._registry_revision, entry.scope_vector_digest
+        if p is None or rev is None or dig is None or entry.residency != "dormant" or not entry.outbox_tail_confirmed:
+            return False
+        return p.matches(
+            binding_key=key, registry_revision=rev, local_wake_turn=self._local_wake_turn, scope_vector_digest=dig
+        )
+
+    def has_valid_proof(self, project_id: _k.ProjectId) -> bool:
+        key = self._by_project.get(project_id)
+        entry = None if key is None else self._bindings.get(key)
+        return key is not None and entry is not None and entry.binding.enabled and self._proof_matches(key, entry)
+
+    def _require_entry(self, project_id: _k.ProjectId) -> tuple[BindingKey, BindingRuntimeState]:
+        key = self._by_project.get(_req(project_id, _k.ProjectId, "project_id"))
+        if key is None or key not in self._bindings:
+            raise _k.ValidationError("unknown_binding", f"Project {project_id.value!r} not in working set.")
+        return key, self._bindings[key]
+
+    def _wake(self, key: BindingKey, entry: BindingRuntimeState) -> bool:
+        self._proofs.pop(key, None)
+        self._dormant_roster.pop(key, None)
+        if entry.residency != "dormant":
+            return False
+        entry.residency = "resident"
+        self._activations_total += 1
+        return True
+
+    def _set_tail(self, key: BindingKey, entry: BindingRuntimeState, more: bool, blk: bool) -> bool:
+        self._outbox_tail[key] = (more, blk)
+        entry.outbox_tail_confirmed = not more and not blk
+        return more or blk
+
+    def sync_registry_bindings(
+        self, bindings: Sequence[ProjectBinding], *, registry_revision: _k.Revision, now_mono: float = 0.0
+    ) -> tuple[BindingKey, ...]:
+        """Reconcile bindings against ``registry_revision``, preserving fair dormant cursor."""
+        _req(registry_revision, _k.Revision, "registry_revision")
+        _req_mono(now_mono, "now_mono")
+        incoming: dict[BindingKey, ProjectBinding] = {}
+        seen: set[_k.ProjectId] = set()
+        for b in bindings:
+            _req(b, ProjectBinding, "binding")
+            if b.project_id in seen:
+                raise _k.ValidationError("duplicate_project_binding", f"Duplicate binding: {b.project_id.value!r}.")
+            seen.add(b.project_id)
+            incoming[BindingKey(b.runtime_id, b.project_id, b.binding_generation)] = b
+        rev_changed, self._registry_revision = self._registry_revision != registry_revision, registry_revision
+        if self._state is not None:
+            self._state.registry_revision = registry_revision
+        invalidated = [k for k in tuple(self._bindings) if k not in incoming]
+        for stale in invalidated:
+            for store in (self._bindings, self._proofs, self._outbox_tail, self._dormant_roster):
+                store.pop(stale, None)
+        for key, b in incoming.items():
+            entry = self._bindings.get(key)
+            if entry is None:
+                self._bindings[key] = BindingRuntimeState(
+                    b, validated_registry_rev=registry_revision, local_wake_turn=self._local_wake_turn
+                )
+                invalidated.append(key)
+                continue
+            was_en, entry.binding, entry.validated_registry_rev = entry.binding.enabled, b, registry_revision
+            if rev_changed or was_en != b.enabled:
+                had_p = key in self._proofs
+                if self._wake(key, entry) or had_p:
+                    invalidated.append(key)
+            elif not b.enabled:
+                self._dormant_roster.pop(key, None)
+                self._proofs.pop(key, None)
+        self._by_project = {k.project_id: k for k in self._bindings}
+        return tuple(invalidated)
+
+    def invalidate_on_wake_turn(
+        self, local_wake_turn: int, *, project_ids: Collection[_k.ProjectId] | None = None
+    ) -> tuple[BindingKey, ...]:
+        """Invalidate proofs on wake turn advance and wake targeted (or all) dormant bindings."""
+        _k.require_strict_int(local_wake_turn, "local_wake_turn", min_value=0)
+        if local_wake_turn < self._local_wake_turn:
+            raise _k.ValidationError(
+                "wake_turn_regression", f"wake_turn regressed: {self._local_wake_turn} -> {local_wake_turn}."
+            )
+        advanced = local_wake_turn > self._local_wake_turn
+        if not advanced and project_ids is None:
+            return ()
+        if project_ids is not None and isinstance(project_ids, (str, bytes, bytearray)):
+            raise _k.ValidationError("invalid_project_ids", "project_ids must be a collection of ProjectId.")
+        targets = None if project_ids is None else {_req(pid, _k.ProjectId, "project_id") for pid in project_ids}
+        self._local_wake_turn = local_wake_turn
+        if self._state is not None:
+            self._state.local_wake_turn = local_wake_turn
+        affected: list[BindingKey] = []
+        for key, entry in self._bindings.items():
+            if targets is None or key.project_id in targets:
+                entry.local_wake_turn, entry.primary_emptiness_proof = local_wake_turn, None
+                self._wake(key, entry)
+                affected.append(key)
+            elif advanced and (p := self._proofs.get(key)) is not None and p.local_wake_turn != local_wake_turn:
+                self._wake(key, entry)
+                affected.append(key)
+        return tuple(affected)
+
+    def mark_lane_state(
+        self,
+        project_id: _k.ProjectId,
+        lane: QuiescenceLane,
+        state: LaneQuiescenceState,
+        *,
+        scope_vector_digest: _k.Digest | None = None,
+        outbox_more: bool | None = None,
+        idle_blocking: bool | None = None,
+        reason: _k.ReasonRef | None = None,
+        now_mono: float = 0.0,
+    ) -> None:
+        """Update one of the 4 quiescence lanes and invalidate stale proof when required."""
+        key, entry = self._require_entry(project_id)
+        if not isinstance(lane, QuiescenceLane):
+            raise _k.ValidationError("invalid_quiescence_lane", f"Invalid lane: {lane!r}.")
+        if type(state) is not str or state not in _LANE_STATES:
+            raise _k.ValidationError("invalid_lane_state", f"Invalid lane state: {state!r}.")
+        _req(scope_vector_digest, _k.Digest, "scope_vector_digest", opt=True)
+        _req(reason, _k.ReasonRef, "reason", opt=True)
+        _req_all_bools(tuple(v for v in (outbox_more, idle_blocking) if v is not None), "tail_flag")
+        mono = _req_mono(now_mono, "now_mono")
+        inv = state != "quiescent"
+        if scope_vector_digest is not None:
+            if entry.scope_vector_digest not in (None, scope_vector_digest):
+                entry.primary_emptiness_proof, inv = None, True
+            entry.scope_vector_digest = scope_vector_digest
+        entry.lane_states[lane] = LaneQuiescence(state=state, reason=reason, updated_mono=mono)
+        if outbox_more is not None or idle_blocking is not None:
+            pm, pb = self._outbox_tail.get(key, (True, True))
+            blocking = self._set_tail(
+                key, entry, pm if outbox_more is None else outbox_more, pb if idle_blocking is None else idle_blocking
+            )
+            inv = inv or blocking
+            if lane is QuiescenceLane.OBLIGATIONS:
+                entry.pending_obligations_blocking_idle = blocking
+        if inv:
+            self._wake(key, entry)
+
+    def try_transition_dormant(
+        self,
+        project_id: _k.ProjectId,
+        *,
+        local_wake_turn: int,
+        scope_vector_digest: _k.Digest,
+        outbox_more: bool,
+        idle_blocking: bool,
+        now_mono: float,
+        binding_gen: _k.Incarnation | None = None,
+        registry_revision: _k.Revision | None = None,
+    ) -> QuiescenceProof | None:
+        """Transition a binding to ``dormant`` iff all 4 lanes and tail proofs are quiescent."""
+        key, entry = self._require_entry(project_id)
+        _k.require_strict_int(local_wake_turn, "local_wake_turn", min_value=0)
+        _req(scope_vector_digest, _k.Digest, "scope_vector_digest")
+        _req_bool(outbox_more, "outbox_more")
+        _req_bool(idle_blocking, "idle_blocking")
+        mono = _req_mono(now_mono, "now_mono")
+        _req(binding_gen, _k.Incarnation, "binding_gen", opt=True)
+        _req(registry_revision, _k.Revision, "registry_revision", opt=True)
+        self._set_tail(key, entry, outbox_more, idle_blocking)
+        lanes_ok = all(
+            (o := entry.lane_states.get(ln)) is not None and o.state == "quiescent" for ln in ALL_QUIESCENCE_LANES
+        )
+        if (
+            not entry.binding.enabled
+            or self._registry_revision is None
+            or binding_gen not in (None, entry.binding_gen)
+            or registry_revision not in (None, self._registry_revision)
+            or local_wake_turn != self._local_wake_turn
+            or entry.scope_vector_digest not in (None, scope_vector_digest)
+            or outbox_more
+            or idle_blocking
+            or not lanes_ok
+        ):
+            self._wake(key, entry)
             return None
-        return {"epoch": signature[0], "sequence": signature[1]}
+        proof = QuiescenceProof(
+            key.runtime_id,
+            key.project_id,
+            key.binding_gen,
+            self._registry_revision,
+            local_wake_turn,
+            scope_vector_digest,
+            entry.lane_states,
+            False,
+            False,
+            mono,
+        )
+        entry.scope_vector_digest, entry.local_wake_turn, entry.pending_obligations_blocking_idle = (
+            scope_vector_digest,
+            local_wake_turn,
+            False,
+        )
+        self._proofs[key] = proof
+        if entry.residency != "dormant":
+            entry.residency, entry.last_cold_probe_mono = "dormant", mono
+        self._dormant_roster.setdefault(key, None)
+        return proof
+
+    def pick_dormant_cold_probes(
+        self,
+        now_mono: float,
+        *,
+        mode: ColdProbeMode = "daemon",
+        limit: int = DORMANT_COLD_PROBES_PER_CYCLE,
+        exclude: Collection[BindingKey] = (),
+    ) -> tuple[BindingKey, ...]:
+        """Select up to ``limit`` overdue dormant bindings in fair cursor-rotated order."""
+        mono = _req_mono(now_mono, "now_mono")
+        if type(mode) is not str or mode not in _COLD_MODES:
+            raise _k.ValidationError("invalid_cold_probe_mode", f"Invalid mode: {mode!r}.")
+        interval = DAEMON_COLD_RESCAN_SECONDS if mode == "daemon" else ON_DEMAND_COLD_RESCAN_SECONDS
+        _k.require_strict_int(limit, "limit", min_value=0)
+        skip = frozenset(exclude)
+        selected: list[BindingKey] = []
+        for key in tuple(self._dormant_roster):
+            if len(selected) >= limit:
+                break
+            entry = self._bindings.get(key)
+            if entry is None or not entry.binding.enabled or entry.residency != "dormant":
+                self._dormant_roster.pop(key, None)
+            elif key in skip:
+                continue
+            elif entry.last_cold_probe_mono is None or (mono - entry.last_cold_probe_mono) >= interval:
+                selected.append(key)
+                entry.last_cold_probe_mono, entry.next_cold_probe_mono = mono, mono + interval
+                self._dormant_roster.move_to_end(key, last=True)
+                self._cold_probes_total += 1
+        return tuple(selected)
+
+    def _binding_exit_blockers(self, timers: _Timers) -> list[str]:
+        out: list[str] = []
+        for key, entry in sorted(self._bindings.items(), key=lambda i: i[0].project_id.value):
+            pid = key.project_id.value
+            if not entry.binding.enabled:
+                if entry.pending_obligations_blocking_idle:
+                    out.append(f"disabled_binding_blocking:{pid}")
+            elif entry.residency != "dormant" or key not in self._proofs:
+                out.append(f"binding_not_dormant:{pid}")
+            elif (tail := self._outbox_tail.get(key)) is None or tail[0] or tail[1] or not entry.outbox_tail_confirmed:
+                out.append(f"binding_outbox_unconfirmed:{pid}")
+            elif not self._proof_matches(key, entry):
+                out.append(f"binding_proof_stale:{pid}")
+        for t in timers.values() if isinstance(timers, Mapping) else timers:
+            if _req(t, MachineTimer, "machine_timer").idle_blocking:
+                out.append(f"machine_timer_blocking:{t.name}")
+        return out
+
+    def collect_idle_exit_proof(
+        self,
+        *,
+        cold_census_complete: bool,
+        execution_quiescence: ExecutionQuiescenceSummary | None,
+        pending_local_cleanups: Collection[object] = (),
+        handoff_snapshot: HandoffFenceSnapshot | None,
+        in_flight_local_commit_count: int = 0,
+        port_has_unfinished_work: bool = False,
+        preemptible_lease: PreemptibleLeaseObservation | None = None,
+        admission_degraded: bool = False,
+        machine_timers: _Timers = (),
+        instance_id: _k.InstanceId | None = None,
+        executor_epoch: _k.Epoch | None = None,
+        expected_registry_revision: _k.Revision | None = None,
+        expected_local_wake_turn: int | None = None,
+        pending_wake: bool = False,
+        now_mono: float = 0.0,
+    ) -> IdleExitProof:
+        """Evaluate all 8 ``on_demand`` exit proof conditions without taking any lock."""
+        _req_all_bools(
+            (cold_census_complete, port_has_unfinished_work, admission_degraded, pending_wake), "idle_exit_flag"
+        )
+        if isinstance(pending_local_cleanups, (str, bytes, bytearray)):
+            raise _k.ValidationError("invalid_pending_local_cleanups", "pending_local_cleanups must be a collection.")
+        _k.require_strict_int(in_flight_local_commit_count, "in_flight_local_commit_count", min_value=0)
+        _req(instance_id, _k.InstanceId, "instance_id", opt=True)
+        _req(executor_epoch, _k.Epoch, "executor_epoch", opt=True)
+        _req(expected_registry_revision, _k.Revision, "expected_registry_revision", opt=True)
+        if expected_local_wake_turn is not None:
+            _k.require_strict_int(expected_local_wake_turn, "expected_local_wake_turn", min_value=0)
+        mono = _req_mono(now_mono, "now_mono")
+
+        c1 = _reasons((not cold_census_complete, "cold_census_incomplete")) + _check_exec(execution_quiescence)
+        c2 = _reasons((bool(pending_local_cleanups), "pending_local_cleanups"))
+        c3 = (
+            ["handoff_snapshot_missing"]
+            if handoff_snapshot is None
+            else _reasons(
+                (
+                    _req(handoff_snapshot, HandoffFenceSnapshot, "handoff_snapshot").pending_count > 0,
+                    "handoff_in_flight",
+                )
+            )
+        )
+        c4 = _reasons(
+            (in_flight_local_commit_count > 0, "in_flight_local_commits"), (admission_degraded, "admission_degraded")
+        )
+        c5, c6, c7 = (
+            _reasons((port_has_unfinished_work, "port_has_unfinished_work")),
+            _check_lease(preemptible_lease),
+            self._binding_exit_blockers(machine_timers),
+        )
+        rc = self._registry_revision
+        c8 = _reasons(
+            (rc is None, "registry_revision_unknown"),
+            (rc is not None and expected_registry_revision not in (None, rc), "registry_revision_drift"),
+            (expected_local_wake_turn not in (None, self._local_wake_turn), "local_wake_turn_drift"),
+            (pending_wake, "pending_wake"),
+        )
+        groups = (c1, c2, c3, c4, c5, c6, c7, c8)
+        flags = tuple(not g for g in groups)
+        inst = instance_id if instance_id is not None else (self._state.instance_id if self._state else None)
+        epoch = executor_epoch if executor_epoch is not None else (self._state.executor_epoch if self._state else None)
+        return IdleExitProof(
+            *flags, all(flags), tuple(x for g in groups for x in g), rc, self._local_wake_turn, inst, epoch, mono
+        )
+
+    def compute_training_signal(
+        self,
+        *,
+        cold_census_complete: bool,
+        handoff_snapshot: HandoffFenceSnapshot | None = None,
+        capacity_held_count: int = 0,
+        has_primary_demand: bool = False,
+        has_active_borrow_demand: bool = False,
+        has_trainable_candidates: bool = False,
+        registry_converged: bool = True,
+        gpu_probe_unknown: bool = False,
+        local_capacity_unknown: bool = False,
+        admission_degraded: bool = False,
+        observation_error: str | None = None,
+        unreconciled_enabled_binding_count: int = 0,
+        has_maintenance_obligations: bool = False,
+        has_snapshot_timeout: bool = False,
+        has_infeasible_gather: bool = False,
+        has_publication_pending: bool = False,
+        now_mono: float = 0.0,
+    ) -> TrainingSignal:
+        """Compute training-only signal; maintenance, snapshot timeout, and Gather never yield ``busy``."""
+        _req_all_bools(
+            (
+                cold_census_complete,
+                has_primary_demand,
+                has_active_borrow_demand,
+                has_trainable_candidates,
+                registry_converged,
+                gpu_probe_unknown,
+                local_capacity_unknown,
+                admission_degraded,
+                has_maintenance_obligations,
+                has_snapshot_timeout,
+                has_infeasible_gather,
+                has_publication_pending,
+            ),
+            "training_signal_flag",
+        )
+        _k.require_strict_int(capacity_held_count, "capacity_held_count", min_value=0)
+        _k.require_strict_int(unreconciled_enabled_binding_count, "unreconciled_enabled_binding_count", min_value=0)
+        _req(handoff_snapshot, HandoffFenceSnapshot, "handoff_snapshot", opt=True)
+        if observation_error is not None and (
+            type(observation_error) is not str or not observation_error or "\x00" in observation_error
+        ):
+            raise _k.ValidationError("invalid_observation_error", "observation_error must be non-empty NUL-free str.")
+        mono = _req_mono(now_mono, "now_mono")
+        if busy := _reasons(
+            (capacity_held_count > 0, "capacity_held"),
+            (handoff_snapshot is not None and handoff_snapshot.pending_count > 0, "launch_handoff_pending"),
+            (has_primary_demand, "primary_demand"),
+            (has_active_borrow_demand, "active_borrow_demand"),
+            (has_trainable_candidates, "trainable_candidates"),
+        ):
+            return TrainingSignal("busy", tuple(busy), mono)
+        unknown = _reasons(
+            (not cold_census_complete, "cold_census_incomplete"),
+            (self._registry_revision is None, "registry_revision_unknown"),
+            (not registry_converged, "registry_not_converged"),
+            (handoff_snapshot is None, "handoff_snapshot_unknown"),
+            (gpu_probe_unknown, "gpu_probe_unknown"),
+            (local_capacity_unknown, "local_capacity_unknown"),
+            (admission_degraded, "admission_degraded"),
+            (unreconciled_enabled_binding_count > 0, "enabled_bindings_unreconciled"),
+            (observation_error is not None, f"observation_error:{observation_error}"),
+        )
+        return TrainingSignal("unknown" if unknown else "idle", tuple(unknown), mono)
+
+
+__all__ = (
+    "ALL_QUIESCENCE_LANES",
+    "DAEMON_COLD_RESCAN_SECONDS",
+    "DORMANT_COLD_PROBES_PER_CYCLE",
+    "ON_DEMAND_COLD_RESCAN_SECONDS",
+    "ColdProbeMode",
+    "IdleExitProof",
+    "QuiescenceProof",
+    "TrainingSignal",
+    "TrainingSignalState",
+    "WorkingSetManager",
+)

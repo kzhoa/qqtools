@@ -17,9 +17,9 @@ flowchart TB
     CLI["qexp CLI / Python API<br/>(run, ps, show, logs, gpus)"]
 
     subgraph SharedFS["Shared Project Root (&lt;project&gt;/.qexp/)"]
-        State["Groups, Tasks &amp; Attempts<br/>(Format 7 / ranked-queue-v1)"]
-        Queue["Ready Index (ready_v3) &amp; Leases<br/>(Ranked claim coordination)"]
-        Registrations["Machine Registrations<br/>&amp; Cleanup Tombstones"]
+        State["Groups, Tasks &amp; Attempts<br/>(Format 7 flat schema)"]
+        Queue["Ready Index &amp; Leases<br/>(Ranked claim coordination)"]
+        Registrations["Machine Registrations,<br/>Mount Qualification &amp; Tombstones"]
     end
 
     subgraph HostA["Linux Host A (MachineRuntime: gpu-a)"]
@@ -59,7 +59,7 @@ qexp run --name demo3 -- python train.py -c config3.yaml
 
 `qexp up` is the recommended one-step onboarding command: pass `--init` for a brand-new Project, or run `qexp up /mnt/share/myproject` on another machine to register an existing Project and ensure the local agent is running. You can also manage each setup step explicitly with `qexp agent init --machine gpu-a`, `qexp project init /mnt/share/myproject`, `qexp project register /mnt/share/myproject`, and `qexp use --project /mnt/share/myproject/.qexp`. Selection neither creates nor enrolls a Project.
 
-When an ordinary command selects one Project implicitly, `qexp` prints the canonical Project directory and its source to stderr before work begins, for example `Project: /mnt/share/myproject (from ~/.qqtools/qexp-context.json)`. Explicit `--project` commands do not add this notice. JSON, quiet Task IDs, and application logs remain unchanged on stdout.
+When an ordinary command selects one Project implicitly (via manifest ancestor, current-directory ancestor, saved context under `<machine_runtime_root>/cli/saved-context.json`, or sole enabled registered Project), `qexp` prints the canonical Project directory and its source to stderr before work begins, for example `Project: /mnt/share/myproject (from cwd)`. Explicit `--project` commands do not add this notice. JSON, quiet Task IDs, and application logs remain unchanged on stdout.
 
 ## Daily CLI Workflows
 
@@ -163,7 +163,7 @@ Use `qexp project list|enable|disable|remove` to manage local enrollment. The sa
 
 If a new runtime must take over an expired Project registration for the same logical machine, initialize it with that name (`qexp agent init --machine NAME`) and register one Project explicitly with `qexp project register PATH --adopt-existing`. An actively eligible registration still blocks takeover. Ordinary `project register` never adopts another runtime's registration.
 
-Use `--expect-machine NAME` on operational commands to check the local identity before the command runs. Use `--worker MACHINE` (repeatable) to pin a Task to specific machines:
+Use `--expect-machine NAME` (or `QEXP_MACHINE=NAME`) on operational commands to verify local machine identity before any mutation; conflicting CLI and environment values fail closed before mutation. Use `--worker MACHINE` (repeatable) to pin a Task to specific machines:
 
 ```bash
 # Submit from g3; only the registered g4 Project machine may claim this Task.
@@ -174,7 +174,16 @@ Omitting `--worker` defaults to the verified local machine for ungrouped submiss
 
 ## Ranked Queue Operation, Controls, and Manifests
 
-Fresh `1.5.0` Projects initialize format 7 with `ranked-queue-v1` directly using the Group, Task, and Attempt runtime. For upgrades from earlier releases and `ready_v3` recovery procedures, see [the qexp upgrade guide](../spec/qexp/qexp_upgrade_guide.md).
+Projects initialize flat Format 7 (`schema/version.json`) directly using the Group, Task, and Attempt runtime. For multi-machine shared filesystems, qualify the mount concurrently from two participating hosts before enrolling additional machines:
+
+```bash
+# Host A
+qexp admin qualify-mount --project /mnt/share/myproject --mode two_endpoint --role alpha --probe-run-id run1 --json
+# Host B
+qexp admin qualify-mount --project /mnt/share/myproject --mode two_endpoint --role beta --probe-run-id run1 --json
+```
+
+For the Format-7 L3 clean-break cutover runbook and projection recovery procedures, see [the qexp upgrade guide](../spec/qexp/qexp_upgrade_guide.md).
 
 The agent owns lease renewal, recovery, termination, terminal publication, and GPU reservation release. The runner only starts the training process and writes local process registration and exit-observation records. Inspect or change the shared lease policy only while no active claim exists:
 
@@ -281,7 +290,7 @@ Feishu notifications are sent as interactive cards with status color, Markdown f
 
 ## Live Progress Reporting
 
-When `qexp` launches a standard `qpipeline` training script, live progress is connected automatically. Generic Python applications can also report already-computed numeric metrics with `qqtools.qexp.progress.update(...)`. See [qpipeline User Guide](qpipeline.md#live-progress-with-qexp) for `show --watch`, `logs --follow`, `--live-progress`, and progress interval configuration.
+When `qexp` launches a standard `qpipeline` training script, live progress is connected automatically via the runner-injected `QEXP_PROGRESS_PATH` mailbox (`protocol_version = 3`, default interval `30s`; Group default `live_progress` is off unless enabled via `qexp group set --live-progress` or per submission). Generic Python applications can also report already-computed numeric metrics with `qqtools.qexp.progress.update(...)`. See [qpipeline User Guide](qpipeline.md#live-progress-with-qexp) for `show --watch`, `logs --follow`, `--live-progress`, and progress interval configuration.
 
 ## Python API
 

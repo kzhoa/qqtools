@@ -1,11 +1,11 @@
 ---
 doc_type: adr
 adr_id: ADR-QEXP-0010
-status: accepted
-updated_at: 2026-09-09
+status: superseded
+updated_at: 2026-12-23
 archived_at:
 supersedes: []
-superseded_by:
+superseded_by: ADR-QEXP-0013
 ---
 
 # ADR-QEXP-0010: Machine-Rolling Upgrade Coordinator

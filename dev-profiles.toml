@@ -16,6 +16,18 @@ constraints = [
     "triton==3.5.1",
 ]
 
+[profiles.cu128-2]
+description = "Linux x86_64 GNU Python 3.13 full dev environment (cu128, torch 2.8)"
+python = "3.13"
+platforms = ["linux-x86_64-gnu"]
+extras = ["full"]
+extra_deps = ["pytest-xdist"]
+cuda_family = "cu12"
+constraints = [
+    "torch==2.8.0",
+    "triton==3.4.0",
+]
+
 [profiles.cu132]
 description = "Linux x86_64 GNU Python 3.13 full dev environment (cu132; requires CUDA 13.2+ NVIDIA driver for GPU)"
 python = "3.13"

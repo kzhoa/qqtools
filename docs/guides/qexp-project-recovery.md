@@ -34,8 +34,8 @@ leaves the binding disabled. Correct the reported cause and resume with the same
 operation ID. Machine heartbeat and free GPUs remain independently observable through
 `qexp machine show` while the Project recovers.
 
-Upgrade the affected host's CLI and agent together. A running agent must advertise recovery
-support before the administrator can authorize rotation. If it predates recovery support,
-use the normal machine rolling restart and repeat the preview. On the first authorized repair,
-the local binding registry adopts version 3 so older CLI writers reject it. Peer machines
-can continue their normal scheduling during rollout.
+Use a Format-7 CLI and agent together on the affected host. Local binding and
+recovery state live in `<MachineRuntime>/projects-registry.json`
+(`schema_version: 2`, with recovery operation/receipt records under
+`<MachineRuntime>/project-recovery/`). Peer machines can continue their normal
+scheduling while the affected host completes recovery.
