@@ -9,12 +9,14 @@ from __future__ import annotations
 import os
 import secrets
 import stat
-from collections.abc import Iterator, Mapping, Sequence
+import time
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta, timezone
 from enum import IntEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final, Literal
 
 from .. import kernel, storage
@@ -25,6 +27,7 @@ from .events import ProjectReasonCode as RC
 from .events import project_reason
 from .format import FORMAT_VERSION, canonicalize_shared_root
 from .locks import LockSpec, ProjectLockManager
+from .task_cell import TaskCellStore
 
 RegistrationStatus = Literal["eligible", "retired", "superseded"]
 RegistrationOutcomeStatus = Literal[
@@ -338,6 +341,144 @@ class SnapshotPublishOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class TaskOwnershipEvidence:
+    """Validated snapshot of active and detached task ownership for a target machine set."""
+
+    owners_by_machine: Mapping[str, tuple[TaskId, ...]]
+    digest: Digest
+
+    def tasks_for(self, machine_name: MachineName) -> tuple[TaskId, ...]:
+        return self.owners_by_machine.get(machine_name.value, ())
+
+
+def _prepare_task_ownership_scan(
+    layout: lay.ProjectLayout,
+    storage_store: DurableStore,
+    target_machines: Collection[MachineName],
+    *,
+    locks: ProjectLockManager | None = None,
+    staging: StagingArea | None = None,
+    tasks: Any | None = None,
+) -> tuple[frozenset[MachineName], list[str], Any]:
+    target_set = frozenset(m if type(m) is MachineName else MachineName(m) for m in target_machines)
+    if not target_set:
+        return target_set, [], None
+    if not layout.tasks_dir.is_dir():
+        raise _fail(
+            "task_storage_unavailable",
+            f"Task storage directory is missing or invalid: {layout.tasks_dir}.",
+        )
+    try:
+        entries = sorted(os.listdir(layout.tasks_dir))
+    except OSError as exc:
+        raise _fail(
+            "task_storage_unavailable",
+            f"Failed to enumerate task storage directory {layout.tasks_dir}: {exc}",
+        ) from exc
+    task_store = (
+        tasks if tasks is not None else TaskCellStore(layout, storage=storage_store, locks=locks, staging=staging)
+    )
+    return target_set, entries, task_store
+
+
+def find_first_owned_task(
+    layout: lay.ProjectLayout,
+    storage_store: DurableStore,
+    target_machines: Collection[MachineName],
+    *,
+    locks: ProjectLockManager | None = None,
+    staging: StagingArea | None = None,
+    tasks: Any | None = None,
+    ensure_durable: bool = True,
+) -> tuple[MachineName, TaskId] | None:
+    """Return the first ``(machine_name, task_id)`` owned by any target machine, or ``None``.
+
+    Stops immediately on the first active claim or detached live attempt matching
+    ``target_machines`` without building a full ownership map or digest. When no
+    match exists, scans all valid task cells so missing/unreadable storage or
+    indeterminate/corrupt task cells still fail closed.
+    """
+    target_set, entries, task_store = _prepare_task_ownership_scan(
+        layout, storage_store, target_machines, locks=locks, staging=staging, tasks=tasks
+    )
+    if not target_set:
+        return None
+    for entry_name in entries:
+        try:
+            tid = TaskId(entry_name)
+        except kernel.ValidationError:
+            continue
+        # Raises FailClosedError("task_cell_indeterminate") on indeterminate cells.
+        agg = task_store.read_task(tid, ensure_durable=ensure_durable)
+        if agg is None:
+            continue
+        if agg.active_claim is not None and agg.active_claim.machine_name in target_set:
+            return (agg.active_claim.machine_name, tid)
+        for detached in task_store.iter_detached_live_attempts(tid, snapshot=agg, ensure_durable=ensure_durable):
+            if detached.machine_name in target_set:
+                return (detached.machine_name, tid)
+    return None
+
+
+def collect_task_ownership(
+    layout: lay.ProjectLayout,
+    storage_store: DurableStore,
+    target_machines: Collection[MachineName],
+    *,
+    locks: ProjectLockManager | None = None,
+    staging: StagingArea | None = None,
+    tasks: Any | None = None,
+    ensure_durable: bool = True,
+) -> TaskOwnershipEvidence:
+    """Scan tasks once via typed ``TaskCellStore`` readers and detached-attempt chains.
+
+    Covers both ``active_claim`` and all hot + cold ``detached_live_attempts``.
+    Fails closed if task storage is missing/unreadable or any task cell is indeterminate or corrupt.
+    """
+    target_set, entries, task_store = _prepare_task_ownership_scan(
+        layout, storage_store, target_machines, locks=locks, staging=staging, tasks=tasks
+    )
+    sorted_target_names = sorted(m.value for m in target_set)
+    if not target_set:
+        empty_digest = Digest(storage.canonical_json_digest({"machines": sorted_target_names, "owners": {}}))
+        return TaskOwnershipEvidence(
+            owners_by_machine=MappingProxyType({}),
+            digest=empty_digest,
+        )
+    owners: dict[str, list[TaskId]] = {}
+    for entry_name in entries:
+        try:
+            tid = TaskId(entry_name)
+        except kernel.ValidationError:
+            continue
+        # Raises FailClosedError("task_cell_indeterminate") on indeterminate cells.
+        agg = task_store.read_task(tid, ensure_durable=ensure_durable)
+        if agg is None:
+            continue
+        matched: set[str] = set()
+        if agg.active_claim is not None and agg.active_claim.machine_name in target_set:
+            matched.add(agg.active_claim.machine_name.value)
+        for detached in task_store.iter_detached_live_attempts(tid, snapshot=agg, ensure_durable=ensure_durable):
+            if detached.machine_name in target_set:
+                matched.add(detached.machine_name.value)
+        for m_str in matched:
+            owners.setdefault(m_str, []).append(tid)
+    frozen_owners = {m_str: tuple(tids) for m_str, tids in sorted(owners.items())}
+    digest = Digest(
+        storage.canonical_json_digest(
+            {
+                "machines": sorted_target_names,
+                "owners": {m_str: [t.value for t in tids] for m_str, tids in frozen_owners.items()},
+            }
+        )
+    )
+    return TaskOwnershipEvidence(
+        owners_by_machine=MappingProxyType(frozen_owners),
+        digest=digest,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class RetirementEvidenceReport:
     machine_name: MachineName
     record: RegistrationRecord | None
@@ -346,6 +487,7 @@ class RetirementEvidenceReport:
     blockers: tuple[ReasonRef, ...]
     inspected_at: str
     clock_observation_id: str | None = None
+    inventory_digest: Digest | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,6 +523,10 @@ class RetireMachineRequest:
     reason: str
     active_task_ids_observed: tuple[TaskId, ...] = ()
     now_utc: datetime | None = None
+    now_monotonic: float | None = None
+    expected_revision: kernel.ExpectedRevision | None = None
+    clock_skew_allowance_seconds: float = 0.0
+    expected_inventory_digest: Digest | None = None
 
     def __post_init__(self) -> None:
         _check_ids(self)
@@ -388,6 +534,15 @@ class RetireMachineRequest:
         obs = self.active_task_ids_observed
         if type(obs) is not tuple or any(type(t) is not TaskId for t in obs):
             raise kernel.ValidationError("invalid_active_task_ids", "Expected tuple[TaskId].")
+        if self.now_monotonic is not None:
+            kernel.require_finite_float(self.now_monotonic, "now_monotonic", min_value=0.0)
+        if self.expected_revision is not None and type(self.expected_revision) is not kernel.ExpectedRevision:
+            raise kernel.ValidationError("invalid_expected_revision", "expected_revision must be ExpectedRevision.")
+        kernel.require_finite_float(self.clock_skew_allowance_seconds, "clock_skew_allowance_seconds", min_value=0.0)
+        if self.expected_inventory_digest is not None and type(self.expected_inventory_digest) is not Digest:
+            raise kernel.ValidationError(
+                "invalid_expected_inventory_digest", "expected_inventory_digest must be Digest."
+            )
 
 
 class RegistrationStore:
@@ -590,30 +745,101 @@ class RegistrationStore:
     def read_reservation(self, machine_name: MachineName) -> RegistrationReservation | None:
         return self._read_locked(machine_name, lambda: self._res(machine_name))
 
+    def _assess_retirement(
+        self,
+        rec: RegistrationRecord | None,
+        res: RegistrationReservation | None,
+        *,
+        dt: datetime,
+        reclaimer_clock: kernel.ClockObservation,
+        now_monotonic: float,
+        clock_skew_allowance_seconds: float,
+        all_tasks: tuple[TaskId, ...],
+    ) -> tuple[ReasonRef, ...]:
+        """Pure retirement eligibility assessment shared between preview and apply."""
+        blockers: list[ReasonRef] = []
+        if rec is None:
+            blockers.append(project_reason(RC.VALIDATION_FAILED))
+        elif rec.status != "eligible":
+            blockers.append(project_reason(RC.INVARIANT_VIOLATION))
+        else:
+            if res is not None and res.is_active_at(dt):
+                blockers.append(project_reason(RC.CAS_CONFLICT))
+            if rec.lease_expires_at is None:
+                blockers.append(project_reason(RC.INVARIANT_VIOLATION))
+            else:
+                exp_dt = kernel.parse_utc_strict(rec.lease_expires_at)
+                reclaimer_bound = reclaimer_clock.bound_at(now_monotonic)
+                if not kernel.can_reclaim_prelaunch_lease(
+                    exp_dt,
+                    clock_skew_allowance_seconds,
+                    reclaimer_bound,
+                    now_utc=dt,
+                ):
+                    blockers.append(project_reason(RC.INVARIANT_VIOLATION))
+        if all_tasks:
+            blockers.append(project_reason(RC.INVARIANT_VIOLATION))
+        return tuple(blockers)
+
+    def _collect_ownership_for_machines(
+        self,
+        machines: Collection[MachineName],
+        *,
+        ensure_durable: bool = True,
+    ) -> TaskOwnershipEvidence:
+        return collect_task_ownership(
+            self._layout,
+            self._storage,
+            machines,
+            locks=self._locks,
+            staging=self._staging,
+            ensure_durable=ensure_durable,
+        )
+
     def inspect_retirement_evidence(
         self,
         machine_name: MachineName,
         *,
         reclaimer_clock: kernel.ClockObservation,
         active_task_ids: Sequence[TaskId] = (),
+        clock_skew_allowance_seconds: float = 0.0,
         now_utc: datetime | None = None,
+        now_monotonic: float | None = None,
     ) -> RetirementEvidenceReport:
         if type(reclaimer_clock) is not kernel.ClockObservation:
             raise kernel.ValidationError("invalid_reclaimer_clock", "Expected ClockObservation.")
         tasks = tuple(active_task_ids)
         if any(type(t) is not TaskId for t in tasks):
             raise kernel.ValidationError("invalid_active_task_ids", "Expected TaskId sequence.")
-        _, ts, _ = _now_and_expiry(now_utc)
-        rec = self.read_machine_registration(machine_name)
-        blockers = (
-            [project_reason(RC.VALIDATION_FAILED if rec is None else RC.INVARIANT_VIOLATION)]
-            if (rec is None or rec.status != "eligible")
-            else []
+        dt, ts, _ = _now_and_expiry(now_utc)
+        mono = (
+            time.monotonic()
+            if now_monotonic is None
+            else kernel.require_finite_float(now_monotonic, "now_monotonic", min_value=0.0)
         )
-        if tasks:
-            blockers.append(project_reason(RC.INVARIANT_VIOLATION))
+        # Collect full ownership evidence outside registration locks (read-only preview; retire_machine re-validates durably under lock).
+        evidence = self._collect_ownership_for_machines((machine_name,), ensure_durable=False)
+        all_tasks = tuple(dict.fromkeys((*tasks, *evidence.tasks_for(machine_name))))
+        rec = self.read_machine_registration(machine_name)
+        res = self.read_reservation(machine_name) if rec is not None and rec.status == "eligible" else None
+        blockers = self._assess_retirement(
+            rec,
+            res,
+            dt=dt,
+            reclaimer_clock=reclaimer_clock,
+            now_monotonic=mono,
+            clock_skew_allowance_seconds=clock_skew_allowance_seconds,
+            all_tasks=all_tasks,
+        )
         return RetirementEvidenceReport(
-            machine_name, rec, not blockers, tasks, tuple(blockers), ts, reclaimer_clock.observation_id
+            machine_name,
+            rec,
+            not blockers,
+            all_tasks,
+            blockers,
+            ts,
+            reclaimer_clock.observation_id,
+            inventory_digest=evidence.digest,
         )
 
     def precheck_successor_registration(
@@ -746,6 +972,14 @@ class RegistrationStore:
                     raise _conflict("machine_already_registered", f"{req.machine_name.value} already eligible.")
                 elif matching is not None and matching.previous_generation not in (None, cur.registration_generation):
                     raise _conflict("reservation_generation_mismatch", "Existing generation != reserved previous.")
+                elif matching is None and (
+                    cur.lease_expires_at is None or dt < kernel.parse_utc_strict(cur.lease_expires_at)
+                ):
+                    raise _conflict(
+                        "registration_still_eligible",
+                        f"{req.machine_name.value} is still actively eligible and cannot be superseded.",
+                        RC.INVARIANT_VIOLATION,
+                    )
                 else:
                     self._write_gen_marker(
                         req.machine_name,
@@ -795,6 +1029,27 @@ class RegistrationStore:
                 self._unlink_res(req.machine_name)
             return rec
 
+    def _write_transition_locked(
+        self,
+        name: MachineName,
+        cur: RegistrationRecord,
+        target: RegistrationStatus,
+        *,
+        ts: str,
+        actor: _Actor,
+        **kw: Any,
+    ) -> RegistrationRecord:
+        self._write_gen_marker(
+            name,
+            cur.registration_generation,
+            status=target,
+            ts=ts,
+            runtime_id=cur.runtime_id,
+            successor=kw.get("superseded_by_generation"),
+            reason=kw.get("retirement_reason"),
+        )
+        return self._publish(name, cur.rev.value, _payload(cur, actor, ts, status=target, lease_expires_at=None, **kw))
+
     def _transition(
         self,
         name: MachineName,
@@ -819,18 +1074,7 @@ class RegistrationStore:
                 raise _conflict(
                     "registration_not_eligible", f"Cannot transition {cur.status!r}.", RC.INVARIANT_VIOLATION
                 )
-            self._write_gen_marker(
-                name,
-                cur.registration_generation,
-                status=target,
-                ts=ts,
-                runtime_id=cur.runtime_id,
-                successor=kw.get("superseded_by_generation"),
-                reason=kw.get("retirement_reason"),
-            )
-            return self._publish(
-                name, cur.rev.value, _payload(cur, actor, ts, status=target, lease_expires_at=None, **kw)
-            )
+            return self._write_transition_locked(name, cur, target, ts=ts, actor=actor, **kw)
 
     def supersede_registration(
         self,
@@ -870,17 +1114,77 @@ class RegistrationStore:
             raise _conflict(
                 "machine_has_active_tasks", f"{req.machine_name.value} has active tasks.", RC.INVARIANT_VIOLATION
             )
-        _, ts, _ = _now_and_expiry(req.now_utc)
-        return self._transition(
-            req.machine_name,
-            req.expected_generation,
-            "retired",
-            req.now_utc,
-            actor,
-            mutation_fence,
-            retired_at=ts,
-            retirement_reason=req.reason,
-        )
+        dt, ts, _ = _now_and_expiry(req.now_utc)
+        mono = time.monotonic() if req.now_monotonic is None else req.now_monotonic
+        with storage.fenced_mutations(mutation_fence), self._locked(req.machine_name, write=True, global_reg=True):
+            cur = self._read_cell(req.machine_name, durable=True)
+            if cur is None:
+                raise _fail("machine_not_registered", f"{req.machine_name.value} is not registered.")
+            if cur.registration_generation != req.expected_generation:
+                raise _conflict(
+                    "registration_generation_mismatch", f"Generation mismatch for {req.machine_name.value}."
+                )
+            if req.expected_revision is not None and not req.expected_revision.matches(cur.rev):
+                raise _conflict(
+                    "registration_revision_mismatch",
+                    f"Registration revision changed: expected {req.expected_revision.value.value}, actual {cur.rev.value}.",
+                )
+            if cur.status == "retired":
+                return cur
+            # Revalidate ownership under the exclusive registration + machine lock guard.
+            evidence = self._collect_ownership_for_machines((req.machine_name,), ensure_durable=True)
+            owned = evidence.tasks_for(req.machine_name)
+            if req.expected_inventory_digest is not None and evidence.digest != req.expected_inventory_digest:
+                raise _conflict(
+                    "ownership_inventory_changed",
+                    f"Ownership inventory digest mismatch for {req.machine_name.value}.",
+                )
+            active_res = self._res(req.machine_name)
+            blockers = self._assess_retirement(
+                cur,
+                active_res,
+                dt=dt,
+                reclaimer_clock=reclaimer_clock,
+                now_monotonic=mono,
+                clock_skew_allowance_seconds=req.clock_skew_allowance_seconds,
+                all_tasks=owned,
+            )
+            if blockers:
+                if owned:
+                    raise _conflict(
+                        "machine_has_active_tasks",
+                        f"{req.machine_name.value} has active task ownership: {', '.join(t.value for t in owned)}.",
+                        RC.INVARIANT_VIOLATION,
+                    )
+                if cur.status != "eligible":
+                    raise _conflict(
+                        "registration_not_eligible", f"Cannot transition {cur.status!r}.", RC.INVARIANT_VIOLATION
+                    )
+                if active_res is not None and active_res.is_active_at(dt):
+                    raise _conflict(
+                        "registration_reserved",
+                        f"Active reservation {active_res.reservation_id.value} blocks retirement of {req.machine_name.value}.",
+                    )
+                if cur.lease_expires_at is None:
+                    raise _conflict(
+                        "registration_lease_not_expired",
+                        f"{req.machine_name.value} has no expired lease timestamp.",
+                        RC.INVARIANT_VIOLATION,
+                    )
+                raise _conflict(
+                    "registration_lease_not_expired",
+                    f"{req.machine_name.value} lease {cur.lease_expires_at} has not expired beyond clock allowance.",
+                    RC.INVARIANT_VIOLATION,
+                )
+            return self._write_transition_locked(
+                req.machine_name,
+                cur,
+                "retired",
+                ts=ts,
+                actor=actor,
+                retired_at=ts,
+                retirement_reason=req.reason,
+            )
 
     def validate_and_renew_registration(
         self, req: RegistrationRenewRequest, *, actor: _Actor = None, mutation_fence: _Fence = None

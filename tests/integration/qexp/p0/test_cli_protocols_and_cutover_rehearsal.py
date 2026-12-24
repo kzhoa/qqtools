@@ -524,7 +524,7 @@ def test_p0_g3_1_prepared_submission_adversarial_suite(tmp_path: Path, monkeypat
     assert committed_manifest is not None and committed_manifest.state == "COMMITTED"
 
     # Reusing the same idempotency_key with different semantics raises idempotency_key_conflict.
-    with pytest.raises(kernel.ConflictError) as conflict_err:
+    with pytest.raises(OperationalError) as conflict_err:
         submission.submit_tasks(
             _make_submission_request(
                 names=("keyless-reconcile",),
@@ -539,6 +539,8 @@ def test_p0_g3_1_prepared_submission_adversarial_suite(tmp_path: Path, monkeypat
             require_class_a_for_multiwriter=False,
         )
     assert conflict_err.value.code == "idempotency_key_conflict"
+    assert isinstance(conflict_err.value.__cause__, kernel.ConflictError)
+    assert conflict_err.value.details["submission_context"]["idempotency_key"] == disclosed_key
 
     # 3. Interrupt after durable PREPARED and reopen a fresh ProjectStore: manifest stays PREPARED,
     #    task is not visible as committed, and retry reconciles cleanly to COMMITTED.

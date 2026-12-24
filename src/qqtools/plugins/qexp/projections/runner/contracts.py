@@ -51,6 +51,8 @@ def _matches(value: Any, hint: Any) -> bool:
         )
     if hint is type(None):
         return value is None
+    if hint is Path:
+        return isinstance(value, Path)
     return type(value) is hint if isinstance(hint, type) else True
 
 

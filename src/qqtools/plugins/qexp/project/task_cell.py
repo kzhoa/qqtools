@@ -1743,6 +1743,57 @@ class TaskCellStore:
                 best = record
         return best
 
+    def find_terminal_decision_for_attempt(
+        self,
+        task_id: kernel.TaskId,
+        attempt_id: kernel.AttemptId,
+        *,
+        snapshot: TaskAggregate | None = None,
+        ensure_durable: bool = True,
+    ) -> TxDecisionRecord | None:
+        """Return the highest-rev committed terminal decision for ``attempt_id``.
+
+        Checks hot ``tx_decisions`` first, then validates the cold index chain in a single
+        O(N) pass and fails closed on any corrupt, missing, or provenance-mismatched entry.
+        """
+        head = self._resolve_authoritative_head(
+            task_id, snapshot=snapshot, ensure_durable=ensure_durable, compare_field="tx_decisions"
+        )
+        if head is None:
+            return None
+
+        def _matches(rec: TxDecisionRecord) -> bool:
+            if rec.outcome != "committed":
+                return False
+            is_terminal_subject = rec.subject_kind in (
+                kernel.TxSubjectKind.HISTORICAL_TERMINAL,
+                kernel.TxSubjectKind.TERMINAL_ATTEMPT,
+            )
+            is_unconsumed_close = rec.op_kind in ("close_unconsumed", "expire_prelaunch")
+            is_unconsumed_supersede = rec.op_kind == "supersede" and rec.summary.get("launch_was_unconsumed") is True
+            if not (is_terminal_subject or is_unconsumed_close or is_unconsumed_supersede):
+                return False
+            return rec.summary.get("attempt_id") == attempt_id.value
+
+        best: TxDecisionRecord | None = None
+        for rec in head.tx_decisions.hot.values():
+            if _matches(rec) and (best is None or rec.rev > best.rev):
+                best = rec
+        if best is not None:
+            return best
+        root = head.tx_decisions.cold_index_root
+        if head.tx_decisions.cold_count == 0 or root is None or head.cell_incarnation is None or head.rev is None:
+            return None
+        for entry_tx, expected_sha256 in self.collect_verified_cold_index_entries(
+            task_id, root, ensure_durable=ensure_durable
+        ):
+            record = self.read_verified_cold_decision(
+                head, entry_tx, expected_sha256=expected_sha256, ensure_durable=ensure_durable
+            )
+            if _matches(record) and (best is None or record.rev > best.rev):
+                best = record
+        return best
+
     def read_detached_attempts_page(
         self,
         task_id: kernel.TaskId,

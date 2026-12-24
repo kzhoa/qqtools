@@ -958,7 +958,7 @@ print(
     )
 )
 """
-    for target, forbidden, expected_count in (("kernel", "storage", 176), ("storage", "kernel", 146)):
+    for target, forbidden, expected_count in (("kernel", "storage", 179), ("storage", "kernel", 146)):
         completed = subprocess.run(
             [sys.executable, "-I", "-c", probe_code, str(_SRC_ROOT), target, forbidden],
             check=True,

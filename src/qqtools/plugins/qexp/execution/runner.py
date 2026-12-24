@@ -40,6 +40,7 @@ from .evidence import (
     LaunchAbortedRecord,
     LaunchIntentRecord,
     RegistrationRecord,
+    attempt_evidence_dir,
     write_exit,
     write_registration,
 )
@@ -89,6 +90,7 @@ def _default_guardian_command(
     fail_closed_reason: str | None,
     *,
     child_env_fd: int | None = None,
+    working_directory: str | None = None,
 ) -> Sequence[str]:
     src_root = str(Path(__file__).parents[4])
     bootstrap = (
@@ -112,6 +114,8 @@ def _default_guardian_command(
     else:
         if child_env_fd is not None:
             argv.extend(("--child-env-fd", str(child_env_fd)))
+        if working_directory is not None:
+            argv.extend(("--working-directory", working_directory))
         argv.append("--")
         argv.extend(command)
     return argv
@@ -507,6 +511,8 @@ def run_attempt(
                 encoded_target_env = None
                 fail_closed_reason = _sanitize_reason(f"task_env_error:{type(exc).__name__}")
 
+        runtime_dir = attempt_evidence_dir(machine_root, payload.project_id, payload.attempt_id)
+        guardian_cwd: str | Path | None = runtime_dir
         if use_default_guardian:
             guardian_argv = _validate_guardian_argv(
                 _default_guardian_command(
@@ -514,6 +520,7 @@ def run_attempt(
                     wrapper_pid,
                     fail_closed_reason,
                     child_env_fd=child_env_fd,
+                    working_directory=None if fail_closed_reason is not None else payload.working_directory,
                 )
             )
             guardian_proc_env = _build_guardian_proc_env(
@@ -527,6 +534,23 @@ def run_attempt(
             guardian_argv = _validate_guardian_argv(
                 guardian_command_builder(payload.command, wrapper_pid, fail_closed_reason)
             )
+            sep_idx = guardian_argv.index("--") if "--" in guardian_argv else None
+            guardian_prefix = guardian_argv[:sep_idx] if sep_idx is not None else guardian_argv
+            has_guardian_flag = "--guardian" in guardian_prefix
+            has_wd_flag = any(
+                arg == "--working-directory" or arg.startswith("--working-directory=") for arg in guardian_prefix
+            )
+            if fail_closed_reason is None and has_guardian_flag and sep_idx is not None and not has_wd_flag:
+                guardian_argv = (
+                    *guardian_prefix,
+                    "--working-directory",
+                    payload.working_directory,
+                    *guardian_argv[sep_idx:],
+                )
+            elif fail_closed_reason is not None:
+                guardian_cwd = None
+            else:
+                guardian_cwd = payload.working_directory if not has_guardian_flag else runtime_dir
             guardian_proc_env = _build_guardian_proc_env(
                 effective_base_env,
                 encoded_target_env,
@@ -540,7 +564,7 @@ def run_attempt(
         guardian_proc = subprocess.Popen(
             guardian_argv,
             env=guardian_proc_env,
-            cwd=None if fail_closed_reason is not None else payload.working_directory,
+            cwd=guardian_cwd,
             stdin=subprocess.DEVNULL,
             stdout=stdio_target,
             stderr=stdio_target,

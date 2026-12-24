@@ -27,6 +27,7 @@ from .. import machine as _m
 from .. import storage as _s
 from ..execution import ports as _ep
 from . import local_lanes as _ll
+from . import local_probes as _lp
 from . import progress_mailbox as _pm
 from . import state as _st
 from . import sync_adapter as _sa
@@ -78,6 +79,29 @@ def _budget() -> _k.WorkBudget:
 
 def _mono(val: float | None, name: str = "now_mono") -> float:
     return time.monotonic() if val is None else _k.require_finite_float(val, name, min_value=0.0)
+
+
+def _parse_obs_fencing_token(raw: Any) -> _k.FencingToken | None:
+    if type(raw) is int:
+        tok_i = raw
+    elif type(raw) is str and 1 <= len(raw) <= 64 and raw.isascii() and raw.isdigit():
+        tok_i = int(raw, 10)
+    else:
+        return None
+    try:
+        return _k.FencingToken(tok_i)
+    except (ValueError, _k.ValidationError):
+        return None
+
+
+def obligation_is_locally_blocked(payload: _iso.AdvanceObligationStepResponsePayload) -> bool:
+    """Return True when an obligation step response indicates local blocking work."""
+    return (
+        payload.idle_blocking
+        or payload.local_cleanup_intent is not None
+        or payload.wait_scope
+        in (_k.WaitScope.LOCAL_BLOCKER, _k.WaitScope.BUDGET_EXHAUSTED, _k.WaitScope.LOCK_CONTENDED)
+    )
 
 
 def _exec_intent(intent: _iso.LocalCleanupIntent) -> _ep.LocalCleanupIntent:
@@ -174,6 +198,7 @@ class _ClaimRef:
     binding_key: _iso.BindingKey
     claim_rev: _k.ExpectedRevision | None = None
     expected_attempt_id: _k.AttemptId | None = None
+    expected_fencing_token: _k.FencingToken | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +399,7 @@ class DispatchCoordinator:
         self._claimed_task_revs: dict[_k.AcquisitionId, _k.Revision] = {}
         self._pending_auths: dict[_k.AcquisitionId, _PendingAuth] = {}
         self._awaiting_auth_rev: dict[_k.AcquisitionId, _iso.BindingKey] = {}
+        self._handoff_timeouts: dict[_k.AcquisitionId, float] = {}
         self._auth_metas: dict[_k.RequestId, tuple[_k.AcquisitionId, _k.ExpectedRevision]] = {}
         self._external_req_ids: set[_k.RequestId] = set()
         self._on_external_submit_failure: Callable[[_iso.PortRequest[Any], Exception], None] | None = None
@@ -385,6 +411,8 @@ class DispatchCoordinator:
         self._claims: deque[ClaimProposal] = deque()
         self._launches: deque[_ex.LaunchTicket] = deque()
         self._prog_buf: OrderedDict[_pm.AttemptKey, _pm.ProgressSample] = OrderedDict()
+        self._seen_progress_attempts: set[_pm.AttemptKey] = set()
+        self._pending_evict_attempts: set[_pm.AttemptKey] = set()
         self._port_q: deque[tuple[_iso.WorkIntent, _iso.PortRequest[Any]]] = deque()
         self._renewed: list[_iso.BindingKey] = []
         self._counts, self._lane_deg, self._err_rev = _TickCounters(), False, 0
@@ -394,6 +422,20 @@ class DispatchCoordinator:
         self.stale_gate_completions: list[_iso.StaleGateCompletion] = []
         self.pending_tombstone_verifications: dict[_k.AcquisitionId, _m.VerifyTombstoneAndSettleAction] = {}
         self.pending_committed_claim_reconciles: dict[_k.AcquisitionId, _m.ScopedResolution] = {}
+        self._primary_demand_fn: Callable[[str], bool] | None = None
+
+    def set_primary_demand_predicate(self, predicate: Callable[[str], bool] | None) -> None:
+        """Register a read-only lane-aware predicate reporting confirmed primary demand."""
+        if predicate is not None and not callable(predicate):
+            raise _k.ValidationError("invalid_primary_demand_predicate", "predicate must be callable or None.")
+        self._primary_demand_fn = predicate
+
+    def _fresh_gpu_probe(self, now_mono: float | None = None) -> Any:
+        probe = self._st.gpu_probe
+        if probe is None or probe.is_unknown:
+            return probe
+        now = self._mono() if now_mono is None else now_mono
+        return probe.expired(now_mono=now, max_age_s=_lp.gpu_probe_max_age_s(self._st.loop_interval_s))
 
     @property
     def cleanup_deferral_seconds(self) -> float:
@@ -444,7 +486,7 @@ class DispatchCoordinator:
         free_cpus = (
             0 if (occ.capacity_uncertain or occ.backpressure_active) else max(0, usable_cpus - occ.held_cpu_slots)
         )
-        probe = self._st.gpu_probe
+        probe = self._fresh_gpu_probe()
         if self._available_gpus is not None:
             base_gpus = self._available_gpus
         elif probe is not None and not probe.is_unknown:
@@ -461,7 +503,10 @@ class DispatchCoordinator:
             policy_str = probe.external_vram_policy
             if probe.external_vram is not None:
                 preferred, excluded = _m.rank_candidate_gpus_by_vram_policy(
-                    candidate_free, probe.external_vram, policy=policy_str
+                    candidate_free,
+                    probe.external_vram,
+                    policy=policy_str,
+                    threshold_mib=probe.external_vram_threshold_mib,
                 )
             elif probe.external_busy_gpu_ids:
                 try:
@@ -481,7 +526,8 @@ class DispatchCoordinator:
         excluded_set = frozenset(excluded)
         usable_gpus = tuple(g for g in non_draining if g not in excluded_set)
         free_gpus = preferred
-        return (usable_gpus, free_gpus, usable_cpus, free_cpus, False)
+        drain_active = bool(draining) or (self._st.stop_requested_signal is not None)
+        return (usable_gpus, free_gpus, usable_cpus, free_cpus, drain_active)
 
     def free_local_capacity(self) -> tuple[tuple[int, ...], int]:
         """Return ``(free_gpu_ids, free_cpu_slots)`` available for new claims."""
@@ -513,11 +559,13 @@ class DispatchCoordinator:
         self._on_external_submit_failure = callback
 
     def is_claim_in_flight(self, acquisition_id: _k.AcquisitionId) -> bool:
-        """Return True while dispatch actively owns a live ``MAY_HAVE_SENT`` claim for ``acquisition_id``."""
+        """Return True while dispatch actively owns a live ``MAY_HAVE_SENT`` or provisional claim."""
         return (
-            any(acq == acquisition_id for _, acq in self._ready_gates)
+            any(acq == acquisition_id for _, acq in self._reserves)
+            or any(acq == acquisition_id for _, acq in self._ready_gates)
             or any(acq == acquisition_id for _, acq in self._gates)
             or any(pend.spec.acquisition_id == acquisition_id for pend in self._gate_retry_q)
+            or any(pend.spec.acquisition_id == acquisition_id for pend in self._gate_recover_q)
             or any(meta.acq_id == acquisition_id for meta in self._inflight.values())
             or any(acq == acquisition_id for _, acq in self._pending_trs)
             or any(ptr.acquisition_id == acquisition_id for ptr in self._tr_retry_q)
@@ -1012,6 +1060,10 @@ class DispatchCoordinator:
         if is_b and grant is None:
             return (False, False)
         rr = prop.reserve_request
+        if rr.lane == "gpu" and self._available_gpus is None:
+            probe = self._fresh_gpu_probe(now)
+            if probe is not None and probe.is_unknown:
+                return (False, False)
         acq = rr.acquisition_id or self._aid()
         rr = rr if rr.acquisition_id is not None else replace(rr, acquisition_id=acq)
         op = _ll.LocalCommitOp.reserve_provisional(rr, capabilities=self._lcaps, borrow_grant=grant)
@@ -1151,6 +1203,37 @@ class DispatchCoordinator:
         got = None if cur is None else (cur.owner_instance_id, cur.executor_epoch, cur.registry_revision)
         want = (comp.owner_instance_id, comp.executor_epoch, comp.registry_revision)
         if cur is None or not cur.binding_enabled or comp.binding_key != prop.binding_key or got != want:
+            rec, rr = comp.payload.record, prop.reserve_request
+            match = _m.ReservationMatch(
+                project_id=rr.project_id,
+                binding_generation=rr.binding_generation,
+                task_id=rr.task_id,
+                lane=rr.lane,
+                gpu_ids=rr.gpu_ids,
+                cpu_slots=rr.cpu_slots,
+            )
+            op = _ll.LocalCommitOp.release_unprepared_offer(
+                rec.acquisition_id,
+                _k.ExpectedRevision(_k.Revision(rec.rev)),
+                capabilities=self._lcaps,
+                expected=match,
+            )
+            try:
+                self._lane.submit(
+                    rec.acquisition_id,
+                    _k.ExpectedRevision(_k.Revision(rec.rev)),
+                    op=op,
+                    op_id=self._oid(),
+                    owner_instance_id=self._st.instance_id,
+                    executor_epoch=self._st.executor_epoch,
+                    registry_revision=comp.registry_revision,
+                    binding_key=prop.binding_key,
+                    tx_id=self._tx(),
+                    request_id=self._rid(),
+                    now_mono=self._mono(),
+                )
+            except Exception as exc:
+                self._rec_err([], "release_unprepared_offer_submit", exc, rec.acquisition_id.value)
             self._fence_stale(acq, self._tx(), self._rid(), "authority_changed_after_reserve")
             return
         if prop.binding_key in self._st.bindings:
@@ -1164,6 +1247,9 @@ class DispatchCoordinator:
                 claim_digest=prop.claim_digest,
                 gpu_ids=rr.gpu_ids or (),
                 cpu_count=rr.cpu_slots or 0,
+                admitted_as_borrow=rr.admitted_as_borrow,
+                expected_group_worker_set_epoch=rr.group_worker_set_epoch,
+                expected_worker_state_epoch=rr.worker_state_epoch,
             )
             req = self._mk_req(prop.binding_key, _OP.COMMIT_CLAIM, claim_payload)
             rev = _k.ExpectedRevision(_k.Revision(rec.rev))
@@ -1344,8 +1430,9 @@ class DispatchCoordinator:
         if not cur_ok or not isinstance(pl := ev.payload, _iso.AdvanceObligationStepResponsePayload):
             return
         if (e := self._st.bindings.get(ev.binding_key)) is not None:
-            e.outbox_tail_confirmed = not pl.more and not pl.idle_blocking
-            e.pending_obligations_blocking_idle = pl.idle_blocking
+            locally_blocked = obligation_is_locally_blocked(pl)
+            e.outbox_tail_confirmed = not pl.more and not locally_blocked
+            e.pending_obligations_blocking_idle = locally_blocked
         if pl.wait_scope is _k.WaitScope.LOCAL_BLOCKER and pl.local_cleanup_intent is not None:
             self._dedup_cleanup(ev.binding_key, pl.local_cleanup_intent, now)
 
@@ -1438,6 +1525,7 @@ class DispatchCoordinator:
                     claim_digest=_k.Digest("0" * 64),
                     binding_key=bk,
                     expected_attempt_id=rec.identity.attempt_id,
+                    expected_fencing_token=rec.identity.fencing_token,
                 )
             )
             return
@@ -1489,6 +1577,8 @@ class DispatchCoordinator:
                 if pending is not None and pending.binding_key in self._st.bindings:
                     self._queue_pending_auth(pending)
                 return
+            if ev.payload.launch_handoff_timeout_seconds is not None:
+                self._handoff_timeouts[acq] = ev.payload.launch_handoff_timeout_seconds
             tr = _m.MarkLaunchAuthorized(ev.payload.launch_id, evidence_dir_created=True)
             self._submit_tr(
                 acq,
@@ -1507,6 +1597,7 @@ class DispatchCoordinator:
             and ev.payload.decision is _TD.SEALED_REJECTED
         ):
             self._pending_auths.pop(acq, None)
+            self._handoff_timeouts.pop(acq, None)
             self._arb.record_success(ev.binding_key, ev.operation_kind)
             reason_str = (
                 ev.payload.reason.qualified
@@ -1518,19 +1609,52 @@ class DispatchCoordinator:
                 rec = self._ledger.get_responsibility(acq)
             except Exception:
                 rec = None
-            if rec is not None and rec.state is _m.LocalResponsibilityState.AUTH_PENDING:
-                tr = _m.MarkUnstartedClosed(
-                    shared_settled=True,
-                    shared_outcome="authorize_launch_rejected",
-                    shared_proof_kind="authorize_launch_rejected",
+            if (
+                rec is not None
+                and rec.state is _m.LocalResponsibilityState.AUTH_PENDING
+                and rec.identity.attempt_id is not None
+                and rec.identity.fencing_token is not None
+                and ev.binding_key in self._st.bindings
+            ):
+                digest = _k.Digest(
+                    _s.canonical_json_digest(
+                        {
+                            "op": "expire_prelaunch",
+                            "project_id": rec.identity.project_id.value,
+                            "task_id": rec.identity.task_id.value,
+                            "attempt_id": rec.identity.attempt_id.value,
+                            "acquisition_id": acq.value,
+                            "fencing_token": rec.identity.fencing_token.value,
+                            "reason": "authorize_launch_rejected",
+                        }
+                    )
                 )
-                self._submit_tr(
-                    acq,
-                    _k.ExpectedRevision(_k.Revision(rec.rev)),
-                    tr,
-                    ev,
-                    now,
-                    expected_pre_state=_m.LocalResponsibilityState.AUTH_PENDING,
+                req = self._mk_req(
+                    ev.binding_key,
+                    _OP.COMMIT_TERMINAL_ATTEMPT,
+                    _iso.CommitTerminalAttemptRequestPayload(
+                        mode="expire_prelaunch",
+                        task_id=rec.identity.task_id,
+                        attempt_id=rec.identity.attempt_id,
+                        fencing_token=rec.identity.fencing_token,
+                        transition_digest=digest,
+                        acquisition_id=acq,
+                        terminal_status="authorize_launch_rejected",
+                        terminated_at=self._utc(),
+                        expected_task_rev=(
+                            None if ev.payload.task_rev is None else _k.ExpectedRevision(ev.payload.task_rev)
+                        ),
+                    ),
+                )
+                self.queue_port_request(
+                    req,
+                    intent=_wi(
+                        ev.binding_key,
+                        "primary",
+                        _OP.COMMIT_TERMINAL_ATTEMPT,
+                        "expire_prelaunch",
+                        acq.value,
+                    ),
                 )
             return
         # Lost/UNKNOWN/non-CURRENT AuthorizeLaunch: replay exact tx_id + launch_id idempotently.
@@ -1568,6 +1692,7 @@ class DispatchCoordinator:
             launch_id=launch_id.value,
             machine_name=ident.machine_name.value,
         )
+        handoff_timeout_s = self._handoff_timeouts.pop(acq, None)
         ticket = _ex.LaunchTicket(
             project_id=ident.project_id,
             task_id=ident.task_id,
@@ -1577,6 +1702,7 @@ class DispatchCoordinator:
             launch_id=launch_id,
             argv=argv,
             working_directory=self._runtime_root,
+            **({} if handoff_timeout_s is None else {"handoff_timeout_seconds": handoff_timeout_s}),
         )
         self.queue_launch_ticket(ticket)
 
@@ -1588,6 +1714,9 @@ class DispatchCoordinator:
             if ev.effect_status is _EF.UNKNOWN:
                 self._arb.record_failure(ev.binding_key, op, now_mono=now)
             return
+        if pl.gather_maintenance_task_id is not None:
+            if (maint_entry := self._st.bindings.get(ev.binding_key)) is not None:
+                maint_entry.outbox_tail_confirmed = False
         if pl.verdict is _k.ProofVerdict.INCOMPLETE:
             self._arb.record_success(ev.binding_key, op)
             return
@@ -1600,6 +1729,7 @@ class DispatchCoordinator:
         rev = self._st.registry_revision
         if entry is None or not entry.binding.enabled or rev is None:
             return
+        probe = self._fresh_gpu_probe(now)
         active_task_ids = {p.reserve_request.task_id for p in (*self._claims, *self._reserves.values())}
         free_gpus, free_cpus = self.free_local_capacity()
         for tid in pl.candidate_task_ids:
@@ -1656,7 +1786,8 @@ class DispatchCoordinator:
                     spec.get("worker_state_epoch") if type(spec.get("worker_state_epoch")) is int else None
                 ),
                 expected_registry_revision=rev,
-                external_vram=self._st.gpu_probe.external_vram if self._st.gpu_probe is not None else None,
+                external_vram=probe.external_vram if probe is not None else None,
+                gpu_context=probe.gpu_context if probe is not None else None,
             )
             claim_digest = _k.Digest(
                 _s.canonical_json_digest(
@@ -1720,18 +1851,16 @@ class DispatchCoordinator:
         att_s, tok_raw = src.get("attempt_id"), src.get("fencing_token")
         if type(att_s) is not str:
             return None
-        if type(tok_raw) is int:
-            tok_i = tok_raw
-        elif type(tok_raw) is str and 1 <= len(tok_raw) <= 64 and tok_raw.isascii() and tok_raw.isdigit():
-            tok_i = int(tok_raw, 10)
-        else:
+        tok = _parse_obs_fencing_token(tok_raw)
+        if tok is None:
             return None
         try:
             att = _k.AttemptId.parse(att_s)
-            tok = _k.FencingToken(tok_i)
         except (ValueError, _k.ValidationError):
             return None
         if att.task_id != ref.task_id or (ref.expected_attempt_id is not None and att != ref.expected_attempt_id):
+            return None
+        if ref.expected_fencing_token is not None and tok != ref.expected_fencing_token:
             return None
         return (att, tok)
 
@@ -1752,6 +1881,67 @@ class DispatchCoordinator:
             and pl.verdict is _k.ProofVerdict.VERIFIED
         )
         extracted = self._extract_claim_fencing(pl.summary_entries, ref) if ok else None
+        is_terminal_obs = False
+        if extracted is None:
+            if ok:
+                expected_attempt_key = ref.expected_attempt_id.value if ref.expected_attempt_id is not None else None
+                merged_obs = _sa.merge_observe_summary_entries(
+                    pl.summary_entries,
+                    attempt_key=expected_attempt_key,
+                    conflict_keys=_OBS_CONFLICT_KEYS,
+                )
+                bk = ref.binding_key
+                token_ok = True
+                if merged_obs is not None and "fencing_token" in merged_obs:
+                    obs_tok = _parse_obs_fencing_token(merged_obs["fencing_token"])
+                    token_ok = (
+                        obs_tok is not None
+                        and ref.expected_fencing_token is not None
+                        and obs_tok == ref.expected_fencing_token
+                    )
+                compatible_missing_winner = (
+                    merged_obs is not None
+                    and "winner_claimant" not in merged_obs
+                    and token_ok
+                    and all(
+                        key not in merged_obs or merged_obs[key] == expected_val
+                        for key, expected_val in (
+                            ("runtime_id", bk.runtime_id.value),
+                            ("project_id", bk.project_id.value),
+                            ("binding_gen", bk.binding_gen.value),
+                            ("acquisition_id", ref.acquisition_id.value),
+                            ("task_id", ref.task_id.value),
+                            *((("attempt_id", expected_attempt_key),) if expected_attempt_key is not None else ()),
+                        )
+                    )
+                )
+                shared_settled = None if merged_obs is None else merged_obs.get("shared_settled")
+                is_terminal_obs = (
+                    compatible_missing_winner
+                    and merged_obs is not None
+                    and (
+                        shared_settled in (True, "true")
+                        or merged_obs.get("shared_proof_kind")
+                        in ("historical_terminal", "unconsumed_closed", "terminal_attempt")
+                        or merged_obs.get("terminal_decision") is not None
+                        or merged_obs.get("settlement_kind") is not None
+                        or merged_obs.get("attempt_phase")
+                        in ("succeeded", "failed", "cancelled", "abandoned", "lost", "expired", "timed_out")
+                        or merged_obs.get("decision") in ("abandoned", "revoked", "expired")
+                    )
+                )
+                if (
+                    compatible_missing_winner
+                    and ref.expected_attempt_id is not None
+                    and ref.expected_fencing_token is not None
+                ):
+                    extracted = (ref.expected_attempt_id, ref.expected_fencing_token)
+                elif is_terminal_obs:
+                    self._claim_refs.pop(ev.request_id, None)
+                    self.pending_committed_claim_reconciles.pop(ref.acquisition_id, None)
+                    self._awaiting_auth_rev.pop(ref.acquisition_id, None)
+                    self._arb.record_success(ev.binding_key, op)
+                    return
         if extracted is None:
             self._claim_refs.pop(ev.request_id, None)
             self._arb.record_failure(ev.binding_key, op, now_mono=now)
@@ -1788,6 +1978,16 @@ class DispatchCoordinator:
                 and rec.identity.fencing_token == tok
             ):
                 self.pending_committed_claim_reconciles.pop(ref.acquisition_id, None)
+                if (
+                    is_terminal_obs
+                    and rec.state is _m.LocalResponsibilityState.AUTH_PENDING
+                    and ref.acquisition_id in self._awaiting_auth_rev
+                ):
+                    self._awaiting_auth_rev.pop(ref.acquisition_id, None)
+                    self._claimed_task_revs.pop(ref.acquisition_id, None)
+                    self._pending_auths.pop(ref.acquisition_id, None)
+                    self._arb.record_success(ev.binding_key, op)
+                    return
                 if (
                     rec.state is _m.LocalResponsibilityState.AUTH_PENDING
                     and ref.acquisition_id in self._awaiting_auth_rev
@@ -1859,7 +2059,9 @@ class DispatchCoordinator:
             self._claim_refs.pop(ev.request_id, None)
             self._arb.record_success(ev.binding_key, op)
             self.pending_committed_claim_reconciles[ref.acquisition_id] = res
-            self._enqueue_claim_observe(replace(ref, expected_attempt_id=p.attempt_id))
+            self._enqueue_claim_observe(
+                replace(ref, expected_attempt_id=p.attempt_id, expected_fencing_token=p.fencing_token)
+            )
             return
         try:
             rec = self._ledger.get_responsibility(ref.acquisition_id)
@@ -2061,6 +2263,40 @@ class DispatchCoordinator:
             usable_gpus, free_gpus, usable_cpus, free_cpus, drain_active = self._local_capacity_snapshot()
         except Exception:
             usable_gpus, free_gpus, usable_cpus, free_cpus, drain_active = (), (), 0, 0, False
+        probe = self._fresh_gpu_probe(now)
+        if self._available_gpus is not None:
+            visible_gpu_ids = self._available_gpus
+        elif probe is not None and not probe.is_unknown:
+            visible_gpu_ids = probe.visible_gpu_ids
+        else:
+            visible_gpu_ids = usable_gpus
+        draining_gpu_ids = probe.draining_gpu_ids if (probe is not None and not probe.is_unknown) else ()
+        external_busy_gpu_ids = probe.external_busy_gpu_ids if (probe is not None and not probe.is_unknown) else ()
+        external_vram_policy = probe.external_vram_policy if probe is not None else None
+        gpu_policy_revision = probe.policy_revision if probe is not None else None
+        gpu_policy_source = probe.gpu_view.source if (probe is not None and probe.gpu_view is not None) else None
+        if self._available_gpus is not None:
+            gpu_discovery_status = (
+                probe.gpu_view.discovery_status
+                if (
+                    probe is not None
+                    and probe.gpu_view is not None
+                    and probe.gpu_view.discovery_status != "unavailable"
+                )
+                else "ok"
+            )
+        else:
+            gpu_discovery_status = (
+                probe.gpu_view.discovery_status
+                if (probe is not None and probe.gpu_view is not None)
+                else ("unavailable" if (probe is None or probe.is_unknown) else "ok")
+            )
+        try:
+            occ_reserved = (
+                tuple(sorted(self._ledger.observe_readonly().held_gpu_ids)) if self._ledger is not None else ()
+            )
+        except Exception:
+            occ_reserved = tuple(g for g in visible_gpu_ids if g not in free_gpus and g not in draining_gpu_ids)
         for bk, t in self._snaps.items():
             if bk not in busy and t.act_req is None and now >= t.due:
                 seq, mach = t.seq + 1, self._mach or st.bindings[bk].binding.machine_name
@@ -2076,10 +2312,36 @@ class DispatchCoordinator:
                     usable_cpu_count=usable_cpus,
                     free_cpu_count=free_cpus,
                     drain_active=drain_active,
+                    visible_gpu_ids=visible_gpu_ids,
+                    reserved_gpu_ids=occ_reserved,
+                    free_gpu_ids=free_gpus,
+                    draining_gpu_ids=draining_gpu_ids,
+                    external_busy_gpu_ids=external_busy_gpu_ids,
+                    external_vram_policy=external_vram_policy,
+                    gpu_policy_revision=gpu_policy_revision,
+                    gpu_policy_source=gpu_policy_source,
+                    gpu_discovery_status=gpu_discovery_status,
                 )
                 w = _wi(bk, "background", _OP.PUBLISH_MACHINE_SNAPSHOT, "snapshot", "snapshot", t.due)
                 out.append((w, self._mk_req(bk, _OP.PUBLISH_MACHINE_SNAPSHOT, pl, io_dl), seq, t.due <= now))
         return out
+
+    def _evict_retired_mailbox_attempts(self, live: Sequence[_pm.LiveAttemptRef]) -> None:
+        live_keys = {(ref.project_id, ref.attempt_id) for ref in live}
+        self._seen_progress_attempts.update(live_keys)
+        if self._sup is not None and hasattr(self._sup, "drain_retired_attempt_keys"):
+            self._pending_evict_attempts.update(self._sup.drain_retired_attempt_keys())
+        self._pending_evict_attempts.update(self._seen_progress_attempts - live_keys)
+        if not self._pending_evict_attempts:
+            return
+        inflight_keys = {m.prog_key for m in self._inflight.values() if m.prog_key is not None}
+        for key in tuple(self._pending_evict_attempts):
+            if key in self._prog_buf or key in inflight_keys:
+                continue
+            if self._preg is not None:
+                self._preg.forget_attempt(key)
+            self._pending_evict_attempts.discard(key)
+            self._seen_progress_attempts.discard(key)
 
     def _poll_progress(self, live: Sequence[_pm.LiveAttemptRef]) -> None:
         if self._preg is not None and live:
@@ -2087,6 +2349,7 @@ class DispatchCoordinator:
                 key, prev = (s.project_id, s.attempt_id), self._prog_buf.get((s.project_id, s.attempt_id))
                 if not self._preg.is_halted_overflow(key) and (prev is None or s.progress_seq > prev.progress_seq):
                     self._prog_buf[key] = s
+        self._evict_retired_mailbox_attempts(live)
 
     def _prog_intents(self) -> list[tuple[Any, Any, _pm.AttemptKey]]:
         out, by_p = [], {bk.project_id: bk for bk in self._st.bindings}
@@ -2103,6 +2366,19 @@ class DispatchCoordinator:
                 w = _wi(bk, "background", _OP.PUBLISH_PROGRESS, "progress", s.attempt_id.value)
                 out.append((w, self._mk_req(bk, _OP.PUBLISH_PROGRESS, pl), key))
         return out
+
+    def _is_borrow_proof_pending(self, prop: ClaimProposal) -> bool:
+        if prop.reserve_request.admission_role != "borrow":
+            return False
+        if self._primary_demand_fn is not None and self._primary_demand_fn(prop.reserve_request.lane):
+            return False
+        rev = self._st.registry_revision
+        entry = self._st.bindings.get(prop.binding_key)
+        if rev is None or entry is None or not entry.binding.enabled:
+            return False
+        if not self._proposal_matches_binding(prop, entry, rev):
+            return False
+        return not self.can_admit_borrow(prop.reserve_request.lane)
 
     def _drain_claim_queues(self, now: float, errs: list[str]) -> tuple[int, bool]:
         for _ in range(len(self._tr_retry_q)):
@@ -2148,7 +2424,12 @@ class DispatchCoordinator:
             while queue:
                 prop = queue.popleft()
                 if deg or (
-                    is_borrow and (self._has_inflight_capacity_mutation() or self._has_conflicting_primary(prop))
+                    is_borrow
+                    and (
+                        self._has_inflight_capacity_mutation()
+                        or self._has_conflicting_primary(prop)
+                        or self._is_borrow_proof_pending(prop)
+                    )
                 ):
                     self._claims.append(prop)
                     continue

@@ -15,6 +15,7 @@ from typing import Any, Final
 
 from ... import kernel, project
 from ... import storage as _storage
+from ...project.cleanup import build_waiver_acknowledgement
 from .. import coverage as _cov
 from .. import dependencies as _deps
 from .. import observation as _obs
@@ -416,40 +417,69 @@ def handle_task_cleanup(
     required_machines = tuple(kernel.MachineName(str(m)) for m in current.payload.get("required_machines", ()))
     exempt_machines = {str(m): dict(v) for m, v in current.payload.get("exempted_machines", {}).items()}
     acks_by_machine = {str(m): dict(v) for m, v in current.payload.get("acknowledgements", {}).items()}
-    newly_exempted = 0
+    newly_waived = 0
     for machine in required_machines:
-        if machine.value not in acks_by_machine and machine.value not in exempt_machines:
+        if (
+            machine != ctx.local_machine_name
+            and machine.value not in acks_by_machine
+            and machine.value not in exempt_machines
+        ):
             reg = ctx.reader.read_machine_registration(machine, ensure_durable=True)
             if reg is not None and reg.status in _EXEMPT_MACHINE_STATUSES:
-                exempt_machines[machine.value] = {"reason": reg.status, "waiver_reason": None}
-                newly_exempted += 1
+                waived_reason = "machine_retired" if reg.status == "retired" else "machine_superseded"
+                acks_by_machine[machine.value] = build_waiver_acknowledgement(
+                    acknowledged_at=kernel.format_utc_seconds(ctx.now_utc()),
+                    waived_reason=waived_reason,
+                    waived_by_machine=ctx.local_machine_name,
+                    retired_at=reg.retired_at,
+                    superseded_at=reg.updated_at,
+                    registration_generation=reg.registration_generation.value,
+                    superseded_by_generation=(
+                        None if reg.superseded_by_generation is None else reg.superseded_by_generation.value
+                    ),
+                )
+                newly_waived += 1
 
     cursor = current.cursor
-    if newly_exempted:
-        still_owed = any(m.value not in acks_by_machine and m.value not in exempt_machines for m in required_machines)
-        updates = {"exempted_machines": exempt_machines}
-        if still_owed:
+    if newly_waived:
+        unacked_after = [
+            m for m in required_machines if m.value not in acks_by_machine and m.value not in exempt_machines
+        ]
+        updates = {"acknowledgements": acks_by_machine}
+        if not unacked_after:
             return _result(
                 current,
-                "WAITING",
+                "PENDING",
+                "ready_to_finalize",
+                cursor,
+                progress_scope=ProgressScope.SHARED,
+                wait_scope=WaitScope.NONE,
+                items=items_processed + newly_waived,
+                payload_updates=updates,
+            )
+        if ctx.local_machine_name in unacked_after:
+            return _result(
+                current,
+                "PENDING",
                 "awaiting_acks",
                 cursor,
                 progress_scope=ProgressScope.SHARED,
-                wait_scope=WaitScope.PEER_LOCAL,
-                items=items_processed + newly_exempted,
-                retry_after=PEER_LOCAL_RETRY_SECONDS,
+                wait_scope=WaitScope.NONE,
+                items=items_processed + newly_waived,
                 payload_updates=updates,
-                idle_blocking=False,
+                idle_blocking=True,
             )
         return _result(
             current,
-            "PENDING",
-            "ready_to_finalize",
+            "WAITING",
+            "awaiting_acks",
             cursor,
             progress_scope=ProgressScope.SHARED,
-            wait_scope=WaitScope.NONE,
-            items=items_processed + newly_exempted,
+            wait_scope=WaitScope.PEER_LOCAL,
+            items=items_processed + newly_waived,
+            retry_after=PEER_LOCAL_RETRY_SECONDS,
             payload_updates=updates,
+            idle_blocking=False,
         )
 
     unacked = [m for m in required_machines if m.value not in acks_by_machine and m.value not in exempt_machines]

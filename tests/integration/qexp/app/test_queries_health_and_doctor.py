@@ -557,7 +557,7 @@ def test_machine_status_surfaces_idle_conflict_from_lease_and_config(tmp_path: P
     assert view.idle_summary is not None
     assert view.idle_summary.capability_status == "blocked"
     assert view.idle_summary.training_admission_impact == "may_block"
-    assert view.healthy is False
+    assert view.healthy is True
     assert any(r.code == "legacy_idle_layout_detected" for r in view.idle_summary.blocking_reasons)
 
 

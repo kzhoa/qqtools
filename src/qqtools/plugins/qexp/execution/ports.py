@@ -227,6 +227,8 @@ class CommitTerminalRequest(_AttemptScopedRequest):
     terminated_at: str | None = None
     expected_task_rev: _k.ExpectedRevision | None = None
     expire_prelaunch: bool = False
+    release_due_effect_id: str | None = None
+    signal: int | None = None
 
     def __post_init__(self) -> None:
         self._validate_attempt_scope()
@@ -238,6 +240,10 @@ class CommitTerminalRequest(_AttemptScopedRequest):
         _require_optional_utc(self.terminated_at, "CommitTerminalRequest.terminated_at")
         _require_optional_exact(self.expected_task_rev, _k.ExpectedRevision, "CommitTerminalRequest.expected_task_rev")
         _require_exact(self.expire_prelaunch, bool, "CommitTerminalRequest.expire_prelaunch")
+        if self.release_due_effect_id is not None:
+            _k.require_identifier(self.release_due_effect_id, "CommitTerminalRequest.release_due_effect_id")
+        if self.signal is not None:
+            _k.require_strict_int(self.signal, "CommitTerminalRequest.signal", min_value=0)
         if self.is_historical and self.expire_prelaunch:
             raise _k.ValidationError(
                 "invalid_terminal_request",

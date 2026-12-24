@@ -10,6 +10,7 @@ from typing import Any, Final, Literal
 
 from ... import kernel, project
 from ... import storage as _storage
+from ...kernel import policies as _policies
 from .. import coverage, dependencies, observation
 from . import inspect as _inspect
 from . import layout
@@ -18,6 +19,7 @@ from .index import ReadyIndex, ReadyOwnerManifest
 LaneLiteral = Literal["gpu", "cpu"]
 QuiescenceMode = Literal["binding_dormancy", "idle_job_probe", "scheduling_readiness", "normal"]
 QuiescenceVerdict = Literal["quiescent", "active", "unresolved"]
+MAX_CONTINUATION_BYTES: Final[int] = 4_096
 
 _INDEX_UNAVAILABLE = coverage.ProjectionReasonCode.INDEX_UNAVAILABLE
 _VECTOR_CHANGED = coverage.ProjectionReasonCode.VECTOR_CHANGED
@@ -278,7 +280,14 @@ class QuiescenceProbeResult:
 
 _HEAP_ENTRY: Final[int] = 0
 _HEAP_PAGE: Final[int] = 1
-_VALID_PREREQ_STATUS_VALUES: Final[frozenset[str]] = frozenset(s.value for s in kernel.PrerequisiteStatus)
+
+
+def _prereqs_digest(prereqs: Sequence[kernel.TaskId]) -> str:
+    return _storage.canonical_json_digest([pid.value for pid in prereqs])
+
+
+def _obs_versions_digest(obs_versions: Mapping[str, tuple[str, int]]) -> str:
+    return _storage.canonical_json_digest({k: [inc, rev] for k, (inc, rev) in sorted(obs_versions.items())})
 
 
 @dataclass(slots=True)
@@ -311,9 +320,11 @@ class _PendingDep:
     task_id: str
     task_rev: int
     ready_generation: int
-    prereqs: tuple[str, ...]
-    evidence: dict[str, str]
-    obs_versions: dict[str, tuple[str, int]]
+    next_index: int
+    prereq_count: int
+    prereqs_digest: str
+    gate_state: str
+    obs_versions_digest: str
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -323,9 +334,11 @@ class _PendingDep:
             "task_id": self.task_id,
             "task_rev": self.task_rev,
             "ready_generation": self.ready_generation,
-            "prereqs": list(self.prereqs),
-            "evidence": dict(sorted(self.evidence.items())),
-            "obs_versions": {key: [inc, rev] for key, (inc, rev) in sorted(self.obs_versions.items())},
+            "next_index": self.next_index,
+            "prereq_count": self.prereq_count,
+            "prereqs_digest": self.prereqs_digest,
+            "gate_state": self.gate_state,
+            "obs_versions_digest": self.obs_versions_digest,
         }
 
 
@@ -372,7 +385,7 @@ class _ScanState:
             if scope_key in self.observed_prereq_entries:
                 self.checked_prereq_entries[scope_key] = self.observed_prereq_entries[scope_key]
 
-    def continuation(self) -> dict[str, object] | None:
+    def continuation(self, *, max_bytes: int = MAX_CONTINUATION_BYTES) -> dict[str, object] | None:
         if not self.budget_hit:
             return None
         if self.last_key is None and self.pending_dep is None and self.gather_pending_dep is None:
@@ -386,14 +399,43 @@ class _ScanState:
             out["gather_pending_dep"] = self.gather_pending_dep.to_dict()
         if self.page_hints:
             out["page_hints"] = {key: list(value) for key, value in sorted(self.page_hints.items())}
-        if self.waiting_task_ids:
-            out["waiting_task_ids"] = sorted(tid.value for tid in self.waiting_task_ids)
+        waiting_sorted = sorted(tid.value for tid in self.waiting_task_ids)
+        if waiting_sorted:
+            out["waiting_task_ids"] = waiting_sorted
         if self.pinned_prereq_entries:
             out["pinned_prereq_versions"] = {
                 scope_key.value: [entry.incarnation, entry.rev]
                 for scope_key, entry in sorted(self.pinned_prereq_entries.items())
             }
-        return out
+        if len(_storage.canonical_json_bytes(out, record_type="candidates_cursor")) <= max_bytes:
+            return out
+        if waiting_sorted:
+            lo, hi, best = 0, len(waiting_sorted), 0
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if mid > 0:
+                    out["waiting_task_ids"] = waiting_sorted[:mid]
+                else:
+                    out.pop("waiting_task_ids", None)
+                if len(_storage.canonical_json_bytes(out, record_type="candidates_cursor")) <= max_bytes:
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best > 0:
+                out["waiting_task_ids"] = waiting_sorted[:best]
+                return out
+            out.pop("waiting_task_ids", None)
+            if len(_storage.canonical_json_bytes(out, record_type="candidates_cursor")) <= max_bytes:
+                return out
+        if "page_hints" in out:
+            out.pop("page_hints", None)
+            if len(_storage.canonical_json_bytes(out, record_type="candidates_cursor")) <= max_bytes:
+                return out
+        raise kernel.ValidationError(
+            "continuation_too_large",
+            f"Continuation exceeds maximum serialized size of {max_bytes} bytes.",
+        )
 
 
 @dataclass(slots=True)
@@ -442,21 +484,38 @@ def _parse_pending_dep(raw: object) -> _PendingDep | None:
     task_id = kernel.TaskId(raw.get("task_id")).value
     task_rev = kernel.require_strict_int(raw.get("task_rev"), "pending_dep.task_rev", min_value=0)
     ready_gen = kernel.require_strict_int(raw.get("ready_generation"), "pending_dep.ready_generation", min_value=1)
-    raw_prereqs = raw.get("prereqs")
-    if type(raw_prereqs) not in (list, tuple) or not raw_prereqs:
-        raise kernel.ValidationError("invalid_continuation", "pending_dep.prereqs must be a non-empty sequence.")
-    prereqs = tuple(kernel.TaskId(item).value for item in raw_prereqs)
-    raw_ev = raw.get("evidence")
-    if not isinstance(raw_ev, Mapping):
-        raise kernel.ValidationError("invalid_continuation", "pending_dep.evidence must be a mapping.")
-    evidence: dict[str, str] = {}
-    for key, val in raw_ev.items():
-        pid = kernel.TaskId(key).value
-        if type(val) is not str or val not in _VALID_PREREQ_STATUS_VALUES:
-            raise kernel.ValidationError("invalid_continuation", f"Invalid pending_dep status: {val!r}.")
-        evidence[pid] = val
-    obs_versions = _parse_obs_versions(raw.get("obs_versions"), "pending_dep.obs_versions")
-    return _PendingDep(task_key, bucket_key, bucket_rev, task_id, task_rev, ready_gen, prereqs, evidence, obs_versions)
+    prereq_count = kernel.require_strict_int(raw.get("prereq_count"), "pending_dep.prereq_count", min_value=1)
+    next_index = kernel.require_strict_int(
+        raw.get("next_index"), "pending_dep.next_index", min_value=0, max_value=prereq_count
+    )
+    prereqs_digest = raw.get("prereqs_digest")
+    if type(prereqs_digest) is not str or not prereqs_digest:
+        raise kernel.ValidationError("invalid_continuation", "pending_dep.prereqs_digest must be a non-empty str.")
+    gate_state = raw.get("gate_state")
+    try:
+        if type(gate_state) is not str:
+            raise ValueError("not str")
+        kernel.DependencyGateState(gate_state)
+    except ValueError as exc:
+        raise kernel.ValidationError(
+            "invalid_continuation", f"Invalid pending_dep.gate_state: {gate_state!r}."
+        ) from exc
+    obs_versions_digest = raw.get("obs_versions_digest")
+    if type(obs_versions_digest) is not str or not obs_versions_digest:
+        raise kernel.ValidationError("invalid_continuation", "pending_dep.obs_versions_digest must be a non-empty str.")
+    return _PendingDep(
+        task_key,
+        bucket_key,
+        bucket_rev,
+        task_id,
+        task_rev,
+        ready_gen,
+        next_index,
+        prereq_count,
+        prereqs_digest,
+        gate_state,
+        obs_versions_digest,
+    )
 
 
 def _parse_page_hints(raw: object) -> dict[str, tuple[int, int, str]]:
@@ -489,6 +548,12 @@ def _parse_continuation(
         return None, {}, None, None, (), {}
     if not isinstance(continuation, Mapping):
         raise kernel.ValidationError("invalid_continuation", "continuation must be a mapping.")
+    try:
+        _storage.canonical_json_bytes(continuation, max_bytes=MAX_CONTINUATION_BYTES, record_type="candidates_cursor")
+    except (_storage.RecordSizeError, _storage.StrictJsonError) as exc:
+        raise kernel.ValidationError(
+            "invalid_continuation", f"Continuation exceeds limit or is invalid: {exc}"
+        ) from exc
     raw_after = continuation.get("after_key")
     after_key = None if raw_after is None else _parse_task_key(raw_after, "after_key")
     page_hints = _parse_page_hints(continuation.get("page_hints"))
@@ -514,9 +579,15 @@ def _parse_continuation(
 
 def _lane_capacities(machine_view: kernel.MachineView, lane: str, cap: int) -> tuple[int, int]:
     free_gpus = (
-        min(cap, kernel.compute_usable_gpus(machine_view)[2]) if (lane == "gpu" and machine_view.capacity_known) else 0
+        min(cap, kernel.compute_usable_gpus(machine_view)[2])
+        if (lane == "gpu" and machine_view.is_lane_capacity_known("gpu"))
+        else 0
     )
-    free_cpus = min(cap, machine_view.unreserved_cpu_capacity) if lane == "cpu" else 0
+    free_cpus = (
+        min(cap, machine_view.unreserved_cpu_capacity)
+        if (lane == "cpu" and machine_view.is_lane_capacity_known("cpu"))
+        else 0
+    )
     return free_gpus, free_cpus
 
 
@@ -721,28 +792,36 @@ class QueueEngine:
         scan_state: _ScanState,
         max_hydrations: int | None,
         *,
-        prior_evidence: Mapping[str, str] | None = None,
-        prior_obs_versions: Mapping[str, tuple[str, int]] | None = None,
-    ) -> tuple[kernel.DependencyGateState | None, tuple[kernel.ScopeKey, ...], dict[str, str] | None]:
+        prior_next_index: int = 0,
+        prior_gate_state: kernel.DependencyGateState | None = None,
+        prior_obs_versions_digest: str | None = None,
+    ) -> tuple[kernel.DependencyGateState | None, tuple[kernel.ScopeKey, ...]]:
         if not prereqs:
-            return kernel.DependencyGateState.READY, (), None
+            return kernel.DependencyGateState.READY, ()
         prereq_scopes = tuple(sorted({project.observation_shard_scope_key(pid) for pid in prereqs}))
         if not self._capture_obs_prereq_scopes(prereq_scopes, scan_state):
-            return None, prereq_scopes, None
-        current_obs_versions = {
-            scope_key.value: (
-                scan_state.observed_prereq_entries[scope_key].incarnation,
-                scan_state.observed_prereq_entries[scope_key].rev,
-            )
-            for scope_key in prereq_scopes
-        }
-        evidence_map: dict[str, str] = {}
-        if prior_evidence and prior_obs_versions is not None and dict(prior_obs_versions) == current_obs_versions:
-            evidence_map = dict(prior_evidence)
-        prereq_strs = tuple(pid.value for pid in prereqs)
-        for pid in prereqs:
-            if pid.value in evidence_map:
-                continue
+            return None, prereq_scopes
+        current_obs_digest = _obs_versions_digest(
+            {
+                scope_key.value: (
+                    scan_state.observed_prereq_entries[scope_key].incarnation,
+                    scan_state.observed_prereq_entries[scope_key].rev,
+                )
+                for scope_key in prereq_scopes
+            }
+        )
+        if (
+            prior_gate_state is not None
+            and prior_obs_versions_digest == current_obs_digest
+            and 0 <= prior_next_index <= len(prereqs)
+        ):
+            start_idx = prior_next_index
+            gate_state = prior_gate_state
+        else:
+            start_idx = 0
+            gate_state = kernel.DependencyGateState.READY
+        p_digest = _prereqs_digest(prereqs)
+        for idx in range(start_idx, len(prereqs)):
             if max_hydrations is not None and scan_state.hydrations >= max_hydrations:
                 scan_state.budget_hit = True
                 scan_state.pending_dep = _PendingDep(
@@ -752,23 +831,17 @@ class QueueEngine:
                     task_id=task_id,
                     task_rev=task_rev,
                     ready_generation=ready_generation,
-                    prereqs=prereq_strs,
-                    evidence=evidence_map,
-                    obs_versions=current_obs_versions,
+                    next_index=idx,
+                    prereq_count=len(prereqs),
+                    prereqs_digest=p_digest,
+                    gate_state=gate_state.value,
+                    obs_versions_digest=current_obs_digest,
                 )
-                return None, prereq_scopes, None
+                return None, prereq_scopes
             scan_state.hydrations += 1
-            evidence_map[pid.value] = _inspect.prereq_evidence(pid, self._reader).status.value
-        if prior_evidence is not None:
-            return None, prereq_scopes, evidence_map
-        evidence_objs = {
-            kernel.TaskId(pid_str): kernel.PrerequisiteEvidence(
-                kernel.TaskId(pid_str),
-                kernel.PrerequisiteStatus(status_val),
-            )
-            for pid_str, status_val in evidence_map.items()
-        }
-        return kernel.evaluate_dependency_gate(evidence_objs).state, prereq_scopes, evidence_map
+            status = _inspect.prereq_evidence(prereqs[idx], self._reader).status
+            gate_state = _policies.reduce_dependency_gate_state(gate_state, status)
+        return gate_state, prereq_scopes
 
     def _evaluate_dependencies(
         self,
@@ -782,7 +855,7 @@ class QueueEngine:
     ) -> tuple[kernel.DependencyGateState | None, tuple[kernel.ScopeKey, ...]]:
         prereqs = _inspect.read_task_prereqs(task, self._reader)
         resolved_key = task_key if task_key is not None else (0, task.scheduling.queue_rank, task.task_id.value)
-        gate, prereq_scopes, _ = self._hydrate_prereqs(
+        return self._hydrate_prereqs(
             resolved_key,
             bucket_key,
             bucket_rev,
@@ -793,7 +866,6 @@ class QueueEngine:
             scan_state,
             max_hydrations,
         )
-        return gate, prereq_scopes
 
     def _read_bucket_page(
         self,
@@ -1034,7 +1106,11 @@ class QueueEngine:
                 coverage.CoverageState.PARTIAL,
                 kernel.ProofVerdict.INCOMPLETE,
             )
-            if machine_view.is_stale or not machine_view.capacity_known or not machine_view.group_usage_known:
+            if (
+                machine_view.is_stale
+                or not any(machine_view.is_lane_capacity_known(ln) for ln in lanes)
+                or not machine_view.group_usage_known
+            ):
                 return _unverified_envelope(_INDEX_UNAVAILABLE)
 
             if carried_pinned_versions:
@@ -1072,17 +1148,17 @@ class QueueEngine:
                 target_key = (0, target.scheduling.queue_rank, target.task_id.value)
                 target_rev = 0 if target.rev is None else target.rev.value
                 live_prereqs = _inspect.read_task_prereqs(target, self._reader)
-                live_prereq_strs = tuple(pid.value for pid in live_prereqs)
                 gp = resume_gather_pending_dep
                 if (
                     gp is not None
                     and gp.task_id == target.task_id.value
                     and gp.task_rev == target_rev
                     and gp.ready_generation == target.scheduling.ready_generation
-                    and gp.prereqs == live_prereq_strs
+                    and gp.prereq_count == len(live_prereqs)
+                    and gp.prereqs_digest == _prereqs_digest(live_prereqs)
                     and live_prereqs
                 ):
-                    _ignored_gate, prereq_scopes, completed_ev = self._hydrate_prereqs(
+                    dep_gate, prereq_scopes = self._hydrate_prereqs(
                         target_key,
                         gp.bucket_key,
                         gp.bucket_rev,
@@ -1092,23 +1168,10 @@ class QueueEngine:
                         live_prereqs,
                         gather_state,
                         options.max_task_hydrations,
-                        prior_evidence=gp.evidence,
-                        prior_obs_versions=gp.obs_versions,
+                        prior_next_index=gp.next_index,
+                        prior_gate_state=kernel.DependencyGateState(gp.gate_state),
+                        prior_obs_versions_digest=gp.obs_versions_digest,
                     )
-                    dep_gate: kernel.DependencyGateState | None = None
-                    if (
-                        not gather_state.budget_hit
-                        and gather_state.failure_envelope is None
-                        and completed_ev is not None
-                    ):
-                        evidence_objs = {
-                            kernel.TaskId(pid_str): kernel.PrerequisiteEvidence(
-                                kernel.TaskId(pid_str),
-                                kernel.PrerequisiteStatus(status_val),
-                            )
-                            for pid_str, status_val in completed_ev.items()
-                        }
-                        dep_gate = kernel.evaluate_dependency_gate(evidence_objs).state
                 else:
                     dep_gate, prereq_scopes = self._evaluate_dependencies(
                         target,
@@ -1313,46 +1376,12 @@ class QueueEngine:
                 prereq_scopes: tuple[kernel.ScopeKey, ...]
                 if resume_pending_dep is not None:
                     active_pd = resume_pending_dep
-                    prereq_ids = tuple(kernel.TaskId(pid) for pid in active_pd.prereqs)
-                    _ignored_gate, prereq_scopes, completed_ev = self._hydrate_prereqs(
-                        current_key,
-                        bucket_key,
-                        bucket_rev,
-                        active_pd.task_id,
-                        active_pd.task_rev,
-                        active_pd.ready_generation,
-                        prereq_ids,
-                        scan_state,
-                        options.max_task_hydrations,
-                        prior_evidence=active_pd.evidence,
-                        prior_obs_versions=active_pd.obs_versions,
-                    )
-                    if scan_state.budget_hit or scan_state.failure_envelope is not None:
-                        break
-                    assert completed_ev is not None
-                    if options.max_task_hydrations is not None and scan_state.hydrations >= options.max_task_hydrations:
-                        scan_state.budget_hit = True
-                        cur_obs_versions = {
-                            sk.value: (
-                                scan_state.observed_prereq_entries[sk].incarnation,
-                                scan_state.observed_prereq_entries[sk].rev,
-                            )
-                            for sk in prereq_scopes
-                        }
-                        scan_state.pending_dep = _PendingDep(
-                            task_key=current_key,
-                            bucket_key=bucket_key,
-                            bucket_rev=bucket_rev,
-                            task_id=active_pd.task_id,
-                            task_rev=active_pd.task_rev,
-                            ready_generation=active_pd.ready_generation,
-                            prereqs=active_pd.prereqs,
-                            evidence=completed_ev,
-                            obs_versions=cur_obs_versions,
-                        )
-                        break
                     resume_pending_dep = None
-                    scan_state.hydrations += 1
+                    # Charge the live-task read against max_task_hydrations except when budget <= 1,
+                    # where a single bounded continuation revalidation preserves forward progress.
+                    charged_resume_read = options.max_task_hydrations is None or options.max_task_hydrations > 1
+                    if charged_resume_read:
+                        scan_state.hydrations += 1
                     task, live_ok = self._hydrate_live_task(entry, owner_ctx, machine, scan_state)
                     if not live_ok:
                         return _ScanOutcome(
@@ -1365,24 +1394,35 @@ class QueueEngine:
                             gather_blocked=gather_blocked_any,
                         )
                     if task is None:
+                        if not charged_resume_read:
+                            scan_state.hydrations += 1
                         scan_state.last_key = current_key
                         continue
                     live_rev = 0 if task.rev is None else task.rev.value
-                    live_prereqs = tuple(pid.value for pid in _inspect.read_task_prereqs(task, self._reader))
+                    live_prereqs = _inspect.read_task_prereqs(task, self._reader)
                     if (
                         live_rev == active_pd.task_rev
                         and task.scheduling.ready_generation == active_pd.ready_generation
-                        and live_prereqs == active_pd.prereqs
+                        and len(live_prereqs) == active_pd.prereq_count
+                        and _prereqs_digest(live_prereqs) == active_pd.prereqs_digest
                     ):
-                        evidence_objs = {
-                            kernel.TaskId(pid_str): kernel.PrerequisiteEvidence(
-                                kernel.TaskId(pid_str),
-                                kernel.PrerequisiteStatus(status_val),
-                            )
-                            for pid_str, status_val in completed_ev.items()
-                        }
-                        dep_gate = kernel.evaluate_dependency_gate(evidence_objs).state
+                        dep_gate, prereq_scopes = self._hydrate_prereqs(
+                            current_key,
+                            bucket_key,
+                            bucket_rev,
+                            active_pd.task_id,
+                            active_pd.task_rev,
+                            active_pd.ready_generation,
+                            live_prereqs,
+                            scan_state,
+                            options.max_task_hydrations,
+                            prior_next_index=active_pd.next_index,
+                            prior_gate_state=kernel.DependencyGateState(active_pd.gate_state),
+                            prior_obs_versions_digest=active_pd.obs_versions_digest,
+                        )
                     else:
+                        if not charged_resume_read:
+                            scan_state.hydrations += 1
                         dep_gate, prereq_scopes = self._evaluate_dependencies(
                             task,
                             scan_state,
@@ -1391,8 +1431,8 @@ class QueueEngine:
                             bucket_key=bucket_key,
                             bucket_rev=bucket_rev,
                         )
-                        if scan_state.budget_hit or scan_state.failure_envelope is not None:
-                            break
+                    if scan_state.budget_hit or scan_state.failure_envelope is not None:
+                        break
                 else:
                     scan_state.hydrations += 1
                     task, live_ok = self._hydrate_live_task(entry, owner_ctx, machine, scan_state)
@@ -1429,6 +1469,8 @@ class QueueEngine:
                 scan_state.note_checked_prereqs(prereq_scopes)
 
                 lane, width = _inspect.task_lane_width(task)
+                if not machine_view.is_lane_capacity_known(lane):
+                    continue
                 gpu_limit = None if owner_ctx.worker_entry is None else owner_ctx.worker_entry.gpu_limit_gpus
                 group_used = usage.get(task.group_name, 0) if task.group_name else 0
                 fits_capacity = (
@@ -1456,7 +1498,7 @@ class QueueEngine:
                             if scan_state.min_aggregation_needed is None
                             else min(scan_state.min_aggregation_needed, width)
                         )
-                    if options.stop_on_primary_demand and (lane == "cpu" or not gather_blocked):
+                    if options.stop_on_primary_demand and fits_capacity and fits_limit and gather_ok:
                         demand_task_id = task.task_id
                         break
 
@@ -1515,7 +1557,7 @@ class QueueEngine:
             raise kernel.ValidationError("invalid_selection_args", "Expected SelectionContext and MachineView.")
         lane = selection_ctx.lane.value
         unavailable_ref = _INDEX_UNAVAILABLE.to_ref()
-        if machine_view.is_stale or not machine_view.capacity_known or not machine_view.group_usage_known:
+        if machine_view.is_stale or not machine_view.is_lane_capacity_known(lane) or not machine_view.group_usage_known:
             return SelectionResult(
                 outcome=kernel.Unresolved(unavailable_ref),
                 coverage=_unverified_envelope(_INDEX_UNAVAILABLE),
@@ -1717,11 +1759,8 @@ class QueueEngine:
         if type(machine_view) is not kernel.MachineView or mode not in _QUIESCENCE_MODES:
             raise kernel.ValidationError("invalid_probe_args", f"Invalid MachineView or mode: {mode!r}.")
         unavailable_ref = _INDEX_UNAVAILABLE.to_ref()
-        free_gpus, free_cpus = (
-            (kernel.compute_usable_gpus(machine_view)[2], machine_view.unreserved_cpu_capacity)
-            if machine_view.capacity_known
-            else (0, 0)
-        )
+        free_gpus = kernel.compute_usable_gpus(machine_view)[2] if machine_view.is_lane_capacity_known("gpu") else 0
+        free_cpus = machine_view.unreserved_cpu_capacity if machine_view.is_lane_capacity_known("cpu") else 0
         scan_options = _ScanOptions(
             free_gpu_capacity=free_gpus,
             free_cpu_capacity=free_cpus,
@@ -1761,8 +1800,7 @@ class QueueEngine:
         )
         has_primary_demand = bool(
             outcome.demand_task_id
-            or outcome.scan_state.min_aggregation_needed is not None
-            or outcome.scan_state.limit_blocked_group_usage
+            or (outcome.candidate is not None and outcome.candidate.admission_role is kernel.AdmissionRole.PRIMARY)
             or (gather_decision and gather_decision.primary_demand is kernel.PrimaryDemandState.PRIMARY_DEMAND)
         )
         has_runnable = bool(outcome.candidate or (gather_decision and gather_decision.target_runnable))

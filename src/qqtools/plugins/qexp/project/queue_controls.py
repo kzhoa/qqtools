@@ -41,10 +41,12 @@ from .events import (
     TaskUpsertedEvent,
     project_reason,
 )
+from .gather import GatherStore
 from .group_cell import GroupAggregate, GroupCellStore
 from .layout import ProjectLayout, observation_shard_scope_key, ready_owner_scope_key
 from .locks import LockSpec, ProjectLockManager
 from .rank_authority import RankAuthorityStore
+from .registration import RegistrationRecord, RegistrationStore
 from .scope_fence import ScopeFenceStore, ScopeTouch
 from .task_cell import TaskActor, TaskAggregate, TaskCellStore, TxDecisionRecord
 from .tx import ProjectTx, TxCommitResult
@@ -204,10 +206,23 @@ def _check_queued_unclaimed(
     return None
 
 
+def validate_placement_for_task(
+    task: TaskAggregate,
+    placement: kernel.TaskPlacement,
+    group: GroupAggregate | None,
+    *,
+    registration_reader: Callable[[kernel.MachineName], RegistrationRecord | None] | None = None,
+) -> QueueControlItemResult | None:
+    """Validate placement eligibility for a queued task without mutating state."""
+    return _validate_placement_for_task(task, placement, group, registration_reader=registration_reader)
+
+
 def _validate_placement_for_task(
     task: TaskAggregate,
     placement: kernel.TaskPlacement,
     group: GroupAggregate | None,
+    *,
+    registration_reader: Callable[[kernel.MachineName], RegistrationRecord | None] | None = None,
 ) -> QueueControlItemResult | None:
     if task.group_name is None:
         if placement.mode is kernel.PlacementMode.GROUP:
@@ -217,6 +232,23 @@ def _validate_placement_for_task(
                 detail="group_placement_requires_group",
                 task_rev=task.rev,
             )
+        if placement.mode is kernel.PlacementMode.MACHINES and registration_reader is not None:
+            for machine in placement.machines:
+                reg = registration_reader(machine)
+                if reg is None:
+                    return _rejected_item(
+                        task.task_id,
+                        reason_code=ProjectReasonCode.VALIDATION_FAILED,
+                        detail=f"machine_not_registered:{machine.value}",
+                        task_rev=task.rev,
+                    )
+                if reg.status != "eligible":
+                    return _rejected_item(
+                        task.task_id,
+                        reason_code=ProjectReasonCode.VALIDATION_FAILED,
+                        detail=f"machine_not_eligible:{machine.value}:{reg.status}",
+                        task_rev=task.rev,
+                    )
     else:
         if group is None or group.name != task.group_name:
             return _rejected_item(
@@ -252,24 +284,6 @@ def _validate_placement_for_task(
                         task_rev=task.rev,
                     )
 
-    if task.scheduling.gather is not None:
-        target = task.scheduling.gather.target_machine
-        if placement.mode is kernel.PlacementMode.MACHINES and target not in placement.machines:
-            return _rejected_item(
-                task.task_id,
-                reason_code=ProjectReasonCode.VALIDATION_FAILED,
-                detail=f"gather_target_excluded:{target.value}",
-                task_rev=task.rev,
-            )
-        if task.group_name is not None and group is not None:
-            worker = group.worker_set.get(target.value)
-            if worker is None or worker.state != "active":
-                return _rejected_item(
-                    task.task_id,
-                    reason_code=ProjectReasonCode.VALIDATION_FAILED,
-                    detail=f"gather_target_excluded:{target.value}",
-                    task_rev=task.rev,
-                )
     return None
 
 
@@ -464,6 +478,7 @@ class QueueControlService:
             if config_store is not None
             else ProjectConfigStore(self._layout, storage=self._storage, locks=self._locks)
         )
+        self._registrations = RegistrationStore(self._layout, storage=self._storage, locks=self._locks)
         self._tx = (
             project_tx
             if project_tx is not None
@@ -477,6 +492,17 @@ class QueueControlService:
                 projection_sink=projection_sink,
                 require_class_a_for_multiwriter=require_class_a_for_multiwriter,
             )
+        )
+        self._gathers = GatherStore(
+            self._layout,
+            project_id=self._project_id,
+            storage=self._storage,
+            locks=self._locks,
+            task_store=self._tasks,
+            group_store=self._groups,
+            registration_store=self._registrations,
+            scope_fences=self._scope_fences,
+            project_tx=self._tx,
         )
 
     def _read_task_optimistic(self, task_id: kernel.TaskId) -> tuple[TaskAggregate | None, bool]:
@@ -943,14 +969,20 @@ class QueueControlService:
                 )
             return None
 
+        released_gathers: dict[kernel.TaskId, kernel.GatherBinding] = {}
+
         def _build_pause(
             current: TaskAggregate, task_tx_id: kernel.TxId
         ) -> tuple[Any, dict[str, Any], Callable[[TaskAggregate], QueueControlItemResult]]:
             prev_paused = current.scheduling.paused
+            release_binding = current.scheduling.gather if target_paused else None
+            if release_binding is not None:
+                released_gathers[current.task_id] = release_binding
             new_scheduling = replace(
                 current.scheduling,
                 paused=target_paused,
                 paused_at=resolved_updated_at if target_paused else None,
+                gather=None if target_paused else current.scheduling.gather,
                 ready_generation=current.scheduling.ready_generation + 1,
             )
             summary = {"previous_paused": prev_paused, "paused": target_paused}
@@ -968,7 +1000,7 @@ class QueueControlService:
             )
 
         self._locks.assert_stack_empty()
-        return self._run_batch_queued_task_mutation(
+        env = self._run_batch_queued_task_mutation(
             ordered_ids=ordered_ids,
             op_kind=op_kind,
             base_tx_id=base_tx_id,
@@ -980,6 +1012,19 @@ class QueueControlService:
             candidate_filter=_unchanged_if_already_target,
             locked_filter=_unchanged_if_already_target,
         )
+        if target_paused and released_gathers:
+            updated_ids = {item.task_id for item in env.items if item.status == "updated"}
+            for tid in updated_ids:
+                binding = released_gathers.get(tid)
+                if binding is not None:
+                    self._gathers.release_task_gather_binding(
+                        tid,
+                        binding,
+                        actor=actor,
+                        updated_at=resolved_updated_at,
+                        mutation_fence=fence,
+                    )
+        return env
 
     def pause_tasks(
         self,
@@ -1071,7 +1116,12 @@ class QueueControlService:
                 if opt_task.group_name is not None
                 else None
             )
-            placement_rej = _validate_placement_for_task(opt_task, placement, opt_group)
+            placement_rej = _validate_placement_for_task(
+                opt_task,
+                placement,
+                opt_group,
+                registration_reader=lambda m: self._registrations.read_machine_registration(m, ensure_durable=False),
+            )
             if placement_rej is not None:
                 return QueueControlEnvelope.from_items(operation=op_kind, tx_id=attempt_tx, items=(placement_rej,))
 
@@ -1135,8 +1185,18 @@ class QueueControlService:
             )
             planned_scopes = {touch.scope_key: touch.min_source_rev for touch in touch_list}
             lock_specs = _build_lock_specs(self._locks, groups=planned_groups, tasks={task_id})
+            if opt_task.group_name is None and placement.mode is kernel.PlacementMode.MACHINES:
+                machine_specs = tuple(
+                    LockSpec(self._locks.machine_key(m), mode="shared", create=False)
+                    for m in sorted(placement.machines, key=lambda x: x.value)
+                    if self._layout.machine_lock_file(m).exists()
+                )
+                lock_specs = (*lock_specs, *machine_specs)
+
+            released_gather: kernel.GatherBinding | None = None
 
             def _action() -> TxCommitResult[QueueControlEnvelope]:
+                nonlocal released_gather
                 current, tombstoned = self._read_task_under_lock(task_id)
                 cur_rej = _check_queued_unclaimed(task_id, current, has_tombstone=tombstoned)
                 if cur_rej is not None:
@@ -1162,7 +1222,12 @@ class QueueControlService:
                     if current.group_name is not None
                     else None
                 )
-                cur_place_rej = _validate_placement_for_task(current, placement, cur_group)
+                cur_place_rej = _validate_placement_for_task(
+                    current,
+                    placement,
+                    cur_group,
+                    registration_reader=lambda m: self._registrations._read_cell(m, durable=True),
+                )
                 if cur_place_rej is not None:
                     return TxCommitResult(
                         outcome="won",
@@ -1202,8 +1267,16 @@ class QueueControlService:
                         raise _PlanChanged()
 
                 prev_placement = current.placement
+                cur_gather = current.scheduling.gather
+                release_gather = cur_gather is not None and (
+                    placement.mode is kernel.PlacementMode.MACHINES
+                    and cur_gather.target_machine not in placement.machines
+                )
+                if release_gather:
+                    released_gather = cur_gather
                 new_scheduling = replace(
                     current.scheduling,
+                    gather=None if release_gather else current.scheduling.gather,
                     ready_generation=current.scheduling.ready_generation + 1,
                 )
                 summary = {
@@ -1295,6 +1368,18 @@ class QueueControlService:
                     mutation_fence=fence,
                 )
                 assert tx_result.value is not None
+                if (
+                    released_gather is not None
+                    and tx_result.value.items
+                    and tx_result.value.items[0].status == "updated"
+                ):
+                    self._gathers.release_task_gather_binding(
+                        task_id,
+                        released_gather,
+                        actor=actor,
+                        updated_at=resolved_updated_at,
+                        mutation_fence=fence,
+                    )
                 return tx_result.value
             except _PlanChanged:
                 self._locks.assert_stack_empty()

@@ -1052,7 +1052,7 @@ EXPECTED_KERNEL_EXPORTS: frozenset[str] = frozenset(
         "PrincipalKind",
         "VerifiedActor",
         "effective_capabilities",
-        # clock.py (18)
+        # clock.py (20)
         "AuthorityMode",
         "ClockCapability",
         "ClockCapabilityStatus",
@@ -1062,8 +1062,10 @@ EXPECTED_KERNEL_EXPORTS: frozenset[str] = frozenset(
         "LeaseRenewalOutcome",
         "advance_periodic_deadline",
         "can_reclaim_prelaunch_lease",
+        "clock_observation_from_sample",
         "compute_backoff_delay",
         "evaluate_clock_capability",
+        "evaluate_probed_clock_capability",
         "format_utc_seconds",
         "holder_safe_deadline",
         "is_bounded_lease_current",
@@ -1153,6 +1155,7 @@ EXPECTED_KERNEL_EXPORTS: frozenset[str] = frozenset(
         "parse_bucket_key",
         "post_transition_eligibility",
         "ranked_worker_error",
+        "reduce_dependency_gate_state",
         "task_gather_blocks_machine",
         "task_local_scheduling_block",
         "task_machine_matches",
@@ -1167,7 +1170,7 @@ def test_t1_kernel_nine_file_facade_and_purity() -> None:
     assert py_files == sorted(["__init__.py", *(f"{m}.py" for m in _KERNEL_MODULES)])
 
     facade_all = tuple(kernel.__all__)
-    assert len(facade_all) == len(set(facade_all)) == len(EXPECTED_KERNEL_EXPORTS) == 176
+    assert len(facade_all) == len(set(facade_all)) == len(EXPECTED_KERNEL_EXPORTS) == 179
     assert not any(name.startswith("_") for name in facade_all)
     assert set(facade_all) == EXPECTED_KERNEL_EXPORTS
 

@@ -12,12 +12,13 @@ import secrets
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from ... import kernel, project
 from ... import storage as _st
-from ...project.events import ProjectionSink
+from ...project.events import GroupUpdatedEvent, ProjectionSink, write_activity_hint_monotonic
 from ...project.group_cell import GroupAggregate, GroupObservationPolicy, GroupWorkerEntry
 from ...project.group_control import (
     GroupCancelStepRequest,
@@ -28,9 +29,10 @@ from ...project.group_control import (
 from ...project.obligations import CommitObligationStepRequest, ObligationStore
 from ...projections.coverage.vector import CoverageState
 from ..queries.facade import QueryFacade
-from .models import UNSET, BatchMutationResult, OperationalError, UsageError
+from .models import UNSET, BatchMutationResult, FrozenTaskTarget, OperationalError, UsageError
 from .task_ops import (
     CommandStoreOptions,
+    _freeze_task,
     coerce_machine_name,
     invoke_post_mutation_activation,
     resolve_project_store,
@@ -153,6 +155,7 @@ def _run_obligation_loop(
                 next_phase=next_phase,
                 next_cursor=next_cursor,
                 next_due_at=next_due,
+                payload_updates=step.payload_updates,
                 retirement_proof=step.retirement_proof,
             ),
             actor=actor,
@@ -178,37 +181,41 @@ def _run_obligation_loop(
     return last_status, steps_run, cancelled_total
 
 
-def _list_all_group_task_ids(
-    qf: QueryFacade, root_path: Path, grp: kernel.GroupName, *, phases: tuple[str, ...], scan_limit: int
-) -> tuple[kernel.TaskId, ...]:
+def _list_group_failed_targets(
+    qf: QueryFacade, root_path: Path, grp: kernel.GroupName, *, scan_limit: int
+) -> tuple[FrozenTaskTarget, ...]:
     obs = qf.observation_query_store(root_path)
-    collected: list[kernel.TaskId] = []
+    reader = qf.project_reader(root_path)
+    collected: list[FrozenTaskTarget] = []
     seen: set[kernel.TaskId] = set()
-    for phase in phases:
-        cursor: str | None = None
-        while True:
-            page = obs.list_group_members(
-                group=grp.value, phase=phase, page_size=scan_limit, cursor=cursor, allow_short_page=True
+    cursor: str | None = None
+    while True:
+        page = obs.list_group_members(
+            group=grp.value, phase="failed", page_size=scan_limit, cursor=cursor, allow_short_page=True
+        )
+        if page.coverage.state is not CoverageState.VERIFIED:
+            raise OperationalError(
+                f"Cannot list tasks for group {grp.value!r} while coverage is {page.coverage.state.value}.",
+                code="coverage_unverified",
+                reason=page.coverage.reason,
             )
-            if page.coverage.state is not CoverageState.VERIFIED:
-                raise OperationalError(
-                    f"Cannot list tasks for group {grp.value!r} while coverage is {page.coverage.state.value}.",
-                    code="coverage_unverified",
-                    reason=page.coverage.reason,
-                )
-            for row in page.items:
-                tid = kernel.TaskId(row.task_id)
-                if tid not in seen:
-                    seen.add(tid)
-                    collected.append(tid)
-            if not page.has_more:
-                break
-            if not page.next_cursor or page.next_cursor == cursor:
-                raise OperationalError(
-                    f"Pagination cursor stalled listing group {grp.value!r}.",
-                    code="coverage_unverified",
-                )
-            cursor = page.next_cursor
+        for row in page.items:
+            tid = kernel.TaskId(row.task_id)
+            if tid in seen:
+                continue
+            seen.add(tid)
+            task = reader.read_task(tid, ensure_durable=False)
+            if task is None or task.phase != "failed" or task.group_name != grp:
+                continue
+            collected.append(_freeze_task(task))
+        if not page.has_more:
+            break
+        if not page.next_cursor or page.next_cursor == cursor:
+            raise OperationalError(
+                f"Pagination cursor stalled listing group {grp.value!r}.",
+                code="coverage_unverified",
+            )
+        cursor = page.next_cursor
     return tuple(collected)
 
 
@@ -224,7 +231,7 @@ def create_group(
 ) -> GroupAggregate:
     """Create a new Format-7 group cell via public ``ProjectStore.create_group``."""
     grp = _coerce_group_name(group_name)
-    worker_map = _normalize_initial_workers(workers)
+    worker_map = None if workers is None else _normalize_initial_workers(workers)
     source = "configured" if live_progress_mode == "on" else "default"
     policy = GroupObservationPolicy(live_progress_mode=live_progress_mode, source=source)  # type: ignore[arg-type]
     opts = options or CommandStoreOptions(actor=actor, store=store)
@@ -367,21 +374,19 @@ def retry_group(
     root_path = Path(shared_root)
     rt_path = None if opts.runtime_root is None else Path(opts.runtime_root)
     qf = QueryFacade(rt_path, shared_root=root_path, process_wide_guard=False, store=opts.storage)
-    retry_ids = qf.run_read_only(
-        lambda: _list_all_group_task_ids(qf, root_path, grp, phases=("failed", "cancelled"), scan_limit=scan_limit)
-    )
-    if not retry_ids:
+    retry_targets = qf.run_read_only(lambda: _list_group_failed_targets(qf, root_path, grp, scan_limit=scan_limit))
+    if not retry_targets:
         _, warning = invoke_post_mutation_activation(
             opts.runtime_root,
             activate=activate,
             activate_cb=activate_cb,
             allow_volatile_for_test=allow_volatile_for_test,
         )
-        note = f"group retry {grp.value}: no failed or cancelled tasks"
+        note = f"group retry {grp.value}: no failed tasks"
         return BatchMutationResult("group_retry", (), 0, 0, 0, 0, summary=f"{note} ({warning})" if warning else note)
     res = retry_tasks(
         root_path,
-        retry_ids,
+        retry_targets,
         activate=activate,
         activate_cb=activate_cb,
         allow_volatile_for_test=allow_volatile_for_test,
@@ -409,14 +414,40 @@ def wake_group(
     runtime_root: Path | str | None = None,
     storage: _st.DurableStore | None = None,
 ) -> GroupWakeResult:
-    """Verify ``group_name`` exists and nudge local agent activation."""
+    """Verify ``group_name`` exists, bump durable working-set activity, and nudge local agent activation."""
     grp = _coerce_group_name(group_name)
     root_path = Path(shared_root)
     rt_path = None if runtime_root is None else Path(runtime_root)
-    qf = QueryFacade(rt_path, shared_root=root_path, process_wide_guard=False, store=storage)
+    durable = _st.DurableStore() if storage is None else storage
+    qf = QueryFacade(rt_path, shared_root=root_path, process_wide_guard=False, store=durable)
     group = qf.run_read_only(lambda: qf.project_reader(root_path).read_group(grp, ensure_durable=False))
     if group is None:
         raise OperationalError(f"Group {grp.value!r} does not exist.", code="group_not_found")
+    now_utc = datetime.now(timezone.utc)
+    if group.rev is not None:
+        tx_id = kernel.TxId(f"gwake-{secrets.token_hex(6)}")
+        epoch_digest = kernel.Digest(
+            _st.canonical_json_digest(
+                {
+                    "dispatch_state": group.dispatch_state,
+                    "worker_set_epoch": group.worker_set_epoch,
+                }
+            )
+        )
+        write_activity_hint_monotonic(
+            root_path,
+            storage=durable,
+            tx_id=tx_id,
+            updated_at=now_utc,
+            domain_events=(
+                GroupUpdatedEvent(
+                    group_name=grp,
+                    group_rev=group.rev,
+                    group_epoch_digest=epoch_digest,
+                    tx_id=tx_id,
+                ),
+            ),
+        )
     activated, warning = invoke_post_mutation_activation(
         runtime_root, activate=True, activate_cb=activate_cb, allow_volatile_for_test=allow_volatile_for_test
     )
@@ -523,6 +554,7 @@ def remove_group_worker(
     if entry is None:
         raise OperationalError(f"Worker {mach.value!r} is not in group {grp.value!r}.", code="worker_not_found")
     removal_status = "completed"
+    started: WorkerRemovalStarted | None = None
     if entry.state in {"active", "draining"}:
         started = pstore.begin_worker_removal(grp, mach, terminate_running=terminate_running, actor=eff_actor)
         adopted_terminate = started.terminate_running
@@ -546,6 +578,21 @@ def remove_group_worker(
             max_steps=max_steps,
             budget_items=budget_items,
         )
+    if removal_status != "completed" and started is not None:
+        obl = pstore.reader.read_obligation_item(started.obligation_id, ensure_durable=True)
+        raw_blocking = None if obl is None else obl.payload.get("blocking_task_ids")
+        blocking_ids = tuple(str(x) for x in raw_blocking) if isinstance(raw_blocking, (list, tuple)) else ()
+        if blocking_ids:
+            raise OperationalError(
+                f"Cannot remove worker {mach.value!r} from group {grp.value!r}: queued tasks would be stranded: {', '.join(blocking_ids)}.",
+                code="worker_removal_blocked",
+                details={
+                    "group_name": grp.value,
+                    "machine_name": mach.value,
+                    "status": removal_status,
+                    "blocking_task_ids": list(blocking_ids),
+                },
+            )
     if purge:
         if removal_status != "completed":
             raise OperationalError(

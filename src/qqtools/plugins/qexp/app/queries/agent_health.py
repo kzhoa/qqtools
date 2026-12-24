@@ -458,15 +458,22 @@ def inspect_machine_status(
             local_errors=local_errors,
         )
         lifecycle_state = lifecycle.state if lifecycle is not None else None
+        backpressure_active = occupancy is not None and occupancy.backpressure_active
+        reason_codes = {r.code for r in reasons}
+        if backpressure_active and "backpressure_active" not in reason_codes:
+            reasons = (*reasons, ReasonRef("machine", "backpressure_active"))
+        if lifecycle_state is not None and lifecycle_state != "ACTIVE" and "agent_not_active" not in reason_codes:
+            reasons = (*reasons, ReasonRef("machine", "agent_not_active"))
         healthy = (
             not local_errors
             and not capacity_uncertain
+            and not backpressure_active
             and overflow_count == 0
             and not full_rescan
             and telemetry_coverage == "complete"
             and summary_health == "healthy"
-            and idle_summary.capability_status != "blocked"
-            and (lifecycle_state != "ACTIVE" or agent_running is True)
+            and lifecycle_state == "ACTIVE"
+            and agent_running is True
         )
         hints = tuple(
             h

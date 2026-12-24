@@ -965,6 +965,9 @@ _REAL_WORKER_BODY = """
     )
     from qqtools.plugins.qexp.kernel import (
         AttemptId,
+        BootId,
+        ClockObservation,
+        ClockProviderKind,
         Digest,
         EffectStatus,
         FencingToken,
@@ -979,7 +982,7 @@ _REAL_WORKER_BODY = """
         parse_utc_strict,
     )
     from qqtools.plugins.qexp.project import ProjectStore, RenewLeaseRequest
-    from qqtools.plugins.qexp.storage import DurableStore
+    from qqtools.plugins.qexp.storage import DurableStore, os_env
 
     mode = sys.argv[1]
     runtime_root = Path(sys.argv[2])
@@ -1118,6 +1121,18 @@ _REAL_WORKER_BODY = """
             store = _open_store(env)
             task = store.reader.read_task(env.payload.task_id)
             assert task is not None and task.active_claim is not None
+            now_dt = datetime.now(timezone.utc)
+            clock_obs = ClockObservation(
+                observation_id=f"obs-renew-{int(now_dt.timestamp() * 1000)}",
+                provider=ClockProviderKind.CHRONY,
+                observed_at=now_dt,
+                monotonic_observed_at=time.monotonic(),
+                boot_id=BootId(os_env.read_boot_id()),
+                lower_error_seconds=-0.005,
+                upper_error_seconds=0.005,
+                max_drift_rate=0.0005,
+                provider_margin_seconds=0.002,
+            )
             outcome = store.renew_attempt_lease(
                 RenewLeaseRequest(
                     task_id=env.payload.task_id,
@@ -1125,8 +1140,9 @@ _REAL_WORKER_BODY = """
                     fencing_token=env.payload.fencing_token,
                     machine_name=actor.machine_name,
                     acquisition_id=task.active_claim.acquisition_id,
+                    clock_observation=clock_obs,
                     lease_expires_at=env.payload.lease_expires_at,
-                    renewed_at=format_utc_seconds(datetime.now(timezone.utc)),
+                    renewed_at=format_utc_seconds(now_dt),
                 ),
                 actor=actor,
             )

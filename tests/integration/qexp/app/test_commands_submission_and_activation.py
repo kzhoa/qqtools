@@ -927,6 +927,27 @@ def test_clone_task_spilled_spec_and_deps_under_read_only_guard_and_corrupt_dep_
     shared_root, runtime_root, store = _init_project(tmp_path)
     actor = _cli_actor()
     deps = tuple(sorted(kernel.TaskId.from_entropy((1000 + i).to_bytes(8, "big")) for i in range(65)))
+    dep_items = tuple(
+        project.SubmissionItemInput(
+            task_id=dep_id,
+            command=("python3", "-c", "print('dep')"),
+            working_directory="/tmp",
+            lane=kernel.Lane.GPU,
+            requested_gpus=1,
+            name=f"dep-{i}",
+            placement=kernel.TaskPlacement(mode=kernel.PlacementMode.MACHINES, machines=(_MACHINE,)),
+        )
+        for i, dep_id in enumerate(deps)
+    )
+    submission.submit_tasks(
+        project.SubmissionRequest(items=dep_items, idempotency_key="idem-spilled-deps"),
+        shared_root=shared_root,
+        runtime_root=runtime_root,
+        actor=actor,
+        activate=False,
+        disclosure_stream=io.StringIO(),
+        require_class_a_for_multiwriter=False,
+    )
     big_item = project.SubmissionItemInput(
         command=("python3", "-c", "print('spilled')"),
         working_directory="/tmp",

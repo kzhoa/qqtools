@@ -66,7 +66,7 @@ from .obligations import (
     ObligationRecord,
     ObligationStore,
 )
-from .registration import RegistrationStore
+from .registration import RegistrationStore, find_first_owned_task
 from .scope_fence import ScopeFenceStore, ScopeTouch
 from .task_cell import PageChainRoot, TaskActor, TaskAggregate, TaskCellStore, TaskTombstone, TxDecisionRecord
 from .tx import ProjectTx
@@ -223,6 +223,112 @@ def _freeze_waivers(raw: Mapping[str, str]) -> Mapping[str, str]:
     return MappingProxyType(frozen)
 
 
+def build_waiver_acknowledgement(
+    *,
+    acknowledged_at: str,
+    waived_reason: str,
+    waived_by_machine: kernel.MachineName,
+    retired_at: str | None = None,
+    superseded_at: str | None = None,
+    registration_generation: str | None = None,
+    superseded_by_generation: str | None = None,
+    operator_waiver_reason: str | None = None,
+) -> dict[str, Any]:
+    """Build a persisted waiver acknowledgement entry shared by cleanup and lifecycle handlers."""
+    entry: dict[str, Any] = {
+        "acknowledged_at": acknowledged_at,
+        "removed": [],
+        "waived": True,
+        "waived_reason": waived_reason,
+        "waived_by_machine": waived_by_machine.value,
+    }
+    if waived_reason == "machine_retired":
+        entry["retired_at"] = retired_at
+        entry["retired_generation"] = registration_generation
+    elif waived_reason == "machine_superseded":
+        entry["superseded_at"] = superseded_at
+        entry["superseded_generation"] = registration_generation
+        if superseded_by_generation is not None:
+            entry["superseded_by_generation"] = superseded_by_generation
+    elif waived_reason == "operator_waived_unregistered_machine" and operator_waiver_reason is not None:
+        entry["operator_waiver_reason"] = operator_waiver_reason
+    return entry
+
+
+def validate_cleanup_waivers(
+    registrations: RegistrationStore,
+    waivers: Mapping[str, str],
+    *,
+    local_machine_name: kernel.MachineName | None = None,
+    tasks: Any | None = None,
+    layout: Any | None = None,
+    ensure_durable: bool = False,
+) -> Mapping[str, str]:
+    """Validate unregistered-machine cleanup waivers without mutating state."""
+    frozen = _freeze_waivers(waivers)
+    if not frozen:
+        return frozen
+    now_dt = datetime.now(timezone.utc)
+    waived_machines: list[kernel.MachineName] = []
+    for waived_name in sorted(frozen):
+        m_name = kernel.MachineName(waived_name)
+        reg = registrations.read_machine_registration(m_name, ensure_durable=ensure_durable)
+        if reg is not None:
+            if reg.status == "eligible":
+                _conflict(
+                    "cannot_waive_eligible_machine",
+                    f"Cannot waive live eligible registered machine {waived_name!r}.",
+                )
+            _conflict(
+                "cannot_waive_registered_machine",
+                f"Cannot waive machine {waived_name!r} with existing registration ({reg.status}).",
+            )
+        if local_machine_name is not None and m_name == local_machine_name:
+            _conflict(
+                "cannot_waive_local_machine",
+                f"Cannot waive local machine {waived_name!r}.",
+            )
+        res = registrations.read_reservation(m_name)
+        if res is not None and res.is_active_at(now_dt):
+            _conflict(
+                "cannot_waive_reserved_machine",
+                f"Cannot waive machine {waived_name!r} with active registration reservation {res.reservation_id.value!r}.",
+            )
+        waived_machines.append(m_name)
+    if waived_machines:
+        if tasks is None or layout is None:
+            raise kernel.ValidationError(
+                "missing_ownership_store",
+                "Nonempty cleanup waiver validation requires tasks and layout.",
+            )
+        blocker = find_first_owned_task(
+            layout,
+            registrations._storage,
+            waived_machines,
+            tasks=tasks,
+            ensure_durable=ensure_durable,
+        )
+        if blocker is not None:
+            m_name, tid = blocker
+            _conflict(
+                "cannot_waive_machine_with_unresolved_work",
+                f"Cannot waive machine {m_name.value!r} with unresolved shared work on {tid.value!r}.",
+            )
+    return frozen
+
+
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_value(item) for item in value)
+    return value
+
+
 def _freeze_exemptions(raw: Mapping[str, Mapping[str, Any]]) -> Mapping[str, Mapping[str, Any]]:
     if not isinstance(raw, Mapping):
         raise kernel.ValidationError("invalid_exempted_machines", "exempted_machines must be a Mapping.")
@@ -231,7 +337,7 @@ def _freeze_exemptions(raw: Mapping[str, Mapping[str, Any]]) -> Mapping[str, Map
         name = kernel.MachineName(machine_key).value
         if not isinstance(info, Mapping):
             raise kernel.ValidationError("invalid_exempted_machines", f"Exemption for {name!r} must be a Mapping.")
-        frozen[name] = MappingProxyType(dict(info))
+        frozen[name] = MappingProxyType({k: _freeze_value(v) for k, v in info.items()})
     return MappingProxyType(frozen)
 
 
@@ -285,6 +391,7 @@ class CleanupPrepared:
     required_machines: tuple[kernel.MachineName, ...]
     expected_attempt_ids_by_machine: Mapping[str, frozenset[kernel.AttemptId]] = field(default_factory=_empty_mapping)
     exempted_machines: Mapping[str, Mapping[str, Any]] = field(default_factory=_empty_mapping)
+    acknowledgements: Mapping[str, Mapping[str, Any]] = field(default_factory=_empty_mapping)
     all_required_acknowledged: bool = False
     created: bool = True
     tx_id: kernel.TxId | None = None
@@ -306,6 +413,7 @@ class CleanupPrepared:
             _freeze_attempt_map(self.expected_attempt_ids_by_machine, self.task_id),
         )
         object.__setattr__(self, "exempted_machines", _freeze_exemptions(self.exempted_machines))
+        object.__setattr__(self, "acknowledgements", _freeze_exemptions(self.acknowledgements))
 
 
 @dataclass(frozen=True, slots=True)
@@ -515,8 +623,17 @@ def _validate_plan_compatibility(
                 "cleanup_plan_mismatch",
                 f"Expected attempts for {m_str!r} conflict with frozen cleanup plan {plan_label}.",
             )
-    for waived_name in req.operator_waived_unregistered_machine:
+    for waived_name, requested_reason in req.operator_waived_unregistered_machine.items():
         if waived_name in frozen_required:
+            recorded_acks = plan.get("acknowledgements")
+            entry = recorded_acks.get(waived_name) if isinstance(recorded_acks, Mapping) else None
+            if (
+                isinstance(entry, Mapping)
+                and entry.get("waived") is True
+                and entry.get("waived_reason") == "operator_waived_unregistered_machine"
+                and entry.get("operator_waiver_reason") == requested_reason
+            ):
+                continue
             _conflict(
                 "cleanup_plan_mismatch",
                 f"Cannot waive required machine {waived_name!r} in frozen cleanup plan {plan_label}.",
@@ -855,8 +972,13 @@ class CleanupService:
         self,
         task: TaskAggregate,
         req: CleanupPrepareRequest,
+        *,
+        actor: kernel.VerifiedActor | None = None,
     ) -> tuple[tuple[kernel.MachineName, ...], dict[str, set[kernel.AttemptId]]]:
         machines: set[kernel.MachineName] = set(req.participating_machines)
+        machines.update(task.placement.machines)
+        if actor is not None:
+            machines.add(actor.machine_name)
         attempts_by_machine: dict[str, set[kernel.AttemptId]] = {}
         for m_str, aids in req.expected_attempt_ids_by_machine.items():
             m_name = kernel.MachineName(m_str)
@@ -1002,36 +1124,49 @@ class CleanupService:
         participating: Sequence[kernel.MachineName],
         waivers: Mapping[str, str],
         *,
+        actor: kernel.VerifiedActor,
+        acknowledged_at: str,
         ensure_durable: bool = False,
-    ) -> tuple[tuple[kernel.MachineName, ...], dict[str, dict[str, Any]]]:
+    ) -> tuple[tuple[kernel.MachineName, ...], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
         """Classify participating machines (call under ``MACHINE(67, SH)`` for authoritative checks)."""
-        to_inspect = sorted(set(participating) | {kernel.MachineName(m) for m in waivers})
-        reg_status: dict[str, str | None] = {}
-        for machine in to_inspect:
+        validate_cleanup_waivers(
+            self._registrations,
+            waivers,
+            local_machine_name=actor.machine_name,
+            tasks=self._tasks,
+            layout=self._layout,
+            ensure_durable=ensure_durable,
+        )
+        required = tuple(sorted(set(participating)))
+        acknowledgements: dict[str, dict[str, Any]] = {}
+        for machine in required:
+            if machine == actor.machine_name:
+                continue
             reg = self._registrations.read_machine_registration(machine, ensure_durable=ensure_durable)
-            reg_status[machine.value] = None if reg is None else reg.status
-
-        for waived_name in sorted(waivers):
-            if reg_status.get(waived_name) == "eligible":
-                _conflict(
-                    "cannot_waive_eligible_machine",
-                    f"Cannot waive live eligible registered machine {waived_name!r}.",
-                )
-
-        required: list[kernel.MachineName] = []
-        exempted: dict[str, dict[str, Any]] = {}
-        for machine in sorted(set(participating)):
-            status = reg_status.get(machine.value)
+            status = None if reg is None else reg.status
             if status in _EXEMPT_REGISTRATION_STATUSES:
-                exempted[machine.value] = {"reason": status, "waiver_reason": None}
+                waived_reason = "machine_retired" if status == "retired" else "machine_superseded"
+                acknowledgements[machine.value] = build_waiver_acknowledgement(
+                    acknowledged_at=acknowledged_at,
+                    waived_reason=waived_reason,
+                    waived_by_machine=actor.machine_name,
+                    retired_at=reg.retired_at if reg is not None else None,
+                    superseded_at=reg.updated_at if reg is not None else None,
+                    registration_generation=reg.registration_generation.value if reg is not None else None,
+                    superseded_by_generation=(
+                        reg.superseded_by_generation.value
+                        if reg is not None and reg.superseded_by_generation is not None
+                        else None
+                    ),
+                )
             elif status is None and machine.value in waivers:
-                exempted[machine.value] = {
-                    "reason": "operator_waived_unregistered_machine",
-                    "waiver_reason": waivers[machine.value],
-                }
-            else:
-                required.append(machine)
-        return tuple(required), exempted
+                acknowledgements[machine.value] = build_waiver_acknowledgement(
+                    acknowledged_at=acknowledged_at,
+                    waived_reason="operator_waived_unregistered_machine",
+                    waived_by_machine=actor.machine_name,
+                    operator_waiver_reason=waivers[machine.value],
+                )
+        return required, acknowledgements, {}
 
     def _validate_task_cleanable_fields(self, task: TaskAggregate) -> None:
         if task.phase not in kernel.TERMINAL_TASK_PHASES:
@@ -1056,13 +1191,43 @@ class CleanupService:
                 "release(s).",
             )
 
-    def _validate_task_cleanable_locked(self, task: TaskAggregate) -> None:
+    def _validate_task_cleanable_locked(self, task: TaskAggregate, *, ensure_durable: bool = True) -> None:
         self._validate_task_cleanable_fields(task)
-        if self._deps.has_live_dependents(task.task_id, ensure_durable=True):
+        if self._deps.has_live_dependents(task.task_id, ensure_durable=ensure_durable):
             _conflict(
                 "task_has_live_dependents",
                 f"Task {task.task_id.value!r} still has direct dependents in the dependency graph.",
             )
+
+    def assess_cleanup_eligibility(self, task_ids: Sequence[kernel.TaskId]) -> dict[str, Any]:
+        """Assess cleanup eligibility read-only, including terminal state, live claims/attempts, and dependents."""
+        eligible: list[str] = []
+        blocked: dict[str, list[dict[str, str]]] = {}
+        for raw_tid in task_ids:
+            tid = raw_tid if type(raw_tid) is kernel.TaskId else kernel.TaskId(raw_tid)
+            if self._tasks.has_tombstone(tid):
+                blocked[tid.value] = [{"code": "task_cleaned", "message": f"Task {tid.value!r} is already cleaned."}]
+                continue
+            task = self._tasks.read_task(tid, ensure_durable=False)
+            if task is None:
+                blocked[tid.value] = [{"code": "task_not_found", "message": f"Task {tid.value!r} not found."}]
+                continue
+            if task.control.cleanup_pending:
+                blocked[tid.value] = [
+                    {"code": "task_cleanup_already_prepared", "message": f"Task {tid.value!r} is pending cleanup."}
+                ]
+                continue
+            try:
+                self._validate_task_cleanable_locked(task, ensure_durable=False)
+            except (kernel.ConflictError, kernel.FailClosedError) as exc:
+                blocked[tid.value] = [{"code": getattr(exc, "code", "cleanup_blocked"), "message": str(exc)}]
+                continue
+            eligible.append(tid.value)
+        return {
+            "eligible_task_ids": eligible,
+            "blocked_task_ids": sorted(blocked),
+            "blocked": blocked,
+        }
 
     def _find_prepare_cleanup_decision(
         self,
@@ -1135,7 +1300,9 @@ class CleanupService:
         plan_digest = kernel.Digest(plan_digest_raw)
         raw_plan = self._blobs.read_json(plan_blob_ref, expected_digest=plan_digest)
         try:
-            plan = storage.require_mapping_exact_keys(raw_plan, _CLEANUP_PLAN_KEYS, record_type="task_cleanup_plan")
+            plan = storage.require_mapping_exact_keys(
+                raw_plan, _CLEANUP_PLAN_KEYS, optional=("acknowledgements",), record_type="task_cleanup_plan"
+            )
         except storage.StrictJsonError as exc:
             raise kernel.FailClosedError(
                 "cleanup_plan_corrupt",
@@ -1151,6 +1318,12 @@ class CleanupService:
             _fail("cleanup_plan_corrupt", f"Frozen cleanup plan header mismatch for {req.task_id.value!r}.")
 
         _validate_plan_compatibility(plan, req, plan_label=plan_blob_ref)
+        raw_acks = plan.get("acknowledgements")
+        recovered_acks = (
+            {str(m): dict(v) for m, v in raw_acks.items() if isinstance(v, Mapping)}
+            if isinstance(raw_acks, Mapping)
+            else {}
+        )
 
         return {
             "task_id": str(plan["task_id"]),
@@ -1160,6 +1333,7 @@ class CleanupService:
                 str(m): [str(aid) for aid in aids] for m, aids in plan["expected_attempt_ids_by_machine"].items()
             },
             "exempted_machines": {str(m): dict(info) for m, info in plan["exempted_machines"].items()},
+            "acknowledgements": recovered_acks,
             "last_attempt_number": int(plan["last_attempt_number"]),
             "fencing_epoch": int(plan["fencing_epoch"]),
             "submission_op_id": plan["submission_op_id"],
@@ -1183,7 +1357,8 @@ class CleanupService:
             str(m): frozenset(kernel.AttemptId.parse(str(aid)) for aid in aids) for m, aids in raw_attempts.items()
         }
         exempted = {str(m): dict(info) for m, info in payload.get("exempted_machines", {}).items()}
-        acks = payload.get("acknowledgements", {})
+        acks_raw = payload.get("acknowledgements", {})
+        acks = {str(m): dict(entry) for m, entry in acks_raw.items()}
         all_acked = all(m.value in acks or m.value in exempted for m in required)
         return CleanupPrepared(
             obligation_id=record.obligation_id,
@@ -1192,6 +1367,7 @@ class CleanupService:
             required_machines=required,
             expected_attempt_ids_by_machine=expected_map,
             exempted_machines=exempted,
+            acknowledgements=acks,
             all_required_acknowledged=all_acked,
             created=created,
             tx_id=tx_id,
@@ -1263,8 +1439,7 @@ class CleanupService:
                 pre_machines: tuple[kernel.MachineName, ...] = ()
                 machines_to_lock: tuple[kernel.MachineName, ...] = ()
             else:
-                pre_machines, _ = self._collect_participation(pre_task, req)
-                self._classify_machines(pre_machines, req.operator_waived_unregistered_machine, ensure_durable=False)
+                pre_machines, _ = self._collect_participation(pre_task, req, actor=checked_actor)
                 machines_to_lock = tuple(
                     sorted(
                         set(pre_machines) | {kernel.MachineName(m) for m in req.operator_waived_unregistered_machine}
@@ -1326,21 +1501,24 @@ class CleanupService:
                     obl_payload = {
                         **recovered,
                         "final_task_rev": final_task_rev.value,
-                        "acknowledgements": {},
                     }
                 else:
                     if pre_task.control.cleanup_pending:
                         replan = True
                     else:
                         self._validate_task_cleanable_locked(task)
-                        locked_machines, expected_by_machine = self._collect_participation(task, req)
+                        locked_machines, expected_by_machine = self._collect_participation(
+                            task, req, actor=checked_actor
+                        )
                         if not set(locked_machines).issubset(set(machines_to_lock)):
                             replan = True
                         else:
                             # Authoritative revalidation under held MACHINE(67, SH) locks.
-                            locked_required, locked_exempted = self._classify_machines(
+                            locked_required, locked_acks, locked_exempted = self._classify_machines(
                                 locked_machines,
                                 req.operator_waived_unregistered_machine,
+                                actor=checked_actor,
+                                acknowledged_at=now_str,
                                 ensure_durable=True,
                             )
                             expected_frozen = {m: frozenset(aids) for m, aids in sorted(expected_by_machine.items())}
@@ -1355,6 +1533,7 @@ class CleanupService:
                                     m: sorted(aid.value for aid in aids) for m, aids in sorted(expected_frozen.items())
                                 },
                                 "exempted_machines": locked_exempted,
+                                "acknowledgements": locked_acks,
                                 "last_attempt_number": task.next_attempt_number - 1,
                                 "fencing_epoch": task.fencing_epoch,
                                 "submission_op_id": (
@@ -1446,7 +1625,7 @@ class CleanupService:
                                     "required_machines": plan_body["required_machines"],
                                     "expected_attempt_ids_by_machine": plan_body["expected_attempt_ids_by_machine"],
                                     "exempted_machines": plan_body["exempted_machines"],
-                                    "acknowledgements": {},
+                                    "acknowledgements": locked_acks,
                                     "last_attempt_number": plan_body["last_attempt_number"],
                                     "fencing_epoch": plan_body["fencing_epoch"],
                                     "submission_op_id": plan_body["submission_op_id"],
@@ -1462,8 +1641,14 @@ class CleanupService:
             _conflict("cleanup_prepare_conflict", f"Exceeded retries preparing cleanup for {req.task_id.value!r}.")
 
         assert obl_payload is not None and final_task_rev is not None
-        all_ready = not obl_payload["required_machines"]
+        acks_init = obl_payload.get("acknowledgements", {})
+        exempt_init = obl_payload.get("exempted_machines", {})
+        unacked_init = [m for m in obl_payload["required_machines"] if m not in acks_init and m not in exempt_init]
+        all_ready = not unacked_init
+        local_needs_ack = checked_actor.machine_name.value in unacked_init
         initial_phase = "ready_to_finalize" if all_ready else "awaiting_acks"
+        initial_state = "PENDING" if (all_ready or local_needs_ack) else "WAITING"
+        initial_wait_scope = None if (all_ready or local_needs_ack) else kernel.WaitScope.PEER_LOCAL
         enqueue_outcome = self._obligations.enqueue_obligation(
             obligation_id=resolved_obl_id,
             obligation_kind="task_cleanup",
@@ -1473,11 +1658,11 @@ class CleanupService:
             phase=initial_phase,
             cursor={"stage": initial_phase, "fences_pushed": False, "remaining_dirs": []},
             payload=obl_payload,
-            state="PENDING" if all_ready else "WAITING",
+            state=initial_state,
             due_at=due_str,
             draining_eligible=True,
-            idle_blocking=all_ready,
-            wait_scope=None if all_ready else kernel.WaitScope.PEER_LOCAL,
+            idle_blocking=all_ready or local_needs_ack,
+            wait_scope=initial_wait_scope,
             dedup_active_target=True,
             created_at=now_str,
             mutation_fence=fence,

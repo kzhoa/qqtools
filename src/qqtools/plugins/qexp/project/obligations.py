@@ -398,6 +398,22 @@ def _is_non_blocking_peer_slot(slot: ObligationOutboxSlot) -> bool:
     return slot.state == "WAITING" and slot.wait_scope in _NON_BLOCKING_WAIT_SCOPES and slot.idle_blocking is False
 
 
+def _is_locally_actionable_cleanup(record: ObligationRecord, local_machine_name: str) -> bool:
+    """Return True when a task_cleanup obligation still awaits ``local_machine_name``."""
+    if record.state not in ACTIVE_OBLIGATION_STATES or record.phase != "awaiting_acks":
+        return True
+    required = record.payload.get("required_machines")
+    if not isinstance(required, (list, tuple)):
+        return True
+    if local_machine_name not in required:
+        return False
+    acks = record.payload.get("acknowledgements", {})
+    exempted = record.payload.get("exempted_machines", {})
+    if not isinstance(acks, Mapping) or not isinstance(exempted, Mapping):
+        return True
+    return local_machine_name not in acks and local_machine_name not in exempted
+
+
 def _retired_semantic_digest(data: Mapping[str, Any]) -> str:
     subset = {field_name: _encode(data[field_name]) for field_name in _RETIRED_SEMANTIC_FIELDS}
     return storage.canonical_json_digest(subset)
@@ -1702,11 +1718,22 @@ class ObligationStore:
         now_utc: datetime,
         checked_slot: ObligationKey | None = None,
         local_deferrals: Mapping[str, datetime] | None = None,
+        local_machine_name: kernel.MachineName | str | None = None,
     ) -> OutboxTailProof:
         """Verify all active pages at one consistent ``outbox_rev`` for quiescence."""
         now_dt = _require_utc_datetime("now_utc", now_utc)
         _require_type("checked_slot", checked_slot, ObligationKey, optional=True)
         deferrals = _normalize_deferrals(local_deferrals)
+        local_machine: str | None = None
+        if local_machine_name is not None:
+            local_machine = (
+                local_machine_name.value if isinstance(local_machine_name, kernel.MachineName) else local_machine_name
+            )
+            if type(local_machine) is not str or not local_machine:
+                raise kernel.ValidationError(
+                    "invalid_local_machine_name",
+                    "local_machine_name must be a MachineName, non-empty str, or None.",
+                )
         indeterminate = OutboxTailProof(
             True, True, False, Revision(0), 0, 0, project_reason(ProjectReasonCode.TX_INDETERMINATE)
         )
@@ -1728,7 +1755,7 @@ class ObligationStore:
                 slots = self._read_all_slots_unlocked(outbox, ensure_durable=False) if outbox.active_slot_count else ()
                 outbox_after = self._read_outbox_unlocked(ensure_durable=False)
                 pending_after = self._read_pending_sync_unlocked()
-            except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError):
+            except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError, storage.LockOrderViolationError):
                 raise
             except kernel.FailClosedError:
                 return indeterminate
@@ -1775,7 +1802,25 @@ class ObligationStore:
                     deferred_count += 1
                     any_idle_blocking = True
                 elif _is_non_blocking_peer_slot(slot):
-                    deferred_count += int(slot_due_dt > now_dt)
+                    if local_machine is not None and slot.obligation_kind == "task_cleanup":
+                        try:
+                            cleanup_rec = self._read_item_unlocked(slot.obligation_id, ensure_durable=False)
+                        except (
+                            storage.IoBoundaryViolationError,
+                            storage.ReadOnlyViolationError,
+                            storage.LockOrderViolationError,
+                        ):
+                            raise
+                        except kernel.FailClosedError:
+                            return indeterminate
+                        if cleanup_rec is None or _is_locally_actionable_cleanup(cleanup_rec, local_machine):
+                            any_idle_blocking = True
+                            deferred_count += int(slot_due_dt > now_dt)
+                            has_due = has_due or slot_due_dt <= now_dt
+                        else:
+                            deferred_count += int(slot_due_dt > now_dt)
+                    else:
+                        deferred_count += int(slot_due_dt > now_dt)
                 else:
                     any_idle_blocking = True
                     deferred_count += int(slot_due_dt > now_dt)

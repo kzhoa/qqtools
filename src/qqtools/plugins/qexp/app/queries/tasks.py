@@ -6,13 +6,14 @@ writes, zero directory/lock creation, and honest ``CoverageEnvelope`` results.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from ... import kernel
 from ...project.layout import read_confined_log_tail
 from ...projections.coverage.vector import CoverageEnvelope, CoverageState
+from ...projections.dependencies.index import read_task_depends_on_blob
 from ._task_io import (
     DEFAULT_FAILURE_TAIL_BYTES,
     DEFAULT_LOG_RANGE_MAX_BYTES,
@@ -22,6 +23,7 @@ from ._task_io import (
     READ_ERRORS,
     attempt_detail,
     collect_attempts,
+    collect_attempts_page,
     coverage_from_warnings,
     latest_attempt_key,
     observe_live_progress,
@@ -35,6 +37,7 @@ from ._task_io import (
     schema_lock_cov,
     task_selection_signature,
     validate_log_path_safe,
+    verified_attempt_location,
 )
 from .facade import QueryFacade
 from .models import (
@@ -130,9 +133,12 @@ def inspect_current_task(
             facade, layout, task_1, enable_pull, pull_fn, max_pull_bytes, pull_timeout_seconds
         )
         attempts, warnings = collect_attempts(facade, reader, layout, tid, task_1)
-        detail = (
-            attempt_detail(layout, tid, task_1, attempts[latest_attempt_key(attempts)], progress) if attempts else None
-        )
+        selected_entry = None
+        if task_1.current_attempt is not None:
+            selected_entry = attempts.get(task_1.current_attempt.attempt_id.value)
+        elif task_1.phase in {"succeeded", "failed", "cancelled"} and attempts:
+            selected_entry = attempts[latest_attempt_key(attempts)]
+        detail = attempt_detail(layout, tid, task_1, selected_entry, progress) if selected_entry is not None else None
         deps, blocking, dep_warn = read_deps(task_1, reader)
         warnings.extend(dep_warn)
         task_2, err_2 = read_task_safe(reader, tid)
@@ -230,6 +236,7 @@ def list_tasks_page(
     name: str | None = None,
     paused: bool | None = None,
     lane: str | None = None,
+    order: str = "task-id",
     page_size: int = 50,
     cursor: str | None = None,
     candidate_limit: int | None = None,
@@ -256,6 +263,7 @@ def list_tasks_page(
             name=name,
             paused=paused,
             lane=lane,
+            order=order,
             page_size=page_size,
             cursor=cursor,
             candidate_limit=candidate_limit,
@@ -285,6 +293,7 @@ def list_tasks(
     name: str | None = None,
     paused: bool | None = None,
     lane: str | None = None,
+    order: str = "task-id",
     limit: int = 50,
     candidate_limit: int | None = None,
     budget: kernel.WorkBudget | None = None,
@@ -298,6 +307,7 @@ def list_tasks(
         name=name,
         paused=paused,
         lane=lane,
+        order=order,
         page_size=limit,
         candidate_limit=candidate_limit,
         budget=budget,
@@ -305,8 +315,117 @@ def list_tasks(
     raw_f = (("phase", phase), ("group", group), ("name", name), ("paused", paused), ("lane", lane))
     filters = {k: v for k, v in raw_f if v is not None}
     return TaskListView(
-        pg.items, pg.total_matched, pg.scanned_count, filters, coverage=pg.coverage, reason=pg.reason, meta=pg.meta
+        pg.items,
+        pg.total_matched,
+        pg.scanned_count,
+        filters,
+        next_cursor=pg.next_cursor,
+        has_more=pg.has_more,
+        stop_reason=pg.stop_reason,
+        coverage=pg.coverage,
+        reason=pg.reason,
+        meta=pg.meta,
     )
+
+
+def enrich_task_list_records(
+    facade: QueryFacade,
+    shared_root: Path | None,
+    items: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], ...]:
+    """Attach Fork B+ ``placement`` and dependency state/reasons for ``task list --json``."""
+    if not items:
+        return ()
+
+    def _run() -> tuple[dict[str, Any], ...]:
+        layout = facade.project_layout(shared_root)
+        reader = facade.project_reader(shared_root)
+        dep_cache: dict[str, tuple[str | None, str | None]] = {}
+        enriched: list[dict[str, Any]] = []
+        for raw_row in items:
+            row = dict(raw_row)
+            tid_raw = row.get("task_id")
+            tid = parse_tid(str(tid_raw)) if isinstance(tid_raw, str) else None
+            task, _ = read_task_safe(reader, tid) if tid is not None else (None, None)
+            if task is not None:
+                if task.phase not in {"succeeded", "failed", "cancelled"}:
+                    row["placement"] = {
+                        "mode": task.placement.mode.value,
+                        "machines": [m.value for m in task.placement.machines],
+                    }
+                else:
+                    row.pop("placement", None)
+                loc = verified_attempt_location(facade, layout, task)
+                if loc is not None:
+                    row["location"] = loc
+                else:
+                    row.pop("location", None)
+                try:
+                    prereqs = read_task_depends_on_blob(task, reader)
+                    dep_err_blob = None
+                except PASSTHROUGH_ERRORS:
+                    raise
+                except READ_ERRORS:
+                    prereqs = ()
+                    dep_err_blob = "dependencies_unreadable"
+                dep_ids = sorted(t.value for t in prereqs)
+                row["depends_on_task_ids"] = dep_ids
+                if dep_err_blob is not None:
+                    row["dependency_state"] = "invalid"
+                    row["dependency_reasons"] = [{"task_id": task.task_id.value, "reason": dep_err_blob}]
+                elif not dep_ids:
+                    row["dependency_state"] = "ready"
+                    row["dependency_reasons"] = []
+                else:
+                    reasons: list[dict[str, str]] = []
+                    has_invalid = False
+                    has_blocked = False
+                    has_waiting = False
+                    for dep_id in dep_ids:
+                        if dep_id not in dep_cache:
+                            dep_tid = parse_tid(dep_id)
+                            dep_agg, dep_err = (
+                                read_task_safe(reader, dep_tid) if dep_tid is not None else (None, "invalid_task_id")
+                            )
+                            dep_cache[dep_id] = (
+                                None if dep_agg is None else dep_agg.phase,
+                                dep_err,
+                            )
+                        dep_phase, dep_err = dep_cache[dep_id]
+                        if dep_err is not None or dep_phase is None:
+                            has_invalid = True
+                            reasons.append(
+                                {
+                                    "task_id": dep_id,
+                                    "reason": "prerequisite_unreadable" if dep_err else "prerequisite_missing",
+                                }
+                            )
+                        elif dep_phase == "succeeded":
+                            continue
+                        elif dep_phase in {"failed", "cancelled"}:
+                            has_blocked = True
+                            reasons.append({"task_id": dep_id, "reason": f"prerequisite_{dep_phase}"})
+                        else:
+                            has_waiting = True
+                            reasons.append({"task_id": dep_id, "reason": f"prerequisite_{dep_phase}"})
+                    if has_invalid:
+                        row["dependency_state"] = "invalid"
+                    elif has_blocked:
+                        row["dependency_state"] = "blocked"
+                    elif has_waiting:
+                        row["dependency_state"] = "waiting"
+                    else:
+                        row["dependency_state"] = "ready"
+                    row["dependency_reasons"] = reasons
+            else:
+                row.setdefault("placement", None)
+                row.setdefault("depends_on_task_ids", [])
+                row.setdefault("dependency_state", "invalid")
+                row.setdefault("dependency_reasons", [])
+            enriched.append(row)
+        return tuple(enriched)
+
+    return facade.run_read_only(_run)
 
 
 def build_task_why(
@@ -407,9 +526,24 @@ def build_task_why(
 
 
 def list_task_attempts(
-    facade: QueryFacade, task_id: kernel.TaskId | str, *, shared_root: Path | None = None
+    facade: QueryFacade,
+    task_id: kernel.TaskId | str,
+    *,
+    shared_root: Path | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+    attempt_number: int | None = None,
 ) -> TaskAttemptsView:
     """List live, detached, and committed-archived attempts for a task without mutating state."""
+    offset = 0
+    if cursor is not None:
+        if not str(cursor).isdigit():
+            raise kernel.ValidationError("invalid_cursor", f"Invalid cursor {cursor!r}; expected non-negative integer.")
+        offset = int(str(cursor), 10)
+    if limit is not None:
+        kernel.require_strict_int(limit, "limit", min_value=1)
+    if attempt_number is not None:
+        kernel.require_strict_int(attempt_number, "attempt_number", min_value=1)
 
     def _run() -> TaskAttemptsView:
         layout, reader = facade.project_layout(shared_root), facade.project_reader(shared_root)
@@ -433,11 +567,37 @@ def list_task_attempts(
                 gone = False
             r = reason_ref("task_cleaned" if gone else "task_not_found")
             return TaskAttemptsView(tid.value, (), 0, coverage=facade.verified_coverage(), reason=r)
-        merged, warnings = collect_attempts(facade, reader, layout, tid, task)
+        merged, warnings, has_more = collect_attempts_page(
+            facade,
+            reader,
+            layout,
+            tid,
+            task,
+            attempt_number=attempt_number,
+            offset=offset,
+            limit=limit,
+        )
         ordered = tuple(v[2] for _, v in sorted(merged.items(), key=lambda kv: (kv[1][2].attempt_number, kv[0])))
+        if limit is not None:
+            distinct_nums = {a.attempt_number for a in ordered}
+            next_cursor = str(offset + limit) if has_more else None
+            total_count: int | None = (
+                None if has_more else (offset + len(distinct_nums) if distinct_nums or offset == 0 else None)
+            )
+        else:
+            has_more = False
+            next_cursor = None
+            total_count = offset + len(ordered) if (ordered or offset == 0) else None
         cov = coverage_from_warnings(facade, warnings)
         return TaskAttemptsView(
-            tid.value, ordered, len(ordered), coverage=cov, reason=cov.reason, warnings=tuple(warnings)
+            tid.value,
+            ordered,
+            total_count,
+            next_cursor=next_cursor,
+            has_more=has_more,
+            coverage=cov,
+            reason=cov.reason,
+            warnings=tuple(warnings),
         )
 
     return facade.run_read_only(_run)
@@ -448,6 +608,7 @@ def show_task_attempt(
     task_id: kernel.TaskId | str,
     attempt_id: kernel.AttemptId | str | None = None,
     *,
+    attempt_number: int | None = None,
     shared_root: Path | None = None,
     enable_pull: bool = True,
     pull_fn: Any = None,
@@ -455,6 +616,8 @@ def show_task_attempt(
     pull_timeout_seconds: float = DEFAULT_PULL_TIMEOUT_SECONDS,
 ) -> AttemptDetailView | None:
     """Return detailed read-only metadata for one attempt, preserving archive/digest warnings."""
+    if attempt_number is not None:
+        kernel.require_strict_int(attempt_number, "attempt_number", min_value=1)
 
     def _run() -> AttemptDetailView | None:
         layout, reader = facade.project_layout(shared_root), facade.project_reader(shared_root)
@@ -462,11 +625,12 @@ def show_task_attempt(
         target = None if tid is None or attempt_id is None else parse_aid(attempt_id, tid)
         if tid is None or (attempt_id is not None and target is None):
             return None
+        req_num = target.attempt_number if target is not None else attempt_number
         if (lock_cov := schema_lock_cov(facade, layout)) is not None:
             return AttemptDetailView(
                 target.value if target else "unavailable",
                 tid.value,
-                target.attempt_number if target else 1,
+                req_num if req_num is not None else 1,
                 "unavailable",
                 reason=lock_cov.reason,
             )
@@ -475,15 +639,22 @@ def show_task_attempt(
             return AttemptDetailView(
                 target.value if target else "unavailable",
                 tid.value,
-                target.attempt_number if target else 1,
+                req_num if req_num is not None else 1,
                 "unavailable",
                 reason=reason_ref("task_unreadable"),
             )
         if task is None:
             return None
-        merged, warnings = collect_attempts(facade, reader, layout, tid, task)
+        merged, warnings = collect_attempts(
+            facade,
+            reader,
+            layout,
+            tid,
+            task,
+            attempt_number=req_num,
+        )
         cov = coverage_from_warnings(facade, warnings)
-        if target is None and warnings and cov.state is not CoverageState.VERIFIED:
+        if target is None and attempt_number is None and warnings and cov.state is not CoverageState.VERIFIED:
             return AttemptDetailView(
                 "unavailable",
                 tid.value,
@@ -497,7 +668,7 @@ def show_task_attempt(
                 return AttemptDetailView(
                     target.value if target else "unavailable",
                     tid.value,
-                    target.attempt_number if target else 1,
+                    req_num if req_num is not None else 1,
                     "unavailable",
                     reason=cov.reason,
                 )

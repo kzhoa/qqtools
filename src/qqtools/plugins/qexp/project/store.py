@@ -34,6 +34,7 @@ from ..kernel import (
     LaunchClaimant,
     LeasePolicy,
     MachineName,
+    MachineView,
     ObligationKey,
     OperationId,
     PrincipalCapabilities,
@@ -585,6 +586,18 @@ class ProjectTruthReader:
         ensure_durable: bool = True,
     ) -> TxDecisionRecord | None:
         return self._task_store.find_historical_terminal_decision(task_id, attempt_id, ensure_durable=ensure_durable)
+
+    def find_terminal_decision_for_attempt(
+        self,
+        task_id: TaskId,
+        attempt_id: AttemptId,
+        *,
+        snapshot: TaskAggregate | None = None,
+        ensure_durable: bool = True,
+    ) -> TxDecisionRecord | None:
+        return self._task_store.find_terminal_decision_for_attempt(
+            task_id, attempt_id, snapshot=snapshot, ensure_durable=ensure_durable
+        )
 
     def read_detached_attempts_page(
         self,
@@ -1211,6 +1224,27 @@ class ProjectStore:
     ) -> SubmissionPreview:
         return self._services().submission_service.preview_submission(req, actor=actor)
 
+    def validate_submission_prerequisites(
+        self,
+        req: SubmissionRequest,
+        *,
+        actor: VerifiedActor,
+    ) -> None:
+        self._services().submission_service.validate_submission_prerequisites(req, actor=actor)
+
+    def lookup_existing_submission(
+        self,
+        req: SubmissionRequest,
+        *,
+        actor: VerifiedActor,
+        strict_raw_idempotency: bool = False,
+    ) -> PreparedSubmission | None:
+        return self._services().submission_service.lookup_existing_submission(
+            req,
+            actor=actor,
+            strict_raw_idempotency=strict_raw_idempotency,
+        )
+
     def prepare_submission(
         self,
         req: SubmissionRequest,
@@ -1218,12 +1252,14 @@ class ProjectStore:
         actor: VerifiedActor,
         updated_at: datetime | str | None = None,
         fence: MutationFence | None = None,
+        strict_raw_idempotency: bool = False,
     ) -> PreparedSubmission:
         return self._services().submission_service.prepare_submission(
             req,
             actor=actor,
             updated_at=updated_at,
             mutation_fence=fence,
+            strict_raw_idempotency=strict_raw_idempotency,
         )
 
     def continue_submission(
@@ -1347,6 +1383,7 @@ class ProjectStore:
         expected_gather_generation: Generation | None = None,
         actor: VerifiedActor,
         fence: MutationFence | None = None,
+        machine_view: MachineView | None = None,
     ) -> GatherReconcileOutcome:
         return self._services().gather_store.reconcile_gather_slot(
             machine_name,
@@ -1354,6 +1391,7 @@ class ProjectStore:
             expected_gather_generation=expected_gather_generation,
             actor=actor,
             fence=fence,
+            machine_view=machine_view,
         )
 
     def repair_rank_authority(
@@ -1622,6 +1660,25 @@ class ProjectStore:
             fence=fence,
         )
 
+    def verify_worker_removal_obligation_binding(
+        self,
+        *,
+        obligation_id: OperationId,
+        group_name: GroupName,
+        machine_name: MachineName,
+        expected_worker_state_epoch: int,
+        terminate_running: bool,
+        cursor: Mapping[str, Any],
+    ) -> bool:
+        return self._services().group_control_service.verify_worker_removal_obligation_binding(
+            obligation_id=obligation_id,
+            group_name=group_name,
+            machine_name=machine_name,
+            expected_worker_state_epoch=expected_worker_state_epoch,
+            terminate_running=terminate_running,
+            cursor=cursor,
+        )
+
     # --- E: Execution claim, lifecycle & reconcile ---
 
     def commit_claim(
@@ -1868,14 +1925,39 @@ class ProjectStore:
         *,
         reclaimer_clock: ClockObservation,
         active_task_ids: Sequence[TaskId] = (),
+        clock_skew_allowance_seconds: float = 0.0,
         now_utc: datetime | None = None,
+        now_monotonic: float | None = None,
     ) -> RetirementEvidenceReport:
         return self._registration_store.inspect_retirement_evidence(
             machine_name,
             reclaimer_clock=reclaimer_clock,
             active_task_ids=active_task_ids,
+            clock_skew_allowance_seconds=clock_skew_allowance_seconds,
             now_utc=now_utc,
+            now_monotonic=now_monotonic,
         )
+
+    def validate_cleanup_waivers(
+        self,
+        waivers: Mapping[str, str],
+        *,
+        local_machine_name: MachineName | None = None,
+        ensure_durable: bool = False,
+    ) -> Mapping[str, str]:
+        from .cleanup import validate_cleanup_waivers as _validate_waivers
+
+        return _validate_waivers(
+            self._registration_store,
+            waivers,
+            local_machine_name=local_machine_name,
+            tasks=self._task_store,
+            layout=self._layout,
+            ensure_durable=ensure_durable,
+        )
+
+    def assess_cleanup_eligibility(self, task_ids: Sequence[TaskId]) -> dict[str, Any]:
+        return self._services().cleanup_service.assess_cleanup_eligibility(task_ids)
 
     def precheck_successor_registration(
         self,
@@ -2043,11 +2125,13 @@ class ProjectStore:
         now_utc: datetime,
         checked_slot: ObligationKey | None,
         local_deferrals: Mapping[str, datetime] | None = None,
+        local_machine_name: MachineName | None = None,
     ) -> OutboxTailProof:
         return self._obligation_store.confirm_outbox_tail(
             now_utc=now_utc,
             checked_slot=checked_slot,
             local_deferrals=local_deferrals,
+            local_machine_name=local_machine_name,
         )
 
     def clear_scope_tx(

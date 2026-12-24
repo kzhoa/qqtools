@@ -95,6 +95,7 @@ from qqtools.plugins.qexp.project import (
     ProjectTruthReader,
     ReconcileTxRequest,
     RegisterMachineRequest,
+    RegistrationRenewRequest,
     ReleaseDueRecord,
     RenewLeaseRequest,
     RetireMachineRequest,
@@ -157,7 +158,7 @@ def _clock(now: datetime = _T0, *, obs_id: str | None = None) -> kernel.ClockObs
         observation_id=obs_id or f"obs-{secrets.token_hex(4)}",
         provider=kernel.ClockProviderKind.CHRONY,
         observed_at=now,
-        monotonic_observed_at=100.0,
+        monotonic_observed_at=time.monotonic(),
         boot_id=_BOOT,
         lower_error_seconds=-0.002,
         upper_error_seconds=0.002,
@@ -1743,7 +1744,12 @@ def test_a6_gather_arming_all_three_crash_points_and_generation_guard(tmp_path: 
         assert store.reader.read_gather_slot(_MACHINE_A).phase == "ARMING"
 
         if cancel_new:
+            # RT #7: cancelling the new Gather owner auto-releases the ARMING slot to IDLE.
             store.cancel_task(t_new, terminate_running=False, actor=cli, updated_at=_T0 + timedelta(seconds=2))
+            assert store.reader.read_gather_slot(_MACHINE_A).phase == "IDLE"
+            assert store.reader.read_task(t_old).scheduling.gather is None  # type: ignore[union-attr]
+            assert store.reader.read_task(t_new).scheduling.gather is None  # type: ignore[union-attr]
+            continue
 
         # Wrong expected_gather_generation MUST no-op.
         noop = store.reconcile_gather_slot(
@@ -2579,10 +2585,27 @@ def test_b6_tombstone_first_cleanup_ad02_strong_ack_and_task_cleaned(tmp_path: P
         registration_generation=_REG_GEN_B,
     )
 
-    # Retire gpu-02 so it is auto-exempted during cleanup preparation.
+    # Retire gpu-02 (after finite TTL lease expiry) so it is auto-exempted during cleanup preparation.
+    store.validate_and_renew_registration(
+        RegistrationRenewRequest(
+            machine_name=_MACHINE_B,
+            runtime_id=_RUNTIME_B,
+            registration_generation=_REG_GEN_B,
+            lease_ttl_seconds=10.0,
+            now_utc=_T0,
+        ),
+        actor=cli,
+    )
+    ret_clock = _clock(_T0 + timedelta(days=1))
     store.retire_machine(
-        RetireMachineRequest(machine_name=_MACHINE_B, expected_generation=_REG_GEN_B, reason="decommissioned"),
-        reclaimer_clock=_clock(_T0),
+        RetireMachineRequest(
+            machine_name=_MACHINE_B,
+            expected_generation=_REG_GEN_B,
+            reason="decommissioned",
+            now_utc=_T0 + timedelta(days=1),
+            now_monotonic=ret_clock.monotonic_observed_at,
+        ),
+        reclaimer_clock=ret_clock,
         actor=cli,
     )
 
@@ -2631,7 +2654,9 @@ def test_b6_tombstone_first_cleanup_ad02_strong_ack_and_task_cleaned(tmp_path: P
         ),
         actor=cli,
     )
-    assert prep.required_machines == (_MACHINE_A,)
+    assert prep.required_machines == (_MACHINE_A, _MACHINE_B)
+    assert prep.acknowledgements[_MACHINE_B.value]["waived"] is True
+    assert prep.acknowledgements[_MACHINE_B.value]["waived_reason"] == "machine_retired"
 
     # Reject "none_present" both at request construction and bypassed into record_cleanup_ack.
     with pytest.raises(kernel.ValidationError, match="proof_kind"):
@@ -2924,8 +2949,9 @@ def test_b6_tombstone_first_cleanup_ad02_strong_ack_and_task_cleaned(tmp_path: P
         ),
         actor=cli,
     )
-    assert prep3.required_machines == (_MACHINE_A,)
-    assert unreg_machine not in prep3.required_machines
+    assert prep3.required_machines == (_MACHINE_A, unreg_machine)
+    assert prep3.acknowledgements[unreg_machine.value]["waived"] is True
+    assert prep3.acknowledgements[unreg_machine.value]["waived_reason"] == "operator_waived_unregistered_machine"
     ack3 = store.record_cleanup_ack(
         CleanupAckRequest(
             obligation_id=prep3.obligation_id,

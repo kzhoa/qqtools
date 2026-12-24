@@ -14,6 +14,7 @@ import re
 import stat
 from collections.abc import Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
@@ -264,11 +265,76 @@ def _load_archive_pair(
 
 
 def _read_detached_all(
-    reader: project.ProjectTruthReader, tid: kernel.TaskId, task: project.TaskAggregate, warnings: list[str]
+    reader: project.ProjectTruthReader,
+    tid: kernel.TaskId,
+    task: project.TaskAggregate,
+    warnings: list[str],
+    *,
+    target_attempt_number: int | None = None,
+    max_logical_window: int | None = None,
 ) -> list[project.task_cell.DetachedAttemptEntry]:
-    items: list[project.task_cell.DetachedAttemptEntry] = []
+    hot = task.detached_live_attempts.hot
     root = task.detached_live_attempts.detached_attempts_root
-    seen: set[str] = set()
+    if target_attempt_number is not None:
+        hot_matches = [d for d in hot if d.attempt_number == target_attempt_number]
+        # Detached chain is appended in attempt-number order; skip cold pages when hot covers target.
+        if root is None or hot_matches or (hot and min(d.attempt_number for d in hot) < target_attempt_number):
+            return hot_matches
+    elif max_logical_window is not None:
+        if max_logical_window <= 0:
+            return []
+        # Only detached hot entries and the live current_attempt may seed all_nums for early-stop.
+        # Ordinary archives must NOT seed all_nums because a cold detached entry overrides an ordinary archive.
+        all_nums: set[int] = {d.attempt_number for d in hot}
+        if task.current_attempt is not None:
+            all_nums.add(task.current_attempt.attempt_number)
+        cutoff: int | None = None
+        if len(all_nums) >= max_logical_window:
+            cutoff = sorted(all_nums)[max_logical_window - 1]
+            if cutoff == max_logical_window:
+                return [d for d in hot if d.attempt_number <= cutoff]
+        if root is None:
+            return list(hot) if cutoff is None else [d for d in hot if d.attempt_number <= cutoff]
+        seen: set[str] = set()
+        kept_cold: list[project.task_cell.DetachedAttemptEntry] = []
+        while root is not None:
+            if root.page_ref in seen or len(seen) >= _MAX_DETACHED_PAGES:
+                warnings.append("detached_chain_cycle_or_limit")
+                break
+            seen.add(root.page_ref)
+            try:
+                page = reader.read_detached_attempts_page(
+                    tid, root.page_ref, expected_digest=root.digest, ensure_durable=False
+                )
+            except PASSTHROUGH_ERRORS:
+                raise
+            except READ_ERRORS as exc:
+                warnings.append(f"detached_chain_unreadable:{type(exc).__name__}")
+                break
+            if page.items:
+                for entry in page.items:
+                    if cutoff is None or entry.attempt_number <= cutoff:
+                        kept_cold.append(entry)
+                        all_nums.add(entry.attempt_number)
+                if len(all_nums) >= max_logical_window:
+                    new_cutoff = sorted(all_nums)[max_logical_window - 1]
+                    if cutoff is None or new_cutoff < cutoff:
+                        cutoff = new_cutoff
+                        kept_cold = [d for d in kept_cold if d.attempt_number <= cutoff]
+                    if cutoff == max_logical_window:
+                        break
+                    min_missing = 1
+                    while min_missing in all_nums:
+                        min_missing += 1
+                    # Detached chain is appended in attempt-number order; older pages cannot fill >= min_missing.
+                    if max(d.attempt_number for d in page.items) < min_missing:
+                        break
+            root = page.prev_page
+        kept_cold.sort(key=lambda d: d.attempt_number)
+        kept_cold.extend(d for d in hot if cutoff is None or d.attempt_number <= cutoff)
+        return kept_cold
+    items: list[project.task_cell.DetachedAttemptEntry] = []
+    seen = set()
     cold_pages: list[Any] = []
     while root is not None:
         if root.page_ref in seen or len(seen) >= _MAX_DETACHED_PAGES:
@@ -285,40 +351,116 @@ def _read_detached_all(
             warnings.append(f"detached_chain_unreadable:{type(exc).__name__}")
             break
         cold_pages.append(page)
+        if target_attempt_number is not None:
+            if any(d.attempt_number == target_attempt_number for d in page.items):
+                break
+            if page.items and max(d.attempt_number for d in page.items) < target_attempt_number:
+                break
         root = page.prev_page
     for page in reversed(cold_pages):
-        items.extend(page.items)
-    items.extend(task.detached_live_attempts.hot)
+        for entry in page.items:
+            if target_attempt_number is None or entry.attempt_number == target_attempt_number:
+                items.append(entry)
+    for entry in hot:
+        if target_attempt_number is None or entry.attempt_number == target_attempt_number:
+            items.append(entry)
     return items
 
 
-def collect_attempts(
+@dataclass(frozen=True, slots=True)
+class _ArchiveRef:
+    rev: int
+    attempt_ref: str
+    claim_ref: str | None
+    digest: str | None
+    is_final: bool
+    expected_dec: tuple[str | None, int | None, str | None] | None
+    attempt_number: int | None
+
+
+def _canonical_attempt_num(tid: kernel.TaskId, num: int) -> int | None:
+    if num < 1:
+        return None
+    try:
+        return kernel.AttemptId(tid, num).attempt_number
+    except kernel.ValidationError:
+        return None
+
+
+def _infer_attempt_number(tid: kernel.TaskId, att_ref: str, aid_str: str | None) -> int | None:
+    if aid_str:
+        parsed = parse_aid(aid_str, tid)
+        if parsed is not None:
+            return parsed.attempt_number
+    name = Path(att_ref).name
+    for suffix in (".final.json", ".json"):
+        if name.endswith(suffix):
+            stem = name[: -len(suffix)]
+            if stem.isdigit():
+                return _canonical_attempt_num(tid, int(stem))
+            # Match writer filename f"attempts/{task_id.value}/{attempt_number}.{tx_h}.json".
+            if "." in stem:
+                head = stem.split(".", 1)[0]
+                if head.isdigit():
+                    return _canonical_attempt_num(tid, int(head))
+            parsed = parse_aid(stem, tid)
+            if parsed is not None:
+                return parsed.attempt_number
+            break
+    return None
+
+
+def collect_attempts_page(
     facade: QueryFacade,
     reader: project.ProjectTruthReader,
     layout: project.ProjectLayout,
     tid: kernel.TaskId,
     task: project.TaskAggregate | None,
-) -> tuple[dict[str, AttemptEntry], list[str]]:
-    """Collect committed-referenced archives (including verified ``.final.``) plus live/detached attempts."""
+    *,
+    attempt_number: int | None = None,
+    offset: int = 0,
+    limit: int | None = None,
+) -> tuple[dict[str, AttemptEntry], list[str], bool]:
+    """Collect a bounded page of attempts and determine ``has_more`` before hydrating archives."""
     if task is None:
-        return {}, []
+        return {}, [], False
     warnings: list[str] = []
     lane = task.spec_ref.lane.value
     merged: dict[str, AttemptEntry] = {}
 
-    def _put_archive(
-        att_ref: str,
-        claim_ref: str | None,
-        digest: str | None,
-        *,
-        is_final: bool,
-        expected_dec: tuple[str | None, int | None, str | None] | None = None,
-    ) -> None:
-        att_p, claim_p, s = _load_archive_pair(facade, layout, tid, att_ref, claim_ref, digest, warnings)
+    def _add_live_attempt() -> None:
+        if (att := task.current_attempt) is None:
+            return
+        if attempt_number is not None and att.attempt_number != attempt_number:
+            return
+        c = task.active_claim
+        st = opt_str(att.timestamps.get("started_at")) or opt_str(att.timestamps.get("claimed_at"))
+        rr = reason_ref(task.phase_reason, "task") if task.phase_reason else None
+        s = AttemptSummaryView(
+            att.attempt_id.value,
+            tid.value,
+            att.attempt_number,
+            att.phase,
+            c.machine_name.value if c else None,
+            lane,
+            st,
+            reason=rr,
+        )
+        merged[att.attempt_id.value] = (None, None, s, False, True)
+
+    if attempt_number is not None and task.current_attempt is not None:
+        if task.current_attempt.attempt_number == attempt_number:
+            _add_live_attempt()
+            return merged, warnings, False
+
+    def _put_archive(ref: _ArchiveRef) -> None:
+        att_p, claim_p, s = _load_archive_pair(
+            facade, layout, tid, ref.attempt_ref, ref.claim_ref, ref.digest, warnings
+        )
         if s is None or att_p is None:
             return
-        if is_final and expected_dec is not None:
-            exp_aid, exp_ftok, exp_phase = expected_dec
+        if ref.is_final and ref.expected_dec is not None:
+            exp_aid, exp_ftok, exp_phase = ref.expected_dec
             if (
                 exp_aid is None
                 or exp_ftok is None
@@ -328,39 +470,51 @@ def collect_attempts(
                 or opt_int(att_p.get("fencing_token"), 1) != exp_ftok
                 or s.phase != exp_phase
             ):
-                warnings.append(f"archive_corrupt:final_mismatch:{att_ref}")
+                warnings.append(f"archive_corrupt:final_mismatch:{ref.attempt_ref}")
                 return
         s = AttemptSummaryView(**{**{k: getattr(s, k) for k in SUMMARY_KEYS}, "lane": lane})
         existing = merged.get(s.attempt_id)
-        if existing is not None and (existing[4] and not is_final):
+        if existing is not None and (existing[4] and not ref.is_final):
             return
-        merged[s.attempt_id] = (att_p, claim_p, s, is_final, False)
+        merged[s.attempt_id] = (att_p, claim_p, s, ref.is_final, False)
 
-    refs: list[tuple[int, str, str | None, str | None, bool, tuple[str | None, int | None, str | None] | None]] = []
+    refs: list[_ArchiveRef] = []
 
     def _collect_decisions(decisions: Any) -> None:
         for dec in sorted(decisions, key=lambda d: (d.rev, d.tx_id.value)):
             if dec.outcome != "committed":
                 continue
             sm = dec.summary
+            sm_aid = opt_str(sm.get("attempt_id"))
             if att_r := opt_str(sm.get("archive_attempt_ref")):
                 refs.append(
-                    (
-                        dec.rev,
-                        att_r,
-                        opt_str(sm.get("archive_claim_ref")),
-                        opt_str(sm.get("archive_digest")),
-                        False,
-                        None,
+                    _ArchiveRef(
+                        rev=dec.rev,
+                        attempt_ref=att_r,
+                        claim_ref=opt_str(sm.get("archive_claim_ref")),
+                        digest=opt_str(sm.get("archive_digest")),
+                        is_final=False,
+                        expected_dec=None,
+                        attempt_number=_infer_attempt_number(tid, att_r, sm_aid),
                     )
                 )
             if fin_r := opt_str(sm.get("final_archive_ref")):
                 exp = (
-                    opt_str(sm.get("attempt_id")),
+                    sm_aid,
                     opt_int(sm.get("fencing_token"), 1),
                     opt_str(sm.get("terminal_phase")),
                 )
-                refs.append((dec.rev, fin_r, None, None, True, exp))
+                refs.append(
+                    _ArchiveRef(
+                        rev=dec.rev,
+                        attempt_ref=fin_r,
+                        claim_ref=None,
+                        digest=None,
+                        is_final=True,
+                        expected_dec=exp,
+                        attempt_number=_infer_attempt_number(tid, fin_r, sm_aid),
+                    )
+                )
 
     _collect_decisions(task.tx_decisions.hot.values())
     if task.tx_decisions.cold_count > 0:
@@ -380,23 +534,70 @@ def collect_attempts(
             warnings.append("cold_decisions_unscanned")
     if (last_ref := task.last_archive_ref) is not None:
         refs.append(
-            (
-                task.rev.value if task.rev else 0,
-                last_ref.attempt_ref,
-                last_ref.claim_ref,
-                last_ref.digest.value,
-                False,
-                None,
+            _ArchiveRef(
+                rev=task.rev.value if task.rev else 0,
+                attempt_ref=last_ref.attempt_ref,
+                claim_ref=last_ref.claim_ref,
+                digest=last_ref.digest.value,
+                is_final=False,
+                expected_dec=None,
+                attempt_number=_infer_attempt_number(tid, last_ref.attempt_ref, None),
             )
         )
 
-    seen: set[tuple[str, str | None, str | None, bool]] = set()
-    for _, att_r, cl_r, dig, is_fin, _ in refs:
-        key = (att_r, cl_r, dig, is_fin)
-        if not is_fin and key not in seen:
-            seen.add(key)
-            _put_archive(att_r, cl_r, dig, is_final=False)
-    for d in _read_detached_all(reader, tid, task, warnings):
+    # Deduplicate archive references once preserving order.
+    unique_refs: list[_ArchiveRef] = []
+    seen_keys: set[tuple[str, str | None, str | None, bool]] = set()
+    for ref in refs:
+        key = (ref.attempt_ref, ref.claim_ref, ref.digest, ref.is_final)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            unique_refs.append(ref)
+
+    # Peek one logical attempt number beyond the page before hydrating so a corrupt lookahead archive
+    # never degrades the current page or suppresses has_more.
+    max_window = offset + limit + 1 if (attempt_number is None and limit is not None) else None
+    detached_entries = _read_detached_all(
+        reader,
+        tid,
+        task,
+        warnings,
+        target_attempt_number=attempt_number,
+        max_logical_window=max_window,
+    )
+    has_more = False
+    if attempt_number is not None:
+        unknown_count = sum(1 for r in unique_refs if r.attempt_number is None)
+        unique_refs = [r for r in unique_refs if r.attempt_number == attempt_number]
+        if unknown_count:
+            warnings.append("archive_number_unknown")
+        selected_nums: set[int] | None = {attempt_number}
+    elif limit is not None or offset > 0:
+        unknown_count = sum(1 for r in unique_refs if r.attempt_number is None)
+        logical_nums: set[int] = {r.attempt_number for r in unique_refs if r.attempt_number is not None}
+        logical_nums.update(d.attempt_number for d in detached_entries)
+        if task.current_attempt is not None:
+            logical_nums.add(task.current_attempt.attempt_number)
+        sorted_nums = sorted(logical_nums)
+        if limit is not None:
+            has_more = len(sorted_nums) > offset + limit
+            selected_list = sorted_nums[offset : offset + limit]
+        else:
+            selected_list = sorted_nums[offset:]
+        selected_nums = set(selected_list)
+        unique_refs = [r for r in unique_refs if r.attempt_number in selected_nums]
+        detached_entries = [d for d in detached_entries if d.attempt_number in selected_nums]
+        if unknown_count:
+            warnings.append("archive_number_unknown")
+    else:
+        selected_nums = None
+
+    # Hydrate ordinary archives first, then detached live, then verified final archives so precedence is
+    # always: verified final > detached > ordinary. Never early-return before checking detached/final.
+    for ref in unique_refs:
+        if not ref.is_final:
+            _put_archive(ref)
+    for d in detached_entries:
         s = AttemptSummaryView(
             d.attempt_id.value,
             tid.value,
@@ -407,27 +608,112 @@ def collect_attempts(
             ended_at=d.superseded_at,
         )
         merged[d.attempt_id.value] = (None, None, s, False, True)
-    for _, att_r, cl_r, dig, is_fin, exp in refs:
-        key = (att_r, cl_r, dig, is_fin)
-        if is_fin and key not in seen:
-            seen.add(key)
-            _put_archive(att_r, cl_r, dig, is_final=True, expected_dec=exp)
-    if (att := task.current_attempt) is not None:
-        c = task.active_claim
-        st = opt_str(att.timestamps.get("started_at")) or opt_str(att.timestamps.get("claimed_at"))
-        rr = reason_ref(task.phase_reason, "task") if task.phase_reason else None
-        s = AttemptSummaryView(
-            att.attempt_id.value,
-            tid.value,
-            att.attempt_number,
-            att.phase,
-            c.machine_name.value if c else None,
-            lane,
-            st,
-            reason=rr,
-        )
-        merged[att.attempt_id.value] = (None, None, s, False, True)
+    for ref in unique_refs:
+        if ref.is_final:
+            _put_archive(ref)
+    if task.current_attempt is not None and (
+        selected_nums is None or task.current_attempt.attempt_number in selected_nums
+    ):
+        _add_live_attempt()
+    if attempt_number is not None:
+        merged = {k: v for k, v in merged.items() if v[2].attempt_number == attempt_number}
+    return merged, warnings, has_more
+
+
+def collect_attempts(
+    facade: QueryFacade,
+    reader: project.ProjectTruthReader,
+    layout: project.ProjectLayout,
+    tid: kernel.TaskId,
+    task: project.TaskAggregate | None,
+    *,
+    attempt_number: int | None = None,
+    offset: int = 0,
+    limit: int | None = None,
+) -> tuple[dict[str, AttemptEntry], list[str]]:
+    """Collect committed-referenced archives (verified ``.final.`` > detached > ordinary) plus live attempts."""
+    merged, warnings, _ = collect_attempts_page(
+        facade,
+        reader,
+        layout,
+        tid,
+        task,
+        attempt_number=attempt_number,
+        offset=offset,
+        limit=limit,
+    )
     return merged, warnings
+
+
+def verified_attempt_location(
+    facade: QueryFacade,
+    layout: project.ProjectLayout,
+    task: project.TaskAggregate,
+) -> str | None:
+    """Return identity-checked attempt machine location; never inferred from claim alone."""
+    att = task.current_attempt
+    if att is not None:
+        claim = task.active_claim
+        lc = att.launch_claimant
+        if (
+            claim is not None
+            and lc is not None
+            and lc.attempt_id == att.attempt_id
+            and lc.runtime_id == claim.runtime_id
+            and lc.acquisition_id == claim.acquisition_id
+        ):
+            return claim.machine_name.value
+        return None
+    if task.phase not in {"succeeded", "failed", "cancelled"}:
+        return None
+    tid = task.task_id
+    for dec in sorted(task.tx_decisions.hot.values(), key=lambda d: (d.rev, d.tx_id.value), reverse=True):
+        if dec.outcome != "committed":
+            continue
+        sm = dec.summary
+        fin_r = opt_str(sm.get("final_archive_ref"))
+        exp_aid = opt_str(sm.get("attempt_id"))
+        exp_ftok = opt_int(sm.get("fencing_token"), 1)
+        exp_phase = opt_str(sm.get("terminal_phase"))
+        if not (fin_r and exp_aid and exp_ftok is not None and exp_phase == task.phase):
+            continue
+        fin_path = _safe_rel_path(layout, fin_r, f"attempts/{tid.value}/")
+        if fin_path is None:
+            continue
+        raw = _read_json_safe(facade, fin_path, project.ATTEMPT_ARCHIVE_MAX_BYTES, "attempt_archive")
+        if (
+            isinstance(raw, Mapping)
+            and raw.get("final") is True
+            and raw.get("task_id") == tid.value
+            and raw.get("attempt_id") == exp_aid
+            and parse_aid(exp_aid, tid) is not None
+            and opt_int(raw.get("fencing_token"), 1) == exp_ftok
+            and archive_matches_terminal_task(task, raw)
+            and isinstance(raw.get("machine_name"), str)
+            and raw["machine_name"]
+        ):
+            return raw["machine_name"]
+    if task.last_archive_ref is not None:
+        last_ref = task.last_archive_ref
+        att_p, _, _ = _load_archive_pair(
+            facade,
+            layout,
+            tid,
+            last_ref.attempt_ref,
+            last_ref.claim_ref,
+            last_ref.digest.value,
+            [],
+        )
+        if (
+            isinstance(att_p, Mapping)
+            and isinstance(att_p.get("attempt_id"), str)
+            and parse_aid(att_p["attempt_id"], tid) is not None
+            and archive_matches_terminal_task(task, att_p)
+            and isinstance(att_p.get("machine_name"), str)
+            and att_p["machine_name"]
+        ):
+            return att_p["machine_name"]
+    return None
 
 
 def latest_attempt_key(merged: Mapping[str, AttemptEntry]) -> str:
@@ -530,6 +816,72 @@ def _to_progress_view(obs: Mapping[str, Any] | None) -> ProgressView | None:
     )
 
 
+def archive_matches_terminal_task(task: project.TaskAggregate, att_p: Mapping[str, Any] | None) -> bool:
+    """Return True only when ``att_p`` belongs to ``task``'s current terminal state."""
+    if not isinstance(att_p, Mapping):
+        return False
+    if att_p.get("task_id") is not None and att_p.get("task_id") != task.task_id.value:
+        return False
+    if att_p.get("phase") != task.phase:
+        return False
+    archived_at = att_p.get("archived_at")
+    if type(archived_at) is str and archived_at and archived_at != task.phase_changed_at:
+        return False
+    if task.rev is not None:
+        for dec in task.tx_decisions.hot.values():
+            if dec.rev == task.rev.value and dec.op_kind == "cancel" and dec.summary.get("immediate_cancel") is True:
+                return False
+    return True
+
+
+def observe_archived_progress(
+    facade: QueryFacade,
+    layout: project.ProjectLayout,
+    task: project.TaskAggregate,
+) -> dict[str, Any] | None:
+    """Read-only archived Push v3 observation for terminal ``task`` when its archive matches."""
+    if task.phase not in {"succeeded", "failed", "cancelled"} or task.last_archive_ref is None:
+        return None
+    att_p, claim_p, _ = _load_archive_pair(
+        facade,
+        layout,
+        task.task_id,
+        task.last_archive_ref.attempt_ref,
+        task.last_archive_ref.claim_ref,
+        task.last_archive_ref.digest.value,
+        [],
+    )
+    if not archive_matches_terminal_task(task, att_p):
+        return None
+    assert isinstance(att_p, Mapping)
+    aid = parse_aid(att_p.get("attempt_id"), task.task_id)
+    inner = (opt_map(claim_p, "claim") or claim_p) if isinstance(claim_p, Mapping) else {}
+    ftok_int = opt_int(att_p.get("fencing_token"), 1) or opt_int(inner.get("fencing_token"), 1)
+    reg_str = opt_str(inner.get("registration_generation")) or opt_str(att_p.get("registration_generation"))
+    mname = opt_str(att_p.get("machine_name")) or opt_str(inner.get("machine_name"))
+    if aid is None or ftok_int is None or reg_str is None or mname is None:
+        return None
+    try:
+        obs = observe_attempt_progress(
+            layout,
+            task_id=task.task_id,
+            attempt_id=aid,
+            fencing_token=kernel.FencingToken(ftok_int),
+            registration_generation=kernel.Incarnation(reg_str),
+            machine_name=kernel.MachineName(mname),
+            task_phase=task.phase,
+            attempt_phase=opt_str(att_p.get("phase")) or task.phase,
+            cleanup_pending=False,
+            store=facade.store,
+            enable_pull=False,
+        )
+    except PASSTHROUGH_ERRORS:
+        raise
+    except (*READ_ERRORS, kernel.ValidationError):
+        return None
+    return dict(obs) if isinstance(obs, Mapping) and obs.get("status") == "available" else None
+
+
 def observe_live_progress(
     facade: QueryFacade,
     layout: project.ProjectLayout,
@@ -543,44 +895,8 @@ def observe_live_progress(
         return ProgressView(status="unavailable", reason=reason_ref("not_started", "progress"), detail="pending")
     c, att = task.active_claim, task.current_attempt
     if task.phase != "running" or c is None or att is None:
-        if task.phase in {"succeeded", "failed", "cancelled"} and task.last_archive_ref is not None:
-            att_p, claim_p, _ = _load_archive_pair(
-                facade,
-                layout,
-                task.task_id,
-                task.last_archive_ref.attempt_ref,
-                task.last_archive_ref.claim_ref,
-                task.last_archive_ref.digest.value,
-                [],
-            )
-            if isinstance(att_p, Mapping):
-                aid = parse_aid(att_p.get("attempt_id"), task.task_id)
-                inner = (opt_map(claim_p, "claim") or claim_p) if isinstance(claim_p, Mapping) else {}
-                ftok_int = opt_int(att_p.get("fencing_token"), 1) or opt_int(inner.get("fencing_token"), 1)
-                reg_str = opt_str(inner.get("registration_generation")) or opt_str(att_p.get("registration_generation"))
-                mname = opt_str(att_p.get("machine_name")) or opt_str(inner.get("machine_name"))
-                if aid is not None and ftok_int is not None and reg_str is not None and mname is not None:
-                    try:
-                        obs = observe_attempt_progress(
-                            layout,
-                            task_id=task.task_id,
-                            attempt_id=aid,
-                            fencing_token=kernel.FencingToken(ftok_int),
-                            registration_generation=kernel.Incarnation(reg_str),
-                            machine_name=kernel.MachineName(mname),
-                            task_phase=task.phase,
-                            attempt_phase=opt_str(att_p.get("phase")) or task.phase,
-                            cleanup_pending=False,
-                            store=facade.store,
-                            enable_pull=False,
-                        )
-                    except PASSTHROUGH_ERRORS:
-                        raise
-                    except (*READ_ERRORS, kernel.ValidationError):
-                        return None
-                    if isinstance(obs, Mapping) and obs.get("status") == "available":
-                        return _to_progress_view(obs)
-        return None
+        obs = observe_archived_progress(facade, layout, task)
+        return _to_progress_view(obs) if obs is not None else None
     can_pull = enable_pull and att.phase in _LIVE_PULL_PHASES
     return _to_progress_view(
         observe_attempt_progress(

@@ -1099,7 +1099,8 @@ def test_symlink_evidence_and_stale_reconcile_fail_closed(tmp_path: Path) -> Non
     sup.step_sync_and_reconcile(_make_budget())
     obs, _mono = sup._obs[may_rec.acquisition_id]
     assert obs.observed is False and obs.shared_settled is False
-    assert obs.reconcile_authority_status is AuthorityStatus.STALE_FENCED
+    assert obs.reconcile_authority_status is None
+    assert may_rec.acquisition_id in sup._reconcile_backoff
 
 
 def test_phase0_safety_path_defers_when_attempt_control_lock_busy(tmp_path: Path) -> None:

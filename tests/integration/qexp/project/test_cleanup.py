@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import os
 import secrets
+import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -134,7 +135,7 @@ def _clock_obs(obs_id: str = "obs-1") -> kernel.ClockObservation:
         observation_id=obs_id,
         provider=kernel.ClockProviderKind.CHRONY,
         observed_at=_UTC,
-        monotonic_observed_at=100.0,
+        monotonic_observed_at=time.monotonic(),
         boot_id=kernel.BootId("00000000-0000-4000-8000-000000000001"),
         lower_error_seconds=-0.01,
         upper_error_seconds=0.01,
@@ -247,7 +248,8 @@ def _register_machine(
             runtime_id=rt,
             shared_root=env["layout"].shared_root,
             registration_generation=inc,
-            now_utc=_UTC,
+            lease_ttl_seconds=10.0 if status == "retired" else None,
+            now_utc=_UTC - timedelta(seconds=60) if status == "retired" else _UTC,
         ),
         actor=actor,
     )
@@ -560,11 +562,19 @@ def test_prepare_exemptions_guarded_waiver_and_idempotency(tmp_path: Path) -> No
         ),
         actor=actor,
     )
-    assert prep_unwaived.required_machines == (kernel.MachineName("gpu-01"), kernel.MachineName("gpu-03"))
-    assert prep_unwaived.exempted_machines["gpu-02"]["reason"] == "retired"
-    assert prep_unwaived.exempted_machines["gpu-04"]["reason"] == "superseded"
+    assert prep_unwaived.required_machines == (
+        kernel.MachineName("gpu-01"),
+        kernel.MachineName("gpu-02"),
+        kernel.MachineName("gpu-03"),
+        kernel.MachineName("gpu-04"),
+    )
+    assert prep_unwaived.acknowledgements["gpu-02"]["waived"] is True
+    assert prep_unwaived.acknowledgements["gpu-02"]["waived_reason"] == "machine_retired"
+    assert prep_unwaived.acknowledgements["gpu-04"]["waived"] is True
+    assert prep_unwaived.acknowledgements["gpu-04"]["waived_reason"] == "machine_superseded"
+    assert "gpu-03" not in prep_unwaived.acknowledgements
 
-    # With guarded waiver, gpu-03 is exempted with recorded reason.
+    # With guarded waiver, gpu-03 stays in required_machines and receives L1 waiver acknowledgement.
     prep = service.prepare_task_cleanup(
         CleanupPrepareRequest(
             task_id=tid,
@@ -576,14 +586,22 @@ def test_prepare_exemptions_guarded_waiver_and_idempotency(tmp_path: Path) -> No
     )
     assert isinstance(prep, CleanupPrepared)
     assert prep.created is True
-    assert prep.required_machines == (kernel.MachineName("gpu-01"),)
+    assert prep.required_machines == (
+        kernel.MachineName("gpu-01"),
+        kernel.MachineName("gpu-02"),
+        kernel.MachineName("gpu-03"),
+        kernel.MachineName("gpu-04"),
+    )
     assert prep.expected_attempt_ids_by_machine["gpu-01"] == frozenset(
         {kernel.AttemptId(task_id=tid, attempt_number=1)}
     )
-    assert prep.exempted_machines["gpu-02"]["reason"] == "retired"
-    assert prep.exempted_machines["gpu-04"]["reason"] == "superseded"
-    assert prep.exempted_machines["gpu-03"]["reason"] == "operator_waived_unregistered_machine"
-    assert prep.exempted_machines["gpu-03"]["waiver_reason"] == "host decommissioned prior to registry"
+    assert prep.acknowledgements["gpu-02"]["waived"] is True
+    assert prep.acknowledgements["gpu-02"]["waived_reason"] == "machine_retired"
+    assert prep.acknowledgements["gpu-04"]["waived"] is True
+    assert prep.acknowledgements["gpu-04"]["waived_reason"] == "machine_superseded"
+    assert prep.acknowledgements["gpu-03"]["waived"] is True
+    assert prep.acknowledgements["gpu-03"]["waived_reason"] == "operator_waived_unregistered_machine"
+    assert prep.acknowledgements["gpu-03"]["operator_waiver_reason"] == "host decommissioned prior to registry"
 
     task_after = env["tasks"].read_task(tid)
     assert task_after is not None

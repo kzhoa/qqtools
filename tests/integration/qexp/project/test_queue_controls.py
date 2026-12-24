@@ -31,6 +31,7 @@ from qqtools.plugins.qexp.project.queue_controls import (
 )
 from qqtools.plugins.qexp.project.rank_authority import RankAuthorityStore
 from qqtools.plugins.qexp.project.reconcile import ReconcileService, ReconcileTxRequest
+from qqtools.plugins.qexp.project.registration import RegisterMachineRequest, RegistrationStore
 from qqtools.plugins.qexp.project.scope_fence import ScopeFenceStore
 from qqtools.plugins.qexp.project.task_cell import (
     TaskActiveClaim,
@@ -156,6 +157,24 @@ def _build_env(tmp_path: Path, *, use_spy: bool = False) -> dict[str, Any]:
     groups = GroupCellStore(layout, storage=store, locks=locks)
     ranks = RankAuthorityStore(layout, storage=store, locks=locks)
     scopes = ScopeFenceStore(layout, project_id=identity.project_id, storage=store, locks=locks)
+    registrations = RegistrationStore(layout, storage=store, locks=locks)
+    for idx, mach in enumerate((_M1, _M2, kernel.MachineName("gpu-03")), start=1):
+        reg_actor = kernel.VerifiedActor.for_principal(
+            kernel.PrincipalKind.CLI,
+            machine_name=mach,
+            runtime_id=kernel.RuntimeId(f"{idx}" * 64),
+            registration_generation=kernel.Incarnation(f"gen-{idx:04d}"),
+        )
+        registrations.register_machine(
+            RegisterMachineRequest(
+                machine_name=mach,
+                runtime_id=kernel.RuntimeId(f"{idx}" * 64),
+                shared_root=root,
+                host_id=kernel.HostId(f"host-{idx}"),
+                registration_generation=kernel.Incarnation(f"gen-{idx:04d}"),
+            ),
+            actor=reg_actor,
+        )
     service = QueueControlService(
         layout,
         project_id=identity.project_id,
@@ -626,13 +645,15 @@ def test_set_task_placement_cross_owner_catalog_and_validations(tmp_path: Path) 
     assert res_grp_reject.rejected_count == 1
     assert res_grp_reject.items[0].detail == "group_placement_requires_group"
 
-    # 6. Reject excluding active GatherBinding target_machine.
-    res_gth_reject = service.set_task_placement(
+    # 6. Retargeting away from active GatherBinding target_machine auto-releases the Gather overlay.
+    res_gth_release = service.set_task_placement(
         t_gather.task_id, kernel.TaskPlacement(kernel.PlacementMode.MACHINES, (_M2,)), actor=_cli_actor()
     )
-    assert res_gth_reject.rejected_count == 1
-    assert res_gth_reject.items[0].detail is not None
-    assert res_gth_reject.items[0].detail.startswith("gather_target_excluded:")
+    assert res_gth_release.updated_count == 1
+    updated_gather_task = tasks.read_task(t_gather.task_id)
+    assert updated_gather_task is not None
+    assert updated_gather_task.scheduling.gather is None
+    assert updated_gather_task.placement == kernel.TaskPlacement(kernel.PlacementMode.MACHINES, (_M2,))
 
     # 7. Grouped task rejects draining/unknown worker, accepts active worker.
     res_drain = service.set_task_placement(

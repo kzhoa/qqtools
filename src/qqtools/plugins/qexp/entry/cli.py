@@ -188,12 +188,23 @@ def _handle_fast_completion(argv: Sequence[str], *, stdout: TextIO, stderr: Text
 
 def _handle_fast_complete(argv: Sequence[str], *, stdout: TextIO, stderr: TextIO) -> int:
     from ..app.cli.completion import complete_tokens
+    from ..app.cli.parser import _JsonParseError, parse_error_mode
 
     fast = build_fast_parser()
     old_out, old_err = sys.stdout, sys.stderr
     sys.stdout, sys.stderr = stdout, stderr
     try:
-        args = fast.parse_args(list(argv))
+        with parse_error_mode(argv):
+            args = fast.parse_args(list(argv))
+    except _JsonParseError as exc:
+        return _emit_fast_error(
+            str(exc),
+            code="usage_error",
+            exit_code=2,
+            wants_json=True,
+            stdout=stdout,
+            stderr=stderr,
+        )
     except SystemExit as exc:
         return exc.code if type(exc.code) is int else 2
     finally:
@@ -233,6 +244,7 @@ def _handle_fast_use(
     cwd: Path,
     env: Mapping[str, str],
 ) -> int:
+    from ..app.cli.parser import _JsonParseError, parse_error_mode
     from ..app.formatting import encode_display_text
     from ..storage import (
         DurableStore,
@@ -249,7 +261,17 @@ def _handle_fast_use(
     old_out, old_err = sys.stdout, sys.stderr
     sys.stdout, sys.stderr = stdout, stderr
     try:
-        args = fast.parse_args(list(argv))
+        with parse_error_mode(argv):
+            args = fast.parse_args(list(argv))
+    except _JsonParseError as exc:
+        return _emit_fast_error(
+            str(exc),
+            code="usage_error",
+            exit_code=2,
+            wants_json=True,
+            stdout=stdout,
+            stderr=stderr,
+        )
     except SystemExit as exc:
         return exc.code if type(exc.code) is int else 2
     finally:

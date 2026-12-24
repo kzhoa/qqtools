@@ -582,8 +582,9 @@ def test_group_ops_lifecycle_and_workers(tmp_path: Path) -> None:
             require_class_a_for_multiwriter=False,
         ),
     )
-    assert gr.applied_count == 2
-    assert store.reader.read_task(t1, ensure_durable=True).phase == "queued"  # type: ignore[union-attr]
+    assert gr.applied_count == 0
+    assert store.reader.read_task(t1, ensure_durable=True).phase == "cancelled"  # type: ignore[union-attr]
+    assert store.reader.read_task(t2, ensure_durable=True).phase == "cancelled"  # type: ignore[union-attr]
 
 
 # ---------------------------------------------------------------------------
@@ -1000,7 +1001,7 @@ def test_r1_multistep_group_cancel_pagination_and_worker_guards(tmp_path: Path) 
     assert "steps=" in full_c.summary
     assert all(store.reader.read_task(t, ensure_durable=True).phase == "cancelled" for t in (f1, f2, f3))  # type: ignore[union-attr]
 
-    # P1 #7: Paginated retry_group with scan_limit=1 retries all 3 cancelled tasks.
+    # CLI #10: retry_group selects ONLY failed tasks (cancelled tasks are not retried).
     _rebuild_all_obs(store, _cli_actor())
     rg = retry_group(
         shared_root,
@@ -1011,7 +1012,8 @@ def test_r1_multistep_group_cancel_pagination_and_worker_guards(tmp_path: Path) 
             actor=_cli_actor(), runtime_root=runtime_root, require_class_a_for_multiwriter=False
         ),
     )
-    assert rg.applied_count == 3
+    assert rg.applied_count == 0
+    assert all(store.reader.read_task(t, ensure_durable=True).phase == "cancelled" for t in (f1, f2, f3))  # type: ignore[union-attr]
 
     # P1 #8: resume_group_worker rejects draining; remove_group_worker(purge=True) refuses incomplete removal.
     drain_group_worker(shared_root, g_full, _MACHINE_B, actor=_cli_actor(), store=store)

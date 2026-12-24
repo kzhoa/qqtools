@@ -11,6 +11,7 @@ from typing import Any, Final, Literal
 
 from ..kernel import (
     ExpectedRevision,
+    ExternalVramPolicy,
     MachineName,
     Revision,
     RuntimeId,
@@ -57,10 +58,15 @@ class LocalConfigLockRank(IntEnum):
 
 
 AgentMode = Literal["daemon", "on_demand"]
+ExternalVramPolicyValue = Literal["prefer-clean", "skip-busy", "ignore"]
+DEFAULT_EXTERNAL_VRAM_POLICY: Final[ExternalVramPolicyValue] = "prefer-clean"
+DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB: Final[int] = 1024
 _VALID_AGENT_MODES: Final[frozenset[str]] = frozenset({"daemon", "on_demand"})
+_VALID_EXTERNAL_VRAM_POLICIES: Final[frozenset[str]] = frozenset(p.value for p in ExternalVramPolicy)
 _CONFIG_KEYS: Final[frozenset[str]] = frozenset(
     {"schema_version", "revision", "machine_name", "agent_mode", "loop_interval_s", "updated_at"}
 )
+_OPTIONAL_CONFIG_KEYS: Final[frozenset[str]] = frozenset({"external_vram_policy", "external_vram_threshold_mib"})
 
 
 def _validate_exact_keys(data: object, expected: frozenset[str], record_name: str) -> Mapping[str, object]:
@@ -87,6 +93,8 @@ class AgentConfig:
     agent_mode: AgentMode
     loop_interval_s: float = 5.0
     updated_at: str = ""
+    external_vram_policy: ExternalVramPolicyValue = DEFAULT_EXTERNAL_VRAM_POLICY
+    external_vram_threshold_mib: int = DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB
 
     def __post_init__(self) -> None:
         try:
@@ -132,6 +140,18 @@ class AgentConfig:
                 "invalid_config_timestamp",
                 f"config.updated_at must be empty or a strict ISO-8601 UTC timestamp, got {self.updated_at!r}.",
             )
+        if type(self.external_vram_policy) is not str or self.external_vram_policy not in _VALID_EXTERNAL_VRAM_POLICIES:
+            raise MachineConfigError(
+                "invalid_external_vram_policy",
+                (
+                    f"config.external_vram_policy must be one of {sorted(_VALID_EXTERNAL_VRAM_POLICIES)}, "
+                    f"got {self.external_vram_policy!r}."
+                ),
+            )
+        try:
+            require_strict_int(self.external_vram_threshold_mib, "config.external_vram_threshold_mib", min_value=1)
+        except ValidationError as exc:
+            raise MachineConfigError("invalid_external_vram_threshold_mib", exc.message) from exc
 
     def to_dict(self) -> dict[str, object]:
         """Serialize to canonical JSON-compatible dictionary."""
@@ -142,12 +162,24 @@ class AgentConfig:
             "agent_mode": self.agent_mode,
             "loop_interval_s": self.loop_interval_s,
             "updated_at": self.updated_at,
+            "external_vram_policy": self.external_vram_policy,
+            "external_vram_threshold_mib": self.external_vram_threshold_mib,
         }
 
     @classmethod
     def from_dict(cls, data: object) -> AgentConfig:
         """Strictly validate and parse a ``config.json`` dictionary."""
-        mapping = _validate_exact_keys(data, _CONFIG_KEYS, "config")
+        if not isinstance(data, Mapping):
+            raise MachineConfigError("invalid_config_record", f"config must be a mapping, got {type(data).__name__}.")
+        present = set(data.keys())
+        missing = sorted(_CONFIG_KEYS - present)
+        extra = sorted(present - (_CONFIG_KEYS | _OPTIONAL_CONFIG_KEYS))
+        if missing or extra:
+            raise MachineConfigError(
+                "invalid_config_keys",
+                f"config keys mismatch (missing={missing}, extra={extra}).",
+            )
+        mapping = data
         try:
             version = require_strict_int(mapping["schema_version"], "config.schema_version", min_value=1)
             rev_int = require_strict_int(mapping["revision"], "config.revision", min_value=0)
@@ -172,6 +204,8 @@ class AgentConfig:
                 "invalid_config_timestamp",
                 f"config.updated_at must be a str, got {type(updated_at).__name__}.",
             )
+        ext_policy = mapping.get("external_vram_policy", DEFAULT_EXTERNAL_VRAM_POLICY)
+        ext_threshold = mapping.get("external_vram_threshold_mib", DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB)
         return cls(
             schema_version=2,
             revision=Revision(rev_int),
@@ -179,6 +213,8 @@ class AgentConfig:
             agent_mode=agent_mode,  # type: ignore[arg-type]
             loop_interval_s=loop_interval_s,
             updated_at=updated_at,
+            external_vram_policy=ext_policy,  # type: ignore[arg-type]
+            external_vram_threshold_mib=ext_threshold,  # type: ignore[arg-type]
         )
 
 
@@ -325,6 +361,8 @@ class MachineConfigStore:
                 agent_mode=config.agent_mode,
                 loop_interval_s=config.loop_interval_s,
                 updated_at=config.updated_at,
+                external_vram_policy=config.external_vram_policy,
+                external_vram_threshold_mib=config.external_vram_threshold_mib,
             )
             if current is not None and config.machine_name != current.machine_name:
                 if registry is None:
@@ -383,6 +421,8 @@ class MachineConfigStore:
                 agent_mode=mode,  # type: ignore[arg-type]
                 loop_interval_s=current.loop_interval_s,
                 updated_at=timestamp,
+                external_vram_policy=current.external_vram_policy,
+                external_vram_threshold_mib=current.external_vram_threshold_mib,
             )
             self._write_config(updated)
             return updated
@@ -428,6 +468,8 @@ class MachineConfigStore:
                     agent_mode=current.agent_mode,
                     loop_interval_s=current.loop_interval_s,
                     updated_at=timestamp,
+                    external_vram_policy=current.external_vram_policy,
+                    external_vram_threshold_mib=current.external_vram_threshold_mib,
                 )
                 self._write_config(updated)
                 return updated

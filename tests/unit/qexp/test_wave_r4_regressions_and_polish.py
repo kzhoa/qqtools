@@ -165,9 +165,10 @@ def test_p1_4_task_list_views_fields_order_and_json_exclusion(tmp_path: Path) ->
     rc_bad, _, _ = _cli(["task", "list", "--view", "progress", "--json"], rt=rt, cwd=proj)
     assert rc_bad != 0
 
+    task_id = json.loads(out_s)["task_ids"][0]
     rc_v, out_v, err_v = _cli(["task", "list", "--view", "progress", "--order", "latest"], rt=rt, cwd=proj)
     assert rc_v == 0, err_v
-    assert "job-1" in out_v
+    assert task_id in out_v and "State" in out_v
 
     rc_f, out_f, err_f = _cli(["task", "list", "--fields", "phase,name,placement"], rt=rt, cwd=proj)
     assert rc_f == 0, err_f

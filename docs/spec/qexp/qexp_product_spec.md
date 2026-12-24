@@ -2430,10 +2430,12 @@ compensation.
 notification policy independently. One malformed section makes the aggregate incomplete.
 `agent config show` and `agent config set` operate on the MachineRuntime. Notifications have one
 enabled switch and one complete Feishu destination per scope. `qexp notify setup` enables
-the global default for the selected MachineRuntime. `qexp notify show`, `set`, and `reset`
-also default to global scope. Pass `--scope project` to use the selected Project's policy. A
-Project's sparse explicit fields override global values. Destination and signing form one
-credential bundle. An explicit disable or invalid Project override suppresses delivery.
+the global default for the selected MachineRuntime (unless `-p/--project` or `--scope project`
+selects a Project). `qexp notify show`, `set`, and `reset` default to `global` scope unless
+`-p/--project` is supplied (which implicitly selects `project` scope unless `--scope global` is
+explicitly passed) or `--scope project` is passed. A Project's sparse explicit fields override
+global values. Destination and signing form one credential bundle. An explicit disable or invalid
+Project override suppresses delivery.
 
 `project config reset SECTION` removes the explicit override and restores inheritance or the built-in
 default after validating the existing state. `notify reset` writes a revisioned tombstone.

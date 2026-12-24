@@ -7,6 +7,7 @@ imported by Tier 0-3C modules.
 
 from __future__ import annotations
 
+import hmac
 import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ from .. import storage as storage_mod
 from ..kernel import (
     ConflictError,
     Digest,
+    FailClosedError,
     GroupName,
     MachineName,
     OperationId,
@@ -45,7 +47,9 @@ from ._group_control_types import (
     _generate_tx_id,
     _group_scope_key,
     _normalize_utc,
+    _parse_scan_cursor,
     _require_type,
+    _sign_cursor_dict,
 )
 from .events import (
     NULL_PROJECTION_SINK,
@@ -455,7 +459,18 @@ class GroupControlService:
         actor.require(PrincipalCapabilities.MUTATE_QUEUE_CONTROL, operation="create_group")
         resolved_tx_id = tx_id if tx_id is not None else _generate_tx_id("create_group")
         now_str = _normalize_utc(updated_at)
-        initial_workers = dict(worker_set) if worker_set is not None else {}
+        initial_workers = (
+            dict(worker_set)
+            if worker_set is not None
+            else {
+                actor.machine_name.value: GroupWorkerEntry(
+                    state="active",
+                    scheduling_role="primary",
+                    gpu_limit_gpus=None,
+                    state_epoch=0,
+                )
+            }
+        )
         group_scope = _group_scope_key(group_name)
         deps = self._rt.deps
         locks = (
@@ -691,6 +706,45 @@ class GroupControlService:
             actor=actor,
             fence=fence,
         )
+
+    def verify_worker_removal_obligation_binding(
+        self,
+        *,
+        obligation_id: OperationId,
+        group_name: GroupName,
+        machine_name: MachineName,
+        expected_worker_state_epoch: int,
+        terminate_running: bool,
+        cursor: Mapping[str, Any],
+    ) -> bool:
+        """Verify durable intent and HMAC-signed cursor prove this obligation owns the removal."""
+        parsed_intent = self._rt.read_obligation_intent(obligation_id, ensure_durable=True)
+        if parsed_intent is None:
+            return False
+        raw_obl_id, raw_kind, raw_group, raw_machine, auth_terminate, hmac_key = parsed_intent
+        if (
+            raw_obl_id != obligation_id.value
+            or raw_kind != "worker_remove"
+            or raw_group != group_name.value
+            or raw_machine != machine_name.value
+            or auth_terminate != terminate_running
+        ):
+            return False
+        if not cursor:
+            return False
+        try:
+            auth_cursor = _parse_scan_cursor(cursor)
+        except (ValidationError, FailClosedError):
+            return False
+        if (
+            auth_cursor.obligation_id != obligation_id.value
+            or auth_cursor.group_name != group_name.value
+            or auth_cursor.generation != expected_worker_state_epoch
+            or auth_cursor.cursor_mac is None
+        ):
+            return False
+        expected_mac = _sign_cursor_dict(auth_cursor.to_dict(), hmac_key)
+        return hmac.compare_digest(auth_cursor.cursor_mac.encode("utf-8"), expected_mac.encode("utf-8"))
 
 
 __all__ = (

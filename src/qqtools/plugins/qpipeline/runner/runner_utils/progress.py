@@ -522,10 +522,10 @@ class PlainProgress:
         pass
 
     def on_eval_start(self, context: EvaluationStartedFact):
-        pass
+        self.current_stage = context.stage.value
 
     def on_eval_end(self, context: EvaluationCommittedFact):
-        pass
+        self.current_stage = "train"
 
 
 def create_progress_strategy(render_mode: str, logger: Any, print_freq: int) -> ProgressStrategy:

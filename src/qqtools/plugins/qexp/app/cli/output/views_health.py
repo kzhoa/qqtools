@@ -731,25 +731,37 @@ def render_idle_job(payload: Any, ctx: RenderContext) -> str:
             lines = [render_hero(Hero("disabled", "Idle job config", scalar="not configured"), style)]
             return "\n".join(lines)
         enabled = bool(_get(cfg, "enabled", False))
-        cmd = _seq(_get(cfg, "command"))
+        raw_cmd = _get(cfg, "command")
+        cmd_text: str | None = None
+        if isinstance(raw_cmd, str):
+            sanitized = sanitize_text(raw_cmd, empty="")
+            if sanitized:
+                cmd_text = sanitized
+        elif cmd := _seq(raw_cmd):
+            cmd_text = " ".join(sanitize_text(c) for c in cmd)
         gpus = _seq(_get(cfg, "gpu_ids"))
         scalar = (
             ("updated" if changed else "unchanged") if changed is not None else ("enabled" if enabled else "disabled")
         )
         lines = [render_hero(Hero("enabled" if enabled else "disabled", "Idle job config", scalar=scalar), style)]
         kv_rows: list[tuple[str, Any]] = [("Enabled", "yes" if enabled else "no")]
-        if cmd:
-            kv_rows.append(("Command", " ".join(sanitize_text(c) for c in cmd)))
+        if cmd_text:
+            kv_rows.append(("Command", cmd_text))
         if gpus:
             kv_rows.append(("GPUs", ",".join(str(g) for g in gpus)))
         for label, key in (
             ("Idle delay", "idle_delay_seconds"),
             ("Trigger delay", "trigger_delay_seconds"),
-            ("Stop grace", "stop_grace_seconds"),
-            ("Working dir", "working_directory"),
         ):
             if (val := _get(cfg, key)) is not None:
                 kv_rows.append((label, val))
+        stop_val = _get(cfg, "stop_timeout_seconds")
+        if stop_val is None:
+            stop_val = _get(cfg, "stop_grace_seconds")
+        if stop_val is not None:
+            kv_rows.append(("Stop timeout", stop_val))
+        if (val := _get(cfg, "working_directory")) is not None:
+            kv_rows.append(("Working dir", val))
         blocks: list[str | None] = ["\n".join(lines), render_kv_details(Section("Settings", tuple(kv_rows)), style)]
         return _join_blocks(blocks)
     lines = [render_hero(Hero(sanitize_text(_get(payload, "capability_status"), empty="unknown"), "Idle job"), style)]

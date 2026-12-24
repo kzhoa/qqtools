@@ -19,7 +19,7 @@ from ...kernel.errors import FailClosedError, QexpError
 from ...machine import DEFAULT_MACHINE_RUNTIME_ROOT, MACHINE_RUNTIME_ROOT_ENV, MachineConfigStore, MachinePaths
 from ...storage import StorageError, read_only_guard
 from ...storage.codec import StrictJsonCodec
-from ..commands.context import resolve_project
+from ..commands.context import machine_not_initialized_error, resolve_project
 from ..commands.models import CommandError, OperationalError, ProjectResolution, RemediationStep, UsageError
 from ..formatting import encode_display_text
 from ..queries.facade import QueryFacade
@@ -33,7 +33,14 @@ from .io_ux import (
 )
 from .output import CliOutput, OutputKind, RenderContext, render
 from .output.registry import format_project_source_suffix
-from .parser import _JsonParseError, _SubmissionParseError, build_parser, parse_error_mode
+from .parser import (
+    _cli_arguments,
+    _JsonParseError,
+    _root_command_index,
+    _SubmissionParseError,
+    build_parser,
+    parse_error_mode,
+)
 from .spec import CommandSpec, OutputMode, get_command_spec
 
 HandlerFn = Callable[[argparse.Namespace, "CliRuntimeContext"], "CliOutput | int"]
@@ -117,6 +124,7 @@ class CliRuntimeContext:
     activity: ActivityIndicator | None = None
     agent_run_handler: Callable[[Sequence[str]], int] | None = None
     project_notice_emitted: bool = False
+    submission_mode: Literal["command", "file"] | None = None
 
 
 def _lexical_abs(raw: str | Path, *, cwd: Path, env: Mapping[str, str]) -> Path:
@@ -174,8 +182,28 @@ def resolve_machine_paths(ctx: CliRuntimeContext) -> MachinePaths:
     return MachinePaths.resolve(resolve_runtime_root(ctx), env=ctx.env)
 
 
+def _detect_submission_mode(argv: Sequence[str]) -> Literal["command", "file"] | None:
+    """Best-effort detection of ``run``/``clone`` submission mode using parser prefix helpers."""
+    prefix = _cli_arguments(argv)
+    root_idx = _root_command_index(prefix)
+    cmd = prefix[root_idx] if root_idx < len(prefix) else None
+    if cmd == "clone":
+        return "command"
+    if cmd == "run":
+        opts = prefix[root_idx + 1 :]
+        has_file = any(tok in {"-f", "--file"} or tok.startswith("--file=") for tok in opts)
+        return "file" if has_file else "command"
+    return None
+
+
 def local_machine_name(ctx: CliRuntimeContext, *, default: str = "local") -> str:
     """Read local machine name from config read-only, falling back to ``default``."""
+    if ctx.submission_mode is not None:
+        paths = resolve_machine_paths(ctx)
+        cfg = MachineConfigStore(paths).load_readonly()
+        if cfg is None:
+            raise machine_not_initialized_error()
+        return cfg.machine_name.value
     try:
         paths = resolve_machine_paths(ctx)
         cfg = MachineConfigStore(paths).load_readonly()
@@ -207,12 +235,15 @@ def resolve_project_ctx(
             code="project_required",
             remediation=(RemediationStep("Pass --project PATH explicitly"),),
         )
+    is_submission = ctx.submission_mode is not None
     return resolve_project(
         project_arg=candidate,
         manifest_path=manifest_path,
         runtime_root=resolve_runtime_root(ctx),
         env=ctx.env,
         invocation_cwd=ctx.cwd,
+        allow_project_id=not is_submission,
+        require_local_binding=is_submission,
     )
 
 
@@ -498,9 +529,49 @@ def _effective_error_exit_code(exc: BaseException) -> int:
 def _emit_error(exc: BaseException, ctx: CliRuntimeContext) -> int:
     exit_code = _effective_error_exit_code(exc)
     if ctx.output_format == "json":
-        payload = format_json_error(exc)
-        payload["error"]["exit_code"] = exit_code
-        encoded = _JSON_CODEC.encode_pretty_bytes(payload, record_type="cli_error").decode("utf-8")
+        base_payload = format_json_error(exc)
+        err_obj = base_payload["error"]
+        err_obj["exit_code"] = exit_code
+        if ctx.submission_mode is not None:
+            code = err_obj.get("code")
+            if code == "commit_unknown":
+                outcome = "unknown"
+            elif code == "submission_pending":
+                outcome = "pending"
+            else:
+                outcome = "rejected"
+            details = getattr(exc, "details", None)
+            sub_ctx = details.get("submission_context") if isinstance(details, Mapping) else None
+            sub_map = sub_ctx if isinstance(sub_ctx, Mapping) else {}
+            op_obj = sub_map.get("operation")
+            if not isinstance(op_obj, Mapping):
+                raw_op_id = details.get("operation_id") if isinstance(details, Mapping) else None
+                op_obj = None if raw_op_id is None else {"id": raw_op_id, "state": None}
+            idem_key = sub_map.get("idempotency_key")
+            if idem_key is None and isinstance(details, Mapping):
+                idem_key = details.get("idempotency_key")
+            group_obj = sub_map.get("group")
+            payload: dict[str, Any] = {
+                "schema_version": 1,
+                "mode": ctx.submission_mode,
+                "outcome": outcome,
+                "project": sub_map.get("project"),
+                "group": {
+                    "name": group_obj.get("name"),
+                    "source": group_obj.get("source"),
+                    "disposition": None,
+                }
+                if isinstance(group_obj, Mapping)
+                else {"name": None, "source": None, "disposition": None},
+                "operation": None if op_obj is None else dict(op_obj),
+                "idempotency_key": idem_key,
+                "task_ids": [],
+                "preview": None,
+                "error": err_obj,
+            }
+            encoded = _JSON_CODEC.encode_pretty_bytes(payload, record_type="submission_error").decode("utf-8")
+        else:
+            encoded = _JSON_CODEC.encode_pretty_bytes(base_payload, record_type="cli_error").decode("utf-8")
         _write_line(ctx.stdout, encoded)
     else:
         _write_line(ctx.stderr, format_human_error(exc, details=ctx.details, color=bool(ctx.color and ctx.is_tty)))
@@ -517,6 +588,7 @@ def _build_runtime_context(
     cwd: Path,
     env: Mapping[str, str],
     agent_run_handler: Callable[[Sequence[str]], int] | None,
+    command_handler: str | None = None,
 ) -> CliRuntimeContext:
     raw_rt = getattr(args, "machine_runtime_root", None) or getattr(args, "runtime_root", None)
     resolved_rt = _lexical_abs(raw_rt, cwd=cwd, env=env) if raw_rt else runtime_root
@@ -524,6 +596,11 @@ def _build_runtime_context(
     out_tty = is_output_tty(stdout)
     term = env.get("TERM", "")
     color = out_tty and not bool(env.get("NO_COLOR")) and term != "dumb"
+    sub_mode: Literal["command", "file"] | None = None
+    if command_handler == "porcelain_run":
+        sub_mode = "file" if getattr(args, "manifest_file", None) else "command"
+    elif command_handler == "porcelain_clone":
+        sub_mode = "command"
     return CliRuntimeContext(
         runtime_root=resolved_rt,
         expected_machine=getattr(args, "expect_machine", None),
@@ -543,6 +620,7 @@ def _build_runtime_context(
         cwd=cwd,
         env=env,
         agent_run_handler=agent_run_handler,
+        submission_mode=sub_mode,
     )
 
 
@@ -584,6 +662,7 @@ def dispatch_cli(
         cwd=cur_cwd,
         env=env_map,
         agent_run_handler=agent_run_handler,
+        submission_mode=_detect_submission_mode(raw_argv),
     )
 
     parser = build_parser()
@@ -617,6 +696,7 @@ def dispatch_cli(
         cwd=cur_cwd,
         env=env_map,
         agent_run_handler=agent_run_handler,
+        command_handler=spec.handler,
     )
     is_watch = bool(getattr(args, "watch", False))
     allow_activity = (

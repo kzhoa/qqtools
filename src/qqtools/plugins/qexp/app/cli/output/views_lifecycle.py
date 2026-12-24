@@ -352,7 +352,9 @@ def render_project_operation(payload: Any, ctx: RenderContext) -> str:
             "enabled" if data.get("enabled") is True else ("disabled" if data.get("enabled") is False else "completed")
         )
     low_act, low_stat = action.lower(), status.lower()
-    if low_stat in {"failed", "error", "blocked", "conflict"}:
+    if low_stat in {"failed", "error", "blocked", "conflict"} or (
+        low_act == "retire plan" and data.get("can_retire") is False
+    ):
         hero_state = "blocked"
     elif low_stat in {"outcome_unknown", "partially_committed", "partial"}:
         hero_state = "degraded"
@@ -395,10 +397,25 @@ def render_project_operation(payload: Any, ctx: RenderContext) -> str:
                 f"Stopped tasks: {', '.join(encode_display_text(str(t)) for t in data['stopped_task_ids'])}", style
             )
         )
+    if data.get("plan_id"):
+        blocks.append(rail_indent(f"Plan ID: {encode_display_text(str(data['plan_id']))}", style))
+    if "can_retire" in data:
+        blocks.append(rail_indent(f"Eligible to retire: {'yes' if data.get('can_retire') else 'no'}", style))
+    if _is_seq(data.get("blockers")) and data["blockers"]:
+        blocks.append(
+            rail_indent(f"Blockers: {', '.join(encode_display_text(str(b)) for b in data['blockers'])}", style)
+        )
+    if _is_seq(data.get("active_task_ids")) and data["active_task_ids"]:
+        blocks.append(
+            rail_indent(
+                f"Active tasks: {', '.join(encode_display_text(str(t)) for t in data['active_task_ids'])}", style
+            )
+        )
     if data.get("operation_id") and not ctx.details:
         blocks.append(rail_indent(f"Operation ID: {encode_display_text(str(data['operation_id']))}", style))
-    if data.get("expected"):
-        blocks.append(rail_indent(f"Expected token: {encode_display_text(str(data['expected']))}", style))
+    expected_token = data.get("expected_digest") or data.get("expected")
+    if expected_token:
+        blocks.append(rail_indent(f"Expected token: {encode_display_text(str(expected_token))}", style))
     blocks.extend(_adoption_cues(data, style))
     blocks.extend(render_cue(Cue(text=_reason_text(item)), style) for item in _dedup_warnings(data.get("warnings")))
     if ctx.details:
@@ -415,6 +432,12 @@ def render_project_operation(payload: Any, ctx: RenderContext) -> str:
                 ("Inventory revision", data.get("inventory_revision")),
                 ("Inventory converged", data.get("inventory_converged")),
                 ("Operation ID", _scalar(data.get("operation_id"))),
+                ("Plan ID", _scalar(data.get("plan_id"))),
+                ("Can retire", data.get("can_retire")),
+                ("Lease expires at", _scalar(data.get("lease_expires_at"))),
+                ("Clock observation ID", _scalar(data.get("clock_observation_id"))),
+                ("Inventory digest", _scalar(data.get("inventory_digest"))),
+                ("Expected digest", _scalar(data.get("expected_digest") or data.get("expected"))),
                 ("Phase", _scalar(data.get("phase"))),
                 ("Source", _scalar(data.get("source"))),
             ),
@@ -436,8 +459,24 @@ def render_project_register(payload: Any, ctx: RenderContext) -> str:
     """Render ``PROJECT_REGISTER`` for single binding or multi-project results."""
     data, style = _as_map(payload), _style(ctx)
     raw = data.get("projects")
-    items = [_as_map(x) for x in raw] if _is_seq(raw) else [data]
+    raw_failures = data.get("failures")
+    if not _is_seq(raw_failures):
+        raw_failures = data.get("failed") if _is_seq(data.get("failed")) else data.get("errors")
+    failure_items = [
+        {
+            "project_id": f.get("project_id"),
+            "shared_root": f.get("shared_root"),
+            "machine_name": f.get("machine_name"),
+            "status": "failed",
+            "reason": f.get("error") or f.get("reason") or f.get("code") or "registration_failed",
+        }
+        for f in (_as_map(x) for x in (raw_failures if _is_seq(raw_failures) else ()))
+    ]
+    items = ([_as_map(x) for x in raw] if _is_seq(raw) else [data]) + failure_items
     if not items:
+        failed_count = data.get("failed_count")
+        if type(failed_count) is int and failed_count > 0:
+            return style.bold(f"Project enrollment: 0 registered, {failed_count} failed")
         return style.dim("No project entries.")
     if len(items) == 1:
         item = items[0]
@@ -531,9 +570,10 @@ def _list_entry(
         notes.append("mount unavailable")
         active = False
     if item.get("inventory_converged") is False:
-        notes.append(
-            f"effective: {label}, inventory: {'enabled' if item.get('inventory_enabled', True) else 'disabled'}"
-        )
+        eff_text = "enabled" if eff is True else ("disabled" if eff is False else "unregistered")
+        inv_val = item.get("inventory_enabled")
+        inv_text = "enabled" if inv_val is True else ("disabled" if inv_val is False else "missing")
+        notes.append(f"effective: {eff_text}, inventory: {inv_text}")
     if raw_status == "name_mismatch" or isinstance(item.get("name_mismatch"), Mapping):
         notes.append("name mismatch")
         active = False
@@ -595,8 +635,10 @@ def render_project_list(payload: Any, ctx: RenderContext) -> str:
                 ),
                 style,
             ),
-            *_hint_lines(OutputKind.PROJECT_LIST, {"empty": False}, ctx, style, project_path=first_path),
         ]
+        if any(e[0].get("inventory_converged") is False for e in entries):
+            blocks.append(render_cue(Cue(text="Some project inventory mirrors are still syncing."), style))
+        blocks.extend(_hint_lines(OutputKind.PROJECT_LIST, {"empty": False}, ctx, style, project_path=first_path))
         return "\n".join(blocks)
 
     max_m = max((display_width(e[2]) for e in entries), default=0)
@@ -804,8 +846,9 @@ def render_project_up(payload: Any, ctx: RenderContext) -> str:
             )
     if data.get("operation_id") and not ctx.details:
         blocks.append(rail_indent(f"Operation ID: {encode_display_text(str(data['operation_id']))}", style))
-    if data.get("expected"):
-        blocks.append(rail_indent(f"Expected token: {encode_display_text(str(data['expected']))}", style))
+    expected_token = data.get("expected_digest") or data.get("expected")
+    if expected_token:
+        blocks.append(rail_indent(f"Expected token: {encode_display_text(str(expected_token))}", style))
     blocks.extend(_adoption_cues(data, style))
     blocks.extend(
         render_cue(Cue(text=_reason_text(w)), style)

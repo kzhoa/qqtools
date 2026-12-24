@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import re
 import secrets
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -34,6 +35,8 @@ from .events import (
     project_reason,
 )
 from .format import FORMAT_VERSION
+from .gather import GatherStore
+from .group_cell import GroupCellStore
 from .layout import (
     ATTEMPT_ARCHIVE_MAX_BYTES,
     CLAIM_ARCHIVE_MAX_BYTES,
@@ -43,7 +46,7 @@ from .layout import (
     ready_owner_scope_key,
 )
 from .lease import LeasePolicyStore, archive_clock_observation, read_task_lease
-from .locks import ProjectLockManager
+from .locks import LockSpec, ProjectLockManager
 from .scope_fence import ScopeTouch
 from .task_cell import (
     DetachedAttemptEntry,
@@ -65,7 +68,7 @@ SupersedeTargetPhase = Literal["queued", "cancelled"]
 TerminationTarget = Literal["active", "detached"]
 
 _TERMINAL_PHASES: Final[frozenset[str]] = frozenset({"succeeded", "failed", "cancelled"})
-_RETRYABLE_PHASES: Final[frozenset[str]] = frozenset({"failed", "cancelled"})
+_RETRYABLE_PHASES: Final[frozenset[str]] = frozenset({"failed"})
 _SUPERSEDE_TARGETS: Final[frozenset[str]] = frozenset({"queued", "cancelled"})
 _SYNC_ALLOWED_ATTEMPT_PHASES: Final[frozenset[str]] = frozenset({"starting", "running"})
 _POST_LAUNCH_ATTEMPT_PHASES: Final[frozenset[str]] = frozenset({"starting", "running"})
@@ -812,6 +815,7 @@ class ExecutionLifecycleService:
         actor: kernel.VerifiedActor,
         updated_at: str,
         fence: storage.MutationFence | None,
+        extra_locks: Sequence[LockSpec] = (),
     ) -> TaskPublishResult:
         return self._tasks.publish_task_via_tx(
             self._tx,
@@ -820,6 +824,7 @@ class ExecutionLifecycleService:
             tx_id=tx_id,
             build_update=build_update,
             scope_touches=scope_touches,
+            extra_locks=extra_locks,
             actor=actor,
             updated_at=updated_at,
             commit_nonce=commit_nonce,
@@ -1536,22 +1541,29 @@ class ExecutionLifecycleService:
         self,
         req: ExpirePrelaunchRequest,
         *,
-        reclaimer_clock: kernel.ClockObservation,
+        reclaimer_clock: kernel.ClockObservation | None = None,
         actor: kernel.VerifiedActor,
         fence: storage.MutationFence | None = None,
     ) -> ExpireClaimOutcome:
-        """Reclaim an expired pre-launch ``bounded_lease`` claim using dual-clock proof."""
+        """Reclaim an expired pre-launch ``bounded_lease`` claim or close a same-holder pre-launch claim."""
         _require_type("req", req, ExpirePrelaunchRequest)
-        _require_type("reclaimer_clock", reclaimer_clock, kernel.ClockObservation)
+        _require_type("reclaimer_clock", reclaimer_clock, kernel.ClockObservation, optional=True)
         _require_type("actor", actor, kernel.VerifiedActor)
         _require_type("fence", fence, storage.MutationFence, optional=True)
         _require_any_capability(actor, _EXPIRE_CAPABILITIES, operation="expire_prelaunch_claim")
 
         tx_id = req.tx_id if req.tx_id is not None else _generate_tx_id("expire_prelaunch")
         commit_nonce = secrets.token_hex(16)
-        now_utc = kernel.parse_utc_strict(req.expired_at) if req.expired_at is not None else reclaimer_clock.observed_at
+        now_utc = (
+            kernel.parse_utc_strict(req.expired_at)
+            if req.expired_at is not None
+            else (
+                reclaimer_clock.observed_at
+                if reclaimer_clock is not None
+                else kernel.parse_utc_strict(_normalize_utc(None, "expired_at"))
+            )
+        )
         now_str = kernel.format_utc_seconds(now_utc)
-        now_mono = reclaimer_clock.monotonic_observed_at if req.now_monotonic is None else req.now_monotonic
         input_digest = _canonical_input_digest(
             "expire_prelaunch",
             {
@@ -1560,7 +1572,7 @@ class ExecutionLifecycleService:
                 "fencing_token": req.fencing_token.value,
                 "expired_at": req.expired_at,
                 "now_monotonic": req.now_monotonic,
-                "reclaimer_observation_id": reclaimer_clock.observation_id,
+                "reclaimer_observation_id": None if reclaimer_clock is None else reclaimer_clock.observation_id,
                 "reason": req.reason,
                 "effect_id": req.effect_id,
             },
@@ -1574,8 +1586,13 @@ class ExecutionLifecycleService:
             op_kind="expire_prelaunch",
             include_ready=True,
         )
-        obs_path = str(
-            self._layout.machine_clock_observations_dir(actor.machine_name) / f"{reclaimer_clock.observation_id}.json"
+        obs_path = (
+            None
+            if reclaimer_clock is None
+            else str(
+                self._layout.machine_clock_observations_dir(actor.machine_name)
+                / f"{reclaimer_clock.observation_id}.json"
+            )
         )
         release_holder: list[ReleaseDueRecord | None] = [None]
 
@@ -1589,67 +1606,87 @@ class ExecutionLifecycleService:
                 raise kernel.ConflictError("attempt_id_mismatch", "Active attempt_id does not match request.")
             if claim.fencing_token != req.fencing_token:
                 raise kernel.ConflictError("fencing_token_mismatch", "Active fencing_token does not match request.")
-            if claim.authority_mode is not kernel.AuthorityMode.BOUNDED_LEASE:
-                raise kernel.ConflictError(
-                    "claim_already_holder_bound", "Cannot expire a claim that is already holder_bound."
-                )
             if attempt is not None and (attempt.phase in _POST_LAUNCH_ATTEMPT_PHASES or attempt.launch_consumed):
                 raise kernel.ConflictError(
                     "claim_already_holder_bound",
-                    "Cannot expire a claim once launch is authorized or consumed.",
+                    "Cannot expire a holder_bound claim once launch is authorized or consumed.",
                 )
-
-            obs_age = now_mono - reclaimer_clock.monotonic_observed_at
-            if obs_age < 0.0:
-                raise kernel.ConflictError(
-                    "clock_monotonic_regression", "now_monotonic precedes reclaimer clock observation."
-                )
-            if obs_age > lease_policy.clock_observation_max_age_seconds:
-                raise kernel.ConflictError(
-                    "reclaimer_clock_stale", "Reclaimer clock observation exceeds max age policy."
-                )
-            reclaimer_bound = reclaimer_clock.bound_at(now_mono)
-            if reclaimer_bound > lease_policy.max_clock_skew_seconds:
-                raise kernel.ConflictError(
-                    "reclaimer_clock_unhealthy", "Reclaimer clock error bound exceeds lease policy limit."
-                )
-
-            lease_rec = read_task_lease(
-                self._layout,
-                storage=self._storage,
-                task_id=req.task_id,
-                fencing_token=req.fencing_token,
+            is_same_holder = (
+                claim.machine_name == actor.machine_name
+                and claim.registration_generation == actor.registration_generation
             )
-            if lease_rec is None:
-                _fail(
-                    "task_lease_missing",
-                    f"Missing lease.{req.fencing_token.value}.json for task {req.task_id.value!r}.",
-                    ProjectReasonCode.DURABILITY_UNKNOWN,
-                )
-            if (
-                lease_rec.attempt_id != claim.attempt_id
-                or lease_rec.fencing_token != claim.fencing_token
-                or lease_rec.machine_name != claim.machine_name
-            ):
-                raise kernel.ConflictError("lease_identity_mismatch", "Lease file does not match active claim.")
-            if lease_rec.clock_error_bound_seconds > lease_policy.max_clock_skew_seconds:
+            if claim.authority_mode is kernel.AuthorityMode.HOLDER_BOUND and not is_same_holder:
                 raise kernel.ConflictError(
-                    "holder_clock_bound_invalid", "Holder lease clock bound exceeds lease policy limit."
+                    "claim_already_holder_bound", "Cannot expire another holder's holder_bound claim."
                 )
 
-            expires_at = kernel.parse_utc_strict(lease_rec.lease_expires_at)
-            if not kernel.can_reclaim_prelaunch_lease(
-                expires_at,
-                lease_rec.clock_error_bound_seconds,
-                reclaimer_bound,
-                now_utc=now_utc,
-            ):
-                allowed_at = kernel.reclaim_allowed_at(expires_at, lease_rec.clock_error_bound_seconds, reclaimer_bound)
-                raise kernel.ConflictError(
-                    "lease_not_expired",
-                    f"Lease cannot be reclaimed before {kernel.format_utc_seconds(allowed_at)} (now={now_str}).",
-                )
+            is_holder_prelaunch_close = is_same_holder and (
+                claim.authority_mode is kernel.AuthorityMode.HOLDER_BOUND or req.reason == "authorize_launch_rejected"
+            )
 
+            lease_rec: Any = None
+            reclaimer_bound: float | None = None
+            if not is_holder_prelaunch_close:
+                eval_mono = req.now_monotonic if req.now_monotonic is not None else time.monotonic()
+                if reclaimer_clock is None:
+                    raise kernel.ConflictError(
+                        "reclaimer_clock_unhealthy", "Reclaimer clock observation is required for bounded_lease expiry."
+                    )
+                obs_age = eval_mono - reclaimer_clock.monotonic_observed_at
+                if obs_age < 0.0:
+                    raise kernel.ConflictError(
+                        "clock_monotonic_regression", "now_monotonic precedes reclaimer clock observation."
+                    )
+                if obs_age > lease_policy.clock_observation_max_age_seconds:
+                    raise kernel.ConflictError(
+                        "reclaimer_clock_stale", "Reclaimer clock observation exceeds max age policy."
+                    )
+                reclaimer_bound = reclaimer_clock.bound_at(eval_mono)
+                if reclaimer_bound > lease_policy.max_clock_skew_seconds:
+                    raise kernel.ConflictError(
+                        "reclaimer_clock_unhealthy", "Reclaimer clock error bound exceeds lease policy limit."
+                    )
+
+                lease_rec = read_task_lease(
+                    self._layout,
+                    storage=self._storage,
+                    task_id=req.task_id,
+                    fencing_token=req.fencing_token,
+                )
+                if lease_rec is None:
+                    _fail(
+                        "task_lease_missing",
+                        f"Missing lease.{req.fencing_token.value}.json for task {req.task_id.value!r}.",
+                        ProjectReasonCode.DURABILITY_UNKNOWN,
+                    )
+                if (
+                    lease_rec.attempt_id != claim.attempt_id
+                    or lease_rec.fencing_token != claim.fencing_token
+                    or lease_rec.machine_name != claim.machine_name
+                ):
+                    raise kernel.ConflictError("lease_identity_mismatch", "Lease file does not match active claim.")
+                if lease_rec.clock_error_bound_seconds > lease_policy.max_clock_skew_seconds:
+                    raise kernel.ConflictError(
+                        "holder_clock_bound_invalid", "Holder lease clock bound exceeds lease policy limit."
+                    )
+
+                expires_at = kernel.parse_utc_strict(lease_rec.lease_expires_at)
+                if not kernel.can_reclaim_prelaunch_lease(
+                    expires_at,
+                    lease_rec.clock_error_bound_seconds,
+                    reclaimer_bound,
+                    now_utc=now_utc,
+                ):
+                    allowed_at = kernel.reclaim_allowed_at(
+                        expires_at, lease_rec.clock_error_bound_seconds, reclaimer_bound
+                    )
+                    raise kernel.ConflictError(
+                        "lease_not_expired",
+                        f"Lease cannot be reclaimed before {kernel.format_utc_seconds(allowed_at)} (now={now_str}).",
+                    )
+
+            cancel_requested = bool(agg.control.terminate_running or agg.control.cancellation_requested_at is not None)
+            target_phase: Literal["queued", "cancelled"] = "cancelled" if cancel_requested else "queued"
             release_due = _build_release_due(
                 agg,
                 claim,
@@ -1666,10 +1703,24 @@ class ExecutionLifecycleService:
                 phase="cancelled",
                 tx_id=tx_id,
                 archived_at=now_str,
-                final=False,
+                final=cancel_requested,
                 claim=claim,
                 attempt=attempt,
                 reason=req.reason,
+            )
+            claim_extra: dict[str, Any] = (
+                {
+                    "lease_expires_at": lease_rec.lease_expires_at,
+                    "holder_bound_seconds": lease_rec.clock_error_bound_seconds,
+                    "reclaimer_observation_id": reclaimer_clock.observation_id,
+                    "reclaimer_bound_seconds": reclaimer_bound,
+                }
+                if lease_rec is not None and reclaimer_clock is not None
+                else {
+                    "holder_prelaunch_close": True,
+                    "authority_mode": claim.authority_mode.value,
+                    "target_phase": target_phase,
+                }
             )
             claim_payload = _build_claim_archive_payload(
                 agg,
@@ -1678,17 +1729,22 @@ class ExecutionLifecycleService:
                 archived_at=now_str,
                 reason=req.reason,
                 launch_consumed=False,
-                extra={
-                    "lease_expires_at": lease_rec.lease_expires_at,
-                    "holder_bound_seconds": lease_rec.clock_error_bound_seconds,
-                    "reclaimer_observation_id": reclaimer_clock.observation_id,
-                    "reclaimer_bound_seconds": reclaimer_bound,
-                },
+                extra=claim_extra,
             )
             archive_ref = TaskCellStore.build_archive_pair_ref(
                 req.task_id, claim.attempt_number, claim.fencing_token, tx_id, attempt_payload, claim_payload
             )
             next_epoch = max(agg.fencing_epoch, claim.fencing_token.value) + 1
+            decision_summary: dict[str, Any] = {
+                "attempt_id": claim.attempt_id.value,
+                "fencing_token": claim.fencing_token.value,
+                "effect_id": release_due.effect_id,
+                "final_archive_ref": archive_ref.attempt_ref,
+                "archive_digest": archive_ref.digest.value,
+                "terminal_phase": target_phase,
+            }
+            if reclaimer_clock is not None:
+                decision_summary["reclaimer_observation_id"] = reclaimer_clock.observation_id
             decision = TxDecisionRecord(
                 tx_id=tx_id,
                 subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
@@ -1697,12 +1753,7 @@ class ExecutionLifecycleService:
                 commit_nonce=commit_nonce,
                 input_digest=input_digest,
                 rev=target_rev,
-                summary={
-                    "attempt_id": claim.attempt_id.value,
-                    "fencing_token": claim.fencing_token.value,
-                    "effect_id": release_due.effect_id,
-                    "reclaimer_observation_id": reclaimer_clock.observation_id,
-                },
+                summary=decision_summary,
             )
             new_scheduling = replace(agg.scheduling, ready_generation=agg.scheduling.ready_generation + 1)
             next_agg, overflow_pre_commit = self._tasks.prepare_overflows(
@@ -1711,7 +1762,7 @@ class ExecutionLifecycleService:
                 add_decisions=(decision,),
                 add_releases=(release_due,),
                 updated_at=now_str,
-                phase="queued",
+                phase=target_phase,
                 phase_reason=req.reason,
                 phase_changed_at=now_str,
                 scheduling=new_scheduling,
@@ -1722,6 +1773,18 @@ class ExecutionLifecycleService:
                 actor=TaskActor.from_verified(actor),
             )
 
+            before_archive_cb = (
+                None
+                if reclaimer_clock is None
+                else lambda: archive_clock_observation(
+                    self._layout,
+                    storage=self._storage,
+                    machine_name=actor.machine_name,
+                    observation_id=reclaimer_clock.observation_id,
+                    observation=reclaimer_clock,
+                    mutation_fence=fence,
+                )
+            )
             _pre_commit = self._make_archive_pre_commit(
                 req.task_id,
                 claim,
@@ -1730,14 +1793,7 @@ class ExecutionLifecycleService:
                 claim_payload,
                 overflow_pre_commit,
                 fence=fence,
-                before_archive=lambda: archive_clock_observation(
-                    self._layout,
-                    storage=self._storage,
-                    machine_name=actor.machine_name,
-                    observation_id=reclaimer_clock.observation_id,
-                    observation=reclaimer_clock,
-                    mutation_fence=fence,
-                ),
+                before_archive=before_archive_cb,
             )
 
             event = _upserted_event(
@@ -1745,7 +1801,7 @@ class ExecutionLifecycleService:
                 task_rev=kernel.Revision(target_rev),
                 cell_incarnation=agg.cell_incarnation,
                 tx_id=tx_id,
-                entered_terminal=False,
+                entered_terminal=cancel_requested,
             )
             return next_agg, _pre_commit, (event,)
 
@@ -1831,11 +1887,15 @@ class ExecutionLifecycleService:
             op_kind="supersede",
             include_ready=True,
         )
-        unconsumed_holder: list[bool | None] = [None]
-        release_holder: list[ReleaseDueRecord | None] = [None]
-        detached_holder: list[DetachedAttemptEntry | None] = [None]
+        unconsumed_flag: bool | None = None
+        pending_release: ReleaseDueRecord | None = None
+        pending_detached: DetachedAttemptEntry | None = None
+        extra_locks: tuple[LockSpec, ...] = (
+            (LockSpec(self._locks.group_key(head.group_name), mode="exclusive"),) if head.group_name is not None else ()
+        )
 
         def _build(current: TaskAggregate | None) -> tuple[TaskAggregate, Callable[[], None], Sequence[DomainEvent]]:
+            nonlocal unconsumed_flag, pending_release, pending_detached
             agg, target_rev = self._require_current(current, req.task_id)
             claim = agg.active_claim
             attempt = agg.current_attempt
@@ -1857,10 +1917,46 @@ class ExecutionLifecycleService:
                     "invalid_attempt_phase",
                     f"Cannot supersede attempt in phase {attempt.phase!r}; expected 'starting' or 'running'.",
                 )
+            if claim.termination_decision is not None:
+                raise kernel.ConflictError(
+                    "termination_already_acknowledged",
+                    "Cannot supersede an attempt whose termination has already been acknowledged.",
+                )
+            if agg.control.cleanup_pending or agg.control.cleanup_op_id is not None:
+                raise kernel.ConflictError(
+                    "cleanup_active",
+                    f"Cannot supersede task {req.task_id.value!r} while cleanup is active.",
+                )
+            if agg.group_name is not None:
+                if agg.group_name != head.group_name:
+                    raise kernel.ConflictError(
+                        "group_changed",
+                        f"Task {req.task_id.value!r} group changed during supersede.",
+                    )
+                grp = GroupCellStore(self._layout, storage=self._storage, locks=self._locks).read_group(
+                    agg.group_name, ensure_durable=True
+                )
+                worker = None if grp is None else grp.worker_set.get(claim.machine_name.value)
+                if worker is not None and (
+                    worker.state in {"draining", "removing"} or worker.removal_obligation_id is not None
+                ):
+                    raise kernel.ConflictError(
+                        "worker_removal_active",
+                        f"Cannot supersede attempt on worker {claim.machine_name.value!r} while removal is active.",
+                    )
+            if req.target_phase == "queued" and (
+                agg.control.cancellation_requested_at is not None
+                or agg.control.cancellation_op_id is not None
+                or agg.control.terminate_running
+            ):
+                raise kernel.ConflictError(
+                    "cancellation_pending",
+                    "Cannot supersede into 'queued' while cancellation or termination intent is pending; use cancel --supersede-attempt.",
+                )
 
             launch_consumed = attempt.launch_consumed
             unconsumed = not launch_consumed
-            unconsumed_holder[0] = unconsumed
+            unconsumed_flag = unconsumed
             next_epoch = max(agg.fencing_epoch, claim.fencing_token.value) + 1
 
             attempt_payload = _build_attempt_archive_payload(
@@ -1895,6 +1991,9 @@ class ExecutionLifecycleService:
                 "fencing_token": claim.fencing_token.value,
                 "launch_was_unconsumed": unconsumed,
                 "target_phase": req.target_phase,
+                "archive_attempt_ref": archive_ref.attempt_ref,
+                "archive_claim_ref": archive_ref.claim_ref,
+                "archive_digest": archive_ref.digest.value,
             }
             if unconsumed:
                 release_due = _build_release_due(
@@ -1905,7 +2004,7 @@ class ExecutionLifecycleService:
                     source_rev=target_rev,
                     effect_id=req.effect_id,
                 )
-                release_holder[0] = release_due
+                pending_release = release_due
                 add_releases = (release_due,)
                 summary["effect_id"] = release_due.effect_id
             else:
@@ -1920,7 +2019,7 @@ class ExecutionLifecycleService:
                     superseded_at=now_str,
                     settled_ref=None,
                 )
-                detached_holder[0] = detached_entry
+                pending_detached = detached_entry
                 add_detached = (detached_entry,)
 
             decision = TxDecisionRecord(
@@ -1987,14 +2086,15 @@ class ExecutionLifecycleService:
             actor=actor,
             updated_at=now_str,
             fence=fence,
+            extra_locks=extra_locks,
         )
         unconsumed_val: bool | None = None
         resolved_release: ReleaseDueRecord | None = None
         resolved_detached: DetachedAttemptEntry | None = None
         if res.outcome == "won":
-            unconsumed_val = unconsumed_holder[0]
-            resolved_release = release_holder[0]
-            resolved_detached = detached_holder[0]
+            unconsumed_val = unconsumed_flag
+            resolved_release = pending_release
+            resolved_detached = pending_detached
         elif res.outcome == "replayed" and res.decision is not None:
             raw_flag = res.decision.summary.get("launch_was_unconsumed")
             if type(raw_flag) is bool:
@@ -2210,6 +2310,15 @@ class ExecutionLifecycleService:
             },
         )
         if immediate_cancel:
+            next_sched = (
+                replace(
+                    current_task.scheduling,
+                    gather=None,
+                    ready_generation=current_task.scheduling.ready_generation + 1,
+                )
+                if current_task.scheduling.gather is not None
+                else current_task.scheduling
+            )
             next_agg, pre_commit = self._tasks.prepare_overflows(
                 current_task,
                 tx_id=tx_id,
@@ -2218,6 +2327,7 @@ class ExecutionLifecycleService:
                 phase="cancelled",
                 phase_reason="cancelled",
                 phase_changed_at=now_str,
+                scheduling=next_sched,
                 control=new_control,
                 actor=TaskActor.from_verified(actor),
             )
@@ -2294,9 +2404,13 @@ class ExecutionLifecycleService:
             include_ready=True,
         )
 
+        released_gather: kernel.GatherBinding | None = None
+
         def _build(current: TaskAggregate | None) -> tuple[TaskAggregate, Callable[[], None], Sequence[DomainEvent]]:
+            nonlocal released_gather
             agg, _target_rev = self._require_current(current, task_id)
             _check_expected_rev_and_phase(task_id, agg, exp_rev_obj, expected_phase, under_lock=True)
+            released_gather = agg.scheduling.gather
             next_agg, pre_commit, events, changed = self.cancel_task_in_tx(
                 agg,
                 terminate_running=terminate_running,
@@ -2326,7 +2440,27 @@ class ExecutionLifecycleService:
             )
         except _NoopTaskHit as hit:
             return hit.task
-        return _unwrap_task_publish(res, task_id, "cancel")
+        cancelled_task = _unwrap_task_publish(res, task_id, "cancel")
+        if (
+            released_gather is not None
+            and cancelled_task.phase == "cancelled"
+            and cancelled_task.scheduling.gather is None
+        ):
+            GatherStore(
+                self._layout,
+                project_id=self._project_id,
+                storage=self._storage,
+                locks=self._locks,
+                task_store=self._tasks,
+                project_tx=self._tx,
+            ).release_task_gather_binding(
+                task_id,
+                released_gather,
+                actor=actor,
+                updated_at=now_str,
+                mutation_fence=fence,
+            )
+        return cancelled_task
 
     def ack_release_due(
         self,
@@ -2398,7 +2532,8 @@ class ExecutionLifecycleService:
         def _build(current: TaskAggregate | None) -> tuple[TaskAggregate, Callable[[], None], Sequence[DomainEvent]]:
             agg, target_rev = self._require_current(current, task_id)
             current_pending = self._tasks.iter_pending_releases(task_id, snapshot=agg, ensure_durable=True)
-            if all(item.effect_id != effect_id for item in current_pending):
+            matched_release = next((item for item in current_pending if item.effect_id == effect_id), None)
+            if matched_release is None:
                 raise _AckAbsentHit(agg, self._find_prior_ack_decision(agg, effect_id))
             decision = TxDecisionRecord(
                 tx_id=resolved_tx_id,
@@ -2408,7 +2543,12 @@ class ExecutionLifecycleService:
                 commit_nonce=commit_nonce,
                 input_digest=input_digest,
                 rev=target_rev,
-                summary={"effect_id": effect_id},
+                summary={
+                    "effect_id": effect_id,
+                    "attempt_id": matched_release.attempt_id.value,
+                    "fencing_token": matched_release.fencing_token.value,
+                    "acquisition_id": matched_release.acquisition_id.value,
+                },
             )
             next_agg, pre_commit = self._tasks.prepare_overflows(
                 agg,

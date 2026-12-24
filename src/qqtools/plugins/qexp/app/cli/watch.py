@@ -404,6 +404,7 @@ class WatchLoop:
         self._canvas: AnsiCanvas | None = None
         self._last_signature: str | None = None
         self._last_rendered_text: str | None = None
+        self._last_observation_status: str = "healthy"
         self._degraded_notified = False
 
     @property
@@ -420,8 +421,8 @@ class WatchLoop:
         except (OSError, ValueError):
             pass
 
-    def _append_if_changed(self, payload: Any, rendered_human: str) -> None:
-        signature = canonical_payload_signature(payload)
+    def _append_if_changed(self, payload: Any, rendered_human: str, *, status: str = "healthy") -> None:
+        signature = canonical_payload_signature({"status": status, "payload": payload})
         if signature == self._last_signature:
             return
         timestamp = self._now_utc().strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -455,10 +456,10 @@ class WatchLoop:
             )
         self._canvas.render(text, spinner=bool(spinner and self._spinner_enabled))
 
-    def _render_frame(self, payload: Any, text: str, *, terminal: bool) -> int | None:
+    def _render_frame(self, payload: Any, text: str, *, terminal: bool, status: str = "healthy") -> int | None:
         if self._mode == "append":
             try:
-                self._append_if_changed(payload, text)
+                self._append_if_changed(payload, text, status=status)
             except BaseException as exc:
                 if _is_broken_pipe_or_closed(exc, self._stdout):
                     return 0
@@ -473,7 +474,7 @@ class WatchLoop:
                 return 0
             self._degrade_to_append(exc)
             try:
-                self._append_if_changed(payload, text)
+                self._append_if_changed(payload, text, status=status)
             except BaseException as fallback_exc:
                 if _is_broken_pipe_or_closed(fallback_exc, self._stdout):
                     return 0
@@ -527,6 +528,7 @@ class WatchLoop:
                 iterations += 1
 
                 terminal = False
+                obs_status = "healthy"
                 try:
                     frame = self._fetch_frame()
                 except KeyboardInterrupt:
@@ -534,6 +536,7 @@ class WatchLoop:
                 except Exception as exc:
                     if self._last_rendered_text is None or not _is_transient_fetch_error(exc):
                         raise
+                    obs_status = "stale"
                     err_summary = " ".join(str(exc).splitlines()).strip() or type(exc).__name__
                     active_text = f"Stale view: {err_summary}\n{self._last_rendered_text}"
                     payload = last_payload
@@ -541,10 +544,14 @@ class WatchLoop:
                     last_payload = frame.payload
                     payload = frame.payload
                     self._last_rendered_text = frame.rendered_human
-                    active_text = frame.rendered_human
+                    if self._last_observation_status == "stale":
+                        active_text = f"Recovered: observation healthy.\n{frame.rendered_human}"
+                    else:
+                        active_text = frame.rendered_human
                     terminal = bool(frame.terminal)
+                self._last_observation_status = obs_status
 
-                rc = self._render_frame(payload, active_text, terminal=terminal)
+                rc = self._render_frame(payload, active_text, terminal=terminal, status=obs_status)
                 if rc is not None:
                     return rc
                 if terminal:

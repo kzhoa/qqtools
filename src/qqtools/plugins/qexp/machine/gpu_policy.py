@@ -291,6 +291,20 @@ def compute_gpu_policy_fingerprint(target: GpuPolicyRecord | Mapping[str, object
         raise GpuPolicyError("invalid_gpu_policy_payload", f"Failed to hash GPU policy payload: {exc}") from exc
 
 
+IMPLICIT_AUTO_GPU_POLICY_REVISION: Final[Revision] = Revision(0)
+IMPLICIT_AUTO_GPU_POLICY_FINGERPRINT: Final[Digest] = Digest(
+    canonical_json_digest(
+        {
+            "schema_version": 2,
+            "revision": 0,
+            "mode": "auto",
+            "configured_gpu_ids": None,
+            "implicit": True,
+        }
+    )
+)
+
+
 @dataclass(frozen=True, slots=True)
 class GpuReservationContext:
     """Pre-lock hardware discovery and ``QEXP_VISIBLE_GPUS`` environment observation."""

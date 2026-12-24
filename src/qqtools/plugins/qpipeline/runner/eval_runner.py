@@ -145,7 +145,8 @@ def evaluate_runner(
                     eval_output_bank.add(batch_outputs)
 
                 if logger and (batch_idx + 1) % max(_getattr_or_default(args, "print_freq", 10), 1) == 0:
-                    logger.info(f"Evaluation progress: {batch_idx + 1} batches processed")
+                    stage_label = stage.value if isinstance(stage, Stage) else str(stage)
+                    logger.info(f"Evaluation progress ({stage_label}): {batch_idx + 1} batches processed")
 
         if runtime is not None:
             avg_metrics = runtime.gather_avg_bank(eval_avg_bank, distributed, device)

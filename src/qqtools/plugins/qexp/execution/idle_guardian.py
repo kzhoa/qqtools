@@ -445,8 +445,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.add_argument(flag, type=float)
     p.add_argument("--stop-timeout-seconds", type=float, default=10.0)
     p.add_argument("--parent-pidfd", type=int)
+    p.add_argument("--cuda-visible-devices")
     a = p.parse_args(raw[:sep])
     try:
+        child_env: dict[str, str] | None = None
+        if a.cuda_visible_devices is not None:
+            child_env = dict(os.environ)
+            child_env["CUDA_VISIBLE_DEVICES"] = a.cuda_visible_devices
         cfg = IdleGuardianConfig(
             command=tuple(raw[sep + 1 :]),
             working_directory=Path(a.working_directory),
@@ -455,7 +460,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             go_deadline_mono_seconds=a.go_deadline_mono,
             timeout_seconds=a.timeout_seconds,
             stop_timeout_seconds=a.stop_timeout_seconds,
-            env=None,
+            env=child_env,
             parent_pidfd=a.parent_pidfd,
         )
         return run_idle_guardian(cfg, ready_fd=a.ready_fd, go_fd=a.go_fd)

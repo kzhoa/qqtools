@@ -454,7 +454,10 @@ class RunningAgent:
         eval_runtime = getattr(data_loader, "dedup_runtime", None) or EvalDedupRuntime(enabled=False)
 
         has_progress_tick = self.observers.has("progress_tick")
-        should_calc_avg = has_progress_tick
+        has_table_update = self.observers.has("table_update")
+        raw_print_freq = getattr(self.config, "print_freq", 10)
+        print_freq = raw_print_freq if isinstance(raw_print_freq, int) and raw_print_freq > 0 else 10
+        should_calc_avg = has_progress_tick or has_table_update
 
         try:
             with torch.no_grad():
@@ -488,20 +491,27 @@ class RunningAgent:
                         else None
                     )
 
-                    if has_progress_tick:
-                        self.observers.dispatch(
-                            "progress_tick",
-                            ProgressTickFact(
-                                stage=stage if isinstance(stage, Stage) else Stage(stage),
-                                epoch=self.state.epoch,
-                                global_step=self.state.global_step,
-                                batch_index=batch_idx,
-                                total_batches=total_batches,
-                                batch_metrics=freeze_scalar_metrics(scalar_batch_metrics),
-                                average_metrics=freeze_scalar_metrics(avg_metrics or {}),
-                                lr=None,
-                            ),
+                    completed_batch = batch_idx + 1
+                    is_eval_update_tick = (
+                        has_table_update
+                        and total_batches > 0
+                        and (completed_batch % print_freq == 0 or completed_batch == total_batches)
+                    )
+                    if has_progress_tick or is_eval_update_tick:
+                        tick_fact = ProgressTickFact(
+                            stage=stage if isinstance(stage, Stage) else Stage(stage),
+                            epoch=self.state.epoch,
+                            global_step=self.state.global_step,
+                            batch_index=batch_idx,
+                            total_batches=total_batches,
+                            batch_metrics=freeze_scalar_metrics(scalar_batch_metrics),
+                            average_metrics=freeze_scalar_metrics(avg_metrics or {}),
+                            lr=None,
                         )
+                        if has_progress_tick:
+                            self.observers.dispatch("progress_tick", tick_fact)
+                        if is_eval_update_tick:
+                            self.observers.dispatch("table_update", tick_fact)
 
             avg_metrics = eval_runtime.gather_avg_bank(eval_avg_bank, self.config.distributed, self.device)
             if use_tensor_bank_for_eval and eval_tensor_bank:

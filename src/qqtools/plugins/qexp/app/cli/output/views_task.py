@@ -459,49 +459,96 @@ def _join_blocks(blocks: Sequence[str | None]) -> str:
 _TASK_LIST_VIEW_PRESETS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
         "default": ("task", "phase", "name", "group", "resources", "rank", "paused", "note"),
-        "progress": ("task", "phase", "name", "group", "progress", "eta", "metrics"),
-        "placement": ("task", "phase", "name", "group", "resources", "placement", "paused"),
-        "overall": ("task", "phase", "name", "group", "overall", "progress", "eta"),
+        "progress": ("task", "state", "overall-progress", "activity", "report-age", "location"),
+        "placement": ("task", "state", "requested-gpus", "placement", "queue-rank", "paused", "location"),
+        "overall": ("task", "state", "overall-progress", "location"),
+    }
+)
+
+_TASK_FIELD_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "phase": "state",
+        "rank": "queue-rank",
+        "dependencies": "dependency",
+        "overall": "overall-progress",
     }
 )
 
 
+def _normalize_task_field(field_name: str) -> str:
+    return _TASK_FIELD_ALIASES.get(field_name, field_name)
+
+
 def _format_task_field(item: Any, field_name: str, style: StyleContext) -> Any:
-    if field_name == "task":
+    key = _normalize_task_field(field_name)
+    if key == "task":
         return _unwrap(_get(item, "task_id"))
-    if field_name == "phase":
+    if key == "state":
         return _unwrap(_get(item, "phase", _get(item, "state")))
-    if field_name == "name":
+    if key == "name":
         return _unwrap(_get(item, "name"))
-    if field_name == "group":
+    if key == "group":
         return _unwrap(_get(item, "group_name", _get(item, "group")))
-    if field_name == "resources":
+    if key == "resources":
         return _resource_label(item)
-    if field_name == "placement":
+    if key == "requested-gpus":
+        return _unwrap(_get(item, "requested_gpus"))
+    if key == "placement":
+        phase_val = _unwrap_str(_get(item, "phase", _get(item, "state")))
+        if phase_val in {"succeeded", "failed", "cancelled"}:
+            return style.dash
         return _placement_label(item, empty=style.dash)
-    if field_name == "rank":
+    if key == "queue-rank":
         return _unwrap(_get(item, "queue_rank"))
-    if field_name == "paused":
+    if key == "location":
+        # Location comes strictly from an identity-checked Attempt, never claim inference.
+        return _unwrap(_get(item, "location"))
+    if key == "claimed-machine":
+        return _unwrap(_get(item, "claim_machine", _get(item, "claimed_machine")))
+    if key == "paused":
         return "yes" if _get(item, "paused") else None
-    if field_name == "updated":
+    if key == "updated":
         return _unwrap(_get(item, "phase_changed_at", _get(item, "updated_at")))
-    if field_name == "dependencies":
+    if key == "dependency":
         deps = _seq(_get(item, "blocking_dependencies")) or _seq(_get(item, "depends_on_task_ids"))
         return ", ".join(sanitize_text(_unwrap(d)) for d in deps) if deps else None
-    if field_name == "progress":
+    if key == "progress":
         prog = _get(item, "progress")
         if prog is not None:
             return _progress_summary(prog, style)
         return _unwrap_str(_get(item, "progress_summary"))
-    if field_name == "overall":
+    if key == "activity":
+        prog = _get(item, "progress")
+        if prog is None:
+            return _unwrap_str(_get(item, "progress_summary"))
+        act = _get(prog, "activity")
+        if isinstance(act, Mapping):
+            return format_scoped_counter(act, label=True)
+        if act is not None:
+            return sanitize_text(_unwrap(act))
+        return _progress_summary(prog, style)
+    if key == "report-age":
+        prog = _get(item, "progress")
+        rep = _unwrap_str(_get(prog, "reported_at")) if prog is not None else None
+        if not rep:
+            return None
+        try:
+            dt = datetime.fromisoformat(rep.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            age_s = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds())
+            return format_duration(age_s, empty=style.dash)
+        except ValueError:
+            return None
+    if key == "overall-progress":
         prog = _get(item, "progress")
         ov = _get(prog, "overall") if prog is not None else None
         return format_scoped_counter(ov, label=True) if isinstance(ov, Mapping) else None
-    if field_name == "eta":
+    if key == "eta":
         prog = _get(item, "progress")
         eta = _get(prog, "eta_seconds") if prog is not None else None
         return format_progress_eta(eta) if eta is not None else None
-    if field_name == "metrics":
+    if key == "metrics":
         prog = _get(item, "progress")
         metrics = _get(prog, "metrics") if prog is not None else None
         if isinstance(metrics, Mapping) and metrics:
@@ -514,7 +561,7 @@ def _format_task_field(item: Any, field_name: str, style: StyleContext) -> Any:
                 parts.append(f"+{len(metrics) - 3}")
             return ", ".join(parts)
         return None
-    if field_name == "reason":
+    if key == "reason":
         raw_r = _get(item, "reason") or _get(item, "note") or _get(item, "summary")
         if isinstance(raw_r, ReasonRef) or (isinstance(raw_r, Mapping) and "code" in raw_r):
             return _reason_text(raw_r, empty=style.dash)
@@ -539,25 +586,32 @@ def _format_task_field(item: Any, field_name: str, style: StyleContext) -> Any:
 def _task_column_spec(field_name: str, style: StyleContext) -> TableColumn:
     group_max = min(36, max(18, style.width // 4))
     name_max = min(36, max(24, style.width // 4))
+    if field_name == "phase":
+        return TableColumn("Phase", max_width=12)
     specs: dict[str, TableColumn] = {
         "task": TableColumn("Task ID", copyable_id=True),
-        "phase": TableColumn("Phase", max_width=12),
+        "state": TableColumn("State", max_width=12),
         "name": TableColumn("Name", max_width=name_max),
         "group": TableColumn("Group", max_width=group_max),
         "resources": TableColumn("Res", max_width=10),
+        "requested-gpus": TableColumn("GPUs", max_width=6, align="right"),
         "placement": TableColumn("Placement", max_width=24),
-        "rank": TableColumn("Rank", max_width=6, align="right"),
+        "queue-rank": TableColumn("Rank", max_width=6, align="right"),
+        "location": TableColumn("Location", max_width=20),
+        "claimed-machine": TableColumn("Machine", max_width=20),
         "paused": TableColumn("Paused", max_width=6),
         "progress": TableColumn("Progress", max_width=36),
-        "overall": TableColumn("Overall", max_width=28),
+        "activity": TableColumn("Activity", max_width=32),
+        "report-age": TableColumn("Age", max_width=10, align="right"),
+        "overall-progress": TableColumn("Overall", max_width=28),
         "metrics": TableColumn("Metrics", max_width=32),
         "eta": TableColumn("ETA", max_width=10, align="right"),
-        "dependencies": TableColumn("Deps", max_width=24),
+        "dependency": TableColumn("Deps", max_width=24),
         "reason": TableColumn("Reason", max_width=32),
         "updated": TableColumn("Updated", max_width=20),
         "note": TableColumn("Note", max_width=32),
     }
-    return specs.get(field_name, TableColumn(field_name.title(), max_width=24))
+    return specs.get(_normalize_task_field(field_name), TableColumn(field_name.title(), max_width=24))
 
 
 def _task_table(
@@ -1604,20 +1658,27 @@ def render_task_queue_control(payload: Any, ctx: RenderContext) -> str:
             else:
                 flat_items.append(entry)
         op = sanitize_text(_get(payload, "operation", _get(payload, "action")), empty="update")
+        previewed = sum(1 for it in flat_items if _get(it, "status") == "dry_run")
         applied = _get(payload, "applied_count")
         skipped = _get(payload, "skipped_count")
         failed = _get(payload, "failed_count")
         if applied is None:
-            applied = sum(1 for it in flat_items if _get(it, "status") in {"applied", "dry_run"})
+            applied = sum(1 for it in flat_items if _get(it, "status") == "applied")
             skipped = sum(1 for it in flat_items if _get(it, "status") == "skipped")
             failed = sum(1 for it in flat_items if _get(it, "status") in {"failed", "conflict"})
-        is_dry = any(_get(it, "status") == "dry_run" for it in flat_items) or bool(_get(payload, "dry_run"))
+        is_dry = previewed > 0 or bool(_get(payload, "dry_run"))
+        if is_dry:
+            applied = 0
         hero_state = (
             "failed" if (failed or 0) > 0 else ("starting" if is_dry else ("ok" if (applied or 0) > 0 else "skipped"))
         )
         scalar = "dry run" if is_dry else f"{applied} applied"
         lines = [render_hero(Hero(hero_state, f"Task {op}", scalar=scalar), style)]
-        parts = [f"{applied} applied", f"{skipped or 0} skipped", f"{failed or 0} failed"]
+        parts = (
+            [f"{previewed} previewed", "0 applied", f"{skipped or 0} skipped", f"{failed or 0} failed"]
+            if is_dry
+            else [f"{applied} applied", f"{skipped or 0} skipped", f"{failed or 0} failed"]
+        )
         lines.append(render_context_line(ContextLine(tuple(parts)), style))
         if _get(payload, "warning"):
             lines.append(render_cue(Cue(sanitize_text(_get(payload, "warning")), tone="advisory"), style))
@@ -1995,10 +2056,32 @@ def render_submission(payload: Any, ctx: RenderContext) -> str:
                 if isinstance(raw_cmd, Sequence) and not isinstance(raw_cmd, (str, bytes))
                 else style.placeholder(raw_cmd)
             )
+            sources = _get(task, "sources")
+            tid_source = _unwrap_str(_get(sources, "task_id")) if sources is not None else None
+            raw_tid = _unwrap_str(_get(task, "task_id"))
+            task_key = _unwrap_str(_get(task, "key"))
+            meta_parts: list[str] = []
+            if task_key:
+                meta_parts.append(f"key={sanitize_text(task_key)}")
+            if tid_source == "generated" or raw_tid is None:
+                meta_parts.append("id=<generated>")
+            elif raw_tid:
+                meta_parts.append(f"id={sanitize_text(raw_tid)}")
+            meta_parts.append(_resource_label(task, empty=style.dash))
+            meta_parts.append(_placement_label(task, empty=style.dash))
             lines.append(
-                f"  {idx}. {sanitize_text(_get(task, 'name'), empty=style.dash)} ({_resource_label(task, empty=style.dash)}{style.separator}{_placement_label(task, empty=style.dash)})"
+                f"  {idx}. {sanitize_text(_get(task, 'name'), empty=style.dash)} ({style.separator.join(meta_parts)})"
             )
             lines.append(f"     cmd: {cmd_text}")
+            dep_keys = [sanitize_text(_unwrap(k)) for k in _seq(_get(task, "depends_on_keys")) if _unwrap(k)]
+            dep_ids = [sanitize_text(_unwrap(d)) for d in _seq(_get(task, "depends_on_task_ids")) if _unwrap(d)]
+            if dep_keys or dep_ids:
+                dep_parts: list[str] = []
+                if dep_keys:
+                    dep_parts.append(f"keys: {', '.join(dep_keys)}")
+                if dep_ids:
+                    dep_parts.append(f"tasks: {', '.join(dep_ids)}")
+                lines.append(f"     deps: {' | '.join(dep_parts)}")
         blocks: list[str | None] = ["\n".join(lines)]
         if ctx.details:
             blocks.append(

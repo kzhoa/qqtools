@@ -278,7 +278,7 @@ def test_unchanged_qpipeline_command_reaches_task_show_progress(monkeypatch):
         pulled = observe_task_progress(store.layout, default_task, enable_pull=True)
         assert pulled["status"] == "available"
         assert pulled["source"] == "log"
-        assert pulled["progress"]["activity"]["stage"] == "train"
+        assert pulled["progress"]["activity"]["stage"] == "validation"
 
         # 2. Opted-in submission (live_progress=True): emits Push v3 progress cleanly and surfaces in task show.
         tid, aid, ft, mailbox = _run_fixture_attempt(

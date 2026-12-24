@@ -40,7 +40,6 @@ _SAFE_CODES = frozenset(
 _SAFE_BC_RE = re.compile(r"-?[0-9]{1,12}", re.ASCII)
 _GUARD = (_st.LockOrderViolationError, _st.IoBoundaryViolationError, _st.ReadOnlyViolationError, _st.MutationFenceError)
 _TERM = frozenset({"succeeded", "failed", "cancelled"})
-_ACTIVE = frozenset({"queued", "running", "blocked"})
 _STORE = _st.DurableStore()
 REGISTRY: dict[str, models.Notifier] = {"feishu": feishu.FeishuNotifier()}
 _rt_ctx: ContextVar[Path | None] = ContextVar("qexp_notif_rt", default=None)
@@ -131,6 +130,31 @@ def _read_last_archive(
     return data if isinstance(data, Mapping) else None
 
 
+def _archive_matches_terminal_task(
+    s: project.TaskAggregate,
+    arch: Mapping[str, Any] | None,
+    *,
+    event_tx_id: str | None = None,
+) -> bool:
+    """Return True only when ``arch`` belongs to ``s``'s current terminal event."""
+    if not isinstance(arch, Mapping):
+        return False
+    if arch.get("task_id") is not None and arch.get("task_id") != s.task_id.value:
+        return False
+    if arch.get("phase") != s.phase:
+        return False
+    if event_tx_id is not None and type(arch.get("tx_id")) is str and arch["tx_id"] != event_tx_id:
+        return False
+    archived_at = arch.get("archived_at")
+    if type(archived_at) is str and archived_at and archived_at != s.phase_changed_at:
+        return False
+    if s.rev is not None:
+        for dec in s.tx_decisions.hot.values():
+            if dec.rev == s.rev.value and dec.op_kind == "cancel" and dec.summary.get("immediate_cancel") is True:
+                return False
+    return True
+
+
 def _task_event(
     ev: project.TaskUpsertedEvent,
     layout: project.ProjectLayout,
@@ -143,13 +167,20 @@ def _task_event(
     if not isinstance(s, project.TaskAggregate) or s.phase not in _TERM:
         return None
     tid, att, cl = s.task_id.value, s.current_attempt, s.active_claim
-    arch = _read_last_archive(layout, s.last_archive_ref, store) if (att is None or cl is None) else None
+    raw_arch = _read_last_archive(layout, s.last_archive_ref, store) if (att is None or cl is None) else None
+    ev_tx = ev.tx_id.value if getattr(ev, "tx_id", None) is not None else None
+    arch = raw_arch if _archive_matches_terminal_task(s, raw_arch, event_tx_id=ev_tx) else None
     arch_aid = arch.get("attempt_id") if isinstance(arch, Mapping) and type(arch.get("attempt_id")) is str else None
-    aid = (
-        att.attempt_id.value
-        if att
-        else (cl.attempt_id.value if cl else (arch_aid or f"{tid}-attempt-{max(1, s.next_attempt_number - 1)}"))
-    )
+    if att is not None:
+        aid = att.attempt_id.value
+    elif cl is not None:
+        aid = cl.attempt_id.value
+    elif arch_aid is not None:
+        aid = arch_aid
+    elif s.phase == "cancelled" and (s.last_archive_ref is not None or s.next_attempt_number > 1):
+        aid = f"{tid}-queued-cancel-{s.rev.value}" if s.rev is not None else f"{tid}-queued-cancel"
+    else:
+        aid = f"{tid}-attempt-{max(1, s.next_attempt_number - 1)}"
     t0 = (att.timestamps.get("running_at") or att.timestamps.get("started_at")) if att else None
     if t0 is None and isinstance(arch, Mapping):
         ts_map = arch.get("timestamps")
@@ -228,8 +259,11 @@ def _group_settled(
         if sm.coverage.state is not CoverageState.VERIFIED:
             return None
         c = sm.phase_counts
+        if any(int(v) < 0 or (k not in _TERM and int(v) != 0) for k, v in c.items()):
+            return None
         ok, bad, canc = int(c.get("succeeded", 0)), int(c.get("failed", 0)), int(c.get("cancelled", 0))
-        if sum(int(c.get(p, 0)) for p in _ACTIVE) != 0 or (ok + bad + canc) != total:
+        retained_total = ok + bad + canc
+        if not 0 < retained_total <= total:
             return None
         g2 = reader.read_group(kernel.GroupName(grp))
     except _GUARD:
@@ -240,7 +274,7 @@ def _group_settled(
         return None
     hl = tuple((r.task_id, r.name or None) for r in sm.recent_failed_sample[:5])
     proj, disp = ev.project or str(layout.shared_root), machine or (ev.dispatching_machine_name or "")
-    head = ("group_settled", rpid, proj, grp, op_id, seq, total, ok, bad, canc)
+    head = ("group_settled", rpid, proj, grp, op_id, seq, retained_total, ok, bad, canc)
     return models.GroupSettlementEvent(*head, None, ev.finished_at, disp, hl)
 
 

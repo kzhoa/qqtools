@@ -228,8 +228,11 @@ class ObservationCursor:
         if isinstance(self.sort_key, (str, bytes, bytearray)) or not isinstance(self.sort_key, Sequence):
             raise kernel.ValidationError("invalid_sort_key", "sort_key must be a tuple of strings.")
         kt = _typed_tuple("sort_key", self.sort_key, str)
-        bad_len = len(kt) != (1 if self.kind == "tasks" else 2)
-        if bad_len or (self.kind == "history" and not kernel.is_valid_utc_timestamp(kt[0])):
+        if self.kind == "tasks":
+            bad_len = len(kt) not in (1, 2)
+        else:
+            bad_len = len(kt) != 2 or not kernel.is_valid_utc_timestamp(kt[0])
+        if bad_len:
             raise kernel.ValidationError("invalid_sort_key", f"Invalid {self.kind} cursor sort_key: {kt!r}.")
         kernel.TaskId(kt[-1])
         object.__setattr__(self, "sort_key", kt)
@@ -698,10 +701,11 @@ class _PrimaryHydrator:
     def seed(self, row: ObservationRow) -> None:
         self._row_cache[row.task_id] = row
 
-    def hydrate_one(self, task_id: str) -> ObservationRow:
-        cached = self._row_cache.get(task_id)
-        if cached is not None:
-            return cached
+    def hydrate_one(self, task_id: str, *, cache: bool = True) -> ObservationRow:
+        if cache:
+            cached = self._row_cache.get(task_id)
+            if cached is not None:
+                return cached
         hx = observation_shard_hex(task_id)
         shard = self._shards.get(hx)
         if shard is None or shard.view_counts["0"] == 0:
@@ -718,9 +722,15 @@ class _PrimaryHydrator:
             read_dir_fn=lambda dref: self._io.read_dir_node(shard.cow, dref),
         ):
             cache_key = (hx, ref.page_path)
-            page_map = self._page_cache.get(cache_key)
+            page_map = self._page_cache.get(cache_key) if cache else None
             if page_map is None:
                 env = self._io.read_page(shard.cow, ref)
+                if not cache:
+                    for raw in env.entries:
+                        row = ObservationRow.from_dict(raw)
+                        if row.task_id == task_id:
+                            return row
+                    continue
                 page_map = {}
                 for raw in env.entries:
                     row = ObservationRow.from_dict(raw)
@@ -1395,6 +1405,152 @@ class ObservationQueryStore:
     # Paths T1-T4: list_tasks
     # ------------------------------------------------------------------
 
+    def _execute_latest_tasks_page(
+        self,
+        *,
+        session: _SessionState,
+        merge: _LazyKWayMerge,
+        match_fn: Callable[[Any], bool],
+        hydrate_fn: Callable[[Any], ObservationRow | None] | None,
+        compact_key_fn: Callable[[Any], tuple[int, str]] | None,
+        parsed: ObservationCursor | None,
+        inc_digest: kernel.Digest,
+        filter_digest: kernel.Digest,
+        page_size: int,
+        candidate_limit: int | None,
+        manifest_total: int | None,
+    ) -> TaskPageResult:
+        """Select bounded top-K compact candidates before hydrating full primary rows for ``order='latest'``."""
+        prior = 0 if parsed is None else parsed.emitted_count
+        effective_limit = min(page_size, candidate_limit - prior) if candidate_limit is not None else page_size
+        cursor_key: tuple[int, str] | None = None
+        if parsed is not None and len(parsed.sort_key) == 2:
+            raw_cur_ts, raw_cur_tid = parsed.sort_key
+            cur_ts_us = int(raw_cur_ts) if raw_cur_ts.isdigit() else encode_utc_us(raw_cur_ts)
+            cursor_key = (cur_ts_us, raw_cur_tid)
+
+        keep = max(1, effective_limit + 1) if effective_limit > 0 else 1
+        top_heap: list[tuple[int, str, int, Any]] = []
+        seq = 0
+        scanned = 0
+        budget_hit = False
+        try:
+            merge.prime()
+            while True:
+                raw_res = merge.next_item()
+                if raw_res is None:
+                    break
+                _, obj = raw_res
+                scanned += 1
+                if not match_fn(obj):
+                    continue
+                if compact_key_fn is not None:
+                    ts_us, tid = compact_key_fn(obj)
+                    candidate: Any = obj
+                else:
+                    row = hydrate_fn(obj) if hydrate_fn is not None else obj
+                    if row is None:
+                        continue
+                    ts_raw = row.phase_changed_at or row.created_at or ""
+                    ts_us = encode_utc_us(ts_raw) if ts_raw else 0
+                    tid = row.task_id
+                    candidate = row
+                if cursor_key is not None and (ts_us, tid) >= cursor_key:
+                    continue
+                seq += 1
+                entry = (ts_us, tid, seq, candidate)
+                if len(top_heap) < keep:
+                    heapq.heappush(top_heap, entry)
+                elif entry[:2] > top_heap[0][:2]:
+                    heapq.heapreplace(top_heap, entry)
+        except _IoBudgetStopped:
+            budget_hit = True
+
+        ordered = sorted(top_heap, key=lambda e: (e[0], e[1]), reverse=True)
+        selected = ordered[:effective_limit] if effective_limit > 0 else []
+        emitted: list[ObservationRow] = []
+        try:
+            for _ts_us, _tid, _seq, candidate in selected:
+                if not session.io.try_consume_item():
+                    budget_hit = True
+                    break
+                row = hydrate_fn(candidate) if (compact_key_fn is not None and hydrate_fn is not None) else candidate
+                if row is not None:
+                    emitted.append(row)
+        except _IoBudgetStopped:
+            budget_hit = True
+        page_items = tuple(emitted)
+        has_extra = len(ordered) > len(page_items)
+        at_cap = candidate_limit is not None and (prior + len(page_items)) >= candidate_limit
+        check2, fin_err = self._finalize_session(session, scopes=_ALL_SCOPES)
+        if fin_err is not None or check2 is None or check2.proof is None:
+            return self._task_fail(fin_err or _budget_exhausted_env(_ALL_SCOPES))
+        proof_digest = check2.proof.proof_digest
+        verified_env = check2.envelope
+        if budget_hit:
+            # Never emit a global-order continuation cursor from an incomplete unordered scan.
+            env = _cov.CoverageEnvelope(
+                _cov.CoverageState.PARTIAL,
+                kernel.ProofVerdict.INCOMPLETE,
+                reason=_cov.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref(),
+            )
+            return TaskPageResult(
+                items=page_items,
+                next_cursor=None,
+                has_more=False,
+                total_matched=None,
+                scanned_count=scanned,
+                coverage=env,
+                proof_digest=proof_digest,
+                stop_reason="budget_exhausted",
+                omitted_count=None,
+            )
+        if has_extra and at_cap:
+            env = _cov.CoverageEnvelope(_cov.CoverageState.PARTIAL, kernel.ProofVerdict.INCOMPLETE, omitted_count=0)
+            return TaskPageResult(
+                items=page_items,
+                next_cursor=None,
+                has_more=False,
+                total_matched=None,
+                scanned_count=scanned,
+                coverage=env,
+                proof_digest=proof_digest,
+                stop_reason="candidate_limit",
+                omitted_count=None,
+            )
+        if has_extra and page_items:
+            last_entry = ordered[len(page_items) - 1]
+            nxt_cur = ObservationCursor(
+                "tasks",
+                inc_digest,
+                filter_digest,
+                (str(last_entry[0]), last_entry[1]),
+                emitted_count=prior + len(page_items),
+            ).encode(codec=self._codec)
+            return TaskPageResult(
+                items=page_items,
+                next_cursor=nxt_cur,
+                has_more=True,
+                total_matched=manifest_total,
+                scanned_count=scanned,
+                coverage=verified_env,
+                proof_digest=proof_digest,
+                stop_reason="page_full",
+                omitted_count=0 if manifest_total is not None else None,
+            )
+        total_out = manifest_total if manifest_total is not None else (len(page_items) if parsed is None else None)
+        return TaskPageResult(
+            items=page_items,
+            next_cursor=None,
+            has_more=False,
+            total_matched=total_out,
+            scanned_count=scanned,
+            coverage=verified_env,
+            proof_digest=proof_digest,
+            stop_reason="exhausted",
+            omitted_count=0,
+        )
+
     def list_tasks(
         self,
         *,
@@ -1403,6 +1559,7 @@ class ObservationQueryStore:
         name: str | None = None,
         paused: bool | None = None,
         lane: str | None = None,
+        order: str = "task-id",
         page_size: int = 50,
         cursor: ObservationCursor | str | None = None,
         candidate_limit: int | None = None,
@@ -1410,6 +1567,8 @@ class ObservationQueryStore:
     ) -> TaskPageResult:
         """Return a deterministically ordered page of tasks across all 16 shards using fixed paths T1-T4."""
         _validate_filters(phase, group, name, paused, lane, history_only=False)
+        if order not in ("task-id", "latest"):
+            raise kernel.ValidationError("invalid_order", f"Invalid order: {order!r}.")
         kernel.require_strict_int(page_size, "page_size", min_value=1)
         if candidate_limit is not None:
             kernel.require_strict_int(candidate_limit, "candidate_limit", min_value=1)
@@ -1421,6 +1580,7 @@ class ObservationQueryStore:
                 "name": name,
                 "paused": paused,
                 "lane": lane,
+                "order": order,
                 "candidate_limit": candidate_limit,
             }
         )
@@ -1440,7 +1600,8 @@ class ObservationQueryStore:
                 return self._task_fail(_cursor_env(corrupt=False, dirty=_ALL_SCOPES))
 
             hydrator = _PrimaryHydrator(session.shards, session.io)
-            cursor_tid = parsed.sort_key[0] if parsed is not None else None
+            cursor_tid = parsed.sort_key[-1] if parsed is not None else None
+            use_latest = order == "latest"
 
             # Compute manifest_total when exact count is available in shard manifests.
             manifest_total: int | None = None
@@ -1455,13 +1616,19 @@ class ObservationQueryStore:
                     manifest_total = session.phase_counts.get(phase, 0)
 
             streams: list[tuple[_LazyViewStream, Callable[[tuple[Any, ...], Any], tuple[Any, ...]]]] = []
+            match_fn: Callable[[Any], bool]
+            hydrate_fn: Callable[[Any], ObservationRow | None] | None
+            compact_key_fn: Callable[[Any], tuple[int, str]] | None = None
+            watermark_fn: Callable[[Any], tuple[Any, ...]]
+            path_manifest_total: int | None = manifest_total
+            hydrate_for_lookahead = False
 
             if name is not None:
                 # Path T1: View "4" (by_name) exact range -> hydrate View "0" -> residual filter.
                 min_k = name_key(name, "")
                 max_k = name_key(name, "~")
-                seek_after = name_key(name, cursor_tid) if cursor_tid is not None else None
-                has_residual_t1 = phase is not None or group is not None or paused is not None or lane is not None
+                seek_after = name_key(name, cursor_tid) if (cursor_tid is not None and not use_latest) else None
+                hydrate_for_lookahead = phase is not None or group is not None or paused is not None or lane is not None
 
                 def _decode_n(raw: Mapping[str, Any]) -> tuple[tuple[str, ...], str]:
                     n_val, tid = decode_name_entry(raw)
@@ -1486,7 +1653,7 @@ class ObservationQueryStore:
                     )
 
                 def _hydrate_t1(tid: str) -> ObservationRow | None:
-                    row = hydrator.hydrate_one(tid)
+                    row = hydrator.hydrate_one(tid, cache=not use_latest)
                     if (
                         (phase is None or row.phase == phase)
                         and (group is None or row.group_name == group)
@@ -1496,30 +1663,15 @@ class ObservationQueryStore:
                         return row
                     return None
 
-                res = self._execute_paged_stream(
-                    session=session,
-                    kind="tasks",
-                    merge=_LazyKWayMerge(streams),
-                    match_fn=lambda _tid: True,
-                    hydrate_fn=_hydrate_t1,
-                    watermark_fn=lambda obj: (obj.task_id,) if isinstance(obj, ObservationRow) else (str(obj),),
-                    parsed=parsed,
-                    inc_digest=inc_digest,
-                    filter_digest=f_digest,
-                    page_size=page_size,
-                    candidate_limit=candidate_limit,
-                    manifest_total=None,
-                    allow_short_page=True,
-                    require_non_empty_short=False,
-                    hydrate_for_lookahead=has_residual_t1,
-                )
-                return TaskPageResult(*res)
-
-            if group is not None:
+                match_fn = lambda _tid: True  # noqa: E731
+                hydrate_fn = _hydrate_t1
+                watermark_fn = lambda obj: (obj.task_id,) if isinstance(obj, ObservationRow) else (str(obj),)  # noqa: E731
+                path_manifest_total = manifest_total if use_latest else None
+            elif group is not None:
                 # Path T2: View "1" (by_group) -> compact filter -> hydrate View "0" (only emitted rows).
                 min_k = group_key(group, "")
                 max_k = group_key(group, "~")
-                seek_after = group_key(group, cursor_tid) if cursor_tid is not None else None
+                seek_after = group_key(group, cursor_tid) if (cursor_tid is not None and not use_latest) else None
 
                 def _decode_g(raw: Mapping[str, Any]) -> tuple[tuple[str, ...], GroupMemberRow]:
                     row = GroupMemberRow.from_dict(raw)
@@ -1543,30 +1695,19 @@ class ObservationQueryStore:
                         )
                     )
 
-                res = self._execute_paged_stream(
-                    session=session,
-                    kind="tasks",
-                    merge=_LazyKWayMerge(streams),
-                    match_fn=lambda row: (
-                        (phase is None or row.phase == phase)
-                        and (paused is None or row.paused is paused)
-                        and (lane is None or row.lane == lane)
-                    ),
-                    hydrate_fn=lambda row: hydrator.hydrate_one(row.task_id),
-                    watermark_fn=lambda row: (row.task_id,),
-                    parsed=parsed,
-                    inc_digest=inc_digest,
-                    filter_digest=f_digest,
-                    page_size=page_size,
-                    candidate_limit=candidate_limit,
-                    manifest_total=None,
-                    allow_short_page=True,
-                    require_non_empty_short=False,
-                    hydrate_for_lookahead=False,
+                match_fn = lambda row: (  # noqa: E731
+                    (phase is None or row.phase == phase)
+                    and (paused is None or row.paused is paused)
+                    and (lane is None or row.lane == lane)
                 )
-                return TaskPageResult(*res)
-
-            if phase is not None and phase in ACTIVE_PHASES:
+                hydrate_fn = lambda row: hydrator.hydrate_one(row.task_id)  # noqa: E731
+                compact_key_fn = lambda row: (
+                    encode_utc_us(row.phase_changed_at) if row.phase_changed_at else 0,
+                    row.task_id,
+                )  # noqa: E731
+                watermark_fn = lambda row: (row.task_id,)  # noqa: E731
+                path_manifest_total = None
+            elif phase is not None and phase in ACTIVE_PHASES:
                 # Path T3: View "3" (by_active) -> compact filter -> hydrate View "0" (only emitted rows).
                 if phase == "queued":
                     buckets: tuple[str, ...] = (
@@ -1599,7 +1740,9 @@ class ObservationQueryStore:
                             continue
                         min_k = active_key(bucket, "")
                         max_k = active_key(bucket, "~")
-                        seek_after = active_key(bucket, cursor_tid) if cursor_tid is not None else None
+                        seek_after = (
+                            active_key(bucket, cursor_tid) if (cursor_tid is not None and not use_latest) else None
+                        )
                         streams.append(
                             (
                                 _LazyViewStream(
@@ -1614,77 +1757,86 @@ class ObservationQueryStore:
                             )
                         )
 
-                res = self._execute_paged_stream(
+                match_fn = lambda row: (  # noqa: E731
+                    (phase is None or row.phase == phase)
+                    and (paused is None or row.paused is paused)
+                    and (lane is None or row.lane == lane)
+                )
+                hydrate_fn = lambda row: hydrator.hydrate_one(row.task_id)  # noqa: E731
+                compact_key_fn = lambda row: (
+                    encode_utc_us(row.phase_changed_at) if row.phase_changed_at else 0,
+                    row.task_id,
+                )  # noqa: E731
+                watermark_fn = lambda row: (row.task_id,)  # noqa: E731
+            else:
+                # Path T4: View "0" (primary) 16-way lazy merge (includes paused=True with phase=None).
+                min_k = primary_key("")
+                max_k = primary_key("~")
+                seek_after = primary_key(cursor_tid) if (cursor_tid is not None and not use_latest) else None
+
+                def _decode_p(raw: Mapping[str, Any]) -> tuple[tuple[str, ...], ObservationRow]:
+                    row = ObservationRow.from_dict(raw)
+                    return primary_key(row.task_id), row
+
+                for hx in _ALL_SHARDS:
+                    shard = session.shards.get(hx)
+                    if shard is None or shard.view_counts["0"] == 0:
+                        continue
+                    if phase is not None and shard.phase_counts.get(phase, 0) == 0:
+                        continue
+                    streams.append(
+                        (
+                            _LazyViewStream(
+                                shard,
+                                session.io,
+                                min_key=min_k,
+                                max_key=max_k,
+                                decode_fn=_decode_p,
+                                seek_after=seek_after,
+                            ),
+                            lambda _k, row: (row.task_id,),
+                        )
+                    )
+
+                match_fn = lambda row: (  # noqa: E731
+                    (phase is None or row.phase == phase)
+                    and (paused is None or row.paused is paused)
+                    and (lane is None or row.lane == lane)
+                )
+                hydrate_fn = None
+                watermark_fn = lambda row: (row.task_id,)  # noqa: E731
+
+            merge = _LazyKWayMerge(streams)
+            if use_latest:
+                return self._execute_latest_tasks_page(
                     session=session,
-                    kind="tasks",
-                    merge=_LazyKWayMerge(streams),
-                    match_fn=lambda row: (
-                        (phase is None or row.phase == phase)
-                        and (paused is None or row.paused is paused)
-                        and (lane is None or row.lane == lane)
-                    ),
-                    hydrate_fn=lambda row: hydrator.hydrate_one(row.task_id),
-                    watermark_fn=lambda row: (row.task_id,),
+                    merge=merge,
+                    match_fn=match_fn,
+                    hydrate_fn=hydrate_fn,
+                    compact_key_fn=compact_key_fn,
                     parsed=parsed,
                     inc_digest=inc_digest,
                     filter_digest=f_digest,
                     page_size=page_size,
                     candidate_limit=candidate_limit,
-                    manifest_total=manifest_total,
-                    allow_short_page=True,
-                    require_non_empty_short=False,
-                    hydrate_for_lookahead=False,
+                    manifest_total=path_manifest_total,
                 )
-                return TaskPageResult(*res)
-
-            # Path T4: View "0" (primary) 16-way lazy merge (includes paused=True with phase=None).
-            min_k = primary_key("")
-            max_k = primary_key("~")
-            seek_after = primary_key(cursor_tid) if cursor_tid is not None else None
-
-            def _decode_p(raw: Mapping[str, Any]) -> tuple[tuple[str, ...], ObservationRow]:
-                row = ObservationRow.from_dict(raw)
-                return primary_key(row.task_id), row
-
-            for hx in _ALL_SHARDS:
-                shard = session.shards.get(hx)
-                if shard is None or shard.view_counts["0"] == 0:
-                    continue
-                if phase is not None and shard.phase_counts.get(phase, 0) == 0:
-                    continue
-                streams.append(
-                    (
-                        _LazyViewStream(
-                            shard,
-                            session.io,
-                            min_key=min_k,
-                            max_key=max_k,
-                            decode_fn=_decode_p,
-                            seek_after=seek_after,
-                        ),
-                        lambda _k, row: (row.task_id,),
-                    )
-                )
-
             res = self._execute_paged_stream(
                 session=session,
                 kind="tasks",
-                merge=_LazyKWayMerge(streams),
-                match_fn=lambda row: (
-                    (phase is None or row.phase == phase)
-                    and (paused is None or row.paused is paused)
-                    and (lane is None or row.lane == lane)
-                ),
-                hydrate_fn=None,
-                watermark_fn=lambda row: (row.task_id,),
+                merge=merge,
+                match_fn=match_fn,
+                hydrate_fn=hydrate_fn,
+                watermark_fn=watermark_fn,
                 parsed=parsed,
                 inc_digest=inc_digest,
                 filter_digest=f_digest,
                 page_size=page_size,
                 candidate_limit=candidate_limit,
-                manifest_total=manifest_total,
+                manifest_total=path_manifest_total,
                 allow_short_page=True,
                 require_non_empty_short=False,
+                hydrate_for_lookahead=hydrate_for_lookahead,
             )
             return TaskPageResult(*res)
         finally:

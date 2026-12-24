@@ -19,6 +19,7 @@ from ...kernel import (
     MachineName,
     PlacementMode,
     ProjectId,
+    QexpError,
     ReasonRef,
     RuntimeId,
     TaskEnvSpec,
@@ -44,12 +45,21 @@ from ...projections.dependencies.index import read_task_depends_on_blob
 from ...projections.observation import ObservationQueryStore
 from ...projections.sink import ProjectionSinkImpl
 from ...storage import DurableStore, MutationFence, StorageError, assert_lock_stack_empty
+from ...storage.codec import thaw_json_value
 from ..formatting import encode_display_text
 from ..notifications.delivery import CompositeProjectionSink, NotificationEventSink
 from ..queries import QueryFacade, inspect_task
 from .activation import ActivationResult, ensure_local_agent_active
 from .context import save_last_pointer
-from .models import UNSET, OperationalError, ProjectResolution, RemediationStep, SubmissionCommandResult, UsageError
+from .models import (
+    UNSET,
+    CommandError,
+    OperationalError,
+    ProjectResolution,
+    RemediationStep,
+    SubmissionCommandResult,
+    UsageError,
+)
 from .task_ops import LateBoundProjectionSink
 
 _DISCLOSURE_ABORT_REASON: Final[ReasonRef] = ReasonRef("submission", "disclosure_interrupted")
@@ -123,15 +133,111 @@ def _build_wired_project_store(
     return store
 
 
-def _preview_payload(preview: Any, request: SubmissionRequest | None = None) -> dict[str, Any]:
-    req_items = () if request is None else request.items
+def _submission_error_context(
+    *,
+    project: ProjectResolution | None,
+    group_name: str | None,
+    group_source: str | None,
+    operation_id: str | None = None,
+    operation_state: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Build submission error receipt context with committed-only ``group.disposition`` set to ``None``."""
+    return {
+        "project": None if project is None else {"path": str(project.project_root), "source": project.source},
+        "group": {"name": group_name, "source": group_source, "disposition": None},
+        "operation": None if operation_id is None else {"id": operation_id, "state": operation_state},
+        "idempotency_key": idempotency_key,
+    }
+
+
+def _wrap_submission_error(
+    exc: BaseException,
+    *,
+    project: ProjectResolution | None,
+    group_name: str | None,
+    group_source: str,
+    operation_id: str | None = None,
+    operation_state: str | None = None,
+    idempotency_key: str | None = None,
+) -> CommandError:
+    """Wrap an error with frozen submission receipt context without mutating immutable mappings."""
+    if isinstance(exc, CommandError):
+        code = exc.code
+        message = exc.message
+        exit_code = exc.exit_code
+        reason = exc.reason
+        remediation = exc.remediation
+        merged = thaw_json_value(exc.details, field_name="details") if exc.details else {}
+        err_cls: type[CommandError] = UsageError if isinstance(exc, UsageError) else OperationalError
+    elif isinstance(exc, QexpError):
+        code = exc.code
+        message = exc.message
+        exit_code = 1
+        reason = exc.reason
+        remediation = ()
+        merged = {}
+        if exc.details:
+            try:
+                merged = thaw_json_value(exc.details, field_name="details")
+            except Exception:
+                merged = {k: str(v) for k, v in exc.details.items()}
+        err_cls = OperationalError
+    else:
+        code = "internal_error"
+        message = str(exc) or type(exc).__name__
+        exit_code = 1
+        reason = None
+        remediation = ()
+        merged = {}
+        err_cls = OperationalError
+
+    merged["submission_context"] = _submission_error_context(
+        project=project,
+        group_name=group_name,
+        group_source=group_source,
+        operation_id=operation_id,
+        operation_state=operation_state,
+        idempotency_key=idempotency_key,
+    )
+    if operation_id is not None and "operation_id" not in merged:
+        merged["operation_id"] = operation_id
+    if idempotency_key is not None and "idempotency_key" not in merged:
+        merged["idempotency_key"] = idempotency_key
+
+    return err_cls(
+        message,
+        code=code,
+        exit_code=exit_code,
+        reason=reason,
+        remediation=remediation,
+        details=merged,
+    )
+
+
+def _preview_payload(
+    preview: Any,
+    request: SubmissionRequest,
+    *,
+    existing_group: Any = None,
+    actor_machine: str | None = None,
+) -> dict[str, Any]:
+    req_items = request.items
     tasks_preview: list[dict[str, Any]] = []
     for idx, plan_item in enumerate(preview.items):
-        req_item = req_items[idx] if idx < len(req_items) else None
+        req_item = req_items[idx]
         placement = plan_item.placement
+        is_generated = req_item.task_id is None or req_item.manifest_key is not None
+        display_tid = None if is_generated or req_item.task_id is None else req_item.task_id.value
+        if req_item.explicit_depends_on_task_ids is not None:
+            dep_ids = sorted({tid.value for tid in req_item.explicit_depends_on_task_ids})
+        else:
+            dep_ids = sorted({tid.value for tid in req_item.depends_on_task_ids})
         tasks_preview.append(
             {
-                "task_id": plan_item.task_id.value,
+                "index": idx,
+                "task_id": display_tid,
+                "key": req_item.manifest_key,
                 "name": plan_item.name,
                 "lane": plan_item.spec_ref.lane.value,
                 "requested_gpus": plan_item.spec_ref.requested_gpus,
@@ -140,14 +246,41 @@ def _preview_payload(preview: Any, request: SubmissionRequest | None = None) -> 
                     "mode": placement.mode.value,
                     "machines": [m.value for m in placement.machines],
                 },
-                "command": list(req_item.command) if req_item is not None else [],
-                "working_directory": req_item.working_directory if req_item is not None else None,
-                "depends_on_task_ids": [tid.value for tid in plan_item.depends_on_task_ids],
+                "command": list(req_item.command),
+                "working_directory": req_item.working_directory,
+                "depends_on_task_ids": dep_ids,
+                "depends_on_keys": list(req_item.depends_on_keys),
+                "sources": {
+                    "task_id": "generated" if is_generated else "input",
+                },
             }
         )
+    if preview.target_group is None:
+        group_action = "none"
+        worker_additions: dict[str, dict[str, Any]] = {}
+    elif existing_group is None:
+        group_action = "create"
+        if preview.worker_delta:
+            worker_additions = {m: dict(spec) for m, spec in preview.worker_delta.items()}
+        elif request.expected_active_workers is not None:
+            worker_additions = {
+                m: {"scheduling_role": "primary", "gpu_limit_gpus": None} for m in request.expected_active_workers
+            }
+        elif actor_machine is not None:
+            worker_additions = {actor_machine: {"scheduling_role": "primary", "gpu_limit_gpus": None}}
+        else:
+            worker_additions = {}
+    else:
+        group_action = "attach"
+        worker_additions = {
+            m: dict(spec) for m, spec in preview.worker_delta.items() if m not in existing_group.worker_set
+        }
     return {
         "target_group": None if preview.target_group is None else preview.target_group.value,
         "create_group": preview.create_group,
+        "group_action": group_action,
+        "worker_additions": worker_additions,
+        "evidence_gaps": [],
         "position_intent": preview.position_intent,
         "item_count": len(preview.items),
         "tasks": tasks_preview,
@@ -200,6 +333,9 @@ def _raise_commit_unknown(
     prepared: PreparedSubmission,
     *,
     message: str,
+    project: ProjectResolution | None = None,
+    group_name: str | None = None,
+    group_source: str | None = None,
     disclosure_error: str | None = None,
     abort_error: str | None = None,
     cause: BaseException | None = None,
@@ -209,6 +345,14 @@ def _raise_commit_unknown(
         "operation_id": op_val,
         "idempotency_key": prepared.idempotency_key,
         "prepared_rev": prepared.prepared_rev.value,
+        "submission_context": _submission_error_context(
+            project=project,
+            group_name=group_name,
+            group_source=group_source,
+            operation_id=op_val,
+            operation_state=prepared.manifest.state,
+            idempotency_key=prepared.idempotency_key,
+        ),
     }
     if disclosure_error is not None:
         details["disclosure_error"] = disclosure_error
@@ -234,6 +378,7 @@ def _handle_disclosure_failure(
     mode: Literal["command", "file"],
     project: ProjectResolution | None,
     group_name: str | None,
+    group_source: Literal["cli", "manifest", "inherited", "none"] | None,
     disclosure_exc: BaseException,
     fence: MutationFence | None,
 ) -> SubmissionCommandResult:
@@ -253,6 +398,9 @@ def _handle_disclosure_failure(
                 f"Submission {prepared.operation_id.value} commit outcome is unknown after disclosure failure "
                 f"(idempotency_key={prepared.idempotency_key})."
             ),
+            project=project,
+            group_name=group_name,
+            group_source=group_source,
             disclosure_error=disp_err,
             abort_error=f"{type(abort_exc).__name__}: {_disp(abort_exc)}",
             cause=abort_exc,
@@ -266,6 +414,9 @@ def _handle_disclosure_failure(
                 f"Submission {prepared.operation_id.value} could not be confirmed aborted "
                 f"(abort_status={abort_res.status}, idempotency_key={prepared.idempotency_key})."
             ),
+            project=project,
+            group_name=group_name,
+            group_source=group_source,
             disclosure_error=disp_err,
             abort_error=f"abort_status={abort_res.status}",
             cause=disclosure_exc,
@@ -279,6 +430,7 @@ def _handle_disclosure_failure(
         group_name=group_name,
         task_ids=(),
         prepared_rev=prepared.prepared_rev.value,
+        group_source=group_source,
         error={
             "code": "submission_aborted",
             "status": "aborted",
@@ -306,6 +458,76 @@ def _resolve_submitting_runtime_id(
     return actor.runtime_id
 
 
+def _validate_submission_targets_cmd(
+    store: ProjectStore,
+    req: SubmissionRequest,
+    *,
+    actor: VerifiedActor,
+    existing_group: Any,
+    require_registered_actor: bool = False,
+) -> None:
+    checked_machines: set[MachineName] = set()
+    for item in req.items:
+        if item.placement is not None:
+            checked_machines.update(item.placement.machines)
+    for m in sorted(checked_machines, key=lambda x: x.value):
+        reg = store.reader.read_machine_registration(m, ensure_durable=True)
+        if m != actor.machine_name or require_registered_actor:
+            if reg is None or reg.status != "eligible":
+                raise OperationalError(
+                    f"Target machine {m.value!r} does not have an eligible registration in this project.",
+                    code="unregistered_target_machine",
+                )
+        elif reg is not None and reg.status != "eligible":
+            raise OperationalError(
+                f"Target machine {m.value!r} registration is {reg.status!r}, not eligible.",
+                code="unregistered_target_machine",
+            )
+
+    if req.target_group is None:
+        return
+
+    if existing_group is None:
+        if req.expected_active_workers is not None:
+            effective_active = set(req.expected_active_workers)
+        elif req.worker_delta:
+            effective_active = set(req.worker_delta.keys())
+        else:
+            effective_active = {actor.machine_name.value}
+    else:
+        active_set = {m for m, w in existing_group.worker_set.items() if w.state == "active"}
+        if req.expected_active_workers is not None and active_set != set(req.expected_active_workers):
+            raise OperationalError(
+                f"Group {req.target_group.value!r} active worker set {sorted(active_set)} "
+                f"does not match --workers {sorted(req.expected_active_workers)}.",
+                code="worker_set_mismatch",
+            )
+        for m in req.worker_delta:
+            entry = existing_group.worker_set.get(m)
+            if entry is not None and entry.state in ("draining", "removing"):
+                raise OperationalError(
+                    f"Worker {m!r} in group {req.target_group.value!r} is {entry.state!r} and cannot be added.",
+                    code="worker_not_active",
+                )
+        effective_active = active_set | {m for m in req.worker_delta if m not in existing_group.worker_set}
+
+    for item in req.items:
+        place = item.placement
+        if place is None or place.mode is PlacementMode.GROUP:
+            if not effective_active:
+                raise OperationalError(
+                    f"Group {req.target_group.value!r} has no active claimable workers.",
+                    code="no_claimable_group_workers",
+                )
+        else:
+            for m in place.machines:
+                if m.value not in effective_active:
+                    raise OperationalError(
+                        f"Machine {m.value!r} is not an active worker of group {req.target_group.value!r}.",
+                        code="placement_machine_not_in_group",
+                    )
+
+
 def submit_tasks(
     request: SubmissionRequest,
     *,
@@ -329,6 +551,7 @@ def submit_tasks(
     fence: MutationFence | None = None,
     submission_env: Mapping[str, str] | None = None,
     submitting_runtime_id: RuntimeId | str | None = None,
+    group_source: Literal["cli", "manifest", "inherited", "none"] | None = None,
 ) -> SubmissionCommandResult:
     """Execute the two-phase ``PREPARED`` submission protocol with lock-free disclosure."""
     dur_store = storage if storage is not None else DurableStore()
@@ -352,50 +575,102 @@ def submit_tasks(
         if type(project_id) is ProjectId
         else (ProjectId(project_id) if project_id is not None else (None if project is None else project.project_id))
     )
-    store = (
-        project_store
-        if project_store is not None
-        else _build_wired_project_store(
-            root_path,
-            actor=actor,
-            runtime_root=rt_path,
-            project_id=hint_pid,
-            storage=dur_store,
-            delivery_fence=delivery_fence,
-            require_class_a_for_multiwriter=require_class_a_for_multiwriter,
-        )
-    )
     group_name = None if request.target_group is None else request.target_group.value
-    if request.target_group is not None and not request.create_group:
-        if store.reader.read_group(request.target_group, ensure_durable=False) is None:
-            raise OperationalError(
-                f"Target group {_disp(request.target_group.value)!r} does not exist.",
-                code="group_not_found",
-                remediation=(
-                    RemediationStep("Create the group first", f"qexp group create {request.target_group.value}"),
-                ),
+    eff_group_source: Literal["cli", "manifest", "inherited", "none"] = (
+        group_source if group_source is not None else ("none" if group_name is None else "cli")
+    )
+    eff_idempotency_key = request.idempotency_key
+    existing_group: Any = None
+    try:
+        store = (
+            project_store
+            if project_store is not None
+            else _build_wired_project_store(
+                root_path,
+                actor=actor,
+                runtime_root=rt_path,
+                project_id=hint_pid,
+                storage=dur_store,
+                delivery_fence=delivery_fence,
+                require_class_a_for_multiwriter=require_class_a_for_multiwriter,
+            )
+        )
+        if request.target_group is not None:
+            existing_group = store.reader.read_group(request.target_group, ensure_durable=False)
+
+        # Preliminary read-only lookup skips machine-relative target checks on cross-machine replay.
+        # Replay remains authoritative under the locked store.prepare_submission() call below.
+        existing_prepared: PreparedSubmission | None = None
+        if not dry_run and request.idempotency_key is not None:
+            existing_prepared = store.lookup_existing_submission(
+                request,
+                actor=actor,
+                strict_raw_idempotency=True,
             )
 
-    if dry_run:
-        preview = store.preview_submission(request, actor=actor)
-        return SubmissionCommandResult(
-            mode=mode,
-            outcome="preview",
-            project=project,
-            operation_id=None,
-            idempotency_key=request.idempotency_key,
-            group_name=group_name,
-            task_ids=(),
-            preview=_preview_payload(preview, request),
-            warnings=(),
-        )
+        if existing_prepared is None:
+            if request.target_group is not None and not request.create_group:
+                if existing_group is None:
+                    raise OperationalError(
+                        f"Target group {_disp(request.target_group.value)!r} does not exist.",
+                        code="group_not_found",
+                        remediation=(
+                            RemediationStep(
+                                "Create the group first", f"qexp group create {request.target_group.value}"
+                            ),
+                        ),
+                    )
 
-    effective_request = (
-        request
-        if request.idempotency_key is not None
-        else replace(request, idempotency_key=f"submit:{secrets.token_hex(16)}")
-    )
-    prepared = store.prepare_submission(effective_request, actor=actor, fence=fence)
+            _validate_submission_targets_cmd(
+                store,
+                request,
+                actor=actor,
+                existing_group=existing_group,
+                require_registered_actor=(project is not None),
+            )
+            if not dry_run:
+                store.validate_submission_prerequisites(request, actor=actor)
+
+        if dry_run:
+            preview = store.preview_submission(request, actor=actor)
+            return SubmissionCommandResult(
+                mode=mode,
+                outcome="preview",
+                project=project,
+                operation_id=None,
+                idempotency_key=request.idempotency_key,
+                group_name=group_name,
+                task_ids=(),
+                preview=_preview_payload(
+                    preview,
+                    request,
+                    existing_group=existing_group,
+                    actor_machine=actor.machine_name.value,
+                ),
+                warnings=(),
+                group_source=eff_group_source,
+            )
+
+        effective_request = (
+            request
+            if request.idempotency_key is not None
+            else replace(request, idempotency_key=f"submit:{secrets.token_hex(16)}")
+        )
+        eff_idempotency_key = effective_request.idempotency_key
+        prepared = store.prepare_submission(
+            effective_request,
+            actor=actor,
+            fence=fence,
+            strict_raw_idempotency=True,
+        )
+    except Exception as exc:
+        raise _wrap_submission_error(
+            exc,
+            project=project,
+            group_name=group_name,
+            group_source=eff_group_source,
+            idempotency_key=eff_idempotency_key,
+        ) from exc
     stream = sys.stderr if disclosure_stream is None else disclosure_stream
     if prepared.manifest.state == "PREPARED" or not prepared.reused_existing:
         try:
@@ -408,6 +683,7 @@ def submit_tasks(
                 mode=mode,
                 project=project,
                 group_name=group_name,
+                group_source=eff_group_source,
                 disclosure_exc=exc,
                 fence=fence,
             )
@@ -430,11 +706,15 @@ def submit_tasks(
                 group_name=group_name,
                 task_ids=(),
                 prepared_rev=prepared.prepared_rev.value,
+                group_source=eff_group_source,
                 error={"code": "submission_aborted", "status": "aborted", "message": _disp(exc)},
             )
         _raise_commit_unknown(
             prepared,
             message=f"Submission {prepared.operation_id.value} failed during continue: {_disp(exc)}",
+            project=project,
+            group_name=group_name,
+            group_source=eff_group_source,
             abort_error=f"{type(exc).__name__}: {_disp(exc)}",
             cause=exc,
         )
@@ -443,10 +723,23 @@ def submit_tasks(
         _raise_commit_unknown(
             prepared,
             message=f"Submission {prepared.operation_id.value} outcome is unknown after continue error: {_disp(exc)}",
+            project=project,
+            group_name=group_name,
+            group_source=eff_group_source,
             abort_error=f"{type(exc).__name__}: {_disp(exc)}",
             cause=exc,
         )
         raise AssertionError("unreachable")  # pragma: no cover
+    except Exception as exc:
+        raise _wrap_submission_error(
+            exc,
+            project=project,
+            group_name=group_name,
+            group_source=eff_group_source,
+            operation_id=prepared.operation_id.value,
+            operation_state=prepared.manifest.state,
+            idempotency_key=prepared.idempotency_key,
+        ) from exc
 
     task_ids = tuple(tid.value for tid in sub_result.task_ids)
     eff_group = None if sub_result.group_name is None else sub_result.group_name.value
@@ -473,6 +766,7 @@ def submit_tasks(
                     pass
 
     activation_data: dict[str, Any] | None = None
+    post_commit_error: dict[str, Any] | None = None
     if activate and rt_path is not None:
         try:
             act_res = ensure_local_agent_active(
@@ -489,6 +783,17 @@ def submit_tasks(
             )
         activation_data, act_warnings = _activation_payload(act_res)
         warnings.extend(act_warnings)
+        if activation_data.get("activation_failed"):
+            reason_obj = activation_data.get("reason")
+            err_code = (
+                reason_obj["code"]
+                if isinstance(reason_obj, Mapping) and reason_obj.get("code")
+                else "activation_failed"
+            )
+            post_commit_error = {
+                "code": err_code,
+                "message": activation_data.get("detail") or "Local Agent activation failed after submission commit.",
+            }
 
     return SubmissionCommandResult(
         mode=mode,
@@ -501,6 +806,10 @@ def submit_tasks(
         prepared_rev=prepared.prepared_rev.value,
         activation=activation_data,
         warnings=tuple(warnings),
+        error=post_commit_error,
+        group_source=eff_group_source,
+        group_disposition="none" if eff_group is None else ("created" if existing_group is None else "existing"),
+        operation_state="COMMITTED",
     )
 
 
@@ -533,9 +842,16 @@ def _parse_placement_override(
             return TaskPlacement(mode=PlacementMode.GROUP, machines=())
         if mode != "machines" or not isinstance(machines, (list, tuple)) or not machines:
             raise UsageError("placement requires mode='group' or non-empty mode='machines'.", code="invalid_placement")
-        parsed = {
-            MachineName(submitting_machine if m == "current" and submitting_machine else str(m)) for m in machines
-        }
+        parsed: set[MachineName] = set()
+        for m in machines:
+            if m == "current":
+                if not submitting_machine:
+                    raise UsageError(
+                        "placement 'current' requires a known submitting machine.", code="placement_required"
+                    )
+                parsed.add(MachineName(submitting_machine))
+            else:
+                parsed.add(MachineName(str(m)))
         return TaskPlacement(mode=PlacementMode.MACHINES, machines=tuple(sorted(parsed, key=lambda m: m.value)))
     except ValidationError as exc:
         raise UsageError(f"Invalid placement: {exc.message}", code="invalid_placement") from exc
@@ -679,8 +995,14 @@ def clone_task(
         if type(eff_gpus) is not int or eff_gpus < 0:
             raise UsageError("requested_gpus must be int >= 0.", code="invalid_requested_gpus")
         if requested_cpus is UNSET:
-            eff_cpus = source["requested_cpus"] if eff_gpus == 0 else None
+            eff_cpus = (
+                None
+                if (requested_gpus is not UNSET and eff_gpus > 0)
+                else (source["requested_cpus"] if eff_gpus == 0 else None)
+            )
         else:
+            if requested_gpus is UNSET and requested_cpus is not None:
+                eff_gpus = 0
             eff_cpus = requested_cpus
         eff_lane = Lane.GPU if eff_gpus > 0 else Lane.CPU
         eff_name = source["name"] if name is UNSET else name
@@ -691,15 +1013,18 @@ def clone_task(
         else:
             eff_group = GroupName(str(group))
 
+        raw_placement_intent: Any = None
         if placement is UNSET:
             src_place: TaskPlacement = source["placement"]
             if eff_group is not None and src_place.mode is PlacementMode.GROUP:
                 eff_placement: TaskPlacement | None = src_place
+                raw_placement_intent = {"mode": "group", "machines": []}
             elif eff_group is None and src_place.mode is PlacementMode.GROUP:
                 if submitting_machine is not None:
                     eff_placement = TaskPlacement(
                         mode=PlacementMode.MACHINES, machines=(MachineName(submitting_machine),)
                     )
+                    raw_placement_intent = {"mode": "machines", "machines": ["current"]}
                 else:
                     raise UsageError(
                         "Cloning a grouped task without a group requires explicit placement.",
@@ -707,12 +1032,29 @@ def clone_task(
                     )
             else:
                 eff_placement = src_place
+                raw_placement_intent = {
+                    "mode": src_place.mode.value,
+                    "machines": [m.value for m in src_place.machines],
+                }
         else:
             eff_placement = _parse_placement_override(
                 placement,  # type: ignore[arg-type]
                 effective_group=eff_group,
                 submitting_machine=submitting_machine,
             )
+            if isinstance(placement, Mapping):
+                if placement.get("mode") == "group":
+                    raw_placement_intent = {"mode": "group", "machines": []}
+                elif placement.get("mode") == "machines" and isinstance(placement.get("machines"), (list, tuple)):
+                    raw_placement_intent = {
+                        "mode": "machines",
+                        "machines": sorted(str(m) for m in placement["machines"]),
+                    }
+            else:
+                raw_placement_intent = {
+                    "mode": eff_placement.mode.value,
+                    "machines": [m.value for m in eff_placement.machines],
+                }
 
         if depends_on_task_ids is UNSET:
             eff_deps: tuple[TaskId, ...] = ()
@@ -772,6 +1114,7 @@ def clone_task(
             position_intent=_normalize_priority(priority),
             idempotency_key=eff_key,
             env_capture=eff_capture,
+            raw_placement_intents=(raw_placement_intent,),
         )
     except UsageError:
         raise
@@ -798,6 +1141,7 @@ def clone_task(
         project_store=project_store,
         storage=dur_store,
         fence=fence,
+        group_source="none" if eff_group is None else ("inherited" if group is UNSET else "cli"),
     )
 
 

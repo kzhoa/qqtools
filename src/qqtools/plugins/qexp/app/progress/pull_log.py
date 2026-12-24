@@ -56,13 +56,15 @@ _QPIPE_RE = re.compile(
     re.IGNORECASE,
 )
 _QPIPE_EVAL_PROGRESS_RE = re.compile(
-    r"\bEvaluation\s+progress\s*:\s*(?P<cur>\d+)\s+batches?\s+processed\b(?P<tail>.*)$",
+    r"\bEvaluation\s+progress(?:\s*\(\s*(?P<stage>val|test|validation)\s*\))?"
+    r"\s*:\s*(?P<cur>\d+)\s+batches?\s+processed\b(?P<tail>.*)$",
     re.IGNORECASE,
 )
 _QPIPE_FINISHED_RE = re.compile(
     r"\bTraining\s+finished\s*:\s*(?P<tail>.*)$",
     re.IGNORECASE,
 )
+_QPIPE_FINISH_REASON_RE = re.compile(r"(?:^|[\s,;])reason=(?P<reason>[A-Za-z0-9_.-]+)", re.IGNORECASE)
 _INT64_MAX: Final[int] = (1 << 63) - 1
 _QPIPE_METRIC_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,63})\s*[:=]\s*"
@@ -251,10 +253,12 @@ def _parse_qpipeline(lines: list[tuple[datetime | None, str]], fallback: datetim
             continue
         if (eval_match := _QPIPE_EVAL_PROGRESS_RE.search(body)) is not None:
             cur = int(eval_match.group("cur"))
+            raw_stage = eval_match.group("stage")
+            eval_stage = "validation" if not raw_stage else _STAGE_MAP.get(raw_stage.lower(), raw_stage.lower())
             explicit_eta = (True, None)
             parsed = {
                 "parser": "qpipeline",
-                "stage": "validation",
+                "stage": eval_stage,
                 "current": cur,
                 "total": None,
                 "unit": "batch",
@@ -268,27 +272,39 @@ def _parse_qpipeline(lines: list[tuple[datetime | None, str]], fallback: datetim
             fin_tail = fin_match.group("tail").strip()
             explicit_eta = (True, 0.0)
             prev_stage = parsed["stage"] if parsed is not None else "train"
-            prev_metrics = parsed["metrics"] if parsed is not None else {}
+            reason_match = _QPIPE_FINISH_REASON_RE.search(fin_tail)
+            reason = reason_match.group("reason").lower() if reason_match is not None else None
+            is_limit_finish = reason in {"max_steps", "max_epochs"}
+            fin_stage = prev_stage if is_limit_finish else "train"
+            if last_train_overall is not None:
+                counter_src: dict[str, Any] | None = last_train_overall
+            elif parsed is not None and (is_limit_finish or parsed["stage"] == "train"):
+                counter_src = parsed
+            else:
+                counter_src = None
+            fin_cur = (
+                last_train_overall["total"]
+                if is_limit_finish and last_train_overall is not None
+                else (counter_src["current"] if counter_src is not None else None)
+            )
+            fin_tot = counter_src["total"] if counter_src is not None else None
+            fin_unit = counter_src["unit"] if counter_src is not None else "step"
+            fin_overall = (
+                {**last_train_overall, "current": last_train_overall["total"]}
+                if is_limit_finish and last_train_overall is not None
+                else (dict(last_train_overall) if last_train_overall is not None else None)
+            )
+            fin_metrics = parsed["metrics"] if parsed is not None and parsed["stage"] == fin_stage else {}
             parsed = {
                 "parser": "qpipeline",
-                "stage": prev_stage,
-                "current": last_train_overall["total"]
-                if last_train_overall is not None
-                else (parsed["current"] if parsed is not None else None),
-                "total": last_train_overall["total"]
-                if last_train_overall is not None
-                else (parsed["total"] if parsed is not None else None),
-                "unit": last_train_overall["unit"]
-                if last_train_overall is not None
-                else (parsed["unit"] if parsed is not None else "step"),
+                "stage": fin_stage,
+                "current": fin_cur,
+                "total": fin_tot,
+                "unit": fin_unit,
                 "message": fin_tail or "Training finished",
-                "overall": (
-                    {**last_train_overall, "current": last_train_overall["total"]}
-                    if last_train_overall is not None
-                    else None
-                ),
+                "overall": fin_overall,
                 "timestamp": ts or fallback,
-                "metrics": prev_metrics,
+                "metrics": fin_metrics,
             }
     if parsed is not None:
         parsed["eta_seconds"] = explicit_eta[1] if explicit_eta[0] else (_qpipeline_eta(samples) if samples else None)

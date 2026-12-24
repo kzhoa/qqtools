@@ -256,6 +256,9 @@ class TaskListView(_MetaEnvelopeView):
     total_matched: int | None = None
     scanned_count: int = 0
     filters: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
+    next_cursor: str | None = None
+    has_more: bool = False
+    stop_reason: str = "exhausted"
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,7 +300,9 @@ class TaskWhyView(_HintedEnvelopeView):
 class TaskAttemptsView(_EnvelopeView):
     task_id: str
     attempts: tuple[AttemptSummaryView, ...]
-    total_count: int = 0
+    total_count: int | None = 0
+    next_cursor: str | None = None
+    has_more: bool = False
 
 
 @dataclass(frozen=True, slots=True)

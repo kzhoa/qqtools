@@ -844,7 +844,7 @@ def test_local_commit_lane_admit_new_work_gates_and_keeps_submit_independent(
 
         # 3. Release stall: only stalled holder + reconciliation op run; suppressed ops never run.
         release.set()
-        _wait_until(lambda: lane.in_flight_oldest_age() == 0.0)
+        _wait_until(lambda: lane.in_flight_oldest_age(now_mono=200.0) == 0.0)
         completions = lane.drain_completions()
         assert [c.commit_key for c in completions] == [stalled_acq, reconcile_acq]
         assert ledger.get_responsibility(suppressed_reserve_acq) is None

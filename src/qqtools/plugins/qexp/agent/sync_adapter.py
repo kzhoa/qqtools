@@ -398,6 +398,8 @@ class AgentExecutionSyncSink(_p.ExecutionSyncSink):
             terminal_status=extra.get("status"),
             terminated_at=extra.get("terminated_at"),
             expected_task_rev=req.expected_task_rev,
+            release_due_effect_id=extra.get("release_due_effect_id"),
+            signal=extra.get("signal"),
         )
         key = _p.sync_operation_key_for_request(req)
         return self._submit(req.project_id, op, _k.PrincipalCapabilities.PUBLISH_EXECUTION_STATE, payload, key)
@@ -451,6 +453,8 @@ class AgentExecutionSyncSink(_p.ExecutionSyncSink):
             exit_code=req.exit_code,
             status=req.terminal_status,
             terminated_at=req.terminated_at,
+            release_due_effect_id=req.release_due_effect_id,
+            signal=req.signal,
         )
 
     def submit_observe_attempt(self, req: _p.ObserveAttemptRequest) -> _p.SyncTicket:
@@ -461,7 +465,12 @@ class AgentExecutionSyncSink(_p.ExecutionSyncSink):
         )
 
     def submit_ack_release_due(self, req: _p.AckReleaseDueRequest) -> _p.SyncTicket:
-        return self._submit_terminal(req, mode="ack_release_due", digest=req.transition_digest)
+        return self._submit_terminal(
+            req,
+            mode="ack_release_due",
+            digest=req.transition_digest,
+            release_due_effect_id=req.release_due_effect_id,
+        )
 
     def submit_reconcile_tx(self, req: _p.ReconcileTxRequest) -> _p.SyncTicket:
         op = _iso.OperationKind.RECONCILE_TX

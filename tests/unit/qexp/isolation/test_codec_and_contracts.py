@@ -1495,3 +1495,92 @@ def test_observe_scope_state_typed_pagination_codec_and_budget_policy() -> None:
     assert claim_budget.policy.items_limit == 64
     assert claim_budget.policy.operations_limit == 256
     assert claim_budget.policy.bytes_limit == 256 * 1024
+
+
+def test_stage0_additive_optional_fields_roundtrip_and_omit_if_none() -> None:
+    codec = SchemaCodec()
+
+    # 1. CommitClaimRequestPayload: omit_if_none preserves wire bytes when None, round-trips when set.
+    claim_default = CommitClaimRequestPayload(
+        task_id=_TASK_ID,
+        acquisition_id=_ACQ_ID,
+        machine_name=_MACHINE,
+        lane="gpu",
+        expected_task_rev=ExpectedRevision(Revision(4)),
+        claim_digest=_DIGEST_1,
+        gpu_ids=(0, 1),
+        cpu_count=4,
+    )
+    claim_max = OPERATION_CONTRACTS[OperationKind.COMMIT_CLAIM].max_request_bytes
+    claim_default_bytes = codec.encode_bytes(CommitClaimRequestPayload, claim_default, max_bytes=claim_max)
+    assert b"expected_group_worker_set_epoch" not in claim_default_bytes
+    assert b"expected_worker_state_epoch" not in claim_default_bytes
+    assert b"gather_target_group_gpu_usage" not in claim_default_bytes
+    assert b"gather_target_group_name" not in claim_default_bytes
+    assert codec.decode_bytes(CommitClaimRequestPayload, claim_default_bytes, max_bytes=claim_max) == claim_default
+
+    claim_pop = CommitClaimRequestPayload(
+        task_id=_TASK_ID,
+        acquisition_id=_ACQ_ID,
+        machine_name=_MACHINE,
+        lane="gpu",
+        expected_task_rev=ExpectedRevision(Revision(4)),
+        claim_digest=_DIGEST_1,
+        gpu_ids=(0, 1),
+        cpu_count=4,
+        admitted_as_borrow=True,
+        expected_group_worker_set_epoch=3,
+        expected_worker_state_epoch=7,
+        gather_target_group_gpu_usage=2,
+        gather_target_group_name="grp-a",
+    )
+    claim_pop_bytes = codec.encode_bytes(CommitClaimRequestPayload, claim_pop, max_bytes=claim_max)
+    assert codec.decode_bytes(CommitClaimRequestPayload, claim_pop_bytes, max_bytes=claim_max) == claim_pop
+
+    # 2. CommitTerminalAttemptRequestPayload: release_due_effect_id & signal.
+    term_default = CommitTerminalAttemptRequestPayload(
+        mode="ack_release_due",
+        task_id=_TASK_ID,
+        attempt_id=_ATTEMPT_ID,
+        fencing_token=FencingToken(2),
+        transition_digest=_DIGEST_2,
+    )
+    term_max = OPERATION_CONTRACTS[OperationKind.COMMIT_TERMINAL_ATTEMPT].max_request_bytes
+    term_default_bytes = codec.encode_bytes(CommitTerminalAttemptRequestPayload, term_default, max_bytes=term_max)
+    assert b"release_due_effect_id" not in term_default_bytes
+    assert b"signal" not in term_default_bytes
+    assert (
+        codec.decode_bytes(CommitTerminalAttemptRequestPayload, term_default_bytes, max_bytes=term_max) == term_default
+    )
+
+    term_pop = CommitTerminalAttemptRequestPayload(
+        mode="active_terminal",
+        task_id=_TASK_ID,
+        attempt_id=_ATTEMPT_ID,
+        fencing_token=FencingToken(2),
+        transition_digest=_DIGEST_2,
+        release_due_effect_id="eff-123",
+        signal=15,
+    )
+    term_pop_bytes = codec.encode_bytes(CommitTerminalAttemptRequestPayload, term_pop, max_bytes=term_max)
+    assert codec.decode_bytes(CommitTerminalAttemptRequestPayload, term_pop_bytes, max_bytes=term_max) == term_pop
+
+    # 3. ObserveCandidatesResponsePayload: gather_maintenance_task_id & gather_maintenance_reason.
+    obs_default = ObserveCandidatesResponsePayload(
+        round_id=_OP_ID,
+        verdict=ProofVerdict.VERIFIED,
+    )
+    obs_max = OPERATION_CONTRACTS[OperationKind.OBSERVE_CANDIDATES].max_response_bytes
+    obs_default_bytes = codec.encode_bytes(ObserveCandidatesResponsePayload, obs_default, max_bytes=obs_max)
+    assert b"gather_maintenance_task_id" not in obs_default_bytes
+    assert b"gather_maintenance_reason" not in obs_default_bytes
+    assert codec.decode_bytes(ObserveCandidatesResponsePayload, obs_default_bytes, max_bytes=obs_max) == obs_default
+
+    obs_pop = ObserveCandidatesResponsePayload(
+        round_id=_OP_ID,
+        verdict=ProofVerdict.VERIFIED,
+        gather_maintenance_task_id=_TASK_ID.value,
+        gather_maintenance_reason="gather_target_ineligible",
+    )
+    obs_pop_bytes = codec.encode_bytes(ObserveCandidatesResponsePayload, obs_pop, max_bytes=obs_max)
+    assert codec.decode_bytes(ObserveCandidatesResponsePayload, obs_pop_bytes, max_bytes=obs_max) == obs_pop

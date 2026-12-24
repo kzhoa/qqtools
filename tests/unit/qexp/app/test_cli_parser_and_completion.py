@@ -1063,11 +1063,16 @@ def test_parser_behaviors_prefix_blocking_and_machine_wide_project_rejection() -
         ["-p", "/tmp/p", "cpus"],
         ["agent", "status", "-p", "/tmp/p"],
         ["-p", "/tmp/p", "agent", "status"],
-        ["admin", "upgrade", "status", "-p", "/tmp/p"],
-        ["-p", "/tmp/p", "admin", "upgrade", "status"],
     ):
         with redirect_stderr(io.StringIO()), pytest.raises(SystemExit):
             parser.parse_args(argv)
+
+    # admin upgrade status accepts -p/--project (A2 #21).
+    for argv in (
+        ["admin", "upgrade", "status", "-p", "/tmp/p"],
+        ["-p", "/tmp/p", "admin", "upgrade", "status"],
+    ):
+        assert parser.parse_args(argv).project == "/tmp/p"
 
     # Non-finite leaves reject --format and --json.
     for argv in (
@@ -1243,15 +1248,13 @@ def test_fast_parser_and_completion() -> None:
         "@running",
         "@queued",
         "@blocked",
-        "@all",
     )
-    assert complete_tokens(["qexp", "retry", "@"], cword=2, parser=full_parser) == ("@last", "@failed", "@all")
+    assert complete_tokens(["qexp", "retry", "@"], cword=2, parser=full_parser) == ("@last", "@failed")
     assert complete_tokens(["qexp", "wait", "@"], cword=2, parser=full_parser) == (
         "@last",
         "@running",
         "@queued",
         "@blocked",
-        "@all",
     )
     assert complete_tokens(["qexp", "task", "move", "@"], cword=3, parser=full_parser) == ("@last", "@queued")
     assert complete_tokens(["qexp", "task", "pause", "@"], cword=3, parser=full_parser) == ("@last", "@queued")

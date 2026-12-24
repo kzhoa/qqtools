@@ -14,8 +14,10 @@ import argparse
 import os
 import posixpath
 import socket
+import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
@@ -156,59 +158,33 @@ def _check_exact_keys(
     return raw
 
 
-def _sample_clock_observation(
-    *,
-    priority: Sequence[str] | None = None,
-    provider_margin_seconds: float = 0.0,
-) -> _k.ClockObservation:
-    results = _s.probe_clock_providers(priority=priority) if priority is not None else _s.probe_clock_providers()
-    sample = next((item.sample for item in results if item.sample is not None), None)
-    if sample is None:
-        errs = "; ".join(f"{item.provider}:{item.error}" for item in results)
-        raise _k.FailClosedError(
-            "clock_observation_unavailable",
-            f"No OS clock uncertainty sample ({errs}).",
-            reason=_p.project_reason(_p.ProjectReasonCode.VALIDATION_FAILED),
-        )
-    provider = _k.ClockProviderKind.CHRONY if sample.provider == "chrony" else _k.ClockProviderKind.LINUX_ADJTIMEX
-    observed_dt = datetime.fromtimestamp(sample.observed_utc_ns / 1_000_000_000.0, tz=timezone.utc)
-    return _k.ClockObservation(
-        observation_id=sample.sample_id,
-        provider=provider,
-        observed_at=observed_dt,
-        monotonic_observed_at=sample.observed_monotonic_ns / 1_000_000_000.0,
-        boot_id=_k.BootId(sample.boot_id),
-        lower_error_seconds=sample.lower_error_seconds,
-        upper_error_seconds=sample.upper_error_seconds,
-        max_drift_rate=sample.max_drift_rate,
-        provider_margin_seconds=provider_margin_seconds,
+def _probe_clock_capability(lease_policy: _k.LeasePolicy) -> _k.ClockCapability:
+    providers = tuple(p.value for p in lease_policy.clock_provider_priority)
+    results = _s.probe_clock_providers(providers=providers)
+    expected_boot_id = _k.BootId(_s.current_process_scope().boot_id)
+    return _k.evaluate_probed_clock_capability(
+        results,
+        policy=lease_policy,
+        now_monotonic=time.monotonic(),
+        expected_boot_id=expected_boot_id,
     )
 
 
 def _resolve_claim_clock_authority(
     lease_policy: _k.LeasePolicy,
 ) -> tuple[_k.AuthorityMode, _k.ClockObservation | None]:
-    """Select ``BOUNDED_LEASE`` when OS clock bound satisfies policy, else degrade to ``HOLDER_BOUND``."""
-    try:
-        obs = _sample_clock_observation(
-            priority=lease_policy.clock_provider_priority,
-            provider_margin_seconds=lease_policy.clock_provider_margin_seconds,
-        )
-    except Exception:
-        return _k.AuthorityMode.HOLDER_BOUND, None
-    if obs.observed_bound_seconds <= lease_policy.max_clock_skew_seconds:
-        return _k.AuthorityMode.BOUNDED_LEASE, obs
-    return _k.AuthorityMode.HOLDER_BOUND, None
+    """Select ``BOUNDED_LEASE`` when policy-qualified clock capability is healthy, else ``HOLDER_BOUND``."""
+    cap = _probe_clock_capability(lease_policy)
+    mode = _k.select_authority_mode(cap, is_post_launch=False)
+    return mode, (cap.observation if mode is _k.AuthorityMode.BOUNDED_LEASE else None)
 
 
 def _sample_optional_clock_observation(lease_policy: _k.LeasePolicy) -> _k.ClockObservation | None:
     try:
-        return _sample_clock_observation(
-            priority=lease_policy.clock_provider_priority,
-            provider_margin_seconds=lease_policy.clock_provider_margin_seconds,
-        )
-    except Exception:
+        cap = _probe_clock_capability(lease_policy)
+    except (OSError, subprocess.SubprocessError):
         return None
+    return cap.observation if cap.status is _k.ClockCapabilityStatus.HEALTHY else None
 
 
 def _status_effect(status: str) -> _k.EffectStatus:
@@ -472,6 +448,7 @@ class _CallCtx:
     mutation_fence: _s.MutationFence
     durable: _s.DurableStore
     store: _p.ProjectStore
+    runtime_root: Path | None = None
 
 
 _TypedHandler = Callable[[_CallCtx, _iso.RequestEnvelope[Any], _k.WorkBudget], _iso.HandlerResult[Any]]
@@ -542,10 +519,11 @@ def _open_ctx(
         mutation_fence=fence.mutation_fence(resolved.canonical_shared_root),
         durable=durable,
         store=store,
+        runtime_root=runtime_root,
     )
 
 
-def _compute_machine_group_gpu_usage(ctx: _CallCtx) -> dict[_k.GroupName, int]:
+def _compute_machine_group_gpu_usage(ctx: _CallCtx) -> tuple[dict[_k.GroupName, int], bool]:
     """Compute active GPU usage per group on ``ctx.machine_name`` from the observation index."""
     usage: dict[_k.GroupName, int] = {}
     try:
@@ -562,18 +540,28 @@ def _compute_machine_group_gpu_usage(ctx: _CallCtx) -> dict[_k.GroupName, int]:
             storage=ctx.durable,
             locks=ctx.store.locks,
         )
-        page = obs_store.list_tasks(phase="running", page_size=512)
         target_machine = ctx.machine_name.value
-        for row in page.items:
-            if row.machine_name != target_machine or not row.group_name:
-                continue
-            gpus = row.requested_gpus if type(row.requested_gpus) is int and row.requested_gpus > 0 else 0
-            if gpus > 0:
-                gname = _k.GroupName(row.group_name)
-                usage[gname] = usage.get(gname, 0) + gpus
-    except Exception:
-        return {}
-    return usage
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            page = obs_store.list_tasks(phase="running", page_size=512, cursor=cursor)
+            if page.coverage.state is not _pj.CoverageState.VERIFIED:
+                return ({}, False)
+            for row in page.items:
+                if row.claim_machine != target_machine or not row.group_name:
+                    continue
+                gpus = row.requested_gpus if type(row.requested_gpus) is int and row.requested_gpus > 0 else 0
+                if gpus > 0:
+                    gname = _k.GroupName(row.group_name)
+                    usage[gname] = usage.get(gname, 0) + gpus
+            if not page.has_more:
+                return (usage, True)
+            if not page.next_cursor or page.next_cursor in seen_cursors:
+                return ({}, False)
+            seen_cursors.add(page.next_cursor)
+            cursor = page.next_cursor
+    except (_s.StorageError, OSError, _k.ValidationError):
+        return ({}, False)
 
 
 def _build_machine_view(ctx: _CallCtx) -> _k.MachineView | None:
@@ -587,27 +575,55 @@ def _build_machine_view(ctx: _CallCtx) -> _k.MachineView | None:
         drain_active = _k.require_strict_bool(snap["drain_active"], "drain_active")
     except (KeyError, _k.ValidationError):
         return None
-    visible = tuple(range(usable_gpus))
-    reserved_count = max(0, usable_gpus - free_gpus)
-    reserved = visible[:reserved_count] if reserved_count else ()
-    group_gpu_usage = _compute_machine_group_gpu_usage(ctx) if reserved_count > 0 else {}
+    raw_vis = snap.get("visible_gpu_ids") if "visible_gpu_ids" in snap else snap.get("visible_gpus")
+    if raw_vis is not None and (len(raw_vis) > 0 or usable_gpus == 0):
+        visible = _k.canonical_gpu_ids(raw_vis, allow_empty=True)
+        reserved = (
+            _k.canonical_gpu_ids(snap["reserved_gpu_ids"], allow_empty=True)
+            if "reserved_gpu_ids" in snap
+            else visible[: max(0, usable_gpus - free_gpus)]
+        )
+        draining = (
+            _k.canonical_gpu_ids(snap["draining_gpu_ids"], allow_empty=True)
+            if "draining_gpu_ids" in snap
+            else (visible if drain_active else ())
+        )
+        external_busy = _k.canonical_gpu_ids(snap.get("external_busy_gpu_ids", ()), allow_empty=True)
+    else:
+        visible = tuple(range(usable_gpus))
+        reserved_count = max(0, usable_gpus - free_gpus)
+        reserved = visible[:reserved_count] if reserved_count else ()
+        draining = visible if drain_active else ()
+        external_busy = ()
+    raw_vram_policy = snap.get("external_vram_policy")
+    vram_policy = _k.ExternalVramPolicy.IGNORE
+    if isinstance(raw_vram_policy, str):
+        try:
+            vram_policy = _k.ExternalVramPolicy(raw_vram_policy)
+        except (ValueError, _k.ValidationError):
+            vram_policy = _k.ExternalVramPolicy.IGNORE
+    capacity_known = True
+    gpu_capacity_known = snap.get("gpu_discovery_status") != "unavailable"
+    has_reserved = bool(reserved) or max(0, usable_gpus - free_gpus) > 0
+    group_gpu_usage, group_usage_known = _compute_machine_group_gpu_usage(ctx) if has_reserved else ({}, True)
     return _k.MachineView(
         machine_name=ctx.machine_name,
         visible_gpus=visible,
-        draining_gpus=visible if drain_active else (),
+        draining_gpus=draining,
         reserved_gpus=reserved,
-        external_busy_gpus=(),
-        external_vram_policy=_k.ExternalVramPolicy.IGNORE,
+        external_busy_gpus=external_busy,
+        external_vram_policy=vram_policy,
         unreserved_gpu_capacity=free_gpus,
         unreserved_cpu_capacity=free_cpus,
         group_gpu_usage=group_gpu_usage,
         provisional_offer_deducted=False,
         provisional_offer_task_id=None,
         provisional_offer_gpus=0,
-        capacity_known=True,
-        group_usage_known=True,
+        capacity_known=capacity_known,
+        group_usage_known=group_usage_known,
         is_stale=False,
         snapshot_generation=ctx.registration_generation,
+        gpu_capacity_known=gpu_capacity_known,
     )
 
 
@@ -619,6 +635,16 @@ def _make_queue_engine(ctx: _CallCtx) -> _pj.QueueEngine:
         project_store=ctx.store,
     )
     return _pj.QueueEngine(ready_index, reader=ctx.store.reader, storage=ctx.durable, locks=ctx.store.locks)
+
+
+def _encode_candidates_cursor(continuation: Mapping[str, Any] | None) -> str | None:
+    if continuation is None:
+        return None
+    try:
+        raw_bytes = _s.canonical_json_bytes(continuation, max_bytes=_MAX_CURSOR_BYTES, record_type="candidates_cursor")
+        return raw_bytes.decode("utf-8")
+    except (_s.RecordSizeError, _s.StrictJsonError) as exc:
+        raise _k.ValidationError("invalid_continuation_cursor", f"Invalid continuation_cursor: {exc}") from exc
 
 
 def _decode_candidates_cursor(raw_cursor: str | None) -> Mapping[str, Any] | None:
@@ -702,6 +728,7 @@ def _attempt_summary_entries(ctx: _CallCtx, payload: _iso.ObserveScopeStateReque
     }
     if task.rev is not None:
         entries["task_rev"] = str(task.rev.value)
+    entries["next_attempt_number"] = str(task.next_attempt_number)
     claim, attempt = task.active_claim, task.current_attempt
     matched_active = (
         claim is not None
@@ -731,6 +758,8 @@ def _attempt_summary_entries(ctx: _CallCtx, payload: _iso.ObserveScopeStateReque
         entries["runtime_id"] = claim.runtime_id.value
         entries["binding_gen"] = claim.registration_generation.value
         entries["acquisition_id"] = claim.acquisition_id.value
+        if attempt.launch_handoff_timeout_seconds is not None:
+            entries["launch_handoff_timeout_seconds"] = str(attempt.launch_handoff_timeout_seconds)
         lease = ctx.store.reader.read_task_lease(task_id, claim.fencing_token, ensure_durable=True)
         lease_valid = (
             lease is not None
@@ -783,24 +812,41 @@ def _attempt_summary_entries(ctx: _CallCtx, payload: _iso.ObserveScopeStateReque
             else:
                 entries["shared_settled"] = "false"
         else:
-            hist_rec = ctx.store.reader.find_historical_terminal_decision(
-                task_id,
-                payload.attempt_id,
-                ensure_durable=True,
+            term_rec = ctx.store.reader.find_terminal_decision_for_attempt(
+                task.task_id, payload.attempt_id, snapshot=task, ensure_durable=True
             )
-            if hist_rec is not None:
+            if term_rec is not None:
+                is_unconsumed = term_rec.op_kind in ("close_unconsumed", "expire_prelaunch") or (
+                    term_rec.op_kind == "supersede" and term_rec.summary.get("launch_was_unconsumed") is True
+                )
                 entries["shared_settled"] = "true"
-                entries["shared_outcome"] = str(hist_rec.summary.get("terminal_phase", "historical_terminal"))
-                entries["shared_proof_kind"] = "terminal_attempt"
-                raw_token = hist_rec.summary.get("fencing_token")
+                entries["shared_outcome"] = str(
+                    term_rec.summary.get(
+                        "terminal_phase",
+                        term_rec.summary.get("phase", term_rec.summary.get("target_phase", "historical_terminal")),
+                    )
+                )
+                entries["shared_proof_kind"] = "unconsumed_closed" if is_unconsumed else "terminal_attempt"
+                if is_unconsumed:
+                    entries["launch_consumed"] = "false"
+                raw_token = term_rec.summary.get("fencing_token")
                 if type(raw_token) is int:
                     entries["fencing_token"] = str(raw_token)
-                raw_ref = hist_rec.summary.get("final_archive_ref")
+                raw_ref = term_rec.summary.get("final_archive_ref") or term_rec.summary.get("archive_attempt_ref")
                 if type(raw_ref) is str:
                     entries["shared_proof_ref"] = raw_ref
-                    settled_dig = _read_settled_digest(ctx, raw_ref)
-                    if settled_dig is not None:
-                        entries["shared_proof_digest"] = settled_dig
+                    raw_dig = term_rec.summary.get("archive_digest")
+                    if type(raw_dig) is str:
+                        entries["shared_proof_digest"] = raw_dig
+                    else:
+                        settled_dig = _read_settled_digest(ctx, raw_ref)
+                        if settled_dig is not None:
+                            entries["shared_proof_digest"] = settled_dig
+                elif task.last_archive_ref is not None and task.last_archive_ref.attempt_ref.startswith(
+                    f"attempts/{task_id.value}/{payload.attempt_id.attempt_number}."
+                ):
+                    entries["shared_proof_ref"] = task.last_archive_ref.attempt_ref
+                    entries["shared_proof_digest"] = task.last_archive_ref.digest.value
             elif attempt_matches_terminal:
                 entries["shared_outcome"] = task.phase
             else:
@@ -1004,6 +1050,16 @@ def _handle_machine_snapshot(
         "free_cpu_count": payload.free_cpu_count,
         "free_cpus": payload.free_cpu_count,
         "drain_active": payload.drain_active,
+        "visible_gpus": list(payload.visible_gpu_ids),
+        "visible_gpu_ids": list(payload.visible_gpu_ids),
+        "reserved_gpu_ids": list(payload.reserved_gpu_ids),
+        "free_gpu_ids": list(payload.free_gpu_ids),
+        "draining_gpu_ids": list(payload.draining_gpu_ids),
+        "external_busy_gpu_ids": list(payload.external_busy_gpu_ids),
+        "external_vram_policy": payload.external_vram_policy,
+        "gpu_policy_revision": (None if payload.gpu_policy_revision is None else payload.gpu_policy_revision.value),
+        "gpu_policy_source": payload.gpu_policy_source,
+        "gpu_discovery_status": payload.gpu_discovery_status,
     }
     outcome = ctx.store.publish_machine_snapshot(
         _p.MachineSnapshotRequest(
@@ -1188,7 +1244,11 @@ def _handle_observe_scope(
             ),
         )
     if kind == "drain_status":
-        tail = ctx.store.confirm_outbox_tail(now_utc=_utc_now(), checked_slot=None)
+        tail = ctx.store.confirm_outbox_tail(
+            now_utc=_utc_now(),
+            checked_slot=None,
+            local_machine_name=ctx.machine_name,
+        )
         clear = (not tail.more) and (not tail.idle_blocking)
         return _iso.HandlerResult(
             effect_status=no_eff,
@@ -1231,7 +1291,7 @@ def _handle_observe_scope(
                 verdict=_k.ProofVerdict.VERIFIED if demand.coverage_proof is not None else _k.ProofVerdict.UNVERIFIED,
                 scope_vector_digest=None if demand.coverage_proof is None else demand.coverage_proof.proof_digest,
                 has_demand=has_demand,
-                quiescent=(has_demand is False),
+                quiescent=None,
             ),
         )
     probe = engine.probe_quiescence(machine_view, mode="normal")
@@ -1281,6 +1341,14 @@ def _handle_observe_candidates(
         max_task_hydrations=payload.max_candidates,
     )
     digest = None if result.coverage_proof is None else result.coverage_proof.proof_digest
+    maint_kwargs: dict[str, str | None] = {}
+    if result.gather_decision is not None and result.gather_decision.maintenance_hint is not None:
+        maint_kwargs = {
+            "gather_maintenance_task_id": (
+                None if result.gather_decision.target_task_id is None else result.gather_decision.target_task_id.value
+            ),
+            "gather_maintenance_reason": result.gather_decision.maintenance_hint.qualified,
+        }
     if isinstance(result.outcome, _k.Selected):
         cand = result.outcome.candidate
         cand_meta = {
@@ -1304,6 +1372,7 @@ def _handle_observe_candidates(
                 candidate_task_ids=(cand.task_id,),
                 scope_vector_digest=digest,
                 candidate_entries={cand.task_id.value: _json_str(cand_meta, record_type="candidate_entry")},
+                **maint_kwargs,
             ),
         )
     if isinstance(result.outcome, _k.Exhausted):
@@ -1313,6 +1382,7 @@ def _handle_observe_candidates(
                 round_id=payload.round_id,
                 verdict=_k.ProofVerdict.VERIFIED,
                 scope_vector_digest=digest,
+                **maint_kwargs,
             ),
         )
     if isinstance(result.outcome, _k.NoFreeCapacity):
@@ -1332,9 +1402,10 @@ def _handle_observe_candidates(
                 round_id=payload.round_id,
                 verdict=_k.ProofVerdict.INCOMPLETE,
                 candidate_task_ids=(),
-                continuation_cursor=_json_str(result.outcome.next_continuation, record_type="candidates_cursor"),
+                continuation_cursor=_encode_candidates_cursor(result.outcome.next_continuation),
                 more=True,
                 scope_vector_digest=digest,
+                **maint_kwargs,
             ),
         )
     return _iso.HandlerResult(
@@ -1344,6 +1415,7 @@ def _handle_observe_candidates(
             round_id=payload.round_id,
             verdict=_k.ProofVerdict.UNVERIFIED,
             scope_vector_digest=digest,
+            **maint_kwargs,
         ),
     )
 
@@ -1356,6 +1428,29 @@ def _handle_commit_claim(
     payload = envelope.payload
     lease_policy = ctx.store.reader.read_lease_policy()
     authority_mode, clock_observation = _resolve_claim_clock_authority(lease_policy)
+    machine_view = _build_machine_view(ctx)
+    if machine_view is not None and payload.gpu_ids and set(payload.gpu_ids).issubset(set(machine_view.reserved_gpus)):
+        machine_view = replace(
+            machine_view,
+            provisional_offer_deducted=True,
+            provisional_offer_task_id=payload.task_id,
+            provisional_offer_gpus=len(payload.gpu_ids),
+        )
+    candidate_group_gpu_usage = 0
+    gather_target_group_name: str | None = payload.gather_target_group_name
+    if payload.lane == "gpu":
+        if machine_view is not None and machine_view.group_usage_known:
+            cand_task = ctx.store.reader.read_task(payload.task_id, ensure_durable=False)
+            if cand_task is not None and cand_task.group_name is not None:
+                candidate_group_gpu_usage = machine_view.group_gpu_usage.get(cand_task.group_name, 0)
+        if gather_target_group_name is None:
+            gather_slot = ctx.store.reader.read_gather_slot(payload.machine_name, ensure_durable=False)
+            if (
+                gather_slot.phase == "ACTIVE"
+                and gather_slot.active_target is not None
+                and gather_slot.active_target.group_name is not None
+            ):
+                gather_target_group_name = gather_slot.active_target.group_name.value
     outcome = ctx.store.commit_claim(
         _p.CommitClaimRequest(
             task_id=payload.task_id,
@@ -1366,6 +1461,14 @@ def _handle_commit_claim(
             assigned_cpus=payload.cpu_count,
             authority_mode=authority_mode,
             clock_observation=clock_observation,
+            admitted_as_borrow=payload.admitted_as_borrow,
+            machine_view=machine_view,
+            group_gpu_usage=candidate_group_gpu_usage,
+            group_gpu_limit=None,
+            expected_group_worker_set_epoch=payload.expected_group_worker_set_epoch,
+            expected_worker_state_epoch=payload.expected_worker_state_epoch,
+            gather_target_group_gpu_usage=payload.gather_target_group_gpu_usage,
+            gather_target_group_name=gather_target_group_name,
             expected_task_rev=payload.expected_task_rev,
             claim_digest=payload.claim_digest,
         ),
@@ -1438,6 +1541,11 @@ def _handle_authorize_launch(
             task_rev=None if (not ok or outcome.task is None) else outcome.task.rev,
             consume_status=None,
             reason=outcome.reason,
+            launch_handoff_timeout_seconds=(
+                None
+                if (not ok or outcome.task is None or outcome.task.current_attempt is None)
+                else outcome.task.current_attempt.launch_handoff_timeout_seconds
+            ),
         ),
     )
 
@@ -1462,10 +1570,23 @@ def _handle_reconcile_tx(
         fence=ctx.mutation_fence,
     )
     out_digest = res.input_digest
+    fencing_token: _k.FencingToken | None = None
     if res.decision_record is not None:
         raw_claim_digest = res.decision_record.summary.get("claim_digest")
         if type(raw_claim_digest) is str:
             out_digest = _k.Digest(raw_claim_digest)
+        raw_ft = res.decision_record.summary.get("fencing_token")
+        if type(raw_ft) is int and not isinstance(raw_ft, bool) and raw_ft > 0:
+            fencing_token = _k.FencingToken(raw_ft)
+    if (
+        fencing_token is None
+        and res.subject_kind is _k.TxSubjectKind.COMMIT_CLAIM
+        and res.decision is _k.TxDecisionStatus.COMMITTED
+        and res.attempt_id is not None
+    ):
+        att_rec = ctx.store.reader.read_attempt(res.task_id, res.attempt_id)
+        if att_rec is not None:
+            fencing_token = att_rec.fencing_token
     if out_digest is None:
         out_digest = payload.input_digest
     return _iso.HandlerResult(
@@ -1481,6 +1602,7 @@ def _handle_reconcile_tx(
             decision=res.decision,
             current_disposition=res.current_disposition,
             reason=res.reason,
+            fencing_token=fencing_token,
         ),
     )
 
@@ -1508,6 +1630,7 @@ def _handle_sync_running(
                     reason=reason,
                 ),
             )
+        lease_policy = ctx.store.reader.read_lease_policy()
         renew_out = ctx.store.renew_attempt_lease(
             _p.RenewLeaseRequest(
                 task_id=payload.task_id,
@@ -1515,6 +1638,7 @@ def _handle_sync_running(
                 fencing_token=payload.fencing_token,
                 machine_name=ctx.machine_name,
                 acquisition_id=claim.acquisition_id,
+                clock_observation=_sample_optional_clock_observation(lease_policy),
                 lease_expires_at=payload.lease_expires_at,
             ),
             actor=ctx.actor,
@@ -1651,6 +1775,7 @@ def _handle_terminal_attempt(
                     expected_rev=payload.expected_task_rev,
                     completed_at=payload.terminated_at,
                     exit_code=payload.exit_code,
+                    signal=payload.signal,
                     termination_result=payload.terminal_status,
                     reason=payload.terminal_status,
                 ),
@@ -1668,6 +1793,7 @@ def _handle_terminal_attempt(
                     expected_rev=payload.expected_task_rev,
                     completed_at=payload.terminated_at,
                     exit_code=payload.exit_code,
+                    signal=payload.signal,
                     termination_result=payload.terminal_status,
                     reason=payload.terminal_status,
                 ),
@@ -1713,9 +1839,9 @@ def _handle_terminal_attempt(
             if task is None
             else cell_store.iter_pending_releases(payload.task_id, snapshot=task, ensure_durable=True)
         )
-        effect_id = next(
+        matching_release = next(
             (
-                rel.effect_id
+                rel
                 for rel in releases
                 if rel.attempt_id == payload.attempt_id
                 and rel.fencing_token == payload.fencing_token
@@ -1723,17 +1849,43 @@ def _handle_terminal_attempt(
             ),
             None,
         )
-        if effect_id is None:
-            return _iso.HandlerResult(
-                effect_status=_k.EffectStatus.PROVEN_NO_EFFECT,
-                payload=_iso.CommitTerminalAttemptResponsePayload(
-                    mode=mode,
-                    task_id=payload.task_id,
-                    attempt_id=payload.attempt_id,
-                    decision=_k.TxDecisionStatus.SEALED_REJECTED,
-                    release_due_acked=False,
-                ),
-            )
+        if matching_release is not None:
+            if (
+                payload.release_due_effect_id is not None
+                and payload.release_due_effect_id != matching_release.effect_id
+            ):
+                reason = _p.project_reason(_p.ProjectReasonCode.CAS_CONFLICT)
+                return _iso.HandlerResult(
+                    effect_status=_k.EffectStatus.PROVEN_NO_EFFECT,
+                    reason=reason,
+                    payload=_iso.CommitTerminalAttemptResponsePayload(
+                        mode=mode,
+                        task_id=payload.task_id,
+                        attempt_id=payload.attempt_id,
+                        decision=_k.TxDecisionStatus.SEALED_REJECTED,
+                        release_due_acked=False,
+                        reason=reason,
+                    ),
+                )
+            effect_id = matching_release.effect_id
+        else:
+            supplied = payload.release_due_effect_id
+            belongs_to_other = supplied is not None and any(rel.effect_id == supplied for rel in releases)
+            if supplied is None or belongs_to_other:
+                reason = _p.project_reason(_p.ProjectReasonCode.CAS_CONFLICT) if belongs_to_other else None
+                return _iso.HandlerResult(
+                    effect_status=_k.EffectStatus.PROVEN_NO_EFFECT,
+                    reason=reason,
+                    payload=_iso.CommitTerminalAttemptResponsePayload(
+                        mode=mode,
+                        task_id=payload.task_id,
+                        attempt_id=payload.attempt_id,
+                        decision=_k.TxDecisionStatus.SEALED_REJECTED,
+                        release_due_acked=False,
+                        reason=reason,
+                    ),
+                )
+            effect_id = supplied
         outcome = ctx.store.ack_release_due(
             payload.task_id,
             effect_id,
@@ -1742,7 +1894,32 @@ def _handle_terminal_attempt(
             updated_at=payload.terminated_at,
             fence=ctx.mutation_fence,
         )
+        if outcome.status == "already_acked":
+            summary = {} if outcome.decision is None else outcome.decision.summary
+            orig_attempt = summary.get("attempt_id")
+            orig_token = summary.get("fencing_token")
+            orig_acq = summary.get("acquisition_id")
+            identity_ok = (
+                orig_attempt == payload.attempt_id.value
+                and orig_token == payload.fencing_token.value
+                and (payload.acquisition_id is None or orig_acq == payload.acquisition_id.value)
+            )
+            if not identity_ok:
+                reason = _p.project_reason(_p.ProjectReasonCode.CAS_CONFLICT)
+                return _iso.HandlerResult(
+                    effect_status=_k.EffectStatus.PROVEN_NO_EFFECT,
+                    reason=reason,
+                    payload=_iso.CommitTerminalAttemptResponsePayload(
+                        mode=mode,
+                        task_id=payload.task_id,
+                        attempt_id=payload.attempt_id,
+                        decision=_k.TxDecisionStatus.SEALED_REJECTED,
+                        release_due_acked=False,
+                        reason=reason,
+                    ),
+                )
     else:
+        lease_policy = ctx.store.reader.read_lease_policy()
         try:
             outcome = ctx.store.expire_prelaunch_claim(
                 _p.ExpirePrelaunchRequest(
@@ -1752,8 +1929,9 @@ def _handle_terminal_attempt(
                     tx_id=envelope.tx_id,
                     expected_rev=payload.expected_task_rev,
                     expired_at=payload.terminated_at,
+                    reason=payload.terminal_status or "prelaunch_lease_expired",
                 ),
-                reclaimer_clock=_sample_clock_observation(),
+                reclaimer_clock=_sample_optional_clock_observation(lease_policy),
                 actor=ctx.actor,
                 fence=ctx.mutation_fence,
             )
@@ -1788,6 +1966,47 @@ def _handle_terminal_attempt(
     )
 
 
+def _maybe_reconcile_gather_maintenance(
+    ctx: _CallCtx,
+    budget: _k.WorkBudget,
+    *,
+    target_task_id: str,
+) -> tuple[_k.ReasonRef | None, bool]:
+    """Run one bounded, fenced Gather reconciliation step when the slot matches ``target_task_id``.
+
+    Returns ``(reason, budget_exhausted)``.
+    """
+    slot = ctx.store.reader.read_gather_slot(ctx.machine_name, ensure_durable=True)
+    matched = False
+    if slot.phase == "ACTIVE" and slot.active_target is not None:
+        matched = slot.active_target.task_id.value == target_task_id
+    elif slot.phase == "ARMING":
+        matched = (slot.arming_new_target is not None and slot.arming_new_target.task_id.value == target_task_id) or (
+            slot.arming_old_target is not None and slot.arming_old_target.task_id.value == target_task_id
+        )
+    if not matched:
+        return None, False
+    reservation = budget.reserve(max_operations=1, allow_first_overrun=False)
+    if reservation is None:
+        return None, True
+    try:
+        machine_view = _build_machine_view(ctx)
+        outcome = ctx.store.reconcile_gather_slot(
+            ctx.machine_name,
+            now_utc=_utc_now(),
+            expected_gather_generation=_k.Generation(slot.generation),
+            actor=ctx.actor,
+            fence=ctx.mutation_fence,
+            machine_view=machine_view,
+        )
+    finally:
+        reservation.commit(actual_operations=1)
+    if outcome.action in {"completed_to_active", "rolled_back_to_idle", "released_to_idle"}:
+        budget.consume_item()
+        return _k.ReasonRef("projections", f"gather_recovery_{outcome.action}"), False
+    return None, False
+
+
 def _handle_advance_obligation(
     ctx: _CallCtx,
     envelope: _iso.RequestEnvelope[_iso.AdvanceObligationStepRequestPayload],
@@ -1802,7 +2021,11 @@ def _handle_advance_obligation(
     expected_key: _k.ObligationKey | None = None
     if payload.obligation_id is not None:
         if record is None and (payload.generation is None or payload.phase is None):
-            tail = ctx.store.confirm_outbox_tail(now_utc=_utc_now(), checked_slot=None)
+            tail = ctx.store.confirm_outbox_tail(
+                now_utc=_utc_now(),
+                checked_slot=None,
+                local_machine_name=ctx.machine_name,
+            )
             return _iso.HandlerResult(
                 effect_status=_k.EffectStatus.PROVEN_NO_EFFECT,
                 reason=_p.project_reason(_p.ProjectReasonCode.OBLIGATION_CONFLICT),
@@ -1829,6 +2052,11 @@ def _handle_advance_obligation(
             expected_progress_rev=payload.expected_progress_rev,
         )
 
+    local_elig_path = (
+        None
+        if ctx.runtime_root is None
+        else ctx.runtime_root / "maintenance-cursors" / f"outbox-eligibility-{ctx.binding_key.project_id.value}.json"
+    )
     runner_ctx = _pj.RunnerContext(
         project_id=ctx.binding_key.project_id,
         layout=ctx.store.layout,
@@ -1836,6 +2064,8 @@ def _handle_advance_obligation(
         store=ctx.store,
         reader=ctx.store.reader,
         now_utc=_utc_now,
+        local_eligibility_path=local_elig_path,
+        locks=ctx.store.locks.hierarchy,
         draining_only=(payload.draining_only or ctx.binding_state != "enabled"),
         mutation_fence=ctx.mutation_fence,
     )
@@ -1848,6 +2078,47 @@ def _handle_advance_obligation(
         completed_local_acks=acks,
     )
     conflict = report.reason == _p.project_reason(_p.ProjectReasonCode.OBLIGATION_CONFLICT)
+    if (
+        payload.gather_maintenance_task_id is not None
+        and payload.obligation_id is None
+        and not acks
+        and not conflict
+        and report.progress_scope in {_k.ProgressScope.NONE, _k.ProgressScope.OUTBOX_DRAINED}
+        and report.local_cleanup_intent is None
+    ):
+        gather_reason, gather_budget_exhausted = _maybe_reconcile_gather_maintenance(
+            ctx,
+            budget,
+            target_task_id=payload.gather_maintenance_task_id,
+        )
+        if gather_reason is not None:
+            return _iso.HandlerResult(
+                effect_status=_k.EffectStatus.COMMITTED,
+                reason=gather_reason,
+                payload=_iso.AdvanceObligationStepResponsePayload(
+                    obligation_id=None,
+                    progress_scope=_k.ProgressScope.OBLIGATION_COMPLETE,
+                    wait_scope=_k.WaitScope.NONE,
+                    next_cursor=None,
+                    more=report.tail_proof.more,
+                    idle_blocking=report.tail_proof.idle_blocking,
+                    local_cleanup_intent=None,
+                ),
+            )
+        if gather_budget_exhausted:
+            return _iso.HandlerResult(
+                effect_status=_k.EffectStatus.PROVEN_NO_EFFECT,
+                reason=report.reason,
+                payload=_iso.AdvanceObligationStepResponsePayload(
+                    obligation_id=None,
+                    progress_scope=_k.ProgressScope.NONE,
+                    wait_scope=_k.WaitScope.BUDGET_EXHAUSTED,
+                    next_cursor=None,
+                    more=True,
+                    idle_blocking=report.tail_proof.idle_blocking,
+                    local_cleanup_intent=None,
+                ),
+            )
     if acks:
         assert payload.obligation_id is not None and expected_key is not None
         committed = _acks_durably_persisted(

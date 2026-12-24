@@ -300,6 +300,9 @@ def _assemble_into_stack(
         launcher=launcher,
         locks=LockHierarchy(),
         storage=DurableStore(),
+        release_offer_fn=lambda acq, rev, expected: capacity.release_unprepared_offer(
+            acq, rev, capabilities=_SUPERVISOR_CAPS, expected=expected, blocking=False
+        ),
     )
 
     def _idle_controller_factory(startup_seq: int, lane: LocalCommitLane) -> IdleController:

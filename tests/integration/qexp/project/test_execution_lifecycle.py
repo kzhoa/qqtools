@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -579,11 +580,35 @@ def test_commit_termination_signal_invariant_9_active_and_detached(tmp_path: Pat
     assert replay.status == "replayed"
     assert replay.target == "active"
 
-    # Supersede into detached_live_attempts and verify termination signal works on detached attempt
+    # Superseding an attempt whose termination has already been acknowledged is forbidden.
+    with pytest.raises(ConflictError, match="termination has already been acknowledged"):
+        service.supersede_active_attempt(
+            SupersedeRequest(
+                task_id=tid,
+                expected_attempt_id=AttemptId(tid, 1),
+                expected_fencing_token=FencingToken(1),
+                tx_id=TxId("sup-det-sig-forbidden"),
+                updated_at=_ts(12),
+            ),
+            actor=_CLI_ACTOR,
+        )
+
+    # On a fresh attempt without an acked termination, supersede into detached_live_attempts
+    # and verify termination signal works on the detached attempt.
+    tid_det = _task_id(4)
+    _seed_task(
+        tasks,
+        tid_det,
+        phase="running",
+        attempt_number=1,
+        attempt_phase="running",
+        launch_consumed=True,
+        with_process_identity=True,
+    )
     sup = service.supersede_active_attempt(
         SupersedeRequest(
-            task_id=tid,
-            expected_attempt_id=AttemptId(tid, 1),
+            task_id=tid_det,
+            expected_attempt_id=AttemptId(tid_det, 1),
             expected_fencing_token=FencingToken(1),
             tx_id=TxId("sup-det-sig"),
             updated_at=_ts(12),
@@ -598,12 +623,12 @@ def test_commit_termination_signal_invariant_9_active_and_detached(tmp_path: Pat
         locks=tasks._locks,
         require_class_a_for_multiwriter=False,
     )
-    _attach_next_attempt(tasks, tx_helper, tid, 2, launch_consumed=True)
+    _attach_next_attempt(tasks, tx_helper, tid_det, 2, launch_consumed=True)
 
     det_outcome = service.commit_termination_signal(
         CommitTerminationRequest(
-            task_id=tid,
-            attempt_id=AttemptId(tid, 1),
+            task_id=tid_det,
+            attempt_id=AttemptId(tid_det, 1),
             fencing_token=FencingToken(1),
             decision_id="sig-dec-detached",
             signal_digest=_digest("sig-det"),
@@ -617,7 +642,7 @@ def test_commit_termination_signal_invariant_9_active_and_detached(tmp_path: Pat
     assert det_outcome.target == "detached"
     assert det_outcome.task is not None
     assert det_outcome.task.active_claim is not None
-    assert det_outcome.task.active_claim.attempt_id == AttemptId(tid, 2)
+    assert det_outcome.task.active_claim.attempt_id == AttemptId(tid_det, 2)
     assert det_outcome.task.active_claim.termination_decision is None
 
 
@@ -692,11 +717,12 @@ def test_expire_prelaunch_claim_dual_clock_bounds_and_rejections(tmp_path: Path)
     )
 
     # Inside uncertainty deadzone: expires_at=T0+60, holder_bound=0.5, reclaimer_bound=0.5 -> allowed at T0+61
+    now_mono = time.monotonic()
     early_clock = ClockObservation(
         observation_id="obs-reclaim-early",
         provider=ClockProviderKind.CHRONY,
         observed_at=_T0 + timedelta(seconds=60),
-        monotonic_observed_at=100.0,
+        monotonic_observed_at=now_mono,
         boot_id=_BOOT_ID,
         lower_error_seconds=-0.4,
         upper_error_seconds=0.4,
@@ -720,7 +746,7 @@ def test_expire_prelaunch_claim_dual_clock_bounds_and_rejections(tmp_path: Path)
         observation_id="obs-reclaim-ok",
         provider=ClockProviderKind.CHRONY,
         observed_at=_T0 + timedelta(seconds=62),
-        monotonic_observed_at=102.0,
+        monotonic_observed_at=now_mono,
         boot_id=_BOOT_ID,
         lower_error_seconds=-0.4,
         upper_error_seconds=0.4,
@@ -971,18 +997,20 @@ def test_cancel_task_and_retry_task_invariants(tmp_path: Path) -> None:
     assert again.rev == cancelled_q.rev
     assert len(sink.events) == events_before
 
-    # retry_task re-queues cancelled/failed and clears cancellation metadata
-    retried = service.retry_task(tid_q, actor=_CLI_ACTOR, tx_id=TxId("retry-cancelled"), updated_at=_ts(7))
+    # Ordinary retry_task forbids cancelled tasks (CLI #10).
+    with pytest.raises(ConflictError, match="cannot be retried"):
+        service.retry_task(tid_q, actor=_CLI_ACTOR, tx_id=TxId("retry-cancelled"), updated_at=_ts(7))
+
+    # retry_task re-queues failed tasks and clears cancellation metadata.
+    tid_failed = _task_id(52)
+    _seed_task(tasks, tid_failed, phase="failed")
+    retried = service.retry_task(tid_failed, actor=_CLI_ACTOR, tx_id=TxId("retry-failed"), updated_at=_ts(7))
     assert retried.phase == "queued"
     assert retried.control.cancellation_requested_at is None
     assert retried.control.cancellation_op_id is None
     assert retried.control.terminate_running is False
     assert isinstance(sink.events[-1], TaskUpsertedEvent)
     assert sink.events[-1].entered_terminal is False
-
-    tid_failed = _task_id(52)
-    _seed_task(tasks, tid_failed, phase="failed")
-    assert service.retry_task(tid_failed, actor=_CLI_ACTOR, tx_id=TxId("retry-failed")).phase == "queued"
 
     # retry_task rejects cleanup_pending, succeeded, queued, and running
     tid_cleanup = _task_id(53)
@@ -1286,7 +1314,7 @@ def test_failed_cas_does_not_leak_candidate_release_or_detached(
         observation_id="obs-cas-fail",
         provider=ClockProviderKind.CHRONY,
         observed_at=_T0 + timedelta(seconds=62),
-        monotonic_observed_at=102.0,
+        monotonic_observed_at=time.monotonic(),
         boot_id=_BOOT_ID,
         lower_error_seconds=-0.4,
         upper_error_seconds=0.4,

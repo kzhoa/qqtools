@@ -168,12 +168,19 @@ def _parse_group(value: Any) -> GroupName | None:
     return _wrap(GroupName, value, label="group", code="invalid_group_name")
 
 
-def _parse_placement(value: Any, label: str, *, group_name: str | None, machine: str | None) -> TaskPlacement | None:
+def _parse_placement(
+    value: Any,
+    label: str,
+    *,
+    group_name: str | None,
+    machine: str | None,
+) -> TaskPlacement | None:
     if value is None:
         return None
     mapping = _require_map(value, label)
     _reject_unknown(mapping, _PLACEMENT_KEYS, label)
-    mode, raw_machines = mapping.get("mode"), mapping.get("machines")
+    mode = mapping.get("mode")
+    raw_machines = mapping.get("machines")
     if mode == "group":
         if raw_machines is not None and (not isinstance(raw_machines, (list, tuple)) or raw_machines):
             raise UsageError(f"{label}.machines must be omitted or empty for mode='group'.", code="invalid_placement")
@@ -182,10 +189,17 @@ def _parse_placement(value: Any, label: str, *, group_name: str | None, machine:
         return TaskPlacement(mode=PlacementMode.GROUP, machines=())
     if mode != "machines" or not isinstance(raw_machines, (list, tuple)) or not raw_machines:
         raise UsageError(f"{label} requires mode='group' or mode='machines' with machines.", code="invalid_placement")
-    names = {
-        _parse_machine(machine if m == "current" and machine else m, f"{label}[{i}]")
-        for i, m in enumerate(raw_machines)
-    }
+    names: set[MachineName] = set()
+    for i, m in enumerate(raw_machines):
+        if m == "current":
+            if not machine:
+                raise UsageError(
+                    f"{label}[{i}]: placement 'current' requires a known submitting machine.",
+                    code="placement_required",
+                )
+            names.add(_parse_machine(machine, f"{label}[{i}]"))
+        else:
+            names.add(_parse_machine(m, f"{label}[{i}]"))
     return TaskPlacement(mode=PlacementMode.MACHINES, machines=tuple(sorted(names, key=lambda m: m.value)))
 
 
@@ -326,13 +340,11 @@ def read_submission_manifest(path: Path | str, *, storage: DurableStore | None =
     return root
 
 
-def _parse_item_deps(entry: Mapping[str, Any], kmap: Mapping[str, TaskId], label: str) -> list[TaskId]:
+def _parse_explicit_task_deps(entry: Mapping[str, Any], label: str) -> tuple[TaskId, ...]:
     raw = entry.get("depends_on_task_ids", ())
     if not isinstance(raw, (list, tuple)) or any(type(d) is not str for d in raw):
         raise UsageError(f"{label}.depends_on_task_ids must be a list of strings.", code="invalid_depends_on")
-    return [_wrap(TaskId, d, label=f"{label}.depends_on_task_ids", code="invalid_depends_on") for d in raw] + [
-        kmap[str(k)] for k in entry.get("depends_on_keys", ())
-    ]
+    return tuple(_wrap(TaskId, d, label=f"{label}.depends_on_task_ids", code="invalid_depends_on") for d in raw)
 
 
 def _standalone_default(typed_grp: GroupName | None, machine: str | None) -> TaskPlacement | None:
@@ -367,10 +379,11 @@ def parse_manifest_file(
     submitting_runtime_id: RuntimeId | str | None = None,
     idempotency_key: str | None = None,
     position_intent: Literal["back", "front"] = "back",
-    create_group: bool = False,
+    create_group: bool | None = None,
     submitting_machine: str | None = None,
     only: Sequence[str] | None = None,
     deps_mode: str = "fail",
+    project_root: Path | str | None = None,
     invocation_cwd: Path | str | None = None,
 ) -> ManifestParseResult:
     """Parse a YAML/JSON manifest into a validated L1 ``SubmissionRequest``."""
@@ -388,30 +401,36 @@ def parse_manifest_file(
     workers = _parse_workers(grp_cfg.get("workers"), "group.workers") if w_decl else {}
     if w_decl and typed_grp is None:
         raise UsageError("group.workers requires an effective group name.", code="workers_without_group")
+    if w_decl and not workers:
+        raise UsageError("group.workers must not be empty.", code="invalid_workers")
     defs = {} if root.get("defaults") is None else _require_map(root["defaults"], "defaults")
+    default_base_wd = (
+        os.fspath(lexical_absolute_path(project_root)) if project_root is not None else os.fspath(mpath.parent)
+    )
     def_wd = (
         _parse_workdir(defs["working_directory"], mpath.parent, "defaults.working_directory")
         if defs.get("working_directory") is not None
-        else os.fspath(mpath.parent)
+        else default_base_wd
     )
     def_env = _wrap(validate_task_env, defs.get("env"), label="defaults.env")
     def_place = _parse_placement(
         defs.get("placement"), "defaults.placement", group_name=gname, machine=submitting_machine
     )
+    def_place_mode = def_place.mode.value if def_place is not None else None
     cli_env = {} if env_override in (UNSET, None) else _wrap(validate_task_env, env_override, label="env override")
     def_lp = _wrap(normalize_live_progress_option, defs.get("live_progress"), label="defaults.live_progress")
     cli_lp = (
         None if live_progress is UNSET else _wrap(normalize_live_progress_option, live_progress, label="live_progress")
     )
     tasks = _filter_entries(list(root["tasks"]), only, deps_mode) if only is not None else list(root["tasks"])
-    seed = idempotency_key if idempotency_key is not None else secrets.token_hex(16)
+    eff_idempotency_key = idempotency_key if idempotency_key is not None else f"submit:{secrets.token_hex(16)}"
     kmap = {
-        str(e["key"]): TaskId.from_entropy(hashlib.sha256(f"{seed}\x1f{e['key']}".encode()).digest()[:8])
+        str(e["key"]): TaskId.from_entropy(hashlib.sha256(f"{eff_idempotency_key}\x1f{e['key']}".encode()).digest()[:8])
         for e in tasks
         if isinstance(e.get("key"), str)
     }
     def_standalone = _standalone_default(typed_grp, submitting_machine)
-    items, lp_vals, lp_modes = [], [], []
+    items, lp_vals, lp_modes, raw_placement_intents = [], [], [], []
     for idx, entry in enumerate(tasks):
         label = f"tasks[{idx}]"
         if "command" not in entry:
@@ -423,11 +442,20 @@ def parse_manifest_file(
             if "working_directory" in entry
             else def_wd
         )
-        place = (
-            _parse_placement(entry["placement"], f"{label}.placement", group_name=gname, machine=submitting_machine)
-            if entry.get("placement") is not None
-            else (def_place if def_place is not None else def_standalone)
-        )
+        if entry.get("placement") is not None:
+            raw_place_entry: Any = entry["placement"]
+            if isinstance(raw_place_entry, Mapping) and "mode" not in raw_place_entry and def_place_mode is not None:
+                raw_place: Any = {"mode": def_place_mode, **raw_place_entry}
+            else:
+                raw_place = raw_place_entry
+            place = _parse_placement(raw_place, f"{label}.placement", group_name=gname, machine=submitting_machine)
+        elif def_place is not None:
+            raw_place = defs.get("placement")
+            place = def_place
+        else:
+            raw_place = None
+            place = def_standalone
+        raw_placement_intents.append(raw_place)
         if typed_grp is None and place is None:
             raise UsageError(
                 f"{label}: standalone task requires placement or submitting_machine.", code="placement_required"
@@ -445,9 +473,24 @@ def parse_manifest_file(
             lp_val, lp_mode = def_lp
         else:
             lp_val, lp_mode = None, "auto"
-        tid = kmap.get(str(entry["key"])) if isinstance(entry.get("key"), str) else None
-        gpus = entry.get("requested_gpus", defs.get("requested_gpus", 1)) if requested_gpus is UNSET else requested_gpus
-        cpus = entry.get("requested_cpus", defs.get("requested_cpus")) if requested_cpus is UNSET else requested_cpus
+        manifest_key = str(entry["key"]) if isinstance(entry.get("key"), str) else None
+        tid = kmap.get(manifest_key) if manifest_key is not None else None
+        explicit_task_deps = _parse_explicit_task_deps(entry, label)
+        dep_keys = tuple(str(k) for k in entry.get("depends_on_keys", ()))
+        if requested_gpus is UNSET:
+            if requested_cpus is not UNSET and requested_cpus is not None:
+                gpus: Any = 0
+            else:
+                gpus = entry.get("requested_gpus", defs.get("requested_gpus", 1))
+        else:
+            gpus = requested_gpus
+        if requested_cpus is UNSET:
+            if requested_gpus is not UNSET and type(requested_gpus) is int and requested_gpus > 0:
+                cpus: Any = None
+            else:
+                cpus = entry.get("requested_cpus", defs.get("requested_cpus"))
+        else:
+            cpus = requested_cpus
         items.append(
             _build_item(
                 label,
@@ -460,8 +503,11 @@ def parse_manifest_file(
                 env=env or None,
                 inherit_mode=inherit_mode,
                 placement=place,
-                depends_on_task_ids=_parse_item_deps(entry, kmap, label),
+                depends_on_task_ids=(*explicit_task_deps, *(kmap[key] for key in dep_keys)),
                 live_progress=lp_val,
+                manifest_key=manifest_key,
+                depends_on_keys=dep_keys,
+                explicit_depends_on_task_ids=explicit_task_deps,
             )
         )
         lp_vals.append(lp_val)
@@ -479,14 +525,16 @@ def parse_manifest_file(
         if submission_env is not None and inherit_mode != "none"
         else None
     )
+    eff_create_group = (typed_grp is not None) if create_group is None else create_group
     req = _make_req(
         item_tuple,
         typed_grp,
-        create_group=create_group,
+        create_group=eff_create_group,
         worker_delta=workers,
         position_intent=position_intent,
-        idempotency_key=idempotency_key,
+        idempotency_key=eff_idempotency_key,
         env_capture=env_capture,
+        raw_placement_intents=tuple(raw_placement_intents),
     )
     return ManifestParseResult(req, item_tuple, mpath, gname, grp_src, w_decl, tuple(lp_vals), tuple(lp_modes))
 
@@ -523,10 +571,13 @@ def build_cli_submission_request(
     typed_group = _parse_group(group)
     if isinstance(placement, TaskPlacement):
         place: TaskPlacement | None = placement
+        raw_place: Any = {"mode": placement.mode.value, "machines": [m.value for m in placement.machines]}
     elif placement is not None:
         place = _parse_placement(placement, "placement", group_name=group, machine=submitting_machine)
+        raw_place = dict(placement)
     else:
         place = _standalone_default(typed_group, submitting_machine)
+        raw_place = None
     lp_val, lp_mode = _wrap(normalize_live_progress_option, live_progress, label="live_progress")
     deps = tuple(
         d if type(d) is TaskId else _wrap(TaskId, str(d), label="depends_on_task_ids", code="invalid_depends_on")
@@ -564,6 +615,7 @@ def build_cli_submission_request(
         position_intent=position_intent,
         idempotency_key=idempotency_key,
         env_capture=env_capture,
+        raw_placement_intents=(raw_place,),
     )
     return ManifestParseResult(
         req, (item,), None, group, "cli" if group is not None else "none", False, (lp_val,), (lp_mode,)

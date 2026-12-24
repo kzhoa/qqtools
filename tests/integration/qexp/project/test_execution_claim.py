@@ -422,6 +422,7 @@ class _ClaimEnv:
                 acquisition_id=_ACQ_1,
                 launch_id=_LAUNCH_1,
                 launch_handoff_timeout_seconds=30.0,
+                caller_clock=_clock_obs("obs-auth-1", at=_UTC + timedelta(seconds=5)),
                 updated_at=_UTC + timedelta(seconds=5),
             ),
             actor=_agent_actor(),
@@ -552,6 +553,7 @@ def test_full_chain_claim_renew_authorize_consume_and_zero_rank30(tmp_path: Path
             fencing_token=claim_res.active_claim.fencing_token,
             machine_name=_MACHINE,
             acquisition_id=_ACQ_1,
+            clock_observation=_clock_obs("obs-bad-seq", at=_UTC + timedelta(seconds=25)),
             lease_seq=3,
             lease_ttl_seconds=120.0,
             renewed_at=_UTC + timedelta(seconds=25),
@@ -571,6 +573,7 @@ def test_full_chain_claim_renew_authorize_consume_and_zero_rank30(tmp_path: Path
             acquisition_id=_ACQ_1,
             launch_id=_LAUNCH_1,
             launch_handoff_timeout_seconds=45.0,
+            caller_clock=_clock_obs("obs-auth-full", at=_UTC + timedelta(seconds=30)),
             updated_at=_UTC + timedelta(seconds=30),
         ),
         actor=_agent_actor(),
@@ -815,6 +818,7 @@ def test_replay_idempotency_and_mismatch_conflicts(tmp_path: Path) -> None:
         acquisition_id=_ACQ_1,
         launch_id=_LAUNCH_1,
         launch_handoff_timeout_seconds=30.0,
+        caller_clock=_clock_obs("obs-replay-auth", at=_UTC + timedelta(seconds=5)),
         updated_at=_UTC + timedelta(seconds=5),
     )
     a1 = env.service.authorize_launch(auth_req, actor=_agent_actor())
@@ -1048,6 +1052,7 @@ def test_capability_denial_matrix(tmp_path: Path) -> None:
         fencing_token=kernel.FencingToken(1),
         machine_name=_MACHINE,
         acquisition_id=_ACQ_1,
+        clock_observation=_clock_obs("obs-cap-renew"),
         lease_ttl_seconds=60.0,
     )
     auth_req = AuthorizeLaunchRequest(
@@ -1058,6 +1063,7 @@ def test_capability_denial_matrix(tmp_path: Path) -> None:
         machine_name=_MACHINE,
         acquisition_id=_ACQ_1,
         launch_id=_LAUNCH_1,
+        caller_clock=_clock_obs("obs-cap-auth"),
     )
     close_req = CloseUnconsumedLaunchRequest(
         task_id=_TASK_1,
@@ -1093,6 +1099,8 @@ def test_capability_denial_matrix(tmp_path: Path) -> None:
 
     # WORKER(LIVE_AGENT) is allowed commit_claim -> authorize_launch, and RUNNER is allowed consume_launch.
     env.now_utc = datetime.now(timezone.utc)
+    claim_req = replace(claim_req, clock_observation=_clock_obs(at=env.now_utc))
+    auth_req = replace(auth_req, caller_clock=_clock_obs("obs-cap-auth", at=env.now_utc))
     w_actor = _worker_actor(kernel.PrincipalKind.LIVE_AGENT)
     assert env.service.commit_claim(claim_req, actor=w_actor).status == "committed"
     assert env.service.authorize_launch(auth_req, actor=w_actor).status == "authorized"
@@ -1185,9 +1193,28 @@ def test_commit_claim_blockers_and_gather_overlay_clear(tmp_path: Path) -> None:
         group_name=None,
         placement=kernel.TaskPlacement(kernel.PlacementMode.MACHINES, (_MACHINE_2,)),
     )
+    from qqtools.plugins.qexp.project.registration import RegistrationRenewRequest
+
+    env.regs.validate_and_renew_registration(
+        RegistrationRenewRequest(
+            machine_name=_MACHINE_2,
+            runtime_id=_RUNTIME,
+            registration_generation=_REG_GEN,
+            lease_ttl_seconds=10.0,
+            now_utc=_UTC,
+        ),
+        actor=_cli_actor(machine=_MACHINE_2),
+    )
+    ret_clock = _clock_obs("obs-ret")
     env.regs.retire_machine(
-        RetireMachineRequest(machine_name=_MACHINE_2, expected_generation=_REG_GEN, reason="retired", now_utc=_UTC),
-        reclaimer_clock=_clock_obs("obs-ret"),
+        RetireMachineRequest(
+            machine_name=_MACHINE_2,
+            expected_generation=_REG_GEN,
+            reason="retired",
+            now_utc=_UTC + timedelta(days=1),
+            now_monotonic=ret_clock.monotonic_observed_at,
+        ),
+        reclaimer_clock=ret_clock,
         actor=_cli_actor(machine=_MACHINE_2),
     )
     assert (
@@ -1455,6 +1482,7 @@ def test_authorize_launch_checks_lease_cancel_and_group_barriers(tmp_path: Path)
             acquisition_id=_ACQ_1,
             launch_id=_LAUNCH_1,
             launch_handoff_timeout_seconds=30.0,
+            caller_clock=_clock_obs("obs-exp-auth", at=_UTC + timedelta(seconds=15)),
             updated_at=_UTC + timedelta(seconds=15),
         ),
         actor=_agent_actor(),
@@ -1503,6 +1531,7 @@ def test_authorize_launch_checks_lease_cancel_and_group_barriers(tmp_path: Path)
                 acquisition_id=_ACQ_1,
                 launch_id=_LAUNCH_1,
                 launch_handoff_timeout_seconds=30.0,
+                caller_clock=_clock_obs("obs-c2-auth", at=_UTC + timedelta(seconds=2)),
                 updated_at=_UTC + timedelta(seconds=2),
             ),
             actor=_agent_actor(),
@@ -1561,6 +1590,7 @@ def test_authorize_launch_checks_lease_cancel_and_group_barriers(tmp_path: Path)
             acquisition_id=_ACQ_1,
             launch_id=_LAUNCH_1,
             launch_handoff_timeout_seconds=30.0,
+            caller_clock=_clock_obs("obs-c3-paused", at=_UTC + timedelta(seconds=2)),
             updated_at=_UTC + timedelta(seconds=2),
         ),
         actor=_agent_actor(),
@@ -1609,6 +1639,7 @@ def test_authorize_launch_checks_lease_cancel_and_group_barriers(tmp_path: Path)
             acquisition_id=_ACQ_1,
             launch_id=_LAUNCH_1,
             launch_handoff_timeout_seconds=30.0,
+            caller_clock=_clock_obs("obs-c3-bar", at=_UTC + timedelta(seconds=3)),
             updated_at=_UTC + timedelta(seconds=3),
         ),
         actor=_agent_actor(),
@@ -1648,6 +1679,7 @@ def test_authorize_launch_checks_lease_cancel_and_group_barriers(tmp_path: Path)
                 acquisition_id=_ACQ_1,
                 launch_id=_LAUNCH_1,
                 launch_handoff_timeout_seconds=30.0,
+                caller_clock=_clock_obs("obs-c4-replay", at=_UTC + timedelta(seconds=5)),
                 updated_at=_UTC + timedelta(seconds=5),
             ),
             actor=_agent_actor(),
@@ -1846,6 +1878,7 @@ def test_authorize_launch_lock_delay_uses_in_lock_now(tmp_path: Path) -> None:
             acquisition_id=_ACQ_1,
             launch_id=_LAUNCH_1,
             launch_handoff_timeout_seconds=30.0,
+            caller_clock=_clock_obs("obs-ld-auth", at=_UTC + timedelta(seconds=2)),
             updated_at=_UTC + timedelta(seconds=2),
         ),
         actor=_agent_actor(),
@@ -1875,6 +1908,7 @@ def test_authorize_launch_lock_delay_uses_in_lock_now(tmp_path: Path) -> None:
             acquisition_id=_ACQ_1,
             launch_id=_LAUNCH_1,
             launch_handoff_timeout_seconds=30.0,
+            caller_clock=_clock_obs("obs-ld-scope81", at=_UTC + timedelta(seconds=2)),
             updated_at=_UTC + timedelta(seconds=2),
         ),
         actor=_agent_actor(),
@@ -2014,6 +2048,7 @@ def test_consume_launch_recognizes_lifecycle_commit_terminal_archive_and_decisio
             acquisition_id=_ACQ_1,
             launch_id=_LAUNCH_1,
             launch_handoff_timeout_seconds=30.0,
+            caller_clock=_clock_obs("obs-interop-auth"),
             updated_at=_UTC + timedelta(seconds=1),
         ),
         actor=_agent_actor(),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
@@ -648,7 +649,9 @@ def render_group_list(payload: Any, ctx: RenderContext) -> str:
     style = _style(ctx)
     cov_state, *_ = _coverage_info(payload)
     verified = _is_verified(cov_state)
-    groups = _seq(_get(payload, "groups", payload if isinstance(payload, Sequence) else ()))
+    groups = _seq(_get(payload, "items", _get(payload, "groups", payload if isinstance(payload, Sequence) else ())))
+    next_cursor = _unwrap_str(_get(payload, "next_cursor"))
+    has_more = bool(_get(payload, "has_more"))
     rows = [
         (
             _unwrap(_get(g, "group_name", _get(g, "name"))),
@@ -682,8 +685,54 @@ def render_group_list(payload: Any, ctx: RenderContext) -> str:
             style,
         ),
     ]
+    if next_cursor or has_more:
+        hint = (
+            f"More groups available (use --cursor {shlex.quote(next_cursor)})"
+            if next_cursor
+            else "More groups available"
+        )
+        cmd: str | None = None
+        if next_cursor:
+            parts = ["qexp", "group", "list"]
+            filters = _get(payload, "filters")
+            proj_val: str | None = None
+            if isinstance(filters, Mapping):
+                if filters.get("all_groups"):
+                    parts.append("--all")
+                if dispatch_val := _unwrap_str(filters.get("dispatch")):
+                    parts.extend(["--dispatch", shlex.quote(dispatch_val)])
+                if ws_val := _unwrap_str(filters.get("worker_state")):
+                    parts.extend(["--worker-state", shlex.quote(ws_val)])
+                if filters.get("attention"):
+                    parts.append("--attention")
+                page_size_val = filters.get("page_size")
+                if type(page_size_val) is int and page_size_val != 50:
+                    parts.extend(["--page-size", str(page_size_val)])
+                if rt_val := _unwrap_str(filters.get("runtime_root")):
+                    parts.extend(["--runtime-root", shlex.quote(rt_val)])
+                if expect_machine_val := _unwrap_str(filters.get("expect_machine")):
+                    parts.extend(["--expect-machine", shlex.quote(expect_machine_val)])
+                proj_val = _unwrap_str(filters.get("project"))
+            if not proj_val and ctx.project_path and ctx.project_source in {"explicit", "flag"}:
+                proj_val = ctx.project_path
+            if proj_val:
+                parts.extend(["-p", shlex.quote(proj_val)])
+            parts.extend(["--cursor", shlex.quote(next_cursor)])
+            cmd = " ".join(parts)
+        blocks.append(render_cue(Cue(hint, command=cmd, tone="info"), style))
     if ctx.details:
-        blocks.append(_details_section(payload, (("Total count", _get(payload, "total_count")),), style))
+        blocks.append(
+            _details_section(
+                payload,
+                (
+                    ("Total count", _get(payload, "total_count")),
+                    ("Has more", has_more),
+                    ("Stop reason", _get(payload, "stop_reason")),
+                    ("Next cursor", next_cursor),
+                ),
+                style,
+            )
+        )
     first_group = _unwrap_str(_get(groups[0], "group_name", _get(groups[0], "name"))) if groups else None
     hint_lines = _hints(OutputKind.GROUP_LIST, {"group_name": first_group}, payload, ctx, style)
     if hint_lines:

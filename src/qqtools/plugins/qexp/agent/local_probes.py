@@ -43,8 +43,14 @@ _T = TypeVar("_T")
 GPU_PROBE_THREAD_NAME: Final[str] = "qexp-gpu-probe"
 IDLE_READ_THREAD_NAME: Final[str] = "qexp-idle-read"
 IDLE_READ_DEFAULT_TIMEOUT_S: Final[float] = 0.050
+GPU_PROBE_STALE_MULTIPLIER: Final[float] = 3.0
 GpuProbeStatus = Literal["available", "empty", "unknown"]
 _GPU_PROBE_STATUSES: Final[tuple[str, ...]] = ("available", "empty", "unknown")
+
+
+def gpu_probe_max_age_s(loop_interval_s: float) -> float:
+    """Return the maximum age in seconds before a cached GPU probe snapshot expires."""
+    return GPU_PROBE_STALE_MULTIPLIER * max(loop_interval_s, 5.0)
 
 
 def _require_mono(value: object, name: str) -> float:
@@ -216,6 +222,7 @@ class GpuProbeSnapshot:
     gpu_view: GpuPolicyView | None = None
     external_vram: ExternalVramSnapshot | None = None
     reason: ReasonRef | None = None
+    external_vram_threshold_mib: int = DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB
 
     def __post_init__(self) -> None:
         if self.status not in _GPU_PROBE_STATUSES:
@@ -225,6 +232,7 @@ class GpuProbeSnapshot:
         for fname in ("visible_gpu_ids", "draining_gpu_ids", "external_busy_gpu_ids", "idle_excluded_gpu_ids"):
             object.__setattr__(self, fname, canonical_gpu_ids(getattr(self, fname), allow_empty=True))
         _require_nonempty_str(self.external_vram_policy, "external_vram_policy")
+        require_strict_int(self.external_vram_threshold_mib, "external_vram_threshold_mib", min_value=0)
         for fname, typ in (
             ("policy_revision", Revision),
             ("gpu_context", GpuReservationContext),
@@ -238,6 +246,24 @@ class GpuProbeSnapshot:
     def is_unknown(self) -> bool:
         return self.status == "unknown"
 
+    def is_fresh(self, *, now_mono: float, max_age_s: float) -> bool:
+        """Return True iff this snapshot is still within ``max_age_s`` of ``now_mono``."""
+        now, max_age = _require_mono(now_mono, "now_mono"), _require_mono(max_age_s, "max_age_s")
+        return now - self.observed_mono <= max_age
+
+    def expired(self, *, now_mono: float, max_age_s: float) -> GpuProbeSnapshot:
+        """Return this snapshot if fresh (or already unknown), otherwise an ``unknown`` stale snapshot."""
+        if self.is_unknown or self.is_fresh(now_mono=now_mono, max_age_s=max_age_s):
+            return self
+        return GpuProbeSnapshot.unknown(
+            observed_mono=self.observed_mono,
+            observed_at=self.observed_at,
+            external_vram_policy=self.external_vram_policy,
+            external_vram_threshold_mib=self.external_vram_threshold_mib,
+            policy_revision=self.policy_revision,
+            reason=ReasonRef(namespace="agent", code="gpu_probe_stale"),
+        )
+
     @classmethod
     def unknown(
         cls,
@@ -245,12 +271,23 @@ class GpuProbeSnapshot:
         observed_mono: float = 0.0,
         observed_at: str | None = None,
         external_vram_policy: str = "prefer-clean",
+        external_vram_threshold_mib: int = DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB,
         policy_revision: Revision | None = None,
         reason: ReasonRef | None = None,
     ) -> GpuProbeSnapshot:
         """Build a fail-closed unknown GPU probe snapshot."""
         return cls(
-            "unknown", observed_mono, observed_at, (), (), (), (), external_vram_policy, policy_revision, reason=reason
+            "unknown",
+            observed_mono,
+            observed_at,
+            (),
+            (),
+            (),
+            (),
+            external_vram_policy,
+            policy_revision,
+            reason=reason,
+            external_vram_threshold_mib=external_vram_threshold_mib,
         )
 
 
@@ -291,15 +328,7 @@ class GpuProbeSlot:
         if item is None:
             return None
         snap: GpuProbeSnapshot = item[1]
-        if now - snap.observed_mono <= max_age:
-            return snap
-        return GpuProbeSnapshot.unknown(
-            observed_mono=snap.observed_mono,
-            observed_at=snap.observed_at,
-            external_vram_policy=snap.external_vram_policy,
-            policy_revision=snap.policy_revision,
-            reason=ReasonRef(namespace="agent", code="gpu_probe_stale"),
-        )
+        return snap.expired(now_mono=now, max_age_s=max_age)
 
     def close(self, *, timeout_s: float = 0.2) -> bool:
         return self._worker.close(timeout_s=timeout_s)
@@ -311,6 +340,7 @@ class GpuProbeSlot:
             observed_mono=time.monotonic() if mono is None else mono,
             observed_at=format_utc_seconds(datetime.now(timezone.utc)),
             external_vram_policy=req.external_vram_policy,
+            external_vram_threshold_mib=req.external_vram_threshold_mib,
             policy_revision=rev,
             reason=ReasonRef(namespace="agent", code=code),
         )
@@ -343,6 +373,7 @@ class GpuProbeSlot:
             gpu_view=view,
             external_vram=ext,
             reason=reason,
+            external_vram_threshold_mib=req.external_vram_threshold_mib,
         )
 
     def _execute(self, req: GpuProbeRequest) -> GpuProbeSnapshot:

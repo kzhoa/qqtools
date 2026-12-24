@@ -1588,9 +1588,12 @@ class ProjectAuditEngine:
         durable: _storage.DurableStore | None = None,
         locks: project.ProjectLockManager | None = None,
         include_projections: bool = True,
+        budget: WorkBudget | None = None,
     ) -> AuditReport:
         """Verify Format-7 shared state with zero writes and zero lock-file creation."""
         kernel.require_strict_bool(include_projections, "include_projections")
+        if budget is not None and type(budget) is not WorkBudget:
+            raise kernel.ValidationError("invalid_budget", "budget must be WorkBudget or None.")
         scans: dict[tuple[str, str], Any] = {}
         with _storage.read_only_guard("project_audit_engine"):
             store = durable or _storage.DurableStore()
@@ -1621,16 +1624,24 @@ class ProjectAuditEngine:
                 reader=resolved_reader,
                 durable=store,
                 locks=resolved_locks,
-                budget=None,
+                budget=budget,
                 scans=scans,
                 options=None,
             )
             try:
+                incomplete = False
                 for phase in FULL_AUDIT_PHASE_ORDER:
                     if phase != "projections" or include_projections:
-                        _run_phase(phase, env)
+                        if not _run_phase(phase, env):
+                            incomplete = True
+                            break
                         state.d["completed_phases"].append(phase)
-                return _finalize(resolved_project_id, state, incomplete=False, partial=not include_projections)
+                return _finalize(
+                    resolved_project_id,
+                    state,
+                    incomplete=incomplete,
+                    partial=incomplete or (not include_projections),
+                )
             finally:
                 _close_scans(scans)
 

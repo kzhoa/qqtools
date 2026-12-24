@@ -833,20 +833,23 @@ class _DataclassNode(_SchemaNode):
     def __init__(
         self,
         cls: type[Any],
-        fields: tuple[tuple[str, _SchemaNode, bool], ...],
+        fields: tuple[tuple[str, _SchemaNode, bool, bool], ...],
     ) -> None:
         super().__init__("object")
         self._cls = cls
         self._fields = fields
-        self._required_names = frozenset(name for name, _, required in fields if required)
-        self._all_names = frozenset(name for name, _, _ in fields)
+        self._required_names = frozenset(name for name, _, required, _ in fields if required)
+        self._all_names = frozenset(name for name, _, _, _ in fields)
 
     def encode(self, value: Any, path: str) -> dict[str, Any]:
         if type(value) is not self._cls:
             raise CodecTypeError(f"{path}: expected {self._cls.__name__}, got {type(value).__name__}")
         out: dict[str, Any] = {}
-        for name, node, _ in self._fields:
-            out[name] = node.encode(getattr(value, name), f"{path}.{name}")
+        for name, node, _, omit_if_none in self._fields:
+            raw_val = getattr(value, name)
+            if raw_val is None and omit_if_none:
+                continue
+            out[name] = node.encode(raw_val, f"{path}.{name}")
         return out
 
     def decode(self, raw: Any, path: str) -> Any:
@@ -860,7 +863,7 @@ class _DataclassNode(_SchemaNode):
         if missing:
             raise CodecSchemaError(f"{path}: missing required fields for {self._cls.__name__}: {sorted(missing)!r}")
         kwargs: dict[str, Any] = {}
-        for name, node, _ in self._fields:
+        for name, node, _, _ in self._fields:
             if name in raw:
                 kwargs[name] = node.decode(raw[name], f"{path}.{name}")
         try:
@@ -1127,7 +1130,7 @@ def _compile_dataclass(
         except (NameError, TypeError) as exc:
             raise SchemaDefinitionError(f"Cannot resolve type hints for {cls.__name__}: {exc}") from exc
 
-        compiled_fields: list[tuple[str, _SchemaNode, bool]] = []
+        compiled_fields: list[tuple[str, _SchemaNode, bool, bool]] = []
         for field_info in dataclasses.fields(cls):
             if not field_info.init:
                 continue
@@ -1136,7 +1139,8 @@ def _compile_dataclass(
             field_type = _substitute_typevars(hints[field_info.name], local_bindings)
             field_node = _compile_node(field_type, visiting=visiting, bindings=local_bindings)
             required = field_info.default is dataclasses.MISSING and field_info.default_factory is dataclasses.MISSING
-            compiled_fields.append((field_info.name, field_node, required))
+            omit_if_none = bool(field_info.metadata.get("omit_if_none", False))
+            compiled_fields.append((field_info.name, field_node, required, omit_if_none))
         return _DataclassNode(cls, tuple(compiled_fields))
     finally:
         visiting.discard(cycle_key)

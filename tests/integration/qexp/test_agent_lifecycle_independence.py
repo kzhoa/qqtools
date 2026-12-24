@@ -712,7 +712,7 @@ def test_li05_crash_before_and_after_authorization_recovers_without_stranding(pe
             observation_id="obs-reclaim-before-auth",
             provider=kernel.ClockProviderKind.CHRONY,
             observed_at=future_dt,
-            monotonic_observed_at=time.monotonic() + 600.0,
+            monotonic_observed_at=time.monotonic(),
             boot_id=boot_id,
             lower_error_seconds=-0.002,
             upper_error_seconds=0.002,
@@ -763,6 +763,7 @@ def test_li05_crash_before_and_after_authorization_recovers_without_stranding(pe
                 acquisition_id=acq,
                 launch_id=lid,
                 expected_task_rev=kernel.ExpectedRevision(claim_res.task.rev),
+                caller_clock=_clock_obs("obs-auth-after-cut"),
             ),
             actor=agent_actor,
         )
@@ -901,6 +902,7 @@ def test_li05_crash_between_process_creation_and_registration_no_duplicate_launc
             acquisition_id=acq,
             launch_id=lid,
             expected_task_rev=kernel.ExpectedRevision(claim_res.task.rev),
+            caller_clock=_clock_obs("obs-auth-prereg"),
         ),
         actor=agent_actor,
     )

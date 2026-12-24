@@ -137,6 +137,16 @@ def _parse_obs_field(k: str, v: Any) -> tuple[bool, Any]:
         val = None if v is None else _parse_claimant(v)
     elif k in ("supersede_tx_id", "shared_proof_digest"):
         val = None if v is None else _parse_typed(v, _k.TxId if k == "supersede_tx_id" else _k.Digest)
+    elif k == "launch_handoff_timeout_seconds":
+        if v is None:
+            return True, None
+        try:
+            raw_f = float(v) if type(v) in (int, float, str) and type(v) is not bool else None
+            if raw_f is None:
+                return False, None
+            return True, _k.require_finite_float(raw_f, k, min_value=0.0)
+        except (ValueError, _k.ValidationError):
+            return False, None
     else:
         return False, None
     return (v is None or val is not None), val
@@ -203,6 +213,9 @@ class AttemptSupervisor:
         storage: DurableStore | None = None,
         launch_handoff_timeout_seconds: float = 30.0,
         live_observation_ttl_seconds: float = DEFAULT_LIVE_OBSERVATION_TTL_SECONDS,
+        release_offer_fn: (
+            Callable[[_k.AcquisitionId, _k.ExpectedRevision, _m.ReservationMatch], _m.ReleaseOfferOutcome] | None
+        ) = None,
         now_utc_fn: Callable[[], str] | None = None,
         monotonic_fn: Callable[[], float] | None = None,
     ) -> None:
@@ -229,6 +242,7 @@ class AttemptSupervisor:
         self._launcher, self._diagnostics = launcher, diagnostics
         self._locks, self._storage = locks or LockHierarchy(), storage or DurableStore()
         self._handoff_timeout_s, self._live_obs_ttl_s = t_lim, ttl_s
+        self._release_offer_fn = release_offer_fn
         self._is_claim_active: Callable[[_k.AcquisitionId], bool] | None = None
         self._now_fn: Callable[[], str] = now_utc_fn or _now_utc
         self._mono_fn: Callable[[], float] = monotonic_fn or time.monotonic
@@ -241,10 +255,12 @@ class AttemptSupervisor:
         self._orphan_evidence_dirs: tuple[str, ...] = ()
         self._orphan = _OrphanScanState()
         self._obs: dict[_k.AcquisitionId | tuple[_k.ProjectId, _k.AttemptId], _ObsEntry] = {}
+        self._reconcile_backoff: dict[_k.AcquisitionId, tuple[int, float]] = {}
         self._pending_sync: dict[_k.RequestId, tuple[Any, ...]] = {}
         self._committed_terms: dict[tuple[_k.ProjectId, _k.AttemptId, str], None] = {}
         self._pending_terms: dict[_k.AcquisitionId, list[str]] = {}
         self._pending_probes: set[_k.AcquisitionId] = set()
+        self._retired_attempt_keys: list[tuple[_k.ProjectId, _k.AttemptId]] = []
         self._safety_cursor, self._cursors, self._tier_phase = 0, [0, 0, 0], 0
         self._flush_first, self._last_quiescent = [True, True], None
 
@@ -277,10 +293,20 @@ class AttemptSupervisor:
     def _unlink_local(self, acq_id: _k.AcquisitionId) -> None:
         rec = self._records.pop(acq_id, None)
         self._obs.pop(acq_id, None)
+        self._reconcile_backoff.pop(acq_id, None)
         self._pending_terms.pop(acq_id, None)
         self._pending_probes.discard(acq_id)
         if rec is not None and rec.identity.attempt_id is not None:
             self._obs.pop((rec.identity.project_id, rec.identity.attempt_id), None)
+            self._retired_attempt_keys.append((rec.identity.project_id, rec.identity.attempt_id))
+
+    def drain_retired_attempt_keys(self) -> tuple[tuple[_k.ProjectId, _k.AttemptId], ...]:
+        """Drain and return ``(project_id, attempt_id)`` pairs unlinked since the last drain."""
+        if not self._retired_attempt_keys:
+            return ()
+        items = tuple(self._retired_attempt_keys)
+        self._retired_attempt_keys.clear()
+        return items
 
     def _tier_lists(self) -> tuple[list[_m.LocalResponsibilityRecord], ...]:
         hot, warm, cold = [], [], []
@@ -403,11 +429,14 @@ class AttemptSupervisor:
             if (
                 obs.observed
                 and obs.attempt_status == "claimed"
-                and obs.authority_mode == _k.AuthorityMode.BOUNDED_LEASE.value
+                and obs.authority_mode in (_k.AuthorityMode.BOUNDED_LEASE.value, _k.AuthorityMode.HOLDER_BOUND.value)
                 and obs.launch_id is None
                 and obs.launch_consumed is not True
                 and not obs.shared_settled
-                and not reconciliation.is_prelaunch_lease_expired(obs, now_utc)
+                and (
+                    obs.authority_mode == _k.AuthorityMode.HOLDER_BOUND.value
+                    or not reconciliation.is_prelaunch_lease_expired(obs, now_utc)
+                )
             ):
                 resumable.append((acq, rec.identity.project_id, obs.task_rev))
         return tuple(resumable)
@@ -624,8 +653,41 @@ class AttemptSupervisor:
             return 0
 
         if op_kind == "reconcile_tx":
+            is_definitive_reconcile = res.authority_status is _k.AuthorityStatus.CURRENT and res.effect_status not in (
+                _k.EffectStatus.UNKNOWN,
+                _k.EffectStatus.PARTIAL,
+            )
+            if not is_definitive_reconcile:
+                for rk in (
+                    "reconcile_authority_status",
+                    "reconcile_effect_status",
+                    "reconcile_decision",
+                    "reconcile_attempt_id",
+                    "reconcile_fencing_token",
+                ):
+                    obs_map.pop(rk, None)
+                if acq is not None:
+                    prior_failures = self._reconcile_backoff.get(acq, (0, 0.0))[0]
+                    failures = prior_failures + 1
+                    delay = _k.compute_backoff_delay(
+                        failures,
+                        initial_seconds=0.5,
+                        max_seconds=60.0,
+                        jitter_ratio=0.0,
+                    )
+                    self._reconcile_backoff[acq] = (failures, self._mono_fn() + delay)
+                return clear_obs(obs_map | {"observed": False})
+            if acq is not None:
+                self._reconcile_backoff.pop(acq, None)
             obs_map["reconcile_authority_status"] = res.authority_status
             obs_map["reconcile_effect_status"], obs_map["reconcile_decision"] = res.effect_status, res.decision_status
+            if (raw_att := p.get("attempt_id")) is not None and (parsed_att := _parse_typed(raw_att, _k.AttemptId)):
+                obs_map["reconcile_attempt_id"] = parsed_att
+            if (raw_ft := p.get("fencing_token")) is not None:
+                if type(raw_ft) is _k.FencingToken:
+                    obs_map["reconcile_fencing_token"] = raw_ft
+                elif type(raw_ft) is int and not isinstance(raw_ft, bool) and raw_ft > 0:
+                    obs_map["reconcile_fencing_token"] = _k.FencingToken(raw_ft)
         bad_obs = is_obs and (
             res.effect_status in (_k.EffectStatus.UNKNOWN, _k.EffectStatus.PARTIAL)
             or p.get("verdict") != _k.ProofVerdict.VERIFIED.value
@@ -634,6 +696,10 @@ class AttemptSupervisor:
         )
         if res.authority_status is not _k.AuthorityStatus.CURRENT or bad_obs:
             return clear_obs(None if is_obs else obs_map | {"observed": False})
+        if op_kind in ("commit_terminal", "historical_terminal", "close_unconsumed_launch", "ack_release_due") and (
+            not ok or res.decision_status is _k.TxDecisionStatus.SEALED_REJECTED
+        ):
+            return clear_obs(obs_map | {"observed": False})
         if op_kind == "renew_lease":
             raw_exp = p.get("lease_expires_at")
             valid_exp = type(raw_exp) is str and _k.is_valid_utc_timestamp(raw_exp)
@@ -712,6 +778,9 @@ class AttemptSupervisor:
         it = (r for r in raw_it if r.acquisition_id not in unlinked)
         seen = {r.acquisition_id: (n if (n := advanced.get(r.acquisition_id)) and n.rev >= r.rev else r) for r in it}
         self._records = {**{k: v for k, v in advanced.items() if k not in unlinked}, **seen}
+        live_ids = set(self._records)
+        for stale_acq in [acq for acq in self._reconcile_backoff if acq not in live_ids]:
+            self._reconcile_backoff.pop(stale_acq, None)
 
     def _load_bundle(self, p: _k.ProjectId, a: _k.AttemptId) -> reconciliation.EvidenceBundle:
         root, ev = self._root, evidence
@@ -893,6 +962,9 @@ class AttemptSupervisor:
             elif isinstance(act, reconciliation.AdvanceEvidenceCleanup) and allow_local and act.operation_id is None:
                 c_n, _, d_n = self._advance_cleanup(rec, "evidence_cleanup_blocked")
                 cleanups, deferred = cleanups + c_n, deferred + d_n
+            elif isinstance(act, reconciliation.ReleaseUnpreparedOffer) and can_mut:
+                r_t, r_d = self._release_offer(act)
+                transitions, deferred = transitions + r_t, deferred + r_d
             elif isinstance(act, reconciliation.RecordFault):
                 self._fault(act.code, act.reason, {"acquisition_id": rec.acquisition_id.value, "detail": act.detail})
             elif isinstance(act, reconciliation.ResolveFault) and self._diagnostics is not None:
@@ -960,13 +1032,51 @@ class AttemptSupervisor:
             raise _k.ValidationError("invalid_claim_checker", "checker must be callable or None.")
         self._is_claim_active = checker
 
+    def _release_offer(self, act: reconciliation.ReleaseUnpreparedOffer) -> tuple[int, int]:
+        if self._release_offer_fn is not None:
+            out = self._release_offer_fn(act.acquisition_id, act.expected_rev, act.expected)
+        elif hasattr(self._responsibilities, "release_unprepared_offer"):
+            out = self._responsibilities.release_unprepared_offer(
+                act.acquisition_id,
+                act.expected_rev,
+                capabilities=self._capabilities,
+                expected=act.expected,
+            )
+        else:
+            ledger = _m.CapacityLedger(_m.MachinePaths(self._root))
+            out = ledger.release_unprepared_offer(
+                act.acquisition_id,
+                act.expected_rev,
+                capabilities=self._capabilities,
+                expected=act.expected,
+                blocking=False,
+            )
+        if isinstance(out, _m.BusyLockYield):
+            return 0, 1
+        if isinstance(out, (_m.OfferReleased, _m.OfferNotFound)):
+            self._unlink_local(act.acquisition_id)
+            return 1, 0
+        if isinstance(out, _m.OfferCasConflict):
+            if (upd := self._responsibilities.read_responsibility(act.acquisition_id)) is not None:
+                self._records[act.acquisition_id] = upd
+            return 0, 0
+        return 0, 0
+
     def _reconcile_one(
         self, rec: _m.LocalResponsibilityRecord, emit_shared: bool, allow_local: bool
     ) -> tuple[int, int, int, int]:
         if (
-            rec.state is _S.MAY_HAVE_SENT
+            rec.state in (_S.MAY_HAVE_SENT, _S.RESERVED_UNSENT)
             and self._is_claim_active is not None
             and self._is_claim_active(rec.acquisition_id)
+        ):
+            return 0, 0, 0, 0
+        if rec.state is _S.RESERVED_UNSENT and self._is_claim_active is None:
+            return 0, 0, 0, 0
+        if (
+            rec.state is _S.MAY_HAVE_SENT
+            and (backoff := self._reconcile_backoff.get(rec.acquisition_id)) is not None
+            and self._mono_fn() < backoff[1]
         ):
             return 0, 0, 0, 0
         idn, empty = rec.identity, reconciliation.EvidenceBundle
@@ -983,6 +1093,7 @@ class AttemptSupervisor:
             capabilities=self._capabilities,
             now_utc=self._now_fn(),
             launch_handoff_timeout_seconds=self._handoff_timeout_s,
+            local_host_scope=self._cleanup._scope_fn(),
         )
         t_n, s_n, c_n, d_n = self._execute_actions(rec, plan.actions, emit_shared=emit_shared, allow_local=allow_local)
         has_obs = obs is not None and obs.observed
@@ -996,6 +1107,7 @@ class AttemptSupervisor:
         need_obs = (
             (rec.state is _S.TERMINATING and (not has_obs or stale))
             or (rec.state is _S.LIVE and t_n == 0 and (not has_obs or stale))
+            or (rec.state is _S.EXIT_AWAITING_SHARED and t_n == 0 and (not has_obs or stale))
             or (auth_obs and (not has_obs or stale))
         )
         can_obs = emit_shared and _C.OBSERVE in self._capabilities and idn.attempt_id is not None

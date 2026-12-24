@@ -319,7 +319,13 @@ class AgentReactor:
         self._last_ir_mono = -math.inf
         self._ir_recv_mono: float | None = None
         self._ir_inflight_mono: float | None = None
-        self._primary_demand: set[_iso.BindingKey] = set()
+        self._primary_demand: dict[_iso.BindingKey, set[Literal["gpu", "cpu"]]] = {}
+        self._confirmed_primary_demand: dict[_iso.BindingKey, set[Literal["gpu", "cpu"]]] = {}
+        self._pending_gather_maint: dict[_iso.BindingKey, str] = {}
+        self._adv_req_gather_maint: dict[_k.RequestId, str] = {}
+        self._obs_req_lanes: dict[_k.RequestId, Literal["gpu", "cpu"]] = {}
+        self._external_vram_policy: str = _k.ExternalVramPolicy.PREFER_CLEAN.value
+        self._external_vram_threshold_mib: int = _m.DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB
         self._req_turns: dict[_k.RequestId, tuple[_k.Revision | None, int]] = {}
         self._last_res_obs_mono: dict[_iso.BindingKey, float] = {}
         self._cand_req_lanes: dict[_k.RequestId, Literal["gpu", "cpu"]] = {}
@@ -340,6 +346,7 @@ class AgentReactor:
         self._prev_free_cap: tuple[tuple[int, ...], int] | None = None
 
         self._lane_deg = self._dispatch.take_degraded_latch_ownership(self._latch_degraded_from_dispatch)
+        self._dispatch.set_primary_demand_predicate(self._has_primary_demand_for_lane)
         if self._idle_controller is not None and not self._dispatch.has_idle_preemption_callback():
             idle_ctrl = self._idle_controller
 
@@ -573,6 +580,8 @@ class AgentReactor:
         if entry is None or ev.authority_status is not _k.AuthorityStatus.CURRENT:
             if was_cold_probe and entry is not None:
                 self._working_set.mark_lane_state(pid, _st.QuiescenceLane.SCHEDULER, "unknown", now_mono=now)
+            if ev.operation_kind is _OB_ADV:
+                self._adv_req_gather_maint.pop(ev.request_id, None)
             if ev.operation_kind is _OB_CAND:
                 lane = self._cand_req_lanes.pop(ev.request_id, None)
                 self._cand_req_roles.pop(ev.request_id, None)
@@ -586,15 +595,33 @@ class AgentReactor:
                 self._cap_blocked_lanes.pop((binding_key, "cpu"), None)
             return
         if ev.operation_kind is _OB_ADV and isinstance(payload, _iso.AdvanceObligationStepResponsePayload):
+            req_maint_id = self._adv_req_gather_maint.pop(ev.request_id, None)
+            if (
+                req_maint_id is not None
+                and self._pending_gather_maint.get(binding_key) == req_maint_id
+                and payload.obligation_id is None
+                and not payload.more
+                and payload.wait_scope
+                not in (
+                    _k.WaitScope.BUDGET_EXHAUSTED,
+                    _k.WaitScope.LOCK_CONTENDED,
+                    _k.WaitScope.RETRY_BACKOFF,
+                )
+            ):
+                self._pending_gather_maint.pop(binding_key, None)
+            has_pending_gather = binding_key in self._pending_gather_maint
+            if has_pending_gather:
+                entry.outbox_tail_confirmed = False
+            locally_blocked = _dp.obligation_is_locally_blocked(payload)
             ob_state: _st.LaneQuiescenceState = (
-                "quiescent" if (not payload.more and not payload.idle_blocking) else "active"
+                "quiescent" if (not payload.more and not locally_blocked and not has_pending_gather) else "active"
             )
             self._working_set.mark_lane_state(
                 pid,
                 _st.QuiescenceLane.OBLIGATIONS,
                 ob_state,
-                outbox_more=payload.more,
-                idle_blocking=payload.idle_blocking,
+                outbox_more=(payload.more or has_pending_gather),
+                idle_blocking=locally_blocked,
                 now_mono=now,
             )
             return
@@ -602,6 +629,16 @@ class AgentReactor:
             lane = self._cand_req_lanes.pop(ev.request_id, None)
             role = self._cand_req_roles.pop(ev.request_id, "primary")
             req_cap = self._cand_req_caps.pop(ev.request_id, None)
+            if payload.gather_maintenance_task_id is not None:
+                self._pending_gather_maint[binding_key] = payload.gather_maintenance_task_id
+                entry.outbox_tail_confirmed = False
+                self._working_set.mark_lane_state(
+                    pid,
+                    _st.QuiescenceLane.OBLIGATIONS,
+                    "active",
+                    outbox_more=True,
+                    now_mono=now,
+                )
             if (
                 payload.verdict is _k.ProofVerdict.INCOMPLETE
                 and payload.more
@@ -645,6 +682,7 @@ class AgentReactor:
             if ev.effect_status is _k.EffectStatus.COMMITTED:
                 self._wake_scheduler_for_binding(binding_key, now)
             return
+        obs_lane = self._obs_req_lanes.pop(ev.request_id, None)
         if not (
             ev.operation_kind is _OB_OBS
             and ev.effect_status in (_k.EffectStatus.COMMITTED, _k.EffectStatus.PROVEN_NO_EFFECT)
@@ -670,14 +708,35 @@ class AgentReactor:
         digest = payload.scope_vector_digest
         if entry.scope_vector_digest != digest:
             self._clear_binding_scan_state(binding_key)
-        is_quiescent = payload.quiescent is True and payload.has_demand is not True
+            self._confirmed_primary_demand.pop(binding_key, None)
+            entry.primary_emptiness_proof = None
+        is_quiescent = (
+            payload.scope_kind != "primary_demand" and payload.quiescent is True and payload.has_demand is not True
+        )
         if was_cold_probe and not is_quiescent:
             self._working_set.mark_lane_state(pid, _st.QuiescenceLane.SCHEDULER, "unknown", now_mono=now)
         if payload.has_demand is True:
-            self._primary_demand.add(binding_key)
+            if obs_lane is None:
+                self._primary_demand.setdefault(binding_key, set()).update(("gpu", "cpu"))
+            else:
+                self._primary_demand.setdefault(binding_key, set()).add(obs_lane)
+                self._confirmed_primary_demand.setdefault(binding_key, set()).add(obs_lane)
             entry.primary_emptiness_proof = None
         elif payload.has_demand is False or is_quiescent:
-            self._primary_demand.discard(binding_key)
+            if obs_lane is None:
+                self._primary_demand.pop(binding_key, None)
+                self._confirmed_primary_demand.pop(binding_key, None)
+            else:
+                lanes = self._primary_demand.get(binding_key)
+                if lanes is not None:
+                    lanes.discard(obs_lane)
+                    if not lanes:
+                        self._primary_demand.pop(binding_key, None)
+                confirmed = self._confirmed_primary_demand.get(binding_key)
+                if confirmed is not None:
+                    confirmed.discard(obs_lane)
+                    if not confirmed:
+                        self._confirmed_primary_demand.pop(binding_key, None)
             if (
                 payload.has_demand is False
                 and payload.scope_kind == "primary_demand"
@@ -690,6 +749,7 @@ class AgentReactor:
                     local_wake_turn=self._state.local_wake_turn,
                     scope_vector_digest=digest,
                     observed_mono=now,
+                    lane=(_k.Lane(obs_lane) if obs_lane is not None else None),
                 )
         fallback_state: _st.LaneQuiescenceState = "unknown" if payload.scope_kind == "primary_demand" else "active"
         sched_state: _st.LaneQuiescenceState = (
@@ -747,25 +807,37 @@ class AgentReactor:
                 if resolved:
                     self._deg_ep = None
 
+    def _has_primary_demand_for_lane(self, lane: str) -> bool:
+        return any(lane in lanes for lanes in self._primary_demand.values())
+
+    def _has_confirmed_primary_demand_for_lane(self, lane: str) -> bool:
+        return any(lane in lanes for lanes in self._confirmed_primary_demand.values())
+
     def _poll_probes(self, now: float, errs: list[str]) -> None:
+        max_age = _lp.gpu_probe_max_age_s(self._state.loop_interval_s)
         if (gpu_slot := self._gpu_probe_slot) is not None:
 
             def _run_gpu_probe() -> None:
-                max_age = _STALE_MULT * max(self._state.loop_interval_s, 5.0)
                 if (snap := gpu_slot.drain_latest(now_mono=now, max_age_s=max_age)) is not None:
                     self._state.gpu_probe = snap
+                elif self._state.gpu_probe is not None:
+                    self._state.gpu_probe = self._state.gpu_probe.expired(now_mono=now, max_age_s=max_age)
                 if not gpu_slot.is_busy() and (now - self._last_gpu_mono) >= self._state.loop_interval_s:
                     held_gpus = self._dispatch.held_gpu_ids()
                     gpu_slot.submit(
                         _lp.GpuProbeRequest(
                             self._state.runtime_id,
                             reserved_gpu_ids=held_gpus,
+                            external_vram_policy=self._external_vram_policy,
+                            external_vram_threshold_mib=self._external_vram_threshold_mib,
                             requested_mono=now,
                         )
                     )
                     self._last_gpu_mono = now
 
             _guarded(errs, "phase0_gpu_probe", _run_gpu_probe, None)
+        elif self._state.gpu_probe is not None:
+            self._state.gpu_probe = self._state.gpu_probe.expired(now_mono=now, max_age_s=max_age)
 
         if (idle_slot := self._idle_read_slot) is not None:
 
@@ -909,7 +981,9 @@ class AgentReactor:
         entry.outbox_tail_confirmed = False
         entry.pending_obligations_blocking_idle = True
         entry.initially_reconciled = False
-        self._primary_demand.discard(binding_key)
+        self._primary_demand.pop(binding_key, None)
+        self._confirmed_primary_demand.pop(binding_key, None)
+        self._pending_gather_maint.pop(binding_key, None)
         self._last_res_obs_mono.pop(binding_key, None)
         self._obs_backoff_until.pop(binding_key, None)
         self._obs_fail_count.pop(binding_key, None)
@@ -946,6 +1020,13 @@ class AgentReactor:
                 st.loop_interval_s = cfg.loop_interval_s
                 st.policy_rev_requested = cfg.revision
                 st.policy_rev_acknowledged = cfg.revision
+                if (
+                    self._external_vram_policy != cfg.external_vram_policy
+                    or self._external_vram_threshold_mib != cfg.external_vram_threshold_mib
+                ):
+                    self._external_vram_policy = cfg.external_vram_policy
+                    self._external_vram_threshold_mib = cfg.external_vram_threshold_mib
+                    self._last_gpu_mono = -math.inf
             hb_ok = len(errs) == err_count_before
 
         if self._registry_loader is not None or self._registry is not None:
@@ -970,7 +1051,12 @@ class AgentReactor:
                         executor_epoch=st.executor_epoch,
                         registry_revision=snap.revision,
                     )
-                self._primary_demand &= set(st.bindings)
+                for stale_key in set(self._primary_demand) - set(st.bindings):
+                    self._primary_demand.pop(stale_key, None)
+                for stale_key in set(self._confirmed_primary_demand) - set(st.bindings):
+                    self._confirmed_primary_demand.pop(stale_key, None)
+                for stale_key in set(self._pending_gather_maint) - set(st.bindings):
+                    self._pending_gather_maint.pop(stale_key, None)
                 for stale_key in set(self._last_res_obs_mono) - set(st.bindings):
                     self._last_res_obs_mono.pop(stale_key, None)
             except Exception as exc:  # noqa: BLE001 — registry failure isolated.
@@ -1007,21 +1093,30 @@ class AgentReactor:
         all_dormant = True
 
         for binding_key, entry in st.bindings.items():
-            if not entry.binding.enabled:
-                continue
-            has_enabled = True
             pid = binding_key.project_id
-            if sup is not None:
-
-                def _query_quiescence(
-                    project_id: _k.ProjectId = pid,
-                    supervisor: _ex.AttemptSupervisor = sup,
-                ) -> _ex.ExecutionQuiescenceSummary:
-                    return supervisor.quiescence_summary(project_id=project_id)
-
-                exec_summary = _guarded(errs, "q_b", _query_quiescence, None)
+            if sup is not None and (entry.binding.enabled or st.cold_census_complete):
+                label = "q_b" if entry.binding.enabled else "q_b_disabled"
+                exec_summary = _guarded(
+                    errs,
+                    label,
+                    lambda project_id=pid, supervisor=sup: supervisor.quiescence_summary(project_id=project_id),
+                    None,
+                )
             else:
                 exec_summary = None
+            if not entry.binding.enabled:
+                has_local_blocker = (
+                    binding_key in cleanup_bindings
+                    or binding_key in reconcile_bindings
+                    or binding_key in active_claim_bindings
+                )
+                if sup is not None and (
+                    not st.cold_census_complete or exec_summary is None or not exec_summary.quiescent
+                ):
+                    has_local_blocker = True
+                entry.pending_obligations_blocking_idle = has_local_blocker
+                continue
+            has_enabled = True
 
             if (
                 st.cold_census_complete
@@ -1122,11 +1217,61 @@ class AgentReactor:
 
             return _guarded(errs, label, _do_queue, None)
 
+        free_lanes_all: list[Literal["gpu", "cpu"]] = []
+        if free_gpus:
+            free_lanes_all.append("gpu")
+        if free_cpus > 0:
+            free_lanes_all.append("cpu")
+        borrow_lanes_needed: list[Literal["gpu", "cpu"]] = []
+        free_borrow_lanes = [ln for ln in free_lanes_all if not self._has_confirmed_primary_demand_for_lane(ln)]
+        if can_select and free_borrow_lanes:
+            for b_key, b_entry in st.bindings.items():
+                if not b_entry.binding.enabled or b_entry.residency != "resident":
+                    continue
+                ex_dig, ex_set = self._exhausted_lanes.get(b_key, (None, set()))
+                if ex_dig != b_entry.scope_vector_digest:
+                    ex_set = set()
+                bex_dig, bex_set = self._borrow_exhausted_lanes.get(b_key, (None, set()))
+                if bex_dig != b_entry.scope_vector_digest:
+                    bex_set = set()
+                b_primary = [ln for ln in free_lanes_all if ln not in ex_set]
+                if b_primary:
+                    continue
+                for ln in free_borrow_lanes:
+                    if ln in ex_set and ln not in bex_set and ln not in borrow_lanes_needed:
+                        borrow_lanes_needed.append(ln)
+        for req_prop in dispatch.pending_reserve_requests():
+            if req_prop.admission_role == "borrow" and req_prop.lane not in borrow_lanes_needed:
+                borrow_lanes_needed.append(req_prop.lane)
+        primary_demand_lane: Literal["gpu", "cpu"] | None = borrow_lanes_needed[0] if borrow_lanes_needed else None
+
+        primary_demand_targets: set[_iso.BindingKey] = set()
+        if primary_demand_lane is not None and st.registry_revision is not None:
+            target_lane_enum = _k.Lane(primary_demand_lane)
+            cand_pending_bindings = {
+                r.binding_key for r in dispatch.pending_and_inflight_port_requests() if r.operation_kind is _OB_CAND
+            }
+            for b_key, b_entry in st.bindings.items():
+                if not b_entry.binding.enabled or b_key in busy or b_key in queued_obs or b_key in queued_cand:
+                    continue
+                if b_key in cand_pending_bindings or now < self._obs_backoff_until.get(b_key, 0.0):
+                    continue
+                proof = b_entry.primary_emptiness_proof
+                proof_valid = (
+                    proof is not None
+                    and b_entry.scope_vector_digest is not None
+                    and proof.lane in (None, target_lane_enum)
+                    and (proof.binding_key, proof.registry_revision, proof.local_wake_turn, proof.scope_vector_digest)
+                    == (b_key, st.registry_revision, st.local_wake_turn, b_entry.scope_vector_digest)
+                )
+                if not proof_valid:
+                    primary_demand_targets.add(b_key)
+
         dormant_targets = self._working_set.pick_dormant_cold_probes(
             now,
             mode=st.agent_mode,
             limit=_ws.DORMANT_COLD_PROBES_PER_CYCLE,
-            exclude=busy | queued_obs,
+            exclude=busy | queued_obs | primary_demand_targets,
         )
         for binding_key in dormant_targets:
             if (entry := st.bindings.get(binding_key)) is not None:
@@ -1174,11 +1319,14 @@ class AgentReactor:
                     else:
                         self._cap_blocked_lanes.pop((binding_key, ln), None)
             eligible_primary_lanes = [ln for ln in free_lanes if ln not in ex_set and ln not in cap_blocked]
-            eligible_borrow_lanes = (
-                [ln for ln in free_lanes if ln in ex_set and ln not in bex_set and ln not in cap_blocked]
-                if not self._primary_demand
-                else []
-            )
+            eligible_borrow_lanes = [
+                ln
+                for ln in free_lanes
+                if ln in ex_set
+                and ln not in bex_set
+                and ln not in cap_blocked
+                and not self._has_primary_demand_for_lane(ln)
+            ]
             eligible_lanes = eligible_primary_lanes or eligible_borrow_lanes
             cand_role: Literal["primary", "borrow"] = "primary" if eligible_primary_lanes else "borrow"
             want_candidates = (
@@ -1257,12 +1405,48 @@ class AgentReactor:
                 and binding_key not in deferred_bindings
                 and binding_key not in queued_adv
             ):
-                _enqueue(
+                maint_task_id = self._pending_gather_maint.get(binding_key)
+                req = _enqueue(
                     "res_adv_enqueue",
                     binding_key,
                     _OB_ADV,
-                    _iso.AdvanceObligationStepRequestPayload(None, None, None, None),
+                    _iso.AdvanceObligationStepRequestPayload(
+                        None,
+                        None,
+                        None,
+                        None,
+                        gather_maintenance_task_id=maint_task_id,
+                    ),
                 )
+                if req is not None and maint_task_id is not None:
+                    self._adv_req_gather_maint[req.request_id] = maint_task_id
+        if primary_demand_lane is not None and st.registry_revision is not None:
+            target_lane_enum = _k.Lane(primary_demand_lane)
+            for b_key, b_entry in st.bindings.items():
+                if not b_entry.binding.enabled or b_key in busy or b_key in queued_obs or b_key in queued_cand:
+                    continue
+                if now < self._obs_backoff_until.get(b_key, 0.0):
+                    continue
+                proof = b_entry.primary_emptiness_proof
+                proof_valid = (
+                    proof is not None
+                    and b_entry.scope_vector_digest is not None
+                    and proof.lane in (None, target_lane_enum)
+                    and (proof.binding_key, proof.registry_revision, proof.local_wake_turn, proof.scope_vector_digest)
+                    == (b_key, st.registry_revision, st.local_wake_turn, b_entry.scope_vector_digest)
+                )
+                if not proof_valid and b_key not in {
+                    r.binding_key for r in dispatch.pending_and_inflight_port_requests() if r.operation_kind is _OB_CAND
+                }:
+                    obs_payload = _iso.ObserveScopeStateRequestPayload(
+                        "primary_demand",
+                        scope_keys=(primary_demand_lane,),
+                        expected_vector_digest=b_entry.scope_vector_digest,
+                    )
+                    req = _enqueue("primary_demand_obs_enqueue", b_key, _OB_OBS, obs_payload)
+                    if req is not None:
+                        self._obs_req_lanes[req.request_id] = primary_demand_lane
+                        queued_obs = set(queued_obs) | {b_key}
 
     def _phase2(
         self, now: float, wall_s: float, errs: list[str]
@@ -1342,11 +1526,17 @@ class AgentReactor:
         summary = _guarded(errs, "phase2_dispatch", _run_dispatch, None)
         live_request_ids = dispatch.live_port_request_ids()
         self._req_turns = {req_id: turn for req_id, turn in self._req_turns.items() if req_id in live_request_ids}
+        self._obs_req_lanes = {
+            req_id: lane for req_id, lane in self._obs_req_lanes.items() if req_id in live_request_ids
+        }
         self._cand_req_lanes = {
             req_id: lane for req_id, lane in self._cand_req_lanes.items() if req_id in live_request_ids
         }
         self._cand_req_roles = {
             req_id: role for req_id, role in self._cand_req_roles.items() if req_id in live_request_ids
+        }
+        self._adv_req_gather_maint = {
+            req_id: tid for req_id, tid in self._adv_req_gather_maint.items() if req_id in live_request_ids
         }
         dropped_cold = [bk for bk, req_id in list(self._pending_cold_probes.items()) if req_id not in live_request_ids]
         for bk in dropped_cold:

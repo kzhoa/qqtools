@@ -193,6 +193,7 @@ def _budget_exhausted_result(
     obligation: project.ObligationRecord,
     *,
     kind: WorkloadObligationKind,
+    items_processed: int = 0,
 ) -> WorkloadStepResult:
     return WorkloadStepResult(
         obligation_id=obligation.obligation_id,
@@ -203,7 +204,7 @@ def _budget_exhausted_result(
         completed=False,
         next_phase=obligation.phase,
         next_cursor=obligation.cursor,
-        items_processed=0,
+        items_processed=items_processed,
         idle_blocking=True,
         retry_after_seconds=_BUDGET_RETRY_SECONDS,
     )
@@ -508,11 +509,70 @@ def handle_worker_remove(
         actor=actor,
         fence=ctx.mutation_fence,
     )
+    items_processed = budget.snapshot().items_consumed - items_before
+    if res.status == "noop_stale":
+        resv = budget.reserve(max_operations=3, allow_first_overrun=False)
+        if resv is None:
+            return _budget_exhausted_result(obligation, kind="worker_remove", items_processed=items_processed)
+        ops_used = 0
+        try:
+            ops_used += 1
+            grp = ctx.reader.read_group(req.group_name, ensure_durable=True)
+            w = grp.worker_set.get(req.machine_name.value) if grp is not None else None
+            if (
+                w is not None
+                and w.state == "removing"
+                and w.state_epoch == req.expected_worker_state_epoch + 1
+                and w.removal_obligation_id is None
+            ):
+                ops_used += 1
+                durable_obl = ctx.reader.read_obligation_item(obligation.obligation_id, ensure_durable=True)
+                if (
+                    durable_obl is not None
+                    and durable_obl.state not in project.TERMINAL_OBLIGATION_STATES
+                    and durable_obl.obligation_kind == "worker_remove"
+                    and durable_obl.target_id == obligation.target_id
+                    and durable_obl.payload.get("removal_obligation_id") == obligation.obligation_id.value
+                    and durable_obl.payload.get("expected_worker_state_epoch") == req.expected_worker_state_epoch
+                    and durable_obl.payload.get("terminate_running") == req.terminate_running
+                ):
+                    ops_used += 1
+                    if ctx.store.verify_worker_removal_obligation_binding(
+                        obligation_id=obligation.obligation_id,
+                        group_name=req.group_name,
+                        machine_name=req.machine_name,
+                        expected_worker_state_epoch=req.expected_worker_state_epoch,
+                        terminate_running=req.terminate_running,
+                        cursor=durable_obl.cursor,
+                    ):
+                        return WorkloadStepResult(
+                            obligation_id=obligation.obligation_id,
+                            obligation_kind="worker_remove",
+                            status="completed",
+                            progress_scope=ProgressScope.OBLIGATION_COMPLETE,
+                            wait_scope=WaitScope.NONE,
+                            completed=True,
+                            next_phase="done",
+                            next_cursor=obligation.cursor,
+                            items_processed=items_processed,
+                            idle_blocking=False,
+                            retry_after_seconds=None,
+                            retirement_proof={
+                                "group_name": req.group_name.value,
+                                "machine_name": req.machine_name.value,
+                                "obligation_id": obligation.obligation_id.value,
+                                "removed_worker_state_epoch": req.expected_worker_state_epoch,
+                            },
+                            reason=None,
+                            business_result=res,
+                        )
+        finally:
+            resv.commit(actual_operations=ops_used)
     return _from_business_result(
         obligation,
         res,
         kind="worker_remove",
-        items_processed=budget.snapshot().items_consumed - items_before,
+        items_processed=items_processed,
     )
 
 

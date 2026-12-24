@@ -88,7 +88,6 @@ _IGNORED_PROJECT_HANDLERS: frozenset[str] = frozenset(
         "project_drain",
         "project_remove",
         "project_machine_retire",
-        "admin_upgrade_status",
         "admin_upgrade_advance",
         "completion",
         "__complete",
@@ -576,6 +575,34 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _bounded_work_items_int(value: str) -> int:
+    parsed = _positive_int(value)
+    if parsed > 64:
+        raise argparse.ArgumentTypeError("value must be between 1 and 64.")
+    return parsed
+
+
+def _non_empty_task_id(value: str) -> str:
+    text = value.strip()
+    if not text:
+        raise argparse.ArgumentTypeError("task-id must be a non-empty identifier.")
+    return text
+
+
+class _SingleValueAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            flag = option_string or "/".join(self.option_strings) or self.dest
+            parser.error(f"{flag} may only be specified once.")
+        setattr(namespace, self.dest, values)
+
+
 def _nonnegative_int(raw: str) -> int:
     try:
         value = int(raw, 10)
@@ -926,7 +953,14 @@ def _add_submission_options(parser: argparse.ArgumentParser, *, is_clone: bool) 
         grp.add_argument("--group", default=None, help="Group name to attach cloned Task to.")
         grp.add_argument("--no-group", action="store_true", help="Detach cloned Task from source Group.")
     else:
-        basic.add_argument("-f", "--file", dest="manifest_file", help="YAML/JSON batch submission manifest path.")
+        basic.add_argument(
+            "-f",
+            "--file",
+            dest="manifest_file",
+            action=_SingleValueAction,
+            default=None,
+            help="YAML/JSON batch submission manifest path.",
+        )
         basic.add_argument(
             "--only",
             dest="only",
@@ -1365,7 +1399,9 @@ def _add_task_parser(commands: argparse._SubParsersAction[Any]) -> None:
     listing.add_argument("--phase", help="Filter Tasks by current lifecycle phase.")
     listing.add_argument("--group", help="Filter Tasks by Group name.")
     listing.add_argument("--name", help="Exact, case-sensitive Task name filter.")
-    listing.add_argument("--limit", type=int, default=None, help="Maximum Tasks in non-paginated mode.")
+    listing.add_argument(
+        "--limit", type=int, default=None, help="Maximum Tasks in non-paginated mode, 1..1000 (default: 50)."
+    )
     listing.add_argument("--page-size", default=None, help="Tasks per page, 1..1000 (default: 50).")
     listing.add_argument("--cursor", default=None, help="Opaque continuation cursor.")
     listing.add_argument("--order", choices=("task-id", "latest"), default="task-id", help="Ordering mode.")
@@ -1779,7 +1815,12 @@ def _add_admin_parser(commands: argparse._SubParsersAction[Any]) -> None:
         else:
             p.add_argument("--retry-intervention", action="store_true", help="Start a new full-audit generation.")
         p.add_argument("--strict", action="store_true", help="Exit non-zero on partial or degraded findings.")
-        p.add_argument("--max-work-items", type=int, default=64, help="Maximum bounded audit items per invocation.")
+        p.add_argument(
+            "--max-work-items",
+            type=_bounded_work_items_int,
+            default=64,
+            help="Maximum bounded audit items per invocation (1-64).",
+        )
 
     qm = _leaf(
         sub,
@@ -1837,11 +1878,11 @@ def _add_admin_parser(commands: argparse._SubParsersAction[Any]) -> None:
         output_kinds="clean",
     )
     cscope = clean.add_mutually_exclusive_group()
-    cscope.add_argument("--task-id", help="Clean metadata for one specific terminal Task ID.")
+    cscope.add_argument("--task-id", type=_non_empty_task_id, help="Clean metadata for one specific terminal Task ID.")
     cscope.add_argument("--group", help="Clean terminal Task metadata within one Group.")
     clean.add_argument("--older-than", type=_duration_seconds, default="30d", help="Retention age (default 30d).")
-    clean.add_argument("--limit", type=int, default=100, help="Maximum terminal Tasks to process.")
-    clean.add_argument("--max-work-items", type=int, default=64, help="Maximum bounded cleanup work items.")
+    clean.add_argument("--limit", type=_positive_int, default=100, help="Maximum terminal Tasks to process.")
+    clean.add_argument("--max-work-items", type=_positive_int, default=64, help="Maximum bounded cleanup work items.")
     clean.add_argument(
         "--waive-unregistered-machine",
         action="append",
@@ -1901,7 +1942,7 @@ def _add_admin_parser(commands: argparse._SubParsersAction[Any]) -> None:
     att.add_argument(
         "attempt_number", metavar="N", nargs="?", type=_positive_int, default=None, help="Optional Attempt number."
     )
-    att.add_argument("--limit", type=_positive_int, default=None, help="Attempts per page (1..100, default: 20).")
+    att.add_argument("--limit", type=_positive_int, default=20, help="Attempts per page (1..100, default: 20).")
     att.add_argument("--cursor", default=None, help="Opaque continuation cursor.")
 
     upg = sub.add_parser("upgrade", help="Inspect static Format-7 upgrade status (no active rolling upgrades).")

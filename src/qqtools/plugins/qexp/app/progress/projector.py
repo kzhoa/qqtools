@@ -17,6 +17,7 @@ from .reader import (
     MAX_PAYLOAD_V3_BYTES,
     MAX_SNAPSHOT_V3_BYTES,
     PROTOCOL_VERSION_V3,
+    advancement_key_v3,
     progress_snapshot_path,
     semantic_key_v3,
     validate_payload_v3,
@@ -83,7 +84,8 @@ def _check_request(
     validated = validate_payload_v3(decoded)
     if _k.Digest(_CODEC.digest(validated)) != req.payload_digest:
         raise _k.ValidationError("payload_digest_mismatch", "payload_digest does not match canonical payload digest.")
-    stamp = _k.format_utc_seconds(datetime.now(timezone.utc)) if now_utc is None else now_utc
+    accepted_ts = now_utc if now_utc is not None else getattr(req, "observed_at", None)
+    stamp = _k.format_utc_seconds(datetime.now(timezone.utc)) if accepted_ts is None else accepted_ts
     if not _k.is_valid_utc_timestamp(stamp):
         raise _k.ValidationError("invalid_utc_timestamp", f"Invalid now_utc: {stamp!r}.")
     return validated, stamp
@@ -197,11 +199,19 @@ def publish_v3_snapshot(
                 accepted_progress_seq=existing["progress_seq"],
                 superseded=True,
             )
-        unchanged = (
-            same_producer
-            and existing is not None
+        same_attempt = (
+            existing is not None
+            and existing["task_id"] == req.task_id.value
+            and existing["attempt_id"] == req.attempt_id.value
             and existing["fencing_token"] == req.fencing_token.value
-            and semantic_key_v3(existing["progress"]) == semantic_key_v3(payload)
+        )
+        same_source_update = (
+            same_attempt and existing is not None and existing["source_update_id"] == payload["update_id"]
+        )
+        unchanged_advancement = (
+            same_attempt
+            and existing is not None
+            and advancement_key_v3(existing["progress"]) == advancement_key_v3(payload)
         )
         snapshot = {
             "protocol_version": PROTOCOL_VERSION_V3,
@@ -216,8 +226,8 @@ def publish_v3_snapshot(
             "progress_seq": req.progress_seq,
             "source_update_id": payload["update_id"],
             "payload_digest": req.payload_digest.value,
-            "reported_at": stamp,
-            "advanced_at": existing["advanced_at"] if unchanged and existing is not None else stamp,
+            "reported_at": existing["reported_at"] if same_source_update and existing is not None else stamp,
+            "advanced_at": existing["advanced_at"] if unchanged_advancement and existing is not None else stamp,
             "progress": payload,
         }
         encoded = _CODEC.encode_canonical_bytes(
@@ -238,6 +248,7 @@ __all__ = (
     "MAX_SNAPSHOT_V3_BYTES",
     "PROTOCOL_VERSION_V3",
     "SharedProgressProjectionLockRank",
+    "advancement_key_v3",
     "progress_projection_lock_key",
     "progress_snapshot_path",
     "publish_v3_snapshot",

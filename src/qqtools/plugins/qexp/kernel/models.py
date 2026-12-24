@@ -1003,6 +1003,7 @@ class MachineView:
     group_usage_known: bool = True
     is_stale: bool = False
     snapshot_generation: Incarnation | None = None
+    gpu_capacity_known: bool | None = None
 
     def __post_init__(self) -> None:
         if type(self.machine_name) is not MachineName:
@@ -1048,10 +1049,21 @@ class MachineView:
                 "provisional_offer_deducted=False requires provisional_offer_task_id=None and provisional_offer_gpus=0.",
             )
         require_strict_bool(self.capacity_known, "capacity_known")
+        if self.gpu_capacity_known is not None:
+            require_strict_bool(self.gpu_capacity_known, "gpu_capacity_known")
         require_strict_bool(self.group_usage_known, "group_usage_known")
         require_strict_bool(self.is_stale, "is_stale")
         if self.snapshot_generation is not None and type(self.snapshot_generation) is not Incarnation:
             raise ValidationError("invalid_incarnation", "snapshot_generation must be an Incarnation or None.")
+
+    def is_lane_capacity_known(self, lane: str | Lane) -> bool:
+        """Return whether capacity for ``lane`` (``'cpu'`` or ``'gpu'``) is known."""
+        lane_val = lane.value if isinstance(lane, Lane) else lane
+        if lane_val == "cpu":
+            return self.capacity_known
+        if lane_val == "gpu":
+            return self.capacity_known and (self.gpu_capacity_known if self.gpu_capacity_known is not None else True)
+        raise ValidationError("invalid_lane", f"Unknown lane: {lane!r}.")
 
 
 # ---------------------------------------------------------------------------

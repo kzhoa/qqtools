@@ -31,6 +31,7 @@ _TX_KEYS = frozenset(
     "schema_version transaction_id stage old_runtime_id new_runtime_id new_seed "
     "host_id machine_name agent_mode loop_interval_s archive_dir_name started_at updated_at".split()
 )
+_TX_OPTIONAL_KEYS = frozenset(("external_vram_policy", "external_vram_threshold_mib"))
 _MANIFEST_KEYS = frozenset(
     "schema_version transaction_id old_runtime_id new_runtime_id archived_entries archived_at".split()
 )
@@ -85,9 +86,14 @@ def _validate_common_record(version: object, tx_id: object, old_rid: object, new
 
 
 def _parse_common_mapping(
-    data: object, keys: frozenset[str], name: str, code: str
+    data: object,
+    keys: frozenset[str],
+    name: str,
+    code: str,
+    *,
+    optional: frozenset[str] = frozenset(),
 ) -> tuple[Mapping[str, object], kernel.OperationId, kernel.RuntimeId | None, kernel.RuntimeId]:
-    if not isinstance(data, Mapping) or not storage.inspect_mapping_keys(data, keys).is_exact:
+    if not isinstance(data, Mapping) or not storage.inspect_mapping_keys(data, keys, optional=optional).is_exact:
         raise _IdentityError(code, f"{name} keys mismatch.")
     version = data["schema_version"]
     if type(version) is not int or version != paths.MACHINE_SCHEMA_VERSION:
@@ -177,6 +183,8 @@ class ReplacementTransaction:
     archive_dir_name: str
     started_at: str
     updated_at: str
+    external_vram_policy: config.ExternalVramPolicyValue = config.DEFAULT_EXTERNAL_VRAM_POLICY
+    external_vram_threshold_mib: int = config.DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB
 
     def __post_init__(self) -> None:
         _validate_common_record(
@@ -209,6 +217,19 @@ class ReplacementTransaction:
             raise _IdentityError("runtime_id_mismatch", "new_runtime_id does not match new_seed and host_id.")
         if self.old_runtime_id is not None and self.new_runtime_id == self.old_runtime_id:
             raise _IdentityError("unchanged_runtime_id", "new_runtime_id must differ from old_runtime_id.")
+        try:
+            config.AgentConfig(
+                2,
+                kernel.Revision(1),
+                self.machine_name,
+                self.agent_mode,
+                interval,
+                self.started_at,
+                external_vram_policy=self.external_vram_policy,
+                external_vram_threshold_mib=self.external_vram_threshold_mib,
+            )
+        except errors.MachineConfigError as exc:
+            raise _IdentityError("invalid_replacement_record", exc.message) from exc
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {}
@@ -220,9 +241,11 @@ class ReplacementTransaction:
     @classmethod
     def from_dict(cls, data: object) -> ReplacementTransaction:
         raw, tx_id, old_rid, new_rid = _parse_common_mapping(
-            data, _TX_KEYS, "replacement_transaction", "invalid_replacement_record"
+            data, _TX_KEYS, "replacement_transaction", "invalid_replacement_record", optional=_TX_OPTIONAL_KEYS
         )
         try:
+            ext_policy = raw.get("external_vram_policy", config.DEFAULT_EXTERNAL_VRAM_POLICY)
+            ext_thresh = raw.get("external_vram_threshold_mib", config.DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB)
             return cls(
                 2,
                 tx_id,
@@ -237,6 +260,8 @@ class ReplacementTransaction:
                 raw["archive_dir_name"],
                 raw["started_at"],
                 raw["updated_at"],
+                ext_policy,
+                ext_thresh,
             )  # type: ignore[arg-type]
         except kernel.ValidationError as exc:
             raise _IdentityError("invalid_replacement_record", exc.message) from exc
@@ -682,7 +707,16 @@ class IdentityReplacementStore:
             published_at=tx.started_at,
         )
         self._config.write_replacement_config_locked(
-            config.AgentConfig(2, rev1, tx.machine_name, tx.agent_mode, tx.loop_interval_s, tx.started_at),
+            config.AgentConfig(
+                2,
+                rev1,
+                tx.machine_name,
+                tx.agent_mode,
+                tx.loop_interval_s,
+                tx.started_at,
+                external_vram_policy=tx.external_vram_policy,
+                external_vram_threshold_mib=tx.external_vram_threshold_mib,
+            ),
             runtime_id=tx.new_runtime_id,
         )
         snapshot = self._registry.write_replacement_snapshot_locked(
@@ -717,7 +751,9 @@ class IdentityReplacementStore:
                 cfg is not None
                 and cfg.machine_name == tx.machine_name
                 and cfg.agent_mode == tx.agent_mode
-                and float(cfg.loop_interval_s) == float(tx.loop_interval_s),
+                and float(cfg.loop_interval_s) == float(tx.loop_interval_s)
+                and cfg.external_vram_policy == tx.external_vram_policy
+                and cfg.external_vram_threshold_mib == tx.external_vram_threshold_mib,
                 "published_config_mismatch",
             ),
             (life is not None and life.runtime_id == tx.new_runtime_id, "published_lifecycle_missing"),
@@ -745,6 +781,8 @@ class IdentityReplacementStore:
         loop_interval_s: float | None,
         seed: str | None,
         tx_id: kernel.OperationId | None,
+        external_vram_policy: config.ExternalVramPolicyValue | None = None,
+        external_vram_threshold_mib: int | None = None,
     ) -> tuple[ReplacementTransaction, bool]:
         raw_tx = _read_optional_json(
             self._paths.replacement_transaction_file,
@@ -762,6 +800,11 @@ class IdentityReplacementStore:
                 or (machine_name is not None and machine_name != tx.machine_name)
                 or (agent_mode is not None and agent_mode != tx.agent_mode)
                 or (loop_interval_s is not None and float(loop_interval_s) != float(tx.loop_interval_s))
+                or (external_vram_policy is not None and external_vram_policy != tx.external_vram_policy)
+                or (
+                    external_vram_threshold_mib is not None
+                    and external_vram_threshold_mib != tx.external_vram_threshold_mib
+                )
             ):
                 raise _IdentityError(
                     "replacement_argument_conflict",
@@ -769,10 +812,16 @@ class IdentityReplacementStore:
                 )
             return tx, True
         old_rid = self._ensure_unblocked(host_id, allow_archived=False)
+        self._registry.reconcile_inventory_from_registry(blocking=True)
+        existing_cfg: config.AgentConfig | None = None
         if machine_name is not None:
             if type(machine_name) is not kernel.MachineName:
                 raise _IdentityError("invalid_machine_name", "machine_name must be MachineName.")
             resolved_name = machine_name
+            try:
+                existing_cfg = self._config.load_readonly()
+            except errors.MachineConfigError:
+                existing_cfg = None
         else:
             try:
                 existing_cfg = self._config.load_readonly()
@@ -781,8 +830,32 @@ class IdentityReplacementStore:
             if existing_cfg is None:
                 raise _IdentityError("machine_name_required", "machine_name is required when config.json is absent.")
             resolved_name = existing_cfg.machine_name
-        resolved_mode: config.AgentMode = "daemon" if agent_mode is None else agent_mode
-        resolved_interval = 2.0 if loop_interval_s is None else float(loop_interval_s)
+        resolved_mode: config.AgentMode = (
+            agent_mode
+            if agent_mode is not None
+            else (existing_cfg.agent_mode if existing_cfg is not None else "daemon")
+        )
+        resolved_interval = (
+            float(loop_interval_s)
+            if loop_interval_s is not None
+            else (float(existing_cfg.loop_interval_s) if existing_cfg is not None else 2.0)
+        )
+        resolved_ext_policy: config.ExternalVramPolicyValue = (
+            external_vram_policy
+            if external_vram_policy is not None
+            else (
+                existing_cfg.external_vram_policy if existing_cfg is not None else config.DEFAULT_EXTERNAL_VRAM_POLICY
+            )
+        )
+        resolved_ext_threshold: int = (
+            external_vram_threshold_mib
+            if external_vram_threshold_mib is not None
+            else (
+                existing_cfg.external_vram_threshold_mib
+                if existing_cfg is not None
+                else config.DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB
+            )
+        )
         chosen_seed = secrets.token_hex(32) if seed is None else seed
         chosen_tx_id = kernel.OperationId(f"replace-{secrets.token_hex(12)}") if tx_id is None else tx_id
         new_rid = identity.compute_runtime_id(chosen_seed, host_id)
@@ -810,6 +883,8 @@ class IdentityReplacementStore:
             archive_name,
             now,
             now,
+            resolved_ext_policy,
+            resolved_ext_threshold,
         )
         self._write_tx(tx)
         return tx, False
@@ -822,6 +897,8 @@ class IdentityReplacementStore:
         loop_interval_s: float | None = None,
         seed: str | None = None,
         transaction_id: kernel.OperationId | None = None,
+        external_vram_policy: config.ExternalVramPolicyValue | None = None,
+        external_vram_threshold_mib: int | None = None,
         on_phase: Callable[[str], None] | None = None,
     ) -> ReplacementOutcome:
         """Replace machine identity under ``10(NB)->15->20->30->40`` with 3-stage crash-resume."""
@@ -840,6 +917,22 @@ class IdentityReplacementStore:
             interval = float(checked_interval)
         if seed is not None:
             _require_str(seed, "seed", 256, "invalid_identity_seed")
+        if external_vram_policy is not None or external_vram_threshold_mib is not None:
+            config.AgentConfig(
+                2,
+                kernel.Revision(1),
+                machine_name if machine_name is not None else kernel.MachineName("placeholder"),
+                agent_mode if agent_mode is not None else "daemon",
+                interval if interval is not None else 1.0,
+                external_vram_policy=(
+                    config.DEFAULT_EXTERNAL_VRAM_POLICY if external_vram_policy is None else external_vram_policy
+                ),
+                external_vram_threshold_mib=(
+                    config.DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB
+                    if external_vram_threshold_mib is None
+                    else external_vram_threshold_mib
+                ),
+            )
         if transaction_id is not None and type(transaction_id) is not kernel.OperationId:
             raise _IdentityError("invalid_transaction_id", "transaction_id must be OperationId.")
         host_id = _current_host_id()
@@ -849,6 +942,7 @@ class IdentityReplacementStore:
         ordered = (
             (lifecycle.LocalLifecycleLockRank.AGENT_LIFECYCLE, self._paths.agent_lifecycle_lock),
             (config.LocalConfigLockRank.CONFIG, self._paths.config_lock),
+            (registry.LocalRegistryLockRank.INVENTORY, self._paths.root / "projects-inventory.lock"),
             (registry.LocalRegistryLockRank.REGISTRY, self._paths.registry_lock),
             (capacity.LocalAdmissionLockRank.LOCAL_ADMISSION, self._paths.local_admission_lock),
         )
@@ -866,7 +960,16 @@ class IdentityReplacementStore:
                             storage.LockKey("local", int(rank), lock_path), blocking=True, create=True
                         )
                     )
-                tx, resumed = self._resolve_tx(host_id, machine_name, agent_mode, interval, seed, transaction_id)
+                tx, resumed = self._resolve_tx(
+                    host_id,
+                    machine_name,
+                    agent_mode,
+                    interval,
+                    seed,
+                    transaction_id,
+                    external_vram_policy=external_vram_policy,
+                    external_vram_threshold_mib=external_vram_threshold_mib,
+                )
                 if not resumed and on_phase is not None:
                     on_phase("staged")
                 archive_dir = self._paths.archives_dir / tx.archive_dir_name

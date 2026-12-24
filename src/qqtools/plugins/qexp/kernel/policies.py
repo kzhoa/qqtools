@@ -298,7 +298,12 @@ def evaluate_gather_policy(
     known = require_strict_bool(authority_known, "authority_known")
 
     # G-17: Unknown, stale, or missing evidence always fails closed as UNRESOLVED.
-    if not known or machine_view.is_stale or not machine_view.capacity_known or not machine_view.group_usage_known:
+    if (
+        not known
+        or machine_view.is_stale
+        or not machine_view.is_lane_capacity_known("gpu")
+        or not machine_view.group_usage_known
+    ):
         return GatherPolicyDecision(
             state=GatherPolicyState.UNRESOLVED,
             primary_demand=PrimaryDemandState.UNRESOLVED,
@@ -1058,6 +1063,24 @@ def evaluate_dependency_gate(prerequisites: Mapping[TaskId, PrerequisiteEvidence
     return DependencyGate(state=DependencyGateState.READY)
 
 
+def reduce_dependency_gate_state(
+    current: DependencyGateState,
+    status: PrerequisiteStatus,
+) -> DependencyGateState:
+    """Fold one prerequisite ``status`` into an aggregate ``DependencyGateState``."""
+    if type(current) is not DependencyGateState:
+        raise ValidationError("invalid_dependency_gate_state", "current must be a DependencyGateState.")
+    if type(status) is not PrerequisiteStatus:
+        raise ValidationError("invalid_prerequisite_status", "status must be a PrerequisiteStatus.")
+    if current is DependencyGateState.INVALID or status in _INVALID_PREREQ_STATUSES:
+        return DependencyGateState.INVALID
+    if current is DependencyGateState.BLOCKED or status in _BLOCKED_PREREQ_STATUSES:
+        return DependencyGateState.BLOCKED
+    if current is DependencyGateState.WAITING or status is not PrerequisiteStatus.SUCCEEDED:
+        return DependencyGateState.WAITING
+    return DependencyGateState.READY
+
+
 __all__ = (
     "GatherCompetitorDecision",
     "GatherPolicyDecision",
@@ -1083,6 +1106,7 @@ __all__ = (
     "parse_bucket_key",
     "post_transition_eligibility",
     "ranked_worker_error",
+    "reduce_dependency_gate_state",
     "task_gather_blocks_machine",
     "task_local_scheduling_block",
     "task_machine_matches",

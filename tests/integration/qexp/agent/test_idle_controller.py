@@ -690,7 +690,9 @@ def _make_lease(
 def test_stale_completion_rejected_and_generation_advance_fences_pending(tmp_path: Path) -> None:
     h = _build_harness(tmp_path)
     sentinel = tmp_path / "should-not-exist"
-    cfg = _persist_idle_config(h, f"{sys.executable} -c \"open({str(sentinel)!r}, 'w').write('x')\"", delay=0)
+    cfg = _persist_idle_config(
+        h, f"{sys.executable} -c \"import time; open({str(sentinel)!r}, 'w').write('x'); time.sleep(30)\"", delay=0
+    )
     try:
         # Step 1: submit BEGIN under epoch=1, reg_rev=1 without draining completion.
         st1 = h.controller.tick(

@@ -91,12 +91,17 @@ def _task_id(seed: int) -> kernel.TaskId:
     return kernel.TaskId.from_entropy(seed.to_bytes(8, "big"))
 
 
-def _clock(now: datetime = _T0) -> kernel.ClockObservation:
+def _clock(
+    now: datetime = _T0,
+    *,
+    obs_id: str = "clk-p0-a2",
+    monotonic_observed_at: float = 100.0,
+) -> kernel.ClockObservation:
     return kernel.ClockObservation(
-        observation_id="clk-p0-a2",
+        observation_id=obs_id,
         provider=kernel.ClockProviderKind.CHRONY,
         observed_at=now,
-        monotonic_observed_at=100.0,
+        monotonic_observed_at=monotonic_observed_at,
         boot_id=_BOOT,
         lower_error_seconds=-0.001,
         upper_error_seconds=0.001,
@@ -902,9 +907,26 @@ def test_p0_gather_arming_power_loss_recovery_and_infeasible_release(tmp_path: P
     )
     assert rearmed.status == "armed" and rearmed.slot is not None and rearmed.slot.generation == 3
 
+    store.validate_and_renew_registration(
+        project.RegistrationRenewRequest(
+            machine_name=_MACHINE_A,
+            runtime_id=_RUNTIME_A,
+            registration_generation=_REG_GEN_A,
+            lease_ttl_seconds=10.0,
+            now_utc=_T0,
+        ),
+        actor=_CLI,
+    )
+    ret_clock = _clock(_T0 + timedelta(days=1), obs_id="clk-retire-gth", monotonic_observed_at=time.monotonic())
     store.retire_machine(
-        project.RetireMachineRequest(machine_name=_MACHINE_A, expected_generation=_REG_GEN_A, reason="offline"),
-        reclaimer_clock=_clock(_T0),
+        project.RetireMachineRequest(
+            machine_name=_MACHINE_A,
+            expected_generation=_REG_GEN_A,
+            reason="offline",
+            now_utc=_T0 + timedelta(days=1),
+            now_monotonic=ret_clock.monotonic_observed_at,
+        ),
+        reclaimer_clock=ret_clock,
         actor=_CLI,
     )
     rel_enq = obl_store.enqueue_obligation(

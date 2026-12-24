@@ -433,10 +433,12 @@ class ObligationRunner:
         snapshot: LocalEligibilitySnapshot | None,
     ) -> OutboxTailProof:
         _assert_stacks_empty(ctx)
+        deferrals = _local_blocker_deferrals(snapshot, now_dt)
         proof = ctx.store.confirm_outbox_tail(
             now_utc=now_dt,
             checked_slot=checked_slot,
-            local_deferrals=_local_blocker_deferrals(snapshot, now_dt),
+            local_deferrals=deferrals,
+            local_machine_name=ctx.local_machine_name,
         )
         _assert_stacks_empty(ctx)
         return proof

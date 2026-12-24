@@ -12,7 +12,7 @@ import os
 import secrets
 import shutil
 import stat
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -97,6 +97,7 @@ from .layout import ProjectLayout, dependency_shard_index, observation_shard_sco
 from .locks import LockSpec, ProjectLockManager
 from .obligations import ObligationBusinessStepResult, ObligationStore
 from .rank_authority import RankAuthorityStore
+from .registration import RegistrationStore
 from .scope_fence import ScopeFenceStore, ScopeTouch
 from .submission_pages import (
     MAX_SUBMISSION_PAGE_BYTES,
@@ -219,15 +220,12 @@ def _apply_worker_delta(
             )
             changed = True
             continue
-        if (existing.state, existing.scheduling_role, existing.gpu_limit_gpus) != (state, role, gpu_limit):
-            updated[machine] = GroupWorkerEntry(
-                state=state,  # type: ignore[arg-type]
-                scheduling_role=role,  # type: ignore[arg-type]
-                gpu_limit_gpus=gpu_limit,
-                state_epoch=existing.state_epoch + 1,
-                removal_obligation_id=None if state == "active" else existing.removal_obligation_id,
+        if existing.state in ("draining", "removing"):
+            raise ConflictError(
+                "worker_not_active",
+                f"Worker {machine!r} is {existing.state!r} and cannot be added via submission.",
             )
-            changed = True
+        # Never overwrite existing active worker policy (scheduling_role / gpu_limit_gpus).
     return updated, changed
 
 
@@ -357,6 +355,9 @@ class SubmissionItemInput:
     depends_on_task_ids: tuple[TaskId, ...] = ()
     live_progress: bool | None = None
     extra_spec: Mapping[str, Any] = field(default_factory=_empty_mapping)
+    manifest_key: str | None = None
+    depends_on_keys: tuple[str, ...] = ()
+    explicit_depends_on_task_ids: tuple[TaskId, ...] | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.command, (str, bytes, bytearray)) or not isinstance(self.command, Sequence):
@@ -448,6 +449,8 @@ class SubmissionRequest:
     operation_id: OperationId | None = None
     env_capture: TaskEnvCapture | None = None
     default_live_progress: bool = False
+    expected_active_workers: tuple[str, ...] | None = None
+    raw_placement_intents: tuple[Any, ...] | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.items, (str, bytes, bytearray)) or not isinstance(self.items, Sequence):
@@ -466,6 +469,28 @@ class SubmissionRequest:
             raise ValidationError("create_group_without_target", "create_group=True requires target_group.")
         if self.target_group is None and frozen_delta:
             raise ValidationError("worker_delta_without_group", "worker_delta requires target_group.")
+        if self.expected_active_workers is not None:
+            if isinstance(self.expected_active_workers, (str, bytes, bytearray)) or not isinstance(
+                self.expected_active_workers, Sequence
+            ):
+                raise ValidationError("invalid_workers", "expected_active_workers must be a sequence of machine names.")
+            if self.target_group is None:
+                raise ValidationError("worker_delta_without_group", "expected_active_workers requires target_group.")
+            norm_expected = tuple(sorted({MachineName(str(m)).value for m in self.expected_active_workers}))
+            if not norm_expected:
+                raise ValidationError("invalid_workers", "expected_active_workers must not be empty.")
+            object.__setattr__(self, "expected_active_workers", norm_expected)
+        if self.raw_placement_intents is not None:
+            if isinstance(self.raw_placement_intents, (str, bytes, bytearray)) or not isinstance(
+                self.raw_placement_intents, Sequence
+            ):
+                raise ValidationError("invalid_placement", "raw_placement_intents must be a sequence.")
+            intents_tuple = tuple(_freeze_json(entry, "raw_placement_intents") for entry in self.raw_placement_intents)
+            if len(intents_tuple) != len(items_tuple):
+                raise ValidationError(
+                    "invalid_placement", "raw_placement_intents length must match SubmissionRequest.items."
+                )
+            object.__setattr__(self, "raw_placement_intents", intents_tuple)
         if type(self.position_intent) is not str or self.position_intent not in _VALID_POSITION_INTENTS:
             raise ValidationError("invalid_position_intent", f"Invalid position_intent: {self.position_intent!r}.")
         if self.idempotency_key is not None:
@@ -585,13 +610,21 @@ def _normalize_request(
     preview_op_id: OperationId | None = None,
 ) -> _NormalizedSubmission:
     raw_entries: list[dict[str, Any]] = []
-    for item in req.items:
+    for idx, item in enumerate(req.items):
         norm_name_raw = derive_task_name(item.command, explicit_name=item.name)
         norm_env_intent = normalize_task_env_spec(item.env, inherit_mode=item.inherit_mode)
         env_raw: Any = {
             "inherit_mode": norm_env_intent.spec.inherit_mode,
             "explicit_env": dict(norm_env_intent.spec.explicit_env),
         }
+        if req.raw_placement_intents is not None:
+            raw_place = _thaw_json(req.raw_placement_intents[idx])
+        else:
+            raw_place = (
+                None
+                if item.placement is None
+                else {"mode": item.placement.mode.value, "machines": [m.value for m in item.placement.machines]}
+            )
         raw_entries.append(
             {
                 "command": list(item.command),
@@ -603,26 +636,21 @@ def _normalize_request(
                 "task_id": None if item.task_id is None else item.task_id.value,
                 "env": env_raw,
                 "live_progress": item.live_progress,
-                "placement": (
-                    None
-                    if item.placement is None
-                    else {"mode": item.placement.mode.value, "machines": [m.value for m in item.placement.machines]}
-                ),
+                "placement": raw_place,
                 "depends_on_task_ids": sorted({dep.value for dep in item.depends_on_task_ids}),
                 "extra_spec": _thaw_json(item.extra_spec),
             }
         )
-    raw_request_digest = Digest(
-        canonical_json_digest(
-            {
-                "target_group": None if req.target_group is None else req.target_group.value,
-                "create_group": req.create_group,
-                "worker_delta": _thaw_json(req.worker_delta),
-                "position_intent": req.position_intent,
-                "items": raw_entries,
-            }
-        )
-    )
+    raw_digest_payload: dict[str, Any] = {
+        "target_group": None if req.target_group is None else req.target_group.value,
+        "create_group": req.create_group,
+        "worker_delta": _thaw_json(req.worker_delta),
+        "position_intent": req.position_intent,
+        "items": raw_entries,
+    }
+    if req.expected_active_workers is not None:
+        raw_digest_payload["expected_active_workers"] = list(req.expected_active_workers)
+    raw_request_digest = Digest(canonical_json_digest(raw_digest_payload))
 
     header_overhead = _page_header_overhead_bytes(preview_op_id or OperationId("sub_000000000000000000000000"))
     max_single_item_bytes = MAX_SUBMISSION_PAGE_BYTES - header_overhead
@@ -790,6 +818,7 @@ class SubmissionService:
             if group_store is not None
             else GroupCellStore(self._layout, storage=self._storage, locks=self._locks)
         )
+        self._registrations = RegistrationStore(self._layout, storage=self._storage, locks=self._locks)
         self._obligations = (
             obligation_store
             if obligation_store is not None
@@ -1002,15 +1031,65 @@ class SubmissionService:
                     retry_needed = True
                     return TxCommitResult(outcome="lost", value=None)
 
+                if current is not None and manifest.expected_active_workers is not None:
+                    active_set = {m for m, w in current.worker_set.items() if w.state == "active"}
+                    if active_set != set(manifest.expected_active_workers):
+                        raise ConflictError(
+                            "worker_set_mismatch",
+                            f"Group {group_name.value!r} active worker set {sorted(active_set)} "
+                            f"does not match --workers {sorted(manifest.expected_active_workers)}.",
+                        )
+
                 seq_start = 1 if current is None else current.next_seq
                 seq_end = seq_start + manifest.total_tasks - 1
                 resolved_group_lp = False if current is None else current.observation_policy.effective_live_progress
+                if current is None and not manifest.worker_delta:
+                    if manifest.expected_active_workers is not None:
+                        pending_worker_delta: Mapping[str, Mapping[str, Any]] = {
+                            m: {"scheduling_role": "primary", "gpu_limit_gpus": None}
+                            for m in manifest.expected_active_workers
+                        }
+                    else:
+                        orig_machine = (
+                            str(manifest.actor["machine_name"])
+                            if isinstance(manifest.actor, Mapping) and manifest.actor.get("machine_name")
+                            else actor.machine_name.value
+                        )
+                        pending_worker_delta = {orig_machine: {"scheduling_role": "primary", "gpu_limit_gpus": None}}
+                else:
+                    if current is not None and manifest.worker_delta:
+                        _apply_worker_delta(current.worker_set, manifest.worker_delta)
+                    pending_worker_delta = manifest.worker_delta
+
+                active_set = (
+                    set() if current is None else {m for m, w in current.worker_set.items() if w.state == "active"}
+                )
+                if current is None and not manifest.worker_delta:
+                    effective_active = set(pending_worker_delta)
+                else:
+                    effective_active = active_set | {
+                        m for m in manifest.worker_delta if current is None or m not in current.worker_set
+                    }
+                for item in self._pages.iter_plan_items(manifest, ensure_durable=True):
+                    if item.placement.mode is PlacementMode.GROUP:
+                        if not effective_active:
+                            raise ConflictError(
+                                "no_claimable_group_workers",
+                                f"Group {group_name.value!r} has no active claimable workers.",
+                            )
+                    else:
+                        for m in item.placement.machines:
+                            if m.value not in effective_active:
+                                raise ConflictError(
+                                    "placement_machine_not_in_group",
+                                    f"Machine {m.value!r} is not an active worker of group {group_name.value!r}.",
+                                )
                 pending_ref = PendingSubmissionRef(
                     op_id=op_id,
                     seq_start=seq_start,
                     seq_end=seq_end,
                     plan_root_digest=manifest.plan_root_digest,
-                    worker_delta=manifest.worker_delta,
+                    worker_delta=pending_worker_delta,
                     created_group=current is None,
                     resolved_group_live_progress=resolved_group_lp,
                 )
@@ -1140,7 +1219,12 @@ class SubmissionService:
                 base_barriers = pre_group.cancellation_barriers
                 min_group_rev = pre_group.rev.value + 1
 
-            projected_workers, workers_changed = _apply_worker_delta(base_workers, manifest.worker_delta)
+            eff_mat_delta = (
+                pending_ref.worker_delta
+                if pre_group is not None and pre_group.pending_submission is not None
+                else manifest.worker_delta
+            )
+            projected_workers, workers_changed = _apply_worker_delta(base_workers, eff_mat_delta)
             projected_worker_epoch = base_worker_epoch + (1 if workers_changed else 0)
             projected_digest = compute_group_epoch_digest(
                 group_name=group_name,
@@ -1846,6 +1930,136 @@ class SubmissionService:
     # Public API
     # ------------------------------------------------------------------
 
+    def _validate_external_prerequisites(
+        self,
+        edges_by_task: Mapping[TaskId | str, Sequence[TaskId]],
+        *,
+        same_submission_task_ids: Collection[TaskId],
+        ensure_durable: bool,
+    ) -> None:
+        exempt = {tid.value for tid in same_submission_task_ids}
+        checked: set[TaskId] = set()
+        for deps in edges_by_task.values():
+            for dep in deps:
+                if dep.value in exempt or dep in checked:
+                    continue
+                checked.add(dep)
+                if self._tasks.has_tombstone(dep):
+                    raise ConflictError(
+                        "task_cleaned",
+                        f"Prerequisite task {dep.value!r} has been cleaned.",
+                        reason=project_reason(ProjectReasonCode.TASK_CLEANED),
+                    )
+                prereq = self._tasks.read_task(dep, ensure_durable=ensure_durable)
+                if prereq is None:
+                    raise ValidationError(
+                        "prereq_not_found",
+                        f"Prerequisite task {dep.value!r} does not exist in this project.",
+                    )
+                if prereq.control.cleanup_pending or prereq.control.cleanup_op_id is not None:
+                    raise ConflictError(
+                        "task_cleanup_pending",
+                        f"Prerequisite task {dep.value!r} is pending cleanup.",
+                    )
+                if prereq.submission_op_id is not None:
+                    manifest = self._pages.read_manifest(prereq.submission_op_id, ensure_durable=ensure_durable)
+                    if manifest is None or manifest.state != "COMMITTED":
+                        raise ConflictError(
+                            "prereq_uncommitted",
+                            f"Prerequisite task {dep.value!r} is not committed.",
+                        )
+
+    def validate_submission_prerequisites(self, req: SubmissionRequest, *, actor: VerifiedActor) -> None:
+        """Validate external prerequisites for ``req`` without mutating project state."""
+        _require_any_cap(
+            actor,
+            _PREVIEW_CAPS,
+            fallback_required=PrincipalCapabilities.SUBMIT_WORK,
+            operation="validate_submission_prerequisites",
+        )
+        _require_type("req", req, SubmissionRequest)
+        if not any(item.depends_on_task_ids for item in req.items):
+            return
+        normalized = _normalize_request(req, mode="preview")
+        self._validate_external_prerequisites(
+            normalized.raw_depends_by_task,
+            same_submission_task_ids=tuple(item.task_id for item in normalized.plan_items),
+            ensure_durable=False,
+        )
+
+    def _resolve_existing_binding(
+        self,
+        req: SubmissionRequest,
+        *,
+        normalized: _NormalizedSubmission,
+        key_digest: Digest,
+        existing_binding: Any = None,
+        strict_raw_idempotency: bool = False,
+    ) -> PreparedSubmission | None:
+        if existing_binding is None:
+            existing_binding = self._pages.read_idempotency_binding(key_digest, ensure_durable=True)
+        if existing_binding is None:
+            return None
+        if strict_raw_idempotency:
+            if existing_binding.raw_request_digest != normalized.raw_request_digest:
+                raise ConflictError(
+                    "idempotency_key_conflict",
+                    f"Idempotency key {req.idempotency_key!r} is already bound to a different request.",
+                    reason=project_reason(ProjectReasonCode.CAS_CONFLICT),
+                )
+        elif (
+            existing_binding.semantic_digest != normalized.semantic_digest
+            and existing_binding.raw_request_digest != normalized.raw_request_digest
+        ):
+            raise ConflictError(
+                "idempotency_key_conflict",
+                f"Idempotency key {req.idempotency_key!r} is already bound to a different semantic_digest.",
+                reason=project_reason(ProjectReasonCode.CAS_CONFLICT),
+            )
+        existing_manifest = self._pages.read_manifest(existing_binding.operation_id, ensure_durable=True)
+        if existing_manifest is None:
+            _fail(
+                "submission_manifest_missing",
+                f"Idempotency binding points to missing manifest {existing_binding.operation_id.value!r}.",
+                ProjectReasonCode.TX_INDETERMINATE,
+            )
+        return PreparedSubmission(
+            operation_id=existing_manifest.operation_id,
+            prepared_rev=Revision(existing_manifest.prepared_rev),
+            idempotency_key=existing_manifest.idempotency_key,
+            idempotency_key_digest=key_digest,
+            semantic_digest=existing_manifest.semantic_digest,
+            raw_request_digest=existing_manifest.raw_request_digest,
+            manifest=existing_manifest,
+            reused_existing=True,
+        )
+
+    def lookup_existing_submission(
+        self,
+        req: SubmissionRequest,
+        *,
+        actor: VerifiedActor,
+        strict_raw_idempotency: bool = False,
+    ) -> PreparedSubmission | None:
+        """Preliminary read-only idempotency lookup before machine-relative validation."""
+        checked_actor = _require_actor(actor)
+        checked_actor.require(PrincipalCapabilities.SUBMIT_WORK, operation="lookup_existing_submission")
+        _require_type("req", req, SubmissionRequest)
+        if req.idempotency_key is None:
+            return None
+        key_digest = compute_idempotency_key_digest(req.idempotency_key)
+        existing_binding = self._pages.read_idempotency_binding(key_digest, ensure_durable=True)
+        if existing_binding is None:
+            return None
+        normalized = _normalize_request(req, mode="prepare", preview_op_id=req.operation_id)
+        return self._resolve_existing_binding(
+            req,
+            normalized=normalized,
+            key_digest=key_digest,
+            existing_binding=existing_binding,
+            strict_raw_idempotency=strict_raw_idempotency,
+        )
+
     def preview_submission(self, req: SubmissionRequest, *, actor: VerifiedActor) -> SubmissionPreview:
         """Read-only submission preview under ``SUBMIT_WORK | OBSERVE`` (zero disk writes)."""
         _require_any_cap(
@@ -1856,6 +2070,11 @@ class SubmissionService:
         )
         _require_type("req", req, SubmissionRequest)
         normalized = _normalize_request(req, mode="preview")
+        self._validate_external_prerequisites(
+            normalized.raw_depends_by_task,
+            same_submission_task_ids=tuple(item.task_id for item in normalized.plan_items),
+            ensure_durable=False,
+        )
 
         tombstoned: list[TaskId] = []
         existing: list[TaskId] = []
@@ -1900,6 +2119,7 @@ class SubmissionService:
         actor: VerifiedActor,
         updated_at: datetime | str | None = None,
         mutation_fence: MutationFence | None = None,
+        strict_raw_idempotency: bool = False,
     ) -> PreparedSubmission:
         """Persist immutable submission pages and ``PREPARED`` manifest under ``SCHEMA(10, SH)``."""
         checked_actor = _require_actor(actor)
@@ -1913,44 +2133,19 @@ class SubmissionService:
         lock_specs: list[LockSpec] = [LockSpec(self._locks.schema_key(), mode="shared", create=False)]
         if key_digest is not None:
             lock_specs.append(LockSpec(self._locks.idempotency_key(key_digest), mode="exclusive", create=True))
-        if self._project_tx.require_class_a_for_multiwriter:
-            lock_specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
-            self._project_tx.config_store.require_multiwriter_qualified()
 
         with fenced_mutations(mutation_fence), self._locks.acquire_specs(lock_specs) as acquisitions:
             _ensure_all_acquired(acquisitions)
-            if self._project_tx.require_class_a_for_multiwriter:
-                self._project_tx.config_store.require_multiwriter_qualified()
 
             if key_digest is not None:
-                existing_binding = self._pages.read_idempotency_binding(key_digest, ensure_durable=True)
-                if existing_binding is not None:
-                    if (
-                        existing_binding.semantic_digest != normalized.semantic_digest
-                        and existing_binding.raw_request_digest != normalized.raw_request_digest
-                    ):
-                        raise ConflictError(
-                            "idempotency_key_conflict",
-                            f"Idempotency key {req.idempotency_key!r} is already bound to a different semantic_digest.",
-                            reason=project_reason(ProjectReasonCode.CAS_CONFLICT),
-                        )
-                    existing_manifest = self._pages.read_manifest(existing_binding.operation_id, ensure_durable=True)
-                    if existing_manifest is None:
-                        _fail(
-                            "submission_manifest_missing",
-                            f"Idempotency binding points to missing manifest {existing_binding.operation_id.value!r}.",
-                            ProjectReasonCode.TX_INDETERMINATE,
-                        )
-                    return PreparedSubmission(
-                        operation_id=existing_manifest.operation_id,
-                        prepared_rev=Revision(existing_manifest.prepared_rev),
-                        idempotency_key=existing_manifest.idempotency_key,
-                        idempotency_key_digest=key_digest,
-                        semantic_digest=existing_manifest.semantic_digest,
-                        raw_request_digest=existing_manifest.raw_request_digest,
-                        manifest=existing_manifest,
-                        reused_existing=True,
-                    )
+                existing_prepared = self._resolve_existing_binding(
+                    req,
+                    normalized=normalized,
+                    key_digest=key_digest,
+                    strict_raw_idempotency=strict_raw_idempotency,
+                )
+                if existing_prepared is not None:
+                    return existing_prepared
 
             for item in normalized.plan_items:
                 if self._tasks.has_tombstone(item.task_id):
@@ -1960,47 +2155,59 @@ class SubmissionService:
                         reason=project_reason(ProjectReasonCode.TASK_CLEANED),
                     )
 
-            op_id = req.operation_id if req.operation_id is not None else OperationId(f"sub_{secrets.token_hex(12)}")
-            manifest_idem_key = req.idempotency_key if req.idempotency_key is not None else f"auto:{op_id.value}"
-            manifest = self._pages.prepare_pages_and_manifest(
-                operation_id=op_id,
-                idempotency_key=manifest_idem_key,
-                raw_request_digest=normalized.raw_request_digest,
-                items=normalized.store_items,
-                target_group=req.target_group,
-                create_group=req.create_group,
-                worker_delta=req.worker_delta,
-                position_intent=req.position_intent,
-                actor=checked_actor,
-                updated_at=resolved_updated_at,
-                mutation_fence=mutation_fence,
-                ensure_durable=True,
-            )
-            if manifest.semantic_digest != normalized.semantic_digest:
-                _fail(
-                    "submission_semantic_digest_mismatch",
-                    f"Prepared manifest semantic_digest disagrees with normalized plan for {op_id.value!r}.",
-                )
-            if key_digest is not None:
-                self._pages.bind_idempotency_key(
-                    key_digest,
-                    operation_id=op_id,
-                    semantic_digest=manifest.semantic_digest,
-                    raw_request_digest=normalized.raw_request_digest,
-                    created_at=resolved_updated_at,
-                    mutation_fence=mutation_fence,
-                )
+            config_lock_specs: list[LockSpec] = []
+            if self._project_tx.require_class_a_for_multiwriter:
+                config_lock_specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
 
-            return PreparedSubmission(
-                operation_id=op_id,
-                prepared_rev=manifest.rev if manifest.rev is not None else Revision(manifest.prepared_rev),
-                idempotency_key=manifest_idem_key,
-                idempotency_key_digest=key_digest,
-                semantic_digest=manifest.semantic_digest,
-                raw_request_digest=manifest.raw_request_digest,
-                manifest=manifest,
-                reused_existing=False,
-            )
+            with self._locks.acquire_specs(config_lock_specs) as cfg_acquisitions:
+                _ensure_all_acquired(cfg_acquisitions)
+                if self._project_tx.require_class_a_for_multiwriter:
+                    self._project_tx.config_store.require_multiwriter_qualified()
+
+                op_id = (
+                    req.operation_id if req.operation_id is not None else OperationId(f"sub_{secrets.token_hex(12)}")
+                )
+                manifest_idem_key = req.idempotency_key if req.idempotency_key is not None else f"auto:{op_id.value}"
+                manifest = self._pages.prepare_pages_and_manifest(
+                    operation_id=op_id,
+                    idempotency_key=manifest_idem_key,
+                    raw_request_digest=normalized.raw_request_digest,
+                    items=normalized.store_items,
+                    target_group=req.target_group,
+                    create_group=req.create_group,
+                    worker_delta=req.worker_delta,
+                    expected_active_workers=req.expected_active_workers,
+                    position_intent=req.position_intent,
+                    actor=checked_actor,
+                    updated_at=resolved_updated_at,
+                    mutation_fence=mutation_fence,
+                    ensure_durable=True,
+                )
+                if manifest.semantic_digest != normalized.semantic_digest:
+                    _fail(
+                        "submission_semantic_digest_mismatch",
+                        f"Prepared manifest semantic_digest disagrees with normalized plan for {op_id.value!r}.",
+                    )
+                if key_digest is not None:
+                    self._pages.bind_idempotency_key(
+                        key_digest,
+                        operation_id=op_id,
+                        semantic_digest=manifest.semantic_digest,
+                        raw_request_digest=normalized.raw_request_digest,
+                        created_at=resolved_updated_at,
+                        mutation_fence=mutation_fence,
+                    )
+
+                return PreparedSubmission(
+                    operation_id=op_id,
+                    prepared_rev=manifest.rev if manifest.rev is not None else Revision(manifest.prepared_rev),
+                    idempotency_key=manifest_idem_key,
+                    idempotency_key_digest=key_digest,
+                    semantic_digest=manifest.semantic_digest,
+                    raw_request_digest=manifest.raw_request_digest,
+                    manifest=manifest,
+                    reused_existing=False,
+                )
 
     def continue_submission(
         self,
@@ -2181,6 +2388,20 @@ class SubmissionService:
             )
             op_id_for_check = manifest.operation_id
             target_group_for_check = manifest.target_group
+            same_submission_ids = tuple(item.task_id for item in items)
+
+            def _before_dep_publish_locked() -> None:
+                self._validate_manifest_and_group_locked(
+                    op_id_for_check,
+                    target_group_for_check,
+                    ensure_group_pending=True,
+                )
+                self._validate_external_prerequisites(
+                    edges_batch,
+                    same_submission_task_ids=same_submission_ids,
+                    ensure_durable=True,
+                )
+
             dep_snap = self._dep_graph.register_submission_edges(
                 edges_batch,
                 tx_id=_hash_tx_id("sub-dep", op_id_for_check.value, "0"),
@@ -2190,11 +2411,7 @@ class SubmissionService:
                 mutation_fence=mutation_fence,
                 require_class_a=self._project_tx.require_class_a_for_multiwriter,
                 extra_locks=extra_locks,
-                before_publish_locked=lambda: self._validate_manifest_and_group_locked(
-                    op_id_for_check,
-                    target_group_for_check,
-                    ensure_group_pending=True,
-                ),
+                before_publish_locked=_before_dep_publish_locked,
                 tx_id_factory=lambda attempt: _hash_tx_id("sub-dep", op_id_for_check.value, str(attempt)),
             )
             dep_graph_rev = dep_snap.graph_rev

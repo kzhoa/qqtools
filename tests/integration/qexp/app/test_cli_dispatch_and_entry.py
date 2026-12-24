@@ -7,6 +7,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -593,7 +594,7 @@ def test_supersede_attempt_scope_and_exact_attempt_match(cli_world: tuple[Path, 
         observation_id="clk-sup-1",
         provider=ClockProviderKind.CHRONY,
         observed_at=now_dt,
-        monotonic_observed_at=100.0,
+        monotonic_observed_at=time.monotonic(),
         boot_id=BootId("00000000-0000-4000-8000-000000000001"),
         lower_error_seconds=0.01,
         upper_error_seconds=0.01,
@@ -768,8 +769,8 @@ def test_run_cancel_retry_logs_use_and_project_header_rules(
     rc_retry, out_retry, err_retry = _invoke_cli(
         ["retry", task_id, "--yes", "--json"], runtime_root=rt_root, cwd=outside_cwd
     )
-    assert rc_retry == 0, f"err={err_retry} out={out_retry}"
-    assert _loads_json(out_retry)["applied_count"] == 1
+    assert rc_retry != 0, f"expected failure for cancelled task retry: err={err_retry} out={out_retry}"
+    assert "task_not_retryable" in (out_retry + err_retry)
 
 
 def test_ps_watch_append_mode_no_rich(
@@ -959,6 +960,21 @@ def test_wait_multi_exit_precedence_and_timed_group_isolated(
         def execute(self, req: Any, timeout_seconds: float) -> Any:
             seen_reqs.append(req)
             if req.payload.task_id is not None:
+                if req.payload.task_id == t_out_id:
+                    entries = {
+                        "task_id": req.payload.task_id.value,
+                        "task_phase": "succeeded",
+                        "shared_settled": "true",
+                    }
+                else:
+                    grp_seen = max(0, sum(1 for r in seen_reqs if r.payload.task_id is None) - 1)
+                    cur_sweep = poll_seq[min(grp_seen, len(poll_seq) - 1)]
+                    matched = next((st for st in cur_sweep.task_states if st.task_id == req.payload.task_id), None)
+                    phase = matched.phase if matched is not None else "queued"
+                    entries = {
+                        "task_id": req.payload.task_id.value,
+                        "task_phase": phase,
+                    }
                 return type(
                     "_Evt",
                     (),
@@ -968,11 +984,7 @@ def test_wait_multi_exit_precedence_and_timed_group_isolated(
                         "payload": ObserveScopeStateResponsePayload(
                             scope_kind="attempt",
                             verdict=ProofVerdict.VERIFIED,
-                            summary_entries={
-                                "task_id": req.payload.task_id.value,
-                                "task_phase": "succeeded",
-                                "shared_settled": "true",
-                            },
+                            summary_entries=entries,
                         ),
                     },
                 )()
@@ -1956,13 +1968,74 @@ def test_phase1b_cli_env_capture_replay_clone_and_group_live_progress_precedence
     assert rec1_after is not None
     assert rec1_after.capture.captured_present["HF_ENDPOINT"] == "https://submit1.hf.example"
 
-    # 3b) Retry of t1 after group set --live-progress preserves frozen live_progress=False & frozen capture.
-    rc_can, out_can, err_can = _invoke_cli(
-        ["cancel", tid1.value, "--yes", "--json"],
-        runtime_root=rt_root,
-        cwd=proj_dir,
+    # 3b) Retry of failed t1 after group set --live-progress preserves frozen live_progress=False & frozen capture.
+    from datetime import datetime, timezone
+
+    from qqtools.plugins.qexp.kernel import (
+        AcquisitionId,
+        AuthorityMode,
+        BootId,
+        ClockObservation,
+        ClockProviderKind,
+        Epoch,
+        MachineName,
+        PrincipalKind,
+        TxId,
+        VerifiedActor,
     )
-    assert rc_can == 0, f"err={err_can} out={out_can}"
+    from qqtools.plugins.qexp.project import CommitClaimRequest, CommitTerminalRequest
+
+    now_dt = datetime.now(timezone.utc)
+    now_str = now_dt.isoformat().replace("+00:00", "Z")
+    reg_t1 = store.reader.read_machine_registration(MachineName("host-a"), ensure_durable=True)
+    assert reg_t1 is not None
+    agent_actor = VerifiedActor.for_principal(
+        PrincipalKind.LIVE_AGENT,
+        machine_name=MachineName("host-a"),
+        runtime_id=ident.runtime_id,
+        executor_epoch=Epoch(1),
+        registration_generation=reg_t1.registration_generation,
+    )
+    obs_clk = ClockObservation(
+        observation_id="obs-p1b-fail",
+        provider=ClockProviderKind.CHRONY,
+        observed_at=now_dt,
+        monotonic_observed_at=time.monotonic(),
+        boot_id=BootId("00000000-0000-4000-8000-000000000001"),
+        lower_error_seconds=0.01,
+        upper_error_seconds=0.01,
+        max_drift_rate=1e-4,
+        provider_margin_seconds=0.05,
+    )
+    claim_t1 = store.commit_claim(
+        CommitClaimRequest(
+            task_id=tid1,
+            tx_id=TxId("tx-p1b-claim"),
+            machine_name=MachineName("host-a"),
+            acquisition_id=AcquisitionId("acq-p1b-fail"),
+            assigned_gpus=(0,),
+            authority_mode=AuthorityMode.BOUNDED_LEASE,
+            clock_observation=obs_clk,
+            lease_ttl_seconds=600.0,
+            updated_at=now_str,
+        ),
+        actor=agent_actor,
+    )
+    assert claim_t1.status == "committed" and claim_t1.active_claim is not None, claim_t1
+    term_t1 = store.commit_terminal(
+        CommitTerminalRequest(
+            task_id=tid1,
+            attempt_id=claim_t1.active_claim.attempt_id,
+            fencing_token=claim_t1.active_claim.fencing_token,
+            terminal_phase="failed",
+            tx_id=TxId("tx-p1b-fail"),
+            completed_at=now_str,
+            exit_code=1,
+            reason="simulated_failure",
+        ),
+        actor=agent_actor,
+    )
+    assert term_t1.status == "committed", term_t1
     rc_ret, out_ret, err_ret = _invoke_cli(
         ["retry", tid1.value, "--yes", "--json"],
         runtime_root=rt_root,

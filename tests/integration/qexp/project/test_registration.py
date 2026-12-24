@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -92,7 +93,7 @@ def _clock(obs_id: str = "obs-01", at: datetime = _T0) -> ClockObservation:
         observation_id=obs_id,
         provider=ClockProviderKind.CHRONY,
         observed_at=at,
-        monotonic_observed_at=100.0,
+        monotonic_observed_at=time.monotonic(),
         boot_id=_BOOT,
         lower_error_seconds=0.001,
         upper_error_seconds=0.001,
@@ -262,13 +263,24 @@ def test_generation_lifecycle_retired_and_superseded_reject_renew(tmp_path: Path
         )
 
     # Retire gen1 -> ordinary renew MUST be rejected and never resurrect.
+    # (First renew with short TTL so lease expires at _T2 > _T1 + 10s.)
+    reg.validate_and_renew_registration(
+        RegistrationRenewRequest(
+            machine_name=_MACHINE,
+            runtime_id=_RT1,
+            registration_generation=_GEN1,
+            lease_ttl_seconds=10.0,
+            now_utc=_T1,
+        ),
+        actor=actor,
+    )
     retired = reg.retire_machine(
-        RetireMachineRequest(machine_name=_MACHINE, expected_generation=_GEN1, reason="decommissioned", now_utc=_T1),
+        RetireMachineRequest(machine_name=_MACHINE, expected_generation=_GEN1, reason="decommissioned", now_utc=_T2),
         reclaimer_clock=_clock(),
         actor=actor,
     )
     assert retired.status == "retired"
-    assert retired.retired_at == "2026-12-21T10:01:00Z"
+    assert retired.retired_at == "2026-12-21T10:02:00Z"
     assert retired.lease_expires_at is None
     # Idempotent retire returns same record.
     assert (
@@ -349,6 +361,7 @@ def test_generation_lifecycle_retired_and_superseded_reject_renew(tmp_path: Path
             runtime_id=_RT1,
             shared_root=layout.shared_root,
             registration_generation=_GEN3,
+            lease_ttl_seconds=10.0,
             now_utc=_T2,
         ),
         actor=actor,
@@ -364,7 +377,7 @@ def test_generation_lifecycle_retired_and_superseded_reject_renew(tmp_path: Path
             shared_root=layout.shared_root,
             registration_generation=r4_gen,
             supersede_existing=True,
-            now_utc=_T2,
+            now_utc=_T3,
         ),
         actor=actor,
     )
@@ -447,6 +460,7 @@ def test_reservation_mutual_exclusion_and_release(tmp_path: Path) -> None:
             shared_root=layout.shared_root,
             registration_generation=_GEN2,
             reservation_id=res_id,
+            lease_ttl_seconds=10.0,
             now_utc=_T1,
         ),
         actor=actor,
@@ -511,13 +525,14 @@ def test_retirement_evidence_and_successor_precheck(tmp_path: Path) -> None:
             runtime_id=_RT1,
             shared_root=layout.shared_root,
             registration_generation=_GEN1,
+            lease_ttl_seconds=10.0,
             now_utc=_T0,
         ),
         actor=actor,
     )
 
     # Active tasks block retirement.
-    blocked_report = reg.inspect_retirement_evidence(_MACHINE, reclaimer_clock=clk, active_task_ids=(tid,), now_utc=_T0)
+    blocked_report = reg.inspect_retirement_evidence(_MACHINE, reclaimer_clock=clk, active_task_ids=(tid,), now_utc=_T1)
     assert blocked_report.can_retire is False
     assert blocked_report.active_task_ids == (tid,)
     assert len(blocked_report.blockers) == 1
@@ -528,14 +543,14 @@ def test_retirement_evidence_and_successor_precheck(tmp_path: Path) -> None:
                 expected_generation=_GEN1,
                 reason="drain",
                 active_task_ids_observed=(tid,),
-                now_utc=_T0,
+                now_utc=_T1,
             ),
             reclaimer_clock=clk,
             actor=actor,
         )
 
-    # Clean eligible machine can retire.
-    ready_report = reg.inspect_retirement_evidence(_MACHINE, reclaimer_clock=clk, now_utc=_T0)
+    # Clean eligible machine with expired lease can retire.
+    ready_report = reg.inspect_retirement_evidence(_MACHINE, reclaimer_clock=clk, now_utc=_T1)
     assert ready_report.can_retire is True
     assert ready_report.blockers == ()
 
@@ -615,6 +630,7 @@ def test_publish_machine_snapshot_limits_and_stale_rejection(tmp_path: Path) -> 
             runtime_id=_RT1,
             shared_root=layout.shared_root,
             registration_generation=_GEN1,
+            lease_ttl_seconds=10.0,
             now_utc=_T0,
         ),
         actor=actor,
@@ -739,6 +755,7 @@ def test_read_only_guard_zero_writes_zero_lock_creation(tmp_path: Path) -> None:
             runtime_id=_RT1,
             shared_root=layout.shared_root,
             registration_generation=_GEN1,
+            lease_ttl_seconds=10.0,
             now_utc=_T0,
         ),
         actor=actor,
@@ -768,7 +785,7 @@ def test_read_only_guard_zero_writes_zero_lock_creation(tmp_path: Path) -> None:
             ).status
             == "valid"
         )
-        assert reg.inspect_retirement_evidence(_MACHINE, reclaimer_clock=clk, now_utc=_T0).can_retire is True
+        assert reg.inspect_retirement_evidence(_MACHINE, reclaimer_clock=clk, now_utc=_T1).can_retire is True
         assert (
             reg.precheck_successor_registration(
                 SuccessorPrecheckRequest(
@@ -806,6 +823,7 @@ def test_p1_7_no_generation_reuse_across_runtimes_or_after_terminal(tmp_path: Pa
             runtime_id=_RT1,
             shared_root=layout.shared_root,
             registration_generation=_GEN1,
+            lease_ttl_seconds=10.0,
             now_utc=_T0,
         ),
         actor=actor,
@@ -841,6 +859,7 @@ def test_p1_7_no_generation_reuse_across_runtimes_or_after_terminal(tmp_path: Pa
             runtime_id=_RT2,
             shared_root=layout.shared_root,
             registration_generation=_GEN2,
+            lease_ttl_seconds=10.0,
             now_utc=_T1,
         ),
         actor=actor,
@@ -867,6 +886,7 @@ def test_p1_7_no_generation_reuse_across_runtimes_or_after_terminal(tmp_path: Pa
             runtime_id=_RT1,
             shared_root=layout.shared_root,
             registration_generation=_GEN3,
+            lease_ttl_seconds=10.0,
             supersede_existing=True,
             now_utc=_T2,
         ),
@@ -918,6 +938,7 @@ def test_p2_10_preheld_lock_assertions(tmp_path: Path) -> None:
             runtime_id=_RT1,
             shared_root=layout.shared_root,
             registration_generation=_GEN1,
+            lease_ttl_seconds=10.0,
             now_utc=_T0,
         ),
         actor=actor,
@@ -998,7 +1019,7 @@ def test_p2_10_preheld_lock_assertions(tmp_path: Path) -> None:
                 shared_root=layout.shared_root,
                 registration_generation=_GEN2,
                 supersede_existing=True,
-                now_utc=_T1,
+                now_utc=_T2,
             ),
             actor=actor,
         )

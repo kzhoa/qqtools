@@ -456,7 +456,7 @@ def scan_lock_rank_declarations(
 
 def test_authoritative_lock_rank_manifests_are_valid() -> None:
     assert len(EXPECTED_SHARED_LOCK_RANKS) == 15
-    assert len(EXPECTED_LOCAL_LOCK_RANKS) == 9
+    assert len(EXPECTED_LOCAL_LOCK_RANKS) == 10
     assert all(spec.domain == "shared" for spec in EXPECTED_SHARED_LOCK_RANKS)
     assert all(spec.domain == "local" for spec in EXPECTED_LOCAL_LOCK_RANKS)
     assert all(spec.declaring_relpath.endswith(".py") for spec in ALL_EXPECTED_LOCK_RANKS)

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Any, Final
 
 from ..kernel import (
     Digest,
@@ -37,6 +37,7 @@ from ..storage import (
     LockHierarchy,
     LockKey,
     RecordSizeError,
+    StorageError,
     StrictJsonError,
     SymlinkRejectedError,
     atomic_replace_json,
@@ -58,6 +59,7 @@ _DOUBLE_STAT_ATTEMPTS: Final[int] = 4
 class LocalRegistryLockRank(IntEnum):
     """Local lock rank owned exclusively by ``machine/registry.py``."""
 
+    INVENTORY = 25
     REGISTRY = 30
 
 
@@ -81,6 +83,68 @@ _BINDING_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 _FENCE_KEYS: Final[frozenset[str]] = frozenset({"operation_id", "phase"})
+
+
+def _selector_candidates(selector: str | Path, *, cwd: Path | None = None) -> tuple[str, ...]:
+    normalized = _normalize_selector_path(selector, cwd=cwd)
+    if normalized is None:
+        return ()
+    return (
+        (normalized,)
+        if posixpath.basename(normalized) == ".qexp"
+        else (normalized, posixpath.join(normalized, ".qexp"))
+    )
+
+
+def _validate_inventory_payload(raw: Any, inv_path: Path) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise RegistryError("inventory_corrupt", f"Invalid projects-inventory.json root at {inv_path}.")
+    if raw.get("schema_version") != 2:
+        raise RegistryError("inventory_corrupt", f"Unsupported inventory schema_version at {inv_path}.")
+    if "revision" not in raw:
+        raise RegistryError("inventory_corrupt", f"Missing inventory revision at {inv_path}.")
+    revision = raw["revision"]
+    if type(revision) is not int or revision < 0:
+        raise RegistryError("inventory_corrupt", f"Invalid inventory revision {revision!r} at {inv_path}.")
+    raw_entries = raw.get("entries")
+    if not isinstance(raw_entries, list):
+        raise RegistryError("inventory_corrupt", f"Inventory entries must be a list at {inv_path}.")
+    entries: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_roots: set[str] = set()
+    for idx, item in enumerate(raw_entries):
+        if not isinstance(item, Mapping):
+            raise RegistryError("inventory_corrupt", f"Inventory entry {idx} is not an object at {inv_path}.")
+        raw_pid = item.get("project_id")
+        raw_root = item.get("shared_root")
+        raw_enabled = item.get("enabled")
+        if type(raw_pid) is not str or not raw_pid:
+            raise RegistryError("inventory_corrupt", f"Inventory entry {idx} missing valid project_id at {inv_path}.")
+        try:
+            pid = ProjectId(raw_pid).value
+        except ValidationError as exc:
+            raise RegistryError("inventory_corrupt", f"Inventory entry {idx} invalid project_id: {exc}") from exc
+        if type(raw_root) is not str or not raw_root:
+            raise RegistryError("inventory_corrupt", f"Inventory entry {idx} missing valid shared_root at {inv_path}.")
+        canonical_root = _validate_lexical_canonical_path(raw_root, f"inventory.entries[{idx}].shared_root")
+        if type(raw_enabled) is not bool:
+            raise RegistryError(
+                "inventory_corrupt", f"Inventory entry {idx} enabled must be strict bool at {inv_path}."
+            )
+        if pid in seen_ids:
+            raise RegistryError("inventory_corrupt", f"Duplicate project_id {pid!r} in inventory at {inv_path}.")
+        if canonical_root in seen_roots:
+            raise RegistryError(
+                "inventory_corrupt", f"Duplicate shared_root {canonical_root!r} in inventory at {inv_path}."
+            )
+        seen_ids.add(pid)
+        seen_roots.add(canonical_root)
+        normalized_entry = dict(item)
+        normalized_entry["project_id"] = pid
+        normalized_entry["shared_root"] = canonical_root
+        normalized_entry["enabled"] = raw_enabled
+        entries.append(normalized_entry)
+    return {"schema_version": 2, "revision": revision, "entries": entries}
 
 
 def _validate_exact_keys(
@@ -690,6 +754,15 @@ class ProjectRegistry:
     def _lock_key(self) -> LockKey:
         return LockKey("local", int(LocalRegistryLockRank.REGISTRY), self._paths.registry_lock)
 
+    def _inventory_lock_key(self) -> LockKey:
+        return LockKey("local", int(LocalRegistryLockRank.INVENTORY), self._paths.root / "projects-inventory.lock")
+
+    def _lifecycle_lock_key(self) -> LockKey:
+        return LockKey("local", 15, self._paths.agent_lifecycle_lock)
+
+    def _held_local_modes(self) -> dict[str, str]:
+        return {k.canonical_path: mode for k, mode in self._lock_hierarchy.held_locks() if k.domain == "local"}
+
     def _lstat_witness(self) -> tuple[int, int, int, int] | None:
         try:
             st = os.lstat(self._paths.projects_registry_file)
@@ -778,14 +851,247 @@ class ProjectRegistry:
             for binding in snapshot.bindings:
                 if binding.project_id.value == selector:
                     return binding
-        normalized = _normalize_selector_path(selector, cwd=cwd)
-        if normalized is not None:
-            matches = [binding for binding in snapshot.bindings if binding.shared_root == normalized]
+        candidates = _selector_candidates(selector, cwd=cwd)
+        if candidates:
+            matches = [binding for binding in snapshot.bindings if binding.shared_root in candidates]
             if len(matches) == 1:
                 return matches[0]
             if len(matches) > 1:
                 raise RegistryError("ambiguous_selector", f"Selector matched multiple bindings: {selector!r}.")
         raise RegistryError("project_not_found", f"No project binding matches selector: {selector!r}.")
+
+    def _inventory_file(self) -> Path:
+        return self._paths.root / "projects-inventory.json"
+
+    def _acquire_mutation_guards(self, *, blocking: bool) -> Any:
+        """Acquire ``lifecycle (15) -> inventory (25) -> registry (30)`` without re-locking held keys."""
+        from contextlib import ExitStack, contextmanager
+
+        @contextmanager
+        def _ctx():
+            held_modes = self._held_local_modes()
+            guard_keys = (
+                ("lifecycle", self._lifecycle_lock_key()),
+                ("inventory", self._inventory_lock_key()),
+                ("registry", self._lock_key()),
+            )
+            seen_missing = False
+            for _, key in guard_keys:
+                mode = held_modes.get(key.canonical_path)
+                if mode is None:
+                    seen_missing = True
+                    continue
+                if mode != "exclusive":
+                    raise RegistryError(
+                        "incompatible_lock_mode",
+                        f"Pre-held mutation guard {key.canonical_path} must be exclusive, got {mode!r}.",
+                    )
+                if seen_missing:
+                    raise RegistryError(
+                        "invalid_lock_order",
+                        f"Cannot acquire lower-ranked guard after higher-ranked lock {key.canonical_path} is already held.",
+                    )
+            with ExitStack() as stack:
+                for lock_name, key in guard_keys:
+                    if key.canonical_path not in held_modes:
+                        acq = stack.enter_context(self._lock_hierarchy.exclusive(key, blocking=blocking, create=True))
+                        if not acq.acquired:
+                            yield BusyLockYield(lock_name=lock_name)
+                            return
+                yield None
+
+        return _ctx()
+
+    def load_inventory(self) -> dict[str, Any]:
+        """Read and fully validate saved project inventory (version 2) without creating locks."""
+        inv_path = self._inventory_file()
+        try:
+            raw = read_json_limited(inv_path, max_bytes=REGISTRY_MAX_BYTES, record_type="projects_inventory")
+        except (FileNotFoundError, NotADirectoryError):
+            return {"schema_version": 2, "revision": 0, "entries": []}
+        except (SymlinkRejectedError, InvalidFileTypeError, RecordSizeError, StrictJsonError, OSError) as exc:
+            raise RegistryError("inventory_corrupt", f"Failed to read {inv_path}: {exc}") from exc
+        return _validate_inventory_payload(raw, inv_path)
+
+    def _write_inventory(self, inv: Mapping[str, Any]) -> None:
+        ensure_directory(self._paths.root, mode=0o755)
+        atomic_replace_json(self._inventory_file(), dict(inv), max_bytes=REGISTRY_MAX_BYTES, mode=0o644)
+        fsync_directory(self._paths.root)
+
+    def _committed_mirror_error(
+        self,
+        *,
+        action: str,
+        project_id: ProjectId,
+        registry_revision: int,
+        exc: BaseException,
+    ) -> RegistryError:
+        return RegistryError(
+            "inventory_mirror_incomplete",
+            f"Registry committed {action} at revision {registry_revision}, but inventory mirror failed: {exc}",
+            details={
+                "registry_committed": True,
+                "project_id": project_id.value,
+                "registry_revision": registry_revision,
+            },
+        )
+
+    def _validate_inventory_membership(
+        self,
+        inv: Mapping[str, Any],
+        project_id: ProjectId,
+        shared_root: str,
+        *,
+        allow_create: bool,
+    ) -> int | None:
+        entries = inv["entries"]
+        for idx, entry in enumerate(entries):
+            if entry["project_id"] == project_id.value:
+                if entry["shared_root"] != shared_root:
+                    raise RegistryError(
+                        "inventory_root_conflict",
+                        f"Inventory entry for {project_id.value!r} has conflicting root "
+                        f"{entry['shared_root']!r} != {shared_root!r}.",
+                    )
+                return idx
+            if entry["shared_root"] == shared_root:
+                raise RegistryError(
+                    "inventory_root_conflict",
+                    f"Inventory root {shared_root!r} already belongs to {entry['project_id']!r}.",
+                )
+        if not allow_create:
+            raise RegistryError(
+                "inventory_missing_entry",
+                f"Missing exact inventory entry for live binding {project_id.value!r} ({shared_root!r}).",
+            )
+        return None
+
+    def _create_inventory_entry_locked(
+        self,
+        inv: Mapping[str, Any],
+        project_id: ProjectId,
+        shared_root: str,
+        enabled: bool,
+    ) -> None:
+        try:
+            entries = list(inv["entries"])
+            entries.append({"project_id": project_id.value, "shared_root": shared_root, "enabled": enabled})
+            entries.sort(key=lambda e: e["project_id"])
+            self._write_inventory({"schema_version": 2, "revision": inv["revision"] + 1, "entries": entries})
+        except (RegistryError, StorageError, OSError) as exc:
+            if isinstance(exc, RegistryError):
+                raise
+            raise RegistryError("inventory_mirror_incomplete", f"Inventory mirror failed: {exc}") from exc
+
+    def _update_inventory_enabled_locked(
+        self,
+        inv: Mapping[str, Any],
+        found_idx: int,
+        project_id: ProjectId,
+        enabled: bool,
+        *,
+        registry_revision: int,
+    ) -> None:
+        entries = list(inv["entries"])
+        if entries[found_idx]["enabled"] is enabled:
+            return
+        try:
+            updated = dict(entries[found_idx])
+            updated["enabled"] = enabled
+            entries[found_idx] = updated
+            self._write_inventory({"schema_version": 2, "revision": inv["revision"] + 1, "entries": entries})
+        except (RegistryError, StorageError, OSError) as exc:
+            raise self._committed_mirror_error(
+                action="update", project_id=project_id, registry_revision=registry_revision, exc=exc
+            ) from exc
+
+    def _remove_inventory_entry_locked(
+        self,
+        inv: Mapping[str, Any],
+        found_idx: int,
+        project_id: ProjectId,
+        *,
+        registry_revision: int,
+    ) -> None:
+        try:
+            entries = list(inv["entries"])
+            del entries[found_idx]
+            self._write_inventory({"schema_version": 2, "revision": inv["revision"] + 1, "entries": entries})
+        except (RegistryError, StorageError, OSError) as exc:
+            raise self._committed_mirror_error(
+                action="removal", project_id=project_id, registry_revision=registry_revision, exc=exc
+            ) from exc
+
+    def _reconcile_inventory_locked(
+        self,
+        current: RegistrySnapshot,
+        inv: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], list[str], dict[tuple[str, str], int]]:
+        by_key = {(e["project_id"], e["shared_root"]): idx for idx, e in enumerate(inv["entries"])}
+        entries = list(inv["entries"])
+        repaired: list[str] = []
+        for binding in current.bindings:
+            idx = by_key.get((binding.project_id.value, binding.shared_root))
+            if idx is None:
+                raise RegistryError(
+                    "inventory_missing_entry",
+                    f"Missing exact inventory entry for live binding {binding.project_id.value!r} "
+                    f"({binding.shared_root!r}).",
+                )
+            if entries[idx]["enabled"] is not binding.enabled:
+                updated = dict(entries[idx])
+                updated["enabled"] = binding.enabled
+                entries[idx] = updated
+                repaired.append(binding.project_id.value)
+        if repaired:
+            reconciled = {"schema_version": 2, "revision": inv["revision"] + 1, "entries": entries}
+            self._write_inventory(reconciled)
+            return reconciled, repaired, by_key
+        return dict(inv), repaired, by_key
+
+    def reconcile_inventory_from_registry(self, *, blocking: bool = True) -> dict[str, Any] | BusyLockYield:
+        """Repair exact live bindings' ``enabled`` field in inventory from fresh registry evidence."""
+        with self._acquire_mutation_guards(blocking=blocking) as busy:
+            if busy is not None:
+                return busy
+            current = self.load_uncached()
+            inv = self.load_inventory()
+            reconciled, repaired, _ = self._reconcile_inventory_locked(current, inv)
+            return {"repaired": repaired, "inventory_revision": reconciled["revision"]}
+
+    def remove_inventory_entry(
+        self,
+        selector: str | Path,
+        *,
+        cwd: Path | None = None,
+        blocking: bool = True,
+    ) -> dict[str, Any] | BusyLockYield:
+        """Remove an inventory-only entry under ``lifecycle -> inventory -> registry`` guards."""
+        with self._acquire_mutation_guards(blocking=blocking) as busy:
+            if busy is not None:
+                return busy
+            current = self.load_uncached()
+            inv = self.load_inventory()
+            candidates = _selector_candidates(selector, cwd=cwd)
+            matched: list[dict[str, Any]] = []
+            remaining: list[dict[str, Any]] = []
+            for entry in inv["entries"]:
+                if (type(selector) is str and entry["project_id"] == selector) or (entry["shared_root"] in candidates):
+                    matched.append(entry)
+                else:
+                    remaining.append(entry)
+            if not matched:
+                raise RegistryError("project_not_found", f"No project entry matches selector: {selector!r}.")
+            if len(matched) > 1:
+                raise RegistryError("ambiguous_selector", f"Selector matched multiple entries: {selector!r}.")
+            target_pid = matched[0]["project_id"]
+            if any(b.project_id.value == target_pid for b in current.bindings):
+                raise RegistryError(
+                    "binding_still_active",
+                    f"Cannot remove inventory entry {target_pid!r} while a live registry binding exists.",
+                )
+            self._write_inventory({"schema_version": 2, "revision": inv["revision"] + 1, "entries": remaining})
+            return matched[0]
 
     def _check_expected_revision(self, actual: Revision, expected: ExpectedRevision | None) -> None:
         if expected is None:
@@ -837,9 +1143,11 @@ class ProjectRegistry:
         binding: ProjectBinding,
         *,
         expected_revision: ExpectedRevision | None = None,
+        preserve_existing_enabled: bool = False,
+        require_existing_inventory: bool = False,
         blocking: bool = True,
     ) -> RegistrySnapshot | BusyLockYield:
-        """Validate zero-symlink canonical ``shared_root`` and upsert a binding under Rank 30."""
+        """Validate zero-symlink canonical ``shared_root`` and upsert a binding under ordered guards."""
         if type(binding) is not ProjectBinding:
             raise RegistryError(
                 "invalid_project_binding",
@@ -848,16 +1156,18 @@ class ProjectRegistry:
         canonical_root = validate_canonical_shared_root(binding.shared_root)
         normalized = _with_shared_root(binding, canonical_root)
 
-        with self._lock_hierarchy.exclusive(self._lock_key(), blocking=blocking, create=True) as acq:
-            if not acq.acquired:
-                return BusyLockYield(lock_name="registry")
+        with self._acquire_mutation_guards(blocking=blocking) as busy:
+            if busy is not None:
+                return busy
             current = self.load_uncached()
             self._check_expected_revision(current.revision, expected_revision)
             self._assert_no_active_recovery(current, normalized.project_id)
 
             remaining: list[ProjectBinding] = []
+            existing_match: ProjectBinding | None = None
             for existing in current.bindings:
                 if existing.project_id == normalized.project_id:
+                    existing_match = existing
                     continue
                 if existing.shared_root == normalized.shared_root:
                     raise RegistryError(
@@ -868,6 +1178,23 @@ class ProjectRegistry:
                         ),
                     )
                 remaining.append(existing)
+            if (
+                preserve_existing_enabled
+                and existing_match is not None
+                and existing_match.enabled != normalized.enabled
+            ):
+                normalized = ProjectBinding(
+                    project_id=normalized.project_id,
+                    shared_root=normalized.shared_root,
+                    machine_name=normalized.machine_name,
+                    enabled=existing_match.enabled,
+                    binding_generation=normalized.binding_generation,
+                    runtime_id=normalized.runtime_id,
+                    runtime_root=normalized.runtime_root,
+                    recovery_operation_id=normalized.recovery_operation_id,
+                    recovery_previous_generation=normalized.recovery_previous_generation,
+                    recovery_confirmed_at=normalized.recovery_confirmed_at,
+                )
             remaining.append(normalized)
             remaining.sort(key=lambda item: item.project_id.value)
             next_snapshot = RegistrySnapshot(
@@ -876,7 +1203,26 @@ class ProjectRegistry:
                 active_recoveries=current.active_recoveries,
                 confirmed_recoveries=current.confirmed_recoveries,
             )
-            self._write_snapshot(next_snapshot)
+            allow_create = existing_match is None and not require_existing_inventory
+            inv_pre = self.load_inventory()
+            inv_pre, _, _ = self._reconcile_inventory_locked(current, inv_pre)
+            found_idx = self._validate_inventory_membership(
+                inv_pre, normalized.project_id, normalized.shared_root, allow_create=allow_create
+            )
+            if found_idx is None:
+                self._create_inventory_entry_locked(
+                    inv_pre, normalized.project_id, normalized.shared_root, normalized.enabled
+                )
+                self._write_snapshot(next_snapshot)
+            else:
+                self._write_snapshot(next_snapshot)
+                self._update_inventory_enabled_locked(
+                    inv_pre,
+                    found_idx,
+                    normalized.project_id,
+                    normalized.enabled,
+                    registry_revision=next_snapshot.revision.value,
+                )
             return next_snapshot
 
     def set_enabled(
@@ -901,9 +1247,9 @@ class ProjectRegistry:
                 f"Expected MachineName, got {type(expected_machine_name).__name__}.",
             )
 
-        with self._lock_hierarchy.exclusive(self._lock_key(), blocking=blocking, create=True) as acq:
-            if not acq.acquired:
-                return BusyLockYield(lock_name="registry")
+        with self._acquire_mutation_guards(blocking=blocking) as busy:
+            if busy is not None:
+                return busy
             current = self.load_uncached()
             self._check_expected_revision(current.revision, expected_revision)
             self._assert_no_active_recovery(current, project_id)
@@ -946,7 +1292,17 @@ class ProjectRegistry:
                 active_recoveries=current.active_recoveries,
                 confirmed_recoveries=current.confirmed_recoveries,
             )
+            inv_pre = self.load_inventory()
+            inv_pre, _, by_key = self._reconcile_inventory_locked(current, inv_pre)
+            found_idx = by_key[(updated.project_id.value, updated.shared_root)]
             self._write_snapshot(next_snapshot)
+            self._update_inventory_enabled_locked(
+                inv_pre,
+                found_idx,
+                updated.project_id,
+                updated.enabled,
+                registry_revision=next_snapshot.revision.value,
+            )
             return next_snapshot, updated
 
     def remove_binding(
@@ -958,13 +1314,13 @@ class ProjectRegistry:
         expected_revision: ExpectedRevision | None = None,
         blocking: bool = True,
     ) -> tuple[RegistrySnapshot, ProjectBinding] | BusyLockYield:
-        """Remove a binding under Rank 30 after checking recovery fences and blockers."""
+        """Remove a binding under ordered guards after checking recovery fences and blockers."""
         if type(project_id) is not ProjectId:
             raise RegistryError("invalid_project_id", f"Expected ProjectId, got {type(project_id).__name__}.")
 
-        with self._lock_hierarchy.exclusive(self._lock_key(), blocking=blocking, create=True) as acq:
-            if not acq.acquired:
-                return BusyLockYield(lock_name="registry")
+        with self._acquire_mutation_guards(blocking=blocking) as busy:
+            if busy is not None:
+                return busy
             current = self.load_uncached()
             self._check_expected_revision(current.revision, expected_revision)
             self._assert_no_active_recovery(current, project_id)
@@ -997,7 +1353,16 @@ class ProjectRegistry:
                 active_recoveries=current.active_recoveries,
                 confirmed_recoveries=current.confirmed_recoveries,
             )
+            inv_pre = self.load_inventory()
+            inv_pre, _, by_key = self._reconcile_inventory_locked(current, inv_pre)
+            found_idx = by_key[(found.project_id.value, found.shared_root)]
             self._write_snapshot(next_snapshot)
+            self._remove_inventory_entry_locked(
+                inv_pre,
+                found_idx,
+                found.project_id,
+                registry_revision=next_snapshot.revision.value,
+            )
             return next_snapshot, found
 
     def _validate_recovery_transition_args(

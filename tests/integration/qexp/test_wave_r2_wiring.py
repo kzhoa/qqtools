@@ -130,7 +130,7 @@ def test_dispatch_vram_prefer_clean_vs_avoid(work_root: Path) -> None:
         )
         st.gpu_probe = GpuProbeSnapshot(
             status="available",
-            observed_mono=1.0,
+            observed_mono=time.monotonic(),
             observed_at="2026-12-23T12:00:00Z",
             visible_gpu_ids=(0, 1),
             draining_gpu_ids=(),
@@ -146,7 +146,7 @@ def test_dispatch_vram_prefer_clean_vs_avoid(work_root: Path) -> None:
 
         st.gpu_probe = GpuProbeSnapshot(
             status="available",
-            observed_mono=1.0,
+            observed_mono=time.monotonic(),
             observed_at="2026-12-23T12:00:00Z",
             visible_gpu_ids=(0, 1),
             draining_gpu_ids=(),

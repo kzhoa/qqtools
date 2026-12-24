@@ -610,9 +610,18 @@ def check_gather_eligibility(
     has_tombstone: bool = False,
     machine_name: kernel.MachineName,
     group: GroupAggregate | None = None,
+    allow_existing_target: GatherTargetRef | None = None,
+    require_existing_target: bool = False,
 ) -> tuple[bool, kernel.ReasonRef | None]:
-    """Public read-only wrapper exposing L1 Gather eligibility rules for previews."""
-    return _check_task_eligibility(task, has_tombstone=has_tombstone, machine_name=machine_name, group=group)
+    """Public read-only wrapper exposing L1 Gather eligibility rules for previews and claim validation."""
+    return _check_task_eligibility(
+        task,
+        has_tombstone=has_tombstone,
+        machine_name=machine_name,
+        group=group,
+        allow_existing_target=allow_existing_target,
+        require_existing_target=require_existing_target,
+    )
 
 
 def _check_task_eligibility(
@@ -622,6 +631,7 @@ def _check_task_eligibility(
     machine_name: kernel.MachineName,
     group: GroupAggregate | None,
     allow_existing_target: GatherTargetRef | None = None,
+    require_existing_target: bool = False,
 ) -> tuple[bool, kernel.ReasonRef | None]:
     if has_tombstone:
         return False, project_reason(ProjectReasonCode.TASK_CLEANED)
@@ -645,7 +655,7 @@ def _check_task_eligibility(
         if group is None or group.name != task.group_name or group.dispatch_state != "active":
             return False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
         worker = group.worker_set.get(machine_name.value)
-        if worker is None or worker.state != "active":
+        if worker is None or worker.state != "active" or worker.scheduling_role != "primary":
             return False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
         if not kernel.fits_worker_gpu_limit(task.spec_ref.requested_gpus, worker.gpu_limit_gpus):
             return False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
@@ -653,7 +663,10 @@ def _check_task_eligibility(
         return False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
 
     binding = task.scheduling.gather
-    if binding is not None:
+    if require_existing_target:
+        if allow_existing_target is None or not _matches_binding(task, machine_name, allow_existing_target):
+            return False, project_reason(ProjectReasonCode.CAS_CONFLICT)
+    elif binding is not None:
         if allow_existing_target is None or not _matches_binding(task, machine_name, allow_existing_target):
             return False, project_reason(ProjectReasonCode.CAS_CONFLICT)
     return True, None
@@ -1208,6 +1221,7 @@ class GatherStore:
         updated_at: str,
         mutation_fence: storage_mod.MutationFence | None,
         action: Callable[[set[kernel.ScopeKey]], tuple[Any, Sequence[DomainEvent]]],
+        extra_task_entries: Sequence[tuple[kernel.TaskId, kernel.ScopeKey | None, int]] = (),
     ) -> TxCommitResult[Any]:
         lock_specs = _build_lock_specs(
             self._locks,
@@ -1220,7 +1234,10 @@ class GatherStore:
             machine_name=machine_name,
             next_gather_rev=next_gather_rev,
             op_kind=op_kind,
-            task_entries=[(tid, scope_map[tid][0], scope_map[tid][1]) for tid in sorted(scope_map)],
+            task_entries=[
+                *((tid, scope_map[tid][0], scope_map[tid][1]) for tid in sorted(scope_map)),
+                *extra_task_entries,
+            ],
         )
         planned_scopes = {touch.scope_key for touch in touches}
         return self._tx.run_locked_tx(
@@ -1637,6 +1654,7 @@ class GatherStore:
                         machine_name=machine_name,
                         group=group,
                         allow_existing_target=new_target,
+                        require_existing_target=True,
                     )
                     overlay_ok = new_task is not None and _matches_binding(new_task, machine_name, new_target)
                     if not reg_ok or not eligible or not overlay_ok:
@@ -1993,6 +2011,11 @@ class GatherStore:
                     updated_at=ts,
                     mutation_fence=mutation_fence,
                     action=_action,
+                    extra_task_entries=[
+                        (ref.task_id, _owner_scope_from_ref(ref), 0)
+                        for ref in (plan_slot.active_target, plan_slot.arming_old_target, plan_slot.arming_new_target)
+                        if ref is not None
+                    ],
                 )
             except _PlanChanged:
                 continue
@@ -2085,6 +2108,33 @@ class GatherStore:
             expected_gather_generation=expected_gather_generation,
         )
 
+    def release_task_gather_binding(
+        self,
+        task_id: kernel.TaskId,
+        binding: kernel.GatherBinding,
+        *,
+        actor: kernel.VerifiedActor,
+        updated_at: datetime | str | None = None,
+        mutation_fence: storage_mod.MutationFence | None = None,
+    ) -> GatherOutcome:
+        """Release a previously captured ``kernel.GatherBinding`` after task mutation."""
+        _req_type("task_id", task_id, kernel.TaskId)
+        _req_type("binding", binding, kernel.GatherBinding)
+        _req_type("actor", actor, kernel.VerifiedActor)
+        _req_type("mutation_fence", mutation_fence, storage_mod.MutationFence, optional=True)
+        actor.require(kernel.PrincipalCapabilities.MUTATE_QUEUE_CONTROL, operation="release_task_gather_binding")
+        return self._clear_task_and_maybe_slot(
+            task_id,
+            operation="gather_auto_release",
+            success_status="cleared",
+            actor=actor,
+            updated_at=updated_at,
+            mutation_fence=mutation_fence,
+            machine_name_hint=binding.target_machine,
+            expected_gather_id=binding.gather_id,
+            expected_gather_generation=binding.generation,
+        )
+
     def _is_target_still_eligible(
         self,
         slot: GatherSlotSnapshot,
@@ -2110,6 +2160,7 @@ class GatherStore:
             machine_name=slot.machine_name,
             group=group,
             allow_existing_target=target,
+            require_existing_target=True,
         )
         if not eligible:
             return False, None, reason

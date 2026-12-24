@@ -260,12 +260,12 @@ def _pid_ns() -> int:
     return os_env.read_pid_namespace_inode()
 
 
-def _clock(now: datetime = _T0) -> ClockObservation:
+def _clock(now: datetime = _T0, *, monotonic_observed_at: float = 100.0) -> ClockObservation:
     return ClockObservation(
         observation_id=f"obs-{secrets.token_hex(4)}",
         provider=ClockProviderKind.CHRONY,
         observed_at=now,
-        monotonic_observed_at=100.0,
+        monotonic_observed_at=monotonic_observed_at,
         boot_id=_boot_id(),
         lower_error_seconds=-0.005,
         upper_error_seconds=0.005,
@@ -2998,7 +2998,7 @@ def test_12_family_x_3_delegator_matrix_and_route_resolution(tmp_path: Path) -> 
         tx_id=TxId("tx-mat-expire-d"),
         expired_at=_T0 + timedelta(seconds=120),
     )
-    exp_clock = _clock(_T0 + timedelta(seconds=120))
+    exp_clock = _clock(_T0 + timedelta(seconds=120), monotonic_observed_at=time.monotonic())
     for denied in (worker_cli, runner):
         with pytest.raises(CapabilityDeniedError):
             store.expire_prelaunch_claim(exp_req, reclaimer_clock=exp_clock, actor=denied)
@@ -3254,7 +3254,7 @@ def test_gate_g1_manifest_and_lock_rank_completeness() -> None:
     assert disk_machine == manifest_machine
     assert not (QEXP_V2_ROOT / "machine" / "locks.py").exists()
 
-    # Authoritative numerical tables per 00-interface-contracts.md §1.1 (15 shared) & §1.2 (9 local).
+    # Authoritative numerical tables per 00-interface-contracts.md §1.1 (15 shared) & §1.2 (10 local).
     expected_shared_map = {
         "SCHEMA": 10,
         "IDEMPOTENCY": 20,
@@ -3276,6 +3276,7 @@ def test_gate_g1_manifest_and_lock_rank_completeness() -> None:
         "SCHEDULER_AUTHORITY": 10,
         "AGENT_LIFECYCLE": 15,
         "CONFIG": 20,
+        "INVENTORY": 25,
         "REGISTRY": 30,
         "LOCAL_ADMISSION": 40,
         "LAUNCH_GATE": 50,
@@ -3306,7 +3307,7 @@ def test_gate_g1_manifest_and_lock_rank_completeness() -> None:
     expected_project_ast = {(spec.declaring_relpath, spec.name): spec.rank for spec in project_rank_specs}
     expected_machine_ast = {(spec.declaring_relpath, spec.name): spec.rank for spec in machine_rank_specs}
     assert len(project_rank_specs) == 13
-    assert len(machine_rank_specs) == 4
+    assert len(machine_rank_specs) == 5
     assert project_ast_ranks == expected_project_ast
     assert machine_ast_ranks == expected_machine_ast
     for spec in (*project_rank_specs, *machine_rank_specs):

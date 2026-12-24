@@ -52,7 +52,7 @@ and multi-version progress bridges with:
 ### Rollback Boundary & Forward Recovery
 
 - **Last safe rollback point:** Until the first Format-7 write mutates a live production root (or while legacy roots remain archived separately from newly initialized Format-7 roots), operators may reinstall the recorded prior `qqtools` version, restore the snapshotted dual roots, and restart legacy agents.
-- **Post-write forward recovery:** Once workloads have been submitted to a Format-7 root, rollback to legacy `1.4.x`/`1.5.0` is unsupported; resume interrupted setup or reconciliation forward using Format-7 `qexp doctor`, `qexp admin check`, `qexp admin repair`, and `qexp agent start`.
+- **Post-write forward recovery:** Once workloads have been submitted to a Format-7 root, rollback to legacy `1.4.x` (`v1.4.13` and earlier) is unsupported; resume interrupted setup or reconciliation forward using Format-7 `qexp doctor`, `qexp admin check`, `qexp admin repair`, and `qexp agent start`.
 
 ## Recovering Degraded Format-7 Projections
 
@@ -76,8 +76,8 @@ than serving inconsistent state:
 
 ## Historical Pointers (Pre-Format-7 Releases)
 
-Pre-Format-7 rolling upgrade procedures (`1.3.x`, `1.4.x`, and `1.5.0`) are retired by the
-Format-7 L3 clean break and preserved in git history (`v1.5.0` and earlier tags). The headings
+Pre-Format-7 rolling upgrade procedures (`1.3.x` and `1.4.x`, through `v1.4.13`) are retired by the
+Format-7 L3 clean break and preserved in git history (`v1.4.13` and earlier tags). The headings
 below remain as stable reference targets for historical `CHANGELOG.md` entries.
 
 ### One machine name per MachineRuntime
@@ -91,7 +91,7 @@ an expired registration initializes under that machine's name and registers expl
 ### Retired 1.4.0 offline Task ID migration (`QQTOOLS-COMPAT-0029`)
 
 The `1.3.35 -> 1.4.0` single-Project offline Task ID converter (`qexp admin migrate` and
-`qqtools.plugins.qexp.task_id_migration`) was removed in `1.5.0` and remains absent in Format-7.
+`qqtools.plugins.qexp.task_id_migration`) is removed in `1.5.0` (Format-7).
 Pre-Format-7 installations follow the drained L3 clean-break cutover above.
 
 ### Updating CLI scripts for 1.4.x and 1.5.0
@@ -108,7 +108,7 @@ current grammar.
 ### Historical migration support matrix
 
 Direct in-place upgrades from pre-Format-7 releases (`schema 5`, `schema 6`, `1.3.35` bridge,
-`1.4.x`, and `1.5.0` nested-Format-7 roots) are retired under the Format-7 L3 clean break.
-Consult the `v1.5.0` release tag in git history for the historical `1.2.30`–`1.5.0` migration matrix
+and `1.4.x` through `v1.4.13`) are retired under the Format-7 L3 clean break starting in `1.5.0`.
+Consult the `v1.4.13` release tag in git history for the historical `1.2.30`–`1.4.x` migration matrix
 and use [Format-7 Clean-Break Cutover (Owner-Approved L3)](#format-7-clean-break-cutover-owner-approved-l3)
 for all current deployments.

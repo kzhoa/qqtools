@@ -20,6 +20,7 @@ from ..commands.context import (
     PHASE_HANDLES,
     clear_saved_context,
     load_saved_context,
+    resolve_doctor_project_root,
     resolve_target,
     save_context,
     saved_context_path,
@@ -49,7 +50,7 @@ from ..commands.models import (
 )
 from ..commands.setup_lifecycle import execute_down, execute_up, plan_up, register_project
 from ..commands.submission import clone_task, submit_tasks
-from ..commands.task_ops import cancel_tasks, collect_frozen_targets, retry_tasks
+from ..commands.task_ops import ALLOWED_PHASE_HANDLES_BY_COMMAND, cancel_tasks, collect_frozen_targets, retry_tasks
 from ..commands.wait_logs import read_task_log_tail_lines, stream_task_logs, wait_for_task, wait_for_tasks
 from ..progress.format import ProgressEtaTracker
 from ..queries import (
@@ -160,7 +161,12 @@ def _parse_gpu_spec(raw: str) -> tuple[tuple[int, ...] | None, str]:
         raise UsageError(f"Invalid GPU spec {raw!r}; expected comma-separated integers, 'all', or 'none'.") from exc
 
 
-def _parse_workers_delta(raw: str | None, *, group: str | None) -> dict[str, dict[str, Any]]:
+def _parse_workers_delta(
+    raw: str | None,
+    *,
+    group: str | None,
+    current_machine: str | None = None,
+) -> dict[str, dict[str, Any]]:
     if raw is None:
         return {}
     if group is None:
@@ -173,8 +179,9 @@ def _parse_workers_delta(raw: str | None, *, group: str | None) -> dict[str, dic
         raise UsageError(f"Invalid --workers value {raw!r}; expected comma-separated machines or '@all'.")
     delta: dict[str, dict[str, Any]] = {}
     for name in names:
+        resolved_name = current_machine if name == "current" and current_machine else name
         try:
-            mach = MachineName(name).value
+            mach = MachineName(resolved_name).value
         except ValidationError as exc:
             raise UsageError(f"Invalid worker machine name {name!r}: {exc.message}", code="invalid_workers") from exc
         delta[mach] = {"scheduling_role": "primary", "gpu_limit_gpus": None}
@@ -263,6 +270,11 @@ def _watch_render(output: CliOutput, ctx: CliRuntimeContext, *, command: str, im
 
 
 def _porcelain_up(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    if args.adopt_existing and not args.path:
+        raise UsageError(
+            "--adopt-existing requires a single explicit project path.",
+            code="invalid_adopt_scope",
+        )
     rt_root = resolve_runtime_root(ctx)
     target = args.path or ctx.project_arg or str(ctx.cwd)
     plan = plan_up(rt_root, target, machine_name=args.up_machine, env=ctx.env)
@@ -287,7 +299,7 @@ def _porcelain_up(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
             allow_supersede=True,
             env=ctx.env,
         )
-    res = execute_up(rt_root, target, machine_name=args.up_machine, env=ctx.env)
+    res = execute_up(rt_root, target, machine_name=args.up_machine, timeout_seconds=5.0, env=ctx.env)
     exit_code = 0 if res.outcome in {"ready", "planned"} else 1
     return CliOutput(OutputKind.PROJECT_UP, res, exit_code=exit_code, stderr_lines=res.warnings)
 
@@ -335,30 +347,63 @@ def _porcelain_status(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
     facade = make_query_facade(ctx, process_wide=True)
     rt_root = resolve_runtime_root(ctx)
     view = inspect_machine_status(facade, runtime_root=rt_root)
-    payload: Any = view
+    explicit_project = ctx.project_arg is not None
+    scope = "project" if explicit_project else "machine"
     binding = _resolve_local_status_binding(ctx, explicit=ctx.project_arg)
+    project_obj: dict[str, Any] | None = None
     proj_ready = True
+    proj_reason: str | None = None
     if binding is not None:
         res_view = inspect_reservations(facade, runtime_root=rt_root)
         pid = binding.project_id.value
-        payload = {
-            **view.to_dict(),
-            "project": {
-                "project_id": pid,
-                "shared_root": binding.shared_root,
-                "binding_generation": binding.binding_generation.value,
-                "enabled": binding.enabled,
-                "held_gpu_ids": list(res_view.by_project_gpus.get(pid, ())),
-                "held_cpu_slots": res_view.by_project_cpus.get(pid, 0),
-                "capacity_uncertain": res_view.capacity_uncertain,
-                "backpressure_active": res_view.backpressure_active,
-            },
+        project_obj = {
+            "project_id": pid,
+            "shared_root": binding.shared_root,
+            "binding_generation": binding.binding_generation.value,
+            "enabled": binding.enabled,
+            "held_gpu_ids": list(res_view.by_project_gpus.get(pid, ())),
+            "held_cpu_slots": res_view.by_project_cpus.get(pid, 0),
+            "capacity_uncertain": res_view.capacity_uncertain,
+            "backpressure_active": res_view.backpressure_active,
         }
-        proj_ready = bool(binding.enabled and not res_view.capacity_uncertain)
+        proj_ready = bool(binding.enabled and not res_view.capacity_uncertain and not res_view.backpressure_active)
+        if not binding.enabled:
+            proj_reason = "project_disabled"
+        elif res_view.capacity_uncertain:
+            proj_reason = "capacity_uncertain"
+        elif res_view.backpressure_active:
+            proj_reason = "backpressure_active"
+
+    machine_ready = bool(view.healthy and view.agent_running and view.lifecycle_state == "ACTIVE")
     exit_code = 0
+    check_verdict: dict[str, Any] | None = None
     if args.check:
-        ready = bool(view.healthy and view.agent_running and proj_ready)
+        ready = bool(machine_ready and proj_ready) if scope == "project" else machine_ready
         exit_code = 0 if ready else 1
+        if ready:
+            reason = "ready"
+        elif not view.agent_running:
+            reason = "agent_not_running"
+        elif view.lifecycle_state != "ACTIVE":
+            reason = "agent_not_active"
+        elif scope == "project" and proj_reason is not None:
+            reason = proj_reason
+        elif any(getattr(r, "code", r) == "backpressure_active" for r in getattr(view, "reasons", ())):
+            reason = "backpressure_active"
+        elif not view.healthy:
+            reason = "machine_unhealthy"
+        else:
+            reason = "project_not_ready"
+        check_verdict = {"passed": ready, "reason": reason}
+
+    payload: dict[str, Any] = {
+        **view.to_dict(),
+        "kind": "status",
+        "scope": scope,
+        "check": check_verdict,
+    }
+    if project_obj is not None:
+        payload["project"] = project_obj
     return CliOutput(OutputKind.MACHINE_STATUS, payload, exit_code=exit_code)
 
 
@@ -374,7 +419,7 @@ def _porcelain_doctor(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
         if explicit is None:
             if not ask_yes_no(
                 "Apply safe repairs for local machine?",
-                yes=ctx.yes,
+                yes=False,
                 no_input=ctx.no_input,
                 stdin=ctx.stdin,
                 stderr=ctx.stderr,
@@ -412,30 +457,31 @@ def _porcelain_doctor(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
 
     facade = make_query_facade(ctx, process_wide=True)
     if explicit is not None:
-        proj = resolve_project_ctx(ctx, explicit_path=explicit, require_explicit=True)
-        view = inspect_project_doctor(facade, shared_root=proj.shared_root, runtime_root=rt_root)
+        diag_res = resolve_doctor_project_root(explicit_path=explicit, cwd=ctx.cwd, runtime_root=rt_root, env=ctx.env)
+        assert diag_res is not None
+        diag_root, diag_source = diag_res
+        view = inspect_project_doctor(facade, shared_root=diag_root, runtime_root=rt_root)
+        proj_label = os.fspath(diag_root.parent if diag_root.name == ".qexp" else diag_root)
         return CliOutput(
             OutputKind.PROJECT_DOCTOR,
             view,
             exit_code=0 if view.healthy else 1,
-            project_header=_project_root_label(proj),
-            project_source=proj.source,
+            project_header=proj_label,
+            project_source=diag_source,
         )
     mview = inspect_machine_doctor(facade, runtime_root=rt_root)
-    auto_proj = None
-    try:
-        auto_proj = resolve_project_ctx(ctx)
-    except (OperationalError, UsageError):
-        auto_proj = None
-    if auto_proj is not None:
-        pview = inspect_project_doctor(facade, shared_root=auto_proj.shared_root, runtime_root=rt_root)
+    diag_res = resolve_doctor_project_root(explicit_path=None, cwd=ctx.cwd, runtime_root=rt_root, env=ctx.env)
+    if diag_res is not None:
+        diag_root, diag_source = diag_res
+        pview = inspect_project_doctor(facade, shared_root=diag_root, runtime_root=rt_root)
         combined = {**mview.to_dict(), "project": pview.to_dict()}
+        proj_label = os.fspath(diag_root.parent if diag_root.name == ".qexp" else diag_root)
         return CliOutput(
             OutputKind.MACHINE_DOCTOR,
             combined,
             exit_code=0 if (mview.healthy and pview.healthy) else 1,
-            project_header=_project_root_label(auto_proj),
-            project_source=auto_proj.source,
+            project_header=proj_label,
+            project_source=diag_source,
         )
     return CliOutput(OutputKind.MACHINE_DOCTOR, mview, exit_code=0 if mview.healthy else 1)
 
@@ -570,14 +616,92 @@ def _porcelain_history(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliO
     )
 
 
-def _submission_placement(args: argparse.Namespace, *, group: str | None) -> TaskPlacement | None:
+def _validate_submission_cli_options(
+    args: argparse.Namespace,
+    ctx: CliRuntimeContext,
+    *,
+    is_clone: bool = False,
+) -> None:
+    if ctx.quiet and getattr(args, "dry_run", False):
+        raise UsageError("--quiet cannot be combined with --dry-run.", code="invalid_input")
+    if ctx.quiet and ctx.output_format == "json":
+        raise UsageError("--quiet cannot be combined with --format json.", code="invalid_input")
+    if is_clone:
+        return
+    manifest_file = getattr(args, "manifest_file", None)
+    if manifest_file:
+        if isinstance(manifest_file, (list, tuple)) and len(manifest_file) > 1:
+            raise UsageError("-f/--file may only be specified once.", code="invalid_input")
+        if getattr(args, "depends_on", None):
+            raise UsageError(
+                "--depends-on cannot be combined with --file; declare dependencies in the manifest.",
+                code="invalid_input",
+            )
+        if getattr(args, "name", None) is not None:
+            raise UsageError(
+                "--name cannot be combined with --file; declare task names in the manifest.",
+                code="invalid_input",
+            )
+        if getattr(args, "argv", None):
+            raise UsageError("Positional command arguments cannot be combined with --file.", code="invalid_input")
+        if getattr(args, "deps", None) is not None and not getattr(args, "only", None):
+            raise UsageError("--deps requires --only.", code="invalid_input")
+    else:
+        if getattr(args, "only", None) is not None:
+            raise UsageError("--only requires --file MANIFEST.", code="invalid_input")
+        if getattr(args, "deps", None) is not None:
+            raise UsageError("--deps requires --file MANIFEST and --only.", code="invalid_input")
+        cmd = list(getattr(args, "argv", None) or ())
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            raise UsageError("run requires --file MANIFEST or a command to execute.", code="missing_command")
+
+
+def _normalize_lane_overrides(
+    cpu_flag: bool,
+    gpus: int | None,
+    cpus: int | None,
+) -> tuple[int | object, int | None | object]:
+    if cpu_flag:
+        if gpus is not None and gpus > 0:
+            raise UsageError("--cpu cannot be combined with --gpus > 0.", code="invalid_lane")
+        return 0, (cpus if cpus is not None else 1)
+    if gpus is not None:
+        if gpus > 0 and cpus is None:
+            return gpus, None
+        if gpus == 0 and cpus is None:
+            return 0, UNSET
+        return gpus, cpus
+    if cpus is not None:
+        return 0, cpus
+    return UNSET, UNSET
+
+
+def _submission_placement(
+    args: argparse.Namespace,
+    *,
+    group: str | None,
+    current_machine: str,
+) -> tuple[TaskPlacement | None, Any]:
     workers = getattr(args, "placement_workers", None)
     if workers:
-        names = tuple(sorted({MachineName(w) for w in workers}, key=lambda m: m.value))
-        return TaskPlacement(mode=PlacementMode.MACHINES, machines=names)
+        resolved: set[MachineName] = set()
+        raw_names: set[str] = set()
+        for w in workers:
+            raw_names.add(str(w))
+            target = current_machine if w == "current" else w
+            try:
+                resolved.add(MachineName(target))
+            except ValidationError as exc:
+                raise UsageError(
+                    f"Invalid --worker machine name {w!r}: {exc.message}", code="invalid_placement"
+                ) from exc
+        place = TaskPlacement(mode=PlacementMode.MACHINES, machines=tuple(sorted(resolved, key=lambda m: m.value)))
+        return place, {"mode": "machines", "machines": sorted(raw_names)}
     if group is not None:
-        return TaskPlacement(mode=PlacementMode.GROUP, machines=())
-    return None
+        return TaskPlacement(mode=PlacementMode.GROUP, machines=()), {"mode": "group", "machines": []}
+    return None, None
 
 
 def _local_runtime_id(ctx: CliRuntimeContext) -> RuntimeId | None:
@@ -591,29 +715,24 @@ def _local_runtime_id(ctx: CliRuntimeContext) -> RuntimeId | None:
 
 
 def _porcelain_run(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    _validate_submission_cli_options(args, ctx, is_clone=False)
     proj = resolve_project_ctx(ctx, manifest_path=args.manifest_file)
     _emit_implicit_project_stderr(proj, ctx)
     rt_root = resolve_runtime_root(ctx)
-    machine = local_machine_name(ctx)
+    machine = proj.machine_name.value if proj.machine_name is not None else local_machine_name(ctx)
     actor = local_actor(ctx, machine_name=machine)
     submitting_rid = _local_runtime_id(ctx)
     env_map = _parse_env_pairs(args.env_assignments)
     pos_intent = "front" if args.front else "back"
-    if args.cpu:
-        req_gpus, req_cpus = 0, (args.cpus if args.cpus is not None else 1)
-    elif args.gpus is not None:
-        req_gpus, req_cpus = args.gpus, args.cpus
-    elif args.cpus is not None:
-        req_gpus, req_cpus = 0, args.cpus
-    else:
-        req_gpus, req_cpus = 1, None
+    ov_gpus, ov_cpus = _normalize_lane_overrides(bool(args.cpu), args.gpus, args.cpus)
 
     if args.manifest_file:
+        manifest_path = args.manifest_file[0] if isinstance(args.manifest_file, (list, tuple)) else args.manifest_file
         parsed = parse_manifest_file(
-            args.manifest_file,
+            manifest_path,
             group_name=args.group if args.group is not None else UNSET,
-            requested_gpus=req_gpus if (args.gpus is not None or args.cpu or args.cpus is not None) else UNSET,
-            requested_cpus=req_cpus if (args.cpus is not None or args.cpu) else UNSET,
+            requested_gpus=ov_gpus,
+            requested_cpus=ov_cpus,
             working_directory=args.cwd if args.cwd is not None else UNSET,
             live_progress=args.live_progress_override if args.live_progress_override is not None else UNSET,
             env_override=env_map or UNSET,
@@ -622,36 +741,42 @@ def _porcelain_run(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutpu
             submitting_runtime_id=submitting_rid,
             idempotency_key=args.idempotency_key,
             position_intent=pos_intent,
-            create_group=bool(args.group),
+            create_group=True if args.group is not None else None,
             submitting_machine=machine,
             only=args.only,
             deps_mode=args.deps or "fail",
+            project_root=proj.project_root,
             invocation_cwd=ctx.cwd,
         )
         req = parsed.request
         if getattr(args, "placement_workers", None):
-            override = _submission_placement(args, group=args.group)
-            req = replace(req, items=tuple(replace(item, placement=override) for item in req.items))
+            override_place, raw_place_intent = _submission_placement(args, group=args.group, current_machine=machine)
+            req = replace(
+                req,
+                items=tuple(replace(item, placement=override_place) for item in req.items),
+                raw_placement_intents=tuple(raw_place_intent for _ in req.items),
+            )
         mode = "file"
     else:
         cmd = list(args.argv or ())
         if cmd and cmd[0] == "--":
             cmd = cmd[1:]
-        if not cmd:
-            raise UsageError("run requires --file MANIFEST or a command to execute.", code="missing_command")
+        req_gpus = 1 if ov_gpus is UNSET else int(ov_gpus)
+        req_cpus = None if ov_cpus is UNSET else ov_cpus
         facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=False)
         deps = tuple(
             _resolve_read_target(d, shared_root=proj.shared_root, ctx=ctx, project_id=proj.project_id, facade=facade)
             for d in (args.depends_on or ())
         )
+        cli_place, raw_place_intent = _submission_placement(args, group=args.group, current_machine=machine)
         parsed = build_cli_submission_request(
             cmd,
             requested_gpus=req_gpus,
-            requested_cpus=req_cpus,
+            requested_cpus=req_cpus,  # type: ignore[arg-type]
             name=args.name,
             group=args.group,
             working_directory=args.cwd,
-            placement=_submission_placement(args, group=args.group),
+            placement=cli_place,
             depends_on_task_ids=deps,
             live_progress=args.live_progress_override,
             env=env_map or None,
@@ -664,15 +789,19 @@ def _porcelain_run(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutpu
             submitting_machine=machine,
             invocation_cwd=ctx.cwd,
         )
-        req = parsed.request
+        req = replace(parsed.request, raw_placement_intents=(raw_place_intent,))
         mode = "command"
 
     eff_group = None if req.target_group is None else req.target_group.value
-    worker_delta = _parse_workers_delta(args.workers, group=eff_group)
+    worker_delta = _parse_workers_delta(args.workers, group=eff_group, current_machine=machine)
     if worker_delta:
         merged_delta = dict(req.worker_delta)
         merged_delta.update(worker_delta)
-        req = replace(req, worker_delta=merged_delta)
+        req = replace(
+            req,
+            worker_delta=merged_delta,
+            expected_active_workers=tuple(sorted(worker_delta.keys())),
+        )
 
     res = submit_tasks(
         req,
@@ -685,6 +814,7 @@ def _porcelain_run(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutpu
         dry_run=bool(args.dry_run),
         activate=not bool(args.no_activate),
         disclosure_stream=ctx.stderr,
+        group_source=parsed.group_source,
     )
     act_failed = bool(res.activation and res.activation.get("activation_failed"))
     exit_code = 0 if (res.outcome in {"committed", "preview"} and not act_failed) else 1
@@ -700,10 +830,11 @@ def _porcelain_run(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutpu
 
 
 def _porcelain_clone(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    _validate_submission_cli_options(args, ctx, is_clone=True)
     proj = resolve_project_ctx(ctx)
     _emit_implicit_project_stderr(proj, ctx)
     rt_root = resolve_runtime_root(ctx)
-    machine = local_machine_name(ctx)
+    machine = proj.machine_name.value if proj.machine_name is not None else local_machine_name(ctx)
     actor = local_actor(ctx, machine_name=machine)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=False)
     src_tid = _resolve_write_target(
@@ -718,12 +849,12 @@ def _porcelain_clone(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOut
         if args.no_group:
             raise UsageError("--workers cannot be combined with --no-group.", code="workers_without_group")
         if args.group is not None:
-            worker_delta = _parse_workers_delta(args.workers, group=args.group)
+            worker_delta = _parse_workers_delta(args.workers, group=args.group, current_machine=machine)
         else:
             src_task = facade.project_reader(proj.shared_root).read_task(TaskId(src_tid), ensure_durable=False)
             if src_task is None or src_task.group_name is None:
                 raise UsageError("--workers requires a group.", code="workers_without_group")
-            worker_delta = _parse_workers_delta(args.workers, group=src_task.group_name.value)
+            worker_delta = _parse_workers_delta(args.workers, group=src_task.group_name.value, current_machine=machine)
     env_override: Any = UNSET
     parsed_env = _parse_env_pairs(args.env_assignments)
     if parsed_env or args.unset_env:
@@ -742,9 +873,9 @@ def _porcelain_clone(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOut
         )
     placement: Any = UNSET
     if getattr(args, "placement_workers", None):
-        names = tuple(sorted({MachineName(w) for w in args.placement_workers}, key=lambda m: m.value))
-        placement = TaskPlacement(mode=PlacementMode.MACHINES, machines=names)
+        _, placement = _submission_placement(args, group=None, current_machine=machine)
 
+    ov_gpus, ov_cpus = _normalize_lane_overrides(bool(args.cpu), args.gpus, args.cpus)
     submitting_rid = _local_runtime_id(ctx)
     res = clone_task(
         src_tid,
@@ -754,10 +885,8 @@ def _porcelain_clone(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOut
         project=proj,
         project_id=proj.project_id,
         command=cmd if cmd else UNSET,
-        requested_gpus=0 if args.cpu else (args.gpus if args.gpus is not None else UNSET),
-        requested_cpus=(args.cpus if args.cpus is not None else 1)
-        if args.cpu
-        else (args.cpus if args.cpus is not None else UNSET),
+        requested_gpus=ov_gpus,
+        requested_cpus=ov_cpus,
         name=args.name if args.name is not None else UNSET,
         group=group_val,
         working_directory=args.cwd if args.cwd is not None else UNSET,
@@ -811,6 +940,11 @@ def _resolve_attempt_id_for_number(facade: Any, shared_root: Path, task_id: str,
 
 
 def _porcelain_logs(args: argparse.Namespace, ctx: CliRuntimeContext) -> int:
+    if args.attempt is not None and args.follow_retries:
+        raise UsageError(
+            "--attempt cannot be combined with --follow-retries.",
+            code="conflicting_flags",
+        )
     proj = resolve_project_ctx(ctx)
     _emit_implicit_project_stderr(proj, ctx)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
@@ -832,26 +966,23 @@ def _porcelain_logs(args: argparse.Namespace, ctx: CliRuntimeContext) -> int:
         if tail_lines < 1:
             raise UsageError("--tail must be a positive integer.", code="invalid_tail")
 
-    follow_offset: int | None = None
     if not args.follow and not args.follow_retries:
         log_probe = read_task_log_range(facade, tid, attempt_id=attempt_id, max_bytes=1, shared_root=proj.shared_root)
-        if log_probe.reason is not None and log_probe.reason.code == "log_not_found":
-            ctx.stderr.write(f"qexp logs: no log available for {tid} (log_not_found).\n")
+        if log_probe.reason is not None and log_probe.reason.code in {"log_not_found", "log_unreadable"}:
+            ctx.stderr.write(f"qexp logs: no log available for {tid} ({log_probe.reason.code}).\n")
             ctx.stderr.flush()
             return 1
-    if tail_lines is not None:
-        raw_tail, total_size = read_task_log_tail_lines(
-            tid,
-            tail_lines,
-            shared_root=proj.shared_root,
-            attempt_id=attempt_id,
-            runtime_root=resolve_runtime_root(ctx),
-            stderr_stream=ctx.stderr,
-            facade=facade,
-        )
-        _write_raw_bytes(ctx.stdout, raw_tail)
-        follow_offset = total_size
-        if not args.follow and not args.follow_retries:
+        if tail_lines is not None:
+            raw_tail, _ = read_task_log_tail_lines(
+                tid,
+                tail_lines,
+                shared_root=proj.shared_root,
+                attempt_id=attempt_id,
+                runtime_root=resolve_runtime_root(ctx),
+                stderr_stream=ctx.stderr,
+                facade=facade,
+            )
+            _write_raw_bytes(ctx.stdout, raw_tail)
             return 0
 
     out_sink: Any = (
@@ -859,7 +990,7 @@ def _porcelain_logs(args: argparse.Namespace, ctx: CliRuntimeContext) -> int:
         if (hasattr(ctx.stdout, "buffer") or isinstance(ctx.stdout, (io.RawIOBase, io.BufferedIOBase)))
         else (lambda chunk: _write_raw_bytes(ctx.stdout, chunk))
     )
-    if not args.follow_retries:
+    if not args.follow_retries and (not args.follow or attempt_id is not None):
         stream_task_logs(
             tid,
             shared_root=proj.shared_root,
@@ -867,33 +998,44 @@ def _porcelain_logs(args: argparse.Namespace, ctx: CliRuntimeContext) -> int:
             stderr_stream=ctx.stderr,
             attempt_id=attempt_id,
             runtime_root=resolve_runtime_root(ctx),
-            offset=follow_offset,
+            tail_lines=tail_lines,
             follow=bool(args.follow),
             poll_interval_seconds=interval,
             facade=facade,
         )
         return 0
 
-    seen_attempts: set[str] = set()
-    first_follow = True
+    last_attempt_number: int | None = None
+    emitted_any = False
     while True:
         listing = list_task_attempts(facade, tid, shared_root=proj.shared_root)
-        ordered = sorted(listing.attempts, key=lambda item: item.attempt_number)
-        if not seen_attempts:
-            if attempt_id is not None:
-                start_att = next((att for att in ordered if att.attempt_id == attempt_id), None)
-                new_atts = [start_att] if start_att is not None else []
+        list_cov = getattr(listing, "coverage", None)
+        if list_cov is not None and list_cov.state is not CoverageState.VERIFIED:
+            raise OperationalError(
+                f"Cannot follow logs for {tid} while attempt listing coverage is {list_cov.state.value}.",
+                code="coverage_unverified",
+                reason=list_cov.reason,
+            )
+        ordered = listing.attempts
+        if last_attempt_number is None:
+            view = inspect_current_task(facade, tid, shared_root=proj.shared_root, enable_pull=False)
+            if getattr(view, "current_attempt", None) is None and view.phase in {"queued", "blocked"}:
+                last_attempt_number = ordered[-1].attempt_number if ordered else 0
+                new_atts: tuple[Any, ...] = ()
+            elif ordered:
+                start_att = ordered[-1]
+                last_attempt_number = start_att.attempt_number
+                new_atts = (start_att,)
             else:
-                start_att = ordered[-1] if ordered else None
-                new_atts = [start_att] if start_att is not None else []
-            if start_att is not None:
-                for older in ordered:
-                    if older.attempt_number < start_att.attempt_number:
-                        seen_attempts.add(older.attempt_id)
+                last_attempt_number = 0
+                new_atts = ()
         else:
-            new_atts = [att for att in ordered if att.attempt_id not in seen_attempts]
+            new_atts = tuple(att for att in ordered if att.attempt_number > last_attempt_number)
         for att in new_atts:
-            seen_attempts.add(att.attempt_id)
+            if emitted_any:
+                ctx.stderr.write(f"qexp logs: === attempt #{att.attempt_number} ({att.attempt_id}) ===\n")
+                ctx.stderr.flush()
+            last_attempt_number = att.attempt_number
             stream_task_logs(
                 tid,
                 shared_root=proj.shared_root,
@@ -901,16 +1043,34 @@ def _porcelain_logs(args: argparse.Namespace, ctx: CliRuntimeContext) -> int:
                 stderr_stream=ctx.stderr,
                 attempt_id=att.attempt_id,
                 runtime_root=resolve_runtime_root(ctx),
-                offset=follow_offset if first_follow else 0,
+                tail_lines=tail_lines,
                 follow=True,
                 poll_interval_seconds=interval,
                 facade=facade,
             )
-            first_follow = False
+            emitted_any = True
         view = inspect_current_task(facade, tid, shared_root=proj.shared_root, enable_pull=False)
-        if view.phase in {"succeeded", "failed", "cancelled"} and not new_atts:
-            return 0
-        if not args.follow and not new_atts:
+        if view.phase in {"cleaned", "missing"}:
+            return 0 if emitted_any else 1
+        if not args.follow_retries:
+            if getattr(view, "current_attempt", None) is None and view.phase in {"queued", "blocked"}:
+                if not new_atts:
+                    time.sleep(interval)
+                continue
+            check_listing = list_task_attempts(facade, tid, shared_root=proj.shared_root)
+            check_cov = getattr(check_listing, "coverage", None)
+            if check_cov is not None and check_cov.state is not CoverageState.VERIFIED:
+                raise OperationalError(
+                    f"Cannot verify remaining attempts for {tid} while coverage is {check_cov.state.value}.",
+                    code="coverage_unverified",
+                    reason=check_cov.reason,
+                )
+            if not check_listing.attempts and not emitted_any and view.phase in {"starting", "running"}:
+                if not new_atts:
+                    time.sleep(interval)
+                continue
+            if any(att.attempt_number > (last_attempt_number or 0) for att in check_listing.attempts):
+                continue
             return 0
         if not new_atts:
             time.sleep(interval)
@@ -953,8 +1113,13 @@ def _porcelain_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutp
                 project_source=proj.source,
             )
             frame = _watch_render(out, ctx, command="show", implicit=implicit)
-            is_term = (not args.follow_retries) and view.phase in {"succeeded", "failed", "cancelled"}
-            return WatchFrame(payload=frame.payload, rendered_human=frame.rendered_human, terminal=is_term)
+            disappeared = view.phase in {"cleaned", "missing"}
+            is_term = disappeared or ((not args.follow_retries) and view.phase in {"succeeded", "failed", "cancelled"})
+            rendered = frame.rendered_human
+            if disappeared:
+                note = f"Task {tid} is {view.phase}; stopping watch."
+                rendered = f"{rendered}\n{note}" if rendered else note
+            return WatchFrame(payload=frame.payload, rendered_human=rendered, terminal=is_term)
 
         return WatchLoop(
             _sample,
@@ -1044,7 +1209,12 @@ def _porcelain_cancel(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
     )
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=False)
     frozen = collect_frozen_targets(
-        proj.shared_root, selectors, runtime_root=rt_root, project_id=proj.project_id, facade=facade
+        proj.shared_root,
+        selectors,
+        runtime_root=rt_root,
+        project_id=proj.project_id,
+        facade=facade,
+        allowed_phase_handles=ALLOWED_PHASE_HANDLES_BY_COMMAND["cancel"],
     )
     frozen = _filter_frozen_by_group(frozen, args.group, shared_root=proj.shared_root, facade=facade)
     if not frozen:
@@ -1100,7 +1270,12 @@ def _porcelain_retry(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOut
     _validate_supersede_scope(selectors, group=args.group, all_flag=False, supersede_attempt=args.supersede_attempt)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=False)
     frozen = collect_frozen_targets(
-        proj.shared_root, selectors, runtime_root=rt_root, project_id=proj.project_id, facade=facade
+        proj.shared_root,
+        selectors,
+        runtime_root=rt_root,
+        project_id=proj.project_id,
+        facade=facade,
+        allowed_phase_handles=ALLOWED_PHASE_HANDLES_BY_COMMAND["retry"],
     )
     frozen = _filter_frozen_by_group(frozen, args.group, shared_root=proj.shared_root, facade=facade)
     if not frozen:
@@ -1145,6 +1320,8 @@ def _porcelain_wait(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutp
         raise UsageError("wait requires at least one target or --group.", code="empty_targets")
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
 
+    pinned_attempts: dict[str, str | None] = {}
+
     def _expand_wait_target(raw_target: str, *, passthrough_missing: bool = False) -> list[str]:
         if raw_target in PHASE_HANDLES:
             frozen = collect_frozen_targets(
@@ -1155,12 +1332,13 @@ def _porcelain_wait(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutp
                 facade=facade,
                 allow_phase_handle=True,
             )
-            return [item.task_id.value for item in frozen]
-        if not raw_target.startswith("@"):
-            try:
-                return [TaskId(raw_target).value]
-            except ValidationError:
-                pass
+            out_ids: list[str] = []
+            for item in frozen:
+                tid_val = item.task_id.value
+                out_ids.append(tid_val)
+                if item.attempt_id is not None and tid_val not in pinned_attempts:
+                    pinned_attempts[tid_val] = item.attempt_id.value
+            return out_ids
         try:
             return [
                 _resolve_read_target(
@@ -1184,6 +1362,7 @@ def _porcelain_wait(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutp
             timeout_seconds=timeout,
             poll_interval_seconds=interval,
             facade=facade,
+            attempt_id=pinned_attempts.get(tid),
         )
         exit_code = _wait_item_exit_code(res)
         return CliOutput(
@@ -1225,6 +1404,7 @@ def _porcelain_wait(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutp
         timeout_seconds=timeout,
         poll_interval_seconds=interval,
         facade=facade,
+        pinned_attempts=pinned_attempts or None,
     )
     if multi.results:
         exit_code = min(

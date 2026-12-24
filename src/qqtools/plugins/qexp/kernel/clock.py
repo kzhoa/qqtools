@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 from .errors import ValidationError
 from .ids import BootId, require_finite_float, require_identifier, require_strict_bool, require_strict_int
@@ -436,6 +436,55 @@ def evaluate_clock_capability(
     )
 
 
+def clock_observation_from_sample(
+    sample: Any,
+    *,
+    provider_margin_seconds: float,
+) -> ClockObservation:
+    """Convert a raw provider sample (with chrony/linux_adjtimex fields) into a ``ClockObservation``."""
+    provider = ClockProviderKind.CHRONY if sample.provider == "chrony" else ClockProviderKind.LINUX_ADJTIMEX
+    observed_dt = datetime.fromtimestamp(sample.observed_utc_ns / 1_000_000_000.0, tz=timezone.utc)
+    return ClockObservation(
+        observation_id=sample.sample_id,
+        provider=provider,
+        observed_at=observed_dt,
+        monotonic_observed_at=sample.observed_monotonic_ns / 1_000_000_000.0,
+        boot_id=BootId(sample.boot_id),
+        lower_error_seconds=sample.lower_error_seconds,
+        upper_error_seconds=sample.upper_error_seconds,
+        max_drift_rate=sample.max_drift_rate,
+        provider_margin_seconds=provider_margin_seconds,
+    )
+
+
+def evaluate_probed_clock_capability(
+    results: Sequence[Any],
+    *,
+    policy: LeasePolicy,
+    now_monotonic: float,
+    expected_boot_id: BootId,
+) -> ClockCapability:
+    """Convert raw clock probe results and evaluate ``ClockCapability`` under ``policy``."""
+    observations = tuple(
+        clock_observation_from_sample(
+            item.sample,
+            provider_margin_seconds=policy.clock_provider_margin_seconds,
+        )
+        for item in results
+        if item.sample is not None
+    )
+    provider_errors = tuple(
+        f"{item.provider}:{item.error}" for item in results if item.sample is None and item.error is not None
+    )
+    return evaluate_clock_capability(
+        observations,
+        policy=policy,
+        now_monotonic=now_monotonic,
+        expected_boot_id=expected_boot_id,
+        provider_errors=provider_errors,
+    )
+
+
 def select_authority_mode(capability: ClockCapability, *, is_post_launch: bool) -> AuthorityMode:
     """Return ``HOLDER_BOUND`` post-launch or whenever the clock capability is unhealthy."""
     if type(capability) is not ClockCapability:
@@ -565,8 +614,10 @@ __all__ = (
     "LeaseRenewalOutcome",
     "advance_periodic_deadline",
     "can_reclaim_prelaunch_lease",
+    "clock_observation_from_sample",
     "compute_backoff_delay",
     "evaluate_clock_capability",
+    "evaluate_probed_clock_capability",
     "format_utc_seconds",
     "holder_safe_deadline",
     "is_bounded_lease_current",

@@ -39,12 +39,13 @@ from ...machine.paths import MachinePaths
 from ...machine.registry import ProjectRegistry
 from ...projections.coverage.vector import CoverageEnvelope, CoverageState, ProjectionReasonCode
 from ..queries.facade import QueryFacade
-from ..queries.tasks import DEFAULT_LOG_RANGE_MAX_BYTES, inspect_task, read_task_log_range
+from ..queries.tasks import DEFAULT_LOG_RANGE_MAX_BYTES, inspect_task, list_task_attempts, read_task_log_range
 from .context import resolve_target
 from .models import MultiWaitResult, OperationalError, TimeoutCommandError, UsageError, WaitResult
 from .task_ops import coerce_task_id
 
 _TERMINAL_PHASES: Final[frozenset[str]] = frozenset({"succeeded", "failed", "cancelled", "cleaned"})
+_STOP_FOLLOW_PHASES: Final[frozenset[str]] = _TERMINAL_PHASES | frozenset({"missing"})
 _WAIT_DONE_PHASES: Final[frozenset[str]] = _TERMINAL_PHASES | frozenset({"blocked", "superseded"})
 _VALID_OBSERVED_PHASES: Final[frozenset[str]] = frozenset(
     {"queued", "running", "succeeded", "failed", "cancelled", "blocked"}
@@ -154,6 +155,185 @@ class _TaskPollOutcome:
     verdict: kernel.ProofVerdict
     reason: kernel.ReasonRef | None = None
     detail: str | None = None
+    next_attempt_number: int | None = None
+
+
+def _parse_attempt_number(attempt_id: str | None) -> int | None:
+    if not attempt_id:
+        return None
+    with suppress(kernel.ValidationError):
+        return kernel.AttemptId.parse(attempt_id).attempt_number
+    return None
+
+
+def _parse_next_attempt_number_from_entries(entries: Mapping[str, Any]) -> int | None:
+    raw_next = entries.get("next_attempt_number")
+    if raw_next is None or isinstance(raw_next, bool):
+        return None
+    try:
+        val = int(raw_next)
+    except (TypeError, ValueError):
+        return None
+    return val if val >= 1 else None
+
+
+def _reserved_attempt_id(tid: kernel.TaskId, expected_next: int) -> str:
+    return kernel.AttemptId(task_id=tid, attempt_number=expected_next).value
+
+
+def _coerce_attempt_id_str(raw: Any) -> str | None:
+    if type(raw) is str and raw:
+        return raw
+    val = getattr(raw, "value", None)
+    return val if type(val) is str and val else None
+
+
+def _reserve_next_attempt_number_direct(
+    qf: QueryFacade,
+    root_path: Path,
+    tid: kernel.TaskId,
+    view: Any,
+) -> tuple[int | None, str | None]:
+    """Return ``(reserved_next_attempt_number, raced_claimed_attempt_id)`` from authoritative task state."""
+    view_next = getattr(view, "next_attempt_number", None)
+    if isinstance(view_next, int) and not isinstance(view_next, bool) and view_next >= 1:
+        return view_next, None
+    task = qf.project_reader(root_path).read_task(tid, ensure_durable=False)
+    if task is None:
+        return None, None
+    task_att = getattr(task, "current_attempt", None)
+    if task_att is not None:
+        claimed_aid = _coerce_attempt_id_str(getattr(task_att, "attempt_id", None))
+        if claimed_aid is not None:
+            return None, claimed_aid
+    raw_next = getattr(task, "next_attempt_number", None)
+    if isinstance(raw_next, int) and not isinstance(raw_next, bool) and raw_next >= 1:
+        return raw_next, None
+    return None, None
+
+
+@dataclass(frozen=True, slots=True)
+class _AttemptPinDecision:
+    pinned_attempt_id: str | None
+    superseded: bool = False
+    reported_attempt_id: str | None = None
+    detail: str | None = None
+
+
+def _reconcile_attempt_pin(
+    tid: kernel.TaskId,
+    *,
+    eff_phase: str,
+    observed_attempt_id: str | None,
+    observed_attempt_number: int | None,
+    observed_next_attempt_number: int | None,
+    pinned_attempts: dict[str, str | None],
+    pinned_next_attempts: dict[str, int | None],
+) -> _AttemptPinDecision:
+    """Single source of truth for attempt reservation, pinning, and supersession detection."""
+    key = tid.value
+    pinned_id = pinned_attempts.get(key)
+    if pinned_id is None and observed_attempt_id is None and eff_phase in {"queued", "blocked"}:
+        if pinned_next_attempts.get(key) is None and observed_next_attempt_number is not None:
+            pinned_next_attempts[key] = observed_next_attempt_number
+    elif pinned_id is None and observed_attempt_id is not None:
+        expected_next = pinned_next_attempts.get(key)
+        cur_att_num = (
+            observed_attempt_number
+            if observed_attempt_number is not None
+            else _parse_attempt_number(observed_attempt_id)
+        )
+        if expected_next is not None and cur_att_num is not None and cur_att_num > expected_next:
+            reserved_aid = _reserved_attempt_id(tid, expected_next)
+            return _AttemptPinDecision(
+                pinned_attempt_id=None,
+                superseded=True,
+                reported_attempt_id=reserved_aid,
+                detail=f"Task {tid.value} reserved attempt #{expected_next} was superseded by attempt #{cur_att_num}.",
+            )
+        pinned_attempts[key] = observed_attempt_id
+        pinned_id = observed_attempt_id
+    elif pinned_id is None and observed_attempt_id is None and eff_phase in _WAIT_DONE_PHASES:
+        expected_next = pinned_next_attempts.get(key)
+        if (
+            expected_next is not None
+            and observed_next_attempt_number is not None
+            and observed_next_attempt_number > expected_next + 1
+        ):
+            reserved_aid = _reserved_attempt_id(tid, expected_next)
+            return _AttemptPinDecision(
+                pinned_attempt_id=None,
+                superseded=True,
+                reported_attempt_id=reserved_aid,
+                detail=(
+                    f"Task {tid.value} reserved attempt #{expected_next} was superseded "
+                    f"(next_attempt_number={observed_next_attempt_number})."
+                ),
+            )
+    if pinned_id is not None and (
+        eff_phase == "superseded" or (observed_attempt_id is not None and observed_attempt_id != pinned_id)
+    ):
+        return _AttemptPinDecision(
+            pinned_attempt_id=pinned_id,
+            superseded=True,
+            reported_attempt_id=pinned_id,
+            detail=f"Task {tid.value} attempt {pinned_id} was superseded.",
+        )
+    return _AttemptPinDecision(pinned_attempt_id=pinned_id)
+
+
+def _maybe_verify_reserved_terminal(
+    tid: kernel.TaskId,
+    pt: _TaskPollOutcome,
+    *,
+    eff_phase: str,
+    pinned_attempts: dict[str, str | None],
+    pinned_next_attempts: dict[str, int | None],
+    port: Any,
+    binding_key: BindingKey,
+    canonical_shared_root: str,
+    registry_revision: kernel.Revision,
+    binding_enabled: bool,
+    deadline_mono: float,
+    monotonic_fn: Callable[[], float],
+) -> tuple[_TaskPollOutcome, _AttemptPinDecision | None]:
+    """Validate a reservation via pinned point read when an unpinned terminal reply lacks attempt proof."""
+    key = tid.value
+    expected_next = pinned_next_attempts.get(key)
+    if (
+        expected_next is None
+        or pinned_attempts.get(key) is not None
+        or pt.attempt_id is not None
+        or pt.next_attempt_number is not None
+        or eff_phase not in _WAIT_DONE_PHASES
+        or eff_phase in {"cleaned", "missing", "superseded"}
+    ):
+        return pt, None
+    reserved_aid = _reserved_attempt_id(tid, expected_next)
+    pt_check = _poll_task_isolated(
+        tid,
+        port=port,
+        binding_key=binding_key,
+        canonical_shared_root=canonical_shared_root,
+        registry_revision=registry_revision,
+        binding_enabled=binding_enabled,
+        deadline_mono=deadline_mono,
+        pinned_attempt_id=reserved_aid,
+        monotonic_fn=monotonic_fn,
+    )
+    if pt_check.timed_out or not pt_check.verified:
+        return pt_check, None
+    check_phase = pt_check.phase if pt_check.phase is not None else eff_phase
+    if check_phase == "superseded" or (
+        pt_check.next_attempt_number is not None and pt_check.next_attempt_number > expected_next + 1
+    ):
+        return pt_check, _AttemptPinDecision(
+            pinned_attempt_id=None,
+            superseded=True,
+            reported_attempt_id=reserved_aid,
+            detail=f"Task {tid.value} reserved attempt #{expected_next} was superseded.",
+        )
+    return pt_check, None
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,9 +396,14 @@ def _poll_task_isolated(
     registry_revision: kernel.Revision,
     binding_enabled: bool,
     deadline_mono: float,
+    pinned_attempt_id: str | None = None,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> _TaskPollOutcome:
     tok = secrets.token_hex(8)
+    pinned_aid: kernel.AttemptId | None = None
+    if pinned_attempt_id is not None:
+        with suppress(kernel.ValidationError):
+            pinned_aid = kernel.AttemptId.parse(pinned_attempt_id)
     req = PortRequest(
         request_id=kernel.RequestId(f"wait-req-{tok}"),
         tx_id=kernel.TxId(f"wait-tx-{tok}"),
@@ -230,7 +415,7 @@ def _poll_task_isolated(
         actor_capabilities=kernel.PrincipalCapabilities.OBSERVE,
         binding_enabled=binding_enabled,
         source_revisions={},
-        payload=ObserveScopeStateRequestPayload(scope_kind="attempt", task_id=task_id),
+        payload=ObserveScopeStateRequestPayload(scope_kind="attempt", task_id=task_id, attempt_id=pinned_aid),
         deadline_mono=deadline_mono,
     )
     event, timed_out, reason_ref, detail = _execute_isolated_rpc(
@@ -257,9 +442,46 @@ def _poll_task_isolated(
     if entries.get("task_tombstone") == "true":
         return _TaskPollOutcome("cleaned", None, True, False, True, kernel.ProofVerdict.VERIFIED, None, None)
     if entries.get("task_missing") == "true":
-        return _TaskPollOutcome("missing", None, False, False, True, kernel.ProofVerdict.VERIFIED, None, None)
+        return _TaskPollOutcome(
+            "missing",
+            None,
+            True,
+            False,
+            True,
+            kernel.ProofVerdict.VERIFIED,
+            kernel.ReasonRef("task", "not_found"),
+            "task_missing",
+        )
+    if entries.get("superseded") == "true" or entries.get("detached") == "true":
+        att_id = entries.get("attempt_id")
+        eff_att = att_id if type(att_id) is str else pinned_attempt_id
+        return _TaskPollOutcome("superseded", eff_att, True, False, True, kernel.ProofVerdict.VERIFIED, None, None)
     phase = entries.get("task_phase")
     att_id = entries.get("attempt_id")
+    eff_att = att_id if type(att_id) is str else None
+    next_att_num = _parse_next_attempt_number_from_entries(entries)
+    if pinned_attempt_id is not None:
+        if eff_att is not None and eff_att != pinned_attempt_id:
+            return _TaskPollOutcome(
+                "superseded", pinned_attempt_id, True, False, True, kernel.ProofVerdict.VERIFIED, None, None
+            )
+        shared_outcome = entries.get("shared_outcome")
+        if (
+            entries.get("shared_settled") == "true"
+            and type(shared_outcome) is str
+            and shared_outcome in _WAIT_DONE_PHASES
+        ):
+            return _TaskPollOutcome(
+                shared_outcome,
+                pinned_attempt_id,
+                True,
+                False,
+                True,
+                kernel.ProofVerdict.VERIFIED,
+                None,
+                None,
+                next_attempt_number=next_att_num,
+            )
     if type(phase) is not str or not phase:
         return _TaskPollOutcome(
             None, None, False, False, False, kernel.ProofVerdict.UNVERIFIED, reason_ref, "missing task_phase"
@@ -267,13 +489,14 @@ def _poll_task_isolated(
     terminal = phase in _WAIT_DONE_PHASES or entries.get("shared_settled") == "true"
     return _TaskPollOutcome(
         phase,
-        att_id if type(att_id) is str else None,
+        eff_att,
         bool(terminal),
         False,
         True,
         kernel.ProofVerdict.VERIFIED,
         None,
         None,
+        next_attempt_number=next_att_num,
     )
 
 
@@ -425,6 +648,161 @@ def _aggregate_wait_results(results: Sequence[WaitResult], *, elapsed: float, ti
     )
 
 
+def _check_pinned_attempt_direct(
+    qf: QueryFacade,
+    root_path: Path,
+    tid: kernel.TaskId,
+    pinned_id: str,
+) -> tuple[str | None, int | None]:
+    """Return ``(override_phase, exit_code)`` when ``pinned_id`` is superseded or settled."""
+    listing = list_task_attempts(qf, tid, shared_root=root_path)
+    pinned_att = next((a for a in listing.attempts if a.attempt_id == pinned_id), None)
+    if pinned_att is not None:
+        has_successor = any(a.attempt_number > pinned_att.attempt_number for a in listing.attempts)
+        if has_successor or pinned_att.phase in {"superseded", "detached"}:
+            return "superseded", None
+        if pinned_att.phase in _WAIT_DONE_PHASES:
+            return pinned_att.phase, pinned_att.exit_code
+    return None, None
+
+
+def _poll_isolated_task_step(
+    tid: kernel.TaskId,
+    cur: WaitResult,
+    *,
+    pinned_attempt_id: str | None,
+    port: Any,
+    binding_key: BindingKey,
+    canonical_shared_root: str,
+    registry_revision: kernel.Revision,
+    binding_enabled: bool,
+    started: float,
+    deadline_mono: float,
+    pinned_attempts: dict[str, str | None],
+    pinned_next_attempts: dict[str, int | None],
+    monotonic_fn: Callable[[], float],
+) -> tuple[WaitResult, bool]:
+    """Execute one isolated point-poll step with pin reconciliation and reservation verification."""
+    pt = _poll_task_isolated(
+        tid,
+        port=port,
+        binding_key=binding_key,
+        canonical_shared_root=canonical_shared_root,
+        registry_revision=registry_revision,
+        binding_enabled=binding_enabled,
+        deadline_mono=deadline_mono,
+        pinned_attempt_id=pinned_attempt_id,
+        monotonic_fn=monotonic_fn,
+    )
+    elapsed = max(0.0, monotonic_fn() - started)
+    if pt.timed_out:
+        return _timeout_result(tid.value, elapsed, pt.detail), True
+
+    def _unverified(outcome: _TaskPollOutcome, t_elapsed: float) -> tuple[WaitResult, bool]:
+        cov_err = CoverageEnvelope(
+            state=(
+                CoverageState.INCOMPLETE
+                if outcome.verdict is kernel.ProofVerdict.INCOMPLETE
+                else CoverageState.UNVERIFIED
+            ),
+            verdict=outcome.verdict,
+            reason=outcome.reason,
+        )
+        note = f" ({outcome.detail})" if outcome.detail else ""
+        return WaitResult(
+            tid.value,
+            False,
+            cur.phase,
+            t_elapsed,
+            False,
+            pinned_attempt_id or cur.attempt_id,
+            None,
+            cov_err,
+            f"Task {tid.value} observation unverified{note}.",
+        ), False
+
+    if not pt.verified:
+        return _unverified(pt, elapsed)
+    eff_phase = pt.phase if pt.phase is not None else cur.phase
+    if eff_phase == "missing":
+        cov_missing = CoverageEnvelope(
+            state=CoverageState.VERIFIED,
+            verdict=kernel.ProofVerdict.VERIFIED,
+            reason=pt.reason,
+        )
+        return WaitResult(
+            tid.value,
+            True,
+            "missing",
+            elapsed,
+            False,
+            None,
+            None,
+            cov_missing,
+            f"Task {tid.value} is missing.",
+        ), False
+    pin = _reconcile_attempt_pin(
+        tid,
+        eff_phase=eff_phase,
+        observed_attempt_id=pt.attempt_id,
+        observed_attempt_number=None,
+        observed_next_attempt_number=pt.next_attempt_number,
+        pinned_attempts=pinned_attempts,
+        pinned_next_attempts=pinned_next_attempts,
+    )
+    if not pin.superseded:
+        pt_check, check_pin = _maybe_verify_reserved_terminal(
+            tid,
+            pt,
+            eff_phase=eff_phase,
+            pinned_attempts=pinned_attempts,
+            pinned_next_attempts=pinned_next_attempts,
+            port=port,
+            binding_key=binding_key,
+            canonical_shared_root=canonical_shared_root,
+            registry_revision=registry_revision,
+            binding_enabled=binding_enabled,
+            deadline_mono=deadline_mono,
+            monotonic_fn=monotonic_fn,
+        )
+        if pt_check is not pt:
+            elapsed = max(0.0, monotonic_fn() - started)
+            if pt_check.timed_out:
+                return _timeout_result(tid.value, elapsed, pt_check.detail), True
+            if not pt_check.verified:
+                return _unverified(pt_check, elapsed)
+            pt = pt_check
+            eff_phase = pt.phase if pt.phase is not None else eff_phase
+            if check_pin is not None:
+                pin = check_pin
+    cov_ok = CoverageEnvelope(state=CoverageState.VERIFIED, verdict=kernel.ProofVerdict.VERIFIED)
+    if pin.superseded:
+        return WaitResult(
+            tid.value,
+            True,
+            "superseded",
+            elapsed,
+            False,
+            pin.reported_attempt_id,
+            None,
+            cov_ok,
+            pin.detail or f"Task {tid.value} is superseded.",
+        ), False
+    eff_terminal = pt.terminal or eff_phase == "superseded"
+    eff_att = pt.attempt_id or pin.pinned_attempt_id or cur.attempt_id
+    return WaitResult(
+        tid.value,
+        eff_terminal,
+        eff_phase,
+        elapsed,
+        False,
+        eff_att,
+        None,
+        cov_ok,
+        f"Task {tid.value} is {eff_phase}.",
+    ), False
+
+
 def _poll_one(
     tid: kernel.TaskId,
     cur: WaitResult,
@@ -438,67 +816,98 @@ def _poll_one(
     enabled: bool,
     started: float,
     deadline: float | None,
+    pinned_attempts: dict[str, str | None],
+    pinned_next_attempts: dict[str, int | None],
     monotonic_fn: Callable[[], float],
 ) -> tuple[WaitResult, bool]:
     now = monotonic_fn()
     if deadline is not None and deadline - now <= 0.0:
         return _timeout_result(tid.value, max(0.0, now - started)), True
+    pinned_id = pinned_attempts.get(tid.value)
     if port is not None:
         assert deadline is not None
-        pt = _poll_task_isolated(
+        return _poll_isolated_task_step(
             tid,
+            cur,
+            pinned_attempt_id=pinned_id,
             port=port,
             binding_key=binding_key,
             canonical_shared_root=canonical,
             registry_revision=rev,
             binding_enabled=enabled,
+            started=started,
             deadline_mono=deadline,
+            pinned_attempts=pinned_attempts,
+            pinned_next_attempts=pinned_next_attempts,
             monotonic_fn=monotonic_fn,
         )
-        elapsed = max(0.0, monotonic_fn() - started)
-        if pt.timed_out:
-            return _timeout_result(tid.value, elapsed, pt.detail), True
-        if pt.verified:
-            eff_phase = pt.phase if pt.phase is not None else cur.phase
-            cov = CoverageEnvelope(state=CoverageState.VERIFIED, verdict=kernel.ProofVerdict.VERIFIED)
-            return WaitResult(
-                tid.value,
-                pt.terminal,
-                eff_phase,
-                elapsed,
-                False,
-                pt.attempt_id or cur.attempt_id,
-                None,
-                cov,
-                f"Task {tid.value} is {eff_phase}.",
-            ), False
-        cov_err = CoverageEnvelope(
-            state=(
-                CoverageState.INCOMPLETE if pt.verdict is kernel.ProofVerdict.INCOMPLETE else CoverageState.UNVERIFIED
-            ),
-            verdict=pt.verdict,
-            reason=pt.reason,
-        )
-        note = f" ({pt.detail})" if pt.detail else ""
+    view = inspect_task(qf, tid, shared_root=root_path, enable_pull=False)
+    elapsed = max(0.0, monotonic_fn() - started)
+    if view.phase == "missing":
         return WaitResult(
             tid.value,
-            False,
-            cur.phase,
+            True,
+            "missing",
             elapsed,
             False,
-            cur.attempt_id,
             None,
-            cov_err,
-            f"Task {tid.value} observation unverified{note}.",
+            None,
+            view.coverage,
+            f"Task {tid.value} is missing.",
         ), False
-    view = inspect_task(qf, tid, shared_root=root_path, enable_pull=False)
-    att_id = view.current_attempt.attempt_id if view.current_attempt is not None else cur.attempt_id
-    exit_code = view.current_attempt.exit_code if view.current_attempt is not None else None
+    cur_att = getattr(view, "current_attempt", None)
+    cur_att_id = cur_att.attempt_id if cur_att is not None else None
+    cur_att_num = getattr(cur_att, "attempt_number", None) if cur_att is not None else _parse_attempt_number(cur_att_id)
+    obs_next: int | None = None
+    if pinned_id is None and cur_att_id is None and view.phase in {"queued", "blocked"}:
+        if pinned_next_attempts.get(tid.value) is None:
+            obs_next, raced_att_id = _reserve_next_attempt_number_direct(qf, root_path, tid, view)
+            if raced_att_id is not None:
+                cur_att_id = raced_att_id
+                cur_att_num = _parse_attempt_number(raced_att_id)
+    pin = _reconcile_attempt_pin(
+        tid,
+        eff_phase=view.phase,
+        observed_attempt_id=cur_att_id,
+        observed_attempt_number=cur_att_num,
+        observed_next_attempt_number=obs_next,
+        pinned_attempts=pinned_attempts,
+        pinned_next_attempts=pinned_next_attempts,
+    )
+    if pin.superseded:
+        return WaitResult(
+            tid.value,
+            True,
+            "superseded",
+            elapsed,
+            False,
+            pin.reported_attempt_id,
+            None,
+            view.coverage,
+            pin.detail or f"Task {tid.value} is superseded.",
+        ), False
+    pinned_id = pin.pinned_attempt_id
+    if pinned_id is not None and cur_att_id is None:
+        ovr_phase, ovr_exit = _check_pinned_attempt_direct(qf, root_path, tid, pinned_id)
+        if ovr_phase is not None:
+            return WaitResult(
+                tid.value,
+                True,
+                ovr_phase,
+                elapsed,
+                False,
+                pinned_id,
+                ovr_exit,
+                view.coverage,
+                f"Task {tid.value} is {ovr_phase}.",
+            ), False
+    att_id = cur_att_id if cur_att_id is not None else (pinned_id or cur.attempt_id)
+    exit_code = cur_att.exit_code if cur_att is not None else None
     return WaitResult(
         tid.value,
         view.phase in _WAIT_DONE_PHASES,
         view.phase,
-        max(0.0, monotonic_fn() - started),
+        elapsed,
         False,
         att_id,
         exit_code,
@@ -525,6 +934,7 @@ def wait_for_tasks(
     binding_enabled: bool | None = None,
     allow_volatile_for_test: bool = False,
     facade: QueryFacade | None = None,
+    pinned_attempts: Mapping[str, str | None] | None = None,
     scan_limit: int = 200,
     monotonic_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -583,6 +993,8 @@ def wait_for_tasks(
             grp_states: dict[str, WaitResult] = {
                 tid.value: WaitResult(tid.value, False, "unknown", 0.0) for tid in task_ids
             }
+            grp_pinned_attempts: dict[str, str | None] = dict(pinned_attempts) if pinned_attempts is not None else {}
+            grp_pinned_next_attempts: dict[str, int | None] = {}
             frozen_ids: list[str] | None = None
             while True:
                 now = monotonic_fn()
@@ -688,22 +1100,36 @@ def wait_for_tasks(
                         )
                 cov_ok = CoverageEnvelope(state=CoverageState.VERIFIED, verdict=kernel.ProofVerdict.VERIFIED)
                 # Pass 1: apply ALL complete Group sweep results before any point-fallback RPC.
+                # Never overwrite an already-observed terminal outcome (e.g. a failure before retry).
+                need_point_ids: list[str] = []
                 for tid_s in frozen_ids:
+                    cur_item = grp_states.get(tid_s)
+                    if cur_item is not None and cur_item.terminal:
+                        continue
                     if tid_s in members:
                         phase = members[tid_s]
+                        is_pinned = grp_pinned_attempts.get(tid_s) is not None
+                        is_reserved_only = not is_pinned and grp_pinned_next_attempts.get(tid_s) is not None
+                        if is_pinned or is_reserved_only or phase not in _WAIT_DONE_PHASES:
+                            if cur_item is None:
+                                grp_states[tid_s] = WaitResult(tid_s, False, phase, elapsed)
+                            need_point_ids.append(tid_s)
+                            continue
                         grp_states[tid_s] = WaitResult(
                             tid_s,
                             phase in _WAIT_DONE_PHASES,
                             phase,
                             elapsed,
                             False,
-                            None,
+                            grp_pinned_attempts.get(tid_s),
                             None,
                             cov_ok,
                             f"Task {tid_s} is {phase}.",
                         )
-                    elif tid_s not in grp_states:
-                        grp_states[tid_s] = WaitResult(tid_s, False, "unknown", elapsed)
+                    else:
+                        if cur_item is None:
+                            grp_states[tid_s] = WaitResult(tid_s, False, "unknown", elapsed)
+                        need_point_ids.append(tid_s)
 
                 ordered_grp = [grp_states[tid_s] for tid_s in frozen_ids]
                 if (mode == "any" and any(item.terminal for item in ordered_grp)) or all(
@@ -711,64 +1137,33 @@ def wait_for_tasks(
                 ):
                     return _aggregate_wait_results(ordered_grp, elapsed=elapsed, timed_out=False)
 
-                # Pass 2: point-fallback RPCs only for non-terminal tasks absent from the Group sweep.
+                # Pass 2: point-fallback RPCs for non-terminal tasks absent from the sweep or with pinned identities.
                 timed_out_grp = False
-                for tid_s in frozen_ids:
-                    if tid_s in members or grp_states[tid_s].terminal:
+                for tid_s in need_point_ids:
+                    if grp_states[tid_s].terminal:
                         continue
                     cur_item = grp_states[tid_s]
-                    pt = _poll_task_isolated(
+                    res_item, item_timed_out = _poll_isolated_task_step(
                         kernel.TaskId(tid_s),
+                        cur_item,
+                        pinned_attempt_id=grp_pinned_attempts.get(tid_s) or cur_item.attempt_id,
                         port=port_grp,
                         binding_key=bk,
                         canonical_shared_root=canonical,
                         registry_revision=rev,
                         binding_enabled=enabled,
+                        started=started,
                         deadline_mono=deadline,
+                        pinned_attempts=grp_pinned_attempts,
+                        pinned_next_attempts=grp_pinned_next_attempts,
                         monotonic_fn=monotonic_fn,
                     )
-                    t_elapsed = max(0.0, monotonic_fn() - started)
-                    if pt.timed_out:
-                        grp_states[tid_s] = _timeout_result(tid_s, t_elapsed, pt.detail)
+                    grp_states[tid_s] = res_item
+                    if item_timed_out:
                         timed_out_grp = True
-                    elif pt.verified:
-                        eff_phase = pt.phase if pt.phase is not None else cur_item.phase
-                        grp_states[tid_s] = WaitResult(
-                            tid_s,
-                            pt.terminal,
-                            eff_phase,
-                            t_elapsed,
-                            False,
-                            pt.attempt_id or cur_item.attempt_id,
-                            None,
-                            cov_ok,
-                            f"Task {tid_s} is {eff_phase}.",
-                        )
-                        if mode == "any" and pt.terminal:
-                            ordered_grp = [grp_states[k] for k in frozen_ids]
-                            return _aggregate_wait_results(ordered_grp, elapsed=t_elapsed, timed_out=False)
-                    else:
-                        pt_cov = CoverageEnvelope(
-                            state=(
-                                CoverageState.INCOMPLETE
-                                if pt.verdict is kernel.ProofVerdict.INCOMPLETE
-                                else CoverageState.UNVERIFIED
-                            ),
-                            verdict=pt.verdict,
-                            reason=pt.reason,
-                        )
-                        note = f" ({pt.detail})" if pt.detail else ""
-                        grp_states[tid_s] = WaitResult(
-                            tid_s,
-                            False,
-                            cur_item.phase,
-                            t_elapsed,
-                            False,
-                            cur_item.attempt_id,
-                            None,
-                            pt_cov,
-                            f"Task {tid_s} point observation unverified{note}.",
-                        )
+                    elif mode == "any" and res_item.terminal:
+                        ordered_grp = [grp_states[k] for k in frozen_ids]
+                        return _aggregate_wait_results(ordered_grp, elapsed=res_item.elapsed_seconds, timed_out=False)
                 ordered_grp = [grp_states[tid_s] for tid_s in frozen_ids]
                 if all(item.terminal for item in ordered_grp):
                     return _aggregate_wait_results(
@@ -813,11 +1208,12 @@ def wait_for_tasks(
                     )
                 cursor = page.next_cursor
         for raw in selectors:
-            resolved_ids = (
-                (raw,)
-                if type(raw) is kernel.TaskId
-                else qf.run_read_only(
-                    lambda s=raw: resolve_target(
+            sel_str = raw.value if type(raw) is kernel.TaskId else str(raw)
+            if type(raw) is kernel.TaskId and isolated_port is not None:
+                resolved_ids: tuple[kernel.TaskId, ...] = (raw,)
+            else:
+                resolved_ids = qf.run_read_only(
+                    lambda s=sel_str: resolve_target(
                         s,
                         shared_root=root_path,
                         runtime_root=rt_path,
@@ -827,7 +1223,6 @@ def wait_for_tasks(
                         scan_limit=scan_limit,
                     )
                 ).task_ids
-            )
             for tid in resolved_ids:
                 if tid not in seen:
                     seen.add(tid)
@@ -856,6 +1251,11 @@ def wait_for_tasks(
         port = None
 
     states = {tid: WaitResult(tid.value, False, "unknown", 0.0) for tid in task_ids}
+    pinned_map: dict[str, str | None] = {
+        tid.value: (pinned_attempts.get(tid.value) if pinned_attempts is not None else None) for tid in task_ids
+    }
+    pinned_next_map: dict[str, int | None] = {tid.value: None for tid in task_ids}
+    unverified_streaks: dict[kernel.TaskId, int] = {tid: 0 for tid in task_ids}
     while True:
         timed_out_any = False
         for tid in task_ids:
@@ -873,8 +1273,32 @@ def wait_for_tasks(
                 enabled=enabled,
                 started=started,
                 deadline=deadline,
+                pinned_attempts=pinned_map,
+                pinned_next_attempts=pinned_next_map,
                 monotonic_fn=monotonic_fn,
             )
+            cov = states[tid].coverage
+            if (
+                deadline is None
+                and not states[tid].terminal
+                and (cov is None or cov.state is not CoverageState.VERIFIED)
+            ):
+                unverified_streaks[tid] += 1
+                if unverified_streaks[tid] >= 5:
+                    cur_s = states[tid]
+                    states[tid] = WaitResult(
+                        cur_s.task_id,
+                        True,
+                        cur_s.phase,
+                        cur_s.elapsed_seconds,
+                        cur_s.timed_out,
+                        cur_s.attempt_id,
+                        cur_s.exit_code,
+                        cur_s.coverage,
+                        cur_s.summary,
+                    )
+            else:
+                unverified_streaks[tid] = 0
             timed_out_any = timed_out_any or timed_out
             if mode == "any" and states[tid].terminal:
                 ordered = [states[t] for t in task_ids]
@@ -914,6 +1338,7 @@ def wait_for_task(
     binding_enabled: bool | None = None,
     allow_volatile_for_test: bool = False,
     facade: QueryFacade | None = None,
+    attempt_id: str | None = None,
     monotonic_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> WaitResult:
@@ -935,6 +1360,7 @@ def wait_for_task(
         binding_enabled=binding_enabled,
         allow_volatile_for_test=allow_volatile_for_test,
         facade=facade,
+        pinned_attempts={tid.value: attempt_id} if attempt_id is not None else None,
         monotonic_fn=monotonic_fn,
         sleep_fn=sleep_fn,
     ).results[0]
@@ -986,6 +1412,31 @@ def _read_raw_log_slice(
                     os.close(fd)
 
 
+def _is_attempt_finished(
+    qf: QueryFacade,
+    root_path: Path,
+    tid: kernel.TaskId,
+    aid: kernel.AttemptId,
+) -> bool:
+    task_view = inspect_task(qf, tid, shared_root=root_path, enable_pull=False)
+    if task_view.phase in _STOP_FOLLOW_PHASES:
+        return True
+    cur_att = getattr(task_view, "current_attempt", None)
+    if cur_att is not None:
+        if cur_att.attempt_id != aid.value:
+            return True
+        if cur_att.phase in (_STOP_FOLLOW_PHASES | frozenset({"superseded"})):
+            return True
+        return False
+    listing = list_task_attempts(qf, tid, shared_root=root_path)
+    att = next((a for a in listing.attempts if a.attempt_id == aid.value), None)
+    if att is None:
+        return task_view.phase in _STOP_FOLLOW_PHASES
+    if any(a.attempt_number > att.attempt_number for a in listing.attempts):
+        return True
+    return att.phase in (_STOP_FOLLOW_PHASES | frozenset({"superseded"}))
+
+
 def stream_task_logs(
     task_id: kernel.TaskId | str,
     *,
@@ -995,6 +1446,7 @@ def stream_task_logs(
     attempt_id: kernel.AttemptId | str | None = None,
     runtime_root: Path | str | None = None,
     tail_bytes: int | None = None,
+    tail_lines: int | None = None,
     offset: int | None = None,
     max_bytes: int = DEFAULT_LOG_RANGE_MAX_BYTES,
     follow: bool = False,
@@ -1013,17 +1465,47 @@ def stream_task_logs(
     layout = project.ProjectLayout(root_path)
     started = monotonic_fn()
     total_written = 0
-    cursor_offset: int | None = offset
+    if tail_lines is not None and tail_lines < 1:
+        raise UsageError("--tail must be a positive integer.", code="invalid_tail")
+    cursor_offset: int | None = 0 if (offset is None and tail_bytes is None and tail_lines is None) else offset
     read_cap = tail_bytes if (offset is None and tail_bytes is not None) else max_bytes
     if read_cap < 1:
         raise UsageError("max_bytes/tail_bytes must be >= 1.", code="invalid_log_limit")
 
-    meta = read_task_log_range(qf, tid, attempt_id=attempt_id, max_bytes=1, shared_root=root_path)
-    if meta.attempt_id is None:
+    eff_attempt_id = attempt_id
+    if follow and eff_attempt_id is None:
+        initial_view = inspect_task(qf, tid, shared_root=root_path, enable_pull=False)
+        while (
+            getattr(initial_view, "current_attempt", None) is None
+            and initial_view.phase in {"queued", "blocked"}
+            and (stop_event is None or not stop_event.is_set())
+            and (max_follow_seconds is None or (monotonic_fn() - started) < max_follow_seconds)
+        ):
+            if poll_interval_seconds > 0.0:
+                sleep_fn(poll_interval_seconds)
+            initial_view = inspect_task(qf, tid, shared_root=root_path, enable_pull=False)
+        init_att = getattr(initial_view, "current_attempt", None)
+        if init_att is not None:
+            eff_attempt_id = init_att.attempt_id
+
+    meta = read_task_log_range(qf, tid, attempt_id=eff_attempt_id, max_bytes=1, shared_root=root_path)
+    while meta.attempt_id is None:
         reason_code = meta.reason.code if meta.reason is not None else "attempt_not_found"
+        if reason_code in {"unsafe_log_path", "log_unreadable"}:
+            _write_stderr_line(stderr_stream, f"qexp logs: no attempt log for {tid.value} ({reason_code}).")
+            raise OperationalError(f"Log for {tid.value} is unavailable ({reason_code}).", code=reason_code)
+        if (
+            follow
+            and eff_attempt_id is None
+            and (stop_event is None or not stop_event.is_set())
+            and (max_follow_seconds is None or (monotonic_fn() - started) < max_follow_seconds)
+            and inspect_task(qf, tid, shared_root=root_path, enable_pull=False).phase not in _STOP_FOLLOW_PHASES
+        ):
+            if poll_interval_seconds > 0.0:
+                sleep_fn(poll_interval_seconds)
+            meta = read_task_log_range(qf, tid, attempt_id=eff_attempt_id, max_bytes=1, shared_root=root_path)
+            continue
         _write_stderr_line(stderr_stream, f"qexp logs: no attempt log for {tid.value} ({reason_code}).")
-        if reason_code == "unsafe_log_path":
-            raise OperationalError(f"Log path for {tid.value} is unsafe.", code="unsafe_log_path")
         return 0
     try:
         aid = kernel.AttemptId.parse(meta.attempt_id)
@@ -1033,16 +1515,31 @@ def stream_task_logs(
         raise OperationalError(f"Unsafe log path for {tid.value}/{meta.attempt_id}.", code="unsafe_log_path") from exc
 
     rel = Path(tid.value) / f"{aid.value}.log"
+    if tail_lines is not None and offset is None:
+        raw_tail, tail_total = read_task_log_tail_lines(
+            tid,
+            tail_lines,
+            shared_root=root_path,
+            attempt_id=aid.value,
+            runtime_root=rt_path,
+            stderr_stream=stderr_stream,
+            facade=qf,
+        )
+        if raw_tail:
+            _write_stdout_bytes(stdout_stream, raw_tail)
+            total_written += len(raw_tail)
+        cursor_offset = tail_total
     last_inode: tuple[int, int] | None = None
+    terminal_retry_done = False
     while True:
         res = qf.run_read_only(
             lambda: _read_raw_log_slice(layout.logs_dir, rel, offset=cursor_offset, max_bytes=read_cap)
         )
         if res[0] is None:
             err_code = res[1]
-            if err_code == "unsafe_log_path":
-                _write_stderr_line(stderr_stream, f"qexp logs: unsafe log path for {tid.value}/{aid.value}.")
-                raise OperationalError(f"Unsafe log path for {tid.value}/{aid.value}.", code="unsafe_log_path")
+            if err_code in {"unsafe_log_path", "log_unreadable"}:
+                _write_stderr_line(stderr_stream, f"qexp logs: {err_code} for {tid.value}/{aid.value}.")
+                raise OperationalError(f"Log for {tid.value}/{aid.value} is unavailable ({err_code}).", code=err_code)
             if err_code != "log_not_found" or not follow:
                 _write_stderr_line(stderr_stream, f"qexp logs: {err_code} for {tid.value}/{aid.value}.")
                 if not follow:
@@ -1051,11 +1548,47 @@ def stream_task_logs(
             raw_bytes, start_pos, file_size, inode_key = res  # type: ignore[misc]
             if last_inode is not None and inode_key != last_inode:
                 _write_stderr_line(stderr_stream, f"qexp logs: log rotated for {tid.value}/{aid.value}; restarting.")
-                cursor_offset, last_inode = 0, inode_key
+                last_inode = inode_key
+                if tail_lines is not None:
+                    raw_tail, tail_total = read_task_log_tail_lines(
+                        tid,
+                        tail_lines,
+                        shared_root=root_path,
+                        attempt_id=aid.value,
+                        runtime_root=rt_path,
+                        stderr_stream=stderr_stream,
+                        facade=qf,
+                    )
+                    if raw_tail:
+                        _write_stdout_bytes(stdout_stream, raw_tail)
+                        total_written += len(raw_tail)
+                    cursor_offset = tail_total
+                elif tail_bytes is not None:
+                    cursor_offset, read_cap = None, tail_bytes
+                else:
+                    cursor_offset = 0
                 continue
             if cursor_offset is not None and file_size < cursor_offset:
                 _write_stderr_line(stderr_stream, f"qexp logs: log truncated for {tid.value}/{aid.value}; restarting.")
-                cursor_offset, last_inode = 0, inode_key
+                last_inode = inode_key
+                if tail_lines is not None:
+                    raw_tail, tail_total = read_task_log_tail_lines(
+                        tid,
+                        tail_lines,
+                        shared_root=root_path,
+                        attempt_id=aid.value,
+                        runtime_root=rt_path,
+                        stderr_stream=stderr_stream,
+                        facade=qf,
+                    )
+                    if raw_tail:
+                        _write_stdout_bytes(stdout_stream, raw_tail)
+                        total_written += len(raw_tail)
+                    cursor_offset = tail_total
+                elif tail_bytes is not None:
+                    cursor_offset, read_cap = None, tail_bytes
+                else:
+                    cursor_offset = 0
                 continue
             last_inode = inode_key
             if raw_bytes:
@@ -1071,11 +1604,26 @@ def stream_task_logs(
         if max_follow_seconds is not None and (monotonic_fn() - started) >= max_follow_seconds:
             _write_stderr_line(stderr_stream, f"qexp logs: follow limit reached for {tid.value}.")
             return total_written
-        if inspect_task(qf, tid, shared_root=root_path, enable_pull=False).phase in _TERMINAL_PHASES:
+        if _is_attempt_finished(qf, root_path, tid, aid):
             tail = qf.run_read_only(
                 lambda: _read_raw_log_slice(layout.logs_dir, rel, offset=cursor_offset, max_bytes=_READ_CHUNK_BYTES)
             )
-            if tail[0] is not None and tail[0]:
+            if tail[0] is None:
+                tail_err = tail[1]
+                if tail_err == "unsafe_log_path":
+                    _write_stderr_line(stderr_stream, f"qexp logs: unsafe log path for {tid.value}/{aid.value}.")
+                    raise OperationalError(f"Unsafe log path for {tid.value}/{aid.value}.", code="unsafe_log_path")
+                if not terminal_retry_done:
+                    terminal_retry_done = True
+                    if poll_interval_seconds > 0.0:
+                        sleep_fn(poll_interval_seconds)
+                    continue
+                _write_stderr_line(stderr_stream, f"qexp logs: {tail_err} for {tid.value}/{aid.value}.")
+                raise OperationalError(
+                    f"Log for terminal task {tid.value}/{aid.value} is unavailable ({tail_err}).",
+                    code=tail_err,
+                )
+            if tail[0]:
                 raw_tail, tail_start, tail_total, _ = tail  # type: ignore[misc]
                 _write_stdout_bytes(stdout_stream, raw_tail)
                 total_written += len(raw_tail)
@@ -1122,8 +1670,8 @@ def read_task_log_tail_lines(
     if meta.attempt_id is None:
         reason_code = meta.reason.code if meta.reason is not None else "attempt_not_found"
         _write_stderr_line(stderr_stream, f"qexp logs: no attempt log for {tid.value} ({reason_code}).")
-        if reason_code == "unsafe_log_path":
-            raise OperationalError(f"Log path for {tid.value} is unsafe.", code="unsafe_log_path")
+        if reason_code in {"unsafe_log_path", "log_unreadable"}:
+            raise OperationalError(f"Log for {tid.value} is unavailable ({reason_code}).", code=reason_code)
         return b"", 0
     try:
         aid = kernel.AttemptId.parse(meta.attempt_id)
@@ -1137,8 +1685,8 @@ def read_task_log_tail_lines(
     if head[0] is None:
         err_code = head[1]
         _write_stderr_line(stderr_stream, f"qexp logs: {err_code} for {tid.value}/{aid.value}.")
-        if err_code == "unsafe_log_path":
-            raise OperationalError(f"Unsafe log path for {tid.value}/{aid.value}.", code="unsafe_log_path")
+        if err_code in {"unsafe_log_path", "log_unreadable"}:
+            raise OperationalError(f"Log for {tid.value}/{aid.value} is unavailable ({err_code}).", code=err_code)
         return b"", 0
 
     total = int(head[2])  # type: ignore[misc]
@@ -1153,7 +1701,13 @@ def read_task_log_tail_lines(
         res = qf.run_read_only(
             lambda s=win_start, n=win_len: _read_raw_log_slice(layout.logs_dir, rel, offset=s, max_bytes=n)
         )
-        if res[0] is None or not res[0]:
+        if res[0] is None:
+            err_code = res[1]
+            if err_code in {"unsafe_log_path", "log_unreadable"}:
+                _write_stderr_line(stderr_stream, f"qexp logs: {err_code} for {tid.value}/{aid.value}.")
+                raise OperationalError(f"Log for {tid.value}/{aid.value} is unavailable ({err_code}).", code=err_code)
+            break
+        if not res[0]:
             break
         part = res[0]
         chunks.append(part)

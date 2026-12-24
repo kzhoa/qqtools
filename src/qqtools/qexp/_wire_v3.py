@@ -357,6 +357,16 @@ def semantic_key_v3(payload: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def advancement_key_v3(payload: dict[str, Any]) -> tuple[Any, ...]:
+    """Return a progress-only v3 key covering ``activity.{stage,current,total,unit}`` and ``overall.{current,total,unit}``."""
+    body = payload["progress"] if type(payload.get("progress")) is dict else payload
+    act, ovr = body.get("activity", {}), body.get("overall")
+    return (
+        tuple(act.get(k) for k in ("stage", "current", "total", "unit")),
+        tuple(ovr.get(k) for k in ("current", "total", "unit")) if type(ovr) is dict else None,
+    )
+
+
 __all__ = (
     "MAX_LABEL_BYTES",
     "MAX_MESSAGE_BYTES",
@@ -367,6 +377,7 @@ __all__ = (
     "MAX_UNIT_BYTES",
     "PROGRESS_SEQ_STRIDE",
     "PROTOCOL_VERSION_V3",
+    "advancement_key_v3",
     "capture_metrics",
     "coerce_scalar_metric",
     "encode_json_v3",

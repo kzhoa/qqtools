@@ -20,6 +20,7 @@ from .. import kernel as _k
 from .. import machine as _m
 from .. import storage as _s
 from .._pkg import module_path
+from ..machine.gpu_policy import IMPLICIT_AUTO_GPU_POLICY_FINGERPRINT, IMPLICIT_AUTO_GPU_POLICY_REVISION
 from . import local_lanes as _ll
 from . import local_probes as _lp
 from . import state as _st
@@ -498,6 +499,11 @@ class IdleController:
         os.set_inheritable(ready_r, False)
         os.set_inheritable(go_w, False)
         stop_timeout_str = f"{float(cfg.stop_timeout_seconds):.6f}"
+        resolved_gpus = (
+            run.lease.resolved_gpu_ids
+            if run.lease is not None
+            else (run.prep.resolved_gpu_ids if run.prep is not None else ())
+        )
         argv = [
             *self._gprefix,
             "--instance-dir",
@@ -517,10 +523,15 @@ class IdleController:
             "--",
             *cfg.command_argv,
         ]
+        child_env: dict[str, str] | None = None
+        if resolved_gpus:
+            child_env = dict(os.environ)
+            child_env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in resolved_gpus)
         try:
             proc = subprocess.Popen(
                 argv,
                 cwd=working_dir,
+                env=child_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -797,6 +808,11 @@ class IdleController:
 
         if not run.stopping:
             preempt_reason: str | None = None
+            selected_gpus = (
+                run.lease.resolved_gpu_ids
+                if run.lease is not None
+                else (run.prep.resolved_gpu_ids if run.prep is not None else ())
+            )
             if signal_state == "busy":
                 preempt_reason = "training_demand"
             elif signal_state == "unknown":
@@ -805,6 +821,14 @@ class IdleController:
                 preempt_reason = "config_disabled"
             elif run.cfg is not None and cfg is not None and cfg.config_digest != run.cfg.config_digest:
                 preempt_reason = "config_changed"
+            elif selected_gpus and (
+                gpu is None or gpu.is_unknown or gpu.gpu_view is None or gpu.gpu_view.visible_gpu_ids is None
+            ):
+                preempt_reason = "gpu_policy_unknown"
+            elif selected_gpus and not (
+                set(selected_gpus) <= (set(gpu.gpu_view.visible_gpu_ids) - set(gpu.gpu_view.draining_gpu_ids))
+            ):
+                preempt_reason = "gpu_policy_changed"
 
             if preempt_reason is not None or exit_rc is not None:
                 self._latch(
@@ -934,12 +958,21 @@ class IdleController:
 
     def _try_begin(self, cfg: _m.IdleJobConfig, gpu: _lp.GpuProbeSnapshot) -> None:
         gpu_view = gpu.gpu_view
-        if (
-            gpu_view is None
-            or gpu_view.revision is None
-            or gpu_view.policy_fingerprint is None
-            or gpu_view.visible_gpu_ids is None
+        if gpu_view is None or gpu_view.visible_gpu_ids is None:
+            self._phase = "waiting"
+            self._reason = "gpu_policy_unknown"
+            return
+        if gpu_view.revision is not None and gpu_view.policy_fingerprint is not None:
+            policy_rev = gpu_view.revision
+            policy_fp = gpu_view.policy_fingerprint
+        elif (
+            gpu_view.revision is None
+            and gpu_view.policy_fingerprint is None
+            and gpu_view.source in ("discovery", "environment")
         ):
+            policy_rev = IMPLICIT_AUTO_GPU_POLICY_REVISION
+            policy_fp = IMPLICIT_AUTO_GPU_POLICY_FINGERPRINT
+        else:
             self._phase = "waiting"
             self._reason = "gpu_policy_unknown"
             return
@@ -971,8 +1004,8 @@ class IdleController:
             resolved_gpu_ids=resolved_gpus,
             idle_config_revision=cfg.revision,
             agent_config_revision=self._acfg_rev,
-            gpu_policy_revision=gpu_view.revision,
-            gpu_policy_fingerprint=gpu_view.policy_fingerprint,
+            gpu_policy_revision=policy_rev,
+            gpu_policy_fingerprint=policy_fp,
             expected_demand_revision=obs.slot.demand_revision,
             handoff_membership_rev=handoff.membership_rev,
             config_digest=cfg.config_digest,
@@ -1052,6 +1085,10 @@ class IdleController:
             if "reason" in demand_detail:
                 detail["reason"] = demand_detail["reason"]
             self._ddetail = detail
+
+        if self._retry_mono is not None and now >= self._retry_mono:
+            self._retry_mono = None
+            self._retry_utc = None
 
         reset_reason: str | None = None
         if self._run is not None:

@@ -81,7 +81,17 @@ from .errors import (
     MachineReasonCode,
     ResponsibilityTransitionError,
 )
-from .gpu_policy import GpuPolicyMode, GpuPolicyRecord, GpuPolicyStore, build_gpu_policy_record
+from .gpu_policy import (
+    IMPLICIT_AUTO_GPU_POLICY_FINGERPRINT,
+    IMPLICIT_AUTO_GPU_POLICY_REVISION,
+    GpuPolicyError,
+    GpuPolicyMode,
+    GpuPolicyRecord,
+    GpuPolicyStore,
+    GpuReservationContext,
+    build_gpu_policy_record,
+    validate_gpu_reservation,
+)
 from .identity import MachineIdentity, detect_legacy_idle_markers, preemptible_lease_bootstrap_marker_path
 from .idle_config import _resolve_gpu_selector_core
 from .lifecycle import AgentLifecycleStore
@@ -1028,9 +1038,9 @@ class ProvisionalReserveRequest:
     group_worker_set_epoch: int | None
     worker_state_epoch: int | None
     expected_registry_revision: Revision
-    gpu_context: Any | None = None
-    external_vram: ExternalVramSnapshot | None = None
     acquisition_id: AcquisitionId | None = None
+    external_vram: ExternalVramSnapshot | None = None
+    gpu_context: GpuReservationContext | None = None
 
     def __post_init__(self) -> None:
         for v, t, n in (
@@ -1044,6 +1054,7 @@ class ProvisionalReserveRequest:
         _norm_root(self.shared_root)
         for v, t, n in (
             (self.group_name, GroupName, "group_name"),
+            (self.gpu_context, GpuReservationContext, "gpu_context"),
             (self.external_vram, ExternalVramSnapshot, "external_vram"),
             (self.acquisition_id, AcquisitionId, "acquisition_id"),
         ):
@@ -1906,7 +1917,11 @@ class CapacityLedger:
         gpu_policy_fingerprint: Digest | None = None
         draining_gpu_ids: tuple[int, ...] = ()
         usable_gpu_ids: tuple[int, ...] | None = None
-        if isinstance(gpu_policy_raw, Mapping):
+        if gpu_policy_raw is _UNSET:
+            gpu_policy_valid = True
+            gpu_policy_revision = IMPLICIT_AUTO_GPU_POLICY_REVISION
+            gpu_policy_fingerprint = IMPLICIT_AUTO_GPU_POLICY_FINGERPRINT
+        elif isinstance(gpu_policy_raw, Mapping):
             try:
                 policy_version = require_strict_int(
                     gpu_policy_raw.get("schema_version"),
@@ -2010,21 +2025,22 @@ class CapacityLedger:
         for ex in self._records.values():
             if ex.capacity_held and ex.resources.lane == "gpu" and ex.resources.gpu_ids is not None:
                 hg.update(ex.resources.gpu_ids)
-                pg += len(ex.resources.gpu_ids) if ex.identity.project_id == req.project_id else 0
+                if (ex.identity.project_id, ex.identity.group_name) == (req.project_id, req.group_name):
+                    pg += len(ex.resources.gpu_ids)
             elif ex.capacity_held and ex.resources.lane == "cpu" and ex.resources.cpu_slots is not None:
                 hc += ex.resources.cpu_slots
         if req.lane == "gpu":
             assert req.gpu_ids is not None
-            if (
-                req.gpu_context is not None
-                and hasattr(req.gpu_context, "visible_gpu_ids")
-                and not (set(req.gpu_ids) <= set(req.gpu_context.visible_gpu_ids))
-            ):
-                return ReserveRejected(ReasonRef("machine", "gpu_not_visible"), f"GPUs {req.gpu_ids} not visible.")
+            if req.gpu_context is not None:
+                try:
+                    policy_record = GpuPolicyStore(self._paths).load_readonly()
+                    validate_gpu_reservation(policy_record, req.gpu_ids, req.gpu_context)
+                except GpuPolicyError as exc:
+                    return ReserveRejected(ReasonRef("machine", exc.code), exc.message)
             if ov := sorted(set(req.gpu_ids) & hg):
                 return ReserveRejected(ReasonRef("machine", "gpu_occupied"), f"GPUs held: {ov}.")
             if req.gpu_limit_gpus is not None and pg + len(req.gpu_ids) > req.gpu_limit_gpus:
-                return ReserveRejected(ReasonRef("machine", "gpu_limit_exceeded"), "Project GPU limit exceeded.")
+                return ReserveRejected(ReasonRef("machine", "gpu_limit_exceeded"), "Group GPU limit exceeded.")
         else:
             assert req.cpu_slots is not None and cpu_pol is not None
             if hc + req.cpu_slots > cpu_pol.capacity:
@@ -2302,6 +2318,22 @@ class CapacityLedger:
         with self._lock_hierarchy.exclusive(self._adm_key(), blocking=blocking, create=True) as acq:
             if not acq.acquired:
                 return BusyLockYield("local_admission")
+            sc = self._scan_dir(max_records=self._max_records)
+            if sc.overflow or sc.corrupt_files:
+                raise ResponsibilityTransitionError(
+                    "capacity_uncertain",
+                    "Cannot update CPU lane capacity while responsibility records are corrupt or overflowed.",
+                )
+            held_cpus = sum(
+                r.resources.cpu_slots
+                for r in sc.records.values()
+                if r.capacity_held and r.resources.lane == "cpu" and r.resources.cpu_slots is not None
+            )
+            if checked < held_cpus:
+                raise ResponsibilityTransitionError(
+                    "cpu_capacity_below_held",
+                    f"Cannot reduce CPU lane capacity to {checked}: {held_cpus} CPU slots are currently held.",
+                )
             cur = self._read_cpu_pol()
             pol = CpuLanePolicy(2, checked, Revision(1) if cur is None else cur.revision.next())
             ensure_directory(self._paths.root, mode=0o755)

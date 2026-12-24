@@ -603,6 +603,7 @@ EXPECTED_LOCAL_LOCK_RANKS: tuple[LockRankSpec, ...] = (
         "locks/agent_lifecycle.lock",
     ),
     LockRankSpec("local", 20, "CONFIG", "machine/config.py", "machine/config.py", "locks/config.lock"),
+    LockRankSpec("local", 25, "INVENTORY", "machine/registry.py", "machine/registry.py", "projects-inventory.lock"),
     LockRankSpec("local", 30, "REGISTRY", "machine/registry.py", "machine/registry.py", "locks/registry.lock"),
     LockRankSpec(
         "local",

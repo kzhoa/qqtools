@@ -502,6 +502,57 @@ def format_project_source_suffix(
     return source
 
 
+def _serialize_submission_json(payload: Any) -> dict[str, Any]:
+    if isinstance(payload, Mapping):
+        return dict(payload)
+    proj = getattr(payload, "project", None)
+    if proj is None:
+        project_obj = None
+    else:
+        raw_root = (
+            proj.get("project_root", proj.get("path", ""))
+            if isinstance(proj, Mapping)
+            else getattr(proj, "project_root", "")
+        )
+        project_root_str = os.fspath(raw_root) if raw_root else ""
+        project_source = proj.get("source") if isinstance(proj, Mapping) else getattr(proj, "source", None)
+        project_obj = {
+            "path": project_root_str,
+            "project_root": project_root_str,
+            "source": project_source,
+        }
+    outcome = getattr(payload, "outcome", None)
+    group_name = getattr(payload, "group_name", None)
+    group_source = getattr(payload, "group_source", None)
+    if group_source is None:
+        group_source = "none" if group_name is None else None
+    group_obj = {
+        "name": group_name,
+        "source": group_source,
+        "disposition": getattr(payload, "group_disposition", None) if outcome == "committed" else None,
+    }
+    op_id = getattr(payload, "operation_id", None)
+    op_state = getattr(payload, "operation_state", None)
+    if op_id is not None and op_state is None:
+        if outcome == "committed":
+            op_state = "COMMITTED"
+        elif outcome == "rejected":
+            op_state = "ABORTED"
+    op_obj = None if op_id is None else {"id": op_id, "state": op_state}
+    return {
+        "schema_version": 1,
+        "mode": getattr(payload, "mode", None),
+        "outcome": outcome,
+        "project": project_obj,
+        "group": group_obj,
+        "operation": op_obj,
+        "idempotency_key": getattr(payload, "idempotency_key", None),
+        "task_ids": list(getattr(payload, "task_ids", ())) if outcome == "committed" else [],
+        "preview": getattr(payload, "preview", None) if outcome == "preview" else None,
+        "error": getattr(payload, "error", None),
+    }
+
+
 def render(output: CliOutput, ctx: RenderContext) -> str:
     """Render one ``CliOutput`` according to ``ctx`` (JSON ignores ``ctx.details``)."""
     if not isinstance(output, CliOutput):
@@ -511,7 +562,8 @@ def render(output: CliOutput, ctx: RenderContext) -> str:
     if not isinstance(ctx, RenderContext):
         raise TypeError(f"ctx must be RenderContext, got {type(ctx).__name__}")
     if ctx.format == "json":
-        return serialize_json(output.payload)
+        payload = _serialize_submission_json(output.payload) if output.kind is OutputKind.SUBMISSION else output.payload
+        return serialize_json(payload)
     if ctx.format != "human":
         raise ValueError(f"unsupported output format {ctx.format!r}")
     if ctx.quiet:

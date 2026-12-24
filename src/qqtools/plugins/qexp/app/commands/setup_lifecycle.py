@@ -65,6 +65,7 @@ from ...machine import (
     BusyLockYield,
     CapacityLedger,
     CensusSnapshot,
+    IdentityReplacementStore,
     LocalResponsibilityRecord,
     MachineConfigStore,
     MachineError,
@@ -73,11 +74,13 @@ from ...machine import (
     ProjectBinding,
     ProjectRegistry,
     RecordUnlinked,
+    RegistryError,
     RegistrySnapshot,
     ResponsibilityTransition,
     TransitionApplied,
     TransitionCasConflict,
     TransitionNotFound,
+    diagnose_machine_identity,
 )
 from ...project import (
     FORMAT_VERSION,
@@ -124,6 +127,35 @@ def _coerce_machine_name(machine_name: MachineName | str | None) -> MachineName:
 def _coerce_shared_root(shared_root: Path | str) -> Path:
     raw = Path(os.path.abspath(os.path.expanduser(os.fspath(shared_root))))
     return raw if raw.name == ".qexp" else raw / ".qexp"
+
+
+def _resolve_up_control_root(paths: MachinePaths, target: Path | str) -> Path:
+    """Resolve registered project ID or unique registered basename before raw path expansion."""
+    raw = os.fspath(target)
+    if raw and raw not in {".", ".."} and os.sep not in raw and (os.altsep is None or os.altsep not in raw):
+        snap = None
+        try:
+            snap = ProjectRegistry(paths).load_uncached()
+        except (MachineError, StorageError, ValidationError, OSError):
+            snap = None
+        if snap is not None:
+            by_id = next((b for b in snap.bindings if b.project_id.value == raw), None)
+            if by_id is not None:
+                return Path(by_id.shared_root)
+            basename_matches = [
+                b
+                for b in snap.bindings
+                if (Path(b.shared_root).parent if Path(b.shared_root).name == ".qexp" else Path(b.shared_root)).name
+                == raw
+            ]
+            if len(basename_matches) == 1:
+                return Path(basename_matches[0].shared_root)
+            if len(basename_matches) > 1:
+                raise OperationalError(
+                    f"Multiple registered projects match basename {raw!r}; pass an explicit path or project ID.",
+                    code="ambiguous_project",
+                )
+    return _coerce_shared_root(target)
 
 
 def _resolve_paths(
@@ -229,19 +261,69 @@ def init_agent_runtime(
     *,
     machine_name: MachineName | str | None = None,
     agent_mode: AgentMode | None = None,
-    loop_interval_s: float = 5.0,
+    loop_interval_s: float | None = None,
     detach_old_runtime: bool = False,
+    confirm_replace: bool = False,
     seed: str | None = None,
     now_iso: str | None = None,
     env: Mapping[str, str] | None = None,
     allow_volatile_for_test: bool = False,
 ) -> dict[str, Any]:
-    """Initialize a fresh or existing ``<MachineRuntime>`` layout, identity, lifecycle, and config."""
-    eff_mode: AgentMode = "on_demand" if agent_mode is None else agent_mode
-    if eff_mode not in ("daemon", "on_demand"):
-        raise UsageError(f"Unsupported agent_mode: {eff_mode!r}.", code="invalid_agent_mode")
+    """Initialize a fresh ``<MachineRuntime>`` or perform confirmed identity replacement."""
+    if detach_old_runtime:
+        raise OperationalError(
+            "--detach-old-runtime is disabled until its isolated archive preservation contract is implemented; "
+            "use confirmed identity replacement via qexp agent init.",
+            code="detach_old_runtime_disabled",
+        )
+    if agent_mode is not None and agent_mode not in ("daemon", "on_demand"):
+        raise UsageError(f"Unsupported agent_mode: {agent_mode!r}.", code="invalid_agent_mode")
+    eff_mode: AgentMode = "daemon" if agent_mode is None else agent_mode
+    eff_loop: float = 5.0 if loop_interval_s is None else float(loop_interval_s)
     paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
     resolved_name, timestamp = _coerce_machine_name(machine_name), (_utc_now() if now_iso is None else now_iso)
+    diag = diagnose_machine_identity(paths)
+    if diag.status in ("corrupt", "host_mismatch", "legacy_or_conflict"):
+        raise OperationalError(
+            f"Machine identity at {paths.root} cannot be initialized ({diag.status}): {'; '.join(diag.issues)}",
+            code=diag.status,
+        )
+    if diag.status in ("healthy", "incomplete_replacement"):
+        if not confirm_replace:
+            code = "incomplete_replacement" if diag.status == "incomplete_replacement" else "confirmation_required"
+            raise OperationalError(
+                f"Existing machine runtime at {paths.root} ({diag.status}) requires confirm_replace=True to replace identity.",
+                code=code,
+            )
+        try:
+            outcome = IdentityReplacementStore(paths).replace_identity(
+                machine_name=resolved_name if machine_name is not None else None,
+                agent_mode=agent_mode,
+                loop_interval_s=loop_interval_s,
+                seed=seed,
+            )
+        except (MachineError, StorageError, ValidationError) as exc:
+            raise OperationalError(
+                f"Identity replacement failed at {paths.root}: {exc}",
+                code=getattr(exc, "code", "identity_replacement_failed"),
+            ) from exc
+        cfg_after = MachineConfigStore(paths).load_readonly()
+        lc_after = AgentLifecycleStore(paths).read_lifecycle_readonly()
+        snap_after = ProjectRegistry(paths).load_uncached()
+        return {
+            "runtime_root": str(paths.root),
+            "runtime_id": outcome.new_runtime_id.value,
+            "old_runtime_id": None if outcome.old_runtime_id is None else outcome.old_runtime_id.value,
+            "machine_name": cfg_after.machine_name.value if cfg_after is not None else resolved_name.value,
+            "agent_mode": cfg_after.agent_mode if cfg_after is not None else eff_mode,
+            "lifecycle_state": lc_after.state if lc_after is not None else "STOPPED",
+            "registry_revision": snap_after.revision.value,
+            "binding_count": len(snap_after.bindings),
+            "replaced": True,
+            "archive_dir": None if outcome.archive_dir is None else str(outcome.archive_dir),
+        }
+
+    # Fresh initialization only.
     paths.ensure_layout()
     identity = MachineIdentity(paths).load_or_initialize(now_iso=timestamp, seed=seed)
 
@@ -262,30 +344,8 @@ def init_agent_runtime(
     cfg_store = MachineConfigStore(paths)
     config = cfg_store.load_readonly()
     if config is None:
-        cfg = AgentConfig(2, Revision(1), resolved_name, eff_mode, float(loop_interval_s), timestamp)
+        cfg = AgentConfig(2, Revision(1), resolved_name, eff_mode, eff_loop, timestamp)
         config = _unwrap_busy(cfg_store.save_config(cfg), "save_agent_config")
-    else:
-        if machine_name is not None and resolved_name != config.machine_name:
-            config = _unwrap_busy(
-                cfg_store.rename_machine(resolved_name, registry=ProjectRegistry(paths), now_iso=timestamp),
-                "rename_agent_machine",
-            )
-        if agent_mode is not None and agent_mode != config.agent_mode:
-            updated_cfg = AgentConfig(
-                2,
-                Revision(config.revision.value + 1),
-                config.machine_name,
-                agent_mode,
-                config.loop_interval_s,
-                timestamp,
-            )
-            config = _unwrap_busy(cfg_store.save_config(updated_cfg), "update_agent_mode")
-
-    if detach_old_runtime:
-        reg = ProjectRegistry(paths)
-        snap_existing = reg.load_uncached()
-        for binding in snap_existing.bindings:
-            _unwrap_busy(reg.remove_binding(binding.project_id), "detach_old_runtime")
 
     ledger = CapacityLedger(paths, runtime_id=identity.runtime_id, runtime_generation=1)
     if not ledger.observe_preemptible_lease_readonly().present:
@@ -393,10 +453,12 @@ def register_project(
     runtime_root: Path | str,
     shared_root: Path | str,
     *,
-    enabled: bool = True,
+    enabled: bool | None = None,
     machine_name: MachineName | str | None = None,
     registration_generation: Incarnation | str | None = None,
     allow_supersede: bool = False,
+    expected_project_id: ProjectId | str | None = None,
+    require_existing_inventory: bool = False,
     allow_volatile_for_test: bool = False,
     storage: DurableStore | None = None,
     env: Mapping[str, str] | None = None,
@@ -404,12 +466,48 @@ def register_project(
     """Validate Format-7 identity, register machine in shared store, and upsert local binding."""
     paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
     ident, cfg = _require_initialized_runtime(paths)
-    name = cfg.machine_name if machine_name is None else _coerce_machine_name(machine_name)
+    if machine_name is not None and _coerce_machine_name(machine_name) != cfg.machine_name:
+        requested = _coerce_machine_name(machine_name)
+        raise OperationalError(
+            f"Machine name {requested.value!r} does not match initialized runtime identity {cfg.machine_name.value!r}.",
+            code="machine_name_mismatch",
+        )
+    name = cfg.machine_name
     store = storage if storage is not None else DurableStore()
     canonical, project_identity = _validate_format7_root(_coerce_shared_root(shared_root), storage=store)
+    if expected_project_id is not None:
+        exp_pid = expected_project_id.value if type(expected_project_id) is ProjectId else str(expected_project_id)
+        if project_identity.project_id.value != exp_pid:
+            raise OperationalError(
+                f"Mounted project at {canonical} has project_id {project_identity.project_id.value!r}, "
+                f"expected saved inventory project_id {exp_pid!r}.",
+                code="project_id_mismatch",
+            )
 
     registry = ProjectRegistry(paths)
     existing = next((b for b in registry.load_uncached().bindings if b.project_id == project_identity.project_id), None)
+    try:
+        _unwrap_busy(registry.reconcile_inventory_from_registry(), "reconcile_inventory_from_registry")
+    except RegistryError as exc:
+        raise OperationalError(
+            f"Failed to reconcile saved project inventory: {exc}",
+            code=exc.code,
+        ) from exc
+    inv = registry.load_inventory()
+    found_idx = registry._validate_inventory_membership(
+        inv,
+        project_identity.project_id,
+        os.fspath(canonical),
+        allow_create=existing is None and not require_existing_inventory,
+    )
+    if existing is not None:
+        eff_enabled = existing.enabled
+    elif enabled is not None:
+        eff_enabled = enabled
+    elif found_idx is not None:
+        eff_enabled = bool(inv["entries"][found_idx].get("enabled", True))
+    else:
+        eff_enabled = True
     gen = (
         registration_generation
         if type(registration_generation) is Incarnation
@@ -467,25 +565,93 @@ def register_project(
         project_id=project_identity.project_id,
         shared_root=os.fspath(canonical),
         machine_name=name,
-        enabled=enabled,
+        enabled=eff_enabled,
         binding_generation=gen,
         runtime_id=ident.runtime_id,
         runtime_root=os.fspath(paths.root),
     )
-    _unwrap_busy(registry.upsert_binding(binding), "upsert_binding")
-    return binding
+    snap_after = _unwrap_busy(
+        registry.upsert_binding(
+            binding,
+            preserve_existing_enabled=True,
+            require_existing_inventory=require_existing_inventory,
+        ),
+        "upsert_binding",
+    )
+    committed = next((b for b in snap_after.bindings if b.project_id == project_identity.project_id), None)
+    if committed is None:
+        raise OperationalError(
+            f"Upsert succeeded but binding for {project_identity.project_id.value!r} is missing from snapshot.",
+            code="registry_commit_inconsistent",
+        )
+    return committed
+
+
+def register_projects_from_pool(
+    runtime_root: Path | str,
+    *,
+    allow_volatile_for_test: bool = False,
+    storage: DurableStore | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Enroll each project from saved inventory independently without overwriting live enablement."""
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    _require_initialized_runtime(paths)
+    registry = ProjectRegistry(paths)
+    try:
+        _unwrap_busy(registry.reconcile_inventory_from_registry(), "reconcile_inventory_from_registry")
+    except RegistryError as exc:
+        raise OperationalError(
+            f"Failed to reconcile saved project inventory: {exc}",
+            code=exc.code,
+        ) from exc
+    inv = registry.load_inventory()
+    entries = list(inv["entries"])
+    if not entries:
+        raise UsageError(
+            "No projects found in saved project inventory for --from-pool.",
+            code="missing_project_path",
+        )
+    registered: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    for entry in entries:
+        shared_root = str(entry.get("shared_root", ""))
+        pid = entry.get("project_id")
+        try:
+            binding = register_project(
+                paths.root,
+                shared_root,
+                expected_project_id=pid,
+                require_existing_inventory=True,
+                allow_volatile_for_test=allow_volatile_for_test,
+                storage=storage,
+                env=env,
+            )
+            registered.append(binding.to_dict())
+        except (OperationalError, UsageError, MachineError, StorageError, ValidationError, OSError) as exc:
+            failures.append(
+                {
+                    "project_id": pid,
+                    "shared_root": shared_root,
+                    "code": getattr(exc, "code", "registration_failed"),
+                    "error": str(exc),
+                }
+            )
+    snap = registry.load_uncached()
+    return {
+        "projects": registered,
+        "registered": registered,
+        "failures": failures,
+        "count": len(registered),
+        "failed_count": len(failures),
+        "revision": snap.revision.value,
+    }
 
 
 def _lookup_binding(
     registry: ProjectRegistry, selector: Path | str, *, snapshot: RegistrySnapshot | None = None
 ) -> ProjectBinding:
     snap: RegistrySnapshot = registry.load_uncached() if snapshot is None else snapshot
-    raw = os.fspath(selector)
-    if os.sep in raw:
-        candidate = os.fspath(_coerce_shared_root(raw))
-        for binding in snap.bindings:
-            if binding.shared_root == candidate:
-                return binding
     try:
         return registry.resolve_selector(snap, selector)
     except MachineError as exc:
@@ -543,12 +709,27 @@ def remove_project(
     *,
     allow_volatile_for_test: bool = False,
     env: Mapping[str, str] | None = None,
-) -> ProjectBinding:
-    """Remove a registered local binding only after local responsibilities are fully drained."""
+) -> ProjectBinding | dict[str, Any]:
+    """Remove a registered local binding (after drain) or an inventory-only entry."""
     paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
     registry = ProjectRegistry(paths)
     snap = registry.load_uncached()
-    binding = _lookup_binding(registry, project_selector, snapshot=snap)
+    try:
+        binding = registry.resolve_selector(snap, project_selector)
+    except RegistryError as exc:
+        if exc.code != "project_not_found":
+            raise OperationalError(
+                f"Failed to resolve project selector {project_selector!r}: {exc}",
+                code=exc.code,
+            ) from exc
+        try:
+            removed = _unwrap_busy(registry.remove_inventory_entry(project_selector), "remove_inventory_entry")
+        except MachineError as reg_exc:
+            raise UsageError(
+                f"No project binding or inventory entry matches {project_selector!r}: {reg_exc}",
+                code=reg_exc.code,
+            ) from reg_exc
+        return {**removed, "inventory_only_removed": True}
     ledger = CapacityLedger(paths)
 
     def _probe(pid: ProjectId) -> Sequence[ReasonRef]:
@@ -567,6 +748,13 @@ def remove_project(
             "remove_project",
         )[1]
     except MachineError as exc:
+        if exc.code == "inventory_mirror_incomplete":
+            raise OperationalError(
+                str(exc),
+                code=exc.code,
+                reason=exc.reason,
+                details=exc.details,
+            ) from exc
         raise OperationalError(
             f"Cannot remove project {binding.project_id.value!r} while active responsibilities remain: {exc}",
             code=exc.code,
@@ -586,12 +774,20 @@ def plan_up(
     """Build a strictly read-only preview of actions ``execute_up`` will perform."""
     paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
     qfacade = facade if facade is not None else QueryFacade(paths.root, process_wide_guard=False)
-    control_root = _coerce_shared_root(shared_root)
+    control_root = _resolve_up_control_root(paths, shared_root)
 
     def _inspect() -> UpPlan:
         steps: list[str] = []
         warnings: list[str] = []
         ident, cfg = MachineIdentity(paths).load_readonly(), MachineConfigStore(paths).load_readonly()
+        if ident is not None and cfg is not None and machine_name is not None:
+            requested = _coerce_machine_name(machine_name)
+            if requested != cfg.machine_name:
+                raise OperationalError(
+                    f"Machine name {requested.value!r} does not match initialized runtime identity "
+                    f"{cfg.machine_name.value!r}.",
+                    code="machine_name_mismatch",
+                )
         resolved_name = cfg.machine_name if cfg is not None else _coerce_machine_name(machine_name)
         if ident is None or cfg is None:
             steps.append("init_agent_runtime")
@@ -757,7 +953,7 @@ def execute_up(
     shared_root: Path | str,
     *,
     machine_name: MachineName | str | None = None,
-    agent_mode: AgentMode = "on_demand",
+    agent_mode: AgentMode = "daemon",
     timeout_seconds: float | None = None,
     allow_volatile_for_test: bool = False,
     env: Mapping[str, str] | None = None,
@@ -1260,5 +1456,6 @@ __all__ = (
     "init_project",
     "plan_up",
     "register_project",
+    "register_projects_from_pool",
     "remove_project",
 )

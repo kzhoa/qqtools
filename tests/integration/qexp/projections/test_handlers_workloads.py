@@ -36,7 +36,7 @@ def _clock(now: datetime = _T0) -> kernel.ClockObservation:
         observation_id="clk-wl-1",
         provider=kernel.ClockProviderKind.CHRONY,
         observed_at=now,
-        monotonic_observed_at=100.0,
+        monotonic_observed_at=time.monotonic(),
         boot_id=_BOOT,
         lower_error_seconds=-0.001,
         upper_error_seconds=0.001,
@@ -528,6 +528,171 @@ def test_worker_remove_paginated_stale_epoch_and_concurrent_idempotence(tmp_path
     assert grp_final.worker_set[_MACHINE_A.value].state == "removing"
 
 
+def test_worker_remove_recovers_committed_transition_until_obligation_terminal(tmp_path: Path) -> None:
+    store, ctx, obl_store = _make_env(tmp_path)
+
+    prep = store.prepare_submission(
+        project.SubmissionRequest(
+            items=_make_items(2, group_placement=True, name_prefix="wr-rec"),
+            target_group=_GROUP,
+            create_group=True,
+            worker_delta={
+                _MACHINE_A.value: {"role": "primary"},
+                _MACHINE_B.value: {"role": "primary"},
+            },
+            idempotency_key="wr-rec-sub-1",
+        ),
+        actor=_CLI_ACTOR,
+        updated_at=_T0,
+    )
+    store.continue_submission(
+        prep.operation_id,
+        kernel.ExpectedRevision(prep.prepared_rev),
+        actor=_CLI_ACTOR,
+        updated_at=_T0,
+    )
+    started = store.begin_worker_removal(
+        _GROUP,
+        _MACHINE_A,
+        terminate_running=False,
+        actor=_CLI_ACTOR,
+        updated_at=_T0,
+    )
+    obl = obl_store.read_obligation_item(started.obligation_id)
+    assert obl is not None
+
+    # First runner commits draining(E) -> removing(E+1) directly in L1 without completing the obligation.
+    first = hw.handle_worker_remove(ctx, obl, _budget(items_limit=16, operations_limit=512), actor=_CLI_ACTOR)
+    assert first.status == "completed"
+    grp = store.reader.read_group(_GROUP)
+    assert grp is not None
+    worker = grp.worker_set[_MACHINE_A.value]
+    assert worker.state == "removing"
+    assert worker.state_epoch == started.expected_worker_state_epoch + 1
+    assert worker.removal_obligation_id is None
+
+    # While durable obligation is still PENDING, L2 recovers completed with exact retirement_proof
+    # and charges all 3 durable recovery reads to WorkBudget.
+    rec_budget = _budget(items_limit=16, operations_limit=512)
+    recovered = hw.handle_worker_remove(ctx, obl, rec_budget, actor=_CLI_ACTOR)
+    assert recovered.status == "completed"
+    assert recovered.completed is True
+    assert recovered.progress_scope is contracts.ProgressScope.OBLIGATION_COMPLETE
+    assert recovered.wait_scope is contracts.WaitScope.NONE
+    assert recovered.next_phase == "done"
+    assert recovered.idle_blocking is False
+    assert rec_budget.snapshot().operations_consumed >= 3
+    assert recovered.retirement_proof == {
+        "group_name": _GROUP.value,
+        "machine_name": _MACHINE_A.value,
+        "obligation_id": obl.obligation_id.value,
+        "removed_worker_state_epoch": started.expected_worker_state_epoch,
+    }
+
+    # Insufficient budget on the recovery branch defers with BUDGET_EXHAUSTED without uncharged reads.
+    tight_budget = _budget(items_limit=16, operations_limit=2)
+    tight_res = hw.handle_worker_remove(ctx, obl, tight_budget, actor=_CLI_ACTOR)
+    assert tight_res.status == "waiting"
+    assert tight_res.wait_scope is contracts.WaitScope.BUDGET_EXHAUSTED
+    assert tight_budget.snapshot().operations_consumed <= 2
+
+    # Flipped terminate_running in snapshot fails closed as noop_stale.
+    flipped_obl = project.ObligationRecord(
+        rev=obl.rev,
+        cell_incarnation=obl.cell_incarnation,
+        obligation_id=obl.obligation_id,
+        obligation_kind=obl.obligation_kind,
+        target_id=obl.target_id,
+        generation=obl.generation,
+        state=obl.state,
+        phase=obl.phase,
+        cursor=obl.cursor,
+        cursor_digest=obl.cursor_digest,
+        progress_rev=obl.progress_rev,
+        due_at=obl.due_at,
+        retry_count=obl.retry_count,
+        payload={**dict(obl.payload), "terminate_running": True},
+        draining_eligible=obl.draining_eligible,
+        idle_blocking=obl.idle_blocking,
+        retirement_proof=obl.retirement_proof,
+        updated_at=obl.updated_at,
+        created_at=obl.created_at,
+        wait_scope=obl.wait_scope,
+    )
+    assert hw.handle_worker_remove(ctx, flipped_obl, _budget(items_limit=16), actor=_CLI_ACTOR).status == "noop_stale"
+
+    # Separately enqueued duplicate obligation with same target/epoch (no intent / cursor MAC) fails closed.
+    dup_obl = _enqueue_synthetic_obligation(
+        obl_store,
+        obligation_id="obl-dup-no-intent",
+        obligation_kind="worker_remove",
+        target_id=obl.target_id,
+        payload={
+            "group_name": _GROUP.value,
+            "machine_name": _MACHINE_A.value,
+            "removal_obligation_id": "obl-dup-no-intent",
+            "expected_worker_state_epoch": started.expected_worker_state_epoch,
+            "terminate_running": False,
+        },
+        phase="drain_worker",
+    )
+    assert hw.handle_worker_remove(ctx, dup_obl, _budget(items_limit=16), actor=_CLI_ACTOR).status == "noop_stale"
+
+    # Stale epoch fails closed as noop_stale.
+    stale_obl = project.ObligationRecord(
+        rev=obl.rev,
+        cell_incarnation=obl.cell_incarnation,
+        obligation_id=obl.obligation_id,
+        obligation_kind=obl.obligation_kind,
+        target_id=obl.target_id,
+        generation=obl.generation,
+        state=obl.state,
+        phase=obl.phase,
+        cursor=obl.cursor,
+        cursor_digest=obl.cursor_digest,
+        progress_rev=obl.progress_rev,
+        due_at=obl.due_at,
+        retry_count=obl.retry_count,
+        payload={**dict(obl.payload), "expected_worker_state_epoch": started.expected_worker_state_epoch - 1},
+        draining_eligible=obl.draining_eligible,
+        idle_blocking=obl.idle_blocking,
+        retirement_proof=obl.retirement_proof,
+        updated_at=obl.updated_at,
+        created_at=obl.created_at,
+        wait_scope=obl.wait_scope,
+    )
+    assert hw.handle_worker_remove(ctx, stale_obl, _budget(items_limit=16), actor=_CLI_ACTOR).status == "noop_stale"
+
+    # Unenqueued obligation fails closed as noop_stale.
+    forged_obl = project.ObligationRecord(
+        rev=obl.rev,
+        cell_incarnation=obl.cell_incarnation,
+        obligation_id=kernel.OperationId("obl-forged-wr"),
+        obligation_kind=obl.obligation_kind,
+        target_id=obl.target_id,
+        generation=obl.generation,
+        state="PENDING",
+        phase=obl.phase,
+        cursor=obl.cursor,
+        cursor_digest=obl.cursor_digest,
+        progress_rev=obl.progress_rev,
+        due_at=obl.due_at,
+        retry_count=obl.retry_count,
+        payload={**dict(obl.payload), "removal_obligation_id": "obl-forged-wr"},
+        draining_eligible=obl.draining_eligible,
+        idle_blocking=obl.idle_blocking,
+        retirement_proof=obl.retirement_proof,
+        updated_at=obl.updated_at,
+        created_at=obl.created_at,
+        wait_scope=obl.wait_scope,
+    )
+    assert hw.handle_worker_remove(ctx, forged_obl, _budget(items_limit=16), actor=_CLI_ACTOR).status == "noop_stale"
+
+    # Once durable obligation is COMPLETED, even a stale PENDING snapshot returns noop_stale.
+    _persist_cursor(store, obl, recovered, tx_suffix="wr-rec-done")
+    assert hw.handle_worker_remove(ctx, obl, _budget(items_limit=16), actor=_CLI_ACTOR).status == "noop_stale"
+
+
 def test_gather_recovery_arming_crash_and_offline_release(tmp_path: Path) -> None:
     store, ctx, obl_store = _make_env(tmp_path)
 
@@ -629,9 +794,26 @@ def test_gather_recovery_arming_crash_and_offline_release(tmp_path: Path) -> Non
     assert rearmed.status == "armed"
     assert rearmed.slot is not None and rearmed.slot.generation == 3
 
+    store.validate_and_renew_registration(
+        project.RegistrationRenewRequest(
+            machine_name=_MACHINE_A,
+            runtime_id=_RUNTIME_A,
+            registration_generation=_REG_GEN_A,
+            lease_ttl_seconds=10.0,
+            now_utc=_T0,
+        ),
+        actor=_CLI_ACTOR,
+    )
+    ret_clock = _clock(_T0 + timedelta(days=1))
     store.retire_machine(
-        project.RetireMachineRequest(machine_name=_MACHINE_A, expected_generation=_REG_GEN_A, reason="offline"),
-        reclaimer_clock=_clock(_T0),
+        project.RetireMachineRequest(
+            machine_name=_MACHINE_A,
+            expected_generation=_REG_GEN_A,
+            reason="offline",
+            now_utc=_T0 + timedelta(days=1),
+            now_monotonic=ret_clock.monotonic_observed_at,
+        ),
+        reclaimer_clock=ret_clock,
         actor=_CLI_ACTOR,
     )
     rel_obl = _enqueue_synthetic_obligation(

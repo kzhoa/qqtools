@@ -71,6 +71,8 @@ _OBS_OPT = (
     ("reconcile_decision", _k.TxDecisionStatus),
     ("reconcile_effect_status", _k.EffectStatus),
     ("reconcile_authority_status", _k.AuthorityStatus),
+    ("reconcile_attempt_id", _k.AttemptId),
+    ("reconcile_fencing_token", _k.FencingToken),
 )
 
 
@@ -139,6 +141,9 @@ class SharedAttemptObservation:
     lease_expires_at: str | None = None
     lease_renew_at: str | None = None
     lease_expired: bool = False
+    reconcile_attempt_id: _k.AttemptId | None = None
+    reconcile_fencing_token: _k.FencingToken | None = None
+    launch_handoff_timeout_seconds: float | None = None
 
     def __post_init__(self) -> None:
         for flag in (
@@ -153,6 +158,10 @@ class SharedAttemptObservation:
         if self.launch_consumed is not None:
             _k.require_strict_bool(self.launch_consumed, "launch_consumed")
         _check_opt(self, _OBS_OPT)
+        if self.launch_handoff_timeout_seconds is not None:
+            _k.require_finite_float(
+                self.launch_handoff_timeout_seconds, "launch_handoff_timeout_seconds", min_value=0.0
+            )
         for ts_name in ("observed_at", "lease_expires_at", "lease_renew_at"):
             if (ts_val := getattr(self, ts_name)) is not None:
                 _k.parse_utc_strict(ts_val)
@@ -248,6 +257,14 @@ class ResolveFault:
     reason: _k.ReasonRef
 
 
+@dataclass(frozen=True, slots=True)
+class ReleaseUnpreparedOffer:
+    acquisition_id: _k.AcquisitionId
+    expected_rev: _k.ExpectedRevision
+    expected: _m.ReservationMatch
+    reason: _k.ReasonRef
+
+
 ReconcileAction: TypeAlias = (
     NoopWait
     | SealCompensatedClosed
@@ -255,6 +272,7 @@ ReconcileAction: TypeAlias = (
     | SubmitSharedSync
     | CreateOrAdvanceTermination
     | AdvanceEvidenceCleanup
+    | ReleaseUnpreparedOffer
     | RecordFault
     | ResolveFault
 )
@@ -281,6 +299,7 @@ class _Ctx:
     caps: _k.PrincipalCapabilities
     now: str
     timeout_s: float
+    local_host_scope: tuple[_k.HostId, _k.BootId] | None = None
 
     def has(self, req: _k.PrincipalCapabilities) -> bool:
         return (self.caps.value & req.value) == req.value
@@ -350,7 +369,7 @@ class _Ctx:
         req = _ports.CloseUnconsumedLaunchRequest(**self.scope(), launch_id=lid, aborted_digest=digest, cause=cause)
         return self.plan(SubmitSharedSync(req), r=_reason("close_unconsumed_launch_required"))
 
-    def expire_prelaunch(self) -> ReconcilePlan:
+    def expire_prelaunch(self, *, reason: str = "prelaunch_lease_expired") -> ReconcilePlan:
         if not self.has(_CAP_PUB):
             return self.wait("capability_denied", "PUBLISH_EXECUTION_STATE required", blk=True)
         scope = self.scope()
@@ -362,12 +381,23 @@ class _Ctx:
                 "attempt_id": scope["attempt_id"].value,
                 "acquisition_id": scope["acquisition_id"].value,
                 "fencing_token": scope["fencing_token"].value,
+                "reason": reason,
             }
         )
-        req = _ports.CommitTerminalRequest(**scope, transition_digest=digest, expire_prelaunch=True)
+        req = _ports.CommitTerminalRequest(
+            **scope, transition_digest=digest, terminal_status=reason, expire_prelaunch=True
+        )
         return self.plan(SubmitSharedSync(req), r=_reason("expire_prelaunch_required"))
 
-    def commit_term(self, digest: _k.Digest, exit_code: int | None, status: str | None) -> ReconcilePlan:
+    def commit_term(
+        self,
+        digest: _k.Digest,
+        exit_code: int | None,
+        status: str | None,
+        *,
+        signal: int | None = None,
+        release_due_effect_id: str | None = None,
+    ) -> ReconcilePlan:
         hist = self.rec.execution.detached_historical or self.obs.superseded
         req = _ports.CommitTerminalRequest(
             **self.scope(),
@@ -376,6 +406,8 @@ class _Ctx:
             exit_code=exit_code,
             terminal_status=status,
             terminated_at=self.rec.execution.local_exited_at,
+            release_due_effect_id=release_due_effect_id,
+            signal=signal,
         )
         return self.plan(SubmitSharedSync(req), r=_reason("commit_terminal_required"))
 
@@ -486,12 +518,22 @@ def _plan_may_have_sent(ctx: _Ctx) -> ReconcilePlan:
     if (auth, eff, dec) == (_k.AuthorityStatus.CURRENT, _k.EffectStatus.COMMITTED, _k.TxDecisionStatus.COMMITTED):
         if not ctx.has(_CAP_MUT):
             return ctx.wait("capability_denied", "MUTATE_CAPACITY required", blk=True)
-        if (c := obs.winner_claimant) is None:
-            return ctx.wait("missing_committed_claim_identity", "lacks winner_claimant", obs=True)
-        if not _claimant_matches(rec, c):
-            return ctx.fault("claim_identity_mismatch", "winner_claimant mismatches responsibility")
-        tr = _m.MarkClaimCommitted(c.attempt_id, c.attempt_id.attempt_number, c.fencing_token, tx_id)
-        return ctx.plan(ctx.tr(tr, "claim_committed"))
+        if (c := obs.winner_claimant) is not None:
+            if not _claimant_matches(rec, c):
+                return ctx.fault("claim_identity_mismatch", "winner_claimant mismatches responsibility")
+            tr = _m.MarkClaimCommitted(c.attempt_id, c.attempt_id.attempt_number, c.fencing_token, tx_id)
+            return ctx.plan(ctx.tr(tr, "claim_committed"))
+        if obs.reconcile_attempt_id is not None and obs.reconcile_fencing_token is not None:
+            att = obs.reconcile_attempt_id
+            if att.task_id != ident.task_id:
+                return ctx.fault("claim_identity_mismatch", "reconcile_attempt_id mismatches responsibility task_id")
+            if (ident.attempt_id is not None and ident.attempt_id != att) or (
+                ident.fencing_token is not None and ident.fencing_token != obs.reconcile_fencing_token
+            ):
+                return ctx.fault("claim_identity_mismatch", "reconcile identity mismatches responsibility")
+            tr = _m.MarkClaimCommitted(att, att.attempt_number, obs.reconcile_fencing_token, tx_id)
+            return ctx.plan(ctx.tr(tr, "claim_committed"))
+        return ctx.wait("missing_committed_claim_identity", "lacks winner_claimant", obs=True)
     in_d = obs.shared_proof_digest or _digest_of({**base, "decision": dec.value})
     res = _m.ScopedResolution(
         auth,
@@ -551,7 +593,17 @@ def _plan_prelaunch_aborted(ctx: _Ctx) -> ReconcilePlan:
             if ctx.settled()
             else ctx.observe("awaiting_release_due", "REVOKED awaits release_due or settlement")
         )
-    if ctx.settled() is not None:
+    if obs.release_due is not None:
+        if (err := _rd_error(ctx.rec, obs.release_due)) is not None:
+            return ctx.fault(err.code, "release_due invalid", err)
+        acked = obs.release_due.get("acked") is not False
+        if not acked or ctx.settled() is not None:
+            return ctx.close_unstarted(
+                chk.digest,
+                "compensated_unstarted_settled" if acked else "compensated_unstarted_closed",
+                acked,
+            )
+    elif ctx.settled() is not None:
         return ctx.close_unstarted(chk.digest, "compensated_unstarted_settled", True)
     if obs.launch_consumed is False:
         return ctx.close_sync(aborted.launch_id, chk.digest, aborted.cause)
@@ -589,7 +641,10 @@ def _plan_prelaunch_lease_renewal(ctx: _Ctx) -> ReconcilePlan | None:
     # Never renew an un-authorized AUTH_PENDING bounded lease past its pre-launch handoff timeout.
     if ctx.rec.state is _S.AUTH_PENDING and ctx.rec.execution.launch_id is None and obs.launch_id is None:
         elapsed = (now_dt - _k.parse_utc_strict(ctx.rec.updated_at)).total_seconds()
-        if elapsed >= ctx.timeout_s:
+        effective_timeout_s = (
+            obs.launch_handoff_timeout_seconds if obs.launch_handoff_timeout_seconds is not None else ctx.timeout_s
+        )
+        if elapsed >= effective_timeout_s:
             return None
     due_at = _k.parse_utc_strict(obs.lease_renew_at or obs.lease_expires_at)
     if now_dt < due_at:
@@ -615,7 +670,12 @@ def _plan_prelaunch_empty(ctx: _Ctx) -> ReconcilePlan:
         and ctx.obs.launch_consumed is not True
     ):
         if ctx.settled() and _absent(ctx.w_probe):
-            return ctx.close_unstarted(None, "unstarted_closed_settled", True)
+            if ctx.obs.release_due is not None and (err := _rd_error(ctx.rec, ctx.obs.release_due)) is not None:
+                return ctx.fault(err.code, "release_due invalid", err)
+            allow_settled = ctx.obs.release_due is None or ctx.obs.release_due.get("acked") is not False
+            return ctx.close_unstarted(
+                None, "unstarted_closed_settled" if allow_settled else "unstarted_closed", allow_settled
+            )
         if (
             ctx.obs.launch_id is None
             and ctx.obs.attempt_status == "claimed"
@@ -631,9 +691,14 @@ def _plan_prelaunch_empty(ctx: _Ctx) -> ReconcilePlan:
         if (ctx.rec.state is _S.LAUNCH_INTENT and not ctx.rec.execution.evidence_dir_created)
         else ctx.rec.updated_at
     )
+    effective_timeout_s = (
+        ctx.obs.launch_handoff_timeout_seconds if ctx.obs.launch_handoff_timeout_seconds is not None else ctx.timeout_s
+    )
     elapsed = (_k.parse_utc_strict(ctx.now) - _k.parse_utc_strict(ref_ts)).total_seconds()
-    if elapsed < ctx.timeout_s:
-        return ctx.wait("launch_handoff_timeout_pending", f"elapsed={elapsed:.3f}s < timeout={ctx.timeout_s:.3f}s")
+    if elapsed < effective_timeout_s:
+        return ctx.wait(
+            "launch_handoff_timeout_pending", f"elapsed={elapsed:.3f}s < timeout={effective_timeout_s:.3f}s"
+        )
     if not ctx.obs.observed:
         return ctx.observe("awaiting_shared_observation", "observe before sealing timed-out launch")
     if ctx.obs.launch_consumed is True:
@@ -650,7 +715,12 @@ def _plan_prelaunch_empty(ctx: _Ctx) -> ReconcilePlan:
         return ctx.wait("wrapper_not_proven_absent", "wrapper probe must be ABSENT")
     if (lid := ctx.rec.execution.launch_id) is None:
         if ctx.settled():
-            return ctx.close_unstarted(None, "unstarted_closed_settled", True)
+            if ctx.obs.release_due is not None and (err := _rd_error(ctx.rec, ctx.obs.release_due)) is not None:
+                return ctx.fault(err.code, "release_due invalid", err)
+            allow_settled = ctx.obs.release_due is None or ctx.obs.release_due.get("acked") is not False
+            return ctx.close_unstarted(
+                None, "unstarted_closed_settled" if allow_settled else "unstarted_closed", allow_settled
+            )
         if ctx.rec.state is _S.AUTH_PENDING and ctx.obs.launch_id is not None:
             return ctx.plan(
                 ctx.tr(
@@ -659,6 +729,15 @@ def _plan_prelaunch_empty(ctx: _Ctx) -> ReconcilePlan:
                 ),
                 r=_reason("reconstruct_launch_authorized"),
             )
+        if (
+            ctx.rec.state is _S.AUTH_PENDING
+            and ctx.obs.observed
+            and ctx.obs.launch_id is None
+            and ctx.obs.attempt_status == "claimed"
+            and ctx.obs.authority_mode == _k.AuthorityMode.HOLDER_BOUND.value
+            and not ctx.obs.shared_settled
+        ):
+            return ctx.expire_prelaunch(reason="holder_prelaunch_timeout")
         return ctx.observe("missing_launch_id_for_seal", "AUTH_PENDING lacks launch_id")
     nonce = None if ctx.rec.execution.launch_claimant is None else ctx.rec.execution.launch_claimant.runner_nonce
     return ctx.seal(lid, nonce, "empty_evidence_handoff_timeout")
@@ -827,13 +906,13 @@ def _plan_exit_awaiting_shared(ctx: _Ctx) -> ReconcilePlan:
                 **ctx.scope(), release_due_effect_id=str(rd["effect_id"]), transition_digest=rd_chk.digest
             )
             return ctx.plan(SubmitSharedSync(req), r=_reason("ack_release_due_required"))
+    raw_eff = None if obs.release_due is None else obs.release_due.get("effect_id")
+    eff_id = raw_eff if type(raw_eff) is str and raw_eff else None
     if obs.shared_settled:
         if not ctx.has(_CAP_SET):
             return ctx.wait("capability_denied", "MUTATE_CAPACITY | RECONCILE_SETTLED_CLEANUP required", blk=True)
         if (s := ctx.settled()) is None:
             return ctx.observe("incomplete_shared_settlement_proof", "missing settlement proof fields")
-        raw_eff = None if obs.release_due is None else obs.release_due.get("effect_id")
-        eff_id = raw_eff if type(raw_eff) is str and raw_eff else None
         tr = _m.MarkSharedSettled(
             s[3], s[0], s[1], s[2], eff_id, obs.task_tombstone or s[0] == "task_cleaned_tombstone"
         )
@@ -853,7 +932,9 @@ def _plan_exit_awaiting_shared(ctx: _Ctx) -> ReconcilePlan:
             )
         if obs.launch_consumed is None:
             return ctx.observe("awaiting_launch_consumed_state", "observe launch_consumed")
-        return ctx.commit_term(_digest_of(proof), None, "launch_consumed_creator_dead_before_intent")
+        return ctx.commit_term(
+            _digest_of(proof), None, "launch_consumed_creator_dead_before_intent", release_due_effect_id=eff_id
+        )
     is_cancelled = (
         obs.terminate_running
         or rec.execution.termination_decision_id is not None
@@ -865,12 +946,22 @@ def _plan_exit_awaiting_shared(ctx: _Ctx) -> ReconcilePlan:
             return ctx.fault(chk.reason.code if chk.reason else "exit_proof_invalid", "exit.json invalid", chk.reason)
         code = ctx.ev.exit_record.observed_exit_code
         term_status = "succeeded" if code == 0 else ("cancelled" if is_cancelled else "failed")
-        return ctx.commit_term(chk.digest, code, term_status)
+        return ctx.commit_term(
+            chk.digest,
+            code,
+            term_status,
+            signal=ctx.ev.exit_record.signal,
+            release_due_effect_id=eff_id,
+        )
     if proof is not None:
+        raw_sig = proof.get("signal")
+        sig = raw_sig if type(raw_sig) is int and raw_sig >= 0 else None
         return ctx.commit_term(
             _k.Digest(proof["exit_digest"]) if type(proof.get("exit_digest")) is str else _digest_of(proof),
             None,
             "cancelled" if is_cancelled else None,
+            signal=sig,
+            release_due_effect_id=eff_id,
         )
     return ctx.wait("missing_local_exit_proof", "EXIT_AWAITING_SHARED lacks local_exit_proof")
 
@@ -902,7 +993,11 @@ def _plan_shared_settled(ctx: _Ctx) -> ReconcilePlan:
         ev.registration.process_identity if ev.registration else None,
         ev.exit_record.process_identity if ev.exit_record else None,
     )
-    if (host := next((h for h in holders if h is not None), None)) is None:
+    if (host := next((h for h in holders if h is not None), None)) is not None:
+        host_id, boot_id = host.host_id, host.boot_id
+    elif ctx.local_host_scope is not None and rec.settlement.shared_proof_kind == "unconsumed_closed":
+        host_id, boot_id = ctx.local_host_scope
+    else:
         return ctx.wait("missing_host_boot_identity", "missing host_id and boot_id for receipt")
     st, i = rec.settlement, rec.identity
     assert st.shared_proof_kind and st.shared_proof_ref and st.shared_proof_digest and rec.execution.local_exited_at
@@ -916,8 +1011,8 @@ def _plan_shared_settled(ctx: _Ctx) -> ReconcilePlan:
     }
     rid = canonical_json_digest(rid_payload)
     w_proof = _m.WritersQuiescentProof(
-        host_id=host.host_id,
-        boot_id=host.boot_id,
+        host_id=host_id,
+        boot_id=boot_id,
         pgid_absent_verified=True,
         wrapper_absent_verified=True,
         launch_gate_sealed_or_consumed=True,
@@ -957,6 +1052,7 @@ def plan_attempt_reconciliation(
     capabilities: _k.PrincipalCapabilities,
     now_utc: str,
     launch_handoff_timeout_seconds: float = 30.0,
+    local_host_scope: tuple[_k.HostId, _k.BootId] | None = None,
 ) -> ReconcilePlan:
     """Compute a pure reconciliation plan across all 10 ``LocalResponsibilityState`` states."""
     _req(record, _m.LocalResponsibilityRecord, "record")
@@ -971,10 +1067,37 @@ def plan_attempt_reconciliation(
         _req(wrapper_probe, ProcessProbeResult, "wrapper_probe")
     if pgid_probe is not None:
         _req(pgid_probe, ProcessProbeResult, "pgid_probe")
-    ctx = _Ctx(record, evidence, wrapper_probe, pgid_probe, obs, handoff_active, capabilities, now_utc, timeout_s)
+    ctx = _Ctx(
+        record,
+        evidence,
+        wrapper_probe,
+        pgid_probe,
+        obs,
+        handoff_active,
+        capabilities,
+        now_utc,
+        timeout_s,
+        local_host_scope,
+    )
     s, ex, ident = record.state, record.execution, record.identity
     if s is _S.RESERVED_UNSENT:
-        return ctx.wait("reserved_unsent_awaiting_send_gate", "awaiting send gate", blk=not ctx.has(_CAP_MUT))
+        if handoff_active:
+            return ctx.wait("reserved_unsent_awaiting_send_gate", "awaiting send gate", blk=not ctx.has(_CAP_MUT))
+        if not ctx.has(_CAP_MUT):
+            return ctx.wait("capability_denied", "MUTATE_CAPACITY required", blk=True)
+        match = _m.ReservationMatch(
+            project_id=ident.project_id,
+            binding_generation=ident.binding_generation,
+            task_id=ident.task_id,
+            lane=record.resources.lane,
+            gpu_ids=record.resources.gpu_ids,
+            cpu_slots=record.resources.cpu_slots,
+        )
+        reason = _reason("release_orphaned_reserved_unsent")
+        return ctx.plan(
+            ReleaseUnpreparedOffer(record.acquisition_id, _k.ExpectedRevision(_k.Revision(record.rev)), match, reason),
+            r=reason,
+        )
     if s is _S.MAY_HAVE_SENT:
         return _plan_may_have_sent(ctx)
     if s in (_S.AUTH_PENDING, _S.LAUNCH_INTENT):

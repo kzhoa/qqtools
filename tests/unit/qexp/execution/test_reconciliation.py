@@ -604,9 +604,13 @@ def test_input_models_validate_and_freeze() -> None:
 
 def test_reserved_unsent_waits_for_send_gate() -> None:
     rec = _base_record(_S.RESERVED_UNSENT)
-    plan = _plan(rec)
-    assert [type(a) for a in plan.actions] == [NoopWait]
-    assert not plan.blocked_by_capability
+    plan_active = _plan(rec, handoff_active=True)
+    assert [type(a) for a in plan_active.actions] == [NoopWait]
+    assert not plan_active.blocked_by_capability
+
+    plan_orphaned = _plan(rec, handoff_active=False)
+    assert [type(a).__name__ for a in plan_orphaned.actions] == ["ReleaseUnpreparedOffer"]
+    assert not plan_orphaned.blocked_by_capability
 
 
 def test_may_have_sent_requests_reconcile_tx_when_unobserved() -> None:

@@ -19,8 +19,10 @@ from ..kernel import (
     Digest,
     FencingToken,
     GroupName,
+    Lane,
     MachineName,
     OperationId,
+    PlacementMode,
     PrincipalCapabilities,
     ProgressScope,
     ScopeKey,
@@ -30,6 +32,7 @@ from ..kernel import (
     VerifiedActor,
     WaitScope,
     WorkBudget,
+    fits_worker_gpu_limit,
     require_strict_bool,
     require_strict_int,
 )
@@ -83,6 +86,36 @@ def _check_worker_removal_guard(
 
 def _task_active_on_machine(task: TaskAggregate, machine_name: MachineName) -> bool:
     return task.active_claim is not None and task.active_claim.machine_name == machine_name
+
+
+def _is_task_stranded_after_worker_removal(
+    task: Any,
+    group: GroupAggregate,
+    removing_machine: MachineName,
+) -> bool:
+    """Return True if an unclaimed queued member has no surviving eligible active worker."""
+    if task.phase != "queued" or task.active_claim is not None or task.current_attempt is not None:
+        return False
+    if (
+        task.control.cancellation_requested_at is not None
+        or task.control.cancellation_op_id is not None
+        or task.control.cleanup_pending
+        or task.control.cleanup_op_id is not None
+    ):
+        return False
+    for m_name, entry in group.worker_set.items():
+        if m_name == removing_machine.value:
+            continue
+        if entry.state != "active":
+            continue
+        if task.placement.mode is PlacementMode.MACHINES and MachineName(m_name) not in task.placement.machines:
+            continue
+        if task.spec_ref.lane is Lane.GPU and not fits_worker_gpu_limit(
+            task.spec_ref.requested_gpus, entry.gpu_limit_gpus
+        ):
+            continue
+        return False
+    return True
 
 
 def _validate_worker_remove_replay(
@@ -664,6 +697,8 @@ def complete_worker_removal_step(
 
     state = _ScanStepState(cur=cur)
 
+    stranded_result: ObligationBusinessStepResult | None = None
+
     def _record_active(c: _ScanCursor) -> _ScanCursor:
         if c.earliest_active is None:
             return replace(c, earliest_active=MappingProxyType(c.base_position()))
@@ -747,6 +782,7 @@ def complete_worker_removal_step(
         Literal["done_item", "detached", "guard_failed", "retry", "budget_exhausted", "staged", "budget"],
         _ScanCursor,
     ]:
+        nonlocal stranded_result
         # Fast staged path: skip unlocked pre-read completely when claim is already staged.
         if (
             auth_terminate
@@ -856,6 +892,22 @@ def complete_worker_removal_step(
                     task = reread
         if active_on_machine or detached_hot_on_machine:
             return "done_item", _record_active(c.cleared_staged_plan())
+        if task is not None and _is_task_stranded_after_worker_removal(task, group, req.machine_name):
+            resumable_cursor = _record_active(c.cleared_staged_plan()).bound(
+                obligation_id=req.obligation_id,
+                group_name=req.group_name,
+                generation=req.expected_worker_state_epoch,
+            )
+            stranded_result = ObligationBusinessStepResult(
+                status="waiting",
+                next_phase="drain_worker",
+                next_cursor=resumable_cursor.to_dict(progress_scope=ProgressScope.NONE, mac_key=cursor_hmac_key),
+                wait_scope=WaitScope.SHARED,
+                idle_blocking=True,
+                payload_updates={"blocking_task_ids": (task_id.value,)},
+                reason=project_reason(ProjectReasonCode.VALIDATION_FAILED),
+            )
+            return "guard_failed", resumable_cursor
         if task is not None and task.detached_live_attempts.detached_attempts_root is not None:
             det_root = task.detached_live_attempts.detached_attempts_root
             return "detached", replace(
@@ -949,7 +1001,11 @@ def complete_worker_removal_step(
         high_watermark=None,
         handle_item=_handle_worker_item,
     )
+    if stranded_result is not None:
+        return stranded_result
     if early_result is not None:
+        if early_result.status != "noop_stale" and early_result.payload_updates is None:
+            return replace(early_result, payload_updates={"blocking_task_ids": ()})
         return early_result
     cur = state.cur
 
@@ -967,6 +1023,7 @@ def complete_worker_removal_step(
             next_cursor=wrap_cursor.to_dict(progress_scope=ProgressScope.NONE, mac_key=cursor_hmac_key),
             wait_scope=WaitScope.PEER_LOCAL if is_peer else WaitScope.SHARED,
             idle_blocking=not is_peer,
+            payload_updates={"blocking_task_ids": ()},
         )
 
     # Zero live attempts remain on req.machine_name: re-verify all 3 epoch guards and transition draining -> removing.
@@ -1043,6 +1100,7 @@ def complete_worker_removal_step(
                     progress_scope=ProgressScope.OBLIGATION_COMPLETE,
                     mac_key=cursor_hmac_key,
                 ),
+                payload_updates={"blocking_task_ids": ()},
                 retirement_proof={
                     "group_name": req.group_name.value,
                     "machine_name": req.machine_name.value,

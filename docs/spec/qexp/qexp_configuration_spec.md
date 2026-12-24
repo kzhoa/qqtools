@@ -80,7 +80,7 @@ it, what physical or logical fact it describes, and whose consent it represents*
 | Field | Storage | Type & Allowed Values | Default | Effect | View / Modify / Reset |
 | --- | --- | --- | --- | --- | --- |
 | `gpu_policy.mode` & `configured_gpu_ids` | `<machine_runtime_root>/gpu-policy.json` (`schema_version: 2`) | `mode`: `"auto"` \| `"explicit"`.<br>`configured_gpu_ids`: `null` (`auto`) or sorted unique non-negative `list[int]` (including `[]`) | `mode="auto"`, `configured_gpu_ids=null` | Machine-local GPU allowlist. Precedence: persisted `explicit` > `QEXP_VISIBLE_GPUS` > hardware discovery. Removing a reserved GPU drains it without killing running tasks. | View: `qexp gpus [--details]`<br>Modify: `qexp gpus <IDs>`, `qexp gpus none` (optional `--expected-revision N`)<br>Reset: `qexp gpus all [--expected-revision N]` |
-| `cpu_lane.capacity` | `<machine_runtime_root>/cpu-policy.json` (`schema_version: 2`) | `int >= 0` (must be `>=` currently reserved CPU slots) | `0` | Machine-global logical CPU slot budget for CPU-lane (`--cpu`/`--cpus`) Tasks across all bound Projects. | View: `qexp cpus [--details]`<br>Modify: `qexp cpus <N>`<br>Reset: `qexp cpus 0` |
+| `cpu_lane.capacity` | `<machine_runtime_root>/cpu-policy.json` (`schema_version: 2`) | `int >= 0` (must be `>=` currently reserved CPU slots) | `1` | Machine-global logical CPU slot budget for CPU-lane (`--cpu`/`--cpus`) Tasks across all bound Projects (`0` disables CPU scheduling). | View: `qexp cpus [--details]`<br>Modify: `qexp cpus <N>`<br>Disable: `qexp cpus 0` |
 
 ### 3.4 Machine-Local Project Enrollment (`Machine`)
 

@@ -150,7 +150,9 @@ _MANIFEST_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
         "actor",
     }
 )
-_MANIFEST_OPTIONAL_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset({"resolved_group_live_progress"})
+_MANIFEST_OPTIONAL_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
+    {"resolved_group_live_progress", "expected_active_workers"}
+)
 _IDEMPOTENCY_KEYS: Final[frozenset[str]] = frozenset(
     {
         "schema_format",
@@ -586,6 +588,7 @@ class SubmissionManifest:
     target_group: GroupName | None
     create_group: bool
     worker_delta: Mapping[str, Mapping[str, Any]] = field(default_factory=_empty_mapping)
+    expected_active_workers: tuple[str, ...] | None = None
     position_intent: SubmissionPositionIntent = "back"
     total_tasks: int = 0
     page_count: int = 0
@@ -615,6 +618,15 @@ class SubmissionManifest:
         _req_type("target_group", self.target_group, GroupName, optional=True)
         require_strict_bool(self.create_group, "create_group")
         object.__setattr__(self, "worker_delta", _freeze_worker_delta(self.worker_delta))
+        if self.expected_active_workers is not None:
+            if isinstance(self.expected_active_workers, (str, bytes, bytearray)) or not isinstance(
+                self.expected_active_workers, Sequence
+            ):
+                raise ValidationError("invalid_workers", "expected_active_workers must be a sequence of machine names.")
+            norm_expected = tuple(sorted({MachineName(str(m)).value for m in self.expected_active_workers}))
+            if not norm_expected:
+                raise ValidationError("invalid_workers", "expected_active_workers must not be empty.")
+            object.__setattr__(self, "expected_active_workers", norm_expected)
         if type(self.position_intent) is not str or self.position_intent not in _VALID_POSITION_INTENTS:
             raise ValidationError("invalid_position_intent", f"Invalid position_intent: {self.position_intent!r}.")
         total_tasks = require_strict_int(self.total_tasks, "total_tasks", min_value=0)
@@ -727,6 +739,8 @@ class SubmissionManifest:
         }
         if self.resolved_group_live_progress is not None:
             payload["resolved_group_live_progress"] = self.resolved_group_live_progress
+        if self.expected_active_workers is not None:
+            payload["expected_active_workers"] = list(self.expected_active_workers)
         return payload
 
     @classmethod
@@ -761,6 +775,7 @@ class SubmissionManifest:
                 target_group=None if mapping["target_group"] is None else GroupName(mapping["target_group"]),
                 create_group=mapping["create_group"],
                 worker_delta=mapping["worker_delta"],
+                expected_active_workers=mapping.get("expected_active_workers"),
                 position_intent=mapping["position_intent"],
                 total_tasks=mapping["total_tasks"],
                 page_count=mapping["page_count"],
@@ -1346,6 +1361,7 @@ class SubmissionPagesStore:
         target_group: GroupName | str | None = None,
         create_group: bool = False,
         worker_delta: Mapping[str, Mapping[str, Any]] | None = None,
+        expected_active_workers: Sequence[str] | None = None,
         position_intent: SubmissionPositionIntent = "back",
         allocated_rank_range: Mapping[str, int] | None = None,
         group_seq_range: Mapping[str, int] | None = None,
@@ -1447,6 +1463,7 @@ class SubmissionPagesStore:
                 target_group=group,
                 create_group=create_group,
                 worker_delta=_freeze_worker_delta(worker_delta),
+                expected_active_workers=None if expected_active_workers is None else tuple(expected_active_workers),
                 position_intent=position_intent,
                 total_tasks=len(final_items),
                 page_count=len(page_refs_tuple),
@@ -1573,6 +1590,7 @@ class SubmissionPagesStore:
                 target_group=current.target_group,
                 create_group=current.create_group,
                 worker_delta=current.worker_delta,
+                expected_active_workers=current.expected_active_workers,
                 position_intent=current.position_intent,
                 total_tasks=current.total_tasks,
                 page_count=current.page_count,

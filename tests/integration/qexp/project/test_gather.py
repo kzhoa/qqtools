@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -583,7 +583,18 @@ def test_arming_crash_3c_cancelled_task_and_retired_machine_roll_back(tmp_path: 
         updated_at=_UTC,
     )
     from qqtools.plugins.qexp.kernel import BootId, ClockObservation, ClockProviderKind
+    from qqtools.plugins.qexp.project.registration import RegistrationRenewRequest
 
+    env_b.regs.validate_and_renew_registration(
+        RegistrationRenewRequest(
+            machine_name=_MACHINE,
+            runtime_id=_RUNTIME,
+            registration_generation=_REG_GEN,
+            lease_ttl_seconds=10.0,
+            now_utc=_UTC,
+        ),
+        actor=_cli_actor(),
+    )
     clock = ClockObservation(
         observation_id="clk-1",
         provider=ClockProviderKind.CHRONY,
@@ -596,7 +607,13 @@ def test_arming_crash_3c_cancelled_task_and_retired_machine_roll_back(tmp_path: 
         provider_margin_seconds=0.001,
     )
     env_b.regs.retire_machine(
-        RetireMachineRequest(machine_name=_MACHINE, expected_generation=_REG_GEN, reason="maintenance"),
+        RetireMachineRequest(
+            machine_name=_MACHINE,
+            expected_generation=_REG_GEN,
+            reason="maintenance",
+            now_utc=_UTC + timedelta(days=1),
+            now_monotonic=clock.monotonic_observed_at,
+        ),
         reclaimer_clock=clock,
         actor=_cli_actor(),
     )
@@ -615,8 +632,24 @@ def test_arming_crash_3c_cancelled_task_and_retired_machine_roll_back(tmp_path: 
             updated_at=_UTC,
             failpoint=lambda pt: (_ for _ in ()).throw(RuntimeError("boom-3c")) if pt == "after_set_new" else None,
         )
+    env_c.regs.validate_and_renew_registration(
+        RegistrationRenewRequest(
+            machine_name=_MACHINE,
+            runtime_id=_RUNTIME,
+            registration_generation=_REG_GEN,
+            lease_ttl_seconds=10.0,
+            now_utc=_UTC,
+        ),
+        actor=_cli_actor(),
+    )
     env_c.regs.retire_machine(
-        RetireMachineRequest(machine_name=_MACHINE, expected_generation=_REG_GEN, reason="drain"),
+        RetireMachineRequest(
+            machine_name=_MACHINE,
+            expected_generation=_REG_GEN,
+            reason="drain",
+            now_utc=_UTC + timedelta(days=1),
+            now_monotonic=clock.monotonic_observed_at,
+        ),
         reclaimer_clock=clock,
         actor=_cli_actor(),
     )

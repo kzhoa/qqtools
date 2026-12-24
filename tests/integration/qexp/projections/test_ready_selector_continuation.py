@@ -471,7 +471,7 @@ def test_first_entry_dependency_budget_one_resumes_without_dropping_cursor_or_li
         assert "pending_dep" in res.outcome.next_continuation
         cont = res.outcome.next_continuation
 
-    assert steps == 4
+    assert steps == 3
     assert isinstance(final_outcome, kernel.Selected)
     assert final_outcome.candidate.task_id == t_dep.task_id
 
@@ -599,10 +599,11 @@ def test_resumed_pending_dep_detects_task_prereq_obs_rev_and_incarnation_mutatio
     env_a = _Env(tmp_path / "mut_task")
     env_a.put_group(_G1)
     p_ok = env_a.put_task(_tid(70), group=_G1, rank=0, gpus=1, phase="succeeded")
+    p_ok2 = env_a.put_task(_tid(79), group=_G1, rank=0, gpus=1, phase="succeeded")
     p_run = env_a.put_task(_tid(71), group=_G1, rank=0, gpus=1, phase="running")
-    t_dep = env_a.put_task(_tid(72), group=_G1, rank=1, gpus=1, deps=(p_ok.task_id,))
+    t_dep = env_a.put_task(_tid(72), group=_G1, rank=1, gpus=1, deps=(p_ok.task_id, p_ok2.task_id))
     scopes_a = [kernel.ScopeKey(f"ready:group.{_G1.value}")]
-    env_a.publish_obs([p_ok, p_run, t_dep], "mt1")
+    env_a.publish_obs([p_ok, p_ok2, p_run, t_dep], "mt1")
     env_a.rebuild_owners(scopes_a, "mt1")
     env_a.clean_all_obs_and_catalog("mt1")
 
@@ -628,9 +629,10 @@ def test_resumed_pending_dep_detects_task_prereq_obs_rev_and_incarnation_mutatio
     env_b = _Env(tmp_path / "mut_obs_rev")
     env_b.put_group(_G1)
     pb = env_b.put_task(_tid(73), group=_G1, rank=0, gpus=1, phase="succeeded")
-    tb = env_b.put_task(_tid(74), group=_G1, rank=1, gpus=1, deps=(pb.task_id,))
+    pb2 = env_b.put_task(_tid(89), group=_G1, rank=0, gpus=1, phase="succeeded")
+    tb = env_b.put_task(_tid(74), group=_G1, rank=1, gpus=1, deps=(pb.task_id, pb2.task_id))
     scopes_b = [kernel.ScopeKey(f"ready:group.{_G1.value}")]
-    env_b.publish_obs([pb, tb], "mb1")
+    env_b.publish_obs([pb, pb2, tb], "mb1")
     env_b.rebuild_owners(scopes_b, "mb1")
     env_b.clean_all_obs_and_catalog("mb1")
 
@@ -651,9 +653,10 @@ def test_resumed_pending_dep_detects_task_prereq_obs_rev_and_incarnation_mutatio
     env_c = _Env(tmp_path / "mut_obs_inc")
     env_c.put_group(_G1)
     pc = env_c.put_task(_tid(75), group=_G1, rank=0, gpus=1, phase="succeeded")
-    tc = env_c.put_task(_tid(76), group=_G1, rank=1, gpus=1, deps=(pc.task_id,))
+    pc2 = env_c.put_task(_tid(99), group=_G1, rank=0, gpus=1, phase="succeeded")
+    tc = env_c.put_task(_tid(76), group=_G1, rank=1, gpus=1, deps=(pc.task_id, pc2.task_id))
     scopes_c = [kernel.ScopeKey(f"ready:group.{_G1.value}")]
-    env_c.publish_obs([pc, tc], "mc1")
+    env_c.publish_obs([pc, pc2, tc], "mc1")
     env_c.rebuild_owners(scopes_c, "mc1")
     env_c.clean_all_obs_and_catalog("mc1")
 
@@ -689,7 +692,8 @@ def test_resumed_pending_dep_detects_task_prereq_obs_rev_and_incarnation_mutatio
     monkeypatch.setattr(env_c.verifier, "finalize_proof", _finalize_with_replaced_inc)
     c3 = env_c.engine.select_next(_ctx(1), _mv(), continuation=c2.outcome.next_continuation, max_task_hydrations=1)
     assert isinstance(c3.outcome, kernel.BudgetExhausted)
-    assert c3.outcome.next_continuation["pending_dep"]["evidence"][pc.task_id.value] == "queued"
+    assert c3.outcome.next_continuation["pending_dep"]["gate_state"] == "waiting"
+    assert c3.outcome.next_continuation["pending_dep"]["next_index"] == 1
     c4 = env_c.engine.select_next(_ctx(1), _mv(), continuation=c3.outcome.next_continuation, max_task_hydrations=1)
     assert isinstance(c4.outcome, kernel.Exhausted)
     assert c4.skipped_dependencies_waiting == (tc.task_id,)
@@ -698,9 +702,10 @@ def test_resumed_pending_dep_detects_task_prereq_obs_rev_and_incarnation_mutatio
     env_d = _Env(tmp_path / "mut_finalize_obs")
     env_d.put_group(_G1)
     pd = env_d.put_task(_tid(77), group=_G1, rank=0, gpus=1, phase="succeeded")
-    td = env_d.put_task(_tid(78), group=_G1, rank=1, gpus=1, deps=(pd.task_id,))
+    pd2 = env_d.put_task(_tid(109), group=_G1, rank=0, gpus=1, phase="succeeded")
+    td = env_d.put_task(_tid(78), group=_G1, rank=1, gpus=1, deps=(pd.task_id, pd2.task_id))
     scopes_d = [kernel.ScopeKey(f"ready:group.{_G1.value}")]
-    env_d.publish_obs([pd, td], "md1")
+    env_d.publish_obs([pd, pd2, td], "md1")
     env_d.rebuild_owners(scopes_d, "md1")
     env_d.clean_all_obs_and_catalog("md1")
 
@@ -715,7 +720,7 @@ def test_resumed_pending_dep_detects_task_prereq_obs_rev_and_incarnation_mutatio
         status, vector, dirty = orig_d_capture(domain, scope_keys, include_catalog=include_catalog)
         if domain == "observation" and vector is not None:
             obs_calls += 1
-            if obs_calls >= 2:
+            if obs_calls >= 3:
                 new_entries = tuple(replace(entry, incarnation="raced-finalize-inc") for entry in vector.entries)
                 vector = replace(vector, entries=new_entries)
         return status, vector, dirty

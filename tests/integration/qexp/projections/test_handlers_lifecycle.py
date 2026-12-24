@@ -472,7 +472,17 @@ def test_task_cleanup_blocks_on_live_dependent_and_unavailable_dep_index(tmp_pat
 
 def test_task_cleanup_auto_waives_retired_machine(tmp_path: Path) -> None:
     ctx, _durable, store, task_store, ptx, _fences, _dep_graph, _dep_index, _obs_index = _setup(tmp_path)
-    reg_b = _register_machine(store, _MACHINE_B, _RUNTIME_B, _HOST_B)
+    reg_b = store.register_machine(
+        project.RegisterMachineRequest(
+            machine_name=_MACHINE_B,
+            runtime_id=_RUNTIME_B,
+            shared_root=store.layout.shared_root,
+            host_id=_HOST_B,
+            lease_ttl_seconds=10.0,
+            now_utc=datetime(2026, 12, 21, 9, 59, 0, tzinfo=timezone.utc),
+        ),
+        actor=_actor(_MACHINE_B, kernel.PrincipalKind.CLI),
+    )
     tid = _task_id(6)
     _put_task(task_store, ptx, tid, phase="succeeded")
     prepared, obl = _prepare_cleanup(store, tid, machines=(_MACHINE_A, _MACHINE_B))
@@ -504,8 +514,9 @@ def test_task_cleanup_auto_waives_retired_machine(tmp_path: Path) -> None:
     assert not res.completed
     assert res.progress_scope is ProgressScope.SHARED
     assert res.payload_updates is not None
-    assert _MACHINE_B.value in res.payload_updates["exempted_machines"]
-    assert res.payload_updates["exempted_machines"][_MACHINE_B.value]["reason"] == "retired"
+    assert _MACHINE_B.value in res.payload_updates["acknowledgements"]
+    assert res.payload_updates["acknowledgements"][_MACHINE_B.value]["waived"] is True
+    assert res.payload_updates["acknowledgements"][_MACHINE_B.value]["waived_reason"] == "machine_retired"
 
 
 def test_projection_repair_reconciles_stalled_pending_and_rebuilds_with_budget(tmp_path: Path) -> None:

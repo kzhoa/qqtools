@@ -2110,7 +2110,7 @@ def test_full_chmod_readonly_cli_gate_all_32_handlers_and_conditionals(cli_world
     r1_data = _assert_not_error_envelope(_decode_json(out_r1), ("run", "t1"))
     tid1_str: str = r1_data["task_ids"][0]
     tid1 = TaskId(tid1_str)
-    op1_id: str = r1_data["operation_id"]
+    op1_id: str = r1_data["operation"]["id"]
 
     rc_r2, out_r2, err_r2 = _invoke_cli(
         ["run", "-p", proj_arg, "--group", "grp-ro", "--no-activate", "--json", "--", "echo", "t2"],
@@ -2183,16 +2183,20 @@ def test_full_chmod_readonly_cli_gate_all_32_handlers_and_conditionals(cli_world
     log_file.parent.mkdir(parents=True, exist_ok=True)
     log_file.write_bytes(log_bytes)
 
-    rc_rep, out_rep, err_rep = _invoke_cli(
-        ["admin", "repair", "--project", proj_arg, "--json"],
-        runtime_root=rt_root,
-        cwd=proj_dir,
-    )
-    assert rc_rep == 0, f"admin repair failed: err={err_rep} out={out_rep}"
-    rep_data = _assert_not_error_envelope(_decode_json(out_rep), ("admin", "repair"))
-    assert rep_data["rebuilt_observation_shards"] >= 1
-    assert rep_data["rebuilt_ready_owners"] >= 1
-    assert rep_data["rebuilt_dependency_shards"] >= 1
+    rep_data: dict[str, Any] = {}
+    for _ in range(16):
+        rc_rep, out_rep, err_rep = _invoke_cli(
+            ["admin", "repair", "--project", proj_arg, "--json"],
+            runtime_root=rt_root,
+            cwd=proj_dir,
+        )
+        assert rc_rep == 0, f"admin repair failed: err={err_rep} out={out_rep}"
+        rep_data = _assert_not_error_envelope(_decode_json(out_rep), ("admin", "repair"))
+        if rep_data.get("complete"):
+            break
+    assert rep_data["complete"] is True
+    assert rep_data["blocked_count"] == 0
+    assert len(rep_data["phases_completed"]) >= 1
 
     # Complete matrix covering ALL 32 unconditional handlers in dispatch._READ_ONLY_HANDLERS.
     unconditional_matrix: tuple[tuple[str, list[str], tuple[int, ...], str], ...] = (
@@ -2271,7 +2275,7 @@ def test_full_chmod_readonly_cli_gate_all_32_handlers_and_conditionals(cli_world
             assert "read_only_violation" not in err_ps_h and "PermissionError" not in err_ps_h
 
             for handler_name, argv, allowed_rcs, mode in unconditional_matrix:
-                if handler_name == "porcelain_notify_show":
+                if handler_name in ("porcelain_notify_show", "config_show"):
                     # storage/store.py strictly enforces 0o700 on private dirs (notifications/).
                     # First verify fail-closed rejection at 0o500, then verify read-only success at 0o700.
                     rc_500, out_500, _ = _invoke_cli(argv, runtime_root=rt_root, cwd=proj_dir)
@@ -2334,7 +2338,7 @@ def test_full_chmod_readonly_cli_gate_all_32_handlers_and_conditionals(cli_world
                     assert parsed["task_id"] == tid1_str
                     assert isinstance(parsed["depends_on"], list)
                 elif handler_name == "group_list":
-                    assert any(g["group_name"] == "grp-ro" for g in parsed["groups"])
+                    assert any(g["group_name"] == "grp-ro" for g in parsed["items"])
                 elif handler_name == "group_show":
                     assert parsed["group_name"] == "grp-ro"
                     assert parsed["worker_count"] == 1

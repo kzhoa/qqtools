@@ -6,15 +6,17 @@ import os
 import posixpath
 import stat
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Final, Literal
 
 from ...kernel import FailClosedError, GroupName, MachineName, ProjectId, TaskId, ValidationError, format_utc_seconds
+from ...machine.config import MachineConfigStore
 from ...machine.errors import MachineError
 from ...machine.paths import MachinePaths
-from ...machine.registry import ProjectBinding, ProjectRegistry, RegistrySnapshot
+from ...machine.registry import ProjectBinding, ProjectRegistry, RegistrySnapshot, validate_canonical_shared_root
 from ...project.format import FORMAT_VERSION, read_project_identity, validate_project_schema
 from ...project.layout import ProjectLayout, lexical_absolute_path, validate_no_symlink_components
 from ...projections.coverage import CoverageState
@@ -375,6 +377,56 @@ def _discover_ancestor_project(start_dir: Path) -> Path | None:
     return None
 
 
+def machine_not_initialized_error() -> OperationalError:
+    """Construct the standard error when local agent runtime configuration is missing."""
+    return OperationalError(
+        "Local agent runtime is not initialized; run 'qexp agent init --machine <name>' first.",
+        code="machine_not_initialized",
+        remediation=(RemediationStep("Initialize local agent runtime", "qexp agent init --machine <name>"),),
+    )
+
+
+def _verify_local_binding(
+    res: ProjectResolution,
+    *,
+    runtime_root: Path | str | None,
+    env: Mapping[str, str],
+    allow_volatile_for_test: bool = False,
+) -> ProjectResolution:
+    if runtime_root is None:
+        raise machine_not_initialized_error()
+    paths = MachinePaths.resolve(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    cfg = MachineConfigStore(paths).load_readonly()
+    if cfg is None:
+        raise machine_not_initialized_error()
+    canonical_root = validate_canonical_shared_root(res.shared_root)
+    snap = _load_registry_snapshot(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    binding = (
+        None
+        if snap is None
+        else next(
+            (
+                b
+                for b in snap.bindings
+                if b.project_id == res.project_id
+                and b.machine_name == cfg.machine_name
+                and b.enabled
+                and b.shared_root == canonical_root
+            ),
+            None,
+        )
+    )
+    if binding is None:
+        raise OperationalError(
+            f"Current machine {cfg.machine_name.value!r} does not have an enabled local binding for project {res.project_root}.",
+            code="project_not_bound",
+            remediation=(
+                RemediationStep("Register this project locally", f"qexp project register {res.project_root}"),
+            ),
+        )
+    return replace(res, machine_name=cfg.machine_name) if res.machine_name is None else res
+
+
 def resolve_project(
     *,
     project_arg: str | Path | None = None,
@@ -385,6 +437,8 @@ def resolve_project(
     saved_context: SavedContextRecord | Mapping[str, str] | str | Path | None = None,
     storage: DurableStore | None = None,
     allow_volatile_for_test: bool = False,
+    allow_project_id: bool = True,
+    require_local_binding: bool = False,
 ) -> ProjectResolution:
     """Resolve one Format-7 project fail-closed: CLI > env > manifest ancestor > cwd ancestor > saved > sole registered."""
     store = storage if storage is not None else DurableStore()
@@ -395,20 +449,28 @@ def resolve_project(
     def _open(
         raw: str | Path, src: ProjectSource, mach: MachineName | None = None, pid: ProjectId | None = None
     ) -> ProjectResolution:
-        return _load_schema_and_identity(
+        res = _load_schema_and_identity(
             _normalize_shared_root(raw, invocation_cwd=cwd),
             source=src,
             store=store,
             machine_name=mach,
             expected_project_id=pid,
         )
+        if require_local_binding:
+            return _verify_local_binding(
+                res,
+                runtime_root=runtime_root,
+                env=env_map,
+                allow_volatile_for_test=allow_volatile_for_test,
+            )
+        return res
 
     if project_arg is not None:
         raw_arg = os.fspath(project_arg)
         if not raw_arg.strip():
             raise UsageError("Explicit --project value cannot be empty.", code="invalid_project_arg")
         binding: ProjectBinding | None = None
-        if runtime_root is not None and os.sep not in raw_arg:
+        if allow_project_id and runtime_root is not None and os.sep not in raw_arg:
             try:
                 ProjectId(raw_arg)
             except ValidationError:
@@ -475,6 +537,45 @@ def resolve_project(
     )
 
 
+def resolve_doctor_project_root(
+    *,
+    explicit_path: str | Path | None = None,
+    cwd: Path | None = None,
+    runtime_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    allow_volatile_for_test: bool = False,
+) -> tuple[Path, ProjectSource] | None:
+    """Resolve diagnostic project root strictly from explicit target or cwd ancestor ``.qexp``.
+
+    Never falls back to ``QEXP_SHARED_ROOT``, saved ``qexp use`` context, or a sole
+    registered project, and never pre-requires Format-7 schema validation so legacy
+    or corrupt project roots reach ``inspect_project_doctor()``.
+    """
+    invocation_cwd = Path(os.getcwd()) if cwd is None else cwd
+    env_map = os.environ if env is None else env
+    if explicit_path is not None:
+        raw_arg = os.fspath(explicit_path)
+        if runtime_root is not None and os.sep not in raw_arg and (os.altsep is None or os.altsep not in raw_arg):
+            try:
+                ProjectId(raw_arg)
+            except ValidationError:
+                pass
+            else:
+                snap = _load_registry_snapshot(
+                    runtime_root, env=env_map, allow_volatile_for_test=allow_volatile_for_test
+                )
+                if snap is not None:
+                    binding = next((b for b in snap.bindings if b.project_id.value == raw_arg), None)
+                    if binding is not None:
+                        return Path(binding.shared_root), "cli"
+        return _normalize_shared_root(raw_arg, invocation_cwd=invocation_cwd), "cli"
+
+    discovered_cwd = _discover_ancestor_project(invocation_cwd)
+    if discovered_cwd is not None:
+        return _normalize_shared_root(discovered_cwd, invocation_cwd=invocation_cwd), "cwd_ancestor"
+    return None
+
+
 def _candidate_from_row(row: ObservationRow) -> TargetCandidate:
     return TargetCandidate(TaskId(row.task_id), row.name, row.phase, row.group_name, row.created_at)
 
@@ -507,6 +608,7 @@ def resolve_target(
     storage: DurableStore | None = None,
     mode: Literal["read", "write", "plumbing"] = "read",
     allow_phase_handle: bool = False,
+    allowed_phase_handles: frozenset[str] | None = None,
     candidate_limit: int = _DEFAULT_CANDIDATE_LIMIT,
     scan_limit: int = _DEFAULT_SCAN_LIMIT,
 ) -> TargetResolution:
@@ -519,6 +621,10 @@ def resolve_target(
         if not allow_phase_handle:
             raise UsageError(
                 f"Phase handle {_disp(target)!r} is only valid for bulk commands.", code="phase_handle_not_allowed"
+            )
+        if allowed_phase_handles is not None and target not in allowed_phase_handles:
+            raise UsageError(
+                f"Phase handle {_disp(target)!r} is not allowed for this command.", code="phase_handle_not_allowed"
             )
         return TargetResolution(selector=target, kind="phase_handle", phase_handle=target)
 
@@ -656,6 +762,7 @@ __all__ = (
     "last_pointer_path",
     "load_last_pointer",
     "load_saved_context",
+    "resolve_doctor_project_root",
     "resolve_project",
     "resolve_target",
     "save_context",

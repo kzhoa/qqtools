@@ -11,6 +11,7 @@ from ``execution/``.
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
@@ -32,6 +33,8 @@ from ...kernel import (
     ReasonRef,
     TaskId,
     ValidationError,
+    WorkBudget,
+    WorkBudgetPolicy,
     canonical_gpu_ids,
     parse_utc_strict,
     require_strict_bool,
@@ -667,10 +670,40 @@ def inspect_project_doctor(
     return facade.run_read_only(_run)
 
 
+def _resolve_verify_budget(max_work_items: int | None, budget: WorkBudget | None) -> WorkBudget | None:
+    if max_work_items is not None and budget is not None:
+        raise ValidationError(
+            "conflicting_budget_args",
+            "Specify either max_work_items or budget, not both.",
+        )
+    if budget is not None:
+        return budget
+    if max_work_items is None:
+        return None
+    require_strict_int(max_work_items, "max_work_items")
+    if max_work_items < 1:
+        raise ValidationError("invalid_max_work_items", "max_work_items must be >= 1.")
+    return WorkBudget(
+        WorkBudgetPolicy(
+            items_limit=max_work_items,
+            operations_limit=max_work_items,
+            initial_batch_size=min(4, max_work_items),
+            soft_deadline_ms=5_000,
+        ),
+        clock_ns=time.monotonic_ns,
+    )
+
+
 def verify_integrity(
-    facade: QueryFacade, *, shared_root: Path | None = None, include_projections: bool = True
+    facade: QueryFacade,
+    *,
+    shared_root: Path | None = None,
+    include_projections: bool = True,
+    max_work_items: int | None = None,
+    budget: WorkBudget | None = None,
 ) -> IntegrityVerifyView:
     """Run ``ProjectAuditEngine.verify_shared_integrity`` strictly read-only."""
+    effective_budget = _resolve_verify_budget(max_work_items, budget)
 
     def _run() -> IntegrityVerifyView:
         layout = facade.project_layout(shared_root)
@@ -680,6 +713,7 @@ def verify_integrity(
             durable=facade.store,
             locks=ProjectLockManager(layout, hierarchy=facade.locks),
             include_projections=include_projections,
+            budget=effective_budget,
         )
         findings = tuple(
             {
@@ -697,6 +731,11 @@ def verify_integrity(
             DoctorCheckItem(p, "fail" if p in failed else "pass", f"Phase {p} completed.")
             for p in report.phases_completed
         )
+        warnings = (
+            ("Integrity verification truncated by max_work_items budget; coverage is partial.",)
+            if report.next_cursor is not None
+            else ()
+        )
         return IntegrityVerifyView(
             str(layout.shared_root),
             report.healthy,
@@ -704,6 +743,7 @@ def verify_integrity(
             findings,
             coverage=report.coverage,
             reason=report.coverage.reason,
+            warnings=warnings,
         )
 
     return facade.run_read_only(_run)

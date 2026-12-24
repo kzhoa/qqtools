@@ -20,6 +20,7 @@ from ... import storage as _st
 from ...project.dependency_graph import DependencyCycleError, DependencyEditRequest, DependencyGraphStore
 from ...project.events import ProjectionSink
 from ...project.gather import ArmGatherRequest, check_gather_eligibility
+from ...project.queue_controls import validate_placement_for_task
 from ...projections.coverage.vector import CoverageState
 from ...projections.dependencies.index import read_task_depends_on_blob
 from ...projections.observation import ObservationQueryStore
@@ -50,7 +51,32 @@ _PHASE_FILTERS: Mapping[str, str] = {
     "@blocked": "blocked",
     "@failed": "failed",
 }
+ALLOWED_PHASE_HANDLES_BY_COMMAND: Mapping[str, frozenset[str]] = {
+    "cancel": frozenset({"@active", "@queued", "@running", "@blocked"}),
+    "retry": frozenset({"@failed"}),
+    "move": frozenset({"@queued"}),
+    "pause": frozenset({"@queued"}),
+    "resume": frozenset({"@queued"}),
+    "placement_set": frozenset({"@queued"}),
+}
 _DEFAULT_SCAN_LIMIT = 200
+
+
+def _require_allowed_phase_handle(handle: str, operation: str, allowed: frozenset[str] | None) -> None:
+    if allowed is not None and handle not in allowed:
+        raise UsageError(
+            f"Phase handle {handle!r} is not allowed for {operation}; allowed: {', '.join(sorted(allowed))}.",
+            code="phase_handle_not_allowed",
+        )
+
+
+def _validate_phase_handle_allowlist(targets: Sequence[FrozenTaskTarget | kernel.TaskId | str], operation: str) -> None:
+    allowed = ALLOWED_PHASE_HANDLES_BY_COMMAND.get(operation)
+    for raw in targets:
+        if type(raw) is str:
+            trimmed = raw.strip()
+            if trimmed in PHASE_HANDLES:
+                _require_allowed_phase_handle(trimmed, operation, allowed)
 
 
 def _no_delivery_fence() -> None:
@@ -270,6 +296,7 @@ def _expand_phase_handle(
     collected: list[FrozenTaskTarget] = []
     seen: set[kernel.TaskId] = set()
     for phase in phases:
+        phase_tasks: list[project.TaskAggregate] = []
         cursor: str | None = None
         while True:
             page = obs.list_tasks(phase=phase, page_size=scan_limit, cursor=cursor)
@@ -286,7 +313,7 @@ def _expand_phase_handle(
                 task = reader.read_task(tid, ensure_durable=False)
                 if task is not None and task.phase == phase:
                     seen.add(tid)
-                    collected.append(_freeze_task(task))
+                    phase_tasks.append(task)
             if not page.has_more:
                 break
             if not page.next_cursor or page.next_cursor == cursor:
@@ -295,6 +322,14 @@ def _expand_phase_handle(
                     code="coverage_unverified",
                 )
             cursor = page.next_cursor
+        if phase == "queued":
+            phase_tasks.sort(
+                key=lambda t: (
+                    t.scheduling.queue_rank if t.scheduling.queue_rank is not None else 0,
+                    t.task_id.value,
+                )
+            )
+        collected.extend(_freeze_task(task) for task in phase_tasks)
     return tuple(collected)
 
 
@@ -306,6 +341,7 @@ def collect_frozen_targets(
     project_id: kernel.ProjectId | str | None = None,
     facade: QueryFacade | None = None,
     allow_phase_handle: bool = True,
+    allowed_phase_handles: frozenset[str] | None = None,
     scan_limit: int = _DEFAULT_SCAN_LIMIT,
 ) -> tuple[FrozenTaskTarget, ...]:
     """Read-only pre-collection of frozen task snapshots for confirmation and CAS checks."""
@@ -333,6 +369,7 @@ def collect_frozen_targets(
                     storage=qf.store,
                     mode="write",
                     allow_phase_handle=allow_phase_handle,
+                    allowed_phase_handles=allowed_phase_handles,
                     scan_limit=scan_limit,
                 )
                 if res.kind == "phase_handle" and res.phase_handle in PHASE_HANDLES:
@@ -393,6 +430,19 @@ def _check_frozen_drift(
                 frozen.expected_task_rev,
                 cur_rev,
             )
+        if frozen.attempt_id is not None or current.current_attempt is not None:
+            actual_aid = None if current.current_attempt is None else current.current_attempt.attempt_id
+            if actual_aid != frozen.attempt_id:
+                exp_label = None if frozen.attempt_id is None else frozen.attempt_id.value
+                act_label = None if actual_aid is None else actual_aid.value
+                return current, BatchMutationItem(
+                    tid,
+                    "conflict",
+                    f"Task {tid.value} attempt changed since freeze (expected {exp_label}, actual {act_label}).",
+                    kernel.ReasonRef("task", "concurrent_state_drift"),
+                    frozen.expected_task_rev,
+                    cur_rev,
+                )
     return current, None
 
 
@@ -592,6 +642,7 @@ def cancel_tasks(
     projection_sink: ProjectionSink | None = None,
 ) -> BatchMutationResult:
     """Cancel frozen targets via ``ProjectStore.cancel_task`` or ``supersede_active_attempt``."""
+    _validate_phase_handle_allowlist(targets, "cancel")
     opts = options or CommandStoreOptions(
         actor=actor, runtime_root=runtime_root, store=store, projection_sink=projection_sink
     )
@@ -670,7 +721,8 @@ def retry_tasks(
     store: project.ProjectStore | None = None,
     projection_sink: ProjectionSink | None = None,
 ) -> BatchMutationResult:
-    """Retry terminal failed/cancelled tasks (or supersede one exact active attempt) and optionally activate."""
+    """Retry terminal failed tasks (or supersede one exact active attempt) and optionally activate."""
+    _validate_phase_handle_allowlist(targets, "retry")
     opts = options or CommandStoreOptions(
         actor=actor, runtime_root=runtime_root, store=store, projection_sink=projection_sink
     )
@@ -827,9 +879,29 @@ def _dry_run_queue_control(
             if operation == "resume" and not task.scheduling.paused:
                 items.append(BatchMutationItem(tid.value, "skipped", message="Task is not paused (dry-run)."))
                 continue
-            if operation == "placement_set" and placement is not None and task.placement == placement:
-                items.append(BatchMutationItem(tid.value, "skipped", message="Placement unchanged (dry-run)."))
-                continue
+            if operation == "placement_set" and placement is not None:
+                group = (
+                    reader.read_group(task.group_name, ensure_durable=False) if task.group_name is not None else None
+                )
+                placement_rej = validate_placement_for_task(
+                    task,
+                    placement,
+                    group,
+                    registration_reader=lambda m: reader.read_machine_registration(m, ensure_durable=False),
+                )
+                if placement_rej is not None:
+                    items.append(
+                        BatchMutationItem(
+                            tid.value,
+                            "failed",
+                            reason=placement_rej.reason,
+                            message=f"{placement_rej.detail or 'invalid_placement'} (dry-run).",
+                        )
+                    )
+                    continue
+                if task.placement == placement:
+                    items.append(BatchMutationItem(tid.value, "skipped", message="Placement unchanged (dry-run)."))
+                    continue
             items.append(
                 BatchMutationItem(
                     tid.value,
@@ -852,6 +924,7 @@ def move_tasks(
     store: project.ProjectStore | None = None,
 ) -> BatchMutationResult:
     """Move queued unclaimed tasks to the ``front`` or ``back`` of the queue."""
+    _validate_phase_handle_allowlist(targets, "move")
     if position not in {"front", "back"}:
         raise UsageError(f"position must be 'front' or 'back', got {position!r}.", code="invalid_position")
     opts = options or CommandStoreOptions(actor=actor, store=store)
@@ -876,6 +949,7 @@ def pause_tasks(
     store: project.ProjectStore | None = None,
 ) -> BatchMutationResult:
     """Pause eligible queued unclaimed tasks."""
+    _validate_phase_handle_allowlist(targets, "pause")
     opts = options or CommandStoreOptions(actor=actor, store=store)
     if dry_run:
         return _dry_run_queue_control("pause", shared_root, targets, opts=opts)
@@ -902,6 +976,7 @@ def resume_tasks(
     store: project.ProjectStore | None = None,
 ) -> BatchMutationResult:
     """Resume paused queued tasks and optionally activate the local agent."""
+    _validate_phase_handle_allowlist(targets, "resume")
     opts = options or CommandStoreOptions(actor=actor, runtime_root=runtime_root, store=store)
     if dry_run:
         return _dry_run_queue_control("resume", shared_root, targets, opts=opts)
@@ -928,6 +1003,7 @@ def set_task_placement(
     store: project.ProjectStore | None = None,
 ) -> BatchMutationResult:
     """Update placement constraints for one queued unclaimed task."""
+    _validate_phase_handle_allowlist((target,), "placement_set")
     if not isinstance(placement, kernel.TaskPlacement):
         raise UsageError("placement must be a kernel.TaskPlacement.", code="invalid_placement")
     opts = options or CommandStoreOptions(actor=actor, store=store)

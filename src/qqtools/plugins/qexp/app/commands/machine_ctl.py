@@ -10,6 +10,7 @@ from typing import Any, Final, Literal
 from ...kernel import (
     ClockProviderKind,
     ExpectedRevision,
+    ExternalVramPolicy,
     LeasePolicy,
     MachineName,
     PrincipalKind,
@@ -228,33 +229,61 @@ def set_agent_config(
     *,
     agent_mode: AgentMode | None = None,
     loop_interval_s: float | None = None,
+    external_vram_policy: ExternalVramPolicy | str | None = None,
+    external_vram_threshold_mib: int | None = None,
     expected_revision: ExpectedRevision | int | None = None,
     allow_volatile_for_test: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> ConfigUpdateResult:
-    """Update ``agent_mode`` and/or ``loop_interval_s`` in ``config.json`` under Rank 20."""
+    """Update ``agent_mode``, ``loop_interval_s``, or external VRAM settings in ``config.json`` under Rank 20."""
     paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
     cfg_store = MachineConfigStore(paths)
     current = cfg_store.load_readonly()
     if current is None:
         raise OperationalError(f"Machine runtime at {paths.root} is not initialized.", code="runtime_not_initialized")
-    candidate = AgentConfig(
-        2,
-        current.revision,
-        current.machine_name,
-        current.agent_mode if agent_mode is None else agent_mode,
-        current.loop_interval_s if loop_interval_s is None else float(loop_interval_s),
-        _utc_now(),
+    eff_policy = (
+        current.external_vram_policy
+        if external_vram_policy is None
+        else (
+            external_vram_policy.value if isinstance(external_vram_policy, ExternalVramPolicy) else external_vram_policy
+        )
+    )
+    eff_threshold = (
+        current.external_vram_threshold_mib if external_vram_threshold_mib is None else external_vram_threshold_mib
     )
     eff_expected = ExpectedRevision(current.revision) if expected_revision is None else _expected_rev(expected_revision)
     try:
+        candidate = AgentConfig(
+            2,
+            current.revision,
+            current.machine_name,
+            current.agent_mode if agent_mode is None else agent_mode,
+            current.loop_interval_s if loop_interval_s is None else float(loop_interval_s),
+            _utc_now(),
+            external_vram_policy=eff_policy,  # type: ignore[arg-type]
+            external_vram_threshold_mib=eff_threshold,
+        )
         updated = _unwrap_busy(cfg_store.save_config(candidate, expected_revision=eff_expected), "set_agent_config")
     except MachineConfigError as exc:
         raise OperationalError(f"Failed to update agent config: {exc}", code=exc.code, reason=exc.reason) from exc
-    changed = current.agent_mode != updated.agent_mode or current.loop_interval_s != updated.loop_interval_s
+    changed = (
+        current.agent_mode != updated.agent_mode
+        or current.loop_interval_s != updated.loop_interval_s
+        or current.external_vram_policy != updated.external_vram_policy
+        or current.external_vram_threshold_mib != updated.external_vram_threshold_mib
+    )
     return ConfigUpdateResult(
         "machine", "agent.config", current.to_dict(), updated.to_dict(), changed, str(paths.config_file)
     )
+
+
+def show_agent_config(
+    runtime_root: Path | str, *, allow_volatile_for_test: bool = False, env: Mapping[str, str] | None = None
+) -> AgentConfig | None:
+    """Read persisted ``config.json`` without writes or lock creation."""
+    return MachineConfigStore(
+        _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    ).load_readonly()
 
 
 def set_idle_job_config(
@@ -685,6 +714,7 @@ __all__ = (
     "set_gpu_policy",
     "set_idle_job_config",
     "set_project_config",
+    "show_agent_config",
     "show_cpu_lane",
     "show_gpu_policy",
     "show_idle_job_config",

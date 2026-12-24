@@ -420,36 +420,74 @@ def render_clean(payload: Any, ctx: RenderContext) -> str:
     """Render ``CLEAN`` preserving full copyable task and obligation IDs."""
     data, style = _as_map(payload), _style(ctx)
     dry_run = data.get("dry_run") is True
-    blocks = [
-        render_hero(
-            Hero(
-                state="starting" if dry_run else "completed",
-                title="Cleanup dry run" if dry_run else "Cleanup",
-                scalar=_scalar(data.get("shared_root")),
-            ),
-            style,
-        )
-    ]
-    if "prepared_obligations" in data and not dry_run:
-        obs = data["prepared_obligations"] if _is_seq(data.get("prepared_obligations")) else ()
-        _kv(
-            blocks,
-            "Summary",
-            (
-                ("Shared root", _scalar(data.get("shared_root"))),
-                ("Prepared obligations", len(obs)),
-                ("Obligation steps", data.get("obligation_steps")),
-                ("Obligations drained", data.get("obligations_drained")),
-            ),
-            style,
-        )
-        blocks.extend(rail_indent(f"obligation  {encode_display_text(str(oid))}", style) for oid in obs)
-        return "\n".join(p for p in blocks if p)
+    cov_state = data.get("coverage_state")
     candidates = list(data["candidates"]) if _is_seq(data.get("candidates")) else []
     removed = list(data.get("removed_task_ids") or data.get("removed") or ())
     pending = list(data.get("pending_task_ids") or ())
     skipped = data["skipped"] if isinstance(data.get("skipped"), Mapping) else {}
     blockers = sorted({str(t) for t in (data.get("blocked_task_ids") or ())} | {str(t) for t in skipped})
+    obs = data["prepared_obligations"] if _is_seq(data.get("prepared_obligations")) else ()
+    waiting_obs = list(data.get("waiting_obligations") or ())
+    blocked_obs = list(data.get("blocked_obligations") or ())
+    completed_obs = list(data.get("completed_obligations") or ())
+    unverified = cov_state is not None and str(cov_state) != "verified"
+    if dry_run:
+        hero_state = "blocked" if unverified or blockers else "starting"
+        hero_title = "Cleanup dry run"
+    elif unverified:
+        hero_state = "blocked"
+        hero_title = "Cleanup incomplete"
+    elif blockers or blocked_obs:
+        hero_state = "blocked"
+        hero_title = "Cleanup"
+    elif waiting_obs or pending:
+        hero_state = "waiting"
+        hero_title = "Cleanup"
+    elif "prepared_obligations" in data and obs and data.get("obligations_drained") is False:
+        hero_state = "running"
+        hero_title = "Cleanup"
+    else:
+        hero_state = "completed"
+        hero_title = "Cleanup"
+
+    blocks = [
+        render_hero(
+            Hero(
+                state=hero_state,
+                title=hero_title,
+                scalar=_scalar(data.get("shared_root")),
+            ),
+            style,
+        )
+    ]
+    if unverified:
+        blocks.append(
+            render_cue(
+                Cue(
+                    text=f"Coverage {encode_display_text(str(cov_state))}; no metadata deleted.",
+                    tone="blocking",
+                ),
+                style,
+            )
+        )
+    if "prepared_obligations" in data and not dry_run:
+        summary_rows: list[tuple[str, Any]] = [
+            ("Shared root", _scalar(data.get("shared_root"))),
+            ("Prepared obligations", len(obs)),
+            ("Obligation steps", data.get("obligation_steps")),
+            ("Obligations drained", data.get("obligations_drained")),
+        ]
+        if waiting_obs or blocked_obs or completed_obs:
+            summary_rows.extend(
+                (
+                    ("Completed", len(completed_obs)),
+                    ("Waiting", len(waiting_obs)),
+                    ("Blocked", len(blocked_obs)),
+                )
+            )
+        _kv(blocks, "Summary", tuple(summary_rows), style)
+        blocks.extend(rail_indent(f"obligation  {encode_display_text(str(oid))}", style) for oid in obs)
+        return "\n".join(p for p in blocks if p)
     if dry_run:
         eligible = [str(t) for t in candidates if str(t) not in blockers]
         blocks.append(rail_indent(f"{len(eligible)} eligible, {len(blockers)} blocked. No metadata deleted.", style))
@@ -647,7 +685,7 @@ def render_task_attempts(payload: Any, ctx: RenderContext) -> str:
             empty_msg = f"Attempts unavailable for task {task_id}: {_reason_text(env_reason, empty=style.dash)}."
         else:
             hero_state = "ready" if items else "stopped"
-            hero_scalar = f"{total} total"
+            hero_scalar = f"{total} total" if total is not None else f"{len(items)} shown"
             empty_msg = f"No attempts recorded for task {task_id}."
     else:
         hero_state = "unverified" if cov_state == "unverified" else "degraded"
@@ -693,6 +731,10 @@ def render_task_attempts(payload: Any, ctx: RenderContext) -> str:
         ),
         *_warn_cues(data.get("warnings"), style),
     ]
+    next_cursor = _scalar(data.get("next_cursor"))
+    if data.get("has_more") or next_cursor:
+        cue_text = f"More attempts available (use --cursor {next_cursor})" if next_cursor else "More attempts available"
+        blocks.append(render_cue(Cue(text=cue_text, tone="advisory"), style))
     proj_dir = _project_dir(data.get("project_root") or data.get("shared_root"))
     if items and items[0].get("attempt_number") is not None and task_id != style.dash:
         if proj_dir or ctx.project_context_implicit:

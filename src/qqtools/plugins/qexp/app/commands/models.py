@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
@@ -330,12 +331,55 @@ class SubmissionCommandResult(_DictModel):
     activation: Mapping[str, Any] | None = None
     warnings: tuple[str, ...] = ()
     error: Mapping[str, Any] | None = None
+    group_source: Literal["cli", "manifest", "inherited", "none"] | None = None
+    group_disposition: str | None = None
+    operation_state: str | None = None
 
     def __post_init__(self) -> None:
         for attr in ("preview", "activation", "error"):
             val = getattr(self, attr)
             if val is not None:
                 object.__setattr__(self, attr, _freeze_map(val, field_name=attr))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to canonical v1 submission JSON object."""
+        proj = self.project
+        if proj is None:
+            project_obj = None
+        else:
+            project_root_str = os.fspath(proj.project_root) if proj.project_root else ""
+            project_obj = {
+                "path": project_root_str,
+                "project_root": project_root_str,
+                "source": proj.source,
+            }
+        group_source = self.group_source
+        if group_source is None:
+            group_source = "none" if self.group_name is None else None
+        group_obj = {
+            "name": self.group_name,
+            "source": group_source,
+            "disposition": self.group_disposition if self.outcome == "committed" else None,
+        }
+        op_state = self.operation_state
+        if self.operation_id is not None and op_state is None:
+            if self.outcome == "committed":
+                op_state = "COMMITTED"
+            elif self.outcome == "rejected":
+                op_state = "ABORTED"
+        op_obj = None if self.operation_id is None else {"id": self.operation_id, "state": op_state}
+        return {
+            "schema_version": 1,
+            "mode": self.mode,
+            "outcome": self.outcome,
+            "project": project_obj,
+            "group": group_obj,
+            "operation": op_obj,
+            "idempotency_key": self.idempotency_key,
+            "task_ids": list(self.task_ids) if self.outcome == "committed" else [],
+            "preview": _encode_value(self.preview) if self.outcome == "preview" else None,
+            "error": _encode_value(self.error),
+        }
 
 
 @dataclass(frozen=True, slots=True)

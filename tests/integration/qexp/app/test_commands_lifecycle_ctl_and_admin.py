@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -81,6 +82,7 @@ from qqtools.plugins.qexp.project import (
     AuthorizeLaunchRequest,
     CommitClaimRequest,
     ProjectStore,
+    RegistrationRenewRequest,
     SubmissionItemInput,
     SubmissionRequest,
 )
@@ -111,7 +113,7 @@ def _clock_obs(obs_id: str = "obs-1") -> ClockObservation:
         observation_id=obs_id,
         provider=ClockProviderKind.CHRONY,
         observed_at=NOW,
-        monotonic_observed_at=100.0,
+        monotonic_observed_at=time.monotonic(),
         boot_id=BOOT_ID,
         lower_error_seconds=0.05,
         upper_error_seconds=0.05,
@@ -554,7 +556,17 @@ def test_admin_ops_qualify_retire_rebind_repair_clean_unstick_and_upgrade_stub(
     )
     assert len(cleaned["prepared_obligations"]) == 1
 
-    # 5. retire_machine retires the registered machine.
+    # 5. retire_machine requires an expired lease and retires the registered machine.
+    pstore.validate_and_renew_registration(
+        RegistrationRenewRequest(
+            machine_name=NODE_A,
+            runtime_id=ident.runtime_id,
+            registration_generation=binding.binding_generation,
+            lease_ttl_seconds=10.0,
+            now_utc=datetime(2020, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        ),
+        actor=agent_actor,
+    )
     ret = admin_ops.retire_machine(
         shared_root,
         NODE_A,
@@ -690,13 +702,30 @@ def test_setup_lifecycle_adversarial_supersede_format_outcomes_and_sibling_drain
     assert fmt_exc.value.code == "unsupported_project_format"
     assert fmt_exc.value.remediation
 
-    # Ordinary register_project must NOT auto-supersede another runtime's eligible registration.
+    # Ordinary register_project and active-lease allow_supersede must NOT supersede an actively eligible registration.
     setup_lifecycle.init_project(proj_a, machine_name=NODE_A)
-    setup_lifecycle.register_project(rt_a, proj_a, enabled=True, machine_name=NODE_A)
+    b_a = setup_lifecycle.register_project(rt_a, proj_a, enabled=True, machine_name=NODE_A)
     setup_lifecycle.init_agent_runtime(rt_b, machine_name=NODE_A)
     with pytest.raises(OperationalError) as sup_exc:
         setup_lifecycle.register_project(rt_b, proj_a, enabled=True, machine_name=NODE_A)
     assert sup_exc.value.code == "machine_already_registered"
+    with pytest.raises(OperationalError) as active_sup_exc:
+        setup_lifecycle.register_project(rt_b, proj_a, enabled=False, machine_name=NODE_A, allow_supersede=True)
+    assert active_sup_exc.value.code == "registration_still_eligible"
+    # Once the old lease has expired, allow_supersede=True succeeds.
+    pstore_a = ProjectStore(proj_a, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    ident_a = MachineIdentity(MachinePaths.resolve(rt_a)).load_readonly()
+    assert ident_a is not None
+    pstore_a.validate_and_renew_registration(
+        RegistrationRenewRequest(
+            machine_name=NODE_A,
+            runtime_id=ident_a.runtime_id,
+            registration_generation=b_a.binding_generation,
+            lease_ttl_seconds=10.0,
+            now_utc=datetime(2020, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        ),
+        actor=_agent_actor(ident_a.runtime_id, b_a.binding_generation),
+    )
     superseded = setup_lifecycle.register_project(
         rt_b, proj_a, enabled=False, machine_name=NODE_A, allow_supersede=True
     )
@@ -909,7 +938,7 @@ def test_admin_ops_dual_crash_unstick_delivery_fence_and_full_recovery_lifecycle
         observation_id="obs-pend",
         provider=ClockProviderKind.CHRONY,
         observed_at=live_now,
-        monotonic_observed_at=100.0,
+        monotonic_observed_at=time.monotonic(),
         boot_id=BOOT_ID,
         lower_error_seconds=0.05,
         upper_error_seconds=0.05,

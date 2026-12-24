@@ -25,7 +25,14 @@ from ._common import normalize_utc_pair as _normalize_utc
 from ._common import require_type as _require_type
 from .config import ProjectConfigStore
 from .events import DomainEvent, GatherSlotUpdatedEvent, ProjectReasonCode, TaskUpsertedEvent, project_reason
-from .gather import GatherSlotSnapshot, GatherStore
+from .gather import (
+    GatherSlotSnapshot,
+    GatherStore,
+    _GatherCasLost,
+    _GatherCasUnknown,
+    _matches_binding,
+    check_gather_eligibility,
+)
 from .group_cell import GroupAggregate, GroupCellStore
 from .layout import (
     ATTEMPT_ARCHIVE_MAX_BYTES,
@@ -292,15 +299,18 @@ def _validate_clock_observation_for_lease(
     policy: kernel.LeasePolicy,
     *,
     now_dt: datetime,
-) -> kernel.ReasonRef | None:
-    if obs.observed_bound_seconds > policy.max_clock_skew_seconds:
-        return _project_reason_code("clock_bound_exceeds_policy")
+) -> tuple[kernel.ReasonRef | None, float | None]:
     age_seconds = (now_dt - obs.observed_at).total_seconds()
     if age_seconds > policy.clock_observation_max_age_seconds:
-        return _project_reason_code("clock_observation_stale")
+        return _project_reason_code("clock_observation_stale"), None
     if -age_seconds > policy.max_clock_skew_seconds:
-        return _project_reason_code("clock_observation_in_future")
-    return None
+        return _project_reason_code("clock_observation_in_future"), None
+    conservative_bound = (
+        obs.observed_bound_seconds + max(0.0, age_seconds) * obs.max_drift_rate + obs.provider_margin_seconds
+    )
+    if conservative_bound > policy.max_clock_skew_seconds:
+        return _project_reason_code("clock_bound_exceeds_policy"), None
+    return None, conservative_bound
 
 
 def _derive_consume_tx_id(claimant: kernel.LaunchClaimant) -> kernel.TxId:
@@ -382,13 +392,6 @@ def _task_upsert_event(
     )
 
 
-def _coalesce_touches(touches: Sequence[ScopeTouch]) -> tuple[ScopeTouch, ...]:
-    by_scope: dict[kernel.ScopeKey, ScopeTouch] = {}
-    for touch in touches:
-        by_scope.setdefault(touch.scope_key, touch)
-    return tuple(by_scope[key] for key in sorted(by_scope))
-
-
 @dataclass(frozen=True, slots=True)
 class CommitClaimRequest:
     """Request to claim a queued Task onto a machine."""
@@ -407,6 +410,10 @@ class CommitClaimRequest:
     machine_view: kernel.MachineView | None = None
     group_gpu_usage: int = 0
     group_gpu_limit: int | None = None
+    expected_group_worker_set_epoch: int | None = None
+    expected_worker_state_epoch: int | None = None
+    gather_target_group_gpu_usage: int | None = None
+    gather_target_group_name: str | None = None
     updated_at: datetime | str | None = None
     expected_task_rev: kernel.ExpectedRevision | None = None
     claim_digest: kernel.Digest | None = None
@@ -458,6 +465,16 @@ class CommitClaimRequest:
         kernel.require_strict_int(self.group_gpu_usage, "group_gpu_usage", min_value=0)
         if self.group_gpu_limit is not None:
             kernel.require_strict_int(self.group_gpu_limit, "group_gpu_limit", min_value=0)
+        if self.expected_group_worker_set_epoch is not None:
+            kernel.require_strict_int(
+                self.expected_group_worker_set_epoch, "expected_group_worker_set_epoch", min_value=0
+            )
+        if self.expected_worker_state_epoch is not None:
+            kernel.require_strict_int(self.expected_worker_state_epoch, "expected_worker_state_epoch", min_value=0)
+        if self.gather_target_group_gpu_usage is not None:
+            kernel.require_strict_int(self.gather_target_group_gpu_usage, "gather_target_group_gpu_usage", min_value=0)
+        if self.gather_target_group_name is not None:
+            kernel.require_bounded_utf8(self.gather_target_group_name, "gather_target_group_name", max_bytes=128)
         if self.updated_at is not None:
             _, ts_str = _normalize_utc(self.updated_at, "updated_at")
             object.__setattr__(self, "updated_at", ts_str)
@@ -944,6 +961,27 @@ class ExecutionClaimService:
             )
         return existing
 
+    def _enter_and_mark_tx_touches(
+        self,
+        stack: ExitStack,
+        tx_touches: Sequence[tuple[ScopeTouch, kernel.TxId]],
+        *,
+        updated_at: str,
+        actor: kernel.VerifiedActor,
+    ) -> None:
+        if not tx_touches:
+            return
+        all_scopes = sorted({touch.scope_key for touch, _ in tx_touches})
+        specs = tuple(LockSpec(self._locks.scope_key(key), mode="exclusive") for key in all_scopes)
+        _ensure_all_acquired(stack.enter_context(self._locks.acquire_specs(specs)))
+        seen: set[tuple[kernel.ScopeKey, kernel.TxId]] = set()
+        for touch, tx_id in sorted(tx_touches, key=lambda item: (item[0].scope_key, item[1].value)):
+            pair = (touch.scope_key, tx_id)
+            if pair in seen:
+                continue
+            seen.add(pair)
+            self._scope_fences.mark_pending_pre_write(touch, tx_id=tx_id, updated_at=updated_at, actor=actor)
+
     def _enter_and_mark_scopes(
         self,
         stack: ExitStack,
@@ -953,13 +991,12 @@ class ExecutionClaimService:
         updated_at: str,
         actor: kernel.VerifiedActor,
     ) -> None:
-        ordered = _coalesce_touches(touches)
-        if not ordered:
-            return
-        specs = tuple(LockSpec(self._locks.scope_key(touch.scope_key), mode="exclusive") for touch in ordered)
-        _ensure_all_acquired(stack.enter_context(self._locks.acquire_specs(specs)))
-        for touch in ordered:
-            self._scope_fences.mark_pending_pre_write(touch, tx_id=tx_id, updated_at=updated_at, actor=actor)
+        self._enter_and_mark_tx_touches(
+            stack,
+            [(touch, tx_id) for touch in touches],
+            updated_at=updated_at,
+            actor=actor,
+        )
 
     def _cas_gather_slot_idle(
         self,
@@ -1221,68 +1258,87 @@ class ExecutionClaimService:
         gather_slot: GatherSlotSnapshot,
         registration: RegistrationRecord | None,
         actor: kernel.VerifiedActor,
-    ) -> tuple[bool, bool, bool, kernel.ReasonRef | None]:
-        """Return ``(eligible, clear_overlay, clear_slot, reject_reason)``."""
+        target_task: TaskAggregate | None = None,
+        target_tombstone: bool = False,
+        target_group: GroupAggregate | None = None,
+    ) -> tuple[bool, bool, bool, bool, kernel.ReasonRef | None]:
+        """Return ``(eligible, clear_overlay, clear_slot, clear_target_overlay, reject_reason)``."""
         if task.phase != "queued":
-            return False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
+            return False, False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
         if task.active_claim is not None or task.current_attempt is not None:
-            return False, False, False, project_reason(ProjectReasonCode.CAS_CONFLICT)
+            return False, False, False, False, project_reason(ProjectReasonCode.CAS_CONFLICT)
         if task.control.cleanup_pending or task.control.cleanup_op_id is not None:
-            return False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
+            return False, False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
         if task.scheduling.paused:
-            return False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
+            return False, False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
         if task.control.cancellation_requested_at is not None or task.control.cancellation_op_id is not None:
-            return False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
+            return False, False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
 
         sub_reason = self._check_submission_visibility(task)
         if sub_reason is not None:
-            return False, False, False, sub_reason
+            return False, False, False, False, sub_reason
 
         dep_reason = self._check_dependency_readiness(task)
         if dep_reason is not None:
-            return False, False, False, dep_reason
+            return False, False, False, False, dep_reason
 
         if registration is None:
-            return False, False, False, _project_reason_code("machine_not_registered")
+            return False, False, False, False, _project_reason_code("machine_not_registered")
         if (
             registration.status != "eligible"
             or registration.runtime_id != actor.runtime_id
             or registration.registration_generation != actor.registration_generation
         ):
-            return False, False, False, _project_reason_code("registration_ineligible")
+            return False, False, False, False, _project_reason_code("registration_ineligible")
 
         if task.spec_ref.lane is kernel.Lane.GPU:
             if len(req.assigned_gpus) != task.spec_ref.requested_gpus or req.assigned_cpus != 0:
-                return False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
+                return False, False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
         elif req.assigned_gpus or req.assigned_cpus != (task.spec_ref.requested_cpus or 0):
-            return False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
+            return False, False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
 
         if task.placement.mode is kernel.PlacementMode.MACHINES and req.machine_name not in task.placement.machines:
-            return False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
+            return False, False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
 
         if task.group_name is not None:
             if group is None or group.name != task.group_name or group.dispatch_state != "active":
-                return False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
+                return False, False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
             worker = group.worker_set.get(req.machine_name.value)
             if worker is None or worker.state != "active":
-                return False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
-            if task.spec_ref.lane is kernel.Lane.GPU and not kernel.fits_worker_gpu_limit(
-                task.spec_ref.requested_gpus,
-                worker.gpu_limit_gpus,
-                used=req.group_gpu_usage,
+                return False, False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
+            if (
+                req.expected_group_worker_set_epoch is not None
+                and group.worker_set_epoch != req.expected_group_worker_set_epoch
             ):
-                return False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
+                return False, False, False, False, project_reason(ProjectReasonCode.CAS_CONFLICT)
+            if req.expected_worker_state_epoch is not None and worker.state_epoch != req.expected_worker_state_epoch:
+                return False, False, False, False, project_reason(ProjectReasonCode.CAS_CONFLICT)
+            expected_role = "borrow" if req.admitted_as_borrow else "primary"
+            if worker.scheduling_role != expected_role:
+                return False, False, False, False, project_reason(ProjectReasonCode.CAS_CONFLICT)
+            if task.spec_ref.lane is kernel.Lane.GPU:
+                if worker.gpu_limit_gpus is not None and (
+                    req.machine_view is None or not req.machine_view.group_usage_known
+                ):
+                    return False, False, False, False, kernel.ReasonRef("scheduler", "group_usage_unknown")
+                if not kernel.fits_worker_gpu_limit(
+                    task.spec_ref.requested_gpus,
+                    worker.gpu_limit_gpus,
+                    used=req.group_gpu_usage,
+                ):
+                    return False, False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
             if _group_barrier_blocks_seq(group, task.group_seq):
-                return False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
+                return False, False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
         elif task.placement.mode is kernel.PlacementMode.GROUP:
-            return False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
+            return False, False, False, False, project_reason(ProjectReasonCode.VALIDATION_FAILED)
 
         binding = task.scheduling.gather
         if binding is not None and binding.target_machine != req.machine_name:
-            return False, False, False, project_reason(ProjectReasonCode.CAS_CONFLICT)
+            return False, False, False, False, project_reason(ProjectReasonCode.CAS_CONFLICT)
 
         clear_overlay = binding is not None and binding.target_machine == req.machine_name
         clear_slot = False
+        clear_target_overlay = False
         if gather_slot.phase == "ARMING":
             new_target = gather_slot.arming_new_target
             matches_self = (
@@ -1295,7 +1351,7 @@ class ExecutionClaimService:
                 )
             )
             if not matches_self:
-                return False, False, False, project_reason(ProjectReasonCode.CAS_CONFLICT)
+                return False, False, False, False, project_reason(ProjectReasonCode.CAS_CONFLICT)
             clear_slot = True
         elif gather_slot.phase == "ACTIVE":
             active = gather_slot.active_target
@@ -1304,33 +1360,84 @@ class ExecutionClaimService:
                 if binding is not None and (
                     binding.gather_id != active.gather_id or binding.generation != active.generation
                 ):
-                    return False, False, False, project_reason(ProjectReasonCode.CAS_CONFLICT)
+                    return False, False, False, False, project_reason(ProjectReasonCode.CAS_CONFLICT)
                 clear_slot = True
             elif task.spec_ref.lane is kernel.Lane.GPU:
-                view = (
-                    req.machine_view
-                    if req.machine_view is not None
-                    else kernel.MachineView(machine_name=req.machine_name)
+                target_eligible, _ = check_gather_eligibility(
+                    target_task,
+                    has_tombstone=target_tombstone,
+                    machine_name=req.machine_name,
+                    group=target_group,
+                    allow_existing_target=active,
+                    require_existing_target=True,
                 )
-                decision = kernel.evaluate_gather_policy(
-                    view,
-                    requested_gpus=gather_slot.requested_gpus or 1,
-                    group_gpu_usage=req.group_gpu_usage,
-                    group_gpu_limit=req.group_gpu_limit,
-                    target_task_id=active.task_id,
-                    target_group_name=active.group_name,
-                    authority_known=req.machine_view is not None,
-                )
-                comp = kernel.evaluate_gather_competitor_admission(
-                    decision,
-                    competitor_gpus=task.spec_ref.requested_gpus,
-                    same_group=task.group_name == active.group_name,
-                    machine_view=req.machine_view,
-                    competitor_task_id=req.task_id,
-                )
-                if not comp.allowed:
-                    return False, False, False, comp.reason or project_reason(ProjectReasonCode.CAS_CONFLICT)
-        return True, clear_overlay, clear_slot, None
+                if not target_eligible:
+                    clear_target_overlay = (
+                        target_task is not None
+                        and not target_tombstone
+                        and _matches_binding(target_task, req.machine_name, active)
+                    )
+                    clear_slot = True
+                else:
+                    if req.gather_target_group_name is not None and (
+                        active.group_name is None or req.gather_target_group_name != active.group_name.value
+                    ):
+                        return False, False, False, False, project_reason(ProjectReasonCode.CAS_CONFLICT)
+                    if (
+                        req.machine_view is not None
+                        and active.group_name is not None
+                        and active.group_name in req.machine_view.group_gpu_usage
+                    ):
+                        gather_group_gpu_usage = req.machine_view.group_gpu_usage[active.group_name]
+                    elif req.gather_target_group_gpu_usage is not None:
+                        gather_group_gpu_usage = req.gather_target_group_gpu_usage
+                    elif active.group_name is not None and task.group_name == active.group_name:
+                        gather_group_gpu_usage = req.group_gpu_usage
+                    else:
+                        gather_group_gpu_usage = 0
+                    target_worker = (
+                        None if target_group is None else target_group.worker_set.get(req.machine_name.value)
+                    )
+                    gather_group_gpu_limit = (
+                        target_worker.gpu_limit_gpus if target_worker is not None else req.group_gpu_limit
+                    )
+                    if (
+                        active.group_name is not None
+                        and gather_group_gpu_limit is not None
+                        and req.gather_target_group_gpu_usage is None
+                        and (req.machine_view is None or not req.machine_view.group_usage_known)
+                    ):
+                        return False, False, False, False, kernel.ReasonRef("scheduler", "group_usage_unknown")
+                    view = (
+                        req.machine_view
+                        if req.machine_view is not None
+                        else kernel.MachineView(machine_name=req.machine_name)
+                    )
+                    decision = kernel.evaluate_gather_policy(
+                        view,
+                        requested_gpus=gather_slot.requested_gpus or 1,
+                        group_gpu_usage=gather_group_gpu_usage,
+                        group_gpu_limit=gather_group_gpu_limit,
+                        target_task_id=active.task_id,
+                        target_group_name=active.group_name,
+                        authority_known=req.machine_view is not None,
+                    )
+                    comp = kernel.evaluate_gather_competitor_admission(
+                        decision,
+                        competitor_gpus=task.spec_ref.requested_gpus,
+                        same_group=task.group_name == active.group_name,
+                        machine_view=req.machine_view,
+                        competitor_task_id=req.task_id,
+                    )
+                    if not comp.allowed:
+                        return (
+                            False,
+                            False,
+                            False,
+                            False,
+                            comp.reason or project_reason(ProjectReasonCode.CAS_CONFLICT),
+                        )
+        return True, clear_overlay, clear_slot, clear_target_overlay, None
 
     def commit_claim(
         self,
@@ -1386,12 +1493,31 @@ class ExecutionClaimService:
             pre_group = pre_task.group_name
             pre_gather_slot = self._gathers.read_gather_slot(req.machine_name, ensure_durable=False)
             need_gather = pre_task.scheduling.gather is not None or pre_gather_slot.phase != "IDLE"
+            pre_target_task_id: kernel.TaskId | None = None
+            pre_target_group: kernel.GroupName | None = None
+            if (
+                pre_task.spec_ref.lane is kernel.Lane.GPU
+                and pre_gather_slot.phase == "ACTIVE"
+                and pre_gather_slot.active_target is not None
+                and pre_gather_slot.active_target.task_id != req.task_id
+            ):
+                pre_target_task_id = pre_gather_slot.active_target.task_id
+                pre_target_group = pre_gather_slot.active_target.group_name
+                if pre_target_group is None and not self._tasks.has_tombstone(pre_target_task_id):
+                    pre_target_task = self._tasks.read_task(pre_target_task_id, ensure_durable=False)
+                    if pre_target_task is not None:
+                        pre_target_group = pre_target_task.group_name
             need_machine = self._layout.machine_lock_file(req.machine_name).exists()
 
             specs: list[LockSpec] = [LockSpec(self._locks.schema_key(), mode="shared", create=False)]
-            if pre_group is not None:
-                specs.append(LockSpec(self._locks.group_key(pre_group), mode="exclusive"))
-            specs.append(LockSpec(self._locks.task_key(req.task_id), mode="exclusive"))
+            planned_groups = {g for g in (pre_group, pre_target_group) if g is not None}
+            for grp_name in sorted(planned_groups, key=lambda g: g.value):
+                specs.append(LockSpec(self._locks.group_key(grp_name), mode="exclusive"))
+            planned_tasks = {req.task_id}
+            if pre_target_task_id is not None:
+                planned_tasks.add(pre_target_task_id)
+            for tid in sorted(planned_tasks, key=lambda t: t.value):
+                specs.append(LockSpec(self._locks.task_key(tid), mode="exclusive"))
             if need_gather:
                 specs.append(LockSpec(self._locks.gather_key(req.machine_name), mode="exclusive"))
             if need_machine:
@@ -1514,13 +1640,44 @@ class ExecutionClaimService:
                             reason=project_reason(ProjectReasonCode.VALIDATION_FAILED),
                         )
 
-                    eligible, clear_overlay, clear_slot, reject_reason = self._evaluate_claim_eligibility(
-                        req,
-                        task=task,
-                        group=group,
-                        gather_slot=gather_slot,
-                        registration=registration,
-                        actor=actor,
+                    target_tombstone = False
+                    target_task: TaskAggregate | None = None
+                    target_group: GroupAggregate | None = None
+                    if (
+                        task.spec_ref.lane is kernel.Lane.GPU
+                        and gather_slot.phase == "ACTIVE"
+                        and gather_slot.active_target is not None
+                        and gather_slot.active_target.task_id != req.task_id
+                    ):
+                        active_ref = gather_slot.active_target
+                        if active_ref.task_id != pre_target_task_id:
+                            raise _PlanChanged()
+                        target_tombstone = self._tasks.has_tombstone(active_ref.task_id)
+                        if not target_tombstone:
+                            target_task = self._tasks.read_task(active_ref.task_id, ensure_durable=True)
+                        if target_task is not None:
+                            locked_target_group = target_task.group_name
+                            if locked_target_group != pre_target_group:
+                                raise _PlanChanged()
+                            if locked_target_group is not None:
+                                target_group = (
+                                    group
+                                    if (group is not None and group.name == locked_target_group)
+                                    else self._groups.read_group(locked_target_group, ensure_durable=True)
+                                )
+
+                    eligible, clear_overlay, clear_slot, clear_target_overlay, reject_reason = (
+                        self._evaluate_claim_eligibility(
+                            req,
+                            task=task,
+                            group=group,
+                            gather_slot=gather_slot,
+                            registration=registration,
+                            actor=actor,
+                            target_task=target_task,
+                            target_tombstone=target_tombstone,
+                            target_group=target_group,
+                        )
                     )
                     if not eligible:
                         return CommitClaimOutcome(
@@ -1538,19 +1695,26 @@ class ExecutionClaimService:
                     attempt_id = kernel.AttemptId(req.task_id, attempt_number)
                     nonce = secrets.token_hex(16)
 
+                    eval_now = self._current_utc() if req.updated_at is None else now_dt
+                    if req.updated_at is None:
+                        updated_ts = kernel.format_utc_seconds(eval_now)
                     clock_evidence: dict[str, Any] | None = None
                     lease_exp_ts: str | None = None
+                    conservative_bound: float | None = None
                     obs = req.clock_observation
                     if req.authority_mode is kernel.AuthorityMode.BOUNDED_LEASE:
                         assert obs is not None
                         lease_policy = self._lease_policies.read_lease_policy()
-                        if obs.observed_bound_seconds > lease_policy.max_clock_skew_seconds:
+                        obs_reason, conservative_bound = _validate_clock_observation_for_lease(
+                            obs, lease_policy, now_dt=eval_now
+                        )
+                        if obs_reason is not None or conservative_bound is None:
                             return CommitClaimOutcome(
                                 status="rejected",
                                 task_id=req.task_id,
                                 tx_id=req.tx_id,
                                 task=task,
-                                reason=_project_reason_code("clock_bound_exceeds_policy"),
+                                reason=obs_reason,
                             )
                         policy_ttl = (
                             lease_policy.ttl_seconds
@@ -1558,7 +1722,7 @@ class ExecutionClaimService:
                             else None
                         )
                         lease_exp_ts = _validate_lease_expiry(
-                            now_dt=now_dt,
+                            now_dt=eval_now,
                             now_str=updated_ts,
                             explicit_expires_at=req.lease_expires_at,
                             explicit_ttl_seconds=req.lease_ttl_seconds,
@@ -1567,42 +1731,111 @@ class ExecutionClaimService:
                         clock_evidence = {
                             "observation_id": obs.observation_id,
                             "provider": obs.provider.value,
-                            "bound_seconds": obs.observed_bound_seconds,
+                            "bound_seconds": conservative_bound,
                         }
 
                     owner_scope = ready_owner_scope_key(task.placement, group_name=task.group_name)
-                    touches: list[ScopeTouch] = [
-                        ScopeTouch(
-                            scope_key=owner_scope,
-                            entity_kind="task",
-                            subject_kind=kernel.TxSubjectKind.COMMIT_CLAIM,
-                            subject_id=req.task_id.value,
-                            min_source_rev=target_rev,
-                            op_kind="commit_claim",
+                    tx_touches: list[tuple[ScopeTouch, kernel.TxId]] = [
+                        (
+                            ScopeTouch(
+                                scope_key=owner_scope,
+                                entity_kind="task",
+                                subject_kind=kernel.TxSubjectKind.COMMIT_CLAIM,
+                                subject_id=req.task_id.value,
+                                min_source_rev=target_rev,
+                                op_kind="commit_claim",
+                            ),
+                            req.tx_id,
                         ),
-                        ScopeTouch(
-                            scope_key=observation_shard_scope_key(req.task_id),
-                            entity_kind="task",
-                            subject_kind=kernel.TxSubjectKind.COMMIT_CLAIM,
-                            subject_id=req.task_id.value,
-                            min_source_rev=target_rev,
-                            op_kind="commit_claim",
+                        (
+                            ScopeTouch(
+                                scope_key=observation_shard_scope_key(req.task_id),
+                                entity_kind="task",
+                                subject_kind=kernel.TxSubjectKind.COMMIT_CLAIM,
+                                subject_id=req.task_id.value,
+                                min_source_rev=target_rev,
+                                op_kind="commit_claim",
+                            ),
+                            req.tx_id,
                         ),
                     ]
-                    if clear_overlay or clear_slot:
-                        next_gather_rev = 1 if gather_slot.rev is None else gather_slot.rev.value + 1
-                        touches.append(
-                            ScopeTouch(
-                                scope_key=kernel.ScopeKey(f"ready:gather.{req.machine_name.value}"),
-                                entity_kind="gather",
-                                subject_kind=None,
-                                subject_id=req.machine_name.value,
-                                min_source_rev=next_gather_rev,
-                                op_kind="gather_clear_on_claim",
-                                domain_meta_updates={"gather_rev": next_gather_rev},
+                    rel_tx_id: kernel.TxId | None = None
+                    if clear_target_overlay and target_task is not None and target_task.rev is not None:
+                        rel_tx_id = kernel.TxId(f"gth-rel-{secrets.token_hex(8)}")
+                        target_next_rev = target_task.rev.value + 1
+                        target_owner_scope = ready_owner_scope_key(
+                            target_task.placement, group_name=target_task.group_name
+                        )
+                        tx_touches.append(
+                            (
+                                ScopeTouch(
+                                    scope_key=target_owner_scope,
+                                    entity_kind="task",
+                                    subject_kind=None,
+                                    subject_id=target_task.task_id.value,
+                                    min_source_rev=target_next_rev,
+                                    op_kind="gather_auto_release",
+                                ),
+                                rel_tx_id,
                             )
                         )
-                    self._enter_and_mark_scopes(stack, touches, tx_id=req.tx_id, updated_at=updated_ts, actor=actor)
+                        tx_touches.append(
+                            (
+                                ScopeTouch(
+                                    scope_key=observation_shard_scope_key(target_task.task_id),
+                                    entity_kind="task",
+                                    subject_kind=None,
+                                    subject_id=target_task.task_id.value,
+                                    min_source_rev=target_next_rev,
+                                    op_kind="gather_auto_release",
+                                ),
+                                rel_tx_id,
+                            )
+                        )
+                    if clear_overlay or clear_slot:
+                        next_gather_rev = 1 if gather_slot.rev is None else gather_slot.rev.value + 1
+                        tx_touches.append(
+                            (
+                                ScopeTouch(
+                                    scope_key=kernel.ScopeKey(f"ready:gather.{req.machine_name.value}"),
+                                    entity_kind="gather",
+                                    subject_kind=None,
+                                    subject_id=req.machine_name.value,
+                                    min_source_rev=next_gather_rev,
+                                    op_kind="gather_clear_on_claim",
+                                    domain_meta_updates={"gather_rev": next_gather_rev},
+                                ),
+                                req.tx_id,
+                            )
+                        )
+                    self._enter_and_mark_tx_touches(stack, tx_touches, updated_at=updated_ts, actor=actor)
+
+                    # G-15 authority-first: clear an ineligible target's matching Gather overlay BEFORE
+                    # claiming the competitor or clearing the machine slot.
+                    released_target_events: list[DomainEvent] = []
+                    if clear_target_overlay and target_task is not None:
+                        assert rel_tx_id is not None
+                        try:
+                            cleared_target = self._gathers._cas_task_gather_overlay(
+                                target_task,
+                                None,
+                                tx_id=rel_tx_id,
+                                actor=actor,
+                                updated_at=updated_ts,
+                                op_id=gather_slot.op_id,
+                            )
+                        except _GatherCasLost:
+                            raise _PlanChanged()
+                        except _GatherCasUnknown as exc:
+                            return CommitClaimOutcome(
+                                status="unknown",
+                                task_id=req.task_id,
+                                tx_id=req.tx_id,
+                                reason=exc.reason_ref,
+                            )
+                        released_target_events.append(
+                            _task_upsert_event(cleared_target, rel_tx_id, entered_terminal=False)
+                        )
 
                     new_claim = TaskActiveClaim(
                         attempt_id=attempt_id,
@@ -1696,7 +1929,7 @@ class ExecutionClaimService:
                         committed_task = res_task
                         lease_record: TaskLeaseRecord | None = None
                         if req.authority_mode is kernel.AuthorityMode.BOUNDED_LEASE:
-                            assert obs is not None and lease_exp_ts is not None
+                            assert obs is not None and lease_exp_ts is not None and conservative_bound is not None
                             lease_record = write_task_lease(
                                 self._layout,
                                 storage=self._storage,
@@ -1710,11 +1943,12 @@ class ExecutionClaimService:
                                     renewed_at=updated_ts,
                                     lease_expires_at=lease_exp_ts,
                                     clock_observation_id=obs.observation_id,
-                                    clock_error_bound_seconds=obs.observed_bound_seconds,
+                                    clock_error_bound_seconds=conservative_bound,
                                 ),
                             )
                         events: list[DomainEvent] = [
-                            _task_upsert_event(committed_task, req.tx_id, entered_terminal=False)
+                            *released_target_events,
+                            _task_upsert_event(committed_task, req.tx_id, entered_terminal=False),
                         ]
                         cleared_slot: GatherSlotSnapshot | None = None
                         if clear_slot:
@@ -1806,13 +2040,11 @@ class ExecutionClaimService:
 
         now_dt, renewed_ts = _normalize_utc(req.renewed_at, "renewed_at")
         need_policy = req.lease_expires_at is None and req.lease_ttl_seconds is None
-        need_config = self._tx.require_class_a_for_multiwriter or need_policy or req.clock_observation is not None
         specs: list[LockSpec] = [
             LockSpec(self._locks.schema_key(), mode="shared", create=False),
             LockSpec(self._locks.task_key(req.task_id), mode="exclusive"),
+            LockSpec(self._locks.project_config_key(), mode="shared", create=False),
         ]
-        if need_config:
-            specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
 
         self._locks.assert_stack_empty()
         with storage.fenced_mutations(fence):
@@ -1875,42 +2107,35 @@ class ExecutionClaimService:
                         reason=project_reason(ProjectReasonCode.VALIDATION_FAILED),
                     )
 
-                lease_policy = (
-                    self._lease_policies.read_lease_policy()
-                    if (need_policy or req.clock_observation is not None)
-                    else None
-                )
-                if req.clock_observation is not None:
-                    assert lease_policy is not None
-                    obs = req.clock_observation
-                    obs_reason = _validate_clock_observation_for_lease(obs, lease_policy, now_dt=now_dt)
-                    if obs_reason is not None:
-                        return RenewLeaseOutcome(
-                            status="rejected",
-                            task_id=req.task_id,
-                            attempt_id=req.attempt_id,
-                            fencing_token=req.fencing_token,
-                            task_rev=task.rev,
-                            reason=obs_reason,
-                        )
-                    obs_id = obs.observation_id
-                    bound_seconds = obs.observed_bound_seconds
-                elif task.active_claim.clock_evidence is not None:
-                    obs_id = str(task.active_claim.clock_evidence["observation_id"])
-                    bound_seconds = float(task.active_claim.clock_evidence["bound_seconds"])
-                else:
+                lease_policy = self._lease_policies.read_lease_policy()
+                if req.clock_observation is None:
                     return RenewLeaseOutcome(
                         status="rejected",
                         task_id=req.task_id,
                         attempt_id=req.attempt_id,
                         fencing_token=req.fencing_token,
                         task_rev=task.rev,
-                        reason=project_reason(ProjectReasonCode.VALIDATION_FAILED),
+                        reason=_project_reason_code("missing_clock_observation"),
                     )
+                eval_now = self._current_utc() if req.renewed_at is None else now_dt
+                if req.renewed_at is None:
+                    renewed_ts = kernel.format_utc_seconds(eval_now)
+                obs = req.clock_observation
+                obs_reason, bound_seconds = _validate_clock_observation_for_lease(obs, lease_policy, now_dt=eval_now)
+                if obs_reason is not None or bound_seconds is None:
+                    return RenewLeaseOutcome(
+                        status="rejected",
+                        task_id=req.task_id,
+                        attempt_id=req.attempt_id,
+                        fencing_token=req.fencing_token,
+                        task_rev=task.rev,
+                        reason=obs_reason,
+                    )
+                obs_id = obs.observation_id
 
-                policy_ttl = lease_policy.ttl_seconds if (need_policy and lease_policy is not None) else None
+                policy_ttl = lease_policy.ttl_seconds if need_policy else None
                 lease_exp_ts = _validate_lease_expiry(
-                    now_dt=now_dt,
+                    now_dt=eval_now,
                     now_str=renewed_ts,
                     explicit_expires_at=req.lease_expires_at,
                     explicit_ttl_seconds=req.lease_ttl_seconds,
@@ -2195,22 +2420,27 @@ class ExecutionClaimService:
                                 active_claim=task.active_claim,
                                 reason=_project_reason_code("lease_identity_mismatch"),
                             )
-                        if req.caller_clock is not None:
-                            clock_reason = _validate_clock_observation_for_lease(
-                                req.caller_clock, lease_policy, now_dt=current_now
+                        if req.caller_clock is None:
+                            return AuthorizeLaunchOutcome(
+                                status="rejected",
+                                task_id=req.task_id,
+                                tx_id=req.tx_id,
+                                task=task,
+                                active_claim=task.active_claim,
+                                reason=_project_reason_code("missing_clock_observation"),
                             )
-                            if clock_reason is not None:
-                                return AuthorizeLaunchOutcome(
-                                    status="rejected",
-                                    task_id=req.task_id,
-                                    tx_id=req.tx_id,
-                                    task=task,
-                                    active_claim=task.active_claim,
-                                    reason=clock_reason,
-                                )
-                            holder_bound = req.caller_clock.observed_bound_seconds
-                        else:
-                            holder_bound = lease_rec.clock_error_bound_seconds
+                        clock_reason, holder_bound = _validate_clock_observation_for_lease(
+                            req.caller_clock, lease_policy, now_dt=current_now
+                        )
+                        if clock_reason is not None or holder_bound is None:
+                            return AuthorizeLaunchOutcome(
+                                status="rejected",
+                                task_id=req.task_id,
+                                tx_id=req.tx_id,
+                                task=task,
+                                active_claim=task.active_claim,
+                                reason=clock_reason,
+                            )
                         if not kernel.is_bounded_lease_current(
                             kernel.parse_utc_strict(lease_rec.lease_expires_at),
                             holder_bound,
@@ -2288,23 +2518,23 @@ class ExecutionClaimService:
 
                     # Revalidate trusted clock immediately before CAS (after Rank 81 lock & pre-commit work).
                     if task.active_claim.authority_mode is kernel.AuthorityMode.BOUNDED_LEASE:
+                        assert req.caller_clock is not None
                         final_now = self._current_utc()
-                        if req.caller_clock is not None:
-                            final_clock_reason = _validate_clock_observation_for_lease(
-                                req.caller_clock, lease_policy, now_dt=final_now
+                        final_clock_reason, final_holder_bound = _validate_clock_observation_for_lease(
+                            req.caller_clock, lease_policy, now_dt=final_now
+                        )
+                        if final_clock_reason is not None or final_holder_bound is None:
+                            return AuthorizeLaunchOutcome(
+                                status="rejected",
+                                task_id=req.task_id,
+                                tx_id=req.tx_id,
+                                task=task,
+                                active_claim=task.active_claim,
+                                reason=final_clock_reason,
                             )
-                            if final_clock_reason is not None:
-                                return AuthorizeLaunchOutcome(
-                                    status="rejected",
-                                    task_id=req.task_id,
-                                    tx_id=req.tx_id,
-                                    task=task,
-                                    active_claim=task.active_claim,
-                                    reason=final_clock_reason,
-                                )
                         if not kernel.is_bounded_lease_current(
                             kernel.parse_utc_strict(lease_rec.lease_expires_at),
-                            holder_bound,
+                            final_holder_bound,
                             now_utc=final_now,
                         ):
                             return AuthorizeLaunchOutcome(
@@ -3178,6 +3408,9 @@ class ExecutionClaimService:
                             "launch_was_unconsumed": True,
                             "effect_id": effect_id,
                             "phase": target_phase,
+                            "archive_attempt_ref": archive_ref.attempt_ref,
+                            "archive_claim_ref": archive_ref.claim_ref,
+                            "archive_digest": archive_ref.digest.value,
                         },
                     )
                     bounded, pre_commit = self._tasks.prepare_overflows(

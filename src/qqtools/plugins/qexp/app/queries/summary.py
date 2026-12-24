@@ -16,10 +16,12 @@ from typing import Any, Final
 from ...kernel import FailClosedError, MachineName, ReasonRef, TaskId, ValidationError, WorkBudget
 from ...project import SHARED_LOCK_RANKS, ProjectLayout, ProjectTruthReader, SharedSchemaLockRank
 from ...projections.coverage.vector import CoverageEnvelope, CoverageState, ProjectionReasonCode
+from ...projections.dependencies.index import read_task_depends_on_blob
 from ...projections.observation.query_store import TaskReadinessExplanation
 from ...storage import IoBoundaryViolationError, LockKey, ReadOnlyViolationError, StorageError, check_io_boundary
 from ..progress.pull_log import LogPullRequest, pull_progress_batch
 from ..progress.reader import observe_task_progress
+from ._task_io import observe_archived_progress, verified_attempt_location
 from .facade import QueryFacade
 from .models import HintAction, HistoryPageView, ObservationMeta, ProjectStatusView, PsSummaryView, TaskReadinessView
 
@@ -306,7 +308,7 @@ def _enrich_ps_rows(
     for row in rows:
         item = row.to_dict() if hasattr(row, "to_dict") else dict(row)
         phase = str(item.get("phase") or "").lower()
-        if budget[0] > 0 and phase in (*_PS_LIVE_PHASES, "queued", "blocked", "failed"):
+        if budget[0] > 0 and phase in (*_PS_LIVE_PHASES, "queued", "blocked", "succeeded", "failed", "cancelled"):
             budget[0] -= 1
             try:
                 agg = reader.read_task(TaskId(str(item["task_id"])), ensure_durable=False)
@@ -324,8 +326,14 @@ def _enrich_ps_rows(
                 ):
                     agg = None
             if agg is not None:
-                item["placement_mode"] = agg.placement.mode.value
-                item["placement_machines"] = tuple(m.value for m in agg.placement.machines)
+                if phase not in {"succeeded", "failed", "cancelled"}:
+                    item["placement_mode"] = agg.placement.mode.value
+                    item["placement_machines"] = tuple(m.value for m in agg.placement.machines)
+                loc = verified_attempt_location(facade, layout, agg)
+                if loc is not None:
+                    item["location"] = loc
+                else:
+                    item.pop("location", None)
                 if phase in _PS_LIVE_PHASES:
                     if agg.current_attempt is not None:
                         started = agg.current_attempt.timestamps.get(
@@ -363,50 +371,63 @@ def _enrich_ps_rows(
                                 ),
                             )
                         )
-                elif phase == "queued":
-                    if agg.group_name is not None:
-                        gkey = agg.group_name.value
-                        if gkey not in grp_cache:
-                            try:
-                                grp = reader.read_group(agg.group_name, ensure_durable=False)
-                            except _PASSTHROUGH_ERRORS:
-                                raise
-                            except _READ_ERRORS:
-                                grp = None
-                            grp_cache[gkey] = None if grp is None else grp.dispatch_state
-                        if grp_cache[gkey] == "paused":
-                            item["group_dispatch_paused"] = True
-                    if agg.depends_on_task_ids:
-                        failed_deps: list[str] = []
-                        waiting_deps: list[str] = []
-                        for dep_tid in agg.depends_on_task_ids:
-                            dkey = dep_tid.value
-                            if dkey not in dep_cache:
+                elif phase in {"queued", "blocked"}:
+                    try:
+                        prereqs = read_task_depends_on_blob(agg, reader)
+                    except _PASSTHROUGH_ERRORS:
+                        raise
+                    except _READ_ERRORS:
+                        prereqs = ()
+                        item["reason"] = "dependencies_unreadable"
+                    if phase == "queued":
+                        if agg.group_name is not None:
+                            gkey = agg.group_name.value
+                            if gkey not in grp_cache:
                                 try:
-                                    dep_agg = reader.read_task(dep_tid, ensure_durable=False)
+                                    grp = reader.read_group(agg.group_name, ensure_durable=False)
                                 except _PASSTHROUGH_ERRORS:
                                     raise
                                 except _READ_ERRORS:
-                                    dep_agg = None
-                                dep_cache[dkey] = None if dep_agg is None else dep_agg.phase
-                            dphase = dep_cache[dkey]
-                            if dphase in {"failed", "cancelled"}:
-                                failed_deps.append(dkey)
-                            elif dphase != "succeeded":
-                                waiting_deps.append(dkey)
-                        if failed_deps:
-                            item["blocking_dependencies"] = tuple(failed_deps)
-                            item["reason"] = "dependencies_blocked"
-                        elif waiting_deps:
-                            item["depends_on_task_ids"] = tuple(waiting_deps)
-                elif phase == "blocked" and agg.depends_on_task_ids:
-                    item["depends_on_task_ids"] = tuple(t.value for t in agg.depends_on_task_ids)
-                elif phase == "failed":
-                    if agg.phase_reason:
-                        item["reason"] = agg.phase_reason
-                    ec = _read_archived_exit_code(facade, layout, agg.last_archive_ref)
-                    if ec is not None:
-                        item["exit_code"] = ec
+                                    grp = None
+                                grp_cache[gkey] = None if grp is None else grp.dispatch_state
+                            if grp_cache[gkey] == "paused":
+                                item["group_dispatch_paused"] = True
+                        if prereqs:
+                            failed_deps: list[str] = []
+                            waiting_deps: list[str] = []
+                            for dep_tid in prereqs:
+                                dkey = dep_tid.value
+                                if dkey not in dep_cache:
+                                    try:
+                                        dep_agg = reader.read_task(dep_tid, ensure_durable=False)
+                                    except _PASSTHROUGH_ERRORS:
+                                        raise
+                                    except _READ_ERRORS:
+                                        dep_agg = None
+                                    dep_cache[dkey] = None if dep_agg is None else dep_agg.phase
+                                dphase = dep_cache[dkey]
+                                if dphase in {"failed", "cancelled"}:
+                                    failed_deps.append(dkey)
+                                elif dphase != "succeeded":
+                                    waiting_deps.append(dkey)
+                            if failed_deps:
+                                item["blocking_dependencies"] = tuple(failed_deps)
+                                item["reason"] = "dependencies_blocked"
+                            elif waiting_deps:
+                                item["depends_on_task_ids"] = tuple(waiting_deps)
+                    elif prereqs:
+                        item["depends_on_task_ids"] = tuple(t.value for t in prereqs)
+                elif phase in {"succeeded", "failed", "cancelled"}:
+                    if phase == "failed":
+                        if agg.phase_reason:
+                            item["reason"] = agg.phase_reason
+                        ec = _read_archived_exit_code(facade, layout, agg.last_archive_ref)
+                        if ec is not None:
+                            item["exit_code"] = ec
+                    if agg.last_archive_ref is not None:
+                        obs = observe_archived_progress(facade, layout, agg)
+                        if isinstance(obs, Mapping) and isinstance(obs.get("progress"), Mapping):
+                            item["progress"] = _ps_progress_payload(obs)
         enriched.append(item)
     if pull_targets:
         pulled = pull_progress_batch(tuple(req for _, req in pull_targets))

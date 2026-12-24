@@ -62,11 +62,10 @@ def require_type(
 def normalize_utc_pair(value: datetime | str | None, name: str = "updated_at") -> tuple[datetime, str]:
     """Parse and normalize a strict UTC ``datetime`` or ISO-8601 UTC string into ``(datetime, str)``."""
     if value is None:
-        dt = datetime.now(timezone.utc).replace(microsecond=0)
+        dt = datetime.now(timezone.utc)
         return dt, kernel.format_utc_seconds(dt)
     if type(value) is datetime and value.tzinfo is timezone.utc:
-        dt = value.replace(microsecond=0)
-        return dt, kernel.format_utc_seconds(dt)
+        return value, kernel.format_utc_seconds(value)
     if type(value) is str and kernel.is_valid_utc_timestamp(value):
         return kernel.parse_utc_strict(value), value
     raise kernel.ValidationError(

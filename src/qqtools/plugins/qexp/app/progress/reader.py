@@ -207,13 +207,22 @@ def validate_payload_v3(value: Any) -> dict[str, Any]:
 
 
 def semantic_key_v3(payload: Mapping[str, Any]) -> tuple[Any, ...]:
-    """Return a canonical content key for change detection on ``advanced_at``."""
+    """Return a canonical full-content key for v3 payload deduplication."""
     act, overall, comp = payload["activity"], payload["overall"], payload["completeness"]
     return (
         tuple(act[k] for k in ("stage", "current", "total", "unit", "message")),
         None if overall is None else tuple(overall[k] for k in ("current", "total", "unit", "label")),
         tuple(sorted(payload["metrics"].items())),
         (comp["complete"], comp["omitted_metrics"], tuple(comp["reasons"])),
+    )
+
+
+def advancement_key_v3(payload: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Return a progress-only key for ``advanced_at`` (excludes message, label, metrics, completeness)."""
+    act, overall = payload["activity"], payload["overall"]
+    return (
+        tuple(act[k] for k in ("stage", "current", "total", "unit")),
+        None if overall is None else tuple(overall[k] for k in ("current", "total", "unit")),
     )
 
 
@@ -442,6 +451,7 @@ __all__ = (
     "MAX_SNAPSHOT_V3_BYTES",
     "PROTOCOL_VERSION_V3",
     "PullCallable",
+    "advancement_key_v3",
     "arbitrate_progress",
     "observe_attempt_progress",
     "observe_task_progress",

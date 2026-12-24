@@ -228,6 +228,15 @@ class PublishMachineSnapshotRequestPayload:
     usable_cpu_count: Annotated[int, IntRange(min_value=0, max_value=65_536)] = 0
     free_cpu_count: Annotated[int, IntRange(min_value=0, max_value=65_536)] = 0
     drain_active: bool = False
+    visible_gpu_ids: tuple[int, ...] = ()
+    reserved_gpu_ids: tuple[int, ...] = ()
+    free_gpu_ids: tuple[int, ...] = ()
+    draining_gpu_ids: tuple[int, ...] = ()
+    external_busy_gpu_ids: tuple[int, ...] = ()
+    external_vram_policy: str | None = None
+    gpu_policy_revision: Revision | None = None
+    gpu_policy_source: str | None = None
+    gpu_discovery_status: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,6 +311,8 @@ class ObserveCandidatesResponsePayload:
     more: bool = False
     scope_vector_digest: Digest | None = None
     candidate_entries: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    gather_maintenance_task_id: str | None = field(default=None, metadata={"omit_if_none": True})
+    gather_maintenance_reason: str | None = field(default=None, metadata={"omit_if_none": True})
 
 
 # #5 CommitClaim
@@ -317,6 +328,11 @@ class CommitClaimRequestPayload:
     claim_digest: Digest
     gpu_ids: tuple[int, ...] = ()
     cpu_count: Annotated[int, IntRange(min_value=0, max_value=65_536)] = 0
+    admitted_as_borrow: bool = False
+    expected_group_worker_set_epoch: int | None = field(default=None, metadata={"omit_if_none": True})
+    expected_worker_state_epoch: int | None = field(default=None, metadata={"omit_if_none": True})
+    gather_target_group_gpu_usage: int | None = field(default=None, metadata={"omit_if_none": True})
+    gather_target_group_name: str | None = field(default=None, metadata={"omit_if_none": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,6 +373,7 @@ class AuthorizeLaunchResponsePayload:
     task_rev: Revision | None = None
     consume_status: ConsumeLaunchStatus | None = None
     reason: ReasonRef | None = None
+    launch_handoff_timeout_seconds: float | None = None
 
 
 # #7 ReconcileTx
@@ -387,6 +404,7 @@ class ReconcileTxResponsePayload:
     decision: TxDecisionStatus
     current_disposition: str
     reason: ReasonRef | None = None
+    fencing_token: FencingToken | None = field(default=None, metadata={"omit_if_none": True})
 
 
 # #8 SyncRunningAttempt
@@ -458,6 +476,8 @@ class CommitTerminalAttemptRequestPayload:
     terminal_status: str | None = None
     terminated_at: str | None = None
     expected_task_rev: ExpectedRevision | None = None
+    release_due_effect_id: str | None = field(default=None, metadata={"omit_if_none": True})
+    signal: int | None = field(default=None, metadata={"omit_if_none": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -531,6 +551,7 @@ class AdvanceObligationStepRequestPayload:
     expected_progress_rev: Revision | None = None
     draining_only: bool = False
     completed_local_cleanup_acks: tuple[LocalCleanupAckEvidence, ...] = ()
+    gather_maintenance_task_id: str | None = field(default=None, metadata={"omit_if_none": True})
 
 
 @dataclass(frozen=True, slots=True)

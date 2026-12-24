@@ -22,16 +22,20 @@ from ...execution import reconciliation as exec_reconcile
 from ...kernel import (
     AcquisitionId,
     AttemptId,
+    BootId,
     ClockObservation,
     Digest,
+    ExpectedRevision,
     FencingToken,
     Incarnation,
     InstanceId,
     LaunchId,
+    LeasePolicy,
     MachineName,
     OperationId,
     PrincipalKind,
     ProjectId,
+    Revision,
     RuntimeId,
     TaskId,
     TxId,
@@ -43,6 +47,7 @@ from ...kernel import (
     effective_capabilities,
     format_utc_seconds,
 )
+from ...kernel.clock import evaluate_probed_clock_capability
 from ...machine import (
     BusyLockYield,
     CapacityLedger,
@@ -79,10 +84,11 @@ from ...projections.observation import ObservationQueryStore
 from ...projections.observation.index import ObservationIndex
 from ...projections.ready.index import ReadyIndex
 from ...projections.ready.inspect import discover_owner_scopes
+from ...projections.runner.audit import FullAuditCoordinator
 from ...projections.runner.contracts import LocalCleanupPort, RunnerContext
 from ...projections.runner.engine import ObligationRunner
 from ...projections.sink import ProjectionSinkImpl
-from ...storage import DurableStore, LockHierarchy, LockKey, StorageError
+from ...storage import DurableStore, LockHierarchy, LockKey, StorageError, os_env
 from ...storage.mount_qual import (
     FaultInjectedMountHooks,
     run_single_host_qualification_sim,
@@ -744,13 +750,79 @@ def unstick_attempt(
     return {"action": "supersede", "task_id": tid.value, "attempt_id": aid.value, "outcome": str(sup.status)}
 
 
+def observe_local_clock(policy: LeasePolicy | None = None) -> ClockObservation:
+    """Probe local clock providers and evaluate capability under configured ``LeasePolicy``."""
+    eff_policy = policy if policy is not None else LeasePolicy()
+    providers = tuple(p.value for p in eff_policy.clock_provider_priority)
+    results = os_env.probe_clock_providers(providers=providers)
+    expected_boot_id = BootId(os_env.current_process_scope().boot_id)
+    cap = evaluate_probed_clock_capability(
+        results,
+        policy=eff_policy,
+        now_monotonic=time.monotonic(),
+        expected_boot_id=expected_boot_id,
+    )
+    if cap.is_healthy and cap.observation is not None:
+        return cap.observation
+    raise OperationalError(
+        f"No healthy local clock provider observation available ({cap.reason or 'unavailable'}).",
+        code="clock_observation_unavailable",
+    )
+
+
+def preview_retire_machine(
+    shared_root: Path | str,
+    machine_name: MachineName | str,
+    *,
+    reclaimer_clock: ClockObservation | None = None,
+    clock_skew_allowance_seconds: float | None = None,
+    now_monotonic: float | None = None,
+    storage: DurableStore | None = None,
+) -> dict[str, Any]:
+    """Read-only retirement preview capturing expected revision, lease expiry, and active ownership."""
+    target = machine_name if type(machine_name) is MachineName else MachineName(machine_name)
+    pstore = ProjectStore(shared_root, storage=storage if storage is not None else DurableStore())
+    lease_policy = pstore.reader.read_lease_policy()
+    clock = reclaimer_clock if reclaimer_clock is not None else observe_local_clock(policy=lease_policy)
+    skew_allowance = (
+        lease_policy.max_clock_skew_seconds
+        if clock_skew_allowance_seconds is None
+        else float(clock_skew_allowance_seconds)
+    )
+    report = pstore.inspect_retirement_evidence(
+        target,
+        reclaimer_clock=clock,
+        clock_skew_allowance_seconds=skew_allowance,
+        now_monotonic=now_monotonic,
+    )
+    rec = report.record
+    if rec is None:
+        raise OperationalError(f"Machine {target.value!r} is not registered in this project.", code="machine_not_found")
+    return {
+        "machine_name": rec.machine_name.value,
+        "registration_generation": rec.registration_generation.value,
+        "expected_revision": rec.rev.value,
+        "status": rec.status,
+        "lease_expires_at": rec.lease_expires_at,
+        "can_retire": report.can_retire,
+        "active_task_ids": [t.value for t in report.active_task_ids],
+        "blockers": [b.qualified for b in report.blockers],
+        "clock_observation_id": report.clock_observation_id,
+        "inventory_digest": None if report.inventory_digest is None else report.inventory_digest.value,
+    }
+
+
 def retire_machine(
     shared_root: Path | str,
     machine_name: MachineName | str,
     *,
     expected_generation: Incarnation | str,
     reason: str,
-    reclaimer_clock: ClockObservation,
+    reclaimer_clock: ClockObservation | None = None,
+    expected_revision: ExpectedRevision | int | None = None,
+    expected_inventory_digest: Digest | str | None = None,
+    clock_skew_allowance_seconds: float | None = None,
+    now_monotonic: float | None = None,
     active_task_ids_observed: Sequence[TaskId | str] = (),
     actor: VerifiedActor | None = None,
     storage: DurableStore | None = None,
@@ -759,10 +831,30 @@ def retire_machine(
     target = machine_name if type(machine_name) is MachineName else MachineName(machine_name)
     gen = expected_generation if type(expected_generation) is Incarnation else Incarnation(expected_generation)
     obs_ids = tuple(tid if type(tid) is TaskId else TaskId(tid) for tid in active_task_ids_observed)
+    exp_rev = ExpectedRevision(Revision(expected_revision)) if type(expected_revision) is int else expected_revision
+    inv_digest = (
+        Digest(expected_inventory_digest) if type(expected_inventory_digest) is str else expected_inventory_digest
+    )
     pstore = ProjectStore(shared_root, storage=storage if storage is not None else DurableStore())
+    lease_policy = pstore.reader.read_lease_policy()
+    clock = reclaimer_clock if reclaimer_clock is not None else observe_local_clock(policy=lease_policy)
+    skew_allowance = (
+        lease_policy.max_clock_skew_seconds
+        if clock_skew_allowance_seconds is None
+        else float(clock_skew_allowance_seconds)
+    )
     rec = pstore.retire_machine(
-        RetireMachineRequest(target, gen, reason, active_task_ids_observed=obs_ids),
-        reclaimer_clock=reclaimer_clock,
+        RetireMachineRequest(
+            target,
+            gen,
+            reason,
+            active_task_ids_observed=obs_ids,
+            now_monotonic=now_monotonic,
+            expected_revision=exp_rev,
+            clock_skew_allowance_seconds=skew_allowance,
+            expected_inventory_digest=inv_digest,
+        ),
+        reclaimer_clock=clock,
         actor=actor if actor is not None else _cli_actor(target),
     )
     return {
@@ -845,7 +937,14 @@ def rebind_project(
         if precheck_outcome is None:
             raise UsageError("record_precheck requires precheck_outcome.")
         op = recovery.record_precheck_result(pid, op_id, precheck_outcome)
-        return {"action": action, "operation_id": op_id.value, "phase": getattr(op, "phase", "busy")}
+        return {
+            "action": action,
+            "operation_id": op_id.value,
+            "phase": getattr(op, "phase", "busy"),
+            "precheck_passed": precheck_outcome.passed,
+            "failure_reasons": list(precheck_outcome.failure_reasons),
+            "status": "completed" if precheck_outcome.passed else "failed",
+        }
     if confirm_generation is None:
         raise UsageError("confirm requires confirm_generation.")
     gen = confirm_generation if type(confirm_generation) is Incarnation else Incarnation(confirm_generation)
@@ -997,20 +1096,21 @@ def repair_project(
     }
 
 
-def clean_project(
+def audit_repair_project(
     shared_root: Path | str,
     *,
-    task_ids: Sequence[TaskId | str] = (),
     machine_name: MachineName | str | None = None,
-    prepare_only: bool = False,
-    max_steps: int = 16,
+    max_work_items: int = 64,
+    retry_intervention: bool = False,
+    repair_projections: bool = True,
     budget: WorkBudget | None = None,
-    local_cleanup_port: LocalCleanupPort | None = None,
     actor: VerifiedActor | None = None,
     require_class_a_for_multiwriter: bool | None = None,
     storage: DurableStore | None = None,
 ) -> dict[str, Any]:
-    """Prepare task cleanup tombstones and advance obligation/GC steps explicitly."""
+    """Run one bounded slice of the resumable 11-phase ``FullAuditCoordinator``."""
+    if max_work_items < 1 or max_work_items > 64:
+        raise UsageError("--max-work-items must be between 1 and 64.", code="invalid_argument")
     store = storage if storage is not None else DurableStore()
     mname = machine_name if type(machine_name) is MachineName else MachineName(machine_name or "local")
     resolved_actor = actor if actor is not None else _cli_actor(mname)
@@ -1020,24 +1120,243 @@ def clean_project(
         else require_class_a_for_multiwriter
     )
     pstore = ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=effective_class_a)
+    work_budget = (
+        budget
+        if budget is not None
+        else WorkBudget(
+            WorkBudgetPolicy(
+                items_limit=max_work_items,
+                operations_limit=max_work_items,
+                initial_batch_size=min(4, max_work_items),
+                soft_deadline_ms=5_000,
+            ),
+            clock_ns=time.monotonic_ns,
+        )
+    )
+    project_ident = pstore.reader.read_project_identity()
+    runner_ctx = RunnerContext(
+        project_id=project_ident.project_id,
+        layout=pstore.layout,
+        local_machine_name=mname,
+        store=pstore,
+        reader=pstore.reader,
+        now_utc=_utc_now,
+        locks=pstore.locks.hierarchy,
+    )
+    coordinator = FullAuditCoordinator(
+        cursor_path=pstore.layout.obligations_dir / "full_audit_cursor.json",
+        durable=store,
+    )
+    report = coordinator.advance(
+        runner_ctx,
+        work_budget,
+        actor=resolved_actor,
+        retry_intervention=retry_intervention,
+        repair_projections=repair_projections,
+    )
+    complete = not report.incomplete
+    blocked = [f.message for f in report.findings if f.severity in ("error", "critical")]
+    warnings = [f.message for f in report.findings if f.severity == "warning"]
+    repaired = [f.message for f in report.findings if f.severity == "info"]
+    phase = report.phases_completed[-1] if report.phases_completed else None
+    if blocked:
+        message = "Repair blocked."
+    elif complete:
+        message = "Repair complete."
+    else:
+        message = "Repair incomplete; rerun to continue."
+    return {
+        "shared_root": str(pstore.layout.shared_root),
+        "complete": complete,
+        "incomplete": report.incomplete,
+        "healthy": report.healthy,
+        "next_cursor": report.next_cursor,
+        "phases_completed": list(report.phases_completed),
+        "phase": phase,
+        "repaired": repaired,
+        "repaired_count": len(repaired),
+        "blocked": blocked,
+        "blocked_count": len(blocked),
+        "warnings": warnings,
+        "retry_intervention": retry_intervention,
+        "max_work_items": max_work_items,
+        "message": message,
+        "findings": [
+            {
+                "phase": f.phase,
+                "severity": f.severity,
+                "code": f.code,
+                "message": f.message,
+                "target_id": f.target_id,
+            }
+            for f in report.findings
+        ],
+    }
+
+
+def _normalize_clean_waivers(
+    waive_unregistered_machines: Sequence[MachineName | str] | Mapping[str, str],
+    actor: VerifiedActor,
+) -> dict[str, str]:
+    if isinstance(waive_unregistered_machines, Mapping):
+        return {(k.value if type(k) is MachineName else str(k)): str(v) for k, v in waive_unregistered_machines.items()}
+    reason = f"cli_admin_clean_waiver:actor={actor.machine_name.value}"
+    return {(m.value if type(m) is MachineName else str(m)): reason for m in waive_unregistered_machines}
+
+
+def validate_clean_waivers(
+    shared_root: Path | str,
+    *,
+    waive_unregistered_machines: Sequence[MachineName | str] | Mapping[str, str] = (),
+    machine_name: MachineName | str | None = None,
+    actor: VerifiedActor | None = None,
+    require_class_a_for_multiwriter: bool | None = None,
+    storage: DurableStore | None = None,
+) -> Mapping[str, str]:
+    """Validate unregistered-machine cleanup waivers in read-only preview mode."""
+    if not waive_unregistered_machines:
+        return {}
+    store = storage if storage is not None else DurableStore()
+    mname = machine_name if type(machine_name) is MachineName else MachineName(machine_name or "local")
+    resolved_actor = actor if actor is not None else _cli_actor(mname)
+    waiver_map = _normalize_clean_waivers(waive_unregistered_machines, resolved_actor)
+    effective_class_a = (
+        ProjectTruthReader(shared_root, storage=store).requires_class_a_multiwriter()
+        if require_class_a_for_multiwriter is None
+        else require_class_a_for_multiwriter
+    )
+    pstore = ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=effective_class_a)
+    return pstore.validate_cleanup_waivers(
+        waiver_map,
+        local_machine_name=resolved_actor.machine_name,
+        ensure_durable=False,
+    )
+
+
+def assess_cleanup_eligibility(
+    shared_root: Path | str,
+    *,
+    task_ids: Sequence[TaskId | str] = (),
+    require_class_a_for_multiwriter: bool | None = None,
+    storage: DurableStore | None = None,
+) -> dict[str, Any]:
+    """Assess read-only cleanup eligibility for candidate tasks including retained dependents."""
+    store = storage if storage is not None else DurableStore()
+    effective_class_a = (
+        ProjectTruthReader(shared_root, storage=store).requires_class_a_multiwriter()
+        if require_class_a_for_multiwriter is None
+        else require_class_a_for_multiwriter
+    )
+    pstore = ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=effective_class_a)
+    coerced = tuple(t if type(t) is TaskId else TaskId(t) for t in task_ids)
+    return pstore.assess_cleanup_eligibility(coerced)
+
+
+def _resolve_superseded_cleanup_status(pstore: ProjectStore, rec: Any) -> str:
+    """Classify a SUPERSEDED task_cleanup obligation strictly from the task tombstone's cleanup obligation."""
+    if rec.obligation_kind != "task_cleanup" or not rec.target_id:
+        return "waiting"
+    try:
+        tid = TaskId(rec.target_id)
+    except ValidationError:
+        return "waiting"
+    tombstone = pstore.reader.read_task_tombstone(tid, ensure_durable=False)
+    if tombstone is None or tombstone.task_id != tid:
+        return "waiting"
+    rep_id = tombstone.cleanup_obligation_id
+    if rep_id == rec.obligation_id:
+        return "waiting"
+    rep = pstore.reader.read_obligation_item(rep_id, ensure_durable=False)
+    if rep is None or rep.obligation_kind != "task_cleanup" or rep.target_id != rec.target_id:
+        return "waiting"
+    if rep.state == "COMPLETED":
+        return "completed"
+    if rep.state == "INTERVENTION":
+        return "blocked"
+    return "waiting"
+
+
+def clean_project(
+    shared_root: Path | str,
+    *,
+    task_ids: Sequence[TaskId | str] = (),
+    machine_name: MachineName | str | None = None,
+    prepare_only: bool = False,
+    max_steps: int = 16,
+    waive_unregistered_machines: Sequence[MachineName | str] | Mapping[str, str] = (),
+    budget: WorkBudget | None = None,
+    local_cleanup_port: LocalCleanupPort | None = None,
+    actor: VerifiedActor | None = None,
+    require_class_a_for_multiwriter: bool | None = None,
+    storage: DurableStore | None = None,
+) -> dict[str, Any]:
+    """Prepare task cleanup tombstones and advance obligation/GC steps explicitly."""
+    if max_steps < 1:
+        raise UsageError("--max-work-items must be >= 1.", code="invalid_argument")
+    store = storage if storage is not None else DurableStore()
+    mname = machine_name if type(machine_name) is MachineName else MachineName(machine_name or "local")
+    resolved_actor = actor if actor is not None else _cli_actor(mname)
+    waiver_map = _normalize_clean_waivers(waive_unregistered_machines, resolved_actor)
+    effective_class_a = (
+        ProjectTruthReader(shared_root, storage=store).requires_class_a_multiwriter()
+        if require_class_a_for_multiwriter is None
+        else require_class_a_for_multiwriter
+    )
+    pstore = ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=effective_class_a)
     prepared = [
         pstore.prepare_task_cleanup(
-            CleanupPrepareRequest(task_id=t if type(t) is TaskId else TaskId(t)), actor=resolved_actor
+            CleanupPrepareRequest(
+                task_id=t if type(t) is TaskId else TaskId(t),
+                operator_waived_unregistered_machine=waiver_map,
+            ),
+            actor=resolved_actor,
         ).obligation_id.value
         for t in task_ids
     ]
-    steps, drained = (
-        (0, False)
+    steps = (
+        0
         if prepare_only
         else _run_obligations(
             pstore, mname, resolved_actor, max_steps=max_steps, budget=budget, local_cleanup_port=local_cleanup_port
-        )
+        )[0]
     )
+    # Derive completion strictly from each requested obligation's terminal state, never runner idleness.
+    obligation_states: dict[str, str] = {}
+    completed_obs: list[str] = []
+    waiting_obs: list[str] = []
+    blocked_obs: list[str] = []
+    for oid in prepared:
+        rec = pstore.reader.read_obligation_item(OperationId(oid), ensure_durable=False)
+        if rec is None:
+            obligation_states[oid] = "missing"
+            blocked_obs.append(oid)
+            continue
+        obligation_states[oid] = rec.state
+        if rec.state == "COMPLETED":
+            completed_obs.append(oid)
+        elif rec.state == "INTERVENTION":
+            blocked_obs.append(oid)
+        elif rec.state == "SUPERSEDED":
+            status = _resolve_superseded_cleanup_status(pstore, rec)
+            if status == "completed":
+                completed_obs.append(oid)
+            elif status == "blocked":
+                blocked_obs.append(oid)
+            else:
+                waiting_obs.append(oid)
+        else:
+            waiting_obs.append(oid)
+    all_terminal = bool(not prepared or (len(completed_obs) == len(prepared) and not waiting_obs and not blocked_obs))
     return {
         "shared_root": str(pstore.layout.shared_root),
         "prepared_obligations": prepared,
+        "waived_unregistered_machines": sorted(waiver_map),
         "obligation_steps": steps,
-        "obligations_drained": drained,
+        "obligations_drained": False if (prepare_only and prepared) else all_terminal,
+        "obligation_states": obligation_states,
+        "completed_obligations": completed_obs,
+        "waiting_obligations": waiting_obs,
+        "blocked_obligations": blocked_obs,
     }
 
 
@@ -1105,11 +1424,15 @@ __all__ = (
     "UpgradeAction",
     "UpgradeActionResult",
     "admin_upgrade_action",
+    "assess_cleanup_eligibility",
     "clean_project",
+    "observe_local_clock",
+    "preview_retire_machine",
     "qualify_mount",
     "rebind_project",
     "repair_agent_diagnostics",
     "repair_project",
     "retire_machine",
     "unstick_attempt",
+    "validate_clean_waivers",
 )
