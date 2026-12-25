@@ -851,7 +851,7 @@ class CleanupService:
         dependency_graph: DependencyGraphStore | None = None,
         project_tx: ProjectTx | None = None,
         projection_sink: ProjectionSink = NULL_PROJECTION_SINK,
-        require_class_a_for_multiwriter: bool = True,
+        require_class_a_for_multiwriter: bool = False,
         staging: storage.StagingArea | None = None,
     ) -> None:
         self._layout = layout if type(layout) is ProjectLayout else ProjectLayout(layout)

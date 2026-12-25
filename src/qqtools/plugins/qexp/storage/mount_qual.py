@@ -36,7 +36,7 @@ from .errors import (
     SymlinkRejectedError,
 )
 from .locks import LockHierarchy, LockKey, ensure_lock_file, probe_lock_held
-from .os_env import FilesystemLocality, classify_filesystem_mount, read_host_machine_id
+from .os_env import FilesystemLocality, classify_filesystem_mount, read_boot_id
 from .store import (
     _DIR_OPEN_FLAGS,
     _REG_READ_FLAGS,
@@ -2045,7 +2045,7 @@ def _run_two_endpoint_probe_side_impl(
 
     classification = classify_filesystem_mount(root)
     target_root = _lexical_abs_str(root)
-    my_host = _validate_host_id(read_host_machine_id(), label=f"local {valid_role} host_id")
+    my_host = _validate_host_id(read_boot_id(), label=f"local {valid_role} host_id")
     peer = _peer_role(valid_role)
 
     run_dir: _RunDir | None = None
@@ -2064,9 +2064,9 @@ def _run_two_endpoint_probe_side_impl(
 
     peer_acked = False
     try:
-        _write_barrier_json(barriers_dir, f"hello.{valid_role}", {"host_id": my_host, "rounds": valid_rounds})
+        _write_barrier_json(barriers_dir, f"hello.{valid_role}", {"boot_id": my_host, "rounds": valid_rounds})
         peer_hello = _wait_barrier_json(barriers_dir, f"hello.{peer}", timeout_seconds=valid_timeout)
-        peer_host = _validate_host_id(peer_hello.get("host_id"), label=f"peer {peer} host_id")
+        peer_host = _validate_host_id(peer_hello.get("boot_id"), label=f"peer {peer} host_id")
         peer_rounds = peer_hello.get("rounds")
         if peer_rounds != valid_rounds:
             raise MountQualificationError(f"round count mismatch: local={valid_rounds}, peer={peer_rounds!r}")

@@ -174,7 +174,9 @@ Omitting `--worker` defaults to the verified local machine for ungrouped submiss
 
 ## Ranked Queue Operation, Controls, and Manifests
 
-Projects initialize flat Format 7 (`schema/version.json`) directly using the Group, Task, and Attempt runtime. For multi-machine shared filesystems, qualify the mount concurrently from two participating hosts before enrolling additional machines:
+Projects initialize flat Format 7 (`schema/version.json`) directly using the Group, Task, and Attempt runtime. Register each additional machine directly with `qexp project register /mnt/share/myproject`. No handshake is required.
+
+Shared storage must support cross-host file locks, atomic hard links, visibility after lock handoff, and durable file and directory sync. Unreliable locking can cause duplicate execution or inconsistent state. To investigate these guarantees, optionally run the following commands concurrently on two hosts with matching qexp versions. A failed or missing report does not block registration or scheduling.
 
 ```bash
 # Host A

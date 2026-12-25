@@ -20,7 +20,7 @@ and multi-version progress bridges with:
 - **Flat Project schema (`schema/version.json`):** `{"name": "qexp-runtime", "format": 7, "minimum_reader_format": 7, "created_at": "..."}` (zero `required_capabilities` wrapper; fail-closed `FailClosedError` with `unsupported_project_format` or `corrupt_project_format` on any legacy Format 5/6 or nested-7 root). Persisted Project identity (`project/identity.json`) uses `canonical_shared_root`.
 - **Local `MachineRuntime` schema v2:** `projects-registry.json` (`schema_version: 2`), single-file 10-state `LocalResponsibilityRecord` ledger, Option C single-file `preemptible-lease.json`, `AF_UNIX SOCK_STREAM` `QXP2` 4-slot isolated workers, and pure-stdlib wire-v3 `qqtools.qexp.progress` SDK (`QEXP_PROGRESS_PATH` -> `<MachineRuntime>/evidence/<project_id>/<attempt_id>/progress.json`).
 - **Pure shared-FS CoW projections (zero SQLite):** `ScopeFence`-fenced CoW page stores for Ready, Dependency, and 6-view Format-7 Observation (`obs:00..0f`), removing `LocalObservationCache` and Local Lock Rank `90`.
-- **Class A multi-writer mount qualification:** Multi-writer shared Projects require two-endpoint qualification via `qexp admin qualify-mount` (`project/mount-qualification.json`).
+- **Optional mount diagnostics (L1)** — Existing Format-7 reports need no migration. Upgrade and restart agents one machine at a time. Older clients and agents can still enforce the previous gate until upgraded. Run optional probes with matching versions on both endpoints.
 - **`admin upgrade` shell:** `qexp admin upgrade` is a static Format-7 `NoActiveUpgrade` shell (`app/cli/parser.py`, `app/cli/handlers_mgmt_admin.py`). Argument requirements differ by action:
 
   | Action | Explicit `-p/--project` | Additional required option |
@@ -52,10 +52,10 @@ and multi-version progress bridges with:
    - Move aside or archive **both** each host's legacy local runtime root (e.g., `mv ~/.qqtools/qexp-machine ~/.qqtools/qexp-machine.legacy-bak`) **and** each shared legacy Project `.qexp` directory (e.g., `mv <project>/.qexp <project>/.qexp.legacy-bak`) before initializing at the same path.
    - On each host, initialize the local runtime root: `qexp agent init --machine <name>`.
    - Initialize a fresh Format-7 Project root: `qexp project init <project>`.
-   - For multi-machine shared filesystems, run two-endpoint Class A qualification concurrently from two distinct physical hosts using the same `--probe-run-id`:
+   - To diagnose shared storage, optionally run two-endpoint Class A qualification concurrently from two distinct physical hosts using the same `--probe-run-id`:
      - Host A: `qexp admin qualify-mount --project <project> --mode two_endpoint --role alpha --probe-run-id <run-id> --json`
      - Host B: `qexp admin qualify-mount --project <project> --mode two_endpoint --role beta --probe-run-id <run-id> --json`
-     - Confirm both outputs report `"qualification_class": "class_a"` and `"qualified": true` (exit code `0`) before registering additional machines. *(Single-host tests and `single_host_simulation` mode validate probe logic only and never certify multi-host NFS/shared-FS semantics.)*
+     - Confirm both outputs report `"qualification_class": "class_a"` and `"qualified": true` (exit code `0`) for a passing diagnostic. *(Single-host tests and `single_host_simulation` mode validate probe logic only and never certify multi-host NFS/shared-FS semantics.)*
    - Enroll each host (`qexp project register <project>`) and start agents (`qexp agent start`).
 7. **Verify health & ownership:** Run `qexp status --check`, `qexp doctor`, and `qexp doctor --project <project>` on every host before resuming submissions.
 

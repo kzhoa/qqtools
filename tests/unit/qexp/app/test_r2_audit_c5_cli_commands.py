@@ -209,9 +209,6 @@ def test_a2_4_clean_project_passes_cutoff_into_prepare_request(monkeypatch: pyte
             return SimpleNamespace(obligation_id=OperationId("ob-1"))
 
     monkeypatch.setattr(admin_ops, "ProjectStore", _FakePstore)
-    monkeypatch.setattr(
-        admin_ops, "ProjectTruthReader", lambda *_a, **_kw: SimpleNamespace(requires_class_a_multiwriter=lambda: False)
-    )
     admin_ops.clean_project(
         tmp_path / ".qexp",
         task_ids=[TaskId(_TID)],

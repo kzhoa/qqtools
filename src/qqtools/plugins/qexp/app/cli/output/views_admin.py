@@ -214,8 +214,8 @@ def render_mount_qualification(payload: Any, ctx: RenderContext) -> str:
         blocks.append(
             render_cue(
                 Cue(
-                    text="Multi-machine scheduling requires Class A qualification via two-endpoint probes.",
-                    tone="blocking",
+                    text="Use two-endpoint probes to diagnose cross-host locking before relying on shared writes.",
+                    tone="advisory",
                 ),
                 style,
             )

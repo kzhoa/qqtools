@@ -755,7 +755,7 @@ class ExecutionLifecycleService:
         lease_policy_store: LeasePolicyStore | None = None,
         project_tx: ProjectTx | None = None,
         projection_sink: ProjectionSink = NULL_PROJECTION_SINK,
-        require_class_a_for_multiwriter: bool = True,
+        require_class_a_for_multiwriter: bool = False,
     ) -> None:
         self._layout = layout if type(layout) is ProjectLayout else ProjectLayout(layout)
         self._project_id = project_id if type(project_id) is kernel.ProjectId else kernel.ProjectId(project_id)

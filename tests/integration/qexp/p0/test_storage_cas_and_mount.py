@@ -783,7 +783,7 @@ def _run_distinct_host_pair(
     fault_hooks: FaultInjectedMountHooks | None = None,
 ) -> tuple[MountQualificationReport, MountQualificationReport]:
     role_tls = threading.local()
-    original_read_host = mount_qual.read_host_machine_id
+    original_read_host = mount_qual.read_boot_id
     host_by_role = {"alpha": "host-alpha", "beta": "host-beta"}
 
     def _mock_host_id() -> str:
@@ -792,7 +792,7 @@ def _run_distinct_host_pair(
             return original_read_host()
         return host_by_role[role]
 
-    monkeypatch.setattr(mount_qual, "read_host_machine_id", _mock_host_id)
+    monkeypatch.setattr(mount_qual, "read_boot_id", _mock_host_id)
 
     reports: dict[str, MountQualificationReport] = {}
     errors: dict[str, BaseException] = {}

@@ -751,20 +751,6 @@ def register_project_detailed(
     recovery_fence = MutationFence(root=canonical, before_write=_assert_no_active_recovery)
 
     if shared_reg is None or shared_reg.runtime_id != ident.runtime_id or shared_reg.status != "eligible":
-        other_eligible = [m for m in pstore.reader.list_eligible_machine_names(ensure_durable=False) if m != name]
-        if other_eligible:
-            try:
-                pstore.validate_project_contract(check_multiwriter_qualification=True)
-            except (FailClosedError, StorageError, ValidationError) as exc:
-                raise OperationalError(
-                    f"Cannot register second machine {name.value!r} in multi-writer project {canonical}: {exc}",
-                    code=getattr(exc, "code", "mount_unqualified"),
-                    remediation=(
-                        RemediationStep(
-                            f"Run qexp admin qualify-mount --project {canonical} --mode two_endpoint on both hosts before registering a second machine."
-                        ),
-                    ),
-                ) from exc
         actor = _cli_actor(name, runtime_id=ident.runtime_id, reg_gen=gen)
         try:
             reg = pstore.register_machine(

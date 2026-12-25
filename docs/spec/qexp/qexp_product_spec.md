@@ -20,8 +20,8 @@ current CLI surface and visual language.
 
 New Projects initialize flat Format-7 truth (`schema/version.json`, `scheduling/rank-authority/`,
 `indexes/ready/`, `indexes/dependency/`, `indexes/observation/`, `obligations/`, and `groups/`/`tasks/`).
-Multi-writer shared filesystems require two-endpoint Class A mount qualification via
-`qexp admin qualify-mount` (`project/mount-qualification.json`) before multi-host writes are admitted.
+Machines register directly. The optional `qexp admin qualify-mount` diagnostic records results in
+`project/mount-qualification.json`. Missing or failed diagnostics never block registration or scheduling.
 All read-only observation queries run over 6-view shared-FS CoW shards (`obs:00..0f`, zero SQLite)
 and fail closed when a projection is unbuilt or degraded; `qexp admin repair` rebuilds projections
 from authoritative truth.
@@ -1996,9 +1996,8 @@ Do not split truth into one `.qexp` root per experiment. Groups, Tasks, Attempts
 claims, events, and internal operations need one project control plane.
 
 The shared filesystem is qexp's coordination transport. qexp does not require a central
-network scheduler service, but cross-machine writes require two-endpoint Class A mount
-qualification (`qexp admin qualify-mount`, persisted in `project/mount-qualification.json`)
-before multi-host writes are admitted. Participating hosts are also expected to maintain
+network scheduler service. Operators must provide reliable cross-host file locking, atomic hard links,
+write visibility after lock handoff, and durable file and directory sync. Participating hosts are also expected to maintain
 bounded clock skew through operator-managed time synchronization for `bounded_lease`
 pre-launch coordination.
 

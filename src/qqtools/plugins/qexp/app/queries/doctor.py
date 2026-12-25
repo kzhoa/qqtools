@@ -582,34 +582,16 @@ def _check_project_internals(log: _DoctorLog, layout: ProjectLayout, reader: Any
 
     try:
         mq = reader.read_mount_qualification()
-        eligible_machines = reader.list_eligible_machine_names(ensure_durable=False)
-        multiwriter = len(eligible_machines) >= 2
         if mq is None:
-            if multiwriter:
-                log.fail_unver(
-                    "mount_qualification",
-                    f"Multi-writer project ({len(eligible_machines)} machines) missing Class A mount certificate.",
-                    ReasonRef("project", "mount_unqualified"),
-                )
-            else:
-                log.add(
-                    "mount_qualification",
-                    "warn",
-                    "Single-host mode (Class A mount qualification required before registering a second machine).",
-                    fix_hint="qexp admin qualify-mount",
-                )
+            log.add("mount_qualification", "skip", "Optional mount diagnostic has not run.")
         elif not mq.qualified:
-            msg = f"Mount qualification incomplete (mode={mq.qualification_mode})."
-            if multiwriter or mq.qualification_mode == "two_endpoint":
-                log.fail_unver("mount_qualification", msg, ReasonRef("project", "mount_unqualified"))
-            else:
-                log.add("mount_qualification", "warn", msg, fix_hint="qexp admin qualify-mount")
+            log.add("mount_qualification", "warn", f"Mount diagnostic did not pass (mode={mq.qualification_mode}).")
         else:
             log.add("mount_qualification", "pass", "Class A mount qualification valid.")
     except _GUARD_ERRORS:
         raise
     except Exception as exc:
-        log.add("mount_qualification", "fail", f"Mount qualification unreadable: {exc}")
+        log.add("mount_qualification", "warn", f"Mount qualification unreadable: {exc}")
 
     try:
         from ...kernel import ScopeKey

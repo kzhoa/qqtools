@@ -527,10 +527,8 @@ def test_ps_caches_registration_reads_and_bounds_enrichment(tmp_path: Path, monk
     seen_calls.clear()
     with storage.read_only_guard(process_wide=True):
         doc = inspect_project_doctor(facade)
-    # 2 from list_eligible_machine_names() in _check_project_internals + 2 from cached _check_active_claim_ownership
-    assert len(seen_calls) == 4
-    assert seen_calls.count(_MACHINE_A.value) == 2
-    assert seen_calls.count(_MACHINE_B.value) == 2
+    # Optional mount diagnostics must not rescan registrations. Only ownership reads each machine once.
+    assert sorted(seen_calls) == sorted([_MACHINE_A.value, _MACHINE_B.value])
     assert next(c for c in doc.checks if c.name == "claim_ownership").status == "pass"
 
 

@@ -1,6 +1,6 @@
 """Linux OS adapters for process/group identity, signaling, raw clock probes, and mount locality.
 
-Strictly zero lease/clock policy logic and zero imports from ``kernel/`` or sibling L0.3 modules.
+Strictly zero lease/clock policy logic and zero imports from ``kernel/``.
 """
 
 from __future__ import annotations
@@ -22,7 +22,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from .errors import OsProbeError, StorageConfigurationError
+from .errors import LockOrderViolationError, OsProbeError, StorageConfigurationError
+from .locks import LockHierarchy
 from .store import check_io_boundary
 
 _PROC_ROOT = Path("/proc")
@@ -1107,6 +1108,8 @@ def classify_filesystem_mount(
     mountinfo_text: str | None = None,
 ) -> MountClassification:
     """Classify ``path`` into ``local_persistent``, ``local_volatile``, or ``remote_or_unknown``."""
+    if LockHierarchy().is_domain_held("local"):
+        raise LockOrderViolationError("mount_resolution_under_local_lock")
     target_path = Path(path)
     check_io_boundary(target_path)
     if mountinfo_text is None:

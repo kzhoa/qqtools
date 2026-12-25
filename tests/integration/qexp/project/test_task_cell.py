@@ -1515,3 +1515,20 @@ def test_task_live_progress_backward_read_and_roundtrip(tmp_path: Path) -> None:
     _publish(tx, store, task_id_on, 0, TxId("tx-lp-on"), base_on, lambda: None)
     loaded_on = store.read_task(task_id_on, ensure_durable=True)
     assert loaded_on is not None and loaded_on.live_progress is True
+
+
+def test_winning_archive_rejects_linked_ancestor(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    layout, _, locks, _, _, store = _setup(tmp_path)
+    task_id = _task_id(19)
+    with locks.exclusive(locks.task_key(task_id)):
+        ref = store.write_archive_pair(task_id, 1, FencingToken(3), TxId("tx-pair-001"), {"attempt": 1}, {"token": 3})
+    task = replace(_base_task(task_id), last_archive_ref=ref)
+    claims = layout.shared_root / "claims"
+    moved = tmp_path / "moved"
+    claims.rename(moved)
+    claims.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(FailClosedError) as exc:
+        store.verify_winning_archive_pair(task)
+    assert exc.value.code == "archive_ref_unsafe"

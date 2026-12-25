@@ -31,7 +31,7 @@ from tests.unit.qexp.gates.manifests import (
     LANDED_FILES,
     LANDED_SUBSYSTEMS,
     LAZY_INITIALIZER_RELPATHS,
-    RESOLVE_ALLOWLIST_RELPATHS,
+    PHYSICAL_PATH_RESOLVERS,
     RUNNER_NO_MACHINE_RELPATHS,
     STORAGE_FORBIDDEN_PATTERNS,
     STORAGE_INTERNAL_LAYERS,
@@ -835,8 +835,24 @@ def _check_json_and_resolve_rules(
     violations: list[str],
 ) -> None:
     check_json = rel != "storage/codec.py"
-    check_resolve = rel not in RESOLVE_ALLOWLIST_RELPATHS
-    path_vars, path_attrs = _collect_path_vars(idx, aliases) if check_resolve else (set(), set())
+    resolver = PHYSICAL_PATH_RESOLVERS.get(rel)
+    allowed = {id(node) for fn in idx.defs if fn.name == resolver and fn.col_offset == 0 for node in ast.walk(fn)}
+    path_vars, path_attrs = _collect_path_vars(idx, aliases)
+    # A path obtained from an untyped layout field can escape type propagation.
+    strict_resolves = {
+        id(call.func)
+        for call in idx.calls
+        if isinstance(call.func, ast.Attribute)
+        and call.func.attr == "resolve"
+        and any(kw.arg == "strict" for kw in call.keywords)
+    }
+    for call in idx.calls:
+        if id(call) not in allowed and _dotted_name(call.func, aliases) in {
+            "os.path.realpath",
+            "posixpath.realpath",
+            "ntpath.realpath",
+        }:
+            violations.append(f"{rel}:{call.lineno}: realpath() forbidden in {rel}")
 
     if check_json:
         for node in idx.imports:
@@ -853,20 +869,19 @@ def _check_json_and_resolve_rules(
                 if attr in _JSON_FORBIDDEN_ATTRS:
                     violations.append(f"{rel}:{node.lineno}: json.{attr} forbidden outside storage/codec.py")
 
-    if check_json or check_resolve:
-        for node in idx.attrs:
-            if check_json:
-                dotted = _dotted_name(node, aliases)
-                if dotted is not None and dotted.startswith("json."):
-                    attr = dotted.split(".", 1)[1]
-                    if attr in _JSON_FORBIDDEN_ATTRS:
-                        violations.append(f"{rel}:{node.lineno}: json.{attr} forbidden outside storage/codec.py")
-            if (
-                check_resolve
-                and node.attr == "resolve"
-                and _is_pathlib_expr(node.value, aliases, path_vars, path_attrs)
-            ):
-                violations.append(f"{rel}:{node.lineno}: Path.resolve() forbidden in {rel}")
+    for node in idx.attrs:
+        if check_json:
+            dotted = _dotted_name(node, aliases)
+            if dotted is not None and dotted.startswith("json."):
+                attr = dotted.split(".", 1)[1]
+                if attr in _JSON_FORBIDDEN_ATTRS:
+                    violations.append(f"{rel}:{node.lineno}: json.{attr} forbidden outside storage/codec.py")
+        if (
+            id(node) not in allowed
+            and node.attr == "resolve"
+            and (id(node) in strict_resolves or _is_pathlib_expr(node.value, aliases, path_vars, path_attrs))
+        ):
+            violations.append(f"{rel}:{node.lineno}: Path.resolve() forbidden in {rel}")
 
 
 def _module_key_from_relpath(rel_path: Path) -> tuple[str, ...]:
@@ -1255,8 +1270,8 @@ def _make_clean_synthetic_tree(root: Path) -> Path:
             "storage/codec.py": "import json\nfrom .errors import StorageError\ndef encode(v):\n    return json.dumps(v)\n",
             "storage/store.py": "import os\nfrom .codec import encode\nfrom .errors import StorageError\n",
             "storage/locks.py": "import fcntl\nfrom .errors import StorageError\nfrom .store import os\ndef lock(fd): fcntl.flock(fd, fcntl.LOCK_EX)\n",
-            "storage/os_env.py": "from pathlib import Path\ndef canonical(p: Path): return p.resolve()\n",
-            "storage/mount_qual.py": "from pathlib import Path\ndef qual(p: Path): return p.resolve()\n",
+            "storage/os_env.py": "from pathlib import Path\ndef classify_filesystem_mount(p: Path): return p.resolve()\n",
+            "app/project_path.py": "from pathlib import Path\ndef resolve_project_path(p: Path): return p.resolve()\n",
             "project/__init__.py": "from ..kernel import ids\nfrom ..storage import locks\nfrom .._pkg import PACKAGE_ROOT\n",
             "project/registration.py": "def norm(p: str) -> str:\n    return p\n",
             "project/machine_paths.py": (
@@ -1404,6 +1419,25 @@ def test_synthetic_all_eight_runner_leaves_forbid_machine(tmp_path: Path, leaf_r
         pkg, "qqtools.plugins.qexp_v2", legacy_package_name="qqtools.plugins.qexp"
     )
     assert any(leaf_relpath in v and "runner leaf must not import machine" in v for v in violations)
+
+
+def test_physical_resolution_is_confined_to_entry_functions(tmp_path: Path) -> None:
+    pkg = _make_clean_synthetic_tree(tmp_path)
+    _write_files(
+        pkg,
+        {
+            "project/task_cell.py": "def archive(layout): return layout.shared_root.resolve(strict=True)\n",
+            "machine/registry.py": "import os as system\nsystem.path.realpath('.')\n",
+            "project/format.py": "from os.path import realpath as physical\nphysical('.')\n",
+            "storage/mount_qual.py": "import posixpath as pp\nf = pp.realpath\nf('.')\n",
+            "app/project_path.py": "from pathlib import Path\ndef other(p: Path): return p.resolve()\n",
+        },
+    )
+    violations = scan_package_layer_violations(pkg, "qqtools.plugins.qexp_v2")
+    for path in ("machine/registry.py", "project/format.py", "storage/mount_qual.py"):
+        assert any(f"realpath() forbidden in {path}" in v for v in violations)
+    assert any("Path.resolve() forbidden in project/task_cell.py" in v for v in violations)
+    assert any("Path.resolve() forbidden in app/project_path.py" in v for v in violations)
 
 
 def test_synthetic_business_path_resolve_and_codec_reexport_caught(tmp_path: Path) -> None:

@@ -489,15 +489,11 @@ def _open_ctx(
     from ..app.notifications.delivery import CompositeProjectionSink, NotificationEventSink
 
     durable = _s.DurableStore()
-    effective_class_a = _p.ProjectTruthReader(
-        resolved.canonical_shared_root, storage=durable
-    ).requires_class_a_multiwriter()
     forwarder = _ForwardingSink()
     store = _p.ProjectStore(
         resolved.canonical_shared_root,
         storage=durable,
         projection_sink=forwarder,
-        require_class_a_for_multiwriter=effective_class_a,
     )
     primary = _pj.ProjectionSinkImpl(store, default_actor=effective_actor, storage=durable, locks=store.locks)
     obs_store = _pj.ObservationQueryStore(

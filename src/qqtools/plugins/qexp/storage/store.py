@@ -915,15 +915,17 @@ def _open_verified_parent_and_leaf(
 
 
 @contextmanager
-def open_directory_nofollow(path: Path, *, require_private: bool = False) -> Iterator[int]:
-    """Open ``path`` as a directory without following a symlink at the leaf and yield its fd."""
+def open_directory_nofollow(
+    path: Path, *, require_private: bool = False, follow_ancestor_symlinks: bool = True
+) -> Iterator[int]:
+    """Reject a linked leaf and optionally reject links at every ancestor during anchored descent."""
     target = Path(path)
     guards = _active_io_guards()
     parts = _check_stage1_guards(target, guards)
     dir_fd, canonical_bytes, _ = _open_verified_dir_parts(
         target,
         parts,
-        follow_ancestor_symlinks=True,
+        follow_ancestor_symlinks=follow_ancestor_symlinks,
         follow_final_symlink=False,
         require_private=require_private,
         guards=guards,

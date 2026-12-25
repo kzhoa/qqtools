@@ -155,7 +155,7 @@ STORAGE_INTERNAL_LAYERS: dict[str, int] = {
     "store": 2,
     "blobs": 3,
     "locks": 3,
-    "os_env": 3,
+    "os_env": 4,
     "cas_cell": 4,
     "journal": 4,
     "mount_qual": 5,
@@ -168,7 +168,7 @@ STORAGE_INTERNAL_PERMITTED_IMPORTS: dict[str, frozenset[str]] = {
     "store": frozenset({"errors", "codec"}),
     "blobs": frozenset({"errors", "codec", "store"}),
     "locks": frozenset({"errors", "store"}),
-    "os_env": frozenset({"errors", "store"}),
+    "os_env": frozenset({"errors", "store", "locks"}),
     "cas_cell": frozenset({"errors", "codec", "store", "locks"}),
     "journal": frozenset({"errors", "codec", "store", "locks", "blobs"}),
     "mount_qual": frozenset({"errors", "codec", "store", "locks", "cas_cell", "os_env"}),
@@ -432,12 +432,10 @@ LAZY_INITIALIZER_RELPATHS: frozenset[str] = frozenset(
     }
 )
 
-RESOLVE_ALLOWLIST_RELPATHS: frozenset[str] = frozenset(
-    {
-        "storage/os_env.py",
-        "storage/mount_qual.py",
-    }
-)
+PHYSICAL_PATH_RESOLVERS: dict[str, str] = {
+    "app/project_path.py": "resolve_project_path",
+    "storage/os_env.py": "classify_filesystem_mount",
+}
 
 RUNNER_NO_MACHINE_RELPATHS: frozenset[str] = frozenset(
     {
@@ -663,7 +661,7 @@ __all__ = (
     "LANDED_SUBSYSTEMS",
     "LAZY_INITIALIZER_RELPATHS",
     "LockRankSpec",
-    "RESOLVE_ALLOWLIST_RELPATHS",
+    "PHYSICAL_PATH_RESOLVERS",
     "RUNNER_NO_MACHINE_RELPATHS",
     "STORAGE_FORBIDDEN_PATTERNS",
     "STORAGE_INTERNAL_LAYERS",

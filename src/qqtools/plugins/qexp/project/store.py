@@ -781,16 +781,6 @@ class ProjectTruthReader:
                 eligible.append(mname)
         return tuple(eligible)
 
-    def requires_class_a_multiwriter(self, *, ensure_durable: bool = False) -> bool:
-        """Return True iff this project is multi-writer (>=2 eligible machines or two_endpoint cert present)."""
-        if len(self.list_eligible_machine_names(ensure_durable=ensure_durable)) >= 2:
-            return True
-        try:
-            mq = self.read_mount_qualification()
-        except Exception:
-            return True
-        return mq is not None and mq.qualification_mode == "two_endpoint"
-
     def read_blob(
         self,
         blob_ref: str,
@@ -809,7 +799,7 @@ class ProjectStore:
         *,
         storage: DurableStore,
         projection_sink: ProjectionSink = NULL_PROJECTION_SINK,
-        require_class_a_for_multiwriter: bool = True,
+        require_class_a_for_multiwriter: bool = False,
         locks: ProjectLockManager | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:

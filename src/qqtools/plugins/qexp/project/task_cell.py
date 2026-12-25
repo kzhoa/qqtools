@@ -2392,39 +2392,8 @@ class TaskCellStore:
                 f"Unsafe archive reference for {name}: {exc}",
                 reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
             ) from exc
-        root = self._layout.shared_root
-        try:
-            root_resolved = root.resolve(strict=True)
-        except OSError as exc:
-            raise kernel.FailClosedError(
-                "archive_pair_missing",
-                f"Project root unavailable while resolving {name}: {exc}",
-                reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
-            ) from exc
-        cursor = root
-        for part in checked.split("/"):
-            cursor = cursor / part
-            if cursor.is_symlink():
-                raise kernel.FailClosedError(
-                    "archive_ref_unsafe",
-                    f"Symlink rejected in archive path for {name}: {checked!r}.",
-                    reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
-                )
-        try:
-            resolved = cursor.resolve(strict=False)
-        except OSError as exc:
-            raise kernel.FailClosedError(
-                "archive_ref_unsafe",
-                f"Unable to resolve archive path for {name}: {exc}",
-                reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
-            ) from exc
-        if not resolved.is_relative_to(root_resolved):
-            raise kernel.FailClosedError(
-                "archive_ref_unsafe",
-                f"Archive reference escapes project root for {name}: {checked!r}.",
-                reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
-            )
-        return cursor
+        # The validated reference contains only relative, non-traversing components.
+        return self._layout.shared_root / checked
 
     def verify_winning_archive_pair(
         self,
@@ -2445,7 +2414,10 @@ class TaskCellStore:
 
         def _read_archive(path: Path, *, max_bytes: int, record_type: str) -> dict[str, Any]:
             try:
-                return self._storage.read_json_limited(path, max_bytes=max_bytes, record_type=record_type)
+                with storage.open_directory_nofollow(path.parent, follow_ancestor_symlinks=False) as parent_fd:
+                    return self._storage.read_json_limited_at(
+                        parent_fd, path.name, max_bytes=max_bytes, record_type=record_type
+                    )
             except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError, kernel.FailClosedError):
                 raise
             except storage.SymlinkRejectedError as exc:

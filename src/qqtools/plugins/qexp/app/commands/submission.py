@@ -165,19 +165,14 @@ def _build_wired_project_store(
     project_id: ProjectId | None,
     storage: DurableStore,
     delivery_fence: Callable[[], None] | None,
-    require_class_a_for_multiwriter: bool | None,
+    require_class_a_for_multiwriter: bool,
 ) -> ProjectStore:
-    effective_class_a = (
-        ProjectTruthReader(shared_root, storage=storage).requires_class_a_multiwriter()
-        if require_class_a_for_multiwriter is None
-        else require_class_a_for_multiwriter
-    )
     late_sink = LateBoundProjectionSink()
     store = ProjectStore(
         shared_root,
         storage=storage,
         projection_sink=late_sink,
-        require_class_a_for_multiwriter=effective_class_a,
+        require_class_a_for_multiwriter=require_class_a_for_multiwriter,
     )
     proj_sink = ProjectionSinkImpl(store, default_actor=actor, storage=storage, locks=store.locks)
     if runtime_root is not None:
@@ -718,7 +713,7 @@ def submit_tasks(
     disclosure_stream: TextIO | None = None,
     on_prepared: Callable[[PreparedSubmission], Any] | None = None,
     delivery_fence: Callable[[], None] | None = None,
-    require_class_a_for_multiwriter: bool | None = None,
+    require_class_a_for_multiwriter: bool = False,
     project_store: ProjectStore | None = None,
     storage: DurableStore | None = None,
     fence: MutationFence | None = None,
@@ -1213,7 +1208,7 @@ def clone_task(
     disclosure_stream: TextIO | None = None,
     on_prepared: Callable[[PreparedSubmission], Any] | None = None,
     delivery_fence: Callable[[], None] | None = None,
-    require_class_a_for_multiwriter: bool | None = None,
+    require_class_a_for_multiwriter: bool = False,
     project_store: ProjectStore | None = None,
     storage: DurableStore | None = None,
     fence: MutationFence | None = None,

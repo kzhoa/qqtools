@@ -80,13 +80,9 @@ def _require_exact_keys(data: object, expected: frozenset[str], record_name: str
 
 
 def canonicalize_shared_root(shared_root: Path | str) -> Path:
-    """Physically canonicalize ``shared_root`` and reject any symlink or ``..`` component (AA-03)."""
+    """Reject links and traversal before lexical normalization (AA-03)."""
     validate_no_symlink_components(shared_root)
-    lexical = lexical_absolute_path(shared_root)
-    physical = Path(os.path.realpath(os.fspath(lexical), strict=False))
-    if os.fspath(physical) != os.fspath(lexical):
-        raise SymlinkRejectedError(f"shared root is not physically canonical (lexical={lexical}, physical={physical})")
-    return physical
+    return lexical_absolute_path(shared_root)
 
 
 @dataclass(frozen=True, slots=True)

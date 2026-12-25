@@ -421,11 +421,7 @@ def _render_project_status_view(payload: Any, ctx: RenderContext, style: StyleCo
         else "Project"
     )
     mount_q = _get(payload, "mount_qualified")
-    state = (
-        "unverified"
-        if cov_state == CoverageState.UNVERIFIED.value
-        else ("degraded" if not verified or mount_q is False else "healthy")
-    )
+    state = "unverified" if cov_state == CoverageState.UNVERIFIED.value else ("degraded" if not verified else "healthy")
     meta = _dedup_coverage_meta(state, cov_state)
     head = [render_hero(Hero(state, disp, meta=meta), style), *_health_cues(payload, ctx, style)]
     if mount_q is False:

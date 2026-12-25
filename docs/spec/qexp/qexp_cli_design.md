@@ -175,8 +175,7 @@ A researcher on a second machine has the mounted Project at `/shared/proj`.
 | Intent | Command | Sees and decides | Failure branch |
 | --- | --- | --- | --- |
 | Identify this machine | `qexp agent init --machine g4` | The machine name and enrollment guidance. Select the existing Project. | An existing identity requires explicit replacement confirmation. |
-| Qualify shared mount (if not yet Class A) | `qexp admin qualify-mount --project /shared/proj --mode two_endpoint --role alpha --probe-run-id <run-id> --json` (Host A) and `--role beta` (Host B) | Skip this step if `project/mount-qualification.json` already holds a valid persisted certificate for the current shared root with `"class_a_qualified": true` and `"qualified": true`. Otherwise run both endpoints concurrently with the same `--probe-run-id` before enrolling a second writer. | Single-host simulation never certifies multi-host NFS/shared-FS semantics; fix failed Class A checks before multi-writer registration. |
-| Enroll this machine | `qexp project register /shared/proj` | Registration result and a command to inspect the Project. | A conflicting registration or missing Class A qualification requires operator action before enrolling. |
+| Enroll this machine | `qexp project register /shared/proj` | Registration result and a command to inspect the Project. | Resolve conflicting registrations. No mount probe is required. |
 | Observe shared work | `qexp ps -p /shared/proj` | Shared phase counts, active Tasks and recent failures (last 24h when active work exists; older historical failures remain in the settled footer count). Select a Task by its displayed ID. | An unavailable index reports partial observation. |
 
 The dashboard acceptance stories exercise fresh setup (§2.4), failure and retry (§2.5),

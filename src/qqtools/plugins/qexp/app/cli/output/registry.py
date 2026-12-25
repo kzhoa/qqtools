@@ -226,7 +226,7 @@ _REASON_PHRASES: Final[Mapping[tuple[str, str], str]] = MappingProxyType(
         ("project", "project_root_mismatch"): "Project root does not match the registered path",
         ("project", "unsupported_project_format"): "Unsupported project format (expected format 7)",
         ("project", "schema_version_mismatch"): "Project schema version does not match format 7",
-        ("project", "mount_unqualified"): "Shared filesystem mount is not qualified for scheduling",
+        ("project", "mount_unqualified"): "Shared filesystem mount diagnostic did not pass",
         ("project", "uncanonical_shared_root"): "Project path is not canonical",
         ("project", "cas_conflict"): "Concurrent project update conflict",
         ("project", "dependency_cycle"): "Task dependency cycle detected",

@@ -289,7 +289,7 @@ class ProjectTx:
         scope_fences: ScopeFenceStore | None = None,
         config_store: ProjectConfigStore | None = None,
         projection_sink: ProjectionSink = NULL_PROJECTION_SINK,
-        require_class_a_for_multiwriter: bool = True,
+        require_class_a_for_multiwriter: bool = False,
     ) -> None:
         self._layout = layout if type(layout) is ProjectLayout else ProjectLayout(layout)
         self._project_id = project_id if type(project_id) is ProjectId else ProjectId(project_id)

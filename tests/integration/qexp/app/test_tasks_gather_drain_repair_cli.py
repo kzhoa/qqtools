@@ -684,3 +684,20 @@ def test_cli_project_rejects_invalid_aliases_and_linked_control_directory(tmp_pa
     assert not (tmp_path / "missing").exists()
     assert not list(control.iterdir())
     assert not (rt / "cli/saved-context.json").exists()
+
+
+def test_physical_resolution_rejected_before_io_under_local_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qqtools.plugins.qexp import storage
+    from qqtools.plugins.qexp.app.project_path import resolve_project_path
+
+    key = storage.LockKey("local", 10, tmp_path / "machine.lock")
+    with storage.LockHierarchy().exclusive(key, create=True):
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "lstat", lambda *_: pytest.fail("unexpected directory inspection"))
+            with pytest.raises(storage.LockOrderViolationError):
+                resolve_project_path(tmp_path)
+            with pytest.raises(storage.LockOrderViolationError):
+                storage.classify_filesystem_mount(tmp_path)
+    assert resolve_project_path(tmp_path) == tmp_path

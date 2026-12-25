@@ -980,14 +980,22 @@ def test_local_blocker_dedup_deferral_and_ack_before_retire(tmp_path: Path) -> N
             for r, _ in port.submitted
         )
 
-        # Drive reactor ticks (handling non-blocking BusyLockYield retries) until CLEANUP_RECEIPT_ISSUED commits.
-        now_t = 2.0
+        # Let the asynchronous writer finish before the test reads the same ledger.
+        # Polling the ledger concurrently can force the nonblocking writer to yield.
+        poller = select.poll()
+        poller.register(lane.wake_fd(), select.POLLIN)
+
+        def wait_for_commit(deadline: float) -> None:
+            if lane.pending_count():
+                assert poller.poll(max(0, int((deadline - time.monotonic()) * 1000))), "commit lane did not wake"
+
+        now_t = 3.0
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
+            wait_for_commit(deadline)
             cur = ledger.get_responsibility(acq)
             if cur is not None and cur.state.value == "CLEANUP_RECEIPT_ISSUED":
                 break
-            time.sleep(0.02)
             now_t += 5.1
             reactor.run_once(now_mono=now_t, now_wall=1_766_365_200.0 + now_t)
         cur_after_receipt = ledger.get_responsibility(acq)
@@ -1018,7 +1026,7 @@ def test_local_blocker_dedup_deferral_and_ack_before_retire(tmp_path: Path) -> N
         while time.monotonic() < deadline and (ledger.get_responsibility(acq) is not None or st.pending_local_cleanups):
             now_t += 5.1
             reactor.run_once(now_mono=now_t, now_wall=1_766_365_200.0 + now_t)
-            time.sleep(0.02)
+            wait_for_commit(deadline)
         assert ledger.get_responsibility(acq) is None
         assert not st.pending_local_cleanups
 

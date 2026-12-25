@@ -293,15 +293,15 @@ def _run_pair(
     tls: threading.local | None = None,
 ) -> tuple[MountQualificationReport, MountQualificationReport]:
     role_tls = tls if tls is not None else threading.local()
-    original_read_host = mount_qual.read_host_machine_id
+    original_read_host = mount_qual.read_boot_id
 
-    def _mock_read_host_machine_id() -> str:
+    def _mock_read_boot_id() -> str:
         role = getattr(role_tls, "role", None)
         if role is None:
             return original_read_host()
         return host_by_role[role]
 
-    monkeypatch.setattr(mount_qual, "read_host_machine_id", _mock_read_host_machine_id)
+    monkeypatch.setattr(mount_qual, "read_boot_id", _mock_read_boot_id)
 
     reports: dict[str, MountQualificationReport] = {}
     errors: dict[str, BaseException] = {}
@@ -737,10 +737,10 @@ def test_st08_rejects_invalid_peer_host_id(
 
     def _mock_wait(barriers_dir: Path, name: str, *, timeout_seconds: float) -> dict[str, object]:
         if name == "hello.beta":
-            return {"host_id": bad_host, "rounds": 2}
+            return {"boot_id": bad_host, "rounds": 2}
         return orig_wait(barriers_dir, name, timeout_seconds=timeout_seconds)
 
-    monkeypatch.setattr(mount_qual, "read_host_machine_id", lambda: "host-alpha")
+    monkeypatch.setattr(mount_qual, "read_boot_id", lambda: "host-alpha")
     monkeypatch.setattr(mount_qual, "_wait_barrier_json", _mock_wait)
 
     with pytest.raises(MountQualificationError, match="invalid_peer_host_id"):
@@ -751,6 +751,28 @@ def test_st08_rejects_invalid_peer_host_id(
             rounds=2,
             barrier_timeout_seconds=1.0,
         )
+
+
+def test_cloned_image_distinct_boot_clocks_do_not_overlap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    tls = threading.local()
+    boots = {"alpha": "3701ee83-d81e-454d-86bc-28bd77f45229", "beta": "556d7290-96a1-4729-8c68-6f69fa4ea737"}
+    clocks = {"alpha": 32513896385134527, "beta": 23700892022734864}
+    monkeypatch.setattr(storage.os_env, "read_host_machine_id", lambda: "a" * 32)
+    monkeypatch.setattr(
+        mount_qual,
+        "time",
+        SimpleNamespace(
+            monotonic=time.monotonic,
+            sleep=time.sleep,
+            monotonic_ns=lambda: clocks[tls.role],
+        ),
+    )
+    for report in _run_pair(tmp_path, "cloned-image", rounds=32, host_by_role=boots, monkeypatch=monkeypatch, tls=tls):
+        assert (report.endpoint_a_host, report.endpoint_b_host) == (boots["alpha"], boots["beta"])
+        assert _checks_by_name(report)["flock_cross_endpoint_mutex"].passed
+        assert report.class_a_qualified, report.failure_reasons
 
 
 def test_st08_two_endpoint_short_run_and_same_host_denied(

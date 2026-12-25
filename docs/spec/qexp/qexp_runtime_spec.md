@@ -290,7 +290,10 @@ initialization and saved context, but every link must resolve to an existing dir
 The physical absolute path ending in `.qexp` is the only shared root accepted by storage
 and recorded in Project identity, registry, inventory and saved CLI context. Reject a linked
 `.qexp` directory and retain strict validation of persisted roots, including pool replay.
-Resolve user input outside machine mutation locks.
+Only the CLI Project path resolver and filesystem mount classifier may perform physical
+path resolution (`Path.resolve` or `realpath`). Both reject calls under machine locks before
+filesystem access. Validate raw shared roots before lexical normalization. Open archive
+directories by file descriptor with symlink following disabled at every component.
 
 The local CLI context is only a canonical `shared_root` locator. Unknown legacy machine/runtime
 fields do not participate in resolution.
@@ -601,7 +604,7 @@ The canonical Format-7 shared layout (`project/layout.py`) is:
     lease-policy.json
     launch-handoff-policy.json
     progress-policy.json
-    mount-qualification.json          # Class A 2-endpoint qualification report (required for multi-writer)
+    mount-qualification.json          # Class A 2-endpoint qualification report (optional diagnostic)
     registration-reservations/<machine>.json
   groups/<group-name>/                # VersionedCasCell + intervals/
   tasks/<task-id>/                    # VersionedCasCell + lease.<token>.json + decisions/ + detached/ + releases/
@@ -719,7 +722,10 @@ Any missing, malformed, legacy Format 5/6, or nested-Format-7 schema fails close
 Every local evidence namespace is keyed by `project_id` so two Projects using the same machine name
 cannot collide on local responsibilities, reservations, or evidence.
 
-Multi-writer shared Projects require Class A qualification evidence persisted at
+The optional probe identifies endpoints by Linux boot UUID, independent of the image machine ID.
+Both sides must use the same probe protocol. Boot UUIDs identify kernel boots, not physical hardware.
+Registration, submission, and execution ignore the report. Explicit internal strict checks can validate
+Class A evidence persisted at
 `project/mount-qualification.json` (`qualification_mode: "two_endpoint"`, 2 distinct endpoints, and
 all 5 `REQUIRED_CLASS_A_CHECKS` passing: `atomic_link_excl`, `fsync_durability_path`,
 `flock_cross_endpoint_mutex`, `flock_handoff_visibility`, `class_a_exclusive_isolation`).
@@ -1994,7 +2000,7 @@ through `FullAuditCoordinator` (`projections/runner/audit.py`). Both share the c
 
 The project verifies its coordination protocol on one development machine using independent
 processes with isolated local runtime resources and one shared POSIX project root. Cross-host
-shared filesystems (NFS, Lustre) require separate Class A two-endpoint qualification
+shared filesystems (NFS, Lustre) can be diagnosed with the optional Class A two-endpoint probe
 (`project/mount-qualification.json`).
 
 The runtime implementation must pass tests demonstrating:

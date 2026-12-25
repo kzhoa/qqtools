@@ -441,7 +441,7 @@ class QueueControlService:
         project_tx: ProjectTx | None = None,
         config_store: ProjectConfigStore | None = None,
         projection_sink: ProjectionSink = NULL_PROJECTION_SINK,
-        require_class_a_for_multiwriter: bool = True,
+        require_class_a_for_multiwriter: bool = False,
         staging: storage_mod.StagingArea | None = None,
     ) -> None:
         self._layout = layout if type(layout) is ProjectLayout else ProjectLayout(layout)

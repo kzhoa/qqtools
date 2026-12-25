@@ -848,7 +848,7 @@ def inspect_project_status(
         if mount_qualified is False:
             hints.append(
                 HintAction(
-                    label="Qualify shared mount",
+                    label="Diagnose shared mount",
                     command=f"qexp admin qualify-mount {proj_arg}",
                 )
             )

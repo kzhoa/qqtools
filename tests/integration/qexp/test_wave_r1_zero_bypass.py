@@ -54,8 +54,9 @@ def _worker_actor(
     )
 
 
-def test_single_host_zero_bypass_init_submit_consume_sync_and_retry_cold_decisions(work_root: Path) -> None:
-    """Single-host project works with ZERO Class A cert, subsumes consume_launch, and keeps retried tasks VERIFIED."""
+@pytest.mark.parametrize("mount_report", ["single", "missing", "failed"])
+def test_init_submit_consume_sync_and_retry_cold_decisions(work_root: Path, mount_report: str) -> None:
+    """Exercise the default write paths independently of the optional mount diagnostic."""
     rt1 = work_root / "rt1"
     rt2 = work_root / "rt2"
     proj_dir = work_root / "proj"
@@ -72,13 +73,32 @@ def test_single_host_zero_bypass_init_submit_consume_sync_and_retry_cold_decisio
     assert doc.healthy is True, doc.checks
     assert doc.coverage.state is CoverageState.VERIFIED
 
-    # 2. Registering a SECOND machine on an unqualified mount MUST fail closed with mount_unqualified.
-    setup_lifecycle.init_agent_runtime(rt2, machine_name="box2", allow_volatile_for_test=True)
-    with pytest.raises(OperationalError) as exc_info:
-        setup_lifecycle.register_project(rt2, shared_root, allow_volatile_for_test=True)
-    assert exc_info.value.code == "mount_unqualified"
+    if mount_report == "failed":
+        store = project.ProjectStore(shared_root, storage=storage.DurableStore())
+        store.write_mount_qualification(
+            project.MountQualificationRecord(
+                qualified=False,
+                class_a_qualified=False,
+                qualification_mode="two_endpoint",
+                canonical_shared_root=str(shared_root),
+                qualified_at=_utc_now(),
+                endpoints=("cloned-id", "cloned-id"),
+                report_digest=kernel.Digest("a" * 64),
+                checks={"flock_cross_endpoint_mutex": False},
+            ),
+            actor=_cli_actor(),
+        )
+    if mount_report != "single":
+        setup_lifecycle.init_agent_runtime(rt2, machine_name="box2", allow_volatile_for_test=True)
+        second = setup_lifecycle.register_project(rt2, shared_root, allow_volatile_for_test=True)
+        assert second.runtime_id != binding.runtime_id
+        reader = project.ProjectTruthReader(shared_root, storage=storage.DurableStore())
+        assert set(reader.list_eligible_machine_names()) == {kernel.MachineName("box1"), kernel.MachineName("box2")}
+        report = reader.read_mount_qualification()
+        assert (report is None) == (mount_report == "missing")
+        if report is not None:
+            assert report.qualified is False
 
-    # 3. Submit a CPU task on single-host project with default require_class_a_for_multiwriter (None -> auto False).
     req = SubmissionRequest(
         items=(
             SubmissionItemInput(

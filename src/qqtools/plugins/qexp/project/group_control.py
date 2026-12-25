@@ -284,7 +284,7 @@ class GroupControlService:
         lifecycle_service: ExecutionLifecycleService | None = None,
         project_tx: ProjectTx | None = None,
         projection_sink: ProjectionSink = NULL_PROJECTION_SINK,
-        require_class_a_for_multiwriter: bool = True,
+        require_class_a_for_multiwriter: bool = False,
     ) -> None:
         resolved_layout = layout if type(layout) is ProjectLayout else ProjectLayout(layout)
         resolved_project_id = project_id if type(project_id) is ProjectId else ProjectId(project_id)
