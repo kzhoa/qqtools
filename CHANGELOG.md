@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v1.5.0
+
+- `qexp` (compatibility level L3 workload-drain clean-break cutover; owner-approved):
+  - Ship the Format-7 clean-break architecture: flat `schema/version.json` (`format: 7`, `minimum_reader_format: 7`, fail-closed `unsupported_project_format` on legacy Format 5/6/nested-7 roots), `MachineRuntime` schema v2 (`projects-registry.json`, single-file 10-state `LocalResponsibilityRecord` ledger, single-file `preemptible-lease.json`), `AF_UNIX SOCK_STREAM` `QXP2` 4-slot isolated workers, pure shared-FS `ScopeFence`-fenced CoW projections (Ready, Dependency, and 6-view Observation `obs:00..0f`, removing SQLite `LocalObservationCache`), Class A two-endpoint mount qualification (`qexp admin qualify-mount`), and pure-stdlib wire-v3 `qqtools.qexp.progress` SDK. No in-place migration or mixed-version window is supported; drain workloads, stop all legacy agents, archive legacy roots, and reinitialize per `docs/spec/qexp/qexp_upgrade_guide.md`.
+  - Default new machine initialization to a `1`-slot CPU lane capacity, republish machine snapshots immediately on async GPU probe transitions with bounded `qexp up` readiness-probe retries, and polish CLI output (`qexp up` agent-status deduplication, `qexp ps` `queued` vs `blocked` count and hero reconciliation, validation-stage display alongside global progress, and pull-log ETA estimation across gradient accumulation).
+- `qpipeline` (compatibility level L0):
+  - Align `qpipeline` progress hooks (`qpipeline/integrations/qexp_progress.py`, `runner/agent.py`, `runner/runner_utils/progress.py`) with the Format-7 wire-v3 `qexp` progress contract and emit global step/epoch progress in default training logs so `qexp ps` pull-log progress and ETA work without requiring `--live-progress`.
+- `qqtools.nn` (compatibility level L0):
+  - Remove the deprecated top-level `qqtools.nn` forwarding shim (`QQTOOLS-COMPAT-0036`, deprecated in `v1.4.4` in favor of `qqtools.o3`).
+
 ## v1.4.13
 
 - `qexp` (compatibility level L0):
