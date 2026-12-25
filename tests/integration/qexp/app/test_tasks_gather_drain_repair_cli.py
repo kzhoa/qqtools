@@ -14,7 +14,12 @@ from qqtools.plugins.qexp import kernel
 from qqtools.plugins.qexp.app.cli.output.registry import RenderContext
 from qqtools.plugins.qexp.app.cli.output.views_task import render_summary, render_task_page, render_task_queue_control
 from qqtools.plugins.qexp.app.cli.parser import TASK_LIST_FIELD_NAMES, build_parser
-from qqtools.plugins.qexp.app.commands.setup_lifecycle import init_agent_runtime, init_project, register_project
+from qqtools.plugins.qexp.app.commands.setup_lifecycle import (
+    init_agent_runtime,
+    init_project,
+    plan_up,
+    register_project,
+)
 from qqtools.plugins.qexp.app.commands.submission import submit_tasks
 from qqtools.plugins.qexp.entry.cli import main
 from qqtools.plugins.qexp.machine.paths import MachinePaths
@@ -617,3 +622,65 @@ def test_project_register_forwards_detailed_adoption_disclosure(
     assert payload["projects"][0]["adopted"] is True
     assert payload["projects"][0]["adopted_active_claims_status"] == "verified"
     assert payload["registered"][0]["adoption"]["adopted"] is True
+
+
+def test_cli_project_aliases_persist_only_physical_roots(tmp_path: Path) -> None:
+    rt = tmp_path / "rt"
+    init_agent_runtime(rt, machine_name="host-a", allow_volatile_for_test=True)
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    parent = tmp_path / "shortcut"
+    parent.symlink_to(projects)
+    project = projects / "lieformer"
+    root = project / ".qexp"
+    alias = tmp_path / "alias"
+
+    def run(*args: str) -> dict[str, Any]:
+        rc, out, err = _cli([*args, "--json"], rt=rt, cwd=tmp_path)
+        assert rc == 0, (out, err)
+        return json.loads(out)
+
+    run("project", "init", "shortcut/lieformer")
+    alias.symlink_to(project)
+    identity = json.loads((root / "project/identity.json").read_text())
+    assert identity["canonical_shared_root"] == str(root)
+    for path in (parent / project.name, alias / ".qexp", project):
+        binding = run("project", "register", str(path))["projects"][0]
+        assert binding["shared_root"] == str(root)
+        assert binding["project_id"] == identity["project_id"]
+    assert run("project", "list")["count"] == 1
+    plan = plan_up(rt, alias)
+    assert plan.project.shared_root == root
+    assert not plan.init_project and not plan.register_project
+    run("use", "alias", "-p", str(project))
+    run("project", "status", "-p", str(alias))
+    run("project", "disable", str(alias), "-p", str(project))
+    run("project", "enable", str(parent / project.name))
+    alias.unlink()
+    alias.symlink_to(tmp_path)
+    assert run("use", "--show")["shared_root"] == str(root)
+    for name, key in (("projects-inventory.json", "entries"), ("projects-registry.json", "bindings")):
+        entries = json.loads((rt / name).read_text())[key]
+        assert [entry["shared_root"] for entry in entries] == [str(root)]
+
+
+def test_cli_project_rejects_invalid_aliases_and_linked_control_directory(tmp_path: Path) -> None:
+    rt = tmp_path / "rt"
+    init_agent_runtime(rt, machine_name="host-a", allow_volatile_for_test=True)
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(tmp_path / "missing")
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    project = tmp_path / "project"
+    project.mkdir()
+    control = tmp_path / "foreign"
+    control.mkdir()
+    (project / ".qexp").symlink_to(control)
+    for path in (dangling, loop, project, project / ".qexp"):
+        for command in (["project", "init"], ["project", "register"], ["use"]):
+            rc, out, err = _cli([*command, str(path), "--json"], rt=rt, cwd=tmp_path)
+            assert rc == 1, (out, err)
+            assert json.loads(out)["error"]["code"] == "invalid_project_path"
+    assert not (tmp_path / "missing").exists()
+    assert not list(control.iterdir())
+    assert not (rt / "cli/saved-context.json").exists()

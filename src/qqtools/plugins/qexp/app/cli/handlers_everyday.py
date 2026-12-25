@@ -34,6 +34,7 @@ from ..commands.admin_ops import repair_agent_diagnostics, repair_project
 from ..commands.context import (
     PHASE_HANDLES,
     clear_saved_context,
+    cli_project_path,
     load_saved_context,
     resolve_doctor_project_root,
     resolve_target,
@@ -115,7 +116,7 @@ from .dispatch import (
 )
 from .io_ux import ask_yes_no, is_interactive_tty, pick_ambiguous_target
 from .output import CliOutput, OutputKind, render
-from .parser import build_parser
+from .parser import build_parser, selector_kind
 from .watch import WatchFrame, WatchLoop
 
 _DURATION_MULT: Mapping[str, int] = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -366,7 +367,7 @@ def _watch_render(output: CliOutput, ctx: CliRuntimeContext, *, command: str, im
 
 
 def _porcelain_up(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    explicit = select_project_or_path(args.path, ctx.project_arg)
+    explicit = select_project_or_path(args.path, ctx.project_arg, cwd=ctx.cwd, env=ctx.env)
     if args.adopt_existing and explicit is None:
         raise UsageError(
             "--adopt-existing requires a single explicit project path.",
@@ -379,6 +380,8 @@ def _porcelain_up(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
             raise UsageError(exc.message, code="invalid_machine_name") from exc
     rt_root = resolve_runtime_root(ctx)
     target = explicit if explicit is not None else str(ctx.cwd)
+    if selector_kind(target) == "path":
+        target = str(cli_project_path(target, invocation_cwd=ctx.cwd, env=ctx.env, allow_parent=True))
     plan = plan_up(rt_root, target, machine_name=args.up_machine, env=ctx.env)
     if plan.init_project and not args.init:
         raise OperationalError(
@@ -412,7 +415,7 @@ def _porcelain_up(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
 
 def _porcelain_down(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     rt_root = resolve_runtime_root(ctx)
-    explicit = select_project_or_path(args.path, ctx.project_arg)
+    explicit = select_project_or_path(args.path, ctx.project_arg, cwd=ctx.cwd, env=ctx.env)
     proj = resolve_project_ctx(ctx, explicit_path=explicit) if explicit is not None else resolve_project_ctx(ctx)
     res = execute_down(rt_root, proj.shared_root, wait=bool(args.wait), stop_agent=bool(args.stop_agent), env=ctx.env)
     exit_code = 0 if res.outcome in {"stopped", "drained", "disabled"} else 1
@@ -718,7 +721,7 @@ def _safe_doctor_machine_context(facade: Any, rt_root: Path) -> tuple[bool, dict
 
 def _porcelain_doctor(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     rt_root = resolve_runtime_root(ctx)
-    explicit = select_project_or_path(args.path, ctx.project_arg)
+    explicit = select_project_or_path(args.path, ctx.project_arg, cwd=ctx.cwd, env=ctx.env)
     if args.fix:
         if not ctx.is_tty or ctx.no_input or not is_interactive_tty(stdin=ctx.stdin, stdout=ctx.stderr):
             raise UsageError(

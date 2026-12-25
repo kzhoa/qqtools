@@ -256,6 +256,7 @@ LANDED_FILES: frozenset[str] = frozenset(
         "app/progress/projector.py",
         "app/progress/pull_log.py",
         "app/progress/reader.py",
+        "app/project_path.py",
         "app/queries/__init__.py",
         "app/queries/_task_io.py",
         "app/queries/agent_health.py",

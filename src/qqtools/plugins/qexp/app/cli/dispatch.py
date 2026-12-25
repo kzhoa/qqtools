@@ -20,7 +20,13 @@ from ...kernel.errors import FailClosedError, QexpError
 from ...machine import DEFAULT_MACHINE_RUNTIME_ROOT, MACHINE_RUNTIME_ROOT_ENV, MachineConfigStore, MachinePaths
 from ...storage import StorageError, read_only_guard
 from ...storage.codec import StrictJsonCodec
-from ..commands.context import _expand_home, machine_not_initialized_error, resolve_project, saved_context_path
+from ..commands.context import (
+    _expand_home,
+    cli_project_path,
+    machine_not_initialized_error,
+    resolve_project,
+    saved_context_path,
+)
 from ..commands.models import CommandError, OperationalError, ProjectResolution, RemediationStep, UsageError
 from ..formatting import encode_display_text
 from ..queries.facade import QueryFacade
@@ -233,13 +239,8 @@ def _norm_project_selector_path(
     cwd: Path | str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str:
-    expanded = _expand_home(raw, env)
-    base = os.getcwd() if cwd is None else os.fspath(cwd)
-    joined = expanded if posixpath.isabs(expanded) else posixpath.join(base, expanded)
-    norm = posixpath.normpath(joined).rstrip("/") or "/"
-    if norm.endswith("/.qexp"):
-        norm = norm[:-6] or "/"
-    return norm
+    target = cli_project_path(raw, invocation_cwd=Path.cwd() if cwd is None else Path(cwd), env=env, allow_parent=True)
+    return str(target.parent if target.name == ".qexp" else target)
 
 
 def select_project_or_path(

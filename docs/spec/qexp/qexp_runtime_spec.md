@@ -284,6 +284,14 @@ binding supplies the submitting machine and the `MachineRuntime` project-local r
 saved-context machine/runtime fields, `--runtime-root`, and identity assertions cannot replace
 those values. Read-only project commands may observe shared truth without a local binding.
 
+Project directory aliases are an L0 CLI input convenience. Resolve existing directory links
+before deriving the Project ID or looking up a binding. A missing suffix is allowed for
+initialization and saved context, but every link must resolve to an existing directory.
+The physical absolute path ending in `.qexp` is the only shared root accepted by storage
+and recorded in Project identity, registry, inventory and saved CLI context. Reject a linked
+`.qexp` directory and retain strict validation of persisted roots, including pool replay.
+Resolve user input outside machine mutation locks.
+
 The local CLI context is only a canonical `shared_root` locator. Unknown legacy machine/runtime
 fields do not participate in resolution.
 

@@ -271,6 +271,15 @@ to make the diagnostic pass.
 archive preservation contract is implemented. Use confirmed identity replacement via
 `qexp agent init --machine NAME --yes` instead.
 
+CLI Project directory inputs may contain symlinks in the directory name or its ancestors.
+For example, if `/root/proj` links to `/shared/proj`, then `qexp project init /root/proj/lieformer`
+and `qexp project register /shared/proj/lieformer` address the same Project. The CLI resolves
+the directory before selecting its `.qexp` root. Registration through either spelling is
+idempotent. Changing a link later cannot redirect a saved context or registration.
+This applies to Project setup, `up`, `use`, shared Project commands with `-p/--project`,
+and `QEXP_SHARED_ROOT`. Top-level `qexp status` retains local-only lexical matching.
+Dangling links, loops and a symlink at `.qexp` fail with `invalid_project_path`.
+
 `qexp project init [PATH]` creates only shared Project truth and preserves a valid existing Project.
 `qexp project register PATH...` and `qexp project register --from-pool` enroll existing Projects
 without creating them or starting an agent, always under `agent.name`. The saved inventory

@@ -33,6 +33,7 @@ from ...storage import (
     require_strict_str,
 )
 from ..formatting import encode_display_text
+from ..project_path import resolve_project_path
 from .models import (
     AmbiguousTargetError,
     LastPointerRecord,
@@ -107,12 +108,28 @@ def _read_local_json(
         ) from exc
 
 
+def cli_project_path(
+    value: str | Path, *, invocation_cwd: Path, env: Mapping[str, str] | None = None, allow_parent: bool = False
+) -> Path:
+    raw = _expand_home(os.fspath(value), env)
+    if not raw or "\x00" in raw:
+        raise UsageError("Project path must be non-empty without NUL bytes.", code="invalid_project_path")
+    try:
+        return resolve_project_path(invocation_cwd / raw, allow_parent=allow_parent)
+    except (OSError, ValueError) as exc:
+        raise OperationalError(f"Invalid Project path: {_disp(exc)}", code="invalid_project_path") from exc
+
+
 def _normalize_shared_root(
     value: str | Path,
     *,
     invocation_cwd: Path,
     env: Mapping[str, str] | None = None,
+    cli_input: bool = False,
 ) -> Path:
+    if cli_input:
+        target = cli_project_path(value, invocation_cwd=invocation_cwd, env=env)
+        return target if target.name == ".qexp" else target / ".qexp"
     raw = _expand_home(os.fspath(value), env)
     if not raw or "\x00" in raw:
         raise UsageError("Project path must be non-empty without NUL bytes.", code="invalid_project_path")
@@ -257,7 +274,7 @@ def save_context(
 ) -> Path:
     """Persist the default project context atomically via ``DurableStore``."""
     store = storage if storage is not None else DurableStore()
-    canonical = _normalize_shared_root(shared_root, invocation_cwd=_cwd_path(invocation_cwd), env=env)
+    canonical = _normalize_shared_root(shared_root, invocation_cwd=_cwd_path(invocation_cwd), env=env, cli_input=True)
     pid_val = None if project_id is None else _coerce(project_id, ProjectId).value
     record = SavedContextRecord(shared_root=str(canonical), project_id=pid_val, updated_at=_utc_now())
     return _write_local_json(
@@ -540,10 +557,15 @@ def resolve_project(
     )
 
     def _open(
-        raw: str | Path, src: ProjectSource, mach: MachineName | None = None, pid: ProjectId | None = None
+        raw: str | Path,
+        src: ProjectSource,
+        mach: MachineName | None = None,
+        pid: ProjectId | None = None,
+        *,
+        cli_input: bool = False,
     ) -> ProjectResolution:
         res = _load_schema_and_identity(
-            _normalize_shared_root(raw, invocation_cwd=cwd, env=env_map),
+            _normalize_shared_root(raw, invocation_cwd=cwd, env=env_map, cli_input=cli_input),
             source=src,
             store=store,
             machine_name=mach,
@@ -578,18 +600,18 @@ def resolve_project(
         return (
             _open(binding.shared_root, "cli", binding.machine_name, binding.project_id)
             if binding is not None
-            else _open(raw_arg, "cli")
+            else _open(raw_arg, "cli", cli_input=True)
         )
 
     if env_root := env_map.get(SHARED_ROOT_ENV):
-        return _open(env_root, "environment")
+        return _open(env_root, "environment", cli_input=True)
 
     if resolved_manifest is not None:
         if discovered_manifest := _discover_ancestor_project(resolved_manifest.parent):
-            return _open(discovered_manifest, "manifest_ancestor")
+            return _open(discovered_manifest, "manifest_ancestor", cli_input=True)
 
     if discovered_cwd := _discover_ancestor_project(cwd):
-        return _open(discovered_cwd, "cwd_ancestor")
+        return _open(discovered_cwd, "cwd_ancestor", cli_input=True)
 
     saved_root: str | Path | None = None
     saved_pid: ProjectId | None = None
@@ -664,11 +686,13 @@ def resolve_doctor_project_root(
                     binding = next((b for b in snap.bindings if b.project_id.value == raw_arg), None)
                     if binding is not None:
                         return Path(binding.shared_root), "cli"
-        return _normalize_shared_root(raw_arg, invocation_cwd=invocation_cwd, env=env_map), "cli"
+        return _normalize_shared_root(raw_arg, invocation_cwd=invocation_cwd, env=env_map, cli_input=True), "cli"
 
     discovered_cwd = _discover_ancestor_project(invocation_cwd)
     if discovered_cwd is not None:
-        return _normalize_shared_root(discovered_cwd, invocation_cwd=invocation_cwd, env=env_map), "cwd_ancestor"
+        return _normalize_shared_root(
+            discovered_cwd, invocation_cwd=invocation_cwd, env=env_map, cli_input=True
+        ), "cwd_ancestor"
     return None
 
 

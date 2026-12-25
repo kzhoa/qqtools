@@ -99,7 +99,7 @@ from ...projections.observation.index import ObservationIndex
 from ...storage import DurableStore, LockHierarchy, MutationFence, MutationFenceError, StorageError, os_env
 from ..queries._task_io import PASSTHROUGH_ERRORS, assess_claim_ownership, is_supersede_attempt_eligible
 from ..queries.facade import QueryFacade
-from .context import resolve_project, runtime_root_flag
+from .context import cli_project_path, runtime_root_flag
 from .models import (
     AdoptionDisclosure,
     DownOutcome,
@@ -164,7 +164,7 @@ def _resolve_up_control_root(paths: MachinePaths, target: Path | str) -> Path:
                     f"Multiple registered projects match basename {raw!r}; pass an explicit path or project ID.",
                     code="ambiguous_project",
                 )
-    return _coerce_shared_root(target)
+    return _coerce_shared_root(cli_project_path(target, invocation_cwd=Path.cwd(), allow_parent=True))
 
 
 def _resolve_paths(
@@ -1362,13 +1362,8 @@ def plan_up(
             steps.append("init_project")
             warnings.append("Project schema is absent; execute_up will initialize Format-7.")
         else:
-            resolved_pid = resolve_project(
-                project_arg=control_root,
-                runtime_root=paths.root,
-                env=env,
-                storage=qfacade.store,
-                allow_volatile_for_test=allow_volatile_for_test,
-            ).project_id
+            _, identity = _validate_format7_root(control_root, storage=qfacade.store)
+            resolved_pid = identity.project_id
 
         snap = ProjectRegistry(paths).load_uncached()
         binding = next(

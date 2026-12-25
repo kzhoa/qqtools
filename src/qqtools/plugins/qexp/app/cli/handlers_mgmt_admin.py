@@ -58,7 +58,7 @@ from ..commands.admin_ops import (
     unstick_attempt,
     validate_clean_waivers,
 )
-from ..commands.context import load_saved_context, resolve_target
+from ..commands.context import cli_project_path, load_saved_context, resolve_target
 from ..commands.group_ops import (
     cancel_group_with_outcome,
     create_group,
@@ -144,7 +144,7 @@ from .dispatch import (
 )
 from .output import CliOutput, OutputKind
 from .output.views_task import _normalize_task_field
-from .parser import TASK_LIST_FIELDS
+from .parser import TASK_LIST_FIELDS, selector_kind
 
 _SECTION_MAP: Mapping[str, str] = {
     "lease": "lease",
@@ -299,17 +299,13 @@ def _collect_clean_candidates(
 
 
 def _resolve_cli_path(raw: str, ctx: CliRuntimeContext) -> str:
-    if raw == "~" or raw.startswith("~/"):
-        home = ctx.env.get("HOME")
-        if home:
-            expanded = home if raw == "~" else os.path.join(home, raw[2:])
-        else:
-            expanded = os.path.expanduser(raw)
-    else:
-        expanded = os.path.expanduser(raw)
-    if os.path.isabs(expanded):
-        return os.path.normpath(expanded)
-    return os.path.normpath(os.path.join(os.fspath(ctx.cwd), expanded))
+    return str(cli_project_path(raw, invocation_cwd=ctx.cwd, env=ctx.env, allow_parent=True))
+
+
+def _registry_selector(raw: str, ctx: CliRuntimeContext) -> str:
+    if selector_kind(raw) == "bare":
+        return raw
+    return _resolve_cli_path(raw, ctx)
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +321,7 @@ def _bound_actor(ctx: CliRuntimeContext, proj: Any) -> Any:
 def _project_init(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     if args.path is not None and not os.fspath(args.path).strip():
         raise UsageError("Explicit project path cannot be empty.", code="invalid_project_arg")
-    target = _resolve_cli_path(args.path, ctx) if args.path is not None else str(ctx.cwd)
+    target = _resolve_cli_path(args.path or str(ctx.cwd), ctx)
     res = init_project(target, machine_name=local_machine_name(ctx))
     return CliOutput(OutputKind.PROJECT_OPERATION, {"action": "init", "project": res.to_dict()})
 
@@ -347,7 +343,7 @@ def _project_register(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
     for raw_target in raw_targets:
         if not os.fspath(raw_target).strip():
             raise UsageError("Explicit project path cannot be empty.", code="invalid_project_arg")
-    targets = [_resolve_cli_path(p, ctx) for p in raw_targets] if raw_targets else [str(ctx.cwd)]
+    targets = (_resolve_cli_path(p, ctx) for p in (raw_targets or [str(ctx.cwd)]))
     bindings = [
         register_project_detailed(rt_root, path, allow_supersede=adopt_existing, env=ctx.env).to_dict()
         for path in targets
@@ -445,21 +441,25 @@ def _project_drain(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutpu
 
 
 def _project_enable(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    selector = select_project_or_path(args.selector, ctx.project_arg, default=str(ctx.cwd))
+    selector = select_project_or_path(args.selector, ctx.project_arg, default=str(ctx.cwd), cwd=ctx.cwd, env=ctx.env)
     assert selector is not None
-    outcome = set_project_enabled_outcome(resolve_runtime_root(ctx), selector, True, env=ctx.env)
+    outcome = set_project_enabled_outcome(
+        resolve_runtime_root(ctx), _registry_selector(selector, ctx), True, env=ctx.env
+    )
     return CliOutput(OutputKind.PROJECT_OPERATION, outcome, exit_code=0 if outcome["status"] == "committed" else 1)
 
 
 def _project_disable(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    selector = select_project_or_path(args.selector, ctx.project_arg, default=str(ctx.cwd))
+    selector = select_project_or_path(args.selector, ctx.project_arg, default=str(ctx.cwd), cwd=ctx.cwd, env=ctx.env)
     assert selector is not None
-    outcome = set_project_enabled_outcome(resolve_runtime_root(ctx), selector, False, env=ctx.env)
+    outcome = set_project_enabled_outcome(
+        resolve_runtime_root(ctx), _registry_selector(selector, ctx), False, env=ctx.env
+    )
     return CliOutput(OutputKind.PROJECT_OPERATION, outcome, exit_code=0 if outcome["status"] == "committed" else 1)
 
 
 def _project_remove(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    result = remove_project(resolve_runtime_root(ctx), args.selector, env=ctx.env)
+    result = remove_project(resolve_runtime_root(ctx), _registry_selector(args.selector, ctx), env=ctx.env)
     payload = result if isinstance(result, dict) else result.to_dict()
     return CliOutput(OutputKind.PROJECT_OPERATION, {"action": "remove", "binding": payload})
 
@@ -1665,7 +1665,7 @@ def _admin_retire(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
 
 
 def _admin_rebind(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    selector = select_project_or_path(args.selector, ctx.project_arg)
+    selector = select_project_or_path(args.selector, ctx.project_arg, cwd=ctx.cwd, env=ctx.env)
     if selector is None:
         raise UsageError("admin rebind requires a project selector.", code="project_required")
     op_id_raw = getattr(args, "operation_id", None)
@@ -1680,7 +1680,7 @@ def _admin_rebind(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
     paths = resolve_machine_paths(ctx)
     registry = ProjectRegistry(paths)
     snap = registry.load_snapshot()
-    binding = registry.resolve_selector(snap, selector)
+    binding = registry.resolve_selector(snap, _registry_selector(selector, ctx))
     cfg = MachineConfigStore(paths).load_readonly()
     if cfg is not None and binding.machine_name != cfg.machine_name:
         rt_flag = runtime_root_cli_flag(ctx)
@@ -1854,7 +1854,7 @@ def _admin_rebind(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
 
 def _admin_binding(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     rt_root = resolve_runtime_root(ctx)
-    explicit = select_project_or_path(args.selector, getattr(args, "project", None))
+    explicit = select_project_or_path(args.selector, getattr(args, "project", None), cwd=ctx.cwd, env=ctx.env)
     facade = make_query_facade(ctx, process_wide=True)
     if explicit is not None:
         proj = resolve_project_ctx(ctx, explicit_path=explicit)

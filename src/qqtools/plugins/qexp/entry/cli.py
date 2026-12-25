@@ -26,6 +26,7 @@ from ..app.cli.parser import (
     build_parser,
     preprocess_argv,
 )
+from ..app.project_path import resolve_project_path
 
 _MACHINE_RUNTIME_ROOT_ENV: Final[str] = "QEXP_MACHINE_RUNTIME_ROOT"
 _DEFAULT_MACHINE_RUNTIME_ROOT: Final[str] = "~/.qqtools/qexp-machine"
@@ -81,53 +82,18 @@ def _lexical_abs(raw: str | Path, *, cwd: Path, env: Mapping[str, str]) -> Path:
     return Path(norm)
 
 
-def _norm_use_project_path(raw: str, *, cwd: Path, env: Mapping[str, str]) -> str:
-    joined = _expand_and_join(raw, cwd=cwd, env=env)
-    norm = posixpath.normpath(joined).rstrip("/") or "/"
-    if norm.startswith("//") and not norm.startswith("///"):
-        norm = norm[1:]
-    if norm.endswith("/.qexp"):
-        norm = norm[:-6] or "/"
-    return norm
+def _use_shared_root(raw: str, *, cwd: Path, env: Mapping[str, str]) -> Path:
+    try:
+        target = resolve_project_path(Path(_expand_and_join(raw, cwd=cwd, env=env)))
+    except (OSError, ValueError) as exc:
+        raise _FastOperationalError(str(exc), code="invalid_project_path") from exc
+    return target if target.name == ".qexp" else target / ".qexp"
 
 
 class _FastOperationalError(Exception):
     def __init__(self, message: str, *, code: str) -> None:
         super().__init__(message)
         self.code = code
-
-
-def _check_no_symlink_components(path: str | Path) -> None:
-    raw = os.fspath(path)
-    joined = raw if posixpath.isabs(raw) else posixpath.join(os.getcwd(), raw)
-    current = Path("/")
-    exists = True
-    for part in joined.split("/"):
-        if not part or part == ".":
-            continue
-        if part == "..":
-            raise _FastOperationalError(
-                f"Parent traversal '..' rejected in project path: {raw!r}.",
-                code="invalid_project_path",
-            )
-        current = current / part
-        if not exists:
-            continue
-        try:
-            st = os.lstat(current)
-        except FileNotFoundError:
-            exists = False
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            raise _FastOperationalError(
-                f"Symlink component rejected in project path: {current}",
-                code="invalid_project_path",
-            )
-        if not stat.S_ISDIR(st.st_mode):
-            raise _FastOperationalError(
-                f"Project path component is not a directory: {current}",
-                code="invalid_project_path",
-            )
 
 
 def _resolve_fast_runtime_root(
@@ -352,17 +318,6 @@ def _handle_fast_use(
             stdout=stdout,
             stderr=stderr,
         )
-    if use_path is not None and proj_opt is not None:
-        if _norm_use_project_path(use_path, cwd=cwd, env=env) != _norm_use_project_path(proj_opt, cwd=cwd, env=env):
-            return _emit_fast_error(
-                "conflicting project paths passed to qexp use.",
-                code="usage_error",
-                exit_code=2,
-                wants_json=output_format == "json",
-                stdout=stdout,
-                stderr=stderr,
-            )
-
     target_arg = proj_opt if proj_opt is not None else use_path
     if args.clear and target_arg is not None:
         return _emit_fast_error(
@@ -425,12 +380,10 @@ def _handle_fast_use(
         if target_arg is not None and not args.show:
             if "\x00" in target_arg or not target_arg.strip():
                 raise ValueError("Project path must be non-empty without NUL bytes.")
-            raw_joined = _expand_and_join(target_arg, cwd=cwd, env=env)
-            raw_clean = raw_joined.rstrip("/") or "/"
-            raw_control = raw_clean if posixpath.basename(raw_clean) == ".qexp" else f"{raw_clean}/.qexp"
-            _check_no_symlink_components(raw_control)
-            abs_target = _lexical_abs(target_arg, cwd=cwd, env=env)
-            shared_root = abs_target if abs_target.name == ".qexp" else abs_target / ".qexp"
+            shared_root = _use_shared_root(target_arg, cwd=cwd, env=env)
+            if use_path is not None and proj_opt is not None:
+                if _use_shared_root(use_path, cwd=cwd, env=env) != shared_root:
+                    raise ValueError("conflicting project paths passed to qexp use.")
             updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             record: dict[str, object] = {
                 "schema_version": 1,
