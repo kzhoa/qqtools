@@ -675,6 +675,7 @@ def test_wait_for_task_real_oneshot_worker(tmp_path: Path) -> None:
     shared_root, runtime_root, store, _durable = _init_project(tmp_path)
     paths = machine.MachinePaths.resolve(runtime_root, allow_volatile_for_test=True)
     paths.root.mkdir(parents=True, exist_ok=True)
+    ident = machine.MachineIdentity(paths).load_or_initialize()
     EpochFenceStore(runtime_root).publish(kernel.Epoch(1), active=True)
     reg = machine.ProjectRegistry(paths)
     reg.upsert_binding(
@@ -684,7 +685,7 @@ def test_wait_for_task_real_oneshot_worker(tmp_path: Path) -> None:
             machine_name=_MACHINE,
             enabled=True,
             binding_generation=_REG_GEN,
-            runtime_id=_RUNTIME_ID,
+            runtime_id=ident.runtime_id,
             runtime_root=str(paths.root),
         )
     )
@@ -790,6 +791,7 @@ def test_r1_timed_wait_fail_closed_and_unresponsive_oneshot_deadline(tmp_path: P
     assert exc2.value.code == "isolation_required"
     paths = machine.MachinePaths.resolve(runtime_root, allow_volatile_for_test=True)
     paths.root.mkdir(parents=True, exist_ok=True)
+    ident = machine.MachineIdentity(paths).load_or_initialize()
     EpochFenceStore(runtime_root).publish(kernel.Epoch(1), active=True)
     machine.ProjectRegistry(paths).upsert_binding(
         machine.ProjectBinding(
@@ -798,7 +800,7 @@ def test_r1_timed_wait_fail_closed_and_unresponsive_oneshot_deadline(tmp_path: P
             machine_name=_MACHINE,
             enabled=True,
             binding_generation=_REG_GEN,
-            runtime_id=_RUNTIME_ID,
+            runtime_id=ident.runtime_id,
             runtime_root=str(paths.root),
         )
     )
@@ -1082,6 +1084,7 @@ def _setup_real_isolated_group_project(
     shared_root, runtime_root, store, durable = _init_project(tmp_path)
     paths = machine.MachinePaths.resolve(runtime_root, allow_volatile_for_test=True)
     paths.root.mkdir(parents=True, exist_ok=True)
+    ident = machine.MachineIdentity(paths).load_or_initialize()
     EpochFenceStore(runtime_root).publish(kernel.Epoch(1), active=True)
     reg = machine.ProjectRegistry(paths)
     reg.upsert_binding(
@@ -1091,7 +1094,7 @@ def _setup_real_isolated_group_project(
             machine_name=_MACHINE,
             enabled=True,
             binding_generation=_REG_GEN,
-            runtime_id=_RUNTIME_ID,
+            runtime_id=ident.runtime_id,
             runtime_root=str(paths.root),
         )
     )

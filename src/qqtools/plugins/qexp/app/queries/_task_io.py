@@ -11,26 +11,39 @@ import math
 import os
 import posixpath
 import re
+import shlex
 import stat
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from ... import kernel, project, storage
 from ...projections.coverage.vector import CoverageEnvelope
 from ...projections.dependencies.index import read_task_depends_on_blob
 from ..progress.reader import observe_attempt_progress
 from .facade import QueryFacade
-from .models import AttemptDetailView, AttemptSummaryView, ObservationMeta, ProgressView
+from .models import (
+    AttemptDetailView,
+    AttemptSummaryView,
+    HintAction,
+    ObservationMeta,
+    OwnershipObservationView,
+    ProgressView,
+)
 
 DEFAULT_PULL_MAX_BYTES: Final[int] = 65_536
 DEFAULT_PULL_TIMEOUT_SECONDS: Final[float] = 0.30
 DEFAULT_LOG_RANGE_MAX_BYTES: Final[int] = 65_536
 DEFAULT_FAILURE_TAIL_BYTES: Final[int] = 8_192
 
-PASSTHROUGH_ERRORS: Final = (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError)
+PASSTHROUGH_ERRORS: Final = (
+    storage.IoBoundaryViolationError,
+    storage.LockOrderViolationError,
+    storage.MutationFenceError,
+    storage.ReadOnlyViolationError,
+)
 READ_ERRORS: Final = (kernel.FailClosedError, storage.StorageError, OSError, kernel.ValidationError)
 _LIVE_PULL_PHASES = frozenset({"starting", "running"})
 _REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z", re.ASCII)
@@ -106,6 +119,196 @@ def read_task_safe(
         raise
     except READ_ERRORS as exc:
         return None, type(exc).__name__
+
+
+def supersede_attempt_hint(
+    task_id: str,
+    attempt_id: str,
+    reason: kernel.ReasonRef | None = None,
+    *,
+    project_root: Path | str | None = None,
+) -> HintAction:
+    """Build an actionable ``qexp cancel --supersede-attempt`` hint with exact IDs."""
+    prefix = f"qexp cancel -p {shlex.quote(os.fspath(project_root))}" if project_root is not None else "qexp cancel"
+    args = (
+        f"--supersede-attempt {attempt_id} -- {task_id}"
+        if task_id.startswith("-")
+        else f"{task_id} --supersede-attempt {attempt_id}"
+    )
+    return HintAction(
+        label="Supersede unsupervised attempt",
+        command=f"{prefix} {args}",
+        reason=reason,
+    )
+
+
+def read_machine_registration_cached(
+    reader: project.ProjectTruthReader,
+    machine_name: kernel.MachineName,
+    cache: dict[str, tuple[Any | None, str | None]] | None = None,
+) -> tuple[Any | None, str | None]:
+    """Read shared machine registration read-only, reusing a per-turn cache when supplied."""
+    key = machine_name.value
+    if cache is not None and key in cache:
+        return cache[key]
+    try:
+        res: tuple[Any | None, str | None] = (
+            reader.read_machine_registration(machine_name, ensure_durable=False),
+            None,
+        )
+    except PASSTHROUGH_ERRORS:
+        raise
+    except READ_ERRORS as exc:
+        res = (None, type(exc).__name__)
+    if cache is not None:
+        cache[key] = res
+    return res
+
+
+def is_supersede_attempt_eligible(
+    task: project.TaskAggregate,
+    obs: OwnershipObservationView | None,
+) -> bool:
+    """Return True only when an unsupervised claim is a post-launch HOLDER_BOUND active attempt."""
+    if obs is None or not obs.unsupervised or obs.attempt_id is None:
+        return False
+    claim = task.active_claim
+    att = task.current_attempt
+    return (
+        claim is not None
+        and claim.authority_mode is kernel.AuthorityMode.HOLDER_BOUND
+        and att is not None
+        and att.attempt_id == claim.attempt_id
+        and att.phase in _LIVE_PULL_PHASES
+    )
+
+
+def assess_claim_ownership(
+    reader: project.ProjectTruthReader,
+    task: project.TaskAggregate,
+    *,
+    registration_cache: dict[str, tuple[Any | None, str | None]] | None = None,
+) -> OwnershipObservationView | None:
+    """Classify an active ``HOLDER_BOUND`` claim strictly from shared registration truth.
+
+    Returns ``None`` when the task has no active ``HOLDER_BOUND`` claim. Never marks
+    a claim ``unsupervised`` from heartbeat age, snapshot staleness, a transient read
+    failure, or an offline agent.
+    """
+    claim = task.active_claim
+    if claim is None or claim.authority_mode is not kernel.AuthorityMode.HOLDER_BOUND:
+        return None
+
+    att = task.current_attempt
+    tid_s = task.task_id.value
+    mname_s = claim.machine_name.value
+    claim_rt = claim.runtime_id.value
+    claim_gen = claim.registration_generation.value
+
+    def _obs(
+        state: Literal["supervised", "unsupervised", "unknown"],
+        *,
+        detail: str,
+        attempt_id: str | None = None,
+        reason: kernel.ReasonRef | None = None,
+        reg_status: str | None = None,
+        reg_rt: str | None = None,
+        reg_gen: str | None = None,
+    ) -> OwnershipObservationView:
+        return OwnershipObservationView(
+            state=state,
+            unsupervised=(state == "unsupervised"),
+            task_id=tid_s,
+            attempt_id=attempt_id,
+            machine_name=mname_s,
+            claim_runtime_id=claim_rt,
+            claim_registration_generation=claim_gen,
+            registration_status=reg_status,
+            registration_runtime_id=reg_rt,
+            registration_generation=reg_gen,
+            reason=reason,
+            detail=detail,
+        )
+
+    if att is None or att.attempt_id != claim.attempt_id:
+        return _obs(
+            "unknown",
+            attempt_id=None,
+            reason=reason_ref("attempt_evidence_missing"),
+            detail="Active HOLDER_BOUND claim has no matching current attempt.",
+        )
+    if att.phase not in _LIVE_PULL_PHASES:
+        return None
+    aid_s = att.attempt_id.value
+
+    reg, read_err = read_machine_registration_cached(reader, claim.machine_name, registration_cache)
+    if read_err is not None:
+        return _obs(
+            "unknown",
+            attempt_id=aid_s,
+            reason=reason_ref("registration_unreadable"),
+            detail=f"Machine registration unreadable ({read_err}).",
+        )
+    if reg is None:
+        return _obs(
+            "unknown",
+            attempt_id=aid_s,
+            reason=reason_ref("registration_missing"),
+            detail=f"Machine registration for {mname_s} not found.",
+        )
+
+    reg_status = reg.status
+    reg_rt = reg.runtime_id.value
+    reg_gen = reg.registration_generation.value
+    if reg_status == "eligible" and reg_rt == claim_rt and reg_gen == claim_gen:
+        return _obs(
+            "supervised",
+            attempt_id=aid_s,
+            reg_status=reg_status,
+            reg_rt=reg_rt,
+            reg_gen=reg_gen,
+            detail="Active claim matches current eligible registration.",
+        )
+    if reg_status == "retired":
+        return _obs(
+            "unsupervised",
+            attempt_id=aid_s,
+            reg_status=reg_status,
+            reg_rt=reg_rt,
+            reg_gen=reg_gen,
+            reason=reason_ref("registration_retired"),
+            detail=f"Machine {mname_s} registration is retired.",
+        )
+    if reg_status == "superseded":
+        return _obs(
+            "unsupervised",
+            attempt_id=aid_s,
+            reg_status=reg_status,
+            reg_rt=reg_rt,
+            reg_gen=reg_gen,
+            reason=reason_ref("registration_superseded"),
+            detail=f"Machine {mname_s} registration is superseded.",
+        )
+    if reg_status == "eligible":
+        code = "registration_generation_mismatch" if reg_gen != claim_gen else "runtime_id_mismatch"
+        return _obs(
+            "unsupervised",
+            attempt_id=aid_s,
+            reg_status=reg_status,
+            reg_rt=reg_rt,
+            reg_gen=reg_gen,
+            reason=reason_ref(code),
+            detail=f"Active claim identity superseded by current registration on {mname_s}.",
+        )
+    return _obs(
+        "unknown",
+        attempt_id=aid_s,
+        reg_status=reg_status if type(reg_status) is str else None,
+        reg_rt=reg_rt,
+        reg_gen=reg_gen,
+        reason=reason_ref("registration_status_unknown"),
+        detail=f"Unknown registration status: {reg_status!r}.",
+    )
 
 
 def safe_meta(
@@ -206,7 +409,7 @@ def validate_archive_payload(p: dict[str, Any] | None, tid: kernel.TaskId) -> At
         return None
     ts, ec, rr = opt_map(p, "timestamps") or {}, p.get("exit_code"), opt_str(p.get("reason"))
     phase = opt_str(p.get("phase") or p.get("terminal_phase")) or "archived"
-    started = opt_str(ts.get("started_at")) or opt_str(ts.get("claimed_at"))
+    started = opt_str(ts.get("process_created_at")) or opt_str(ts.get("running_at"))
     ended = opt_str(p.get("archived_at")) or opt_str(p.get("closed_at"))
     return AttemptSummaryView(
         aid_s,
@@ -434,7 +637,7 @@ def collect_attempts_page(
         if attempt_number is not None and att.attempt_number != attempt_number:
             return
         c = task.active_claim
-        st = opt_str(att.timestamps.get("started_at")) or opt_str(att.timestamps.get("claimed_at"))
+        st = opt_str(att.timestamps.get("process_created_at")) or opt_str(att.timestamps.get("running_at"))
         rr = reason_ref(task.phase_reason, "task") if task.phase_reason else None
         s = AttemptSummaryView(
             att.attempt_id.value,
@@ -729,8 +932,8 @@ def validate_log_path_safe(
         raise
     except (storage.SymlinkRejectedError, storage.InvalidFileTypeError, kernel.ValidationError):
         return None, "unsafe_log_path"
-    except OSError:
-        return None, "log_unreadable"
+    except OSError as exc:
+        return None, classify_log_os_error(exc)[1]
 
 
 def _log_path_if_regular(layout: project.ProjectLayout, tid: kernel.TaskId, aid: kernel.AttemptId) -> str | None:
@@ -797,21 +1000,21 @@ def attempt_detail(
 def _to_progress_view(obs: Mapping[str, Any] | None) -> ProgressView | None:
     if obs is None:
         return None
-    status, rr, payload = (
-        opt_str(obs.get("status")) or "unavailable",
-        opt_str(obs.get("reason")),
-        opt_map(obs, "progress"),
-    )
+    status = opt_str(obs.get("status")) or "unavailable"
+    rr = opt_str(obs.get("reason"))
+    payload = opt_map(obs, "progress")
+    obs_state = opt_str(obs.get("observation_state")) or ("available" if status == "available" else "unavailable")
     p_kw = {k: opt_map(payload, k) for k in ("activity", "overall", "metrics", "completeness")} if payload else {}
     return ProgressView(
         status=status,
+        observation_state=obs_state,
         source=opt_str(obs.get("source")),
         protocol_version=opt_int(obs.get("protocol_version"), 1),
         reported_at=opt_str(obs.get("reported_at")),
         advanced_at=opt_str(obs.get("advanced_at")),
         eta_seconds=_opt_eta(obs.get("eta_seconds")),
         reason=reason_ref(rr, "progress") if rr else None,
-        detail=opt_str(obs.get("observation_state")) if status != "available" else None,
+        detail=obs_state if status != "available" else None,
         **p_kw,
     )
 
@@ -892,7 +1095,14 @@ def observe_live_progress(
     pull_timeout_seconds: float,
 ) -> ProgressView | None:
     if task.phase == "queued":
-        return ProgressView(status="unavailable", reason=reason_ref("not_started", "progress"), detail="pending")
+        return ProgressView(
+            status="unavailable",
+            source="push",
+            protocol_version=3,
+            observation_state="pending",
+            reason=reason_ref("not_started", "progress"),
+            detail="pending",
+        )
     c, att = task.active_claim, task.current_attempt
     if task.phase != "running" or c is None or att is None:
         obs = observe_archived_progress(facade, layout, task)
@@ -939,6 +1149,28 @@ def read_deps(
     return tuple(p.value for p in prereqs), tuple(blocking), warnings
 
 
+LogReadKind = Literal["ok", "missing", "transient", "permanent", "unsafe"]
+
+_TRANSIENT_LOG_ERRNOS: Final[frozenset[int]] = frozenset(
+    err
+    for _name in ("ESTALE", "EIO", "EAGAIN", "EWOULDBLOCK", "EINTR", "ETIMEDOUT", "EBUSY")
+    if (err := getattr(errno, _name, None)) is not None
+)
+
+
+def classify_log_os_error(exc: OSError) -> tuple[LogReadKind, str]:
+    """Classify an ``OSError`` from confined log access into kind and reason code."""
+    if isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT:
+        return "missing", "log_not_found"
+    if exc.errno == errno.ELOOP:
+        return "unsafe", "unsafe_log_path"
+    if isinstance(exc, (PermissionError, IsADirectoryError, NotADirectoryError)):
+        return "permanent", "log_unreadable"
+    if exc.errno in _TRANSIENT_LOG_ERRNOS:
+        return "transient", "log_transient_error"
+    return "permanent", "log_unreadable"
+
+
 def read_log_bytes(
     logs_root: Path, rel: Path, *, offset: int | None, max_bytes: int
 ) -> tuple[str, int, int, int, bool] | tuple[str, None]:
@@ -947,10 +1179,8 @@ def read_log_bytes(
     storage.check_io_boundary(logs_root / rel)
     try:
         dir_fd = os.open(logs_root, _DIR_FLAGS)
-    except FileNotFoundError:
-        return "log_not_found", None
-    except OSError:
-        return "log_unreadable", None
+    except OSError as exc:
+        return classify_log_os_error(exc)[1], None
     file_fd = -1
     try:
         for part in rel.parts[:-1]:
@@ -974,10 +1204,8 @@ def read_log_bytes(
         return raw.decode("utf-8", errors="replace"), start, len(raw), total, (start + len(raw) >= total)
     except PASSTHROUGH_ERRORS:
         raise
-    except FileNotFoundError:
-        return "log_not_found", None
     except OSError as exc:
-        return ("unsafe_log_path" if exc.errno == errno.ELOOP else "log_unreadable"), None
+        return classify_log_os_error(exc)[1], None
     except ValueError:
         return "log_unreadable", None
     finally:

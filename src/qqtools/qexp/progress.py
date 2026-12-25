@@ -15,17 +15,20 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 from ._wire_v3 import (
     MAX_LABEL_BYTES,
     MAX_MESSAGE_BYTES,
+    MAX_METRICS,
     MAX_PAYLOAD_V3_BYTES,
     MAX_STAGE_BYTES,
     MAX_UNIT_BYTES,
     PROGRESS_SEQ_STRIDE,
     capture_metrics,
+    coerce_scalar_metric,
     fit_payload_v3,
     replace_advisory_snapshot,
     semantic_key_v3,
@@ -193,6 +196,13 @@ _seq_high_water: dict[str, int] = {}
 _seq_lock = threading.Lock()
 
 
+def _snapshot_scalar(value: object) -> object:
+    """Preserve immutable built-ins verbatim; snapshot mutable duck-typed scalars."""
+    if type(value) in (int, float, bool, str, type(None)):
+        return value
+    return coerce_scalar_metric(value)
+
+
 class _Reporter:
     """Single background daemon writer with timer-drained coalescing and immediate bypass."""
 
@@ -218,6 +228,7 @@ class _Reporter:
         self._retry_delay = _INITIAL_RETRY_DELAY
         self._had_write_error = False
         self._thread: threading.Thread | None = None
+        self._starting = False
         self._last_stage: str | None = None
 
     def _build_candidate(
@@ -287,23 +298,43 @@ class _Reporter:
                 last_stage is not None
                 and ns == last_stage
                 and not is_complete
+                and not self._starting
                 and self._thread is not None
                 and time.monotonic() < self._next_due
             ):
-                if managed:
-                    self._managed = True
-                self._fast_slot = (
+                if type(metrics) is dict:
+                    snap_count = dict.__len__(metrics)
+                    if type(metrics_source_count) is int and metrics_source_count > snap_count:
+                        snap_count = metrics_source_count
+                    snap_metrics: object = {k: _snapshot_scalar(v) for k, v in islice(dict.items(metrics), MAX_METRICS)}
+                    snap_source_count: int | None = snap_count
+                else:
+                    snap_metrics = metrics
+                    snap_source_count = metrics_source_count
+                slot = (
                     ns,
                     current,
                     total,
                     nu,
                     nm,
-                    metrics,
+                    snap_metrics,
                     overall,
-                    metrics_source_count,
+                    snap_source_count,
                     message_parts,
                     render_message,
                 )
+                if not self._lock.acquire(blocking=False):
+                    return False
+                try:
+                    if self._close_requested or self._seq_exhausted:
+                        return False
+                    if managed:
+                        self._managed = True
+                    self._fast_slot = slot
+                    if time.monotonic() >= self._next_due:
+                        self._cond.notify()
+                finally:
+                    self._lock.release()
                 return True
             cand = self._build_candidate(
                 stage=ns,
@@ -346,8 +377,16 @@ class _Reporter:
                 if _same_candidate(self._pending, cand):
                     return True
                 if self._thread is None:
-                    self._thread = threading.Thread(target=self._run, name="qexp-progress-writer", daemon=True)
-                    self._thread.start()
+                    self._starting = True
+                    thread = threading.Thread(target=self._run, name="qexp-progress-writer", daemon=True)
+                    self._thread = thread
+                    try:
+                        thread.start()
+                    except BaseException:
+                        self._thread = None
+                        self._starting = False
+                        raise
+                    self._starting = False
                 if not immediate and time.monotonic() < self._next_due:
                     self._coalesced = cand
                     self._last_stage = ns
@@ -544,6 +583,8 @@ class _Reporter:
         )
 
     def replaceable(self) -> bool:
+        if self._starting:
+            return False
         return self._close_requested if self._thread is None else not self._thread.is_alive()
 
 

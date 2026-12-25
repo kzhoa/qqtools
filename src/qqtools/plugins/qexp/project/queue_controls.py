@@ -671,6 +671,7 @@ class QueueControlService:
                 updated_at=updated_at,
                 actor=actor,
                 mutation_fence=fence,
+                bump_on_existing=True,
             )
 
     def _run_batch_queued_task_mutation(
@@ -1143,48 +1144,21 @@ class QueueControlService:
             planned_groups: set[kernel.GroupName] = {opt_task.group_name} if opt_task.group_name is not None else set()
             old_owner = ready_owner_scope_key(opt_task.placement, group_name=opt_task.group_name)
             new_owner = ready_owner_scope_key(placement, group_name=opt_task.group_name)
-            cross_owner = old_owner != new_owner
             target_min_rev = 1 if opt_task.rev is None else opt_task.rev.value + 1
             obs_scope = observation_shard_scope_key(task_id)
-
-            owner_digest = _owner_keys_digest(old_owner, new_owner) if cross_owner else None
-            touch_list: list[ScopeTouch] = []
-            if cross_owner:
-                assert owner_digest is not None
-                touch_list.append(
-                    ScopeTouch(
-                        scope_key=_READY_CATALOG_SCOPE,
-                        entity_kind="catalog",
-                        subject_kind=None,
-                        subject_id=_READY_CATALOG_SCOPE.value,
-                        min_source_rev=target_min_rev,
-                        op_kind=op_kind,
-                        domain_meta_updates={"owner_keys_digest": owner_digest.value},
-                    )
-                )
-            for owner_scope in sorted({old_owner, new_owner}):
-                touch_list.append(
-                    ScopeTouch(
-                        scope_key=owner_scope,
-                        entity_kind="task",
-                        subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
-                        subject_id=task_id.value,
-                        min_source_rev=target_min_rev,
-                        op_kind=op_kind,
-                    )
-                )
-            touch_list.append(
-                ScopeTouch(
-                    scope_key=obs_scope,
-                    entity_kind="task",
-                    subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
-                    subject_id=task_id.value,
-                    min_source_rev=target_min_rev,
-                    op_kind=op_kind,
-                )
+            planned_scopes: dict[kernel.ScopeKey, int] = {
+                old_owner: target_min_rev,
+                new_owner: target_min_rev,
+                obs_scope: target_min_rev,
+            }
+            if old_owner != new_owner:
+                planned_scopes[_READY_CATALOG_SCOPE] = target_min_rev
+            lock_specs = _build_lock_specs(
+                self._locks,
+                groups=planned_groups,
+                tasks={task_id},
+                scopes=set(planned_scopes),
             )
-            planned_scopes = {touch.scope_key: touch.min_source_rev for touch in touch_list}
-            lock_specs = _build_lock_specs(self._locks, groups=planned_groups, tasks={task_id})
             if opt_task.group_name is None and placement.mode is kernel.PlacementMode.MACHINES:
                 machine_specs = tuple(
                     LockSpec(self._locks.machine_key(m), mode="shared", create=False)
@@ -1291,6 +1265,50 @@ class QueueControlService:
                     "previous_ready_owner": cur_old_owner.value,
                     "current_ready_owner": cur_new_owner.value,
                 }
+                cur_owner_digest = _owner_keys_digest(cur_old_owner, cur_new_owner) if cur_cross_owner else None
+                cur_touches: list[ScopeTouch] = []
+                if cur_cross_owner:
+                    assert cur_owner_digest is not None
+                    cur_touches.append(
+                        ScopeTouch(
+                            scope_key=_READY_CATALOG_SCOPE,
+                            entity_kind="task",
+                            subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                            subject_id=task_id.value,
+                            min_source_rev=cur_min_rev,
+                            op_kind=op_kind,
+                            domain_meta_updates={"owner_keys_digest": cur_owner_digest.value},
+                        )
+                    )
+                for owner_scope in sorted({cur_old_owner, cur_new_owner}):
+                    cur_touches.append(
+                        ScopeTouch(
+                            scope_key=owner_scope,
+                            entity_kind="task",
+                            subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                            subject_id=task_id.value,
+                            min_source_rev=cur_min_rev,
+                            op_kind=op_kind,
+                        )
+                    )
+                cur_touches.append(
+                    ScopeTouch(
+                        scope_key=obs_scope,
+                        entity_kind="task",
+                        subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                        subject_id=task_id.value,
+                        min_source_rev=cur_min_rev,
+                        op_kind=op_kind,
+                    )
+                )
+                for touch in cur_touches:
+                    self._scope_fences.mark_pending_pre_write(
+                        touch,
+                        tx_id=attempt_tx,
+                        updated_at=resolved_updated_at,
+                        actor=actor,
+                        bump_on_existing=True,
+                    )
                 updated = self._prepare_and_publish_task(
                     current,
                     tx_id=attempt_tx,
@@ -1314,7 +1332,7 @@ class QueueControlService:
                     "current_ready_owner": cur_new_owner.value,
                 }
                 if cur_cross_owner:
-                    assert owner_digest is not None
+                    assert cur_owner_digest is not None
                     catalog_snap = self._scope_fences.read_scope_fence(_READY_CATALOG_SCOPE, ensure_durable=False)
                     if catalog_snap is None:
                         _fail(
@@ -1323,7 +1341,7 @@ class QueueControlService:
                             ProjectReasonCode.TX_INDETERMINATE,
                         )
                     assert catalog_snap is not None
-                    digest_value = owner_digest
+                    digest_value = cur_owner_digest
                     events.append(
                         ScopeCatalogChangedEvent(
                             catalog_rev=catalog_snap.rev,
@@ -1360,7 +1378,7 @@ class QueueControlService:
             try:
                 tx_result = self._tx.run_locked_tx(
                     locks=lock_specs,
-                    scope_touches=tuple(touch_list),
+                    scope_touches=(),
                     tx_id=attempt_tx,
                     action=_action,
                     actor=actor,

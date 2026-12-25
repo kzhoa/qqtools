@@ -1957,8 +1957,15 @@ def test_consume_launch_ignores_orphan_archive_and_accepts_winning_last_archive_
         "launch_consumed": False,
         "launch_was_unconsumed": True,
         "terminal_phase": "failed",
+        "closed_tx_id": "tx-winning-arch",
+        "closed_at": _UTC.isoformat().replace("+00:00", "Z"),
     }
-    claim_path = env.tasks.write_claim_archive(_TASK_1, token, kernel.TxId("tx-winning-arch"), orphan_payload)
+    winning_claim_payload = {
+        **orphan_payload,
+        "closed_tx_id": "tx-winning-arch",
+        "closed_at": _UTC.isoformat().replace("+00:00", "Z"),
+    }
+    claim_path = env.tasks.write_claim_archive(_TASK_1, token, kernel.TxId("tx-winning-arch"), winning_claim_payload)
     attempt_path = env.tasks.write_attempt_archive(_TASK_1, 1, kernel.TxId("tx-winning-arch"), attempt_payload)
     attempt_ref = f"attempts/{_TASK_1.value}/{attempt_path.name}"
     claim_ref = f"claims/archive/{_TASK_1.value}/{claim_path.name}"
@@ -1968,7 +1975,7 @@ def test_consume_launch_ignores_orphan_archive_and_accepts_winning_last_archive_
                 "attempt_ref": attempt_ref,
                 "claim_ref": claim_ref,
                 "attempt_digest": storage.canonical_json_digest(attempt_payload),
-                "claim_digest": storage.canonical_json_digest(orphan_payload),
+                "claim_digest": storage.canonical_json_digest(winning_claim_payload),
             }
         )
     )

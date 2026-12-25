@@ -182,34 +182,71 @@ def _dedup_warnings(*sources: object) -> tuple[Any, ...]:
     return tuple(seen.values())
 
 
+def _is_claim_supersede_eligible(claim: Mapping[str, Any]) -> bool:
+    tid = claim.get("task_id")
+    aid = claim.get("attempt_id")
+    return (
+        claim.get("supersede_eligible") is True
+        and isinstance(tid, str)
+        and bool(tid.strip())
+        and isinstance(aid, str)
+        and bool(aid.strip())
+    )
+
+
 def _adoption_cues(data: Mapping[str, Any], style: StyleContext) -> list[str]:
     cues: list[str] = []
-    claims = data.get("adopted_active_claims")
-    machine = encode_display_text(_scalar(data.get("machine_name")) or "previous")
+    nested = data.get("adoption")
+    adoption = _as_map(nested) if nested is not None else {}
+    claims = adoption.get("active_claims") if "active_claims" in adoption else data.get("adopted_active_claims")
+    verified_raw = (
+        adoption.get("active_claims_verified")
+        if "active_claims_verified" in adoption
+        else data.get("adopted_active_claims_verified")
+    )
+    status_raw = (
+        adoption.get("active_claims_status")
+        if "active_claims_status" in adoption
+        else data.get("adopted_active_claims_status")
+    )
+    unverified = verified_raw is False or status_raw == "unknown"
+    machine = encode_display_text(_scalar(adoption.get("machine_name") or data.get("machine_name")) or "previous")
     if _is_seq(claims) and claims:
-        ids = [
-            encode_display_text(str(c["task_id"])) for c in claims[:5] if isinstance(c, Mapping) and c.get("task_id")
-        ]
-        more = f" (+{len(claims) - 5} more)" if len(claims) > 5 else ""
-        first = claims[0] if isinstance(claims[0], Mapping) else {}
+        claim_maps = [c for c in claims if isinstance(c, Mapping)]
+        ids = [encode_display_text(str(c["task_id"])) for c in claim_maps[:5] if c.get("task_id")]
+        more = f" (+{len(claim_maps) - 5} more)" if len(claim_maps) > 5 else ""
         cmd = None
-        if isinstance(first.get("task_id"), str) and isinstance(first.get("attempt_id"), str):
+        eligible_claim = next((c for c in claim_maps if _is_claim_supersede_eligible(c)), None)
+        if eligible_claim is not None:
             proj_dir, _, _ = _extract_project(data)
-            cmd = format_command_hint(
-                "cancel", first["task_id"], "--supersede-attempt", first["attempt_id"], project_path=proj_dir
+            if proj_dir is None and data.get("plan") is not None:
+                proj_dir, _, _ = _extract_project(_as_map(data.get("plan")))
+            tid_s = eligible_claim["task_id"]
+            aid_s = eligible_claim["attempt_id"]
+            aid_args: tuple[str, ...] = (
+                (f"--supersede-attempt={aid_s}",) if aid_s.startswith("-") else ("--supersede-attempt", aid_s)
             )
+            if tid_s.startswith("-"):
+                cmd = format_command_hint("cancel", *aid_args, "--", tid_s, project_path=proj_dir)
+            else:
+                cmd = format_command_hint("cancel", tid_s, *aid_args, project_path=proj_dir)
         detail = f" ({', '.join(ids)}{more})" if ids else ""
         cues.append(
             render_cue(
                 Cue(
-                    text=f"{len(claims)} active claim(s) from prior {machine} registration{detail} are now unsupervised",
+                    text=f"{len(claims)} active claim(s) held by prior {machine} registration{detail}",
                     command=cmd,
                 ),
                 style,
             )
         )
-    if data.get("adopted_active_claims_verified") is False:
-        cues.append(render_cue(Cue(text=f"Active claims on {machine} could not be fully verified."), style))
+    if unverified:
+        cues.append(
+            render_cue(
+                Cue(text=f"Active claims on {machine} could not be fully verified (status: unknown)."),
+                style,
+            )
+        )
     return cues
 
 
@@ -272,7 +309,7 @@ def render_machine_init(payload: Any, ctx: RenderContext) -> str:
     data, style = _as_map(payload), _style(ctx)
     name = _scalar(data.get("machine_name") or data.get("agent_name")) or style.dash
     mode = (_scalar(data.get("agent_mode")) or "on_demand").replace("_", " ")
-    replaced = data.get("action") == "reinitialized" or bool(data.get("detached"))
+    replaced = data.get("action") == "reinitialized" or bool(data.get("detached")) or bool(data.get("replaced"))
     bindings = data.get("binding_count")
     lifecycle = _scalar(data.get("lifecycle_state")) or "stopped"
     subtitle = (
@@ -289,8 +326,9 @@ def render_machine_init(payload: Any, ctx: RenderContext) -> str:
     ctx_items = [f"Agent {lifecycle}"]
     if type(bindings) is int:
         ctx_items.append(f"Projects {bindings}")
-    if data.get("archive_path"):
-        ctx_items.append(f"Archive {encode_display_text(str(data['archive_path']))}")
+    archive = data.get("archive_dir") or data.get("archive_path")
+    if archive:
+        ctx_items.append(f"Archive {encode_display_text(str(archive))}")
     blocks.append(render_context_line(ContextLine(items=tuple(ctx_items)), style))
     if _is_seq(data.get("obligations")):
         blocks.extend(
@@ -327,7 +365,10 @@ def render_project_operation(payload: Any, ctx: RenderContext) -> str:
                 if v is not None:
                     data[k] = v
     for k, v in raw_data.items():
-        if k not in ("binding", "result") and v is not None:
+        if k not in ("binding", "result") and (
+            v is not None
+            or k in {"effective_enabled", "inventory_converged", "registry_revision", "inventory_revision"}
+        ):
             data[k] = v
     proj_dir, pid, machine = _extract_project(data)
     if machine is None:
@@ -346,13 +387,46 @@ def render_project_operation(payload: Any, ctx: RenderContext) -> str:
             else "project operation"
         )
     )
+    low_act = action.lower()
+    raw_phase = _scalar(data.get("phase"))
+    durability_status = _scalar(data.get("durability_status") or data.get("status") or data.get("outcome"))
+    is_rebind = low_act == "rebind"
+    is_enable_disable = any(k in low_act for k in ("disable", "enable"))
+    non_committed_statuses = {"partially_committed", "not_committed", "outcome_unknown"}
+    is_non_committed = bool(is_enable_disable and durability_status in non_committed_statuses)
     status = _scalar(data.get("status") or data.get("outcome") or data.get("state"))
     if status is None:
-        status = (
-            "enabled" if data.get("enabled") is True else ("disabled" if data.get("enabled") is False else "completed")
-        )
-    low_act, low_stat = action.lower(), status.lower()
-    if low_stat in {"failed", "error", "blocked", "conflict"} or (
+        if is_rebind:
+            status = raw_phase or "unknown"
+        else:
+            status = (
+                "enabled"
+                if data.get("enabled") is True
+                else ("disabled" if data.get("enabled") is False else "completed")
+            )
+    low_stat = status.lower()
+    requested_enabled = data.get("requested_enabled")
+    effective_enabled = data.get("effective_enabled")
+    if is_rebind:
+        eff_phase = (raw_phase or low_stat).lower()
+        if eff_phase in {"failed", "error", "blocked", "conflict"}:
+            hero_state = "blocked"
+        elif eff_phase == "busy":
+            hero_state = "degraded"
+        elif eff_phase == "confirmed":
+            hero_state = "ready"
+        else:
+            hero_state = "starting"
+    elif is_non_committed:
+        if (
+            durability_status == "not_committed"
+            and requested_enabled is not None
+            and effective_enabled != requested_enabled
+        ):
+            hero_state = "blocked"
+        else:
+            hero_state = "degraded"
+    elif low_stat in {"failed", "error", "blocked", "conflict"} or (
         low_act == "retire plan" and data.get("can_retire") is False
     ):
         hero_state = "blocked"
@@ -373,12 +447,24 @@ def render_project_operation(payload: Any, ctx: RenderContext) -> str:
     blocks = [render_hero(Hero(state=hero_state, title=f"Project {shown}", scalar=status, meta=meta), style)]
     if data.get("reason") is not None:
         blocks.append(rail_indent(f"Reason: {_reason_text(data.get('reason'), empty=style.dash)}", style))
+    if is_non_committed:
+        dur_items: list[str] = [f"durability_status={encode_display_text(str(durability_status))}"]
+        if "effective_enabled" in data:
+            eff_str = "unknown" if effective_enabled is None else str(effective_enabled)
+            dur_items.append(f"effective_enabled={eff_str}")
+        if "inventory_converged" in data and data.get("inventory_converged") is not None:
+            dur_items.append(f"inventory_converged={data.get('inventory_converged')}")
+        blocks.append(rail_indent("  ".join(dur_items), style))
     if status == "partially_committed":
         blocks.append(
             render_cue(Cue(text="Registry choice is effective; retry the command to finish mirror repair."), style)
         )
     elif status == "outcome_unknown":
         blocks.append(render_cue(Cue(text="Check enrollment status before repeating this request."), style))
+    elif is_non_committed and durability_status == "not_committed":
+        blocks.append(
+            render_cue(Cue(text="Registry change was not committed; previous effective state remains in force."), style)
+        )
     if "drained_attempts" in data or "remaining_attempts" in data:
         blocks.append(
             render_context_line(
@@ -411,7 +497,20 @@ def render_project_operation(payload: Any, ctx: RenderContext) -> str:
                 f"Active tasks: {', '.join(encode_display_text(str(t)) for t in data['active_task_ids'])}", style
             )
         )
-    if data.get("operation_id") and not ctx.details:
+    successor_gen = _scalar(
+        data.get("successor_generation") or data.get("new_generation") or data.get("binding_generation")
+    )
+    if is_rebind and not ctx.details:
+        rebind_parts: list[str] = []
+        if data.get("operation_id"):
+            rebind_parts.append(f"Operation ID: {encode_display_text(str(data['operation_id']))}")
+        if raw_phase:
+            rebind_parts.append(f"Phase: {encode_display_text(raw_phase)}")
+        if data.get("successor_generation"):
+            rebind_parts.append(f"Successor generation: {encode_display_text(str(data['successor_generation']))}")
+        if rebind_parts:
+            blocks.append(rail_indent("  ".join(rebind_parts), style))
+    elif data.get("operation_id") and not ctx.details:
         blocks.append(rail_indent(f"Operation ID: {encode_display_text(str(data['operation_id']))}", style))
     expected_token = data.get("expected_digest") or data.get("expected")
     if expected_token:
@@ -426,8 +525,12 @@ def render_project_operation(payload: Any, ctx: RenderContext) -> str:
                 ("Project ID", pid),
                 ("Shared root", _shared_root_str(data) or proj_dir),
                 ("Machine", machine),
-                ("Enabled", data.get("enabled")),
-                ("Binding generation", _scalar(data.get("binding_generation") or data.get("new_generation"))),
+                ("Enabled", effective_enabled if is_non_committed else data.get("enabled")),
+                ("Requested enabled", requested_enabled),
+                ("Effective enabled", effective_enabled),
+                ("Durability status", durability_status),
+                ("Binding generation", successor_gen),
+                ("Successor generation", _scalar(data.get("successor_generation"))),
                 ("Registry revision", data.get("registry_revision")),
                 ("Inventory revision", data.get("inventory_revision")),
                 ("Inventory converged", data.get("inventory_converged")),
@@ -438,13 +541,34 @@ def render_project_operation(payload: Any, ctx: RenderContext) -> str:
                 ("Clock observation ID", _scalar(data.get("clock_observation_id"))),
                 ("Inventory digest", _scalar(data.get("inventory_digest"))),
                 ("Expected digest", _scalar(data.get("expected_digest") or data.get("expected"))),
-                ("Phase", _scalar(data.get("phase"))),
+                ("Phase", raw_phase),
                 ("Source", _scalar(data.get("source"))),
             ),
             style,
         )
-    hint_act = next((k for k in ("init", "disable", "enable") if k in low_act), low_act)
-    blocks.extend(_hint_lines(OutputKind.PROJECT_OPERATION, {"action": hint_act}, ctx, style, project_path=proj_dir))
+    hint_act = "rebind" if is_rebind else next((k for k in ("init", "disable", "enable") if k in low_act), low_act)
+    hint_state: dict[str, Any] = {"action": hint_act}
+    if is_enable_disable and durability_status:
+        hint_state["durability_status"] = durability_status
+        hint_state["requested_enabled"] = requested_enabled
+        hint_state["effective_enabled"] = effective_enabled
+    if is_rebind:
+        hint_state["phase"] = raw_phase or status
+        hint_state["rebind_step"] = _scalar(data.get("rebind_step"))
+        hint_state["operation_id"] = _scalar(data.get("operation_id"))
+        hint_state["successor_generation"] = _scalar(data.get("successor_generation") or data.get("new_generation"))
+        hint_state["expected_digest"] = _scalar(data.get("expected_digest") or data.get("expected"))
+        hint_state["runtime_root"] = _scalar(data.get("runtime_root") or data.get("machine_runtime_root"))
+        hint_state["project_target"] = proj_dir or ctx.project_path or pid
+    blocks.extend(
+        _hint_lines(
+            OutputKind.PROJECT_OPERATION,
+            hint_state,
+            ctx,
+            style,
+            project_path=proj_dir or ctx.project_path,
+        )
+    )
     return "\n".join(p for p in blocks if p)
 
 
@@ -595,6 +719,17 @@ def render_project_list(payload: Any, ctx: RenderContext) -> str:
     first_path = next((e[1] for e in entries if e[1] != style.dash), None)
     if ctx.details:
         reg_rev = data.get("registry_revision") if "registry_revision" in data else data.get("revision")
+
+        def _inv_cell(item: Mapping[str, Any]) -> str:
+            conv = item.get("inventory_converged")
+            if conv is False:
+                inv_val = item.get("inventory_enabled")
+                inv_text = "enabled" if inv_val is True else ("disabled" if inv_val is False else "missing")
+                return f"{inv_text} (diverged)"
+            if conv is True:
+                return "synced"
+            return style.dash
+
         rows = tuple(
             (
                 e[1],
@@ -602,8 +737,10 @@ def render_project_list(payload: Any, ctx: RenderContext) -> str:
                 e[2],
                 e[3],
                 style.placeholder(e[0].get("effective_enabled", e[0].get("enabled"))),
+                _inv_cell(e[0]),
                 style.placeholder(e[0].get("mount_available")),
                 _scalar(e[0].get("binding_generation")) or style.dash,
+                ", ".join(e[5]) if e[5] else style.dash,
             )
             for e in entries
         )
@@ -627,8 +764,10 @@ def render_project_list(payload: Any, ctx: RenderContext) -> str:
                         TableColumn("Machine"),
                         TableColumn("Status"),
                         TableColumn("Enabled"),
+                        TableColumn("Inventory"),
                         TableColumn("Mount"),
                         TableColumn("Binding gen"),
+                        TableColumn("Notes"),
                     ),
                     rows=rows,
                     prune_empty=True,
@@ -669,9 +808,10 @@ def render_context(payload: Any, ctx: RenderContext) -> str:
     proj_dir, pid, machine = _extract_project(data)
     action, changed = (_scalar(data.get("action")) or "show").lower(), data.get("changed")
     shown = _display_path(proj_dir, style, ctx) if proj_dir else ""
-    if action == "cleared":
-        headline = "Cleared saved default project." if changed is not False else "Default project is already clear."
-    elif action == "selected" and shown:
+    if action in ("cleared", "clear"):
+        is_cleared = data.get("cleared") if action == "clear" else changed
+        headline = "Cleared saved default project." if is_cleared is not False else "Default project is already clear."
+    elif action in ("selected", "set") and shown:
         headline = (
             f"Selected default project: {shown}"
             if changed is not False
@@ -747,26 +887,32 @@ def _render_config_section(name: str, sec: Mapping[str, Any], ctx: RenderContext
     return render_kv_details(Section(title=f"Config: {name}", fields=(*header, *body)), style)
 
 
+def _render_config_update(data: Mapping[str, Any], ctx: RenderContext, style: StyleContext) -> str:
+    key = _scalar(data.get("key")) or style.dash
+    state = "unchanged" if data.get("changed") is False else "updated"
+    blocks = [f"{style.bold(f'Config {key}')}{style.dim(style.separator)}{state}"]
+    items: list[tuple[str, Any]] = [
+        ("Scope", _scalar(data.get("scope")) or "config"),
+        ("Previous", _fmt_leaf(_mask(key, data.get("previous_value")), empty=style.dash)),
+        ("New", _fmt_leaf(_mask(key, data.get("new_value")), empty=style.dash)),
+    ]
+    if ctx.details and data.get("source_path"):
+        items.append(("Source path", _scalar(data.get("source_path"))))
+    _kv(blocks, "Update", items, style)
+    blocks.extend(
+        render_cue(Cue(text=_reason_text(w, empty=style.dash)), style) for w in _dedup_warnings(data.get("warnings"))
+    )
+    return "\n".join(p for p in blocks if p)
+
+
 def render_config(payload: Any, ctx: RenderContext) -> str:
     """Render ``CONFIG`` for project, agent, and notification configs (always masking secrets)."""
     data, style = _as_map(payload), _style(ctx)
     if "key" in data and ("new_value" in data or "previous_value" in data):
-        key = _scalar(data.get("key")) or style.dash
-        state = "unchanged" if data.get("changed") is False else "updated"
-        blocks = [f"{style.bold(f'Config {key}')}{style.dim(style.separator)}{state}"]
-        items: list[tuple[str, Any]] = [
-            ("Scope", _scalar(data.get("scope")) or "config"),
-            ("Previous", _fmt_leaf(_mask(key, data.get("previous_value")), empty=style.dash)),
-            ("New", _fmt_leaf(_mask(key, data.get("new_value")), empty=style.dash)),
-        ]
-        if ctx.details and data.get("source_path"):
-            items.append(("Source path", _scalar(data.get("source_path"))))
-        _kv(blocks, "Update", items, style)
-        blocks.extend(
-            render_cue(Cue(text=_reason_text(w, empty=style.dash)), style)
-            for w in _dedup_warnings(data.get("warnings"))
-        )
-        return "\n".join(p for p in blocks if p)
+        return _render_config_update(data, ctx, style)
+    if isinstance(data.get("updates"), list):
+        blocks = [_render_config_update(item, ctx, style) for item in data["updates"] if isinstance(item, Mapping)]
+        return "\n\n".join(blocks) if blocks else style.dim("No configuration values.")
     if isinstance(data.get("sections"), Mapping):
         blocks = [
             _render_config_section(str(k), v, ctx, style)

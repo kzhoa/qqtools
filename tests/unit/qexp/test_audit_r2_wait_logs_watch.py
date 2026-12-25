@@ -589,7 +589,7 @@ def test_logs_follow_retries_emits_attempt_boundary_marker(tmp_path: Path, monke
         follow=True,
         follow_retries=True,
         tail=None,
-        interval="0.0",
+        interval="0.01",
     )
     rc = _h._porcelain_logs(args, ctx)
     assert rc == 0
@@ -636,7 +636,7 @@ def test_logs_default_follow_continues_across_queued_retry(tmp_path: Path, monke
         follow=True,
         follow_retries=False,
         tail=None,
-        interval="0.0",
+        interval="0.01",
     )
     rc = _h._porcelain_logs(args, ctx)
     assert rc == 0
@@ -659,7 +659,7 @@ def test_logs_default_follow_fails_on_unverified_and_waits_on_empty_running(
         follow=True,
         follow_retries=False,
         tail=None,
-        interval="0.0",
+        interval="0.01",
     )
 
     # Unverified listing coverage must fail non-zero instead of returning exit 0.
@@ -799,7 +799,9 @@ def test_unreadable_logs_raise_operational_error_and_exit_nonzero(
         lambda *_a, **_kw: SimpleNamespace(attempt_id=_AID_1, reason=None),
     )
     monkeypatch.setattr(_wl.project, "validate_safe_attempt_log_path", lambda *_a, **_kw: None)
-    monkeypatch.setattr(_wl, "_read_raw_log_slice", lambda *_a, **_kw: (None, "log_unreadable"))
+    monkeypatch.setattr(
+        _wl, "_read_raw_log_slice", lambda *_a, **_kw: _wl._LogReadResult(kind="permanent", code="log_unreadable")
+    )
 
     with pytest.raises(OperationalError) as exc_follow:
         _wl.stream_task_logs(
@@ -862,11 +864,24 @@ def test_status_check_rejects_exiting_and_backpressure(tmp_path: Path, monkeypat
     monkeypatch.setattr(_h, "make_query_facade", lambda *_a, **_kw: _stub_facade())
     monkeypatch.setattr(_h, "_resolve_local_status_binding", lambda *_a, **_kw: binding)
 
+    project_item = {
+        "project_id": "proj-001",
+        "shared_root": str(tmp_path / "proj" / ".qexp"),
+        "binding_generation": "0" * 32,
+        "enabled": True,
+    }
     # EXITING lifecycle must fail readiness with agent_not_active even when healthy=False.
     exiting_view = SimpleNamespace(
         healthy=False,
         agent_running=True,
         lifecycle_state="EXITING",
+        intake="blocked",
+        recovery={"state": "none", "required": False, "reasons": []},
+        requires_action=True,
+        roster_known=True,
+        projects={"total": 1, "enabled": 1, "disabled": 0, "items": [project_item]},
+        issues=[{"code": "agent_not_active", "message": "Agent is exiting."}],
+        capabilities={},
         reasons=(kernel.ReasonRef("machine", "agent_not_active"),),
         to_dict=lambda: {"healthy": False, "agent_running": True, "lifecycle_state": "EXITING"},
     )
@@ -877,13 +892,20 @@ def test_status_check_rejects_exiting_and_backpressure(tmp_path: Path, monkeypat
     monkeypatch.setattr(_h, "inspect_reservations", lambda *_a, **_kw: ok_res)
     out_exit = _h._porcelain_status(SimpleNamespace(check=True), ctx)
     assert out_exit.exit_code == 1
-    assert out_exit.payload["check"] == {"passed": False, "reason": "agent_not_active"}
+    assert out_exit.payload["check"] == {"passed": False, "reason": "agent_not_active", "scope": "project"}
 
     # Backpressure must report backpressure_active even when healthy=False.
     bp_view = SimpleNamespace(
         healthy=False,
         agent_running=True,
         lifecycle_state="ACTIVE",
+        intake="blocked",
+        recovery={"state": "required", "required": True, "reasons": ["backpressure_active"]},
+        requires_action=True,
+        roster_known=True,
+        projects={"total": 1, "enabled": 1, "disabled": 0, "items": [project_item]},
+        issues=[{"code": "backpressure_active", "message": "Backpressure active."}],
+        capabilities={},
         reasons=(kernel.ReasonRef("machine", "backpressure_active"),),
         to_dict=lambda: {"healthy": False, "agent_running": True, "lifecycle_state": "ACTIVE"},
     )
@@ -892,7 +914,7 @@ def test_status_check_rejects_exiting_and_backpressure(tmp_path: Path, monkeypat
     monkeypatch.setattr(_h, "inspect_reservations", lambda *_a, **_kw: bp_res)
     out_bp = _h._porcelain_status(SimpleNamespace(check=True), ctx)
     assert out_bp.exit_code == 1
-    assert out_bp.payload["check"] == {"passed": False, "reason": "backpressure_active"}
+    assert out_bp.payload["check"] == {"passed": False, "reason": "backpressure_active", "scope": "project"}
 
 
 @pytest.mark.parametrize(
@@ -931,7 +953,9 @@ def test_inspect_machine_status_requires_active_and_no_backpressure(
             [],
         ),
     )
-    monkeypatch.setattr(_ah, "ProjectRegistry", lambda _p: SimpleNamespace(load_uncached=lambda: None))
+    monkeypatch.setattr(
+        _ah, "ProjectRegistry", lambda _p: SimpleNamespace(load_uncached=lambda: SimpleNamespace(bindings=()))
+    )
     monkeypatch.setattr(
         _ah,
         "_safe_observe_capacity",
@@ -945,7 +969,11 @@ def test_inspect_machine_status_requires_active_and_no_backpressure(
             SimpleNamespace(reason=None),
         ),
     )
-    monkeypatch.setattr(_ah, "_build_idle_summary", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        _ah,
+        "_build_idle_summary",
+        lambda *_a, **_kw: _ah.QueueIdleSummary(configured_enabled=False, capability_status="disabled"),
+    )
     monkeypatch.setattr(_ah, "_read_gpu_policy_summary", lambda *_a, **_kw: {})
     monkeypatch.setattr(_ah, "_read_cpu_policy_summary", lambda *_a, **_kw: {})
     facade = SimpleNamespace(
@@ -1014,7 +1042,7 @@ def test_show_watch_stops_on_disappearance(tmp_path: Path, monkeypatch: pytest.M
     args = SimpleNamespace(
         target=_TID_A.value,
         watch=True,
-        interval="0.0",
+        interval="0.01",
         follow_retries=True,
     )
     rc = _h._porcelain_show(args, ctx)

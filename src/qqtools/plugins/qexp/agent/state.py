@@ -269,6 +269,9 @@ class PrimaryEmptinessProof:
     scope_vector_digest: Digest
     observed_mono: float
     lane: Lane | None = None
+    min_aggregation_needed: int | None = None
+    free_gpu_count: int | None = None
+    free_cpu_count: int | None = None
 
     def __post_init__(self) -> None:
         _require_typed(self.binding_key, BindingKey, "binding_key")
@@ -278,6 +281,12 @@ class PrimaryEmptinessProof:
         object.__setattr__(self, "observed_mono", _require_mono(self.observed_mono, "observed_mono"))
         if self.lane is not None and not isinstance(self.lane, Lane):
             raise ValidationError("invalid_lane", f"lane must be Lane | None, got {type(self.lane).__name__}.")
+        if self.min_aggregation_needed is not None:
+            require_strict_int(self.min_aggregation_needed, "min_aggregation_needed", min_value=0)
+        if self.free_gpu_count is not None:
+            require_strict_int(self.free_gpu_count, "free_gpu_count", min_value=0)
+        if self.free_cpu_count is not None:
+            require_strict_int(self.free_cpu_count, "free_cpu_count", min_value=0)
 
     @property
     def binding_gen(self) -> Incarnation:
@@ -313,6 +322,7 @@ class BindingRuntimeState:
     scope_vector_digest: Digest | None = None
     lane_states: dict[QuiescenceLane, LaneQuiescence] = field(default_factory=dict)
     outbox_tail_confirmed: bool = False
+    outbox_revision: int | None = None
     snapshot_instance_id: InstanceId | None = None
     snapshot_overdue: bool = False
     last_cold_probe_mono: float | None = None
@@ -343,6 +353,8 @@ class BindingRuntimeState:
             "upgrade_admission_blocked",
         ):
             require_strict_bool(getattr(self, flag), flag)
+        if self.outbox_revision is not None:
+            require_strict_int(self.outbox_revision, "outbox_revision", min_value=0)
         if self.last_cold_probe_mono is not None:
             self.last_cold_probe_mono = _require_mono(self.last_cold_probe_mono, "last_cold_probe_mono")
         self.next_cold_probe_mono = _require_mono(self.next_cold_probe_mono, "next_cold_probe_mono")

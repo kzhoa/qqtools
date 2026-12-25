@@ -1057,7 +1057,7 @@ def test_r1_fixes_real_producer_dtos_and_edge_cases() -> None:
     assert "(saved)" not in ps_src
     assert "/.qexp" not in ps_src
     ps_src_det = views_task.render_summary(ps_src_payload, _DETAILS)
-    assert "Project: /shared/proj (saved)" in ps_src_det
+    assert "Project: /shared/proj (~/.qqtools/qexp-machine/cli/saved-context.json)" in ps_src_det
 
     # Queue visual lane view: humanized reasons, slot bar, carriage, and gather phase
     q_real = views_queue.render_queue(

@@ -259,7 +259,10 @@ def test_end_to_end_lifecycle_through_store_facade(tmp_path: Path) -> None:
         ProgressPolicy(live_progress_mode=prog.live_progress_mode, updated_at="2026-12-21T12:00:00Z"),
         actor=cli,
     )
-    store.save_lease_policy(store.reader.read_lease_policy(), actor=cli)
+    # N03: submission left an unresolved obs pending intent, so lease policy save fails closed.
+    with pytest.raises(kernel.ConflictError) as lease_exc:
+        store.save_lease_policy(store.reader.read_lease_policy(), actor=cli)
+    assert lease_exc.value.code == "active_claims_or_pending_intents"
 
     # Read identity & submission via reader.
     identity = store.reader.read_project_identity()

@@ -2015,7 +2015,7 @@ def test_r2_finding_6_durable_ack_replay_ignores_refreshed_completed_at(work_dir
         payload={
             "task_id": task.task_id.value,
             "cleanup_revision": 1,
-            "required_machines": [_MACHINE.value],
+            "required_machines": [_MACHINE.value, "peer-waiting"],
             "exempted_machines": {},
             "acknowledgements": {
                 _MACHINE.value: {
@@ -2026,7 +2026,7 @@ def test_r2_finding_6_durable_ack_replay_ignores_refreshed_completed_at(work_dir
                     "acknowledged_at": "2026-12-22T08:00:00Z",
                 }
             },
-            "expected_attempt_ids_by_machine": {_MACHINE.value: [aid.value]},
+            "expected_attempt_ids_by_machine": {_MACHINE.value: [aid.value], "peer-waiting": []},
         },
         created_at=_NOW_UTC,
     )
@@ -2373,6 +2373,10 @@ def test_storage_binding_authority_guard_schema_parity_with_project_registry(wor
     shared = work_dir / "parity-shared"
     shared.mkdir(parents=True)
     paths = MachinePaths.resolve(rt, allow_volatile_for_test=True)
+    from qqtools.plugins.qexp.machine import MachineIdentity
+
+    ident = MachineIdentity(paths).load_or_initialize(seed="parity-rt", now_iso="2026-12-22T09:00:00Z")
+    rt_id = ident.runtime_id
     assert paths.projects_registry_file.name == REGISTRY_FILENAME
     registry = ProjectRegistry(paths)
     guard = StorageBindingAuthorityGuard(paths.root)
@@ -2424,12 +2428,12 @@ def test_storage_binding_authority_guard_schema_parity_with_project_registry(wor
         machine_name=_MACHINE,
         enabled=True,
         binding_generation=_BINDING_GEN,
-        runtime_id=_RUNTIME_ID,
+        runtime_id=rt_id,
         runtime_root=os.fspath(paths.root),
     )
     snap_enabled = registry.upsert_binding(initial_binding, blocking=True)
     assert isinstance(snap_enabled, RegistrySnapshot)
-    bk_initial = _binding_key(binding_gen=_BINDING_GEN)
+    bk_initial = _binding_key(runtime_id=rt_id, binding_gen=_BINDING_GEN)
     resolved_enabled = guard.resolve_binding(bk_initial)
     assert resolved_enabled == ResolvedBinding(shared, _MACHINE, _BINDING_GEN, "enabled")
     guard.verify_before_write(
@@ -2438,6 +2442,7 @@ def test_storage_binding_authority_guard_schema_parity_with_project_registry(wor
             ObserveCandidatesRequestPayload("gpu", "primary", OperationId("op-parity-en")),
             shared,
             binding_key=bk_initial,
+            runtime_id=rt_id,
             registry_revision=snap_enabled.revision.value,
         )
     )
@@ -2461,6 +2466,7 @@ def test_storage_binding_authority_guard_schema_parity_with_project_registry(wor
                 ObserveCandidatesRequestPayload("gpu", "primary", OperationId("op-parity-dis")),
                 shared,
                 binding_key=bk_initial,
+                runtime_id=rt_id,
                 registry_revision=snap_disabled.revision.value,
             )
         )
@@ -2471,6 +2477,7 @@ def test_storage_binding_authority_guard_schema_parity_with_project_registry(wor
                 AdvanceObligationStepRequestPayload(None, "closed_gc", None, None),
                 shared,
                 binding_key=bk_initial,
+                runtime_id=rt_id,
                 registry_revision=snap_disabled.revision.value,
                 binding_enabled=False,
             )
@@ -2481,6 +2488,7 @@ def test_storage_binding_authority_guard_schema_parity_with_project_registry(wor
             AdvanceObligationStepRequestPayload(None, "terminal_cleanup", None, None),
             shared,
             binding_key=bk_initial,
+            runtime_id=rt_id,
             registry_revision=snap_disabled.revision.value,
             binding_enabled=False,
         )
@@ -2513,6 +2521,7 @@ def test_storage_binding_authority_guard_schema_parity_with_project_registry(wor
                 ),
                 shared,
                 binding_key=bk_initial,
+                runtime_id=rt_id,
                 registry_revision=snap_recovering.revision.value,
             )
         )
@@ -2522,6 +2531,7 @@ def test_storage_binding_authority_guard_schema_parity_with_project_registry(wor
             AdvanceObligationStepRequestPayload(None, "recovery_rebind_convergence", None, None),
             shared,
             binding_key=bk_initial,
+            runtime_id=rt_id,
             registry_revision=snap_recovering.revision.value,
             binding_enabled=False,
         )
@@ -2532,6 +2542,7 @@ def test_storage_binding_authority_guard_schema_parity_with_project_registry(wor
             ObserveScopeStateRequestPayload("drain_status"),
             shared,
             binding_key=bk_initial,
+            runtime_id=rt_id,
             registry_revision=snap_recovering.revision.value,
             binding_enabled=False,
         )
@@ -2545,7 +2556,7 @@ def test_storage_binding_authority_guard_schema_parity_with_project_registry(wor
         machine_name=_MACHINE,
         enabled=True,
         binding_generation=successor_gen,
-        runtime_id=_RUNTIME_ID,
+        runtime_id=rt_id,
         runtime_root=os.fspath(paths.root),
         recovery_operation_id=op_id,
         recovery_previous_generation=_BINDING_GEN,
@@ -2579,7 +2590,7 @@ def test_storage_binding_authority_guard_schema_parity_with_project_registry(wor
     assert raw_on_disk["bindings"][0]["recovery_confirmed_at"] == confirmed_ts
 
     # Guard accepts successor generation as enabled and fences retired predecessor generation.
-    bk_successor = _binding_key(binding_gen=successor_gen)
+    bk_successor = _binding_key(runtime_id=rt_id, binding_gen=successor_gen)
     assert guard.resolve_binding(bk_successor) == ResolvedBinding(shared, _MACHINE, successor_gen, "enabled")
     with pytest.raises(BindingAuthorityFenced):
         guard.resolve_binding(bk_initial)
@@ -2589,6 +2600,7 @@ def test_storage_binding_authority_guard_schema_parity_with_project_registry(wor
             ObserveCandidatesRequestPayload("gpu", "primary", OperationId("op-parity-conf")),
             shared,
             binding_key=bk_successor,
+            runtime_id=rt_id,
             registry_revision=snap_confirmed.revision.value,
         )
     )
@@ -2599,6 +2611,7 @@ def test_storage_binding_authority_guard_schema_parity_with_project_registry(wor
                 ObserveScopeStateRequestPayload("drain_status"),
                 shared,
                 binding_key=bk_successor,
+                runtime_id=rt_id,
                 registry_revision=snap_confirmed.revision.value + 1,
             )
         )

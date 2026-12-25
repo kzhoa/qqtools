@@ -208,34 +208,47 @@ def _make_ledger(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Machi
 # ---------------------------------------------------------------------------
 
 
+def _v3_payload(local_seq: int, *, step: int | None = None) -> dict[str, Any]:
+    metrics = {} if step is None else {"step": step}
+    return {
+        "protocol_version": 3,
+        "update_id": f"u-{local_seq}",
+        "local_seq": local_seq,
+        "activity": {"stage": "train", "current": local_seq, "total": 1000, "unit": "step", "message": None},
+        "overall": None,
+        "metrics": metrics,
+        "completeness": {"complete": True, "omitted_metrics": 0, "reasons": []},
+    }
+
+
 def test_p1_monotonic_progress_seq_emission_and_dedup(tmp_path: Path) -> None:
     assert PROGRESS_SEQ_STRIDE == 1_000_000_000
     assert MAX_SIGNED_INT64 == (1 << 63) - 1
     assert PROGRESS_MAILBOX_SDK_MAX_BYTES == 8_192
-    assert PROGRESS_MAILBOX_READ_MAX_BYTES == 16_384
+    assert PROGRESS_MAILBOX_READ_MAX_BYTES == 8_192
     assert PROGRESS_BATCH_LIMIT == 4
 
     ref = _make_ref(tmp_path, 1)
     assert ref.mailbox_path is not None
     reader = ProgressMailboxReader(startup_sequence=3, clock=lambda: NOW_UTC)
 
-    _write_mailbox(ref.mailbox_path, {"protocol_version": 3, "local_seq": 10, "step": 1})
+    _write_mailbox(ref.mailbox_path, _v3_payload(10, step=1))
     batch1 = reader.poll_batch([ref])
     assert len(batch1) == 1
     assert batch1[0].progress_seq == 3 * PROGRESS_SEQ_STRIDE + 10
     assert batch1[0].local_seq == 10
     assert batch1[0].observed_at == NOW_UTC
-    assert batch1[0].payload["step"] == 1
+    assert batch1[0].payload["metrics"]["step"] == 1
     with pytest.raises(TypeError):
-        batch1[0].payload["step"] = 99  # type: ignore[index]
+        batch1[0].payload["metrics"] = {}  # type: ignore[index]
 
     # Duplicate and regressed local_seq within same reader lifetime are suppressed.
     assert reader.poll_batch([ref]) == ()
-    _write_mailbox(ref.mailbox_path, {"protocol_version": 3, "local_seq": 5, "step": 0})
+    _write_mailbox(ref.mailbox_path, _v3_payload(5, step=0))
     assert reader.poll_batch([ref]) == ()
 
     # Strictly higher local_seq emits cleanly.
-    _write_mailbox(ref.mailbox_path, {"protocol_version": 3, "local_seq": 11, "step": 2})
+    _write_mailbox(ref.mailbox_path, _v3_payload(11, step=2))
     batch2 = reader.poll_batch([ref])
     assert len(batch2) == 1
     assert batch2[0].progress_seq == 3 * PROGRESS_SEQ_STRIDE + 11
@@ -247,13 +260,13 @@ def test_p2_restart_startup_sequence_suppresses_local_seq_regression(tmp_path: P
     assert compute_progress_seq(6, 1) > compute_progress_seq(5, 999)  # type: ignore[operator]
 
     r1 = ProgressMailboxReader(startup_sequence=5, clock=lambda: NOW_UTC)
-    _write_mailbox(ref.mailbox_path, {"protocol_version": 3, "local_seq": 999})
+    _write_mailbox(ref.mailbox_path, _v3_payload(999))
     first = r1.poll_batch([ref])
     assert len(first) == 1
 
     # Simulated Agent restart with startup_sequence + 1 and reset local_seq = 1.
     r2 = ProgressMailboxReader(startup_sequence=6, clock=lambda: NOW_UTC)
-    _write_mailbox(ref.mailbox_path, {"protocol_version": 3, "local_seq": 1})
+    _write_mailbox(ref.mailbox_path, _v3_payload(1))
     second = r2.poll_batch([ref])
     assert len(second) == 1
     assert second[0].progress_seq > first[0].progress_seq
@@ -263,7 +276,7 @@ def test_p3_fair_round_robin_capped_at_four_per_tick(tmp_path: Path) -> None:
     refs = [_make_ref(tmp_path, i) for i in range(10)]
     for i, ref in enumerate(refs):
         assert ref.mailbox_path is not None
-        _write_mailbox(ref.mailbox_path, {"protocol_version": 3, "local_seq": i + 1})
+        _write_mailbox(ref.mailbox_path, _v3_payload(i + 1))
 
     reader = ProgressMailboxReader(startup_sequence=1, clock=lambda: NOW_UTC)
     seen: set[str] = set()
@@ -290,7 +303,7 @@ def test_p4_error_isolation_symlink_oversized_corrupt_missing(tmp_path: Path) ->
 
     # Symlink mailbox
     target = tmp_path / "real.json"
-    _write_mailbox(target, {"protocol_version": 3, "local_seq": 1})
+    _write_mailbox(target, _v3_payload(1))
     r_sym.mailbox_path.parent.mkdir(parents=True, exist_ok=True)
     os.symlink(target, r_sym.mailbox_path)
 
@@ -301,7 +314,7 @@ def test_p4_error_isolation_symlink_oversized_corrupt_missing(tmp_path: Path) ->
     _write_mailbox(r_bad.mailbox_path, b"{not-json")
 
     # Healthy sibling
-    _write_mailbox(r_ok.mailbox_path, {"protocol_version": 3, "local_seq": 42})
+    _write_mailbox(r_ok.mailbox_path, _v3_payload(42))
 
     reader = ProgressMailboxReader(startup_sequence=2, clock=lambda: NOW_UTC)
     samples = reader.poll_batch([r_sym, r_big, r_bad, r_ok])
@@ -328,7 +341,7 @@ def test_p5_int64_overflow_latches_and_emits_reason_and_forget_clears(tmp_path: 
     r_ok = _make_ref(tmp_path, 1)
     assert r_bad.mailbox_path and r_ok.mailbox_path
     _write_mailbox(r_bad.mailbox_path, {"protocol_version": 3, "local_seq": PROGRESS_SEQ_STRIDE})
-    _write_mailbox(r_ok.mailbox_path, {"protocol_version": 3, "local_seq": 7})
+    _write_mailbox(r_ok.mailbox_path, _v3_payload(7))
 
     reader = ProgressMailboxReader(startup_sequence=4, fault_store=fault_store, clock=lambda: NOW_UTC)
     samples = reader.poll_batch([r_bad, r_ok])
@@ -340,7 +353,7 @@ def test_p5_int64_overflow_latches_and_emits_reason_and_forget_clears(tmp_path: 
     assert any(rec.code == AgentReasonCode.PROGRESS_SEQ_OVERFLOW.value for rec in fault_store.active)
 
     # Even after writing a valid local_seq, the latched attempt remains stopped.
-    _write_mailbox(r_bad.mailbox_path, {"protocol_version": 3, "local_seq": 1})
+    _write_mailbox(r_bad.mailbox_path, _v3_payload(1))
     assert reader.poll_batch([r_bad]) == ()
 
     # forget_attempt clears latch and dedup state cleanly.

@@ -13,7 +13,8 @@ from typing import Any
 
 from ....kernel.errors import ReasonRef
 from ....projections.coverage.vector import CoverageState
-from ...progress.format import format_progress_details, format_progress_eta, format_scoped_counter
+from ...progress.format import format_progress_age, format_progress_details, format_progress_eta, format_scoped_counter
+from ..parser import TASK_LIST_VIEW_PRESETS
 from .components import (
     ContextLine,
     Cue,
@@ -211,6 +212,14 @@ def _project_source(payload: Any, ctx: RenderContext | None = None) -> str | Non
     return None
 
 
+def _payload_runtime_root(payload: Any) -> str | None:
+    raw_rt = _unwrap_str(_get(payload, "runtime_root"))
+    if raw_rt:
+        return raw_rt
+    meta = _get(payload, "meta")
+    return _unwrap_str(_get(meta, "runtime_root")) if meta is not None else None
+
+
 def _project_header(payload: Any, ctx: RenderContext, style: StyleContext, *, elide: bool = True) -> str | None:
     raw = _project_path(payload, ctx) or _unwrap_str(_get(payload, "project_header"))
     if not raw:
@@ -223,7 +232,11 @@ def _project_header(payload: Any, ctx: RenderContext, style: StyleContext, *, el
     )
     source = _project_source(payload, ctx)
     if source and (ctx.details or ctx.project_context_implicit):
-        suffix = format_project_source_suffix(source, project_root=cleaned, cwd=ctx.cwd)
+        raw_rt = _payload_runtime_root(payload)
+        saved_ctx_path = os.path.join(raw_rt, "cli", "saved-context.json") if raw_rt else ctx.saved_context_path
+        suffix = format_project_source_suffix(
+            source, project_root=cleaned, cwd=ctx.cwd, saved_context_path=saved_ctx_path
+        )
         if suffix:
             return f"Project: {shown} ({suffix})"
     return f"Project: {shown}"
@@ -273,14 +286,15 @@ def _unsupervised_cue(
         or _unwrap_str(_get(item, "attempt_id"))
         or _unwrap_str(det_map.get("unsupervised_attempt_id"))
         or _unwrap_str(det_map.get("attempt_id"))
-        or _unwrap_str(_get(_get(item, "current_attempt"), "attempt_id"))
-        or _unwrap_str(_get(_get(item, "last_attempt"), "attempt_id"))
     )
-    if not unsupervised:
-        obs = _get(item, "ownership_observation") or det_map.get("ownership_observation")
-        if isinstance(obs, Mapping) and obs.get("unsupervised"):
-            unsupervised = True
-            aid = aid or _unwrap_str(obs.get("attempt_id"))
+    obs = _get(item, "ownership_observation") or det_map.get("ownership_observation")
+    if isinstance(obs, Mapping) and obs.get("unsupervised"):
+        unsupervised = True
+        has_supersede_hint = any(
+            "--supersede-attempt" in (_unwrap_str(_get(h, "command")) or "") for h in _seq(_get(item, "hints"))
+        )
+        if not aid and (obs.get("supersede_eligible") is True or has_supersede_hint):
+            aid = _unwrap_str(obs.get("attempt_id"))
     if not unsupervised:
         return None
     if tid and aid:
@@ -296,15 +310,23 @@ def _unsupervised_cue(
 
 
 def _hint_cues(payload: Any, style: StyleContext) -> list[str]:
-    """Surface actionable ``HintAction`` advisories (supersede-attempt / version restart) as ``›`` cues."""
+    """Surface actionable ``HintAction`` advisories (supersede-attempt / version restart / reservation unstick / name mismatch) as ``›`` cues."""
     out: list[str] = []
     for hint in _seq(_get(payload, "hints")):
         cmd = _unwrap_str(_get(hint, "command"))
         if not cmd:
             continue
-        if "--supersede-attempt" in cmd or "agent restart" in cmd:
+        reason = _get(hint, "reason")
+        reason_code = _unwrap_str(_get(reason, "code")) if reason is not None else None
+        is_mismatch = reason_code == "name_mismatch"
+        if (
+            "--supersede-attempt" in cmd
+            or "agent restart" in cmd
+            or ("admin unstick" in cmd and "reservation:" in cmd)
+            or is_mismatch
+        ):
             label = _unwrap_str(_get(hint, "label")) or "Action required"
-            out.append(render_cue(Cue(label, command=cmd, tone="advisory"), style))
+            out.append(render_cue(Cue(label, command=cmd, tone="blocking" if is_mismatch else "advisory"), style))
     return out
 
 
@@ -360,6 +382,47 @@ def _activity_context_cue(
     elif msg:
         parts.append(truncate_text(sanitize_text(msg), 32))
     return separator.join(parts) if parts else None
+
+
+def _format_progress_absence(
+    progress: Any,
+    *,
+    phase: str,
+    attempt_count: int | None,
+    policy_enabled: bool | None,
+) -> tuple[str | None, str | None]:
+    """Return ``(absence_label, obs_detail)`` for unavailable or missing progress."""
+    prog_status = str(_unwrap(_get(progress, "status")) or "").strip().lower() if progress is not None else ""
+    obs_detail = (
+        (_unwrap_str(_get(progress, "observation_state")) or _unwrap_str(_get(progress, "detail")) or prog_status)
+        if progress is not None
+        else None
+    )
+    norm_obs = str(obs_detail or "").strip().lower()
+    norm_phase = phase.strip().lower()
+    if policy_enabled is False or prog_status == "disabled" or norm_obs == "disabled":
+        return "disabled", obs_detail or "disabled"
+    if norm_phase in {"queued", "blocked"} and (
+        attempt_count in (0, None) or norm_obs in {"", "not_started", "pending"}
+    ):
+        return "Not started", obs_detail
+    if norm_obs in {"no_report", "no_snapshot", "missing"}:
+        if norm_phase in {"succeeded", "failed", "cancelled", "canceled"}:
+            return "No report recorded", obs_detail
+        if norm_phase in {"running", "claimed", "launching", "completing"}:
+            return "No report yet", obs_detail
+        return "No report yet", obs_detail
+    if norm_obs in {"", "unavailable"}:
+        if progress is None:
+            if norm_phase in {"succeeded", "failed", "cancelled", "canceled"}:
+                return "No report recorded", obs_detail
+            if norm_phase in {"running", "claimed", "launching", "completing"}:
+                return "No report yet", obs_detail
+            return None, None
+        return "unavailable", obs_detail
+    if norm_obs == "available":
+        return None, obs_detail
+    return f"unavailable ({obs_detail})", obs_detail
 
 
 def _progress_summary(progress: Any, style: StyleContext) -> str:
@@ -456,14 +519,7 @@ def _join_blocks(blocks: Sequence[str | None]) -> str:
     return "\n\n".join(block for block in blocks if block)
 
 
-_TASK_LIST_VIEW_PRESETS: Mapping[str, tuple[str, ...]] = MappingProxyType(
-    {
-        "default": ("task", "phase", "name", "group", "resources", "rank", "paused", "note"),
-        "progress": ("task", "state", "overall-progress", "activity", "report-age", "location"),
-        "placement": ("task", "state", "requested-gpus", "placement", "queue-rank", "paused", "location"),
-        "overall": ("task", "state", "overall-progress", "location"),
-    }
-)
+_TASK_LIST_VIEW_PRESETS: Mapping[str, tuple[str, ...]] = MappingProxyType(TASK_LIST_VIEW_PRESETS)
 
 _TASK_FIELD_ALIASES: Mapping[str, str] = MappingProxyType(
     {
@@ -523,6 +579,16 @@ def _format_task_field(item: Any, field_name: str, style: StyleContext) -> Any:
             return _unwrap_str(_get(item, "progress_summary"))
         act = _get(prog, "activity")
         if isinstance(act, Mapping):
+            stage = _unwrap_str(act.get("stage"))
+            msg = _unwrap_str(act.get("message"))
+            has_counter = type(act.get("current")) is int or type(act.get("total")) is int
+            if has_counter:
+                counter_text = format_scoped_counter(act, label=True)
+                parts = [p for p in (stage, counter_text, msg) if p]
+                return style.separator.join(parts)
+            parts = [p for p in (stage, msg) if p]
+            if parts:
+                return style.separator.join(parts)
             return format_scoped_counter(act, label=True)
         if act is not None:
             return sanitize_text(_unwrap(act))
@@ -532,18 +598,18 @@ def _format_task_field(item: Any, field_name: str, style: StyleContext) -> Any:
         rep = _unwrap_str(_get(prog, "reported_at")) if prog is not None else None
         if not rep:
             return None
-        try:
-            dt = datetime.fromisoformat(rep.replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            age_s = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds())
-            return format_duration(age_s, empty=style.dash)
-        except ValueError:
-            return None
+        age = format_progress_age(rep, empty="")
+        return age or None
     if key == "overall-progress":
         prog = _get(item, "progress")
         ov = _get(prog, "overall") if prog is not None else None
-        return format_scoped_counter(ov, label=True) if isinstance(ov, Mapping) else None
+        if isinstance(ov, Mapping):
+            return format_scoped_counter(ov, label=True)
+        if _get(item, "progress_policy_enabled") is False:
+            return "Not enabled"
+        if prog is not None and _unwrap_str(_get(prog, "status")) == "available":
+            return "not provided"
+        return "unavailable" if _get(item, "progress_policy_enabled") is True or prog is not None else None
     if key == "eta":
         prog = _get(item, "progress")
         eta = _get(prog, "eta_seconds") if prog is not None else None
@@ -595,21 +661,21 @@ def _task_column_spec(field_name: str, style: StyleContext) -> TableColumn:
         "group": TableColumn("Group", max_width=group_max),
         "resources": TableColumn("Res", max_width=10),
         "requested-gpus": TableColumn("GPUs", max_width=6, align="right"),
-        "placement": TableColumn("Placement", max_width=24),
+        "placement": TableColumn("Placement", no_truncate=True),
         "queue-rank": TableColumn("Rank", max_width=6, align="right"),
         "location": TableColumn("Location", max_width=20),
         "claimed-machine": TableColumn("Machine", max_width=20),
         "paused": TableColumn("Paused", max_width=6),
         "progress": TableColumn("Progress", max_width=36),
-        "activity": TableColumn("Activity", max_width=32),
-        "report-age": TableColumn("Age", max_width=10, align="right"),
-        "overall-progress": TableColumn("Overall", max_width=28),
+        "activity": TableColumn("Activity", no_truncate=True),
+        "report-age": TableColumn("Age", max_width=28, align="right"),
+        "overall-progress": TableColumn("Overall", no_truncate=True),
         "metrics": TableColumn("Metrics", max_width=32),
         "eta": TableColumn("ETA", max_width=10, align="right"),
         "dependency": TableColumn("Deps", max_width=24),
-        "reason": TableColumn("Reason", max_width=32),
+        "reason": TableColumn("Reason", max_width=48),
         "updated": TableColumn("Updated", max_width=20),
-        "note": TableColumn("Note", max_width=32),
+        "note": TableColumn("Note", max_width=48),
     }
     return specs.get(_normalize_task_field(field_name), TableColumn(field_name.title(), max_width=24))
 
@@ -634,7 +700,12 @@ def _task_table(
     columns = tuple(_task_column_spec(name, style) for name in col_names)
     rows = tuple(tuple(_format_task_field(item, name, style) for name in col_names) for item in items)
     return render_table(
-        Table(columns=columns, rows=rows, empty_message=empty_message, prune_empty=not bool(fields)),
+        Table(
+            columns=columns,
+            rows=rows,
+            empty_message=empty_message,
+            prune_empty=not bool(fields) and view != "progress",
+        ),
         style,
     )
 
@@ -665,9 +736,7 @@ def _summary_row_elapsed(item: Any, style: StyleContext) -> str:
     if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool):
         return format_duration(raw_sec, empty="")
     phase = str(_unwrap(_get(item, "phase", _get(item, "state"))) or "").lower()
-    raw_start = _unwrap_str(_get(item, "started_at")) or (
-        _unwrap_str(_get(item, "phase_changed_at")) if phase in _ACTIVE_PHASES else None
-    )
+    raw_start = _unwrap_str(_get(item, "process_created_at")) or _unwrap_str(_get(item, "running_at"))
     if not raw_start:
         return ""
     try:
@@ -720,7 +789,7 @@ def _summary_row_note(item: Any, *, phase: str, style: StyleContext) -> tuple[st
         )
         if text:
             return text, False
-    deps = _seq(_get(item, "blocking_dependencies")) or _seq(_get(item, "depends_on_task_ids"))
+    deps = _seq(_get(item, "blocking_dependencies")) or _seq(_get(item, "waiting_dependencies"))
     if deps and phase in {"queued", "blocked"}:
         first_dep = sanitize_text(_unwrap(deps[0]), empty="")
         more = f" (+{len(deps) - 1})" if len(deps) > 1 else ""
@@ -936,13 +1005,24 @@ def render_summary(payload: Any, ctx: RenderContext) -> str:
         and _get(payload, "phase_counts") is None
     ):
         if not projects:
+            total_projects = _get(payload, "total_projects")
+            if isinstance(total_projects, int) and not isinstance(total_projects, bool) and total_projects > 0:
+                return render_hero(Hero("idle", "Projects", scalar=f"0 shown ({total_projects} registered)"), style)
             return render_hero(Hero("idle", "Projects", scalar="0 registered"), style)
         rendered = [render_summary(item, ctx) for item in projects]
         next_cursor = _get(payload, "next_cursor")
         if _get(payload, "has_more") and next_cursor:
+            cmd_parts = ["qexp", "ps", "--all"]
+            group = _unwrap_str(_get(payload, "group")) or _unwrap_str(_get(payload, "group_filter"))
+            if group:
+                cmd_parts.extend(("--group", shlex.quote(group)))
+            limit = _get(payload, "limit")
+            if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+                cmd_parts.extend(("--limit", str(limit)))
+            cmd_parts.extend(("--cursor", str(next_cursor)))
             rendered.append(
                 render_cue(
-                    Cue("More projects available", command=f"qexp ps --all --cursor {next_cursor}", tone="advisory"),
+                    Cue("More projects available", command=" ".join(cmd_parts), tone="advisory"),
                     style,
                 )
             )
@@ -1008,7 +1088,12 @@ def render_summary(payload: Any, ctx: RenderContext) -> str:
     if eff_agent_running is None:
         eff_agent_running = ctx.local_agent_running
     if eff_agent_running is False:
-        hero_lines.append(render_cue(Cue("Local agent is stopped", command="qexp agent start", tone="advisory"), style))
+        hero_lines.append(
+            render_cue(
+                Cue("Local agent is stopped", command=_agent_start_remediation(payload), tone="advisory"),
+                style,
+            )
+        )
     hero_lines.extend(_hint_cues(payload, style))
 
     ctx_items = [
@@ -1051,13 +1136,15 @@ def render_summary(payload: Any, ctx: RenderContext) -> str:
         if bucket == "queued" and str(_unwrap(_get(item, "reason")) or "").strip().lower() == "dependencies_blocked":
             bucket = "blocked"
         grouped.setdefault(bucket if bucket in grouped else "queued", []).append(item)
-    for item in failed_sample[:5]:
-        tid = _unwrap_str(_get(item, "task_id"))
-        if tid and tid in seen_ids:
-            continue
-        if tid:
-            seen_ids.add(tid)
-        grouped["failed"].append(item)
+    is_idle = verified and (active_count == 0)
+    if not is_idle:
+        for item in failed_sample[:5]:
+            tid = _unwrap_str(_get(item, "task_id"))
+            if tid and tid in seen_ids:
+                continue
+            if tid:
+                seen_ids.add(tid)
+            grouped["failed"].append(item)
 
     placed_cues: set[str] = set()
     for phase_key, heading, glyph, color_name in _PS_SECTIONS:
@@ -1085,7 +1172,7 @@ def render_summary(payload: Any, ctx: RenderContext) -> str:
     if not active_sample:
         if not verified:
             blocks.append(f"Observation {cov_state} {style.dash} task counts unavailable.")
-        elif total_raw == 0 and not failed_sample:
+        elif total_raw == 0 and not failed_sample and not terminal_sample:
             blocks.append("No tasks yet.")
         elif terminal_sample:
             recent_items = terminal_sample[:5]
@@ -1098,7 +1185,9 @@ def render_summary(payload: Any, ctx: RenderContext) -> str:
                 )
             )
     if verified and isinstance(total_raw, int):
-        settled_parts = [f"{counts_map[k]} {k}" for k in ("succeeded", "completed", "cancelled") if counts_map.get(k)]
+        settled_parts = [
+            f"{counts_map[k]} {k}" for k in ("succeeded", "completed", "failed", "cancelled") if counts_map.get(k)
+        ]
         if settled_parts:
             clean_proj = _clean_project_dir(proj_path) if proj_path else None
             hist_cmd = format_command_hint(
@@ -1117,13 +1206,20 @@ def render_summary(payload: Any, ctx: RenderContext) -> str:
                 else:
                     blocks.append(f"{style.dim(f'{counts_s}{style.separator}history:')}\n  {hist_cmd}")
 
-    focus = (failed_sample or active_sample or terminal_sample or all_sample or (None,))[0]
+    suppress_failure_hints = bool(not verified or is_idle or not failed_sample)
+    focus = (
+        (terminal_sample or all_sample or (None,))[0]
+        if (is_idle or not verified)
+        else (failed_sample or active_sample or terminal_sample or all_sample or (None,))[0]
+    )
     hint_state = {
         "task_id": _unwrap_str(_get(focus, "task_id")) if focus is not None else None,
         "phase": _unwrap_str(_get(focus, "phase", _get(focus, "state"))) if focus is not None else None,
         "active_count": active_count,
-        "has_history": bool(terminal_sample) or bool(counts_map.get("succeeded") or counts_map.get("completed")),
+        "has_history": bool(terminal_sample)
+        or bool(counts_map.get("succeeded") or counts_map.get("completed") or counts_map.get("failed")),
         "agent_running": eff_agent_running,
+        "suppress_failure_hints": suppress_failure_hints,
     }
     hint_lines = _hints(OutputKind.SUMMARY, hint_state, payload, ctx, style)
     if hint_lines:
@@ -1304,38 +1400,60 @@ def _render_task_show_impl(payload: Any, ctx: RenderContext, *, kind: OutputKind
         cmd_str = shlex.join(str(x) for x in raw_cmd)
         shown_cmd = cmd_str if ctx.details else (cmd_str[:77] + style.ellipsis if len(cmd_str) > 80 else cmd_str)
         lines.append(rail_indent(f"Command: {sanitize_text(shown_cmd)}", style))
-    if (progress := _get(payload, "progress")) is not None:
-        prog_status = str(_unwrap(_get(progress, "status")) or "").strip().lower()
-        is_unstarted_unavail = (
-            prog_status == "unavailable" and (attempt_count in (0, None)) and phase in {"queued", "blocked"}
+    progress = _get(payload, "progress")
+    policy_enabled = _get(payload, "progress_policy_enabled")
+    if policy_enabled is None and progress is not None:
+        policy_enabled = _get(progress, "policy_enabled")
+    if policy_enabled is None and (spec_ref := _get(payload, "spec_ref")) is not None:
+        lp = _get(spec_ref, "live_progress")
+        if isinstance(lp, bool):
+            policy_enabled = lp
+    prog_status = str(_unwrap(_get(progress, "status")) or "").strip().lower() if progress is not None else ""
+    if progress is not None and prog_status == "available":
+        obs_detail = (
+            _unwrap_str(_get(progress, "observation_state")) or _unwrap_str(_get(progress, "detail")) or "available"
         )
-        if not is_unstarted_unavail or ctx.details:
-            lines.append(rail_indent(f"Progress: {_progress_summary(progress, style)}", style))
-            if prog_status == "available":
-                prog_obs = {
-                    "status": "available",
-                    "observation_state": _unwrap_str(_get(progress, "detail")) or "available",
-                    "reported_at": _unwrap_str(_get(progress, "reported_at")),
-                    "advanced_at": _unwrap_str(_get(progress, "advanced_at")),
-                    "progress": {
-                        "activity": _get(progress, "activity"),
-                        "overall": _get(progress, "overall"),
-                        "metrics": _get(progress, "metrics"),
-                        "completeness": _get(progress, "completeness"),
-                    },
-                }
-                prog_eta = _get(progress, "eta_seconds")
-                detail_pairs = format_progress_details(
-                    prog_obs,
-                    include_metrics=ctx.details,
-                    eta_seconds=prog_eta if isinstance(prog_eta, (int, float)) else None,
-                )
-                for k_lbl, v_val in detail_pairs:
-                    if k_lbl in {"Progress status", "Progress"} or v_val is None:
-                        continue
-                    if not ctx.details and k_lbl in {"Progress reported", "Progress advanced", "Message"}:
-                        continue
-                    lines.append(rail_indent(f"{k_lbl}: {sanitize_text(v_val)}", style))
+        lines.append(rail_indent(f"Progress: {_progress_summary(progress, style)}", style))
+        prog_obs = {
+            "status": "available",
+            "observation_state": obs_detail,
+            "reported_at": _unwrap_str(_get(progress, "reported_at")),
+            "advanced_at": _unwrap_str(_get(progress, "advanced_at")),
+            "progress": {
+                "activity": _get(progress, "activity"),
+                "overall": _get(progress, "overall"),
+                "metrics": _get(progress, "metrics"),
+                "completeness": _get(progress, "completeness"),
+            },
+        }
+        prog_eta = _get(progress, "eta_seconds")
+        detail_pairs = format_progress_details(
+            prog_obs,
+            include_metrics=ctx.details,
+            eta_seconds=prog_eta if isinstance(prog_eta, (int, float)) else None,
+        )
+        for k_lbl, v_val in detail_pairs:
+            if k_lbl == "Progress" or v_val is None:
+                continue
+            if not ctx.details and k_lbl in {
+                "Progress status",
+                "Progress reported",
+                "Progress advanced",
+                "Message",
+            }:
+                continue
+            lines.append(rail_indent(f"{k_lbl}: {sanitize_text(v_val)}", style))
+    else:
+        absence_label, obs_detail = _format_progress_absence(
+            progress,
+            phase=phase,
+            attempt_count=attempt_count,
+            policy_enabled=policy_enabled if isinstance(policy_enabled, bool) else None,
+        )
+        if absence_label is not None:
+            lines.append(rail_indent(f"Progress: {absence_label}", style))
+        if ctx.details and obs_detail:
+            lines.append(rail_indent(f"Progress status: {sanitize_text(obs_detail)}", style))
     attempt = _get(payload, "current_attempt")
     if attempt is not None:
         att_parts = [
@@ -1485,9 +1603,7 @@ def render_task_why(payload: Any, ctx: RenderContext) -> str:
         blocks.append(style.separator.join(parts))
     tail = _get(payload, "failure_log_tail")
     if isinstance(tail, str) and tail:
-        blocks.append(
-            "\n".join([style.bold("Log tail:"), *(f"  {sanitize_text(line)}" for line in tail.splitlines()[-20:])])
-        )
+        blocks.append("\n".join([style.bold("Log tail:"), *(f"  {sanitize_text(line)}" for line in tail.splitlines())]))
     hint_state = {
         "task_id": _unwrap_str(_get(payload, "task_id")),
         "phase": phase,
@@ -1587,8 +1703,42 @@ def render_task_page(payload: Any, ctx: RenderContext) -> str:
         ),
     ]
     if next_cursor or _get(payload, "has_more"):
-        hint = f"More tasks available (use --cursor {next_cursor})" if next_cursor else "More tasks available"
-        blocks.append(render_cue(Cue(hint, tone="info"), style))
+        if next_cursor:
+            filters = _get(payload, "filters")
+            filt_map = filters if isinstance(filters, Mapping) else {}
+            cont_args: list[str] = [f"--cursor={next_cursor}" if next_cursor.startswith("-") else "--cursor"]
+            if not next_cursor.startswith("-"):
+                cont_args.append(next_cursor)
+            if view:
+                cont_args.extend(("--view", view))
+            elif fields_t:
+                cont_args.extend(("--fields", ",".join(fields_t)))
+            for opt_key, flag in (("phase", "--phase"), ("group", "--group"), ("name", "--name")):
+                val = _unwrap_str(_get(payload, opt_key)) or _unwrap_str(filt_map.get(opt_key))
+                if val:
+                    if val.startswith("-"):
+                        cont_args.append(f"{flag}={val}")
+                    else:
+                        cont_args.extend((flag, val))
+            order_val = _unwrap_str(_get(payload, "order")) or _unwrap_str(filt_map.get("order"))
+            if order_val and order_val != "task-id":
+                cont_args.extend(("--order", order_val))
+            page_size = _get(payload, "page_size")
+            if page_size is None:
+                page_size = filt_map.get("page_size")
+            if isinstance(page_size, int) and not isinstance(page_size, bool) and page_size > 0:
+                cont_args.extend(("--page-size", str(page_size)))
+            raw_proj = _project_path(payload, ctx)
+            clean_proj = _clean_project_dir(raw_proj) if raw_proj else None
+            cont_cmd = format_command_hint(
+                "task list",
+                *cont_args,
+                project_path=clean_proj,
+                omit_project=bool(ctx.project_context_implicit and clean_proj),
+            )
+            blocks.append(style.dim(f"Next: {cont_cmd}"))
+        else:
+            blocks.append(render_cue(Cue("More tasks available", tone="info"), style))
     if ctx.details:
         blocks.append(
             _details_section(
@@ -1658,30 +1808,105 @@ def render_task_queue_control(payload: Any, ctx: RenderContext) -> str:
             else:
                 flat_items.append(entry)
         op = sanitize_text(_get(payload, "operation", _get(payload, "action")), empty="update")
-        previewed = sum(1 for it in flat_items if _get(it, "status") == "dry_run")
+        item_dry_run = any(
+            isinstance(_get(it, "details"), Mapping) and bool(_get(it, "details").get("dry_run")) for it in flat_items
+        )
+        is_dry = (
+            any(_get(it, "status") == "dry_run" for it in flat_items)
+            or bool(_get(payload, "dry_run"))
+            or op.endswith(":dry_run")
+            or item_dry_run
+        )
+        conflicts = _get(payload, "conflict_count")
+        if conflicts is None:
+            conflicts = sum(1 for it in flat_items if _get(it, "status") == "conflict")
         applied = _get(payload, "applied_count")
         skipped = _get(payload, "skipped_count")
         failed = _get(payload, "failed_count")
+        previewed = sum(
+            1
+            for it in flat_items
+            if _get(it, "status") == "dry_run"
+            or (is_dry and isinstance(_get(it, "details"), Mapping) and _get(it, "details").get("eligible") is True)
+        )
+        skipped_eligible_previews = sum(
+            1
+            for it in flat_items
+            if is_dry
+            and _get(it, "status") == "skipped"
+            and isinstance(_get(it, "details"), Mapping)
+            and _get(it, "details").get("eligible") is True
+        )
         if applied is None:
             applied = sum(1 for it in flat_items if _get(it, "status") == "applied")
-            skipped = sum(1 for it in flat_items if _get(it, "status") == "skipped")
-            failed = sum(1 for it in flat_items if _get(it, "status") in {"failed", "conflict"})
-        is_dry = previewed > 0 or bool(_get(payload, "dry_run"))
+            skipped = sum(
+                1
+                for it in flat_items
+                if _get(it, "status") == "skipped"
+                and not (
+                    is_dry and isinstance(_get(it, "details"), Mapping) and _get(it, "details").get("eligible") is True
+                )
+            )
+            failed = sum(1 for it in flat_items if _get(it, "status") in {"failed", "not_found"})
         if is_dry:
             applied = 0
-        hero_state = (
-            "failed" if (failed or 0) > 0 else ("starting" if is_dry else ("ok" if (applied or 0) > 0 else "skipped"))
+            # Avoid double-counting eligible previews encoded as skipped when skipped_count came from BatchMutationResult.
+            if _get(payload, "skipped_count") is not None and skipped_eligible_previews > 0:
+                skipped = max(0, int(skipped or 0) - skipped_eligible_previews)
+        has_issue = (failed or 0) > 0 or (conflicts or 0) > 0
+        hero_state = "failed" if has_issue else ("starting" if is_dry else ("ok" if (applied or 0) > 0 else "skipped"))
+        scalar = (
+            "dry run"
+            if is_dry
+            else (f"{conflicts} conflict" if (conflicts or 0) > 0 and not applied else f"{applied} applied")
         )
-        scalar = "dry run" if is_dry else f"{applied} applied"
         lines = [render_hero(Hero(hero_state, f"Task {op}", scalar=scalar), style)]
         parts = (
             [f"{previewed} previewed", "0 applied", f"{skipped or 0} skipped", f"{failed or 0} failed"]
             if is_dry
             else [f"{applied} applied", f"{skipped or 0} skipped", f"{failed or 0} failed"]
         )
+        if conflicts:
+            parts.append(f"{conflicts} conflict")
         lines.append(render_context_line(ContextLine(tuple(parts)), style))
         if _get(payload, "warning"):
             lines.append(render_cue(Cue(sanitize_text(_get(payload, "warning")), tone="advisory"), style))
+        preserved_labels: list[str] = []
+        payload_worker = _unwrap_str(_get(payload, "worker")) or _unwrap_str(_get(payload, "target_machine"))
+        hint_worker: str | None = payload_worker
+        hint_task_id: str | None = None
+        fallback_task_id: str | None = None
+        for it in flat_items:
+            it_tid = _unwrap_str(_get(it, "task_id"))
+            if fallback_task_id is None and it_tid:
+                fallback_task_id = it_tid
+            det = _get(it, "details")
+            if not isinstance(det, Mapping):
+                continue
+            it_worker = (
+                _unwrap_str(det.get("target_machine"))
+                or _unwrap_str(det.get("worker"))
+                or _unwrap_str(det.get("machine_name"))
+            )
+            if hint_task_id is None and it_tid and it_worker:
+                hint_task_id = it_tid
+                hint_worker = it_worker
+            pmode = _unwrap_str(det.get("preserved_placement_mode"))
+            pmachines = _seq(det.get("preserved_placement_machines"))
+            if pmode == "group":
+                label = "group"
+            elif pmachines:
+                label = ",".join(sanitize_text(_unwrap(m)) for m in pmachines)
+            elif pmode:
+                label = sanitize_text(pmode)
+            else:
+                continue
+            if label not in preserved_labels:
+                preserved_labels.append(label)
+        if hint_task_id is None:
+            hint_task_id = fallback_task_id
+        if preserved_labels:
+            lines.append(render_cue(Cue(f"Preserved placement: {'; '.join(preserved_labels)}", tone="info"), style))
         rows = [
             (
                 _unwrap(_get(it, "task_id")),
@@ -1691,6 +1916,19 @@ def render_task_queue_control(payload: Any, ctx: RenderContext) -> str:
             )
             for it in flat_items
         ]
+        is_gather_family = op.startswith(("gather", "ungather"))
+        hint_action = "gather" if (is_gather_family and hint_worker) else op
+        hint_lines = (
+            _hints(
+                OutputKind.TASK_QUEUE_CONTROL,
+                {"action": hint_action, "worker": hint_worker, "task_id": hint_task_id},
+                payload,
+                ctx,
+                style,
+            )
+            if is_gather_family
+            else []
+        )
         blocks: list[str | None] = [
             "\n".join(lines),
             render_table(
@@ -1707,6 +1945,7 @@ def render_task_queue_control(payload: Any, ctx: RenderContext) -> str:
             )
             if rows
             else None,
+            "\n".join(hint_lines) if hint_lines else None,
         ]
         return _join_blocks(blocks)
     action = sanitize_text(_get(payload, "action", _get(payload, "operation")), empty="update")
@@ -1751,6 +1990,9 @@ def render_task_recover_prelaunch(payload: Any, ctx: RenderContext) -> str:
         status_text = sanitize_text(outcome or _get(payload, "status"), empty="ok")
         target_label = sanitize_text(attempt_id or task_id) if (attempt_id or task_id) else "attempt"
         lines = [render_hero(Hero(status_text, f"Unstick {target_label}", scalar=action), style)]
+        shared_requeued = _get(payload, "shared_requeued")
+        committed_phase = _unwrap_str(_get(payload, "committed_phase"))
+        local_cleanup = _unwrap_str(_get(payload, "local_reservation_cleanup"))
         if cov_cue := _coverage_cue(payload, style):
             lines.append(cov_cue)
         ctx_parts = []
@@ -1758,10 +2000,23 @@ def render_task_recover_prelaunch(payload: Any, ctx: RenderContext) -> str:
             ctx_parts.append(f"Task {sanitize_text(task_id)}")
         if action:
             ctx_parts.append(f"Action {sanitize_text(action)}")
+        if shared_requeued is not None:
+            ctx_parts.append(f"Shared requeued {'yes' if shared_requeued else 'no'}")
+        if committed_phase:
+            ctx_parts.append(f"Committed phase {sanitize_text(committed_phase)}")
+        if local_cleanup:
+            ctx_parts.append(f"Local cleanup {sanitize_text(local_cleanup)}")
         if _get(payload, "reason"):
             ctx_parts.append(f"Reason {_reason_text(_get(payload, 'reason'), empty=style.dash)}")
         if ctx_parts:
             lines.append(render_context_line(ContextLine(tuple(ctx_parts)), style))
+        if local_cleanup == "pending_local_cleanup":
+            lines.append(
+                render_cue(
+                    Cue("Local reservation cleanup pending; GPU remains occupied until cleaned", tone="advisory"),
+                    style,
+                )
+            )
         if _get(payload, "message"):
             lines.append(rail_indent(sanitize_text(_get(payload, "message")), style))
         blocks: list[str | None] = ["\n".join(lines)]
@@ -1774,6 +2029,9 @@ def render_task_recover_prelaunch(payload: Any, ctx: RenderContext) -> str:
                         ("Attempt ID", attempt_id),
                         ("Action", action),
                         ("Outcome", outcome),
+                        ("Shared requeued", shared_requeued),
+                        ("Committed phase", committed_phase),
+                        ("Local reservation cleanup", local_cleanup),
                     ),
                     style,
                 )
@@ -1868,6 +2126,39 @@ def render_batch_mutation(payload: Any, ctx: RenderContext) -> str:
     if _get(payload, "aborted"):
         lines.append(render_cue(Cue("Batch operation aborted early", tone="blocking"), style))
     items = _seq(_get(payload, "items"))
+    raw_warnings = _seq(_get(payload, "warnings"))
+    has_dup_warning = False
+    for raw_w in raw_warnings:
+        if isinstance(raw_w, Mapping):
+            w_code = str(_unwrap(raw_w.get("code")) or "").strip().lower()
+            w_text = sanitize_text(_unwrap(raw_w.get("message")) or _unwrap(raw_w.get("code")), empty="")
+            is_dup = w_code in {"duplicate_execution_warning", "supersede_duplicate_execution"} or (
+                bool(w_code) and ("duplicate" in w_code or "supersed" in w_code)
+            )
+        else:
+            w_text = sanitize_text(_unwrap(raw_w), empty="")
+            low_w = w_text.lower()
+            is_dup = "duplicate" in low_w or "external output" in low_w or "supersed" in low_w
+        if not w_text:
+            continue
+        if is_dup:
+            has_dup_warning = True
+        lines.append(render_cue(Cue(w_text, tone="blocking" if is_dup else "advisory"), style))
+    did_supersede = bool(
+        _get(payload, "supersede_attempt")
+        or _get(payload, "superseded_attempt_id")
+        or any(bool(_get(item, "supersede_attempt") or _get(item, "superseded_attempt_id")) for item in items)
+    )
+    if did_supersede and not has_dup_warning:
+        lines.append(
+            render_cue(
+                Cue(
+                    "Superseded attempt may still be executing; duplicate execution or external output writes are possible.",
+                    tone="blocking",
+                ),
+                style,
+            )
+        )
     rows = [
         (
             _unwrap(_get(item, "task_id")),
@@ -1896,10 +2187,26 @@ def render_batch_mutation(payload: Any, ctx: RenderContext) -> str:
     unsup_cues = [c for item in items if (c := _unsupervised_cue(item, ctx, style, project_path=proj_path))]
     if unsup_cues:
         blocks.append("\n".join(unsup_cues))
-    first_id = _unwrap_str(_get(items[0], "task_id")) if items else None
+    first_applied_id = next(
+        (
+            _unwrap_str(_get(item, "task_id"))
+            for item in items
+            if str(_unwrap(_get(item, "status")) or "").strip().lower() in {"applied", "ok", "succeeded", "accepted"}
+            and _unwrap_str(_get(item, "task_id"))
+        ),
+        None,
+    )
+    first_id = first_applied_id or (_unwrap_str(_get(items[0], "task_id")) if items else None)
     hint_lines = _hints(
         OutputKind.BATCH_MUTATION,
-        {"action": op.lower(), "task_id": first_id, "skipped_count": _get(payload, "skipped_count", 0)},
+        {
+            "action": op.lower(),
+            "task_id": first_id,
+            "applied_count": _get(payload, "applied_count", 0),
+            "skipped_count": _get(payload, "skipped_count", 0),
+            "failed_count": _get(payload, "failed_count", 0),
+            "conflict_count": _get(payload, "conflict_count", 0),
+        },
         payload,
         ctx,
         style,
@@ -2030,6 +2337,21 @@ def render_multi_wait(payload: Any, ctx: RenderContext) -> str:
     return _join_blocks(blocks)
 
 
+def _agent_start_remediation(payload: Any) -> str:
+    act_map = _get(payload, "activation")
+    if isinstance(act_map, Mapping):
+        rem = _unwrap_str(act_map.get("remediation"))
+        if rem:
+            return rem
+    raw_rt = _payload_runtime_root(payload)
+    if raw_rt:
+        default_rt = os.path.normpath(os.path.expanduser("~/.qqtools/qexp-machine"))
+        actual_rt = os.path.normpath(os.path.expanduser(raw_rt))
+        if actual_rt != default_rt:
+            return f"qexp --runtime-root {shlex.quote(raw_rt)} agent start"
+    return "qexp agent start"
+
+
 def render_submission(payload: Any, ctx: RenderContext) -> str:
     """Render ``run`` / ``submit`` / ``clone`` result (``OutputKind.SUBMISSION``)."""
     style = _style(ctx)
@@ -2107,14 +2429,58 @@ def render_submission(payload: Any, ctx: RenderContext) -> str:
     if act_failed:
         agent_running = False
     if outcome == "committed":
-        headline = f"Submitted {task_ids[0]}" if len(task_ids) == 1 else f"Submitted {len(task_ids)} tasks"
-        lines = [
-            render_hero(
-                Hero("queued", headline, meta=(f"group {sanitize_text(group_name)}",) if group_name else ()), style
+        submitted_entries = [e for e in _seq(_get(payload, "submitted_tasks")) if isinstance(e, Mapping)]
+        if len(task_ids) == 1:
+            entry = next(
+                (e for e in submitted_entries if _unwrap_str(_get(e, "task_id")) == task_ids[0]),
+                submitted_entries[0] if submitted_entries else None,
             )
-        ]
-        if len(task_ids) > 1:
-            lines.extend(f"  {tid}" for tid in task_ids)
+            single_meta: list[str] = []
+            if entry is not None:
+                if entry_name := _unwrap_str(_get(entry, "name")):
+                    single_meta.append(sanitize_text(entry_name))
+                raw_res = _get(entry, "resources")
+                entry_res = (
+                    _resource_label(raw_res, empty="")
+                    if isinstance(raw_res, Mapping)
+                    else (_unwrap_str(raw_res) or _resource_label(entry, empty=""))
+                )
+                if entry_res:
+                    single_meta.append(sanitize_text(entry_res))
+                raw_place = _get(entry, "placement")
+                entry_place = (
+                    _placement_label(entry, empty="")
+                    if isinstance(raw_place, Mapping)
+                    else (_unwrap_str(raw_place) or _placement_label(entry, empty=""))
+                )
+                if entry_place:
+                    single_meta.append(sanitize_text(entry_place))
+            if group_name:
+                single_meta.append(f"group {sanitize_text(group_name)}")
+            headline = f"Submitted {task_ids[0]}"
+            lines = [render_hero(Hero("queued", headline, meta=tuple(single_meta)), style)]
+        else:
+            headline = f"Submitted {len(task_ids)} tasks"
+            lines = [
+                render_hero(
+                    Hero("queued", headline, meta=(f"group {sanitize_text(group_name)}",) if group_name else ()), style
+                )
+            ]
+            max_receipt_items = 12
+            if submitted_entries:
+                shown = submitted_entries[:max_receipt_items]
+                for entry in shown:
+                    ek = _unwrap_str(_get(entry, "key"))
+                    etid = _unwrap_str(_get(entry, "task_id")) or style.dash
+                    lines.append(
+                        f"  {sanitize_text(ek)} -> {sanitize_text(etid)}" if ek else f"  {sanitize_text(etid)}"
+                    )
+                if len(submitted_entries) > max_receipt_items:
+                    lines.append(f"  ... +{len(submitted_entries) - max_receipt_items} more")
+            else:
+                lines.extend(f"  {tid}" for tid in task_ids[:max_receipt_items])
+                if len(task_ids) > max_receipt_items:
+                    lines.append(f"  ... +{len(task_ids) - max_receipt_items} more")
         if act_failed:
             detail = _unwrap_str(act_map.get("detail")) or (
                 _reason_text(act_map.get("reason"), empty=style.dash) if act_map.get("reason") else ""
@@ -2123,7 +2489,9 @@ def render_submission(payload: Any, ctx: RenderContext) -> str:
             lines.append(
                 render_cue(
                     Cue(
-                        cue_text, command=_unwrap_str(act_map.get("remediation")) or "qexp agent start", tone="advisory"
+                        cue_text,
+                        command=_unwrap_str(act_map.get("remediation")) or _agent_start_remediation(payload),
+                        tone="advisory",
                     ),
                     style,
                 )
@@ -2131,7 +2499,12 @@ def render_submission(payload: Any, ctx: RenderContext) -> str:
         elif agent_running is False:
             lines.append(
                 render_cue(
-                    Cue("Task is submitted; local agent is stopped", command="qexp agent start", tone="advisory"), style
+                    Cue(
+                        "Task is submitted; local agent is stopped",
+                        command=_agent_start_remediation(payload),
+                        tone="advisory",
+                    ),
+                    style,
                 )
             )
     else:

@@ -61,12 +61,17 @@ AgentMode = Literal["daemon", "on_demand"]
 ExternalVramPolicyValue = Literal["prefer-clean", "skip-busy", "ignore"]
 DEFAULT_EXTERNAL_VRAM_POLICY: Final[ExternalVramPolicyValue] = "prefer-clean"
 DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB: Final[int] = 1024
+MIN_LOG_MAX_BYTES: Final[int] = 64 * 1024
+DEFAULT_LOG_MAX_BYTES: Final[int] = 10 * 1024 * 1024
+MAX_LOG_MAX_BYTES: Final[int] = 1024 * 1024 * 1024
 _VALID_AGENT_MODES: Final[frozenset[str]] = frozenset({"daemon", "on_demand"})
 _VALID_EXTERNAL_VRAM_POLICIES: Final[frozenset[str]] = frozenset(p.value for p in ExternalVramPolicy)
 _CONFIG_KEYS: Final[frozenset[str]] = frozenset(
     {"schema_version", "revision", "machine_name", "agent_mode", "loop_interval_s", "updated_at"}
 )
-_OPTIONAL_CONFIG_KEYS: Final[frozenset[str]] = frozenset({"external_vram_policy", "external_vram_threshold_mib"})
+_OPTIONAL_CONFIG_KEYS: Final[frozenset[str]] = frozenset(
+    {"external_vram_policy", "external_vram_threshold_mib", "log_max_bytes"}
+)
 
 
 def _validate_exact_keys(data: object, expected: frozenset[str], record_name: str) -> Mapping[str, object]:
@@ -95,6 +100,7 @@ class AgentConfig:
     updated_at: str = ""
     external_vram_policy: ExternalVramPolicyValue = DEFAULT_EXTERNAL_VRAM_POLICY
     external_vram_threshold_mib: int = DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB
+    log_max_bytes: int = DEFAULT_LOG_MAX_BYTES
 
     def __post_init__(self) -> None:
         try:
@@ -152,6 +158,15 @@ class AgentConfig:
             require_strict_int(self.external_vram_threshold_mib, "config.external_vram_threshold_mib", min_value=1)
         except ValidationError as exc:
             raise MachineConfigError("invalid_external_vram_threshold_mib", exc.message) from exc
+        try:
+            require_strict_int(
+                self.log_max_bytes,
+                "config.log_max_bytes",
+                min_value=MIN_LOG_MAX_BYTES,
+                max_value=MAX_LOG_MAX_BYTES,
+            )
+        except ValidationError as exc:
+            raise MachineConfigError("invalid_log_max_bytes", exc.message) from exc
 
     def to_dict(self) -> dict[str, object]:
         """Serialize to canonical JSON-compatible dictionary."""
@@ -164,6 +179,7 @@ class AgentConfig:
             "updated_at": self.updated_at,
             "external_vram_policy": self.external_vram_policy,
             "external_vram_threshold_mib": self.external_vram_threshold_mib,
+            "log_max_bytes": self.log_max_bytes,
         }
 
     @classmethod
@@ -206,6 +222,7 @@ class AgentConfig:
             )
         ext_policy = mapping.get("external_vram_policy", DEFAULT_EXTERNAL_VRAM_POLICY)
         ext_threshold = mapping.get("external_vram_threshold_mib", DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB)
+        log_max_bytes = mapping.get("log_max_bytes", DEFAULT_LOG_MAX_BYTES)
         return cls(
             schema_version=2,
             revision=Revision(rev_int),
@@ -215,6 +232,7 @@ class AgentConfig:
             updated_at=updated_at,
             external_vram_policy=ext_policy,  # type: ignore[arg-type]
             external_vram_threshold_mib=ext_threshold,  # type: ignore[arg-type]
+            log_max_bytes=log_max_bytes,  # type: ignore[arg-type]
         )
 
 
@@ -317,13 +335,13 @@ class MachineConfigStore:
 
     def _check_machine_name_conflicts(self, registry: ProjectRegistry, new_name: MachineName) -> None:
         snapshot = registry.load_uncached()
-        conflicts = [binding.project_id.value for binding in snapshot.bindings if binding.machine_name == new_name]
+        conflicts = [binding.project_id.value for binding in snapshot.bindings if binding.machine_name != new_name]
         if conflicts:
             raise MachineConfigError(
                 MachineReasonCode.NAME_MISMATCH.value,
                 (
                     f"Cannot rename machine to {new_name.value!r}: "
-                    f"existing bindings already use that name ({', '.join(conflicts)})."
+                    f"existing bindings use a different machine name ({', '.join(conflicts)})."
                 ),
                 reason=MachineReasonCode.NAME_MISMATCH.to_reason_ref(),
                 details={"conflicting_projects": tuple(conflicts)},
@@ -363,6 +381,7 @@ class MachineConfigStore:
                 updated_at=config.updated_at,
                 external_vram_policy=config.external_vram_policy,
                 external_vram_threshold_mib=config.external_vram_threshold_mib,
+                log_max_bytes=config.log_max_bytes,
             )
             if current is not None and config.machine_name != current.machine_name:
                 if registry is None:
@@ -423,6 +442,7 @@ class MachineConfigStore:
                 updated_at=timestamp,
                 external_vram_policy=current.external_vram_policy,
                 external_vram_threshold_mib=current.external_vram_threshold_mib,
+                log_max_bytes=current.log_max_bytes,
             )
             self._write_config(updated)
             return updated
@@ -470,6 +490,7 @@ class MachineConfigStore:
                     updated_at=timestamp,
                     external_vram_policy=current.external_vram_policy,
                     external_vram_threshold_mib=current.external_vram_threshold_mib,
+                    log_max_bytes=current.log_max_bytes,
                 )
                 self._write_config(updated)
                 return updated
@@ -614,7 +635,10 @@ class MachineConfigStore:
 
 __all__ = (
     "CONFIG_MAX_BYTES",
+    "DEFAULT_LOG_MAX_BYTES",
     "IDLE_CONFIG_MAX_BYTES",
+    "MAX_LOG_MAX_BYTES",
+    "MIN_LOG_MAX_BYTES",
     "AgentConfig",
     "AgentMode",
     "LocalConfigLockRank",

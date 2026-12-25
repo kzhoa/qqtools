@@ -433,8 +433,9 @@ def test_submit_activation_failure_preserves_committed_and_task_ids(
     assert len(res.task_ids) == 1
     assert res.activation is not None
     assert res.activation["activation_failed"] is True
-    assert res.activation["remediation"] == "qexp agent start"
-    assert any("qexp agent start" in w and "Do not resubmit" in w for w in res.warnings)
+    assert res.activation["remediation"].startswith("qexp --runtime-root ")
+    assert res.activation["remediation"].endswith(" agent start")
+    assert any("agent start" in w and "Do not resubmit" in w for w in res.warnings)
 
 
 def test_submit_activation_exception_preserves_committed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -456,7 +457,7 @@ def test_submit_activation_exception_preserves_committed(tmp_path: Path, monkeyp
     assert res.outcome == "committed"
     assert len(res.task_ids) == 1
     assert res.activation is not None and res.activation["activation_failed"] is True
-    assert any("qexp agent start" in w for w in res.warnings)
+    assert any("agent start" in w for w in res.warnings)
 
 
 # ---------------------------------------------------------------------------
@@ -870,9 +871,10 @@ def test_submit_multi_task_activation_failure_keyboard_interrupt_and_closed_stre
     assert res.outcome == "committed"
     assert len(res.task_ids) == 3
     assert res.activation is not None and res.activation["activation_failed"] is True
-    assert res.activation["remediation"] == "qexp agent start"
+    assert res.activation["remediation"].startswith("qexp --runtime-root ")
+    assert res.activation["remediation"].endswith(" agent start")
     assert any("@last" in w for w in res.warnings)
-    assert any("qexp agent start" in w and "Do not resubmit" in w for w in res.warnings)
+    assert any("agent start" in w and "Do not resubmit" in w for w in res.warnings)
 
 
 def test_submit_wires_composite_projection_sink_and_isolates_notification_error(

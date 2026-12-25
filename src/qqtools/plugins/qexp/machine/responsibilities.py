@@ -1954,6 +1954,35 @@ class MarkClaimProvenNoEffect:
 
 
 @dataclass(frozen=True, slots=True)
+class SettleTombstonedMayHaveSent:
+    """(2b) ``MAY_HAVE_SENT -> UNLINK`` after verified ``TASK_CLEANED`` tombstone proof.
+
+    Distinct from ``MarkClaimProvenNoEffect``: requires durable tombstone proof,
+    unchanged acquisition/send-gate identity, matching responsibility rev, and
+    zero execution evidence remaining on disk.
+    """
+
+    acquisition_id: AcquisitionId
+    task_id: TaskId
+    tx_id: TxId
+    expected_rev: int
+    tombstone_proof_ref: str
+    tombstone_proof_digest: Digest
+    reconcile_input_digest: Digest
+    zero_evidence_verified: bool
+
+    def __post_init__(self) -> None:
+        _require_typed(self.acquisition_id, AcquisitionId, "SettleTombstonedMayHaveSent.acquisition_id")
+        _require_typed(self.task_id, TaskId, "SettleTombstonedMayHaveSent.task_id")
+        _require_typed(self.tx_id, TxId, "SettleTombstonedMayHaveSent.tx_id")
+        _require_int(self.expected_rev, "SettleTombstonedMayHaveSent.expected_rev", min_value=1)
+        _require_text(self.tombstone_proof_ref, "SettleTombstonedMayHaveSent.tombstone_proof_ref")
+        _require_typed(self.tombstone_proof_digest, Digest, "SettleTombstonedMayHaveSent.tombstone_proof_digest")
+        _require_typed(self.reconcile_input_digest, Digest, "SettleTombstonedMayHaveSent.reconcile_input_digest")
+        _require_bool(self.zero_evidence_verified, "SettleTombstonedMayHaveSent.zero_evidence_verified")
+
+
+@dataclass(frozen=True, slots=True)
 class MarkLaunchAuthorized:
     """(3) ``AUTH_PENDING -> LAUNCH_INTENT`` after ``AuthorizeLaunch`` commits."""
 
@@ -2113,6 +2142,7 @@ class RetireResponsibility:
 ResponsibilityTransition = (
     MarkClaimCommitted
     | MarkClaimProvenNoEffect
+    | SettleTombstonedMayHaveSent
     | MarkLaunchAuthorized
     | MarkLaunchPending
     | MarkLive
@@ -2277,6 +2307,51 @@ def validate_and_apply_transition(
             )
         return None
 
+    if type(transition) is SettleTombstonedMayHaveSent:
+        _require_capabilities(capabilities, _CAP_SETTLE, "SettleTombstonedMayHaveSent")
+        if current is LocalResponsibilityState.LAUNCH_UNVERIFIABLE:
+            raise _fail("launch_unverifiable_locked", "No automatic transition may leave LAUNCH_UNVERIFIABLE.")
+        _require_source_state(
+            current, frozenset({LocalResponsibilityState.MAY_HAVE_SENT}), "SettleTombstonedMayHaveSent"
+        )
+        if record.acquisition_id != transition.acquisition_id:
+            raise _fail(
+                "acquisition_id_mismatch",
+                "SettleTombstonedMayHaveSent.acquisition_id does not match record.acquisition_id.",
+            )
+        if record.identity.task_id != transition.task_id:
+            raise _fail(
+                "task_id_mismatch",
+                "SettleTombstonedMayHaveSent.task_id does not match record.identity.task_id.",
+            )
+        if record.rev != transition.expected_rev:
+            raise _fail(
+                "rev_mismatch",
+                f"SettleTombstonedMayHaveSent.expected_rev ({transition.expected_rev}) != record.rev ({record.rev}).",
+            )
+        if record.send_gate.tx_id is None or record.send_gate.tx_id != transition.tx_id:
+            raise _fail("tx_id_mismatch", "SettleTombstonedMayHaveSent.tx_id does not match send_gate.tx_id.")
+        if not transition.zero_evidence_verified:
+            raise _fail(
+                "evidence_not_verified_absent",
+                "SettleTombstonedMayHaveSent requires zero_evidence_verified=True.",
+            )
+        if record.execution.evidence_dir_created:
+            raise _fail(
+                "evidence_dir_exists",
+                "SettleTombstonedMayHaveSent cannot unlink a record after evidence_dir_created is True.",
+            )
+        if (
+            record.execution.launch_id is not None
+            or record.execution.launch_claimant is not None
+            or record.execution.process_identity is not None
+        ):
+            raise _fail(
+                "execution_identity_present",
+                "SettleTombstonedMayHaveSent cannot unlink a record with launch or process identity.",
+            )
+        return None
+
     if type(transition) is MarkLaunchAuthorized:
         _require_capabilities(capabilities, _CAP_MUTATE, "MarkLaunchAuthorized")
         if current is LocalResponsibilityState.LAUNCH_UNVERIFIABLE:
@@ -2370,14 +2445,41 @@ def validate_and_apply_transition(
         _require_capabilities(capabilities, _CAP_MUTATE, "MarkDetachedHistorical")
         if current is LocalResponsibilityState.LAUNCH_UNVERIFIABLE:
             raise _fail("launch_unverifiable_locked", "No automatic transition may leave LAUNCH_UNVERIFIABLE.")
-        _require_source_state(current, frozenset({LocalResponsibilityState.LIVE}), "MarkDetachedHistorical")
-        next_execution = replace(record.execution, detached_historical=True)
+        _require_source_state(
+            current,
+            frozenset({LocalResponsibilityState.LIVE, LocalResponsibilityState.TERMINATING}),
+            "MarkDetachedHistorical",
+        )
+        if current is LocalResponsibilityState.TERMINATING and (
+            record.execution.process_identity is None or record.execution.process_created_at is None
+        ):
+            raise _fail(
+                "state_invariant_violated",
+                "MarkDetachedHistorical from TERMINATING requires process_identity and process_created_at.",
+            )
+        next_execution = (
+            replace(
+                record.execution,
+                detached_historical=True,
+                termination_decision_id=None,
+                termination_reason=None,
+                termination_requested_at=None,
+            )
+            if current is LocalResponsibilityState.TERMINATING
+            else replace(record.execution, detached_historical=True)
+        )
+        next_settlement = (
+            replace(record.settlement, release_due_effect_id=None)
+            if current is LocalResponsibilityState.TERMINATING
+            else record.settlement
+        )
         return replace(
             record,
             rev=next_rev,
             state=LocalResponsibilityState.LIVE,
             capacity_held=True,
             execution=next_execution,
+            settlement=next_settlement,
             updated_at=checked_updated_at,
         )
 
@@ -2863,6 +2965,7 @@ __all__ = (
     "RetainProcessAndEvidenceAction",
     "RetireResponsibility",
     "ScopedResolution",
+    "SettleTombstonedMayHaveSent",
     "SharedProofKind",
     "VerifyTombstoneAndSettleAction",
     "WritersQuiescentProof",

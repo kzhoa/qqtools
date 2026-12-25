@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-23
+updated_at: 2026-12-24
 archived_at:
 ---
 
@@ -17,16 +17,26 @@ layout, legacy `MachineRuntime` schema v1, `SOCK_SEQPACKET` project I/O workers,
 SQLite local observation caches, historical Format 5/6 migration/upgrade coordinators,
 and multi-version progress bridges with:
 
-- **Flat Project schema (`schema/version.json`):** `{"name": "qexp-runtime", "format": 7, "minimum_reader_format": 7, "created_at": "..."}` (zero `required_capabilities` wrapper; fail-closed `FailClosedError` / `UnsupportedFormatError` on any legacy Format 5/6 or nested-7 root).
+- **Flat Project schema (`schema/version.json`):** `{"name": "qexp-runtime", "format": 7, "minimum_reader_format": 7, "created_at": "..."}` (zero `required_capabilities` wrapper; fail-closed `FailClosedError` with `unsupported_project_format` or `corrupt_project_format` on any legacy Format 5/6 or nested-7 root). Persisted Project identity (`project/identity.json`) uses `canonical_shared_root`.
 - **Local `MachineRuntime` schema v2:** `projects-registry.json` (`schema_version: 2`), single-file 10-state `LocalResponsibilityRecord` ledger, Option C single-file `preemptible-lease.json`, `AF_UNIX SOCK_STREAM` `QXP2` 4-slot isolated workers, and pure-stdlib wire-v3 `qqtools.qexp.progress` SDK (`QEXP_PROGRESS_PATH` -> `<MachineRuntime>/evidence/<project_id>/<attempt_id>/progress.json`).
 - **Pure shared-FS CoW projections (zero SQLite):** `ScopeFence`-fenced CoW page stores for Ready, Dependency, and 6-view Format-7 Observation (`obs:00..0f`), removing `LocalObservationCache` and Local Lock Rank `90`.
 - **Class A multi-writer mount qualification:** Multi-writer shared Projects require two-endpoint qualification via `qexp admin qualify-mount` (`project/mount-qualification.json`).
-- **`admin upgrade` shell:** Without `-p/--project`, `qexp admin upgrade {status,advance,pause,plan,apply,validate,resume}` returns static Format-7 `NoActiveUpgrade` responses with zero legacy mutations. When an explicit `-p/--project` path is supplied to `admin upgrade status`, it inspects the target Project root and fails closed if the root is missing, corrupt, or non-Format-7.
+- **`admin upgrade` shell:** `qexp admin upgrade` is a static Format-7 `NoActiveUpgrade` shell (`app/cli/parser.py`, `app/cli/handlers_mgmt_admin.py`). Argument requirements differ by action:
+
+  | Action | Explicit `-p/--project` | Additional required option |
+  | --- | --- | --- |
+  | `status` | Optional *(when supplied, inspects target root and fails closed if missing, corrupt, or non-Format-7)* | — |
+  | `advance` | No | — *(optional `--enable-idle-job-activation-writers`, `--enable-task-env-writers`)* |
+  | `pause` | Yes | `--reason` |
+  | `plan` | Yes | `--target` |
+  | `apply` | Yes | `--repair-id` |
+  | `validate` | Yes | `--repair-id` |
+  | `resume` | Yes | — |
 
 ### Operational Compatibility Declaration
 
 - **Normal & recovery level:** **L3** (workload drain; explicitly approved by repository owner `kzhoa`).
-- **Supported in-place source versions:** None (clean break; legacy Format 5/6/nested-7 roots fail closed).
+- **Supported in-place source versions:** None (archive-and-reinitialize clean break; no offline migration converter is shipped; legacy Format 5/6/nested-7 roots fail closed).
 - **Mixed-version active window:** None (all legacy agents, runners, workers, and CLIs must be drained and stopped before switching package installations).
 - **Workload continuity & interruption budget:** `workload_continuity = false` (drain required; operator-scheduled maintenance window).
 - **Abort authority:** Repository owner or designated cluster operator may abort at any step prior to the last safe rollback point.
@@ -69,7 +79,12 @@ than serving inconsistent state:
    ```bash
    qexp --project PROJECT_ROOT admin repair --format json
    ```
-   Repeat while `complete=false` and `rerun_required=true`. Stop and inspect any `outcome=blocked`
+   Repeat while `complete=false` and `rerun_required=true`. The JSON envelope reports
+   `complete`, `incomplete`, `healthy`, `outcome`, `rerun_required`, `scope`, `phase`,
+   `phases_completed`, `next_cursor`, `budget`, authoritative `blocked_count`, bounded `findings`,
+   `findings_omitted`, `next_due_at`, and `coverage`. Exit matrix: `completed` with `healthy=true`
+   exits `0` (even with `--strict` and warnings); `partial` exits `0` (`1` under `--strict`);
+   `blocked` (or non-zero `blocked_count`) exits `1`. Stop and inspect any `outcome=blocked`
    finding before continuing. See [qexp_maintenance.md](qexp_maintenance.md#retry-and-service-rules)
    for bounded audit stepping and `ScopeFence` compaction.
 3. Restart the local agent (`qexp agent restart`) and confirm readiness via `qexp project status`.

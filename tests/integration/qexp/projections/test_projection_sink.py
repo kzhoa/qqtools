@@ -554,11 +554,12 @@ def test_guard_errors_propagate_from_sink(tmp_path: Path) -> None:
         def apply_task_deltas(self, *args: Any, **kwargs: Any) -> Any:
             raise storage.ReadOnlyViolationError("read-only guard tripped")
 
-    proj_store, sink, _, _agent, op = _setup_project(tmp_path, observation_index=_ReadOnlyObsIndex())
+    proj_store, sink, _, _agent, op = _setup_project(tmp_path)
     (task_id,) = _submit_tasks(proj_store, op, group=_GROUP_1, count=1, names=("ro-trip",))
     agg = proj_store.reader.read_task(task_id)
     assert agg is not None and agg.rev is not None
     g1_scope = kernel.ScopeKey(f"ready:group.{_GROUP_1.value}")
+    sink._observation_index = _ReadOnlyObsIndex()  # type: ignore[assignment]
     with pytest.raises(storage.ReadOnlyViolationError):
         sink.on_committed_events(
             (

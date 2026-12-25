@@ -655,7 +655,7 @@ def test_full_audit_coordinator_resumable_rank_repair_and_retry_intervention(tmp
         steps += 1
         report = coord.advance(
             ctx,
-            _budget(items=3, ops=4),
+            _budget(items=3, ops=16),
             actor=_CLI,
             cursor=cursor,
             retry_intervention=True,
@@ -944,7 +944,7 @@ def test_p1_full_audit_one_item_budget_converges_without_stall(tmp_path: Path) -
     cursor: str | None = None
     report: runner.AuditReport | None = None
     for _ in range(120):
-        report = coord.advance(ctx, _budget(items=1, ops=4), actor=_CLI, cursor=cursor)
+        report = coord.advance(ctx, _budget(items=1, ops=16), actor=_CLI, cursor=cursor)
         if not report.incomplete:
             break
         cursor = report.next_cursor
@@ -997,7 +997,7 @@ def test_p1_audit_cursor_lexical_stability_and_cross_project_reject(
     mutated = False
     report: runner.AuditReport | None = None
     for _ in range(120):
-        report = coord.advance(ctx, _budget(items=1, ops=4), actor=_CLI, cursor=cursor)
+        report = coord.advance(ctx, _budget(items=1, ops=16), actor=_CLI, cursor=cursor)
         if not mutated and tids[0].value in seen_tasks:
             import shutil
 
@@ -1294,7 +1294,7 @@ def test_r2_p1_audit_detects_insertion_sorting_before_last_key(
     inserted = False
     report: runner.AuditReport | None = None
     for _ in range(120):
-        report = coord.advance(ctx, _budget(items=1, ops=4), actor=_CLI, cursor=cursor)
+        report = coord.advance(ctx, _budget(items=1, ops=16), actor=_CLI, cursor=cursor)
         if not inserted and tids[0].value in seen_tasks:
             _put_task(store, early_tid, queue_rank=5)
             inserted = True
@@ -1424,9 +1424,9 @@ def test_r2_p1_audit_resumes_multipage_indexed_outbox_and_dep_shards_within_budg
     cursor: str | None = None
     report: runner.AuditReport | None = None
     for _ in range(160):
-        b = _budget(items=1, ops=1)
+        b = _budget(items=1, ops=16)
         report = coord.advance(ctx, b, actor=_CLI, cursor=cursor)
-        assert b.snapshot().operations_consumed <= 1
+        assert b.snapshot().operations_consumed <= 8
         if not report.incomplete:
             break
         cursor = report.next_cursor
@@ -1441,7 +1441,7 @@ def test_r2_p1_audit_resumes_multipage_indexed_outbox_and_dep_shards_within_budg
     cursor = None
     rep_bad: runner.AuditReport | None = None
     for _ in range(160):
-        rep_bad = coord.advance(ctx, _budget(items=1, ops=1), actor=_CLI, cursor=cursor)
+        rep_bad = coord.advance(ctx, _budget(items=1, ops=16), actor=_CLI, cursor=cursor)
         if not rep_bad.incomplete:
             break
         cursor = rep_bad.next_cursor
@@ -1535,69 +1535,60 @@ def test_r3_p1_bounded_dir_traversal_and_o1_stamp_under_one_op_budget(
     for idx in range(100):
         (store.layout.tasks_dir / f"bad-entry-{idx:03d}").mkdir(parents=True)
 
+    # Run with ops=16 (exceeding per-page _SCAN_MAX_ENTRIES_INSPECTED=8).
     slice_entries = [0]
+    slice_bytes = [0]
     slice_scandirs = [0]
+    tasks_scandirs = 0
+    orig_scan = storage.scan_directory_resumable_page
     orig_scandir = os.scandir
 
-    class _CountingScandir:
-        def __init__(self, target: Any) -> None:
-            self._inner = orig_scandir(target)
-            slice_scandirs[0] += 1
+    def _spy_scandir(target: Any) -> Any:
+        slice_scandirs[0] += 1
+        return orig_scandir(target)
 
-        def __enter__(self) -> _CountingScandir:
-            self._inner.__enter__()
-            return self
+    def _spy_scan(directory: Path, **kwargs: Any) -> storage.ResumableDirectoryPage:
+        page = orig_scan(directory, **kwargs)
+        slice_entries[0] += page.entries_visited
+        slice_bytes[0] += page.bytes_read
+        return page
 
-        def __exit__(self, *args: Any) -> Any:
-            return self._inner.__exit__(*args)
-
-        def __iter__(self) -> _CountingScandir:
-            return self
-
-        def __next__(self) -> os.DirEntry[str]:
-            item = next(self._inner)
-            slice_entries[0] += 1
-            return item
-
-        def close(self) -> None:
-            self._inner.close()
-
-    monkeypatch.setattr(os, "scandir", lambda target: _CountingScandir(target))
+    monkeypatch.setattr(os, "scandir", _spy_scandir)
+    monkeypatch.setattr(storage, "scan_directory_resumable_page", _spy_scan)
     coord = runner.FullAuditCoordinator()
     cursor: str | None = None
     max_entries_per_slice = 0
-    final_ver_audit_scandirs = 0
-    orig_dir_stamp = runner.audit._dir_stamp
-    stamp_scandirs = [0]
-
-    def _spy_stamp(path: Path):
-        before = slice_scandirs[0]
-        res = orig_dir_stamp(path)
-        stamp_scandirs[0] += slice_scandirs[0] - before
-        return res
-
-    monkeypatch.setattr(runner.audit, "_dir_stamp", _spy_stamp)
     total_audit_entries = 0
+    total_bytes_consumed = 0
+    total_page_bytes = 0
+    final_ver_scandirs = 0
     report: runner.AuditReport | None = None
-    for _ in range(250):
+    for _ in range(300):
         slice_entries[0] = 0
+        slice_bytes[0] = 0
         slice_scandirs[0] = 0
         prev_phases = () if report is None else report.phases_completed
-        report = coord.advance(ctx, _budget(items=1, ops=1), actor=_CLI, cursor=cursor)
+        b = _budget(items=1, ops=16)
+        report = coord.advance(ctx, b, actor=_CLI, cursor=cursor)
+        total_bytes_consumed += b.snapshot().bytes_consumed
+        total_page_bytes += slice_bytes[0]
+        assert b.snapshot().bytes_consumed == slice_bytes[0]
         max_entries_per_slice = max(max_entries_per_slice, slice_entries[0])
         if "groups" in prev_phases and "tasks" not in report.phases_completed:
             total_audit_entries += slice_entries[0]
+            tasks_scandirs += slice_scandirs[0]
         if "projections" in prev_phases and "final_verification" in report.phases_completed:
-            final_ver_audit_scandirs = stamp_scandirs[0]
+            final_ver_scandirs = slice_scandirs[0]
         if not report.incomplete:
             break
         cursor = report.next_cursor
 
     assert report is not None and not report.incomplete
-    assert total_audit_entries == 100
-    assert max_entries_per_slice <= 32
-    assert stamp_scandirs[0] == 0
-    assert final_ver_audit_scandirs == 0
+    assert total_audit_entries == 102  # 100 task dirs + '.' + '..'
+    assert max_entries_per_slice <= 8
+    assert total_bytes_consumed == total_page_bytes > 0
+    assert tasks_scandirs == 0
+    assert final_ver_scandirs <= 2  # only CAS cell reads for dep_graph/outbox; verify_dirs uses O(1) fstat
 
 
 def test_r3_p1_audit_cursor_bounded_on_long_chain_and_many_dirty_scopes(tmp_path: Path) -> None:
@@ -1665,7 +1656,7 @@ def test_r3_p1_audit_cursor_bounded_on_long_chain_and_many_dirty_scopes(tmp_path
     max_rec_len = 0
     report: runner.AuditReport | None = None
     for _ in range(320):
-        report = coord.advance(ctx, _budget(items=1, ops=1), actor=_CLI, cursor=cursor)
+        report = coord.advance(ctx, _budget(items=1, ops=16), actor=_CLI, cursor=cursor)
         if not report.incomplete:
             break
         assert report.next_cursor is not None
@@ -1715,7 +1706,7 @@ def test_r3_p1_dependency_graph_read_failure_after_header_terminates(
     cursor: str | None = None
     rep_coord: runner.AuditReport | None = None
     for _ in range(160):
-        rep_coord = coord.advance(ctx, _budget(items=1, ops=1), actor=_CLI, cursor=cursor)
+        rep_coord = coord.advance(ctx, _budget(items=1, ops=16), actor=_CLI, cursor=cursor)
         if not rep_coord.incomplete:
             break
         cursor = rep_coord.next_cursor
@@ -1758,7 +1749,7 @@ def test_r3_p1_snapshot_pinning_detects_dep_outbox_and_owner_changes(tmp_path: P
     mutated = False
     report: runner.AuditReport | None = None
     for _ in range(200):
-        report = coord.advance(ctx, _budget(items=1, ops=1), actor=_CLI, cursor=cursor)
+        report = coord.advance(ctx, _budget(items=1, ops=16), actor=_CLI, cursor=cursor)
         if not report.incomplete:
             break
         assert report.next_cursor is not None
@@ -1833,79 +1824,284 @@ def test_r3_p1_invalid_mandatory_lock_files_do_not_abort_audit(
     assert any(f.code == "lock_file_invalid" and f.target_id == lp.name for f in report.findings)
 
 
-def test_r4_p1_fresh_coordinator_reseek_is_budget_charged_and_fails_closed(
+@pytest.mark.parametrize("size", [32, 33, 2048, 2049])
+def test_n06_fresh_coordinator_cold_resume_is_o1_and_converges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    size: int,
+) -> None:
+    store, ctx, _obl_store = _make_store(tmp_path)
+    _rebuild_all_projections(store)
+    tasks_dir = store.layout.tasks_dir
+    for idx in range(size):
+        (tasks_dir / f"bad-cold-{idx:04d}").mkdir()
+
+    orig_scan = storage.scan_directory_resumable_page
+    max_entries_per_call = [0]
+    task_entries_total = [0]
+    total_page_bytes = [0]
+    tasks_stat = os.stat(tasks_dir)
+
+    def _spy_scan(directory: Path, **kwargs: Any) -> storage.ResumableDirectoryPage:
+        page = orig_scan(directory, **kwargs)
+        max_entries_per_call[0] = max(max_entries_per_call[0], page.entries_visited)
+        total_page_bytes[0] += page.bytes_read
+        st = os.stat(directory)
+        if (st.st_dev, st.st_ino) == (tasks_stat.st_dev, tasks_stat.st_ino):
+            task_entries_total[0] += page.entries_visited
+        return page
+
+    monkeypatch.setattr(storage, "scan_directory_resumable_page", _spy_scan)
+
+    # Fresh coordinator per slice with bounded I/O budget (items=64 for large dirs, items=1 for boundary dirs).
+    items_per_slice = 1 if size <= 33 else 64
+    cursor: str | None = None
+    total_bytes = 0
+    rep: runner.AuditReport | None = None
+    max_steps = size + 400 if items_per_slice == 1 else (size // 8) + 400
+    for _ in range(max_steps):
+        b = _budget(items=items_per_slice, ops=max(32, items_per_slice * 4))
+        rep = runner.FullAuditCoordinator().advance(ctx, b, actor=_CLI, cursor=cursor)
+        total_bytes += b.snapshot().bytes_consumed
+        if not rep.incomplete:
+            break
+        cursor = rep.next_cursor
+
+    assert rep is not None and not rep.incomplete
+    assert rep.healthy is True
+    assert rep.coverage.state is cov.CoverageState.VERIFIED
+    assert max_entries_per_call[0] <= 8
+    assert task_entries_total[0] == size + 2  # O(N) total across entire cold-resume loop (N dirs + '.' + '..')
+    assert total_bytes == total_page_bytes[0] > 0
+
+
+def test_n06_junk_regular_files_empty_intermediate_pages_converge(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store, ctx, _obl_store = _make_store(tmp_path)
     _rebuild_all_projections(store)
-    for idx in range(100):
-        (store.layout.tasks_dir / f"bad-cold-{idx:03d}").mkdir(parents=True)
+    tasks_dir = store.layout.tasks_dir
+    for idx in range(500):
+        (tasks_dir / f"junk-{idx:04d}.tmp").write_text("x", encoding="utf-8")
+    target_tid = _task_id(777)
+    _put_task(store, target_tid, queue_rank=1)
+    store.repair_rank_authority(actor=_CLI, observed_ranks=(1,))
 
-    slice_entries = [0]
-    total_entries = [0]
-    orig_scandir = os.scandir
+    seen_tasks: list[str] = []
+    orig_read_task = ctx.reader.read_task
 
-    class _CountingScandir:
-        def __init__(self, target: Any) -> None:
-            self._inner = orig_scandir(target)
+    def _spy_read_task(tid: kernel.TaskId, **kwargs: Any) -> Any:
+        seen_tasks.append(tid.value)
+        return orig_read_task(tid, **kwargs)
 
-        def __enter__(self) -> _CountingScandir:
-            self._inner.__enter__()
-            return self
+    monkeypatch.setattr(ctx.reader, "read_task", _spy_read_task)
 
-        def __exit__(self, *args: Any) -> Any:
-            return self._inner.__exit__(*args)
-
-        def __iter__(self) -> _CountingScandir:
-            return self
-
-        def __next__(self) -> os.DirEntry[str]:
-            item = next(self._inner)
-            slice_entries[0] += 1
-            total_entries[0] += 1
-            return item
-
-        def close(self) -> None:
-            self._inner.close()
-
-    monkeypatch.setattr(os, "scandir", lambda target: _CountingScandir(target))
-
-    # (a) Fresh coordinator per slice with ops=1 must never skip entries uncharged and must fail closed cleanly.
     cursor: str | None = None
-    max_slice_entries = 0
-    rep_one: runner.AuditReport | None = None
+    rep: runner.AuditReport | None = None
     for _ in range(250):
-        slice_entries[0] = 0
-        rep_one = runner.FullAuditCoordinator().advance(ctx, _budget(items=1, ops=1), actor=_CLI, cursor=cursor)
-        max_slice_entries = max(max_slice_entries, slice_entries[0])
-        if not rep_one.incomplete:
+        rep = runner.FullAuditCoordinator().advance(ctx, _budget(items=4, ops=64), actor=_CLI, cursor=cursor)
+        if not rep.incomplete:
             break
-        cursor = rep_one.next_cursor
+        cursor = rep.next_cursor
+    assert rep is not None and not rep.incomplete
+    assert rep.healthy is True
+    assert rep.coverage.state is cov.CoverageState.VERIFIED
+    assert target_tid.value in seen_tasks
 
-    assert rep_one is not None and not rep_one.incomplete
-    assert max_slice_entries <= 32
-    assert rep_one.healthy is False
-    assert rep_one.coverage.state is cov.CoverageState.INCOMPLETE
-    assert any(f.code == "cold_resume_reseek_exceeds_budget" for f in rep_one.findings)
 
-    # (b) Fresh coordinator per slice with ops=5 charges every skipped batch and converges cleanly.
-    cursor = None
-    total_entries[0] = 0
-    total_ops = 0
-    rep_five: runner.AuditReport | None = None
+def test_n06_initially_missing_mandatory_root_fails_unhealthy(tmp_path: Path) -> None:
+    store, ctx, _obl_store = _make_store(tmp_path)
+    _rebuild_all_projections(store)
+    store.layout.tasks_dir.rmdir()
+
+    cursor: str | None = None
+    rep: runner.AuditReport | None = None
     for _ in range(200):
-        b = _budget(items=4, ops=5)
-        rep_five = runner.FullAuditCoordinator().advance(ctx, b, actor=_CLI, cursor=cursor)
-        total_ops += b.snapshot().operations_consumed
-        if not rep_five.incomplete:
+        rep = runner.FullAuditCoordinator().advance(ctx, _budget(items=1, ops=16), actor=_CLI, cursor=cursor)
+        if not rep.incomplete:
             break
-        cursor = rep_five.next_cursor
+        cursor = rep.next_cursor
+    assert rep is not None and not rep.incomplete
+    assert rep.healthy is False
+    assert rep.coverage.state is cov.CoverageState.UNVERIFIED
+    assert any(f.code == "missing_directory" and f.target_id == "tasks" for f in rep.findings)
 
-    assert rep_five is not None and not rep_five.incomplete
-    assert rep_five.healthy is True
-    assert not any(f.code == "cold_resume_reseek_exceeds_budget" for f in rep_five.findings)
-    assert total_entries[0] <= total_ops * 32
+
+@pytest.mark.parametrize("fail_kind", ["symlink", "oserror"])
+def test_n06_owner_scan_failure_cursor_decodes_on_one_item_cold_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_kind: str,
+) -> None:
+    store, ctx, _obl_store = _make_store(tmp_path)
+    _rebuild_all_projections(store)
+    owners_dir = store.layout.ready_indexes_dir / "owners"
+    scopes_dir = store.layout.scheduling_scopes_dir
+    owners_dir.mkdir(parents=True, exist_ok=True)
+    scopes_dir.mkdir(parents=True, exist_ok=True)
+    orig_scan = storage.scan_directory_resumable_page
+    fail_targets = {owners_dir.resolve(), scopes_dir.resolve()}
+
+    def _spy_scan(directory: Path, **kwargs: Any) -> storage.ResumableDirectoryPage:
+        if directory.resolve() in fail_targets:
+            if fail_kind == "symlink":
+                raise storage.SymlinkRejectedError(f"injected symlink in {directory}")
+            raise OSError(5, "injected I/O error", str(directory))
+        return orig_scan(directory, **kwargs)
+
+    monkeypatch.setattr(storage, "scan_directory_resumable_page", _spy_scan)
+
+    cursor: str | None = None
+    rep: runner.AuditReport | None = None
+    for _ in range(250):
+        rep = runner.FullAuditCoordinator().advance(ctx, _budget(items=1, ops=16), actor=_CLI, cursor=cursor)
+        if not rep.incomplete:
+            break
+        cursor = rep.next_cursor
+    assert rep is not None and not rep.incomplete
+    assert rep.healthy is False
+    want_code = "symlink_rejected" if fail_kind == "symlink" else "directory_unreadable"
+    assert any(f.code == want_code for f in rep.findings)
+
+
+def test_n06_admin_audit_repair_converges_with_max_work_items_one_and_64(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.app.commands.admin_ops import audit_repair_project
+
+    store, _ctx, _obl_store = _make_store(tmp_path)
+    _rebuild_all_projections(store)
+    for idx in range(35):
+        (store.layout.tasks_dir / f"bad-cli-{idx:03d}").mkdir()
+
+    for max_items in (1, 64):
+        result: dict[str, Any] | None = None
+        for _ in range(300):
+            result = audit_repair_project(
+                store.layout.shared_root,
+                machine_name=_CLI.machine_name,
+                max_work_items=max_items,
+                repair_projections=False,
+                actor=_CLI,
+            )
+            if result["complete"]:
+                break
+        assert result is not None and result["complete"] is True
+        assert result["healthy"] is True
+
+
+def test_n05_compact_obs_scope_uses_parent_sub_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, ctx, _obl_store = _make_store(tmp_path)
+    _rebuild_all_projections(store)
+    seen_budgets: list[kernel.WorkBudget] = []
+    orig_compact = store.compact_authority_cell
+
+    def _spy_compact(kind: str, key: str, *, budget: kernel.WorkBudget, **kwargs: Any) -> Any:
+        seen_budgets.append(budget)
+        return orig_compact(kind, key, budget=budget, **kwargs)
+
+    # Make obs:00 fence exceed CAS_NO_REUSE_DEPTH_THRESHOLD so _compact_obs_scope triggers.
+    orig_read_fence = ctx.reader.read_scope_fence
+
+    def _spy_read_fence(scope_key: kernel.ScopeKey, **kwargs: Any) -> Any:
+        from dataclasses import replace
+
+        real = orig_read_fence(scope_key, **kwargs)
+        if scope_key.value == "obs:00" and real is not None:
+            return replace(
+                real,
+                rev=kernel.Revision(kernel.ProtocolBounds.CAS_NO_REUSE_DEPTH_THRESHOLD + 10),
+                covered_rev=kernel.ProtocolBounds.CAS_NO_REUSE_DEPTH_THRESHOLD + 10,
+            )
+        return real
+
+    monkeypatch.setattr(store, "compact_authority_cell", _spy_compact)
+    monkeypatch.setattr(ctx.reader, "read_scope_fence", _spy_read_fence)
+
+    parent_budget = kernel.WorkBudget(
+        kernel.WorkBudgetPolicy(
+            items_limit=64,
+            operations_limit=128,
+            bytes_limit=512 * 1024,
+            soft_deadline_ms=1_500,
+        ),
+        clock_ns=lambda: 0,
+    )
+    runner.FullAuditCoordinator().advance(
+        ctx,
+        parent_budget,
+        actor=_CLI,
+        repair_projections=True,
+    )
+    assert seen_budgets, "Expected compact_authority_cell to be invoked for obs:00"
+    child = seen_budgets[0]
+    assert child._parent is parent_budget
+    assert child._policy.operations_limit <= parent_budget._policy.operations_limit
+    assert child._policy.bytes_limit <= parent_budget._policy.bytes_limit
+    assert child._policy.soft_deadline_ms <= parent_budget._policy.soft_deadline_ms
+
+    # Behavioral exhaustion: a child sub_budget cannot reserve beyond parent's remaining ops, bytes, or deadline.
+    tight_parent = kernel.WorkBudget(
+        kernel.WorkBudgetPolicy(
+            items_limit=2,
+            operations_limit=1,
+            bytes_limit=1024,
+            soft_deadline_ms=100,
+            initial_batch_size=1,
+        ),
+        clock_ns=lambda: 0,
+    )
+    tight_child = tight_parent.sub_budget(operations_limit=512, bytes_limit=4 * 1024 * 1024)
+    held = tight_parent.reserve(max_operations=1, allow_first_overrun=False)
+    assert held is not None
+    try:
+        assert tight_child.reserve(max_operations=1, allow_first_overrun=False) is None
+        assert tight_parent.snapshot().operations_consumed == 0
+    finally:
+        held.release()
+
+    byte_parent = kernel.WorkBudget(
+        kernel.WorkBudgetPolicy(
+            items_limit=2,
+            operations_limit=16,
+            bytes_limit=100,
+            soft_deadline_ms=100,
+            initial_batch_size=1,
+        ),
+        clock_ns=lambda: 0,
+    )
+    byte_child = byte_parent.sub_budget(operations_limit=16, bytes_limit=4 * 1024 * 1024)
+    held_b = byte_parent.reserve(max_operations=1, max_bytes=80, allow_first_overrun=False)
+    assert held_b is not None
+    try:
+        assert byte_child.reserve(max_operations=1, max_bytes=32, allow_first_overrun=False) is None
+        assert byte_parent.snapshot().bytes_consumed == 0
+    finally:
+        held_b.release()
+
+    ticks = [0, 500_000_000]  # 0ns start, 500ms > 100ms soft deadline
+    tpos = [0]
+
+    def _exp_clk() -> int:
+        val = ticks[min(tpos[0], len(ticks) - 1)]
+        tpos[0] += 1
+        return val
+
+    dl_parent = kernel.WorkBudget(
+        kernel.WorkBudgetPolicy(
+            items_limit=2,
+            operations_limit=16,
+            bytes_limit=1024,
+            soft_deadline_ms=100,
+            initial_batch_size=1,
+        ),
+        clock_ns=_exp_clk,
+    )
+    dl_child = dl_parent.sub_budget(operations_limit=16, bytes_limit=1024, soft_deadline_ms=2_000)
+    assert dl_child.reserve(max_operations=1, allow_first_overrun=False) is None
+    assert dl_child.snapshot().exhaustion_reason is kernel.ExhaustionReason.DEADLINE
 
 
 def test_r4_p1_retry_intervention_never_certifies_clean_same_pass(
@@ -1966,7 +2162,21 @@ def test_r4_p1_retry_intervention_never_certifies_clean_same_pass(
 
 @pytest.mark.parametrize(
     "tamper",
-    ["skip_all", "reordered", "terminal_pending", "negative_skip", "tasks_more_false", "proj_dep_bypass", "bad_digest"],
+    [
+        "skip_all",
+        "reordered",
+        "terminal_pending",
+        "legacy_skip",
+        "cookie_without_more",
+        "more_true_without_cookie",
+        "more_non_bool",
+        "bad_dir_stamp_shape",
+        "bool_in_dir_stamp",
+        "cookie_out_of_range",
+        "tasks_more_false",
+        "proj_dep_bypass",
+        "bad_digest",
+    ],
 )
 def test_r4_p1_cursor_decode_rejects_inconsistent_state_and_finalize_checks_phases(
     tmp_path: Path,
@@ -1974,7 +2184,7 @@ def test_r4_p1_cursor_decode_rejects_inconsistent_state_and_finalize_checks_phas
 ) -> None:
     _store, ctx, _obl_store = _make_store(tmp_path)
     coord = runner.FullAuditCoordinator()
-    early = coord.advance(ctx, _budget(items=1, ops=1), actor=_CLI)
+    early = coord.advance(ctx, _budget(items=1, ops=16), actor=_CLI)
     assert early.next_cursor is not None
     payload = dict(
         storage.decode_strict_json_object(early.next_cursor.encode("utf-8"), max_bytes=runner.AUDIT_CURSOR_MAX_BYTES)
@@ -1989,10 +2199,38 @@ def test_r4_p1_cursor_decode_rejects_inconsistent_state_and_finalize_checks_phas
         payload["phase_index"] = 11
         payload["completed_phases"] = list(runner.FULL_AUDIT_PHASE_ORDER)
         payload["pending_keys"] = ["leftover"]
-    elif tamper == "negative_skip":
+    elif tamper == "legacy_skip":
         payload["phase_index"] = 4
         payload["completed_phases"] = list(runner.FULL_AUDIT_PHASE_ORDER[:4])
-        payload["inner_meta"] = {"skip": -1}
+        payload["inner_meta"] = {"skip": 1}
+    elif tamper == "cookie_without_more":
+        payload["phase_index"] = 4
+        payload["completed_phases"] = list(runner.FULL_AUDIT_PHASE_ORDER[:4])
+        payload["dir_stamps"] = {"tasks": [1, 2, 3]}
+        payload["inner_meta"] = {"cookie": 42, "more": False}
+    elif tamper == "more_true_without_cookie":
+        payload["phase_index"] = 4
+        payload["completed_phases"] = list(runner.FULL_AUDIT_PHASE_ORDER[:4])
+        payload["dir_stamps"] = {"tasks": [1, 2, 3]}
+        payload["inner_meta"] = {"more": True}
+    elif tamper == "more_non_bool":
+        payload["phase_index"] = 4
+        payload["completed_phases"] = list(runner.FULL_AUDIT_PHASE_ORDER[:4])
+        payload["dir_stamps"] = {"tasks": [1, 2, 3]}
+        payload["inner_meta"] = {"more": 1, "cookie": 42}
+    elif tamper == "bad_dir_stamp_shape":
+        payload["phase_index"] = 4
+        payload["completed_phases"] = list(runner.FULL_AUDIT_PHASE_ORDER[:4])
+        payload["dir_stamps"] = {"tasks": [1, 2]}
+    elif tamper == "bool_in_dir_stamp":
+        payload["phase_index"] = 4
+        payload["completed_phases"] = list(runner.FULL_AUDIT_PHASE_ORDER[:4])
+        payload["dir_stamps"] = {"tasks": [True, 2, 3]}
+    elif tamper == "cookie_out_of_range":
+        payload["phase_index"] = 4
+        payload["completed_phases"] = list(runner.FULL_AUDIT_PHASE_ORDER[:4])
+        payload["dir_stamps"] = {"tasks": [1, 2, 3]}
+        payload["inner_meta"] = {"cookie": 1 << 63, "more": True}
     elif tamper == "tasks_more_false":
         payload["phase_index"] = runner.FULL_AUDIT_PHASE_ORDER.index("tasks")
         payload["completed_phases"] = list(runner.FULL_AUDIT_PHASE_ORDER[: payload["phase_index"]])
@@ -2017,7 +2255,7 @@ def test_r4_p1_cursor_decode_rejects_inconsistent_state_and_finalize_checks_phas
     want_code = (
         "audit_cursor_digest_mismatch"
         if tamper == "bad_digest"
-        else ("int_out_of_range" if tamper == "negative_skip" else "invalid_audit_cursor")
+        else ("int_out_of_range" if tamper == "cookie_out_of_range" else "invalid_audit_cursor")
     )
     assert exc_info.value.code == want_code
 
@@ -2037,7 +2275,7 @@ def test_r6_p1_genuine_intermediate_cursors_reject_cleared_pending_work(tmp_path
 
     # 1) Genuine format_identity intermediate cursor (last_key="", non-empty pending_keys) with cleared pending_keys.
     coord1 = runner.FullAuditCoordinator()
-    rep_fmt = coord1.advance(ctx, _budget(items=1, ops=1), actor=_CLI)
+    rep_fmt = coord1.advance(ctx, _budget(items=1, ops=16), actor=_CLI)
     assert rep_fmt.incomplete and rep_fmt.next_cursor is not None
     fmt_obj = dict(storage.decode_strict_json_object(rep_fmt.next_cursor.encode("utf-8"), max_bytes=65_536))
     assert fmt_obj["phase_index"] == 0 and fmt_obj["last_key"] == "" and fmt_obj["pending_keys"]
@@ -2054,7 +2292,7 @@ def test_r6_p1_genuine_intermediate_cursors_reject_cleared_pending_work(tmp_path
     cur: str | None = None
     tasks_obj: dict[str, Any] | None = None
     for _ in range(100):
-        rep = coord2.advance(ctx, _budget(items=1, ops=1), actor=_CLI, cursor=cur)
+        rep = coord2.advance(ctx, _budget(items=1, ops=16), actor=_CLI, cursor=cur)
         assert rep.incomplete and rep.next_cursor is not None
         cur = rep.next_cursor
         cand = dict(storage.decode_strict_json_object(cur.encode("utf-8"), max_bytes=65_536))
@@ -2096,51 +2334,16 @@ def test_r4_p2_dir_entry_is_dir_oserror_does_not_abort_or_leak(
     store, ctx, _obl_store = _make_store(tmp_path)
     _rebuild_all_projections(store)
     _put_task(store, _task_id(901), queue_rank=1)
-    orig_scandir = os.scandir
-
-    class _BadEntry:
-        def __init__(self, inner: os.DirEntry[str]) -> None:
-            self._inner = inner
-            self.name = inner.name
-
-        def is_symlink(self) -> bool:
-            return False
-
-        def is_dir(self, *, follow_symlinks: bool = False) -> bool:
-            raise PermissionError(13, "denied", self.name)
-
-    class _WrapScandir:
-        def __init__(self, target: Any, *, wrap: bool) -> None:
-            self._inner = orig_scandir(target)
-            self._wrap = wrap
-
-        def __enter__(self) -> _WrapScandir:
-            self._inner.__enter__()
-            return self
-
-        def __exit__(self, *args: Any) -> Any:
-            return self._inner.__exit__(*args)
-
-        def __iter__(self) -> _WrapScandir:
-            return self
-
-        def __next__(self) -> Any:
-            entry = next(self._inner)
-            return _BadEntry(entry) if self._wrap else entry
-
-        def close(self) -> None:
-            self._inner.close()
-
+    orig_scan = storage.scan_directory_resumable_page
     tasks_stat = os.stat(store.layout.tasks_dir)
 
-    def _spy_scandir(target: Any):
-        wrap = False
-        if isinstance(target, int):
-            st = os.fstat(target)
-            wrap = (st.st_dev, st.st_ino) == (tasks_stat.st_dev, tasks_stat.st_ino)
-        return _WrapScandir(target, wrap=wrap)
+    def _spy_scan(directory: Path, **kwargs: Any) -> storage.ResumableDirectoryPage:
+        st = os.stat(directory)
+        if (st.st_dev, st.st_ino) == (tasks_stat.st_dev, tasks_stat.st_ino):
+            raise PermissionError(13, "denied", str(directory))
+        return orig_scan(directory, **kwargs)
 
-    monkeypatch.setattr(os, "scandir", _spy_scandir)
+    monkeypatch.setattr(storage, "scan_directory_resumable_page", _spy_scan)
     rep_ro = runner.ProjectAuditEngine().verify_shared_integrity(ctx)
     assert rep_ro.healthy is False
     assert rep_ro.coverage.state is cov.CoverageState.UNVERIFIED
@@ -2150,7 +2353,7 @@ def test_r4_p2_dir_entry_is_dir_oserror_does_not_abort_or_leak(
     cursor: str | None = None
     rep_c: runner.AuditReport | None = None
     for _ in range(160):
-        rep_c = coord.advance(ctx, _budget(items=1, ops=1), actor=_CLI, cursor=cursor)
+        rep_c = coord.advance(ctx, _budget(items=1, ops=16), actor=_CLI, cursor=cursor)
         if not rep_c.incomplete:
             break
         cursor = rep_c.next_cursor
@@ -2158,7 +2361,6 @@ def test_r4_p2_dir_entry_is_dir_oserror_does_not_abort_or_leak(
     assert rep_c.healthy is False
     assert rep_c.coverage.state is cov.CoverageState.UNVERIFIED
     assert any(f.code == "directory_unreadable" for f in rep_c.findings)
-    assert coord._scans == {}
 
 
 def test_r5_p1_interrupted_reseek_charges_visited_entries_and_deadline_preserves_cursor(
@@ -2170,23 +2372,24 @@ def test_r5_p1_interrupted_reseek_charges_visited_entries_and_deadline_preserves
     for idx in range(120):
         (store.layout.tasks_dir / f"bad-r5-{idx:03d}").mkdir(parents=True)
 
-    # Advance a persistent coordinator with items=1 so it pauses right when skip == 96 and pending_keys == [].
-    setup_coord = runner.FullAuditCoordinator()
+    # Advance a fresh coordinator with items=1 so it pauses mid-tasks with a non-null cookie and empty pending_keys.
     cursor: str | None = None
     tasks_idx = runner.FULL_AUDIT_PHASE_ORDER.index("tasks")
+    saved_cookie: int | None = None
     for _ in range(300):
-        rep = setup_coord.advance(ctx, _budget(items=1, ops=1), actor=_CLI, cursor=cursor)
+        rep = runner.FullAuditCoordinator().advance(ctx, _budget(items=1, ops=16), actor=_CLI, cursor=cursor)
         assert rep.incomplete and rep.next_cursor is not None
         parsed = storage.decode_strict_json_object(
             rep.next_cursor.encode("utf-8"), max_bytes=runner.AUDIT_CURSOR_MAX_BYTES
         )
         cursor = rep.next_cursor
-        if parsed["phase_index"] == tasks_idx and parsed["inner_meta"].get("skip") == 96 and not parsed["pending_keys"]:
+        if parsed["phase_index"] == tasks_idx and "cookie" in parsed["inner_meta"] and not parsed["pending_keys"]:
+            saved_cookie = parsed["inner_meta"]["cookie"]
             break
     else:
-        raise AssertionError("Did not reach skip=96 with empty pending_keys")
+        raise AssertionError("Did not reach tasks mid-scan with cookie and empty pending_keys")
 
-    # (P2 #3) Temporary deadline expiration when need=4 <= max_operations=8 preserves cursor cleanly.
+    # (a) Temporary deadline expiration preserves cookie cursor cleanly.
     ticks = [0, 1_000_000_000]  # start=0ns, next check=1s > 50ms soft deadline
     pos = [0]
 
@@ -2196,74 +2399,39 @@ def test_r5_p1_interrupted_reseek_charges_visited_entries_and_deadline_preserves
         return val
 
     expired_bud = kernel.WorkBudget(
-        kernel.WorkBudgetPolicy(items_limit=4, operations_limit=8, soft_deadline_ms=50, initial_batch_size=1),
+        kernel.WorkBudgetPolicy(items_limit=4, operations_limit=16, soft_deadline_ms=50, initial_batch_size=1),
         clock_ns=_expired_clock,
     )
     rep_exp = runner.FullAuditCoordinator().advance(ctx, expired_bud, actor=_CLI, cursor=cursor)
     assert rep_exp.incomplete is True and rep_exp.next_cursor is not None
-    assert not any(f.code == "cold_resume_reseek_exceeds_budget" for f in rep_exp.findings)
     parsed_exp = storage.decode_strict_json_object(
         rep_exp.next_cursor.encode("utf-8"), max_bytes=runner.AUDIT_CURSOR_MAX_BYTES
     )
     assert parsed_exp["dir_changed"] is False
-    assert parsed_exp["inner_meta"]["skip"] == 96
+    assert parsed_exp["inner_meta"]["cookie"] == saved_cookie
 
-    # (P1 #2) OSError after 79 skipped entries (at entry #80) charges >= 3 ops and closes scan stack.
-    orig_scandir = os.scandir
-    tasks_stat = os.stat(store.layout.tasks_dir)
-
-    class _FailAt80:
-        def __init__(self, target: Any, fail: bool) -> None:
-            self._inner = orig_scandir(target)
-            self._fail = fail
-            self._n = 0
-
-        def __enter__(self) -> _FailAt80:
-            self._inner.__enter__()
-            return self
-
-        def __exit__(self, *args: Any) -> Any:
-            return self._inner.__exit__(*args)
-
-        def __iter__(self) -> _FailAt80:
-            return self
-
-        def __next__(self) -> Any:
-            self._n += 1
-            if self._fail and self._n == 80:
-                raise OSError("simulated reseek failure at 80")
-            return next(self._inner)
-
-        def close(self) -> None:
-            self._inner.close()
-
-    def _spy(target: Any):
-        fail = False
-        if isinstance(target, int):
-            st = os.fstat(target)
-            fail = (st.st_dev, st.st_ino) == (tasks_stat.st_dev, tasks_stat.st_ino)
-        return _FailAt80(target, fail)
-
-    monkeypatch.setattr(os, "scandir", _spy)
-    fail_coord = runner.FullAuditCoordinator()
-    fail_bud = _budget(items=1, ops=8)
-    rep_fail = fail_coord.advance(ctx, fail_bud, actor=_CLI, cursor=rep_exp.next_cursor)
-    snap_fail = fail_bud.snapshot()
-    assert snap_fail.operations_consumed == 3
-    assert snap_fail.items_consumed == 1
-    assert snap_fail.operations_reserved == 0
-    assert any(f.code == "directory_unreadable" for f in rep_fail.findings)
-    assert fail_coord._scans == {}
-
-    # Restore os.scandir and verify the preserved cursor from deadline expiry resumes cleanly to VERIFIED.
-    monkeypatch.setattr(os, "scandir", orig_scandir)
-    cur2 = rep_exp.next_cursor
-    rep_ok: runner.AuditReport | None = None
+    # (b) Directory mutation mid-audit (stamp_changed) fails closed as INCOMPLETE (never falsely healthy).
+    (store.layout.tasks_dir / "mutated-mid-audit").mkdir()
+    mut_cur = rep_exp.next_cursor
+    rep_mut: runner.AuditReport | None = None
     for _ in range(100):
-        rep_ok = runner.FullAuditCoordinator().advance(ctx, _budget(items=4, ops=8), actor=_CLI, cursor=cur2)
+        rep_mut = runner.FullAuditCoordinator().advance(ctx, _budget(items=4, ops=16), actor=_CLI, cursor=mut_cur)
+        if not rep_mut.incomplete:
+            break
+        mut_cur = rep_mut.next_cursor
+    assert rep_mut is not None and not rep_mut.incomplete
+    assert rep_mut.healthy is False
+    assert rep_mut.coverage.state is cov.CoverageState.INCOMPLETE
+    assert any(f.code == "directory_changed_during_audit" for f in rep_mut.findings)
+
+    # (c) Fresh audit after directory stabilizes converges cleanly to VERIFIED.
+    fresh_cur: str | None = None
+    rep_ok: runner.AuditReport | None = None
+    for _ in range(200):
+        rep_ok = runner.FullAuditCoordinator().advance(ctx, _budget(items=4, ops=16), actor=_CLI, cursor=fresh_cur)
         if not rep_ok.incomplete:
             break
-        cur2 = rep_ok.next_cursor
+        fresh_cur = rep_ok.next_cursor
     assert rep_ok is not None and not rep_ok.incomplete
     assert rep_ok.healthy is True
     assert rep_ok.coverage.state is cov.CoverageState.VERIFIED

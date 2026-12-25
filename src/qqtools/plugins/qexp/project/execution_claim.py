@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
@@ -23,7 +24,7 @@ from ._common import DECISION_INDEX_PAGE_MAX_BYTES as _DECISION_INDEX_PAGE_MAX_B
 from ._common import MAX_PLAN_RETRIES as _MAX_PLAN_RETRIES
 from ._common import normalize_utc_pair as _normalize_utc
 from ._common import require_type as _require_type
-from .config import ProjectConfigStore
+from .config import MAX_LAUNCH_HANDOFF_TIMEOUT_SECONDS, MIN_LAUNCH_HANDOFF_TIMEOUT_SECONDS, ProjectConfigStore
 from .events import DomainEvent, GatherSlotUpdatedEvent, ProjectReasonCode, TaskUpsertedEvent, project_reason
 from .gather import (
     GatherSlotSnapshot,
@@ -38,13 +39,23 @@ from .layout import (
     ATTEMPT_ARCHIVE_MAX_BYTES,
     CLAIM_ARCHIVE_MAX_BYTES,
     DECISION_COLD_MAX_BYTES,
+    DEPENDENCY_GRAPH_MAX_BYTES,
+    DEPENDENCY_TX_MAX_BYTES,
     LEASE_MAX_BYTES,
     MACHINE_DECLARATION_MAX_BYTES,
     ProjectLayout,
     observation_shard_scope_key,
     ready_owner_scope_key,
 )
-from .lease import LeasePolicyStore, TaskLeaseRecord, archive_clock_observation, read_task_lease, write_task_lease
+from .lease import (
+    LeasePolicyStore,
+    TaskLeaseRecord,
+    archive_clock_observation,
+    claim_holder_matches_actor,
+    is_live_agent_actor,
+    read_task_lease,
+    write_task_lease,
+)
 from .locks import LockSpec, ProjectLockManager
 from .obligations import ObligationStore
 from .registration import MachineDeclaration, RegistrationRecord, RegistrationStore
@@ -285,8 +296,6 @@ def _decision_matches_attempt(decision: TxDecisionRecord, claimant: kernel.Launc
 def _group_barrier_blocks_seq(group: GroupAggregate, group_seq: int | None) -> bool:
     if group_seq is None:
         return False
-    if group_seq <= group.completed_high_watermark:
-        return True
     return any(b.state == "active" and group_seq <= b.high_watermark for b in group.cancellation_barriers)
 
 
@@ -294,23 +303,65 @@ def _project_reason_code(code: str) -> kernel.ReasonRef:
     return kernel.ReasonRef(namespace="project", code=code)
 
 
+def _current_boot_id_and_monotonic() -> tuple[str | None, float]:
+    try:
+        return storage.current_process_scope().boot_id, time.monotonic()
+    except OSError:
+        return None, time.monotonic()
+
+
+def _clock_boot_and_mono(
+    explicit_ts: datetime | str | None,
+    explicit_mono: float | None,
+) -> tuple[str | None, float | None]:
+    if explicit_mono is not None:
+        return _current_boot_id_and_monotonic()[0], explicit_mono
+    if explicit_ts is None:
+        return _current_boot_id_and_monotonic()
+    return None, None
+
+
 def _validate_clock_observation_for_lease(
     obs: kernel.ClockObservation,
     policy: kernel.LeasePolicy,
     *,
     now_dt: datetime,
+    now_monotonic: float | None = None,
+    current_boot_id: str | None = None,
 ) -> tuple[kernel.ReasonRef | None, float | None]:
-    age_seconds = (now_dt - obs.observed_at).total_seconds()
-    if age_seconds > policy.clock_observation_max_age_seconds:
-        return _project_reason_code("clock_observation_stale"), None
-    if -age_seconds > policy.max_clock_skew_seconds:
+    if obs.provider not in policy.clock_provider_priority:
+        return _project_reason_code("clock_provider_disallowed"), None
+    wall_age = (now_dt - obs.observed_at).total_seconds()
+    if -wall_age > policy.max_clock_skew_seconds:
         return _project_reason_code("clock_observation_in_future"), None
-    conservative_bound = (
-        obs.observed_bound_seconds + max(0.0, age_seconds) * obs.max_drift_rate + obs.provider_margin_seconds
-    )
+    if wall_age > policy.clock_observation_max_age_seconds:
+        return _project_reason_code("clock_observation_stale"), None
+    effective_margin = max(obs.provider_margin_seconds, policy.clock_provider_margin_seconds)
+    wall_bound = obs.observed_bound_seconds + max(0.0, wall_age) * obs.max_drift_rate + effective_margin
+    if now_monotonic is not None and current_boot_id is not None and obs.boot_id.value == current_boot_id:
+        if now_monotonic < obs.monotonic_observed_at:
+            return _project_reason_code("clock_monotonic_regression"), None
+        mono_age = now_monotonic - obs.monotonic_observed_at
+        if wall_age + policy.max_clock_skew_seconds < mono_age:
+            return _project_reason_code("clock_wall_rollback"), None
+        if mono_age > policy.clock_observation_max_age_seconds:
+            return _project_reason_code("clock_observation_stale"), None
+        rollback_delta = max(0.0, mono_age - wall_age)
+        mono_bound = obs.observed_bound_seconds + mono_age * obs.max_drift_rate + effective_margin
+        conservative_bound = max(mono_bound + rollback_delta, wall_bound)
+    else:
+        conservative_bound = wall_bound
     if conservative_bound > policy.max_clock_skew_seconds:
         return _project_reason_code("clock_bound_exceeds_policy"), None
     return None, conservative_bound
+
+
+class _PreLinkRejected(Exception):
+    """Internal control-flow signal raised inside CAS before_link_check to abort cleanly before os.link."""
+
+    def __init__(self, reason: kernel.ReasonRef) -> None:
+        super().__init__(reason.qualified)
+        self.reason = reason
 
 
 def _derive_consume_tx_id(claimant: kernel.LaunchClaimant) -> kernel.TxId:
@@ -417,8 +468,13 @@ class CommitClaimRequest:
     updated_at: datetime | str | None = None
     expected_task_rev: kernel.ExpectedRevision | None = None
     claim_digest: kernel.Digest | None = None
+    now_monotonic: float | None = None
 
     def __post_init__(self) -> None:
+        if self.now_monotonic is not None:
+            object.__setattr__(
+                self, "now_monotonic", kernel.require_finite_float(self.now_monotonic, "now_monotonic", min_value=0.0)
+            )
         _require_type("task_id", self.task_id, kernel.TaskId)
         _require_type("tx_id", self.tx_id, kernel.TxId)
         _require_type("machine_name", self.machine_name, kernel.MachineName)
@@ -531,8 +587,13 @@ class RenewLeaseRequest:
     lease_expires_at: datetime | str | None = None
     lease_ttl_seconds: float | None = None
     renewed_at: datetime | str | None = None
+    now_monotonic: float | None = None
 
     def __post_init__(self) -> None:
+        if self.now_monotonic is not None:
+            object.__setattr__(
+                self, "now_monotonic", kernel.require_finite_float(self.now_monotonic, "now_monotonic", min_value=0.0)
+            )
         _require_type("task_id", self.task_id, kernel.TaskId)
         _require_type("attempt_id", self.attempt_id, kernel.AttemptId)
         if self.attempt_id.task_id != self.task_id:
@@ -599,8 +660,13 @@ class AuthorizeLaunchRequest:
     caller_clock: kernel.ClockObservation | None = None
     updated_at: datetime | str | None = None
     expected_task_rev: kernel.ExpectedRevision | None = None
+    now_monotonic: float | None = None
 
     def __post_init__(self) -> None:
+        if self.now_monotonic is not None:
+            object.__setattr__(
+                self, "now_monotonic", kernel.require_finite_float(self.now_monotonic, "now_monotonic", min_value=0.0)
+            )
         _require_type("task_id", self.task_id, kernel.TaskId)
         _require_type("tx_id", self.tx_id, kernel.TxId)
         _require_type("attempt_id", self.attempt_id, kernel.AttemptId)
@@ -615,8 +681,11 @@ class AuthorizeLaunchRequest:
                 self.launch_handoff_timeout_seconds,
                 "launch_handoff_timeout_seconds",
             )
-            if timeout <= 0.0:
-                raise kernel.ValidationError("invalid_handoff_timeout", f"handoff timeout must be > 0, got {timeout}.")
+            if not (MIN_LAUNCH_HANDOFF_TIMEOUT_SECONDS <= timeout <= MAX_LAUNCH_HANDOFF_TIMEOUT_SECONDS):
+                raise kernel.ValidationError(
+                    "invalid_handoff_timeout",
+                    f"handoff timeout must be within [{MIN_LAUNCH_HANDOFF_TIMEOUT_SECONDS:g}, {MAX_LAUNCH_HANDOFF_TIMEOUT_SECONDS:g}], got {timeout}.",
+                )
             object.__setattr__(self, "launch_handoff_timeout_seconds", timeout)
         _require_type("caller_clock", self.caller_clock, kernel.ClockObservation, optional=True)
         if self.updated_at is not None:
@@ -894,6 +963,7 @@ class ExecutionClaimService:
         expected_subject_kind: kernel.TxSubjectKind,
         expected_op_kind: str,
         expected_input_digest: kernel.Digest,
+        before_link_check: Callable[[], None] | None = None,
     ) -> tuple[
         Literal["won", "replayed", "conflict", "unknown"],
         TaskAggregate | None,
@@ -909,6 +979,7 @@ class ExecutionClaimService:
             commit_nonce=nonce,
             causal_chain_verifier=self._tasks.build_causal_chain_verifier(task.task_id),
             expected_incarnation=task.cell_incarnation.value,
+            before_link_check=before_link_check,
         )
         if isinstance(cas_res, storage.Won):
             readback = cell.read_version(cas_res.proof.rev, ensure_durable=False)
@@ -980,7 +1051,13 @@ class ExecutionClaimService:
             if pair in seen:
                 continue
             seen.add(pair)
-            self._scope_fences.mark_pending_pre_write(touch, tx_id=tx_id, updated_at=updated_at, actor=actor)
+            self._scope_fences.mark_pending_pre_write(
+                touch,
+                tx_id=tx_id,
+                updated_at=updated_at,
+                actor=actor,
+                bump_on_existing=True,
+            )
 
     def _enter_and_mark_scopes(
         self,
@@ -1059,8 +1136,108 @@ class ExecutionClaimService:
             return _project_reason_code("submission_not_committed")
         return None
 
+    def _has_unmaterialized_dependency_edit(self, task: TaskAggregate) -> bool:
+        """Check whether the authoritative dependency-graph cell holds an unmaterialized edit for ``task``.
+
+        Reads the graph cell and any newer ``tx/*.json`` records directly without acquiring
+        ``DEPENDENCY_GRAPH(30)`` or importing ``dependency_graph``.
+        """
+        cell = storage.VersionedCasCell(
+            self._layout.dependency_graph_dir,
+            self._staging,
+            max_bytes=DEPENDENCY_GRAPH_MAX_BYTES,
+        )
+        res = cell.read_latest(ensure_durable=False)
+        if isinstance(res, storage.CellReadEmpty):
+            return False
+        if isinstance(res, storage.CellReadIndeterminate):
+            return True
+        payload = res.snapshot.payload
+        unmat_refs = payload.get("unmaterialized_tx_refs")
+        if not unmat_refs:
+            return False
+        if type(unmat_refs) not in (list, tuple):
+            return True
+        task_id_str = task.task_id.value
+        for ref_entry in unmat_refs:
+            if not isinstance(ref_entry, Mapping):
+                return True
+            ref_graph_rev = ref_entry.get("graph_rev")
+            if type(ref_graph_rev) is not int or ref_graph_rev <= 0:
+                return True
+            if ref_graph_rev <= task.dependency_graph_rev:
+                continue
+            cursor_ref = ref_entry.get("tx_ref")
+            cursor_digest = ref_entry.get("tx_digest")
+            if type(cursor_ref) is not str or not cursor_ref.startswith("tx/"):
+                return True
+            seen_refs: set[str] = set()
+            while cursor_ref is not None:
+                if (
+                    type(cursor_ref) is not str
+                    or not cursor_ref.startswith("tx/")
+                    or cursor_ref in seen_refs
+                    or type(cursor_digest) is not str
+                    or len(cursor_digest) != 64
+                ):
+                    return True
+                try:
+                    int(cursor_digest, 16)
+                except ValueError:
+                    return True
+                seen_refs.add(cursor_ref)
+                tx_path = self._layout.dependency_graph_dir / cursor_ref
+                try:
+                    tx_page = storage.read_immutable_page(
+                        tx_path,
+                        max_bytes=DEPENDENCY_TX_MAX_BYTES,
+                        expected_sha256=cursor_digest,
+                        ensure_durable=True,
+                    )
+                except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError, storage.MutationFenceError):
+                    raise
+                except (kernel.FailClosedError, storage.StorageError, OSError):
+                    return True
+                if not isinstance(tx_page, Mapping):
+                    return True
+                items = tx_page.get("items")
+                if type(items) is not list:
+                    return True
+                for item in items:
+                    if not isinstance(item, Mapping):
+                        return True
+                    item_tid = item.get("task_id")
+                    item_deps = item.get("depends_on")
+                    if type(item_tid) is not str or not item_tid:
+                        return True
+                    if type(item_deps) is not list or any(type(dep) is not str for dep in item_deps):
+                        return True
+                    if item_tid == task_id_str:
+                        return True
+                prev = tx_page.get("prev_page")
+                if prev is None:
+                    cursor_ref = None
+                    cursor_digest = None
+                elif isinstance(prev, Mapping):
+                    next_ref = prev.get("ref")
+                    next_digest = prev.get("digest")
+                    if type(next_ref) is not str or type(next_digest) is not str:
+                        return True
+                    cursor_ref = next_ref
+                    cursor_digest = next_digest
+                else:
+                    return True
+        return False
+
     def _check_dependency_readiness(self, task: TaskAggregate) -> kernel.ReasonRef | None:
         """Evaluate prerequisite readiness without Rank 30 or importing ``dependency_graph``."""
+        try:
+            if self._has_unmaterialized_dependency_edit(task):
+                return _project_reason_code("dependency_blocked")
+        except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError, storage.MutationFenceError):
+            raise
+        except (kernel.FailClosedError, storage.StorageError, OSError):
+            return _project_reason_code("dependency_blocked")
         try:
             prereq_ids = self._tasks.resolve_depends_on_task_ids(task)
         except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError, storage.MutationFenceError):
@@ -1076,7 +1253,7 @@ class ExecutionClaimService:
                 if self._tasks.has_tombstone(prereq_id):
                     status = kernel.PrerequisiteStatus.CLEANING
                 else:
-                    prereq = self._tasks.read_task(prereq_id, ensure_durable=False)
+                    prereq = self._tasks.read_task(prereq_id, ensure_durable=True)
                     if prereq is None:
                         status = kernel.PrerequisiteStatus.MISSING
                     elif prereq.control.cleanup_pending or prereq.control.cleanup_op_id is not None:
@@ -1209,31 +1386,11 @@ class ExecutionClaimService:
         claimant: kernel.LaunchClaimant,
     ) -> str | None:
         """Verify winning ``task.last_archive_ref`` digest and unconsumed attempt match (ignores orphans)."""
-        ref = task.last_archive_ref
-        if ref is None:
+        if task.last_archive_ref is None:
             return None
-        claim_path = self._layout.shared_root / ref.claim_ref
-        attempt_path = self._layout.shared_root / ref.attempt_ref
-        claim_data = self._storage.read_json_limited(
-            claim_path, max_bytes=CLAIM_ARCHIVE_MAX_BYTES, record_type="claim_archive"
-        )
-        attempt_data = self._storage.read_json_limited(
-            attempt_path, max_bytes=ATTEMPT_ARCHIVE_MAX_BYTES, record_type="attempt_archive"
-        )
-        expected_digest = storage.canonical_json_digest(
-            {
-                "attempt_ref": ref.attempt_ref,
-                "claim_ref": ref.claim_ref,
-                "attempt_digest": storage.canonical_json_digest(attempt_data),
-                "claim_digest": storage.canonical_json_digest(claim_data),
-            }
-        )
-        if expected_digest != ref.digest.value:
-            raise kernel.FailClosedError(
-                "archive_ref_digest_mismatch",
-                f"Winning last_archive_ref digest mismatch for {task.task_id.value!r}.",
-                reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
-            )
+        verified = self._tasks.verify_winning_archive_pair(task, ensure_durable=False)
+        claim_data = verified.claim_data
+        attempt_data = verified.attempt_data
         if (
             claim_data.get("task_id") == task.task_id.value
             and claim_data.get("attempt_id") == claimant.attempt_id.value
@@ -1244,9 +1401,9 @@ class ExecutionClaimService:
             and attempt_data.get("fencing_token") == claimant.fencing_token.value
             and (attempt_data.get("launch_was_unconsumed") is True or attempt_data.get("launch_consumed") is False)
         ):
-            self._storage.ensure_file_and_parent_durable(claim_path, max_bytes=CLAIM_ARCHIVE_MAX_BYTES)
-            self._storage.ensure_file_and_parent_durable(attempt_path, max_bytes=ATTEMPT_ARCHIVE_MAX_BYTES)
-            return ref.claim_ref
+            self._storage.ensure_file_and_parent_durable(verified.claim_path, max_bytes=CLAIM_ARCHIVE_MAX_BYTES)
+            self._storage.ensure_file_and_parent_durable(verified.attempt_path, max_bytes=ATTEMPT_ARCHIVE_MAX_BYTES)
+            return verified.ref.claim_ref
         return None
 
     def _evaluate_claim_eligibility(
@@ -1470,8 +1627,8 @@ class ExecutionClaimService:
         if req.claim_digest is not None:
             canonical_fields["claim_digest"] = req.claim_digest.value
         input_digest = kernel.Digest(storage.canonical_json_digest(canonical_fields))
-        need_policy = req.authority_mode is kernel.AuthorityMode.BOUNDED_LEASE
-        need_config_lock = self._tx.require_class_a_for_multiwriter or need_policy
+        # N03: Always hold PROJECT_CONFIG(69, SH) through obs:<shard> pending intent write and
+        # Task CAS classification so concurrent lease-policy mutations cannot race new claims.
 
         for _ in range(_MAX_PLAN_RETRIES):
             self._locks.assert_stack_empty()
@@ -1492,7 +1649,11 @@ class ExecutionClaimService:
                 )
             pre_group = pre_task.group_name
             pre_gather_slot = self._gathers.read_gather_slot(req.machine_name, ensure_durable=False)
-            need_gather = pre_task.scheduling.gather is not None or pre_gather_slot.phase != "IDLE"
+            need_gather = (
+                pre_task.spec_ref.lane is kernel.Lane.GPU
+                or pre_task.scheduling.gather is not None
+                or pre_gather_slot.phase != "IDLE"
+            )
             pre_target_task_id: kernel.TaskId | None = None
             pre_target_group: kernel.GroupName | None = None
             if (
@@ -1522,8 +1683,7 @@ class ExecutionClaimService:
                 specs.append(LockSpec(self._locks.gather_key(req.machine_name), mode="exclusive"))
             if need_machine:
                 specs.append(LockSpec(self._locks.machine_key(req.machine_name), mode="shared", create=False))
-            if need_config_lock:
-                specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
+            specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
 
             committed_outcome: CommitClaimOutcome | None = None
             try:
@@ -1705,8 +1865,13 @@ class ExecutionClaimService:
                     if req.authority_mode is kernel.AuthorityMode.BOUNDED_LEASE:
                         assert obs is not None
                         lease_policy = self._lease_policies.read_lease_policy()
+                        obs_boot_id, obs_mono = _clock_boot_and_mono(req.updated_at, req.now_monotonic)
                         obs_reason, conservative_bound = _validate_clock_observation_for_lease(
-                            obs, lease_policy, now_dt=eval_now
+                            obs,
+                            lease_policy,
+                            now_dt=eval_now,
+                            now_monotonic=obs_mono,
+                            current_boot_id=obs_boot_id,
                         )
                         if obs_reason is not None or conservative_bound is None:
                             return CommitClaimOutcome(
@@ -1792,7 +1957,7 @@ class ExecutionClaimService:
                                 rel_tx_id,
                             )
                         )
-                    if clear_overlay or clear_slot:
+                    if clear_slot:
                         next_gather_rev = 1 if gather_slot.rev is None else gather_slot.rev.value + 1
                         tx_touches.append(
                             (
@@ -1915,6 +2080,27 @@ class ExecutionClaimService:
                             observation=obs,
                         )
 
+                    lease_record: TaskLeaseRecord | None = None
+                    if req.authority_mode is kernel.AuthorityMode.BOUNDED_LEASE:
+                        assert obs is not None and lease_exp_ts is not None and conservative_bound is not None
+                        lease_record = write_task_lease(
+                            self._layout,
+                            storage=self._storage,
+                            locks=self._locks,
+                            record=TaskLeaseRecord(
+                                task_id=req.task_id,
+                                attempt_id=attempt_id,
+                                fencing_token=fencing_token,
+                                machine_name=req.machine_name,
+                                lease_seq=1,
+                                renewed_at=updated_ts,
+                                lease_expires_at=lease_exp_ts,
+                                clock_observation_id=obs.observation_id,
+                                clock_error_bound_seconds=conservative_bound,
+                            ),
+                            allow_orphan_initial_replace=(task.active_claim is None),
+                        )
+
                     cas_status, res_task, replay, cas_reason = self._publish_task_cas_and_classify(
                         task=task,
                         bounded=bounded,
@@ -1924,28 +2110,21 @@ class ExecutionClaimService:
                         expected_op_kind="commit_claim",
                         expected_input_digest=input_digest,
                     )
+                    if lease_record is not None and cas_status in {"conflict", "replayed"}:
+                        keep_lease = (
+                            cas_status == "replayed"
+                            and res_task is not None
+                            and res_task.active_claim is not None
+                            and res_task.active_claim.fencing_token == fencing_token
+                        )
+                        if not keep_lease:
+                            try:
+                                self._layout.task_lease_file(req.task_id, fencing_token).unlink()
+                            except OSError:
+                                pass
                     if cas_status == "won":
                         assert res_task is not None
                         committed_task = res_task
-                        lease_record: TaskLeaseRecord | None = None
-                        if req.authority_mode is kernel.AuthorityMode.BOUNDED_LEASE:
-                            assert obs is not None and lease_exp_ts is not None and conservative_bound is not None
-                            lease_record = write_task_lease(
-                                self._layout,
-                                storage=self._storage,
-                                locks=self._locks,
-                                record=TaskLeaseRecord(
-                                    task_id=req.task_id,
-                                    attempt_id=attempt_id,
-                                    fencing_token=fencing_token,
-                                    machine_name=req.machine_name,
-                                    lease_seq=1,
-                                    renewed_at=updated_ts,
-                                    lease_expires_at=lease_exp_ts,
-                                    clock_observation_id=obs.observation_id,
-                                    clock_error_bound_seconds=conservative_bound,
-                                ),
-                            )
                         events: list[DomainEvent] = [
                             *released_target_events,
                             _task_upsert_event(committed_task, req.tx_id, entered_terminal=False),
@@ -1991,12 +2170,25 @@ class ExecutionClaimService:
                             and res_task.active_claim.fencing_token.value == orig_token
                             and (orig_acq is None or res_task.active_claim.acquisition_id.value == orig_acq)
                         )
+                        replayed_claim = res_task.active_claim if claim_match else None
+                        replayed_lease = (
+                            read_task_lease(
+                                self._layout,
+                                storage=self._storage,
+                                task_id=req.task_id,
+                                fencing_token=replayed_claim.fencing_token,
+                            )
+                            if replayed_claim is not None
+                            and replayed_claim.authority_mode is kernel.AuthorityMode.BOUNDED_LEASE
+                            else None
+                        )
                         return CommitClaimOutcome(
                             status="replayed",
                             task_id=req.task_id,
                             tx_id=req.tx_id,
                             task=res_task,
-                            active_claim=res_task.active_claim if claim_match else None,
+                            active_claim=replayed_claim,
+                            lease=replayed_lease,
                             decision=replay,
                         )
                     else:
@@ -2117,11 +2309,20 @@ class ExecutionClaimService:
                         task_rev=task.rev,
                         reason=_project_reason_code("missing_clock_observation"),
                     )
-                eval_now = self._current_utc() if req.renewed_at is None else now_dt
+                wall_now = self._current_utc()
+                eval_now = wall_now if req.renewed_at is None else now_dt
+                expiry_check_now = wall_now if req.renewed_at is None else max(now_dt, wall_now)
                 if req.renewed_at is None:
                     renewed_ts = kernel.format_utc_seconds(eval_now)
                 obs = req.clock_observation
-                obs_reason, bound_seconds = _validate_clock_observation_for_lease(obs, lease_policy, now_dt=eval_now)
+                obs_boot_id, obs_mono = _clock_boot_and_mono(req.renewed_at, req.now_monotonic)
+                obs_reason, bound_seconds = _validate_clock_observation_for_lease(
+                    obs,
+                    lease_policy,
+                    now_dt=eval_now,
+                    now_monotonic=obs_mono,
+                    current_boot_id=obs_boot_id,
+                )
                 if obs_reason is not None or bound_seconds is None:
                     return RenewLeaseOutcome(
                         status="rejected",
@@ -2147,9 +2348,29 @@ class ExecutionClaimService:
                     task_id=req.task_id,
                     fencing_token=req.fencing_token,
                 )
-                next_seq = (
-                    req.lease_seq if req.lease_seq is not None else (1 if existing is None else existing.lease_seq + 1)
-                )
+                if existing is None:
+                    return RenewLeaseOutcome(
+                        status="rejected",
+                        task_id=req.task_id,
+                        attempt_id=req.attempt_id,
+                        fencing_token=req.fencing_token,
+                        task_rev=task.rev,
+                        reason=_project_reason_code("lease_missing"),
+                    )
+                if not kernel.is_bounded_lease_current(
+                    kernel.parse_utc_strict(existing.lease_expires_at),
+                    bound_seconds,
+                    now_utc=expiry_check_now,
+                ):
+                    return RenewLeaseOutcome(
+                        status="rejected",
+                        task_id=req.task_id,
+                        attempt_id=req.attempt_id,
+                        fencing_token=req.fencing_token,
+                        task_rev=task.rev,
+                        reason=_project_reason_code("lease_expired"),
+                    )
+                next_seq = req.lease_seq if req.lease_seq is not None else existing.lease_seq + 1
                 candidate = TaskLeaseRecord(
                     task_id=req.task_id,
                     attempt_id=req.attempt_id,
@@ -2161,12 +2382,41 @@ class ExecutionClaimService:
                     clock_observation_id=obs_id,
                     clock_error_bound_seconds=bound_seconds,
                 )
+                existing_exp_dt = kernel.parse_utc_strict(existing.lease_expires_at)
+
+                def _revalidate_renewal_before_replace() -> None:
+                    check_wall_now = self._current_utc()
+                    check_eval_now = check_wall_now if req.renewed_at is None else now_dt
+                    check_expiry_now = check_wall_now if req.renewed_at is None else max(now_dt, check_wall_now)
+                    check_boot_id, check_mono = _clock_boot_and_mono(req.renewed_at, req.now_monotonic)
+                    check_reason, check_bound = _validate_clock_observation_for_lease(
+                        obs,
+                        lease_policy,
+                        now_dt=check_eval_now,
+                        now_monotonic=check_mono,
+                        current_boot_id=check_boot_id,
+                    )
+                    if check_reason is not None or check_bound is None:
+                        raise _PreLinkRejected(check_reason or _project_reason_code("clock_bound_exceeds_policy"))
+                    if not kernel.is_bounded_lease_current(existing_exp_dt, check_bound, now_utc=check_expiry_now):
+                        raise _PreLinkRejected(_project_reason_code("lease_expired"))
+
                 try:
                     written = write_task_lease(
                         self._layout,
                         storage=self._storage,
                         locks=self._locks,
                         record=candidate,
+                        before_replace=_revalidate_renewal_before_replace,
+                    )
+                except _PreLinkRejected as exc:
+                    return RenewLeaseOutcome(
+                        status="rejected",
+                        task_id=req.task_id,
+                        attempt_id=req.attempt_id,
+                        fencing_token=req.fencing_token,
+                        task_rev=task.rev,
+                        reason=exc.reason,
                     )
                 except kernel.ConflictError:
                     return RenewLeaseOutcome(
@@ -2238,6 +2488,7 @@ class ExecutionClaimService:
             if pre_group is not None:
                 specs.append(LockSpec(self._locks.group_key(pre_group), mode="exclusive"))
             specs.append(LockSpec(self._locks.task_key(req.task_id), mode="exclusive"))
+            specs.append(LockSpec(self._locks.machine_key(req.machine_name), mode="shared", create=False))
             specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
 
             committed_outcome: AuthorizeLaunchOutcome | None = None
@@ -2335,6 +2586,27 @@ class ExecutionClaimService:
                             reason=project_reason(ProjectReasonCode.VALIDATION_FAILED),
                         )
 
+                    registration = self._registrations.read_machine_registration(req.machine_name, ensure_durable=True)
+                    if (
+                        registration is None
+                        or registration.status != "eligible"
+                        or (actor.runtime_id is not None and registration.runtime_id != actor.runtime_id)
+                        or (
+                            actor.registration_generation is not None
+                            and registration.registration_generation != actor.registration_generation
+                        )
+                        or registration.runtime_id != task.active_claim.runtime_id
+                        or registration.registration_generation != task.active_claim.registration_generation
+                    ):
+                        return AuthorizeLaunchOutcome(
+                            status="rejected",
+                            task_id=req.task_id,
+                            tx_id=req.tx_id,
+                            task=task,
+                            active_claim=task.active_claim,
+                            reason=_project_reason_code("registration_ineligible"),
+                        )
+
                     if task.group_name is not None:
                         group = self._groups.read_group(task.group_name, ensure_durable=True)
                         if group is None or group.name != task.group_name or group.dispatch_state != "active":
@@ -2429,8 +2701,13 @@ class ExecutionClaimService:
                                 active_claim=task.active_claim,
                                 reason=_project_reason_code("missing_clock_observation"),
                             )
+                        clock_boot_id, clock_mono = _clock_boot_and_mono(req.updated_at, req.now_monotonic)
                         clock_reason, holder_bound = _validate_clock_observation_for_lease(
-                            req.caller_clock, lease_policy, now_dt=current_now
+                            req.caller_clock,
+                            lease_policy,
+                            now_dt=current_now,
+                            now_monotonic=clock_mono,
+                            current_boot_id=clock_boot_id,
                         )
                         if clock_reason is not None or holder_bound is None:
                             return AuthorizeLaunchOutcome(
@@ -2475,6 +2752,17 @@ class ExecutionClaimService:
                         if req.launch_handoff_timeout_seconds is not None
                         else self._config.read_launch_handoff_policy().handoff_timeout_seconds
                     )
+                    if not (
+                        MIN_LAUNCH_HANDOFF_TIMEOUT_SECONDS <= handoff_timeout <= MAX_LAUNCH_HANDOFF_TIMEOUT_SECONDS
+                    ):
+                        return AuthorizeLaunchOutcome(
+                            status="rejected",
+                            task_id=req.task_id,
+                            tx_id=req.tx_id,
+                            task=task,
+                            active_claim=task.active_claim,
+                            reason=_project_reason_code("invalid_handoff_timeout"),
+                        )
                     updated_claim = replace(
                         task.active_claim,
                         authority_mode=kernel.AuthorityMode.HOLDER_BOUND,
@@ -2516,45 +2804,63 @@ class ExecutionClaimService:
                     )
                     pre_commit()
 
-                    # Revalidate trusted clock immediately before CAS (after Rank 81 lock & pre-commit work).
+                    # Revalidate trusted clock immediately before CAS and again inside _cell_entry_lock before os.link.
+                    pre_link_check: Callable[[], None] | None = None
                     if task.active_claim.authority_mode is kernel.AuthorityMode.BOUNDED_LEASE:
                         assert req.caller_clock is not None
-                        final_now = self._current_utc()
-                        final_clock_reason, final_holder_bound = _validate_clock_observation_for_lease(
-                            req.caller_clock, lease_policy, now_dt=final_now
-                        )
-                        if final_clock_reason is not None or final_holder_bound is None:
-                            return AuthorizeLaunchOutcome(
-                                status="rejected",
-                                task_id=req.task_id,
-                                tx_id=req.tx_id,
-                                task=task,
-                                active_claim=task.active_claim,
-                                reason=final_clock_reason,
-                            )
-                        if not kernel.is_bounded_lease_current(
-                            kernel.parse_utc_strict(lease_rec.lease_expires_at),
-                            final_holder_bound,
-                            now_utc=final_now,
-                        ):
-                            return AuthorizeLaunchOutcome(
-                                status="rejected",
-                                task_id=req.task_id,
-                                tx_id=req.tx_id,
-                                task=task,
-                                active_claim=task.active_claim,
-                                reason=_project_reason_code("lease_expired"),
-                            )
+                        caller_clock_ref = req.caller_clock
+                        lease_exp_dt = kernel.parse_utc_strict(lease_rec.lease_expires_at)
 
-                    cas_status, res_task, replay, cas_reason = self._publish_task_cas_and_classify(
-                        task=task,
-                        bounded=bounded,
-                        tx_id=req.tx_id,
-                        nonce=nonce,
-                        expected_subject_kind=kernel.TxSubjectKind.AUTHORIZE_LAUNCH,
-                        expected_op_kind="authorize_launch",
-                        expected_input_digest=input_digest,
-                    )
+                        def _revalidate_lease_pre_link() -> None:
+                            check_now = self._current_utc()
+                            check_boot_id, check_mono = _clock_boot_and_mono(req.updated_at, req.now_monotonic)
+                            check_reason, check_bound = _validate_clock_observation_for_lease(
+                                caller_clock_ref,
+                                lease_policy,
+                                now_dt=check_now,
+                                now_monotonic=check_mono,
+                                current_boot_id=check_boot_id,
+                            )
+                            if check_reason is not None or check_bound is None:
+                                raise _PreLinkRejected(
+                                    check_reason or _project_reason_code("clock_bound_exceeds_policy")
+                                )
+                            if not kernel.is_bounded_lease_current(lease_exp_dt, check_bound, now_utc=check_now):
+                                raise _PreLinkRejected(_project_reason_code("lease_expired"))
+
+                        try:
+                            _revalidate_lease_pre_link()
+                        except _PreLinkRejected as exc:
+                            return AuthorizeLaunchOutcome(
+                                status="rejected",
+                                task_id=req.task_id,
+                                tx_id=req.tx_id,
+                                task=task,
+                                active_claim=task.active_claim,
+                                reason=exc.reason,
+                            )
+                        pre_link_check = _revalidate_lease_pre_link
+
+                    try:
+                        cas_status, res_task, replay, cas_reason = self._publish_task_cas_and_classify(
+                            task=task,
+                            bounded=bounded,
+                            tx_id=req.tx_id,
+                            nonce=nonce,
+                            expected_subject_kind=kernel.TxSubjectKind.AUTHORIZE_LAUNCH,
+                            expected_op_kind="authorize_launch",
+                            expected_input_digest=input_digest,
+                            before_link_check=pre_link_check,
+                        )
+                    except _PreLinkRejected as exc:
+                        return AuthorizeLaunchOutcome(
+                            status="rejected",
+                            task_id=req.task_id,
+                            tx_id=req.tx_id,
+                            task=task,
+                            active_claim=task.active_claim,
+                            reason=exc.reason,
+                        )
                     if cas_status == "won":
                         assert res_task is not None
                         committed_task = res_task
@@ -3279,6 +3585,17 @@ class ExecutionClaimService:
                             tx_id=req.tx_id,
                             task=task,
                             reason=project_reason(ProjectReasonCode.CAS_CONFLICT),
+                        )
+
+                    if is_live_agent_actor(actor) and not claim_holder_matches_actor(
+                        task.active_claim, actor, req.machine_name
+                    ):
+                        return CloseLaunchOutcome(
+                            status="not_active",
+                            task_id=req.task_id,
+                            tx_id=req.tx_id,
+                            task=task,
+                            reason=_project_reason_code("claim_holder_mismatch"),
                         )
 
                     if task.current_attempt.launch_consumed:

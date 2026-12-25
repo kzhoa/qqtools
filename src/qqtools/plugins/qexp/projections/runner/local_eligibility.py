@@ -7,7 +7,9 @@ so stale worker reports cannot resurrect cleared blockers or peer deferrals.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import IntEnum
@@ -17,6 +19,7 @@ from typing import Any, Final
 
 from ... import kernel
 from ... import storage as _storage
+from ...project.obligations import _admits_settlement_io, _items_only_exhausted
 from .. import coverage as _cov
 
 PEER_LOCAL_RECHECK_SECONDS: Final[float] = 15.0
@@ -315,17 +318,85 @@ class LocalEligibilityStore:
             raise kernel.ValidationError("invalid_max_bytes", f"max_bytes exceeds {ELIGIBILITY_MAX_BYTES}.")
         self.lazy_verify_batch = kernel.require_strict_int(lazy_verify_batch, "lazy_verify_batch", min_value=1)
 
-    def _read_unlocked(self) -> LocalEligibilitySnapshot:
-        try:
-            raw = self._durable.read_json_limited(
-                self.file_path, max_bytes=self.max_bytes, record_type="local_eligibility_snapshot"
-            )
-        except FileNotFoundError:
-            return _empty_snapshot(self._project_key)
-        except _PASSTHROUGH:
-            raise
-        except (_storage.StorageError, OSError) as exc:
-            raise _fail_unavailable("corrupt_local_eligibility", str(exc)) from exc
+    def _check_budget(self, budget: kernel.WorkBudget | None) -> kernel.WorkBudget | None:
+        if budget is not None and type(budget) is not kernel.WorkBudget:
+            raise kernel.ValidationError("invalid_budget", "budget must be a WorkBudget or None.")
+        return budget
+
+    def _read_unlocked(
+        self,
+        *,
+        budget: kernel.WorkBudget | None = None,
+        ignore_items_limit: bool = False,
+    ) -> LocalEligibilitySnapshot:
+        charge_unreserved = False
+        res: kernel.BudgetReservation | None = None
+        if budget is not None:
+            if ignore_items_limit and _items_only_exhausted(budget):
+                if not _admits_settlement_io(budget, max_operations=1, max_bytes=0):
+                    raise _fail_unavailable(
+                        "local_eligibility_budget_exhausted", "WorkBudget exhausted before eligibility read."
+                    )
+                charge_unreserved = True
+            else:
+                res = budget.reserve(max_operations=1, max_bytes=0)
+                if res is None:
+                    raise _fail_unavailable(
+                        "local_eligibility_budget_exhausted", "WorkBudget exhausted before eligibility read."
+                    )
+        with ExitStack() as stack:
+            if res is not None:
+                stack.enter_context(res)
+            actual_file_bytes: int | None = None
+            if budget is not None:
+                try:
+                    actual_file_bytes = os.lstat(self.file_path).st_size
+                except FileNotFoundError:
+                    if res is not None:
+                        res.commit(actual_operations=1, actual_bytes=0)
+                    elif charge_unreserved:
+                        budget.charge_unreserved(operations=1, bytes_amount=0)
+                    return _empty_snapshot(self._project_key)
+                except OSError:
+                    actual_file_bytes = None
+                needed_bytes = self.max_bytes if actual_file_bytes is None else min(self.max_bytes, actual_file_bytes)
+                if not _admits_settlement_io(budget, max_operations=0, max_bytes=needed_bytes):
+                    if res is not None:
+                        res.commit(actual_operations=1, actual_bytes=0)
+                    elif charge_unreserved:
+                        budget.charge_unreserved(operations=1, bytes_amount=0)
+                    raise _fail_unavailable(
+                        "local_eligibility_budget_exhausted", "WorkBudget exhausted before eligibility read."
+                    )
+            try:
+                raw = self._durable.read_json_limited(
+                    self.file_path, max_bytes=self.max_bytes, record_type="local_eligibility_snapshot"
+                )
+            except FileNotFoundError:
+                if res is not None:
+                    res.commit(actual_operations=1, actual_bytes=0)
+                elif charge_unreserved and budget is not None:
+                    budget.charge_unreserved(operations=1, bytes_amount=0)
+                return _empty_snapshot(self._project_key)
+            except _PASSTHROUGH:
+                if res is not None:
+                    res.commit(actual_operations=1, actual_bytes=0)
+                elif charge_unreserved and budget is not None:
+                    budget.charge_unreserved(operations=1, bytes_amount=0)
+                raise
+            except (_storage.StorageError, OSError) as exc:
+                if res is not None:
+                    res.commit(actual_operations=1, actual_bytes=0)
+                elif charge_unreserved and budget is not None:
+                    budget.charge_unreserved(operations=1, bytes_amount=0)
+                raise _fail_unavailable("corrupt_local_eligibility", str(exc)) from exc
+            committed_bytes = actual_file_bytes if actual_file_bytes is not None else _storage.encoded_json_size(raw)
+            if res is not None:
+                res.commit(actual_operations=1, actual_bytes=0)
+                if committed_bytes > 0:
+                    budget.charge_unreserved(operations=0, bytes_amount=committed_bytes)
+            elif charge_unreserved and budget is not None:
+                budget.charge_unreserved(operations=1, bytes_amount=committed_bytes)
         try:
             snap = LocalEligibilitySnapshot.from_dict(raw)
         except (_storage.StrictJsonError, kernel.ValidationError, ValueError, TypeError) as exc:
@@ -390,14 +461,16 @@ class LocalEligibilityStore:
         verify_entry: Callable[[LocalEligibilityEntry], bool] | None,
         max_verify: int | None,
         apply_fn: Callable[[dict[str, LocalEligibilityEntry], list[str], str], None] | None = None,
+        budget: kernel.WorkBudget | None = None,
     ) -> EligibilityMergeResult:
+        checked_budget = self._check_budget(budget)
         now_dt = _req_utc(now_utc, "now_utc")
         now_str = _fmt_utc(now_dt)
         self._locks.assert_stack_empty()
         with self._locks.exclusive(self.lock_key, blocking=True, create=True) as acq:
             if not acq.acquired:
                 raise _fail_unavailable("local_eligibility_lock_unavailable", f"Lock unavailable: {acq.reason}")
-            current = self._read_unlocked()
+            current = self._read_unlocked(budget=checked_budget, ignore_items_limit=True)
             if expected_merge_seq is not None and expected_merge_seq != current.merge_seq:
                 return EligibilityMergeResult(
                     False, True, current.merge_seq, current, reason=_cov.ProjectionReasonCode.VECTOR_CHANGED.to_ref()
@@ -412,20 +485,57 @@ class LocalEligibilityStore:
             updated, b_evicted = self._bound_snapshot(
                 current.merge_seq + 1, entries, order, next_cursor, now_dt, now_str
             )
-            self._durable.ensure_directory(self.file_path.parent, mode=0o755)
-            self._durable.atomic_replace_json(self.file_path, updated.to_dict(), max_bytes=self.max_bytes)
-            self._durable.fsync_directory(self.file_path.parent)
+            payload = updated.to_dict()
+            self._write_snapshot(payload, checked_budget)
             return EligibilityMergeResult(True, False, updated.merge_seq, updated, verified, v_evicted + b_evicted)
 
-    def read_local_eligibility_view(self) -> LocalEligibilitySnapshot:
+    def _write_snapshot(self, payload: dict[str, Any], budget: kernel.WorkBudget | None) -> None:
+        encoded_bytes = _storage.encoded_json_size(payload)
+        charge_unreserved = False
+        write_res: kernel.BudgetReservation | None = None
+        if budget is not None:
+            if _items_only_exhausted(budget):
+                if not _admits_settlement_io(budget, max_operations=1, max_bytes=encoded_bytes):
+                    raise _fail_unavailable(
+                        "local_eligibility_budget_exhausted", "WorkBudget exhausted before eligibility write."
+                    )
+                charge_unreserved = True
+            else:
+                write_res = budget.reserve(max_operations=1, max_bytes=encoded_bytes)
+                if write_res is None:
+                    raise _fail_unavailable(
+                        "local_eligibility_budget_exhausted", "WorkBudget exhausted before eligibility write."
+                    )
+        with ExitStack() as stack:
+            if write_res is not None:
+                stack.enter_context(write_res)
+            try:
+                self._durable.ensure_directory(self.file_path.parent, mode=0o755)
+                self._durable.atomic_replace_json(self.file_path, payload, max_bytes=self.max_bytes)
+                self._durable.fsync_directory(self.file_path.parent)
+            except BaseException:
+                if write_res is not None:
+                    write_res.commit(actual_operations=1, actual_bytes=0)
+                elif charge_unreserved and budget is not None:
+                    budget.charge_unreserved(operations=1, bytes_amount=0)
+                raise
+            if write_res is not None:
+                write_res.commit(actual_operations=1, actual_bytes=encoded_bytes)
+            elif charge_unreserved and budget is not None:
+                budget.charge_unreserved(operations=1, bytes_amount=encoded_bytes)
+
+    def read_local_eligibility_view(
+        self, *, budget: kernel.WorkBudget | None = None, ignore_items_limit: bool = False
+    ) -> LocalEligibilitySnapshot:
         """Read current snapshot and ``merge_seq`` under ``LOCAL:80 (SH, create=False)``."""
+        checked_budget = self._check_budget(budget)
         self._locks.assert_stack_empty()
         with self._locks.shared(self.lock_key, blocking=True, create=False) as acq:
             if acq.is_missing:
                 return _empty_snapshot(self._project_key)
             if not acq.acquired:
                 raise _fail_unavailable("local_eligibility_lock_unavailable", f"Lock unavailable: {acq.reason}")
-            return self._read_unlocked()
+            return self._read_unlocked(budget=checked_budget, ignore_items_limit=ignore_items_limit)
 
     def merge_step_result(
         self,
@@ -441,6 +551,7 @@ class LocalEligibilityStore:
         reason: kernel.ReasonRef | None = None,
         verify_entry: Callable[[LocalEligibilityEntry], bool] | None = None,
         max_verify: int | None = None,
+        budget: kernel.WorkBudget | None = None,
     ) -> EligibilityMergeResult:
         """Merge one step outcome under ``LOCAL:80 (EX)`` guarded by ``merge_seq`` CAS."""
         oid = _chk_text(obligation_id, "obligation_id", 256)
@@ -484,6 +595,7 @@ class LocalEligibilityStore:
             verify_entry=verify_entry,
             max_verify=max_verify,
             apply_fn=_apply,
+            budget=budget,
         )
 
     def verify_batch(
@@ -492,9 +604,16 @@ class LocalEligibilityStore:
         now_utc: datetime,
         verify_entry: Callable[[LocalEligibilityEntry], bool],
         max_items: int | None = None,
+        budget: kernel.WorkBudget | None = None,
     ) -> EligibilityMergeResult:
         """Run one bounded (<= 16 item) lazy verification pass under ``LOCAL:80 (EX)``."""
-        return self._mutate(expected_merge_seq=None, now_utc=now_utc, verify_entry=verify_entry, max_verify=max_items)
+        return self._mutate(
+            expected_merge_seq=None,
+            now_utc=now_utc,
+            verify_entry=verify_entry,
+            max_verify=max_items,
+            budget=budget,
+        )
 
 
 __all__ = (

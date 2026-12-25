@@ -8,8 +8,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final, Literal
 
-from ...kernel import FailClosedError, ValidationError, format_utc_seconds, require_strict_bool
-from ...project.config import DEFAULT_PROGRESS_INTERVAL_SECONDS, LiveProgressMode, ProgressPolicy, ProjectConfigStore
+from ...kernel import FailClosedError, ValidationError, format_utc_seconds, require_strict_bool, require_strict_int
+from ...project.config import (
+    DEFAULT_PROGRESS_INTERVAL_SECONDS,
+    FIXED_PROGRESS_PAYLOAD_BYTES,
+    LiveProgressMode,
+    ProgressPolicy,
+    ProjectConfigStore,
+)
 from ...project.layout import ProjectLayout
 from ...project.locks import LockSpec, ProjectLockManager
 from ...storage import DurableStore, IoBoundaryViolationError, MutationFence, ReadOnlyViolationError, fenced_mutations
@@ -74,6 +80,7 @@ class ProgressPolicyView:
     updated_at: str
     applies_to: str = "new_launches"
     diagnostic_reason: str | None = None
+    effective_max_payload_bytes: int = FIXED_PROGRESS_PAYLOAD_BYTES
 
     @classmethod
     def from_policy(
@@ -88,6 +95,7 @@ class ProgressPolicyView:
             source,
             policy.updated_at,
             diagnostic_reason=bounded,
+            effective_max_payload_bytes=FIXED_PROGRESS_PAYLOAD_BYTES,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -95,6 +103,7 @@ class ProgressPolicyView:
             "enabled": self.enabled,
             "sample_interval_seconds": self.sample_interval_seconds,
             "max_payload_bytes": self.max_payload_bytes,
+            "effective_max_payload_bytes": self.effective_max_payload_bytes,
             "live_progress_mode": self.live_progress_mode,
             "source": self.source,
             "applies_to": self.applies_to,
@@ -105,11 +114,21 @@ class ProgressPolicyView:
         return payload
 
 
+def _validate_fixed_payload_bytes(value: object) -> int:
+    limit = require_strict_int(value, "max_payload_bytes")
+    if limit != FIXED_PROGRESS_PAYLOAD_BYTES:
+        raise ValidationError(
+            "unsupported_progress_payload_limit",
+            f"Format-7 fixes progress payload limit at {FIXED_PROGRESS_PAYLOAD_BYTES} bytes, got {limit}.",
+        )
+    return limit
+
+
 def build_progress_policy(
     *,
     enabled: bool = True,
     sample_interval_seconds: int | float = DEFAULT_PROGRESS_INTERVAL_SECONDS,
-    max_payload_bytes: int = 8192,
+    max_payload_bytes: int = FIXED_PROGRESS_PAYLOAD_BYTES,
     live_progress_mode: LiveProgressMode = "auto",
     updated_at: str | None = None,
 ) -> ProgressPolicy:
@@ -118,18 +137,29 @@ def build_progress_policy(
     return ProgressPolicy(
         enabled=require_strict_bool(enabled, "enabled"),
         sample_interval_seconds=float(validate_interval_seconds(sample_interval_seconds)),
-        max_payload_bytes=max_payload_bytes,
+        max_payload_bytes=_validate_fixed_payload_bytes(max_payload_bytes),
         live_progress_mode=live_progress_mode,
         updated_at=stamp,
     )
 
 
+def _is_default_policy(policy: ProgressPolicy) -> bool:
+    defaults = ProgressPolicy()
+    return (
+        policy.enabled == defaults.enabled
+        and policy.sample_interval_seconds == defaults.sample_interval_seconds
+        and policy.max_payload_bytes == defaults.max_payload_bytes
+        and policy.live_progress_mode == defaults.live_progress_mode
+    )
+
+
 def show_progress_policy(layout: ProjectLayout | Path, *, store: DurableStore) -> ProgressPolicyView:
-    """Read project progress policy strictly, treating only a missing file as default."""
+    """Read project progress policy strictly, reporting default for missing or default-valued files."""
     resolved = _layout_of(layout)
     exists = resolved.progress_policy_file.exists()
     policy = ProjectConfigStore(resolved, storage=store).read_progress_policy()
-    return ProgressPolicyView.from_policy(policy, source="configured" if exists else "default")
+    source: PolicySource = "default" if (not exists or _is_default_policy(policy)) else "configured"
+    return ProgressPolicyView.from_policy(policy, source=source)
 
 
 def resolve_progress_policy(layout: ProjectLayout | Path, *, store: DurableStore) -> ProgressPolicyView:
@@ -170,7 +200,7 @@ def set_progress_policy(
         updated = build_progress_policy(
             enabled=cur.enabled if enabled is None else enabled,
             sample_interval_seconds=interval,
-            max_payload_bytes=cur.max_payload_bytes if max_payload_bytes is None else max_payload_bytes,
+            max_payload_bytes=FIXED_PROGRESS_PAYLOAD_BYTES if max_payload_bytes is None else max_payload_bytes,
             live_progress_mode=cur.live_progress_mode if live_progress_mode is None else live_progress_mode,
             updated_at=updated_at,
         )
@@ -185,11 +215,21 @@ def reset_progress_policy(
     updated_at: str | None = None,
     mutation_fence: MutationFence | None = None,
 ) -> ProgressPolicyView:
-    """Reset the project progress policy back to defaults under Rank 69 ``PROJECT_CONFIG``."""
-    saved = ProjectConfigStore(_layout_of(layout), storage=store).save_progress_policy(
-        build_progress_policy(updated_at=updated_at),
-        mutation_fence=mutation_fence,
+    """Reset the project progress policy back to defaults atomically under Rank 69 ``PROJECT_CONFIG``."""
+    resolved = _layout_of(layout)
+    locks = ProjectLockManager(resolved)
+    config_store = ProjectConfigStore(resolved, storage=store, locks=locks)
+    specs = (
+        LockSpec(locks.schema_key(), mode="shared", create=False),
+        LockSpec(locks.project_config_key(), mode="exclusive", create=True),
     )
+    with fenced_mutations(mutation_fence), locks.acquire_specs(specs) as acqs:
+        if any(not acq.acquired for acq in acqs):
+            raise FailClosedError("project_config_lock_unavailable", "Failed to acquire lock for progress_policy.")
+        saved = config_store.save_progress_policy(
+            build_progress_policy(updated_at=updated_at),
+            mutation_fence=None,
+        )
     return ProgressPolicyView.from_policy(saved, source="default")
 
 
@@ -197,6 +237,7 @@ load_progress_policy = show_progress_policy
 
 __all__ = (
     "DEFAULT_PROGRESS_INTERVAL_SECONDS",
+    "FIXED_PROGRESS_PAYLOAD_BYTES",
     "LIVE_PROGRESS_CLI_MODES",
     "MIN_PROGRESS_INTERVAL_SECONDS",
     "PolicySource",

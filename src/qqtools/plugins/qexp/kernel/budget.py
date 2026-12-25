@@ -160,23 +160,61 @@ class BudgetReservation:
         """Release all remaining reserved budget back to the owning ledger."""
         self._budget.release(self)
 
+    def __enter__(self) -> BudgetReservation:
+        """Enter a scoped block that auto-releases remaining reserved budget on exit."""
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if not self._active:
+            return
+        if exc_type is None:
+            self.release()
+            return
+        try:
+            self.release()
+        except Exception as cleanup_exc:
+            if isinstance(exc, BaseException):
+                exc.add_note(f"BudgetReservation.release() failed during unwind: {cleanup_exc!r}")
+
 
 class WorkBudget:
     """Non-overrunnable invocation-level budget ledger with caller-injected monotonic clock."""
 
-    __slots__ = ("_policy", "_clock_ns", "_state", "_live_reservations", "_first_overrun_used")
+    __slots__ = (
+        "_policy",
+        "_clock_ns",
+        "_state",
+        "_live_reservations",
+        "_first_overrun_used",
+        "_parent",
+        "_parent_reservations",
+    )
 
-    def __init__(self, policy: WorkBudgetPolicy, *, clock_ns: Callable[[], int]) -> None:
+    def __init__(
+        self,
+        policy: WorkBudgetPolicy,
+        *,
+        clock_ns: Callable[[], int],
+        _parent: WorkBudget | None = None,
+    ) -> None:
         if type(policy) is not WorkBudgetPolicy:
             raise ValidationError("invalid_budget_policy", "policy must be a WorkBudgetPolicy.")
         if not callable(clock_ns):
             raise ValidationError("invalid_clock", "clock_ns must be callable.")
+        if _parent is not None and type(_parent) is not WorkBudget:
+            raise ValidationError("invalid_parent_budget", "_parent must be a WorkBudget or None.")
         self._policy = policy
         self._clock_ns = clock_ns
         self._live_reservations: dict[int, BudgetReservation] = {}
         self._first_overrun_used = False
+        self._parent = _parent
+        self._parent_reservations: dict[int, BudgetReservation] = {}
         started_ns = self._now_ns()
-        deadline_ns = started_ns + policy.soft_deadline_ms * 1_000_000
+        raw_deadline_ns = started_ns + policy.soft_deadline_ms * 1_000_000
+        if _parent is not None:
+            deadline_ns = max(started_ns, min(raw_deadline_ns, _parent._state.deadline_ns))
+        else:
+            deadline_ns = raw_deadline_ns
         self._state = WorkBudgetState(
             items_consumed=0,
             operations_consumed=0,
@@ -340,7 +378,57 @@ class WorkBudget:
             allow_first_overrun=allow_first_overrun,
             record_state=False,
         )
-        return admitted
+        if not admitted:
+            return False
+        if self._parent is not None:
+            return self._parent.can_admit(
+                max_operations=max_operations,
+                max_bytes=max_bytes,
+                allow_first_overrun=allow_first_overrun,
+            )
+        return True
+
+    def sub_budget(
+        self,
+        *,
+        items_limit: int | None = None,
+        operations_limit: int | None = None,
+        bytes_limit: int | None = None,
+        soft_deadline_ms: int | None = None,
+    ) -> WorkBudget:
+        """Create a child ``WorkBudget`` bounded by both its own caps and this parent ledger.
+
+        Returns a genuine ``WorkBudget`` instance so delegated callers cannot escape
+        parent limits across ``reserve``, ``split``, ``commit``, ``release``,
+        ``consume_item``, or ``charge_unreserved``.
+        """
+        p = self._policy
+        items = p.items_limit if items_limit is None else require_strict_int(items_limit, "items_limit", min_value=1)
+        ops = (
+            p.operations_limit
+            if operations_limit is None
+            else require_strict_int(operations_limit, "operations_limit", min_value=1)
+        )
+        bts = p.bytes_limit if bytes_limit is None else require_strict_int(bytes_limit, "bytes_limit", min_value=1)
+        ms = (
+            p.soft_deadline_ms
+            if soft_deadline_ms is None
+            else require_strict_int(soft_deadline_ms, "soft_deadline_ms", min_value=1)
+        )
+        capped_items = min(items, p.items_limit)
+        capped_ops = min(ops, p.operations_limit)
+        capped_bts = min(bts, p.bytes_limit)
+        capped_ms = min(ms, p.soft_deadline_ms)
+        child_policy = WorkBudgetPolicy(
+            items_limit=capped_items,
+            operations_limit=capped_ops,
+            bytes_limit=capped_bts,
+            soft_deadline_ms=capped_ms,
+            minimum_batch_size=min(p.minimum_batch_size, capped_items),
+            initial_batch_size=min(p.initial_batch_size, capped_items),
+            growth_observations=p.growth_observations,
+        )
+        return WorkBudget(child_policy, clock_ns=self._clock_ns, _parent=self)
 
     def reserve(
         self,
@@ -358,6 +446,20 @@ class WorkBudget:
         )
         if not admitted:
             return None
+        parent_res: BudgetReservation | None = None
+        if self._parent is not None:
+            parent_res = self._parent.reserve(
+                max_operations=max_operations,
+                max_bytes=max_bytes,
+                allow_first_overrun=allow_first_overrun,
+            )
+            if parent_res is None:
+                ps = self._parent._state
+                self._replace_state(
+                    exhaustion_reason=ps.exhaustion_reason,
+                    deadline_overrun_ms=max(self._state.deadline_overrun_ms, ps.deadline_overrun_ms),
+                )
+                return None
         if used_first_overrun:
             self._first_overrun_used = True
         s = self._state
@@ -365,7 +467,10 @@ class WorkBudget:
             operations_reserved=s.operations_reserved + max_operations,
             bytes_reserved=s.bytes_reserved + max_bytes,
         )
-        return self._issue_reservation(max_operations, max_bytes)
+        child_res = self._issue_reservation(max_operations, max_bytes)
+        if parent_res is not None:
+            self._parent_reservations[id(child_res)] = parent_res
+        return child_res
 
     def split(
         self,
@@ -374,7 +479,11 @@ class WorkBudget:
         operations: int,
         bytes_amount: int = 0,
     ) -> BudgetReservation:
-        """Split part of an active reservation into a child token with strict conservation."""
+        """Split part of an active reservation into an independently owned token.
+
+        The caller owns the returned token separately; releasing or exiting the
+        parent token's context releases only the parent's remaining budget.
+        """
         self._validate_reservation(reservation)
         ops = require_strict_int(operations, "operations", min_value=1)
         bts = require_strict_int(bytes_amount, "bytes_amount", min_value=0)
@@ -388,9 +497,51 @@ class WorkBudget:
                 "invalid_split_bytes",
                 "split bytes_amount must not exceed the parent reservation bytes.",
             )
+        parent_child_res: BudgetReservation | None = None
+        if self._parent is not None:
+            parent_res = self._parent_reservations[id(reservation)]
+            parent_child_res = self._parent.split(parent_res, operations=ops, bytes_amount=bts)
         reservation._operations -= ops
         reservation._bytes -= bts
-        return self._issue_reservation(ops, bts)
+        child_res = self._issue_reservation(ops, bts)
+        if parent_child_res is not None:
+            self._parent_reservations[id(child_res)] = parent_child_res
+        return child_res
+
+    def _commit_at(
+        self,
+        reservation: BudgetReservation,
+        *,
+        actual_operations: int,
+        actual_bytes: int,
+        now_ns: int,
+    ) -> None:
+        self._validate_reservation(reservation)
+        ops = require_strict_int(actual_operations, "actual_operations")
+        bts = require_strict_int(actual_bytes, "actual_bytes")
+        if ops < 0 or ops > reservation._operations:
+            raise InvariantViolationError(
+                "actual_exceeds_reserved",
+                f"actual_operations ({ops}) must be within [0, {reservation._operations}].",
+            )
+        if bts < 0 or bts > reservation._bytes:
+            raise InvariantViolationError(
+                "actual_bytes_exceed_reserved",
+                f"actual_bytes ({bts}) must be within [0, {reservation._bytes}].",
+            )
+        if self._parent is not None:
+            parent_res = self._parent_reservations[id(reservation)]
+            self._parent._commit_at(parent_res, actual_operations=ops, actual_bytes=bts, now_ns=now_ns)
+            self._parent_reservations.pop(id(reservation), None)
+        s = self._state
+        self._replace_state(
+            operations_consumed=s.operations_consumed + ops,
+            operations_reserved=s.operations_reserved - reservation._operations,
+            bytes_consumed=s.bytes_consumed + bts,
+            bytes_reserved=s.bytes_reserved - reservation._bytes,
+        )
+        self._retire_reservation(reservation)
+        self._record_deadline_overrun(now_ns)
 
     def commit(
         self,
@@ -413,26 +564,28 @@ class WorkBudget:
                 "actual_bytes_exceed_reserved",
                 f"actual_bytes ({bts}) must be within [0, {reservation._bytes}].",
             )
+        now_ns = self._now_ns()
+        self._commit_at(reservation, actual_operations=ops, actual_bytes=bts, now_ns=now_ns)
+
+    def _release_at(self, reservation: BudgetReservation, *, now_ns: int) -> None:
+        self._validate_reservation(reservation)
+        if self._parent is not None:
+            parent_res = self._parent_reservations[id(reservation)]
+            self._parent._release_at(parent_res, now_ns=now_ns)
+            self._parent_reservations.pop(id(reservation), None)
         s = self._state
         self._replace_state(
-            operations_consumed=s.operations_consumed + ops,
             operations_reserved=s.operations_reserved - reservation._operations,
-            bytes_consumed=s.bytes_consumed + bts,
             bytes_reserved=s.bytes_reserved - reservation._bytes,
         )
         self._retire_reservation(reservation)
-        self._record_deadline_overrun(self._now_ns())
+        self._record_deadline_overrun(now_ns)
 
     def release(self, reservation: BudgetReservation) -> None:
         """Release an active reservation without charging any consumption."""
         self._validate_reservation(reservation)
-        s = self._state
-        self._replace_state(
-            operations_reserved=s.operations_reserved - reservation._operations,
-            bytes_reserved=s.bytes_reserved - reservation._bytes,
-        )
-        self._retire_reservation(reservation)
-        self._record_deadline_overrun(self._now_ns())
+        now_ns = self._now_ns()
+        self._release_at(reservation, now_ns=now_ns)
 
     def consume_item(self) -> None:
         """Consume one semantic item, raising ``InvariantViolationError`` at the limit."""
@@ -440,25 +593,45 @@ class WorkBudget:
         if s.items_consumed >= self._policy.items_limit:
             self._replace_state(exhaustion_reason=ExhaustionReason.ITEMS)
             raise InvariantViolationError("items_limit_exceeded", "WorkBudget items_limit exceeded.")
+        if self._parent is not None:
+            try:
+                self._parent.consume_item()
+            except InvariantViolationError:
+                self._replace_state(exhaustion_reason=self._parent._state.exhaustion_reason)
+                raise
         self._replace_state(items_consumed=s.items_consumed + 1)
+
+    def _charge_unreserved_at(self, *, operations: int, bytes_amount: int, now_ns: int) -> None:
+        s = self._state
+        p = self._policy
+        if s.operations_consumed + s.operations_reserved + operations > p.operations_limit:
+            self._replace_state(exhaustion_reason=ExhaustionReason.OPERATIONS)
+            raise InvariantViolationError("operations_limit_exceeded", "WorkBudget operations_limit exceeded.")
+        if s.bytes_consumed + s.bytes_reserved + bytes_amount > p.bytes_limit:
+            self._replace_state(exhaustion_reason=ExhaustionReason.BYTES)
+            raise InvariantViolationError("bytes_limit_exceeded", "WorkBudget bytes_limit exceeded.")
+        if self._parent is not None:
+            try:
+                self._parent._charge_unreserved_at(operations=operations, bytes_amount=bytes_amount, now_ns=now_ns)
+            except InvariantViolationError:
+                ps = self._parent._state
+                self._replace_state(
+                    exhaustion_reason=ps.exhaustion_reason,
+                    deadline_overrun_ms=max(s.deadline_overrun_ms, ps.deadline_overrun_ms),
+                )
+                raise
+        self._replace_state(
+            operations_consumed=s.operations_consumed + operations,
+            bytes_consumed=s.bytes_consumed + bytes_amount,
+        )
+        self._record_deadline_overrun(now_ns)
 
     def charge_unreserved(self, *, operations: int = 0, bytes_amount: int = 0) -> None:
         """Charge unreserved operations and bytes against the remaining hard limits."""
         ops = require_strict_int(operations, "operations", min_value=0)
         bts = require_strict_int(bytes_amount, "bytes_amount", min_value=0)
-        s = self._state
-        p = self._policy
-        if s.operations_consumed + s.operations_reserved + ops > p.operations_limit:
-            self._replace_state(exhaustion_reason=ExhaustionReason.OPERATIONS)
-            raise InvariantViolationError("operations_limit_exceeded", "WorkBudget operations_limit exceeded.")
-        if s.bytes_consumed + s.bytes_reserved + bts > p.bytes_limit:
-            self._replace_state(exhaustion_reason=ExhaustionReason.BYTES)
-            raise InvariantViolationError("bytes_limit_exceeded", "WorkBudget bytes_limit exceeded.")
-        self._replace_state(
-            operations_consumed=s.operations_consumed + ops,
-            bytes_consumed=s.bytes_consumed + bts,
-        )
-        self._record_deadline_overrun(self._now_ns())
+        now_ns = self._now_ns()
+        self._charge_unreserved_at(operations=ops, bytes_amount=bts, now_ns=now_ns)
 
     @contextmanager
     def admitted(
@@ -516,6 +689,11 @@ class WorkBudget:
                 reason = ExhaustionReason.BYTES
             elif now >= s.deadline_ns:
                 reason = ExhaustionReason.DEADLINE
+        if self._parent is not None:
+            parent_snap = self._parent.snapshot()
+            overrun_ms = max(overrun_ms, parent_snap.deadline_overrun_ms)
+            if reason is None and parent_snap.exhaustion_reason is not None:
+                reason = parent_snap.exhaustion_reason
         return WorkBudgetState(
             items_consumed=s.items_consumed,
             operations_consumed=s.operations_consumed,

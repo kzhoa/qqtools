@@ -209,6 +209,7 @@ class CommitTerminationSignalRequest(_AttemptScopedRequest):
     decision_id: _k.OperationId
     requested_at: str
     reason: _k.ReasonRef | None = None
+    process_identity: _k.ProcessIdentity | None = None
 
     def __post_init__(self) -> None:
         self._validate_attempt_scope()
@@ -216,6 +217,9 @@ class CommitTerminationSignalRequest(_AttemptScopedRequest):
         _require_exact(self.decision_id, _k.OperationId, "CommitTerminationSignalRequest.decision_id")
         _require_utc(self.requested_at, "CommitTerminationSignalRequest.requested_at")
         _require_optional_exact(self.reason, _k.ReasonRef, "CommitTerminationSignalRequest.reason")
+        _require_optional_exact(
+            self.process_identity, _k.ProcessIdentity, "CommitTerminationSignalRequest.process_identity"
+        )
 
 
 @dataclass(frozen=True, slots=True)

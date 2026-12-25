@@ -81,6 +81,21 @@ def _cli_actor(machine: str = "node-a") -> VerifiedActor:
 def _submit_task(
     pstore: ProjectStore, *, name: str, placement_machines: tuple[str, ...], depends_on: tuple[TaskId, ...] = ()
 ) -> TaskId:
+    from qqtools.plugins.qexp.project.registration import RegisterMachineRequest
+
+    for idx, m_str in enumerate(placement_machines, start=1):
+        m_name = MachineName(m_str)
+        if pstore.reader.read_machine_registration(m_name) is None:
+            pstore.register_machine(
+                RegisterMachineRequest(
+                    machine_name=m_name,
+                    runtime_id=RuntimeId(f"{idx:064x}"),
+                    shared_root=pstore.layout.shared_root,
+                    registration_generation=Incarnation(f"gen-{m_str}-1"),
+                    now_utc=_T0,
+                ),
+                actor=_cli_actor(m_str),
+            )
     actor = _cli_actor(placement_machines[0])
     prep = pstore.prepare_submission(
         SubmissionRequest(
@@ -106,7 +121,9 @@ def _submit_task(
     return res.task_ids[0]
 
 
-def test_cli_02_adopt_existing_rejects_actively_eligible_registration(tmp_path: Path) -> None:
+def test_cli_02_adopt_existing_rejects_actively_eligible_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     rt_a = tmp_path / "rt-a"
     rt_b = tmp_path / "rt-b"
     proj = tmp_path / "proj" / ".qexp"
@@ -114,25 +131,30 @@ def test_cli_02_adopt_existing_rejects_actively_eligible_registration(tmp_path: 
     setup_lifecycle.init_agent_runtime(rt_b, machine_name="node-a", allow_volatile_for_test=True)
     setup_lifecycle.init_project(proj, machine_name="node-a")
 
-    binding_a = setup_lifecycle.register_project(rt_a, proj, allow_volatile_for_test=True)
+    setup_lifecycle.register_project(rt_a, proj, allow_volatile_for_test=True)
     with pytest.raises(OperationalError) as exc:
         setup_lifecycle.register_project(rt_b, proj, allow_supersede=True, allow_volatile_for_test=True)
     assert exc.value.code == "registration_still_eligible"
 
     ident_a = MachineIdentity(MachinePaths.resolve(rt_a, allow_volatile_for_test=True)).load_readonly()
     assert ident_a is not None
+    # Advance the clock past node-a's registration lease expiry so adoption succeeds without backdating.
     pstore = ProjectStore(proj, storage=DurableStore(), require_class_a_for_multiwriter=False)
-    agent_actor = _cli_actor("node-a")
-    pstore.validate_and_renew_registration(
-        RegistrationRenewRequest(
-            machine_name=MachineName("node-a"),
-            runtime_id=ident_a.runtime_id,
-            registration_generation=binding_a.binding_generation,
-            lease_ttl_seconds=10.0,
-            now_utc=datetime(2020, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
-        ),
-        actor=agent_actor,
-    )
+    reg_a_cur = pstore.reader.read_machine_registration(MachineName("node-a"), ensure_durable=True)
+    assert reg_a_cur is not None and reg_a_cur.lease_expires_at is not None
+    future_now = datetime(2099, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    orig_register_machine = ProjectStore.register_machine
+
+    def _register_at_future(self: object, req: object, **kw: object) -> object:
+        from dataclasses import replace as _dc_replace
+
+        if getattr(req, "supersede_existing", False):
+            req = _dc_replace(req, now_utc=future_now)
+            if "reclaimer_clock" in kw and kw["reclaimer_clock"] is not None:
+                kw["reclaimer_clock"] = _dc_replace(kw["reclaimer_clock"], observed_at=future_now)
+        return orig_register_machine(self, req, **kw)
+
+    monkeypatch.setattr(ProjectStore, "register_machine", _register_at_future)
     adopted = setup_lifecycle.register_project(rt_b, proj, allow_supersede=True, allow_volatile_for_test=True)
     assert adopted.runtime_id != ident_a.runtime_id
 
@@ -380,16 +402,6 @@ def test_rt_11_and_13_cleanup_wait_scope_and_retire_ownership_fence(
     assert exc_unexp.value.code == "registration_lease_not_expired"
 
     # RT #11: auto-waiving a retired peer while local machine still needs ack stays locally actionable.
-    pstore.validate_and_renew_registration(
-        RegistrationRenewRequest(
-            machine_name=MachineName("node-b"),
-            runtime_id=RuntimeId("b" * 64),
-            registration_generation=reg_b.registration_generation,
-            lease_ttl_seconds=10.0,
-            now_utc=_T0,
-        ),
-        actor=_cli_actor("node-b"),
-    )
     tid2 = _submit_task(pstore, name="waive-peer", placement_machines=("node-b",))
     pstore.cancel_task(tid2, terminate_running=False, actor=_cli_actor("node-a"), updated_at=_T0)
     prep2 = pstore.prepare_task_cleanup(
@@ -397,15 +409,16 @@ def test_rt_11_and_13_cleanup_wait_scope_and_retire_ownership_fence(
         actor=_cli_actor("node-a"),
         updated_at=_T0,
     )
-    # Retire node-b AFTER prepare_task_cleanup so handler observes newly retired peer while node-a still needs ack.
+    # Retire node-b AFTER prepare_task_cleanup once its lease expires (forward in time, no backdating).
+    t_expired = _T1 + timedelta(hours=1)
     pstore.retire_machine(
         RetireMachineRequest(
             machine_name=MachineName("node-b"),
             expected_generation=reg_b.registration_generation,
             reason="retired_after_prepare",
-            now_utc=_T1,
+            now_utc=t_expired,
         ),
-        reclaimer_clock=_clock(_T1),
+        reclaimer_clock=_clock(t_expired),
         actor=_cli_actor("node-a"),
     )
     obl2 = pstore.reader.read_obligation_item(prep2.obligation_id, ensure_durable=True)

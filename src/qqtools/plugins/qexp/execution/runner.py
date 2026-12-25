@@ -7,6 +7,7 @@ and sibling runner-leaf modules (zero ``machine/``, ``project/``, ``isolation/``
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import secrets
@@ -35,12 +36,14 @@ from .errors import (
     TaskEnvResolutionError,
 )
 from .evidence import (
+    LAUNCH_SPAWN_FAILED_FILENAME,
     ExitRecord,
     IntentPendingRecord,
     LaunchAbortedRecord,
     LaunchIntentRecord,
     RegistrationRecord,
     attempt_evidence_dir,
+    launch_spawn_failed_path,
     write_exit,
     write_registration,
 )
@@ -80,8 +83,67 @@ class RunnerRunOutcome:
     reason: ReasonRef | None = None
 
 
+def _write_spawn_failed_evidence(
+    *,
+    machine_root: Path,
+    payload: LaunchExecutionPayload,
+    runner_nonce: Nonce,
+    wrapper_pid: int,
+    wrapper_start_ticks: int,
+    exc: OSError,
+    observed_at: str,
+) -> Path:
+    """Persist immutable spawn-failure evidence when guardian ``Popen()`` fails with ``OSError``."""
+    target = launch_spawn_failed_path(machine_root, payload.project_id, payload.attempt_id)
+    ev_dir = target.parent
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    record = {
+        "schema_version": 2,
+        "kind": "launch_spawn_failed",
+        "project_id": payload.project_id.value,
+        "task_id": payload.task_id.value,
+        "attempt_id": payload.attempt_id.value,
+        "attempt_number": payload.attempt_number,
+        "acquisition_id": payload.acquisition_id.value,
+        "fencing_token": payload.fencing_token.value,
+        "launch_id": payload.launch_id.value,
+        "runner_nonce": runner_nonce.value,
+        "wrapper_pid": wrapper_pid,
+        "wrapper_start_ticks": wrapper_start_ticks,
+        "observed_exit_code": _spawn_failure_exit_code(exc),
+        "errno": exc.errno,
+        "error_message": _sanitize_reason(str(exc)),
+        "created_at": observed_at,
+    }
+    raw = canonical_json_bytes(record, record_type="launch_spawn_failed")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(target, flags, 0o644)
+    try:
+        view = memoryview(raw)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    dir_fd = os.open(ev_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    return target
+
+
 def _default_now_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _spawn_failure_exit_code(exc: OSError) -> int:
+    if exc.errno == errno.ENOENT:
+        return 127
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        return 126
+    return getattr(os, "EX_OSERR", 71)
 
 
 def _default_guardian_command(
@@ -561,17 +623,41 @@ def run_attempt(
         stdio_target: int = subprocess.DEVNULL if log_fd is None else log_fd
 
         process_created_at = now_fn()
-        guardian_proc = subprocess.Popen(
-            guardian_argv,
-            env=guardian_proc_env,
-            cwd=guardian_cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=stdio_target,
-            stderr=stdio_target,
-            start_new_session=True,
-            close_fds=True,
-            pass_fds=pass_fds,
-        )
+        try:
+            guardian_proc = subprocess.Popen(
+                guardian_argv,
+                env=guardian_proc_env,
+                cwd=guardian_cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=stdio_target,
+                stderr=stdio_target,
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=pass_fds,
+            )
+        except OSError as exc:
+            # Persist explicit immutable spawn-failure evidence so reconciliation
+            # closes the consumed attempt directly from LAUNCH_INTENT as failed
+            # without fabricating a guardian registration or passing through MarkLive.
+            try:
+                _write_spawn_failed_evidence(
+                    machine_root=machine_root,
+                    payload=payload,
+                    runner_nonce=effective_nonce,
+                    wrapper_pid=wrapper_pid,
+                    wrapper_start_ticks=wrapper_start_ticks,
+                    exc=exc,
+                    observed_at=now_fn(),
+                )
+            except (OSError, StrictJsonError) as write_exc:
+                sys.stderr.write(
+                    f"qexp-runner: failed to persist {LAUNCH_SPAWN_FAILED_FILENAME}: {_sanitize_reason(str(write_exc))}\n"
+                )
+                sys.stderr.flush()
+                raise RuntimeError(
+                    f"guardian spawn failed ({exc}) and failed to persist spawn-failure evidence ({write_exc})"
+                ) from write_exc
+            raise
     finally:
         if child_env_fd is not None:
             os.close(child_env_fd)

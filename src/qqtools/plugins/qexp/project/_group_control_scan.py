@@ -587,6 +587,7 @@ class _GroupIntervalScanner:
         expected_interval: GroupMemberInterval | None = None,
         expected_high_watermark: int | None = None,
         on_read_bytes: Callable[[int], None] | None = None,
+        on_committed_active: Callable[[bool], None] | None = None,
     ) -> _CancelMemberOutcome:
         """Execute strictly ONE locked ``read_task`` + CAS cancel under ``10(SH)->40(EX)->50(EX)->sorted 81(EX)``.
 
@@ -690,6 +691,7 @@ class _GroupIntervalScanner:
                     updated_at=now_str,
                     actor=actor,
                     mutation_fence=fence,
+                    bump_on_existing=True,
                 )
             pre_commit()
             task_cell = self._tasks.cell(task_id)
@@ -736,6 +738,16 @@ class _GroupIntervalScanner:
         if outcome_tag == "unchanged":
             return "unchanged"
         if outcome_tag == "won" and res.outcome == "won":
+            if on_committed_active is not None:
+                committed = res.value
+                on_committed_active(
+                    committed is not None
+                    and (
+                        committed.active_claim is not None
+                        or committed.current_attempt is not None
+                        or committed.phase not in _TERMINAL_TASK_PHASES
+                    )
+                )
             return "cancelled"
         return "retry"
 
@@ -772,6 +784,7 @@ class _GroupIntervalScanner:
                 obligation_id=cur.obligation_id,
                 group_name=cur.group_name,
                 generation=cur.generation,
+                scan_baseline=cur.scan_baseline,
             )
         if prev_cold_ref is None:
             return None
@@ -783,6 +796,7 @@ class _GroupIntervalScanner:
             obligation_id=cur.obligation_id,
             group_name=cur.group_name,
             generation=cur.generation,
+            scan_baseline=cur.scan_baseline,
         )
 
     def advance_past_item(
@@ -835,6 +849,7 @@ class _GroupIntervalScanner:
         expected_fencing_token: FencingToken | None = None,
         expected_interval: GroupMemberInterval | None = None,
         expected_high_watermark: int | None = None,
+        on_committed_active: Callable[[bool], None] | None = None,
     ) -> Literal["budget", "cancelled", "unchanged", "guard_failed", "claim_changed", "retry", "budget_exhausted"]:
         pub_bytes = _latest_version_file_size(self._layout.task_dir(task_id))
         res_pub = _reserve_read(budget, pub_bytes, allow_first_overrun=allow_first_overrun)
@@ -867,6 +882,7 @@ class _GroupIntervalScanner:
                 expected_interval=expected_interval,
                 expected_high_watermark=expected_high_watermark,
                 on_read_bytes=_rec_bytes,
+                on_committed_active=on_committed_active,
             )
         finally:
             _commit_read(budget, res_pub, read_pub)

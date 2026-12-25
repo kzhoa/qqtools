@@ -51,6 +51,7 @@ from ._group_control_types import (
     _require_type,
     _sign_cursor_dict,
 )
+from ._group_control_worker_removal import classify_worker_removal_stale_outcome
 from .events import (
     NULL_PROJECTION_SINK,
     DomainEvent,
@@ -123,6 +124,8 @@ def _apply_worker_updates(
     group_name: GroupName,
     current_workers: Mapping[str, GroupWorkerEntry],
     updates: Mapping[str, Mapping[str, Any] | None],
+    *,
+    expected_worker_state_epochs: Mapping[str, int] = MappingProxyType({}),
 ) -> tuple[dict[str, GroupWorkerEntry], bool]:
     updated = dict(current_workers)
     changed = False
@@ -131,6 +134,15 @@ def _apply_worker_updates(
         if spec is None:
             if existing is None:
                 continue
+            expected_epoch = expected_worker_state_epochs.get(machine)
+            if expected_epoch is not None and (existing.state != "removing" or existing.state_epoch != expected_epoch):
+                raise ConflictError(
+                    "worker_epoch_mismatch",
+                    f"Cannot purge worker {machine!r} from group {group_name.value!r}: "
+                    f"expected removing at state_epoch={expected_epoch}, "
+                    f"got state={existing.state!r} at state_epoch={existing.state_epoch}.",
+                    reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+                )
             if existing.state == "draining":
                 raise ConflictError(
                     "worker_draining_immutable",
@@ -217,6 +229,8 @@ class GroupWorkerUpdateRequest:
     group_name: GroupName
     worker_updates: Mapping[str, Mapping[str, Any] | None] = field(default_factory=_empty_mapping)
     tx_id: TxId | None = None
+    expected_worker_state_epochs: Mapping[str, int] = field(default_factory=_empty_mapping)
+    expected_worker_set_epoch: int | None = None
 
     def __post_init__(self) -> None:
         _require_type("group_name", self.group_name, GroupName)
@@ -233,6 +247,22 @@ class GroupWorkerUpdateRequest:
                 raise ValidationError("invalid_machine_name", "worker_updates keys must be MachineName or str.")
             normalized[machine_key] = _normalize_worker_update_spec(machine_key, raw_spec)
         object.__setattr__(self, "worker_updates", MappingProxyType(normalized))
+        if not isinstance(self.expected_worker_state_epochs, Mapping):
+            raise ValidationError("invalid_worker_updates", "expected_worker_state_epochs must be a Mapping.")
+        norm_epochs: dict[str, int] = {}
+        for raw_machine, raw_epoch in sorted(self.expected_worker_state_epochs.items(), key=lambda pair: str(pair[0])):
+            if type(raw_machine) is MachineName:
+                m_key = raw_machine.value
+            elif type(raw_machine) is str:
+                m_key = MachineName(raw_machine).value
+            else:
+                raise ValidationError(
+                    "invalid_machine_name", "expected_worker_state_epochs keys must be MachineName or str."
+                )
+            norm_epochs[m_key] = require_strict_int(raw_epoch, f"expected_worker_state_epochs.{m_key}", min_value=0)
+        object.__setattr__(self, "expected_worker_state_epochs", MappingProxyType(norm_epochs))
+        if self.expected_worker_set_epoch is not None:
+            require_strict_int(self.expected_worker_set_epoch, "expected_worker_set_epoch", min_value=0)
 
 
 class GroupControlService:
@@ -505,7 +535,12 @@ class GroupControlService:
                 domain_meta_updates={"group_epoch_digest": new_digest.value},
             )
             deps.scope_fences.mark_pending_pre_write(
-                touch, tx_id=resolved_tx_id, updated_at=now_str, actor=actor, mutation_fence=fence
+                touch,
+                tx_id=resolved_tx_id,
+                updated_at=now_str,
+                actor=actor,
+                mutation_fence=fence,
+                bump_on_existing=True,
             )
             cell = deps.groups.cell(group_name)
             cas_outcome = cell.cas_publish(
@@ -597,10 +632,18 @@ class GroupControlService:
         now_str = _normalize_utc(updated_at)
 
         def _plan(current: GroupAggregate) -> Mapping[str, Any] | None:
+            if req.expected_worker_set_epoch is not None and current.worker_set_epoch != req.expected_worker_set_epoch:
+                raise ConflictError(
+                    "worker_epoch_mismatch",
+                    f"Group {current.name.value!r} worker_set_epoch changed: "
+                    f"expected {req.expected_worker_set_epoch}, got {current.worker_set_epoch}.",
+                    reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+                )
             next_workers, changed = _apply_worker_updates(
                 current.name,
                 current.worker_set,
                 req.worker_updates,
+                expected_worker_state_epochs=req.expected_worker_state_epochs,
             )
             if not changed:
                 return None
@@ -707,6 +750,31 @@ class GroupControlService:
             fence=fence,
         )
 
+    def escalate_worker_removal_terminate(
+        self,
+        group_name: GroupName,
+        machine_name: MachineName,
+        obligation_id: OperationId,
+        *,
+        expected_worker_state_epoch: int,
+        actor: VerifiedActor,
+        tx_id: TxId | None = None,
+        updated_at: datetime | str | None = None,
+        fence: storage_mod.MutationFence | None = None,
+    ) -> bool:
+        """Monotonically escalate an active ``worker_remove`` obligation from drain to ``terminate_running=True``."""
+        return _gc_worker_removal.escalate_worker_removal_terminate(
+            self._rt,
+            group_name,
+            machine_name,
+            obligation_id,
+            expected_worker_state_epoch=expected_worker_state_epoch,
+            actor=actor,
+            tx_id=tx_id,
+            updated_at=updated_at,
+            fence=fence,
+        )
+
     def verify_worker_removal_obligation_binding(
         self,
         *,
@@ -754,4 +822,5 @@ __all__ = (
     "GroupWorkerUpdateRequest",
     "WorkerRemovalStarted",
     "WorkerRemovalStepRequest",
+    "classify_worker_removal_stale_outcome",
 )

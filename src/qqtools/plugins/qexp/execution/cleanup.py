@@ -29,7 +29,14 @@ EvidenceDeleteStatus: TypeAlias = Literal[
     "deleted", "in_progress", "already_absent", "deferred_lock_busy", "blocked_writer_active", "blocked_corrupt"
 ]
 _FORBIDDEN_RANK: Final[int] = 40
-_IMMUTABLE = ("exit.json", "registration.json", "intent.json", "launch_aborted.json", "intent_pending.json")
+_IMMUTABLE = (
+    "exit.json",
+    evidence.LAUNCH_SPAWN_FAILED_FILENAME,
+    "registration.json",
+    "intent.json",
+    "launch_aborted.json",
+    "intent_pending.json",
+)
 _UNSTARTED_PROOFS = frozenset({"unconsumed_closed", "task_cleaned_tombstone", "proven_no_effect"})
 _PROGRESS_NAME = evidence.PROGRESS_MAILBOX_FILENAME
 _PROGRESS_ADV_RE = re.compile(rf"^\.{re.escape(_PROGRESS_NAME)}\.(?:[0-9a-f]{{12}}|[0-9a-f]{{32}})\.tmp\Z")
@@ -203,6 +210,8 @@ def _check_quiescent(
         intent = evidence.read_launch_intent(root, proj, aid) if "intent.json" in present else None
         reg = evidence.read_registration(root, proj, aid) if "registration.json" in present else None
         exit_rec = evidence.read_exit(root, proj, aid) if "exit.json" in present else None
+        if evidence.LAUNCH_SPAWN_FAILED_FILENAME in present:
+            evidence.read_launch_spawn_failed(root, proj, aid)
     except (EvidenceCorruptError, OSError) as exc:
         return "corrupt", _corrupt_reason(exc)
     rex = None if record is None else record.execution

@@ -400,6 +400,62 @@ class _GroupControlRuntime:
             self.deps.storage.ensure_file_and_parent_durable(path, max_bytes=_OBLIGATION_INTENT_MAX_BYTES)
         return hmac_key
 
+    def escalate_obligation_intent_terminate(
+        self,
+        obligation_id: OperationId,
+        *,
+        group_name: GroupName,
+        machine_name: MachineName,
+        fence: storage_mod.MutationFence | None = None,
+    ) -> tuple[bool, str]:
+        """Monotonically escalate ``terminate_running`` from ``False`` to ``True`` while keeping ``cursor_hmac_key``."""
+        path = self.obligation_intent_path(obligation_id)
+        with storage_mod.fenced_mutations(fence):
+            try:
+                raw = self.deps.storage.read_json_limited(
+                    path,
+                    max_bytes=_OBLIGATION_INTENT_MAX_BYTES,
+                    record_type="obligation_ownership_intent",
+                )
+            except FileNotFoundError:
+                _fail(
+                    "missing_obligation_intent",
+                    f"Missing authoritative ownership intent for active obligation {obligation_id.value!r}.",
+                    ProjectReasonCode.INVARIANT_VIOLATION,
+                )
+            except (storage_mod.StrictJsonError, storage_mod.RecordSizeError) as exc:
+                raise FailClosedError(
+                    "corrupt_obligation_intent",
+                    f"Malformed obligation ownership intent at {path}: {exc}",
+                    reason=project_reason(ProjectReasonCode.INVARIANT_VIOLATION),
+                ) from exc
+            raw_obl_id, raw_kind, raw_group, raw_machine, raw_term, stored_key = _validate_obligation_intent_doc(
+                raw, path=path
+            )
+            if (
+                raw_obl_id != obligation_id.value
+                or raw_kind != "worker_remove"
+                or raw_group != group_name.value
+                or raw_machine != machine_name.value
+            ):
+                _fail(
+                    "corrupt_obligation_intent",
+                    f"Obligation intent mismatch for {obligation_id.value!r}: "
+                    f"got ({raw_kind!r}, group={raw_group!r}, machine={raw_machine!r}), "
+                    f"expected ('worker_remove', group={group_name.value!r}, machine={machine_name.value!r}).",
+                )
+            if raw_term is True:
+                return False, stored_key
+            updated_doc = dict(raw)
+            updated_doc["terminate_running"] = True
+            self.deps.storage.atomic_replace_json(
+                path,
+                updated_doc,
+                max_bytes=_OBLIGATION_INTENT_MAX_BYTES,
+            )
+            self.deps.storage.ensure_file_and_parent_durable(path, max_bytes=_OBLIGATION_INTENT_MAX_BYTES)
+            return True, stored_key
+
     def reconcile_committed_pending_if_present(
         self,
         group_name: GroupName,
@@ -481,6 +537,7 @@ class _GroupControlRuntime:
             updated_at=updated_at,
             actor=actor,
             mutation_fence=fence,
+            bump_on_existing=True,
         )
         cell = self.deps.groups.cell(current.name)
         cas_outcome = cell.cas_publish(

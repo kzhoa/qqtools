@@ -52,6 +52,7 @@ from ..storage import (
     StrictJsonError,
     Unknown,
     VersionedCasCell,
+    canonical_json_digest,
     encoded_json_size,
     fenced_mutations,
     pack_pages,
@@ -109,6 +110,21 @@ _PAYLOAD_KEYS: Final = frozenset(
 _OVERFLOW_ROOT_KEYS: Final = frozenset({"page_ref", "digest", "page_count"})
 _OVERFLOW_PAGE_KEYS: Final = frozenset({"schema_version", "scope_key", "prev_page", "items"})
 _PREV_PAGE_KEYS: Final = frozenset({"page_ref", "digest"})
+_EVIDENCE_KEYS: Final = frozenset(
+    {
+        "scope_key",
+        "exists",
+        "scope_incarnation",
+        "cell_incarnation",
+        "rev",
+        "covered_rev",
+        "view_root",
+        "view_root_digest",
+        "domain_meta_digest",
+        "pending_count",
+        "pending_digest",
+    }
+)
 _ROOT_RANK_SCOPES: Final = frozenset({"ready:catalog", "dep:graph"})
 
 
@@ -527,6 +543,167 @@ class ScopeVectorSnapshot:
         return self.entries.get(scope_key)
 
 
+def _compute_pending_digest(intents: Sequence[PendingTxIntent], *, already_sorted: bool = False) -> Digest:
+    ordered = intents if already_sorted else sorted(intents, key=lambda item: (item.registered_at, item.tx_id.value))
+    rows = [{"tx_id": intent.tx_id.value, **intent.to_dict()} for intent in ordered]
+    return Digest(canonical_json_digest(rows))
+
+
+@dataclass(frozen=True, slots=True)
+class ScopeEvidence:
+    """Fixed-size evidence snapshot of one ``ScopeFence`` cell and its pending intents.
+
+    Safe to persist inside bounded scan cursors and compare across lock release/reacquire
+    boundaries. Detects incarnation changes, revision bumps, metadata/view changes, and
+    any added, removed, modified, or still-unresolved pending intents.
+    """
+
+    scope_key: ScopeKey
+    exists: bool
+    scope_incarnation: Incarnation | None
+    cell_incarnation: Incarnation | None
+    rev: int
+    covered_rev: int
+    view_root: str | None
+    view_root_digest: Digest | None
+    domain_meta_digest: Digest
+    pending_count: int
+    pending_digest: Digest
+
+    def __post_init__(self) -> None:
+        _require_type("scope_key", self.scope_key, ScopeKey)
+        require_strict_bool(self.exists, "exists")
+        _require_type("scope_incarnation", self.scope_incarnation, Incarnation, optional=True)
+        _require_type("cell_incarnation", self.cell_incarnation, Incarnation, optional=True)
+        require_strict_int(self.rev, "rev", min_value=0)
+        require_strict_int(self.covered_rev, "covered_rev", min_value=0)
+        if self.covered_rev > self.rev:
+            raise ValidationError("invalid_covered_rev", f"covered_rev ({self.covered_rev}) > rev ({self.rev}).")
+        _validate_view_root(self.scope_key, self.view_root, self.view_root_digest)
+        _require_type("domain_meta_digest", self.domain_meta_digest, Digest)
+        require_strict_int(self.pending_count, "pending_count", min_value=0)
+        _require_type("pending_digest", self.pending_digest, Digest)
+        if self.exists:
+            if self.rev < 1 or self.scope_incarnation is None or self.cell_incarnation is None:
+                raise ValidationError(
+                    "invalid_scope_evidence",
+                    f"Existing scope {self.scope_key.value!r} requires rev >= 1 and incarnations.",
+                )
+        elif self.rev != 0 or self.scope_incarnation is not None or self.cell_incarnation is not None:
+            raise ValidationError(
+                "invalid_scope_evidence",
+                f"Missing scope {self.scope_key.value!r} must have rev=0 and no incarnations.",
+            )
+
+    @property
+    def pending_empty(self) -> bool:
+        """Return ``True`` iff no hot or overflow pending intents exist."""
+        return self.pending_count == 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to canonical JSON-compatible mapping."""
+        return {
+            "scope_key": self.scope_key.value,
+            "exists": self.exists,
+            "scope_incarnation": None if self.scope_incarnation is None else self.scope_incarnation.value,
+            "cell_incarnation": None if self.cell_incarnation is None else self.cell_incarnation.value,
+            "rev": self.rev,
+            "covered_rev": self.covered_rev,
+            "view_root": self.view_root,
+            "view_root_digest": None if self.view_root_digest is None else self.view_root_digest.value,
+            "domain_meta_digest": self.domain_meta_digest.value,
+            "pending_count": self.pending_count,
+            "pending_digest": self.pending_digest.value,
+        }
+
+    def digest(self) -> Digest:
+        """Return a canonical SHA-256 digest binding every field of this evidence."""
+        return Digest(canonical_json_digest(self.to_dict()))
+
+    @classmethod
+    def from_dict(cls, raw: object) -> ScopeEvidence:
+        """Strictly deserialize a ``ScopeEvidence`` mapping."""
+        parsed = _require_exact_keys(raw, _EVIDENCE_KEYS, record_type="scope_evidence")
+        try:
+            return cls(
+                scope_key=ScopeKey(parsed["scope_key"]),
+                exists=parsed["exists"],
+                scope_incarnation=None
+                if parsed["scope_incarnation"] is None
+                else Incarnation(parsed["scope_incarnation"]),
+                cell_incarnation=None
+                if parsed["cell_incarnation"] is None
+                else Incarnation(parsed["cell_incarnation"]),
+                rev=parsed["rev"],
+                covered_rev=parsed["covered_rev"],
+                view_root=parsed["view_root"],
+                view_root_digest=None if parsed["view_root_digest"] is None else Digest(parsed["view_root_digest"]),
+                domain_meta_digest=Digest(parsed["domain_meta_digest"]),
+                pending_count=parsed["pending_count"],
+                pending_digest=Digest(parsed["pending_digest"]),
+            )
+        except ValidationError as exc:
+            _raise_fail_closed(f"Invalid scope evidence: {exc}", code="corrupt_scope_evidence", cause=exc)
+
+
+def build_scope_evidence(
+    scope_key: ScopeKey,
+    snapshot: ScopeFenceSnapshot | None,
+    pending_intents: Sequence[PendingTxIntent] = (),
+    *,
+    _already_sorted: bool = False,
+) -> ScopeEvidence:
+    """Build a fixed-size ``ScopeEvidence`` from a snapshot and its full pending intents."""
+    _require_type("scope_key", scope_key, ScopeKey)
+    _require_type("snapshot", snapshot, ScopeFenceSnapshot, optional=True)
+    if snapshot is None:
+        return ScopeEvidence(
+            scope_key=scope_key,
+            exists=False,
+            scope_incarnation=None,
+            cell_incarnation=None,
+            rev=0,
+            covered_rev=0,
+            view_root=None,
+            view_root_digest=None,
+            domain_meta_digest=Digest(canonical_json_digest({})),
+            pending_count=0,
+            pending_digest=_compute_pending_digest((), already_sorted=True),
+        )
+    if snapshot.scope_key != scope_key:
+        raise ValidationError("scope_evidence_mismatch", f"Snapshot mismatch for {scope_key.value!r}.")
+    intents = tuple(pending_intents)
+    for item in intents:
+        _require_type("pending_intents", item, PendingTxIntent)
+    expected_count = len(snapshot.pending) + snapshot.overflow_count
+    if len(intents) != expected_count:
+        raise ValidationError(
+            "incomplete_pending_evidence",
+            f"Scope {scope_key.value!r} requires {expected_count} pending intents, got {len(intents)}.",
+        )
+    if snapshot.pending:
+        by_tx = {item.tx_id.value: item for item in intents}
+        for tx_key, hot_intent in snapshot.pending.items():
+            if by_tx.get(tx_key) != hot_intent:
+                raise ValidationError(
+                    "inconsistent_pending_evidence",
+                    f"Hot pending intent {tx_key!r} missing or mismatched for scope {scope_key.value!r}.",
+                )
+    return ScopeEvidence(
+        scope_key=scope_key,
+        exists=True,
+        scope_incarnation=snapshot.scope_incarnation,
+        cell_incarnation=snapshot.cell_incarnation,
+        rev=snapshot.rev.value,
+        covered_rev=snapshot.covered_rev,
+        view_root=snapshot.view_root,
+        view_root_digest=snapshot.view_root_digest,
+        domain_meta_digest=Digest(canonical_json_digest(dict(snapshot.domain_meta))),
+        pending_count=len(intents),
+        pending_digest=_compute_pending_digest(intents, already_sorted=_already_sorted),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ClearScopeTxRequest:
     """Request to clear completed transaction intents and optionally advance view metadata."""
@@ -540,6 +717,7 @@ class ClearScopeTxRequest:
     view_root_digest: Digest | None = None
     update_view: bool = False
     domain_meta_updates: Mapping[str, Any] | None = None
+    clear_domain_meta_keys: tuple[str, ...] = ()
     updated_at: datetime | str | None = None
 
     def __post_init__(self) -> None:
@@ -551,6 +729,15 @@ class ClearScopeTxRequest:
             _validate_view_root(self.scope_key, self.view_root, self.view_root_digest)
         if self.domain_meta_updates is not None:
             object.__setattr__(self, "domain_meta_updates", _validate_domain_meta(self.domain_meta_updates))
+        if isinstance(self.clear_domain_meta_keys, (str, bytes, bytearray)) or not isinstance(
+            self.clear_domain_meta_keys, Sequence
+        ):
+            raise ValidationError("invalid_clear_domain_meta_keys", "clear_domain_meta_keys must be a sequence of str.")
+        clear_keys = tuple(self.clear_domain_meta_keys)
+        for key in clear_keys:
+            if type(key) is not str or key not in _META_ALLOWED_KEYS:
+                raise ValidationError("invalid_clear_domain_meta_keys", f"Unknown domain_meta key: {key!r}.")
+        object.__setattr__(self, "clear_domain_meta_keys", clear_keys)
 
 
 @dataclass(frozen=True, slots=True)
@@ -885,7 +1072,14 @@ class ScopeFenceStore:
             cell_incarnation=Incarnation(result.proof.cell_incarnation),
         )
 
-    def _prepare_mark_pending(self, touch: ScopeTouch, *, tx_id: TxId, updated_at: str) -> _PreparedMarkPending:
+    def _prepare_mark_pending(
+        self,
+        touch: ScopeTouch,
+        *,
+        tx_id: TxId,
+        updated_at: str,
+        bump_on_existing: bool = False,
+    ) -> _PreparedMarkPending:
         current = self._load_for_write(touch.scope_key)
         current_meta = dict(current.domain_meta) if current is not None else {}
         touch_meta = dict(touch.domain_meta_updates or {})
@@ -913,7 +1107,7 @@ class ScopeFenceStore:
                 evicted=(),
                 domain_meta=current_meta,
                 updated_at=updated_at,
-                is_noop=True,
+                is_noop=not bump_on_existing,
             )
         intent = PendingTxIntent(
             tx_id=tx_id,
@@ -1115,6 +1309,53 @@ class ScopeFenceStore:
         combined = (*snapshot.pending.values(), *overflow_items)
         return tuple(sorted(combined, key=lambda intent: (intent.registered_at, intent.tx_id.value)))
 
+    def capture_scope_evidence(
+        self,
+        scope_keys: Sequence[ScopeKey],
+        *,
+        ensure_durable: bool = False,
+    ) -> tuple[ScopeEvidence, ...]:
+        """Capture fixed-size ``ScopeEvidence`` (including full pending intents) in lock order."""
+        unique_keys = list(dict.fromkeys(_validate_sequence("scope_keys", scope_keys, ScopeKey)))
+        if not unique_keys:
+            return ()
+        vector = self.read_scope_vector(unique_keys, ensure_durable=ensure_durable)
+        out: list[ScopeEvidence] = []
+        for scope_key in unique_keys:
+            snapshot = vector.get(scope_key)
+            if snapshot is None:
+                out.append(build_scope_evidence(scope_key, None))
+            else:
+                intents = self.iter_pending_intents(snapshot, ensure_durable=ensure_durable)
+                out.append(build_scope_evidence(scope_key, snapshot, intents, _already_sorted=True))
+        return tuple(out)
+
+    def verify_scope_evidence_unchanged(
+        self,
+        expected: Sequence[ScopeEvidence],
+        *,
+        ensure_durable: bool = False,
+        fail_on_pending: bool = False,
+    ) -> tuple[ScopeKey, ...]:
+        """Re-read ``expected`` scopes and return keys that changed (or have pending intents if requested).
+
+        Returns an empty tuple ``()`` iff every scope matches its captured incarnation, rev,
+        covered_rev, view metadata, and pending-intent digest (and is clean when ``fail_on_pending=True``).
+        """
+        expected_items = _validate_sequence("expected", expected, ScopeEvidence)
+        require_strict_bool(fail_on_pending, "fail_on_pending")
+        if not expected_items:
+            return ()
+        # Deduplicate while keeping last-seen order check for every entry.
+        keys = tuple(dict.fromkeys(item.scope_key for item in expected_items))
+        live_by_key = {ev.scope_key: ev for ev in self.capture_scope_evidence(keys, ensure_durable=ensure_durable)}
+        offending: dict[ScopeKey, None] = {}
+        for expected_ev in expected_items:
+            live_ev = live_by_key[expected_ev.scope_key]
+            if live_ev != expected_ev or (fail_on_pending and not live_ev.pending_empty):
+                offending[expected_ev.scope_key] = None
+        return tuple(offending)
+
     def mark_pending_pre_write(
         self,
         touch: ScopeTouch,
@@ -1123,15 +1364,22 @@ class ScopeFenceStore:
         updated_at: datetime | str | None = None,
         actor: VerifiedActor | None = None,
         mutation_fence: MutationFence | None = None,
+        bump_on_existing: bool = False,
     ) -> ScopeFenceSnapshot:
         """Register a pending pre-write intent under caller-held ``10(SH)`` + ``80/81(EX)`` locks."""
         _require_type("touch", touch, ScopeTouch)
         _require_type("tx_id", tx_id, TxId)
         _require_type("actor", actor, VerifiedActor, optional=True)
+        require_strict_bool(bump_on_existing, "bump_on_existing")
         _validate_mutation_fence(mutation_fence)
         timestamp = _format_utc_input(updated_at)
         with fenced_mutations(mutation_fence):
-            plan = self._prepare_mark_pending(touch, tx_id=tx_id, updated_at=timestamp)
+            plan = self._prepare_mark_pending(
+                touch,
+                tx_id=tx_id,
+                updated_at=timestamp,
+                bump_on_existing=bump_on_existing,
+            )
             return self._commit_mark_pending(plan)
 
     def clear_scope_tx(
@@ -1163,6 +1411,9 @@ class ScopeFenceStore:
             update_view = req.update_view or req.view_root is not None or req.view_root_digest is not None
             view_root = req.view_root if update_view else current.view_root
             view_root_digest = req.view_root_digest if update_view else current.view_root_digest
+            new_meta = {k: v for k, v in current.domain_meta.items() if k not in req.clear_domain_meta_keys}
+            if req.domain_meta_updates:
+                new_meta.update(req.domain_meta_updates)
             return self._publish(
                 req.scope_key,
                 current,
@@ -1173,7 +1424,7 @@ class ScopeFenceStore:
                 covered_rev=covered_rev,
                 view_root=view_root,
                 view_root_digest=view_root_digest,
-                domain_meta={**current.domain_meta, **(req.domain_meta_updates or {})},
+                domain_meta=new_meta,
                 updated_at=_format_utc_input(req.updated_at),
             )
 
@@ -1257,12 +1508,14 @@ __all__ = (
     "PendingTxIntent",
     "ScopeDomain",
     "ScopeEntityKind",
+    "ScopeEvidence",
     "ScopeFenceSnapshot",
     "ScopeFenceStore",
     "ScopeOverflowRoot",
     "ScopeTouch",
     "ScopeVectorSnapshot",
     "SharedScopeFenceLockRank",
+    "build_scope_evidence",
     "scope_domain",
     "scope_lock_rank",
 )

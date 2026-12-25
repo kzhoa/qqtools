@@ -7,7 +7,7 @@ and ``CoverageState`` (zero duplicate coverage definitions) and uses
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
 from functools import lru_cache
@@ -25,6 +25,7 @@ _EMPTY_OK_STR: frozenset[str] = frozenset({"summary", "content", "message"})
 _SIGNED_INT: frozenset[str] = frozenset({"exit_code", "queue_rank"})
 _MIN1_INT: frozenset[str] = frozenset({"attempt_number", "fencing_token", "pid", "protocol_version", "schema_format"})
 _VALID_STOP_REASONS: frozenset[str] = frozenset({"exhausted", "page_full", "budget_exhausted", "candidate_limit"})
+_VALID_OWNERSHIP_STATES: frozenset[str] = frozenset({"supervised", "unsupervised", "unknown"})
 
 
 def _req_type(name: str, val: object, expected: type[Any], *, opt: bool = False) -> None:
@@ -185,6 +186,43 @@ class HintAction(_ViewModelBase):
 
 
 @dataclass(frozen=True, slots=True)
+class OwnershipObservationView(_ViewModelBase, Mapping[str, Any]):
+    state: str
+    unsupervised: bool
+    task_id: str
+    attempt_id: str | None = None
+    machine_name: str | None = None
+    claim_runtime_id: str | None = None
+    claim_registration_generation: str | None = None
+    registration_status: str | None = None
+    registration_runtime_id: str | None = None
+    registration_generation: str | None = None
+    reason: ReasonRef | None = None
+    detail: str | None = None
+
+    def __post_init__(self) -> None:
+        _ViewModelBase.__post_init__(self)
+        if self.state not in _VALID_OWNERSHIP_STATES:
+            raise ValidationError("invalid_ownership_state", f"Invalid ownership state: {self.state!r}.")
+        if self.unsupervised != (self.state == "unsupervised"):
+            raise ValidationError(
+                "invalid_ownership_unsupervised",
+                f"unsupervised={self.unsupervised!r} inconsistent with state={self.state!r}.",
+            )
+
+    def __getitem__(self, key: str) -> Any:
+        if any(f.name == key for f in fields(self)):
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return (f.name for f in fields(self))
+
+    def __len__(self) -> int:
+        return len(fields(self))
+
+
+@dataclass(frozen=True, slots=True)
 class ProgressView(_ViewModelBase):
     status: str
     source: str | None = None
@@ -198,6 +236,7 @@ class ProgressView(_ViewModelBase):
     eta_seconds: float | None = None
     reason: ReasonRef | None = None
     detail: str | None = None
+    observation_state: str = "unavailable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +287,7 @@ class TaskShowView(_HintedEnvelopeView):
     blocking_dependencies: tuple[str, ...] = ()
     observation_state: str = "available"
     command: tuple[str, ...] | None = None
+    ownership_observation: OwnershipObservationView | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,6 +334,7 @@ class TaskWhyView(_HintedEnvelopeView):
     group_dispatch_state: str | None = None
     failure_log_tail: str | None = None
     last_attempt: AttemptSummaryView | None = None
+    ownership_observation: OwnershipObservationView | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,6 +528,13 @@ class MachineStatusView(_HealthStatusView):
     cpu_policy: Mapping[str, Any] | None = None
     held_gpu_ids: tuple[int, ...] = ()
     held_cpu_slots: int = 0
+    intake: str = "unknown"
+    recovery: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
+    requires_action: bool = False
+    roster_known: bool = False
+    projects: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
+    issues: tuple[Mapping[str, Any], ...] = ()
+    capabilities: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
 
 
 @dataclass(frozen=True, slots=True)
@@ -555,6 +603,13 @@ class _DoctorView(_HintedEnvelopeView):
 @dataclass(frozen=True, slots=True)
 class MachineDoctorView(_DoctorView):
     runtime_root: str
+    intake: str = "unknown"
+    recovery: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
+    requires_action: bool = False
+    roster_known: bool = False
+    projects: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
+    issues: tuple[Mapping[str, Any], ...] = ()
+    capabilities: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
 
 
 @dataclass(frozen=True, slots=True)
@@ -562,6 +617,8 @@ class ProjectDoctorView(_DoctorView):
     shared_root: str
     project_id: str | None = None
     schema_format: int | None = None
+    optional_actions: tuple[Mapping[str, Any], ...] = ()
+    capabilities: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
 
 
 @dataclass(frozen=True, slots=True)
@@ -646,6 +703,7 @@ __all__ = (
     "MachineStatusView",
     "ObservationMeta",
     "OperationInspectView",
+    "OwnershipObservationView",
     "PrelaunchObservationView",
     "ProgressView",
     "ProjectDoctorView",

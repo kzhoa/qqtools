@@ -1,16 +1,20 @@
-"""Dual-bounded immutable paging, CRC32 framed journal, and zero-``ctypes`` directory scanner.
+"""Dual-bounded immutable paging, CRC32 framed journal, and bounded directory scanners.
 
-Pure storage mechanism module: zero ``ctypes``, zero ``seekdir``/``telldir``,
+Pure storage mechanism module: zero ``seekdir``/``telldir``, zero ``ctypes._Dirent``,
 zero ``json``, zero ``fcntl``, zero ``Path.resolve()``, and zero ``kernel/`` imports.
 """
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import os
+import platform
 import posixpath
 import re
 import stat
+import struct
+import sys
 import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -763,6 +767,218 @@ class LexPage:
     stamp: DirectoryStamp
 
 
+@dataclass(frozen=True, slots=True)
+class ResumableDirectoryPage:
+    """Bounded cold-resumable directory page backed by Linux ``SYS_getdents64`` cookies.
+
+    ``next_cookie`` is the exact opaque kernel ``d_off`` pointing to the entry immediately
+    following the last raw entry inspected in this call, or ``None`` when ``is_complete``
+    or ``stamp_changed`` is ``True``.
+    """
+
+    paths: tuple[Path, ...]
+    entries_visited: int
+    bytes_read: int
+    is_complete: bool
+    next_cookie: int | None
+    stamp: DirectoryStamp
+    stamp_changed: bool
+
+
+_SYS_GETDENTS64_BY_ARCH: dict[str, int] = {
+    "x86_64": 217,
+    "aarch64": 61,
+    "arm64": 61,
+}
+_DIRENT64_HEADER_STRUCT = struct.Struct("<QqHB")
+_DIRENT64_HEADER_SIZE = _DIRENT64_HEADER_STRUCT.size  # 19 bytes: d_ino, d_off, d_reclen, d_type
+_MIN_GETDENTS_BUFFER_BYTES = 280  # 19 header + 255 NAME_MAX + 1 NUL + alignment
+_DEFAULT_GETDENTS_BUFFER_BYTES = 16_384
+_DEFAULT_MAX_ENTRIES_INSPECTED = 64
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+_CACHED_GETDENTS64_SYSCALL: tuple[int, Any] | None = None
+
+
+def _load_getdents64_syscall() -> tuple[int, Any]:
+    global _CACHED_GETDENTS64_SYSCALL
+    if _CACHED_GETDENTS64_SYSCALL is not None:
+        return _CACHED_GETDENTS64_SYSCALL
+    if sys.platform != "linux":
+        raise OSError(errno.ENOSYS, f"SYS_getdents64 requires Linux, got {sys.platform!r}")
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        raise OSError(
+            errno.ENOSYS, f"SYS_getdents64 requires 64-bit ABI, got {ctypes.sizeof(ctypes.c_void_p)}-byte ptr"
+        )
+    machine = platform.machine()
+    sysno = _SYS_GETDENTS64_BY_ARCH.get(machine)
+    if sysno is None:
+        raise OSError(errno.ENOSYS, f"SYS_getdents64 syscall number unknown for arch {machine!r}")
+    libc = ctypes.CDLL(None, use_errno=True)
+    syscall_fn = libc.syscall
+    syscall_fn.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+    syscall_fn.restype = ctypes.c_long
+    _CACHED_GETDENTS64_SYSCALL = (sysno, syscall_fn)
+    return _CACHED_GETDENTS64_SYSCALL
+
+
+def _getdents64_read(dir_fd: int, buf: ctypes.Array[ctypes.c_char], buf_size: int, target: Path) -> int:
+    sysno, syscall_fn = _load_getdents64_syscall()
+    while True:
+        ctypes.set_errno(0)
+        n = syscall_fn(sysno, dir_fd, buf, buf_size)
+        if n >= 0:
+            return int(n)
+        err = ctypes.get_errno()
+        if err == errno.EINTR:
+            continue
+        raise OSError(err, os.strerror(err), str(target))
+
+
+def scan_directory_resumable_page(
+    directory: Path,
+    *,
+    limit: int,
+    resume_cookie: int | None = None,
+    expected_stamp: DirectoryStamp | None = None,
+    suffix: str = ".json",
+    select_dirs: bool = False,
+    max_entries_inspected: int | None = None,
+    buffer_bytes: int = _DEFAULT_GETDENTS_BUFFER_BYTES,
+) -> ResumableDirectoryPage:
+    """Scan one strictly bounded, cross-process cold-resumable page via ``SYS_getdents64``.
+
+    Opens ``directory`` with ``O_DIRECTORY | O_NOFOLLOW``, verifies ``DirectoryStamp``
+    against ``expected_stamp`` if provided (and again after scanning before closing),
+    optionally seeks to ``resume_cookie`` (the exact opaque signed 64-bit kernel ``d_off``
+    from a prior page), and reads raw ``linux_dirent64`` records until ``limit`` matches
+    are collected, ``max_entries_inspected`` raw entries are visited, or EOF is reached.
+
+    If the directory stamp does not match ``expected_stamp`` on open or changes during
+    the scan, returns ``stamp_changed=True``, ``is_complete=False``, and ``next_cookie=None``.
+    """
+    _require_positive_int(limit, "limit")
+    if resume_cookie is not None:
+        if type(resume_cookie) is not int:
+            raise ValueError(f"resume_cookie must be a strict int or None, got {resume_cookie!r}")
+        if not (_INT64_MIN <= resume_cookie <= _INT64_MAX):
+            raise ValueError(f"resume_cookie out of signed 64-bit range: {resume_cookie!r}")
+    if max_entries_inspected is None:
+        effective_max_entries = max(limit, _DEFAULT_MAX_ENTRIES_INSPECTED)
+    else:
+        effective_max_entries = _require_positive_int(max_entries_inspected, "max_entries_inspected")
+    _require_positive_int(buffer_bytes, "buffer_bytes")
+    if buffer_bytes < _MIN_GETDENTS_BUFFER_BYTES:
+        raise ValueError(f"buffer_bytes must be >= {_MIN_GETDENTS_BUFFER_BYTES}, got {buffer_bytes!r}")
+
+    _load_getdents64_syscall()
+
+    target = Path(directory)
+    check_io_boundary(target)
+
+    with open_directory_nofollow(target) as dir_fd:
+        st = os.fstat(dir_fd)
+        current_stamp = DirectoryStamp(dev=st.st_dev, ino=st.st_ino, ctime_ns=st.st_ctime_ns)
+        if expected_stamp is not None and current_stamp != expected_stamp:
+            return ResumableDirectoryPage(
+                paths=(),
+                entries_visited=0,
+                bytes_read=0,
+                is_complete=False,
+                next_cookie=None,
+                stamp=current_stamp,
+                stamp_changed=True,
+            )
+
+        if resume_cookie is not None:
+            os.lseek(dir_fd, resume_cookie, os.SEEK_SET)
+
+        buf = ctypes.create_string_buffer(buffer_bytes)
+        paths: list[Path] = []
+        entries_visited = 0
+        bytes_read = 0
+        last_cookie: int | None = None
+        hit_eof = False
+
+        while len(paths) < limit and entries_visited < effective_max_entries:
+            n = _getdents64_read(dir_fd, buf, buffer_bytes, target)
+            if n == 0:
+                hit_eof = True
+                break
+            bytes_read += n
+            raw = buf.raw[:n]
+            offset = 0
+            while offset < n and len(paths) < limit and entries_visited < effective_max_entries:
+                if offset + _DIRENT64_HEADER_SIZE > n:
+                    raise OSError(errno.EIO, "truncated linux_dirent64 header", str(target))
+                _d_ino, d_off, d_reclen, _d_type = _DIRENT64_HEADER_STRUCT.unpack_from(raw, offset)
+                if d_reclen < _DIRENT64_HEADER_SIZE + 1 or d_reclen % 8 != 0 or offset + d_reclen > n:
+                    raise OSError(errno.EIO, f"invalid linux_dirent64 d_reclen={d_reclen}", str(target))
+                name_start = offset + _DIRENT64_HEADER_SIZE
+                try:
+                    name_end = raw.index(b"\x00", name_start, offset + d_reclen)
+                except ValueError as exc:
+                    raise OSError(errno.EIO, "unterminated linux_dirent64 d_name", str(target)) from exc
+                raw_name = raw[name_start:name_end]
+                offset += d_reclen
+
+                entries_visited += 1
+                last_cookie = d_off
+
+                if raw_name in (b".", b".."):
+                    continue
+
+                try:
+                    entry_st = os.lstat(raw_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+
+                name = os.fsdecode(raw_name)
+                if stat.S_ISLNK(entry_st.st_mode):
+                    raise SymlinkRejectedError(f"symlink rejected during resumable directory scan: {target / name}")
+                if select_dirs:
+                    if not stat.S_ISDIR(entry_st.st_mode):
+                        continue
+                elif not stat.S_ISREG(entry_st.st_mode):
+                    continue
+                if suffix and not name.endswith(suffix):
+                    continue
+
+                paths.append(target / name)
+
+        end_st = os.fstat(dir_fd)
+        end_stamp = DirectoryStamp(dev=end_st.st_dev, ino=end_st.st_ino, ctime_ns=end_st.st_ctime_ns)
+        if end_stamp != current_stamp:
+            return ResumableDirectoryPage(
+                paths=(),
+                entries_visited=entries_visited,
+                bytes_read=bytes_read,
+                is_complete=False,
+                next_cookie=None,
+                stamp=end_stamp,
+                stamp_changed=True,
+            )
+
+    if not hit_eof:
+        if last_cookie is None or last_cookie == 0:
+            raise OSError(errno.EIO, f"unusable linux_dirent64 continuation cookie: {last_cookie!r}", str(target))
+        if resume_cookie is not None and last_cookie == resume_cookie:
+            raise OSError(
+                errno.EIO, f"non-progressing linux_dirent64 continuation cookie: {last_cookie!r}", str(target)
+            )
+
+    return ResumableDirectoryPage(
+        paths=tuple(paths),
+        entries_visited=entries_visited,
+        bytes_read=bytes_read,
+        is_complete=hit_eof,
+        next_cookie=None if hit_eof else last_cookie,
+        stamp=current_stamp,
+        stamp_changed=False,
+    )
+
+
 def directory_stamp(path: Path) -> DirectoryStamp:
     """Return ``DirectoryStamp(dev, ino, ctime_ns)`` using ``open_directory_nofollow``."""
     target = Path(path)
@@ -990,6 +1206,7 @@ __all__ = (
     "PageBudget",
     "PageDigestRef",
     "PageSlice",
+    "ResumableDirectoryPage",
     "decode_frames",
     "directory_stamp",
     "encode_frame",
@@ -997,6 +1214,7 @@ __all__ = (
     "pack_pages",
     "read_immutable_page",
     "scan_directory_lex_page",
+    "scan_directory_resumable_page",
     "validate_regular_within_root",
     "write_immutable_page",
     "FramedJournal",

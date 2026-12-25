@@ -9,8 +9,8 @@ from __future__ import annotations
 import hashlib
 import re
 import secrets
-from collections.abc import Callable, Collection, Mapping, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import IntEnum
@@ -31,6 +31,7 @@ from .layout import (
     DEPENDENCY_PAGE_MAX_BYTES,
     DEPENDENCY_SHARD_COUNT,
     DEPENDENCY_TX_MAX_BYTES,
+    SUBMISSION_MANIFEST_MAX_BYTES,
     ProjectLayout,
     dependency_shard_index,
     dependency_shard_scope_key,
@@ -39,6 +40,7 @@ from .layout import (
 )
 from .locks import SHARED_LOCK_RANKS, LockSpec, ProjectLockManager
 from .scope_fence import ScopeTouch
+from .submission_pages import SubmissionManifest
 from .task_cell import TaskAggregate, TaskCellStore, TxDecisionRecord
 from .tx import ProjectTx, TxCommitResult
 
@@ -175,13 +177,14 @@ def _new_tx_id(prefix: str = "dep") -> kernel.TxId:
 
 
 def _retry_tx_id(base_tx_id: kernel.TxId | None, attempt: int, *, prefix: str = "dep") -> kernel.TxId:
-    """Return a fresh bounded ``TxId`` for each CAS retry attempt to avoid ScopeFence conflicts."""
+    """Return a deterministic bounded ``TxId`` for each CAS retry attempt."""
     if base_tx_id is None:
         return _new_tx_id(prefix)
     if attempt == 0:
         return base_tx_id
     max_len = kernel.ProtocolBounds.MAX_IDENTIFIER_LENGTH
-    suffix = f"-r{attempt}-{secrets.token_hex(4)}"
+    tag = hashlib.sha256(f"{base_tx_id.value}:r{attempt}".encode("utf-8")).hexdigest()[:8]
+    suffix = f"-r{attempt}-{tag}"
     head = base_tx_id.value[: max(1, max_len - len(suffix))].rstrip("-_.:")
     return kernel.TxId(f"{head or prefix}{suffix}")
 
@@ -350,31 +353,36 @@ def would_create_cycle(
     return False
 
 
-def _batch_would_create_cycle(
-    existing_edges: Mapping[str, Collection[str]],
+def _reachable_batch_would_create_cycle(
     batch_updates: Mapping[str, Collection[str]],
+    load_node_edges: Callable[[str], Collection[str]],
 ) -> tuple[bool, str | None]:
-    """Check whether applying all ``batch_updates`` together onto ``existing_edges`` introduces a cycle."""
-    merged: dict[str, tuple[str, ...]] = {
-        src: tuple(prereqs) for src, prereqs in existing_edges.items() if src not in batch_updates
-    }
+    """Check whether applying ``batch_updates`` introduces a cycle, loading only reachable nodes."""
+    overlay: dict[str, tuple[str, ...]] = {}
     for src, prereqs in batch_updates.items():
         normalized = tuple(prereqs)
         if src in normalized:
             return True, src
-        merged[src] = normalized
+        overlay[src] = normalized
 
     # Iterative three-color DFS across updated roots.
+    # Because the persisted graph is a DAG, any newly created cycle must pass through a root in batch_updates.
     # 0 = unvisited, 1 = visiting, 2 = done.
     state: dict[str, int] = {}
-    for root in sorted(batch_updates):
+    loaded: dict[str, tuple[str, ...]] = {}
+    for root in sorted(overlay):
         if state.get(root, 0) != 0:
             continue
         stack: list[tuple[str, int]] = [(root, 0)]
         state[root] = 1
         while stack:
             node, idx = stack[-1]
-            neighbors = merged.get(node, ())
+            if node in overlay:
+                neighbors = overlay[node]
+            else:
+                if node not in loaded:
+                    loaded[node] = tuple(load_node_edges(node))
+                neighbors = loaded[node]
             if idx < len(neighbors):
                 stack[-1] = (node, idx + 1)
                 nxt = neighbors[idx]
@@ -388,6 +396,17 @@ def _batch_would_create_cycle(
                 state[node] = 2
                 stack.pop()
     return False, None
+
+
+def _batch_would_create_cycle(
+    existing_edges: Mapping[str, Collection[str]],
+    batch_updates: Mapping[str, Collection[str]],
+) -> tuple[bool, str | None]:
+    """Check whether applying all ``batch_updates`` together onto ``existing_edges`` introduces a cycle."""
+    return _reachable_batch_would_create_cycle(
+        batch_updates,
+        lambda node: tuple(existing_edges.get(node, ())),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -830,6 +849,274 @@ class DependencyGraphSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class DependencyEdgeScanCursor:
+    """Fixed-size O(1) continuation cursor for budgeted forward edge-page scanning."""
+
+    graph_rev: int
+    graph_incarnation: kernel.Incarnation | None
+    shard: str
+    page_ref: str
+    page_digest: kernel.Digest
+    pages_in_shard: int
+    entries_in_shard: int
+    expected_page_count: int
+    expected_entry_count: int
+
+    def __post_init__(self) -> None:
+        kernel.require_strict_int(self.graph_rev, "graph_rev", min_value=0)
+        if self.graph_incarnation is not None and type(self.graph_incarnation) is not kernel.Incarnation:
+            raise kernel.ValidationError("invalid_graph_incarnation", "Expected Incarnation or None.")
+        _validate_shard(self.shard)
+        _validate_ref(self.page_ref, _PAGE_REF_RE, "edge_page_ref")
+        if type(self.page_digest) is not kernel.Digest:
+            raise kernel.ValidationError("invalid_page_digest", "page_digest must be Digest.")
+        kernel.require_strict_int(self.pages_in_shard, "pages_in_shard", min_value=0)
+        kernel.require_strict_int(self.entries_in_shard, "entries_in_shard", min_value=0)
+        kernel.require_strict_int(self.expected_page_count, "expected_page_count", min_value=1)
+        kernel.require_strict_int(self.expected_entry_count, "expected_entry_count", min_value=0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "graph_rev": self.graph_rev,
+            "graph_incarnation": None if self.graph_incarnation is None else self.graph_incarnation.value,
+            "shard": self.shard,
+            "page_ref": self.page_ref,
+            "page_digest": self.page_digest.value,
+            "pages_in_shard": self.pages_in_shard,
+            "entries_in_shard": self.entries_in_shard,
+            "expected_page_count": self.expected_page_count,
+            "expected_entry_count": self.expected_entry_count,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: object) -> DependencyEdgeScanCursor:
+        mapping = _req_keys(
+            raw,
+            frozenset(
+                {
+                    "graph_rev",
+                    "graph_incarnation",
+                    "shard",
+                    "page_ref",
+                    "page_digest",
+                    "pages_in_shard",
+                    "entries_in_shard",
+                    "expected_page_count",
+                    "expected_entry_count",
+                }
+            ),
+            "dependency_edge_scan_cursor",
+        )
+        inc_raw = mapping["graph_incarnation"]
+        return cls(
+            graph_rev=mapping["graph_rev"],
+            graph_incarnation=None if inc_raw is None else kernel.Incarnation(inc_raw),
+            shard=mapping["shard"],
+            page_ref=mapping["page_ref"],
+            page_digest=kernel.Digest(mapping["page_digest"]),
+            pages_in_shard=mapping["pages_in_shard"],
+            entries_in_shard=mapping["entries_in_shard"],
+            expected_page_count=mapping["expected_page_count"],
+            expected_entry_count=mapping["expected_entry_count"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DependencyEdgePageStep:
+    """Result of reading at most one immutable forward dependency edge page."""
+
+    graph_rev: int
+    graph_incarnation: kernel.Incarnation | None
+    shard: str | None
+    page_ref: str | None
+    page: DependencyEdgePage | None
+    next_cursor: DependencyEdgeScanCursor | None
+    done: bool
+    stale: bool = False
+    exhausted_reason: kernel.ExhaustionReason | None = None
+
+
+def read_dependency_edge_page_step(
+    page_reader: Any,
+    snapshot: DependencyGraphSnapshot,
+    *,
+    cursor: DependencyEdgeScanCursor | None = None,
+    ensure_durable: bool = True,
+    budget: kernel.WorkBudget | None = None,
+) -> DependencyEdgePageStep:
+    """Read at most one forward edge page from ``snapshot``, binding ``(graph_rev, cell_incarnation)``."""
+    if type(snapshot) is not DependencyGraphSnapshot:
+        raise kernel.ValidationError("invalid_graph_snapshot", "Expected DependencyGraphSnapshot.")
+    if cursor is not None and type(cursor) is not DependencyEdgeScanCursor:
+        raise kernel.ValidationError("invalid_edge_scan_cursor", "Expected DependencyEdgeScanCursor or None.")
+    kernel.require_strict_bool(ensure_durable, "ensure_durable")
+
+    sorted_shards = sorted(snapshot.edge_shards)
+    if cursor is not None:
+        if cursor.graph_rev != snapshot.graph_rev or cursor.graph_incarnation != snapshot.cell_incarnation:
+            return DependencyEdgePageStep(
+                graph_rev=snapshot.graph_rev,
+                graph_incarnation=snapshot.cell_incarnation,
+                shard=None,
+                page_ref=None,
+                page=None,
+                next_cursor=None,
+                done=False,
+                stale=True,
+            )
+        active = cursor
+    else:
+        if not sorted_shards:
+            return DependencyEdgePageStep(
+                graph_rev=snapshot.graph_rev,
+                graph_incarnation=snapshot.cell_incarnation,
+                shard=None,
+                page_ref=None,
+                page=None,
+                next_cursor=None,
+                done=True,
+            )
+        first_shard = sorted_shards[0]
+        first_ref = snapshot.edge_shards[first_shard]
+        active = DependencyEdgeScanCursor(
+            graph_rev=snapshot.graph_rev,
+            graph_incarnation=snapshot.cell_incarnation,
+            shard=first_shard,
+            page_ref=first_ref.ref,
+            page_digest=first_ref.digest,
+            pages_in_shard=0,
+            entries_in_shard=0,
+            expected_page_count=first_ref.page_count,
+            expected_entry_count=first_ref.entry_count,
+        )
+
+    reservation: kernel.BudgetReservation | None = None
+    if budget is not None:
+        reservation = budget.reserve(max_operations=1, max_bytes=DEPENDENCY_PAGE_MAX_BYTES)
+        if reservation is None:
+            return DependencyEdgePageStep(
+                graph_rev=snapshot.graph_rev,
+                graph_incarnation=snapshot.cell_incarnation,
+                shard=None,
+                page_ref=None,
+                page=None,
+                next_cursor=active,
+                done=False,
+                exhausted_reason=budget.snapshot().exhaustion_reason,
+            )
+    committed = False
+    try:
+        page = page_reader.read_dependency_edge_page(
+            active.page_ref,
+            expected_digest=active.page_digest,
+            ensure_durable=ensure_durable,
+        )
+        actual_bytes = len(storage.canonical_json_bytes(page.to_envelope(), record_type="dependency_edge_page"))
+        if budget is not None and reservation is not None:
+            budget.commit(reservation, actual_operations=1, actual_bytes=actual_bytes)
+            committed = True
+    except BaseException:
+        if budget is not None and reservation is not None and not committed:
+            budget.release(reservation)
+        raise
+
+    pages_seen = active.pages_in_shard + 1
+    entries_seen = active.entries_in_shard + len(page.items)
+    if page.prev_page is not None:
+        if pages_seen >= active.expected_page_count:
+            _fail(
+                "corrupt_dependency_edge_page",
+                f"Shard {active.shard!r} exceeded expected page_count {active.expected_page_count}.",
+                ProjectReasonCode.DURABILITY_UNKNOWN,
+            )
+        next_cursor: DependencyEdgeScanCursor | None = DependencyEdgeScanCursor(
+            graph_rev=snapshot.graph_rev,
+            graph_incarnation=snapshot.cell_incarnation,
+            shard=active.shard,
+            page_ref=page.prev_page.ref,
+            page_digest=page.prev_page.digest,
+            pages_in_shard=pages_seen,
+            entries_in_shard=entries_seen,
+            expected_page_count=active.expected_page_count,
+            expected_entry_count=active.expected_entry_count,
+        )
+        done = False
+    else:
+        if pages_seen != active.expected_page_count or entries_seen != active.expected_entry_count:
+            _fail(
+                "corrupt_dependency_edge_page",
+                f"Shard {active.shard!r} chain mismatch: pages={pages_seen}/{active.expected_page_count}, "
+                f"entries={entries_seen}/{active.expected_entry_count}.",
+                ProjectReasonCode.DURABILITY_UNKNOWN,
+            )
+        try:
+            idx = sorted_shards.index(active.shard)
+        except ValueError:
+            return DependencyEdgePageStep(
+                graph_rev=snapshot.graph_rev,
+                graph_incarnation=snapshot.cell_incarnation,
+                shard=active.shard,
+                page_ref=active.page_ref,
+                page=page,
+                next_cursor=None,
+                done=False,
+                stale=True,
+            )
+        if idx + 1 < len(sorted_shards):
+            next_shard = sorted_shards[idx + 1]
+            next_ref = snapshot.edge_shards[next_shard]
+            next_cursor = DependencyEdgeScanCursor(
+                graph_rev=snapshot.graph_rev,
+                graph_incarnation=snapshot.cell_incarnation,
+                shard=next_shard,
+                page_ref=next_ref.ref,
+                page_digest=next_ref.digest,
+                pages_in_shard=0,
+                entries_in_shard=0,
+                expected_page_count=next_ref.page_count,
+                expected_entry_count=next_ref.entry_count,
+            )
+            done = False
+        else:
+            next_cursor = None
+            done = True
+
+    return DependencyEdgePageStep(
+        graph_rev=snapshot.graph_rev,
+        graph_incarnation=snapshot.cell_incarnation,
+        shard=active.shard,
+        page_ref=active.page_ref,
+        page=page,
+        next_cursor=next_cursor,
+        done=done,
+    )
+
+
+@contextmanager
+def hold_verified_graph_locked(
+    locks: ProjectLockManager,
+    read_graph: Callable[..., DependencyGraphSnapshot],
+    *,
+    expected_rev: int,
+    expected_incarnation: kernel.Incarnation | None,
+    ensure_durable: bool = True,
+) -> Iterator[tuple[bool, DependencyGraphSnapshot]]:
+    """Hold ``SCHEMA(10, SH) -> DEPENDENCY_GRAPH(30, EX)`` and revalidate graph identity."""
+    kernel.require_strict_int(expected_rev, "expected_rev", min_value=0)
+    if expected_incarnation is not None and type(expected_incarnation) is not kernel.Incarnation:
+        raise kernel.ValidationError("invalid_expected_incarnation", "Expected Incarnation or None.")
+    with locks.shared(locks.schema_key(), create=False) as schema_acq:
+        if not schema_acq.acquired:
+            _fail("schema_lock_unavailable", schema_acq.reason, ProjectReasonCode.LOCK_CONTENDED)
+        with locks.exclusive(locks.dependency_graph_key(), create=True) as graph_acq:
+            if not graph_acq.acquired:
+                _fail("dependency_graph_lock_unavailable", graph_acq.reason, ProjectReasonCode.LOCK_CONTENDED)
+            live = read_graph(ensure_durable=ensure_durable)
+            matches = live.graph_rev == expected_rev and live.cell_incarnation == expected_incarnation
+            yield matches, live
+
+
+@dataclass(frozen=True, slots=True)
 class DependencyEditRequest:
     """Request to replace ``task_id``'s outgoing prerequisites atomically."""
 
@@ -865,6 +1152,35 @@ class DependencyGraphDecision:
     tx_ref: str
     tx_digest: kernel.Digest
     events: tuple[DomainEvent, ...] = ()
+
+
+class _ShardEdgeCache:
+    """Lazy per-shard edge loader bound to a single ``DependencyGraphSnapshot``."""
+
+    def __init__(
+        self,
+        store: DependencyGraphStore,
+        snapshot: DependencyGraphSnapshot,
+        *,
+        ensure_durable: bool = False,
+    ) -> None:
+        self._store = store
+        self._snapshot = snapshot
+        self._ensure_durable = ensure_durable
+        self._shards: dict[str, dict[str, tuple[kernel.TaskId, ...]]] = {}
+
+    def shard_edges(self, shard: str) -> dict[str, tuple[kernel.TaskId, ...]]:
+        if shard not in self._shards:
+            shard_ref = self._snapshot.edge_shards.get(shard)
+            self._shards[shard] = (
+                {}
+                if shard_ref is None
+                else self._store._read_shard_entries(shard_ref, ensure_durable=self._ensure_durable)
+            )
+        return self._shards[shard]
+
+    def get_edges(self, task_id: str) -> tuple[kernel.TaskId, ...]:
+        return self.shard_edges(_shard_name(task_id)).get(task_id, ())
 
 
 class DependencyGraphStore:
@@ -1011,7 +1327,7 @@ class DependencyGraphStore:
         raw_chunks: list[DependencyEdgeEntry] = []
         removed: set[kernel.TaskId] = set()
         shards: set[str] = set()
-        op_kind = "edit_dependencies"
+        op_kind: str | None = None
         seen: set[str] = set()
         cursor: str | None = tx_ref
         cursor_digest: kernel.Digest | str | None = expected_digest
@@ -1020,7 +1336,13 @@ class DependencyGraphStore:
                 _fail("corrupt_dependency_tx", f"Cycle in dependency tx chain at {cursor!r}.")
             seen.add(cursor)
             tx_doc = self.read_dependency_tx(cursor, expected_digest=cursor_digest, ensure_durable=ensure_durable)
-            op_kind = tx_doc.op_kind
+            if op_kind is None:
+                op_kind = tx_doc.op_kind
+            elif tx_doc.op_kind != op_kind:
+                _fail(
+                    "corrupt_dependency_tx",
+                    f"Mismatched op_kind in dependency tx chain at {cursor!r}: {tx_doc.op_kind!r} != {op_kind!r}.",
+                )
             if tx_doc.chunks:
                 raw_chunks.extend(tx_doc.chunks)
             else:
@@ -1033,7 +1355,7 @@ class DependencyGraphStore:
             else:
                 cursor, cursor_digest = tx_doc.prev_page["ref"], tx_doc.prev_page["digest"]
         updates = _merge_chunked_edges(raw_chunks, record_label=f"tx:{tx_ref}")
-        return updates, tuple(sorted(removed)), tuple(sorted(shards)), op_kind
+        return updates, tuple(sorted(removed)), tuple(sorted(shards)), (op_kind or "edit_dependencies")
 
     def _read_shard_entries(
         self,
@@ -1086,6 +1408,87 @@ class DependencyGraphStore:
         """Read and verify one dependency edge shard chain."""
         return self._read_shard_entries(shard_ref, ensure_durable=ensure_durable)
 
+    def _new_shard_edge_cache(
+        self,
+        snapshot: DependencyGraphSnapshot,
+        *,
+        ensure_durable: bool = False,
+    ) -> _ShardEdgeCache:
+        return _ShardEdgeCache(self, snapshot, ensure_durable=ensure_durable)
+
+    def new_shard_edge_cache(
+        self,
+        snapshot: DependencyGraphSnapshot | None = None,
+        *,
+        ensure_durable: bool = False,
+    ) -> _ShardEdgeCache:
+        """Return a lazy per-shard edge cache bound to ``snapshot`` (or current head if omitted)."""
+        resolved = snapshot if snapshot is not None else self.read_dependency_graph(ensure_durable=ensure_durable)
+        return self._new_shard_edge_cache(resolved, ensure_durable=ensure_durable)
+
+    @contextmanager
+    def hold_verified_graph_locked(
+        self,
+        expected_rev: int,
+        expected_incarnation: kernel.Incarnation | None,
+        *,
+        ensure_durable: bool = True,
+    ) -> Iterator[tuple[bool, DependencyGraphSnapshot]]:
+        """Hold ``SCHEMA(10, SH) -> DEPENDENCY_GRAPH(30, EX)`` and verify ``(graph_rev, cell_incarnation)``."""
+        with hold_verified_graph_locked(
+            self._locks,
+            lambda *, ensure_durable: self._read_graph_unlocked(ensure_durable=ensure_durable),
+            expected_rev=expected_rev,
+            expected_incarnation=expected_incarnation,
+            ensure_durable=ensure_durable,
+        ) as result:
+            yield result
+
+    def read_edge_page_step(
+        self,
+        snapshot: DependencyGraphSnapshot | None = None,
+        *,
+        cursor: DependencyEdgeScanCursor | None = None,
+        ensure_durable: bool = True,
+        budget: kernel.WorkBudget | None = None,
+    ) -> DependencyEdgePageStep:
+        """Read at most one forward edge page bound to ``(graph_rev, cell_incarnation)``."""
+        if snapshot is None:
+            head_res: kernel.BudgetReservation | None = None
+            if budget is not None:
+                head_res = budget.reserve(max_operations=1, max_bytes=DEPENDENCY_GRAPH_MAX_BYTES)
+                if head_res is None:
+                    return DependencyEdgePageStep(
+                        graph_rev=0 if cursor is None else cursor.graph_rev,
+                        graph_incarnation=None if cursor is None else cursor.graph_incarnation,
+                        shard=None,
+                        page_ref=None,
+                        page=None,
+                        next_cursor=cursor,
+                        done=False,
+                        exhausted_reason=budget.snapshot().exhaustion_reason,
+                    )
+            head_committed = False
+            try:
+                resolved = self.read_dependency_graph(ensure_durable=ensure_durable)
+                actual_bytes = len(storage.canonical_json_bytes(resolved.to_payload(), record_type="dependency_graph"))
+                if budget is not None and head_res is not None:
+                    budget.commit(head_res, actual_operations=1, actual_bytes=actual_bytes)
+                    head_committed = True
+            except BaseException:
+                if budget is not None and head_res is not None and not head_committed:
+                    budget.release(head_res)
+                raise
+        else:
+            resolved = snapshot
+        return read_dependency_edge_page_step(
+            self,
+            resolved,
+            cursor=cursor,
+            ensure_durable=ensure_durable,
+            budget=budget,
+        )
+
     def read_all_edges(
         self,
         snapshot: DependencyGraphSnapshot | None = None,
@@ -1103,6 +1506,24 @@ class DependencyGraphStore:
     ) -> bool:
         """Return ``True`` iff applying ``batch_updates`` onto ``existing_edges`` introduces a cycle."""
         has_cycle, _cycle_node = _batch_would_create_cycle(existing_edges, batch_updates)
+        return has_cycle
+
+    def batch_would_create_cycle_reachable(
+        self,
+        batch_updates: Mapping[str, Collection[str]],
+        *,
+        snapshot: DependencyGraphSnapshot | None = None,
+        ensure_durable: bool = False,
+    ) -> bool:
+        """Return ``True`` iff ``batch_updates`` introduces a cycle, reading only reachable edge shards."""
+        if not batch_updates:
+            return False
+        resolved = snapshot if snapshot is not None else self.read_dependency_graph(ensure_durable=ensure_durable)
+        cache = self._new_shard_edge_cache(resolved, ensure_durable=ensure_durable)
+        has_cycle, _cycle_node = _reachable_batch_would_create_cycle(
+            batch_updates,
+            lambda node: tuple(dep.value for dep in cache.get_edges(node)),
+        )
         return has_cycle
 
     def list_dependents(
@@ -1229,14 +1650,27 @@ class DependencyGraphStore:
                 "prev_page": prev_meta,
                 "created_at": created_at,
             }
-            receipt = storage.write_immutable_page(
-                tx_dir / filename,
-                envelope,
-                budget=budget,
-                staging_dir=staging_dir,
-            )
+            try:
+                receipt = storage.write_immutable_page(
+                    tx_dir / filename,
+                    envelope,
+                    budget=budget,
+                    staging_dir=staging_dir,
+                )
+                last_digest = receipt.sha256
+            except storage.AlreadyExistsError:
+                if not is_head:
+                    raise
+                last_digest = self._verify_existing_tx_head(
+                    f"tx/{filename}",
+                    graph_rev=graph_rev,
+                    tx_id=tx_id,
+                    op_kind=op_kind,
+                    updates=updates,
+                    removed_task_ids=removed_task_ids,
+                    affected_shards=shards_sorted,
+                )
             last_ref = f"tx/{filename}"
-            last_digest = receipt.sha256
             prev_meta = {"ref": last_ref, "digest": last_digest}
         self._storage.fsync_directory(tx_dir)
         affected_count = len(set(updates) | {tid.value for tid in removed_task_ids})
@@ -1377,8 +1811,7 @@ class DependencyGraphStore:
         *,
         target_task: TaskAggregate | None,
         old_deps: Collection[kernel.TaskId],
-        tx_rev_hint: int,
-    ) -> tuple[tuple[LockSpec, ...], tuple[ScopeTouch, ...], tuple[kernel.ScopeKey, ...]]:
+    ) -> tuple[tuple[LockSpec, ...], set[kernel.ScopeKey], tuple[kernel.ScopeKey, ...]]:
         lock_specs: list[LockSpec] = [LockSpec(self._locks.dependency_graph_key(), mode="exclusive")]
         group_names: set[kernel.GroupName] = set()
         if target_task is not None and target_task.group_name is not None:
@@ -1394,50 +1827,25 @@ class DependencyGraphStore:
             dependency_shard_scope_key(tid) for tid in (req.task_id, *old_deps, *req.depends_on_task_ids)
         }
         sorted_dep_shards = tuple(sorted(dep_shard_scopes, key=lambda s: s.value))
-        scope_touches: list[ScopeTouch] = [
-            _graph_scope_touch(
-                tx_subject_id="dependency-graph",
-                min_source_rev=tx_rev_hint,
-                expected_graph_rev=tx_rev_hint,
-                op_kind=req.op_kind,
-                scope_key=_DEP_GRAPH_SCOPE,
-            )
-        ]
-        for shard_scope in sorted_dep_shards:
-            scope_touches.append(
-                _graph_scope_touch(
-                    tx_subject_id=shard_scope.value,
-                    min_source_rev=tx_rev_hint,
-                    expected_graph_rev=tx_rev_hint,
-                    op_kind=req.op_kind,
-                    scope_key=shard_scope,
-                )
-            )
+        planned_scope_keys: set[kernel.ScopeKey] = {_DEP_GRAPH_SCOPE, *sorted_dep_shards}
         if target_task is not None:
-            min_task_rev = (target_task.rev.value + 1) if target_task.rev is not None else 1
-            scope_touches.append(
-                _graph_scope_touch(
-                    tx_subject_id=req.task_id.value,
-                    min_source_rev=min_task_rev,
-                    expected_graph_rev=tx_rev_hint,
-                    op_kind=req.op_kind,
-                    scope_key=_task_ready_owner(target_task),
-                    entity_kind="task",
-                    subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
-                )
-            )
-            scope_touches.append(
-                _graph_scope_touch(
-                    tx_subject_id=req.task_id.value,
-                    min_source_rev=min_task_rev,
-                    expected_graph_rev=tx_rev_hint,
-                    op_kind=req.op_kind,
-                    scope_key=observation_shard_scope_key(req.task_id),
-                    entity_kind="task",
-                    subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
-                )
-            )
-        return tuple(lock_specs), tuple(scope_touches), sorted_dep_shards
+            planned_scope_keys.add(_task_ready_owner(target_task))
+            planned_scope_keys.add(observation_shard_scope_key(req.task_id))
+        return tuple(lock_specs), planned_scope_keys, sorted_dep_shards
+
+    def _read_prereq_submission_state(self, op_id: kernel.OperationId) -> str | None:
+        manifest_cell = storage.VersionedCasCell(
+            self._layout.submission_manifest_dir(op_id),
+            self._staging,
+            max_bytes=SUBMISSION_MANIFEST_MAX_BYTES,
+        )
+        res = manifest_cell.read_latest(ensure_durable=True)
+        if isinstance(res, storage.CellReadEmpty):
+            return None
+        if isinstance(res, storage.CellReadIndeterminate):
+            _fail("submission_manifest_indeterminate", res.reason, ProjectReasonCode.DURABILITY_UNKNOWN)
+        assert isinstance(res, storage.CellReadPresent)
+        return SubmissionManifest.from_cell_snapshot(res.snapshot).state
 
     def _validate_edit_targets_locked(
         self,
@@ -1461,8 +1869,21 @@ class DependencyGraphStore:
         for prereq in req.depends_on_task_ids:
             if self._tasks.has_tombstone(prereq):
                 raise kernel.ConflictError("task_cleaned", f"Prerequisite task {prereq.value!r} has been cleaned.")
-            if self._tasks.read_task(prereq, ensure_durable=False) is None:
+            prereq_task = self._tasks.read_task(prereq, ensure_durable=True)
+            if prereq_task is None:
                 raise kernel.ValidationError("prereq_not_found", f"Prerequisite task {prereq.value!r} not found.")
+            if prereq_task.control.cleanup_pending or prereq_task.control.cleanup_op_id is not None:
+                raise kernel.ConflictError(
+                    "task_cleanup_pending",
+                    f"Prerequisite task {prereq.value!r} is pending cleanup.",
+                )
+            if prereq_task.submission_op_id is not None:
+                manifest_state = self._read_prereq_submission_state(prereq_task.submission_op_id)
+                if manifest_state != "COMMITTED":
+                    raise kernel.ConflictError(
+                        "prereq_not_committed",
+                        f"Prerequisite task {prereq.value!r} submission is not COMMITTED ({manifest_state!r}).",
+                    )
         old_deps = self._tasks.resolve_depends_on_task_ids(target)
         return target, old_deps
 
@@ -1517,11 +1938,16 @@ class DependencyGraphStore:
                 pre_old_deps.update(pre_shard_entries.get(req.task_id.value, ()))
             pre_owner = _task_ready_owner(pre_target)
             pre_group = pre_target.group_name
-            lock_specs, scope_touches, affected_dep_shards = self._plan_edit_locks_and_scopes(
+            lock_specs, planned_scope_keys, affected_dep_shards = self._plan_edit_locks_and_scopes(
                 req,
                 target_task=pre_target,
                 old_deps=pre_old_deps,
-                tx_rev_hint=pre_graph.graph_rev + 1,
+            )
+            existing_lock_paths = {spec.key.canonical_path for spec in lock_specs}
+            scope_lock_specs = tuple(
+                LockSpec(self._locks.scope_key(sk), mode="exclusive")
+                for sk in sorted(planned_scope_keys, key=lambda s: s.value)
+                if self._locks.scope_key(sk).canonical_path not in existing_lock_paths
             )
             retry_needed = False
 
@@ -1561,6 +1987,7 @@ class DependencyGraphStore:
                     retry_needed = True
                     return TxCommitResult(outcome="lost", value=None)
                 new_graph_rev = graph.graph_rev + 1
+                target_min_rev = (target.rev.value + 1) if target.rev is not None else 1
                 target_shard = _shard_name(req.task_id)
                 affected_shards = sorted(
                     {
@@ -1568,6 +1995,57 @@ class DependencyGraphStore:
                         *(_shard_name(d) for d in prev_graph_deps),
                         *(_shard_name(d) for d in req.depends_on_task_ids),
                     }
+                )
+                dep_shard_keys = tuple(
+                    sorted({kernel.ScopeKey(f"dep:{s}") for s in affected_shards}, key=lambda s: s.value)
+                )
+                target_owner_key = _task_ready_owner(target)
+                target_obs_key = observation_shard_scope_key(req.task_id)
+                fresh_touches = (
+                    _graph_scope_touch(
+                        tx_subject_id="dependency-graph",
+                        min_source_rev=new_graph_rev,
+                        expected_graph_rev=new_graph_rev,
+                        op_kind=req.op_kind,
+                        scope_key=_DEP_GRAPH_SCOPE,
+                    ),
+                    *(
+                        _graph_scope_touch(
+                            tx_subject_id=sk.value,
+                            min_source_rev=new_graph_rev,
+                            expected_graph_rev=new_graph_rev,
+                            op_kind=req.op_kind,
+                            scope_key=sk,
+                        )
+                        for sk in dep_shard_keys
+                    ),
+                    _graph_scope_touch(
+                        tx_subject_id=req.task_id.value,
+                        min_source_rev=target_min_rev,
+                        expected_graph_rev=new_graph_rev,
+                        op_kind=req.op_kind,
+                        scope_key=target_owner_key,
+                        entity_kind="task",
+                        subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                    ),
+                    _graph_scope_touch(
+                        tx_subject_id=req.task_id.value,
+                        min_source_rev=target_min_rev,
+                        expected_graph_rev=new_graph_rev,
+                        op_kind=req.op_kind,
+                        scope_key=target_obs_key,
+                        entity_kind="task",
+                        subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                    ),
+                )
+                if not all(touch.scope_key in planned_scope_keys for touch in fresh_touches):
+                    retry_needed = True
+                    return TxCommitResult(outcome="lost", value=None)
+                self._tx._mark_scope_fences(
+                    fresh_touches,
+                    tx_id=tx_id,
+                    updated_at=resolved_updated_at,
+                    actor=actor,
                 )
                 shard_entries = (
                     dict(self._read_shard_entries(graph.edge_shards[target_shard], ensure_durable=True))
@@ -1686,8 +2164,8 @@ class DependencyGraphStore:
                 return decision, events
 
             tx_result = self._tx.run_locked_tx(
-                locks=lock_specs,
-                scope_touches=scope_touches,
+                locks=(*lock_specs, *scope_lock_specs),
+                scope_touches=(),
                 tx_id=tx_id,
                 action=_action,
                 actor=actor,
@@ -1745,60 +2223,20 @@ class DependencyGraphStore:
             try:
                 for _plan_attempt in range(_MAX_CAS_RETRIES):
                     group_names: set[kernel.GroupName] = set()
-                    scope_map: dict[kernel.ScopeKey, ScopeTouch] = {
-                        _DEP_GRAPH_SCOPE: _graph_scope_touch(
-                            tx_subject_id="dependency-graph",
-                            min_source_rev=ref.graph_rev,
-                            expected_graph_rev=ref.graph_rev,
-                            op_kind=op_kind,
-                            scope_key=_DEP_GRAPH_SCOPE,
-                        )
-                    }
+                    scope_keys: set[kernel.ScopeKey] = {_DEP_GRAPH_SCOPE}
                     for shard_str in shard_strs:
-                        sk = kernel.ScopeKey(f"dep:{shard_str}")
-                        scope_map[sk] = _graph_scope_touch(
-                            tx_subject_id=sk.value,
-                            min_source_rev=ref.graph_rev,
-                            expected_graph_rev=ref.graph_rev,
-                            op_kind=op_kind,
-                            scope_key=sk,
-                        )
+                        scope_keys.add(kernel.ScopeKey(f"dep:{shard_str}"))
                     for tid in affected_task_ids:
                         t_pre = self._tasks.read_task(tid, ensure_durable=False)
                         if t_pre is None:
                             continue
                         if t_pre.group_name is not None:
                             group_names.add(t_pre.group_name)
-                        owner_sk = _task_ready_owner(t_pre)
-                        obs_sk = observation_shard_scope_key(tid)
-                        min_task_rev = (t_pre.rev.value + 1) if t_pre.rev is not None else 1
-                        scope_map.setdefault(
-                            owner_sk,
-                            _graph_scope_touch(
-                                tx_subject_id=tid.value,
-                                min_source_rev=min_task_rev,
-                                expected_graph_rev=ref.graph_rev,
-                                op_kind=op_kind,
-                                scope_key=owner_sk,
-                                entity_kind="task",
-                                subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
-                            ),
-                        )
-                        scope_map.setdefault(
-                            obs_sk,
-                            _graph_scope_touch(
-                                tx_subject_id=tid.value,
-                                min_source_rev=min_task_rev,
-                                expected_graph_rev=ref.graph_rev,
-                                op_kind=op_kind,
-                                scope_key=obs_sk,
-                                entity_kind="task",
-                                subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
-                            ),
-                        )
+                        scope_keys.add(_task_ready_owner(t_pre))
+                        scope_keys.add(observation_shard_scope_key(tid))
 
                     locked_groups = frozenset(group_names)
-                    marked_scopes = frozenset(scope_map)
+                    marked_scopes = frozenset(scope_keys)
 
                     def _task_locks_covered(
                         t: TaskAggregate,
@@ -1816,6 +2254,12 @@ class DependencyGraphStore:
                         lock_specs.append(LockSpec(self._locks.group_key(gn), mode="exclusive"))
                     for tid in affected_task_ids:
                         lock_specs.append(LockSpec(self._locks.task_key(tid), mode="exclusive"))
+                    seen_lock_paths = {spec.key.canonical_path for spec in lock_specs}
+                    for sk in sorted(scope_keys):
+                        sk_lock = LockSpec(self._locks.scope_key(sk), mode="exclusive")
+                        if sk_lock.key.canonical_path not in seen_lock_paths:
+                            seen_lock_paths.add(sk_lock.key.canonical_path)
+                            lock_specs.append(sk_lock)
 
                     clr_tx_id = _new_tx_id("dep-mat")
                     replan_needed = False
@@ -1847,13 +2291,65 @@ class DependencyGraphStore:
                                 replan_needed = True
                                 return TxCommitResult(outcome="lost", value=None)
 
+                            use_distinct_tx = len(_updates) > 1
                             resolved = False
                             for _mat_attempt in range(_MAX_CAS_RETRIES):
+                                task_tx_id = _new_tx_id("dep-mat") if use_distinct_tx else _ref.tx_id
+                                owner = _task_ready_owner(task)
+                                obs = observation_shard_scope_key(tid)
+                                min_task_rev = (task.rev.value + 1) if task.rev is not None else 1
+                                candidate_touches = (
+                                    _graph_scope_touch(
+                                        tx_subject_id=tid.value,
+                                        min_source_rev=min_task_rev,
+                                        expected_graph_rev=_ref.graph_rev,
+                                        op_kind=_op_kind,
+                                        scope_key=owner,
+                                        entity_kind="task",
+                                        subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                                    ),
+                                    _graph_scope_touch(
+                                        tx_subject_id=tid.value,
+                                        min_source_rev=min_task_rev,
+                                        expected_graph_rev=_ref.graph_rev,
+                                        op_kind=_op_kind,
+                                        scope_key=obs,
+                                        entity_kind="task",
+                                        subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                                    ),
+                                )
+                                if use_distinct_tx:
+                                    touches_to_mark = candidate_touches
+                                else:
+                                    pending_to_skip: list[ScopeTouch] = []
+                                    for touch in candidate_touches:
+                                        snap = self._tx.scope_fences._load_for_write(touch.scope_key)
+                                        existing = None
+                                        if snap is not None:
+                                            existing = snap.pending.get(task_tx_id.value)
+                                            if existing is None and snap.overflow_root_ref is not None:
+                                                for item in self._tx.scope_fences.iter_pending_intents(
+                                                    snap, ensure_durable=True
+                                                ):
+                                                    if item.tx_id == task_tx_id:
+                                                        existing = item
+                                                        break
+                                        if existing is not None and existing.subject_id == tid.value:
+                                            continue
+                                        pending_to_skip.append(touch)
+                                    touches_to_mark = tuple(pending_to_skip)
+                                if touches_to_mark:
+                                    self._tx._mark_scope_fences(
+                                        touches_to_mark,
+                                        tx_id=task_tx_id,
+                                        updated_at=resolved_updated_at,
+                                        actor=actor,
+                                    )
                                 bounded_task, task_outcome = self._materialize_task_update_locked(
                                     task,
                                     depends_on_task_ids=new_deps,
                                     graph_rev=_ref.graph_rev,
-                                    tx_id=_ref.tx_id,
+                                    tx_id=task_tx_id,
                                     op_kind=_op_kind,
                                     updated_at=resolved_updated_at,
                                     inject_before_cas=_inject_before_task_cas,
@@ -1870,7 +2366,7 @@ class DependencyGraphStore:
                                         TaskUpsertedEvent(
                                             task_id=tid,
                                             task_rev=kernel.Revision(task_outcome.proof.rev),
-                                            tx_id=_ref.tx_id,
+                                            tx_id=task_tx_id,
                                             previous_ready_owner=owner,
                                             current_ready_owner=owner,
                                             entered_terminal=False,
@@ -1918,7 +2414,7 @@ class DependencyGraphStore:
 
                     res = self._tx.run_locked_tx(
                         locks=tuple(lock_specs),
-                        scope_touches=tuple(scope_map.values()),
+                        scope_touches=(),
                         tx_id=clr_tx_id,
                         action=_mat_action,
                         actor=actor,
@@ -1949,6 +2445,124 @@ class DependencyGraphStore:
                 )
         return materialized_count
 
+    def _verify_existing_tx_head(
+        self,
+        rel_ref: str,
+        *,
+        graph_rev: int,
+        tx_id: kernel.TxId,
+        op_kind: str,
+        updates: Mapping[str, tuple[kernel.TaskId, ...]],
+        removed_task_ids: Sequence[kernel.TaskId],
+        affected_shards: Sequence[str],
+    ) -> str:
+        """Verify an existing immutable tx head and its complete ``prev_page`` chain."""
+        tx_path = self._layout.dependency_graph_dir / rel_ref
+        existing_raw = storage.read_immutable_page(
+            tx_path,
+            max_bytes=DEPENDENCY_TX_MAX_BYTES,
+            ensure_durable=True,
+        )
+        expected_removed = [tid.value for tid in sorted(set(removed_task_ids))]
+        expected_shards = sorted(set(affected_shards))
+        if (
+            not isinstance(existing_raw, Mapping)
+            or existing_raw.get("schema_format") != FORMAT_VERSION
+            or existing_raw.get("kind") != DEPENDENCY_EDGE_TX_KIND
+            or existing_raw.get("graph_rev") != graph_rev
+            or existing_raw.get("tx_id") != tx_id.value
+            or existing_raw.get("op_kind") != op_kind
+            or existing_raw.get("removed_task_ids") != expected_removed
+            or existing_raw.get("affected_shards") != expected_shards
+        ):
+            raise kernel.ConflictError(
+                "dependency_tx_head_conflict",
+                f"Existing immutable dependency tx head {rel_ref!r} conflicts with retry for {tx_id.value!r}.",
+            )
+        existing_updates, existing_removed, existing_shards, existing_op_kind = self._read_tx_chain(
+            rel_ref,
+            expected_digest=None,
+            ensure_durable=True,
+        )
+        if (
+            existing_op_kind != op_kind
+            or dict(existing_updates) != dict(updates)
+            or [tid.value for tid in sorted(set(existing_removed))] != expected_removed
+            or sorted(set(existing_shards)) != expected_shards
+        ):
+            raise kernel.ConflictError(
+                "dependency_tx_head_conflict",
+                f"Existing immutable dependency tx chain {rel_ref!r} conflicts with retry for {tx_id.value!r}.",
+            )
+        raw_bytes = self._storage.read_bytes_limited(
+            tx_path,
+            max_bytes=DEPENDENCY_TX_MAX_BYTES,
+            record_type=DEPENDENCY_EDGE_TX_KIND,
+        )
+        return storage.sha256_bytes(raw_bytes)
+
+    def _find_committed_tx_snapshot(
+        self,
+        graph: DependencyGraphSnapshot,
+        candidate_tx_ids: Sequence[kernel.TxId],
+        *,
+        expected_updates: Mapping[str, tuple[kernel.TaskId, ...]],
+        op_kind: str,
+        scan_tx_dir: bool = False,
+    ) -> DependencyGraphSnapshot | None:
+        """Return the original commit snapshot if any ``candidate_tx_ids`` committed via graph CAS."""
+        if graph.graph_rev <= 0 or not candidate_tx_ids:
+            return None
+        candidate_by_id = {tid.value: tid for tid in candidate_tx_ids}
+        candidate_refs: list[tuple[kernel.TxId, str, kernel.Digest | None, int]] = []
+        if graph.latest_tx_ref is not None and graph.latest_tx_ref.tx_id.value in candidate_by_id:
+            candidate_refs.append(
+                (
+                    graph.latest_tx_ref.tx_id,
+                    graph.latest_tx_ref.tx_ref,
+                    graph.latest_tx_ref.tx_digest,
+                    graph.latest_tx_ref.graph_rev,
+                )
+            )
+        if scan_tx_dir:
+            tx_dir = self._layout.dependency_tx_dir
+            if tx_dir.is_dir():
+                for cand_tid in candidate_tx_ids:
+                    tx_hash = _tx_hash(cand_tid)
+                    for path in sorted(tx_dir.glob(f"*.{tx_hash}.json"), reverse=True):
+                        rel = f"tx/{path.name}"
+                        if any(existing_ref == rel for _, existing_ref, _, _ in candidate_refs):
+                            continue
+                        prefix = path.name.split(".", 1)[0]
+                        if not prefix.isdigit():
+                            continue
+                        rev_num = int(prefix)
+                        if rev_num <= graph.graph_rev:
+                            candidate_refs.append((cand_tid, rel, None, rev_num))
+        if not candidate_refs:
+            return None
+        cell = self.cell()
+        for cand_tid, rel_ref, expected_digest, rev_num in candidate_refs:
+            ver = cell.read_version(rev_num, ensure_durable=True)
+            if isinstance(ver, storage.CellReadIndeterminate):
+                _fail("dependency_graph_indeterminate", ver.reason, ProjectReasonCode.DURABILITY_UNKNOWN)
+            if not isinstance(ver, storage.CellReadPresent):
+                continue
+            if ver.snapshot.tx_id != cand_tid.value:
+                continue
+            updates, removed_ids, _shards, existing_op_kind = self._read_tx_chain(
+                rel_ref,
+                expected_digest=expected_digest,
+                ensure_durable=True,
+            )
+            if existing_op_kind != op_kind or removed_ids or dict(updates) != dict(expected_updates):
+                raise kernel.ConflictError(
+                    "dependency_tx_head_conflict",
+                    f"Committed dependency tx {cand_tid.value!r} conflicts with retry payload.",
+                )
+            return DependencyGraphSnapshot.from_cell_snapshot(ver.snapshot)
+        return None
+
     def register_submission_edges(
         self,
         edges: Mapping[kernel.TaskId | str, Collection[kernel.TaskId | str]],
@@ -1963,6 +2577,7 @@ class DependencyGraphStore:
         extra_locks: Sequence[LockSpec] = (),
         before_publish_locked: Callable[[], None] | None = None,
         tx_id_factory: Callable[[int], kernel.TxId] | None = None,
+        candidate_task_ids: Collection[kernel.TaskId] | None = None,
     ) -> DependencyGraphSnapshot:
         """Atomically register dependency edges for a batch of newly submitted tasks."""
         _require_actor(actor).require(kernel.PrincipalCapabilities.SUBMIT_WORK, operation="register_submission_edges")
@@ -1994,35 +2609,56 @@ class DependencyGraphStore:
         batch_task_ids = tuple(sorted(kernel.TaskId(tid) for tid in normalized_batch))
         locks = (LockSpec(self._locks.dependency_graph_key(), mode="exclusive"), *validated_extra_locks)
 
+        factory_ids: dict[int, kernel.TxId] = {}
+
+        def _candidate_tx_id(idx: int) -> kernel.TxId:
+            cached = factory_ids.get(idx)
+            if cached is not None:
+                return cached
+            cand = tx_id_factory(idx) if tx_id_factory is not None else _retry_tx_id(tx_id, idx, prefix="sub")
+            if type(cand) is not kernel.TxId:
+                raise kernel.ValidationError("invalid_tx_id", "tx_id_factory must return TxId.")
+            factory_ids[idx] = cand
+            return cand
+
+        def _all_candidate_tx_ids() -> list[kernel.TxId]:
+            candidates: list[kernel.TxId] = []
+            for idx in range(_MAX_CAS_RETRIES):
+                cand = _candidate_tx_id(idx)
+                if cand not in candidates:
+                    candidates.append(cand)
+            return candidates
+
+        checked_all_candidates = False
         for attempt in range(_MAX_CAS_RETRIES):
-            if tx_id_factory is not None:
-                attempt_tx_id = tx_id_factory(attempt)
-                if type(attempt_tx_id) is not kernel.TxId:
-                    raise kernel.ValidationError("invalid_tx_id", "tx_id_factory must return TxId.")
-            else:
-                attempt_tx_id = _retry_tx_id(tx_id, attempt, prefix="sub")
+            attempt_tx_id = _candidate_tx_id(attempt)
             pre_graph = self.read_dependency_graph(ensure_durable=False)
-            expected_graph_rev = pre_graph.graph_rev
-            rev_hint = expected_graph_rev + 1
-            scope_touches = (
-                _graph_scope_touch(
-                    tx_subject_id="dependency-graph",
-                    min_source_rev=rev_hint,
-                    expected_graph_rev=rev_hint,
-                    op_kind=op_kind,
-                    scope_key=_DEP_GRAPH_SCOPE,
-                ),
-                *(
-                    _graph_scope_touch(
-                        tx_subject_id=sk.value,
-                        min_source_rev=rev_hint,
-                        expected_graph_rev=rev_hint,
-                        op_kind=op_kind,
-                        scope_key=sk,
+            if pre_graph.graph_rev > 0:
+                should_check_all = not checked_all_candidates and (
+                    tx_id_factory is None or attempt == 0 or pre_graph.graph_rev >= 3
+                )
+                if not should_check_all and not checked_all_candidates and pre_graph.latest_tx_ref is not None:
+                    latest_tx = self.read_dependency_tx(
+                        pre_graph.latest_tx_ref.tx_ref,
+                        expected_digest=pre_graph.latest_tx_ref.tx_digest,
+                        ensure_durable=False,
                     )
-                    for sk in dep_scope_keys
-                ),
-            )
+                    should_check_all = latest_tx.op_kind == op_kind
+                if should_check_all:
+                    check_candidates = _all_candidate_tx_ids()
+                    checked_all_candidates = True
+                else:
+                    check_candidates = list(factory_ids.values())
+                already_committed = self._find_committed_tx_snapshot(
+                    pre_graph,
+                    check_candidates,
+                    expected_updates=normalized_batch,
+                    op_kind=op_kind,
+                    scan_tx_dir=True,
+                )
+                if already_committed is not None:
+                    return already_committed
+            expected_graph_rev = pre_graph.graph_rev
             retry_needed = False
 
             def _pre_mark_check(_expected_graph_rev: int = expected_graph_rev) -> None:
@@ -2042,10 +2678,14 @@ class DependencyGraphStore:
                         "dependency_unmaterialized_tx_limit",
                         f"unmaterialized_tx_refs at limit ({MAX_UNMATERIALIZED_TX_REFS}); backpressure active.",
                     )
-                existing_edges = self._read_all_edges(graph, ensure_durable=True)
-                str_existing = {src: tuple(d.value for d in deps) for src, deps in existing_edges.items()}
+                edge_cache = self._new_shard_edge_cache(graph, ensure_durable=True)
                 str_batch = {src: tuple(d.value for d in deps) for src, deps in normalized_batch.items()}
-                has_cycle, cycle_node = _batch_would_create_cycle(str_existing, str_batch)
+                cycle_overlay: dict[str, tuple[str, ...]] = {tid.value: () for tid in (candidate_task_ids or ())}
+                cycle_overlay.update(str_batch)
+                has_cycle, cycle_node = _reachable_batch_would_create_cycle(
+                    cycle_overlay,
+                    lambda node: tuple(d.value for d in edge_cache.get_edges(node)),
+                )
                 if has_cycle:
                     raise DependencyCycleError(
                         f"Submission batch creates dependency cycle involving {cycle_node!r}.",
@@ -2053,17 +2693,38 @@ class DependencyGraphStore:
                     )
 
                 new_graph_rev = graph.graph_rev + 1
+                fresh_touches = (
+                    _graph_scope_touch(
+                        tx_subject_id="dependency-graph",
+                        min_source_rev=new_graph_rev,
+                        expected_graph_rev=new_graph_rev,
+                        op_kind=op_kind,
+                        scope_key=_DEP_GRAPH_SCOPE,
+                    ),
+                    *(
+                        _graph_scope_touch(
+                            tx_subject_id=sk.value,
+                            min_source_rev=new_graph_rev,
+                            expected_graph_rev=new_graph_rev,
+                            op_kind=op_kind,
+                            scope_key=sk,
+                        )
+                        for sk in dep_scope_keys
+                    ),
+                )
+                self._tx._mark_scope_fences(
+                    fresh_touches,
+                    tx_id=_attempt_tx_id,
+                    updated_at=resolved_updated_at,
+                    actor=actor,
+                )
                 by_src_shard: dict[str, list[tuple[str, tuple[kernel.TaskId, ...]]]] = {}
                 for src_str, deps in normalized_batch.items():
                     by_src_shard.setdefault(_shard_name(src_str), []).append((src_str, deps))
 
                 next_edge_shards = dict(graph.edge_shards)
                 for shard, items in sorted(by_src_shard.items()):
-                    shard_entries = (
-                        dict(self._read_shard_entries(graph.edge_shards[shard], ensure_durable=True))
-                        if shard in graph.edge_shards
-                        else {}
-                    )
+                    shard_entries = dict(edge_cache.shard_edges(shard)) if shard in graph.edge_shards else {}
                     for src_str, deps in items:
                         if deps:
                             shard_entries[src_str] = deps
@@ -2103,11 +2764,11 @@ class DependencyGraphStore:
                 )
                 if isinstance(cas_outcome, storage.Lost):
                     winning = self._read_graph_unlocked(ensure_durable=True)
-                    win_edges = {
-                        src: tuple(d.value for d in deps)
-                        for src, deps in self._read_all_edges(winning, ensure_durable=True).items()
-                    }
-                    has_cycle, cycle_node = _batch_would_create_cycle(win_edges, str_batch)
+                    win_cache = self._new_shard_edge_cache(winning, ensure_durable=True)
+                    has_cycle, cycle_node = _reachable_batch_would_create_cycle(
+                        cycle_overlay,
+                        lambda node: tuple(d.value for d in win_cache.get_edges(node)),
+                    )
                     if has_cycle:
                         raise DependencyCycleError(
                             f"Concurrent edit created dependency cycle involving {cycle_node!r}.",
@@ -2130,10 +2791,17 @@ class DependencyGraphStore:
                 )
                 return published, [event]
 
+            seen_lock_paths = {spec.key.canonical_path for spec in locks}
+            scope_locks: list[LockSpec] = []
+            for sk in (_DEP_GRAPH_SCOPE, *dep_scope_keys):
+                sk_lock = LockSpec(self._locks.scope_key(sk), mode="exclusive")
+                if sk_lock.key.canonical_path not in seen_lock_paths:
+                    seen_lock_paths.add(sk_lock.key.canonical_path)
+                    scope_locks.append(sk_lock)
             try:
                 res = self._tx.run_locked_tx(
-                    locks=locks,
-                    scope_touches=scope_touches,
+                    locks=(*locks, *scope_locks),
+                    scope_touches=(),
                     tx_id=attempt_tx_id,
                     pre_mark_check=_pre_mark_check,
                     action=_batch_action,
@@ -2144,6 +2812,19 @@ class DependencyGraphStore:
                 )
             except _StaleGraphRev:
                 continue
+            except kernel.ConflictError as exc:
+                if exc.code == "scope_tx_intent_conflict":
+                    latest_graph = self.read_dependency_graph(ensure_durable=True)
+                    already_committed = self._find_committed_tx_snapshot(
+                        latest_graph,
+                        _all_candidate_tx_ids(),
+                        expected_updates=normalized_batch,
+                        op_kind=op_kind,
+                        scan_tx_dir=True,
+                    )
+                    if already_committed is not None:
+                        return already_committed
+                raise
             if not retry_needed:
                 assert res.value is not None
                 return res.value
@@ -2158,6 +2839,7 @@ class DependencyGraphStore:
         op_kind: str = "remove_task_edges",
         updated_at: datetime | str | None = None,
         mutation_fence: storage.MutationFence | None = None,
+        _before_write: Callable[[int, tuple[str, ...]], None] | None = None,
     ) -> tuple[DependencyGraphSnapshot, DependencyGraphUpdatedEvent | None]:
         """Remove ``task_id``'s outgoing edges when ``SCHEMA(10,SH)``, ``DEP(30,EX)``, and scopes are held."""
         tid = _coerce_task_id(task_id)
@@ -2179,6 +2861,8 @@ class DependencyGraphStore:
 
             affected_shards = sorted({target_shard, *(_shard_name(d) for d in old_deps)})
             new_graph_rev = graph.graph_rev + 1
+            if _before_write is not None:
+                _before_write(new_graph_rev, tuple(affected_shards))
             new_shard_ref = self._write_shard_pages(
                 target_shard,
                 shard_entries,
@@ -2259,44 +2943,64 @@ class DependencyGraphStore:
         if target_shard in pre_graph.edge_shards:
             old_deps = self._read_shard_entries(pre_graph.edge_shards[target_shard]).get(tid.value, ())
         affected_shards = sorted({target_shard, *(_shard_name(d) for d in old_deps)})
-        rev_hint = pre_graph.graph_rev + 1
-        scope_touches = (
-            _graph_scope_touch(
-                tx_subject_id="dependency-graph",
-                min_source_rev=rev_hint,
-                expected_graph_rev=rev_hint,
-                op_kind=op_kind,
-                scope_key=_DEP_GRAPH_SCOPE,
-            ),
-            *(
-                _graph_scope_touch(
-                    tx_subject_id=f"dep:{s}",
-                    min_source_rev=rev_hint,
-                    expected_graph_rev=rev_hint,
-                    op_kind=op_kind,
-                    scope_key=kernel.ScopeKey(f"dep:{s}"),
-                )
-                for s in affected_shards
-            ),
+        planned_scope_keys = (
+            _DEP_GRAPH_SCOPE,
+            *(kernel.ScopeKey(f"dep:{s}") for s in affected_shards),
         )
+        planned_scope_set = set(planned_scope_keys)
+        scope_lock_specs = tuple(LockSpec(self._locks.scope_key(sk), mode="exclusive") for sk in planned_scope_keys)
+        resolved_updated_at = _normalize_utc(updated_at)
+
+        def _mark_before_write(new_graph_rev: int, live_shards: tuple[str, ...]) -> None:
+            touches = (
+                _graph_scope_touch(
+                    tx_subject_id="dependency-graph",
+                    min_source_rev=new_graph_rev,
+                    expected_graph_rev=new_graph_rev,
+                    op_kind=op_kind,
+                    scope_key=_DEP_GRAPH_SCOPE,
+                ),
+                *(
+                    _graph_scope_touch(
+                        tx_subject_id=f"dep:{s}",
+                        min_source_rev=new_graph_rev,
+                        expected_graph_rev=new_graph_rev,
+                        op_kind=op_kind,
+                        scope_key=kernel.ScopeKey(f"dep:{s}"),
+                    )
+                    for s in live_shards
+                ),
+            )
+            if not all(touch.scope_key in planned_scope_set for touch in touches):
+                raise kernel.ConflictError(
+                    "dependency_graph_cas_conflict",
+                    f"Concurrent dependency-graph shard change while removing edges for {tid.value!r}.",
+                )
+            self._tx._mark_scope_fences(
+                touches,
+                tx_id=resolved_tx_id,
+                updated_at=resolved_updated_at,
+                actor=actor,
+            )
 
         def _rm_action() -> tuple[DependencyGraphSnapshot, list[DomainEvent]]:
             snap, event = self.remove_task_edges_locked(
                 tid,
                 tx_id=resolved_tx_id,
                 op_kind=op_kind,
-                updated_at=updated_at,
+                updated_at=resolved_updated_at,
                 mutation_fence=mutation_fence,
+                _before_write=_mark_before_write,
             )
             return snap, ([] if event is None else [event])
 
         res = self._tx.run_locked_tx(
-            locks=(LockSpec(self._locks.dependency_graph_key(), mode="exclusive"),),
-            scope_touches=scope_touches,
+            locks=(LockSpec(self._locks.dependency_graph_key(), mode="exclusive"), *scope_lock_specs),
+            scope_touches=(),
             tx_id=resolved_tx_id,
             action=_rm_action,
             actor=actor,
-            updated_at=updated_at,
+            updated_at=resolved_updated_at,
             mutation_fence=mutation_fence,
             require_class_a=require_class_a,
         )
@@ -2315,6 +3019,8 @@ __all__ = (
     "DependencyCycleError",
     "DependencyEdgeEntry",
     "DependencyEdgePage",
+    "DependencyEdgePageStep",
+    "DependencyEdgeScanCursor",
     "DependencyEdgeShardRef",
     "DependencyEdgeTx",
     "DependencyEditRequest",
@@ -2323,5 +3029,7 @@ __all__ = (
     "DependencyGraphStore",
     "SharedDependencyGraphLockRank",
     "UnmaterializedDependencyTxRef",
+    "hold_verified_graph_locked",
+    "read_dependency_edge_page_step",
     "would_create_cycle",
 )

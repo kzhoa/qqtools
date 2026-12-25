@@ -841,7 +841,13 @@ def render_group_state_change(payload: Any, ctx: RenderContext) -> str:
     return _join_blocks(blocks)
 
 
-def _render_group_batch(payload: Any, ctx: RenderContext, *, label: str) -> str:
+def _render_group_batch(
+    payload: Any,
+    ctx: RenderContext,
+    *,
+    label: str,
+    require_completed: bool = False,
+) -> str:
     style = _style(ctx)
     name = sanitize_text(_unwrap(_get(payload, "group_name", _get(payload, "name"))), empty="group")
     applied = style.placeholder(_get(payload, "applied_count", _get(payload, "accepted_count")))
@@ -849,6 +855,29 @@ def _render_group_batch(payload: Any, ctx: RenderContext, *, label: str) -> str:
     failed = style.placeholder(_get(payload, "failed_count"))
     sep = style.separator
     lines = [f"{style.bold(f'{label} ({name}):')} {applied} applied{sep}{skipped} skipped{sep}{failed} failed"]
+    completion_state = _unwrap_str(_get(payload, "completion_state"))
+    obligation_id = _unwrap_str(_get(payload, "obligation_id"))
+    norm_completion = completion_state.strip().lower() if completion_state else None
+    if norm_completion and norm_completion != "completed":
+        if norm_completion == "intervention":
+            msg = f"{label} requires intervention (state={norm_completion})"
+            tone = "blocking"
+        elif norm_completion == "waiting":
+            msg = f"{label} is waiting (state={norm_completion})"
+            tone = "advisory"
+        elif norm_completion == "progressed":
+            msg = f"{label} is incomplete (state={norm_completion})"
+            tone = "advisory"
+        else:
+            msg = f"{label} state: {norm_completion}"
+            tone = "advisory"
+        if obligation_id:
+            msg = f"{msg}{sep}obligation {sanitize_text(obligation_id)}"
+        lines.append(render_cue(Cue(msg, tone=tone), style))
+    elif obligation_id and norm_completion is None:
+        lines.append(
+            render_cue(Cue(f"{label} pending{sep}obligation {sanitize_text(obligation_id)}", tone="advisory"), style)
+        )
     items = _seq(_get(payload, "items"))
     rows = [
         (
@@ -859,6 +888,14 @@ def _render_group_batch(payload: Any, ctx: RenderContext, *, label: str) -> str:
         for item in items
     ]
     applied_num = _get(payload, "applied_count", _get(payload, "accepted_count"))
+    is_incomplete = (
+        norm_completion != "completed"
+        if require_completed
+        else (
+            (norm_completion is not None and norm_completion != "completed")
+            or (norm_completion is None and obligation_id is not None)
+        )
+    )
     table_block: str | None = None
     if rows:
         table_block = render_table(
@@ -873,7 +910,7 @@ def _render_group_batch(payload: Any, ctx: RenderContext, *, label: str) -> str:
             ),
             style,
         )
-    elif not (isinstance(applied_num, int) and applied_num > 0):
+    elif not (isinstance(applied_num, int) and applied_num > 0) and not is_incomplete:
         table_block = rail_indent("No tasks matched.", style)
     blocks: list[str | None] = ["\n".join(lines), table_block]
     proj_path = _project_path(payload)
@@ -884,7 +921,12 @@ def _render_group_batch(payload: Any, ctx: RenderContext, *, label: str) -> str:
         blocks.append(
             _details_section(
                 payload,
-                (("Operation ID", _get(payload, "operation_id")), ("Revision", _get(payload, "revision"))),
+                (
+                    ("Completion state", completion_state),
+                    ("Obligation ID", obligation_id),
+                    ("Operation ID", _get(payload, "operation_id")),
+                    ("Revision", _get(payload, "revision")),
+                ),
                 style,
             )
         )
@@ -898,7 +940,7 @@ def render_group_retry(payload: Any, ctx: RenderContext) -> str:
 
 def render_group_cancel(payload: Any, ctx: RenderContext) -> str:
     """Render group cancel result (``OutputKind.GROUP_CANCEL``)."""
-    return _render_group_batch(payload, ctx, label="Group cancel")
+    return _render_group_batch(payload, ctx, label="Group cancel", require_completed=True)
 
 
 def render_group_worker_change(payload: Any, ctx: RenderContext) -> str:

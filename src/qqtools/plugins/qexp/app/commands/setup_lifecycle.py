@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import shlex
 import socket
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -50,6 +51,7 @@ from ...kernel import (
     Revision,
     RuntimeId,
     ScopeKey,
+    TaskId,
     TxId,
     ValidationError,
     VerifiedActor,
@@ -59,6 +61,7 @@ from ...kernel import (
     format_utc_seconds,
 )
 from ...machine import (
+    DEFAULT_MACHINE_RUNTIME_ROOT,
     AgentConfig,
     AgentLifecycleStore,
     AgentMode,
@@ -87,20 +90,24 @@ from ...project import (
     ProjectLayout,
     ProjectStore,
     RegisterMachineRequest,
+    RegistrationRenewRequest,
     canonicalize_shared_root,
     read_project_identity,
     validate_project_schema,
 )
 from ...projections.observation.index import ObservationIndex
-from ...storage import DurableStore, LockHierarchy, StorageError, os_env
+from ...storage import DurableStore, LockHierarchy, MutationFence, MutationFenceError, StorageError, os_env
+from ..queries._task_io import PASSTHROUGH_ERRORS, assess_claim_ownership, is_supersede_attempt_eligible
 from ..queries.facade import QueryFacade
-from .context import resolve_project
+from .context import resolve_project, runtime_root_flag
 from .models import (
+    AdoptionDisclosure,
     DownOutcome,
     DownResult,
     DrainOutcome,
     DrainResult,
     OperationalError,
+    ProjectRegistrationResult,
     ProjectResolution,
     RemediationStep,
     UpPlan,
@@ -111,6 +118,8 @@ from .models import (
 _MACHINE_NAME_BAD_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]+")
 _DRAIN_BUDGET_OPS: Final[int] = 256
 _DRAIN_POLL_SLEEP_S: Final[float] = 0.05
+_ADOPTION_SCAN_MAX_TASKS: Final[int] = 2048
+_ADOPTION_MAX_WARNINGS: Final[int] = 8
 
 
 def _utc_now() -> str:
@@ -426,7 +435,11 @@ def _validate_format7_root(control_root: Path, *, storage: DurableStore) -> tupl
         identity = read_project_identity(canonical, storage=storage)
     except FailClosedError as exc:
         rem = (
-            (RemediationStep("Upgrade legacy projects with the external offline migration tool"),)
+            (
+                RemediationStep(
+                    "Follow the Format-7 L3 archive-and-reinitialize cutover runbook in docs/spec/qexp/qexp_upgrade_guide.md"
+                ),
+            )
             if exc.code == "unsupported_project_format"
             else ()
         )
@@ -449,7 +462,178 @@ def _validate_format7_root(control_root: Path, *, storage: DurableStore) -> tupl
     return canonical, identity
 
 
-def register_project(
+def _unknown_adoption_disclosure(
+    *,
+    machine_name: MachineName,
+    previous_runtime_id: str | None,
+    previous_registration_generation: str | None,
+    new_registration_generation: str,
+    warning: str,
+) -> AdoptionDisclosure:
+    return AdoptionDisclosure(
+        adopted=True,
+        machine_name=machine_name.value,
+        previous_runtime_id=previous_runtime_id,
+        previous_registration_generation=previous_registration_generation,
+        new_registration_generation=new_registration_generation,
+        active_claims_verified=False,
+        active_claims_status="unknown",
+        active_claims=(),
+        warnings=(warning,),
+    )
+
+
+def _format_supersede_command(task_id: str, attempt_id: str, project_root_quoted: str) -> str:
+    aid_arg = f"--supersede-attempt={attempt_id}" if attempt_id.startswith("-") else f"--supersede-attempt {attempt_id}"
+    if task_id.startswith("-"):
+        return f"qexp cancel {aid_arg} --project {project_root_quoted} -- {task_id}"
+    return f"qexp cancel {task_id} {aid_arg} --project {project_root_quoted}"
+
+
+def _scan_adoption_active_claims(
+    pstore: ProjectStore,
+    *,
+    machine_name: MachineName,
+    previous_runtime_id: str,
+    previous_registration_generation: str,
+    new_registration_generation: str,
+    project_root: Path,
+    max_tasks: int = _ADOPTION_SCAN_MAX_TASKS,
+) -> AdoptionDisclosure:
+    """Strictly read-only bounded scan for active claims held by a superseded registration."""
+    warnings: list[str] = []
+    claims: list[dict[str, Any]] = []
+    verified = True
+    tasks_dir = pstore.layout.tasks_dir
+
+    def _add_warning(msg: str) -> None:
+        if len(warnings) < _ADOPTION_MAX_WARNINGS:
+            warnings.append(msg)
+
+    try:
+        if not tasks_dir.is_dir():
+            return _unknown_adoption_disclosure(
+                machine_name=machine_name,
+                previous_runtime_id=previous_runtime_id,
+                previous_registration_generation=previous_registration_generation,
+                new_registration_generation=new_registration_generation,
+                warning="Tasks directory is unavailable; active claims from prior registration could not be verified.",
+            )
+        entries: list[str] = []
+        truncated = False
+        with os.scandir(tasks_dir) as it:
+            for entry in it:
+                if len(entries) >= max_tasks:
+                    truncated = True
+                    break
+                entries.append(entry.name)
+    except PASSTHROUGH_ERRORS:
+        raise
+    except OSError as exc:
+        return _unknown_adoption_disclosure(
+            machine_name=machine_name,
+            previous_runtime_id=previous_runtime_id,
+            previous_registration_generation=previous_registration_generation,
+            new_registration_generation=new_registration_generation,
+            warning=f"Failed to scan tasks directory during adoption scan: {type(exc).__name__}.",
+        )
+
+    if truncated:
+        verified = False
+        _add_warning(
+            f"Adoption scan capped at {max_tasks} task entries (additional entries exist); "
+            "active claims could not be fully verified."
+        )
+
+    entries.sort()
+    reg_cache: dict[str, tuple[Any | None, str | None]] = {}
+    project_root_str = shlex.quote(os.fspath(project_root))
+
+    for entry_name in entries:
+        try:
+            tid = TaskId(entry_name)
+        except ValidationError:
+            verified = False
+            _add_warning(f"Unrecognized task entry {entry_name!r} encountered during adoption scan.")
+            continue
+        try:
+            task = pstore.reader.read_task(tid, ensure_durable=False)
+        except PASSTHROUGH_ERRORS:
+            raise
+        except (FailClosedError, StorageError, ValidationError, OSError, ValueError) as exc:
+            verified = False
+            _add_warning(f"Task {tid.value} unreadable during adoption scan ({type(exc).__name__}).")
+            continue
+        if task is None:
+            verified = False
+            _add_warning(f"Task {tid.value} aggregate missing during adoption scan.")
+            continue
+        if task.active_claim is None:
+            continue
+        claim = task.active_claim
+        if (
+            claim.machine_name != machine_name
+            or claim.runtime_id.value != previous_runtime_id
+            or claim.registration_generation.value != previous_registration_generation
+        ):
+            continue
+        obs = assess_claim_ownership(pstore.reader, task, registration_cache=reg_cache)
+        if obs is not None and obs.state == "unknown":
+            verified = False
+            _add_warning(f"Active claim ownership for task {tid.value} could not be verified.")
+        eligible = is_supersede_attempt_eligible(task, obs)
+        attempt_id = obs.attempt_id if eligible and obs is not None else None
+        supersede_cmd = (
+            _format_supersede_command(tid.value, attempt_id, project_root_str)
+            if eligible and attempt_id is not None
+            else None
+        )
+        phase = task.current_attempt.phase if task.current_attempt is not None else task.phase
+        claims.append(
+            {
+                "task_id": tid.value,
+                "attempt_id": attempt_id,
+                "phase": phase,
+                "claim_runtime_id": claim.runtime_id.value,
+                "claim_registration_generation": claim.registration_generation.value,
+                "supersede_eligible": eligible,
+                "supersede_command": supersede_cmd,
+            }
+        )
+
+    return AdoptionDisclosure(
+        adopted=True,
+        machine_name=machine_name.value,
+        previous_runtime_id=previous_runtime_id,
+        previous_registration_generation=previous_registration_generation,
+        new_registration_generation=new_registration_generation,
+        active_claims_verified=verified,
+        active_claims_status="verified" if verified else "unknown",
+        active_claims=tuple(claims),
+        warnings=tuple(warnings),
+    )
+
+
+_UNSET_PROJECT_ID: Any = object()
+
+
+def _reconcile_inventory_or_raise(registry: ProjectRegistry) -> None:
+    try:
+        _unwrap_busy(registry.reconcile_inventory_from_registry(), "reconcile_inventory_from_registry")
+    except RegistryError as exc:
+        rem = (
+            (RemediationStep("Restore or repair projects-registry.json before replaying saved project inventory."),)
+            if exc.code == "binding_registry_lost"
+            else ()
+        )
+        raise OperationalError(
+            f"Failed to reconcile saved project inventory: {exc}",
+            code=exc.code,
+            remediation=rem,
+        ) from exc
+
+
+def register_project_detailed(
     runtime_root: Path | str,
     shared_root: Path | str,
     *,
@@ -462,8 +646,8 @@ def register_project(
     allow_volatile_for_test: bool = False,
     storage: DurableStore | None = None,
     env: Mapping[str, str] | None = None,
-) -> ProjectBinding:
-    """Validate Format-7 identity, register machine in shared store, and upsert local binding."""
+) -> ProjectRegistrationResult:
+    """Validate Format-7 identity, register machine in shared store, and return binding + adoption disclosure."""
     paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
     ident, cfg = _require_initialized_runtime(paths)
     if machine_name is not None and _coerce_machine_name(machine_name) != cfg.machine_name:
@@ -485,14 +669,21 @@ def register_project(
             )
 
     registry = ProjectRegistry(paths)
-    existing = next((b for b in registry.load_uncached().bindings if b.project_id == project_identity.project_id), None)
-    try:
-        _unwrap_busy(registry.reconcile_inventory_from_registry(), "reconcile_inventory_from_registry")
-    except RegistryError as exc:
+    snap_cur = registry.load_uncached()
+    active_fence = snap_cur.active_recoveries.get(project_identity.project_id)
+    if active_fence is not None:
         raise OperationalError(
-            f"Failed to reconcile saved project inventory: {exc}",
-            code=exc.code,
-        ) from exc
+            f"Cannot register or adopt project {project_identity.project_id.value!r} while recovery operation "
+            f"{active_fence.operation_id.value!r} is active (phase={active_fence.phase}).",
+            code="recovery_active",
+            details={
+                "project_id": project_identity.project_id.value,
+                "operation_id": active_fence.operation_id.value,
+                "recovery_phase": active_fence.phase,
+            },
+        )
+    existing = next((b for b in snap_cur.bindings if b.project_id == project_identity.project_id), None)
+    _reconcile_inventory_or_raise(registry)
     inv = registry.load_inventory()
     found_idx = registry._validate_inventory_membership(
         inv,
@@ -508,17 +699,57 @@ def register_project(
         eff_enabled = bool(inv["entries"][found_idx].get("enabled", True))
     else:
         eff_enabled = True
-    gen = (
-        registration_generation
-        if type(registration_generation) is Incarnation
-        else Incarnation(registration_generation)
-        if registration_generation is not None
-        else existing.binding_generation
-        if existing is not None
-        else Incarnation(f"gen-{secrets.token_hex(6)}")
-    )
     pstore = ProjectStore(canonical, storage=store)
     shared_reg = pstore.reader.read_machine_registration(name, ensure_durable=False)
+    is_adoption = bool(
+        allow_supersede
+        and shared_reg is not None
+        and (shared_reg.runtime_id != ident.runtime_id or shared_reg.status in {"retired", "superseded"})
+    )
+    prev_runtime_id = shared_reg.runtime_id.value if shared_reg is not None else None
+    prev_reg_gen = shared_reg.registration_generation.value if shared_reg is not None else None
+    prev_reg_rev = shared_reg.rev.value if shared_reg is not None else None
+    prev_reg_status = shared_reg.status if shared_reg is not None else None
+    committed_reg_rev: int | None = None
+    ttl = float(pstore.reader.read_lease_policy().ttl_seconds)
+    if registration_generation is not None:
+        gen = (
+            registration_generation
+            if type(registration_generation) is Incarnation
+            else Incarnation(registration_generation)
+        )
+    elif (
+        allow_supersede
+        and existing is not None
+        and shared_reg is not None
+        and shared_reg.status in {"retired", "superseded"}
+    ):
+        gen = Incarnation(f"gen-{secrets.token_hex(6)}")
+    elif existing is not None:
+        gen = existing.binding_generation
+    else:
+        gen = Incarnation(f"gen-{secrets.token_hex(6)}")
+
+    def _assert_no_active_recovery(_path: Path | None = None) -> None:
+        fresh_snap = registry.load_uncached()
+        active_fence = fresh_snap.active_recoveries.get(project_identity.project_id)
+        if active_fence is not None:
+            raise MutationFenceError(
+                "recovery_active",
+                f"Cannot register or adopt project {project_identity.project_id.value!r} while recovery operation "
+                f"{active_fence.operation_id.value!r} is active (phase={active_fence.phase}).",
+            )
+        if existing is not None:
+            cur_b = next((b for b in fresh_snap.bindings if b.project_id == project_identity.project_id), None)
+            if cur_b is not None and cur_b.recovery_operation_id is not None:
+                raise MutationFenceError(
+                    "recovery_active",
+                    f"Cannot register or adopt project {project_identity.project_id.value!r} while binding is fenced "
+                    f"for recovery operation {cur_b.recovery_operation_id.value!r}.",
+                )
+
+    recovery_fence = MutationFence(root=canonical, before_write=_assert_no_active_recovery)
+
     if shared_reg is None or shared_reg.runtime_id != ident.runtime_id or shared_reg.status != "eligible":
         other_eligible = [m for m in pstore.reader.list_eligible_machine_names(ensure_durable=False) if m != name]
         if other_eligible:
@@ -544,9 +775,13 @@ def register_project(
                     host_id=ident.host_id,
                     registration_generation=gen,
                     supersede_existing=allow_supersede,
+                    lease_ttl_seconds=ttl,
                 ),
                 actor=actor,
+                fence=recovery_fence,
             )
+        except MutationFenceError as exc:
+            raise OperationalError(str(exc), code="recovery_active") from exc
         except (ConflictError, FailClosedError, StorageError, ValidationError) as exc:
             code = getattr(exc, "code", "registration_conflict")
             rem = (
@@ -558,8 +793,35 @@ def register_project(
                 f"Failed to register machine {name.value!r} in {canonical}: {exc}", code=code, remediation=rem
             ) from exc
         gen = reg.registration_generation
+        committed_reg_rev = reg.rev.value
     else:
         gen = shared_reg.registration_generation
+        actor = _cli_actor(name, runtime_id=ident.runtime_id, reg_gen=gen)
+        try:
+            renew_outcome = pstore.validate_and_renew_registration(
+                RegistrationRenewRequest(
+                    machine_name=name,
+                    runtime_id=ident.runtime_id,
+                    registration_generation=gen,
+                    validate_only=False,
+                    lease_ttl_seconds=ttl,
+                ),
+                actor=actor,
+                fence=recovery_fence,
+            )
+        except MutationFenceError as exc:
+            raise OperationalError(str(exc), code="recovery_active") from exc
+        except (ConflictError, FailClosedError, StorageError, ValidationError) as exc:
+            raise OperationalError(
+                f"Failed to renew machine {name.value!r} in {canonical}: {exc}",
+                code=getattr(exc, "code", "registration_renew_failed"),
+            ) from exc
+        if renew_outcome.status != "renewed":
+            raise OperationalError(
+                f"Failed to renew machine {name.value!r} in {canonical}: unexpected status {renew_outcome.status!r}.",
+                code=renew_outcome.status or "registration_renew_failed",
+                reason=renew_outcome.reason,
+            )
 
     binding = ProjectBinding(
         project_id=project_identity.project_id,
@@ -575,6 +837,8 @@ def register_project(
             binding,
             preserve_existing_enabled=True,
             require_existing_inventory=require_existing_inventory,
+            expected_prior_binding=existing,
+            expect_absent=(existing is None),
         ),
         "upsert_binding",
     )
@@ -584,7 +848,71 @@ def register_project(
             f"Upsert succeeded but binding for {project_identity.project_id.value!r} is missing from snapshot.",
             code="registry_commit_inconsistent",
         )
-    return committed
+    adoption: AdoptionDisclosure | None = None
+    if is_adoption and prev_runtime_id is not None and prev_reg_gen is not None and prev_reg_rev is not None:
+        expected_new_rev = prev_reg_rev + (2 if prev_reg_status == "eligible" else 1)
+        if committed_reg_rev is None or committed_reg_rev != expected_new_rev:
+            adoption = _unknown_adoption_disclosure(
+                machine_name=name,
+                previous_runtime_id=prev_runtime_id,
+                previous_registration_generation=prev_reg_gen,
+                new_registration_generation=gen.value,
+                warning=(
+                    "Prior machine registration changed concurrently during adoption; "
+                    "active claims from the superseded registration could not be verified."
+                ),
+            )
+        else:
+            adoption = _scan_adoption_active_claims(
+                pstore,
+                machine_name=name,
+                previous_runtime_id=prev_runtime_id,
+                previous_registration_generation=prev_reg_gen,
+                new_registration_generation=gen.value,
+                project_root=canonical.parent,
+            )
+    elif allow_supersede and shared_reg is None and committed_reg_rev is not None and committed_reg_rev > 1:
+        adoption = _unknown_adoption_disclosure(
+            machine_name=name,
+            previous_runtime_id=None,
+            previous_registration_generation=None,
+            new_registration_generation=gen.value,
+            warning=(
+                "A prior machine registration appeared concurrently during adoption; "
+                "active claims could not be verified."
+            ),
+        )
+    return ProjectRegistrationResult(binding=committed, adoption=adoption)
+
+
+def register_project(
+    runtime_root: Path | str,
+    shared_root: Path | str,
+    *,
+    enabled: bool | None = None,
+    machine_name: MachineName | str | None = None,
+    registration_generation: Incarnation | str | None = None,
+    allow_supersede: bool = False,
+    expected_project_id: ProjectId | str | None = None,
+    require_existing_inventory: bool = False,
+    allow_volatile_for_test: bool = False,
+    storage: DurableStore | None = None,
+    env: Mapping[str, str] | None = None,
+) -> ProjectBinding:
+    """Validate Format-7 identity, register machine in shared store, and upsert local binding."""
+    return register_project_detailed(
+        runtime_root,
+        shared_root,
+        enabled=enabled,
+        machine_name=machine_name,
+        registration_generation=registration_generation,
+        allow_supersede=allow_supersede,
+        expected_project_id=expected_project_id,
+        require_existing_inventory=require_existing_inventory,
+        allow_volatile_for_test=allow_volatile_for_test,
+        storage=storage,
+        env=env,
+    ).binding
 
 
 def register_projects_from_pool(
@@ -598,13 +926,7 @@ def register_projects_from_pool(
     paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
     _require_initialized_runtime(paths)
     registry = ProjectRegistry(paths)
-    try:
-        _unwrap_busy(registry.reconcile_inventory_from_registry(), "reconcile_inventory_from_registry")
-    except RegistryError as exc:
-        raise OperationalError(
-            f"Failed to reconcile saved project inventory: {exc}",
-            code=exc.code,
-        ) from exc
+    _reconcile_inventory_or_raise(registry)
     inv = registry.load_inventory()
     entries = list(inv["entries"])
     if not entries:
@@ -660,6 +982,96 @@ def _lookup_binding(
         ) from exc
 
 
+def _validate_shared_registration_for_enable(binding: ProjectBinding) -> None:
+    pstore = ProjectStore(binding.shared_root, storage=DurableStore())
+    actor = _cli_actor(
+        binding.machine_name,
+        runtime_id=binding.runtime_id,
+        reg_gen=binding.binding_generation,
+    )
+    try:
+        outcome = pstore.validate_and_renew_registration(
+            RegistrationRenewRequest(
+                machine_name=binding.machine_name,
+                runtime_id=binding.runtime_id,
+                registration_generation=binding.binding_generation,
+                validate_only=True,
+            ),
+            actor=actor,
+        )
+    except (ConflictError, FailClosedError, StorageError, ValidationError, OSError) as exc:
+        raise OperationalError(
+            f"Shared registration validation failed for {binding.project_id.value!r}: {exc}",
+            code=getattr(exc, "code", "registration_not_eligible"),
+        ) from exc
+    if outcome.status != "valid":
+        raise OperationalError(
+            f"Cannot enable {binding.project_id.value!r}: shared registration is not eligible ({outcome.status}).",
+            code=outcome.status or "registration_not_eligible",
+            reason=outcome.reason,
+        )
+
+
+def _prepare_set_project_enabled(
+    runtime_root: Path | str,
+    selector: Path | str,
+    enabled: bool,
+    *,
+    allow_volatile_for_test: bool,
+    env: Mapping[str, str] | None,
+) -> tuple[ProjectRegistry, RegistrySnapshot, ProjectBinding]:
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    registry = ProjectRegistry(paths)
+    snap = registry.load_uncached()
+    binding = _lookup_binding(registry, selector, snapshot=snap)
+    if enabled:
+        rt_flag = runtime_root_flag(paths.root, env=env)
+        cfg = MachineConfigStore(paths).load_readonly()
+        if cfg is not None and binding.machine_name != cfg.machine_name:
+            raise OperationalError(
+                f"Project binding machine name {binding.machine_name.value!r} does not match "
+                f"configured local machine name {cfg.machine_name.value!r}.",
+                code="name_mismatch",
+                details={
+                    "binding_machine_name": binding.machine_name.value,
+                    "configured_machine_name": cfg.machine_name.value,
+                },
+                remediation=(
+                    RemediationStep(
+                        "Rename local machine back to match the binding",
+                        f"qexp {rt_flag}agent name --set-to {shlex.quote(binding.machine_name.value)}",
+                    ),
+                    RemediationStep(
+                        "Or disable, drain, remove, and re-register the mismatched binding",
+                        f"qexp {rt_flag}project disable {shlex.quote(str(binding.shared_root))} "
+                        f"&& qexp {rt_flag}project drain {shlex.quote(str(binding.shared_root))} "
+                        f"&& qexp {rt_flag}project remove {shlex.quote(str(binding.shared_root))} "
+                        f"&& qexp {rt_flag}project register {shlex.quote(str(binding.shared_root))}",
+                    ),
+                ),
+            )
+        active_fence = snap.active_recoveries.get(binding.project_id)
+        if active_fence is not None:
+            raise OperationalError(
+                f"Cannot enable {binding.project_id.value!r} while recovery operation "
+                f"{active_fence.operation_id.value!r} is active (phase={active_fence.phase}).",
+                code="recovery_active",
+                details={
+                    "project_id": binding.project_id.value,
+                    "operation_id": active_fence.operation_id.value,
+                    "recovery_phase": active_fence.phase,
+                },
+                remediation=(
+                    RemediationStep(
+                        "Inspect or continue the pending rebind recovery",
+                        f"qexp {rt_flag}admin rebind {shlex.quote(binding.project_id.value)}",
+                    ),
+                ),
+            )
+        _validate_shared_registration_for_enable(binding)
+    return registry, snap, binding
+
+
 def _set_project_enabled(
     runtime_root: Path | str,
     selector: Path | str,
@@ -667,14 +1079,165 @@ def _set_project_enabled(
     *,
     allow_volatile_for_test: bool,
     env: Mapping[str, str] | None,
-) -> ProjectBinding:
-    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
-    registry = ProjectRegistry(paths)
-    binding = _lookup_binding(registry, selector)
+) -> tuple[RegistrySnapshot, ProjectBinding]:
+    registry, snap, binding = _prepare_set_project_enabled(
+        runtime_root, selector, enabled, allow_volatile_for_test=allow_volatile_for_test, env=env
+    )
     op = "enable_project" if enabled else "disable_project"
     return _unwrap_busy(
-        registry.set_enabled(binding.project_id, enabled, expected_machine_name=binding.machine_name), op
-    )[1]
+        registry.set_enabled(
+            binding.project_id,
+            enabled,
+            expected_machine_name=binding.machine_name,
+            expected_revision=ExpectedRevision(snap.revision),
+            expected_binding=binding,
+        ),
+        op,
+    )
+
+
+def set_project_enabled_outcome(
+    runtime_root: Path | str,
+    project_selector: Path | str,
+    enabled: bool,
+    *,
+    allow_volatile_for_test: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Enable or disable a local binding and return the durable 4-state outcome payload."""
+    action = "project_enabled" if enabled else "project_disabled"
+    registry, snap, binding = _prepare_set_project_enabled(
+        runtime_root, project_selector, enabled, allow_volatile_for_test=allow_volatile_for_test, env=env
+    )
+
+    def _not_committed_payload() -> dict[str, Any]:
+        return {
+            "action": action,
+            "status": "not_committed",
+            "requested_enabled": enabled,
+            "effective_enabled": binding.enabled,
+            "registry_revision": snap.revision.value,
+            "inventory_revision": None,
+            "inventory_converged": None,
+            "reason": "registry_not_committed",
+            "binding": binding.to_dict(),
+        }
+
+    def _outcome_unknown_payload(*, visible_revision: int | None = None) -> dict[str, Any]:
+        return {
+            "action": action,
+            "status": "outcome_unknown",
+            "requested_enabled": enabled,
+            "effective_enabled": None,
+            "registry_revision": visible_revision,
+            "inventory_revision": None,
+            "inventory_converged": None,
+            "reason": "registry_outcome_unknown",
+            "binding": binding.to_dict(),
+        }
+
+    def _confirm_pre_replace_not_committed() -> dict[str, Any]:
+        """Allow ``not_committed`` only when uncached read proves exact pre-mutation state."""
+        try:
+            verified_snap = registry.load_uncached()
+        except (RegistryError, StorageError, OSError):
+            return _outcome_unknown_payload()
+        found = next((b for b in verified_snap.bindings if b.project_id == binding.project_id), None)
+        if found is not None and verified_snap.revision == snap.revision and found.enabled == binding.enabled:
+            return _not_committed_payload()
+        return _outcome_unknown_payload(visible_revision=verified_snap.revision.value)
+
+    def _uncertain_post_replace_outcome() -> dict[str, Any]:
+        """Post-replace/unknown failure must always return ``outcome_unknown``."""
+        try:
+            visible_rev = registry.load_uncached().revision.value
+        except (RegistryError, StorageError, OSError):
+            visible_rev = None
+        return _outcome_unknown_payload(visible_revision=visible_rev)
+
+    try:
+        res = registry.set_enabled(
+            binding.project_id,
+            enabled,
+            expected_machine_name=binding.machine_name,
+            expected_revision=ExpectedRevision(snap.revision),
+            expected_binding=binding,
+        )
+    except (RegistryError, StorageError, OSError) as exc:
+        if isinstance(exc, RegistryError) and exc.code == "inventory_mirror_incomplete":
+            return {
+                "action": action,
+                "status": "partially_committed",
+                "requested_enabled": enabled,
+                "effective_enabled": enabled,
+                "registry_revision": (exc.details or {}).get("registry_revision"),
+                "inventory_revision": None,
+                "inventory_converged": False,
+                "reason": "inventory_mirror_incomplete",
+                "binding": {**binding.to_dict(), "enabled": enabled},
+            }
+        if isinstance(exc, RegistryError) and exc.code in {
+            "project_not_found",
+            "name_mismatch",
+            "invalid_project_id",
+            "invalid_enabled_flag",
+            "invalid_machine_name",
+        }:
+            raise OperationalError(
+                f"Failed to set project {binding.project_id.value!r} enabled={enabled}: {exc}",
+                code=exc.code,
+                reason=exc.reason,
+            ) from exc
+        if isinstance(exc, RegistryError) and exc.code == "recovery_active":
+            raw_details = exc.details if isinstance(exc.details, Mapping) else {}
+            phase = raw_details.get("recovery_phase") or raw_details.get("phase")
+            details_out: dict[str, Any] = {"project_id": binding.project_id.value, **raw_details}
+            if phase is not None:
+                details_out["recovery_phase"] = phase
+            rt_flag = runtime_root_flag(registry.paths.root, env=env)
+            verb = "enable" if enabled else "disable"
+            raise OperationalError(
+                f"Cannot {verb} {binding.project_id.value!r}: recovery operation is active.",
+                code="recovery_active",
+                reason=exc.reason,
+                details=details_out,
+                remediation=(
+                    RemediationStep(
+                        "Inspect or continue the pending rebind recovery",
+                        f"qexp {rt_flag}admin rebind {shlex.quote(binding.project_id.value)}",
+                    ),
+                ),
+            ) from exc
+        if isinstance(exc, RegistryError) and exc.code == "expected_revision_mismatch":
+            return _confirm_pre_replace_not_committed()
+        details = getattr(exc, "details", None)
+        stage = getattr(exc, "publication_stage", None) or (
+            details.get("publication_stage") if isinstance(details, Mapping) else None
+        )
+        if stage is None:
+            stage = getattr(exc, "stage", None)
+        if stage == "pre_replace":
+            return _confirm_pre_replace_not_committed()
+        return _uncertain_post_replace_outcome()
+    if isinstance(res, BusyLockYield):
+        return _confirm_pre_replace_not_committed()
+    snap_after, updated = res
+    inv_rev: Any = None
+    try:
+        inv_rev = registry.load_inventory().get("revision")
+    except (RegistryError, StorageError, OSError):
+        pass
+    return {
+        "action": action,
+        "status": "committed",
+        "requested_enabled": enabled,
+        "effective_enabled": updated.enabled,
+        "registry_revision": snap_after.revision.value,
+        "inventory_revision": inv_rev,
+        "inventory_converged": True,
+        "reason": None,
+        "binding": updated.to_dict(),
+    }
 
 
 def enable_project(
@@ -687,7 +1250,7 @@ def enable_project(
     """Enable scheduling admission for a registered local project binding."""
     return _set_project_enabled(
         runtime_root, project_selector, True, allow_volatile_for_test=allow_volatile_for_test, env=env
-    )
+    )[1]
 
 
 def disable_project(
@@ -700,7 +1263,7 @@ def disable_project(
     """Disable scheduling admission for a registered local project binding."""
     return _set_project_enabled(
         runtime_root, project_selector, False, allow_volatile_for_test=allow_volatile_for_test, env=env
-    )
+    )[1]
 
 
 def remove_project(
@@ -732,9 +1295,9 @@ def remove_project(
         return {**removed, "inventory_only_removed": True}
     ledger = CapacityLedger(paths)
 
-    def _probe(pid: ProjectId) -> Sequence[ReasonRef]:
-        blockers = list(ledger.binding_blockers(pid, read_only=True))
-        if binding.enabled:
+    def _probe(cur_binding: ProjectBinding) -> Sequence[ReasonRef]:
+        blockers = list(ledger.binding_blockers(cur_binding.project_id, read_only=True))
+        if cur_binding.enabled:
             blockers.append(ReasonRef("machine", "binding_still_enabled"))
         return tuple(blockers)
 
@@ -742,8 +1305,9 @@ def remove_project(
         return _unwrap_busy(
             registry.remove_binding(
                 binding.project_id,
-                blocker_probe=_probe,
+                binding_blocker_probe=_probe,
                 expected_revision=ExpectedRevision(snap.revision),
+                expected_binding=binding,
             ),
             "remove_project",
         )[1]
@@ -955,6 +1519,10 @@ def execute_up(
     machine_name: MachineName | str | None = None,
     agent_mode: AgentMode = "daemon",
     timeout_seconds: float | None = None,
+    allow_supersede: bool = False,
+    allow_init: bool = False,
+    expected_shared_root: Path | str | None = None,
+    expected_project_id: ProjectId | str | None = _UNSET_PROJECT_ID,
     allow_volatile_for_test: bool = False,
     env: Mapping[str, str] | None = None,
     activate_cb: Callable[..., Any] | None = None,
@@ -965,8 +1533,39 @@ def execute_up(
     plan = plan_up(
         paths.root, shared_root, machine_name=machine_name, allow_volatile_for_test=allow_volatile_for_test, env=env
     )
+    if expected_shared_root is not None:
+        exp_root = Path(expected_shared_root)
+        if Path(plan.project.shared_root) != exp_root:
+            raise OperationalError(
+                f"Resolved shared root changed during replanning ({plan.project.shared_root!r} != {exp_root!r}); aborting.",
+                code="up_plan_changed",
+            )
+    exp_pid: str | None = None
+    if expected_project_id is not _UNSET_PROJECT_ID:
+        if expected_project_id is None:
+            if plan.project.project_id is not None:
+                raise OperationalError(
+                    f"Project at {plan.project.project_root} was already initialized as "
+                    f"{plan.project.project_id.value!r} after preview; aborting.",
+                    code="up_plan_changed",
+                )
+        else:
+            exp_pid = expected_project_id.value if type(expected_project_id) is ProjectId else str(expected_project_id)
+            act_pid = plan.project.project_id.value if plan.project.project_id is not None else None
+            if act_pid != exp_pid:
+                raise OperationalError(
+                    f"Resolved project_id changed during replanning ({act_pid!r} != {exp_pid!r}); aborting.",
+                    code="up_plan_changed",
+                )
+    if plan.init_project and not allow_init:
+        raise OperationalError(
+            f"Project is not initialized at {plan.project.project_root} and --init was not approved; aborting.",
+            code="project_not_initialized",
+            remediation=(RemediationStep("Initialize and bring up", f"qexp up --init {plan.project.project_root}"),),
+        )
     completed: list[str] = []
     warnings = list(plan.warnings)
+    adoption: AdoptionDisclosure | None = None
 
     if "init_agent_runtime" in plan.steps:
         init_agent_runtime(
@@ -980,16 +1579,29 @@ def execute_up(
     if plan.init_project:
         init_project(plan.project.shared_root, machine_name=machine_name)
         completed.append("init_project")
-    if plan.register_project:
-        binding = register_project(
+    did_register = False
+    if plan.register_project or allow_supersede:
+        reg_result = register_project_detailed(
             paths.root,
             plan.project.shared_root,
             enabled=True,
             machine_name=machine_name,
+            allow_supersede=allow_supersede,
+            expected_project_id=exp_pid,
             allow_volatile_for_test=allow_volatile_for_test,
             env=env,
         )
+        binding = reg_result.binding
+        adoption = reg_result.adoption
+        if adoption is not None and adoption.warnings:
+            warnings.extend(adoption.warnings)
         completed.append("register_project")
+        did_register = True
+        if not binding.enabled and plan.enable_project:
+            binding = enable_project(
+                paths.root, plan.project.shared_root, allow_volatile_for_test=allow_volatile_for_test, env=env
+            )
+            completed.append("enable_project")
     elif plan.enable_project:
         binding = enable_project(
             paths.root, plan.project.shared_root, allow_volatile_for_test=allow_volatile_for_test, env=env
@@ -1035,17 +1647,29 @@ def execute_up(
             reason_text = event.reason.qualified if event.reason else "unverified_observation"
             warnings.append(f"Readiness probe incomplete: {reason_text}")
 
+    if did_register and "register_project" not in plan.steps:
+        if "init_project" in plan.steps:
+            idx = plan.steps.index("init_project") + 1
+        elif "init_agent_runtime" in plan.steps:
+            idx = plan.steps.index("init_agent_runtime") + 1
+        else:
+            idx = 0
+        plan_steps = (*plan.steps[:idx], "register_project", *plan.steps[idx:])
+    else:
+        plan_steps = plan.steps
     updated_plan = UpPlan(
         project=_project_res(binding.shared_root, binding.project_id, binding.machine_name),
         runtime_root=str(paths.root),
         init_project=plan.init_project,
-        register_project=plan.register_project,
+        register_project=plan.register_project or did_register,
         enable_project=plan.enable_project,
         start_agent=plan.start_agent,
-        steps=plan.steps,
+        steps=plan_steps,
         warnings=tuple(warnings),
     )
-    return UpResult(outcome, updated_plan, tuple(completed), agent_started, agent_status, tuple(warnings))  # type: ignore[arg-type]
+    return UpResult(
+        outcome, updated_plan, tuple(completed), agent_started, agent_status, tuple(warnings), adoption=adoption
+    )  # type: ignore[arg-type]
 
 
 def _poll_drain_once(
@@ -1125,19 +1749,36 @@ def drain_project(
     *,
     wait: bool = False,
     timeout_seconds: float | None = None,
+    require_disabled: bool = False,
     allow_volatile_for_test: bool = False,
     env: Mapping[str, str] | None = None,
     oneshot_port_factory: Callable[[Path, RuntimeId], Any] | None = None,
     _deadline: float | None = None,
 ) -> DrainResult:
-    """Disable admission, run ``CLI_DRAIN`` settled cleanup via ``AttemptSupervisor``, and optionally poll."""
+    """Disable admission (unless ``require_disabled=True``), run ``CLI_DRAIN`` settled cleanup, and optionally poll."""
     paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
     registry = ProjectRegistry(paths)
-    binding = _lookup_binding(registry, shared_root)
+    snap_cur = registry.load_uncached()
+    binding = _lookup_binding(registry, shared_root, snapshot=snap_cur)
     ident, _ = _require_initialized_runtime(paths)
-    snap, disabled = _unwrap_busy(
-        registry.set_enabled(binding.project_id, False, expected_machine_name=binding.machine_name), "disable_for_drain"
-    )
+    if require_disabled and binding.enabled:
+        raise OperationalError(
+            "Project binding is still enabled; run `qexp project disable` before draining.",
+            code="binding_still_enabled",
+        )
+    if binding.enabled:
+        snap, disabled = _unwrap_busy(
+            registry.set_enabled(
+                binding.project_id,
+                False,
+                expected_machine_name=binding.machine_name,
+                expected_revision=ExpectedRevision(snap_cur.revision),
+                expected_binding=binding,
+            ),
+            "disable_for_drain",
+        )
+    else:
+        snap, disabled = snap_cur, binding
     ledger = CapacityLedger(paths)
     supervisor = AttemptSupervisor(
         machine_root=paths.root,
@@ -1286,9 +1927,16 @@ def execute_down(
     )
 
     if shared_root is not None:
-        binding = _lookup_binding(registry, shared_root)
+        snap_cur = registry.load_uncached()
+        binding = _lookup_binding(registry, shared_root, snapshot=snap_cur)
         _unwrap_busy(
-            registry.set_enabled(binding.project_id, False, expected_machine_name=binding.machine_name),
+            registry.set_enabled(
+                binding.project_id,
+                False,
+                expected_machine_name=binding.machine_name,
+                expected_revision=ExpectedRevision(snap_cur.revision),
+                expected_binding=binding,
+            ),
             "disable_for_down",
         )
         disabled = True
@@ -1305,6 +1953,7 @@ def execute_down(
                 binding.shared_root,
                 wait=wait,
                 timeout_seconds=timeout_seconds,
+                require_disabled=True,
                 allow_volatile_for_test=allow_volatile_for_test,
                 env=env,
                 oneshot_port_factory=oneshot_port_factory,
@@ -1456,6 +2105,8 @@ __all__ = (
     "init_project",
     "plan_up",
     "register_project",
+    "register_project_detailed",
     "register_projects_from_pool",
     "remove_project",
+    "set_project_enabled_outcome",
 )

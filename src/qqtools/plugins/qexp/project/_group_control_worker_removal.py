@@ -42,6 +42,9 @@ from ._group_control_types import (
     _MAX_CAS_RETRIES,
     WorkerRemovalStarted,
     WorkerRemovalStepRequest,
+    _baseline_matches_group,
+    _build_ready_scope_header,
+    _build_worker_removal_scan_baseline,
     _CancelMemberOutcome,
     _ensure_tx_error,
     _fail,
@@ -49,6 +52,7 @@ from ._group_control_types import (
     _generate_tx_id,
     _group_scope_key,
     _hash_tx_id,
+    _is_initial_cursor,
     _noop_stale_result,
     _normalize_utc,
     _parse_scan_cursor,
@@ -61,7 +65,12 @@ from .events import DomainEvent, ProjectReasonCode, project_reason
 from .group_cell import GroupAggregate, GroupMemberInterval, GroupWorkerEntry
 from .layout import ready_owner_scope_key
 from .locks import LockSpec
-from .obligations import ObligationBusinessStepResult
+from .obligations import (
+    TERMINAL_OBLIGATION_STATES,
+    CommitObligationStepRequest,
+    ObligationBusinessStepResult,
+    ObligationRecord,
+)
 from .task_cell import TaskAggregate
 from .tx import TxCommitResult
 
@@ -118,6 +127,25 @@ def _is_task_stranded_after_worker_removal(
     return True
 
 
+def _worker_remove_identity_matches(
+    record: ObligationRecord,
+    *,
+    group_name: GroupName,
+    machine_name: MachineName,
+    obligation_id: OperationId,
+    expected_epoch: int,
+) -> bool:
+    payload = record.payload
+    return (
+        record.obligation_kind == "worker_remove"
+        and record.target_id == _worker_target_id(group_name, machine_name)
+        and payload.get("group_name") == group_name.value
+        and payload.get("machine_name") == machine_name.value
+        and payload.get("removal_obligation_id") == obligation_id.value
+        and payload.get("expected_worker_state_epoch") == expected_epoch
+    )
+
+
 def _validate_worker_remove_replay(
     *,
     obl_id: OperationId,
@@ -148,13 +176,106 @@ def _validate_worker_remove_replay(
     )
 
 
+def classify_worker_removal_stale_outcome(
+    *,
+    group: GroupAggregate | None,
+    read_durable_obligation: Callable[[], ObligationRecord | None],
+    obligation_id: OperationId,
+    group_name: GroupName,
+    machine_name: MachineName,
+    expected_worker_state_epoch: int,
+    terminate_running: bool,
+    verify_binding: Callable[[Mapping[str, Any]], bool],
+    raw_result: ObligationBusinessStepResult,
+) -> ObligationBusinessStepResult:
+    """Classify a ``worker_remove`` ``noop_stale`` outcome using durable authority proofs.
+
+    Recovers ``status="completed"`` with the original ``retirement_proof`` if and only if:
+    1. ``machine_name`` is ``removing`` at ``expected_worker_state_epoch + 1`` with
+       ``removal_obligation_id is None``.
+    2. The durable obligation record is non-terminal and matches every immutable identity
+       and policy field.
+    3. ``verify_binding(durable_obligation.cursor)`` verifies the durable intent and
+       HMAC-signed cursor ownership binding.
+
+    Otherwise fails closed by returning ``raw_result`` (never guessing completion or
+    supersession).
+    """
+    if raw_result.status != "noop_stale":
+        return raw_result
+    worker = group.worker_set.get(machine_name.value) if group is not None else None
+    if (
+        worker is None
+        or worker.state != "removing"
+        or worker.state_epoch != expected_worker_state_epoch + 1
+        or worker.removal_obligation_id is not None
+    ):
+        return raw_result
+    durable_obligation = read_durable_obligation()
+    if (
+        durable_obligation is None
+        or durable_obligation.state in TERMINAL_OBLIGATION_STATES
+        or durable_obligation.obligation_id != obligation_id
+        or not _worker_remove_identity_matches(
+            durable_obligation,
+            group_name=group_name,
+            machine_name=machine_name,
+            obligation_id=obligation_id,
+            expected_epoch=expected_worker_state_epoch,
+        )
+        or type(durable_obligation.payload.get("expected_worker_state_epoch")) is not int
+        or type(durable_obligation.payload.get("terminate_running")) is not bool
+        or durable_obligation.payload.get("terminate_running") is not terminate_running
+    ):
+        return raw_result
+    if not verify_binding(durable_obligation.cursor):
+        return raw_result
+    return ObligationBusinessStepResult(
+        status="completed",
+        next_phase="done",
+        next_cursor=durable_obligation.cursor,
+        payload_updates=None,
+        retirement_proof={
+            "group_name": group_name.value,
+            "machine_name": machine_name.value,
+            "obligation_id": obligation_id.value,
+            "removed_worker_state_epoch": expected_worker_state_epoch,
+        },
+        reason=None,
+    )
+
+
+def _baseline_reset_result(
+    req: WorkerRemovalStepRequest,
+    baseline: Mapping[str, Any] | None,
+    *,
+    mac_key: str,
+) -> ObligationBusinessStepResult:
+    reset_cursor = _ScanCursor(scan_baseline=baseline).bound(
+        obligation_id=req.obligation_id,
+        group_name=req.group_name,
+        generation=req.expected_worker_state_epoch,
+    )
+    return ObligationBusinessStepResult(
+        status="waiting",
+        next_phase="drain_worker",
+        next_cursor=reset_cursor.to_dict(progress_scope=ProgressScope.NONE, mac_key=mac_key),
+        wait_scope=WaitScope.SHARED,
+        idle_blocking=True,
+        payload_updates={"blocking_task_ids": ()},
+        reason=project_reason(ProjectReasonCode.CAS_CONFLICT),
+    )
+
+
 def _read_group_header_for_worker_removal_guard(
     rt: _GroupControlRuntime,
     req: WorkerRemovalStepRequest,
-) -> tuple[GroupAggregate, GroupWorkerEntry] | None:
+) -> tuple[GroupAggregate, GroupWorkerEntry, Mapping[str, Any]] | None:
+    group_scope = _group_scope_key(req.group_name)
     locks = (
         LockSpec(rt.deps.locks.schema_key(), mode="shared", create=False),
         LockSpec(rt.deps.locks.group_key(req.group_name), mode="exclusive"),
+        LockSpec(rt.deps.locks.scope_key(group_scope), mode="shared"),
     )
     with rt.deps.locks.acquire_specs(locks) as acquisitions:
         if not acquisitions or any(not acq.acquired for acq in acquisitions):
@@ -167,7 +288,9 @@ def _read_group_header_for_worker_removal_guard(
         if worker is None:
             return None
         assert group is not None
-        return group, worker
+        scope_snap = rt.deps.scope_fences.read_scope_fence(group_scope, ensure_durable=True)
+        baseline = _build_worker_removal_scan_baseline(group, worker, req.obligation_id, group_scope, scope_snap)
+        return group, worker, baseline
 
 
 def _rollback_unlinked_worker_removal(
@@ -502,6 +625,30 @@ def begin_worker_removal(
     if replayed:
         assert adopted_mac_key is not None
         mac_key = adopted_mac_key
+        existing_obl = rt.deps.obligations.read_obligation_item(bound_obl_id, ensure_durable=True)
+        if existing_obl is not None and existing_obl.state in {"PREPARED", "PENDING", "WAITING"}:
+            if not _worker_remove_identity_matches(
+                existing_obl,
+                group_name=group_name,
+                machine_name=machine_name,
+                obligation_id=bound_obl_id,
+                expected_epoch=expected_epoch,
+            ):
+                raise ConflictError(
+                    "obligation_id_conflict",
+                    f"Active worker_remove obligation {bound_obl_id.value!r} disagrees with adopted worker identity.",
+                    reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+                )
+            return WorkerRemovalStarted(
+                group_name=group_name,
+                machine_name=machine_name,
+                obligation_id=bound_obl_id,
+                expected_worker_state_epoch=expected_epoch,
+                terminate_running=effective_terminate,
+                group=published_group,
+                tx_id=used_tx_id,
+                replayed=True,
+            )
     else:
         mac_key = rt.claim_obligation_intent(
             bound_obl_id,
@@ -584,16 +731,41 @@ def begin_worker_removal(
                 ProjectReasonCode.OBLIGATION_CONFLICT,
             )
     elif enqueue_outcome.status == "conflict":
-        _rollback_unlinked_worker_removal(
-            rt,
-            group_name,
-            machine_name,
-            bound_obl_id,
-            expected_epoch,
-            actor=actor,
-            updated_at=now_str,
-            fence=fence,
-        )
+        conflict_rec = enqueue_outcome.record
+        if (
+            conflict_rec is not None
+            and conflict_rec.state in {"PREPARED", "PENDING", "WAITING"}
+            and _worker_remove_identity_matches(
+                conflict_rec,
+                group_name=group_name,
+                machine_name=machine_name,
+                obligation_id=bound_obl_id,
+                expected_epoch=expected_epoch,
+            )
+        ):
+            conflict_term = conflict_rec.payload.get("terminate_running")
+            eff_term = conflict_term if type(conflict_term) is bool else effective_terminate
+            return WorkerRemovalStarted(
+                group_name=group_name,
+                machine_name=machine_name,
+                obligation_id=bound_obl_id,
+                expected_worker_state_epoch=expected_epoch,
+                terminate_running=eff_term,
+                group=published_group,
+                tx_id=used_tx_id,
+                replayed=True,
+            )
+        if not replayed:
+            _rollback_unlinked_worker_removal(
+                rt,
+                group_name,
+                machine_name,
+                bound_obl_id,
+                expected_epoch,
+                actor=actor,
+                updated_at=now_str,
+                fence=fence,
+            )
         raise ConflictError(
             "obligation_id_conflict",
             f"Worker removal obligation {bound_obl_id.value!r} conflicted at enqueue.",
@@ -618,6 +790,104 @@ def begin_worker_removal(
     )
 
 
+def escalate_worker_removal_terminate(
+    rt: _GroupControlRuntime,
+    group_name: GroupName,
+    machine_name: MachineName,
+    obligation_id: OperationId,
+    *,
+    expected_worker_state_epoch: int,
+    actor: VerifiedActor,
+    tx_id: TxId | None = None,
+    updated_at: datetime | str | None = None,
+    fence: storage_mod.MutationFence | None = None,
+) -> bool:
+    """Monotonically escalate an active ``worker_remove`` obligation from drain to ``terminate_running=True``."""
+    _require_type("group_name", group_name, GroupName)
+    _require_type("machine_name", machine_name, MachineName)
+    _require_type("obligation_id", obligation_id, OperationId)
+    require_strict_int(expected_worker_state_epoch, "expected_worker_state_epoch", min_value=0)
+    _require_type("actor", actor, VerifiedActor)
+    actor.require(PrincipalCapabilities.MUTATE_GROUP_WORKERS, operation="escalate_worker_removal_terminate")
+    actor.require(PrincipalCapabilities.ADVANCE_OBLIGATION, operation="escalate_worker_removal_terminate")
+
+    now_str = _normalize_utc(updated_at)
+    base_tx_id = tx_id if tx_id is not None else _generate_tx_id("wrem-esc")
+    obligations = rt.deps.obligations
+
+    # Validate the active obligation identity BEFORE mutating intent.json.
+    initial_rec = obligations.read_obligation_item(obligation_id, ensure_durable=True)
+    if initial_rec is None or initial_rec.state in {"COMPLETED", "INTERVENTION", "SUPERSEDED"}:
+        return False
+    if not _worker_remove_identity_matches(
+        initial_rec,
+        group_name=group_name,
+        machine_name=machine_name,
+        obligation_id=obligation_id,
+        expected_epoch=expected_worker_state_epoch,
+    ):
+        raise ConflictError(
+            "obligation_id_conflict",
+            f"Active worker_remove obligation {obligation_id.value!r} disagrees with worker identity.",
+            reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+        )
+
+    _, hmac_key = rt.escalate_obligation_intent_terminate(
+        obligation_id,
+        group_name=group_name,
+        machine_name=machine_name,
+        fence=fence,
+    )
+    initial_cursor = _ScanCursor().bound(
+        obligation_id=obligation_id,
+        group_name=group_name,
+        generation=expected_worker_state_epoch,
+    )
+    signed_cursor = initial_cursor.to_dict(mac_key=hmac_key)
+    for attempt in range(_MAX_CAS_RETRIES):
+        record = initial_rec if attempt == 0 else obligations.read_obligation_item(obligation_id, ensure_durable=True)
+        if record is None or record.state in {"COMPLETED", "INTERVENTION", "SUPERSEDED"}:
+            return False
+        if record.payload.get("terminate_running") is True:
+            return True
+        if not _worker_remove_identity_matches(
+            record,
+            group_name=group_name,
+            machine_name=machine_name,
+            obligation_id=obligation_id,
+            expected_epoch=expected_worker_state_epoch,
+        ):
+            raise ConflictError(
+                "obligation_id_conflict",
+                f"Active worker_remove obligation {obligation_id.value!r} disagrees with worker identity.",
+                reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+            )
+        attempt_tx_id = base_tx_id if attempt == 0 else _hash_tx_id("wrem-esc", base_tx_id.value, str(attempt))
+        outcome = obligations.commit_obligation_step(
+            CommitObligationStepRequest(
+                expected_key=record.key,
+                tx_id=attempt_tx_id,
+                next_state="PENDING",
+                next_phase="drain_worker",
+                next_cursor=signed_cursor,
+                next_due_at=now_str,
+                payload_updates={"terminate_running": True},
+            ),
+            actor=actor,
+            mutation_fence=fence,
+        )
+        if outcome.status == "committed":
+            return True
+        if outcome.status == "already_terminal":
+            return False
+        if outcome.status != "conflict":
+            return False
+    raise ConflictError(
+        "worker_removal_escalation_conflict",
+        f"Exceeded retries escalating terminate_running for obligation {obligation_id.value!r}.",
+    )
+
+
 def complete_worker_removal_step(
     rt: _GroupControlRuntime,
     scanner: _gc_scan._GroupIntervalScanner,
@@ -638,11 +908,12 @@ def complete_worker_removal_step(
     now_str = _normalize_utc(req.updated_at)
     raw_cursor_obj = _parse_scan_cursor(req.cursor)
 
-    # Phase-2 guard (header-only; zero writes, zero cold reads, zero Rank-70 lock)
+    # Phase-2 guard (header-only; zero writes, zero cold reads, zero Rank-70 lock).
+    # Capture fixed-size Group + Ready ScopeEvidence baseline atomically under 10(SH)->40(EX)->81(SH).
     guard_snapshot = _read_group_header_for_worker_removal_guard(rt, req)
     if guard_snapshot is None:
         return _noop_stale_result(raw_cursor_obj)
-    group, _worker = guard_snapshot
+    group, _worker, fresh_baseline = guard_snapshot
 
     # Single immutable intent validation before any reconciliation or Group mutation.
     auth_terminate, cursor_hmac_key = rt.require_obligation_intent(
@@ -653,11 +924,38 @@ def complete_worker_removal_step(
     )
     obl_rec = rt.read_obligation_record_lock_free(req.obligation_id)
     if obl_rec is not None:
-        if (
-            obl_rec.obligation_kind != "worker_remove"
-            or obl_rec.target_id != _worker_target_id(req.group_name, req.machine_name)
-            or obl_rec.payload.get("terminate_running") != auth_terminate
+        obl_terminate = obl_rec.payload.get("terminate_running")
+        if obl_rec.obligation_kind != "worker_remove" or obl_rec.target_id != _worker_target_id(
+            req.group_name, req.machine_name
         ):
+            _fail(
+                "worker_removal_policy_corrupt",
+                f"Obligation {req.obligation_id.value!r} disagrees with durable removal intent.",
+                ProjectReasonCode.OBLIGATION_CONFLICT,
+            )
+        if obl_terminate is False and auth_terminate is True:
+            # Reconcile an interrupted monotonic False -> True escalation (intent flipped before obligation commit).
+            reset_cursor = _ScanCursor().bound(
+                obligation_id=req.obligation_id,
+                group_name=req.group_name,
+                generation=req.expected_worker_state_epoch,
+            )
+            return ObligationBusinessStepResult(
+                status="progressed",
+                next_phase="drain_worker",
+                next_cursor=reset_cursor.to_dict(progress_scope=ProgressScope.SHARED, mac_key=cursor_hmac_key),
+                payload_updates={"terminate_running": True},
+            )
+        if obl_terminate is True and auth_terminate is False:
+            # Re-read intent once to distinguish a concurrent False -> True escalation from corruption.
+            auth_terminate, cursor_hmac_key = rt.require_obligation_intent(
+                req.obligation_id,
+                obligation_kind="worker_remove",
+                group_name=req.group_name,
+                machine_name=req.machine_name,
+                ensure_durable=True,
+            )
+        if obl_terminate != auth_terminate:
             _fail(
                 "worker_removal_policy_corrupt",
                 f"Obligation {req.obligation_id.value!r} disagrees with durable removal intent.",
@@ -680,7 +978,7 @@ def complete_worker_removal_step(
             guard_snapshot = _read_group_header_for_worker_removal_guard(rt, req)
             if guard_snapshot is None:
                 return _noop_stale_result(raw_cursor_obj)
-            group, _worker = guard_snapshot
+            group, _worker, fresh_baseline = guard_snapshot
 
     cur = rt.bind_and_validate_cursor(
         req.cursor,
@@ -691,6 +989,27 @@ def complete_worker_removal_step(
         obl_rec=obl_rec,
         mac_key=cursor_hmac_key,
     )
+    group_scope = _group_scope_key(req.group_name)
+    if cur.scan_baseline is None:
+        if _is_initial_cursor(cur):
+            cur = replace(cur, scan_baseline=fresh_baseline)
+        else:
+            # Never attach a fresh baseline to an already-advanced legacy cursor; restart cleanly.
+            return _baseline_reset_result(req, fresh_baseline, mac_key=cursor_hmac_key)
+    else:
+        baseline_header = cur.scan_baseline.get("ready_scope_header")
+        baseline_scope_key = baseline_header.get("scope_key") if isinstance(baseline_header, Mapping) else None
+        if (
+            cur.scan_baseline.get("obligation_id") != req.obligation_id.value
+            or cur.scan_baseline.get("worker_state_epoch") != req.expected_worker_state_epoch
+            or baseline_scope_key != group_scope.value
+        ):
+            return _baseline_reset_result(req, fresh_baseline, mac_key=cursor_hmac_key)
+        if _is_initial_cursor(replace(cur, scan_baseline=None, interval_op_id=None)):
+            # Starting a fresh full pass from item 0 (e.g. after wrap-back to earliest_active at index 0):
+            # bind to the freshly captured 40(EX)->81(SH) baseline so drain-wait settlements prior to
+            # this pass do not trigger a spurious reset after scanning every item.
+            cur = replace(cur, scan_baseline=fresh_baseline)
 
     def _guard_check(cur_group: GroupAggregate | None) -> bool:
         return _check_worker_removal_guard(cur_group, req) is not None
@@ -1012,7 +1331,7 @@ def complete_worker_removal_step(
     # Wrap back to earliest_active instead of completing if any active/detached member was seen.
     if cur.earliest_active is not None:
         is_peer = req.machine_name != actor.machine_name
-        wrap_cursor = _ScanCursor(**cur.earliest_active).bound(
+        wrap_cursor = _ScanCursor(**cur.earliest_active, scan_baseline=cur.scan_baseline).bound(
             obligation_id=req.obligation_id,
             group_name=req.group_name,
             generation=req.expected_worker_state_epoch,
@@ -1026,14 +1345,17 @@ def complete_worker_removal_step(
             payload_updates={"blocking_task_ids": ()},
         )
 
-    # Zero live attempts remain on req.machine_name: re-verify all 3 epoch guards and transition draining -> removing.
+    # Zero live attempts remain on req.machine_name: re-verify all 3 epoch guards, Group boundary,
+    # and Ready ScopeEvidence before transitioning draining -> removing.
     complete_tx_id = req.tx_id if req.tx_id is not None else _hash_tx_id("wrem-done", req.obligation_id.value)
-    group_scope = _group_scope_key(req.group_name)
     locks = (
         LockSpec(rt.deps.locks.group_key(req.group_name), mode="exclusive"),
         LockSpec(rt.deps.locks.scope_key(group_scope), mode="exclusive"),
     )
     completed_guard_failed = False
+    baseline_drifted = False
+    drift_baseline: Mapping[str, Any] | None = None
+    scan_baseline = cur.scan_baseline
 
     for attempt in range(_MAX_CAS_RETRIES):
         attempt_tx_id = complete_tx_id if attempt == 0 else _hash_tx_id("wrem-done", complete_tx_id.value, str(attempt))
@@ -1042,7 +1364,7 @@ def complete_worker_removal_step(
         def _complete_action(
             _tx_id: TxId = attempt_tx_id,
         ) -> tuple[GroupAggregate | None, list[DomainEvent]] | TxCommitResult[GroupAggregate | None]:
-            nonlocal completed_guard_failed, retry_for_pending
+            nonlocal completed_guard_failed, retry_for_pending, baseline_drifted, drift_baseline
             current = rt.deps.groups.read_group(req.group_name, ensure_durable=True)
             worker = _check_worker_removal_guard(current, req)
             if worker is None:
@@ -1051,6 +1373,25 @@ def complete_worker_removal_step(
             assert current is not None
             if rt.pending_needs_reconcile_locked(current):
                 retry_for_pending = True
+                return TxCommitResult(outcome="lost", value=None)
+            # Revalidate fixed-size O(1) scan baseline (Group boundaries + Ready header) under 40(EX)->81(EX).
+            baseline_invalid = scan_baseline is None or not _baseline_matches_group(
+                scan_baseline, current, worker, req.obligation_id
+            )
+            live_scope_snap = None
+            if not baseline_invalid:
+                assert scan_baseline is not None
+                live_scope_snap = rt.deps.scope_fences.read_scope_fence(group_scope, ensure_durable=True)
+                live_header = _build_ready_scope_header(group_scope, live_scope_snap)
+                if live_header != scan_baseline["ready_scope_header"]:
+                    baseline_invalid = True
+            if baseline_invalid:
+                if live_scope_snap is None:
+                    live_scope_snap = rt.deps.scope_fences.read_scope_fence(group_scope, ensure_durable=True)
+                drift_baseline = _build_worker_removal_scan_baseline(
+                    current, worker, req.obligation_id, group_scope, live_scope_snap
+                )
+                baseline_drifted = True
                 return TxCommitResult(outcome="lost", value=None)
             next_workers = dict(current.worker_set)
             next_workers[req.machine_name.value] = GroupWorkerEntry(
@@ -1084,6 +1425,8 @@ def complete_worker_removal_step(
         )
         if completed_guard_failed:
             return _noop_stale_result(cur)
+        if baseline_drifted:
+            return _baseline_reset_result(req, drift_baseline, mac_key=cursor_hmac_key)
         if retry_for_pending:
             rt.reconcile_committed_pending_if_present(req.group_name, actor=actor, updated_at=now_str, fence=fence)
             continue
@@ -1093,6 +1436,14 @@ def complete_worker_removal_step(
                 group_name=req.group_name,
                 generation=req.expected_worker_state_epoch,
             )
+            proof: dict[str, Any] = {
+                "group_name": req.group_name.value,
+                "machine_name": req.machine_name.value,
+                "obligation_id": req.obligation_id.value,
+                "removed_worker_state_epoch": req.expected_worker_state_epoch,
+            }
+            if res.value is not None:
+                proof["worker_set_epoch"] = res.value.worker_set_epoch
             return ObligationBusinessStepResult(
                 status="completed",
                 next_phase="done",
@@ -1101,12 +1452,7 @@ def complete_worker_removal_step(
                     mac_key=cursor_hmac_key,
                 ),
                 payload_updates={"blocking_task_ids": ()},
-                retirement_proof={
-                    "group_name": req.group_name.value,
-                    "machine_name": req.machine_name.value,
-                    "obligation_id": req.obligation_id.value,
-                    "removed_worker_state_epoch": req.expected_worker_state_epoch,
-                },
+                retirement_proof=proof,
             )
     raise ConflictError(
         "worker_removal_complete_conflict",

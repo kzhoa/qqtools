@@ -10,10 +10,11 @@ import os
 import re
 import signal
 import stat
-from collections.abc import Callable, Iterator, Mapping
+import time
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Any, Final, Literal, TypeAlias, get_args
@@ -26,7 +27,7 @@ from ..storage.os_env import SignalOutcome, signal_process_group
 from ..storage.store import DurableStore, open_directory_nofollow
 from .errors import EXECUTION_REASON_NAMESPACE, EvidenceCorruptError, ExecutionError, ExecutionReasonCode
 from .evidence import termination_dir
-from .process_probe import ProbeVerdict, ProcessProbeResult, probe_process_group
+from .process_probe import ProbeVerdict, ProcessProbeResult, probe_termination_identity
 from .proofs import compute_termination_decision_id
 
 TERMINATION_SCHEMA_VERSION: Final[int] = 2
@@ -62,6 +63,7 @@ _STEP_STATUSES: Final[frozenset[str]] = frozenset(get_args(SignalStepStatus))
 _OPT_TS: Final[tuple[str, ...]] = ("sigterm_sent_at", "sigkill_sent_at", "confirmed_at", "superseded_at")
 _EVENT_TS_FIELDS: Final[tuple[str, ...]] = (*_OPT_TS, "shared_committed_at")
 _NO_SIGNAL_FIELDS: Final[tuple[str, ...]] = (*_OPT_TS, "signal_attempts")
+_DEFAULT_SIGTERM_DEADLINES: dict[tuple[Any, ...], float] = {}
 
 
 class LocalAttemptControlLockRank(IntEnum):
@@ -481,6 +483,11 @@ def create_or_load_termination_decision(
         "cause": cause,
     }
     decision_id = compute_termination_decision_id(**id_args)
+    if process_identity.wrapper_pid is None or process_identity.wrapper_start_ticks is None:
+        raise kernel.ValidationError(
+            "wrapper_identity_missing",
+            "wrapper_pid and wrapper_start_ticks are required for termination decisions.",
+        )
     candidate = TerminationDecision(
         decision_id=decision_id,
         process_identity=process_identity,
@@ -573,11 +580,20 @@ def step_termination_signal(
     locks: LockHierarchy,
     storage: DurableStore,
     blocking: bool = False,
-    probe_fn: Callable[[kernel.ProcessIdentity], ProcessProbeResult] = probe_process_group,
+    probe_fn: Callable[[kernel.ProcessIdentity], ProcessProbeResult] = probe_termination_identity,
     signal_fn: Callable[[int, int], SignalOutcome] = signal_process_group,
+    now_mono: float | None = None,
+    sigterm_deadlines: MutableMapping[tuple[kernel.ProjectId, kernel.AttemptId, str], float] | None = None,
 ) -> SignalStepOutcome:
     """Advance one termination decision under ``ATTEMPT_CONTROL(60)`` with strict identity probing."""
-    now_dt = kernel.parse_utc_strict(now_utc)
+    kernel.parse_utc_strict(now_utc)
+    mono = time.monotonic() if now_mono is None else kernel.require_finite_float(now_mono, "now_mono")
+    if sigterm_deadlines is not None:
+        deadlines: MutableMapping[Any, float] = sigterm_deadlines
+        dkey: Any = (project_id, attempt_id, decision_id)
+    else:
+        deadlines = _DEFAULT_SIGTERM_DEADLINES
+        dkey = (os.path.normpath(os.fspath(machine_root)), project_id, attempt_id, decision_id)
     path = termination_decision_path(machine_root, project_id, attempt_id, decision_id)
     with _acquire_control_lock(locks, machine_root, project_id, attempt_id, blocking=blocking) as acq:
         if not acq.acquired:
@@ -591,6 +607,7 @@ def step_termination_signal(
             return SignalStepOutcome("invalid", None, exc.reason)
 
         if decision.state in (TerminationState.CONFIRMED, TerminationState.SUPERSEDED):
+            deadlines.pop(dkey, None)
             return SignalStepOutcome(decision.state.value, decision)  # type: ignore[arg-type]
         if (
             decision.shared_commitment is not SharedCommitmentState.COMMITTED
@@ -598,25 +615,34 @@ def step_termination_signal(
         ):
             return SignalStepOutcome("deferred_uncommitted", decision, _reason("termination_signal_uncommitted"))
 
-        probe = probe_fn(decision.process_identity)
+        pi = decision.process_identity
+        if pi.wrapper_pid is None or pi.wrapper_start_ticks is None:
+            return SignalStepOutcome("invalid", decision, _reason("wrapper_identity_missing"))
+
+        probe = probe_fn(pi)
         if type(probe) is not ProcessProbeResult:
             return SignalStepOutcome("invalid", decision, _reason("probe_result_invalid"))
         if probe.verdict is ProbeVerdict.ABSENT:
+            deadlines.pop(dkey, None)
             return _confirm(path, decision, now_utc, storage, probe.reason)
         if probe.verdict is ProbeVerdict.UNKNOWN:
             return SignalStepOutcome("deferred_unknown_probe", decision, probe.reason)
 
         if decision.state is TerminationState.SIGTERM_SENT:
-            assert decision.sigterm_sent_at is not None
-            if (now_dt - kernel.parse_utc_strict(decision.sigterm_sent_at)).total_seconds() < decision.grace_seconds:
+            deadline = deadlines.get(dkey)
+            if deadline is None:
+                deadlines[dkey] = mono + decision.grace_seconds
+                return SignalStepOutcome("waiting_grace", decision)
+            if mono < deadline:
                 return SignalStepOutcome("waiting_grace", decision)
         signum = signal.SIGTERM if decision.state is TerminationState.SIGNAL_COMMITTED else signal.SIGKILL
-        outcome = signal_fn(decision.process_identity.process_group_id, int(signum))
+        outcome = signal_fn(pi.process_group_id, int(signum))
         if outcome not in _SIGNAL_OUTCOMES:
             return SignalStepOutcome("invalid", decision, _reason("signal_outcome_invalid"))
         if outcome == "absent_or_mismatch":
-            recheck = probe_fn(decision.process_identity)
+            recheck = probe_fn(pi)
             if type(recheck) is ProcessProbeResult and recheck.verdict is ProbeVerdict.ABSENT:
+                deadlines.pop(dkey, None)
                 return _confirm(path, decision, now_utc, storage, recheck.reason)
             return SignalStepOutcome("deferred_unknown_probe", decision, _reason("signal_absent_or_mismatch"))
         if outcome != "delivered":
@@ -624,6 +650,9 @@ def step_termination_signal(
 
         ts = _monotonic_ts(now_utc, decision.updated_at)
         is_term = signum is signal.SIGTERM
+        if not is_term and decision.sigterm_sent_at is not None:
+            min_kill_dt = kernel.parse_utc_strict(decision.sigterm_sent_at) + timedelta(seconds=decision.grace_seconds)
+            ts = _monotonic_ts(ts, min_kill_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
         sig_name: Literal["SIGTERM", "SIGKILL"] = "SIGTERM" if is_term else "SIGKILL"
         status: SignalStepStatus = "sigterm_sent" if is_term else "sigkill_sent"
         next_state = TerminationState.SIGTERM_SENT if is_term else TerminationState.SIGKILL_SENT
@@ -643,7 +672,10 @@ def step_termination_signal(
                 len(canonical_json_bytes(with_rec.to_dict(), record_type="termination_decision"))
                 <= TERMINATION_MAX_BYTES
             ):
-                return SignalStepOutcome(status, _persist(path, with_rec, storage))
+                persisted = _persist(path, with_rec, storage)
+                if is_term:
+                    deadlines[dkey] = mono + decision.grace_seconds
+                return SignalStepOutcome(status, persisted)
         if decision.state is not TerminationState.SIGKILL_SENT:
             raise ExecutionError("termination_record_too_large", f"cannot record {sig_name} within byte limit.")
         return SignalStepOutcome(status, _persist(path, replace(decision, updated_at=ts), storage))

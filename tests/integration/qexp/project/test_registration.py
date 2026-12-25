@@ -227,7 +227,7 @@ def test_generation_lifecycle_retired_and_superseded_reject_renew(tmp_path: Path
             machine_name=_MACHINE,
             runtime_id=_RT1,
             registration_generation=_GEN1,
-            lease_ttl_seconds=120.0,
+            lease_ttl_seconds=10.0,
             now_utc=_T1,
         ),
         actor=actor,

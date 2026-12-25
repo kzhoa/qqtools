@@ -1071,3 +1071,734 @@ def test_clearable_dependency_wakeup_checks_tombstone_final_task_rev(tmp_path: P
     assert _clearable(_FakeReader(), low_intent, {}) is True  # type: ignore[arg-type]
     assert _clearable(_FakeReader(), high_intent, {}) is False  # type: ignore[arg-type]
     del proj_store
+
+
+def _put_group_cell(
+    proj_store: project.ProjectStore,
+    group_name: kernel.GroupName,
+    *,
+    epoch_label: str = "epoch-1",
+    worker_set_epoch: int = 1,
+    updated_at: str = _UTC_STR,
+) -> project.GroupAggregate:
+    gstore = project.GroupCellStore(
+        proj_store.layout,
+        storage=proj_store._storage,
+        locks=proj_store.locks,
+    )
+    locks = proj_store.locks
+    worker = project.GroupWorkerEntry(
+        state="active",
+        scheduling_role="primary",
+        gpu_limit_gpus=None,
+        state_epoch=worker_set_epoch,
+    )
+    with locks.shared(locks.schema_key(), create=False):
+        with locks.exclusive(locks.group_key(group_name)):
+            existing = gstore.read_group(group_name, ensure_durable=True)
+            prev_rev = 0 if existing is None else existing.rev.value
+            tx_id = kernel.TxId(f"grp-{epoch_label}")
+            payload = gstore.prepare_group_write(
+                group_name=group_name,
+                tx_id=tx_id,
+                dispatch_state="active",
+                dispatch_epoch=1,
+                worker_set_epoch=worker_set_epoch,
+                next_seq=1 if existing is None else existing.next_seq,
+                worker_set={_MACHINE_A.value: worker},
+                updated_at=updated_at,
+                actor=_actor(kernel.PrincipalKind.CLI),
+            )
+            cell = gstore.cell(group_name)
+            cell.cas_publish(
+                prev_rev,
+                payload,
+                tx_id=tx_id.value,
+                commit_nonce=f"nonce-{epoch_label}",
+                causal_chain_verifier=lambda head_rev, _tx, nonce: cell.verify_hash_chain_membership(
+                    head_rev, prev_rev + 1, nonce
+                ),
+                expected_incarnation=None if existing is None else existing.cell_incarnation.value,
+            )
+            saved = gstore.read_group(group_name, ensure_durable=True)
+    assert saved is not None
+    return saved
+
+
+def _clean_ready_catalog(proj_store: project.ProjectStore) -> None:
+    cat_scope = kernel.ScopeKey("ready:catalog")
+    cat = proj_store.reader.read_scope_fence(cat_scope, ensure_durable=True)
+    if cat is None or cat.pending_empty:
+        return
+    with proj_store.locks.shared(proj_store.locks.schema_key(), create=False):
+        with proj_store.locks.exclusive(proj_store.locks.scope_key(cat_scope)):
+            proj_store.commit_scope_rebuild(
+                project.CommitScopeRebuildRequest(
+                    scope_key=cat_scope,
+                    expected_rev=kernel.ExpectedRevision(cat.rev),
+                    tx_id=kernel.TxId(f"cat-clean-{cat.rev.value}"),
+                    covered_rev=cat.rev.value + 1,
+                    scope_incarnation=cat.scope_incarnation,
+                    clear_tx_ids=tuple(it.tx_id for it in cat.pending.values()),
+                    updated_at=_UTC,
+                ),
+                actor=_actor(),
+            )
+
+
+def _fresh_budget(
+    *,
+    items_limit: int = 8,
+    operations_limit: int = 32,
+    bytes_limit: int = 512 * 1024,
+    soft_deadline_ms: int = 5_000,
+) -> kernel.WorkBudget:
+    t = [0]
+
+    def _clock_ns() -> int:
+        t[0] += 1_000
+        return t[0]
+
+    policy = kernel.WorkBudgetPolicy(
+        items_limit=items_limit,
+        operations_limit=operations_limit,
+        bytes_limit=bytes_limit,
+        soft_deadline_ms=soft_deadline_ms,
+        minimum_batch_size=1,
+        initial_batch_size=min(2, items_limit),
+    )
+    return kernel.WorkBudget(policy, clock_ns=_clock_ns)
+
+
+def test_rebuild_owner_step_resumable_parity_and_invisibility(tmp_path: Path) -> None:
+    """N05 W3-A: multi-turn resumable rebuild_owner_step stays O(1) cursor, invisible until publish, exact parity."""
+    from qqtools.plugins.qexp.projections.ready.index import ReadyRebuildCursor
+
+    layout, _store, proj_store, task_store, ptx, ready_index = _setup_env(tmp_path)
+    scope = kernel.ScopeKey("ready:standalone")
+    _init_scope_fence(proj_store, scope, tx_id="tx-step-init")
+
+    # Seed mixed tasks across standalone subsets (2+ machines), plus paused/running exclusions.
+    _put_task(task_store, ptx, _task_id(1), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=30, gpus=1)
+    _put_task(task_store, ptx, _task_id(2), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=5, gpus=1)
+    _put_task(task_store, ptx, _task_id(3), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=12, gpus=2)
+    _put_task(task_store, ptx, _task_id(4), group_name=None, machines=(_MACHINE_A, _MACHINE_C), queue_rank=7, gpus=2)
+    _put_task(
+        task_store,
+        ptx,
+        _task_id(5),
+        group_name=None,
+        machines=(_MACHINE_B, _MACHINE_C),
+        queue_rank=2,
+        lane=kernel.Lane.CPU,
+        gpus=0,
+        cpus=4,
+    )
+    _put_task(
+        task_store, ptx, _task_id(6), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=1, paused=True
+    )
+    _put_task(
+        task_store,
+        ptx,
+        _task_id(7),
+        group_name=None,
+        machines=(_MACHINE_A, _MACHINE_B),
+        queue_rank=1,
+        phase="running",
+    )
+
+    # Run baseline full rebuild on a twin project for exact parity comparison.
+    _l2, _s2, ps2, ts2, ptx2, ri2 = _setup_env(tmp_path / "twin-step")
+    _init_scope_fence(ps2, scope, tx_id="tx-step-init")
+    _put_task(ts2, ptx2, _task_id(1), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=30, gpus=1)
+    _put_task(ts2, ptx2, _task_id(2), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=5, gpus=1)
+    _put_task(ts2, ptx2, _task_id(3), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=12, gpus=2)
+    _put_task(ts2, ptx2, _task_id(4), group_name=None, machines=(_MACHINE_A, _MACHINE_C), queue_rank=7, gpus=2)
+    _put_task(
+        ts2,
+        ptx2,
+        _task_id(5),
+        group_name=None,
+        machines=(_MACHINE_B, _MACHINE_C),
+        queue_rank=2,
+        lane=kernel.Lane.CPU,
+        gpus=0,
+        cpus=4,
+    )
+    _put_task(ts2, ptx2, _task_id(6), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=1, paused=True)
+    _put_task(ts2, ptx2, _task_id(7), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=1, phase="running")
+    ri2.rebuild_owner(scope, actor=_actor(), updated_at=_UTC)
+    expected_manifest = ri2.read_owner_manifest(scope)
+    assert expected_manifest is not None
+
+    # Clean initial live view must stay invisible throughout all incomplete steps.
+    before_manifest = ready_index.read_owner_manifest(scope)
+    assert before_manifest is None
+
+    # Run resumable step-by-step rebuild with tight per-turn budget and cursor round-trip.
+    raw_cursor: dict[str, object] | None = None
+    seen_phases: list[str] = []
+    turns = 0
+    final_res = None
+    while turns < 80:
+        turns += 1
+        budget = _fresh_budget(items_limit=2, operations_limit=64, bytes_limit=512 * 1024)
+        res = ready_index.rebuild_owner_step(
+            scope,
+            actor=_actor(),
+            budget=budget,
+            cursor=None if raw_cursor is None else ReadyRebuildCursor.from_dict(raw_cursor),
+            scan_batch_size=2,
+            checkpoint_refs=2,
+            updated_at=_UTC,
+        )
+        snap = budget.snapshot()
+        assert snap.operations_consumed <= budget.policy.operations_limit
+        assert snap.bytes_consumed <= budget.policy.bytes_limit
+        assert snap.operations_consumed >= 1
+        assert snap.bytes_consumed > 0
+        if res.status == "complete":
+            final_res = res
+            break
+        assert res.status == "incomplete"
+        assert res.cursor is not None
+        raw_cursor = res.cursor.to_dict()
+        # Cursor must stay strictly O(1) small (no task lists or rebuild dicts embedded).
+        assert len(storage.canonical_json_bytes(raw_cursor)) < 2_048
+        seen_phases.append(str(raw_cursor["phase"]))
+        # Partial candidate pages remain strictly invisible to readers before publish.
+        with storage.read_only_guard():
+            assert ready_index.read_owner_manifest(scope) is None
+
+    assert final_res is not None and final_res.status == "complete"
+    assert final_res.rebuild_result is not None
+    assert final_res.cursor is None
+    for required_phase in ("scan", "merge", "emit", "finalize", "publish"):
+        assert required_phase in seen_phases, f"missing phase {required_phase} in {seen_phases}"
+
+    _clean_ready_catalog(proj_store)
+    with storage.read_only_guard():
+        actual_manifest = ready_index.read_owner_manifest(scope)
+        assert actual_manifest is not None
+        assert dict(actual_manifest.subsets) == dict(expected_manifest.subsets)
+        assert list(actual_manifest.buckets) == list(expected_manifest.buckets)
+        for bname in expected_manifest.buckets:
+            exp_entries = list(ri2.iter_bucket_entries(scope, bname, manifest=expected_manifest))
+            act_entries = list(ready_index.iter_bucket_entries(scope, bname, manifest=actual_manifest))
+            assert act_entries == exp_entries
+        # Canonical 2-tuple bounds on ReadyOwnerManifest page_refs (ReadySelector compatible).
+        for bname, meta in actual_manifest.buckets.items():
+            for pref in meta.page_refs:
+                assert len(pref.min_key) == 2 and len(pref.max_key) == 2, f"{bname}: {pref.min_key!r}"
+        # Binary search relative position works on normalized 2-tuple candidate page keys.
+        ab_key, _ab_sid, _ = eligibility_key_for_machines((_MACHINE_A, _MACHINE_B))
+        assert (
+            ready_index.compute_task_relative_position(
+                scope, f"{ab_key}.gpu.w1", _task_id(1), target_rank=30, max_page_reads=2, manifest=actual_manifest
+            )
+            == 1
+        )
+        health = ready_index.check_health_readonly(scope)
+        assert health.healthy is True
+        assert health.coverage.state is CoverageState.VERIFIED
+        assert health.coverage.verdict is kernel.ProofVerdict.VERIFIED
+    del layout
+
+
+def test_rebuild_owner_step_concurrent_scope_mutation_conflicts_and_reclaims(tmp_path: Path) -> None:
+    """N05 W3-A: concurrent ScopeEvidence mutation mid-rebuild refuses publish and reclaims candidate."""
+    from qqtools.plugins.qexp.projections.ready.index import ReadyRebuildCursor
+
+    layout, store, proj_store, task_store, ptx, ready_index = _setup_env(tmp_path)
+    scope = kernel.ScopeKey("ready:standalone")
+    _init_scope_fence(proj_store, scope, tx_id="tx-conc-init")
+    # Seed tasks owned by ready:standalone (multi-machine subset placement).
+    _put_task(task_store, ptx, _task_id(1), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=10)
+    _put_task(task_store, ptx, _task_id(2), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=20)
+
+    cow = CowPageStore(
+        ready_owner_dir(layout, "standalone"),
+        project_id=_PROJECT_ID,
+        domain="ready",
+        scope_key=scope,
+        storage=store,
+    )
+
+    # Advance until right before publish.
+    cur: ReadyRebuildCursor | None = None
+    cand_gen: str | None = None
+    for _ in range(20):
+        res = ready_index.rebuild_owner_step(
+            scope,
+            actor=_actor(),
+            budget=_fresh_budget(items_limit=16, operations_limit=64),
+            cursor=cur,
+            updated_at=_UTC,
+        )
+        assert res.status == "incomplete" and res.cursor is not None
+        cur = res.cursor
+        cand_gen = cur.candidate.candidate_gen
+        if cur.phase == "publish":
+            break
+    assert cur is not None and cur.phase == "publish" and cand_gen is not None
+    assert cand_gen in cow.list_candidates()
+
+    # Mutate task/scope concurrently before publish executes (bump the owning ready ScopeFence as real writes do).
+    _put_task(task_store, ptx, _task_id(3), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=1)
+    _register_pending(proj_store, scope, kernel.TxId("tx-conc-mutate"), subject_id=_task_id(3).value)
+
+    conflict_res = ready_index.rebuild_owner_step(
+        scope,
+        actor=_actor(),
+        budget=_fresh_budget(items_limit=16, operations_limit=64),
+        cursor=cur,
+        updated_at=_UTC,
+    )
+    assert conflict_res.status == "conflict"
+    assert conflict_res.candidate_reclaimed is True
+    assert conflict_res.conflict_code == "scope_evidence_changed"
+    assert cand_gen not in cow.list_candidates()
+    assert ready_index.read_owner_manifest(scope) is None
+
+
+def test_rebuild_owner_step_group_epoch_preserved_and_change_rejected(tmp_path: Path) -> None:
+    """N05 W3-A: group rebuild records group_epoch_digest and rejects stale candidate if group epoch changes."""
+    from qqtools.plugins.qexp.projections.ready.index import ReadyRebuildCursor
+
+    layout, store, proj_store, task_store, ptx, ready_index = _setup_env(tmp_path)
+    scope = kernel.ScopeKey("ready:group.train-grp")
+    _init_scope_fence(proj_store, scope, tx_id="tx-grp-step-init")
+    grp1 = _put_group_cell(proj_store, _GROUP, epoch_label="e1")
+    _put_task(task_store, ptx, _task_id(1), group_name=_GROUP, queue_rank=5)
+
+    # 1. Happy path preserves group_epoch_digest in ScopeFence.domain_meta.
+    cur: ReadyRebuildCursor | None = None
+    final = None
+    for _ in range(20):
+        res = ready_index.rebuild_owner_step(
+            scope,
+            actor=_actor(),
+            budget=_fresh_budget(items_limit=16, operations_limit=64),
+            cursor=cur,
+            updated_at=_UTC,
+        )
+        if res.status == "complete":
+            final = res
+            break
+        assert res.status == "incomplete" and res.cursor is not None
+        cur = res.cursor
+    assert final is not None and final.rebuild_result is not None
+    assert final.rebuild_result.snapshot.domain_meta.get("group_epoch_digest") == grp1.group_epoch_digest.value
+
+    # 2. Epoch change mid-rebuild causes conflict and reclaims candidate.
+    cow = CowPageStore(
+        ready_owner_dir(layout, "group.train-grp"),
+        project_id=_PROJECT_ID,
+        domain="ready",
+        scope_key=scope,
+        storage=store,
+    )
+    cur2: ReadyRebuildCursor | None = None
+    cand_gen2: str | None = None
+    for _ in range(20):
+        res = ready_index.rebuild_owner_step(
+            scope,
+            actor=_actor(),
+            budget=_fresh_budget(items_limit=16, operations_limit=64),
+            cursor=cur2,
+            updated_at=_UTC,
+        )
+        assert res.status == "incomplete" and res.cursor is not None
+        cur2 = res.cursor
+        cand_gen2 = cur2.candidate.candidate_gen
+        if cur2.phase == "publish":
+            break
+    assert cur2 is not None and cur2.phase == "publish" and cand_gen2 is not None
+
+    # Bump group epoch digest without touching ready scope fence.
+    _put_group_cell(proj_store, _GROUP, epoch_label="e2", worker_set_epoch=2)
+    conflict_res = ready_index.rebuild_owner_step(
+        scope,
+        actor=_actor(),
+        budget=_fresh_budget(items_limit=16, operations_limit=64),
+        cursor=cur2,
+        updated_at=_UTC,
+    )
+    assert conflict_res.status == "conflict"
+    assert conflict_res.conflict_code == "group_epoch_changed"
+    assert conflict_res.candidate_reclaimed is True
+    assert cand_gen2 not in cow.list_candidates()
+    fence_after = proj_store.reader.read_scope_fence(scope, ensure_durable=True)
+    assert fence_after is not None
+    assert fence_after.domain_meta.get("group_epoch_digest") == grp1.group_epoch_digest.value
+
+
+def test_rebuild_owner_step_dir_stamp_changed_conflicts_and_reclaims(tmp_path: Path) -> None:
+    """N05 W3-A: tasks_dir stamp change during resumable scan fails closed and reclaims candidate."""
+    layout, store, proj_store, task_store, ptx, ready_index = _setup_env(tmp_path)
+    scope = kernel.ScopeKey("ready:standalone")
+    _init_scope_fence(proj_store, scope, tx_id="tx-stamp-init")
+    _put_task(task_store, ptx, _task_id(1), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=1)
+    _put_task(task_store, ptx, _task_id(2), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=2)
+    _put_task(task_store, ptx, _task_id(3), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=3)
+
+    cow = CowPageStore(
+        ready_owner_dir(layout, "standalone"),
+        project_id=_PROJECT_ID,
+        domain="ready",
+        scope_key=scope,
+        storage=store,
+    )
+    res1 = ready_index.rebuild_owner_step(
+        scope,
+        actor=_actor(),
+        budget=_fresh_budget(items_limit=1, operations_limit=64),
+        scan_batch_size=1,
+        updated_at=_UTC,
+    )
+    assert res1.status == "incomplete" and res1.cursor is not None
+    assert res1.cursor.phase == "scan" and res1.cursor.dir_stamp is not None
+    cand_gen = res1.cursor.candidate.candidate_gen
+    assert cand_gen in cow.list_candidates()
+
+    # Mutate tasks directory (adds new entry, bumping ctime_ns in DirectoryStamp).
+    _put_task(task_store, ptx, _task_id(4), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=4)
+
+    res2 = ready_index.rebuild_owner_step(
+        scope,
+        actor=_actor(),
+        budget=_fresh_budget(items_limit=1, operations_limit=64),
+        cursor=res1.cursor,
+        scan_batch_size=1,
+        updated_at=_UTC,
+    )
+    assert res2.status == "conflict"
+    assert res2.conflict_code == "tasks_dir_changed"
+    assert res2.candidate_reclaimed is True
+    assert cand_gen not in cow.list_candidates()
+
+
+def test_rebuild_owner_step_pending_task_not_cleared_from_post_scan_advance(tmp_path: Path) -> None:
+    """N05 W3-A: pending intent requiring rev 2 is NOT cleared even if task advances to rev 2 after scan."""
+    from qqtools.plugins.qexp.projections.ready.index import ReadyRebuildCursor
+
+    _layout, _store, proj_store, task_store, ptx, ready_index = _setup_env(tmp_path)
+    scope = kernel.ScopeKey("ready:standalone")
+    _init_scope_fence(proj_store, scope, tx_id="tx-pnd-init")
+    tid = _task_id(1)
+    t_r1 = _put_task(task_store, ptx, tid, group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=10)
+    assert t_r1.rev is not None and t_r1.rev.value == 1
+
+    # Register pending intent expecting rev >= 2 while task is still at rev 1.
+    tx_high = kernel.TxId("tx-pnd-needs-r2")
+    _register_pending(proj_store, scope, tx_high, subject_id=tid.value, min_source_rev=2)
+
+    # Scan completes and records observed rev=1.
+    cur: ReadyRebuildCursor | None = None
+    for _ in range(15):
+        res = ready_index.rebuild_owner_step(
+            scope,
+            actor=_actor(),
+            budget=_fresh_budget(items_limit=16, operations_limit=64),
+            cursor=cur,
+            updated_at=_UTC,
+        )
+        assert res.status == "incomplete" and res.cursor is not None
+        cur = res.cursor
+        if cur.phase == "publish":
+            break
+    assert cur is not None and cur.phase == "publish"
+
+    # Advance task to rev 2 in authoritative storage WITHOUT bumping ready scope fence (simulates post-scan advance).
+    task_store.publish_task_via_tx(
+        ptx,
+        tid,
+        expected_rev=kernel.ExpectedRevision(t_r1.rev),
+        tx_id=kernel.TxId("tx-advance-r2"),
+        build_update=_bump_rank_update(tid, 1),
+        actor=_actor(kernel.PrincipalKind.CLI),
+        updated_at=_UTC_STR,
+    )
+
+    final_res = None
+    for _ in range(5):
+        final_res = ready_index.rebuild_owner_step(
+            scope,
+            actor=_actor(),
+            budget=_fresh_budget(items_limit=16, operations_limit=64),
+            cursor=cur,
+            updated_at=_UTC,
+        )
+        if final_res.status == "complete":
+            break
+        assert final_res.status == "incomplete" and final_res.cursor is not None
+        cur = final_res.cursor
+    assert final_res is not None and final_res.status == "complete"
+
+    # tx-pnd-needs-r2 MUST still remain pending because candidate only observed rev 1.
+    fence = proj_store.reader.read_scope_fence(scope, ensure_durable=True)
+    assert fence is not None
+    assert tx_high.value in fence.pending
+
+
+def prev_is_model(obj: object) -> bool:
+    return hasattr(obj, "model_copy")
+
+
+def _bump_rank_update(tid: kernel.TaskId, new_rank: int):
+    from dataclasses import replace as _dc_replace
+
+    def _build(cur: TaskAggregate):
+        updated = _dc_replace(cur, scheduling=_dc_replace(cur.scheduling, queue_rank=new_rank))
+        return updated, (lambda: None), ()
+
+    del tid
+    return _build
+
+
+def test_rebuild_owner_step_multibatch_pending_obs_no_collision(tmp_path: Path) -> None:
+    """N05 W3-A: multiple scan batches hitting pending subjects write sequential immutable pending_obs pages."""
+    from qqtools.plugins.qexp.projections.ready.index import ReadyRebuildCursor
+
+    _layout, _store, proj_store, task_store, ptx, ready_index = _setup_env(tmp_path)
+    scope = kernel.ScopeKey("ready:standalone")
+    _init_scope_fence(proj_store, scope, tx_id="tx-mb-init")
+    t1, t2 = _task_id(1), _task_id(2)
+    _put_task(task_store, ptx, t1, group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=1)
+    _put_task(task_store, ptx, t2, group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=2)
+    _register_pending(proj_store, scope, kernel.TxId("tx-mb-1"), subject_id=t1.value, min_source_rev=1)
+    _register_pending(proj_store, scope, kernel.TxId("tx-mb-2"), subject_id=t2.value, min_source_rev=1)
+
+    cur: ReadyRebuildCursor | None = None
+    final_res = None
+    for _ in range(40):
+        res = ready_index.rebuild_owner_step(
+            scope,
+            actor=_actor(),
+            budget=_fresh_budget(items_limit=1, operations_limit=64),
+            cursor=cur,
+            scan_batch_size=1,
+            updated_at=_UTC,
+        )
+        if res.status == "complete":
+            final_res = res
+            break
+        assert res.status == "incomplete" and res.cursor is not None
+        cur = res.cursor
+    assert final_res is not None and final_res.status == "complete"
+    fence = proj_store.reader.read_scope_fence(scope, ensure_durable=True)
+    assert fence is not None
+    assert fence.pending_empty
+
+
+def test_rebuild_owner_step_invalid_cursor_phase_invariants_rejected(tmp_path: Path) -> None:
+    """N05 W3-A: ReadyRebuildCursor rejects inconsistent phase/count/candidate states."""
+    from dataclasses import replace
+
+    from qqtools.plugins.qexp.projections.ready.index import ReadyRebuildCursor
+
+    _layout, _store, proj_store, _task_store, _ptx, ready_index = _setup_env(tmp_path)
+    scope = kernel.ScopeKey("ready:standalone")
+    _init_scope_fence(proj_store, scope, tx_id="tx-inv-init")
+
+    res = ready_index.rebuild_owner_step(
+        scope,
+        actor=_actor(),
+        budget=_fresh_budget(items_limit=4, operations_limit=64),
+        updated_at=_UTC,
+    )
+    assert res.status == "incomplete" and res.cursor is not None
+    base = res.cursor.to_dict()
+
+    with pytest.raises(kernel.ValidationError, match="merge phase requires at least 2"):
+        replace(res.cursor, phase="merge", scan_done=True, run_head=0, run_tail=1)
+    with pytest.raises(kernel.ValidationError, match="emit phase requires exactly 1"):
+        replace(res.cursor, phase="emit", scan_done=True, run_head=0, run_tail=0)
+    with pytest.raises(kernel.ValidationError, match="finalize phase requires all runs emitted"):
+        replace(res.cursor, phase="finalize", scan_done=True, run_head=0, run_tail=1, emit_done=False)
+    with pytest.raises(kernel.ValidationError, match="emit_bucket_count"):
+        replace(res.cursor, phase="finalize", scan_done=True, run_head=0, run_tail=0, emit_bucket_count=1)
+    with pytest.raises(kernel.ValidationError, match="publish phase requires finalized candidate"):
+        replace(res.cursor, phase="publish")
+    with pytest.raises(kernel.ValidationError, match="emit_done requires emit_run_page"):
+        replace(res.cursor, emit_done=True, emit_run_page=0, emit_run_total_pages=2)
+    assert ReadyRebuildCursor.from_dict(base) == res.cursor
+
+
+def test_rebuild_owner_step_tight_budget_convergence_and_stale_replay(tmp_path: Path) -> None:
+    """N05 W3-A: unchanged tight budget (ops=16, bytes=256 KiB) converges; stale replay preserves live gen."""
+    from qqtools.plugins.qexp.projections.ready.index import MIN_REBUILD_STEP_OPS, ReadyRebuildCursor
+
+    _layout, _store, proj_store, task_store, ptx, ready_index = _setup_env(tmp_path)
+    scope = kernel.ScopeKey("ready:standalone")
+    _init_scope_fence(proj_store, scope, tx_id="tx-tight-init")
+    for i in range(1, 7):
+        _put_task(
+            task_store,
+            ptx,
+            _task_id(i),
+            group_name=None,
+            machines=(_MACHINE_A, _MACHINE_B),
+            queue_rank=20 - i,
+        )
+
+    # Budget below MIN_REBUILD_STEP_OPS fails closed.
+    with pytest.raises(kernel.ValidationError) as exc_info:
+        ready_index.rebuild_owner_step(
+            scope,
+            actor=_actor(),
+            budget=_fresh_budget(items_limit=1, operations_limit=MIN_REBUILD_STEP_OPS - 1, bytes_limit=256 * 1024),
+            updated_at=_UTC,
+        )
+    assert exc_info.value.code == "budget_too_small"
+
+    raw_cursor: dict[str, object] | None = None
+    last_publish_cursor: ReadyRebuildCursor | None = None
+    exhausted_turns = 0
+    seen_phases: list[str] = []
+    final_res = None
+    for _ in range(120):
+        budget = _fresh_budget(items_limit=1, operations_limit=MIN_REBUILD_STEP_OPS, bytes_limit=256 * 1024)
+        cur = None if raw_cursor is None else ReadyRebuildCursor.from_dict(raw_cursor)
+        if cur is not None and cur.phase == "publish":
+            last_publish_cursor = cur
+        res = ready_index.rebuild_owner_step(
+            scope,
+            actor=_actor(),
+            budget=budget,
+            cursor=cur,
+            updated_at=_UTC,
+        )
+        if res.exhaustion_reason is not None:
+            exhausted_turns += 1
+        assert budget.snapshot().bytes_consumed > 0
+        if res.status == "complete":
+            final_res = res
+            break
+        assert res.status == "incomplete" and res.cursor is not None
+        raw_cursor = res.cursor.to_dict()
+        seen_phases.append(str(raw_cursor["phase"]))
+
+    assert final_res is not None and final_res.status == "complete"
+    assert exhausted_turns > 0
+    for phase in ("scan", "merge", "emit", "finalize", "publish"):
+        assert phase in seen_phases
+    assert last_publish_cursor is not None
+
+    # Replaying the published cursor returns conflict with candidate_reclaimed=False and keeps live manifest intact.
+    replay_res = ready_index.rebuild_owner_step(
+        scope,
+        actor=_actor(),
+        budget=_fresh_budget(items_limit=4, operations_limit=MIN_REBUILD_STEP_OPS, bytes_limit=256 * 1024),
+        cursor=last_publish_cursor,
+        updated_at=_UTC,
+    )
+    assert replay_res.status == "conflict"
+    assert replay_res.candidate_reclaimed is False
+    live_m = ready_index.read_owner_manifest(scope)
+    assert live_m is not None and live_m.buckets
+    assert sum(m.entry_count for m in live_m.buckets.values()) == 6
+
+
+def test_rebuild_owner_step_tombstone_only_pending_missing_tasks_dir(tmp_path: Path) -> None:
+    """N05 W3-A: tombstone-only pending subject reconciles even when tasks_dir does not exist."""
+    from qqtools.plugins.qexp.projections.ready.index import ReadyRebuildCursor
+
+    layout, store, proj_store, task_store, ptx, ready_index = _setup_env(tmp_path)
+    del store, ptx
+    scope = kernel.ScopeKey("ready:standalone")
+    _init_scope_fence(proj_store, scope, tx_id="tx-tomb-init")
+    tid = _task_id(77)
+    tomb = project.TaskTombstone(
+        task_id=tid,
+        cleanup_obligation_id=kernel.OperationId("obl-tomb-only"),
+        cleaned_at=_UTC_STR,
+        cleaned_by_machine=_MACHINE_A,
+        final_task_rev=kernel.Revision(3),
+        required_machines=(_MACHINE_A,),
+        last_attempt_number=1,
+        fencing_epoch=1,
+    )
+    with proj_store.locks.shared(proj_store.locks.schema_key(), create=False):
+        with proj_store.locks.exclusive(proj_store.locks.task_key(tid)):
+            task_store.write_tombstone(tomb)
+    if layout.tasks_dir.exists():
+        import shutil
+
+        shutil.rmtree(layout.tasks_dir)
+
+    tx_ok = kernel.TxId("tx-tomb-rev3")
+    tx_hi = kernel.TxId("tx-tomb-rev4")
+    _register_pending(proj_store, scope, tx_ok, subject_id=tid.value, min_source_rev=3)
+    _register_pending(proj_store, scope, tx_hi, subject_id=tid.value, min_source_rev=4)
+
+    cur: ReadyRebuildCursor | None = None
+    final_res = None
+    for _ in range(30):
+        res = ready_index.rebuild_owner_step(
+            scope,
+            actor=_actor(),
+            budget=_fresh_budget(items_limit=4, operations_limit=64),
+            cursor=cur,
+            updated_at=_UTC,
+        )
+        if res.status == "complete":
+            final_res = res
+            break
+        assert res.status == "incomplete" and res.cursor is not None
+        cur = res.cursor
+    assert final_res is not None and final_res.status == "complete"
+    fence = proj_store.reader.read_scope_fence(scope, ensure_durable=True)
+    assert fence is not None
+    assert tx_ok.value not in fence.pending
+    assert tx_hi.value in fence.pending
+
+
+def test_rebuild_owner_step_emit_slice_pending_no_duplicate_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N05 W3-A: budget hit writing bp_*.json sets emit_slice_pending and resumes without re-appending page."""
+    from qqtools.plugins.qexp.projections.ready import index as ri_mod
+
+    _layout, _store, proj_store, task_store, ptx, ready_index = _setup_env(tmp_path)
+    scope = kernel.ScopeKey("ready:standalone")
+    _init_scope_fence(proj_store, scope, tx_id="tx-slice-init")
+    _put_task(task_store, ptx, _task_id(1), group_name=None, machines=(_MACHINE_A, _MACHINE_B), queue_rank=1)
+
+    orig_write = ri_mod._write_candidate_json
+    failed_once = False
+
+    def _fail_first_bp(cow, rel_path, payload, *, budget, max_bytes=ri_mod._REBUILD_PLAN_MAX_BYTES):
+        nonlocal failed_once
+        if "/plan/bp_" in rel_path and not failed_once:
+            failed_once = True
+            return False
+        return orig_write(cow, rel_path, payload, budget=budget, max_bytes=max_bytes)
+
+    monkeypatch.setattr(ri_mod, "_write_candidate_json", _fail_first_bp)
+
+    cur = None
+    saw_pending = False
+    final_res = None
+    for _ in range(30):
+        res = ready_index.rebuild_owner_step(
+            scope,
+            actor=_actor(),
+            budget=_fresh_budget(items_limit=8, operations_limit=64),
+            cursor=cur,
+            updated_at=_UTC,
+        )
+        if res.status == "complete":
+            final_res = res
+            break
+        assert res.status == "incomplete" and res.cursor is not None
+        cur = res.cursor
+        if cur.emit_slice_pending:
+            saw_pending = True
+
+    assert failed_once is True
+    assert saw_pending is True
+    assert final_res is not None and final_res.status == "complete"
+    manifest = ready_index.read_owner_manifest(scope)
+    assert manifest is not None
+    assert sum(m.entry_count for m in manifest.buckets.values()) == 1

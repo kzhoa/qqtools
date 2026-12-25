@@ -269,7 +269,8 @@ def _supervise(
                 with suppress(OSError):
                     while log_fd is not None and chunk:
                         if log_size >= IDLE_COMMAND_LOG_MAX_BYTES:
-                            os.close(log_fd)
+                            old_fd, log_fd = log_fd, None
+                            os.close(old_fd)
                             os.replace(log_path, bak_path)
                             log_fd, log_size = os.open(log_path, _LOG_FLAGS, 0o644), 0
                         n = os.write(log_fd, chunk[: IDLE_COMMAND_LOG_MAX_BYTES - log_size])

@@ -163,16 +163,21 @@ def _unsupervised_cancel_hint(
     project_path: str | None,
     omit_project: bool,
 ) -> str | None:
+    if state.get("supersede_eligible") is False:
+        return None
     task_id = state.get("task_id")
-    attempt_id = state.get("unsupervised_attempt_id") or state.get("attempt_id")
+    attempt_id = state.get("unsupervised_attempt_id")
     unsupervised = bool(state.get("unsupervised_claim") or state.get("unsupervised_active_claim"))
-    if not unsupervised or not isinstance(task_id, str) or not task_id:
+    if not unsupervised or not isinstance(task_id, str) or not task_id.strip():
         return None
-    if not isinstance(attempt_id, str) or not attempt_id:
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
         return None
+    aid_flags: tuple[str, ...] = (
+        (f"--supersede-attempt={attempt_id}",) if attempt_id.startswith("-") else ("--supersede-attempt", attempt_id)
+    )
     return _hint(
         "cancel",
-        *_task_args(task_id, "--supersede-attempt", attempt_id),
+        *_task_args(task_id, *aid_flags),
         project_path=project_path,
         omit_project=omit_project,
     )
@@ -325,11 +330,21 @@ def _candidates_for_state(
         if has_unsupervised:
             candidates.append(has_unsupervised)
         action = str(state.get("action") or "").strip().lower()
-        if action == "retry" and task_id:
+        applied_count = int(state.get("applied_count", 0) or 0)
+        conflict_count = int(state.get("conflict_count", 0) or 0)
+        skipped_count = int(state.get("skipped_count", 0) or 0)
+        failed_count = int(state.get("failed_count", 0) or 0)
+        if action == "retry" and task_id and applied_count > 0:
             candidates.append(
                 _hint("logs", *_task_args(task_id, "-f"), project_path=project_path, omit_project=omit_project)
             )
-        elif state.get("skipped_count") and task_id:
+        elif action == "retry" and task_id and (conflict_count or skipped_count or failed_count):
+            candidates.append(_hint("show", *_task_args(task_id), project_path=project_path, omit_project=omit_project))
+            if conflict_count:
+                candidates.append(
+                    _hint("clone", *_task_args(task_id), project_path=project_path, omit_project=omit_project)
+                )
+        elif skipped_count and task_id:
             candidates.append(_hint("show", *_task_args(task_id), project_path=project_path, omit_project=omit_project))
         candidates.append(_hint("ps", project_path=project_path, omit_project=omit_project))
 
@@ -395,14 +410,75 @@ def _candidates_for_state(
 
     elif view_kind is OutputKind.PROJECT_OPERATION:
         action = str(state.get("action") or "").strip().lower()
-        target = project_path or "."
+        target = project_path or str(state.get("project_target") or ".")
         if action == "init":
             candidates.append(_hint("project register", target))
-        elif action == "disable":
-            candidates.append(_hint("project enable", target))
-            candidates.append(_hint("project list"))
-        elif action == "enable":
-            candidates.append(_hint("ps", project_path=project_path, omit_project=omit_project))
+        elif action == "rebind":
+            phase = str(state.get("phase") or "").strip().lower()
+            rebind_step = str(state.get("rebind_step") or "").strip().lower()
+            op_id = str(state.get("operation_id") or "").strip()
+            succ_gen = str(state.get("successor_generation") or "").strip()
+            expected_digest = str(state.get("expected_digest") or "").strip()
+            rt_root = str(state.get("runtime_root") or "").strip()
+            rt_prefix = ("--runtime-root", rt_root) if rt_root else ()
+            if phase == "busy" and op_id:
+                if rebind_step == "prepare":
+                    extra = ("--expected", expected_digest) if expected_digest else ()
+                    candidates.append(
+                        _hint(
+                            *rt_prefix, "admin", "rebind", target, "--operation-id", op_id, "--authorize-rebind", *extra
+                        )
+                    )
+                elif rebind_step == "confirm" and succ_gen:
+                    candidates.append(
+                        _hint(
+                            *rt_prefix,
+                            "admin",
+                            "rebind",
+                            target,
+                            "--operation-id",
+                            op_id,
+                            "--confirm-generation",
+                            succ_gen,
+                        )
+                    )
+                else:
+                    candidates.append(_hint(*rt_prefix, "admin", "rebind", target, "--operation-id", op_id))
+            elif phase in {"prepared", "awaiting_precheck"} and op_id:
+                candidates.append(_hint(*rt_prefix, "admin", "rebind", target, "--operation-id", op_id))
+            elif phase == "awaiting_confirmation" and op_id and succ_gen:
+                candidates.append(
+                    _hint(
+                        *rt_prefix,
+                        "admin",
+                        "rebind",
+                        target,
+                        "--operation-id",
+                        op_id,
+                        "--confirm-generation",
+                        succ_gen,
+                    )
+                )
+            elif phase == "awaiting_confirmation" and op_id:
+                candidates.append(_hint(*rt_prefix, "admin", "rebind", target, "--operation-id", op_id))
+            elif phase == "confirmed":
+                candidates.append(_hint("ps", project_path=project_path, omit_project=omit_project))
+            else:
+                candidates.append(_hint("project list"))
+        elif action in {"disable", "enable"}:
+            durability = str(state.get("durability_status") or "").strip().lower()
+            if durability and durability != "committed":
+                if durability == "outcome_unknown":
+                    candidates.append(_hint("project list"))
+                    candidates.append(_hint("project", action, target))
+                else:
+                    candidates.append(_hint("project", action, target))
+                    candidates.append(_hint("project list"))
+            elif action == "disable":
+                candidates.append(_hint("project enable", target))
+                candidates.append(_hint("project list"))
+            else:
+                candidates.append(_hint("ps", project_path=project_path, omit_project=omit_project))
         else:
             candidates.append(_hint("project list"))
 

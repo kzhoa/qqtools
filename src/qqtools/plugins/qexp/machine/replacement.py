@@ -31,7 +31,7 @@ _TX_KEYS = frozenset(
     "schema_version transaction_id stage old_runtime_id new_runtime_id new_seed "
     "host_id machine_name agent_mode loop_interval_s archive_dir_name started_at updated_at".split()
 )
-_TX_OPTIONAL_KEYS = frozenset(("external_vram_policy", "external_vram_threshold_mib"))
+_TX_OPTIONAL_KEYS = frozenset(("external_vram_policy", "external_vram_threshold_mib", "log_max_bytes"))
 _MANIFEST_KEYS = frozenset(
     "schema_version transaction_id old_runtime_id new_runtime_id archived_entries archived_at".split()
 )
@@ -185,6 +185,7 @@ class ReplacementTransaction:
     updated_at: str
     external_vram_policy: config.ExternalVramPolicyValue = config.DEFAULT_EXTERNAL_VRAM_POLICY
     external_vram_threshold_mib: int = config.DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB
+    log_max_bytes: int | None = None
 
     def __post_init__(self) -> None:
         _validate_common_record(
@@ -227,6 +228,7 @@ class ReplacementTransaction:
                 self.started_at,
                 external_vram_policy=self.external_vram_policy,
                 external_vram_threshold_mib=self.external_vram_threshold_mib,
+                log_max_bytes=(config.DEFAULT_LOG_MAX_BYTES if self.log_max_bytes is None else self.log_max_bytes),
             )
         except errors.MachineConfigError as exc:
             raise _IdentityError("invalid_replacement_record", exc.message) from exc
@@ -235,6 +237,8 @@ class ReplacementTransaction:
         payload: dict[str, object] = {}
         for field_info in fields(self):
             value = getattr(self, field_info.name)
+            if field_info.name == "log_max_bytes" and value is None:
+                continue
             payload[field_info.name] = value if value is None or type(value) in (str, int, float) else value.value
         return payload
 
@@ -246,6 +250,7 @@ class ReplacementTransaction:
         try:
             ext_policy = raw.get("external_vram_policy", config.DEFAULT_EXTERNAL_VRAM_POLICY)
             ext_thresh = raw.get("external_vram_threshold_mib", config.DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB)
+            log_max_bytes = raw.get("log_max_bytes")
             return cls(
                 2,
                 tx_id,
@@ -262,6 +267,7 @@ class ReplacementTransaction:
                 raw["updated_at"],
                 ext_policy,
                 ext_thresh,
+                log_max_bytes,
             )  # type: ignore[arg-type]
         except kernel.ValidationError as exc:
             raise _IdentityError("invalid_replacement_record", exc.message) from exc
@@ -695,10 +701,28 @@ class IdentityReplacementStore:
             storage.fsync_directory(self._paths.archives_dir)
         return archive_dir
 
+    def _effective_log_max_bytes(self, tx: ReplacementTransaction) -> int:
+        if tx.log_max_bytes is not None:
+            return tx.log_max_bytes
+        archived_cfg_path = self._paths.archives_dir / tx.archive_dir_name / "config.json"
+        raw_cfg = _read_optional_json(
+            archived_cfg_path,
+            config.CONFIG_MAX_BYTES,
+            "archived_config",
+            "archived_config_invalid",
+        )
+        if raw_cfg is not None:
+            try:
+                return config.AgentConfig.from_dict(raw_cfg).log_max_bytes
+            except errors.MachineConfigError:
+                pass
+        return config.DEFAULT_LOG_MAX_BYTES
+
     def _publish_locked(
         self, tx: ReplacementTransaction
     ) -> tuple[identity.MachineIdentityRecord, identity.CurrentGenerationRecord]:
         rev1 = kernel.Revision(1)
+        effective_log_max_bytes = self._effective_log_max_bytes(tx)
         record, generation = self._identity.publish_replacement_identity_locked(
             seed=tx.new_seed,
             host_id=tx.host_id,
@@ -716,6 +740,7 @@ class IdentityReplacementStore:
                 tx.started_at,
                 external_vram_policy=tx.external_vram_policy,
                 external_vram_threshold_mib=tx.external_vram_threshold_mib,
+                log_max_bytes=effective_log_max_bytes,
             ),
             runtime_id=tx.new_runtime_id,
         )
@@ -737,6 +762,7 @@ class IdentityReplacementStore:
     ) -> tuple[identity.MachineIdentityRecord, identity.CurrentGenerationRecord]:
         record, generation = self._identity.load_readonly(), self._identity.load_current_generation_readonly()
         cfg, life = self._config.load_readonly(), self._lifecycle.read_lifecycle_readonly()
+        expected_log_max_bytes = self._effective_log_max_bytes(tx)
         obs = capacity.CapacityLedger(
             self._paths, runtime_id=tx.new_runtime_id, runtime_generation=1
         ).observe_preemptible_lease_readonly()
@@ -753,7 +779,8 @@ class IdentityReplacementStore:
                 and cfg.agent_mode == tx.agent_mode
                 and float(cfg.loop_interval_s) == float(tx.loop_interval_s)
                 and cfg.external_vram_policy == tx.external_vram_policy
-                and cfg.external_vram_threshold_mib == tx.external_vram_threshold_mib,
+                and cfg.external_vram_threshold_mib == tx.external_vram_threshold_mib
+                and cfg.log_max_bytes == expected_log_max_bytes,
                 "published_config_mismatch",
             ),
             (life is not None and life.runtime_id == tx.new_runtime_id, "published_lifecycle_missing"),
@@ -856,6 +883,9 @@ class IdentityReplacementStore:
                 else config.DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB
             )
         )
+        resolved_log_max_bytes: int = (
+            existing_cfg.log_max_bytes if existing_cfg is not None else config.DEFAULT_LOG_MAX_BYTES
+        )
         chosen_seed = secrets.token_hex(32) if seed is None else seed
         chosen_tx_id = kernel.OperationId(f"replace-{secrets.token_hex(12)}") if tx_id is None else tx_id
         new_rid = identity.compute_runtime_id(chosen_seed, host_id)
@@ -885,6 +915,7 @@ class IdentityReplacementStore:
             now,
             resolved_ext_policy,
             resolved_ext_threshold,
+            resolved_log_max_bytes,
         )
         self._write_tx(tx)
         return tx, False

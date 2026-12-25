@@ -60,10 +60,12 @@ def test_progress_mailbox_reader_resolves_machine_paths(work_root: Path) -> None
         json.dumps(
             {
                 "protocol_version": 3,
+                "update_id": "u-7",
                 "local_seq": 7,
-                "updated_at": "2026-12-23T12:00:00Z",
-                "stage": "train",
-                "overall": {"current": 5, "total": 10, "unit": "epoch"},
+                "activity": {"stage": "train", "current": 5, "total": 10, "unit": "epoch", "message": None},
+                "overall": {"current": 5, "total": 10, "unit": "epoch", "label": None},
+                "metrics": {},
+                "completeness": {"complete": True, "omitted_metrics": 0, "reasons": []},
             }
         ),
         encoding="utf-8",

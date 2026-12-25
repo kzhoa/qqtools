@@ -1152,6 +1152,7 @@ class _LaunchHarness:
         )
         self.handoff_timeout_s = handoff_timeout_s
         self.now_override: str | None = None
+        self.mono_offset_s: float = 0.0
         self.supervisor = self.make_supervisor()
         self.procs: list[subprocess.Popen[Any]] = []
         self.pgids: list[int] = []
@@ -1168,6 +1169,7 @@ class _LaunchHarness:
             launch_handoff_timeout_seconds=self.handoff_timeout_s,
             live_observation_ttl_seconds=0.0,
             now_utc_fn=(lambda: self.now_override if self.now_override is not None else _fmt_utc(_utc_now())),
+            monotonic_fn=(lambda: time.monotonic() + self.mono_offset_s),
         )
         st = sup.cold_start_census(_make_budget())
         assert st.census_complete
@@ -2337,9 +2339,10 @@ def test_p0_b5_starting_three_cancel_classes(tmp_path: Path) -> None:
         assert decs[0].shared_commitment is SharedCommitmentState.COMMITTED
         assert decs[0].state is TerminationState.SIGTERM_SENT
 
-        # Advance supervisor clock past the 10s grace period to trigger real SIGKILL escalation.
+        # Advance supervisor monotonic + UTC clock past the 10s grace period to trigger real SIGKILL escalation
+        # on the live supervisor (recreating the supervisor would conservatively restart the monotonic grace timer).
+        h.mono_offset_s = 15.0
         h.now_override = _fmt_utc(_utc_now() + timedelta(seconds=15))
-        h.supervisor = h.make_supervisor()
         _wait_until(
             lambda: (
                 (h.tick(1) or True)

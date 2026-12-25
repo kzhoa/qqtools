@@ -224,9 +224,80 @@ def _validate_page_ref(raw: object, subdir: Literal["detached", "releases", "dec
 
 def _validate_rel_ref(raw: object, name: str) -> str:
     text = kernel.require_bounded_utf8(raw, name, max_bytes=512, allow_empty=False)
-    if text.startswith("/") or ".." in text.split("/"):
+    if (
+        "\x00" in text
+        or "\\" in text
+        or text.startswith("/")
+        or any(part in ("", ".", "..") for part in text.split("/"))
+    ):
         raise kernel.ValidationError(f"invalid_{name}", f"Unsafe relative reference: {raw!r}.")
     return text
+
+
+def _archive_pair_digest(
+    attempt_ref: str,
+    claim_ref: str,
+    attempt_payload: Mapping[str, Any],
+    claim_payload: Mapping[str, Any],
+) -> kernel.Digest:
+    return kernel.Digest(
+        storage.canonical_json_digest(
+            {
+                "attempt_ref": attempt_ref,
+                "claim_ref": claim_ref,
+                "attempt_digest": storage.canonical_json_digest(attempt_payload),
+                "claim_digest": storage.canonical_json_digest(claim_payload),
+            }
+        )
+    )
+
+
+def resolve_archive_terminal_phase(attempt_data: Mapping[str, Any]) -> str | None:
+    """Extract the terminal phase from either legal Format-7 attempt archive shape.
+
+    Supports:
+    - Ordinary terminal archive (``phase``, ``tx_id``, ``archived_at``; ``final`` may be ``False``).
+    - ``close_unconsumed`` archive (``terminal_phase``, ``closed_tx_id``, ``closed_at``).
+
+    Returns ``None`` if neither shape matches, if a shape is incomplete, or if both
+    shapes' keys are mixed (even when one shape is incomplete).
+    """
+    has_ordinary_phase = "phase" in attempt_data
+    has_unconsumed_phase = "terminal_phase" in attempt_data
+    has_ordinary_meta = "tx_id" in attempt_data or "archived_at" in attempt_data
+    has_unconsumed_meta = "closed_tx_id" in attempt_data or "closed_at" in attempt_data
+
+    if has_ordinary_phase and has_unconsumed_phase:
+        return None
+    if has_ordinary_phase:
+        if has_unconsumed_meta:
+            return None
+        ordinary_phase = attempt_data.get("phase")
+        if (
+            type(ordinary_phase) is str
+            and bool(ordinary_phase)
+            and type(attempt_data.get("tx_id")) is str
+            and bool(attempt_data.get("tx_id"))
+            and type(attempt_data.get("archived_at")) is str
+            and bool(attempt_data.get("archived_at"))
+        ):
+            return ordinary_phase
+        return None
+    if has_unconsumed_phase:
+        if has_ordinary_meta:
+            return None
+        unconsumed_phase = attempt_data.get("terminal_phase")
+        if (
+            type(unconsumed_phase) is str
+            and bool(unconsumed_phase)
+            and type(attempt_data.get("closed_tx_id")) is str
+            and bool(attempt_data.get("closed_tx_id"))
+            and type(attempt_data.get("closed_at")) is str
+            and bool(attempt_data.get("closed_at"))
+        ):
+            return unconsumed_phase
+        return None
+    return None
 
 
 def _validate_depends_ids(
@@ -473,6 +544,17 @@ class TaskArchiveRef(_DictMixin):
         _validate_annotated_fields(self)
         _validate_rel_ref(self.attempt_ref, "attempt_ref")
         _validate_rel_ref(self.claim_ref, "claim_ref")
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedArchivePair:
+    """Verified immutable attempt/claim archive pair matching ``task.last_archive_ref``."""
+
+    ref: TaskArchiveRef
+    attempt_data: Mapping[str, Any]
+    claim_data: Mapping[str, Any]
+    attempt_path: Path
+    claim_path: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -2297,17 +2379,161 @@ class TaskCellStore:
         tx_h = _tx_hash(tx_id)
         attempt_rel = f"attempts/{task_id.value}/{attempt_number}.{tx_h}.json"
         claim_rel = f"claims/archive/{task_id.value}/{token}.{tx_h}.json"
-        digest = kernel.Digest(
-            storage.canonical_json_digest(
-                {
-                    "attempt_ref": attempt_rel,
-                    "claim_ref": claim_rel,
-                    "attempt_digest": storage.canonical_json_digest(attempt_payload),
-                    "claim_digest": storage.canonical_json_digest(claim_payload),
-                }
-            )
-        )
+        digest = _archive_pair_digest(attempt_rel, claim_rel, attempt_payload, claim_payload)
         return TaskArchiveRef(attempt_ref=attempt_rel, claim_ref=claim_rel, digest=digest)
+
+    def _resolve_confined_archive_path(self, rel_ref: str, name: str) -> Path:
+        """Resolve a relative archive ref strictly inside ``shared_root`` without following symlinks."""
+        try:
+            checked = _validate_rel_ref(rel_ref, name)
+        except kernel.ValidationError as exc:
+            raise kernel.FailClosedError(
+                "archive_ref_unsafe",
+                f"Unsafe archive reference for {name}: {exc}",
+                reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+            ) from exc
+        root = self._layout.shared_root
+        try:
+            root_resolved = root.resolve(strict=True)
+        except OSError as exc:
+            raise kernel.FailClosedError(
+                "archive_pair_missing",
+                f"Project root unavailable while resolving {name}: {exc}",
+                reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+            ) from exc
+        cursor = root
+        for part in checked.split("/"):
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise kernel.FailClosedError(
+                    "archive_ref_unsafe",
+                    f"Symlink rejected in archive path for {name}: {checked!r}.",
+                    reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+                )
+        try:
+            resolved = cursor.resolve(strict=False)
+        except OSError as exc:
+            raise kernel.FailClosedError(
+                "archive_ref_unsafe",
+                f"Unable to resolve archive path for {name}: {exc}",
+                reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+            ) from exc
+        if not resolved.is_relative_to(root_resolved):
+            raise kernel.FailClosedError(
+                "archive_ref_unsafe",
+                f"Archive reference escapes project root for {name}: {checked!r}.",
+                reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+            )
+        return cursor
+
+    def verify_winning_archive_pair(
+        self,
+        task: TaskAggregate,
+        *,
+        ensure_durable: bool = True,
+    ) -> VerifiedArchivePair:
+        """Verify ``task.last_archive_ref`` path confinement, strict JSON parsing, and pair digest."""
+        ref = task.last_archive_ref
+        if ref is None:
+            raise kernel.FailClosedError(
+                "missing_last_archive_ref",
+                f"Task {task.task_id.value!r} has no winning last_archive_ref.",
+                reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+            )
+        claim_path = self._resolve_confined_archive_path(ref.claim_ref, "claim_ref")
+        attempt_path = self._resolve_confined_archive_path(ref.attempt_ref, "attempt_ref")
+
+        def _read_archive(path: Path, *, max_bytes: int, record_type: str) -> dict[str, Any]:
+            try:
+                return self._storage.read_json_limited(path, max_bytes=max_bytes, record_type=record_type)
+            except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError, kernel.FailClosedError):
+                raise
+            except storage.SymlinkRejectedError as exc:
+                raise kernel.FailClosedError(
+                    "archive_ref_unsafe",
+                    f"Symlink rejected while reading {record_type} for {task.task_id.value!r}: {exc}",
+                    reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+                ) from exc
+            except FileNotFoundError as exc:
+                raise kernel.FailClosedError(
+                    "archive_pair_missing",
+                    f"Missing winning {record_type} for {task.task_id.value!r}: {path.name}",
+                    reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+                ) from exc
+            except (storage.StorageError, OSError, ValueError, TypeError) as exc:
+                raise kernel.FailClosedError(
+                    "archive_pair_corrupt",
+                    f"Corrupt or unreadable winning {record_type} for {task.task_id.value!r}: {exc}",
+                    reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+                ) from exc
+
+        claim_data = _read_archive(claim_path, max_bytes=CLAIM_ARCHIVE_MAX_BYTES, record_type="claim_archive")
+        attempt_data = _read_archive(attempt_path, max_bytes=ATTEMPT_ARCHIVE_MAX_BYTES, record_type="attempt_archive")
+        expected_digest = _archive_pair_digest(ref.attempt_ref, ref.claim_ref, attempt_data, claim_data)
+        if expected_digest.value != ref.digest.value:
+            raise kernel.FailClosedError(
+                "archive_ref_digest_mismatch",
+                f"Winning last_archive_ref digest mismatch for {task.task_id.value!r}.",
+                reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+            )
+        att_num = attempt_data.get("attempt_number")
+        att_token = attempt_data.get("fencing_token")
+        clm_token = claim_data.get("fencing_token")
+        tx_key = "tx_id" if "phase" in attempt_data else "closed_tx_id"
+        raw_tx = attempt_data.get(tx_key)
+        clm_tx = claim_data.get(tx_key)
+        if (
+            type(att_num) is not int
+            or att_num < 1
+            or type(att_token) is not int
+            or att_token < 1
+            or type(clm_token) is not int
+            or clm_token < 1
+            or att_token != clm_token
+            or type(raw_tx) is not str
+            or not raw_tx
+            or clm_tx != raw_tx
+        ):
+            raise kernel.FailClosedError(
+                "archive_pair_mismatch",
+                f"Winning archive pair identity invalid for {task.task_id.value!r}.",
+                reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+            )
+        try:
+            canonical_ref = self.build_archive_pair_ref(
+                task.task_id,
+                att_num,
+                att_token,
+                kernel.TxId(raw_tx),
+                attempt_data,
+                claim_data,
+            )
+        except kernel.ValidationError as exc:
+            raise kernel.FailClosedError(
+                "archive_ref_noncanonical",
+                f"Winning archive pair identity invalid for {task.task_id.value!r}: {exc}",
+                reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+            ) from exc
+        if (
+            canonical_ref.attempt_ref != ref.attempt_ref
+            or canonical_ref.claim_ref != ref.claim_ref
+            or canonical_ref.digest.value != ref.digest.value
+        ):
+            raise kernel.FailClosedError(
+                "archive_ref_noncanonical",
+                f"Winning last_archive_ref is not canonical for {task.task_id.value!r}.",
+                reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+            )
+        if ensure_durable:
+            self._storage.ensure_file_and_parent_durable(claim_path, max_bytes=CLAIM_ARCHIVE_MAX_BYTES)
+            self._storage.ensure_file_and_parent_durable(attempt_path, max_bytes=ATTEMPT_ARCHIVE_MAX_BYTES)
+        return VerifiedArchivePair(
+            ref=ref,
+            attempt_data=attempt_data,
+            claim_data=claim_data,
+            attempt_path=attempt_path,
+            claim_path=claim_path,
+        )
 
     def write_archive_pair(
         self,
@@ -2541,4 +2767,6 @@ __all__ = (
     "TxDecisionOutcome",
     "TxDecisionRecord",
     "TxDecisionTable",
+    "VerifiedArchivePair",
+    "resolve_archive_terminal_phase",
 )

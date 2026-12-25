@@ -12,6 +12,8 @@ Invariants:
 
 from __future__ import annotations
 
+import os
+import shlex
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -40,6 +42,7 @@ from ...machine import (
     read_idle_job_status_readonly,
 )
 from ...machine.lifecycle import AgentLifecycleStore, LifecycleStateCorruptError
+from ...machine.paths import DEFAULT_MACHINE_RUNTIME_ROOT
 from ...machine.responsibilities import ResponsibilityTransitionError
 from ...storage import (
     InvalidFileTypeError,
@@ -208,6 +211,20 @@ def _snapshot_fields(snapshot: Any) -> tuple[str, str, bool, tuple[ReasonRef, ..
     )
 
 
+def _snapshot_instance_mismatch(snapshot: Any, lifecycle: Any) -> bool:
+    """Return True when ``lifecycle.owner`` differs from any ``instance_id`` in ``snapshot``."""
+    owner = getattr(lifecycle, "owner", None) if lifecycle is not None else None
+    if owner is None or snapshot is None:
+        return False
+    expected = owner.instance_id.value
+    for section in (snapshot.instance, snapshot.health, snapshot.faults):
+        if isinstance(section, Mapping):
+            raw_id = section.get("instance_id")
+            if type(raw_id) is str and raw_id and raw_id != expected:
+                return True
+    return False
+
+
 def _extract_instance_metadata(snapshot: Any, lifecycle: Any) -> tuple[str | None, int | None, str | None, int | None]:
     instance = snapshot.instance if snapshot is not None else None
     health = snapshot.health if snapshot is not None else None
@@ -222,15 +239,11 @@ def _extract_instance_metadata(snapshot: Any, lifecycle: Any) -> tuple[str | Non
             boot_id = proc["boot_id"] if type(proc.get("boot_id")) is str and proc["boot_id"] else None
         raw_seq = instance.get("sample_seq")
         sample_seq = raw_seq if type(raw_seq) is int and raw_seq >= 0 else None
-    if owner is not None:
-        instance_id, pid, boot_id = (
-            instance_id or owner.instance_id.value,
-            pid or owner.pid,
-            boot_id or owner.boot_id.value,
-        )
     if sample_seq is None and isinstance(health, Mapping):
         hseq = health.get("sample_seq")
         sample_seq = hseq if type(hseq) is int and hseq >= 0 else None
+    if owner is not None:
+        instance_id, pid, boot_id = owner.instance_id.value, owner.pid, owner.boot_id.value
     return instance_id, pid, boot_id, sample_seq
 
 
@@ -399,12 +412,261 @@ def _build_local_context(
         now_mono=now_mono,
         warnings=warnings,
     )
-    if snapshot is not None and snapshot.progress_evidence_stale:
+    if (
+        snapshot is not None
+        and snapshot.progress_evidence_stale
+        and not _snapshot_instance_mismatch(snapshot, lifecycle)
+    ):
         warnings.append(
             "progress_evidence_stale: live agent process completed its last cycle beyond the stale window "
             "(advisory warning only; agent remains running)."
         )
     return paths, ident, config, lifecycle, snapshot, agent_running, expected_instance_id, local_errors, warnings
+
+
+def _runtime_root_cli_prefix(runtime_root: str | Path | None) -> str:
+    """Return `` --runtime-root <quoted>`` when ``runtime_root`` is non-empty and non-default."""
+    if runtime_root is None:
+        return ""
+    raw = str(runtime_root).strip()
+    if not raw:
+        return ""
+    resolved = os.path.normpath(os.path.expanduser(raw))
+    default = os.path.normpath(os.path.expanduser(str(DEFAULT_MACHINE_RUNTIME_ROOT)))
+    if resolved == default:
+        return ""
+    return f" --runtime-root {shlex.quote(raw)}"
+
+
+def _assess_binding_name_mismatch(
+    binding: Any,
+    configured_machine_name: str | None,
+    *,
+    runtime_root: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Return structured mismatch info when a binding's frozen name differs from configured machine name."""
+    if binding is None or not configured_machine_name:
+        return None
+    b_name = binding.machine_name.value if hasattr(binding.machine_name, "value") else str(binding.machine_name)
+    if b_name == configured_machine_name:
+        return None
+    target = str(
+        getattr(binding, "shared_root", None) or getattr(getattr(binding, "project_id", None), "value", "<project>")
+    )
+    q_target = shlex.quote(target)
+    q_old = shlex.quote(b_name)
+    effective_rt = runtime_root if runtime_root is not None else getattr(binding, "runtime_root", None)
+    rt = _runtime_root_cli_prefix(effective_rt)
+    return {
+        "binding_machine_name": b_name,
+        "configured_machine_name": configured_machine_name,
+        "repair_options": (
+            f"qexp{rt} agent name --set-to {q_old}",
+            f"qexp{rt} project disable {q_target} && qexp{rt} project drain {q_target} && qexp{rt} project remove {q_target} && qexp{rt} project register {q_target}",
+        ),
+    }
+
+
+def _read_local_roster(paths: MachinePaths, warnings: list[str]) -> tuple[bool, tuple[Any, ...]]:
+    """Read local project registry strictly read-only, distinguishing unknown from empty."""
+    try:
+        reg = ProjectRegistry(paths).load_uncached()
+    except _GUARD_ERRORS:
+        raise
+    except (RegistryError, *_LOCAL_READ_ERRORS) as exc:
+        warnings.append(f"registry_unreadable: {exc}")
+        return False, ()
+    return True, tuple(reg.bindings)
+
+
+def build_local_machine_assessment(
+    *,
+    local_errors: list[str],
+    lifecycle_state: str | None,
+    agent_running: bool | None,
+    capacity_uncertain: bool,
+    backpressure_active: bool,
+    telemetry_coverage: str,
+    summary_health: str,
+    overflow_count: int,
+    full_rescan: bool,
+    roster_known: bool,
+    bindings: tuple[Any, ...],
+    idle_summary: QueueIdleSummary,
+) -> dict[str, Any]:
+    """Build the shared local-only intake, recovery, roster, issue, and capability assessment.
+
+    ``capabilities.idle_job`` is reported strictly as separate read-only context and
+    never affects ``intake``, ``requires_action``, ``issues``, or ``status --check``.
+    """
+    issues: list[dict[str, Any]] = []
+    recovery_reasons: list[str] = []
+
+    for err in local_errors:
+        recovery_reasons.append(err)
+        issues.append({"code": err, "severity": "blocked", "summary": f"Local {err.replace('_', ' ')}."})
+    if not roster_known:
+        recovery_reasons.append("registry_unreadable")
+        issues.append(
+            {
+                "code": "registry_unreadable",
+                "severity": "unknown",
+                "summary": "Local project registry is unreadable.",
+            }
+        )
+    if capacity_uncertain:
+        recovery_reasons.append("capacity_uncertain")
+        issues.append(
+            {
+                "code": "capacity_uncertain",
+                "severity": "blocked",
+                "summary": "Local capacity census is uncertain.",
+            }
+        )
+    if overflow_count > 0 or full_rescan:
+        recovery_reasons.append("fault_store_overflow")
+        issues.append(
+            {
+                "code": "fault_store_overflow",
+                "severity": "degraded",
+                "summary": f"Agent fault store overflow ({overflow_count}); full rescan required.",
+            }
+        )
+    if backpressure_active:
+        recovery_reasons.append("backpressure_active")
+        issues.append(
+            {
+                "code": "backpressure_active",
+                "severity": "degraded",
+                "summary": "Local write backpressure is active.",
+            }
+        )
+    if lifecycle_state in {"EXITING", "DRAINING"}:
+        recovery_reasons.append(f"lifecycle_{lifecycle_state.lower()}")
+    if agent_running is False:
+        issues.append(
+            {
+                "code": "agent_not_running",
+                "severity": "blocked",
+                "summary": "Local agent is not running.",
+            }
+        )
+    if lifecycle_state is not None and lifecycle_state not in {"ACTIVE", "STARTING"}:
+        issues.append(
+            {
+                "code": "agent_not_active",
+                "severity": "blocked",
+                "summary": f"Local agent lifecycle is {lifecycle_state}.",
+            }
+        )
+    if summary_health not in {"healthy", "unknown"}:
+        issues.append(
+            {
+                "code": "agent_unhealthy",
+                "severity": "degraded",
+                "summary": f"Agent telemetry health is {summary_health}.",
+            }
+        )
+    if telemetry_coverage == "partial":
+        issues.append(
+            {
+                "code": "telemetry_partial",
+                "severity": "degraded",
+                "summary": "Agent telemetry coverage is partial.",
+            }
+        )
+    elif telemetry_coverage == "unavailable" and agent_running is True:
+        issues.append(
+            {
+                "code": "telemetry_unavailable",
+                "severity": "unknown",
+                "summary": "Agent telemetry is unavailable.",
+            }
+        )
+
+    if local_errors or not roster_known or capacity_uncertain or overflow_count > 0 or full_rescan:
+        recovery = {"state": "required", "required": True, "reasons": recovery_reasons}
+    elif backpressure_active or lifecycle_state in {"EXITING", "DRAINING"}:
+        recovery = {"state": "pending", "required": False, "reasons": recovery_reasons}
+    elif agent_running is None or telemetry_coverage == "unavailable":
+        recovery = {"state": "unknown", "required": False, "reasons": recovery_reasons}
+    else:
+        recovery = {"state": "none", "required": False, "reasons": []}
+
+    if roster_known:
+        items = [
+            {
+                "project_id": b.project_id.value,
+                "shared_root": b.shared_root,
+                "machine_name": b.machine_name.value,
+                "enabled": bool(b.enabled),
+                "binding_generation": b.binding_generation.value,
+            }
+            for b in bindings
+        ]
+        enabled_count = sum(1 for b in bindings if b.enabled)
+        projects: dict[str, Any] = {
+            "total": len(bindings),
+            "enabled": enabled_count,
+            "disabled": len(bindings) - enabled_count,
+            "items": items,
+        }
+    else:
+        enabled_count = 0
+        projects = {"total": None, "enabled": None, "disabled": None, "items": []}
+
+    if (
+        local_errors
+        or capacity_uncertain
+        or agent_running is False
+        or (lifecycle_state is not None and lifecycle_state not in {"ACTIVE", "STARTING", "DRAINING"})
+    ):
+        intake = "blocked"
+        requires_action = True
+    elif not roster_known:
+        intake = "unknown"
+        requires_action = True
+    elif lifecycle_state == "DRAINING":
+        intake = "degraded"
+        requires_action = True
+    elif lifecycle_state == "STARTING":
+        intake = "starting"
+        requires_action = bool(recovery["required"])
+    elif agent_running is None or telemetry_coverage == "unavailable" or summary_health == "unknown":
+        intake = "unknown"
+        requires_action = True
+    elif (
+        backpressure_active
+        or overflow_count > 0
+        or full_rescan
+        or telemetry_coverage == "partial"
+        or summary_health != "healthy"
+    ):
+        intake = "degraded"
+        requires_action = True
+    elif enabled_count == 0:
+        intake = "inactive"
+        requires_action = False
+    else:
+        intake = "ready"
+        requires_action = False
+
+    idle_payload = idle_summary.to_dict()
+    capabilities: dict[str, Any] = {
+        "idle_job": {
+            "state": idle_summary.capability_status,
+            **idle_payload,
+        }
+    }
+    return {
+        "intake": intake,
+        "recovery": recovery,
+        "requires_action": requires_action,
+        "roster_known": roster_known,
+        "projects": projects,
+        "issues": tuple(issues),
+        "capabilities": capabilities,
+    }
 
 
 def inspect_machine_status(
@@ -424,12 +686,7 @@ def inspect_machine_status(
                 facade, runtime_root, allow_volatile_for_test=allow_volatile_for_test, now_mono=now_mono
             )
         )
-        try:
-            ProjectRegistry(paths).load_uncached()
-        except _GUARD_ERRORS:
-            raise
-        except (RegistryError, *_LOCAL_READ_ERRORS) as exc:
-            warnings.append(f"registry_unreadable: {exc}")
+        roster_known, bindings = _read_local_roster(paths, warnings)
         occupancy, lease_obs = _safe_observe_capacity(
             facade, paths, allow_volatile_for_test=allow_volatile_for_test, warnings=warnings
         )
@@ -459,13 +716,30 @@ def inspect_machine_status(
         )
         lifecycle_state = lifecycle.state if lifecycle is not None else None
         backpressure_active = occupancy is not None and occupancy.backpressure_active
+        assessment = build_local_machine_assessment(
+            local_errors=local_errors,
+            lifecycle_state=lifecycle_state,
+            agent_running=agent_running,
+            capacity_uncertain=capacity_uncertain,
+            backpressure_active=backpressure_active,
+            telemetry_coverage=telemetry_coverage,
+            summary_health=summary_health,
+            overflow_count=overflow_count,
+            full_rescan=full_rescan,
+            roster_known=roster_known,
+            bindings=bindings,
+            idle_summary=idle_summary,
+        )
         reason_codes = {r.code for r in reasons}
         if backpressure_active and "backpressure_active" not in reason_codes:
             reasons = (*reasons, ReasonRef("machine", "backpressure_active"))
         if lifecycle_state is not None and lifecycle_state != "ACTIVE" and "agent_not_active" not in reason_codes:
             reasons = (*reasons, ReasonRef("machine", "agent_not_active"))
+        if not roster_known and "registry_unreadable" not in reason_codes:
+            reasons = (*reasons, ReasonRef("machine", "registry_unreadable"))
         healthy = (
             not local_errors
+            and roster_known
             and not capacity_uncertain
             and not backpressure_active
             and overflow_count == 0
@@ -506,6 +780,13 @@ def inspect_machine_status(
             cpu_policy=_read_cpu_policy_summary(facade, paths, warnings),
             held_gpu_ids=held_gpu_ids,
             held_cpu_slots=held_cpu_slots,
+            intake=assessment["intake"],
+            recovery=assessment["recovery"],
+            requires_action=assessment["requires_action"],
+            roster_known=assessment["roster_known"],
+            projects=assessment["projects"],
+            issues=assessment["issues"],
+            capabilities=assessment["capabilities"],
             coverage=coverage,
             reason=coverage.reason,
             warnings=tuple(warnings),
@@ -535,9 +816,11 @@ def inspect_agent_status(
         _, lease_obs = _safe_observe_capacity(
             facade, paths, allow_volatile_for_test=allow_volatile_for_test, warnings=warnings
         )
-        active_fault_count, overflow_count, full_rescan = _extract_fault_counters(snapshot)
-        instance_id, pid, boot_id, sample_seq = _extract_instance_metadata(snapshot, lifecycle)
-        health = snapshot.health if snapshot is not None else None
+        telemetry_mismatch = _snapshot_instance_mismatch(snapshot, lifecycle)
+        effective_snapshot = None if telemetry_mismatch else snapshot
+        active_fault_count, overflow_count, full_rescan = _extract_fault_counters(effective_snapshot)
+        instance_id, pid, boot_id, sample_seq = _extract_instance_metadata(effective_snapshot, lifecycle)
+        health = effective_snapshot.health if effective_snapshot is not None else None
         gpu_probe = (
             dict(health["gpu_probe"])
             if isinstance(health, Mapping) and isinstance(health.get("gpu_probe"), Mapping)
@@ -553,34 +836,53 @@ def inspect_agent_status(
             now=now,
             warnings=warnings,
         )
-        coverage = _coverage_from_telemetry(
-            facade, snapshot, overflow_count=overflow_count, full_rescan_required=full_rescan, local_errors=local_errors
-        )
-        hints_list: list[HintAction] = list(_version_mismatch_hints(snapshot))
+        if telemetry_mismatch:
+            mismatch_reason = ReasonRef("agent", "telemetry_instance_mismatch")
+            coverage = facade.unverified_coverage(mismatch_reason)
+            warnings.append("telemetry_instance_mismatch: retained telemetry belongs to a different agent instance.")
+        else:
+            coverage = _coverage_from_telemetry(
+                facade,
+                effective_snapshot,
+                overflow_count=overflow_count,
+                full_rescan_required=full_rescan,
+                local_errors=local_errors,
+            )
+        hints_list: list[HintAction] = list(_version_mismatch_hints(effective_snapshot))
         if active_fault_count > 0 or overflow_count > 0 or full_rescan:
             hints_list.append(HintAction(label="Inspect active faults", command="qexp agent diagnostics active"))
         hints = tuple(hints_list)
-        telemetry_coverage, summary_health, progress_stale, reasons = _snapshot_fields(snapshot)
+        telemetry_coverage, summary_health, progress_stale, reasons = _snapshot_fields(effective_snapshot)
+        if telemetry_mismatch:
+            reasons = (ReasonRef("agent", "telemetry_instance_mismatch"),)
         from qqtools.version import __version__ as _cli_ver
 
-        inst_map = snapshot.instance if snapshot is not None and isinstance(snapshot.instance, Mapping) else {}
+        inst_map = (
+            effective_snapshot.instance
+            if effective_snapshot is not None and isinstance(effective_snapshot.instance, Mapping)
+            else {}
+        )
         raw_agent_ver = inst_map.get("agent_version") or inst_map.get("version")
         agent_ver_str = raw_agent_ver.strip() if type(raw_agent_ver) is str and raw_agent_ver.strip() else None
         cli_ver_str = _cli_ver.strip()
         ver_mismatch = bool(agent_ver_str and agent_ver_str.lstrip("v") != cli_ver_str.lstrip("v"))
         proj_entries: list[dict[str, Any]] = []
+        configured_name = config.machine_name.value if config is not None else None
         try:
             reg = ProjectRegistry(paths).load_uncached()
             for b in reg.bindings:
-                proj_entries.append(
-                    {
-                        "project_id": b.project_id.value,
-                        "shared_root": b.shared_root,
-                        "machine_name": b.machine_name.value,
-                        "enabled": b.enabled,
-                        "binding_generation": b.binding_generation.value,
-                    }
-                )
+                mismatch = _assess_binding_name_mismatch(b, configured_name, runtime_root=paths.root)
+                entry: dict[str, Any] = {
+                    "project_id": b.project_id.value,
+                    "shared_root": b.shared_root,
+                    "machine_name": b.machine_name.value,
+                    "enabled": b.enabled,
+                    "binding_generation": b.binding_generation.value,
+                }
+                if mismatch is not None:
+                    entry["status"] = "name_mismatch"
+                    entry["name_mismatch"] = mismatch
+                proj_entries.append(entry)
         except _GUARD_ERRORS:
             raise
         except (RegistryError, *_LOCAL_READ_ERRORS):
@@ -598,7 +900,7 @@ def inspect_agent_status(
             boot_id=boot_id,
             process_alive=agent_running,
             sample_seq=sample_seq,
-            lanes=_extract_lanes(snapshot),
+            lanes=_extract_lanes(effective_snapshot),
             gpu_probe=gpu_probe,
             active_fault_count=active_fault_count,
             overflow_count=overflow_count,
@@ -621,6 +923,52 @@ def inspect_agent_status(
     return facade.run_read_only(_run)
 
 
+def _diag_project_id(item: Mapping[str, Any]) -> str | None:
+    proj = _diag_detail_str(item, "project_id")
+    if proj is not None:
+        return proj
+    subj = item.get("subject_key")
+    if type(subj) is str and ":" in subj:
+        prefix = subj.split(":", 1)[0]
+        if prefix:
+            return prefix
+    return None
+
+
+def _diag_detail_str(item: Mapping[str, Any], key: str) -> str | None:
+    raw = item.get(key)
+    if type(raw) is str and raw:
+        return raw
+    details = item.get("details")
+    if isinstance(details, Mapping):
+        det_val = details.get(key)
+        if type(det_val) is str and det_val:
+            return det_val
+    return None
+
+
+def _matches_diag_filter(
+    item: Mapping[str, Any],
+    *,
+    project_id: str | None,
+    reason: str | None,
+    producer: str | None,
+    scope: str | None,
+) -> bool:
+    if project_id is not None and _diag_project_id(item) != project_id:
+        return False
+    if reason is not None:
+        details = item.get("details")
+        nested_reason = details.get("reason") if isinstance(details, Mapping) else None
+        if reason not in (item.get("code"), item.get("reason"), item.get("resolution_reason"), nested_reason):
+            return False
+    if producer is not None and _diag_detail_str(item, "producer") != producer:
+        return False
+    if scope is not None and _diag_detail_str(item, "scope") != scope:
+        return False
+    return True
+
+
 def inspect_diagnostics(
     facade: QueryFacade,
     *,
@@ -630,6 +978,10 @@ def inspect_diagnostics(
     limit: int = 128,
     cursor: str | None = None,
     now_mono: float | None = None,
+    project_id: str | None = None,
+    reason: str | None = None,
+    producer: str | None = None,
+    scope: str | None = None,
 ) -> AgentDiagnosticsView:
     """Inspect active or historical fault entries via ``TelemetryReader.read_snapshot``."""
     if mode not in _DIAGNOSTIC_MODES:
@@ -651,6 +1003,12 @@ def inspect_diagnostics(
             if isinstance(faults, Mapping) and isinstance(faults.get(key), list)
             else []
         )
+        if any(v is not None for v in (project_id, reason, producer, scope)):
+            raw_items = [
+                item
+                for item in raw_items
+                if _matches_diag_filter(item, project_id=project_id, reason=reason, producer=producer, scope=scope)
+            ]
         page = raw_items[offset : offset + checked_limit]
         next_cursor = str(offset + checked_limit) if (offset + checked_limit) < len(raw_items) else None
         coverage = _coverage_from_telemetry(

@@ -78,13 +78,16 @@ class _InjectedCrash(RuntimeError):
 def _setup_fixture(
     tmp_path: Path,
 ) -> tuple[MachinePaths, ProjectRegistry, CapacityLedger, RecoveryStore, ProjectBinding, Path]:
+    from qqtools.plugins.qexp.machine import MachineIdentity
+
     paths = MachinePaths(tmp_path / "runtime", allow_volatile_for_test=True)
     shared_root = tmp_path / "shared" / ".qexp"
     shared_root.mkdir(parents=True)
+    ident = MachineIdentity(paths).load_or_initialize()
     registry = ProjectRegistry(paths)
     ledger = CapacityLedger(paths)
     store = RecoveryStore(paths, registry, ledger)
-    rid = compute_runtime_id("a" * 64, HostId(read_host_machine_id()))
+    rid = ident.runtime_id
     binding = ProjectBinding(
         project_id=ProjectId("proj-rec-01"),
         shared_root=str(shared_root),

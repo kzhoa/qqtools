@@ -52,7 +52,9 @@ def valid_text(value: object, limit: int, *, optional: bool = False) -> bool:
         encoded = value.encode("utf-8")
     except UnicodeEncodeError:
         return False
-    return len(encoded) <= limit and all(ord(c) >= 32 and ord(c) != 127 for c in value)
+    return len(encoded) <= limit and all(
+        (code := ord(c)) >= 32 and code != 127 and not (0x80 <= code <= 0x9F) for c in value
+    )
 
 
 def _exact_keys(value: dict[str, Any], required: frozenset[str], optional: frozenset[str] = frozenset()) -> bool:
@@ -274,7 +276,13 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def read_advisory_snapshot(path: Path, *, max_bytes: int = MAX_SNAPSHOT_V3_BYTES) -> dict[str, Any]:
     """Bounded O_NOFOLLOW read; rejects symlinks, FIFOs, devices, and oversized files."""
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    with os.fdopen(os.open(path, flags), "rb") as fh:
+    fd = os.open(path, flags)
+    try:
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
         info = os.fstat(fh.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
             raise ValueError("invalid progress file")
@@ -332,12 +340,14 @@ def replace_advisory_snapshot(
         os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         tmp_name = None
     finally:
-        if tmp_name is not None:
-            try:
-                os.unlink(tmp_name, dir_fd=dir_fd)
-            except FileNotFoundError:
-                pass
-        os.close(dir_fd)
+        try:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+        finally:
+            os.close(dir_fd)
 
 
 def semantic_key_v3(payload: dict[str, Any]) -> tuple[Any, ...]:

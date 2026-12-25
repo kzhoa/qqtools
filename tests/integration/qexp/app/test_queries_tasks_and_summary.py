@@ -597,7 +597,7 @@ def test_summary_history_project_status_and_readiness(tmp_path: Path) -> None:
     fx = _build_fixture(tmp_path)
     facade = QueryFacade(shared_root=fx["root"], process_wide_guard=True)
 
-    ps = build_ps_summary(facade)
+    ps = build_ps_summary(facade, now_utc=datetime(2026, 12, 22, 12, 0, 0, tzinfo=timezone.utc))
     assert ps.coverage.state is CoverageState.VERIFIED
     assert ps.total_tasks == 8
     assert ps.paused_queued_count == 1
@@ -622,9 +622,13 @@ def test_summary_history_project_status_and_readiness(tmp_path: Path) -> None:
     assert run_pull["progress"].get("source") == "log"
     assert run_pull["progress"].get("overall") == {"current": 4, "total": 50, "unit": "batch", "label": "Training"}
     assert run_pull["progress"].get("eta_seconds") == pytest.approx(230.0)
-    # Corrupt Push snapshot is never masked by Pull fallback in ps.
+    # Corrupt Push snapshot surfaces as structured unavailable and is never masked by Pull fallback in ps.
     run_bad = by_id[fx["t_run_bad"].value]
-    assert run_bad.get("progress") is None
+    bad_prog = run_bad.get("progress")
+    assert isinstance(bad_prog, Mapping)
+    assert bad_prog.get("status") == "unavailable"
+    assert bad_prog.get("source") == "push"
+    assert bad_prog.get("reason") == {"namespace": "progress", "code": "invalid_snapshot"}
     # Failed sample carries authoritative phase_reason from the task head.
     assert ps.recent_failed_sample[0].get("reason") == "process_exit_nonzero"
     # Revision/attempt guard: if task aggregate advanced past observation row's rev/attempt, enrichment skips it.
@@ -762,7 +766,7 @@ def test_dirty_scope_fence_reports_non_verified_coverage(tmp_path: Path) -> None
         actor=_agent_actor(),
     )
     facade = QueryFacade(shared_root=fx["root"], process_wide_guard=True)
-    ps = build_ps_summary(facade)
+    ps = build_ps_summary(facade, now_utc=datetime(2026, 12, 22, 12, 0, 0, tzinfo=timezone.utc))
     assert ps.coverage.state is not CoverageState.VERIFIED
     lst = list_tasks(facade)
     assert lst.coverage.state is not CoverageState.VERIFIED
@@ -1209,7 +1213,7 @@ def test_r2_close_unconsumed_final_mismatch_guard_prop_and_machine_lock(
     assert f"machine_lock_missing:{_MACHINE.value}" in st_mlock.warnings
     assert not mlock.exists()
 
-    # (f) OSError / ESTALE from validate_safe_attempt_log_path yields UNVERIFIED log_unreadable.
+    # (f) OSError / ESTALE from validate_safe_attempt_log_path yields UNVERIFIED log_transient_error.
     orig_val = project.validate_safe_attempt_log_path
 
     def _estale(*_args: Any, **_kwargs: Any) -> Path:
@@ -1218,7 +1222,7 @@ def test_r2_close_unconsumed_final_mismatch_guard_prop_and_machine_lock(
     monkeypatch.setattr(project, "validate_safe_attempt_log_path", _estale)
     stale_log = read_task_log_range(facade, t_failed, attempt_id=fx["a_fail"])
     assert stale_log.coverage.state is CoverageState.UNVERIFIED
-    assert stale_log.reason == kernel.ReasonRef("query", "log_unreadable")
+    assert stale_log.reason == kernel.ReasonRef("query", "log_transient_error")
     monkeypatch.setattr(project, "validate_safe_attempt_log_path", orig_val)
 
 

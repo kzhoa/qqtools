@@ -625,25 +625,27 @@ def test_commit_termination_signal_invariant_9_active_and_detached(tmp_path: Pat
     )
     _attach_next_attempt(tasks, tx_helper, tid_det, 2, launch_consumed=True)
 
-    det_outcome = service.commit_termination_signal(
-        CommitTerminationRequest(
-            task_id=tid_det,
-            attempt_id=AttemptId(tid_det, 1),
-            fencing_token=FencingToken(1),
-            decision_id="sig-dec-detached",
-            signal_digest=_digest("sig-det"),
-            process_identity=_make_pid(1),
-            tx_id=TxId("term-sig-detached"),
-            recorded_at=_ts(15),
-        ),
-        actor=_WORKER_AGENT_ACTOR,
-    )
-    assert det_outcome.status == "committed"
-    assert det_outcome.target == "detached"
-    assert det_outcome.task is not None
-    assert det_outcome.task.active_claim is not None
-    assert det_outcome.task.active_claim.attempt_id == AttemptId(tid_det, 2)
-    assert det_outcome.task.active_claim.termination_decision is None
+    # T1-F1: ordinary commit_termination_signal MUST reject an explicitly superseded detached attempt
+    # so pending cancellation cannot kill the process the operator elected to leave running.
+    with pytest.raises(ConflictError) as det_exc:
+        service.commit_termination_signal(
+            CommitTerminationRequest(
+                task_id=tid_det,
+                attempt_id=AttemptId(tid_det, 1),
+                fencing_token=FencingToken(1),
+                decision_id="sig-dec-detached",
+                signal_digest=_digest("sig-det"),
+                process_identity=_make_pid(1),
+                tx_id=TxId("term-sig-detached"),
+                recorded_at=_ts(15),
+            ),
+            actor=_WORKER_AGENT_ACTOR,
+        )
+    assert det_exc.value.code == "attempt_superseded"
+    latest_det = tasks.read_task(tid_det, ensure_durable=True)
+    assert latest_det is not None and latest_det.active_claim is not None
+    assert latest_det.active_claim.attempt_id == AttemptId(tid_det, 2)
+    assert latest_det.active_claim.termination_decision is None
 
 
 def test_commit_terminal_archives_before_cas_and_replays(tmp_path: Path) -> None:
@@ -955,6 +957,21 @@ def test_consecutive_supersessions_spilling_cold_detached_and_historical_a1_sett
 
 def test_cancel_task_and_retry_task_invariants(tmp_path: Path) -> None:
     _layout, _store, _locks, tasks, _fences, sink, service = _setup(tmp_path)
+    from qqtools.plugins.qexp.project.group_cell import GroupObservationPolicy, GroupWorkerEntry
+    from qqtools.plugins.qexp.project.store import ProjectStore
+
+    ProjectStore(_layout.shared_root, storage=_store, require_class_a_for_multiwriter=False).create_group(
+        _GROUP,
+        worker_set={
+            _MACHINE.value: GroupWorkerEntry(
+                state="active", scheduling_role="primary", gpu_limit_gpus=None, state_epoch=1
+            )
+        },
+        observation_policy=GroupObservationPolicy(),
+        actor=_CLI_ACTOR,
+        tx_id=TxId("create-grp-lifecycle-test"),
+        updated_at=_ts(0),
+    )
 
     # Non-terminating cancel on starting claim preserves active_claim and launch_id
     tid_active = _task_id(50)
@@ -1001,9 +1018,23 @@ def test_cancel_task_and_retry_task_invariants(tmp_path: Path) -> None:
     with pytest.raises(ConflictError, match="cannot be retried"):
         service.retry_task(tid_q, actor=_CLI_ACTOR, tx_id=TxId("retry-cancelled"), updated_at=_ts(7))
 
-    # retry_task re-queues failed tasks and clears cancellation metadata.
+    # retry_task re-queues failed tasks with a valid winning archive pair and clears cancellation metadata.
     tid_failed = _task_id(52)
-    _seed_task(tasks, tid_failed, phase="failed")
+    seeded_failed = _seed_task(tasks, tid_failed, phase="running", attempt_number=1, attempt_phase="running")
+    assert seeded_failed.active_claim is not None
+    service.commit_terminal(
+        CommitTerminalRequest(
+            task_id=tid_failed,
+            attempt_id=seeded_failed.active_claim.attempt_id,
+            fencing_token=seeded_failed.active_claim.fencing_token,
+            terminal_phase="failed",
+            reason="exit_nonzero",
+            exit_code=1,
+            tx_id=TxId("term-failed-52"),
+            completed_at=_ts(6),
+        ),
+        actor=_WORKER_AGENT_ACTOR,
+    )
     retried = service.retry_task(tid_failed, actor=_CLI_ACTOR, tx_id=TxId("retry-failed"), updated_at=_ts(7))
     assert retried.phase == "queued"
     assert retried.control.cancellation_requested_at is None

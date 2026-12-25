@@ -893,13 +893,13 @@ def test_a1_21_mailbox_eviction_waits_for_pending_publication_then_forgets(tmp_p
     mb_path.write_text(
         json.dumps(
             {
-                "schema_version": 3,
+                "protocol_version": 3,
+                "update_id": "u-mb-1",
                 "local_seq": 1,
-                "reported_at": _NOW_UTC,
-                "task_id": tid.value,
-                "attempt_id": aid.value,
-                "fencing_token": 1,
-                "overall": {"kind": "step", "step": 1, "total": 10},
+                "activity": {"stage": "train", "current": 1, "total": 10, "unit": "step", "message": None},
+                "overall": {"current": 1, "total": 10, "unit": "step", "label": None},
+                "metrics": {},
+                "completeness": {"complete": True, "omitted_metrics": 0, "reasons": []},
             }
         ),
         encoding="utf-8",

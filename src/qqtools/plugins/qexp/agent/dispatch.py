@@ -26,6 +26,9 @@ from .. import kernel as _k
 from .. import machine as _m
 from .. import storage as _s
 from ..execution import ports as _ep
+from ..execution import reconciliation as _rec
+from ..execution import supervisor as _sup
+from ..machine import responsibilities as _mr
 from . import local_lanes as _ll
 from . import local_probes as _lp
 from . import progress_mailbox as _pm
@@ -199,6 +202,7 @@ class _ClaimRef:
     claim_rev: _k.ExpectedRevision | None = None
     expected_attempt_id: _k.AttemptId | None = None
     expected_fencing_token: _k.FencingToken | None = None
+    tombstone_verify: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +242,7 @@ class _PortMeta:
     acq_id: _k.AcquisitionId | None = None
     claim_rev: _k.ExpectedRevision | None = None
     prog_key: _pm.AttemptKey | None = None
+    prog_sample: _pm.ProgressSample | None = None
     gate_key: tuple[_k.OperationId, _k.AcquisitionId] | None = None
     claim_ref: _ClaimRef | None = None
     auth_acq_id: _k.AcquisitionId | None = None
@@ -311,6 +316,35 @@ class DispatchTickSummary:
     renewed_bindings: tuple[_iso.BindingKey, ...] = ()
     degraded_admission_active: bool = False
     errors: tuple[str, ...] = ()
+
+
+def primary_emptiness_proof_valid(
+    entry: _st.BindingRuntimeState,
+    *,
+    registry_revision: _k.Revision | None,
+    local_wake_turn: int,
+    lane: _k.Lane | Literal["gpu", "cpu"],
+    free_gpu_count: int | None = None,
+    free_cpu_count: int | None = None,
+) -> bool:
+    """Single shared validity predicate for ``PrimaryEmptinessProof`` across reactor and dispatch."""
+    p = entry.primary_emptiness_proof
+    if p is None or entry.scope_vector_digest is None or registry_revision is None:
+        return False
+    lane_enum = lane if isinstance(lane, _k.Lane) else _k.Lane(lane)
+    if p.lane not in (None, lane_enum):
+        return False
+    got = (p.binding_key, p.registry_revision, p.local_wake_turn, p.scope_vector_digest)
+    if got != (entry.binding_key, registry_revision, local_wake_turn, entry.scope_vector_digest):
+        return False
+    is_cpu = lane_enum is _k.Lane.CPU
+    cur_free = free_cpu_count if is_cpu else free_gpu_count
+    sampled_free = p.free_cpu_count if is_cpu else p.free_gpu_count
+    if p.min_aggregation_needed is not None:
+        return cur_free is not None and cur_free < p.min_aggregation_needed
+    if sampled_free is not None and cur_free is not None and cur_free > sampled_free:
+        return False
+    return True
 
 
 class DispatchCoordinator:
@@ -405,12 +439,16 @@ class DispatchCoordinator:
         self._on_external_submit_failure: Callable[[_iso.PortRequest[Any], Exception], None] | None = None
         self._ack_keys: dict[_k.RequestId, _st.LocalCleanupKey] = {}
         self._dom_acks: dict[_st.LocalCleanupKey, _ep.LocalCleanupAckEvidence] = {}
+        self._synthetic_cleanups: set[_st.LocalCleanupKey] = set()
+        self._synthetic_cleanup_defer: dict[tuple[_iso.BindingKey, _k.OperationId], float] = {}
         self._shared_cleanup_defer: dict[tuple[_iso.BindingKey, _k.OperationId], float] = {}
+        self._outbox_continuations: dict[_iso.BindingKey, str] = {}
         self._tick_cap_cache: dict[str | None, _k.Digest] = {}
         self._borrow_retries: dict[_k.AcquisitionId, int] = {}
         self._claims: deque[ClaimProposal] = deque()
         self._launches: deque[_ex.LaunchTicket] = deque()
         self._prog_buf: OrderedDict[_pm.AttemptKey, _pm.ProgressSample] = OrderedDict()
+        self._prog_retry_after: dict[_pm.AttemptKey, float] = {}
         self._seen_progress_attempts: set[_pm.AttemptKey] = set()
         self._pending_evict_attempts: set[_pm.AttemptKey] = set()
         self._port_q: deque[tuple[_iso.WorkIntent, _iso.PortRequest[Any]]] = deque()
@@ -612,6 +650,19 @@ class DispatchCoordinator:
     def pending_reserve_requests(self) -> tuple[_m.ProvisionalReserveRequest, ...]:
         """Return queued and in-flight provisional reserve requests."""
         return tuple(prop.reserve_request for prop in (*self._claims, *self._reserves.values()))
+
+    def grant_backed_reserve_requests(self) -> tuple[_m.ProvisionalReserveRequest, ...]:
+        """Return primary proposals and submitted (grant-backed) reserve requests.
+
+        Ungranted borrow proposals retained in ``_claims`` while waiting for
+        primary-emptiness proof are excluded so they cannot preempt Idle Jobs.
+        """
+        out: list[_m.ProvisionalReserveRequest] = [prop.reserve_request for prop in self._reserves.values()]
+        for prop in self._claims:
+            rr = prop.reserve_request
+            if rr.admission_role == "primary" and not rr.admitted_as_borrow:
+                out.append(rr)
+        return tuple(out)
 
     def build_port_request(
         self,
@@ -844,14 +895,27 @@ class DispatchCoordinator:
         st, en = self._st, [e for e in self._st.bindings.values() if e.binding.enabled]
         if not en or not st.cold_census_complete or st.registry_revision is None or st.admission_degraded.active:
             return False
-        for e in en:
-            p = e.primary_emptiness_proof
-            if not p or not e.scope_vector_digest or p.lane not in (None, lane):
-                return False
-            got = (p.binding_key, p.registry_revision, p.local_wake_turn, p.scope_vector_digest)
-            if got != (e.binding_key, st.registry_revision, st.local_wake_turn, e.scope_vector_digest):
-                return False
-        return True
+        need_cap = any(
+            (p := e.primary_emptiness_proof) is not None
+            and (p.min_aggregation_needed is not None or p.free_gpu_count is not None or p.free_cpu_count is not None)
+            for e in en
+        )
+        free_gpu_count: int | None = None
+        free_cpu_count: int | None = None
+        if need_cap and self._ledger is not None:
+            free_gpus, free_cpu_count = self.free_local_capacity()
+            free_gpu_count = len(free_gpus)
+        return all(
+            primary_emptiness_proof_valid(
+                e,
+                registry_revision=st.registry_revision,
+                local_wake_turn=st.local_wake_turn,
+                lane=lane,
+                free_gpu_count=free_gpu_count,
+                free_cpu_count=free_cpu_count,
+            )
+            for e in en
+        )
 
     def _ext_vram_key(self, ext: _m.ExternalVramSnapshot | None) -> str | None:
         if ext is None:
@@ -1119,6 +1183,9 @@ class DispatchCoordinator:
             self._tick_cap_cache.clear()
             if ptr.clear_reconcile_on_commit:
                 self.pending_committed_claim_reconciles.pop(ptr.acquisition_id, None)
+            if isinstance(ptr.transition, _mr.SettleTombstonedMayHaveSent):
+                self.pending_tombstone_verifications.pop(ptr.acquisition_id, None)
+                return
             if isinstance(ptr.transition, _m.MarkClaimCommitted) and self.can_observe_candidates():
                 self._enqueue_authorize_launch(ptr.acquisition_id, ptr.binding_key)
             elif isinstance(ptr.transition, _m.MarkLaunchAuthorized) and self.can_observe_candidates():
@@ -1138,7 +1205,12 @@ class DispatchCoordinator:
                 self._tr_retry_q.append(ptr)
                 self._rec_err([], "tr_read", exc, ptr.acquisition_id.value)
                 return
-            if isinstance(ptr.transition, _m.MarkClaimProvenNoEffect) and rec is None:
+            if (
+                isinstance(ptr.transition, (_m.MarkClaimProvenNoEffect, _mr.SettleTombstonedMayHaveSent))
+                and rec is None
+            ):
+                if isinstance(ptr.transition, _mr.SettleTombstonedMayHaveSent):
+                    self.pending_tombstone_verifications.pop(ptr.acquisition_id, None)
                 return
             if isinstance(ptr.transition, _m.MarkClaimCommitted):
                 if rec is None:
@@ -1366,6 +1438,8 @@ class DispatchCoordinator:
             self._on_observe_candidates(event, meta, now)
         elif op is _OP.AUTHORIZE_LAUNCH:
             self._on_authorize_launch(event, meta, now)
+        elif op is _OP.PUBLISH_PROGRESS:
+            self._on_progress(event, meta, now)
         elif event.authority_status is _AU.CURRENT and event.effect_status is _EF.COMMITTED:
             self._arb.record_success(event.binding_key, op)
         elif event.effect_status is _EF.UNKNOWN:
@@ -1373,6 +1447,8 @@ class DispatchCoordinator:
         return True
 
     def _on_renewal(self, ev: _iso.PortEvent[Any], now: float) -> None:
+        if ev.binding_key not in self._st.bindings:
+            return
         h = self._rhealth.setdefault(ev.binding_key, RegistrationRenewalHealth(ev.binding_key))
         if _ok_ev(ev, _iso.ValidateAndRenewRegistrationResponsePayload) and ev.payload.eligible is True:
             h.status, h.last_renewed_mono, h.consecutive_failures = "renewed", now, 0
@@ -1385,7 +1461,10 @@ class DispatchCoordinator:
         h.next_retry_mono = self._arb.record_failure(ev.binding_key, ev.operation_kind, now_mono=now)
 
     def _on_snapshot(self, ev: _iso.PortEvent[Any], now: float) -> None:
-        bk, e = ev.binding_key, self._st.bindings.get(ev.binding_key)
+        bk = ev.binding_key
+        e = self._st.bindings.get(bk)
+        if e is None:
+            return
         tr = self._snaps.setdefault(bk, _SnapTrack())
         if tr.act_req == ev.request_id:
             tr.act_req = tr.act_mono = tr.act_seq = None
@@ -1415,24 +1494,56 @@ class DispatchCoordinator:
             if e is not None:
                 e.snapshot_overdue = False
 
+    def get_outbox_continuation(self, binding_key: _iso.BindingKey) -> str | None:
+        """Return the cached bounded outbox continuation JSON string for ``binding_key``."""
+        return self._outbox_continuations.get(binding_key)
+
     def _on_obligation(self, ev: _iso.PortEvent[Any], meta: _PortMeta, now: float) -> None:
         ak = self._ack_keys.pop(ev.request_id, meta.ack_key)
         p = None if ak is None else self._st.pending_local_cleanups.get(ak)
         cur_ok = ev.authority_status is _AU.CURRENT
         if p is not None:
-            if cur_ok and ev.effect_status is _EF.COMMITTED:
+            ack_verified = cur_ok and (
+                ev.effect_status is _EF.COMMITTED
+                or (
+                    ev.effect_status is _EF.PROVEN_NO_EFFECT
+                    and isinstance(ev.payload, _iso.AdvanceObligationStepResponsePayload)
+                    and ev.payload.progress_scope is _k.ProgressScope.SHARED
+                )
+            )
+            if ack_verified:
                 p.stage = "ack_committed_retiring"
                 p.defer_until_mono = 0.0
+                self._synthetic_cleanups.discard(ak)
                 self._counts.local_cleanups_acked += 1
+            elif ak in self._synthetic_cleanups:
+                self._st.pending_local_cleanups.pop(ak, None)
+                self._dom_acks.pop(ak, None)
+                self._synthetic_cleanups.discard(ak)
+                skey = (ak.binding_key, ak.obligation_id)
+                self._shared_cleanup_defer.pop(skey, None)
+                self._synthetic_cleanup_defer[skey] = max(
+                    self._synthetic_cleanup_defer.get(skey, 0.0), now + self._defer_s
+                )
             else:
                 p.stage, p.retry_count, p.last_error = "receipt_committed", p.retry_count + 1, ev.reason
                 p.defer_until_mono = now + self._defer_s
         if not cur_ok or not isinstance(pl := ev.payload, _iso.AdvanceObligationStepResponsePayload):
             return
+        cont = pl.outbox_continuation
+        if type(cont) is str and cont:
+            self._outbox_continuations[ev.binding_key] = cont
+        else:
+            self._outbox_continuations.pop(ev.binding_key, None)
         if (e := self._st.bindings.get(ev.binding_key)) is not None:
             locally_blocked = obligation_is_locally_blocked(pl)
             e.outbox_tail_confirmed = not pl.more and not locally_blocked
             e.pending_obligations_blocking_idle = locally_blocked
+            obs_rev = pl.outbox_revision
+            if e.outbox_tail_confirmed and type(obs_rev) is int:
+                e.outbox_revision = obs_rev
+            elif not e.outbox_tail_confirmed:
+                e.outbox_revision = None
         if pl.wait_scope is _k.WaitScope.LOCAL_BLOCKER and pl.local_cleanup_intent is not None:
             self._dedup_cleanup(ev.binding_key, pl.local_cleanup_intent, now)
 
@@ -1730,10 +1841,12 @@ class DispatchCoordinator:
         if entry is None or not entry.binding.enabled or rev is None:
             return
         probe = self._fresh_gpu_probe(now)
-        active_task_ids = {p.reserve_request.task_id for p in (*self._claims, *self._reserves.values())}
+        active_task_keys = {
+            (p.reserve_request.project_id, p.reserve_request.task_id) for p in (*self._claims, *self._reserves.values())
+        }
         free_gpus, free_cpus = self.free_local_capacity()
         for tid in pl.candidate_task_ids:
-            if tid in active_task_ids:
+            if (ev.binding_key.project_id, tid) in active_task_keys:
                 continue
             raw_spec = pl.candidate_entries.get(tid.value)
             spec = _sa.decode_observe_json_object(raw_spec) if raw_spec is not None else None
@@ -1864,9 +1977,144 @@ class DispatchCoordinator:
             return None
         return (att, tok)
 
+    def _step_tombstone_verifications(self, now: float, errs: list[str]) -> None:
+        tombstone_fn = getattr(self._sup, "pending_tombstone_verifications", None)
+        if self._sup is not None and getattr(self._sup, "is_startup_complete", False) and callable(tombstone_fn):
+            try:
+                for act in tombstone_fn():
+                    if (
+                        act.acquisition_id is not None
+                        and act.acquisition_id not in self.pending_tombstone_verifications
+                    ):
+                        self.pending_tombstone_verifications[act.acquisition_id] = act
+            except Exception as exc:
+                self._rec_err(errs, "tombstone_verify_scan", exc)
+        if not self.pending_tombstone_verifications:
+            return
+        inflight_acqs = {ref.acquisition_id for ref in self._claim_refs.values() if ref.tombstone_verify}
+        inflight_acqs.update(acq for _, acq in self._pending_trs)
+        inflight_acqs.update(ptr.acquisition_id for ptr in self._tr_retry_q)
+        for acq, action in list(self.pending_tombstone_verifications.items()):
+            if acq in inflight_acqs:
+                continue
+            try:
+                rec = self._ledger.get_responsibility(acq)
+            except Exception as exc:
+                self._rec_err(errs, "tombstone_verify_read", exc, acq.value)
+                continue
+            if rec is None:
+                self.pending_tombstone_verifications.pop(acq, None)
+                continue
+            if rec.state is not _m.LocalResponsibilityState.MAY_HAVE_SENT:
+                self.pending_tombstone_verifications.pop(acq, None)
+                continue
+            if rec.identity.task_id != action.task_id or rec.send_gate.tx_id != action.tx_id:
+                continue
+            bk = _iso.BindingKey(rec.identity.runtime_id, rec.identity.project_id, rec.identity.binding_generation)
+            if bk not in self._st.bindings:
+                continue
+            obs = _iso.ObserveScopeStateRequestPayload(
+                "attempt",
+                task_id=action.task_id,
+                attempt_id=rec.identity.attempt_id,
+            )
+            req = self._mk_req(bk, _OP.OBSERVE_SCOPE_STATE, obs)
+            self._claim_refs[req.request_id] = _ClaimRef(
+                acquisition_id=acq,
+                task_id=action.task_id,
+                tx_id=action.tx_id,
+                claim_digest=action.input_digest,
+                binding_key=bk,
+                claim_rev=_k.ExpectedRevision(_k.Revision(rec.rev)),
+                expected_attempt_id=rec.identity.attempt_id,
+                tombstone_verify=True,
+            )
+            self.queue_port_request(req)
+
+    def _on_tombstone_observe(self, ev: _iso.PortEvent[Any], ref: _ClaimRef, now: float) -> None:
+        self._claim_refs.pop(ev.request_id, None)
+        op = ev.operation_kind
+        action = self.pending_tombstone_verifications.get(ref.acquisition_id)
+        if action is None:
+            return
+        pl = ev.payload
+        ok = (
+            ev.authority_status is _AU.CURRENT
+            and isinstance(pl, _iso.ObserveScopeStateResponsePayload)
+            and pl.verdict is _k.ProofVerdict.VERIFIED
+        )
+        if not ok:
+            self._arb.record_failure(ev.binding_key, op, now_mono=now)
+            return
+        merged = _sa.merge_observe_summary_entries(pl.summary_entries, conflict_keys=_OBS_CONFLICT_KEYS)
+        if merged is None:
+            return
+        is_tombstone = merged.get("task_tombstone") in (True, "true") or merged.get("task_cleaned_tombstone") in (
+            True,
+            "true",
+        )
+        obs_task = merged.get("task_id")
+        proof_ref = merged.get("shared_proof_ref")
+        proof_kind = merged.get("shared_proof_kind")
+        proof_digest = _rec.validate_task_tombstone_proof(
+            task_tombstone=is_tombstone,
+            shared_proof_kind=proof_kind if type(proof_kind) is str or proof_kind is None else None,
+            shared_proof_ref=proof_ref if type(proof_ref) is str or proof_ref is None else None,
+            shared_proof_digest=merged.get("shared_proof_digest"),
+        )
+        if proof_digest is None or (obs_task is not None and obs_task != ref.task_id.value):
+            return
+        assert type(proof_ref) is str
+        try:
+            rec = self._ledger.get_responsibility(ref.acquisition_id)
+        except Exception as exc:
+            self._rec_err([], "tombstone_verify_durable_read", exc, ref.acquisition_id.value)
+            return
+        if rec is None:
+            self.pending_tombstone_verifications.pop(ref.acquisition_id, None)
+            return
+        if (
+            rec.state is not _m.LocalResponsibilityState.MAY_HAVE_SENT
+            or rec.acquisition_id != ref.acquisition_id
+            or rec.identity.task_id != ref.task_id
+            or rec.send_gate.tx_id != ref.tx_id
+            or (ref.claim_rev is not None and rec.rev != ref.claim_rev.value.value)
+            or rec.execution.evidence_dir_created
+            or rec.execution.launch_id is not None
+            or rec.execution.launch_claimant is not None
+            or rec.execution.process_identity is not None
+        ):
+            return
+        if self._runtime_root is None or _sup.has_task_evidence_on_disk(
+            self._runtime_root, rec.identity.project_id, rec.identity.task_id
+        ):
+            return
+        self._arb.record_success(ev.binding_key, op)
+        tr = _mr.SettleTombstonedMayHaveSent(
+            acquisition_id=rec.acquisition_id,
+            task_id=rec.identity.task_id,
+            tx_id=ref.tx_id,
+            expected_rev=rec.rev,
+            tombstone_proof_ref=proof_ref,
+            tombstone_proof_digest=proof_digest,
+            reconcile_input_digest=action.input_digest,
+            zero_evidence_verified=True,
+        )
+        self._submit_tr(
+            rec.acquisition_id,
+            _k.ExpectedRevision(_k.Revision(rec.rev)),
+            tr,
+            ev,
+            now,
+            expected_pre_state=_m.LocalResponsibilityState.MAY_HAVE_SENT,
+        )
+
     def _on_observe(self, ev: _iso.PortEvent[Any], meta: _PortMeta, now: float) -> None:
         ref = self._claim_refs.get(ev.request_id) or meta.claim_ref
         op = ev.operation_kind
+        if ref is not None and ref.tombstone_verify:
+            self._on_tombstone_observe(ev, ref, now)
+            return
         if ref is None:
             if ev.authority_status is _AU.CURRENT and ev.effect_status is _EF.COMMITTED:
                 self._arb.record_success(ev.binding_key, op)
@@ -2091,16 +2339,93 @@ class DispatchCoordinator:
         self._arb.record_failure(ev.binding_key, op, now_mono=now)
         self._enqueue_claim_reconcile_ref(ref)
 
-    def _dedup_cleanup(self, bk: _iso.BindingKey, intent: _iso.LocalCleanupIntent, now: float) -> None:
+    def _dedup_cleanup(
+        self, bk: _iso.BindingKey, intent: _iso.LocalCleanupIntent, now: float, *, synthetic: bool = False
+    ) -> None:
         key = _st.LocalCleanupKey(bk, intent.obligation_id, intent.task_id, intent.cleanup_revision)
         skey = (bk, intent.obligation_id)
+        if not synthetic:
+            self._synthetic_cleanup_defer.pop(skey, None)
         self._shared_cleanup_defer[skey] = max(self._shared_cleanup_defer.get(skey, 0.0), now + self._defer_s)
         if key in self._st.pending_local_cleanups:
+            if not synthetic and key in self._synthetic_cleanups:
+                self._synthetic_cleanups.discard(key)
+                if self._st.pending_local_cleanups[key].stage != "ack_committed_retiring":
+                    self._dom_acks.pop(key, None)
+                    self._st.pending_local_cleanups[key] = _st.PendingLocalCleanup(
+                        key, intent, "pending_local", None, now
+                    )
             return
+        for existing_key, existing_p in list(self._st.pending_local_cleanups.items()):
+            if (
+                existing_key.binding_key == bk
+                and existing_key.obligation_id == intent.obligation_id
+                and existing_p.stage not in ("ack_in_flight", "ack_committed_retiring")
+            ):
+                self._st.pending_local_cleanups.pop(existing_key, None)
+                self._dom_acks.pop(existing_key, None)
+                self._synthetic_cleanups.discard(existing_key)
         self._st.pending_local_cleanups[key] = _st.PendingLocalCleanup(key, intent, "pending_local", None, now)
+        if synthetic:
+            self._synthetic_cleanups.add(key)
+        else:
+            self._synthetic_cleanups.discard(key)
         self._counts.local_cleanups_queued += 1
 
+    def _step_operation_bound_cleanups(self, now: float, errs: list[str]) -> None:
+        op_cleanup_fn = getattr(self._sup, "pending_operation_bound_cleanups", None)
+        if self._sup is None or not getattr(self._sup, "is_startup_complete", False) or not callable(op_cleanup_fn):
+            return
+        try:
+            records = op_cleanup_fn()
+        except Exception as exc:
+            self._rec_err(errs, "op_bound_cleanup_scan", exc)
+            return
+        if not records:
+            return
+        active_obs = {(k.binding_key, k.obligation_id) for k in self._st.pending_local_cleanups}
+        grouped: dict[tuple[_iso.BindingKey, _k.OperationId], list[_m.LocalResponsibilityRecord]] = {}
+        for rec in records:
+            rcpt = rec.cleanup_receipt
+            if rcpt is None or rcpt.operation_id is None:
+                continue
+            bk = _iso.BindingKey(rcpt.runtime_id, rcpt.project_id, rcpt.binding_generation)
+            if bk not in self._st.bindings:
+                continue
+            skey = (bk, rcpt.operation_id)
+            if skey in active_obs:
+                continue
+            grouped.setdefault(skey, []).append(rec)
+        for (bk, op_id), group_recs in grouped.items():
+            if now < self._shared_cleanup_defer.get((bk, op_id), 0.0) or now < self._synthetic_cleanup_defer.get(
+                (bk, op_id), 0.0
+            ):
+                continue
+            first_rcpt = group_recs[0].cleanup_receipt
+            assert first_rcpt is not None
+            all_attempts = tuple(
+                sorted(
+                    {r.identity.attempt_id for r in group_recs if r.identity.attempt_id is not None},
+                    key=lambda a: a.value,
+                )
+            )
+            intent = _iso.LocalCleanupIntent(
+                obligation_id=op_id,
+                task_id=first_rcpt.task_id,
+                cleanup_revision=_k.Revision(1),
+                required_local_machine=group_recs[0].identity.machine_name,
+                expected_attempt_ids=all_attempts,
+                shared_proof_kind=first_rcpt.shared_proof_kind,
+                shared_proof_ref=first_rcpt.shared_proof_ref,
+                shared_proof_digest=first_rcpt.shared_proof_digest,
+            )
+            # Reconstruct into pending_local_cleanups so _step_cleanups runs
+            # cleanup.py's aggregate evidence verification/deletion BEFORE
+            # emitting a pinned ack with ack_key wired through _on_obligation().
+            self._dedup_cleanup(bk, intent, now, synthetic=True)
+
     def _step_cleanups(self, now: float, errs: list[str]) -> list[_AckItem]:
+        self._step_operation_bound_cleanups(now, errs)
         acks: list[_AckItem] = []
         for key, p in list(self._st.pending_local_cleanups.items()):
             if p.stage == "ack_in_flight" or now < p.defer_until_mono:
@@ -2110,7 +2435,11 @@ class DispatchCoordinator:
                     self._advance_one_cleanup(key, p, now)
                 dom = self._dom_acks.get(key)
                 if p.stage == "receipt_committed" and dom is not None and key.binding_key in self._st.bindings:
-                    pl, bk = _sa.build_pinned_cleanup_ack_payload(intent=p.intent, evidence=dom), key.binding_key
+                    bk = key.binding_key
+                    draining_only = not self._st.bindings[bk].binding.enabled
+                    pl = _sa.build_pinned_cleanup_ack_payload(
+                        intent=p.intent, evidence=dom, draining_only=draining_only
+                    )
                     wi = _wi(bk, "background", _OP.ADVANCE_OBLIGATION_STEP, "cleanup_ack", key.obligation_id.value)
                     acks.append((wi, self._mk_req(bk, _OP.ADVANCE_OBLIGATION_STEP, pl), key))
             except Exception as exc:
@@ -2135,9 +2464,13 @@ class DispatchCoordinator:
                 and not out.remaining_acquisition_ids
             )
             if isinstance(out, _ep.CleanupReadyForAck) or retired:
-                self._st.pending_local_cleanups.pop(key, None)
-                self._dom_acks.pop(key, None)
+                for k_done in list(self._st.pending_local_cleanups):
+                    if k_done.binding_key == bk and k_done.obligation_id == it.obligation_id:
+                        self._st.pending_local_cleanups.pop(k_done, None)
+                        self._dom_acks.pop(k_done, None)
+                        self._synthetic_cleanups.discard(k_done)
                 self._shared_cleanup_defer.pop((bk, it.obligation_id), None)
+                self._synthetic_cleanup_defer.pop((bk, it.obligation_id), None)
             else:
                 p.defer_until_mono = now + self._defer_s
             return
@@ -2193,9 +2526,25 @@ class DispatchCoordinator:
 
     def _sync_roster(self) -> None:
         ks = set(self._st.bindings)
-        for old in [k for k in self._roster if k not in ks]:
-            for m in (self._roster, self._rhealth, self._snaps):
+        conts = getattr(self, "_outbox_continuations", None)
+        stores = (self._roster, self._rhealth) if conts is None else (self._roster, self._rhealth, conts)
+        for m in stores:
+            for old in [k for k in m if k not in ks]:
                 m.pop(old, None)
+        for old in [k for k in self._snaps if k not in ks]:
+            tr = self._snaps.pop(old, None)
+            if tr is not None and tr.ep_id is not None and self._faults is not None:
+                subject_key = f"{old.project_id.value}:{old.binding_gen.value}"
+                source_rev = max(tr.seq, tr.act_seq or 0) + 1
+                self._faults.resolve(
+                    episode_id=tr.ep_id,
+                    code=_AR.PROJECT_SNAPSHOT_OVERDUE,
+                    expected_observation_rev=tr.ep_rev,
+                    subject_key=subject_key,
+                    source_revision=source_rev,
+                    resolved_at=self._utc(),
+                    resolution_reason="binding_removed",
+                )
         for bk in self._st.bindings:
             self._roster.setdefault(bk, None)
             self._rhealth.setdefault(bk, RegistrationRenewalHealth(bk))
@@ -2326,6 +2675,36 @@ class DispatchCoordinator:
                 out.append((w, self._mk_req(bk, _OP.PUBLISH_MACHINE_SNAPSHOT, pl, io_dl), seq, t.due <= now))
         return out
 
+    def _on_progress(self, ev: _iso.PortEvent[Any], meta: _PortMeta, now: float) -> None:
+        pk = meta.prog_key
+        failed = meta.prog_sample
+        superseded = (
+            failed is not None
+            and ev.authority_status is _AU.CURRENT
+            and ev.effect_status is _EF.PROVEN_NO_EFFECT
+            and isinstance(ev.payload, _iso.PublishProgressResponsePayload)
+            and ev.payload.superseded is True
+            and (
+                ev.payload.accepted_progress_seq >= failed.progress_seq
+                or (pk is not None and pk in self._pending_evict_attempts)
+            )
+        )
+        if (ev.authority_status is _AU.CURRENT and ev.effect_status is _EF.COMMITTED) or superseded:
+            self._arb.record_success(ev.binding_key, ev.operation_kind)
+            if pk is not None:
+                self._prog_retry_after.pop(pk, None)
+            return
+        if ev.effect_status is _EF.UNKNOWN:
+            self._arb.record_failure(ev.binding_key, ev.operation_kind, now_mono=now)
+        if pk is not None and failed is not None:
+            if self._preg is not None and self._preg.is_halted_overflow(pk):
+                self._prog_retry_after.pop(pk, None)
+                return
+            current = self._prog_buf.get(pk)
+            if current is None or failed.progress_seq > current.progress_seq:
+                self._prog_buf[pk] = failed
+            self._prog_retry_after[pk] = now + self._defer_s
+
     def _evict_retired_mailbox_attempts(self, live: Sequence[_pm.LiveAttemptRef]) -> None:
         live_keys = {(ref.project_id, ref.attempt_id) for ref in live}
         self._seen_progress_attempts.update(live_keys)
@@ -2340,6 +2719,7 @@ class DispatchCoordinator:
                 continue
             if self._preg is not None:
                 self._preg.forget_attempt(key)
+            self._prog_retry_after.pop(key, None)
             self._pending_evict_attempts.discard(key)
             self._seen_progress_attempts.discard(key)
 
@@ -2351,20 +2731,30 @@ class DispatchCoordinator:
                     self._prog_buf[key] = s
         self._evict_retired_mailbox_attempts(live)
 
-    def _prog_intents(self) -> list[tuple[Any, Any, _pm.AttemptKey]]:
+    def _prog_intents(self, now: float) -> list[tuple[Any, Any, _pm.AttemptKey, _pm.ProgressSample]]:
         out, by_p = [], {bk.project_id: bk for bk in self._st.bindings}
         ctx = f"{self._st.instance_id.value}:{self._st.startup_sequence}"
         for key, s in list(self._prog_buf.items()):
             if self._preg is not None and self._preg.is_halted_overflow(key):
                 self._prog_buf.pop(key, None)
+                self._prog_retry_after.pop(key, None)
+            elif now < self._prog_retry_after.get(key, 0.0):
+                continue
             elif (bk := by_p.get(s.project_id)) is not None:
                 raw = _s.canonical_json_bytes(s.payload, record_type="publish_progress").decode("utf-8")
                 dig = _k.Digest(_s.canonical_json_digest(s.payload))
                 pl = _iso.PublishProgressRequestPayload(
-                    s.task_id, s.attempt_id, s.fencing_token, ctx, s.progress_seq, raw, dig
+                    s.task_id,
+                    s.attempt_id,
+                    s.fencing_token,
+                    ctx,
+                    s.progress_seq,
+                    raw,
+                    dig,
+                    observed_at=s.observed_at,
                 )
                 w = _wi(bk, "background", _OP.PUBLISH_PROGRESS, "progress", s.attempt_id.value)
-                out.append((w, self._mk_req(bk, _OP.PUBLISH_PROGRESS, pl), key))
+                out.append((w, self._mk_req(bk, _OP.PUBLISH_PROGRESS, pl), key, s))
         return out
 
     def _is_borrow_proof_pending(self, prop: ClaimProposal) -> bool:
@@ -2486,6 +2876,7 @@ class DispatchCoordinator:
                 ("snapshot_overdue", lambda: self._check_overdue(now)),
                 ("progress_poll", lambda: self._poll_progress(live_attempts)),
                 ("local_cleanup", lambda: self._step_cleanups(now, errs)),
+                ("tombstone_verify", lambda: self._step_tombstone_verifications(now, errs)),
             ):
                 try:
                     res = fn()
@@ -2588,8 +2979,8 @@ class DispatchCoordinator:
                 _add(w, _PortMeta(self._mk_req(bk, _OP.VALIDATE_AND_RENEW_REGISTRATION, pl)))
 
         def _c_prog() -> None:
-            for w, r, pk in self._prog_intents():
-                _add(w, _PortMeta(r, prog_key=pk))
+            for w, r, pk, ps in self._prog_intents(now):
+                _add(w, _PortMeta(r, prog_key=pk, prog_sample=ps))
 
         src_fns = (
             ("ready_gates", _c_ready_gates),

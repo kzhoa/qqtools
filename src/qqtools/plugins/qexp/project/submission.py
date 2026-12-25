@@ -13,6 +13,7 @@ import secrets
 import shutil
 import stat
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +21,7 @@ from types import MappingProxyType
 from typing import Any, Final, Literal, NoReturn
 
 from ..kernel import (
+    EVIDENCE_MAX_BYTES,
     ConflictError,
     Digest,
     ExpectedRevision,
@@ -45,6 +47,7 @@ from ..kernel import (
     VerifiedActor,
     WaitScope,
     WorkBudget,
+    estimate_launch_intent_max_bytes,
     format_utc_seconds,
     is_valid_utc_timestamp,
     require_bounded_utf8,
@@ -52,6 +55,7 @@ from ..kernel import (
     require_strict_int,
 )
 from ..storage import (
+    AlreadyExistsError,
     DurableStore,
     Lost,
     MutationFence,
@@ -63,6 +67,7 @@ from ..storage import (
     check_io_boundary,
     check_mutation_fence,
     fenced_mutations,
+    open_directory_nofollow,
     pack_pages,
 )
 from ._common import empty_mapping as _empty_mapping
@@ -96,7 +101,7 @@ from .group_cell import (
 from .layout import ProjectLayout, dependency_shard_index, observation_shard_scope_key, ready_owner_scope_key
 from .locks import LockSpec, ProjectLockManager
 from .obligations import ObligationBusinessStepResult, ObligationStore
-from .rank_authority import RankAuthorityStore
+from .rank_authority import RankAuthorityStore, RankRange
 from .registration import RegistrationStore
 from .scope_fence import ScopeFenceStore, ScopeTouch
 from .submission_pages import (
@@ -158,8 +163,17 @@ def _require_any_cap(
     return checked
 
 
-def _validate_worker_delta_entry(machine: str, entry: Mapping[str, Any]) -> Mapping[str, Any]:
-    MachineName(machine)
+_RAW_WORKER_SELECTORS: Final[frozenset[str]] = frozenset({"@all", "current"})
+
+
+def _validate_worker_delta_entry(
+    machine: str,
+    entry: Mapping[str, Any],
+    *,
+    allow_raw_selectors: bool = False,
+) -> Mapping[str, Any]:
+    if not (allow_raw_selectors and machine in _RAW_WORKER_SELECTORS):
+        MachineName(machine)
     unknown = set(entry) - _ALLOWED_DELTA_KEYS
     if unknown:
         raise ValidationError(
@@ -181,7 +195,11 @@ def _validate_worker_delta_entry(machine: str, entry: Mapping[str, Any]) -> Mapp
     return frozen
 
 
-def _freeze_worker_delta(value: object) -> Mapping[str, Mapping[str, Any]]:
+def _freeze_worker_delta(
+    value: object,
+    *,
+    allow_raw_selectors: bool = False,
+) -> Mapping[str, Mapping[str, Any]]:
     if value is None:
         return MappingProxyType({})
     if not isinstance(value, Mapping):
@@ -194,13 +212,15 @@ def _freeze_worker_delta(value: object) -> Mapping[str, Mapping[str, Any]]:
             )
         if not isinstance(entry, Mapping):
             raise ValidationError("invalid_worker_delta", f"worker_delta[{machine!r}] must be a Mapping.")
-        result[machine] = _validate_worker_delta_entry(machine, entry)
+        result[machine] = _validate_worker_delta_entry(machine, entry, allow_raw_selectors=allow_raw_selectors)
     return MappingProxyType(result)
 
 
 def _apply_worker_delta(
     current_workers: Mapping[str, GroupWorkerEntry],
     worker_delta: Mapping[str, Mapping[str, Any]],
+    *,
+    allow_non_active_existing: bool = False,
 ) -> tuple[dict[str, GroupWorkerEntry], bool]:
     updated = dict(current_workers)
     changed = False
@@ -221,12 +241,63 @@ def _apply_worker_delta(
             changed = True
             continue
         if existing.state in ("draining", "removing"):
+            if allow_non_active_existing:
+                continue
             raise ConflictError(
                 "worker_not_active",
                 f"Worker {machine!r} is {existing.state!r} and cannot be added via submission.",
             )
         # Never overwrite existing active worker policy (scheduling_role / gpu_limit_gpus).
     return updated, changed
+
+
+def _group_ineligible_reason(
+    group: GroupAggregate | None,
+    manifest: SubmissionManifest,
+    items: Sequence[SubmissionTaskPlanItem],
+) -> str | None:
+    if group is None:
+        if not manifest.create_group and manifest.target_group is not None:
+            return f"Target group {manifest.target_group.value!r} is missing."
+        return None
+    pending_matches = group.pending_submission is not None and group.pending_submission.op_id == manifest.operation_id
+    pending_delta = (
+        group.pending_submission.worker_delta
+        if pending_matches and group.pending_submission is not None
+        else manifest.worker_delta
+    )
+    is_new_group_pending = (
+        pending_matches and group.pending_submission is not None and group.pending_submission.created_group
+    )
+    active_set = {m for m, w in group.worker_set.items() if w.state == "active"}
+    effective_active = active_set | {m for m in pending_delta if m not in group.worker_set}
+    if manifest.expected_active_workers is not None:
+        comparable_active = effective_active if is_new_group_pending else active_set
+        if comparable_active != set(manifest.expected_active_workers):
+            return (
+                f"Group {group.name.value!r} active worker set {sorted(comparable_active)} "
+                f"does not match expected {sorted(manifest.expected_active_workers)}."
+            )
+    for m in sorted(manifest.worker_delta):
+        existing_w = group.worker_set.get(m)
+        if existing_w is not None and existing_w.state in ("draining", "removing"):
+            return f"Worker {m!r} is {existing_w.state!r}."
+        if (
+            pending_matches
+            and not is_new_group_pending
+            and m not in pending_delta
+            and (existing_w is None or existing_w.state != "active")
+        ):
+            return f"Worker {m!r} is no longer active in group {group.name.value!r}."
+    for item in items:
+        if item.placement.mode is PlacementMode.GROUP:
+            if not effective_active:
+                return f"Group {group.name.value!r} has no active claimable workers."
+        else:
+            for m in item.placement.machines:
+                if m.value not in effective_active:
+                    return f"Machine {m.value!r} is not an active worker of group {group.name.value!r}."
+    return None
 
 
 def _hash_tx_id(prefix: str, *parts: str) -> TxId:
@@ -304,34 +375,45 @@ def _task_scope_touches(
     min_source_rev: int,
     op_kind: str,
     permanent_delete: bool = False,
+    submission_op_id: OperationId | None = None,
 ) -> tuple[ScopeTouch, ...]:
     owner_scope = ready_owner_scope_key(item.placement, group_name=target_group)
     obs_scope = observation_shard_scope_key(item.task_id)
+    if submission_op_id is not None:
+        entity_kind = "submission"
+        subject_kind: TxSubjectKind | None = None
+        subject_id = submission_op_id.value
+        effective_min_rev = 1
+    else:
+        entity_kind = "task"
+        subject_kind = TxSubjectKind.TASK_WORKLOAD_MUTATION
+        subject_id = item.task_id.value
+        effective_min_rev = min_source_rev
     return (
         ScopeTouch(
             scope_key=_READY_CATALOG_SCOPE,
-            entity_kind="task",
-            subject_kind=TxSubjectKind.TASK_WORKLOAD_MUTATION,
-            subject_id=item.task_id.value,
-            min_source_rev=min_source_rev,
+            entity_kind=entity_kind,
+            subject_kind=subject_kind,
+            subject_id=subject_id,
+            min_source_rev=effective_min_rev,
             op_kind=op_kind,
             permanent_delete=permanent_delete,
         ),
         ScopeTouch(
             scope_key=owner_scope,
-            entity_kind="task",
-            subject_kind=TxSubjectKind.TASK_WORKLOAD_MUTATION,
-            subject_id=item.task_id.value,
-            min_source_rev=min_source_rev,
+            entity_kind=entity_kind,
+            subject_kind=subject_kind,
+            subject_id=subject_id,
+            min_source_rev=effective_min_rev,
             op_kind=op_kind,
             permanent_delete=permanent_delete,
         ),
         ScopeTouch(
             scope_key=obs_scope,
-            entity_kind="task",
-            subject_kind=TxSubjectKind.TASK_WORKLOAD_MUTATION,
-            subject_id=item.task_id.value,
-            min_source_rev=min_source_rev,
+            entity_kind=entity_kind,
+            subject_kind=subject_kind,
+            subject_id=subject_id,
+            min_source_rev=effective_min_rev,
             op_kind=op_kind,
             permanent_delete=permanent_delete,
         ),
@@ -451,6 +533,8 @@ class SubmissionRequest:
     default_live_progress: bool = False
     expected_active_workers: tuple[str, ...] | None = None
     raw_placement_intents: tuple[Any, ...] | None = None
+    raw_worker_delta: Mapping[str, Mapping[str, Any]] | None = None
+    raw_expected_active_workers: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.items, (str, bytes, bytearray)) or not isinstance(self.items, Sequence):
@@ -491,6 +575,29 @@ class SubmissionRequest:
                     "invalid_placement", "raw_placement_intents length must match SubmissionRequest.items."
                 )
             object.__setattr__(self, "raw_placement_intents", intents_tuple)
+        if self.raw_worker_delta is not None:
+            object.__setattr__(
+                self,
+                "raw_worker_delta",
+                _freeze_worker_delta(self.raw_worker_delta, allow_raw_selectors=True),
+            )
+        if self.raw_expected_active_workers is not None:
+            if isinstance(self.raw_expected_active_workers, (str, bytes, bytearray)) or not isinstance(
+                self.raw_expected_active_workers, Sequence
+            ):
+                raise ValidationError(
+                    "invalid_workers", "raw_expected_active_workers must be a sequence of worker tokens."
+                )
+            raw_tokens: list[str] = []
+            for token in self.raw_expected_active_workers:
+                if type(token) is not str or not token:
+                    raise ValidationError(
+                        "invalid_workers", "raw_expected_active_workers entries must be non-empty strings."
+                    )
+                raw_tokens.append(token)
+            if not raw_tokens:
+                raise ValidationError("invalid_workers", "raw_expected_active_workers must not be empty.")
+            object.__setattr__(self, "raw_expected_active_workers", tuple(sorted(set(raw_tokens))))
         if type(self.position_intent) is not str or self.position_intent not in _VALID_POSITION_INTENTS:
             raise ValidationError("invalid_position_intent", f"Invalid position_intent: {self.position_intent!r}.")
         if self.idempotency_key is not None:
@@ -587,7 +694,7 @@ class ReconciledPendingSubmission:
 
     high_watermark: int
     outcome: ReconcilePendingOutcome
-    group: GroupAggregate
+    group: GroupAggregate | None
     obligation_id: OperationId | None = None
 
 
@@ -644,12 +751,15 @@ def _normalize_request(
     raw_digest_payload: dict[str, Any] = {
         "target_group": None if req.target_group is None else req.target_group.value,
         "create_group": req.create_group,
-        "worker_delta": _thaw_json(req.worker_delta),
+        "worker_delta": _thaw_json(req.raw_worker_delta if req.raw_worker_delta is not None else req.worker_delta),
         "position_intent": req.position_intent,
         "items": raw_entries,
     }
-    if req.expected_active_workers is not None:
-        raw_digest_payload["expected_active_workers"] = list(req.expected_active_workers)
+    expected_workers_for_digest = (
+        req.raw_expected_active_workers if req.raw_expected_active_workers is not None else req.expected_active_workers
+    )
+    if expected_workers_for_digest is not None:
+        raw_digest_payload["expected_active_workers"] = list(expected_workers_for_digest)
     raw_request_digest = Digest(canonical_json_digest(raw_digest_payload))
 
     header_overhead = _page_header_overhead_bytes(preview_op_id or OperationId("sub_000000000000000000000000"))
@@ -663,6 +773,17 @@ def _normalize_request(
     blob_spill_count = 0
 
     for idx, item in enumerate(req.items):
+        estimated_intent_bytes = estimate_launch_intent_max_bytes(
+            item.command,
+            item.working_directory,
+            requested_gpus=item.requested_gpus or 0,
+        )
+        if estimated_intent_bytes > EVIDENCE_MAX_BYTES:
+            raise ValidationError(
+                "command_exceeds_launch_evidence_budget",
+                f"Task item {idx} command/working_directory worst-case encoded launch intent "
+                f"size ({estimated_intent_bytes} bytes) exceeds EVIDENCE_MAX_BYTES ({EVIDENCE_MAX_BYTES} bytes).",
+            )
         norm_name = derive_task_name(item.command, explicit_name=item.name)
         norm_env = normalize_task_env_spec(item.env, inherit_mode=item.inherit_mode, capture=req.env_capture)
         if item.task_id is not None:
@@ -868,12 +989,23 @@ class SubmissionService:
         target_group: GroupName | None,
         *,
         ensure_group_pending: bool,
+        require_prepared: bool = False,
     ) -> SubmissionManifest:
         latest_manifest = self._pages.read_manifest(op_id, ensure_durable=True)
         if latest_manifest is None:
             _fail("submission_manifest_not_found", f"Manifest missing for {op_id.value!r}.")
         if latest_manifest.state == "ABORTED":
             raise ConflictError("submission_aborted", f"Submission {op_id.value!r} has been aborted.")
+        if require_prepared and latest_manifest.state != "PREPARED":
+            if latest_manifest.state == "COMMITTED":
+                raise ConflictError(
+                    "submission_already_committed",
+                    f"Submission {op_id.value!r} is already COMMITTED.",
+                )
+            raise ConflictError(
+                "submission_not_prepared",
+                f"Submission {op_id.value!r} is in state {latest_manifest.state!r}, expected 'PREPARED'.",
+            )
         if latest_manifest.state == "PREPARED" and ensure_group_pending and target_group is not None:
             current_group = self._groups.read_group(target_group, ensure_durable=True)
             if (
@@ -933,6 +1065,32 @@ class SubmissionService:
             reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
         )
 
+    def _mark_group_scope_fences(
+        self,
+        touches: Sequence[ScopeTouch],
+        *,
+        tx_id: TxId,
+        target_rev: int,
+        updated_at: str,
+        actor: VerifiedActor,
+    ) -> None:
+        for touch in touches:
+            self._scope_fences.mark_pending_pre_write(
+                ScopeTouch(
+                    scope_key=touch.scope_key,
+                    entity_kind=touch.entity_kind,
+                    subject_kind=touch.subject_kind,
+                    subject_id=touch.subject_id,
+                    min_source_rev=target_rev,
+                    op_kind=touch.op_kind,
+                    domain_meta_updates=touch.domain_meta_updates,
+                ),
+                tx_id=tx_id,
+                updated_at=updated_at,
+                actor=actor,
+                bump_on_existing=True,
+            )
+
     def _record_group_pending(
         self,
         manifest: SubmissionManifest,
@@ -975,25 +1133,46 @@ class SubmissionService:
                 )
             )
             tx_id = _hash_tx_id("sub-pend", op_id.value, str(attempt))
-            scope_touches = (
-                ScopeTouch(
-                    scope_key=_READY_CATALOG_SCOPE,
-                    entity_kind="group",
-                    subject_kind=TxSubjectKind.TASK_WORKLOAD_MUTATION,
-                    subject_id=group_name.value,
-                    min_source_rev=min_group_rev,
-                    op_kind="submission_pending",
-                ),
-                ScopeTouch(
-                    scope_key=group_scope,
-                    entity_kind="group",
-                    subject_kind=TxSubjectKind.TASK_WORKLOAD_MUTATION,
-                    subject_id=group_name.value,
-                    min_source_rev=min_group_rev,
-                    op_kind="submission_pending",
-                    domain_meta_updates={"group_epoch_digest": planned_digest.value},
-                ),
-            )
+            if pre_group is None:
+                scope_touches = (
+                    ScopeTouch(
+                        scope_key=_READY_CATALOG_SCOPE,
+                        entity_kind="submission",
+                        subject_kind=None,
+                        subject_id=op_id.value,
+                        min_source_rev=1,
+                        op_kind="submission_pending",
+                    ),
+                    ScopeTouch(
+                        scope_key=group_scope,
+                        entity_kind="submission",
+                        subject_kind=None,
+                        subject_id=op_id.value,
+                        min_source_rev=1,
+                        op_kind="submission_pending",
+                        domain_meta_updates={"group_epoch_digest": planned_digest.value},
+                    ),
+                )
+            else:
+                scope_touches = (
+                    ScopeTouch(
+                        scope_key=_READY_CATALOG_SCOPE,
+                        entity_kind="group",
+                        subject_kind=TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                        subject_id=group_name.value,
+                        min_source_rev=min_group_rev,
+                        op_kind="submission_pending",
+                    ),
+                    ScopeTouch(
+                        scope_key=group_scope,
+                        entity_kind="group",
+                        subject_kind=TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                        subject_id=group_name.value,
+                        min_source_rev=min_group_rev,
+                        op_kind="submission_pending",
+                        domain_meta_updates={"group_epoch_digest": planned_digest.value},
+                    ),
+                )
             retry_needed = False
             recorded_range: list[tuple[int, int, bool]] = []
             already_committed: list[bool] = [False]
@@ -1027,7 +1206,7 @@ class SubmissionService:
                         return current, []
                     retry_needed = True
                     return TxCommitResult(outcome="lost", value=None)
-                if current is not None and (current.rev.value + 1) != _min_rev:
+                if (1 if current is None else current.rev.value + 1) != _min_rev:
                     retry_needed = True
                     return TxCommitResult(outcome="lost", value=None)
 
@@ -1059,7 +1238,11 @@ class SubmissionService:
                 else:
                     if current is not None and manifest.worker_delta:
                         _apply_worker_delta(current.worker_set, manifest.worker_delta)
-                    pending_worker_delta = manifest.worker_delta
+                        pending_worker_delta = {
+                            m: spec for m, spec in manifest.worker_delta.items() if m not in current.worker_set
+                        }
+                    else:
+                        pending_worker_delta = manifest.worker_delta
 
                 active_set = (
                     set() if current is None else {m for m, w in current.worker_set.items() if w.state == "active"}
@@ -1114,6 +1297,13 @@ class SubmissionService:
                 cell = self._groups.cell(group_name)
                 expected_rev = 0 if current is None else current.rev.value
                 target_rev = expected_rev + 1
+                self._mark_group_scope_fences(
+                    scope_touches,
+                    tx_id=_tx_id,
+                    target_rev=target_rev,
+                    updated_at=updated_at,
+                    actor=actor,
+                )
                 outcome = cell.cas_publish(
                     expected_rev,
                     payload,
@@ -1144,8 +1334,12 @@ class SubmissionService:
                 ]
 
             self._project_tx.run_locked_tx(
-                locks=(LockSpec(self._locks.group_key(group_name), mode="exclusive"),),
-                scope_touches=scope_touches,
+                locks=(
+                    LockSpec(self._locks.group_key(group_name), mode="exclusive"),
+                    LockSpec(self._locks.scope_key(_READY_CATALOG_SCOPE), mode="exclusive"),
+                    LockSpec(self._locks.scope_key(group_scope), mode="exclusive"),
+                ),
+                scope_touches=(),
                 tx_id=tx_id,
                 action=_action,
                 actor=actor,
@@ -1224,7 +1418,9 @@ class SubmissionService:
                 if pre_group is not None and pre_group.pending_submission is not None
                 else manifest.worker_delta
             )
-            projected_workers, workers_changed = _apply_worker_delta(base_workers, eff_mat_delta)
+            projected_workers, workers_changed = _apply_worker_delta(
+                base_workers, eff_mat_delta, allow_non_active_existing=True
+            )
             projected_worker_epoch = base_worker_epoch + (1 if workers_changed else 0)
             projected_digest = compute_group_epoch_digest(
                 group_name=group_name,
@@ -1267,7 +1463,7 @@ class SubmissionService:
                     current.pending_submission is None or current.pending_submission.op_id != op_id
                 ):
                     return current, []
-                if current is not None and (current.rev.value + 1) != _min_rev:
+                if (1 if current is None else current.rev.value + 1) != _min_rev:
                     retry_needed = True
                     return TxCommitResult(outcome="lost", value=None)
                 if current is None and not manifest.create_group:
@@ -1290,7 +1486,11 @@ class SubmissionService:
                     if current is not None and current.pending_submission is not None
                     else manifest.worker_delta
                 )
-                next_workers, changed = _apply_worker_delta({} if current is None else current.worker_set, eff_delta)
+                next_workers, changed = _apply_worker_delta(
+                    {} if current is None else current.worker_set,
+                    eff_delta,
+                    allow_non_active_existing=True,
+                )
                 next_worker_epoch = (0 if current is None else current.worker_set_epoch) + (1 if changed else 0)
                 cand_digest = compute_group_epoch_digest(
                     group_name=group_name,
@@ -1341,6 +1541,13 @@ class SubmissionService:
                 cell = self._groups.cell(group_name)
                 expected_rev = 0 if current is None else current.rev.value
                 target_rev = expected_rev + 1
+                self._mark_group_scope_fences(
+                    scope_touches,
+                    tx_id=_tx_id,
+                    target_rev=target_rev,
+                    updated_at=updated_at,
+                    actor=actor,
+                )
                 outcome = cell.cas_publish(
                     expected_rev,
                     payload,
@@ -1371,8 +1578,12 @@ class SubmissionService:
                 return saved, [event]
 
             res = self._project_tx.run_locked_tx(
-                locks=(LockSpec(self._locks.group_key(group_name), mode="exclusive"),),
-                scope_touches=scope_touches,
+                locks=(
+                    LockSpec(self._locks.group_key(group_name), mode="exclusive"),
+                    LockSpec(self._locks.scope_key(_READY_CATALOG_SCOPE), mode="exclusive"),
+                    LockSpec(self._locks.scope_key(group_scope), mode="exclusive"),
+                ),
+                scope_touches=(),
                 tx_id=tx_id,
                 action=_action,
                 actor=actor,
@@ -1438,6 +1649,85 @@ class SubmissionService:
                     retry_needed = True
                     return TxCommitResult(outcome="lost", value=None)
                 pending_ref = current.pending_submission
+                target_rev = current.rev.value + 1
+                is_provisional_delete = (
+                    pending_ref.created_group
+                    and current.rev == Revision(1)
+                    and current.cell_incarnation == pre_group.cell_incarnation
+                    and not current.worker_set
+                    and not current.member_intervals_hot
+                    and current.intervals_root is None
+                    and pending_ref.seq_start == 1
+                    and current.next_seq == pending_ref.seq_end + 1
+                    and current.completed_high_watermark == 0
+                    and not current.cancellation_barriers
+                    and current.worker_set_epoch == 0
+                    and current.dispatch_epoch == 0
+                )
+                if is_provisional_delete:
+                    effective_touches = (
+                        ScopeTouch(
+                            scope_key=_READY_CATALOG_SCOPE,
+                            entity_kind="submission",
+                            subject_kind=None,
+                            subject_id=op_id.value,
+                            min_source_rev=1,
+                            op_kind="submission_abort_clear",
+                        ),
+                        ScopeTouch(
+                            scope_key=ScopeKey(f"ready:group.{group_name.value}"),
+                            entity_kind="submission",
+                            subject_kind=None,
+                            subject_id=op_id.value,
+                            min_source_rev=1,
+                            op_kind="submission_abort_clear",
+                            domain_meta_updates={"group_epoch_digest": current.group_epoch_digest.value},
+                        ),
+                    )
+                    self._mark_group_scope_fences(
+                        effective_touches,
+                        tx_id=_tx_id,
+                        target_rev=1,
+                        updated_at=updated_at,
+                        actor=actor,
+                    )
+                else:
+                    self._mark_group_scope_fences(
+                        scope_touches,
+                        tx_id=_tx_id,
+                        target_rev=target_rev,
+                        updated_at=updated_at,
+                        actor=actor,
+                    )
+                cell = self._groups.cell(group_name)
+                if is_provisional_delete:
+                    group_dir = self._layout.group_dir(group_name)
+                    ver_name = f"v{current.rev.value:010d}.json"
+                    try:
+                        with fenced_mutations(mutation_fence):
+                            with open_directory_nofollow(group_dir) as dir_fd:
+                                try:
+                                    ver_stat = os.lstat(ver_name, dir_fd=dir_fd)
+                                except FileNotFoundError:
+                                    ver_stat = None
+                                if ver_stat is not None:
+                                    if not stat.S_ISREG(ver_stat.st_mode):
+                                        _fail(
+                                            "group_provisional_file_not_regular",
+                                            f"Provisional group version entry {ver_name!r} is not a regular file.",
+                                        )
+                                    check_mutation_fence(group_dir / ver_name)
+                                    os.unlink(ver_name, dir_fd=dir_fd)
+                                    os.fsync(dir_fd)
+                            try:
+                                check_mutation_fence(group_dir)
+                                os.rmdir(group_dir)
+                            except OSError:
+                                pass
+                    except FileNotFoundError:
+                        pass
+                    cleared_flag[0] = True
+                    return None, []
                 restored_next_seq = (
                     pending_ref.seq_start if current.next_seq == pending_ref.seq_end + 1 else current.next_seq
                 )
@@ -1459,8 +1749,6 @@ class SubmissionService:
                     actor=actor,
                     mutation_fence=mutation_fence,
                 )
-                cell = self._groups.cell(group_name)
-                target_rev = current.rev.value + 1
                 outcome = cell.cas_publish(
                     current.rev.value,
                     payload,
@@ -1493,8 +1781,12 @@ class SubmissionService:
                 ]
 
             res = self._project_tx.run_locked_tx(
-                locks=(LockSpec(self._locks.group_key(group_name), mode="exclusive"),),
-                scope_touches=scope_touches,
+                locks=(
+                    LockSpec(self._locks.group_key(group_name), mode="exclusive"),
+                    LockSpec(self._locks.scope_key(_READY_CATALOG_SCOPE), mode="exclusive"),
+                    LockSpec(self._locks.scope_key(ScopeKey(f"ready:group.{group_name.value}")), mode="exclusive"),
+                ),
+                scope_touches=(),
                 tx_id=tx_id,
                 action=_action,
                 actor=actor,
@@ -1539,6 +1831,7 @@ class SubmissionService:
             target_group=manifest.target_group,
             min_source_rev=1,
             op_kind="submission_create",
+            submission_op_id=op_id,
         )
         extra_locks: tuple[LockSpec, ...] = (
             (LockSpec(self._locks.group_key(manifest.target_group), mode="exclusive"),)
@@ -1669,6 +1962,23 @@ class SubmissionService:
             ProjectReasonCode.TX_INDETERMINATE,
         )
 
+    def _mark_delete_scope_fences(
+        self,
+        touches: Sequence[ScopeTouch],
+        *,
+        tx_id: TxId,
+        updated_at: str,
+        actor: VerifiedActor,
+    ) -> None:
+        for touch in touches:
+            self._scope_fences.mark_pending_pre_write(
+                touch,
+                tx_id=tx_id,
+                updated_at=updated_at,
+                actor=actor,
+                bump_on_existing=True,
+            )
+
     def _delete_draft_task(
         self,
         op_id: OperationId,
@@ -1706,6 +2016,7 @@ class SubmissionService:
             owns_pre_task = pre_task is not None and pre_task.submission_op_id == op_id
             scope_list: list[ScopeTouch] = []
             pre_covered_deps: frozenset[TaskId] = frozenset(pre_old_deps)
+            planned_dep_scope_keys: tuple[ScopeKey, ...] = ()
             has_dep_scopes = False
             if owns_pre_task:
                 min_rev = 1 if pre_task.rev is None else pre_task.rev.value
@@ -1716,45 +2027,30 @@ class SubmissionService:
                         min_source_rev=min_rev,
                         op_kind="submission_abort_cleanup",
                         permanent_delete=True,
+                        submission_op_id=op_id,
                     )
                 )
                 if include_dep_lock and pre_old_deps:
                     has_dep_scopes = True
-                    rev_hint = pre_graph.graph_rev + 1
                     affected_shards = sorted(
                         {target_shard, *(f"{dependency_shard_index(dep):02x}" for dep in pre_old_deps)}
                     )
-                    scope_list.append(
-                        ScopeTouch(
-                            scope_key=_DEP_GRAPH_SCOPE,
-                            entity_kind="dependency",
-                            subject_id="dependency-graph",
-                            min_source_rev=rev_hint,
-                            expected_graph_rev=rev_hint,
-                            op_kind="submission_abort_remove_edges",
-                        )
+                    planned_dep_scope_keys = (
+                        _DEP_GRAPH_SCOPE,
+                        *(ScopeKey(f"dep:{shard}") for shard in affected_shards),
                     )
-                    for shard in affected_shards:
-                        scope_key = ScopeKey(f"dep:{shard}")
-                        scope_list.append(
-                            ScopeTouch(
-                                scope_key=scope_key,
-                                entity_kind="dependency",
-                                subject_id=scope_key.value,
-                                min_source_rev=rev_hint,
-                                expected_graph_rev=rev_hint,
-                                op_kind="submission_abort_remove_edges",
-                            )
-                        )
+            planned_dep_scope_set = frozenset(planned_dep_scope_keys)
             scope_touches = tuple(scope_list)
             deleted_flag: list[bool] = [False]
             replan_needed: list[bool] = [False]
+            scopes_marked: list[bool] = [False]
 
             def _remove_action(
                 _owns_pre_task: bool = owns_pre_task,
                 _include_dep_lock: bool = include_dep_lock,
                 _has_dep_scopes: bool = has_dep_scopes,
                 _pre_covered_deps: frozenset[TaskId] = pre_covered_deps,
+                _planned_dep_scope_set: frozenset[ScopeKey] = planned_dep_scope_set,
             ) -> tuple[bool, list[DomainEvent]] | TxCommitResult[bool]:
                 if self._tasks.has_tombstone(item.task_id):
                     return False, []
@@ -1787,12 +2083,54 @@ class SubmissionService:
                         if not _has_dep_scopes or not set(current_deps).issubset(_pre_covered_deps):
                             replan_needed[0] = True
                             return TxCommitResult(outcome="lost", value=None)
+                        dep_tx_id = _hash_tx_id("sub-rmdep", op_id.value, item.task_id.value)
+
+                        def _mark_dep_before_write(
+                            new_graph_rev: int,
+                            live_shards: tuple[str, ...],
+                            _dep_tx_id: TxId = dep_tx_id,
+                            _planned_set: frozenset[ScopeKey] = _planned_dep_scope_set,
+                        ) -> None:
+                            dep_touches = (
+                                ScopeTouch(
+                                    scope_key=_DEP_GRAPH_SCOPE,
+                                    entity_kind="dependency",
+                                    subject_id="dependency-graph",
+                                    min_source_rev=new_graph_rev,
+                                    expected_graph_rev=new_graph_rev,
+                                    op_kind="submission_abort_remove_edges",
+                                ),
+                                *(
+                                    ScopeTouch(
+                                        scope_key=ScopeKey(f"dep:{shard}"),
+                                        entity_kind="dependency",
+                                        subject_id=f"dep:{shard}",
+                                        min_source_rev=new_graph_rev,
+                                        expected_graph_rev=new_graph_rev,
+                                        op_kind="submission_abort_remove_edges",
+                                    )
+                                    for shard in live_shards
+                                ),
+                            )
+                            if not all(touch.scope_key in _planned_set for touch in dep_touches):
+                                raise ConflictError(
+                                    "dependency_graph_cas_conflict",
+                                    f"Concurrent dependency-graph shard change while removing edges for {item.task_id.value!r}.",
+                                )
+                            self._mark_delete_scope_fences(
+                                dep_touches,
+                                tx_id=_dep_tx_id,
+                                updated_at=updated_at,
+                                actor=actor,
+                            )
+
                         _snap, dep_event = self._dep_graph.remove_task_edges_locked(
                             item.task_id,
-                            tx_id=_hash_tx_id("sub-rmdep", op_id.value, item.task_id.value),
+                            tx_id=dep_tx_id,
                             op_kind="submission_abort_remove_edges",
                             updated_at=updated_at,
                             mutation_fence=mutation_fence,
+                            _before_write=_mark_dep_before_write,
                         )
                         if dep_event is not None:
                             events.append(dep_event)
@@ -1816,14 +2154,24 @@ class SubmissionService:
                     return False, events
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                     _fail("unsafe_task_dir", f"Task path is not a regular directory: {task_dir}")
+                if not scopes_marked[0]:
+                    self._mark_delete_scope_fences(scope_touches, tx_id=tx_id, updated_at=updated_at, actor=actor)
+                    scopes_marked[0] = True
                 shutil.rmtree(task_dir)
                 self._storage.fsync_directory(self._layout.tasks_dir)
                 deleted_flag[0] = True
                 return True, events
 
+            seen_delete_paths = {spec.key.canonical_path for spec in locks}
+            delete_scope_locks: list[LockSpec] = []
+            for scope_key in (*(touch.scope_key for touch in scope_touches), *planned_dep_scope_keys):
+                sk_lock = LockSpec(self._locks.scope_key(scope_key), mode="exclusive")
+                if sk_lock.key.canonical_path not in seen_delete_paths:
+                    seen_delete_paths.add(sk_lock.key.canonical_path)
+                    delete_scope_locks.append(sk_lock)
             self._project_tx.run_locked_tx(
-                locks=locks,
-                scope_touches=scope_touches,
+                locks=(*locks, *delete_scope_locks),
+                scope_touches=(),
                 tx_id=tx_id,
                 action=_remove_action,
                 actor=actor,
@@ -1939,35 +2287,46 @@ class SubmissionService:
     ) -> None:
         exempt = {tid.value for tid in same_submission_task_ids}
         checked: set[TaskId] = set()
+        stack: list[TaskId] = []
         for deps in edges_by_task.values():
             for dep in deps:
-                if dep.value in exempt or dep in checked:
-                    continue
-                checked.add(dep)
-                if self._tasks.has_tombstone(dep):
+                if dep.value not in exempt and dep not in checked:
+                    stack.append(dep)
+        if not stack:
+            return
+        edge_cache = self._dep_graph.new_shard_edge_cache(ensure_durable=ensure_durable)
+        while stack:
+            dep = stack.pop()
+            if dep.value in exempt or dep in checked:
+                continue
+            checked.add(dep)
+            if self._tasks.has_tombstone(dep):
+                raise ConflictError(
+                    "task_cleaned",
+                    f"Prerequisite task {dep.value!r} has been cleaned.",
+                    reason=project_reason(ProjectReasonCode.TASK_CLEANED),
+                )
+            prereq = self._tasks.read_task(dep, ensure_durable=ensure_durable)
+            if prereq is None:
+                raise ValidationError(
+                    "prereq_not_found",
+                    f"Prerequisite task {dep.value!r} does not exist in this project.",
+                )
+            if prereq.control.cleanup_pending or prereq.control.cleanup_op_id is not None:
+                raise ConflictError(
+                    "task_cleanup_pending",
+                    f"Prerequisite task {dep.value!r} is pending cleanup.",
+                )
+            if prereq.submission_op_id is not None:
+                manifest = self._pages.read_manifest(prereq.submission_op_id, ensure_durable=ensure_durable)
+                if manifest is None or manifest.state != "COMMITTED":
                     raise ConflictError(
-                        "task_cleaned",
-                        f"Prerequisite task {dep.value!r} has been cleaned.",
-                        reason=project_reason(ProjectReasonCode.TASK_CLEANED),
+                        "prereq_uncommitted",
+                        f"Prerequisite task {dep.value!r} is not committed.",
                     )
-                prereq = self._tasks.read_task(dep, ensure_durable=ensure_durable)
-                if prereq is None:
-                    raise ValidationError(
-                        "prereq_not_found",
-                        f"Prerequisite task {dep.value!r} does not exist in this project.",
-                    )
-                if prereq.control.cleanup_pending or prereq.control.cleanup_op_id is not None:
-                    raise ConflictError(
-                        "task_cleanup_pending",
-                        f"Prerequisite task {dep.value!r} is pending cleanup.",
-                    )
-                if prereq.submission_op_id is not None:
-                    manifest = self._pages.read_manifest(prereq.submission_op_id, ensure_durable=ensure_durable)
-                    if manifest is None or manifest.state != "COMMITTED":
-                        raise ConflictError(
-                            "prereq_uncommitted",
-                            f"Prerequisite task {dep.value!r} is not committed.",
-                        )
+            for next_dep in edge_cache.get_edges(dep.value):
+                if next_dep.value not in exempt and next_dep not in checked:
+                    stack.append(next_dep)
 
     def validate_submission_prerequisites(self, req: SubmissionRequest, *, actor: VerifiedActor) -> None:
         """Validate external prerequisites for ``req`` without mutating project state."""
@@ -2078,23 +2437,21 @@ class SubmissionService:
 
         tombstoned: list[TaskId] = []
         existing: list[TaskId] = []
-        batch_edges: dict[str, tuple[str, ...]] = {}
+        candidate_overlay: dict[str, tuple[str, ...]] = {}
         for item in normalized.plan_items:
             if self._tasks.has_tombstone(item.task_id):
                 tombstoned.append(item.task_id)
             elif self._tasks.read_task(item.task_id, ensure_durable=False) is not None:
                 existing.append(item.task_id)
             raw_deps = normalized.raw_depends_by_task.get(item.task_id.value, ())
-            if raw_deps:
-                batch_edges[item.task_id.value] = tuple(dep.value for dep in raw_deps)
+            candidate_overlay[item.task_id.value] = tuple(dep.value for dep in raw_deps)
 
         has_cycle = False
-        if batch_edges:
-            existing_edges = {
-                src: tuple(dep.value for dep in deps)
-                for src, deps in self._dep_graph.read_all_edges(ensure_durable=False).items()
-            }
-            has_cycle = self._dep_graph.batch_would_create_cycle(existing_edges, batch_edges)
+        if any(candidate_overlay.values()):
+            has_cycle = self._dep_graph.batch_would_create_cycle_reachable(
+                candidate_overlay,
+                ensure_durable=False,
+            )
 
         return SubmissionPreview(
             target_group=req.target_group,
@@ -2209,6 +2566,106 @@ class SubmissionService:
                     reused_existing=False,
                 )
 
+    def _load_rank_reservation(
+        self,
+        op_id: OperationId,
+        *,
+        position_intent: str,
+        count: int,
+    ) -> RankRange | None:
+        reservation_path = self._layout.submission_dir(op_id) / "rank-reservation.json"
+        try:
+            payload = self._storage.read_json_limited(
+                reservation_path,
+                max_bytes=4096,
+                record_type="submission_rank_reservation",
+            )
+        except FileNotFoundError:
+            return None
+        if (
+            payload.get("schema_format") != FORMAT_VERSION
+            or payload.get("kind") != "submission_rank_reservation"
+            or payload.get("op_id") != op_id.value
+            or payload.get("position_intent") != position_intent
+            or payload.get("count") != count
+        ):
+            _fail(
+                "rank_reservation_mismatch",
+                f"Persisted rank reservation for {op_id.value!r} does not match submission plan.",
+            )
+        start = require_strict_int(payload.get("start"), "start")
+        end = require_strict_int(payload.get("end"), "end")
+        rev = require_strict_int(payload.get("rev"), "rev", min_value=1)
+        self._storage.ensure_file_and_parent_durable(reservation_path, max_bytes=4096)
+        return RankRange(start=start, end=end, count=count, rev=Revision(rev))
+
+    def _reserve_or_load_rank_range(
+        self,
+        manifest: SubmissionManifest,
+        *,
+        item_count: int,
+        actor: VerifiedActor,
+        mutation_fence: MutationFence | None,
+    ) -> RankRange:
+        op_id = manifest.operation_id
+        existing = self._load_rank_reservation(
+            op_id,
+            position_intent=manifest.position_intent,
+            count=item_count,
+        )
+        if existing is not None:
+            return existing
+        self._locks.assert_stack_empty()
+        rank_tx_id = _hash_tx_id("sub-rank", op_id.value)
+        rank_range = (
+            self._ranks.allocate_back(
+                item_count,
+                tx_id=rank_tx_id,
+                actor=actor,
+                mutation_fence=mutation_fence,
+            )
+            if manifest.position_intent == "back"
+            else self._ranks.allocate_front(
+                item_count,
+                tx_id=rank_tx_id,
+                actor=actor,
+                mutation_fence=mutation_fence,
+            )
+        )
+        self._locks.assert_stack_empty()
+        reservation_path = self._layout.submission_dir(op_id) / "rank-reservation.json"
+        record: dict[str, Any] = {
+            "schema_format": FORMAT_VERSION,
+            "kind": "submission_rank_reservation",
+            "op_id": op_id.value,
+            "position_intent": manifest.position_intent,
+            "start": rank_range.start,
+            "end": rank_range.end,
+            "count": rank_range.count,
+            "rev": rank_range.rev.value,
+        }
+        try:
+            with fenced_mutations(mutation_fence):
+                self._storage.create_if_absent_json(
+                    reservation_path,
+                    record,
+                    max_bytes=4096,
+                    staging_dir=self._layout.tmp_dir,
+                )
+            return rank_range
+        except (AlreadyExistsError, FileExistsError):
+            winner = self._load_rank_reservation(
+                op_id,
+                position_intent=manifest.position_intent,
+                count=item_count,
+            )
+            if winner is None:
+                _fail(
+                    "rank_reservation_missing",
+                    f"Rank reservation for {op_id.value!r} disappeared after conflict.",
+                )
+            return winner
+
     def continue_submission(
         self,
         op_id: OperationId,
@@ -2273,25 +2730,14 @@ class SubmissionService:
                     reason=project_reason(ProjectReasonCode.TASK_CLEANED),
                 )
 
-        # Leaf-lock rule: allocate ranks under 10(SH) -> 65(EX) and release 65 completely BEFORE 30/40/50/70/80/81.
-        self._locks.assert_stack_empty()
-        rank_tx_id = _hash_tx_id("sub-rank", op_id.value)
-        rank_range = (
-            self._ranks.allocate_back(
-                len(items),
-                tx_id=rank_tx_id,
-                actor=checked_actor,
-                mutation_fence=mutation_fence,
-            )
-            if manifest.position_intent == "back"
-            else self._ranks.allocate_front(
-                len(items),
-                tx_id=rank_tx_id,
-                actor=checked_actor,
-                mutation_fence=mutation_fence,
-            )
+        # Leaf-lock rule: allocate (or reuse durable reservation for) ranks under 10(SH) -> 65(EX)
+        # and release 65 completely BEFORE 30/40/50/70/80/81.
+        rank_range = self._reserve_or_load_rank_range(
+            manifest,
+            item_count=len(items),
+            actor=checked_actor,
+            mutation_fence=mutation_fence,
         )
-        self._locks.assert_stack_empty()
         allocated_rank_range = {"start": rank_range.start, "end": rank_range.end}
 
         # Grouped path: reconcile any prior pending_submission, then record ours.
@@ -2395,6 +2841,7 @@ class SubmissionService:
                     op_id_for_check,
                     target_group_for_check,
                     ensure_group_pending=True,
+                    require_prepared=True,
                 )
                 self._validate_external_prerequisites(
                     edges_batch,
@@ -2402,28 +2849,76 @@ class SubmissionService:
                     ensure_durable=True,
                 )
 
-            dep_snap = self._dep_graph.register_submission_edges(
-                edges_batch,
-                tx_id=_hash_tx_id("sub-dep", op_id_for_check.value, "0"),
-                actor=checked_actor,
-                op_kind="submission_edges",
-                updated_at=resolved_updated_at,
-                mutation_fence=mutation_fence,
-                require_class_a=self._project_tx.require_class_a_for_multiwriter,
-                extra_locks=extra_locks,
-                before_publish_locked=_before_dep_publish_locked,
-                tx_id_factory=lambda attempt: _hash_tx_id("sub-dep", op_id_for_check.value, str(attempt)),
-            )
-            dep_graph_rev = dep_snap.graph_rev
+            try:
+                dep_snap = self._dep_graph.register_submission_edges(
+                    edges_batch,
+                    tx_id=_hash_tx_id("sub-dep", op_id_for_check.value, "0"),
+                    actor=checked_actor,
+                    op_kind="submission_edges",
+                    updated_at=resolved_updated_at,
+                    mutation_fence=mutation_fence,
+                    require_class_a=self._project_tx.require_class_a_for_multiwriter,
+                    extra_locks=extra_locks,
+                    before_publish_locked=_before_dep_publish_locked,
+                    tx_id_factory=lambda attempt: _hash_tx_id("sub-dep", op_id_for_check.value, str(attempt)),
+                    candidate_task_ids=same_submission_ids,
+                )
+                dep_graph_rev = dep_snap.graph_rev
+            except ConflictError as exc:
+                if exc.code != "submission_already_committed":
+                    raise
+                committed_replay = self._pages.read_manifest(op_id_for_check, ensure_durable=True)
+                if committed_replay is None or committed_replay.state != "COMMITTED":
+                    raise
+                replay_group_events: tuple[DomainEvent, ...] = ()
+                if committed_replay.target_group is not None:
+                    _group, replay_group_events = self._materialize_committed_group(
+                        committed_replay,
+                        actor=checked_actor,
+                        updated_at=resolved_updated_at,
+                        mutation_fence=mutation_fence,
+                    )
+                return SubmissionResult(
+                    status="committed",
+                    operation_id=op_id_for_check,
+                    manifest=committed_replay,
+                    task_ids=tuple(item.task_id for item in items),
+                    group_name=committed_replay.target_group,
+                    allocated_rank_range=committed_replay.allocated_rank_range,
+                    group_seq_range=committed_replay.group_seq_range,
+                    dependency_graph_rev=committed_replay.dependency_graph_rev,
+                    replayed=True,
+                    events=replay_group_events,
+                )
 
         if failpoint is not None:
             failpoint("before_manifest_commit")
 
         # Single commit point: CAS manifest PREPARED -> COMMITTED.
+        # For group submissions, hold SCHEMA(10, SH) -> GROUP(40, EX) across final
+        # worker/placement eligibility validation and manifest state transition so
+        # concurrent worker drain/removal cannot race into a committed deadlock.
+        # For explicit machine-targeted submissions, also hold sorted MACHINE(67, SH)
+        # locks and revalidate each target machine's registration is still eligible.
         commit_tx_id = _hash_tx_id("sub-commit", op_id.value)
         replayed = False
-        try:
-            committed_manifest = self._pages.transition_manifest_state(
+        ineligible_reason: str | None = None
+        abort_code = "worker_not_active"
+        should_clear_pending = False
+        origin_machine_name = (
+            MachineName(str(manifest.actor["machine_name"]))
+            if isinstance(manifest.actor, Mapping) and manifest.actor.get("machine_name")
+            else checked_actor.machine_name
+        )
+        explicit_target_machines = tuple(
+            sorted(
+                {m for item in items if item.placement.mode is PlacementMode.MACHINES for m in item.placement.machines},
+                key=lambda m: self._locks.machine_key(m).canonical_path,
+            )
+        )
+
+        def _commit_manifest() -> SubmissionManifest:
+            return self._pages.transition_manifest_state(
                 op_id,
                 expected_rev=manifest_rev.value,
                 target_state="COMMITTED",
@@ -2438,6 +2933,101 @@ class SubmissionService:
                 mutation_fence=mutation_fence,
                 ensure_durable=True,
             )
+
+        base_lock_specs: list[LockSpec] = []
+        if manifest.target_group is not None or explicit_target_machines:
+            base_lock_specs.append(LockSpec(self._locks.schema_key(), mode="shared", create=False))
+        if manifest.target_group is not None:
+            base_lock_specs.append(LockSpec(self._locks.group_key(manifest.target_group), mode="exclusive"))
+
+        try:
+            if base_lock_specs:
+                with ExitStack() as commit_stack:
+                    base_acqs = commit_stack.enter_context(self._locks.acquire_specs(base_lock_specs))
+                    if any(not a.acquired for a in base_acqs):
+                        _fail(
+                            "submission_commit_lock_unavailable",
+                            f"Failed to acquire commit locks for submission {op_id.value!r}.",
+                            ProjectReasonCode.LOCK_CONTENDED,
+                        )
+                    missing_remote_target: MachineName | None = None
+                    locked_targets: list[MachineName] = []
+                    if explicit_target_machines:
+                        for target_machine in explicit_target_machines:
+                            m_acqs = commit_stack.enter_context(
+                                self._locks.acquire_specs(
+                                    (LockSpec(self._locks.machine_key(target_machine), mode="shared", create=False),)
+                                )
+                            )
+                            m_acq = m_acqs[0]
+                            if not m_acq.acquired:
+                                if m_acq.is_missing:
+                                    if target_machine != origin_machine_name:
+                                        missing_remote_target = target_machine
+                                        break
+                                    continue
+                                _fail(
+                                    "submission_commit_lock_unavailable",
+                                    f"Failed to acquire target machine registration lock for {target_machine.value!r}.",
+                                    ProjectReasonCode.LOCK_CONTENDED,
+                                )
+                            locked_targets.append(target_machine)
+                    pre_commit_group = None
+                    if manifest.target_group is not None:
+                        pre_commit_group = self._groups.read_group(manifest.target_group, ensure_durable=True)
+                        ineligible_reason = _group_ineligible_reason(pre_commit_group, manifest, items)
+                        if ineligible_reason is not None:
+                            abort_code = "worker_not_active"
+                    if ineligible_reason is None and explicit_target_machines:
+                        if missing_remote_target is not None:
+                            ineligible_reason = f"Target machine {missing_remote_target.value!r} is not registered."
+                            abort_code = "unregistered_target_machine"
+                        else:
+                            for target_machine in locked_targets:
+                                reg = self._registrations.read_machine_registration(target_machine, ensure_durable=True)
+                                is_remote = target_machine != origin_machine_name
+                                if (is_remote and (reg is None or reg.status != "eligible")) or (
+                                    not is_remote and reg is not None and reg.status != "eligible"
+                                ):
+                                    status_label = "missing" if reg is None else reg.status
+                                    ineligible_reason = (
+                                        f"Target machine {target_machine.value!r} registration is {status_label}."
+                                    )
+                                    abort_code = "unregistered_target_machine"
+                                    break
+                    if ineligible_reason is not None:
+                        should_clear_pending = (
+                            pre_commit_group is not None
+                            and pre_commit_group.pending_submission is not None
+                            and pre_commit_group.pending_submission.op_id == op_id
+                        )
+                        try:
+                            self._pages.transition_manifest_state(
+                                op_id,
+                                expected_rev=manifest_rev.value,
+                                target_state="ABORTED",
+                                tx_id=_hash_tx_id("sub-abort", op_id.value),
+                                aborted_reason=abort_code,
+                                actor=checked_actor,
+                                updated_at=resolved_updated_at,
+                                mutation_fence=mutation_fence,
+                                ensure_durable=True,
+                            )
+                        except ConflictError:
+                            latest_on_abort = self._pages.read_manifest(op_id, ensure_durable=True)
+                            if latest_on_abort is not None and latest_on_abort.state == "COMMITTED":
+                                committed_manifest = latest_on_abort
+                                replayed = True
+                                ineligible_reason = None
+                            elif latest_on_abort is not None and latest_on_abort.state == "ABORTED":
+                                if latest_on_abort.aborted_reason:
+                                    abort_code = latest_on_abort.aborted_reason
+                            else:
+                                raise
+                    else:
+                        committed_manifest = _commit_manifest()
+            else:
+                committed_manifest = _commit_manifest()
         except ConflictError:
             latest = self._pages.read_manifest(op_id, ensure_durable=True)
             if latest is not None and latest.state == "ABORTED":
@@ -2454,6 +3044,24 @@ class SubmissionService:
                 replayed = True
             else:
                 raise
+
+        if ineligible_reason is not None:
+            obl_id = self._enqueue_finalize_obligation(
+                op_id,
+                manifest_state="ABORTED",
+                actor=checked_actor,
+                updated_at=resolved_updated_at,
+                mutation_fence=mutation_fence,
+            )
+            if obl_id is not None and should_clear_pending and manifest.target_group is not None:
+                self._clear_group_pending_if_matching(
+                    manifest.target_group,
+                    op_id,
+                    actor=checked_actor,
+                    updated_at=resolved_updated_at,
+                    mutation_fence=mutation_fence,
+                )
+            raise ConflictError(abort_code, ineligible_reason)
 
         if failpoint is not None:
             failpoint("after_manifest_commit")
@@ -2673,7 +3281,6 @@ class SubmissionService:
                 updated_at=resolved_updated_at,
                 mutation_fence=mutation_fence,
             )
-            assert updated_group is not None
             return ReconciledPendingSubmission(
                 high_watermark=pending.seq_start - 1,
                 outcome="cleared_aborted",
@@ -2745,7 +3352,6 @@ class SubmissionService:
                     updated_at=resolved_updated_at,
                     mutation_fence=mutation_fence,
                 )
-                assert updated_group is not None
                 return ReconciledPendingSubmission(
                     high_watermark=pending.seq_start - 1,
                     outcome="cleared_aborted",
@@ -2768,7 +3374,6 @@ class SubmissionService:
             updated_at=resolved_updated_at,
             mutation_fence=mutation_fence,
         )
-        assert updated_group is not None
         return ReconciledPendingSubmission(
             high_watermark=pending.seq_start - 1,
             outcome="aborted_prepared",

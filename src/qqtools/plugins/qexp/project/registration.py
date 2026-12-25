@@ -10,7 +10,7 @@ import os
 import secrets
 import stat
 import time
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta, timezone
@@ -20,12 +20,23 @@ from types import MappingProxyType
 from typing import Any, Final, Literal
 
 from .. import kernel, storage
-from ..kernel import Digest, HostId, Incarnation, MachineName, OperationId, ReasonRef, Revision, RuntimeId, TaskId
+from ..kernel import (
+    Digest,
+    HostId,
+    Incarnation,
+    MachineName,
+    OperationId,
+    ProjectId,
+    ReasonRef,
+    Revision,
+    RuntimeId,
+    TaskId,
+)
 from ..storage import DurableStore, MutationFence, StagingArea, VersionedCasCell
 from . import layout as lay
 from .events import ProjectReasonCode as RC
 from .events import project_reason
-from .format import FORMAT_VERSION, canonicalize_shared_root
+from .format import FORMAT_VERSION, canonicalize_shared_root, read_project_identity
 from .locks import LockSpec, ProjectLockManager
 from .task_cell import TaskCellStore
 
@@ -287,9 +298,15 @@ class RegisterMachineRequest:
     supersede_existing: bool = False
     lease_ttl_seconds: float | None = None
     now_utc: datetime | None = None
+    expected_retired_generation: Incarnation | None = None
 
     def __post_init__(self) -> None:
         _check_ids(self, _OPT_REG)
+        if self.expected_retired_generation is not None and type(self.expected_retired_generation) is not Incarnation:
+            raise kernel.ValidationError(
+                "invalid_expected_retired_generation",
+                f"expected_retired_generation must be Incarnation, got {type(self.expected_retired_generation).__name__}.",
+            )
         if not isinstance(self.shared_root, (Path, str)):
             raise kernel.ValidationError("invalid_shared_root", "shared_root must be Path or str.")
         kernel.require_strict_bool(self.supersede_existing, "supersede_existing")
@@ -303,10 +320,16 @@ class RegistrationRenewRequest:
     validate_only: bool = False
     lease_ttl_seconds: float | None = None
     now_utc: datetime | None = None
+    expected_revision: kernel.ExpectedRevision | None = None
 
     def __post_init__(self) -> None:
         _check_ids(self)
         kernel.require_strict_bool(self.validate_only, "validate_only")
+        if self.expected_revision is not None and type(self.expected_revision) is not kernel.ExpectedRevision:
+            raise kernel.ValidationError(
+                "invalid_expected_revision",
+                "expected_revision must be ExpectedRevision or None.",
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -555,6 +578,7 @@ class RegistrationStore:
         storage: DurableStore,
         locks: ProjectLockManager | None = None,
         staging: StagingArea | None = None,
+        validate_multiwriter: Callable[[], object] | None = None,
     ) -> None:
         self._layout = root if type(root) is lay.ProjectLayout else lay.ProjectLayout(root)
         if not isinstance(storage, DurableStore):
@@ -562,6 +586,7 @@ class RegistrationStore:
         self._storage = storage
         self._locks = locks or ProjectLockManager(self._layout)
         self._staging = staging or StagingArea(self._layout.tmp_dir, "project", "registration")
+        self._validate_multiwriter = validate_multiwriter
 
     def _cell(self, name: MachineName) -> VersionedCasCell:
         return VersionedCasCell(
@@ -661,6 +686,24 @@ class RegistrationStore:
             raise _fail("corrupt_registration_record", f"machine_name mismatch for {name.value}.")
         return rec
 
+    def _has_other_eligible_machine(self, machine_name: MachineName) -> bool:
+        try:
+            entries = sorted(os.listdir(self._layout.machines_dir))
+        except FileNotFoundError:
+            return False
+        found = False
+        for entry in entries:
+            if entry == machine_name.value:
+                continue
+            try:
+                other = MachineName(entry)
+            except kernel.ValidationError:
+                continue
+            rec = self._read_cell(other, durable=True)
+            if rec is not None and rec.status == "eligible":
+                found = True
+        return found
+
     def _read_file(self, path: Path, limit: int, kind: str, cls: type[Any], name: MachineName) -> Any:
         try:
             rec = cls.from_dict(self._storage.read_json_limited(path, max_bytes=limit, record_type=kind))
@@ -745,6 +788,108 @@ class RegistrationStore:
     def read_reservation(self, machine_name: MachineName) -> RegistrationReservation | None:
         return self._read_locked(machine_name, lambda: self._res(machine_name))
 
+    @contextmanager
+    def verify_and_hold_eligible_registration_shared(
+        self,
+        machine_name: MachineName,
+        *,
+        runtime_id: RuntimeId,
+        registration_generation: Incarnation,
+        project_id: ProjectId,
+    ) -> Iterator[RegistrationRecord]:
+        """Acquire ``SCHEMA(10, SH) -> MACHINE(67, SH)``, verify full eligibility, and hold both."""
+        if type(machine_name) is not MachineName:
+            raise kernel.ValidationError(
+                "invalid_machine_name", f"Expected MachineName, got {type(machine_name).__name__}."
+            )
+        if type(runtime_id) is not RuntimeId:
+            raise kernel.ValidationError("invalid_runtime_id", f"Expected RuntimeId, got {type(runtime_id).__name__}.")
+        if type(registration_generation) is not Incarnation:
+            raise kernel.ValidationError(
+                "invalid_registration_generation",
+                f"Expected Incarnation, got {type(registration_generation).__name__}.",
+            )
+        if type(project_id) is not ProjectId:
+            raise kernel.ValidationError("invalid_project_id", f"Expected ProjectId, got {type(project_id).__name__}.")
+        with self._locked(machine_name, write=False, global_reg=False) as acquired:
+            if not acquired:
+                raise _conflict(
+                    "registration_not_registered",
+                    f"Machine {machine_name.value!r} registration is missing.",
+                    RC.VALIDATION_FAILED,
+                )
+            identity = read_project_identity(
+                self._layout.shared_root,
+                storage=self._storage,
+                locks=self._locks.hierarchy,
+            )
+            if identity.project_id != project_id:
+                raise _conflict(
+                    "registration_project_mismatch",
+                    f"Project identity mismatch: expected {project_id.value!r}, got {identity.project_id.value!r}.",
+                    RC.VALIDATION_FAILED,
+                )
+            rec = self._read_cell(machine_name, durable=False)
+            st, reason = _match(rec, runtime_id, registration_generation)
+            if st is not None or rec is None:
+                raise kernel.ConflictError(
+                    f"registration_{st or 'not_registered'}",
+                    f"Machine {machine_name.value!r} registration is not eligible ({st or 'not_registered'}).",
+                    reason=reason if reason is not None else project_reason(RC.INVARIANT_VIOLATION),
+                )
+            if rec.canonical_shared_root != os.fspath(self._layout.shared_root):
+                raise _conflict(
+                    "registration_root_mismatch",
+                    f"Machine {machine_name.value!r} registration shared root mismatch.",
+                    RC.UNCANONICAL_SHARED_ROOT,
+                )
+            yield rec
+
+    def _read_lease_policy(self) -> kernel.LeasePolicy:
+        from .lease import LeasePolicyStore
+
+        return LeasePolicyStore(self._layout, storage=self._storage, locks=self._locks).read_lease_policy()
+
+    @staticmethod
+    def _validate_reclaimer_clock_against_policy(
+        reclaimer_clock: kernel.ClockObservation,
+        now_monotonic: float,
+        lease_policy: kernel.LeasePolicy,
+    ) -> float:
+        if reclaimer_clock.provider not in lease_policy.clock_provider_priority:
+            raise _conflict(
+                "reclaimer_clock_provider_disallowed",
+                f"Reclaimer clock provider {reclaimer_clock.provider.value!r} is not permitted by lease policy.",
+                RC.INVARIANT_VIOLATION,
+            )
+        obs_age = now_monotonic - reclaimer_clock.monotonic_observed_at
+        if obs_age < 0.0:
+            raise _conflict(
+                "clock_monotonic_regression",
+                "now_monotonic precedes reclaimer clock observation.",
+                RC.INVARIANT_VIOLATION,
+            )
+        if obs_age > lease_policy.clock_observation_max_age_seconds:
+            raise _conflict(
+                "reclaimer_clock_unhealthy",
+                "Reclaimer clock observation exceeds maximum age allowed by lease policy.",
+                RC.INVARIANT_VIOLATION,
+            )
+        effective_margin = max(
+            reclaimer_clock.provider_margin_seconds,
+            lease_policy.clock_provider_margin_seconds,
+        )
+        effective_bound = (
+            reclaimer_clock.observed_bound_seconds + obs_age * reclaimer_clock.max_drift_rate + effective_margin
+        )
+        if effective_bound > lease_policy.max_clock_skew_seconds:
+            raise _conflict(
+                "reclaimer_clock_unhealthy",
+                "Reclaimer clock error bound exceeds lease policy limit.",
+                RC.INVARIANT_VIOLATION,
+            )
+        return effective_bound
+
     def _assess_retirement(
         self,
         rec: RegistrationRecord | None,
@@ -755,6 +900,7 @@ class RegistrationStore:
         now_monotonic: float,
         clock_skew_allowance_seconds: float,
         all_tasks: tuple[TaskId, ...],
+        lease_policy: kernel.LeasePolicy | None = None,
     ) -> tuple[ReasonRef, ...]:
         """Pure retirement eligibility assessment shared between preview and apply."""
         blockers: list[ReasonRef] = []
@@ -769,7 +915,16 @@ class RegistrationStore:
                 blockers.append(project_reason(RC.INVARIANT_VIOLATION))
             else:
                 exp_dt = kernel.parse_utc_strict(rec.lease_expires_at)
-                reclaimer_bound = reclaimer_clock.bound_at(now_monotonic)
+                if lease_policy is not None:
+                    try:
+                        reclaimer_bound = self._validate_reclaimer_clock_against_policy(
+                            reclaimer_clock, now_monotonic, lease_policy
+                        )
+                    except kernel.ConflictError:
+                        blockers.append(project_reason(RC.INVARIANT_VIOLATION))
+                        return tuple(blockers)
+                else:
+                    reclaimer_bound = reclaimer_clock.bound_at(now_monotonic)
                 if not kernel.can_reclaim_prelaunch_lease(
                     exp_dt,
                     clock_skew_allowance_seconds,
@@ -813,13 +968,14 @@ class RegistrationStore:
             raise kernel.ValidationError("invalid_active_task_ids", "Expected TaskId sequence.")
         dt, ts, _ = _now_and_expiry(now_utc)
         mono = (
-            time.monotonic()
+            (reclaimer_clock.monotonic_observed_at if now_utc is not None else time.monotonic())
             if now_monotonic is None
             else kernel.require_finite_float(now_monotonic, "now_monotonic", min_value=0.0)
         )
         # Collect full ownership evidence outside registration locks (read-only preview; retire_machine re-validates durably under lock).
         evidence = self._collect_ownership_for_machines((machine_name,), ensure_durable=False)
         all_tasks = tuple(dict.fromkeys((*tasks, *evidence.tasks_for(machine_name))))
+        lease_policy = self._read_lease_policy()
         rec = self.read_machine_registration(machine_name)
         res = self.read_reservation(machine_name) if rec is not None and rec.status == "eligible" else None
         blockers = self._assess_retirement(
@@ -830,6 +986,7 @@ class RegistrationStore:
             now_monotonic=mono,
             clock_skew_allowance_seconds=clock_skew_allowance_seconds,
             all_tasks=all_tasks,
+            lease_policy=lease_policy,
         )
         return RetirementEvidenceReport(
             machine_name,
@@ -958,6 +1115,29 @@ class RegistrationStore:
                     RC.INVARIANT_VIOLATION,
                 )
             cur = self._read_cell(req.machine_name, durable=True)
+            if req.expected_retired_generation is not None:
+                is_idempotent_replay = (
+                    cur is not None
+                    and cur.status == "eligible"
+                    and cur.runtime_id == req.runtime_id
+                    and cur.registration_generation == new_gen
+                )
+                is_expected_retired = (
+                    cur is not None
+                    and cur.status == "retired"
+                    and cur.registration_generation == req.expected_retired_generation
+                )
+                if not is_idempotent_replay and not is_expected_retired:
+                    raise _conflict(
+                        "shared_predecessor_mismatch",
+                        (
+                            f"Shared registration for {req.machine_name.value!r} does not match "
+                            f"retired predecessor generation {req.expected_retired_generation.value!r}."
+                        ),
+                        RC.CAS_CONFLICT,
+                    )
+            if self._validate_multiwriter is not None and self._has_other_eligible_machine(req.machine_name):
+                self._validate_multiwriter()
             exp_rev, reg_at = (0 if cur is None else cur.rev.value), ts
             if cur is not None and cur.status == "eligible":
                 if cur.runtime_id == req.runtime_id and cur.registration_generation == new_gen:
@@ -1115,7 +1295,13 @@ class RegistrationStore:
                 "machine_has_active_tasks", f"{req.machine_name.value} has active tasks.", RC.INVARIANT_VIOLATION
             )
         dt, ts, _ = _now_and_expiry(req.now_utc)
-        mono = time.monotonic() if req.now_monotonic is None else req.now_monotonic
+        mono = (
+            (reclaimer_clock.monotonic_observed_at if req.now_utc is not None else time.monotonic())
+            if req.now_monotonic is None
+            else req.now_monotonic
+        )
+        lease_policy = self._read_lease_policy()
+        self._validate_reclaimer_clock_against_policy(reclaimer_clock, mono, lease_policy)
         with storage.fenced_mutations(mutation_fence), self._locked(req.machine_name, write=True, global_reg=True):
             cur = self._read_cell(req.machine_name, durable=True)
             if cur is None:
@@ -1139,6 +1325,10 @@ class RegistrationStore:
                     "ownership_inventory_changed",
                     f"Ownership inventory digest mismatch for {req.machine_name.value}.",
                 )
+            if req.now_monotonic is None and req.now_utc is None:
+                dt, ts, _ = _now_and_expiry(None)
+                mono = time.monotonic()
+                self._validate_reclaimer_clock_against_policy(reclaimer_clock, mono, lease_policy)
             active_res = self._res(req.machine_name)
             blockers = self._assess_retirement(
                 cur,
@@ -1148,6 +1338,7 @@ class RegistrationStore:
                 now_monotonic=mono,
                 clock_skew_allowance_seconds=req.clock_skew_allowance_seconds,
                 all_tasks=owned,
+                lease_policy=lease_policy,
             )
             if blockers:
                 if owned:
@@ -1194,20 +1385,40 @@ class RegistrationStore:
             st, reason = _match(rec, req.runtime_id, req.registration_generation)
             return RegistrationOutcome(st or "valid", rec, reason)
         _check_cap(actor, "validate_and_renew_registration")
-        _, ts, exp = _now_and_expiry(req.now_utc, req.lease_ttl_seconds)
         with storage.fenced_mutations(mutation_fence), self._locked(req.machine_name, write=True, global_reg=False):
+            _, ts, exp = _now_and_expiry(req.now_utc, req.lease_ttl_seconds)
             rec = self._read_cell(req.machine_name, durable=True)
             st, reason = _match(rec, req.runtime_id, req.registration_generation)
             if st is not None:
                 return RegistrationOutcome(st, rec, reason)
             assert rec is not None
+            if req.expected_revision is not None and not req.expected_revision.matches(rec.rev):
+                raise _conflict(
+                    "registration_cas_lost",
+                    f"Expected registration revision {req.expected_revision.value.value}, got {rec.rev.value}.",
+                )
+            ts_dt = kernel.parse_utc_strict(ts)
+            exp_dt = None if exp is None else kernel.parse_utc_strict(exp)
+            rec_renewed_dt = None if rec.last_renewed_at is None else kernel.parse_utc_strict(rec.last_renewed_at)
+            rec_exp_dt = None if rec.lease_expires_at is None else kernel.parse_utc_strict(rec.lease_expires_at)
+            rec_updated_dt = kernel.parse_utc_strict(rec.updated_at)
+            effective_renewed = rec.last_renewed_at if (rec_renewed_dt is not None and ts_dt < rec_renewed_dt) else ts
+            if exp_dt is None:
+                effective_exp = rec.lease_expires_at
+            elif rec_exp_dt is not None and exp_dt < rec_exp_dt:
+                effective_exp = rec.lease_expires_at
+            else:
+                effective_exp = exp
+            if rec_renewed_dt is not None and ts_dt < rec_renewed_dt and effective_exp == rec.lease_expires_at:
+                return RegistrationOutcome("renewed", rec)
+            effective_ts = rec.updated_at if ts_dt < rec_updated_dt else ts
             payload = _payload(
                 rec,
                 actor,
-                ts,
+                effective_ts,
                 status="eligible",
-                last_renewed_at=ts,
-                lease_expires_at=rec.lease_expires_at if exp is None else exp,
+                last_renewed_at=effective_renewed,
+                lease_expires_at=effective_exp,
             )
             return RegistrationOutcome("renewed", self._publish(req.machine_name, rec.rev.value, payload))
 

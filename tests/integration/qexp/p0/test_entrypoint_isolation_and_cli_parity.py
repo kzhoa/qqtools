@@ -2089,8 +2089,14 @@ def test_watch_ps_queue_show_append_and_ansi_tty_no_rich(
 # ===========================================================================
 
 
-def test_full_chmod_readonly_cli_gate_all_32_handlers_and_conditionals(cli_world: tuple[Path, Path, Path]) -> None:
+def test_full_chmod_readonly_cli_gate_all_32_handlers_and_conditionals(
+    cli_world: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """All 32 ``_READ_ONLY_HANDLERS`` plus conditional read-only forms succeed with zero writes/locks on both read-only trees."""
+    from qqtools.plugins.qexp.app.commands import admin_ops as _admin_ops
+
+    monkeypatch.setattr(_admin_ops, "observe_local_clock", lambda policy=None: _clock_obs("obs-p0-g3-retire"))
     rt_root, proj_dir, shared_root = cli_world
     proj_arg = os.fspath(proj_dir)
 

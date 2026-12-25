@@ -23,6 +23,7 @@ from typing import Any, Literal
 
 from ..kernel import (
     AttemptId,
+    BudgetExhaustedError,
     CapabilityDeniedError,
     ClockObservation,
     Digest,
@@ -128,7 +129,9 @@ from .obligations import (
     ObligationSelection,
     ObligationStepOutcome,
     ObligationStore,
+    OutboxScanCursor,
     OutboxTailProof,
+    _BudgetExhaustedError,
 )
 from .queue_controls import QueueControlEnvelope, QueueControlService
 from .rank_authority import RankAuthorityStore, RankBounds
@@ -845,6 +848,9 @@ class ProjectStore:
             storage=self._storage,
             locks=self._locks,
             staging=self._staging,
+            validate_multiwriter=(
+                self._config_store.require_multiwriter_qualified if self._require_class_a_for_multiwriter else None
+            ),
         )
         self._obligation_store = ObligationStore(
             self._layout,
@@ -1185,6 +1191,19 @@ class ProjectStore:
         )
         return self._config_store.save_launch_handoff_policy(policy, mutation_fence=fence)
 
+    def update_launch_handoff_policy(
+        self,
+        updater: Callable[[LaunchHandoffPolicy], LaunchHandoffPolicy],
+        *,
+        actor: VerifiedActor,
+        fence: MutationFence | None = None,
+    ) -> tuple[LaunchHandoffPolicy, LaunchHandoffPolicy]:
+        _require_actor(actor).require(
+            PrincipalCapabilities.MUTATE_REGISTRATION,
+            operation="update_launch_handoff_policy",
+        )
+        return self._config_store.update_launch_handoff_policy(updater, mutation_fence=fence)
+
     def read_progress_policy(self) -> ProgressPolicy:
         return self._config_store.read_progress_policy()
 
@@ -1213,6 +1232,19 @@ class ProjectStore:
             operation="save_lease_policy",
         )
         return self._lease_policy_store.save_lease_policy(policy, mutation_fence=fence)
+
+    def update_lease_policy(
+        self,
+        updater: Callable[[LeasePolicy], LeasePolicy],
+        *,
+        actor: VerifiedActor,
+        fence: MutationFence | None = None,
+    ) -> tuple[LeasePolicy, LeasePolicy]:
+        _require_actor(actor).require(
+            PrincipalCapabilities.MUTATE_REGISTRATION,
+            operation="update_lease_policy",
+        )
+        return self._lease_policy_store.update_lease_policy(updater, mutation_fence=fence)
 
     # --- W: Submission / Rank / Dependencies / Gather / Queue & Group Controls ---
 
@@ -1384,6 +1416,7 @@ class ProjectStore:
         actor: VerifiedActor,
         fence: MutationFence | None = None,
         machine_view: MachineView | None = None,
+        target_structurally_infeasible: bool = False,
     ) -> GatherReconcileOutcome:
         return self._services().gather_store.reconcile_gather_slot(
             machine_name,
@@ -1392,6 +1425,7 @@ class ProjectStore:
             actor=actor,
             fence=fence,
             machine_view=machine_view,
+            target_structurally_infeasible=target_structurally_infeasible,
         )
 
     def repair_rank_authority(
@@ -1660,6 +1694,29 @@ class ProjectStore:
             fence=fence,
         )
 
+    def escalate_worker_removal_terminate(
+        self,
+        group_name: GroupName,
+        machine_name: MachineName,
+        obligation_id: OperationId,
+        *,
+        expected_worker_state_epoch: int,
+        actor: VerifiedActor,
+        tx_id: TxId | None = None,
+        updated_at: datetime | str | None = None,
+        fence: MutationFence | None = None,
+    ) -> bool:
+        return self._services().group_control_service.escalate_worker_removal_terminate(
+            group_name,
+            machine_name,
+            obligation_id,
+            expected_worker_state_epoch=expected_worker_state_epoch,
+            actor=actor,
+            tx_id=tx_id,
+            updated_at=updated_at,
+            fence=fence,
+        )
+
     def verify_worker_removal_obligation_binding(
         self,
         *,
@@ -1805,6 +1862,8 @@ class ProjectStore:
         actor: VerifiedActor,
         expected_rev: ExpectedRevision | int | None = None,
         expected_phase: str | None = None,
+        expected_failed_attempt_id: AttemptId | str | None = None,
+        expected_group_name: GroupName | str | None = None,
         tx_id: TxId | None = None,
         updated_at: datetime | str | None = None,
         fence: MutationFence | None = None,
@@ -1814,6 +1873,8 @@ class ProjectStore:
             actor=actor,
             expected_rev=expected_rev,
             expected_phase=expected_phase,
+            expected_failed_attempt_id=expected_failed_attempt_id,
+            expected_group_name=expected_group_name,
             tx_id=tx_id,
             updated_at=updated_at,
             fence=fence,
@@ -1989,12 +2050,14 @@ class ProjectStore:
         actor: VerifiedActor,
         updated_at: datetime | str | None = None,
         fence: MutationFence | None = None,
+        verify_reverse_coverage: Callable[[TaskId], None] | None = None,
     ) -> CleanupPrepared:
         return self._services().cleanup_service.prepare_task_cleanup(
             req,
             actor=actor,
             updated_at=updated_at,
             fence=fence,
+            verify_reverse_coverage=verify_reverse_coverage,
         )
 
     def record_cleanup_ack(
@@ -2097,6 +2160,8 @@ class ProjectStore:
         local_order: Sequence[tuple[int, str | None]] | None = None,
         draining_only: bool = False,
         target_obligation_id: OperationId | None = None,
+        budget: WorkBudget | None = None,
+        cursor: OutboxScanCursor | None = None,
     ) -> ObligationSelection:
         return self._obligation_store.select_due_obligation(
             now_utc=now_utc,
@@ -2104,6 +2169,8 @@ class ProjectStore:
             local_order=local_order,
             draining_only=draining_only,
             target_obligation_id=target_obligation_id,
+            budget=budget,
+            cursor=cursor,
         )
 
     def commit_obligation_step(
@@ -2112,12 +2179,30 @@ class ProjectStore:
         *,
         actor: VerifiedActor,
         fence: MutationFence | None = None,
+        budget: WorkBudget | None = None,
     ) -> ObligationStepOutcome:
         return self._obligation_store.commit_obligation_step(
             req,
             actor=_require_actor(actor),
             mutation_fence=fence,
+            budget=budget,
         )
+
+    def reconcile_pending_sync(
+        self,
+        *,
+        actor: VerifiedActor,
+        fence: MutationFence | None = None,
+        budget: WorkBudget | None = None,
+    ) -> bool:
+        try:
+            return self._obligation_store.reconcile_pending_sync(
+                actor=_require_actor(actor),
+                mutation_fence=fence,
+                budget=budget,
+            )
+        except _BudgetExhaustedError as exc:
+            raise BudgetExhaustedError("budget_exhausted", str(exc) or "Obligation work budget exhausted.") from exc
 
     def confirm_outbox_tail(
         self,
@@ -2126,12 +2211,16 @@ class ProjectStore:
         checked_slot: ObligationKey | None,
         local_deferrals: Mapping[str, datetime] | None = None,
         local_machine_name: MachineName | None = None,
+        budget: WorkBudget | None = None,
+        cursor: OutboxScanCursor | None = None,
     ) -> OutboxTailProof:
         return self._obligation_store.confirm_outbox_tail(
             now_utc=now_utc,
             checked_slot=checked_slot,
             local_deferrals=local_deferrals,
             local_machine_name=local_machine_name,
+            budget=budget,
+            cursor=cursor,
         )
 
     def clear_scope_tx(

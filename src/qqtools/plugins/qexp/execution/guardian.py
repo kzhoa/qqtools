@@ -13,13 +13,14 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 from ..storage.codec import decode_strict_json_object
-from ..storage.errors import RecordSizeError, StrictJsonError
-from ..storage.os_env import arm_parent_death_signal, signal_process_group
+from ..storage.errors import OsProbeError, RecordSizeError, StrictJsonError
+from ..storage.os_env import arm_parent_death_signal, set_child_subreaper, signal_process_group
 from .env import decode_guardian_target_env
 from .errors import ExecutionError, ExecutionReasonCode, TaskEnvResolutionError
 
@@ -27,6 +28,9 @@ EX_CONFIG: Final[int] = 78
 
 _MAX_REASON_CHARS: Final[int] = 512
 _MAX_CHILD_ENV_BYTES: Final[int] = 1_048_576
+_DRAIN_TERM_GRACE_S: Final[float] = 0.5
+_DRAIN_KILL_TIMEOUT_S: Final[float] = 2.0
+_DRAIN_POLL_INTERVAL_S: Final[float] = 0.02
 _KEY_VALUE_REDACT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)=([^\s;,]+)")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _LOG_OPEN_FLAGS: Final[int] = (
@@ -128,6 +132,130 @@ def _normalize_returncode(raw_rc: int) -> int:
     if raw_rc < 0:
         return 128 + abs(raw_rc)
     return raw_rc
+
+
+def _reap_adopted_children() -> None:
+    while True:
+        try:
+            pid, _status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        except OSError:
+            return
+        if pid == 0:
+            return
+
+
+def _read_proc_stat_entry(pid: int) -> tuple[str, int, int] | None | Literal["unreadable"]:
+    """Return ``(state_char, pgrp, start_ticks)``, ``None`` if gone, or ``"unreadable"`` on IO/permission error."""
+    try:
+        raw_stat = Path("/proc", str(pid), "stat").read_text(encoding="ascii", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except OSError as exc:
+        _emit_stderr(f"proc stat read failed for pid={pid}: {_redact_diagnostic(str(exc))}")
+        return "unreadable"
+    rparen = raw_stat.rfind(")")
+    if rparen < 0:
+        return "unreadable"
+    fields = raw_stat[rparen + 2 :].split()
+    if len(fields) < 20:
+        return "unreadable"
+    try:
+        state_char = fields[0]
+        member_pgrp = int(fields[2])
+        start_ticks = int(fields[19])
+    except ValueError:
+        return "unreadable"
+    return state_char, member_pgrp, start_ticks
+
+
+def _list_surviving_pgid_members(pgid: int, self_pid: int) -> list[tuple[int, int]] | None:
+    """Return ``(pid, start_ticks)`` for non-zombie members of ``pgid``, or ``None`` if ``/proc`` is unreadable."""
+    survivors: list[tuple[int, int]] = []
+    saw_unreadable = False
+    try:
+        entries = os.scandir("/proc")
+    except OSError as exc:
+        _emit_stderr(f"proc scan failed during pgid drain: {_redact_diagnostic(str(exc))}")
+        return None
+    try:
+        with entries:
+            for entry in entries:
+                name = entry.name
+                if not name.isdigit():
+                    continue
+                pid = int(name)
+                if pid == self_pid:
+                    continue
+                parsed = _read_proc_stat_entry(pid)
+                if parsed is None:
+                    continue
+                if parsed == "unreadable":
+                    saw_unreadable = True
+                    continue
+                state_char, member_pgrp, start_ticks = parsed
+                if state_char == "Z":
+                    continue
+                if member_pgrp == pgid:
+                    survivors.append((pid, start_ticks))
+    except OSError as exc:
+        _emit_stderr(f"proc scan iteration failed during pgid drain: {_redact_diagnostic(str(exc))}")
+        return None
+    if saw_unreadable and not survivors:
+        return None
+    return survivors
+
+
+def _signal_verified_pgid_members(pgid: int, self_pid: int, members: Sequence[tuple[int, int]], sig: int) -> None:
+    """Signal only members whose current ``(pgrp, start_ticks)`` still match the observed group identity."""
+    for pid, expected_start_ticks in members:
+        if pid == self_pid:
+            continue
+        current = _read_proc_stat_entry(pid)
+        if current is None or current == "unreadable":
+            continue
+        state_char, member_pgrp, start_ticks = current
+        if state_char == "Z" or member_pgrp != pgid or start_ticks != expected_start_ticks:
+            continue
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _drain_process_group(pgid: int) -> None:
+    """Drain surviving descendants in ``pgid`` while keeping this guardian alive."""
+    self_pid = os.getpid()
+    _reap_adopted_children()
+    survivors = _list_surviving_pgid_members(pgid, self_pid)
+    if survivors is not None and not survivors:
+        _reap_adopted_children()
+        return
+    if survivors:
+        _signal_verified_pgid_members(pgid, self_pid, survivors, signal.SIGTERM)
+    term_deadline = time.monotonic() + _DRAIN_TERM_GRACE_S
+    while time.monotonic() < term_deadline:
+        _reap_adopted_children()
+        survivors = _list_surviving_pgid_members(pgid, self_pid)
+        if survivors is not None and not survivors:
+            _reap_adopted_children()
+            return
+        time.sleep(_DRAIN_POLL_INTERVAL_S)
+    if survivors:
+        _signal_verified_pgid_members(pgid, self_pid, survivors, signal.SIGKILL)
+    kill_deadline = time.monotonic() + _DRAIN_KILL_TIMEOUT_S
+    while time.monotonic() < kill_deadline:
+        _reap_adopted_children()
+        survivors = _list_surviving_pgid_members(pgid, self_pid)
+        if survivors is not None and not survivors:
+            _reap_adopted_children()
+            return
+        if survivors:
+            _signal_verified_pgid_members(pgid, self_pid, survivors, signal.SIGKILL)
+        time.sleep(_DRAIN_POLL_INTERVAL_S)
+    if survivors is None:
+        _emit_stderr(f"pgid drain completed with unreadable /proc state (pgid={pgid})")
 
 
 def _open_log_fd(log_path: Path | None) -> int | None:
@@ -272,13 +400,25 @@ def run_guardian(
             _emit_stderr(f"fail-closed: {_redact_diagnostic(str(exc))}")
             return EX_CONFIG
 
+        stdio_target: int | None = log_fd if log_fd is not None else None
+        try:
+            set_child_subreaper()
+        except (OsProbeError, OSError) as exc:
+            _emit_stderr(f"fail-closed: {_redact_diagnostic(str(exc))}")
+            return EX_CONFIG
+
         if parent_dead or os.getppid() != runner_pid:
             return 128 + int(signal.SIGUSR1)
         if termination_signal is not None:
             return 128 + abs(termination_signal)
 
-        stdio_target: int | None = log_fd if log_fd is not None else None
         in_child_scope = True
+        if parent_dead or os.getppid() != runner_pid:
+            in_child_scope = False
+            return 128 + int(signal.SIGUSR1)
+        if termination_signal is not None:
+            in_child_scope = False
+            return 128 + abs(termination_signal)
         try:
             child_proc = subprocess.Popen(
                 command,
@@ -318,6 +458,7 @@ def run_guardian(
         raw_rc = child_proc.wait()
         child_pid = None
         in_child_scope = False
+        _drain_process_group(pgid)
         return _normalize_returncode(raw_rc)
     finally:
         in_child_scope = False

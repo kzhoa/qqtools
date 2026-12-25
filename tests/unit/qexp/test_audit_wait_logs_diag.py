@@ -81,38 +81,42 @@ def _cli_ctx(
 def test_doctor_fix_yes_requires_confirmation_machine_wide_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    rt_root = tmp_path / "rt"
-    _make_runtime(rt_root)
-    proj_dir = tmp_path / "proj"
-    _init_project(proj_dir)
+    import tempfile
 
-    asked: list[tuple[str, bool]] = []
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="qexp-docfix-") as td:
+        rt_root = Path(td) / "rt"
+        _setup.init_agent_runtime(rt_root, machine_name="node-a", agent_mode="on_demand")
+        proj_dir = tmp_path / "proj"
+        shared_root = _init_project(proj_dir)
+        _setup.register_project(rt_root, shared_root)
 
-    def _fake_ask(prompt: str, *, yes: bool = False, **_kw: Any) -> bool:
-        asked.append((prompt, yes))
-        return yes
+        asked: list[tuple[str, bool]] = []
 
-    monkeypatch.setattr(_h, "is_interactive_tty", lambda **_kw: True)
-    monkeypatch.setattr(_h, "ask_yes_no", _fake_ask)
-    monkeypatch.setattr(_h, "repair_agent_diagnostics", lambda *_a, **_kw: {"repaired": True})
-    monkeypatch.setattr(_h, "repair_project", lambda *_a, **_kw: {"repaired": True})
-    monkeypatch.setattr(
-        _h,
-        "inspect_project_doctor",
-        lambda *_a, **_kw: SimpleNamespace(healthy=True, to_dict=lambda: {"healthy": True}),
-    )
+        def _fake_ask(prompt: str, *, yes: bool = False, **_kw: Any) -> bool:
+            asked.append((prompt, yes))
+            return yes
 
-    ctx_machine, _, _ = _cli_ctx(rt_root, tmp_path, yes=True, is_tty=True)
-    args_machine = SimpleNamespace(path=None, fix=True)
-    with pytest.raises(UsageError, match="Repair aborted"):
-        _h._porcelain_doctor(args_machine, ctx_machine)
-    assert asked[-1][1] is False
+        monkeypatch.setattr(_h, "is_interactive_tty", lambda **_kw: True)
+        monkeypatch.setattr(_h, "ask_yes_no", _fake_ask)
+        monkeypatch.setattr(_h, "repair_agent_diagnostics", lambda *_a, **_kw: {"repaired": True})
+        monkeypatch.setattr(_h, "repair_project", lambda *_a, **_kw: {"repaired": True})
+        monkeypatch.setattr(
+            _h,
+            "inspect_project_doctor",
+            lambda *_a, **_kw: SimpleNamespace(healthy=True, checks=(), to_dict=lambda: {"healthy": True}),
+        )
 
-    ctx_proj, _, _ = _cli_ctx(rt_root, tmp_path, project_arg=str(proj_dir), yes=True, is_tty=True)
-    args_proj = SimpleNamespace(path=None, fix=True)
-    res_proj = _h._porcelain_doctor(args_proj, ctx_proj)
-    assert res_proj.exit_code == 0
-    assert asked[-1][1] is True
+        ctx_machine, _, _ = _cli_ctx(rt_root, tmp_path, yes=True, is_tty=True)
+        args_machine = SimpleNamespace(path=None, fix=True)
+        with pytest.raises(UsageError, match="Repair aborted"):
+            _h._porcelain_doctor(args_machine, ctx_machine)
+        assert asked[-1][1] is False
+
+        ctx_proj, _, _ = _cli_ctx(rt_root, tmp_path, project_arg=str(proj_dir), yes=True, is_tty=True)
+        args_proj = SimpleNamespace(path=None, fix=True)
+        res_proj = _h._porcelain_doctor(args_proj, ctx_proj)
+        assert res_proj.exit_code == 0
+        assert asked[-1][1] is True
 
 
 # ---------------------------------------------------------------------------
@@ -300,7 +304,7 @@ def test_logs_follow_retries_waits_across_terminal_and_reapplies_tail(
     monkeypatch.setattr(_h.time, "sleep", lambda _s: None)
 
     ctx, _, _ = _cli_ctx(rt_root, proj_dir, project_arg=str(proj_dir))
-    args = SimpleNamespace(target=tid.value, attempt=None, interval="0", tail="2", follow=True, follow_retries=True)
+    args = SimpleNamespace(target=tid.value, attempt=None, interval="0.01", tail="2", follow=True, follow_retries=True)
     rc = _h._porcelain_logs(args, ctx)
     assert rc == 0
     assert stream_calls == [(att1.value, 2), (att2.value, 2)]
@@ -412,6 +416,26 @@ def test_status_check_scope_and_json_schema(tmp_path: Path, monkeypatch: pytest.
         healthy=True,
         agent_running=True,
         lifecycle_state="ACTIVE",
+        intake="ready",
+        recovery={"state": "none", "required": False, "reasons": []},
+        requires_action=False,
+        roster_known=True,
+        projects={
+            "total": 2,
+            "enabled": 1,
+            "disabled": 1,
+            "items": [
+                {
+                    "project_id": binding.project_id.value,
+                    "shared_root": binding.shared_root,
+                    "binding_generation": binding.binding_generation.value,
+                    "enabled": False,
+                },
+            ],
+        },
+        issues=[],
+        capabilities={},
+        reasons=(),
         to_dict=lambda: {
             "healthy": True,
             "agent_running": True,
@@ -427,7 +451,6 @@ def test_status_check_scope_and_json_schema(tmp_path: Path, monkeypatch: pytest.
     )
     monkeypatch.setattr(_h, "inspect_machine_status", lambda *_a, **_kw: healthy_view)
     monkeypatch.setattr(_h, "inspect_reservations", lambda *_a, **_kw: res_view)
-    monkeypatch.setattr(_h, "_resolve_local_status_binding", lambda *_a, **_kw: binding)
 
     # Implicit cwd inside disabled project: machine scope -> check passes (exit 0)
     ctx_machine, _, _ = _cli_ctx(rt_root, proj_dir)
@@ -435,7 +458,7 @@ def test_status_check_scope_and_json_schema(tmp_path: Path, monkeypatch: pytest.
     assert out_machine.exit_code == 0
     assert out_machine.payload["kind"] == "status"
     assert out_machine.payload["scope"] == "machine"
-    assert out_machine.payload["check"] == {"passed": True, "reason": "ready"}
+    assert out_machine.payload["check"] == {"passed": True, "reason": "ready", "scope": "machine"}
 
     # Explicit -p on disabled project: project scope -> check fails (exit 1)
     ctx_proj, _, _ = _cli_ctx(rt_root, proj_dir, project_arg=str(proj_dir))
@@ -443,7 +466,7 @@ def test_status_check_scope_and_json_schema(tmp_path: Path, monkeypatch: pytest.
     assert out_proj.exit_code == 1
     assert out_proj.payload["kind"] == "status"
     assert out_proj.payload["scope"] == "project"
-    assert out_proj.payload["check"] == {"passed": False, "reason": "project_disabled"}
+    assert out_proj.payload["check"] == {"passed": False, "reason": "project_disabled", "scope": "project"}
     assert paths.root.exists()
 
 
@@ -489,14 +512,16 @@ def test_doctor_ignores_env_and_saved_and_reaches_legacy_v1(tmp_path: Path, monk
     ctx_legacy, _, _ = _cli_ctx(rt_root, outside_cwd, project_arg=str(legacy_proj))
     out_legacy = _h._porcelain_doctor(SimpleNamespace(path=None, fix=False), ctx_legacy)
     assert out_legacy.exit_code == 1
-    assert out_legacy.payload.reason is not None
-    assert out_legacy.payload.reason.code == "unsupported_project_format"
+    assert out_legacy.payload["reason"] is not None
+    assert out_legacy.payload["reason"]["code"] == "unsupported_project_format"
 
     # 3. Bare doctor inside legacy cwd does NOT swallow project error into machine-only success.
     ctx_cwd_legacy, _, _ = _cli_ctx(rt_root, legacy_proj)
     out_cwd_legacy = _h._porcelain_doctor(SimpleNamespace(path=None, fix=False), ctx_cwd_legacy)
     assert out_cwd_legacy.exit_code == 1
-    assert out_cwd_legacy.payload["project"]["healthy"] is False
+    assert out_cwd_legacy.payload["kind"] == "project_doctor"
+    assert out_cwd_legacy.payload["healthy"] is False
+    assert out_cwd_legacy.payload["reason"]["code"] == "unsupported_project_format"
 
 
 # ---------------------------------------------------------------------------
@@ -537,7 +562,7 @@ def test_up_resolves_registered_id_and_basename_and_passes_timeout(
             init_project=False,
             register_project=False,
             steps=(),
-            project=SimpleNamespace(project_root=proj_dir, shared_root=shared_root),
+            project=SimpleNamespace(project_id=binding.project_id, project_root=proj_dir, shared_root=shared_root),
         ),
     )
 
@@ -641,7 +666,7 @@ def test_logs_follow_retries_advances_immediately_across_attempt_transition(
     monkeypatch.setattr(_h.time, "sleep", lambda _s: None)
 
     ctx, out, _ = _cli_ctx(rt_root, proj_dir, project_arg=str(proj_dir))
-    args = SimpleNamespace(target=tid.value, attempt=None, interval="0", tail=None, follow=True, follow_retries=True)
+    args = SimpleNamespace(target=tid.value, attempt=None, interval="0.01", tail=None, follow=True, follow_retries=True)
     rc = _h._porcelain_logs(args, ctx)
     assert rc == 0
     assert out.getvalue() == "att1-line1\natt1-tail\natt2-line1\n"

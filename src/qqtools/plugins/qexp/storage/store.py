@@ -1929,14 +1929,16 @@ def atomic_replace_bytes(
                 file_mode=file_mode,
                 sync_file=True,
             )
-            if before_replace is not None:
-                before_replace(tmp_stat)
             if io_step_observer is not None:
                 io_step_observer("before_replace")
             _before_write_path(target)
             with _namespace_entry_lock(parent_stat, leaf_bytes):
                 _verify_pinned_parent_before_mutation(target, canonical_parent_bytes, parent_stat)
                 _reject_if_symlink_at(parent_fd, leaf_bytes, target)
+                if before_replace is not None:
+                    before_replace(tmp_stat)
+                    _verify_pinned_parent_before_mutation(target, canonical_parent_bytes, parent_stat)
+                    _reject_if_symlink_at(parent_fd, leaf_bytes, target)
                 replace_started = True
                 os.replace(
                     tmp_name_bytes,

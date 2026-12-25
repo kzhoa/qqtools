@@ -615,9 +615,10 @@ def test_p0_g3_1_prepared_submission_adversarial_suite(tmp_path: Path, monkeypat
         all_committed_ids.update(batch_res.task_ids)
         assert batch_res.activation is not None
         assert batch_res.activation["activation_failed"] is True
-        assert batch_res.activation["remediation"] == "qexp agent start"
+        assert batch_res.activation["remediation"].startswith("qexp --runtime-root ")
+        assert batch_res.activation["remediation"].endswith(" agent start")
         joined_warnings = "\n".join(batch_res.warnings)
-        assert "qexp agent start" in joined_warnings
+        assert batch_res.activation["remediation"] in joined_warnings
         assert "Do not resubmit" in joined_warnings
         assert "resubmit" not in joined_warnings.lower().replace("do not resubmit", "")
 

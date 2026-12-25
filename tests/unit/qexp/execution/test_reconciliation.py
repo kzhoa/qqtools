@@ -987,7 +987,11 @@ def test_terminating_drives_commit_signal_step_and_exit_supersede() -> None:
     assert not recreate.actions[0].step_signal
 
     # Pending shared_commitment submits #9 CommitTerminationSignalRequest.
-    commit_sig = _plan(rec, evidence=EvidenceBundle(terminations=(term_pending,)))
+    commit_sig = _plan(
+        rec,
+        evidence=EvidenceBundle(terminations=(term_pending,)),
+        shared_obs=SharedAttemptObservation(observed=True),
+    )
     assert isinstance(commit_sig.actions[0], SubmitSharedSync)
     assert isinstance(commit_sig.actions[0].request, CommitTerminationSignalRequest)
     assert commit_sig.actions[0].request.decision_id.value == term_pending.decision_id

@@ -21,10 +21,13 @@ from ._task_io import (
     DEFAULT_PULL_TIMEOUT_SECONDS,
     PASSTHROUGH_ERRORS,
     READ_ERRORS,
+    archive_matches_terminal_task,
+    assess_claim_ownership,
     attempt_detail,
     collect_attempts,
     collect_attempts_page,
     coverage_from_warnings,
+    is_supersede_attempt_eligible,
     latest_attempt_key,
     observe_live_progress,
     parse_aid,
@@ -35,6 +38,7 @@ from ._task_io import (
     reason_ref,
     safe_meta,
     schema_lock_cov,
+    supersede_attempt_hint,
     task_selection_signature,
     validate_log_path_safe,
     verified_attempt_location,
@@ -137,8 +141,11 @@ def inspect_current_task(
         if task_1.current_attempt is not None:
             selected_entry = attempts.get(task_1.current_attempt.attempt_id.value)
         elif task_1.phase in {"succeeded", "failed", "cancelled"} and attempts:
-            selected_entry = attempts[latest_attempt_key(attempts)]
+            candidate = attempts[latest_attempt_key(attempts)]
+            if archive_matches_terminal_task(task_1, candidate[0]):
+                selected_entry = candidate
         detail = attempt_detail(layout, tid, task_1, selected_entry, progress) if selected_entry is not None else None
+        ownership = assess_claim_ownership(reader, task_1)
         deps, blocking, dep_warn = read_deps(task_1, reader)
         warnings.extend(dep_warn)
         task_2, err_2 = read_task_safe(reader, tid)
@@ -195,11 +202,26 @@ def inspect_current_task(
             blocking,
             "available",
             raw_cmd,
+            ownership,
             coverage=cov,
             reason=reason_ref(task_1.phase_reason, "task") if task_1.phase_reason else None,
             warnings=wt,
             meta=safe_meta(facade, reader, layout, cov, wt),
-            hints=_task_hints(tid.value, task_1, blocking),
+            hints=(
+                *_task_hints(tid.value, task_1, blocking),
+                *(
+                    (
+                        supersede_attempt_hint(
+                            tid.value,
+                            ownership.attempt_id,
+                            ownership.reason,
+                            project_root=layout.shared_root,
+                        ),
+                    )
+                    if is_supersede_attempt_eligible(task_1, ownership) and ownership and ownership.attempt_id
+                    else ()
+                ),
+            ),
         )
 
     return facade.run_read_only(_run)
@@ -348,6 +370,15 @@ def enrich_task_list_records(
             tid = parse_tid(str(tid_raw)) if isinstance(tid_raw, str) else None
             task, _ = read_task_safe(reader, tid) if tid is not None else (None, None)
             if task is not None:
+                agg_rev = 0 if task.rev is None else task.rev.value
+                agg_attempt = None if task.current_attempt is None else task.current_attempt.attempt_id.value
+                if (
+                    ("source_task_rev" in row and agg_rev != row.get("source_task_rev"))
+                    or ("current_attempt_id" in row and agg_attempt != row.get("current_attempt_id"))
+                    or ("phase" in row and task.phase != row.get("phase"))
+                ):
+                    task = None
+            if task is not None:
                 if task.phase not in {"succeeded", "failed", "cancelled"}:
                     row["placement"] = {
                         "mode": task.placement.mode.value,
@@ -434,6 +465,7 @@ def build_task_why(
     *,
     shared_root: Path | None = None,
     failure_log_tail_bytes: int = DEFAULT_FAILURE_TAIL_BYTES,
+    failure_log_tail_lines: int | None = 10,
 ) -> TaskWhyView:
     """Explain why a task is waiting, running, or failed with confined failure log tail."""
 
@@ -466,6 +498,7 @@ def build_task_why(
             )
         exp = facade.observation_query_store(shared_root).explain_task_readiness(tid)
         task, task_err = read_task_safe(reader, tid) if exp.found else (None, None)
+        ownership = assess_claim_ownership(reader, task) if task is not None else None
         attempts, warnings = collect_attempts(facade, reader, layout, tid, task)
         if task_err is not None:
             warnings.append(f"task_unreadable:{task_err}")
@@ -476,6 +509,13 @@ def build_task_why(
             cap = min(failure_log_tail_bytes, DEFAULT_LOG_RANGE_MAX_BYTES)
             tail = read_confined_log_tail(layout.logs_dir, Path(tid.value) / f"{aid.value}.log", max_bytes=cap)
             tail_text = tail[0] if tail else None
+            if tail_text is not None and failure_log_tail_lines is not None:
+                if failure_log_tail_lines <= 0:
+                    tail_text = ""
+                else:
+                    lines = tail_text.splitlines()
+                    if len(lines) > failure_log_tail_lines:
+                        tail_text = "\n".join(lines[-failure_log_tail_lines:])
         cov = exp.coverage
         if warnings and cov.state is CoverageState.VERIFIED:
             cov = coverage_from_warnings(facade, warnings, fatal_code="task_unreadable" if task_err else None)
@@ -493,6 +533,15 @@ def build_task_why(
                     HintAction("Retry failed task", f"qexp retry {tid.value}"),
                 )
             )
+        if task is not None and is_supersede_attempt_eligible(task, ownership) and ownership and ownership.attempt_id:
+            hints.append(
+                supersede_attempt_hint(
+                    tid.value,
+                    ownership.attempt_id,
+                    ownership.reason,
+                    project_root=layout.shared_root,
+                )
+            )
         if not exp.found:
             summary = f"Task {tid.value} unavailable: {', '.join(exp.reasons)}."
         elif exp.ready:
@@ -502,6 +551,8 @@ def build_task_why(
             summary = f"Task {tid.value} failed{note}."
         else:
             summary = f"Task {tid.value} is {exp.phase}: {', '.join(exp.reasons)}."
+        if ownership is not None and ownership.unsupervised:
+            summary = f"{summary} Active claim is unsupervised."
         wt = tuple(warnings)
         return TaskWhyView(
             tid.value,
@@ -515,6 +566,7 @@ def build_task_why(
             exp.group_dispatch_state,
             tail_text,
             last,
+            ownership,
             coverage=cov,
             reason=cov.reason,
             warnings=wt,

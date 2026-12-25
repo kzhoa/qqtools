@@ -265,6 +265,7 @@ def test_setup_lifecycle_init_plan_up_drain_and_down_guards(monkeypatch: pytest.
         runtime_root,
         proj_a_root,
         machine_name=NODE_A,
+        allow_init=True,
         activate_cb=lambda rt: activated.append(rt) or {"status": "active"},
     )
     assert up_res.outcome == "ready"
@@ -544,11 +545,19 @@ def test_admin_ops_qualify_retire_rebind_repair_clean_unstick_and_upgrade_stub(
     assert unstick["outcome"] == "committed"
     assert sent == [tid.value]
 
-    # 3. repair_project repairs rank authority, advances obligations, and rebuilds projections.
-    rep = admin_ops.repair_project(shared_root, machine_name=NODE_A, max_steps=4, require_class_a_for_multiwriter=False)
-    assert rep["rank_repaired"] is True
-    assert rep["rebuilt_observation_shards"] == 16
-    assert rep["rebuilt_dependency_shards"] == 16
+    # 3. repair_project runs bounded resumable audit/repair until complete and rebuilds dirty scopes.
+    #    (commit_claim above used a sinkless ProjectStore, leaving fresh pending_writes on ready scopes.)
+    rep: dict[str, Any] = {}
+    for _ in range(4):
+        rep = admin_ops.repair_project(
+            shared_root, machine_name=NODE_A, max_steps=4, require_class_a_for_multiwriter=False
+        )
+        if rep["complete"]:
+            break
+    assert rep["complete"] is True
+    assert rep["rebuilt_ready_owners"] >= 1
+    assert rep["outcome"] == "blocked"
+    assert any(f.get("reason") == {"namespace": "projections", "code": "pending_writes"} for f in rep["findings"])
 
     # 4. clean_project prepares cleanup tombstone and advances obligation steps.
     cleaned = admin_ops.clean_project(
@@ -557,16 +566,15 @@ def test_admin_ops_qualify_retire_rebind_repair_clean_unstick_and_upgrade_stub(
     assert len(cleaned["prepared_obligations"]) == 1
 
     # 5. retire_machine requires an expired lease and retires the registered machine.
-    pstore.validate_and_renew_registration(
-        RegistrationRenewRequest(
-            machine_name=NODE_A,
-            runtime_id=ident.runtime_id,
-            registration_generation=binding.binding_generation,
-            lease_ttl_seconds=10.0,
-            now_utc=datetime(2020, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
-        ),
-        actor=agent_actor,
-    )
+    reg_store = pstore._registration_store  # noqa: SLF001
+    with reg_store._locked(NODE_A, write=True, global_reg=False):  # noqa: SLF001
+        head_reg = reg_store._cell(NODE_A).read_latest(ensure_durable=True)  # noqa: SLF001
+        assert hasattr(head_reg, "snapshot")
+        exp_payload = dict(head_reg.snapshot.payload)
+        exp_payload["last_renewed_at"] = "2020-01-01T00:00:00Z"
+        exp_payload["lease_expires_at"] = "2020-01-01T00:00:10Z"
+        exp_payload["updated_at"] = "2020-01-01T00:00:00Z"
+        reg_store._publish(NODE_A, head_reg.snapshot.rev, exp_payload)  # noqa: SLF001
     ret = admin_ops.retire_machine(
         shared_root,
         NODE_A,
@@ -704,7 +712,7 @@ def test_setup_lifecycle_adversarial_supersede_format_outcomes_and_sibling_drain
 
     # Ordinary register_project and active-lease allow_supersede must NOT supersede an actively eligible registration.
     setup_lifecycle.init_project(proj_a, machine_name=NODE_A)
-    b_a = setup_lifecycle.register_project(rt_a, proj_a, enabled=True, machine_name=NODE_A)
+    setup_lifecycle.register_project(rt_a, proj_a, enabled=True, machine_name=NODE_A)
     setup_lifecycle.init_agent_runtime(rt_b, machine_name=NODE_A)
     with pytest.raises(OperationalError) as sup_exc:
         setup_lifecycle.register_project(rt_b, proj_a, enabled=True, machine_name=NODE_A)
@@ -714,18 +722,15 @@ def test_setup_lifecycle_adversarial_supersede_format_outcomes_and_sibling_drain
     assert active_sup_exc.value.code == "registration_still_eligible"
     # Once the old lease has expired, allow_supersede=True succeeds.
     pstore_a = ProjectStore(proj_a, storage=DurableStore(), require_class_a_for_multiwriter=False)
-    ident_a = MachineIdentity(MachinePaths.resolve(rt_a)).load_readonly()
-    assert ident_a is not None
-    pstore_a.validate_and_renew_registration(
-        RegistrationRenewRequest(
-            machine_name=NODE_A,
-            runtime_id=ident_a.runtime_id,
-            registration_generation=b_a.binding_generation,
-            lease_ttl_seconds=10.0,
-            now_utc=datetime(2020, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
-        ),
-        actor=_agent_actor(ident_a.runtime_id, b_a.binding_generation),
-    )
+    reg_store_a = pstore_a._registration_store  # noqa: SLF001
+    with reg_store_a._locked(NODE_A, write=True, global_reg=False):  # noqa: SLF001
+        head_reg_a = reg_store_a._cell(NODE_A).read_latest(ensure_durable=True)  # noqa: SLF001
+        assert hasattr(head_reg_a, "snapshot")
+        exp_payload_a = dict(head_reg_a.snapshot.payload)
+        exp_payload_a["last_renewed_at"] = "2020-01-01T00:00:00Z"
+        exp_payload_a["lease_expires_at"] = "2020-01-01T00:00:10Z"
+        exp_payload_a["updated_at"] = "2020-01-01T00:00:00Z"
+        reg_store_a._publish(NODE_A, head_reg_a.snapshot.rev, exp_payload_a)  # noqa: SLF001
     superseded = setup_lifecycle.register_project(
         rt_b, proj_a, enabled=False, machine_name=NODE_A, allow_supersede=True
     )
@@ -1106,7 +1111,53 @@ def test_admin_ops_dual_crash_unstick_delivery_fence_and_full_recovery_lifecycle
     assert fence_exc.value.code == "delivery_fenced"
 
     # 5. Full RecoveryStore lifecycle via rebind_project (incl. failed precheck blocking confirm).
+    from datetime import timedelta as _td
+
+    from qqtools.plugins.qexp.project import ExpirePrelaunchRequest, RetireMachineRequest
+
     setup_lifecycle.disable_project(runtime_root, shared_root)
+    retire_dt = max(NOW, datetime.now(timezone.utc)) + _td(hours=2)
+    retire_clock = ClockObservation(
+        observation_id="obs-retire-rebind",
+        provider=ClockProviderKind.CHRONY,
+        observed_at=retire_dt,
+        monotonic_observed_at=500.0,
+        boot_id=BOOT_ID,
+        lower_error_seconds=0.005,
+        upper_error_seconds=0.005,
+        max_drift_rate=0.0001,
+        provider_margin_seconds=0.0,
+    )
+    cli_retire_actor = VerifiedActor.for_principal(PrincipalKind.CLI, machine_name=NODE_A)
+    cli_drain_actor = VerifiedActor.for_principal(PrincipalKind.CLI_DRAIN, machine_name=NODE_A)
+    for _tid_open, _claim_open, _tx_sfx in (
+        (tid_cons, claim_c.active_claim, "cons"),
+        (tid_empty, claim_e.active_claim, "empty"),
+    ):
+        assert _claim_open is not None
+        pstore.expire_prelaunch_claim(
+            ExpirePrelaunchRequest(
+                task_id=_tid_open,
+                tx_id=TxId(f"tx-exp-rebind-{_tx_sfx}"),
+                attempt_id=_claim_open.attempt_id,
+                fencing_token=_claim_open.fencing_token,
+                expired_at=retire_dt,
+                now_monotonic=500.0,
+            ),
+            reclaimer_clock=retire_clock,
+            actor=cli_drain_actor,
+        )
+    pstore.retire_machine(
+        RetireMachineRequest(
+            machine_name=NODE_A,
+            expected_generation=binding.binding_generation,
+            reason="rebind_test_retire",
+            now_utc=retire_dt,
+            now_monotonic=500.0,
+        ),
+        reclaimer_clock=retire_clock,
+        actor=cli_retire_actor,
+    )
     succ_gen = Incarnation("gen-successor-2")
     proof = SharedRetirementEvidence(
         project_id=binding.project_id,
@@ -1114,7 +1165,7 @@ def test_admin_ops_dual_crash_unstick_delivery_fence_and_full_recovery_lifecycle
         retired_generation=binding.binding_generation,
         successor_generation=succ_gen,
         retirement_proof_digest=DIGEST_A,
-        retired_at=NOW_ISO,
+        retired_at=retire_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
     prev = admin_ops.rebind_project(runtime_root, binding.project_id, action="preview", shared_proof=proof)
     assert prev["can_prepare"] is True
@@ -1177,6 +1228,13 @@ def test_admin_ops_dual_crash_unstick_delivery_fence_and_full_recovery_lifecycle
         confirm_generation=succ_gen,
     )
     assert conf["status"] == "confirmed"
+    shared_after = pstore.reader.read_machine_registration(NODE_A, ensure_durable=True)
+    assert shared_after is not None
+    assert shared_after.status == "eligible"
+    assert shared_after.registration_generation == succ_gen
+    from dataclasses import replace as _replace
+
+    agent_actor = _replace(agent_actor, registration_generation=succ_gen)
 
     # 6. Real LocalResponsibilityRecord + mismatched exit.json -> verify_exit_proof blocks commit_terminal.
     tid_bad_exit = _submit_one_task(shared_root, "bad-exit-rec")

@@ -241,9 +241,15 @@ def test_single_host_zero_bypass_init_submit_consume_sync_and_retry_cold_decisio
     )
     assert len(clone_res.task_ids) == 1
 
-    # admin_ops.repair_project also keeps everything clean (including dep:graph and all 16 dep shards).
-    rep = admin_ops.repair_project(shared_root, machine_name="box1")
-    assert rep["rebuilt_dependency_shards"] == 16
+    # admin_ops.repair_project verifies everything cleanly via bounded resumable FullAuditCoordinator.
+    rep: dict[str, object] = {}
+    for _ in range(4):
+        rep = admin_ops.repair_project(shared_root, machine_name="box1")
+        if rep["complete"]:
+            break
+    assert rep["complete"] is True
+    assert rep["healthy"] is True
+    assert rep["outcome"] == "completed"
     doc_final = inspect_project_doctor(facade, shared_root=shared_root, runtime_root=rt1, allow_volatile_for_test=True)
     assert doc_final.healthy is True, doc_final.checks
 

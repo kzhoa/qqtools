@@ -17,6 +17,7 @@ from qqtools.plugins.qexp.app.progress.policy import set_progress_policy, show_p
 from qqtools.plugins.qexp.app.progress.projector import (
     MAX_SNAPSHOT_V3_BYTES,
     SharedProgressProjectionLockRank,
+    progress_projection_lock_key,
     publish_v3_snapshot,
 )
 from qqtools.plugins.qexp.app.progress.pull_log import (
@@ -59,6 +60,7 @@ from qqtools.plugins.qexp.kernel import (
     VerifiedActor,
 )
 from qqtools.plugins.qexp.project.layout import ProjectLayout
+from qqtools.plugins.qexp.project.registration import RegisterMachineRequest
 from qqtools.plugins.qexp.project.scope_fence import ScopeFenceStore
 from qqtools.plugins.qexp.project.store import ProjectStore
 from qqtools.plugins.qexp.project.task_cell import (
@@ -75,6 +77,7 @@ from qqtools.plugins.qexp.project.tx import ProjectTx
 from qqtools.plugins.qexp.storage import (
     DurableStore,
     IoBoundaryViolationError,
+    LockOrderViolationError,
     ReadOnlyViolationError,
     StrictJsonCodec,
     assert_lock_stack_empty,
@@ -149,6 +152,15 @@ def _init_store_with_task(
     durable = DurableStore(codec=_CODEC)
     store = ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=False)
     store.initialize_project(actor=_CLI_ACTOR, project_id=_PROJECT_ID)
+    store.register_machine(
+        RegisterMachineRequest(
+            machine_name=_MACHINE,
+            runtime_id=_RUNTIME_ID,
+            shared_root=shared_root,
+            registration_generation=_REG_GEN,
+        ),
+        actor=_CLI_ACTOR,
+    )
     tid = _task_id(seed)
     aid = AttemptId(task_id=tid, attempt_number=1)
     token = FencingToken(1)
@@ -275,13 +287,16 @@ def test_projector_monotonic_seq_digest_fencing_and_lock_order(tmp_path: Path) -
             store, same_content_req, actor=_AGENT_ACTOR, registration_generation=_STALE_GEN, now_utc=_T1
         )
 
-    # Legal TASK(50) -> PROGRESS_PROJECTION(75) lock order succeeds; only TASK(50) remains held
+    # publish_v3_snapshot enforces SCHEMA(10, SH) -> MACHINE(67, SH) -> PROGRESS_PROJECTION(75, EX),
+    # so invoking it while holding TASK(50) fails fast with LockOrderViolationError.
     seq12_req = _make_payload_req(tid, aid, token, seq=12, current=5)
     with store.locks.exclusive(store.locks.task_key(tid)):
-        res3 = publish_v3_snapshot(store, seq12_req, actor=_AGENT_ACTOR, registration_generation=_REG_GEN, now_utc=_T1)
-        assert res3.accepted_progress_seq == 12
-        held_ranks = [key.rank for key, _ in store.locks.held_locks()]
-        assert held_ranks == [50]
+        with pytest.raises(LockOrderViolationError):
+            publish_v3_snapshot(store, seq12_req, actor=_AGENT_ACTOR, registration_generation=_REG_GEN, now_utc=_T1)
+        # Cleanup's direct TASK(50) -> PROGRESS_PROJECTION(75) lock ordering remains valid.
+        with store.locks.exclusive(progress_projection_lock_key(store.layout, tid), create=True):
+            assert [key.rank for key, _ in store.locks.held_locks()] == [50, 75]
+        assert [key.rank for key, _ in store.locks.held_locks()] == [50]
     assert_lock_stack_empty()
 
 

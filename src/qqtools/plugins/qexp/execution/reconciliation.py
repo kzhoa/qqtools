@@ -8,6 +8,7 @@ from typing import Any, Final, TypeAlias, cast
 
 from .. import kernel as _k
 from .. import machine as _m
+from ..machine import responsibilities as _mr
 from ..storage.codec import canonical_json_digest, freeze_json_value
 from ..storage.errors import StrictJsonError
 from . import evidence as _ev
@@ -80,6 +81,15 @@ def _digest_of(payload: Mapping[str, Any]) -> _k.Digest:
     return _k.Digest(canonical_json_digest(payload))
 
 
+def _parse_valid_digest(raw: object) -> _k.Digest | None:
+    if type(raw) is not str:
+        return None
+    try:
+        return _k.Digest(raw)
+    except _k.ValidationError:
+        return None
+
+
 def _absent(probe: ProcessProbeResult | None) -> bool:
     return probe is not None and probe.verdict is ProbeVerdict.ABSENT
 
@@ -100,6 +110,7 @@ class EvidenceBundle:
     terminations: tuple[_term.TerminationDecision, ...] = ()
     evidence_dir_readable: bool = True
     missing_files_proven_enoent: bool = True
+    spawn_failed: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         _check_opt(self, _EV_OPT)
@@ -109,6 +120,10 @@ class EvidenceBundle:
             _req(item, _term.TerminationDecision, "terminations[]")
         _k.require_strict_bool(self.evidence_dir_readable, "evidence_dir_readable")
         _k.require_strict_bool(self.missing_files_proven_enoent, "missing_files_proven_enoent")
+        if self.spawn_failed is not None:
+            if not isinstance(self.spawn_failed, Mapping):
+                raise _k.ValidationError("type_mismatch", "spawn_failed must be a Mapping or None.")
+            object.__setattr__(self, "spawn_failed", freeze_json_value(self.spawn_failed, field_name="spawn_failed"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +257,7 @@ class AdvanceEvidenceCleanup:
     task_id: _k.TaskId
     attempt_id: _k.AttemptId
     operation_id: _k.OperationId | None = None
+    shared_ack_verified: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -501,6 +517,107 @@ def _exit_plan(ctx: _Ctx, code: str, pending: _term.TerminationDecision | None =
     return ctx.plan(*actions, ctx.tr(_m.MarkLocalExited(proof, _reason(code)), code), r=_reason(code))
 
 
+def _is_abnormal_exit_candidate(ctx: _Ctx) -> bool:
+    return (
+        ctx.ev.registration is not None
+        and ctx.ev.exit_record is None
+        and ctx.ev.evidence_dir_readable
+        and ctx.ev.missing_files_proven_enoent
+        and _absent(ctx.w_probe)
+        and _absent(ctx.p_probe)
+    )
+
+
+def _spawn_failed_plan(ctx: _Ctx) -> ReconcilePlan:
+    sf = ctx.ev.spawn_failed
+    assert sf is not None
+    ident = ctx.rec.identity
+    if sf.get("kind") != "launch_spawn_failed":
+        return ctx.fault("spawn_failed_invalid", "invalid spawn_failed marker kind")
+    raw_code = sf.get("observed_exit_code")
+    if type(raw_code) is not int or raw_code == 0:
+        return ctx.fault("spawn_failed_invalid", "spawn_failed requires nonzero strict int observed_exit_code")
+    clm = ctx.rec.execution.launch_claimant
+    expected_pairs: list[tuple[str, Any]] = [
+        ("project_id", ident.project_id.value),
+        ("task_id", ident.task_id.value),
+        ("acquisition_id", ctx.rec.acquisition_id.value),
+    ]
+    if ident.attempt_id is not None:
+        expected_pairs.append(("attempt_id", ident.attempt_id.value))
+    if ident.fencing_token is not None:
+        expected_pairs.append(("fencing_token", ident.fencing_token.value))
+    if ctx.rec.execution.launch_id is not None:
+        expected_pairs.append(("launch_id", ctx.rec.execution.launch_id.value))
+    if clm is not None:
+        expected_pairs.append(("runner_nonce", clm.runner_nonce.value))
+    for field_name, expected in expected_pairs:
+        if sf.get(field_name) != expected:
+            return ctx.fault("spawn_failed_identity_mismatch", f"spawn_failed.{field_name} mismatch")
+    digest = _digest_of(sf)
+    proof: dict[str, Any] = {
+        "spawn_failed": True,
+        "exit_digest": digest.value,
+        "observed_exit_code": raw_code,
+        "signal": None,
+    }
+    return ctx.plan(
+        ctx.tr(_m.MarkLocalExited(proof, _reason("guardian_spawn_failed")), "guardian_spawn_failed"),
+        r=_reason("guardian_spawn_failed"),
+    )
+
+
+def _abnormal_exit_plan(
+    ctx: _Ctx,
+    code: str,
+    pending: _term.TerminationDecision | None = None,
+) -> ReconcilePlan:
+    reg = ctx.ev.registration
+    assert reg is not None
+    chk = _proofs.verify_running_proof(ctx.rec, reg)
+    if chk.verdict is _proofs.ProofCheckVerdict.INVALID or chk.digest is None:
+        return ctx.fault(chk.reason.code if chk.reason else "registration_invalid", "invalid", chk.reason)
+    if not ctx.has(_CAP_MUT):
+        return ctx.wait("capability_denied", "MUTATE_CAPACITY required", blk=True)
+    actions: list[ReconcileAction] = (
+        [ctx.term(pending.cause, pending.process_identity, pending.decision_id, mark_superseded=True)]
+        if pending is not None and ctx.has(_CAP_TERM)
+        else []
+    )
+    proof: dict[str, Any] = {
+        "abnormal_exit": True,
+        "exit_code_unknown": True,
+        "registration_digest": chk.digest.value,
+        "reason_code": code,
+    }
+    return ctx.plan(*actions, ctx.tr(_m.MarkLocalExited(proof, _reason(code)), code), r=_reason(code))
+
+
+def validate_task_tombstone_proof(
+    *,
+    task_tombstone: bool,
+    shared_proof_kind: str | None,
+    shared_proof_ref: str | None,
+    shared_proof_digest: object,
+) -> _k.Digest | None:
+    """Return validated tombstone ``Digest`` iff durable tombstone proof fields are complete."""
+    if (
+        not task_tombstone
+        or type(shared_proof_ref) is not str
+        or not shared_proof_ref
+        or shared_proof_kind not in (None, "task_cleaned_tombstone")
+    ):
+        return None
+    if type(shared_proof_digest) is _k.Digest:
+        return shared_proof_digest
+    if type(shared_proof_digest) is str:
+        try:
+            return _k.Digest(shared_proof_digest)
+        except _k.ValidationError:
+            return None
+    return None
+
+
 def _plan_may_have_sent(ctx: _Ctx) -> ReconcilePlan:
     rec, obs, ident, acq = ctx.rec, ctx.obs, ctx.rec.identity, ctx.rec.acquisition_id
     tx_id = rec.send_gate.tx_id
@@ -562,6 +679,42 @@ def _plan_may_have_sent(ctx: _Ctx) -> ReconcilePlan:
             ctx.tr(_m.MarkClaimProvenNoEffect(routed.tx_id, proof), "claim_proven_no_effect", routed.reason)
         )
     if type(routed) is _m.VerifyTombstoneAndSettleAction:
+        tombstone_digest = validate_task_tombstone_proof(
+            task_tombstone=obs.task_tombstone,
+            shared_proof_kind=obs.shared_proof_kind,
+            shared_proof_ref=obs.shared_proof_ref,
+            shared_proof_digest=obs.shared_proof_digest,
+        )
+        zero_evidence = (
+            not rec.execution.evidence_dir_created
+            and rec.execution.launch_id is None
+            and rec.execution.launch_claimant is None
+            and rec.execution.process_identity is None
+            and ctx.ev.evidence_dir_readable
+            and ctx.ev.missing_files_proven_enoent
+            and ctx.ev.intent_pending is None
+            and ctx.ev.launch_aborted is None
+            and ctx.ev.intent is None
+            and ctx.ev.registration is None
+            and ctx.ev.exit_record is None
+            and not ctx.ev.terminations
+            and ctx.ev.spawn_failed is None
+        )
+        if tombstone_digest is not None and zero_evidence:
+            if not ctx.has(_CAP_SET):
+                return ctx.wait("capability_denied", "MUTATE_CAPACITY | RECONCILE_SETTLED_CLEANUP required", blk=True)
+            assert obs.shared_proof_ref is not None
+            tr = _mr.SettleTombstonedMayHaveSent(
+                acquisition_id=rec.acquisition_id,
+                task_id=ident.task_id,
+                tx_id=tx_id,
+                expected_rev=rec.rev,
+                tombstone_proof_ref=obs.shared_proof_ref,
+                tombstone_proof_digest=tombstone_digest,
+                reconcile_input_digest=routed.input_digest,
+                zero_evidence_verified=True,
+            )
+            return ctx.plan(ctx.tr(tr, "task_cleaned_tombstone_settled", routed.reason))
         return ctx.wait("task_cleaned_tombstone_hold", "cannot skip capacity release", r=routed.reason)
     detail = routed.detail if type(routed) is _m.HoldAndReconcileAction else routed.tx_id.value
     return ctx.wait(routed.reason.code, detail, r=routed.reason)
@@ -794,6 +947,10 @@ def _plan_prelaunch(ctx: _Ctx) -> ReconcilePlan:
     if ev.intent is not None:
         if rec.state is _S.AUTH_PENDING:
             return ctx.plan(ctx.tr(_m.MarkLaunchPending(ev.intent.claimant), "launch_pending_bound"))
+        if ev.spawn_failed is not None:
+            if not _absent(ctx.w_probe):
+                return ctx.wait("awaiting_wrapper_exit_for_spawn_failed", "wrapper must be ABSENT")
+            return _spawn_failed_plan(ctx)
         if _absent(ctx.w_probe):
             ref = _reason("intent_without_registration_wrapper_dead")
             tr_u = _m.MarkLaunchUnverifiable(_digest_of(ev.intent.to_dict()), ref)
@@ -829,6 +986,8 @@ def _plan_live(ctx: _Ctx) -> ReconcilePlan:
         return ctx.plan(ctx.tr(_m.MarkDetachedHistorical(obs.supersede_tx_id), "detached_historical_marked"))
     if ctx.ev.exit_record is not None:
         return _exit_plan(ctx, "process_exited_verified")
+    if _is_abnormal_exit_candidate(ctx):
+        return _abnormal_exit_plan(ctx, "runner_exited_without_exit_record")
     if ex.detached_historical:
         return ctx.wait("detached_historical_running", "superseded attempt runs until exit")
     if not obs.observed:
@@ -862,9 +1021,22 @@ def _plan_terminating(ctx: _Ctx) -> ReconcilePlan:
     if ctx.ev.exit_record is not None:
         pend = dec if dec and dec.state is _term.TerminationState.PENDING else None
         return _exit_plan(ctx, "process_exited_during_termination", pend)
+    if _is_abnormal_exit_candidate(ctx):
+        pend = dec if dec and dec.state is _term.TerminationState.PENDING else None
+        return _abnormal_exit_plan(ctx, "runner_exited_without_exit_record", pend)
     if not ctx.has(_CAP_TERM):
         return ctx.wait("capability_denied", "MUTATE_CAPACITY | SEND_SIGNAL required", blk=True)
     if dec is None:
+        if ctx.obs.superseded:
+            if not ctx.obs.supersede_tx_id:
+                return ctx.observe("missing_supersede_tx_id", "lacks supersede_tx_id")
+            if not ex.process_identity or not ex.process_created_at:
+                return ctx.wait("missing_process_identity_for_termination", "missing process_identity")
+            ref = _reason("termination_superseded")
+            return ctx.plan(
+                ctx.tr(_m.MarkDetachedHistorical(ctx.obs.supersede_tx_id), "detached_historical_marked", ref),
+                r=ref,
+            )
         if not ex.process_identity:
             return ctx.wait("missing_process_identity_for_termination", "missing process_identity")
         return ctx.plan(
@@ -872,6 +1044,21 @@ def _plan_terminating(ctx: _Ctx) -> ReconcilePlan:
             r=_reason("recreate_termination_decision"),
         )
     if dec.shared_commitment is _term.SharedCommitmentState.PENDING:
+        if not ctx.obs.observed:
+            return ctx.observe("awaiting_shared_observation", "observe TERMINATING before commit_termination_signal")
+        if ctx.obs.superseded:
+            if not ctx.obs.supersede_tx_id:
+                return ctx.observe("missing_supersede_tx_id", "lacks supersede_tx_id")
+            if not ex.process_identity or not ex.process_created_at:
+                return ctx.wait("missing_process_identity_for_termination", "missing process_identity")
+            ref = _reason("termination_superseded")
+            actions: list[ReconcileAction] = []
+            if dec.state is _term.TerminationState.PENDING:
+                actions.append(ctx.term(dec.cause, dec.process_identity, dec.decision_id, mark_superseded=True))
+            actions.append(
+                ctx.tr(_m.MarkDetachedHistorical(ctx.obs.supersede_tx_id), "detached_historical_marked", ref)
+            )
+            return ctx.plan(*actions, r=ref)
         if not ctx.has(_CAP_PUB):
             return ctx.wait("capability_denied", "PUBLISH_EXECUTION_STATE required", blk=True)
         ref = _reason("commit_termination_signal")
@@ -881,6 +1068,7 @@ def _plan_terminating(ctx: _Ctx) -> ReconcilePlan:
             decision_id=_k.OperationId(dec.decision_id),
             requested_at=dec.created_at,
             reason=ref,
+            process_identity=dec.process_identity,
         )
         return ctx.plan(SubmitSharedSync(req), r=ref)
     if dec.state in (_term.TerminationState.CONFIRMED, _term.TerminationState.SUPERSEDED):
@@ -956,13 +1144,44 @@ def _plan_exit_awaiting_shared(ctx: _Ctx) -> ReconcilePlan:
     if proof is not None:
         raw_sig = proof.get("signal")
         sig = raw_sig if type(raw_sig) is int and raw_sig >= 0 else None
-        return ctx.commit_term(
-            _k.Digest(proof["exit_digest"]) if type(proof.get("exit_digest")) is str else _digest_of(proof),
-            None,
-            "cancelled" if is_cancelled else None,
-            signal=sig,
-            release_due_effect_id=eff_id,
-        )
+        raw_code = proof.get("observed_exit_code")
+        raw_exit_digest = proof.get("exit_digest")
+        if raw_exit_digest is not None:
+            parsed_digest = _parse_valid_digest(raw_exit_digest)
+            if parsed_digest is None:
+                return ctx.wait("incomplete_local_exit_proof", "local_exit_proof has malformed exit_digest")
+            digest = parsed_digest
+        else:
+            digest = _digest_of(proof)
+        is_abnormal = proof.get("abnormal_exit") is True or proof.get("exit_code_unknown") is True
+        if is_abnormal:
+            if (
+                proof.get("abnormal_exit") is not True
+                or proof.get("exit_code_unknown") is not True
+                or _parse_valid_digest(proof.get("registration_digest")) is None
+                or raw_code is not None
+            ):
+                return ctx.wait(
+                    "incomplete_local_exit_proof",
+                    "abnormal-exit local_exit_proof is incomplete or contradictory",
+                )
+            return ctx.commit_term(
+                digest,
+                None,
+                "cancelled" if is_cancelled else "failed",
+                signal=sig,
+                release_due_effect_id=eff_id,
+            )
+        if type(raw_code) is int:
+            term_status = "succeeded" if raw_code == 0 else ("cancelled" if is_cancelled else "failed")
+            return ctx.commit_term(
+                digest,
+                raw_code,
+                term_status,
+                signal=sig,
+                release_due_effect_id=eff_id,
+            )
+        return ctx.wait("incomplete_local_exit_proof", "local_exit_proof lacks valid observed_exit_code")
     return ctx.wait("missing_local_exit_proof", "EXIT_AWAITING_SHARED lacks local_exit_proof")
 
 
@@ -995,7 +1214,14 @@ def _plan_shared_settled(ctx: _Ctx) -> ReconcilePlan:
     )
     if (host := next((h for h in holders if h is not None), None)) is not None:
         host_id, boot_id = host.host_id, host.boot_id
-    elif ctx.local_host_scope is not None and rec.settlement.shared_proof_kind == "unconsumed_closed":
+    elif ctx.local_host_scope is not None and (
+        rec.settlement.shared_proof_kind == "unconsumed_closed"
+        or (
+            rec.settlement.shared_proof_kind in ("task_cleaned_tombstone", "proven_no_effect", "terminal_attempt")
+            and rec.execution.local_exit_proof is not None
+            and rec.execution.local_exit_proof.get("unstarted_closed") is True
+        )
+    ):
         host_id, boot_id = ctx.local_host_scope
     else:
         return ctx.wait("missing_host_boot_identity", "missing host_id and boot_id for receipt")
@@ -1122,12 +1348,24 @@ def plan_attempt_reconciliation(
         if not ctx.has(_CAP_RET):
             return ctx.wait("capability_denied", "RECONCILE_SETTLED_CLEANUP | CLEANUP_RECEIPT required", blk=True)
         assert ident.attempt_id is not None and record.cleanup_receipt is not None
+        rcpt = record.cleanup_receipt
+        shared_ack_verified = False
+        if rcpt.operation_id is not None and obs.observed:
+            if obs.task_tombstone is True:
+                shared_ack_verified = True
+            elif (
+                obs.shared_settled
+                and obs.shared_proof_ref == rcpt.receipt_id
+                and obs.shared_proof_digest == rcpt.digest()
+            ):
+                shared_ack_verified = True
         adv = AdvanceEvidenceCleanup(
             record.acquisition_id,
             ident.project_id,
             ident.task_id,
             ident.attempt_id,
-            record.cleanup_receipt.operation_id,
+            rcpt.operation_id,
+            shared_ack_verified=shared_ack_verified,
         )
         return ctx.plan(adv, r=_reason("advance_evidence_cleanup"))
     raise _k.ValidationError("unknown_state", f"Unsupported LocalResponsibilityState: {s!r}")
@@ -1148,4 +1386,5 @@ __all__ = (
     "SubmitResponsibilityTransition",
     "SubmitSharedSync",
     "plan_attempt_reconciliation",
+    "validate_task_tombstone_proof",
 )

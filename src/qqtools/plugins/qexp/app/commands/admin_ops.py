@@ -26,6 +26,7 @@ from ...kernel import (
     ClockObservation,
     Digest,
     ExpectedRevision,
+    FailClosedError,
     FencingToken,
     Incarnation,
     InstanceId,
@@ -70,6 +71,7 @@ from ...project import (
     CloseUnconsumedLaunchRequest,
     CommitTerminalRequest,
     ExpirePrelaunchRequest,
+    LockSpec,
     MountQualificationRecord,
     ProjectStore,
     ProjectTruthReader,
@@ -79,6 +81,7 @@ from ...project import (
     canonicalize_shared_root,
     read_project_identity,
 )
+from ...projections.coverage.vector import ProjectionUnavailableError
 from ...projections.dependencies.index import DependencyIndex
 from ...projections.observation import ObservationQueryStore
 from ...projections.observation.index import ObservationIndex
@@ -91,6 +94,7 @@ from ...projections.sink import ProjectionSinkImpl
 from ...storage import DurableStore, LockHierarchy, LockKey, StorageError, os_env
 from ...storage.mount_qual import (
     FaultInjectedMountHooks,
+    _validate_probe_run_id,
     run_single_host_qualification_sim,
     run_two_endpoint_probe_side,
 )
@@ -99,6 +103,11 @@ from .models import MountQualificationCommandResult, OperationalError, UsageErro
 from .task_ops import LateBoundProjectionSink
 
 _SCHEDULER_LOCK_RANK: Final[int] = 10
+_MIN_AUDIT_STEP_OPS: Final[int] = 32
+_AUDIT_OPS_PER_ITEM: Final[int] = 4
+_MIN_AUDIT_STEP_BYTES: Final[int] = 4 * 1024 * 1024
+_AUDIT_BYTES_PER_ITEM: Final[int] = 256 * 1024
+_MAX_AUDIT_STEP_BYTES: Final[int] = 16 * 1024 * 1024
 _CLI_DRAIN_ACTIONS: Final[frozenset[str]] = frozenset(
     {"close_unconsumed", "expire_prelaunch", "commit_terminal", "reconcile_tx"}
 )
@@ -106,7 +115,11 @@ _CLI_DRAIN_ACTIONS: Final[frozenset[str]] = frozenset(
 UpgradeAction = Literal["advance", "pause", "plan", "apply", "validate", "resume"]
 _UPGRADE_ACTIONS: Final[frozenset[str]] = frozenset({"advance", "pause", "plan", "apply", "validate", "resume"})
 _OFFLINE_GUIDANCE: Final[str] = (
-    "Format-7 projects require no in-place upgrade. Use the external offline migration tool for legacy Format 5/6 roots."
+    "Format-7 projects require no in-place upgrade and no offline migration converter is shipped. "
+    "For legacy Format 5/6 roots, follow the L3 archive-and-reinitialize cutover runbook in "
+    "docs/spec/qexp/qexp_upgrade_guide.md: drain and stop v1.4 agents/workloads, archive legacy "
+    ".qexp and machine runtime roots, then reinitialize with `qexp agent init` and `qexp project init` "
+    "(or `qexp up --init`)."
 )
 
 
@@ -212,6 +225,16 @@ def _build_notifying_store(
     return pstore
 
 
+def _ensure_sim_cannot_overwrite_class_a(pstore: ProjectStore) -> None:
+    existing = pstore.reader.read_mount_qualification()
+    if existing is not None and existing.qualified is True:
+        raise OperationalError(
+            "Project already has a verified Class A mount qualification; "
+            "pass --force to replace it with a single-host simulation.",
+            code="mount_qualification_protected",
+        )
+
+
 def qualify_mount(
     shared_root: Path | str,
     *,
@@ -225,16 +248,25 @@ def qualify_mount(
     barrier_timeout_seconds: float = 30.0,
     fault_hooks: FaultInjectedMountHooks | None = None,
     allow_volatile_for_test: bool = False,
+    force: bool = False,
     storage: DurableStore | None = None,
 ) -> MountQualificationCommandResult:
     """Run Class A mount probes and persist ``project/mount-qualification.json``."""
     canonical = _control_root(shared_root)
     store = storage if storage is not None else DurableStore()
-    if role is not None or mode == "two_endpoint":
+    pstore = ProjectStore(canonical, storage=store)
+    is_two_endpoint = role is not None or mode == "two_endpoint"
+    if not is_two_endpoint and not force:
+        _ensure_sim_cannot_overwrite_class_a(pstore)
+    if is_two_endpoint:
         if role is None or not probe_run_id:
             raise UsageError(
                 "two_endpoint qualification requires both role and probe_run_id.", code="missing_probe_args"
             )
+        try:
+            _validate_probe_run_id(probe_run_id)
+        except ValueError as exc:
+            raise UsageError(str(exc), code="invalid_probe_run_id") from exc
         report = run_two_endpoint_probe_side(
             role,
             canonical,
@@ -248,8 +280,18 @@ def qualify_mount(
     if runtime_root is not None:
         _resolve_paths(runtime_root, allow_volatile_for_test=allow_volatile_for_test)
     record = MountQualificationRecord.from_report(report, canonical_shared_root=canonical)
-    pstore = ProjectStore(canonical, storage=store)
-    pstore.write_mount_qualification(record, actor=actor if actor is not None else _cli_actor(machine_name))
+    resolved_actor = actor if actor is not None else _cli_actor(machine_name)
+    if not is_two_endpoint and not force:
+        with pstore.locks.acquire_specs(
+            (
+                LockSpec(pstore.locks.schema_key(), mode="shared", create=False),
+                LockSpec(pstore.locks.project_config_key(), mode="exclusive", create=True),
+            )
+        ):
+            _ensure_sim_cannot_overwrite_class_a(pstore)
+            pstore.write_mount_qualification(record, actor=resolved_actor)
+    else:
+        pstore.write_mount_qualification(record, actor=resolved_actor)
     qual_class = (
         "class_a"
         if record.qualified
@@ -590,6 +632,72 @@ def _classify_auto_unstick(
     )
 
 
+def _parse_unstick_expected_target(raw: AttemptId | str) -> tuple[AttemptId, FencingToken | None]:
+    """Parse ``<attempt_id>`` or canonical ``reservation:<attempt_id>:<fencing_token>``."""
+    if type(raw) is AttemptId:
+        return raw, None
+    if isinstance(raw, str) and raw.startswith("reservation:"):
+        parts = raw.split(":")
+        if len(parts) != 3 or not parts[1] or not parts[2]:
+            raise UsageError(
+                f"Invalid reservation target token {raw!r}; expected reservation:<attempt_id>:<fencing_token>.",
+                code="invalid_expected_target",
+            )
+        aid = AttemptId.parse(parts[1])
+        try:
+            tok_int = int(parts[2], 10)
+        except ValueError as exc:
+            raise UsageError(
+                f"Invalid fencing token in {raw!r}; expected positive integer.",
+                code="invalid_expected_target",
+            ) from exc
+        if tok_int <= 0 or str(tok_int) != parts[2]:
+            raise UsageError(
+                f"Invalid fencing token in {raw!r}; expected canonical positive integer.",
+                code="invalid_expected_target",
+            )
+        return aid, FencingToken(tok_int)
+    return AttemptId.parse(raw), None
+
+
+def _validate_reservation_target(
+    canonical: Path,
+    tid: TaskId,
+    aid: AttemptId,
+    expected_token: FencingToken,
+    *,
+    storage: DurableStore,
+) -> None:
+    """Verify reservation target matches the task's active BOUNDED_LEASE claim."""
+    from ...kernel import AuthorityMode
+
+    reader = ProjectTruthReader(canonical, storage=storage)
+    task = reader.read_task(tid)
+    if task is None:
+        raise OperationalError(f"Task {tid.value} not found.", code="task_not_found")
+    claim = task.active_claim
+    if claim is None:
+        raise OperationalError(
+            f"Task {tid.value} has no active claim matching reservation target {aid.value}.",
+            code="expected_target_mismatch",
+        )
+    if claim.attempt_id != aid:
+        raise OperationalError(
+            f"Expected attempt {aid.value} does not match current attempt {claim.attempt_id.value}.",
+            code="expected_target_mismatch",
+        )
+    if claim.authority_mode is not AuthorityMode.BOUNDED_LEASE:
+        raise OperationalError(
+            f"Task {tid.value} attempt {aid.value} is not an active BOUNDED_LEASE claim.",
+            code="expected_target_not_bounded_lease",
+        )
+    if claim.fencing_token != expected_token:
+        raise OperationalError(
+            f"Expected fencing token {expected_token.value} does not match current token {claim.fencing_token.value}.",
+            code="expected_target_mismatch",
+        )
+
+
 def unstick_attempt(
     shared_root: Path | str,
     runtime_root: Path | str,
@@ -620,11 +728,20 @@ def unstick_attempt(
     """Recover a stuck prelaunch/attempt via L2 reconciliation and post-lock notifications."""
     paths = _resolve_paths(runtime_root, env=environ, allow_volatile_for_test=allow_volatile_for_test)
     tid = task_id if type(task_id) is TaskId else TaskId(task_id)
-    aid = attempt_id if type(attempt_id) is AttemptId else AttemptId.parse(attempt_id)
+    aid, parsed_token = _parse_unstick_expected_target(attempt_id)
     mname = machine_name if type(machine_name) is MachineName else MachineName(machine_name or "local")
     store = storage if storage is not None else DurableStore()
     canonical = _control_root(shared_root)
     pid = read_project_identity(canonical, storage=store).project_id
+    if parsed_token is not None:
+        if fencing_token is not None:
+            supplied_tok = fencing_token if type(fencing_token) is FencingToken else FencingToken(fencing_token)
+            if supplied_tok != parsed_token:
+                raise UsageError(
+                    "Conflicting fencing_token and reservation target token.",
+                    code="invalid_expected_target",
+                )
+        _validate_reservation_target(canonical, tid, aid, parsed_token, storage=store)
     ident = MachineIdentity(paths).load_readonly()
     binding = next((b for b in ProjectRegistry(paths).load_uncached().bindings if b.project_id == pid), None)
     eff_fence = (
@@ -656,11 +773,16 @@ def unstick_attempt(
         else (AcquisitionId(acquisition_id) if acquisition_id else None)
     )
     bundle = _read_bundle(paths.root, pid, aid)
-    chosen = (
-        _classify_auto_unstick(paths, pstore, pid, tid, aid, acq_arg, bundle, tx_id=tx_id, subject_kind=subject_kind)
-        if action == "auto"
-        else action
-    )
+    if parsed_token is not None and action == "auto":
+        chosen = "expire_prelaunch"
+    else:
+        chosen = (
+            _classify_auto_unstick(
+                paths, pstore, pid, tid, aid, acq_arg, bundle, tx_id=tx_id, subject_kind=subject_kind
+            )
+            if action == "auto"
+            else action
+        )
     if actor is not None:
         resolved_actor = actor
     else:
@@ -674,7 +796,7 @@ def unstick_attempt(
     token = (
         fencing_token
         if type(fencing_token) is FencingToken
-        else (FencingToken(fencing_token) if fencing_token is not None else None)
+        else (FencingToken(fencing_token) if fencing_token is not None else parsed_token)
     )
     resolved_tx = (
         tx_id
@@ -701,14 +823,41 @@ def unstick_attempt(
         )
         return {"action": chosen, "task_id": tid.value, "attempt_id": aid.value, "outcome": str(out.status)}
     if chosen == "expire_prelaunch":
-        if reclaimer_clock is None or token is None:
+        if token is None:
+            raise UsageError("expire_prelaunch requires fencing_token.")
+        clock = (
+            reclaimer_clock
+            if reclaimer_clock is not None
+            else (observe_local_clock(policy=pstore.reader.read_lease_policy()) if parsed_token is not None else None)
+        )
+        if clock is None:
             raise UsageError("expire_prelaunch requires reclaimer_clock and fencing_token.")
         out = pstore.expire_prelaunch_claim(
             ExpirePrelaunchRequest(tid, aid, token, tx_id=resolved_tx, reason=reason),
-            reclaimer_clock=reclaimer_clock,
+            reclaimer_clock=clock,
             actor=resolved_actor,
         )
-        return {"action": chosen, "task_id": tid.value, "attempt_id": aid.value, "outcome": str(out.status)}
+        committed_phase = (
+            out.decision.summary.get("terminal_phase")
+            if out.decision is not None and isinstance(out.decision.summary, Mapping)
+            else None
+        )
+        local_cleanup = "not_checked"
+        if parsed_token is not None:
+            try:
+                rec = _find_local_record(paths, pid, tid, aid, acq_arg)
+                local_cleanup = "pending_local_cleanup" if rec is not None else "no_local_record"
+            except OperationalError:
+                local_cleanup = "unavailable"
+        return {
+            "action": chosen,
+            "task_id": tid.value,
+            "attempt_id": aid.value,
+            "outcome": str(out.status),
+            "committed_phase": committed_phase,
+            "shared_requeued": (out.status in {"expired", "replayed"} and committed_phase == "queued"),
+            "local_reservation_cleanup": local_cleanup,
+        }
     if chosen == "reconcile_tx":
         if subject_kind is None:
             raise UsageError("reconcile_tx requires subject_kind.")
@@ -929,18 +1078,31 @@ def rebind_project(
             raise UsageError("prepare requires shared_proof and expected_digest.")
         dig = expected_digest if type(expected_digest) is Digest else Digest(expected_digest)
         op = recovery.prepare(pid, operation_id=op_id, expected_digest=dig, shared_proof=shared_proof)
-        return {"action": action, "operation_id": op_id.value, "phase": getattr(op, "phase", "busy")}
+        if isinstance(op, BusyLockYield):
+            return {"action": action, "operation_id": op_id.value, "phase": "busy", "status": "busy"}
+        return {"action": action, "operation_id": op_id.value, "phase": op.phase}
     if action == "install_successor":
         op = recovery.install_disabled_successor(pid, op_id)
-        return {"action": action, "operation_id": op_id.value, "phase": getattr(op, "phase", "busy")}
+        if isinstance(op, BusyLockYield):
+            return {"action": action, "operation_id": op_id.value, "phase": "busy", "status": "busy"}
+        return {"action": action, "operation_id": op_id.value, "phase": op.phase}
     if action == "record_precheck":
         if precheck_outcome is None:
             raise UsageError("record_precheck requires precheck_outcome.")
         op = recovery.record_precheck_result(pid, op_id, precheck_outcome)
+        if isinstance(op, BusyLockYield):
+            return {
+                "action": action,
+                "operation_id": op_id.value,
+                "phase": "busy",
+                "status": "busy",
+                "precheck_passed": precheck_outcome.passed,
+                "failure_reasons": list(precheck_outcome.failure_reasons),
+            }
         return {
             "action": action,
             "operation_id": op_id.value,
-            "phase": getattr(op, "phase", "busy"),
+            "phase": op.phase,
             "precheck_passed": precheck_outcome.passed,
             "failure_reasons": list(precheck_outcome.failure_reasons),
             "status": "completed" if precheck_outcome.passed else "failed",
@@ -948,7 +1110,148 @@ def rebind_project(
     if confirm_generation is None:
         raise UsageError("confirm requires confirm_generation.")
     gen = confirm_generation if type(confirm_generation) is Incarnation else Incarnation(confirm_generation)
+    # S2-4: Ensure a verified eligible shared successor registration exists BEFORE local confirmation.
+    from ...machine import ActiveRecoveryFence, MachineConfigStore
+    from ...project import RegisterMachineRequest
+
+    op_cur = recovery.read_operation(op_id)
+    if op_cur is None:
+        raise OperationalError(f"Recovery operation {op_id.value!r} not found.", code="operation_not_found")
+    if op_cur.project_id != pid:
+        raise OperationalError(
+            f"Recovery operation {op_id.value!r} belongs to project {op_cur.project_id.value!r}, not {pid.value!r}.",
+            code="project_id_mismatch",
+        )
+    if op_cur.successor_generation != gen:
+        raise OperationalError(
+            f"Confirmation generation {gen.value!r} does not match operation successor generation "
+            f"{op_cur.successor_generation.value!r}.",
+            code="confirmation_generation_mismatch",
+        )
+    snap_cur = registry.load_uncached()
+    if op_cur.phase == "confirmed" or op_id in snap_cur.confirmed_recoveries:
+        receipt = recovery.confirm_enablement(pid, op_id, confirm_generation=gen)
+        if isinstance(receipt, BusyLockYield):
+            return {"action": action, "operation_id": op_id.value, "phase": "busy", "status": "busy"}
+        return {
+            "action": action,
+            "operation_id": op_id.value,
+            "status": "confirmed" if hasattr(receipt, "receipt_digest") else "busy",
+        }
+    expected_fence = ActiveRecoveryFence(op_id, "awaiting_confirmation")
+    fence_matches_awaiting = snap_cur.active_recoveries.get(pid) == expected_fence
+    if op_cur.phase != "awaiting_confirmation" and not fence_matches_awaiting:
+        raise MachineError(
+            "recovery_phase_mismatch",
+            f"Recovery operation {op_id.value!r} is in phase {op_cur.phase!r}, expected 'awaiting_confirmation'.",
+        )
+    if op_cur.precheck_outcome is None or not op_cur.precheck_outcome.passed:
+        raise OperationalError(
+            f"Recovery operation {op_id.value!r} cannot be confirmed without a passing precheck outcome.",
+            code="precheck_not_passed",
+            details={"operation_id": op_id.value, "phase": op_cur.phase},
+        )
+    cfg = MachineConfigStore(paths).load_readonly()
+    if cfg is None or cfg.machine_name != op_cur.machine_name:
+        configured = None if cfg is None else cfg.machine_name.value
+        raise OperationalError(
+            f"Configured local machine name {configured!r} does not match recovery operation machine "
+            f"{op_cur.machine_name.value!r}.",
+            code="name_mismatch",
+            details={
+                "binding_machine_name": op_cur.machine_name.value,
+                "configured_machine_name": configured,
+            },
+        )
+    ident = MachineIdentity(paths).load_readonly()
+    if ident is None:
+        raise OperationalError(
+            "Local machine identity is not initialized.",
+            code="machine_not_initialized",
+        )
+    if not fence_matches_awaiting:
+        raise OperationalError(
+            f"Active recovery fence for project {pid.value!r} does not match awaiting_confirmation "
+            f"for operation {op_id.value!r}.",
+            code="recovery_fence_mismatch",
+        )
+    cur_binding = next((b for b in snap_cur.bindings if b.project_id == pid), None)
+    if cur_binding is None:
+        raise OperationalError(f"Project binding not found for {pid.value!r}.", code="project_not_registered")
+    if (
+        cur_binding.enabled
+        or cur_binding.recovery_operation_id != op_cur.operation_id
+        or cur_binding.recovery_previous_generation != op_cur.previous_generation
+        or cur_binding.binding_generation != op_cur.successor_generation
+        or cur_binding.machine_name != op_cur.machine_name
+        or cur_binding.runtime_id != ident.runtime_id
+        or (op_cur.shared_proof.shared_root is not None and cur_binding.shared_root != op_cur.shared_proof.shared_root)
+    ):
+        raise OperationalError(
+            f"Local binding for project {pid.value!r} does not match the fenced disabled successor for "
+            f"recovery operation {op_id.value!r}.",
+            code="recovery_binding_mismatch",
+        )
+    pstore = ProjectStore(cur_binding.shared_root, storage=DurableStore())
+    existing_shared = pstore.reader.read_machine_registration(op_cur.machine_name, ensure_durable=True)
+    if (
+        existing_shared is not None
+        and existing_shared.status == "eligible"
+        and existing_shared.runtime_id == cur_binding.runtime_id
+        and existing_shared.registration_generation == op_cur.successor_generation
+    ):
+        pass
+    elif (
+        existing_shared is None
+        or existing_shared.status != "retired"
+        or existing_shared.registration_generation != op_cur.previous_generation
+    ):
+        raise OperationalError(
+            f"Shared registration for {op_cur.machine_name.value!r} does not match retired predecessor generation "
+            f"{op_cur.previous_generation.value!r}.",
+            code="shared_predecessor_mismatch",
+            details={
+                "expected_previous_generation": op_cur.previous_generation.value,
+                "actual_status": None if existing_shared is None else existing_shared.status,
+                "actual_generation": (
+                    None if existing_shared is None else existing_shared.registration_generation.value
+                ),
+            },
+        )
+    else:
+        ttl = float(pstore.reader.read_lease_policy().ttl_seconds)
+        reg_actor = _cli_actor(
+            op_cur.machine_name,
+            runtime_id=cur_binding.runtime_id,
+            reg_gen=op_cur.successor_generation,
+        )
+        pstore.register_machine(
+            RegisterMachineRequest(
+                machine_name=op_cur.machine_name,
+                runtime_id=cur_binding.runtime_id,
+                shared_root=cur_binding.shared_root,
+                host_id=ident.host_id,
+                registration_generation=op_cur.successor_generation,
+                supersede_existing=False,
+                lease_ttl_seconds=ttl,
+                expected_retired_generation=op_cur.previous_generation,
+            ),
+            actor=reg_actor,
+        )
+        verified_shared = pstore.reader.read_machine_registration(op_cur.machine_name, ensure_durable=True)
+        if (
+            verified_shared is None
+            or verified_shared.status != "eligible"
+            or verified_shared.runtime_id != cur_binding.runtime_id
+            or verified_shared.registration_generation != op_cur.successor_generation
+        ):
+            raise OperationalError(
+                "Shared successor registration could not be verified as eligible after publication.",
+                code="shared_successor_verification_failed",
+            )
     receipt = recovery.confirm_enablement(pid, op_id, confirm_generation=gen)
+    if isinstance(receipt, BusyLockYield):
+        return {"action": action, "operation_id": op_id.value, "phase": "busy", "status": "busy"}
     return {
         "action": action,
         "operation_id": op_id.value,
@@ -964,7 +1267,7 @@ def _run_obligations(
     max_steps: int,
     budget: WorkBudget | None,
     local_cleanup_port: LocalCleanupPort | None = None,
-) -> tuple[int, bool]:
+) -> tuple[int, bool, bool]:
     pid = pstore.reader.read_project_identity().project_id
     runner = ObligationRunner()
     ctx = RunnerContext(
@@ -989,10 +1292,114 @@ def _run_obligations(
         )
     )
     for step in range(1, max_steps + 1):
+        if work_budget.snapshot().exhaustion_reason is not None:
+            return step - 1, False, True
         report = runner.advance_step(ctx, work_budget, actor=actor, local_cleanup_port=local_cleanup_port)
         if report.obligation_id is None and report.idle_clear:
-            return step, True
-    return max_steps, False
+            return step, True, False
+        exhausted = work_budget.snapshot().exhaustion_reason is not None or (
+            report.reason is not None and report.reason.code == "budget_exhausted"
+        )
+        if exhausted:
+            return step, False, True
+    return max_steps, False, False
+
+
+def _serialize_reason(reason: Any) -> dict[str, str] | str | None:
+    if reason is None:
+        return None
+    if hasattr(reason, "namespace") and hasattr(reason, "code"):
+        return {"namespace": str(reason.namespace), "code": str(reason.code)}
+    return str(reason)
+
+
+def _serialize_coverage(coverage: Any) -> dict[str, Any] | None:
+    if coverage is None:
+        return None
+    state = getattr(coverage, "state", None)
+    verdict = getattr(coverage, "verdict", None)
+    return {
+        "state": state.value if hasattr(state, "value") else state,
+        "verdict": verdict.value if hasattr(verdict, "value") else verdict,
+        "reason": _serialize_reason(getattr(coverage, "reason", None)),
+        "dirty_scope_ids": [
+            s.value if hasattr(s, "value") else str(s) for s in getattr(coverage, "dirty_scope_ids", ())
+        ],
+        "omitted_count": int(getattr(coverage, "omitted_count", 0)),
+        "overflow_count": int(getattr(coverage, "overflow_count", 0)),
+        "full_rescan_required": bool(getattr(coverage, "full_rescan_required", False)),
+    }
+
+
+def _serialize_budget(budget_state: Any, budget: WorkBudget) -> dict[str, Any]:
+    snap = budget_state if budget_state is not None else budget.snapshot()
+    policy = budget.policy
+    reason = getattr(snap, "exhaustion_reason", None)
+    return {
+        "items_used": int(snap.items_consumed),
+        "items_limit": int(policy.items_limit),
+        "operations_used": int(snap.operations_consumed),
+        "operations_reserved": int(snap.operations_reserved),
+        "operations_limit": int(policy.operations_limit),
+        "bytes_used": int(snap.bytes_consumed),
+        "bytes_reserved": int(snap.bytes_reserved),
+        "bytes_limit": int(policy.bytes_limit),
+        "elapsed_ms": int(budget.elapsed_ms()),
+        "soft_deadline_ms": int(policy.soft_deadline_ms),
+        "deadline_overrun_ms": int(snap.deadline_overrun_ms),
+        "exhausted": reason is not None,
+        "exhausted_reason": None if reason is None else (reason.value if hasattr(reason, "value") else str(reason)),
+    }
+
+
+def _partial_repair_envelope(
+    *,
+    shared_root: str,
+    project_id: str,
+    budget: WorkBudget,
+    phase: str | None,
+    message: str,
+    outcome: Literal["completed", "partial", "blocked"] = "partial",
+    complete: bool = False,
+    healthy: bool = False,
+) -> dict[str, Any]:
+    return {
+        "shared_root": shared_root,
+        "complete": complete,
+        "incomplete": not complete,
+        "healthy": healthy,
+        "outcome": outcome,
+        "rerun_required": outcome == "partial" or not complete,
+        "scope": {
+            "kind": "full_project",
+            "project_id": project_id,
+            "work_generation": None,
+        },
+        "phase": phase,
+        "phases_completed": [],
+        "next_cursor": None,
+        "budget": _serialize_budget(budget.snapshot(), budget),
+        "repaired": [],
+        "repaired_count": 0,
+        "blocked": [],
+        "blocked_count": 0,
+        "warnings": [],
+        "retry_intervention": False,
+        "max_work_items": min(64, max(1, budget.policy.items_limit)),
+        "message": message,
+        "findings": [],
+        "findings_omitted": 0,
+        "next_due_at": None,
+        "coverage": None,
+    }
+
+
+def _read_rank_max(pstore: ProjectStore) -> int | None:
+    try:
+        bounds = pstore.reader.read_rank_authority()
+    except Exception:
+        return None
+    return None if bounds.empty else bounds.max_rank
 
 
 def repair_project(
@@ -1008,7 +1415,7 @@ def repair_project(
     require_class_a_for_multiwriter: bool | None = None,
     storage: DurableStore | None = None,
 ) -> dict[str, Any]:
-    """Explicit opt-in L1/L2 repair (rank authority, obligations, and projection rebuilds)."""
+    """Explicit opt-in L1/L2 repair bounded by a single shared ``WorkBudget``."""
     store = storage if storage is not None else DurableStore()
     mname = machine_name if type(machine_name) is MachineName else MachineName(machine_name or "local")
     resolved_actor = actor if actor is not None else _cli_actor(mname)
@@ -1018,75 +1425,122 @@ def repair_project(
         else require_class_a_for_multiwriter
     )
     pstore = ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=effective_class_a)
-    rank_max = pstore.repair_rank_authority(actor=resolved_actor).max_rank if repair_ranks else None
-    steps, drained = (
-        _run_obligations(pstore, mname, resolved_actor, max_steps=max_steps, budget=budget)
-        if run_obligations
-        else (0, False)
+    project_id = pstore.reader.read_project_identity().project_id.value
+    work_budget = (
+        budget
+        if budget is not None
+        else WorkBudget(
+            WorkBudgetPolicy(
+                items_limit=max(64, max_steps * 16),
+                operations_limit=max(512, max_steps * 64),
+                bytes_limit=_MAX_AUDIT_STEP_BYTES,
+                soft_deadline_ms=5_000,
+            ),
+            clock_ns=time.monotonic_ns,
+        )
     )
+    shared_root_str = str(pstore.layout.shared_root)
+    if not repair_ranks and not run_obligations and not rebuild_projections:
+        env = _partial_repair_envelope(
+            shared_root=shared_root_str,
+            project_id=project_id,
+            budget=work_budget,
+            phase=None,
+            message="No repair actions requested.",
+            outcome="completed",
+            complete=True,
+            healthy=True,
+        )
+        return {
+            **env,
+            "rank_repaired": False,
+            "rank_max": None,
+            "obligation_steps": 0,
+            "obligations_drained": True,
+            "rebuilt_observation_shards": 0,
+            "rebuilt_ready_owners": 0,
+            "rebuilt_dependency_shards": 0,
+        }
+
+    steps, drained, obligations_exhausted = (
+        _run_obligations(pstore, mname, resolved_actor, max_steps=max_steps, budget=work_budget)
+        if run_obligations
+        else (0, True, False)
+    )
+    if not repair_ranks and not rebuild_projections:
+        env = _partial_repair_envelope(
+            shared_root=shared_root_str,
+            project_id=project_id,
+            budget=work_budget,
+            phase="obligations",
+            message="Repair complete." if drained else "Repair incomplete; rerun to continue.",
+            outcome="completed" if drained else "partial",
+            complete=drained,
+            healthy=drained,
+        )
+        return {
+            **env,
+            "rank_repaired": False,
+            "rank_max": None,
+            "obligation_steps": steps,
+            "obligations_drained": drained,
+            "rebuilt_observation_shards": 0,
+            "rebuilt_ready_owners": 0,
+            "rebuilt_dependency_shards": 0,
+        }
+
+    if obligations_exhausted or work_budget.snapshot().exhaustion_reason is not None:
+        env = _partial_repair_envelope(
+            shared_root=shared_root_str,
+            project_id=project_id,
+            budget=work_budget,
+            phase="obligations" if run_obligations else None,
+            message="Repair incomplete; budget exhausted before full audit.",
+            outcome="partial",
+            complete=False,
+            healthy=False,
+        )
+        return {
+            **env,
+            "rank_repaired": False,
+            "rank_max": None,
+            "obligation_steps": steps,
+            "obligations_drained": drained,
+            "rebuilt_observation_shards": 0,
+            "rebuilt_ready_owners": 0,
+            "rebuilt_dependency_shards": 0,
+        }
+
+    audit_res = audit_repair_project(
+        shared_root,
+        machine_name=mname,
+        max_work_items=min(64, max(1, work_budget.policy.items_limit)),
+        repair_projections=rebuild_projections,
+        repair_ranks=repair_ranks,
+        budget=work_budget,
+        actor=resolved_actor,
+        require_class_a_for_multiwriter=effective_class_a,
+        storage=store,
+    )
+    rank_repaired = any(
+        f.get("severity") == "info" and f.get("code") == "rank_authority_repaired" for f in audit_res["findings"]
+    )
+    rank_max = _read_rank_max(pstore) if repair_ranks else None
     rebuilt_obs = rebuilt_ready = rebuilt_deps = 0
     if rebuild_projections:
-        from ...kernel import ExpectedRevision, Revision, ScopeKey, TxId
-        from ...project.scope_fence import CommitScopeRebuildRequest
-        from ...storage import canonical_json_digest
-
-        pstore.materialize_pending_dependency_tx(actor=resolved_actor)
-        graph = pstore.reader.read_dependency_graph(ensure_durable=True)
-        for cat_key, cat_meta in (
-            (
-                ScopeKey("ready:catalog"),
-                {
-                    "owner_keys_digest": canonical_json_digest(
-                        sorted(s.value for s in discover_owner_scopes(pstore.layout, reader=pstore.reader))
-                    )
-                },
-            ),
-            (ScopeKey("dep:graph"), {"covered_graph_rev": graph.graph_rev}),
-        ):
-            cat_snap = pstore.reader.read_scope_fence(cat_key, ensure_durable=True)
-            if cat_snap is None or not cat_snap.pending_empty or cat_snap.covered_rev != cat_snap.rev.value:
-                exp_r = 0 if cat_snap is None else cat_snap.rev.value
-                clear_ids = () if cat_snap is None else tuple(i.tx_id for i in cat_snap.pending.values())
-                with (
-                    pstore.locks.shared(pstore.locks.schema_key(), create=False),
-                    pstore.locks.exclusive(pstore.locks.scope_key(cat_key)),
-                ):
-                    pstore.commit_scope_rebuild(
-                        CommitScopeRebuildRequest(
-                            scope_key=cat_key,
-                            expected_rev=ExpectedRevision(Revision(exp_r)),
-                            tx_id=TxId(f"repair-{cat_key.value.replace(':', '-')}-{exp_r + 1}"),
-                            covered_rev=exp_r + 1,
-                            clear_tx_ids=clear_ids,
-                            domain_meta=cat_meta,
-                        ),
-                        actor=resolved_actor,
-                    )
-        obs_idx = ObservationIndex(pstore.layout, storage=store, locks=pstore.locks, project_store=pstore)
-        ready_idx = ReadyIndex(pstore.layout, storage=store, locks=pstore.locks, project_store=pstore)
-        dep_idx = DependencyIndex(pstore.layout, storage=store, locks=pstore.locks, project_store=pstore)
-        for shard in range(16):
-            shard_hex = f"{shard:02x}"
-            obs_idx.rebuild_shard(shard_hex, actor=resolved_actor)
-            compact_budget = WorkBudget(
-                WorkBudgetPolicy(
-                    items_limit=1024,
-                    operations_limit=1024,
-                    bytes_limit=4 * 1024 * 1024,
-                    soft_deadline_ms=5_000,
-                ),
-                clock_ns=time.monotonic_ns,
-            )
-            pstore.compact_authority_cell("scope", f"obs:{shard_hex}", budget=compact_budget, actor=resolved_actor)
-            dep_idx.rebuild_shard(shard_hex, actor=resolved_actor)
-            rebuilt_obs += 1
-            rebuilt_deps += 1
-        for owner_scope in discover_owner_scopes(pstore.layout, reader=pstore.reader):
-            ready_idx.rebuild_owner(owner_scope, actor=resolved_actor)
-            rebuilt_ready += 1
+        for finding in audit_res["findings"]:
+            if finding.get("severity") != "info" or finding.get("code") != "projection_rebuilt":
+                continue
+            target = str(finding.get("target_id") or "")
+            if target.startswith("obs:"):
+                rebuilt_obs += 1
+            elif target.startswith("dep:"):
+                rebuilt_deps += 1
+            elif target.startswith("ready:") and target != "ready:catalog":
+                rebuilt_ready += 1
     return {
-        "shared_root": str(pstore.layout.shared_root),
-        "rank_repaired": repair_ranks,
+        **audit_res,
+        "rank_repaired": rank_repaired,
         "rank_max": rank_max,
         "obligation_steps": steps,
         "obligations_drained": drained,
@@ -1103,6 +1557,7 @@ def audit_repair_project(
     max_work_items: int = 64,
     retry_intervention: bool = False,
     repair_projections: bool = True,
+    repair_ranks: bool = True,
     budget: WorkBudget | None = None,
     actor: VerifiedActor | None = None,
     require_class_a_for_multiwriter: bool | None = None,
@@ -1120,19 +1575,24 @@ def audit_repair_project(
         else require_class_a_for_multiwriter
     )
     pstore = ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=effective_class_a)
-    work_budget = (
-        budget
-        if budget is not None
-        else WorkBudget(
+    if budget is not None:
+        work_budget = (
+            budget.sub_budget(items_limit=max_work_items) if budget.policy.items_limit > max_work_items else budget
+        )
+    else:
+        work_budget = WorkBudget(
             WorkBudgetPolicy(
                 items_limit=max_work_items,
-                operations_limit=max_work_items,
+                operations_limit=max(_MIN_AUDIT_STEP_OPS, max_work_items * _AUDIT_OPS_PER_ITEM),
+                bytes_limit=min(
+                    _MAX_AUDIT_STEP_BYTES,
+                    max(_MIN_AUDIT_STEP_BYTES, max_work_items * _AUDIT_BYTES_PER_ITEM),
+                ),
                 initial_batch_size=min(4, max_work_items),
                 soft_deadline_ms=5_000,
             ),
             clock_ns=time.monotonic_ns,
         )
-    )
     project_ident = pstore.reader.read_project_identity()
     runner_ctx = RunnerContext(
         project_id=project_ident.project_id,
@@ -1153,15 +1613,45 @@ def audit_repair_project(
         actor=resolved_actor,
         retry_intervention=retry_intervention,
         repair_projections=repair_projections,
+        repair_ranks=repair_ranks,
     )
     complete = not report.incomplete
     blocked = [f.message for f in report.findings if f.severity in ("error", "critical")]
     warnings = [f.message for f in report.findings if f.severity == "warning"]
     repaired = [f.message for f in report.findings if f.severity == "info"]
-    phase = report.phases_completed[-1] if report.phases_completed else None
-    if blocked:
+    findings_omitted = int(getattr(report, "findings_omitted", 0))
+    raw_blocked_count = getattr(report, "blocked_count", None)
+    if raw_blocked_count is None:
+        # Legacy fake report objects without an authoritative blocked_count field.
+        blocked_count = len(blocked)
+        if complete and not report.healthy and blocked_count == 0:
+            blocked_count = 1
+    else:
+        # Preserve authoritative AuditReport.blocked_count verbatim.
+        blocked_count = int(raw_blocked_count)
+    if blocked_count > 0 and not blocked:
+        if findings_omitted > 0:
+            blocked = [f"Audit reported {blocked_count} blocking issue(s) ({findings_omitted} finding(s) omitted)."]
+        else:
+            blocked = ["Audit reported an unhealthy state without visible blocking findings."]
+    elif complete and not report.healthy and not blocked:
+        blocked = ["Audit reported an unhealthy state without visible blocking findings."]
+    raw_outcome = getattr(report, "outcome", None)
+    if blocked_count > 0 or (complete and not report.healthy):
+        outcome: Literal["completed", "partial", "blocked"] = "blocked"
+    elif raw_outcome in ("completed", "partial", "blocked"):
+        outcome = raw_outcome
+    elif complete and report.healthy:
+        outcome = "completed"
+    else:
+        outcome = "partial"
+    rerun_required = outcome == "partial" or report.incomplete
+    phase = getattr(report, "current_phase", None)
+    audit_id = getattr(report, "audit_id", None)
+    next_due_at = getattr(report, "next_due_at", None)
+    if outcome == "blocked":
         message = "Repair blocked."
-    elif complete:
+    elif outcome == "completed":
         message = "Repair complete."
     else:
         message = "Repair incomplete; rerun to continue."
@@ -1170,13 +1660,21 @@ def audit_repair_project(
         "complete": complete,
         "incomplete": report.incomplete,
         "healthy": report.healthy,
-        "next_cursor": report.next_cursor,
-        "phases_completed": list(report.phases_completed),
+        "outcome": outcome,
+        "rerun_required": rerun_required,
+        "scope": {
+            "kind": "full_project",
+            "project_id": project_ident.project_id.value,
+            "work_generation": audit_id,
+        },
         "phase": phase,
+        "phases_completed": list(report.phases_completed),
+        "next_cursor": report.next_cursor,
+        "budget": _serialize_budget(getattr(report, "budget_state", None), work_budget),
         "repaired": repaired,
         "repaired_count": len(repaired),
         "blocked": blocked,
-        "blocked_count": len(blocked),
+        "blocked_count": blocked_count,
         "warnings": warnings,
         "retry_intervention": retry_intervention,
         "max_work_items": max_work_items,
@@ -1188,9 +1686,13 @@ def audit_repair_project(
                 "code": f.code,
                 "message": f.message,
                 "target_id": f.target_id,
+                "reason": _serialize_reason(getattr(f, "reason", None)),
             }
             for f in report.findings
         ],
+        "findings_omitted": findings_omitted,
+        "next_due_at": next_due_at,
+        "coverage": _serialize_coverage(getattr(report, "coverage", None)),
     }
 
 
@@ -1276,6 +1778,44 @@ def _resolve_superseded_cleanup_status(pstore: ProjectStore, rec: Any) -> str:
     return "waiting"
 
 
+_REAL_PROJECT_STORE: Final = ProjectStore
+
+
+def _build_cleanup_reverse_coverage_verifier(
+    pstore: ProjectStore,
+    store: DurableStore,
+) -> Callable[[TaskId], None]:
+    """Build a fail-closed verifier run under held ``SCHEMA(10, SH) -> DEPENDENCY_GRAPH(30, EX)``."""
+    reader = pstore.reader
+    project_id = reader.read_project_identity().project_id
+    dep_index = DependencyIndex(
+        pstore.layout,
+        project_id=project_id,
+        storage=store,
+        locks=pstore.locks,
+        reader=reader,
+        project_store=pstore,
+    )
+
+    def _verify(tid: TaskId) -> None:
+        try:
+            dependents = dep_index.prove_dependents_for_cleanup(tid)
+        except (ProjectionUnavailableError, FailClosedError, StorageError, ValidationError, OSError) as exc:
+            raise OperationalError(
+                f"Reverse-dependency coverage for task {tid.value!r} is unverified ({exc}); "
+                "run `qexp admin repair` before cleaning.",
+                code="dependency_index_unverified",
+            ) from exc
+        if dependents:
+            dep_list = ", ".join(d.value for d in dependents)
+            raise OperationalError(
+                f"Task {tid.value!r} still has live dependent task(s): {dep_list}.",
+                code="task_has_live_dependents",
+            )
+
+    return _verify
+
+
 def clean_project(
     shared_root: Path | str,
     *,
@@ -1284,6 +1824,7 @@ def clean_project(
     prepare_only: bool = False,
     max_steps: int = 16,
     waive_unregistered_machines: Sequence[MachineName | str] | Mapping[str, str] = (),
+    older_than_cutoff_utc: str | None = None,
     budget: WorkBudget | None = None,
     local_cleanup_port: LocalCleanupPort | None = None,
     actor: VerifiedActor | None = None,
@@ -1303,16 +1844,28 @@ def clean_project(
         else require_class_a_for_multiwriter
     )
     pstore = ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=effective_class_a)
-    prepared = [
-        pstore.prepare_task_cleanup(
-            CleanupPrepareRequest(
-                task_id=t if type(t) is TaskId else TaskId(t),
-                operator_waived_unregistered_machine=waiver_map,
-            ),
-            actor=resolved_actor,
-        ).obligation_id.value
-        for t in task_ids
-    ]
+    normalized_task_ids = tuple(t if type(t) is TaskId else TaskId(t) for t in task_ids)
+    verify_cb = (
+        _build_cleanup_reverse_coverage_verifier(pstore, store)
+        if normalized_task_ids and isinstance(pstore, _REAL_PROJECT_STORE)
+        else None
+    )
+    prepared: list[str] = []
+    for tid in normalized_task_ids:
+        prep_req = CleanupPrepareRequest(
+            task_id=tid,
+            operator_waived_unregistered_machine=waiver_map,
+            older_than_cutoff_utc=older_than_cutoff_utc,
+        )
+        if verify_cb is not None:
+            prepared_res = pstore.prepare_task_cleanup(
+                prep_req,
+                actor=resolved_actor,
+                verify_reverse_coverage=verify_cb,
+            )
+        else:
+            prepared_res = pstore.prepare_task_cleanup(prep_req, actor=resolved_actor)
+        prepared.append(prepared_res.obligation_id.value)
     steps = (
         0
         if prepare_only

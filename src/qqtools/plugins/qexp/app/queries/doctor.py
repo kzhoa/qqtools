@@ -53,7 +53,7 @@ from ...project import FORMAT_VERSION, SCHEMA_MAX_BYTES, ProjectLayout, ProjectL
 from ...projections.coverage.vector import CoverageEnvelope, CoverageState, ProjectionReasonCode
 from ...projections.ready.index import ReadyIndex
 from ...projections.ready.inspect import discover_owner_scopes
-from ...projections.runner.audit import ProjectAuditEngine
+from ...projections.runner.audit import FULL_AUDIT_PHASE_ORDER, ProjectAuditEngine
 from ...storage import (
     InvalidFileTypeError,
     RecordSizeError,
@@ -64,13 +64,25 @@ from ...storage import (
 )
 from ...storage.locks import probe_lock_held
 from ..notifications.store import resolve_policy
+from ._task_io import READ_ERRORS as _TASK_READ_ERRORS
+from ._task_io import (
+    assess_claim_ownership,
+    is_supersede_attempt_eligible,
+    parse_tid,
+    read_task_safe,
+    supersede_attempt_hint,
+)
 from .agent_health import (
     _GUARD_ERRORS,
+    _assess_binding_name_mismatch,
     _build_idle_summary,
     _build_local_context,
     _coverage_from_telemetry,
     _extract_fault_counters,
+    _read_lifecycle_and_identity,
+    _read_local_roster,
     _safe_observe_capacity,
+    build_local_machine_assessment,
 )
 from .facade import QueryFacade
 from .models import (
@@ -81,6 +93,7 @@ from .models import (
     MachineDoctorView,
     ObservationMeta,
     OperationInspectView,
+    OwnershipObservationView,
     PrelaunchObservationView,
     ProjectDoctorView,
     ReadyIndexInspectView,
@@ -88,6 +101,7 @@ from .models import (
 )
 
 _EVIDENCE_SCHEMA_VERSION: Final[int] = 2
+_DOCTOR_OWNERSHIP_SCAN_LIMIT: Final[int] = 20
 _EVIDENCE_MAX_BYTES: Final[int] = 65_536
 _VALID_ABORT_STATUSES: Final[frozenset[str]] = frozenset({"COMPENSATED_CLOSED", "REVOKED"})
 _EVIDENCE_SPECS: Final[tuple[tuple[str, str, bool, frozenset[str]], ...]] = (
@@ -132,7 +146,10 @@ _EVIDENCE_SPECS: Final[tuple[tuple[str, str, bool, frozenset[str]], ...]] = (
 )
 _WINNER_PROOF_KEYS: Final[frozenset[str]] = frozenset({"cell_incarnation", "rev", "tx_id", "commit_nonce"})
 _READ_ERRORS = (InvalidFileTypeError, RecordSizeError, StrictJsonError, SymlinkRejectedError, OSError)
-_OFFLINE_HINT: Final[str] = "Run the external offline migration tool to migrate legacy data to Format-7."
+_OFFLINE_HINT: Final[str] = (
+    "No offline migration converter is shipped; follow the L3 archive-and-reinitialize cutover runbook "
+    "in docs/spec/qexp/qexp_upgrade_guide.md."
+)
 _UNSUPPORTED_FMT: Final[ReasonRef] = ReasonRef("project", "unsupported_project_format")
 _LOCK_MISSING: Final[ReasonRef] = ProjectionReasonCode.FENCE_LOCK_MISSING.to_ref()
 _INDEX_UNAVAIL: Final[ReasonRef] = ProjectionReasonCode.INDEX_UNAVAILABLE.to_ref()
@@ -256,7 +273,25 @@ def _check_local_binding(log: _DoctorLog, paths: MachinePaths, layout: ProjectLa
     if hit is None:
         log.add("local_binding", "warn", "Project is not registered in local runtime registry.")
     elif hit.shared_root == os.fspath(layout.shared_root):
-        log.add("local_binding", "pass", f"Bound as machine={hit.machine_name.value}.")
+        _cfg_warnings: list[str] = []
+        _, cfg, _, _ = _read_lifecycle_and_identity(paths, _cfg_warnings)
+        configured_name = cfg.machine_name.value if cfg is not None else None
+        mismatch = _assess_binding_name_mismatch(hit, configured_name)
+        if mismatch is not None:
+            opts = mismatch["repair_options"]
+            log.add(
+                "local_binding",
+                "fail",
+                (
+                    f"Frozen binding machine name '{mismatch['binding_machine_name']}' "
+                    f"does not match configured machine name '{mismatch['configured_machine_name']}'."
+                ),
+                detail=f"Repair options: {opts[0]} or {opts[1]}",
+                reason=ReasonRef("machine", "name_mismatch"),
+                fix_hint=opts[0],
+            )
+        else:
+            log.add("local_binding", "pass", f"Bound as machine={hit.machine_name.value}.")
     else:
         log.add("local_binding", "fail", "Local binding shared_root mismatches project root.")
 
@@ -383,14 +418,30 @@ def inspect_machine_doctor(
             if f"{name}_unreadable" not in local_errors:
                 log.add(name, "warn" if obj is None else "pass", f"{name} not initialized." if obj is None else msg)
 
-        try:
-            log.add("registry", "pass", f"{len(ProjectRegistry(paths).load_uncached().bindings)} binding(s) loaded.")
-        except _GUARD_ERRORS:
-            raise
-        except (RegistryError, *_READ_ERRORS) as exc:
+        roster_known, bindings = _read_local_roster(paths, log.warnings)
+        if roster_known:
+            configured_name = config.machine_name.value if config is not None else None
+            mismatches = [m for b in bindings if (m := _assess_binding_name_mismatch(b, configured_name)) is not None]
+            if mismatches:
+                first = mismatches[0]
+                opts = first["repair_options"]
+                log.add(
+                    "registry",
+                    "warn",
+                    (
+                        f"{len(bindings)} binding(s) loaded; {len(mismatches)} name mismatch(es) "
+                        f"(binding={first['binding_machine_name']}, configured={first['configured_machine_name']})."
+                    ),
+                    detail=f"Repair options: {opts[0]} or {opts[1]}",
+                    reason=ReasonRef("machine", "name_mismatch"),
+                    fix_hint=opts[0],
+                )
+            else:
+                log.add("registry", "pass", f"{len(bindings)} binding(s) loaded.")
+        else:
             log.fail_unver(
                 "registry",
-                f"projects-registry.json unreadable: {exc}",
+                "projects-registry.json unreadable.",
                 ReasonRef("machine", "registry_corrupt"),
                 corrupt=True,
             )
@@ -406,7 +457,9 @@ def inspect_machine_doctor(
         occ, lease_obs = _safe_observe_capacity(
             facade, paths, allow_volatile_for_test=allow_volatile_for_test, warnings=log.warnings
         )
-        if occ is None or occ.capacity_uncertain:
+        capacity_uncertain = occ is None or occ.capacity_uncertain
+        backpressure_active = occ is not None and occ.backpressure_active
+        if capacity_uncertain:
             log.fail_unver(
                 "capacity", "Capacity ledger uncertain or unreadable.", ReasonRef("machine", "capacity_uncertain")
             )
@@ -423,15 +476,26 @@ def inspect_machine_doctor(
             now=now,
             warnings=log.warnings,
         )
-        log.add(
-            "idle_job",
-            {"blocked": "fail", "degraded": "warn"}.get(idle.capability_status, "pass"),
-            idle.detail or idle.capability_status,
-        )
 
         _, overflow_count, full_rescan = _extract_fault_counters(snapshot)
         tel_cov = _coverage_from_telemetry(
             facade, snapshot, overflow_count=overflow_count, full_rescan_required=full_rescan, local_errors=local_errors
+        )
+        telemetry_coverage = snapshot.telemetry_coverage if snapshot is not None else "unavailable"
+        summary_health = snapshot.summary_health_state if snapshot is not None else "unknown"
+        assessment = build_local_machine_assessment(
+            local_errors=local_errors,
+            lifecycle_state=lifecycle.state if lifecycle is not None else None,
+            agent_running=agent_running,
+            capacity_uncertain=capacity_uncertain,
+            backpressure_active=backpressure_active,
+            telemetry_coverage=telemetry_coverage,
+            summary_health=summary_health,
+            overflow_count=overflow_count,
+            full_rescan=full_rescan,
+            roster_known=roster_known,
+            bindings=bindings,
+            idle_summary=idle,
         )
         log.envelopes.append(tel_cov)
         if snapshot is None or snapshot.telemetry_coverage == "unavailable":
@@ -480,6 +544,13 @@ def inspect_machine_doctor(
             str(paths.root),
             healthy=healthy,
             checks=tuple(log.checks),
+            intake=assessment["intake"],
+            recovery=assessment["recovery"],
+            requires_action=assessment["requires_action"],
+            roster_known=assessment["roster_known"],
+            projects=assessment["projects"],
+            issues=assessment["issues"],
+            capabilities=assessment["capabilities"],
             coverage=cov,
             reason=cov.reason,
             warnings=tuple(log.warnings),
@@ -597,6 +668,115 @@ def _check_project_internals(log: _DoctorLog, layout: ProjectLayout, reader: Any
     return project_id_str
 
 
+def _check_active_claim_ownership(
+    log: _DoctorLog,
+    facade: QueryFacade,
+    layout: ProjectLayout,
+    reader: Any,
+) -> tuple[HintAction, ...]:
+    """Bounded read-only check of active holder-bound claims against shared registrations."""
+    try:
+        summary = facade.observation_query_store(layout.shared_root).dashboard_summary(
+            total_limit=0,
+            active_limit=_DOCTOR_OWNERSHIP_SCAN_LIMIT,
+            recent_failed_limit=0,
+            recent_terminal_limit=0,
+            budget=facade.cli_query_budget(),
+        )
+    except _GUARD_ERRORS:
+        raise
+    except _TASK_READ_ERRORS as exc:
+        ref = ReasonRef("query", "claim_ownership_incomplete")
+        log.add("claim_ownership", "warn", f"Active claim ownership check skipped: {exc}", reason=ref)
+        log.unverified(ref)
+        return ()
+
+    degraded_cov = summary.coverage.state is not CoverageState.VERIFIED
+    if degraded_cov:
+        log.envelopes.append(summary.coverage)
+
+    reg_cache: dict[str, tuple[Any | None, str | None]] = {}
+    unsupervised: list[tuple[OwnershipObservationView, bool]] = []
+    unknown: list[OwnershipObservationView] = []
+    unreadable_tasks: list[str] = []
+    assessed = 0
+    for row in summary.active_sample:
+        tid = parse_tid(row.task_id)
+        if tid is None:
+            unreadable_tasks.append(str(row.task_id))
+            continue
+        task, read_err = read_task_safe(reader, tid)
+        if read_err is not None or task is None:
+            unreadable_tasks.append(tid.value)
+            continue
+        obs = assess_claim_ownership(reader, task, registration_cache=reg_cache)
+        if obs is None:
+            continue
+        assessed += 1
+        if obs.unsupervised:
+            unsupervised.append((obs, is_supersede_attempt_eligible(task, obs)))
+        elif obs.state == "unknown":
+            unknown.append(obs)
+
+    hints: list[HintAction] = []
+    if unsupervised:
+        hints = [
+            supersede_attempt_hint(obs.task_id, obs.attempt_id, obs.reason)
+            for obs, eligible in unsupervised
+            if eligible and obs.attempt_id is not None
+        ]
+        detail = ", ".join(f"{obs.task_id}:{obs.attempt_id or '?'}" for obs, _ in unsupervised[:6])
+        if len(unsupervised) > 6:
+            detail += f" (+{len(unsupervised) - 6} more)"
+        log.add(
+            "unsupervised_running_attempt",
+            "warn",
+            f"{len(unsupervised)} unsupervised active claim(s) detected.",
+            detail=detail,
+            reason=unsupervised[0][0].reason,
+            fix_hint=hints[0].command if hints else None,
+        )
+
+    if unknown or unreadable_tasks or degraded_cov:
+        parts: list[str] = []
+        if unknown:
+            parts.append(f"{len(unknown)} unknown claim(s)")
+        if unreadable_tasks:
+            parts.append(f"{len(unreadable_tasks)} unreadable/missing task(s)")
+        if degraded_cov:
+            parts.append(f"dashboard coverage {summary.coverage.state.value}")
+        detail_ids = [f"{obs.task_id}:{obs.attempt_id or '?'}" for obs in unknown[:6]]
+        detail_ids.extend(unreadable_tasks[: max(0, 6 - len(detail_ids))])
+        reason = (
+            unknown[0].reason
+            if unknown and unknown[0].reason is not None
+            else (
+                ReasonRef("query", "task_unreadable")
+                if unreadable_tasks
+                else (summary.coverage.reason or ReasonRef("query", "claim_ownership_incomplete"))
+            )
+        )
+        log.add(
+            "claim_ownership",
+            "warn",
+            f"Ownership evidence incomplete: {', '.join(parts)}.",
+            detail=", ".join(detail_ids) if detail_ids else None,
+            reason=reason,
+        )
+        if not degraded_cov:
+            log.unverified(reason)
+        return tuple(hints)
+
+    if not unsupervised:
+        msg = (
+            f"All {assessed} sampled holder-bound claim(s) match current registrations."
+            if assessed
+            else "No active holder-bound claims to verify."
+        )
+        log.add("claim_ownership", "pass", msg)
+    return tuple(hints)
+
+
 def inspect_project_doctor(
     facade: QueryFacade,
     *,
@@ -639,6 +819,11 @@ def inspect_project_doctor(
             if (status == "no_active_upgrade" and not missing)
             else None
         )
+        ownership_hints: tuple[HintAction, ...] = (
+            _check_active_claim_ownership(log, facade, layout, facade.project_reader(layout.shared_root))
+            if (status == "no_active_upgrade" and not missing)
+            else ()
+        )
         effective_rt = runtime_root if runtime_root is not None else facade.runtime_root
         if effective_rt is not None and pid_str is not None:
             try:
@@ -665,6 +850,7 @@ def inspect_project_doctor(
             reason=cov.reason,
             warnings=tuple(log.warnings),
             meta=meta,
+            hints=ownership_hints,
         )
 
     return facade.run_read_only(_run)
@@ -731,11 +917,13 @@ def verify_integrity(
             DoctorCheckItem(p, "fail" if p in failed else "pass", f"Phase {p} completed.")
             for p in report.phases_completed
         )
-        warnings = (
-            ("Integrity verification truncated by max_work_items budget; coverage is partial.",)
-            if report.next_cursor is not None
-            else ()
-        )
+        expected_phases = len(FULL_AUDIT_PHASE_ORDER) - (0 if include_projections else 1)
+        warnings_list: list[str] = []
+        if not include_projections:
+            warnings_list.append("Projection phases were skipped (include_projections=False); coverage is partial.")
+        if report.incomplete and len(report.phases_completed) < expected_phases:
+            warnings_list.append("Integrity verification truncated by budget; coverage is partial.")
+        warnings = tuple(warnings_list)
         return IntegrityVerifyView(
             str(layout.shared_root),
             report.healthy,
@@ -808,6 +996,20 @@ def inspect_binding(
                 envelopes.append(facade.unverified_coverage(_typed_error_reason(exc)))
         if binding is None:
             envelopes.append(facade.unverified_coverage(ReasonRef("machine", "binding_not_found")))
+        local_dict = binding.to_dict() if binding is not None else None
+        if binding is not None and local_dict is not None:
+            _cfg_warnings: list[str] = []
+            _, cfg, _, _ = _read_lifecycle_and_identity(paths, _cfg_warnings)
+            configured_name = cfg.machine_name.value if cfg is not None else None
+            mismatch = _assess_binding_name_mismatch(binding, configured_name)
+            if mismatch is not None:
+                local_dict["status"] = "name_mismatch"
+                local_dict["name_mismatch"] = mismatch
+                opts = mismatch["repair_options"]
+                warnings.append(
+                    f"name_mismatch: binding={mismatch['binding_machine_name']} "
+                    f"configured={mismatch['configured_machine_name']} (repair: {opts[0]} or {opts[1]})"
+                )
         cov = _merge_coverages(facade, envelopes)
         return BindingInspectView(
             str(paths.root),
@@ -816,7 +1018,7 @@ def inspect_binding(
             canonical_root,
             binding.binding_generation.value if binding else None,
             binding.enabled if binding else None,
-            binding.to_dict() if binding else None,
+            local_dict,
             shared_state,
             consistent,
             coverage=cov,

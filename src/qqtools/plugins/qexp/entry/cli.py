@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import posixpath
+import re
 import stat
 import sys
 from collections.abc import Mapping, Sequence
@@ -18,12 +19,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final, TextIO
 
-from ..app.cli.parser import build_fast_parser, build_parser, preprocess_argv
+from ..app.cli.parser import (
+    _cli_arguments,
+    _is_root_short_bool_cluster,
+    build_fast_parser,
+    build_parser,
+    preprocess_argv,
+)
 
 _MACHINE_RUNTIME_ROOT_ENV: Final[str] = "QEXP_MACHINE_RUNTIME_ROOT"
 _DEFAULT_MACHINE_RUNTIME_ROOT: Final[str] = "~/.qqtools/qexp-machine"
 _SAVED_CONTEXT_MAX_BYTES: Final[int] = 4_096
 _SAVED_CONTEXT_KEYS: Final[frozenset[str]] = frozenset({"schema_version", "shared_root", "project_id", "updated_at"})
+_PROJECT_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z", re.ASCII)
 _COMMON_VALUE_OPTIONS: Final[frozenset[str]] = frozenset(
     {"--project", "-p", "--expect-machine", "--runtime-root", "--machine-runtime-root", "--format"}
 )
@@ -39,7 +47,7 @@ def _find_top_command(argv: Sequence[str]) -> str | None:
         opt, has_eq, _ = tok.partition("=")
         if opt in {"-h", "--help", "--help-all"}:
             return opt
-        if opt in _COMMON_BOOL_OPTIONS and not has_eq:
+        if (opt in _COMMON_BOOL_OPTIONS or _is_root_short_bool_cluster(opt)) and not has_eq:
             index += 1
             continue
         if opt.startswith("-p") and opt != "-p":
@@ -52,7 +60,7 @@ def _find_top_command(argv: Sequence[str]) -> str | None:
     return None
 
 
-def _lexical_abs(raw: str | Path, *, cwd: Path, env: Mapping[str, str]) -> Path:
+def _expand_and_join(raw: str | Path, *, cwd: Path, env: Mapping[str, str]) -> str:
     text = os.fspath(raw)
     if text == "~" or text.startswith("~/"):
         home = env.get("HOME")
@@ -62,25 +70,64 @@ def _lexical_abs(raw: str | Path, *, cwd: Path, env: Mapping[str, str]) -> Path:
             text = os.path.expanduser(text)
     elif text.startswith("~"):
         text = os.path.expanduser(text)
-    joined = text if posixpath.isabs(text) else posixpath.join(os.fspath(cwd), text)
+    return text if posixpath.isabs(text) else posixpath.join(os.fspath(cwd), text)
+
+
+def _lexical_abs(raw: str | Path, *, cwd: Path, env: Mapping[str, str]) -> Path:
+    joined = _expand_and_join(raw, cwd=cwd, env=env)
     norm = posixpath.normpath(joined)
     if norm.startswith("//") and not norm.startswith("///"):
         norm = norm[1:]
     return Path(norm)
 
 
-def _check_no_symlink_components(path: Path) -> None:
+def _norm_use_project_path(raw: str, *, cwd: Path, env: Mapping[str, str]) -> str:
+    joined = _expand_and_join(raw, cwd=cwd, env=env)
+    norm = posixpath.normpath(joined).rstrip("/") or "/"
+    if norm.startswith("//") and not norm.startswith("///"):
+        norm = norm[1:]
+    if norm.endswith("/.qexp"):
+        norm = norm[:-6] or "/"
+    return norm
+
+
+class _FastOperationalError(Exception):
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _check_no_symlink_components(path: str | Path) -> None:
+    raw = os.fspath(path)
+    joined = raw if posixpath.isabs(raw) else posixpath.join(os.getcwd(), raw)
     current = Path("/")
-    for part in path.parts[1:]:
+    exists = True
+    for part in joined.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            raise _FastOperationalError(
+                f"Parent traversal '..' rejected in project path: {raw!r}.",
+                code="invalid_project_path",
+            )
         current = current / part
+        if not exists:
+            continue
         try:
             st = os.lstat(current)
         except FileNotFoundError:
-            return
+            exists = False
+            continue
         if stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"Symlink component rejected in project path: {current}")
+            raise _FastOperationalError(
+                f"Symlink component rejected in project path: {current}",
+                code="invalid_project_path",
+            )
         if not stat.S_ISDIR(st.st_mode):
-            raise ValueError(f"Project path component is not a directory: {current}")
+            raise _FastOperationalError(
+                f"Project path component is not a directory: {current}",
+                code="invalid_project_path",
+            )
 
 
 def _resolve_fast_runtime_root(
@@ -90,25 +137,23 @@ def _resolve_fast_runtime_root(
     cwd: Path,
     env: Mapping[str, str],
 ) -> Path:
+    raw_mrr = getattr(args, "machine_runtime_root", None)
+    raw_rr = getattr(args, "runtime_root", None)
+    raw_explicit = raw_mrr if raw_mrr is not None else raw_rr
+    if raw_explicit is not None and not os.fspath(raw_explicit).strip():
+        raise ValueError("Explicit --runtime-root value cannot be empty.")
     env_raw = env.get(_MACHINE_RUNTIME_ROOT_ENV)
     env_rt = env_raw if isinstance(env_raw, str) and env_raw.strip() else None
-    raw = (
-        getattr(args, "machine_runtime_root", None)
-        or getattr(args, "runtime_root", None)
-        or runtime_root
-        or env_rt
-        or _DEFAULT_MACHINE_RUNTIME_ROOT
-    )
+    raw = raw_explicit if raw_explicit is not None else (runtime_root or env_rt or _DEFAULT_MACHINE_RUNTIME_ROOT)
     return _lexical_abs(raw, cwd=cwd, env=env)
 
 
 def _wants_json_flag(argv: Sequence[str]) -> bool:
-    for idx, tok in enumerate(argv):
-        if tok == "--":
-            break
+    prefix = _cli_arguments(argv)
+    for idx, tok in enumerate(prefix):
         if tok in {"--json", "--format=json"}:
             return True
-        if tok == "--format" and idx + 1 < len(argv) and argv[idx + 1] == "json":
+        if tok == "--format" and idx + 1 < len(prefix) and prefix[idx + 1] == "json":
             return True
     return False
 
@@ -289,20 +334,68 @@ def _handle_fast_use(
             stdout=stdout,
             stderr=stderr,
         )
-    if use_path and proj_opt and use_path != proj_opt:
+    if use_path is not None and not use_path.strip():
         return _emit_fast_error(
-            "conflicting project paths passed to qexp use.",
+            "Project path must be non-empty without NUL bytes.",
             code="usage_error",
             exit_code=2,
             wants_json=output_format == "json",
             stdout=stdout,
             stderr=stderr,
         )
+    if proj_opt is not None and not proj_opt.strip():
+        return _emit_fast_error(
+            "Explicit --project value cannot be empty.",
+            code="usage_error",
+            exit_code=2,
+            wants_json=output_format == "json",
+            stdout=stdout,
+            stderr=stderr,
+        )
+    if use_path is not None and proj_opt is not None:
+        if _norm_use_project_path(use_path, cwd=cwd, env=env) != _norm_use_project_path(proj_opt, cwd=cwd, env=env):
+            return _emit_fast_error(
+                "conflicting project paths passed to qexp use.",
+                code="usage_error",
+                exit_code=2,
+                wants_json=output_format == "json",
+                stdout=stdout,
+                stderr=stderr,
+            )
 
-    rt_root = _resolve_fast_runtime_root(args, runtime_root=runtime_root, cwd=cwd, env=env)
+    target_arg = proj_opt if proj_opt is not None else use_path
+    if args.clear and target_arg is not None:
+        return _emit_fast_error(
+            "--clear cannot be combined with a project path.",
+            code="conflicting_flags",
+            exit_code=2,
+            wants_json=output_format == "json",
+            stdout=stdout,
+            stderr=stderr,
+        )
+    if args.show and target_arg is not None:
+        return _emit_fast_error(
+            "--show cannot be combined with a project path.",
+            code="conflicting_flags",
+            exit_code=2,
+            wants_json=output_format == "json",
+            stdout=stdout,
+            stderr=stderr,
+        )
+
+    try:
+        rt_root = _resolve_fast_runtime_root(args, runtime_root=runtime_root, cwd=cwd, env=env)
+    except ValueError as exc:
+        return _emit_fast_error(
+            str(exc),
+            code="invalid_runtime_root",
+            exit_code=2,
+            wants_json=output_format == "json",
+            stdout=stdout,
+            stderr=stderr,
+        )
     ctx_path = rt_root / "cli" / "saved-context.json"
     store = DurableStore()
-    target_arg = proj_opt or use_path
 
     try:
         if args.clear:
@@ -313,7 +406,10 @@ def _handle_fast_use(
                 st = None
             if st is not None:
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                    raise ValueError(f"Saved context path is not a regular file: {ctx_path}")
+                    raise _FastOperationalError(
+                        f"Saved context path is not a regular file: {ctx_path}",
+                        code="corrupt_saved_context",
+                    )
                 cleared = store.unlink_if_same_inode(ctx_path, st.st_dev, st.st_ino)
             payload: dict[str, object] = {
                 "action": "clear",
@@ -326,12 +422,15 @@ def _handle_fast_use(
             text = "Cleared saved project context." if cleared else "No saved project context to clear."
             return _emit_fast_use(payload, text, output_format=output_format, stdout=stdout)
 
-        if target_arg and not args.show:
+        if target_arg is not None and not args.show:
             if "\x00" in target_arg or not target_arg.strip():
                 raise ValueError("Project path must be non-empty without NUL bytes.")
+            raw_joined = _expand_and_join(target_arg, cwd=cwd, env=env)
+            raw_clean = raw_joined.rstrip("/") or "/"
+            raw_control = raw_clean if posixpath.basename(raw_clean) == ".qexp" else f"{raw_clean}/.qexp"
+            _check_no_symlink_components(raw_control)
             abs_target = _lexical_abs(target_arg, cwd=cwd, env=env)
             shared_root = abs_target if abs_target.name == ".qexp" else abs_target / ".qexp"
-            _check_no_symlink_components(shared_root)
             updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             record: dict[str, object] = {
                 "schema_version": 1,
@@ -367,9 +466,16 @@ def _handle_fast_use(
         data = require_mapping_exact_keys(raw, _SAVED_CONTEXT_KEYS, record_type="saved_context")
         require_strict_int(data["schema_version"], field_name="schema_version", min_value=1, max_value=1)
         saved_root = require_strict_str(data["shared_root"], field_name="shared_root")
+        if not saved_root.strip():
+            raise _FastOperationalError("Saved context shared_root must be non-empty.", code="corrupt_saved_context")
         saved_pid = (
             None if data["project_id"] is None else require_strict_str(data["project_id"], field_name="project_id")
         )
+        if saved_pid is not None and (saved_pid in {".", ".."} or _PROJECT_ID_RE.fullmatch(saved_pid) is None):
+            raise _FastOperationalError(
+                f"Saved context project_id is malformed: {saved_pid!r}.",
+                code="corrupt_saved_context",
+            )
         saved_at = (
             None if data["updated_at"] is None else require_strict_str(data["updated_at"], field_name="updated_at")
         )
@@ -381,14 +487,32 @@ def _handle_fast_use(
             "cleared": False,
             "path": str(ctx_path),
         }
-        display = saved_root[:-6] if saved_root.endswith("/.qexp") else saved_root
+        display = (saved_root[:-6] or "/") if saved_root.endswith("/.qexp") else saved_root
         return _emit_fast_use(
             payload,
             f"Saved project context: {encode_display_text(display)}",
             output_format=output_format,
             stdout=stdout,
         )
-    except (ValueError, OSError, SymlinkRejectedError, InvalidFileTypeError, RecordSizeError, StrictJsonError) as exc:
+    except _FastOperationalError as exc:
+        return _emit_fast_error(
+            encode_display_text(str(exc)),
+            code=exc.code,
+            exit_code=1,
+            wants_json=output_format == "json",
+            stdout=stdout,
+            stderr=stderr,
+        )
+    except StrictJsonError as exc:
+        return _emit_fast_error(
+            encode_display_text(str(exc)),
+            code="corrupt_saved_context",
+            exit_code=1,
+            wants_json=output_format == "json",
+            stdout=stdout,
+            stderr=stderr,
+        )
+    except (ValueError, OSError, SymlinkRejectedError, InvalidFileTypeError, RecordSizeError) as exc:
         is_usage = isinstance(exc, ValueError)
         return _emit_fast_error(
             encode_display_text(str(exc)),
@@ -431,6 +555,19 @@ def main(
     try:
         normalized = preprocess_argv(raw)
     except ValueError as exc:
+        if wants_json and _find_top_command(raw) in {"run", "clone"}:
+            from ..app.cli.dispatch import dispatch_cli
+
+            return dispatch_cli(
+                raw,
+                runtime_root=runtime_root,
+                stdin=in_stream,
+                stdout=out_stream,
+                stderr=err_stream,
+                cwd=cur_cwd,
+                env=env_map,
+                agent_run_handler=_run_agent_foreground,
+            )
         return _emit_fast_error(
             str(exc),
             code="usage_error",

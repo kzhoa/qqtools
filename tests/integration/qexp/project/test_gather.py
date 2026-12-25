@@ -433,30 +433,48 @@ def test_pre_write_scope_fence_dirty_before_mutation(tmp_path: Path, monkeypatch
         updated_at=_UTC,
     )
 
-    observed_before_cas: dict[ScopeKey, bool] = {}
-    expected_scopes = (
-        ScopeKey(f"ready:gather.{_MACHINE.value}"),
-        ready_owner_scope_key(env.tasks.read_task(_TASK_OLD).placement, group_name=_GROUP_A),  # type: ignore[union-attr]
-        ready_owner_scope_key(env.tasks.read_task(_TASK_NEW).placement, group_name=_GROUP_B),  # type: ignore[union-attr]
-        observation_shard_scope_key(_TASK_OLD),
-        observation_shard_scope_key(_TASK_NEW),
-    )
+    gather_scope = ScopeKey(f"ready:gather.{_MACHINE.value}")
+    old_owner = ready_owner_scope_key(env.tasks.read_task(_TASK_OLD).placement, group_name=_GROUP_A)  # type: ignore[union-attr]
+    new_owner = ready_owner_scope_key(env.tasks.read_task(_TASK_NEW).placement, group_name=_GROUP_B)  # type: ignore[union-attr]
+    old_obs = observation_shard_scope_key(_TASK_OLD)
+    new_obs = observation_shard_scope_key(_TASK_NEW)
+    expected_scopes = (gather_scope, old_owner, new_owner, old_obs, new_obs)
 
     pre_revs = {
         sk: (0 if (snap := env.scopes.read_scope_fence(sk)) is None else snap.rev.value) for sk in expected_scopes
     }
 
+    slot_observed_before_cas: dict[ScopeKey, bool] = {}
     orig_cas_slot = env.gathers._cas_slot
 
     def _spy_cas_slot(current: GatherSlotSnapshot, next_slot: GatherSlotSnapshot, *, tx_id: TxId) -> GatherSlotSnapshot:
-        if next_slot.phase == "ARMING":
-            for sk in expected_scopes:
-                snap = env.scopes.read_scope_fence(sk)
-                assert snap is not None
-                observed_before_cas[sk] = snap.rev.value > pre_revs[sk] and not snap.pending_empty
+        if next_slot.phase == "ARMING" and not slot_observed_before_cas:
+            snap = env.scopes._load_for_write(gather_scope)
+            assert snap is not None
+            slot_observed_before_cas[gather_scope] = snap.rev.value > pre_revs[gather_scope] and not snap.pending_empty
+            for sk in (old_owner, new_owner, old_obs, new_obs):
+                task_snap = env.scopes._load_for_write(sk)
+                slot_observed_before_cas[sk] = task_snap is not None and task_snap.rev.value > pre_revs[sk]
         return orig_cas_slot(current, next_slot, tx_id=tx_id)
 
+    task_observed_before_cas: dict[ScopeKey, bool] = {}
+    orig_cas_overlay = env.gathers._cas_task_gather_overlay
+
+    def _spy_cas_overlay(
+        current_task: TaskAggregate,
+        binding: Any,
+        **kwargs: Any,
+    ) -> TaskAggregate:
+        owner_sk = ready_owner_scope_key(current_task.placement, group_name=current_task.group_name)
+        obs_sk = observation_shard_scope_key(current_task.task_id)
+        for sk in (owner_sk, obs_sk):
+            snap = env.scopes._load_for_write(sk)
+            assert snap is not None
+            task_observed_before_cas[sk] = snap.rev.value > pre_revs[sk] and not snap.pending_empty
+        return orig_cas_overlay(current_task, binding, **kwargs)
+
     monkeypatch.setattr(env.gathers, "_cas_slot", _spy_cas_slot)
+    monkeypatch.setattr(env.gathers, "_cas_task_gather_overlay", _spy_cas_overlay)
 
     with pytest.raises(RuntimeError, match="crash-3a"):
         env.gathers.arm_gather(
@@ -473,10 +491,25 @@ def test_pre_write_scope_fence_dirty_before_mutation(tmp_path: Path, monkeypatch
             ),
         )
 
-    assert set(observed_before_cas) == set(expected_scopes)
-    assert all(observed_before_cas.values()), f"Expected all scopes dirty before mutation: {observed_before_cas}"
-    gather_fence = env.scopes.read_scope_fence(ScopeKey(f"ready:gather.{_MACHINE.value}"))
+    assert slot_observed_before_cas[gather_scope] is True
+    assert not any(slot_observed_before_cas[sk] for sk in (old_owner, new_owner, old_obs, new_obs))
+    gather_fence = env.scopes.read_scope_fence(gather_scope)
     assert gather_fence is not None and gather_fence.domain_meta.get("gather_rev", 0) >= 2
+
+    # Continue replacement through phase 2a/2b to confirm task overlay CAS marks ready:group.* / obs:* first.
+    env.gathers.reconcile_gather_slot(_MACHINE, now_utc=_UTC, actor=actor)
+    env.gathers.arm_gather(
+        ArmGatherRequest(
+            machine_name=_MACHINE,
+            task_id=_TASK_NEW,
+            gather_id=GatherId("gth-new-2"),
+            replace_existing=True,
+        ),
+        actor=actor,
+        updated_at=_UTC,
+    )
+    assert task_observed_before_cas.get(new_owner) is True
+    assert task_observed_before_cas.get(new_obs) is True
 
 
 @pytest.mark.parametrize("crash_point", ["after_arming", "after_clear_old", "after_set_new"])

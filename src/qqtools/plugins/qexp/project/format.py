@@ -355,6 +355,27 @@ def _validate_sentinel_and_existing(
     return sentinel.project_id, sentinel.created_at
 
 
+def _unexpected_uninitialized_entries(canonical_root: Path, layout: ProjectLayout) -> list[str]:
+    entries = [entry for entry in os.listdir(canonical_root) if entry != "locks"]
+    lock_entries = (
+        [entry for entry in os.listdir(layout.locks_dir) if entry != layout.schema_lock_file.name]
+        if layout.locks_dir.is_dir()
+        else []
+    )
+    if not entries and not lock_entries:
+        return []
+    return sorted(entries + [f"locks/{entry}" for entry in lock_entries])
+
+
+def _reject_uninitialized_if_unchanged(canonical_root: Path, layout: ProjectLayout) -> None:
+    unexpected = _unexpected_uninitialized_entries(canonical_root, layout)
+    if unexpected and not _sentinel_exists(layout) and not layout.schema_version_file.exists():
+        raise FailClosedError(
+            "uninitialized_project_data",
+            f"Shared root contains existing data without Format-7 schema: {unexpected}",
+        )
+
+
 def initialize_shared_root(
     shared_root: Path | str,
     *,
@@ -377,6 +398,27 @@ def initialize_shared_root(
     if created_at is not None and (type(created_at) is not datetime or created_at.tzinfo is not timezone.utc):
         raise ValidationError("invalid_utc_datetime", "created_at must be a UTC-aware datetime.")
     created_ts = format_utc_seconds(created_at if created_at is not None else datetime.now(timezone.utc))
+
+    if canonical_root.is_dir():
+        pre_schema_exists = layout.schema_version_file.exists()
+        pre_sentinel_exists = _sentinel_exists(layout)
+        if pre_sentinel_exists:
+            try:
+                _validate_sentinel_and_existing(
+                    layout,
+                    storage,
+                    canonical_root,
+                    resolved_pid if project_id is not None else None,
+                )
+            except FileNotFoundError:
+                if layout.schema_version_file.exists():
+                    _read_schema_unlocked(layout, storage)
+                else:
+                    _reject_uninitialized_if_unchanged(canonical_root, layout)
+        elif pre_schema_exists:
+            _read_schema_unlocked(layout, storage)
+        else:
+            _reject_uninitialized_if_unchanged(canonical_root, layout)
 
     storage.ensure_directory(canonical_root, mode=0o755)
     ensure_lock_file(layout.schema_lock_file, mode=0o644)
@@ -405,14 +447,8 @@ def initialize_shared_root(
             return existing_identity
 
         if not schema_exists and not sentinel_exists:
-            entries = [entry for entry in os.listdir(canonical_root) if entry != "locks"]
-            lock_entries = (
-                [entry for entry in os.listdir(layout.locks_dir) if entry != layout.schema_lock_file.name]
-                if layout.locks_dir.is_dir()
-                else []
-            )
-            if entries or lock_entries:
-                unexpected = sorted(entries + [f"locks/{entry}" for entry in lock_entries])
+            unexpected = _unexpected_uninitialized_entries(canonical_root, layout)
+            if unexpected:
                 raise FailClosedError(
                     "uninitialized_project_data",
                     f"Shared root contains existing data without Format-7 schema: {unexpected}",

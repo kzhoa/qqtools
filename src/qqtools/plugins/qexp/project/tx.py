@@ -38,9 +38,11 @@ from ..storage import (
     CellReadPresent,
     CellSnapshot,
     DurableStore,
+    IoBoundaryViolationError,
     LockOrderViolationError,
     Lost,
     MutationFence,
+    ReadOnlyViolationError,
     Unknown,
     VersionedCasCell,
     WinnerProof,
@@ -381,7 +383,13 @@ class ProjectTx:
         self, touches: tuple[ScopeTouch, ...], *, tx_id: TxId, updated_at: str, actor: VerifiedActor | None
     ) -> None:
         for touch in touches:
-            self._scope_fences.mark_pending_pre_write(touch, tx_id=tx_id, updated_at=updated_at, actor=actor)
+            self._scope_fences.mark_pending_pre_write(
+                touch,
+                tx_id=tx_id,
+                updated_at=updated_at,
+                actor=actor,
+                bump_on_existing=True,
+            )
 
     def dispatch_committed_events(
         self,
@@ -404,6 +412,8 @@ class ProjectTx:
         if event_tuple:
             try:
                 self._projection_sink.on_committed_events(event_tuple)
+            except (LockOrderViolationError, IoBoundaryViolationError, ReadOnlyViolationError):
+                raise
             except Exception:
                 _LOGGER.exception("ProjectionSink failed for tx_id=%s; committed truth preserved.", tx_id.value)
         try:
@@ -414,6 +424,8 @@ class ProjectTx:
                 updated_at=resolved_updated_at,
                 domain_events=event_tuple,
             )
+        except (LockOrderViolationError, IoBoundaryViolationError, ReadOnlyViolationError):
+            raise
         except Exception:
             _LOGGER.exception("Activity hint update failed for tx_id=%s; committed truth preserved.", tx_id.value)
 

@@ -18,7 +18,16 @@ from typing import Any, Final
 from .. import kernel as _k
 from .. import machine as _m
 from ..storage.codec import canonical_json_digest
-from ..storage.errors import InvalidFileTypeError, SymlinkRejectedError
+from ..storage.errors import (
+    InvalidFileTypeError,
+    IoBoundaryViolationError,
+    LockOrderViolationError,
+    ReadOnlyViolationError,
+    RecordSizeError,
+    StorageError,
+    StrictJsonError,
+    SymlinkRejectedError,
+)
 from ..storage.locks import LockHierarchy
 from ..storage.store import DurableStore, open_directory_nofollow
 from . import cleanup, errors, evidence, launch_gate, launcher, ports, process_probe, reconciliation, termination
@@ -26,6 +35,7 @@ from .launcher import _infer_principal_kind
 
 COLD_START_CENSUS_MAX_RECORDS: Final[int] = 4_096
 DEFAULT_LIVE_OBSERVATION_TTL_SECONDS: Final[float] = 5.0
+_GUARD_ERRORS: Final = (LockOrderViolationError, IoBoundaryViolationError, ReadOnlyViolationError)
 _S = _m.LocalResponsibilityState
 _C = _k.PrincipalCapabilities
 _HOT_ORDER: Final[dict[_m.LocalResponsibilityState, int]] = {
@@ -91,6 +101,23 @@ def _req_opt(value: object, expected: type[Any], name: str) -> None:
 def _rotate(items: list[_m.LocalResponsibilityRecord], cursor: int) -> list[_m.LocalResponsibilityRecord]:
     start = cursor % len(items) if items else 0
     return items[start:] + items[:start] if items else []
+
+
+def has_task_evidence_on_disk(machine_root: Path, project_id: _k.ProjectId, task_id: _k.TaskId) -> bool:
+    """Return True if any local evidence directory exists for ``task_id`` or cannot be proven absent."""
+    proj_dir = machine_root / "evidence" / project_id.value
+    prefix = f"{task_id.value}-attempt-"
+    try:
+        with open_directory_nofollow(proj_dir) as fd:
+            with os.scandir(fd) as it:
+                for entry in it:
+                    if entry.name == task_id.value or entry.name.startswith(prefix):
+                        return True
+        return False
+    except FileNotFoundError:
+        return False
+    except (SymlinkRejectedError, InvalidFileTypeError, OSError):
+        return True
 
 
 def _budgeted(budget: _k.WorkBudget, fn: Callable[[], Any], *, item: bool = True) -> tuple[bool, Any]:
@@ -258,6 +285,7 @@ class AttemptSupervisor:
         self._reconcile_backoff: dict[_k.AcquisitionId, tuple[int, float]] = {}
         self._pending_sync: dict[_k.RequestId, tuple[Any, ...]] = {}
         self._committed_terms: dict[tuple[_k.ProjectId, _k.AttemptId, str], None] = {}
+        self._sigterm_deadlines: dict[tuple[_k.ProjectId, _k.AttemptId, str], float] = {}
         self._pending_terms: dict[_k.AcquisitionId, list[str]] = {}
         self._pending_probes: set[_k.AcquisitionId] = set()
         self._retired_attempt_keys: list[tuple[_k.ProjectId, _k.AttemptId]] = []
@@ -297,8 +325,11 @@ class AttemptSupervisor:
         self._pending_terms.pop(acq_id, None)
         self._pending_probes.discard(acq_id)
         if rec is not None and rec.identity.attempt_id is not None:
-            self._obs.pop((rec.identity.project_id, rec.identity.attempt_id), None)
-            self._retired_attempt_keys.append((rec.identity.project_id, rec.identity.attempt_id))
+            att_key = (rec.identity.project_id, rec.identity.attempt_id)
+            self._obs.pop(att_key, None)
+            self._retired_attempt_keys.append(att_key)
+            for dkey in [k for k in self._sigterm_deadlines if k[:2] == att_key]:
+                self._sigterm_deadlines.pop(dkey, None)
 
     def drain_retired_attempt_keys(self) -> tuple[tuple[_k.ProjectId, _k.AttemptId], ...]:
         """Drain and return ``(project_id, attempt_id)`` pairs unlinked since the last drain."""
@@ -478,7 +509,9 @@ class AttemptSupervisor:
             ctx = self._term_ctx(item[0], item[1])
             try:
                 ok, upd = _budgeted(budget, lambda it=item, c=ctx: fn(r, decision_id=it[2], committed_at=now, **c))
-            except (errors.ExecutionError, OSError) as exc:
+            except _GUARD_ERRORS:
+                raise
+            except (errors.ExecutionError, StorageError, OSError) as exc:
                 self._committed_terms.pop(item, None)
                 self._fault("termination_commit_failed", details={"decision_id": item[2], "error": str(exc)})
                 continue
@@ -540,10 +573,23 @@ class AttemptSupervisor:
                 self._pending_terms[acq] = pending
             else:
                 self._pending_probes.add(acq)
-        r, now, step_fn = self._root, self._now_fn(), termination.step_termination_signal
+        r, now, mono, step_fn = self._root, self._now_fn(), self._mono_fn(), termination.step_termination_signal
         ctx = self._term_ctx(p, a) if eligible and pending else {}
         while eligible and pending:
-            ok, out = _budgeted(budget, lambda d=pending[0]: step_fn(r, decision_id=d, now_utc=now, **ctx))
+            did = pending[0]
+            try:
+                ok, out = _budgeted(
+                    budget,
+                    lambda d=did: step_fn(
+                        r, decision_id=d, now_utc=now, now_mono=mono, sigterm_deadlines=self._sigterm_deadlines, **ctx
+                    ),
+                )
+            except _GUARD_ERRORS:
+                raise
+            except (errors.ExecutionError, StorageError, OSError) as exc:
+                pending.pop(0)
+                self._fault("termination_action_failed", details={"decision_id": did, "error": str(exc)})
+                continue
             if not ok:
                 return probed, advanced, deferred, True
             stepped, busy = True, out.status == "deferred_lock_busy"
@@ -696,9 +742,13 @@ class AttemptSupervisor:
         )
         if res.authority_status is not _k.AuthorityStatus.CURRENT or bad_obs:
             return clear_obs(None if is_obs else obs_map | {"observed": False})
-        if op_kind in ("commit_terminal", "historical_terminal", "close_unconsumed_launch", "ack_release_due") and (
-            not ok or res.decision_status is _k.TxDecisionStatus.SEALED_REJECTED
-        ):
+        if op_kind in (
+            "commit_terminal",
+            "historical_terminal",
+            "close_unconsumed_launch",
+            "ack_release_due",
+            "commit_termination_signal",
+        ) and (not ok or res.decision_status is _k.TxDecisionStatus.SEALED_REJECTED):
             return clear_obs(obs_map | {"observed": False})
         if op_kind == "renew_lease":
             raw_exp = p.get("lease_expires_at")
@@ -782,13 +832,21 @@ class AttemptSupervisor:
         for stale_acq in [acq for acq in self._reconcile_backoff if acq not in live_ids]:
             self._reconcile_backoff.pop(stale_acq, None)
 
+    def _read_spawn_failed(self, p: _k.ProjectId, a: _k.AttemptId) -> Mapping[str, Any] | None:
+        return evidence.read_launch_spawn_failed(self._root, p, a, reader=self._storage.read_json_limited)
+
     def _load_bundle(self, p: _k.ProjectId, a: _k.AttemptId) -> reconciliation.EvidenceBundle:
         root, ev = self._root, evidence
         names = ("read_intent_pending", "read_launch_aborted", "read_launch_intent", "read_registration", "read_exit")
         try:
             with open_directory_nofollow(ev.attempt_evidence_dir(root, p, a)):
                 decs = termination.list_termination_decisions(root, p, a, storage=self._storage)
-                return reconciliation.EvidenceBundle(*(getattr(ev, n)(root, p, a) for n in names), decs)
+                spawn_failed = self._read_spawn_failed(p, a)
+                return reconciliation.EvidenceBundle(
+                    *(getattr(ev, n)(root, p, a) for n in names),
+                    decs,
+                    spawn_failed=spawn_failed,
+                )
         except FileNotFoundError:
             return reconciliation.EvidenceBundle()
         except (SymlinkRejectedError, InvalidFileTypeError, errors.EvidenceCorruptError, OSError):
@@ -881,33 +939,108 @@ class AttemptSupervisor:
             if act.mark_shared_committed:
                 return int(t.mark_termination_shared_committed(r, decision_id=did, committed_at=now, **ctx) is None)
             if act.step_signal:
-                res = t.step_termination_signal(r, decision_id=did, now_utc=now, **ctx)
+                res = t.step_termination_signal(
+                    r,
+                    decision_id=did,
+                    now_utc=now,
+                    now_mono=self._mono_fn(),
+                    sigterm_deadlines=self._sigterm_deadlines,
+                    **ctx,
+                )
                 return int(res.status == "deferred_lock_busy")
-        except (errors.ExecutionError, OSError) as exc:
+            if not allow_local:
+                return 0
+            decision, _ = t.create_or_load_termination_decision(
+                r,
+                project_id=act.project_id,
+                binding_gen=act.binding_gen,
+                acquisition_id=act.acquisition_id,
+                task_id=act.task_id,
+                attempt_id=act.attempt_id,
+                fencing_token=act.fencing_token,
+                cause=act.cause,
+                process_identity=act.process_identity,
+                now_utc=now,
+                locks=self._locks,
+                storage=self._storage,
+                blocking=False,
+            )
+            return int(decision is None)
+        except _GUARD_ERRORS:
+            raise
+        except (errors.ExecutionError, StorageError, OSError) as exc:
             self._fault("termination_action_failed", details={"decision_id": act.decision_id, "error": str(exc)})
             return 0
-        if not allow_local:
-            return 0
-        decision, _ = t.create_or_load_termination_decision(
-            r,
-            project_id=act.project_id,
-            binding_gen=act.binding_gen,
-            acquisition_id=act.acquisition_id,
-            task_id=act.task_id,
-            attempt_id=act.attempt_id,
-            fencing_token=act.fencing_token,
-            cause=act.cause,
-            process_identity=act.process_identity,
-            now_utc=now,
-            locks=self._locks,
-            storage=self._storage,
-            blocking=False,
-        )
-        return int(decision is None)
 
-    def _advance_cleanup(self, rec: _m.LocalResponsibilityRecord, fault_code: str) -> tuple[int, int, int]:
+    def pending_tombstone_verifications(self) -> tuple[_m.VerifyTombstoneAndSettleAction, ...]:
+        """Return ``MAY_HAVE_SENT`` records awaiting durable tombstone proof after ``TASK_CLEANED``."""
+        out: list[_m.VerifyTombstoneAndSettleAction] = []
+        for rec in sorted(self._records.values(), key=lambda r: r.acquisition_id.value):
+            if rec.state is not _S.MAY_HAVE_SENT or rec.send_gate.tx_id is None:
+                continue
+            obs_entry = self._obs.get(rec.acquisition_id)
+            if obs_entry is None:
+                continue
+            obs = obs_entry[0]
+            if obs.reconcile_decision is not _k.TxDecisionStatus.TASK_CLEANED:
+                continue
+            if (
+                reconciliation.validate_task_tombstone_proof(
+                    task_tombstone=obs.task_tombstone,
+                    shared_proof_kind=obs.shared_proof_kind,
+                    shared_proof_ref=obs.shared_proof_ref,
+                    shared_proof_digest=obs.shared_proof_digest,
+                )
+                is not None
+            ):
+                continue
+            tx_id = rec.send_gate.tx_id
+            in_d = obs.shared_proof_digest or _k.Digest(
+                canonical_json_digest(
+                    {
+                        "acquisition_id": rec.acquisition_id.value,
+                        "task_id": rec.identity.task_id.value,
+                        "tx_id": tx_id.value,
+                    }
+                )
+            )
+            out.append(
+                _m.VerifyTombstoneAndSettleAction(
+                    acquisition_id=rec.acquisition_id,
+                    task_id=rec.identity.task_id,
+                    tx_id=tx_id,
+                    input_digest=in_d,
+                    reason=_k.ReasonRef("machine", "task_cleaned_verify_tombstone"),
+                )
+            )
+        return tuple(out)
+
+    def pending_operation_bound_cleanups(self) -> tuple[_m.LocalResponsibilityRecord, ...]:
+        """Return ``CLEANUP_RECEIPT_ISSUED`` records carrying a durable ``operation_id`` receipt."""
+        return tuple(
+            rec
+            for rec in sorted(self._records.values(), key=lambda r: r.acquisition_id.value)
+            if rec.state is _S.CLEANUP_RECEIPT_ISSUED
+            and rec.cleanup_receipt is not None
+            and rec.cleanup_receipt.operation_id is not None
+        )
+
+    def _advance_cleanup(
+        self,
+        rec: _m.LocalResponsibilityRecord,
+        fault_code: str,
+        *,
+        shared_ack_committed: bool = False,
+    ) -> tuple[int, int, int]:
+        rcpt = rec.cleanup_receipt
         out = self._cleanup.advance_responsibility_cleanup(
-            rec, capabilities=self._capabilities, principal=self._principal(), now_utc=self._now_fn(), blocking=False
+            rec,
+            capabilities=self._capabilities,
+            principal=self._principal(),
+            now_utc=self._now_fn(),
+            operation_id=(rcpt.operation_id if (rcpt is not None and shared_ack_committed) else None),
+            shared_ack_committed=shared_ack_committed,
+            blocking=False,
         )
         if isinstance(out, ports.CleanupDeferredLockBusy):
             return 0, 0, 1
@@ -953,14 +1086,27 @@ class AttemptSupervisor:
                     if exc.code != "launch_gate_busy":
                         info = {"attempt_id": act.attempt_id.value, "error": exc.code}
                         self._fault("seal_launch_aborted_failed", details=info)
+                except _GUARD_ERRORS:
+                    raise
+                except (errors.ExecutionError, StorageError, OSError) as exc:
+                    info = {"attempt_id": act.attempt_id.value, "error": str(exc)}
+                    self._fault("launch_gate_seal_failed", details=info)
             elif isinstance(act, reconciliation.CreateOrAdvanceTermination):
                 deferred += self._exec_termination(act, allow_local=allow_local)
             elif isinstance(act, reconciliation.SubmitResponsibilityTransition) and allow_local:
                 transitions += self._submit_transition(act)
             elif isinstance(act, reconciliation.SubmitSharedSync) and emit_shared:
                 sync_sent += self._submit_sync(rec, act.request)
-            elif isinstance(act, reconciliation.AdvanceEvidenceCleanup) and allow_local and act.operation_id is None:
-                c_n, _, d_n = self._advance_cleanup(rec, "evidence_cleanup_blocked")
+            elif (
+                isinstance(act, reconciliation.AdvanceEvidenceCleanup)
+                and allow_local
+                and (act.operation_id is None or act.shared_ack_verified)
+            ):
+                c_n, _, d_n = self._advance_cleanup(
+                    rec,
+                    "evidence_cleanup_blocked",
+                    shared_ack_committed=(act.operation_id is not None and act.shared_ack_verified),
+                )
                 cleanups, deferred = cleanups + c_n, deferred + d_n
             elif isinstance(act, reconciliation.ReleaseUnpreparedOffer) and can_mut:
                 r_t, r_d = self._release_offer(act)
@@ -1080,9 +1226,34 @@ class AttemptSupervisor:
         ):
             return 0, 0, 0, 0
         idn, empty = rec.identity, reconciliation.EvidenceBundle
-        bundle = self._load_bundle(idn.project_id, idn.attempt_id) if idn.attempt_id else empty()
+        if idn.attempt_id is not None:
+            bundle = self._load_bundle(idn.project_id, idn.attempt_id)
+        elif rec.state is _S.MAY_HAVE_SENT and has_task_evidence_on_disk(self._root, idn.project_id, idn.task_id):
+            bundle = empty(missing_files_proven_enoent=False)
+        else:
+            bundle = empty()
         obs, obs_mono = self._lookup_obs(rec) or (None, None)
         w_probe, p_probe = self._probe_record(rec, bundle, obs)
+        should_reread_for_abnormal = (
+            bundle.registration is not None
+            and bundle.exit_record is None
+            and p_probe is not None
+            and p_probe.verdict is process_probe.ProbeVerdict.ABSENT
+        )
+        should_reread_for_spawn_failed = (
+            bundle.intent is not None and bundle.registration is None and bundle.spawn_failed is None
+        )
+        if (
+            idn.attempt_id is not None
+            and bundle.missing_files_proven_enoent
+            and w_probe is not None
+            and w_probe.verdict is process_probe.ProbeVerdict.ABSENT
+            and (should_reread_for_abnormal or should_reread_for_spawn_failed)
+        ):
+            # Re-read evidence after verified process absence so a late-written
+            # exit.json or launch_spawn_failed.json is observed instead of
+            # misclassifying the attempt as abnormal or LAUNCH_UNVERIFIABLE.
+            bundle = self._load_bundle(idn.project_id, idn.attempt_id)
         plan = reconciliation.plan_attempt_reconciliation(
             rec,
             evidence=bundle,
@@ -1104,11 +1275,17 @@ class AttemptSupervisor:
             and bundle.registration is None
             and bundle.launch_aborted is None
         )
+        op_bound_obs = (
+            rec.state is _S.CLEANUP_RECEIPT_ISSUED
+            and rec.cleanup_receipt is not None
+            and rec.cleanup_receipt.operation_id is not None
+        )
         need_obs = (
             (rec.state is _S.TERMINATING and (not has_obs or stale))
             or (rec.state is _S.LIVE and t_n == 0 and (not has_obs or stale))
             or (rec.state is _S.EXIT_AWAITING_SHARED and t_n == 0 and (not has_obs or stale))
             or (auth_obs and (not has_obs or stale))
+            or (op_bound_obs and (not has_obs or stale))
         )
         can_obs = emit_shared and _C.OBSERVE in self._capabilities and idn.attempt_id is not None
         if can_obs and need_obs and not any(isinstance(a, reconciliation.SubmitSharedSync) for a in plan.actions):
@@ -1144,6 +1321,16 @@ class AttemptSupervisor:
                 blocking=False,
             ),
         )
+        if ok and shared_ack_committed:
+            for acq, rec in list(self._records.items()):
+                rcpt = rec.cleanup_receipt
+                if (
+                    rec.identity.project_id == project_id
+                    and rcpt is not None
+                    and rcpt.operation_id == intent.obligation_id
+                    and self._responsibilities.read_responsibility(acq) is None
+                ):
+                    self._unlink_local(acq)
         return out if ok else ports.CleanupPendingProgress("budget_exhausted")
 
     def quiescence_summary(self, project_id: _k.ProjectId | None = None) -> ports.ExecutionQuiescenceSummary:
@@ -1233,4 +1420,9 @@ class AttemptSupervisor:
         )
 
 
-__all__ = ("COLD_START_CENSUS_MAX_RECORDS", "DEFAULT_LIVE_OBSERVATION_TTL_SECONDS", "AttemptSupervisor")
+__all__ = (
+    "COLD_START_CENSUS_MAX_RECORDS",
+    "DEFAULT_LIVE_OBSERVATION_TTL_SECONDS",
+    "AttemptSupervisor",
+    "has_task_evidence_on_disk",
+)

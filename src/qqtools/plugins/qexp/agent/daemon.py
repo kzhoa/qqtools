@@ -27,6 +27,7 @@ from typing import Any, Final, Protocol
 from qqtools.version import __version__ as _QQTOOLS_VERSION
 
 from .. import execution, isolation, kernel, machine, storage
+from ..machine.config import DEFAULT_LOG_MAX_BYTES as _DEFAULT_LOG_MAX_BYTES
 from . import telemetry
 from .dispatch import DispatchCoordinator
 from .idle_controller import IdleController
@@ -49,7 +50,6 @@ _DEFAULT_LOCAL_CAPS: Final[kernel.PrincipalCapabilities] = (
 _DEFAULT_SHARED_CAPS: Final[kernel.PrincipalCapabilities] = kernel.effective_capabilities(
     kernel.PrincipalKind.WORKER, delegator=kernel.PrincipalKind.LIVE_AGENT
 )
-_DEFAULT_LOG_MAX_BYTES: Final[int] = 10_485_760
 _VALID_CAPTURE_MODES: Final[frozenset[str]] = frozenset({"detached", "foreground_managed_only"})
 _SIG_BYTES: Final[dict[int, bytes]] = {
     int(signal.SIGTERM): b"T",
@@ -343,6 +343,7 @@ class AgentDaemon:
         self._started_at: str | None = None
         self._state: ReactorState | None = None
         self._sighup_count = 0
+        self._effective_log_max_bytes: int | None = config.log_max_bytes
         self._handles = _RuntimeHandles()
 
     @property
@@ -685,6 +686,12 @@ class AgentDaemon:
             if handles.reactor is not None:
                 handles.reactor.wake()
 
+        effective_log_max_bytes = (
+            cfg.log_max_bytes
+            if cfg.log_max_bytes is not None
+            else (agent_cfg.log_max_bytes if agent_cfg is not None else _DEFAULT_LOG_MAX_BYTES)
+        )
+        self._effective_log_max_bytes = effective_log_max_bytes
         lane = self._injected_commit_lane or LocalCommitLane(
             self._capacity, slow_threshold_s=cfg.local_commit_slow_threshold_s
         )
@@ -692,7 +699,7 @@ class AgentDaemon:
         writer = self._injected_telemetry_writer or TelemetryWriter(
             self._paths,
             log_path=cfg.log_path_obj,
-            log_max_bytes=cfg.log_max_bytes or _DEFAULT_LOG_MAX_BYTES,
+            log_max_bytes=effective_log_max_bytes,
             wake_callback=_wake_reactor,
         )
         handles.telemetry_writer = writer
@@ -807,7 +814,7 @@ class AgentDaemon:
             external_wakeup_fds=(sig_r_fd,),
             agent_version=cfg.agent_version,
             log_path=cfg.log_path_str,
-            log_max_bytes=cfg.log_max_bytes,
+            log_max_bytes=effective_log_max_bytes,
             capture_mode=cfg.capture_mode,
             clock_mono=self._clock_mono,
             clock_wall=self._clock_wall,
@@ -850,7 +857,7 @@ class AgentDaemon:
                 waiting_for_first_registration=not st.has_consumed_binding,
                 capture_mode=self._config.capture_mode,
                 log_path=self._config.log_path_str,
-                effective_log_max_bytes=self._config.log_max_bytes,
+                effective_log_max_bytes=self._effective_log_max_bytes,
                 stop_reason=self._stop_reason or st.stop_reason,
                 handled_signal=self._handled_signal,
                 primary_exception=primary_exc,

@@ -14,10 +14,13 @@ from types import MappingProxyType
 from typing import Any, Final, Literal, TypeAlias
 
 from ..kernel import (
+    EVIDENCE_MAX_BYTES,
+    WINNER_PROOF_NONCE_MAX_BYTES,
     AcquisitionId,
     AttemptId,
     Digest,
     FencingToken,
+    Incarnation,
     InstanceId,
     LaunchClaimant,
     LaunchId,
@@ -26,10 +29,12 @@ from ..kernel import (
     ProcessIdentity,
     ProjectId,
     TaskId,
+    TxId,
     ValidationError,
     canonical_gpu_ids,
     parse_utc_strict,
     require_bounded_utf8,
+    require_identifier,
     require_strict_bool,
     require_strict_int,
 )
@@ -45,10 +50,12 @@ from ..storage.store import (
 from .errors import EvidenceCorruptError, ExecutionReasonCode
 
 EVIDENCE_SCHEMA_VERSION: Final[int] = 2
-EVIDENCE_MAX_BYTES: Final[int] = 65_536
 PROGRESS_MAILBOX_FILENAME: Final[str] = "progress.json"
+LAUNCH_SPAWN_FAILED_FILENAME: Final[str] = "launch_spawn_failed.json"
+LAUNCH_SPAWN_FAILED_MAX_BYTES: Final[int] = 8_192
 
 _MAX_CAUSE_BYTES: Final[int] = 4_096
+_MAX_INT64: Final[int] = (1 << 63) - 1
 _VALID_ABORT_STATUSES: Final[frozenset[str]] = frozenset({"COMPENSATED_CLOSED", "REVOKED"})
 
 _WINNER_PROOF_KEYS: Final[frozenset[str]] = frozenset(
@@ -294,10 +301,14 @@ def _freeze_winner_proof(value: object) -> Mapping[str, Any]:
     mapping = _require_exact_keys(value, _WINNER_PROOF_KEYS, "consume_winner_proof")
     return MappingProxyType(
         {
-            "cell_incarnation": _require_str(mapping["cell_incarnation"], "consume_winner_proof.cell_incarnation"),
-            "rev": require_strict_int(mapping["rev"], "consume_winner_proof.rev", min_value=0),
-            "tx_id": _require_str(mapping["tx_id"], "consume_winner_proof.tx_id"),
-            "commit_nonce": _require_str(mapping["commit_nonce"], "consume_winner_proof.commit_nonce"),
+            "cell_incarnation": Incarnation(mapping["cell_incarnation"]).value,
+            "rev": require_strict_int(mapping["rev"], "consume_winner_proof.rev", min_value=0, max_value=_MAX_INT64),
+            "tx_id": TxId(mapping["tx_id"]).value,
+            "commit_nonce": require_identifier(
+                mapping["commit_nonce"],
+                "consume_winner_proof.commit_nonce",
+                max_length=WINNER_PROOF_NONCE_MAX_BYTES,
+            ),
         }
     )
 
@@ -358,6 +369,11 @@ def registration_path(machine_root: Path, project_id: ProjectId, attempt_id: Att
 def exit_path(machine_root: Path, project_id: ProjectId, attempt_id: AttemptId) -> Path:
     """Return path to immutable ``exit.json``."""
     return attempt_evidence_dir(machine_root, project_id, attempt_id) / "exit.json"
+
+
+def launch_spawn_failed_path(machine_root: Path, project_id: ProjectId, attempt_id: AttemptId) -> Path:
+    """Return path to immutable ``launch_spawn_failed.json``."""
+    return attempt_evidence_dir(machine_root, project_id, attempt_id) / LAUNCH_SPAWN_FAILED_FILENAME
 
 
 def termination_dir(machine_root: Path, project_id: ProjectId, attempt_id: AttemptId) -> Path:
@@ -550,7 +566,15 @@ class LaunchIntentRecord:
         _require_header(self.schema_version, self.kind, "intent")
         _require_exact_type(self.claimant, LaunchClaimant, "claimant")
         _require_exact_type(self.task_id, TaskId, "task_id")
-        require_strict_int(self.attempt_number, "attempt_number", min_value=1)
+        require_strict_int(self.attempt_number, "attempt_number", min_value=1, max_value=_MAX_INT64)
+        require_strict_int(
+            self.claimant.fencing_token.value, "claimant.fencing_token", min_value=1, max_value=_MAX_INT64
+        )
+        require_strict_int(self.claimant.pid_ns, "claimant.pid_ns", min_value=1, max_value=_MAX_INT64)
+        require_strict_int(self.claimant.wrapper_pid, "claimant.wrapper_pid", min_value=1, max_value=_MAX_INT64)
+        require_strict_int(
+            self.claimant.wrapper_start_ticks, "claimant.wrapper_start_ticks", min_value=0, max_value=_MAX_INT64
+        )
         if (
             self.claimant.attempt_id.task_id != self.task_id
             or self.claimant.attempt_id.attempt_number != self.attempt_number
@@ -1038,9 +1062,63 @@ def read_exit(
     return record
 
 
+def read_launch_spawn_failed(
+    machine_root: Path,
+    project_id: ProjectId,
+    attempt_id: AttemptId,
+    *,
+    reader: Any = None,
+) -> Mapping[str, Any] | None:
+    """Read and strictly validate ``launch_spawn_failed.json``, returning ``None`` only when absent."""
+    target = launch_spawn_failed_path(machine_root, project_id, attempt_id)
+    read_fn = read_json_limited if reader is None else reader
+    try:
+        raw = read_fn(target, max_bytes=LAUNCH_SPAWN_FAILED_MAX_BYTES, record_type="launch_spawn_failed")
+    except FileNotFoundError:
+        return None
+    except (SymlinkRejectedError, InvalidFileTypeError, RecordSizeError, StrictJsonError, UnicodeDecodeError) as exc:
+        raise _raise_corrupt("launch_spawn_failed", exc) from exc
+    except OSError as exc:
+        raise _raise_corrupt("launch_spawn_failed", exc) from exc
+    if not isinstance(raw, Mapping):
+        raise _raise_corrupt(
+            "launch_spawn_failed",
+            ValidationError("not_mapping", "launch_spawn_failed must be a JSON object."),
+        )
+    try:
+        _require_header(raw.get("schema_version"), raw.get("kind"), "launch_spawn_failed")
+        raw_code = raw.get("observed_exit_code")
+        if type(raw_code) is not int or raw_code == 0:
+            raise ValidationError(
+                "invalid_observed_exit_code",
+                "launch_spawn_failed.observed_exit_code must be a nonzero strict int.",
+            )
+        actual_project_id = ProjectId(raw.get("project_id"))  # type: ignore[arg-type]
+        actual_task_id = TaskId(raw.get("task_id"))  # type: ignore[arg-type]
+        actual_attempt_id = AttemptId.parse(raw.get("attempt_id"))  # type: ignore[arg-type]
+        actual_attempt_number = require_strict_int(raw.get("attempt_number"), "attempt_number", min_value=1)
+    except ValidationError as exc:
+        raise _raise_corrupt("launch_spawn_failed", exc) from exc
+    if actual_attempt_id.task_id != actual_task_id or actual_attempt_id.attempt_number != actual_attempt_number:
+        raise _raise_corrupt(
+            "launch_spawn_failed",
+            ValidationError("attempt_identity_mismatch", "launch_spawn_failed attempt identity mismatch."),
+        )
+    _verify_record_location(
+        "launch_spawn_failed",
+        actual_project_id=actual_project_id,
+        actual_attempt_id=actual_attempt_id,
+        expected_project_id=project_id,
+        expected_attempt_id=attempt_id,
+    )
+    return raw
+
+
 __all__ = (
     "EVIDENCE_MAX_BYTES",
     "EVIDENCE_SCHEMA_VERSION",
+    "LAUNCH_SPAWN_FAILED_FILENAME",
+    "LAUNCH_SPAWN_FAILED_MAX_BYTES",
     "PROGRESS_MAILBOX_FILENAME",
     "EvidenceRecord",
     "ExitRecord",
@@ -1054,11 +1132,13 @@ __all__ = (
     "intent_path",
     "intent_pending_path",
     "launch_aborted_path",
+    "launch_spawn_failed_path",
     "progress_mailbox_path",
     "read_exit",
     "read_intent_pending",
     "read_launch_aborted",
     "read_launch_intent",
+    "read_launch_spawn_failed",
     "read_registration",
     "registration_path",
     "termination_dir",

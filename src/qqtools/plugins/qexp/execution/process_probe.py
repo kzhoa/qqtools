@@ -295,11 +295,46 @@ def probe_process_group(identity: ProcessIdentity) -> ProcessProbeResult:
     )
 
 
+def probe_termination_identity(identity: ProcessIdentity) -> ProcessProbeResult:
+    """Verify both guardian process group and wrapper process identity before signaling."""
+    if type(identity) is not ProcessIdentity:
+        raise ValidationError(
+            "type_mismatch",
+            f"identity must be a ProcessIdentity, got {type(identity).__name__}.",
+        )
+    if identity.wrapper_pid is None or identity.wrapper_start_ticks is None:
+        return ProcessProbeResult(
+            verdict=ProbeVerdict.UNKNOWN,
+            reason=ExecutionReasonCode.IDENTITY_MISMATCH.to_ref(),
+            exact_state="wrapper_identity_missing",
+            detail="wrapper_pid and wrapper_start_ticks are required before signaling",
+        )
+    group_probe = probe_process_group(identity)
+    if group_probe.verdict is not ProbeVerdict.ALIVE:
+        return group_probe
+    wrapper_probe = probe_wrapper_process(
+        host_id=identity.host_id,
+        boot_id=identity.boot_id,
+        pid_ns=identity.pid_ns,
+        pid=identity.wrapper_pid,
+        start_ticks=identity.wrapper_start_ticks,
+    )
+    if wrapper_probe.verdict is not ProbeVerdict.ALIVE:
+        return ProcessProbeResult(
+            verdict=ProbeVerdict.UNKNOWN,
+            reason=wrapper_probe.reason or ExecutionReasonCode.IDENTITY_MISMATCH.to_ref(),
+            exact_state=wrapper_probe.exact_state,
+            detail=f"wrapper_{wrapper_probe.detail}" if wrapper_probe.detail else "wrapper_unverified",
+        )
+    return group_probe
+
+
 __all__ = (
     "ProbeVerdict",
     "ProcessProbeResult",
     "current_process_identity_parts",
     "probe_claimant_process",
     "probe_process_group",
+    "probe_termination_identity",
     "probe_wrapper_process",
 )

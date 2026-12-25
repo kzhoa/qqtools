@@ -25,6 +25,7 @@ from ...project.group_control import (
     GroupWorkerUpdateRequest,
     WorkerRemovalStarted,
     WorkerRemovalStepRequest,
+    classify_worker_removal_stale_outcome,
 )
 from ...project.obligations import CommitObligationStepRequest, ObligationStore
 from ...projections.coverage.vector import CoverageState
@@ -120,6 +121,8 @@ def _run_obligation_loop(
     actor: kernel.VerifiedActor,
     max_steps: int,
     budget_items: int = _DEFAULT_OBLIGATION_BUDGET_ITEMS,
+    noop_stale_stays_pending: bool = False,
+    on_retirement_proof: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> tuple[str, int, int]:
     """Advance an obligation step-by-step, durably committing EVERY step via CAS."""
     obligations = ObligationStore(pstore.layout, storage=durable, locks=pstore.locks)
@@ -129,14 +132,22 @@ def _run_obligation_loop(
     steps_run = 0
     cancelled_total = 0
     for _ in range(max_steps):
-        if record is None or record.state in {"COMPLETED", "SUPERSEDED", "CANCELLED"}:
-            last_status = "completed" if record is not None else last_status
+        if record is None:
+            break
+        if record.state == "COMPLETED":
+            last_status = "completed"
+            break
+        if record.state in {"SUPERSEDED", "CANCELLED"}:
+            last_status = record.state.lower() if noop_stale_stays_pending else "completed"
             break
         steps_run += 1
         step = step_fn(cursor, _new_budget(budget_items))
         last_status = step.status
         next_cursor = dict(step.next_cursor or {})
         next_due = step.next_due_at or record.due_at
+        if step.status == "noop_stale" and noop_stale_stays_pending:
+            # Insufficient authority proof to classify completion or supersession: keep obligation pending.
+            return "waiting", steps_run, cancelled_total
         if step.status == "completed":
             next_state, next_phase = "COMPLETED", "done"
         elif step.status == "waiting":
@@ -174,6 +185,12 @@ def _run_obligation_loop(
             continue
         if commit.status != "committed":
             return "intervention", steps_run, cancelled_total
+        if (
+            step.status == "completed"
+            and on_retirement_proof is not None
+            and isinstance(step.retirement_proof, Mapping)
+        ):
+            on_retirement_proof(step.retirement_proof)
         record = commit.record
         cursor = dict(record.cursor) if record is not None else next_cursor
         if step.status != "progressed":
@@ -300,11 +317,14 @@ def resume_group(
     return updated
 
 
-def cancel_group(
+def cancel_group_with_outcome(
     shared_root: Path | str,
     group_name: kernel.GroupName | str,
     *,
     terminate_running: bool = True,
+    activate: bool = True,
+    activate_cb: Callable[[Path], Any] | None = None,
+    allow_volatile_for_test: bool = False,
     max_steps: int = _DEFAULT_MAX_STEPS,
     budget_items: int = _DEFAULT_OBLIGATION_BUDGET_ITEMS,
     options: CommandStoreOptions | None = None,
@@ -312,8 +332,8 @@ def cancel_group(
     runtime_root: Path | str | None = None,
     store: project.ProjectStore | None = None,
     projection_sink: ProjectionSink | None = None,
-) -> BatchMutationResult:
-    """Open a group cancellation barrier and durably advance every step through L1."""
+) -> tuple[BatchMutationResult, str, str]:
+    """Open a group cancellation barrier and return ``(result, completion_state, obligation_id)``."""
     grp = _coerce_group_name(group_name)
     opts = options or CommandStoreOptions(
         actor=actor, runtime_root=runtime_root, store=store, projection_sink=projection_sink
@@ -333,23 +353,74 @@ def cancel_group(
         max_steps=max_steps,
         budget_items=budget_items,
     )
-    incomplete = last_status == "progressed"
-    failed = 0 if last_status in {"completed", "noop_stale", "progressed", "waiting"} else 1
+    if last_status in {"progressed", "waiting"}:
+        invoke_post_mutation_activation(
+            opts.runtime_root,
+            activate=activate,
+            activate_cb=activate_cb,
+            allow_volatile_for_test=allow_volatile_for_test,
+        )
+    if last_status in {"completed", "noop_stale"}:
+        completion_state = "completed"
+    elif last_status == "progressed":
+        completion_state = "progressed"
+    elif last_status == "waiting":
+        completion_state = "waiting"
+    else:
+        completion_state = "intervention"
+    incomplete = completion_state == "progressed"
+    failed = 0 if completion_state in {"completed", "progressed", "waiting"} else 1
     suffix = " (incomplete: step budget exhausted)" if incomplete else ""
     summary = (
         f"group cancel {grp.value}: status={last_status} "
         f"high_watermark={started.high_watermark} cancelled={cancelled_count} steps={steps_run}{suffix}"
     )
-    return BatchMutationResult(
+    res = BatchMutationResult(
         operation="group_cancel",
         items=(),
         requested_count=started.high_watermark,
         applied_count=cancelled_count,
         skipped_count=0,
         failed_count=failed,
-        aborted=(last_status in {"intervention", "waiting"}),
+        aborted=(completion_state in {"intervention", "waiting"}),
         summary=summary,
     )
+    return res, completion_state, started.obligation_id.value
+
+
+def cancel_group(
+    shared_root: Path | str,
+    group_name: kernel.GroupName | str,
+    *,
+    terminate_running: bool = True,
+    activate: bool = True,
+    activate_cb: Callable[[Path], Any] | None = None,
+    allow_volatile_for_test: bool = False,
+    max_steps: int = _DEFAULT_MAX_STEPS,
+    budget_items: int = _DEFAULT_OBLIGATION_BUDGET_ITEMS,
+    options: CommandStoreOptions | None = None,
+    actor: kernel.VerifiedActor | None = None,
+    runtime_root: Path | str | None = None,
+    store: project.ProjectStore | None = None,
+    projection_sink: ProjectionSink | None = None,
+) -> BatchMutationResult:
+    """Open a group cancellation barrier and durably advance every step through L1."""
+    res, _, _ = cancel_group_with_outcome(
+        shared_root,
+        group_name,
+        terminate_running=terminate_running,
+        activate=activate,
+        activate_cb=activate_cb,
+        allow_volatile_for_test=allow_volatile_for_test,
+        max_steps=max_steps,
+        budget_items=budget_items,
+        options=options,
+        actor=actor,
+        runtime_root=runtime_root,
+        store=store,
+        projection_sink=projection_sink,
+    )
+    return res
 
 
 def retry_group(
@@ -414,7 +485,12 @@ def wake_group(
     runtime_root: Path | str | None = None,
     storage: _st.DurableStore | None = None,
 ) -> GroupWakeResult:
-    """Verify ``group_name`` exists, bump durable working-set activity, and nudge local agent activation."""
+    """Verify ``group_name`` exists, emit a monotonic activity hint, and nudge local agent activation.
+
+    Per Owner Decision O3=A, all published groups remain visible regardless of age or
+    inactivity (no 7-day eviction or visibility TTL); wake only records an activity hint
+    and attempts local agent activation.
+    """
     grp = _coerce_group_name(group_name)
     root_path = Path(shared_root)
     rt_path = None if runtime_root is None else Path(runtime_root)
@@ -537,15 +613,19 @@ def remove_group_worker(
     *,
     terminate_running: bool = False,
     purge: bool = False,
+    activate: bool = True,
+    activate_cb: Callable[[Path], Any] | None = None,
+    allow_volatile_for_test: bool = False,
     max_steps: int = _DEFAULT_MAX_STEPS,
     budget_items: int = _DEFAULT_OBLIGATION_BUDGET_ITEMS,
     options: CommandStoreOptions | None = None,
     actor: kernel.VerifiedActor | None = None,
+    runtime_root: Path | str | None = None,
     store: project.ProjectStore | None = None,
 ) -> GroupAggregate:
     """Run L1 generational worker removal and purge only after confirmed completion."""
     grp, mach = _coerce_group_name(group_name), coerce_machine_name(machine_name)
-    opts = options or CommandStoreOptions(actor=actor, store=store)
+    opts = options or CommandStoreOptions(actor=actor, runtime_root=runtime_root, store=store)
     pstore, eff_actor, durable = resolve_project_store(shared_root, opts, default_machine=mach)
     current = pstore.reader.read_group(grp, ensure_durable=True)
     if current is None:
@@ -558,11 +638,24 @@ def remove_group_worker(
     if entry.state in {"active", "draining"}:
         started = pstore.begin_worker_removal(grp, mach, terminate_running=terminate_running, actor=eff_actor)
         adopted_terminate = started.terminate_running
-        removal_status, _, _ = _run_obligation_loop(
-            pstore,
-            durable,
-            started.obligation_id,
-            lambda cur, budget: pstore.complete_worker_removal_step(
+        if terminate_running:
+            obl_rec = pstore.reader.read_obligation_item(started.obligation_id, ensure_durable=True)
+            if not adopted_terminate or (obl_rec is not None and obl_rec.payload.get("terminate_running") is False):
+                escalated = pstore.escalate_worker_removal_terminate(
+                    grp,
+                    mach,
+                    started.obligation_id,
+                    expected_worker_state_epoch=started.expected_worker_state_epoch,
+                    actor=eff_actor,
+                )
+                if escalated:
+                    adopted_terminate = True
+
+        def _worker_removal_step(
+            cur: dict[str, Any], budget: kernel.WorkBudget
+        ) -> project.ObligationBusinessStepResult:
+            assert started is not None
+            res = pstore.complete_worker_removal_step(
                 WorkerRemovalStepRequest(
                     group_name=grp,
                     machine_name=mach,
@@ -573,10 +666,42 @@ def remove_group_worker(
                 ),
                 budget=budget,
                 actor=eff_actor,
-            ),
+            )
+            if res.status != "noop_stale":
+                return res
+            grp_snap = pstore.reader.read_group(grp, ensure_durable=True)
+            return classify_worker_removal_stale_outcome(
+                group=grp_snap,
+                read_durable_obligation=lambda: pstore.reader.read_obligation_item(
+                    started.obligation_id, ensure_durable=True
+                ),
+                obligation_id=started.obligation_id,
+                group_name=grp,
+                machine_name=mach,
+                expected_worker_state_epoch=started.expected_worker_state_epoch,
+                terminate_running=adopted_terminate,
+                verify_binding=lambda obl_cur: pstore.verify_worker_removal_obligation_binding(
+                    obligation_id=started.obligation_id,
+                    group_name=grp,
+                    machine_name=mach,
+                    expected_worker_state_epoch=started.expected_worker_state_epoch,
+                    terminate_running=adopted_terminate,
+                    cursor=obl_cur,
+                ),
+                raw_result=res,
+            )
+
+        captured_proof: list[Mapping[str, Any]] = []
+        removal_status, _, _ = _run_obligation_loop(
+            pstore,
+            durable,
+            started.obligation_id,
+            _worker_removal_step,
             actor=eff_actor,
             max_steps=max_steps,
             budget_items=budget_items,
+            noop_stale_stays_pending=True,
+            on_retirement_proof=captured_proof.append,
         )
     if removal_status != "completed" and started is not None:
         obl = pstore.reader.read_obligation_item(started.obligation_id, ensure_durable=True)
@@ -593,6 +718,13 @@ def remove_group_worker(
                     "blocking_task_ids": list(blocking_ids),
                 },
             )
+    if removal_status in {"progressed", "waiting"}:
+        invoke_post_mutation_activation(
+            opts.runtime_root,
+            activate=activate,
+            activate_cb=activate_cb,
+            allow_volatile_for_test=allow_volatile_for_test,
+        )
     if purge:
         if removal_status != "completed":
             raise OperationalError(
@@ -600,8 +732,38 @@ def remove_group_worker(
                 code="worker_removal_pending",
                 details={"group_name": grp.value, "machine_name": mach.value, "status": removal_status},
             )
+        if started is not None:
+            expected_purge_epoch = started.expected_worker_state_epoch + 1
+            raw_ws_epoch = captured_proof[-1].get("worker_set_epoch") if captured_proof else None
+            if raw_ws_epoch is None:
+                retired_path = pstore.layout.obligation_retired_dir / f"{started.obligation_id.value}.1.json"
+                if retired_path.exists():
+                    retired_doc = durable.read_json_limited(
+                        retired_path,
+                        max_bytes=project.layout.OBLIGATION_ITEM_MAX_BYTES,
+                        record_type="obligation_retired",
+                    )
+                    rp = retired_doc.get("retirement_proof")
+                    if isinstance(rp, Mapping):
+                        raw_ws_epoch = rp.get("worker_set_epoch")
+            if type(raw_ws_epoch) is not int or raw_ws_epoch < 0:
+                raise OperationalError(
+                    f"Missing completed retirement_proof.worker_set_epoch for worker {mach.value!r}; refusing purge.",
+                    code="worker_removal_pending",
+                    details={"group_name": grp.value, "machine_name": mach.value, "status": removal_status},
+                )
+            expected_ws_epoch = raw_ws_epoch
+        else:
+            expected_purge_epoch = entry.state_epoch
+            expected_ws_epoch = current.worker_set_epoch
         return pstore.update_group_workers(
-            GroupWorkerUpdateRequest(group_name=grp, worker_updates={mach.value: None}), actor=eff_actor
+            GroupWorkerUpdateRequest(
+                group_name=grp,
+                worker_updates={mach.value: None},
+                expected_worker_state_epochs={mach.value: expected_purge_epoch},
+                expected_worker_set_epoch=expected_ws_epoch,
+            ),
+            actor=eff_actor,
         )
     refreshed = pstore.reader.read_group(grp, ensure_durable=True)
     if refreshed is None:

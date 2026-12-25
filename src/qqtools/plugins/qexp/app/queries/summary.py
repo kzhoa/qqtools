@@ -6,26 +6,52 @@ honest ``CoverageEnvelope`` verdicts without masking missing locks or dirty fenc
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
+import shlex
 import stat
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Final
 
-from ...kernel import FailClosedError, MachineName, ReasonRef, TaskId, ValidationError, WorkBudget
+from ...kernel import (
+    AuthorityMode,
+    FailClosedError,
+    MachineName,
+    ReasonRef,
+    TaskId,
+    ValidationError,
+    WorkBudget,
+    can_reclaim_prelaunch_lease,
+    format_utc_seconds,
+    parse_utc_strict,
+)
 from ...project import SHARED_LOCK_RANKS, ProjectLayout, ProjectTruthReader, SharedSchemaLockRank
+from ...project.lease import read_task_lease
 from ...projections.coverage.vector import CoverageEnvelope, CoverageState, ProjectionReasonCode
 from ...projections.dependencies.index import read_task_depends_on_blob
+from ...projections.observation.layout import ACTIVE_PHASES, encode_utc_us
 from ...projections.observation.query_store import TaskReadinessExplanation
-from ...storage import IoBoundaryViolationError, LockKey, ReadOnlyViolationError, StorageError, check_io_boundary
+from ...storage import LockKey, StorageError, check_io_boundary
 from ..progress.pull_log import LogPullRequest, pull_progress_batch
-from ..progress.reader import observe_task_progress
-from ._task_io import observe_archived_progress, verified_attempt_location
+from ..progress.reader import _status_obs, arbitrate_progress, observe_task_progress, read_push_v3_snapshot
+from ._task_io import PASSTHROUGH_ERRORS as _PASSTHROUGH_ERRORS
+from ._task_io import (
+    _load_archive_pair,
+    _to_progress_view,
+    archive_matches_terminal_task,
+    assess_claim_ownership,
+    is_supersede_attempt_eligible,
+    observe_archived_progress,
+    read_machine_registration_cached,
+    supersede_attempt_hint,
+    verified_attempt_location,
+)
 from .facade import QueryFacade
 from .models import HintAction, HistoryPageView, ObservationMeta, ProjectStatusView, PsSummaryView, TaskReadinessView
 
-_PASSTHROUGH_ERRORS: Final = (IoBoundaryViolationError, ReadOnlyViolationError)
 _READ_ERRORS: Final = (FailClosedError, StorageError, OSError, ValidationError)
 _COVERAGE_RANK: Final[dict[CoverageState, int]] = {
     CoverageState.VERIFIED: 0,
@@ -261,33 +287,65 @@ _PS_LIVE_PHASES: Final[frozenset[str]] = frozenset({"running", "starting", "clai
 _PS_PULL_ATTEMPT_PHASES: Final[frozenset[str]] = frozenset({"starting", "running"})
 
 
-def _ps_progress_payload(obs: Mapping[str, Any]) -> dict[str, Any]:
-    payload = dict(obs["progress"])
-    eta = obs.get("eta_seconds")
-    if isinstance(eta, (int, float)) and not isinstance(eta, bool) and math.isfinite(eta) and eta >= 0:
-        payload["eta_seconds"] = float(eta)
-    source = obs.get("source")
-    if isinstance(source, str) and source:
-        payload["source"] = source
-    return payload
+def _ps_progress_payload(obs: Mapping[str, Any]) -> dict[str, Any] | None:
+    view = _to_progress_view(obs)
+    return None if view is None else view.to_dict()
 
 
-def _read_archived_exit_code(facade: QueryFacade, layout: ProjectLayout, last_ref: Any) -> int | None:
-    if last_ref is None or not getattr(last_ref, "attempt_ref", None):
+def _read_verified_archived_exit_code(facade: QueryFacade, layout: ProjectLayout, task: Any) -> int | None:
+    ref = task.last_archive_ref
+    if ref is None or ref.claim_ref is None:
         return None
-    rel = str(last_ref.attempt_ref)
-    if rel.startswith("/") or ".." in Path(rel).parts:
+    att_p, _, summary = _load_archive_pair(
+        facade,
+        layout,
+        task.task_id,
+        ref.attempt_ref,
+        ref.claim_ref,
+        ref.digest.value,
+        [],
+    )
+    if summary is None or not archive_matches_terminal_task(task, att_p):
         return None
-    try:
-        raw = facade.store.read_json_limited(layout.shared_root / rel, max_bytes=262_144, record_type="attempt_archive")
-    except _PASSTHROUGH_ERRORS:
-        raise
-    except _READ_ERRORS:
-        return None
-    if not isinstance(raw, Mapping):
-        return None
-    ec = raw.get("exit_code")
-    return ec if type(ec) is int else None
+    return summary.exit_code
+
+
+def _observe_live_progress_cached(
+    layout: ProjectLayout,
+    reader: ProjectTruthReader,
+    agg: Any,
+    store: Any,
+    ownership: Any,
+    registration_cache: dict[str, tuple[Any | None, str | None]],
+) -> dict[str, Any]:
+    """Observe Push v3 progress reusing cached registration reads (exact parity with ``progress/reader.py``)."""
+    att = agg.current_attempt
+    claim = agg.active_claim
+    if att is None or claim is None:
+        return observe_task_progress(layout, agg, store=store, enable_pull=False)
+    if agg.control.cleanup_pending:
+        return _status_obs("unavailable", "cleanup", agg.task_id.value, att.attempt_id.value)
+    if agg.phase == "queued" or (agg.phase == "running" and att.phase == "claimed"):
+        return _status_obs("pending", "not_started", agg.task_id.value, att.attempt_id.value)
+    if agg.phase != "running" or ownership is None:
+        return observe_task_progress(layout, agg, store=store, enable_pull=False)
+    reg, read_err = read_machine_registration_cached(reader, claim.machine_name, registration_cache)
+    if read_err is not None or reg is None:
+        push_obs = _status_obs("unavailable", "registration_unreadable", agg.task_id.value, att.attempt_id.value)
+    elif reg.status == "eligible" and reg.registration_generation == claim.registration_generation:
+        push_obs = read_push_v3_snapshot(
+            layout,
+            task_id=agg.task_id,
+            attempt_id=att.attempt_id,
+            fencing_token=claim.fencing_token,
+            registration_generation=claim.registration_generation,
+            machine_name=claim.machine_name,
+            cleanup_pending=agg.control.cleanup_pending,
+            store=store,
+        )
+    else:
+        push_obs = _status_obs("no_report", "registration_superseded", agg.task_id.value, att.attempt_id.value)
+    return arbitrate_progress(push_obs, task_phase=agg.phase, attempt_phase=att.phase, pull_fn=None)
 
 
 def _enrich_ps_rows(
@@ -299,14 +357,19 @@ def _enrich_ps_rows(
     budget: list[int],
     group_state_cache: dict[str, str | None] | None = None,
     dep_phase_cache: dict[str, str | None] | None = None,
+    registration_cache: dict[str, tuple[Any | None, str | None]] | None = None,
+    supersede_hints: list[HintAction] | None = None,
+    include_dependencies: bool = True,
 ) -> tuple[dict[str, Any], ...]:
     """Best-effort read-only enrichment of sampled ``ps`` rows (progress, start time, deps, failure reason)."""
     enriched: list[dict[str, Any]] = []
     pull_targets: list[tuple[dict[str, Any], LogPullRequest]] = []
     grp_cache = {} if group_state_cache is None else group_state_cache
     dep_cache = {} if dep_phase_cache is None else dep_phase_cache
+    reg_cache = {} if registration_cache is None else registration_cache
     for row in rows:
         item = row.to_dict() if hasattr(row, "to_dict") else dict(row)
+        item["depends_on_task_ids"] = None
         phase = str(item.get("phase") or "").lower()
         if budget[0] > 0 and phase in (*_PS_LIVE_PHASES, "queued", "blocked", "succeeded", "failed", "cancelled"):
             budget[0] -= 1
@@ -326,6 +389,9 @@ def _enrich_ps_rows(
                 ):
                     agg = None
             if agg is not None:
+                frozen_lp = getattr(agg, "live_progress", None)
+                if type(frozen_lp) is bool:
+                    item["progress_policy_enabled"] = frozen_lp
                 if phase not in {"succeeded", "failed", "cancelled"}:
                     item["placement_mode"] = agg.placement.mode.value
                     item["placement_machines"] = tuple(m.value for m in agg.placement.machines)
@@ -334,23 +400,61 @@ def _enrich_ps_rows(
                     item["location"] = loc
                 else:
                     item.pop("location", None)
+                if (
+                    include_dependencies
+                    and phase not in {"queued", "blocked"}
+                    and (hasattr(agg, "depends_on_blob_ref") or hasattr(agg, "depends_on_task_ids"))
+                ):
+                    try:
+                        all_prereqs = read_task_depends_on_blob(agg, reader)
+                    except _PASSTHROUGH_ERRORS:
+                        raise
+                    except _READ_ERRORS:
+                        item["depends_on_task_ids"] = None
+                    else:
+                        item["depends_on_task_ids"] = tuple(t.value for t in all_prereqs)
                 if phase in _PS_LIVE_PHASES:
+                    ownership = assess_claim_ownership(reader, agg, registration_cache=reg_cache)
+                    if ownership is not None:
+                        item["ownership_observation"] = ownership.to_dict()
+                        if ownership.unsupervised:
+                            item["unsupervised_claim"] = True
+                            if is_supersede_attempt_eligible(agg, ownership) and ownership.attempt_id is not None:
+                                item["unsupervised_attempt_id"] = ownership.attempt_id
+                                if supersede_hints is not None:
+                                    supersede_hints.append(
+                                        supersede_attempt_hint(
+                                            ownership.task_id,
+                                            ownership.attempt_id,
+                                            ownership.reason,
+                                            project_root=layout.shared_root,
+                                        )
+                                    )
                     if agg.current_attempt is not None:
-                        started = agg.current_attempt.timestamps.get(
-                            "started_at"
-                        ) or agg.current_attempt.timestamps.get("claimed_at")
+                        ts = agg.current_attempt.timestamps
+                        proc_at = ts.get("process_created_at")
+                        run_at = ts.get("running_at")
+                        started = proc_at or run_at
                         if isinstance(started, str) and started:
                             item["started_at"] = started
+                        if isinstance(proc_at, str) and proc_at:
+                            item["process_created_at"] = proc_at
+                        if isinstance(run_at, str) and run_at:
+                            item["running_at"] = run_at
                     try:
-                        prog_obs = observe_task_progress(layout, agg, store=facade.store, enable_pull=False)
+                        prog_obs = _observe_live_progress_cached(
+                            layout, reader, agg, facade.store, ownership, reg_cache
+                        )
                     except _PASSTHROUGH_ERRORS:
                         raise
                     except _READ_ERRORS:
                         prog_obs = {}
-                    if prog_obs.get("status") == "available" and isinstance(prog_obs.get("progress"), Mapping):
-                        item["progress"] = _ps_progress_payload(prog_obs)
-                    elif (
-                        prog_obs.get("observation_state") == "no_report"
+                    if prog_obs:
+                        if (pv := _ps_progress_payload(prog_obs)) is not None:
+                            item["progress"] = pv
+                    if (
+                        prog_obs.get("status") != "available"
+                        and prog_obs.get("observation_state") == "no_report"
                         and agg.phase == "running"
                         and not agg.control.cleanup_pending
                         and agg.active_claim is not None
@@ -372,13 +476,18 @@ def _enrich_ps_rows(
                             )
                         )
                 elif phase in {"queued", "blocked"}:
-                    try:
-                        prereqs = read_task_depends_on_blob(agg, reader)
-                    except _PASSTHROUGH_ERRORS:
-                        raise
-                    except _READ_ERRORS:
-                        prereqs = ()
-                        item["reason"] = "dependencies_unreadable"
+                    prereqs = None
+                    if include_dependencies:
+                        try:
+                            prereqs = read_task_depends_on_blob(agg, reader)
+                        except _PASSTHROUGH_ERRORS:
+                            raise
+                        except _READ_ERRORS:
+                            prereqs = None
+                            item["depends_on_task_ids"] = None
+                            item["reason"] = "dependencies_unreadable"
+                        else:
+                            item["depends_on_task_ids"] = tuple(t.value for t in prereqs)
                     if phase == "queued":
                         if agg.group_name is not None:
                             gkey = agg.group_name.value
@@ -392,7 +501,7 @@ def _enrich_ps_rows(
                                 grp_cache[gkey] = None if grp is None else grp.dispatch_state
                             if grp_cache[gkey] == "paused":
                                 item["group_dispatch_paused"] = True
-                        if prereqs:
+                        if include_dependencies and prereqs:
                             failed_deps: list[str] = []
                             waiting_deps: list[str] = []
                             for dep_tid in prereqs:
@@ -413,21 +522,19 @@ def _enrich_ps_rows(
                             if failed_deps:
                                 item["blocking_dependencies"] = tuple(failed_deps)
                                 item["reason"] = "dependencies_blocked"
-                            elif waiting_deps:
-                                item["depends_on_task_ids"] = tuple(waiting_deps)
-                    elif prereqs:
-                        item["depends_on_task_ids"] = tuple(t.value for t in prereqs)
+                            if waiting_deps:
+                                item["waiting_dependencies"] = tuple(waiting_deps)
                 elif phase in {"succeeded", "failed", "cancelled"}:
                     if phase == "failed":
                         if agg.phase_reason:
                             item["reason"] = agg.phase_reason
-                        ec = _read_archived_exit_code(facade, layout, agg.last_archive_ref)
+                        ec = _read_verified_archived_exit_code(facade, layout, agg)
                         if ec is not None:
                             item["exit_code"] = ec
                     if agg.last_archive_ref is not None:
                         obs = observe_archived_progress(facade, layout, agg)
-                        if isinstance(obs, Mapping) and isinstance(obs.get("progress"), Mapping):
-                            item["progress"] = _ps_progress_payload(obs)
+                        if isinstance(obs, Mapping) and (pv := _ps_progress_payload(obs)) is not None:
+                            item["progress"] = pv
         enriched.append(item)
     if pull_targets:
         pulled = pull_progress_batch(tuple(req for _, req in pull_targets))
@@ -440,8 +547,24 @@ def _enrich_ps_rows(
                 and obs.get("task_id") == req.task_id
                 and obs.get("attempt_id") == req.attempt_id
             ):
-                item["progress"] = _ps_progress_payload(obs)
+                if (pv := _ps_progress_payload(obs)) is not None:
+                    item["progress"] = pv
     return tuple(enriched)
+
+
+_DEFAULT_RECENT_FAILED_SINCE: Final = object()
+
+
+def _normalize_now_utc(now_utc: datetime | None) -> datetime:
+    if now_utc is None:
+        return datetime.now(timezone.utc)
+    if not isinstance(now_utc, datetime) or now_utc.tzinfo is None or now_utc.utcoffset() is None:
+        raise ValidationError("invalid_now_utc", "now_utc must be a timezone-aware datetime.")
+    return now_utc.astimezone(timezone.utc)
+
+
+def _default_recent_failed_since(now_utc: datetime) -> str:
+    return format_utc_seconds(now_utc - timedelta(hours=24))
 
 
 def build_ps_summary(
@@ -451,14 +574,26 @@ def build_ps_summary(
     group: str | None = None,
     total_limit: int = 50,
     active_limit: int = 50,
-    recent_failed_limit: int = 10,
+    recent_failed_limit: int = 5,
     recent_terminal_limit: int = 5,
-    recent_failed_since: str | None = None,
+    recent_failed_since: Any = _DEFAULT_RECENT_FAILED_SINCE,
+    now_utc: datetime | None = None,
     budget: WorkBudget | None = None,
 ) -> PsSummaryView:
-    """Build a read-only ``ps`` dashboard summary via ``ObservationQueryStore.dashboard_summary``."""
+    """Build a read-only ``ps`` dashboard summary via ``ObservationQueryStore.dashboard_summary``.
+
+    When ``recent_failed_since`` is omitted, a 24-hour UTC cutoff relative to ``now_utc``
+    (or current UTC time) is applied. Passing ``recent_failed_since=None`` explicitly
+    disables the recency filter on ``recent_failed_sample`` while failure hints remain
+    restricted to failures within the 24-hour window.
+    """
 
     def _run() -> PsSummaryView:
+        ref_now = _normalize_now_utc(now_utc)
+        cutoff_24h = _default_recent_failed_since(ref_now)
+        effective_since: str | None = (
+            cutoff_24h if recent_failed_since is _DEFAULT_RECENT_FAILED_SINCE else recent_failed_since
+        )
         layout, reader = facade.project_layout(shared_root), facade.project_reader(shared_root)
         project_id = _safe_project_id(facade, reader, layout)
         if (lock_cov := _schema_lock_cov(facade, layout)) is not None:
@@ -480,7 +615,7 @@ def build_ps_summary(
             recent_failed_limit=recent_failed_limit,
             recent_terminal_limit=recent_terminal_limit,
             group=group,
-            recent_failed_since=recent_failed_since,
+            recent_failed_since=effective_since,
             budget=facade.cli_query_budget() if budget is None else budget,
         )
         hints: list[HintAction] = []
@@ -488,23 +623,43 @@ def build_ps_summary(
             hints.append(
                 HintAction(label="Check project status", command="qexp project status", reason=summary.coverage.reason)
             )
-        if summary.recent_failed_sample:
+        active_count = sum(summary.phase_counts.get(p, 0) for p in ACTIVE_PHASES)
+        cutoff_24h_us = encode_utc_us(cutoff_24h)
+        if (
+            summary.coverage.state is CoverageState.VERIFIED
+            and active_count > 0
+            and summary.recent_failed_sample
+            and encode_utc_us(summary.recent_failed_sample[0].phase_changed_at) >= cutoff_24h_us
+        ):
             hints.append(
                 HintAction(
                     label="Inspect recent failure", command=f"qexp why {summary.recent_failed_sample[0].task_id}"
                 )
             )
         enrich_budget = [_PS_ENRICH_BUDGET]
-        active_rows = _enrich_ps_rows(facade, layout, reader, summary.active_sample, budget=enrich_budget)
-        failed_rows = _enrich_ps_rows(facade, layout, reader, summary.recent_failed_sample, budget=enrich_budget)
+        reg_cache: dict[str, tuple[Any | None, str | None]] = {}
+        active_rows = _enrich_ps_rows(
+            facade,
+            layout,
+            reader,
+            summary.active_sample,
+            budget=enrich_budget,
+            registration_cache=reg_cache,
+            supersede_hints=hints,
+        )
+        failed_rows = _enrich_ps_rows(
+            facade, layout, reader, summary.recent_failed_sample, budget=enrich_budget, registration_cache=reg_cache
+        )
         return PsSummaryView(
             phase_counts=dict(summary.phase_counts),
             paused_queued_count=summary.paused_queued_count,
             total_tasks=summary.total_tasks,
             active_sample=active_rows,
             recent_failed_sample=failed_rows,
-            recent_terminal_sample=tuple(row.to_dict() for row in summary.recent_terminal_sample),
-            sampled_tasks=tuple(row.to_dict() for row in summary.sampled_tasks),
+            recent_terminal_sample=tuple(
+                {**row.to_dict(), "depends_on_task_ids": None} for row in summary.recent_terminal_sample
+            ),
+            sampled_tasks=tuple({**row.to_dict(), "depends_on_task_ids": None} for row in summary.sampled_tasks),
             project_name=project_id,
             group_filter=group,
             coverage=summary.coverage,
@@ -661,8 +816,8 @@ def inspect_project_status(
         summary = obs_store.dashboard_summary(
             total_limit=max(0, readiness_limit),
             active_limit=max(0, readiness_limit),
-            recent_failed_limit=10,
-            recent_terminal_limit=5,
+            recent_failed_limit=0,
+            recent_terminal_limit=0,
             budget=facade.cli_query_budget(),
         )
         envelopes.append(summary.coverage)
@@ -670,7 +825,9 @@ def inspect_project_status(
         readiness_views: list[TaskReadinessView] = []
         if include_readiness and readiness_limit > 0 and lock_cov is None:
             targets: list[TaskId | str] = (
-                list(task_ids) if task_ids else [row.task_id for row in summary.active_sample[:readiness_limit]]
+                list(itertools.islice(task_ids, readiness_limit))
+                if task_ids
+                else [row.task_id for row in summary.active_sample[:readiness_limit]]
             )
             for target in targets:
                 exp = obs_store.explain_task_readiness(target)
@@ -678,16 +835,138 @@ def inspect_project_status(
                 readiness_views.append(_to_readiness_view(exp))
 
         coverage = _merge_envelopes(envelopes, facade)
+        proj_arg = f"-p {shlex.quote(os.fspath(layout.shared_root))}"
         hints: list[HintAction] = []
         if coverage.state is not CoverageState.VERIFIED:
             hints.append(
-                HintAction(label="Verify project integrity", command="qexp admin check", reason=coverage.reason)
+                HintAction(
+                    label="Verify project integrity",
+                    command=f"qexp admin check {proj_arg}",
+                    reason=coverage.reason,
+                )
             )
         if mount_qualified is False:
-            hints.append(HintAction(label="Qualify shared mount", command="qexp admin qualify-mount"))
+            hints.append(
+                HintAction(
+                    label="Qualify shared mount",
+                    command=f"qexp admin qualify-mount {proj_arg}",
+                )
+            )
+        if lock_cov is None:
+            ref_now = datetime.now(timezone.utc)
+            cap = max(0, readiness_limit)
+            res_targets: list[TaskId | str] = (
+                list(itertools.islice(task_ids, cap))
+                if task_ids
+                else [row.task_id for row in summary.active_sample[:cap]]
+            )
+            for target in res_targets:
+                tid = target if type(target) is TaskId else None
+                if tid is None:
+                    try:
+                        tid = TaskId(str(target))
+                    except ValidationError:
+                        continue
+                try:
+                    agg = reader.read_task(tid, ensure_durable=False)
+                except _PASSTHROUGH_ERRORS:
+                    raise
+                except _READ_ERRORS:
+                    continue
+                if agg is None:
+                    continue
+                claim = agg.active_claim
+                att = agg.current_attempt
+                if (
+                    claim is None
+                    or claim.authority_mode is not AuthorityMode.BOUNDED_LEASE
+                    or (att is not None and att.phase != "claimed")
+                ):
+                    continue
+                try:
+                    lease_rec = read_task_lease(
+                        layout, storage=facade.store, task_id=tid, fencing_token=claim.fencing_token
+                    )
+                except _PASSTHROUGH_ERRORS:
+                    raise
+                except _READ_ERRORS:
+                    continue
+                raw_exp = lease_rec.lease_expires_at if lease_rec is not None else claim.initial_lease_expires_at
+                if raw_exp is None:
+                    continue
+                try:
+                    exp_dt = parse_utc_strict(raw_exp)
+                except ValidationError:
+                    continue
+                if lease_rec is not None:
+                    holder_bound = float(lease_rec.clock_error_bound_seconds)
+                else:
+                    ce = getattr(claim, "clock_evidence", None)
+                    raw_bound = ce.get("bound_seconds") if isinstance(ce, Mapping) else None
+                    holder_bound = (
+                        float(raw_bound)
+                        if isinstance(raw_bound, (int, float))
+                        and not isinstance(raw_bound, bool)
+                        and math.isfinite(raw_bound)
+                        and raw_bound >= 0.0
+                        else 0.0
+                    )
+                if can_reclaim_prelaunch_lease(exp_dt, holder_bound, holder_bound, now_utc=ref_now):
+                    token = f"reservation:{claim.attempt_id.value}:{claim.fencing_token.value}"
+                    tid_s = agg.task_id.value
+                    unstick_cmd = (
+                        f"qexp admin unstick {proj_arg} --expected-target {token} -- {tid_s}"
+                        if tid_s.startswith("-")
+                        else f"qexp admin unstick {tid_s} --expected-target {token} {proj_arg}"
+                    )
+                    hints.append(
+                        HintAction(
+                            label="Recover expired reservation",
+                            command=unstick_cmd,
+                            reason=ReasonRef("claim", "prelaunch_lease_expired"),
+                        )
+                    )
         blocked = [rv for rv in readiness_views if rv.found and rv.phase == "queued" and not rv.ready]
         if blocked:
             hints.append(HintAction(label="Inspect blocked task", command=f"qexp why {blocked[0].task_id}"))
+
+        if project_id is not None and facade.runtime_root is not None:
+            try:
+                from ...kernel import QexpError
+                from ...machine import ProjectRegistry
+                from .agent_health import _assess_binding_name_mismatch, _read_lifecycle_and_identity
+
+                mpaths = facade.machine_paths(facade.runtime_root)
+                _cfg_warns: list[str] = []
+                _, cfg, _, _ = _read_lifecycle_and_identity(mpaths, _cfg_warns)
+                configured_name = cfg.machine_name.value if cfg is not None else None
+                if configured_name is not None:
+                    local_reg = ProjectRegistry(mpaths).load_uncached()
+                    local_binding = next((b for b in local_reg.bindings if b.project_id.value == project_id), None)
+                    mismatch = _assess_binding_name_mismatch(local_binding, configured_name)
+                    if mismatch is not None:
+                        b_name = mismatch["binding_machine_name"]
+                        c_name = mismatch["configured_machine_name"]
+                        opts = mismatch["repair_options"]
+                        warnings.append(f"name_mismatch: binding={b_name} configured={c_name}")
+                        hints.append(
+                            HintAction(
+                                label=f"Machine name mismatch: binding={b_name}, configured={c_name}",
+                                command=opts[0],
+                                reason=ReasonRef("machine", "name_mismatch"),
+                            )
+                        )
+                        hints.append(
+                            HintAction(
+                                label="Or disable, drain, remove, and re-register project",
+                                command=opts[1],
+                                reason=ReasonRef("machine", "name_mismatch"),
+                            )
+                        )
+            except _PASSTHROUGH_ERRORS:
+                raise
+            except (QexpError, *_READ_ERRORS):
+                pass
 
         warn_tuple = tuple(warnings)
         return ProjectStatusView(

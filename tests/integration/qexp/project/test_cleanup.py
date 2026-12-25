@@ -1622,14 +1622,14 @@ def test_mutation_fence_enforced_per_delete_in_finalize_and_tmp_gc(tmp_path: Pat
     )
 
     # Pure MutationFence (zero store monkeypatching):
-    # calls 1 & 2 are exclusive TASK(50) lock acquisitions (tombstone check & logs dir),
-    # call 3 is the 1st log unlink (allowed), call 4 is the 2nd log unlink (fenced).
+    # calls 1..3 are exclusive lock acquisitions (DEPENDENCY_GRAPH(30) + TASK(50) tombstone check & logs dir),
+    # call 4 is the 1st log unlink (allowed), call 5 is the 2nd log unlink (fenced).
     log_fence_calls = 0
 
     def _fail_second_log() -> None:
         nonlocal log_fence_calls
         log_fence_calls += 1
-        if log_fence_calls >= 4:
+        if log_fence_calls >= 5:
             raise storage.MutationFenceError("fenced on second artifact delete")
 
     with pytest.raises(storage.MutationFenceError, match="second artifact delete"):
@@ -1639,7 +1639,7 @@ def test_mutation_fence_enforced_per_delete_in_finalize_and_tmp_gc(tmp_path: Pat
             actor=cli,
             fence=storage.MutationFence(root=layout.shared_root, before_write=_fail_second_log),
         )
-    assert log_fence_calls == 4
+    assert log_fence_calls == 5
     assert len(list(log_dir.iterdir())) == 2
     assert layout.task_dir(tid).exists()
 
@@ -1923,3 +1923,114 @@ def test_scandir_enumeration_is_bounded_by_work_budget(tmp_path: Path, monkeypat
     assert final_status == "completed"
     assert not nest_root.exists()
     assert not layout.task_dir(tid_nest).exists()
+
+
+def test_gc_orphan_task_artifact_budget_exhaustion_fails_closed(tmp_path: Path) -> None:
+    env = _init_env(tmp_path)
+    service: CleanupService = env["service"]
+    layout: ProjectLayout = env["layout"]
+    tasks: TaskCellStore = env["tasks"]
+    cli = _cli_actor()
+
+    tid = _tid("t-gc-budget")
+    cur_task = _create_task(env, "t-gc-budget", phase="succeeded")
+    # Spill tx_decisions past 32 items via real prepare_overflows so cold_index_root is genuinely populated.
+    for idx in range(1, 34):
+        tx_id = kernel.TxId(f"dec-b-{idx:03d}")
+        rec = TxDecisionRecord(
+            tx_id=tx_id,
+            subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+            op_kind="noop",
+            outcome="committed",
+            commit_nonce=secrets.token_hex(16),
+            input_digest=_digest(f"dec-b-{idx}"),
+            rev=cur_task.rev.value + 1,  # type: ignore[union-attr]
+        )
+        nxt, pre = tasks.prepare_overflows(cur_task, tx_id=tx_id, add_decisions=(rec,), updated_at=_UTC_STR)
+        pub = tasks.publish_task_via_tx(
+            env["tx"],
+            tid,
+            expected_rev=kernel.ExpectedRevision(cur_task.rev),  # type: ignore[arg-type]
+            tx_id=tx_id,
+            build_update=lambda _c, _nxt=nxt, _pre=pre: (_nxt, _pre, ()),
+            actor=cli,
+            updated_at=_UTC_STR,
+        )
+        assert pub.outcome == "won" and pub.task is not None
+        cur_task = pub.task
+    assert cur_task.tx_decisions.cold_index_root is not None
+
+    orphan = layout.task_decisions_dir(tid) / "tx-orphan.json"
+    orphan.write_text('{"orphan":true}', encoding="utf-8")
+
+    # Pre-exhaust budget ops so _charge_page() raises FailClosedError("budget_exhausted") with valid ReasonRef.
+    exhausted = _make_budget(items_limit=1, ops_limit=1)
+    r = exhausted.reserve(max_operations=1)
+    assert r is not None
+    exhausted.commit(r, actual_operations=1)
+    scan_cursor: dict[str, object] = {}
+    with pytest.raises(kernel.FailClosedError) as exc_info:
+        service.gc_orphan_task_artifact(
+            tid,
+            f"tasks/{tid.value}/decisions/tx-orphan.json",
+            actor=cli,
+            budget=exhausted,
+            scan_cursor=scan_cursor,
+        )
+    assert exc_info.value.code == "budget_exhausted"
+    assert exc_info.value.reason == kernel.ReasonRef("projections", "budget_exhausted")
+    assert scan_cursor["task_rev"] == cur_task.rev.value  # type: ignore[union-attr]
+    assert scan_cursor["target_rel"] == "decisions/tx-orphan.json"
+    assert scan_cursor["stage"] == "decisions"
+    assert scan_cursor["next_ref"] == cur_task.tx_decisions.cold_index_root.page_ref
+    assert scan_cursor["next_digest"] == cur_task.tx_decisions.cold_index_root.digest.value
+    assert orphan.exists()
+
+    # Resuming with scan_cursor deletes the actual unreferenced orphan.
+    assert (
+        service.gc_orphan_task_artifact(
+            tid,
+            f"tasks/{tid.value}/decisions/tx-orphan.json",
+            actor=cli,
+            budget=_make_budget(items_limit=4, ops_limit=40),
+            scan_cursor=scan_cursor,
+        )
+        is True
+    )
+    assert not orphan.exists()
+
+    # Resuming with scan_cursor on a referenced cold decision artifact MUST protect it!
+    kept_tx = kernel.TxId("dec-b-001")
+    kept_path = layout.task_decision_file(tid, kept_tx)
+    assert kept_path.exists()
+    kept_cursor: dict[str, object] = {
+        "task_rev": cur_task.rev.value,  # type: ignore[union-attr]
+        "target_rel": f"decisions/{kept_tx.value}.json",
+        "stage": "decisions",
+        "next_ref": cur_task.tx_decisions.cold_index_root.page_ref,
+        "next_digest": cur_task.tx_decisions.cold_index_root.digest.value,
+    }
+    assert (
+        service.gc_orphan_task_artifact(
+            tid,
+            f"tasks/{tid.value}/decisions/{kept_tx.value}.json",
+            actor=cli,
+            budget=_make_budget(items_limit=4, ops_limit=40),
+            scan_cursor=kept_cursor,
+        )
+        is False
+    )
+    assert kept_path.exists()
+
+    # Tampering with a resumed cold decision index page fails closed on digest mismatch and preserves the file.
+    cold_page_path = layout.task_dir(tid) / cur_task.tx_decisions.cold_index_root.page_ref
+    cold_page_path.write_bytes(storage.canonical_json_bytes({"items": [], "prev_page": None}))
+    with pytest.raises((storage.StorageError, kernel.FailClosedError)):
+        service.gc_orphan_task_artifact(
+            tid,
+            f"tasks/{tid.value}/decisions/{kept_tx.value}.json",
+            actor=cli,
+            budget=_make_budget(items_limit=4, ops_limit=40),
+            scan_cursor=kept_cursor,
+        )
+    assert kept_path.exists()

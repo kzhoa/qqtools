@@ -50,7 +50,7 @@ This specification keeps all three ideas and assigns each a clear role:
    raw stdout byte streams are stable contracts. Human output follows §6 and is snapshot-tested,
    while remaining free to improve within those rules.
 7. **Safe by construction.** Mutations retain frozen IDs, revision checks, and
-   `accepted`/`skipped`/`failed` outcomes. Friendlier syntax never weakens safety guards.
+   structured batch outcomes (`applied`/`skipped`/`conflict`/`not_found`/`failed`). Friendlier syntax never weakens safety guards.
 
 ---
 
@@ -121,7 +121,7 @@ shared directory `/shared/proj` (not yet initialized).
   - A `Next:` command to initialize the current directory, or register an already discovered Project.
 - **Decides:** Whether to create a new Project or enroll an existing one.
 - **Failure branch:** Machine already initialized -> prints clear message that identity exists and suggests keeping it or replacing explicitly with `--yes` (never silently overwrites).
-- **Observed baseline gap:** Current output exposes `MachineRuntime root:` (Tier 3) and prints `--machine-runtime-root ...` in the hint even when using the default runtime.
+- **Observed baseline gap (historical S1 baseline, resolved):** Earlier output exposed `MachineRuntime root:` (Tier 3) and printed `--machine-runtime-root ...` in the hint even when using the default runtime; initialization now gates runtime details behind `--details`.
 
 #### Step 2: Create the shared Project
 - **Intent:** Initialize `/shared/proj` as a shared `qexp` Project.
@@ -158,13 +158,13 @@ shared directory `/shared/proj` (not yet initialized).
 - **Target Sees:**
   - Single `Project:` header (not duplicated on stdout and stderr), machine/agent state, GPU/CPU occupancy, accurate active summary, and the running Task row with a copyable ID.
 - **Decides:** Leave it running, stream logs with `qexp logs @last -f`, or inspect details with `qexp show @last`.
-- **Failure branch:** Run outside `/shared/proj` without `use` -> prints `Project is required` and explains how to enter the Project directory or select it with `qexp use`.
+- **Failure branch:** Run outside `/shared/proj` with no higher-precedence selector (no `-p`, `QEXP_SHARED_ROOT`, ancestor `.qexp`, or saved `use` context) and either absent or ambiguous enabled registered bindings (when exactly one enabled binding exists, resolution succeeds via `sole_registered`) -> fails with `no_project_configured` (no enabled Project registered) or `ambiguous_project` (multiple enabled bindings without explicit selection) and explains how to pass `--project`, set `QEXP_SHARED_ROOT`, or run `qexp use`.
 
-**S1 Metrics (baseline vs. target):**
+**S1 Metrics (historical baseline vs. target):**
 - Mandatory steps: 5 (init, project init, project register, run, ps) — justified by separation of machine identity, shared truth, and local enrollment.
-- Unsuggested commands after Step 1: 2 today (Steps 3 and 4) -> target 0.
-- Tier-3 concepts exposed: 5 today (`MachineRuntime`, `Project ID`, `Shared root`, `operation_id`, `idempotency_key`) -> target 0 on the happy path.
-- Tiers crossed: 1 today (`submit` in README/protected chain; `task show` in hints) -> target 0 (stays in Porcelain + setup).
+- Unsuggested commands after Step 1: 2 in the initial baseline (Steps 3 and 4) -> target 0.
+- Tier-3 concepts exposed: 5 in the initial baseline (`MachineRuntime`, `Project ID`, `Shared root`, `operation_id`, `idempotency_key`) -> target 0 on the happy path.
+- Tiers crossed: 1 in the initial baseline (`submit` in README/protected chain; `task show` in hints; submission hints now use `show`) -> target 0 (stays in Porcelain + setup).
 
 ---
 
@@ -175,7 +175,8 @@ A researcher on a second machine has the mounted Project at `/shared/proj`.
 | Intent | Command | Sees and decides | Failure branch |
 | --- | --- | --- | --- |
 | Identify this machine | `qexp agent init --machine g4` | The machine name and enrollment guidance. Select the existing Project. | An existing identity requires explicit replacement confirmation. |
-| Enroll this machine | `qexp project register /shared/proj` | Registration result and a command to inspect the Project. | A conflicting registration requires a registration decision. |
+| Qualify shared mount (if not yet Class A) | `qexp admin qualify-mount --project /shared/proj --mode two_endpoint --role alpha --probe-run-id <run-id> --json` (Host A) and `--role beta` (Host B) | Skip this step if `project/mount-qualification.json` already holds a valid persisted certificate for the current shared root with `"class_a_qualified": true` and `"qualified": true`. Otherwise run both endpoints concurrently with the same `--probe-run-id` before enrolling a second writer. | Single-host simulation never certifies multi-host NFS/shared-FS semantics; fix failed Class A checks before multi-writer registration. |
+| Enroll this machine | `qexp project register /shared/proj` | Registration result and a command to inspect the Project. | A conflicting registration or missing Class A qualification requires operator action before enrolling. |
 | Observe shared work | `qexp ps -p /shared/proj` | Shared phase counts, active Tasks and recent failures (last 24h when active work exists; older historical failures remain in the settled footer count). Select a Task by its displayed ID. | An unavailable index reports partial observation. |
 
 The dashboard acceptance stories exercise fresh setup (§2.4), failure and retry (§2.5),
@@ -200,7 +201,7 @@ active local agent on `g3`.
 - **Intent:** See what is running and queued right now (even with 50+ completed or older failed historical Tasks).
 - **Command:** `qexp ps`
 - **Target Sees:**
-  - Single Project header, GPU/CPU occupancy, observation-revision phase counts, Active Tasks plus at most five recent (<=24h) failed Tasks with full, copyable IDs, and a dimmed settled footer retaining older historical failure counts (`qexp history`). On an idle Project (`active_count == 0`), newest terminal Tasks are shown regardless of age while suppressing `why`/`retry` hints for failures older than 24h.
+  - Single Project header, GPU/CPU occupancy, observation-revision phase counts (preserving exact historical `phase_counts["failed"]` in footer/JSON), Active Tasks plus up to 5 newest failed Tasks within the 24-hour window with full, copyable IDs, and a dimmed settled footer retaining older historical failure counts (`qexp history`). On an idle Project (`active_count == 0`), a single merged `recent_terminal_sample` shows up to 5 newest terminal Tasks across `succeeded`/`failed`/`cancelled` while suppressing stale `why`/`retry` failure hints when idle, unverified, or older than 24h (`ps --watch` refreshes the cutoff per tick).
 - **Decides:** Pick a Task to inspect (`show`/`logs`) or diagnose (`why`).
 - **Failure branch:** Index rebuilding -> shows explicit `(partial)` indicator without inventing zero counts.
 
@@ -226,11 +227,11 @@ active local agent on `g3`.
 - **Intent:** Re-run the Task after fixing the issue.
 - **Command:** `qexp retry @last`
 - **Target Sees:**
-  - Confirmation prompt on TTY (or `--yes` non-interactively), then one-line outcome summary (`Retry: 1 accepted · 0 skipped · 0 failed`) and copyable Task ID.
+  - Single-target ordinary `retry` executes immediately without interrupting the operator (multi-target batches `>1` still prompt on TTY or require `--yes` non-interactively; superseding retry `--supersede-attempt` requires confirmation or `--yes` and warns about duplicate external execution), then prints a one-line outcome summary (`applied` / `skipped` / `conflict` / `not_found` / `failed`) and copyable Task ID.
   - `Next: qexp logs c5zxbmxv5h0m -f`
   - `Next: qexp ps`
 - **Decides:** Watch the new Attempt.
-- **Failure branch:** Task is not in a retryable state -> reports `skipped` with reason, exit 1, and suggests `qexp show <task_id>` (or `qexp clone <task_id>` when cancelled).
+- **Failure branch:** Task is not in a retryable state -> reports `status="conflict"` (`task_not_retryable`), exit 1, and suggests `qexp show <task_id>` (or `qexp clone <task_id>` when cancelled).
 
 **S3 Metrics (target):** 5 steps, 0 unsuggested commands, 0 Tier-3 concepts, 0 tier crossings, 0 failing hints.
 
@@ -311,7 +312,8 @@ inspects the agent process and runtime.
   `--json` does not change exit behavior. Usage and operational errors remain distinct.
 - `status --json` has `kind: status`, `scope: machine|project`, a machine assessment
   at the top level and an optional `project` assessment. `check` is null unless
-  requested, then contains `passed` and `reason` for the selected scope. Assessments
+  requested, then contains `passed`, `reason`, and `scope` for the selected scope
+  (`--details` never changes JSON). Assessments
   separate `intake` (ready, degraded, blocked, starting, unknown, inactive) from
   `recovery` and `requires_action`. `projects` and `issues` supply the breakdown;
   an unknown roster is not an empty roster (`roster_known: false`). Top-level
@@ -328,16 +330,18 @@ inspects the agent process and runtime.
 - Machine-only `doctor --json` uses `kind: machine_doctor`, `scope: machine`,
   the machine assessment, diagnostic `status` and `repair`. With a Project it
   retains the Project Doctor fields and adds `kind: project_doctor`, `scope: project`,
-  and `optional_actions` (for example, offering only the next safe local drain or
-  removal step on an already-disabled Project using its exact registered absolute path).
-  Both doctor variants include `capabilities` as separate machine context in JSON
+  and shell-quoted `optional_actions` (on an already-disabled Project using its exact
+  registered absolute path: incomplete census, backpressure, held reservations, or
+  outstanding drain/cleanup produce a `drain_disabled_project` suggestion, whereas
+  positive safety proofs gate `remove_disabled_project`).
+  Both doctor variants include `capabilities.idle_job` as separate machine context in JSON
   and render unhealthy capability sections without adding capability findings to
   `issues`, Project `findings`, `doctor --fix` repair selection, or exit codes.
   `doctor --fix` requires an interactive terminal. `-y` can skip confirmation
   only for an authorized repair confined to an explicitly selected Project.
   It cannot select a target or authorize a machine-wide repair.
 
-These commands use existing registration, reservation and recovery records. The daemon changes take effect with a machine-rolling agent restart (L1).
+These commands use existing registration, reservation and recovery records. The initial Format-7 transition is an owner-approved L3 cutover (no mixed-version active window; see [qexp_upgrade_guide.md](qexp_upgrade_guide.md#format-7-clean-break-cutover-owner-approved-l3)). Subsequent Format-7 protocol changes resume the normal L1 compatibility ceiling.
 
 ## 3. Concept Tiers
 
@@ -374,8 +378,8 @@ Rules:
 - **Purpose:** Resource-scoped setup, inspection, and batch/topology operations (5 resource nouns):
   - `project`: `init`, `register`, `list`, `status`, `config <show|set|reset>`, `enable`, `disable`, `drain`, `remove`
   - `agent`: `init`, `start`, `stop`, `restart`, `status`, `run`, `name`, `config <show|set|idle-job>`, `reservations`, `diagnostics <active|history|repair>`
-  - `task`: `list` (`--view {default,progress,placement,overall}`, `--fields` with `placement`, `queue-rank`, `paused`; JSON includes `stop_reason`), `move` (`--front|--back`), `pause`, `resume`, `placement set` (`--group-pool|--worker`), `gather <TASK_ID> --worker <MACHINE>` (`--dry-run`, `--format {human,json}`), `ungather <TASK_ID>` (`--dry-run`, `--format {human,json}`), `dependencies <show|replace|add|remove>` (there is no `qexp run --gather`)
-  - `group`: `create`, `list`, `show`, `set`, `pause`, `resume`, `retry`, `cancel`, `wake`, `worker <list|set|drain|resume|remove>`
+  - `task`: `list` (`--view {default,progress,placement,overall}`, `--fields` drawn from the canonical 25-field `TASK_LIST_FIELDS` in `app/cli/parser.py` with generated `--fields` help and directly re-executable pagination continuation preserving `--view`/`--fields`/filters/`--page-size` using `--flag=<value>` for leading-hyphen values while the cursor stays presentation-independent; JSON includes `stop_reason`), `move` (`--front|--back`), `pause`, `resume`, `placement set` (`--group-pool|--worker`), `gather <TASK_ID> --worker <MACHINE>` (`--dry-run`, `--format {human,json}`), `ungather <TASK_ID>` (`--dry-run`, `--format {human,json}`), `dependencies <show|replace|add|remove>` (there is no `qexp run --gather`)
+  - `group`: `create`, `list`, `show`, `set`, `pause`, `resume`, `retry`, `cancel`, `wake`, `worker <list|set|drain|resume|remove>` (no 7-day Group auto-eviction: all published Groups remain visible)
   - `machine`: `list`, `show`
 - **Naming rule (retained from product spec §16):** Create work with `run`; operate an existing
   object with `<resource> <action>` (or an Everyday verb).
@@ -388,7 +392,7 @@ Rules:
   `admin` with single-word subcommands (plus multi-action `admin upgrade`):
   - Read-only nouns: `check`, `binding`, `ready`, `operation`, `log`, `attempts`
   - Write single verbs: `qualify-mount`, `repair`, `clean`, `retire`, `rebind`, `unstick`
-  - Lifecycle/upgrade group: `upgrade <status|advance|pause|plan|apply|validate|resume>` (Format-7 static `NoActiveUpgrade` shell; passing explicit `-p/--project` to `admin upgrade status` inspects the target root and fails closed if missing, corrupt, or non-Format-7)
+  - Lifecycle/upgrade group: `upgrade <status|advance|pause|plan|apply|validate|resume>` (Format-7 static `NoActiveUpgrade` shell; see [qexp_upgrade_guide.md](qexp_upgrade_guide.md#format-7-clean-break-cutover-owner-approved-l3) for the exact per-action Project and option requirements)
 - Always prints preview, confirmation, and replay information where applicable. Never suggested
   by Everyday output except as the `Next:` action of a diagnosed failure.
 
@@ -435,21 +439,25 @@ other meanings.
 | `--timeout DURATION` | Upper bound on waiting |
 | `--dry-run` | Validate and preview without writing |
 | `--limit N`, `--cursor TOKEN` | Bounded paging |
-| `-a, --all` | Widen scope to everything visible to this command (all Projects, all phases, or including history). Never "include more dangerous targets"; use an explicit flag such as `--include-running` for that. |
+| `-a, --all` | Command-specific scope widening (`-a` alias is restricted to `ps`). Ordinary `cancel --all` includes queued, running, and blocked Tasks. `group cancel --all` includes launch-authorized and running Tasks, and `group worker remove --all` requests termination; both require the full `--all` spelling. |
 | `--expect-machine NAME` | Assert local machine identity (also honored via `QEXP_MACHINE`; conflicting CLI vs env values fail closed before mutation) |
 
 ### 5.3 Values
 
 - **Durations:** Unsuffixed option names (`--interval`, `--timeout`, `--idle-delay`,
   `--stop-timeout`, `--older-than`) accepting `90`, `90s`, `5m`, `2h`, `1d`; bare numbers mean
-  seconds. Cleanup defaults to `30d`. The CLI accepts only the unsuffixed names.
+  seconds. `project drain --timeout` uses shared non-negative fractional duration syntax
+  (`30s`, `5m`, `1.5s`, `0`), rejecting negative, `NaN`, and `inf` values with exit 2.
+  Cleanup defaults to `30d`. The CLI accepts only the unsuffixed names.
 - **Boolean settings:** `--X` / `--no-X` pairs (`--live-progress/--no-live-progress`,
-  `--enabled/--no-enabled`). Existing `--enabled/--disabled` and
-  `--enable/--disable` spellings are migrated via compatibility aliases.
-- **Participation state** (Project, notification channel, worker) uses `enable`/`disable`
-  subcommands.
-- **Lists:** Comma-separated values (`--gpus 0,1`) or a repeatable option—never both forms for
-  the same option.
+  `--enabled/--no-enabled`). Idle Job also accepts `--enable`/`--disable` aliases;
+  `--disabled` is not supported.
+- **Participation state** (Project, notification channel) uses `enable`/`disable`
+  subcommands. Group Workers use `set`/`drain`/`resume`/`remove`.
+- **Lists:** Comma-separated values (`--gpu-ids 0,1` for Idle Job; `qexp gpus 0,1` for
+  machine GPU visibility) or a repeatable option—never both forms for the same option,
+  except `--only` on `qexp run -f MANIFEST`, which explicitly accepts both comma-separated
+  and repeatable forms. `run --gpus` takes an integer GPU count.
 
 ### 5.4 Target Grammar
 
@@ -457,16 +465,16 @@ One selector grammar governs every command that takes a Task target:
 
 | Form | Example | Read-only Porcelain | Mutating Porcelain | Plumbing |
 | --- | --- | --- | --- | --- |
-| Full ID | `lf-stab-01-mix-c-s233` | yes | yes | yes |
-| Proven-unique prefix (unique within a complete scan) | `0bebed43` | yes | yes | yes |
-| Last submission | `@last` | yes | yes | yes |
+| Full ID | `c5zxbmxv5h0m` | yes | yes | yes |
+| Proven-unique prefix (unique within a complete scan) | `0bebed43` | yes | yes | no (`admin log` and `admin attempts` require full 12-char ID) |
+| Last submission | `@last` | yes | yes | no (`admin log` and `admin attempts` require full 12-char ID) |
 | Phase handle | `@queued`, `@running`, `@blocked`, `@failed` | where meaningful | `cancel` (`@queued`, `@running`, `@blocked`), `retry` (`@failed` only), `task move` / `task pause` / `task resume` / `task placement set` (`@queued` only) | where meaningful |
 | Name or glob | `"MIX-C*"` | yes (with TTY picker) | no | no |
 
 Rules:
 - Phase handles (`@queued`, `@running`, `@blocked`, `@failed`) are the canonical bulk phase selectors.
   Use `cancel @queued` / `cancel @blocked` / `cancel @running`, `wait @blocked`, `retry @failed` (`@blocked` is rejected on ordinary `retry`), and `task move` / `task pause` / `task resume` / `task placement set` on `@queued` (unclaimed queued Tasks, including single-Task paused Tasks; Task names are rejected).
-- `qexp task gather <TASK_ID> --worker <MACHINE> [-p PATH] [--dry-run] [--format {human,json} | --json]` and `qexp task ungather <TASK_ID> [-p PATH] [--dry-run] [--format {human,json} | --json]` use `resolve_target(..., mode="write")` for a single Task (accepting exact Task ID, proven-unique prefix, or `@last`; rejecting names, globs, `@queued`, multiple targets, duplicate `--worker`, and invalid Machine names). `--dry-run` is strictly side-effect free (zero directories, lock files, generations, or repair requests created). Both reuse `TASK_QUEUE_CONTROL` exit/JSON envelope conventions for `accepted` / `skipped` (unchanged) / `failed` outcomes, with human receipts explicitly disclosing Project scope, preserved durable placement (restored automatically on ungather), and `Next: qexp queue --worker <MACHINE>` on `gather`.
+- `qexp task gather <TASK_ID> --worker <MACHINE> [-p PATH] [--dry-run] [--format {human,json} | --json]` and `qexp task ungather <TASK_ID> [-p PATH] [--dry-run] [--format {human,json} | --json]` use `resolve_target(..., mode="write")` for a single Task (accepting exact Task ID, proven-unique prefix, or `@last`; rejecting names, globs, `@queued`, multiple targets, duplicate `--worker`, and invalid Machine names). `--dry-run` is strictly side-effect free (zero directories, lock files, generations, or repair requests created). Both reuse `TASK_QUEUE_CONTROL` exit/JSON envelope conventions for `applied` / `skipped` / `conflict` / `not_found` / `failed` outcomes, with JSON receipts (real and `--dry-run`) carrying `preserved_placement_mode` / `preserved_placement_machines` (restored automatically on ungather) and human receipts disclosing Project scope, preserved durable placement, and a scoped `Next: qexp queue --worker <MACHINE>` hint on `gather`.
 - `qexp run` (single-Task and `-f manifest.yaml`) and `qexp clone` support `--front` for front-of-queue `queue_rank` allocation and repeatable `--worker MACHINE` for explicit machine-set Task placement eligibility (`placement.mode = "machines"`), while `--workers` retains its Group Worker Set meaning.
 - Proven-unique prefixes keep highest precedence across both read-only and mutating commands so
   `qexp show <prefix>` and `qexp cancel <prefix>` never resolve to different Tasks. In read-only
@@ -595,7 +603,9 @@ Human output across `qexp`'s high-frequency commands follows one restrained visu
    (`● Running (N)`, `◌ Queued (N)`, `◇ Blocked (N)`, `✕ Failed (N)`) with optional `›` 2nd-line
    progress/note cues; `why`, `show`, `doctor`, and ordinary `cancel` surface copyable
    `qexp cancel <task-id> --supersede-attempt <attempt-id>` actions when an active claim is
-   unsupervised.
+   unsupervised. Adoption disclosure distinguishes `verified` vs `unknown` (never rendering
+   `unknown` as `0` affected claims), and `--supersede-attempt` is emitted **only** with a
+   verified post-launch `HOLDER_BOUND` `task_id` and `attempt_id`.
 4. **Conversational hero-first layout over key-value forms:** Default Core views lead with a single
    conversational hero line (subject, state, key scalar), followed by optional `›` cue(s), a
    `·`-joined context line (e.g., `Machine gpu-1 · ...`), concise grouped items, and copyable
@@ -637,9 +647,9 @@ targeted ANSI regression tests exercised through CLI dispatch (§9).
 
 - `qexp --help` groups commands into Everyday Commands, Management Commands, and Admin & Recovery
   Commands. Subcommand help must never inherit top-level group headings.
-- Expert global options (`--runtime-root`, `--machine-runtime-root`, `--expect-machine`,
-  `--machine`) are hidden from default per-command help and exposed via `qexp help options` or
-  `--help-all`.
+- Expert global options (`--runtime-root`, `--machine-runtime-root`, `--expect-machine`) are hidden from
+  default per-command help and exposed via `qexp help options` or `--help-all`. (`--machine` is not a
+  global option; it is command-specific to `up`, `agent init`, and `admin retire`.)
 - Per-command help contains: a one-line purpose in Tier-1/2 terms, options, and one or two
   examples. Repeated boilerplate (such as `Activation:` on every command) is printed only when a
   command differs from the default.
@@ -675,7 +685,9 @@ include:
 | Contract tests | Existing JSON, exit-code, and stdout-byte tests | Any machine-contract change without a recorded decision |
 
 The parser and help lints start with an explicit allowlist seeded from Appendix A. The allowlist
-may only shrink.
+may only shrink. `tests/unit/qexp/app/test_cli_parser_and_completion.py` currently enforces the
+99-leaf parser table and generated-example parsing; conformance items without a dedicated test in
+the current suite are tracked as pending in Appendix C rather than inferred from retired modules.
 
 ---
 
@@ -708,27 +720,27 @@ that have not yet had a dedicated HCI pass.
 
 | Command | Tier | Coverage / Notes |
 | --- | --- | --- |
-| `qexp ps` | Porcelain | Phase-grouped borderless aligned summary (`Running`/`Queued`/`Blocked`/`Failed`), bounded read-only enrichment (`started_at`, push-v3 progress bar/note on indented `›` cue lines, `depends_on`, `phase_reason`), compact settled footer, inline project header, and 40/60/80/120-col Unicode + 0-leak ASCII layouts (`test_cli_views_core.py`, `test_queries_tasks_and_summary.py`). |
-| `qexp queue` | Everyday | Strictly zero-side-effect spatial queue view over Format-7 `ready` projections showing a unified `Queue` hero, aggregate GPU availability chip (`[ ■■■□ 1/4 free ]` / `[ ? GPUs ]`), aligned `◀═` carriage lanes with selective yellow `◆` on Gather (`Gathering (this Project) · needs N GPUs · M usable`, `held_by_gather`), disjoint paused/matched/shared-pool counts, honest incomplete/unverified coverage notices, responsive 40/60/80/120-col + ASCII/`NO_COLOR` layouts, pure-stdlib `--watch` refresh, and unclipped copyable Task IDs (`test_cli_views_core.py`, `test_queries_queue_and_groups.py`). |
-| `qexp history` | Porcelain | Newest-first terminal task list with cursor continuation and empty-page hint (`test_cli_human_polish.py`). |
-| `qexp run` / `qexp run --dry-run` | Porcelain | Concise submission confirmation, multi-line dry-run preview, Fork B+ placement (`--worker`, `--front`, group-pool defaults), Porcelain activation-failure guidance, warnings and follow-up for ineligible target workers, and grouped `--help` at 80/120 cols (`test_cli_human_polish.py`, `test_unified_machine_naming.py`). |
-| `qexp clone` / `qexp clone --dry-run` | Porcelain | Provenance `Cloned <src> -> <new>` receipt, dry-run `cloned from:` + compact redacted `overrides:` summary, non-blocking paused-group and uncopied-dependency notes, and grouped `--help` (`test_qexp_clone_unit.py`, `test_qexp_clone.py`). |
-| `qexp why` | Porcelain | Read-only failure and scheduling diagnostic summary with direct `logs` / `retry` or missing-log fallback hints, plus bounded Gather diagnostics (`active_gather_target`, `held_by_gather`, `gather_unresolved`, `gather_target_offline`, non-target exclusion, local quota drain, physical shortage, external VRAM suspension, and infeasible width) (`test_cli_story_lines.py`, `test_cli_porcelain_journeys.py`). |
-| `qexp cancel` / `qexp retry` | Porcelain | Plain-language batch mutation outcomes and safe separated `Next:` hints (`test_cli_human_polish.py`). |
-| `qexp use` | Porcelain | Single-sentence context confirmation hiding internal fields (`test_cli_human_polish.py`). |
-| `qexp status` | Everyday | Machine intake, scoped checks and local-only selection (`test_machine_intake.py`). |
-| `qexp up` / `qexp down` / `qexp doctor` | Porcelain | Guided lifecycle workflows with TTY confirmation, non-interactive remediation commands, and end-to-end journey coverage (`test_cli_porcelain_journeys.py`). |
-| `qexp project list` | Plumbing | Compact list hiding internal revision/convergence columns by default and surfacing `draining` when blockers remain. Both the compact view and `--details` show repair options for name mismatches (`test_cli_human_polish.py`, `test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
-| `qexp project enable` / `disable` / `register` / `remove` | Plumbing | Symlink/basename/cwd selection and guided expired-registration remediation. Registration lists compact failure reasons and shows name repairs below the table (`test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
-| `qexp project drain` | Plumbing | Bounded local drain report separating reservation lanes, recovery evidence, cleanup counts, and exit codes (`test_project_io_executor.py`). |
-| `qexp agent status` | Plumbing | Concise `qexp agent` hero line with verified Agent/CLI version reporting, single-character TTY status LED (`●`/`○`), understated mismatch cue (`›`) with scoped `agent restart` wrapping, `Machine <name>` context subtitle, Project binding summary, lock waits, heartbeat and renewal diagnostics, and process-log details (`test_cli_views_core.py`, `test_cli_views_lifecycle_admin.py`). |
-| `qexp admin qualify-mount` | Admin | Two-endpoint Class A shared-filesystem mount qualification (`--project`, `--mode`, `--endpoint`) emitting `OutputKind.MOUNT_QUALIFICATION` (`mount-qualification`) and persisting `MountQualificationRecord` for multi-writer Projects (`test_cli_views_lifecycle_admin.py`, `test_commands_lifecycle_ctl_and_admin.py`). |
-| `qexp admin binding` | Admin | Binding name, convergence, enablement, and write eligibility with scoped renewal, inspection or name-repair hints, and three-source JSON evidence (`test_human_output_audit.py`, `test_binding_porcelain.py`, `test_unified_machine_naming.py`). |
-| `qexp machine list` | Management | Compact peer observations, heartbeat age, stale capacity suppression, and a scoped inspection hint (`test_human_output_audit.py`, `test_resource_views.py`). |
-| `qexp project status` | Management | Bounded enrollment and scheduling evidence, verified binding name, and replay-safe runtime hints (`test_human_output_audit.py`, `test_project_status_binding.py`). |
-| `qexp gpus` / `qexp cpus` | Everyday | Pending scheduling visibility for stopped automatic discovery, scoped daemon startup guidance, draining GPUs, and concise CPU capacity at 80 and 120 columns (`test_human_output_audit.py`). |
-| `qexp admin check` / `repair` | Admin | Project issue codes, bounded repair outcomes, and scoped drill-down or rerun commands. The machine-only identity workflow retains its own diagnostic view (`test_human_output_audit.py`, `test_resumable_index_maintenance.py`). |
-| `qexp admin clean` | Admin | Scoped preview and apply summaries with copyable Task IDs, blocker reasons, automatic `retired`/`superseded` peer waivers, guarded `--waive-unregistered-machine` preview/apply support, pending acknowledgements, and operation follow-up (`test_human_output_audit.py`, `test_admin_output.py`). |
+| `qexp ps` | Porcelain | Phase-grouped borderless aligned summary (`Running`/`Queued`/`Blocked`/`Failed`), bounded read-only enrichment, compact settled footer, inline project header, and 40/60/80/120-col Unicode + ASCII layouts (`test_cli_views_core.py`, `test_queries_tasks_and_summary.py`). |
+| `qexp queue` | Everyday | Strictly zero-side-effect spatial queue view over Format-7 `ready` projections with unified `Queue` hero, aggregate GPU availability chip, aligned carriage lanes, Gather cues, coverage notices, responsive ASCII/`NO_COLOR` layouts, `--watch`, and unclipped copyable Task IDs (`test_cli_views_core.py`, `test_queries_queue_and_groups.py`). |
+| `qexp history` | Porcelain | Newest-first terminal task list with cursor continuation and empty-page hint (`test_cli_views_core.py`: `test_empty_history_exact_spec_6_2_output`, `test_r2_polish_render_context_history_filters_version_hint_and_registry`). |
+| `qexp run` / `qexp run --dry-run` | Porcelain | Submission confirmation, dry-run preview, placement flags (`--worker`, `--front`, group-pool defaults), and grouped `--help` (`test_cli_views_core.py`: `test_visual_polish_queue_lanes_ps_hero_submission_and_why`; `test_cli_parser_and_completion.py`; `test_commands_submission_and_activation.py`). |
+| `qexp clone` / `qexp clone --dry-run` | Porcelain | Parser and command contract covered in `test_cli_parser_and_completion.py` and `test_commands_submission_and_activation.py`. *Human-output snapshot audit pending.* |
+| `qexp why` | Porcelain | Read-only failure and scheduling diagnostic summary (`test_cli_views_core.py`: `test_visual_polish_queue_lanes_ps_hero_submission_and_why`; `test_commands_ops_and_wait_logs.py`). *Dedicated Gather-diagnostic journey snapshot pending.* |
+| `qexp cancel` / `qexp retry` | Porcelain | Batch mutation outcomes and command contracts (`test_commands_ops_and_wait_logs.py`, `test_cli_core_and_watch.py`). *Dedicated `Next:` hint snapshot audit pending.* |
+| `qexp use` | Porcelain | Context selection and rendering (`test_cli_dispatch_and_entry.py::test_entry_cli_fast_path_help_complete_use_and_completion_isolated`, `test_cli_views_lifecycle_admin.py::test_context_renderer_all_actions`). *Dedicated human-output snapshot pending.* |
+| `qexp status` | Everyday | Local-only machine intake and status queries (`test_queries_health_and_doctor.py`: `test_machine_status_is_strictly_local_under_shared_io_guard`, `test_machine_status_surfaces_idle_conflict_from_lease_and_config`, `test_r1_health_and_doctor_strictness`). |
+| `qexp up` / `qexp down` / `qexp doctor` | Porcelain | Stacked lifecycle heroes, confirmation guards, and doctor verification (`test_cli_views_lifecycle_admin.py`: `test_project_up_and_down_stacked_heroes`, `test_doctor_verify_repair_and_clean_coverage_and_ids`; `test_commands_lifecycle_ctl_and_admin.py`; `test_queries_health_and_doctor.py`). |
+| `qexp project list` | Plumbing | List anchors and collision-safe path elision (`test_cli_views_lifecycle_admin.py`: `test_project_list_anchors_and_collision_safe_elision`). |
+| `qexp project enable` / `disable` / `register` / `remove` | Plumbing | Project operation and registration DTO/mapping (`test_cli_views_lifecycle_admin.py`: `test_project_operation_and_register_dto_and_mapping`; `test_commands_lifecycle_ctl_and_admin.py`). |
+| `qexp project drain` | Plumbing | Local drain command guards and lifecycle (`test_commands_lifecycle_ctl_and_admin.py`: `test_setup_lifecycle_init_plan_up_drain_and_down_guards`). |
+| `qexp agent status` | Plumbing | Concise `qexp agent` hero line with verified Agent/CLI version reporting, single-character TTY status LED (`●`/`○`), understated mismatch cue (`›`), `Machine <name>` context subtitle, Project binding summary, and process-log details (`test_cli_views_core.py`, `test_cli_views_lifecycle_admin.py`, `test_queries_health_and_doctor.py`). |
+| `qexp admin qualify-mount` | Admin | Two-endpoint Class A shared-filesystem mount qualification (`--project`, `--mode`, `--role {alpha,beta}`, `--probe-run-id`) emitting `OutputKind.MOUNT_QUALIFICATION` (`mount-qualification`) and persisting `MountQualificationRecord` for multi-writer Projects (`test_cli_views_lifecycle_admin.py`, `test_commands_lifecycle_ctl_and_admin.py`). |
+| `qexp admin binding` | Admin | Binding inspection view and doctor contract (`test_cli_views_lifecycle_admin.py`: `test_operation_ready_binding_attempts_and_log_read`; `test_queries_health_and_doctor.py`). |
+| `qexp machine list` | Management | Machine query coverage (`test_queries_queue_and_groups.py::test_groups_and_machines_verified_missing_dirty_and_truncated`). *Dedicated peer-observation snapshot audit pending.* |
+| `qexp project status` | Management | Project status and readiness truth (`test_queries_tasks_and_summary.py::test_summary_history_project_status_and_readiness`, `test_r1_project_status_machine_registration_truth`). *Dedicated human-output snapshot audit pending.* |
+| `qexp gpus` / `qexp cpus` | Everyday | Policy management and expected-revision guards (`test_commands_lifecycle_ctl_and_admin.py`: `test_machine_ctl_policies_project_config_and_notify_isolation`). *Dedicated 80/120-col human-output snapshot audit pending.* |
+| `qexp admin check` / `repair` | Admin | Coverage, issue codes, and bounded repair output (`test_cli_views_lifecycle_admin.py`: `test_doctor_verify_repair_and_clean_coverage_and_ids`; `test_commands_lifecycle_ctl_and_admin.py`: `test_admin_ops_qualify_retire_rebind_repair_clean_unstick_and_upgrade_stub`). |
+| `qexp admin clean` | Admin | Scoped preview/apply summaries, coverage, and copyable IDs (`test_cli_views_lifecycle_admin.py`: `test_doctor_verify_repair_and_clean_coverage_and_ids`; `test_commands_lifecycle_ctl_and_admin.py`). |
 
 ### 2. Partially Reviewed
 
@@ -738,7 +750,7 @@ that have not yet had a dedicated HCI pass.
 | `qexp project init` | Management | Concise happy-path confirmation and next steps in place; error-path and 80/120-col snapshot audit still pending. |
 | `qexp show` / `qexp logs` / `qexp wait` | Everyday | Daily ergonomics in place; audit `show --watch`, `logs --follow`, and finite `wait` outcomes plus edge/error summaries at 80/120 cols and non-TTY. |
 | `qexp agent start` / `restart` | Management | Concise lifecycle summaries exist; clarify disabled-project startup and readiness-scope phrasing. |
-| `qexp machine show` | Management | Detailed peer observations exist (`test_resource_views.py`). Review of the default detail view and its remediation remains open. |
+| `qexp machine show` | Management | Detailed peer observations exist; dedicated snapshot test and review of the default detail view and its remediation remain pending. |
 | `qexp project config show` | Management | Grouped config display exists; audit error remediation and 80/120-col snapshots. |
 
 ### 3. Not Yet Reviewed

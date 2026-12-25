@@ -1736,11 +1736,16 @@ def test_a6_gather_arming_all_three_crash_points_and_generation_guard(tmp_path: 
                 failpoint=_fail,
             )
 
-        # Baseline-diff: the NEW gather tx_id MUST appear in every required scope's pending set.
+        # Baseline-diff: assert exact per-phase dirtying (only scopes mutated by each phase).
         assert set(added_by_scope) == {sk.value for sk in required_scopes}
-        assert all(bool(txs) for txs in added_by_scope.values()), added_by_scope
-        common_new_txs = set.intersection(*added_by_scope.values())
-        assert common_new_txs, f"expected shared new gather tx_id across all scopes, got {added_by_scope}"
+        if crash_point == "after_arming":
+            expected_dirty = {gather_scope_key.value}
+        elif crash_point == "after_clear_old":
+            expected_dirty = {gather_scope_key.value, old_owner_key.value, obs_old_key.value}
+        else:
+            expected_dirty = {sk.value for sk in required_scopes}
+        actual_dirty = {sk_val for sk_val, txs in added_by_scope.items() if txs}
+        assert actual_dirty == expected_dirty, f"crash_point={crash_point}: {added_by_scope}"
         assert store.reader.read_gather_slot(_MACHINE_A).phase == "ARMING"
 
         if cancel_new:

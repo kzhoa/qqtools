@@ -7,6 +7,7 @@ cleanup ack handling, and the idle-exit gate (``not more and not idle_blocking``
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -15,12 +16,14 @@ from typing import Any, Final
 
 from ... import kernel, project
 from ... import storage as _storage
+from ...project.obligations import _admits_settlement_io, _items_only_exhausted
 from .contracts import (
     LocalCleanupAckEvidence,
     LocalCleanupIntent,
     LocalCleanupPort,
     ObligationKey,
     ObligationStepReport,
+    OutboxScanContinuation,
     OutboxTailProof,
     ProgressScope,
     RunnerContext,
@@ -42,11 +45,60 @@ _ACTIVE_STATES: Final = project.ACTIVE_OBLIGATION_STATES
 _RETRY_INC_WAITS: Final = frozenset({WaitScope.RETRY_BACKOFF, WaitScope.SHARED})
 _LOCAL_DEFER_WAITS: Final = frozenset({WaitScope.PEER_LOCAL, WaitScope.LOCAL_BLOCKER})
 _SKIP_WAITS: Final = frozenset({WaitScope.DRAINING_ONLY, WaitScope.BUDGET_EXHAUSTED, WaitScope.LOCK_CONTENDED})
+_SHARED_PROGRESS_SCOPES: Final = frozenset({ProgressScope.SHARED, ProgressScope.OBLIGATION_COMPLETE})
 _DEFAULT_DELAYS: Final[dict[WaitScope, float]] = {
-    WaitScope.SHARED: 5.0,
     WaitScope.LOCK_CONTENDED: 1.0,
     WaitScope.BUDGET_EXHAUSTED: 1.0,
 }
+_SETTLEMENT_HEADROOM_OPS: Final[int] = 8
+_SETTLEMENT_HEADROOM_BYTES: Final[int] = 96 * 1024
+
+
+def _build_selected_continuation(
+    sel_continuation: project.obligations.OutboxScanCursor | None,
+    *,
+    sel_now: datetime,
+    sel_def_digest: str,
+) -> OutboxScanContinuation | None:
+    """Wrap the selector's exact winning checkpoint without performing a second outbox read."""
+    if sel_continuation is None or sel_continuation.mode != "select":
+        return None
+    return OutboxScanContinuation(cursor=sel_continuation, now_utc=sel_now, deferrals_digest=sel_def_digest)
+
+
+SHARED_RETRY_BASE_SECONDS: Final[float] = 1.0
+SHARED_RETRY_MAX_SECONDS: Final[float] = 60.0
+SHARED_RETRY_JITTER_MIN_FACTOR: Final[float] = 0.8
+
+
+def deterministic_retry_jitter(
+    base_seconds: float,
+    obligation_id: kernel.OperationId,
+    progress_rev: kernel.Revision,
+) -> float:
+    """Return a deterministic jittered delay strictly within ``[0.8 * base, base]``.
+
+    Uses SHA-256 of ``(obligation_id.value, progress_rev.value)`` so independent
+    machines evaluating the same obligation revision compute the identical ``due_at``.
+    """
+    digest = hashlib.sha256(f"{obligation_id.value}:{progress_rev.value}".encode("utf-8")).digest()
+    fraction = int.from_bytes(digest[:8], "big") / float(1 << 64)
+    factor = SHARED_RETRY_JITTER_MIN_FACTOR + (1.0 - SHARED_RETRY_JITTER_MIN_FACTOR) * fraction
+    return base_seconds * factor
+
+
+def compute_shared_retry_delay(
+    retry_count: int,
+    obligation_id: kernel.OperationId,
+    progress_rev: kernel.Revision,
+) -> float:
+    """Compute bounded exponential shared retry backoff with deterministic jitter.
+
+    ``base = min(60.0, 1.0 * (2 ** k))``; result is strictly in ``[0.8 * base, base]``.
+    """
+    k = max(0, retry_count)
+    base = SHARED_RETRY_MAX_SECONDS if k >= 6 else min(SHARED_RETRY_MAX_SECONDS, SHARED_RETRY_BASE_SECONDS * (2**k))
+    return deterministic_retry_jitter(base, obligation_id, progress_rev)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +109,6 @@ class _Phase2Normalized:
     progress_scope: ProgressScope
     wait_scope: WaitScope
     items_processed: int
-    retry_after_seconds: float | None
     idle_blocking: bool
     already_terminal: bool
     skip_shared_commit: bool
@@ -179,6 +230,8 @@ def _blocking_tail(tail: OutboxTailProof, reason: kernel.ReasonRef | None) -> Ou
         tail.active_slot_count,
         tail.deferred_count,
         tail.reason if reason is None else reason,
+        continuation=tail.continuation,
+        budget_exhausted=tail.budget_exhausted,
     )
 
 
@@ -194,6 +247,17 @@ def _local_blocker_deferrals(snapshot: LocalEligibilitySnapshot | None, now_dt: 
     }
 
 
+def _payload_changed(
+    current_payload: Mapping[str, Any],
+    payload_updates: Mapping[str, Any] | None,
+) -> bool:
+    if not payload_updates:
+        return False
+    merged = dict(current_payload)
+    merged.update(payload_updates)
+    return _storage.canonical_json_digest(current_payload) != _storage.canonical_json_digest(merged)
+
+
 def _unchanged(
     record: project.ObligationRecord,
     state: project.ObligationState,
@@ -207,12 +271,70 @@ def _unchanged(
     return (
         (record.state, record.phase, record.wait_scope, record.idle_blocking)
         == (state, phase, stored_wait, idle_blocking)
-        and not payload_updates
+        and not _payload_changed(record.payload, payload_updates)
         and _storage.canonical_json_digest(record.cursor) == _storage.canonical_json_digest(cursor)
     )
 
 
+def _settle_retry_and_delay(
+    record: project.ObligationRecord,
+    phase2: _Phase2Normalized,
+) -> tuple[int, float | None]:
+    """Sole owner of shared retry count and due-at delay at Phase-3 settlement.
+
+    Resets ``retry_count`` strictly on genuine forward shared progress
+    (``ProgressScope.SHARED`` or ``ProgressScope.OBLIGATION_COMPLETE``).
+    """
+    if phase2.already_terminal or phase2.next_state in _TERMINAL_STATES:
+        return 0, None
+    ws = phase2.wait_scope
+    progressed = phase2.progress_scope in _SHARED_PROGRESS_SCOPES
+    if ws in _LOCAL_DEFER_WAITS:
+        return (0 if progressed else record.retry_count), recheck_interval_for_wait_scope(ws)
+    if ws in _SKIP_WAITS:
+        if ws is WaitScope.BUDGET_EXHAUSTED and progressed:
+            return 0, None
+        return (0 if progressed else record.retry_count), _DEFAULT_DELAYS.get(ws)
+    if ws in _RETRY_INC_WAITS:
+        if progressed:
+            return 0, compute_shared_retry_delay(0, record.obligation_id, record.progress_rev)
+        delay = compute_shared_retry_delay(record.retry_count, record.obligation_id, record.progress_rev)
+        return record.retry_count + 1, delay
+    if progressed:
+        return 0, None
+    return record.retry_count, None
+
+
+def _read_item_metered(
+    ctx: RunnerContext,
+    obligation_id: kernel.OperationId,
+    budget: WorkBudget,
+    *,
+    ensure_durable: bool,
+) -> tuple[bool, project.ObligationRecord | None]:
+    """Read one obligation item strictly metered against ``budget`` (including parent chain)."""
+    charge_unreserved = False
+    res: kernel.BudgetReservation | None = None
+    if _items_only_exhausted(budget):
+        if not _admits_settlement_io(budget, max_operations=1, max_bytes=0):
+            return False, None
+        charge_unreserved = True
+    else:
+        res = budget.reserve(max_operations=1, max_bytes=0)
+        if res is None:
+            return False, None
+    try:
+        item = ctx.reader.read_obligation_item(obligation_id, ensure_durable=ensure_durable)
+        return True, item
+    finally:
+        if res is not None:
+            res.commit(actual_operations=1, actual_bytes=0)
+        elif charge_unreserved:
+            budget.charge_unreserved(operations=1, bytes_amount=0)
+
+
 def _normalize_workload(record: project.ObligationRecord, res: WorkloadStepResult) -> _Phase2Normalized:
+    payload_updates = res.business_result.payload_updates if res.business_result is not None else None
     st_map: dict[str, tuple[project.ObligationState, bool, WaitScope]] = {
         "completed": ("COMPLETED", False, WaitScope.NONE),
         "superseded": ("SUPERSEDED", False, WaitScope.NONE),
@@ -233,12 +355,10 @@ def _normalize_workload(record: project.ObligationRecord, res: WorkloadStepResul
         idle_blocking = not (ws is WaitScope.PEER_LOCAL and not res.idle_blocking)
         skip = ws in _SKIP_WAITS or (
             ws in _LOCAL_DEFER_WAITS
-            and _unchanged(record, next_state, res.next_phase, res.next_cursor, ws, idle_blocking, None)
+            and _unchanged(record, next_state, res.next_phase, res.next_cursor, ws, idle_blocking, payload_updates)
         )
         proof = None
-    delay = None if res.retry_after_seconds is None else float(res.retry_after_seconds)
-    if delay is None:
-        delay = recheck_interval_for_wait_scope(ws) if ws in _LOCAL_DEFER_WAITS else _DEFAULT_DELAYS.get(ws)
+    # Shared retry backoff is owned exclusively by _settle_retry_and_delay at Phase-3 settlement.
     return _Phase2Normalized(
         next_state,
         res.next_phase,
@@ -246,13 +366,12 @@ def _normalize_workload(record: project.ObligationRecord, res: WorkloadStepResul
         res.progress_scope,
         ws,
         res.items_processed,
-        delay,
         idle_blocking,
         already_term,
         skip,
         None,
         proof,
-        None,
+        payload_updates,
         res.reason,
     )
 
@@ -282,7 +401,6 @@ def _normalize_lifecycle(record: project.ObligationRecord, res: LifecycleStepRes
         res.progress_scope,
         res.wait_scope,
         res.items_processed,
-        res.retry_after_seconds,
         res.idle_blocking,
         res.already_terminal,
         skip,
@@ -375,17 +493,54 @@ def _commit_expected_key(
     ctx: RunnerContext,
     record: project.ObligationRecord,
     recorded_acks: tuple[LocalCleanupAckEvidence, ...],
-) -> ObligationKey:
+    budget: WorkBudget,
+) -> tuple[bool, ObligationKey]:
     """Refresh ``expected_key`` iff ``latest`` matches our exact persisted acks."""
     if not recorded_acks or record.obligation_kind != "task_cleanup":
-        return record.key
+        return True, record.key
     exact_acks = {ev.machine_name.value: ev for ev in recorded_acks}
     if len(exact_acks) != len(recorded_acks):
-        return record.key
-    latest = ctx.reader.read_obligation_item(record.obligation_id, ensure_durable=True)
+        return True, record.key
+    admitted, latest = _read_item_metered(ctx, record.obligation_id, budget, ensure_durable=True)
+    if not admitted:
+        return False, record.key
     if latest is None or not _expected_ack_payload_match(record, latest, exact_acks):
-        return record.key
-    return latest.key
+        return True, record.key
+    return True, latest.key
+
+
+def _deferrals_digest(deferrals: Mapping[str, datetime]) -> str:
+    return _storage.canonical_json_digest({k: _format_utc(v) for k, v in sorted(deferrals.items())})
+
+
+def _pending_sync_report(
+    tail: OutboxTailProof,
+    *,
+    now_dt: datetime,
+    progress_scope: ProgressScope = ProgressScope.NONE,
+    wait_scope: WaitScope = WaitScope.NONE,
+    reason: kernel.ReasonRef | None = None,
+    shared_write_committed: bool = False,
+    shared_write_effect: kernel.EffectStatus = kernel.EffectStatus.PROVEN_NO_EFFECT,
+    tail_continuation: OutboxScanContinuation | None = None,
+) -> ObligationStepReport:
+    next_due = (
+        _due_at(now_dt, _DEFAULT_DELAYS[WaitScope.BUDGET_EXHAUSTED])
+        if wait_scope is WaitScope.BUDGET_EXHAUSTED
+        else (_due_at(now_dt, SHARED_RETRY_BASE_SECONDS) if wait_scope is WaitScope.RETRY_BACKOFF else None)
+    )
+    eff_tail = _blocking_tail(tail, reason) if (tail.budget_exhausted or wait_scope is not WaitScope.NONE) else tail
+    return ObligationStepReport(
+        obligation_id=None,
+        progress_scope=progress_scope,
+        wait_scope=wait_scope,
+        tail_proof=eff_tail,
+        next_due_at=next_due,
+        reason=reason,
+        shared_write_committed=shared_write_committed,
+        shared_write_effect=shared_write_effect,
+        tail_continuation=tail_continuation,
+    )
 
 
 def _conflict_report(
@@ -393,7 +548,22 @@ def _conflict_report(
     expected_key: ObligationKey,
     *,
     obligation_kind: str | None = None,
+    now_dt: datetime | None = None,
+    tail_continuation: OutboxScanContinuation | None = None,
 ) -> ObligationStepReport:
+    if tail.budget_exhausted:
+        budget_reason = kernel.ReasonRef("projections", "budget_exhausted")
+        return ObligationStepReport(
+            obligation_id=expected_key.obligation_id,
+            progress_scope=ProgressScope.NONE,
+            wait_scope=WaitScope.BUDGET_EXHAUSTED,
+            tail_proof=_blocking_tail(tail, budget_reason),
+            next_due_at=None if now_dt is None else _due_at(now_dt, _DEFAULT_DELAYS[WaitScope.BUDGET_EXHAUSTED]),
+            expected_key=expected_key,
+            obligation_kind=obligation_kind,
+            reason=budget_reason,
+            tail_continuation=tail_continuation,
+        )
     return ObligationStepReport(
         obligation_id=expected_key.obligation_id,
         progress_scope=ProgressScope.NONE,
@@ -402,6 +572,7 @@ def _conflict_report(
         expected_key=expected_key,
         obligation_kind=obligation_kind,
         reason=project.project_reason(project.ProjectReasonCode.OBLIGATION_CONFLICT),
+        tail_continuation=tail_continuation,
     )
 
 
@@ -431,27 +602,54 @@ class ObligationRunner:
         *,
         checked_slot: ObligationKey | None,
         snapshot: LocalEligibilitySnapshot | None,
-    ) -> OutboxTailProof:
+        budget: WorkBudget | None = None,
+        tail_continuation: OutboxScanContinuation | None = None,
+    ) -> tuple[OutboxTailProof, OutboxScanContinuation | None]:
         _assert_stacks_empty(ctx)
-        deferrals = _local_blocker_deferrals(snapshot, now_dt)
+        probe_now = now_dt
+        cursor: project.obligations.OutboxScanCursor | None = None
+        deferrals = _local_blocker_deferrals(snapshot, probe_now)
+        def_digest = _deferrals_digest(deferrals)
+        if tail_continuation is not None and tail_continuation.cursor.mode == "tail":
+            cand_deferrals = _local_blocker_deferrals(snapshot, tail_continuation.now_utc)
+            cand_digest = _deferrals_digest(cand_deferrals)
+            if cand_digest == tail_continuation.deferrals_digest:
+                probe_now = tail_continuation.now_utc
+                deferrals = cand_deferrals
+                def_digest = cand_digest
+                cursor = tail_continuation.cursor
         proof = ctx.store.confirm_outbox_tail(
-            now_utc=now_dt,
+            now_utc=probe_now,
             checked_slot=checked_slot,
             local_deferrals=deferrals,
             local_machine_name=ctx.local_machine_name,
+            budget=budget,
+            cursor=cursor,
         )
         _assert_stacks_empty(ctx)
-        return proof
+        next_cont = (
+            OutboxScanContinuation(cursor=proof.continuation, now_utc=probe_now, deferrals_digest=def_digest)
+            if (proof.budget_exhausted and proof.continuation is not None)
+            else (
+                OutboxScanContinuation(cursor=cursor, now_utc=probe_now, deferrals_digest=def_digest)
+                if (proof.budget_exhausted and cursor is not None)
+                else None
+            )
+        )
+        return proof, next_cont
 
-    def probe_outbox_tail(self, ctx: RunnerContext) -> OutboxTailProof:
+    def probe_outbox_tail(self, ctx: RunnerContext, *, budget: WorkBudget | None = None) -> OutboxTailProof:
         """Read-only tail probe returning the sealed ``project.OutboxTailProof``."""
         if type(ctx) is not RunnerContext:
             raise kernel.ValidationError("invalid_runner_context", "ctx must be a RunnerContext.")
+        if budget is not None and type(budget) is not WorkBudget:
+            raise kernel.ValidationError("invalid_budget", "budget must be a WorkBudget or None.")
         _assert_stacks_empty(ctx)
         now_dt = _require_now_utc(ctx)
         elig_store = self._resolve_elig(ctx)
-        snap = None if elig_store is None else elig_store.read_local_eligibility_view()
-        return self._probe_tail(ctx, now_dt, checked_slot=None, snapshot=snap)
+        snap = None if elig_store is None else elig_store.read_local_eligibility_view(budget=budget)
+        proof, _ = self._probe_tail(ctx, now_dt, checked_slot=None, snapshot=snap, budget=budget)
+        return proof
 
     def _merge_elig(
         self,
@@ -463,6 +661,7 @@ class ObligationRunner:
         *,
         now_dt: datetime,
         became_terminal: bool,
+        budget: WorkBudget | None = None,
     ) -> LocalEligibilitySnapshot | None:
         if elig_store is None or snap is None:
             return snap
@@ -471,6 +670,7 @@ class ObligationRunner:
             "obligation_id": record.obligation_id.value,
             "now_utc": now_dt,
             "expected_merge_seq": snap.merge_seq,
+            "budget": budget,
         }
         if became_terminal:
             kwargs.update(wait_scope=None, rotate_to_back=False, clear_entry=True, forget_from_order=True)
@@ -497,57 +697,250 @@ class ObligationRunner:
         expected_key: ObligationKey | None = None,
         local_cleanup_port: LocalCleanupPort | None = None,
         completed_local_acks: Sequence[LocalCleanupAckEvidence] = (),
+        select_continuation: OutboxScanContinuation | None = None,
+        tail_continuation: OutboxScanContinuation | None = None,
     ) -> ObligationStepReport:
         """Advance at most one obligation via the strict 4-phase unlocked-Phase-2 protocol."""
         acks = _validate_inputs(ctx, budget, actor, expected_key, completed_local_acks)
         _assert_stacks_empty(ctx)
         now_dt = _require_now_utc(ctx)
         elig_store = self._resolve_elig(ctx)
-        elig_snap = None if elig_store is None else elig_store.read_local_eligibility_view()
+        elig_snap = None
+        if elig_store is not None:
+            try:
+                elig_snap = elig_store.read_local_eligibility_view(budget=budget)
+            except kernel.FailClosedError as exc:
+                if exc.code != "local_eligibility_budget_exhausted":
+                    raise
+                tail, next_tail_cont = self._probe_tail(
+                    ctx,
+                    now_dt,
+                    checked_slot=None,
+                    snapshot=None,
+                    budget=budget,
+                    tail_continuation=tail_continuation,
+                )
+                return ObligationStepReport(
+                    obligation_id=None if expected_key is None else expected_key.obligation_id,
+                    progress_scope=ProgressScope.NONE,
+                    wait_scope=WaitScope.BUDGET_EXHAUSTED,
+                    tail_proof=_blocking_tail(tail, kernel.ReasonRef("projections", "budget_exhausted")),
+                    next_due_at=_due_at(now_dt, _DEFAULT_DELAYS[WaitScope.BUDGET_EXHAUSTED]),
+                    expected_key=expected_key,
+                    select_continuation=select_continuation,
+                    tail_continuation=next_tail_cont if next_tail_cont is not None else tail_continuation,
+                )
         _assert_stacks_empty(ctx)
 
-        entry_res = budget.reserve(max_operations=1, allow_first_overrun=False)
-        if entry_res is None:
-            tail = self._probe_tail(ctx, now_dt, checked_slot=None, snapshot=elig_snap)
+        # Phase 1: Paginated read-only selection under 10(SH) -> OBLIGATIONS(70, SH), sharing caller budget.
+        sel_now = now_dt
+        sel_deferrals = {} if elig_snap is None else elig_snap.active_deferrals(sel_now)
+        sel_def_digest = _deferrals_digest(sel_deferrals)
+        sel_cursor: project.obligations.OutboxScanCursor | None = None
+        if select_continuation is not None and select_continuation.cursor.mode == "select":
+            cand_deferrals = {} if elig_snap is None else elig_snap.active_deferrals(select_continuation.now_utc)
+            cand_digest = _deferrals_digest(cand_deferrals)
+            if cand_digest == select_continuation.deferrals_digest:
+                sel_now = select_continuation.now_utc
+                sel_deferrals = cand_deferrals
+                sel_def_digest = cand_digest
+                sel_cursor = select_continuation.cursor
+        sel = ctx.store.select_due_obligation(
+            now_utc=sel_now,
+            local_deferrals=sel_deferrals,
+            local_order=None if elig_snap is None else elig_snap.project_local_order(),
+            draining_only=ctx.draining_only,
+            target_obligation_id=None if expected_key is None else expected_key.obligation_id,
+            budget=budget,
+            cursor=sel_cursor,
+        )
+        _assert_stacks_empty(ctx)
+
+        if sel.status == "incomplete" or sel.budget_exhausted:
+            next_sel_cont = (
+                OutboxScanContinuation(cursor=sel.continuation, now_utc=sel_now, deferrals_digest=sel_def_digest)
+                if sel.continuation is not None
+                else (
+                    OutboxScanContinuation(cursor=sel_cursor, now_utc=sel_now, deferrals_digest=sel_def_digest)
+                    if sel_cursor is not None
+                    else None
+                )
+            )
+            tail, next_tail_cont = self._probe_tail(
+                ctx,
+                now_dt,
+                checked_slot=None,
+                snapshot=elig_snap,
+                budget=budget,
+                tail_continuation=tail_continuation,
+            )
             return ObligationStepReport(
                 obligation_id=None if expected_key is None else expected_key.obligation_id,
                 progress_scope=ProgressScope.NONE,
                 wait_scope=WaitScope.BUDGET_EXHAUSTED,
                 tail_proof=_blocking_tail(tail, kernel.ReasonRef("projections", "budget_exhausted")),
-                next_due_at=_due_at(now_dt, 1.0),
+                next_due_at=_due_at(now_dt, _DEFAULT_DELAYS[WaitScope.BUDGET_EXHAUSTED]),
                 expected_key=expected_key,
+                select_continuation=next_sel_cont,
+                tail_continuation=next_tail_cont,
             )
-
-        # Phase 1: Read-only selection under 10(SH) -> OBLIGATIONS(70, SH), released immediately.
-        try:
-            sel = ctx.store.select_due_obligation(
-                now_utc=now_dt,
-                local_deferrals={} if elig_snap is None else elig_snap.active_deferrals(now_dt),
-                local_order=None if elig_snap is None else elig_snap.project_local_order(),
-                draining_only=ctx.draining_only,
-                target_obligation_id=None if expected_key is None else expected_key.obligation_id,
-            )
-        finally:
-            entry_res.commit(actual_operations=1)
-        _assert_stacks_empty(ctx)
 
         if sel.status == "empty":
-            tail = self._probe_tail(ctx, now_dt, checked_slot=None, snapshot=elig_snap)
+            tail, next_tail_cont = self._probe_tail(
+                ctx,
+                now_dt,
+                checked_slot=None,
+                snapshot=elig_snap,
+                budget=budget,
+                tail_continuation=tail_continuation,
+            )
+            if tail.budget_exhausted:
+                return ObligationStepReport(
+                    obligation_id=None if expected_key is None else expected_key.obligation_id,
+                    progress_scope=ProgressScope.NONE,
+                    wait_scope=WaitScope.BUDGET_EXHAUSTED,
+                    tail_proof=_blocking_tail(tail, kernel.ReasonRef("projections", "budget_exhausted")),
+                    next_due_at=_due_at(now_dt, _DEFAULT_DELAYS[WaitScope.BUDGET_EXHAUSTED]),
+                    expected_key=expected_key,
+                    select_continuation=select_continuation,
+                    tail_continuation=next_tail_cont if next_tail_cont is not None else tail_continuation,
+                )
             if expected_key is not None:
-                return _conflict_report(tail, expected_key)
+                return _conflict_report(tail, expected_key, now_dt=now_dt, tail_continuation=next_tail_cont)
             drained = (not tail.more) and (not tail.idle_blocking) and tail.confirmed_global_empty
+            if not drained:
+                pending_sync_path = ctx.store.layout.obligation_outbox_dir / project.OBLIGATION_PENDING_SYNC_FILENAME
+                try:
+                    has_pending_sync = pending_sync_path.exists()
+                except OSError:
+                    has_pending_sync = False
+                if has_pending_sync:
+                    _assert_stacks_empty(ctx)
+                    try:
+                        reconciled = ctx.store.reconcile_pending_sync(
+                            actor=actor,
+                            fence=ctx.mutation_fence,
+                            budget=budget,
+                        )
+                    except kernel.BudgetExhaustedError:
+                        _assert_stacks_empty(ctx)
+                        return _pending_sync_report(
+                            tail,
+                            now_dt=now_dt,
+                            wait_scope=WaitScope.BUDGET_EXHAUSTED,
+                            reason=kernel.ReasonRef("projections", "budget_exhausted"),
+                            tail_continuation=next_tail_cont,
+                        )
+                    except PermissionError:
+                        _assert_stacks_empty(ctx)
+                        raise
+                    except (kernel.FailClosedError, _storage.StorageError, OSError) as exc:
+                        _assert_stacks_empty(ctx)
+                        reason = getattr(exc, "reason", None) or project.project_reason(
+                            project.ProjectReasonCode.TX_INDETERMINATE
+                        )
+                        return _pending_sync_report(
+                            tail,
+                            now_dt=now_dt,
+                            wait_scope=WaitScope.RETRY_BACKOFF,
+                            reason=reason,
+                            shared_write_effect=kernel.EffectStatus.UNKNOWN,
+                            tail_continuation=next_tail_cont,
+                        )
+                    _assert_stacks_empty(ctx)
+                    tail, next_tail_cont = self._probe_tail(
+                        ctx,
+                        now_dt,
+                        checked_slot=None,
+                        snapshot=elig_snap,
+                        budget=budget,
+                        tail_continuation=None,
+                    )
+                    effect = kernel.EffectStatus.COMMITTED if reconciled else kernel.EffectStatus.PROVEN_NO_EFFECT
+                    if tail.budget_exhausted:
+                        return _pending_sync_report(
+                            tail,
+                            now_dt=now_dt,
+                            progress_scope=ProgressScope.SHARED if reconciled else ProgressScope.NONE,
+                            wait_scope=WaitScope.BUDGET_EXHAUSTED,
+                            reason=kernel.ReasonRef("projections", "budget_exhausted"),
+                            shared_write_committed=reconciled,
+                            shared_write_effect=effect,
+                            tail_continuation=next_tail_cont,
+                        )
+                    drained = (not tail.more) and (not tail.idle_blocking) and tail.confirmed_global_empty
+                    scope = (
+                        ProgressScope.OUTBOX_DRAINED
+                        if drained
+                        else (ProgressScope.SHARED if reconciled else ProgressScope.NONE)
+                    )
+                    return _pending_sync_report(
+                        tail,
+                        now_dt=now_dt,
+                        progress_scope=scope,
+                        shared_write_committed=reconciled,
+                        shared_write_effect=effect,
+                        tail_continuation=next_tail_cont,
+                    )
             scope = ProgressScope.OUTBOX_DRAINED if drained else ProgressScope.NONE
-            return ObligationStepReport(None, scope, WaitScope.NONE, tail)
+            return ObligationStepReport(None, scope, WaitScope.NONE, tail, tail_continuation=next_tail_cont)
 
         if sel.status == "deferred_only":
             if expected_key is not None:
-                item = ctx.reader.read_obligation_item(expected_key.obligation_id, ensure_durable=False)
-                if item is None or item.state in _TERMINAL_STATES or not _key_matches(expected_key, item):
-                    tail = self._probe_tail(ctx, now_dt, checked_slot=None, snapshot=elig_snap)
-                    return _conflict_report(
-                        tail, expected_key, obligation_kind=None if item is None else item.obligation_kind
+                admitted, item = _read_item_metered(ctx, expected_key.obligation_id, budget, ensure_durable=False)
+                if not admitted:
+                    tail, next_tail_cont = self._probe_tail(
+                        ctx,
+                        now_dt,
+                        checked_slot=None,
+                        snapshot=elig_snap,
+                        budget=budget,
+                        tail_continuation=tail_continuation,
                     )
-            tail = self._probe_tail(ctx, now_dt, checked_slot=None, snapshot=elig_snap)
+                    return ObligationStepReport(
+                        obligation_id=expected_key.obligation_id,
+                        progress_scope=ProgressScope.NONE,
+                        wait_scope=WaitScope.BUDGET_EXHAUSTED,
+                        tail_proof=_blocking_tail(tail, kernel.ReasonRef("projections", "budget_exhausted")),
+                        next_due_at=_due_at(now_dt, _DEFAULT_DELAYS[WaitScope.BUDGET_EXHAUSTED]),
+                        expected_key=expected_key,
+                        tail_continuation=next_tail_cont,
+                    )
+                if item is None or item.state in _TERMINAL_STATES or not _key_matches(expected_key, item):
+                    tail, next_tail_cont = self._probe_tail(
+                        ctx,
+                        now_dt,
+                        checked_slot=None,
+                        snapshot=elig_snap,
+                        budget=budget,
+                        tail_continuation=tail_continuation,
+                    )
+                    return _conflict_report(
+                        tail,
+                        expected_key,
+                        obligation_kind=None if item is None else item.obligation_kind,
+                        now_dt=now_dt,
+                        tail_continuation=next_tail_cont,
+                    )
+            tail, next_tail_cont = self._probe_tail(
+                ctx,
+                now_dt,
+                checked_slot=None,
+                snapshot=elig_snap,
+                budget=budget,
+                tail_continuation=tail_continuation,
+            )
+            if tail.budget_exhausted:
+                return ObligationStepReport(
+                    obligation_id=None if expected_key is None else expected_key.obligation_id,
+                    progress_scope=ProgressScope.NONE,
+                    wait_scope=WaitScope.BUDGET_EXHAUSTED,
+                    tail_proof=_blocking_tail(tail, kernel.ReasonRef("projections", "budget_exhausted")),
+                    next_due_at=_due_at(now_dt, _DEFAULT_DELAYS[WaitScope.BUDGET_EXHAUSTED]),
+                    expected_key=expected_key,
+                    select_continuation=select_continuation,
+                    tail_continuation=next_tail_cont if next_tail_cont is not None else tail_continuation,
+                )
             ws = WaitScope.PEER_LOCAL if ((not tail.more) and (not tail.idle_blocking)) else WaitScope.RETRY_BACKOFF
             return ObligationStepReport(
                 obligation_id=None if expected_key is None else expected_key.obligation_id,
@@ -556,16 +949,77 @@ class ObligationRunner:
                 tail_proof=tail,
                 next_due_at=sel.next_due_at,
                 expected_key=expected_key,
+                tail_continuation=next_tail_cont,
             )
 
         record = sel.record
         assert record is not None
         if expected_key is not None and not _key_matches(expected_key, record):
-            tail = self._probe_tail(ctx, now_dt, checked_slot=None, snapshot=elig_snap)
-            return _conflict_report(tail, expected_key, obligation_kind=record.obligation_kind)
+            tail, next_tail_cont = self._probe_tail(
+                ctx,
+                now_dt,
+                checked_slot=None,
+                snapshot=elig_snap,
+                budget=budget,
+                tail_continuation=tail_continuation,
+            )
+            return _conflict_report(
+                tail,
+                expected_key,
+                obligation_kind=record.obligation_kind,
+                now_dt=now_dt,
+                tail_continuation=next_tail_cont,
+            )
         if acks and record.obligation_kind != "task_cleanup" and expected_key is not None:
             raise kernel.ValidationError("cleanup_ack_kind_mismatch", f"Got {record.obligation_kind!r}.")
         _validate_actor_for_record(actor, record)
+
+        # R2-5 / T2-P0-1: If outbox selection consumed settlement headroom, preserve the revision-validated winner
+        # so the next invocation proceeds straight to settlement without re-scanning.
+        snap_before_p2 = budget.snapshot()
+        req_headroom_bytes = _SETTLEMENT_HEADROOM_BYTES
+        if record.obligation_kind == "projection_repair":
+            if budget.policy.bytes_limit >= 224 * 1024:
+                req_headroom_bytes = 220 * 1024
+            elif budget.policy.bytes_limit >= 192 * 1024:
+                req_headroom_bytes = 128 * 1024
+        if (
+            budget.policy.bytes_limit >= 128 * 1024
+            and (snap_before_p2.bytes_consumed > 0 or snap_before_p2.operations_consumed > 0)
+            and not _admits_settlement_io(
+                budget,
+                max_operations=_SETTLEMENT_HEADROOM_OPS,
+                max_bytes=req_headroom_bytes,
+            )
+            and (sel_cursor is None or sel_cursor.best_slot_id != record.obligation_id)
+        ):
+            winner_cont = _build_selected_continuation(
+                sel.continuation,
+                sel_now=sel_now,
+                sel_def_digest=sel_def_digest,
+            )
+            if winner_cont is not None:
+                tail = project.OutboxTailProof(
+                    True,
+                    True,
+                    False,
+                    sel.outbox_rev,
+                    0,
+                    0,
+                    kernel.ReasonRef("projections", "budget_exhausted"),
+                )
+                return ObligationStepReport(
+                    obligation_id=record.obligation_id,
+                    progress_scope=ProgressScope.NONE,
+                    wait_scope=WaitScope.BUDGET_EXHAUSTED,
+                    tail_proof=_blocking_tail(tail, kernel.ReasonRef("projections", "budget_exhausted")),
+                    next_due_at=_due_at(now_dt, _DEFAULT_DELAYS[WaitScope.BUDGET_EXHAUSTED]),
+                    expected_key=record.key,
+                    obligation_kind=record.obligation_kind,
+                    reason=kernel.ReasonRef("projections", "budget_exhausted"),
+                    select_continuation=winner_cont,
+                    tail_continuation=tail_continuation,
+                )
 
         # Phase 2: Business step strictly unlocked on Rank 70.
         phase2 = _dispatch_phase2(
@@ -578,48 +1032,120 @@ class ObligationRunner:
         )
         _assert_stacks_empty(ctx)
 
-        next_due = _due_at(now_dt, phase2.retry_after_seconds)
+        if (
+            phase2.wait_scope is WaitScope.BUDGET_EXHAUSTED
+            and phase2.progress_scope is ProgressScope.NONE
+            and snap_before_p2.bytes_consumed > 0
+            and (sel_cursor is None or sel_cursor.best_slot_id != record.obligation_id)
+            and (
+                phase2.skip_shared_commit
+                or (
+                    phase2.next_cursor == record.cursor
+                    and phase2.next_state == record.state
+                    and phase2.next_phase == record.phase
+                    and phase2.items_processed == 0
+                    and not phase2.recorded_local_acks
+                    and phase2.local_cleanup_intent is None
+                    and phase2.retirement_proof is None
+                    and not phase2.payload_updates
+                )
+            )
+        ):
+            winner_cont = _build_selected_continuation(
+                sel.continuation,
+                sel_now=sel_now,
+                sel_def_digest=sel_def_digest,
+            )
+            if winner_cont is not None:
+                tail = project.OutboxTailProof(
+                    True,
+                    True,
+                    False,
+                    sel.outbox_rev,
+                    0,
+                    0,
+                    kernel.ReasonRef("projections", "budget_exhausted"),
+                )
+                return ObligationStepReport(
+                    obligation_id=record.obligation_id,
+                    progress_scope=ProgressScope.NONE,
+                    wait_scope=WaitScope.BUDGET_EXHAUSTED,
+                    tail_proof=_blocking_tail(tail, kernel.ReasonRef("projections", "budget_exhausted")),
+                    next_due_at=_due_at(now_dt, _DEFAULT_DELAYS[WaitScope.BUDGET_EXHAUSTED]),
+                    expected_key=record.key,
+                    obligation_kind=record.obligation_kind,
+                    reason=kernel.ReasonRef("projections", "budget_exhausted"),
+                    select_continuation=winner_cont,
+                    tail_continuation=tail_continuation,
+                )
+
+        retries, retry_delay = _settle_retry_and_delay(record, phase2)
+        next_due = _due_at(now_dt, retry_delay)
         progress_scope, reason, commit_status = phase2.progress_scope, phase2.reason, "skipped"
         checked_slot: ObligationKey | None = None
         became_terminal = phase2.already_terminal or phase2.next_state in _TERMINAL_STATES
+        report_wait_scope = phase2.wait_scope
 
-        # Phase 3: CAS commit under 10(SH) -> OBLIGATIONS(70, EX).
+        # Phase 3: CAS commit under 10(SH) -> OBLIGATIONS(70, EX), sharing caller budget.
         intent = phase2.local_cleanup_intent
         cas_failed = False
+        commit_budget_exhausted = False
         if not phase2.skip_shared_commit:
-            commit_key = _commit_expected_key(ctx, record, phase2.recorded_local_acks)
-            retries = record.retry_count + int(phase2.wait_scope in _RETRY_INC_WAITS)
-            req = project.CommitObligationStepRequest(
-                expected_key=commit_key,
-                tx_id=kernel.TxId(f"tx-obl-{secrets.token_hex(12)}"),
-                next_state=phase2.next_state,
-                next_phase=phase2.next_phase,
-                next_cursor=dict(phase2.next_cursor),
-                next_due_at=next_due,
-                retry_count=retries,
-                idle_blocking=phase2.idle_blocking,
-                wait_scope=None if phase2.wait_scope is WaitScope.NONE else phase2.wait_scope,
-                payload_updates=None if phase2.payload_updates is None else dict(phase2.payload_updates),
-                retirement_proof=None if phase2.retirement_proof is None else dict(phase2.retirement_proof),
-                updated_at=now_dt,
-            )
-            outcome = ctx.store.commit_obligation_step(req, actor=actor, fence=ctx.mutation_fence)
-            _assert_stacks_empty(ctx)
-            commit_status = outcome.status
-            if outcome.status == "committed":
-                became_terminal = phase2.next_state in _TERMINAL_STATES
-                if outcome.record is not None and outcome.record.state in _ACTIVE_STATES:
-                    checked_slot = outcome.record.key
-            else:
+            admitted, commit_key = _commit_expected_key(ctx, record, phase2.recorded_local_acks, budget)
+            if not admitted:
+                commit_budget_exhausted = True
+                report_wait_scope = WaitScope.BUDGET_EXHAUSTED
+                progress_scope = ProgressScope.NONE
+                reason = kernel.ReasonRef("projections", "budget_exhausted")
                 cas_failed = True
                 intent = None
-                became_terminal = outcome.status in {"already_terminal", "not_found"}
-                progress_scope = ProgressScope.NONE
-                reason = outcome.reason if outcome.reason is not None else reason
+            else:
+                req = project.CommitObligationStepRequest(
+                    expected_key=commit_key,
+                    tx_id=kernel.TxId(f"tx-obl-{secrets.token_hex(12)}"),
+                    next_state=phase2.next_state,
+                    next_phase=phase2.next_phase,
+                    next_cursor=dict(phase2.next_cursor),
+                    next_due_at=next_due,
+                    retry_count=retries,
+                    idle_blocking=phase2.idle_blocking,
+                    wait_scope=None if phase2.wait_scope is WaitScope.NONE else phase2.wait_scope,
+                    payload_updates=None if phase2.payload_updates is None else dict(phase2.payload_updates),
+                    retirement_proof=None if phase2.retirement_proof is None else dict(phase2.retirement_proof),
+                    updated_at=now_dt,
+                )
+                outcome = ctx.store.commit_obligation_step(req, actor=actor, fence=ctx.mutation_fence, budget=budget)
+                _assert_stacks_empty(ctx)
+                commit_status = outcome.status
+                if outcome.status == "committed":
+                    became_terminal = phase2.next_state in _TERMINAL_STATES
+                    if outcome.record is not None and outcome.record.state in _ACTIVE_STATES:
+                        checked_slot = outcome.record.key
+                else:
+                    cas_failed = True
+                    intent = None
+                    became_terminal = outcome.status in {"already_terminal", "not_found"}
+                    progress_scope = ProgressScope.NONE
+                    reason = outcome.reason if outcome.reason is not None else reason
+                    if (
+                        outcome.status == "conflict"
+                        and outcome.reason == project.project_reason(project.ProjectReasonCode.TX_INDETERMINATE)
+                        and budget.snapshot().exhaustion_reason is not None
+                    ):
+                        commit_budget_exhausted = True
+                        report_wait_scope = WaitScope.BUDGET_EXHAUSTED
+                        reason = kernel.ReasonRef("projections", "budget_exhausted")
         elif record.state in _ACTIVE_STATES and not phase2.already_terminal:
             if intent is not None:
-                live = ctx.reader.read_obligation_item(record.obligation_id, ensure_durable=False)
-                if live is None or live.state in _TERMINAL_STATES or not _key_matches(record.key, live):
+                admitted, live = _read_item_metered(ctx, record.obligation_id, budget, ensure_durable=False)
+                if not admitted:
+                    cas_failed = True
+                    intent = None
+                    commit_budget_exhausted = True
+                    report_wait_scope = WaitScope.BUDGET_EXHAUSTED
+                    progress_scope = ProgressScope.NONE
+                    reason = kernel.ReasonRef("projections", "budget_exhausted")
+                elif live is None or live.state in _TERMINAL_STATES or not _key_matches(record.key, live):
                     cas_failed = True
                     intent = None
                     became_terminal = live is None or live.state in _TERMINAL_STATES
@@ -632,28 +1158,98 @@ class ObligationRunner:
         if cas_failed:
             updated_snap = elig_snap
         else:
-            updated_snap = self._merge_elig(
-                ctx, elig_store, elig_snap, record, phase2, now_dt=now_dt, became_terminal=became_terminal
-            )
-        tail = self._probe_tail(ctx, now_dt, checked_slot=checked_slot, snapshot=updated_snap)
-        if commit_status == "unknown" or phase2.wait_scope in {WaitScope.BUDGET_EXHAUSTED, WaitScope.LOCK_CONTENDED}:
+            try:
+                updated_snap = self._merge_elig(
+                    ctx,
+                    elig_store,
+                    elig_snap,
+                    record,
+                    phase2,
+                    now_dt=now_dt,
+                    became_terminal=became_terminal,
+                    budget=budget,
+                )
+            except kernel.FailClosedError as exc:
+                if exc.code != "local_eligibility_budget_exhausted":
+                    raise
+                updated_snap = elig_snap
+                report_wait_scope = WaitScope.BUDGET_EXHAUSTED
+                reason = kernel.ReasonRef("projections", "budget_exhausted")
+        tail, next_tail_cont = self._probe_tail(
+            ctx,
+            now_dt,
+            checked_slot=checked_slot,
+            snapshot=updated_snap,
+            budget=budget,
+            tail_continuation=tail_continuation,
+        )
+        if tail.budget_exhausted:
+            report_wait_scope = WaitScope.BUDGET_EXHAUSTED
+            reason = kernel.ReasonRef("projections", "budget_exhausted")
+        if (
+            commit_status == "unknown"
+            or commit_budget_exhausted
+            or tail.budget_exhausted
+            or report_wait_scope in {WaitScope.BUDGET_EXHAUSTED, WaitScope.LOCK_CONTENDED}
+        ):
             tail = _blocking_tail(tail, reason)
         if became_terminal and tail.confirmed_global_empty and (not tail.more) and (not tail.idle_blocking):
             progress_scope = ProgressScope.OUTBOX_DRAINED
 
+        phase2_wrote = (
+            phase2.progress_scope in _SHARED_PROGRESS_SCOPES
+            or phase2.items_processed > 0
+            or bool(phase2.recorded_local_acks)
+        )
+        if commit_status == "unknown":
+            shared_write_effect = kernel.EffectStatus.UNKNOWN
+        elif commit_status == "committed":
+            shared_write_effect = kernel.EffectStatus.COMMITTED
+        elif phase2_wrote:
+            shared_write_effect = kernel.EffectStatus.UNKNOWN if cas_failed else kernel.EffectStatus.COMMITTED
+        else:
+            shared_write_effect = kernel.EffectStatus.PROVEN_NO_EFFECT
+        shared_write_committed = shared_write_effect is kernel.EffectStatus.COMMITTED
+        retry_sel_cont: OutboxScanContinuation | None = None
+        if commit_budget_exhausted and not phase2_wrote:
+            retry_sel_cont = _build_selected_continuation(
+                sel.continuation,
+                sel_now=sel_now,
+                sel_def_digest=sel_def_digest,
+            )
+
         return ObligationStepReport(
             obligation_id=record.obligation_id,
             progress_scope=progress_scope,
-            wait_scope=WaitScope.NONE if cas_failed else phase2.wait_scope,
+            wait_scope=WaitScope.NONE
+            if (cas_failed and not commit_budget_exhausted and not tail.budget_exhausted)
+            else report_wait_scope,
             tail_proof=tail,
             next_cursor=None if cas_failed else _cursor_str(phase2.next_cursor),
-            next_due_at=None if (became_terminal or cas_failed) else next_due,
+            next_due_at=None
+            if (became_terminal or (cas_failed and not commit_budget_exhausted and not tail.budget_exhausted))
+            else (
+                _due_at(now_dt, _DEFAULT_DELAYS[WaitScope.BUDGET_EXHAUSTED])
+                if (commit_budget_exhausted or tail.budget_exhausted)
+                else next_due
+            ),
             local_cleanup_intent=intent,
             expected_key=record.key,
             obligation_kind=record.obligation_kind,
             reason=reason,
             items_processed=0 if cas_failed else phase2.items_processed,
+            shared_write_committed=shared_write_committed,
+            shared_write_effect=shared_write_effect,
+            select_continuation=retry_sel_cont,
+            tail_continuation=next_tail_cont,
         )
 
 
-__all__ = ("ObligationRunner",)
+__all__ = (
+    "SHARED_RETRY_BASE_SECONDS",
+    "SHARED_RETRY_JITTER_MIN_FACTOR",
+    "SHARED_RETRY_MAX_SECONDS",
+    "ObligationRunner",
+    "compute_shared_retry_delay",
+    "deterministic_retry_jitter",
+)

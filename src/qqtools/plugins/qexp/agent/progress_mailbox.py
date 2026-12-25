@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final, TypeAlias
 
+from qqtools.qexp._wire_v3 import validate_payload_v3
+
 from .. import kernel as _k
 from .. import storage as _s
 from ..storage.codec import freeze_json_value
@@ -22,7 +24,7 @@ from .telemetry import AgentReasonCode, FaultStore, agent_reason
 PROGRESS_SEQ_STRIDE: Final[int] = 1_000_000_000
 MAX_SIGNED_INT64: Final[int] = (1 << 63) - 1
 PROGRESS_MAILBOX_SDK_MAX_BYTES: Final[int] = 8_192
-PROGRESS_MAILBOX_READ_MAX_BYTES: Final[int] = 16_384
+PROGRESS_MAILBOX_READ_MAX_BYTES: Final[int] = PROGRESS_MAILBOX_SDK_MAX_BYTES
 PROGRESS_BATCH_LIMIT: Final[int] = 4
 PROGRESS_MAILBOX_FILENAME: Final[str] = "progress.json"
 _MAILBOX_MAX_JSON_DEPTH: Final[int] = 16
@@ -114,7 +116,7 @@ class ProgressSample:
 
 
 class ProgressMailboxReader:
-    """Fair round-robin reader for ``progress.json`` mailboxes (``O_NOFOLLOW``, ``<= 16 KiB``)."""
+    """Fair round-robin reader for ``progress.json`` mailboxes (``O_NOFOLLOW``, ``<= 8 KiB``)."""
 
     def __init__(
         self,
@@ -227,11 +229,16 @@ class ProgressMailboxReader:
             self.last_errors[key] = type(exc).__name__
             return None
         raw_seq = obj.get("local_seq")
-        if type(raw_seq) is not int:
+        if type(raw_seq) is not int or raw_seq < 0:
             self.last_errors[key] = "invalid_local_seq"
             return None
         if (progress_seq := compute_progress_seq(self.startup_sequence, raw_seq)) is None:
             self._latch_overflow(ref, raw_seq, observed_at=observed_at)
+            return None
+        try:
+            normalized = validate_payload_v3(obj)
+        except (ValueError, TypeError, OverflowError):
+            self.last_errors[key] = "invalid_progress_v3"
             return None
         if (prev := self._last_local_seq.get(key)) is not None and raw_seq <= prev:
             return None
@@ -242,7 +249,7 @@ class ProgressMailboxReader:
         self._last_local_seq[key] = raw_seq
         self.last_errors.pop(key, None)
         ids = (ref.project_id, ref.task_id, ref.attempt_id, ref.fencing_token)
-        return ProgressSample(*ids, progress_seq, obj, raw_seq, observed_at, mtime_ns)
+        return ProgressSample(*ids, progress_seq, normalized, raw_seq, observed_at, mtime_ns)
 
 
 __all__ = (

@@ -164,7 +164,7 @@ def test_rank_69_lock_protection_and_reentrancy_handling(tmp_path: Path) -> None
     progress = ProgressPolicy(
         enabled=False,
         sample_interval_seconds=2.5,
-        max_payload_bytes=4096,
+        max_payload_bytes=8192,
         live_progress_mode="disabled",
         updated_at="2026-12-21T09:05:00Z",
     )
@@ -172,6 +172,17 @@ def test_rank_69_lock_protection_and_reentrancy_handling(tmp_path: Path) -> None
 
     assert cfg_store.save_launch_handoff_policy(handoff) == handoff
     assert cfg_store.read_launch_handoff_policy() == handoff
+    with pytest.raises(ValidationError) as exc_info:
+        cfg_store.save_progress_policy(
+            ProgressPolicy(
+                enabled=False,
+                sample_interval_seconds=2.5,
+                max_payload_bytes=4096,
+                live_progress_mode="disabled",
+                updated_at="2026-12-21T09:05:00Z",
+            )
+        )
+    assert exc_info.value.code == "unsupported_progress_payload_limit"
     assert cfg_store.save_progress_policy(progress) == progress
     assert cfg_store.read_progress_policy() == progress
     assert lease_store.save_lease_policy(lease_policy) == lease_policy
@@ -248,15 +259,36 @@ def test_read_only_guard_zero_writes_and_missing_locks(tmp_path: Path) -> None:
         assert lease_store.read_lease_policy() == LeasePolicy()
         assert read_task_lease(layout, storage=store, task_id=_TASK, fencing_token=_TOKEN_1) is None
 
-    # Removing project-config.lock still returns defaults/None under read_only_guard without recreating it.
+    # Removing project-config.lock on an initialized project fails closed under read_only_guard without recreating it.
     layout.project_config_lock_file.unlink()
     with read_only_guard("test_ro_missing_lock"):
-        assert cfg_store.read_launch_handoff_policy() == LaunchHandoffPolicy()
-        assert cfg_store.read_progress_policy() == ProgressPolicy()
-        assert cfg_store.read_mount_qualification() is None
-        assert lease_store.read_lease_policy() == LeasePolicy()
+        with pytest.raises(FailClosedError) as exc_handoff:
+            cfg_store.read_launch_handoff_policy()
+        assert exc_handoff.value.code == "project_config_lock_unavailable"
+        with pytest.raises(FailClosedError) as exc_prog:
+            cfg_store.read_progress_policy()
+        assert exc_prog.value.code == "project_config_lock_unavailable"
+        with pytest.raises(FailClosedError) as exc_qual:
+            cfg_store.read_mount_qualification()
+        assert exc_qual.value.code == "project_config_lock_unavailable"
+        with pytest.raises(FailClosedError) as exc_lease:
+            lease_store.read_lease_policy()
+        assert exc_lease.value.code == "lease_policy_lock_unavailable"
     assert not layout.project_config_lock_file.exists()
+
+    # On an uninitialized root (no schema_version_file and no lock), reads return defaults with zero writes.
+    uninit_layout = ProjectLayout(tmp_path / "uninit" / ".qexp")
+    uninit_locks = ProjectLockManager(uninit_layout)
+    uninit_cfg = ProjectConfigStore(uninit_layout, storage=store, locks=uninit_locks)
+    uninit_lease = LeasePolicyStore(uninit_layout, storage=store, locks=uninit_locks)
+    with read_only_guard("test_ro_uninit"):
+        assert uninit_cfg.read_launch_handoff_policy() == LaunchHandoffPolicy()
+        assert uninit_cfg.read_progress_policy() == ProgressPolicy()
+        assert uninit_cfg.read_mount_qualification() is None
+        assert uninit_lease.read_lease_policy() == LeasePolicy()
+    assert not uninit_layout.project_config_lock_file.exists()
     locks.assert_stack_empty()
+    uninit_locks.assert_stack_empty()
 
 
 def test_require_multiwriter_qualified_fail_closed(tmp_path: Path) -> None:

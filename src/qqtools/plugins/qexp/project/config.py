@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
@@ -21,6 +21,10 @@ QualificationMode = Literal["two_endpoint", "single_host_simulation"]
 LiveProgressMode = Literal["auto", "disabled"]
 
 DEFAULT_PROGRESS_INTERVAL_SECONDS: Final[float] = 30.0
+MIN_PROGRESS_INTERVAL_SECONDS: Final[float] = 1.0
+FIXED_PROGRESS_PAYLOAD_BYTES: Final[int] = 8192
+MIN_LAUNCH_HANDOFF_TIMEOUT_SECONDS: Final[float] = 1.0
+MAX_LAUNCH_HANDOFF_TIMEOUT_SECONDS: Final[float] = 300.0
 
 REQUIRED_CLASS_A_CHECKS: Final[frozenset[str]] = frozenset(
     {
@@ -130,7 +134,16 @@ class LaunchHandoffPolicy(_JsonRecordMixin):
         _check_header(self.schema_format, self.updated_at, "updated_at")
         timeout = kernel.require_finite_float(self.handoff_timeout_seconds, "handoff_timeout_seconds")
         max_timeout = kernel.require_finite_float(self.max_handoff_timeout_seconds, "max_handoff_timeout_seconds")
-        _require(0.0 < timeout <= max_timeout, "invalid_handoff_policy", f"Invalid bounds: {timeout} > {max_timeout}.")
+        _require(
+            MIN_LAUNCH_HANDOFF_TIMEOUT_SECONDS <= max_timeout <= MAX_LAUNCH_HANDOFF_TIMEOUT_SECONDS,
+            "invalid_handoff_policy",
+            f"max_handoff_timeout_seconds must be within [{MIN_LAUNCH_HANDOFF_TIMEOUT_SECONDS:g}, {MAX_LAUNCH_HANDOFF_TIMEOUT_SECONDS:g}], got {max_timeout}.",
+        )
+        _require(
+            MIN_LAUNCH_HANDOFF_TIMEOUT_SECONDS <= timeout <= max_timeout,
+            "invalid_handoff_policy",
+            f"Invalid bounds: {timeout} not in [{MIN_LAUNCH_HANDOFF_TIMEOUT_SECONDS:g}, {max_timeout:g}].",
+        )
         object.__setattr__(self, "handoff_timeout_seconds", timeout)
         object.__setattr__(self, "max_handoff_timeout_seconds", max_timeout)
 
@@ -141,7 +154,7 @@ class ProgressPolicy(_JsonRecordMixin):
 
     enabled: bool = True
     sample_interval_seconds: float = DEFAULT_PROGRESS_INTERVAL_SECONDS
-    max_payload_bytes: int = 8192
+    max_payload_bytes: int = FIXED_PROGRESS_PAYLOAD_BYTES
     live_progress_mode: LiveProgressMode = "auto"
     updated_at: str = _DEFAULT_UTC
     schema_format: int = FORMAT_VERSION
@@ -150,7 +163,11 @@ class ProgressPolicy(_JsonRecordMixin):
         _check_header(self.schema_format, self.updated_at, "updated_at")
         kernel.require_strict_bool(self.enabled, "enabled")
         interval = kernel.require_finite_float(self.sample_interval_seconds, "sample_interval_seconds")
-        _require(interval > 0.0, "invalid_progress_policy", f"sample_interval_seconds must be > 0, got {interval}.")
+        _require(
+            interval >= MIN_PROGRESS_INTERVAL_SECONDS,
+            "invalid_progress_policy",
+            f"sample_interval_seconds must be >= {MIN_PROGRESS_INTERVAL_SECONDS:g}, got {interval}.",
+        )
         kernel.require_strict_int(self.max_payload_bytes, "max_payload_bytes", min_value=256, max_value=16 * 1024)
         mode = self.live_progress_mode
         _require(type(mode) is str and mode in _PROGRESS_MODES, "invalid_progress_policy", f"Unknown mode: {mode!r}.")
@@ -255,21 +272,22 @@ class ProjectConfigStore:
         self._locks = locks if locks is not None else ProjectLockManager(self._layout)
 
     @contextmanager
-    def _locked(self, kind: str, *, write: bool) -> Iterator[bool]:
+    def _locked(self, kind: str, *, write: bool, create: bool | None = None) -> Iterator[bool]:
         held_paths = {key.canonical_path for key, _ in self._locks.held_locks() if key.domain == "shared"}
         schema_key = self._locks.schema_key()
         config_key = self._locks.project_config_key()
+        effective_create = write if create is None else create
         if config_key.canonical_path in held_paths:
             self._locks.assert_held(schema_key, min_mode="shared")
             if write:
                 self._locks.assert_held(config_key, min_mode="exclusive")
             specs: tuple[LockSpec, ...] = ()
         elif schema_key.canonical_path in held_paths:
-            specs = (LockSpec(config_key, mode="exclusive" if write else "shared", create=write),)
+            specs = (LockSpec(config_key, mode="exclusive" if write else "shared", create=effective_create),)
         else:
             specs = (
                 LockSpec(schema_key, mode="shared", create=False),
-                LockSpec(config_key, mode="exclusive" if write else "shared", create=write),
+                LockSpec(config_key, mode="exclusive" if write else "shared", create=effective_create),
             )
         with self._locks.acquire_specs(specs) as acqs:
             missed = [acq for acq in acqs if not acq.acquired]
@@ -277,16 +295,26 @@ class ProjectConfigStore:
             _require(ok, _LOCK_ERROR_CODE, f"Failed to acquire lock for {kind}.", fail_closed=True)
             yield not missed
 
-    def _read(self, kind: str, default: _T) -> _T:
+    def _read_unlocked(self, kind: str, default: _T) -> _T:
         attr, limit, record_cls = _SPECS[kind]
+        try:
+            raw = self._storage.read_json_limited(getattr(self._layout, attr), max_bytes=limit, record_type=kind)
+        except FileNotFoundError:
+            return default
+        return record_cls.from_dict(raw)
+
+    def _read(self, kind: str, default: _T) -> _T:
+        attr, _, _ = _SPECS[kind]
         with self._locked(kind, write=False) as acquired:
             if not acquired:
+                _require(
+                    not getattr(self._layout, attr).exists() and not self._layout.schema_version_file.exists(),
+                    _LOCK_ERROR_CODE,
+                    f"Missing lock file for {kind} on initialized project or existing policy file.",
+                    fail_closed=True,
+                )
                 return default
-            try:
-                raw = self._storage.read_json_limited(getattr(self._layout, attr), max_bytes=limit, record_type=kind)
-            except FileNotFoundError:
-                return default
-            return record_cls.from_dict(raw)
+            return self._read_unlocked(kind, default)
 
     def _write(self, kind: str, value: _T, mutation_fence: MutationFence | None) -> _T:
         attr, limit, record_cls = _SPECS[kind]
@@ -307,12 +335,46 @@ class ProjectConfigStore:
     ) -> LaunchHandoffPolicy:
         return self._write("launch_handoff_policy", policy, mutation_fence)
 
+    def update_launch_handoff_policy(
+        self,
+        updater: Callable[[LaunchHandoffPolicy], LaunchHandoffPolicy],
+        *,
+        mutation_fence: MutationFence | None = None,
+    ) -> tuple[LaunchHandoffPolicy, LaunchHandoffPolicy]:
+        create_lock = not (
+            self._layout.schema_version_file.exists() or self._layout.launch_handoff_policy_file.exists()
+        )
+        with (
+            storage.fenced_mutations(mutation_fence),
+            self._locked("launch_handoff_policy", write=True, create=create_lock),
+        ):
+            current = self._read_unlocked("launch_handoff_policy", LaunchHandoffPolicy())
+            updated = updater(current)
+            _require(
+                type(updated) is LaunchHandoffPolicy,
+                "invalid_project_config",
+                "Expected LaunchHandoffPolicy.",
+            )
+            self._storage.atomic_replace_json(
+                self._layout.launch_handoff_policy_file,
+                updated.to_dict(),
+                max_bytes=PROJECT_CONFIG_MAX_BYTES,
+            )
+            return current, updated
+
     def read_progress_policy(self) -> ProgressPolicy:
         return self._read("progress_policy", ProgressPolicy())
 
     def save_progress_policy(
         self, policy: ProgressPolicy, *, mutation_fence: MutationFence | None = None
     ) -> ProgressPolicy:
+        _require(type(policy) is ProgressPolicy, "invalid_project_config", "Expected ProgressPolicy.")
+        _require(
+            policy.max_payload_bytes == FIXED_PROGRESS_PAYLOAD_BYTES,
+            "unsupported_progress_payload_limit",
+            f"Format-7 fixes progress payload limit at {FIXED_PROGRESS_PAYLOAD_BYTES} bytes, "
+            f"got {policy.max_payload_bytes}.",
+        )
         return self._write("progress_policy", policy, mutation_fence)
 
     def read_mount_qualification(self) -> MountQualificationRecord | None:
@@ -343,6 +405,8 @@ class ProjectConfigStore:
 
 __all__ = (
     "DEFAULT_PROGRESS_INTERVAL_SECONDS",
+    "FIXED_PROGRESS_PAYLOAD_BYTES",
+    "MIN_PROGRESS_INTERVAL_SECONDS",
     "REQUIRED_CLASS_A_CHECKS",
     "LaunchHandoffPolicy",
     "LiveProgressMode",

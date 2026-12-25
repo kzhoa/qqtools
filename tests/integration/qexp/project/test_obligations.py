@@ -1352,7 +1352,6 @@ def test_immutable_settlement_payload_keys_guard_group_cancel_and_worker_remove(
         {"machine_name": "gpu-02"},
         {"removal_obligation_id": "obl-wr-other"},
         {"expected_worker_state_epoch": 4},
-        {"terminate_running": True},
         {"terminate_running": 0},
     ):
         with pytest.raises(ValidationError) as exc:
@@ -1365,6 +1364,40 @@ def test_immutable_settlement_payload_keys_guard_group_cancel_and_worker_remove(
                     next_cursor=wr_rec.cursor,
                     next_due_at=_T1,
                     payload_updates=bad_update,
+                    updated_at=_T1,
+                ),
+                actor=_CLI_ACTOR,
+            )
+        assert exc.value.code == "immutable_obligation_payload"
+
+    # Monotonic escalation terminate_running: False -> True is permitted on worker_remove,
+    # while downgrading True -> False or non-bool coercion remains strictly rejected.
+    wr_esc = store.commit_obligation_step(
+        CommitObligationStepRequest(
+            expected_key=wr_rec.key,
+            tx_id=TxId("tx-wr-esc"),
+            next_state="PENDING",
+            next_phase=wr_rec.phase,
+            next_cursor=wr_rec.cursor,
+            next_due_at=_T1,
+            payload_updates={"terminate_running": True},
+            updated_at=_T1,
+        ),
+        actor=_CLI_ACTOR,
+    )
+    assert wr_esc.status == "committed" and wr_esc.record is not None
+    wr_rec = wr_esc.record
+    for bad_after_esc in ({"terminate_running": False}, {"terminate_running": 1}):
+        with pytest.raises(ValidationError) as exc:
+            store.commit_obligation_step(
+                CommitObligationStepRequest(
+                    expected_key=wr_rec.key,
+                    tx_id=TxId("tx-wr-downgrade"),
+                    next_state="PENDING",
+                    next_phase=wr_rec.phase,
+                    next_cursor=wr_rec.cursor,
+                    next_due_at=_T1,
+                    payload_updates=bad_after_esc,
                     updated_at=_T1,
                 ),
                 actor=_CLI_ACTOR,

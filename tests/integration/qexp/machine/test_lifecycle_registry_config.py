@@ -110,6 +110,7 @@ def _make_binding(
     machine_name: MachineName = NODE_A,
     enabled: bool = True,
     binding_generation: Incarnation = GEN_1,
+    runtime_id: RuntimeId = RUNTIME_ID,
     recovery_operation_id: OperationId | None = None,
     recovery_previous_generation: Incarnation | None = None,
     recovery_confirmed_at: str | None = None,
@@ -120,7 +121,7 @@ def _make_binding(
         machine_name=machine_name,
         enabled=enabled,
         binding_generation=binding_generation,
-        runtime_id=RUNTIME_ID,
+        runtime_id=runtime_id,
         runtime_root=os.fspath(runtime_root),
         recovery_operation_id=recovery_operation_id,
         recovery_previous_generation=recovery_previous_generation,
@@ -426,6 +427,7 @@ def test_registry_st09_rejects_symlinks_and_uncanonical_shared_roots(
     tmp_path: Path,
 ) -> None:
     paths = _make_paths(monkeypatch, tmp_path, "reg-st09")
+    rid = MachineIdentity(paths).load_or_initialize().runtime_id
     registry = ProjectRegistry(paths)
 
     real_parent = tmp_path / "real-parent"
@@ -467,7 +469,7 @@ def test_registry_st09_rejects_symlinks_and_uncanonical_shared_roots(
     assert parent_exc.value.reason == MachineReasonCode.UNCANONICAL_SHARED_ROOT.to_reason_ref()
 
     # Canonical zero-symlink root succeeds.
-    snap = registry.upsert_binding(_make_binding(PROJ_A, real_qexp, runtime_root=paths.root))
+    snap = registry.upsert_binding(_make_binding(PROJ_A, real_qexp, runtime_root=paths.root, runtime_id=rid))
     assert isinstance(snap, RegistrySnapshot)
     assert snap.revision == Revision(1)
     assert snap.bindings[0].shared_root == os.fspath(real_qexp)
@@ -494,8 +496,9 @@ def test_registry_crud_uniqueness_recovery_fence_and_readonly_guard(
     root_a.mkdir(parents=True)
     root_b.mkdir(parents=True)
 
-    binding_a = _make_binding(PROJ_A, root_a, runtime_root=paths.root)
-    binding_b = _make_binding(PROJ_B, root_b, runtime_root=paths.root)
+    rid = MachineIdentity(paths).load_or_initialize().runtime_id
+    binding_a = _make_binding(PROJ_A, root_a, runtime_root=paths.root, runtime_id=rid)
+    binding_b = _make_binding(PROJ_B, root_b, runtime_root=paths.root, runtime_id=rid)
 
     snap1 = registry.upsert_binding(binding_b)
     assert isinstance(snap1, RegistrySnapshot)
@@ -508,7 +511,7 @@ def test_registry_crud_uniqueness_recovery_fence_and_readonly_guard(
 
     # Duplicate shared_root under a different project_id fails.
     with pytest.raises(RegistryError, match="already bound"):
-        registry.upsert_binding(_make_binding(ProjectId("proj-c"), root_a, runtime_root=paths.root))
+        registry.upsert_binding(_make_binding(ProjectId("proj-c"), root_a, runtime_root=paths.root, runtime_id=rid))
 
     # resolve_selector by project_id and canonical path (including relative path with cwd).
     assert registry.resolve_selector(snap2, "proj-a") == binding_a
@@ -655,6 +658,7 @@ def test_config_mutual_exclusion_and_rename_lock_order(
         assert store.load_readonly() is None
     assert not paths.root.exists()
 
+    rid = MachineIdentity(paths).load_or_initialize().runtime_id
     # Initialize idle-job/config.json with enabled=True.
     store.set_idle_job_config(enabled=True, command="python3 worker.py", gpu_ids=(0,))
 
@@ -694,16 +698,20 @@ def test_config_mutual_exclusion_and_rename_lock_order(
         store.set_idle_job_enabled_guard(True)
     assert store.set_idle_job_enabled_guard(False) is None
 
-    # Populate a binding under NODE_B so rename NODE_A -> NODE_B detects collision.
+    # Populate a binding under NODE_B: renaming to a different name (node_c) conflicts,
+    # while renaming to NODE_B (matching all bindings) succeeds and acquires CONFIG(20) -> REGISTRY(30).
     shared_b = tmp_path / "proj-b" / ".qexp"
     shared_b.mkdir(parents=True)
-    registry.upsert_binding(_make_binding(PROJ_B, shared_b, runtime_root=paths.root, machine_name=NODE_B))
+    registry.upsert_binding(
+        _make_binding(PROJ_B, shared_b, runtime_root=paths.root, machine_name=NODE_B, runtime_id=rid)
+    )
 
+    node_c = MachineName("node-c")
     with pytest.raises(MachineConfigError) as rename_conflict:
-        store.rename_machine(NODE_B, registry=registry, now_iso=LATER)
+        store.rename_machine(node_c, registry=registry, now_iso=LATER)
     assert rename_conflict.value.reason == MachineReasonCode.NAME_MISMATCH.to_reason_ref()
 
-    # Rename to unused name acquires CONFIG(20) -> REGISTRY(30) in strict ascending order.
+    # Rename to matching binding name acquires CONFIG(20) -> REGISTRY(30) in strict ascending order.
     acquired_order: list[tuple[str, int, str]] = []
 
     class _OrderRecorder:
@@ -713,16 +721,15 @@ def test_config_mutual_exclusion_and_rename_lock_order(
         def on_wait_end(self, key: LockKey, mode: LockMode, acquired: bool, waited_ns: int) -> None:
             pass
 
-    node_c = MachineName("node-c")
     with observe_lock_contention(_OrderRecorder()):
         renamed = store.rename_machine(
-            node_c,
+            NODE_B,
             registry=registry,
             expected_revision=ExpectedRevision(Revision(2)),
             now_iso=LATER,
         )
     assert isinstance(renamed, AgentConfig)
-    assert renamed.machine_name == node_c
+    assert renamed.machine_name == NODE_B
     assert renamed.revision == Revision(3)
     assert acquired_order == [
         ("local", 20, "config.lock"),
@@ -1267,6 +1274,7 @@ def test_save_config_machine_name_change_requires_registry_and_serializes(
     tmp_path: Path,
 ) -> None:
     paths = _make_paths(monkeypatch, tmp_path, "cfg-save-rename")
+    rid = MachineIdentity(paths).load_or_initialize().runtime_id
     store = MachineConfigStore(paths)
     registry = ProjectRegistry(paths)
 
@@ -1278,7 +1286,9 @@ def test_save_config_machine_name_change_requires_registry_and_serializes(
 
     shared_b = tmp_path / "proj-b" / ".qexp"
     shared_b.mkdir(parents=True)
-    registry.upsert_binding(_make_binding(PROJ_B, shared_b, runtime_root=paths.root, machine_name=NODE_B))
+    registry.upsert_binding(
+        _make_binding(PROJ_B, shared_b, runtime_root=paths.root, machine_name=NODE_B, runtime_id=rid)
+    )
 
     # Changing machine_name via save_config without registry is rejected.
     with pytest.raises(MachineConfigError) as no_reg_err:
@@ -1291,11 +1301,12 @@ def test_save_config_machine_name_change_requires_registry_and_serializes(
     assert paths.config_file.read_bytes() == initial_bytes
     assert store.load_readonly() == initial
 
-    # Changing machine_name via save_config with registry detects binding collision.
+    # Changing machine_name via save_config with registry detects binding mismatch (binding is under NODE_B).
+    node_c = MachineName("node-c")
     with pytest.raises(MachineConfigError) as collision_err:
         store.save_config(
             AgentConfig(
-                schema_version=2, revision=Revision(2), machine_name=NODE_B, agent_mode="daemon", updated_at=LATER
+                schema_version=2, revision=Revision(2), machine_name=node_c, agent_mode="daemon", updated_at=LATER
             ),
             registry=registry,
         )
@@ -1304,7 +1315,6 @@ def test_save_config_machine_name_change_requires_registry_and_serializes(
     assert store.load_readonly() == initial
 
     # Busy registry.lock with blocking=False returns BusyLockYield for both save_config and rename_machine.
-    node_c = MachineName("node-c")
     _, release, thread = _hold_flock_in_background(paths.registry_lock)
     try:
         save_yield = store.save_config(
@@ -1326,7 +1336,7 @@ def test_save_config_machine_name_change_requires_registry_and_serializes(
         release.set()
         thread.join(timeout=2.0)
 
-    # Non-conflicting rename through save_config acquires CONFIG(20) -> REGISTRY(30).
+    # Non-conflicting rename through save_config (matching NODE_B binding) acquires CONFIG(20) -> REGISTRY(30).
     acquired_order: list[tuple[str, int, str]] = []
 
     class _OrderRecorder:
@@ -1339,13 +1349,13 @@ def test_save_config_machine_name_change_requires_registry_and_serializes(
     with observe_lock_contention(_OrderRecorder()):
         renamed = store.save_config(
             AgentConfig(
-                schema_version=2, revision=Revision(2), machine_name=node_c, agent_mode="daemon", updated_at=LATER
+                schema_version=2, revision=Revision(2), machine_name=NODE_B, agent_mode="daemon", updated_at=LATER
             ),
             registry=registry,
             expected_revision=ExpectedRevision(Revision(1)),
         )
     assert isinstance(renamed, AgentConfig)
-    assert renamed.machine_name == node_c
+    assert renamed.machine_name == NODE_B
     assert renamed.revision == Revision(2)
     assert acquired_order == [
         ("local", 20, "config.lock"),
@@ -1359,7 +1369,7 @@ def test_save_config_machine_name_change_requires_registry_and_serializes(
             AgentConfig(
                 schema_version=2,
                 revision=Revision(3),
-                machine_name=node_c,
+                machine_name=NODE_B,
                 agent_mode="daemon",
                 loop_interval_s=10.0,
                 updated_at=LATER,
@@ -1377,6 +1387,7 @@ def test_config_save_and_rename_reject_foreign_registry_and_handle_busy(
 ) -> None:
     paths_a = _make_paths(monkeypatch, tmp_path, "cfg-root-a")
     paths_b = _make_paths(monkeypatch, tmp_path, "cfg-root-b")
+    rid_a = MachineIdentity(paths_a).load_or_initialize().runtime_id
     store_a = MachineConfigStore(paths_a)
     reg_a = ProjectRegistry(paths_a)
     reg_b = ProjectRegistry(paths_b)
@@ -1389,13 +1400,16 @@ def test_config_save_and_rename_reject_foreign_registry_and_handle_busy(
 
     shared_b = tmp_path / "proj-foreign-b" / ".qexp"
     shared_b.mkdir(parents=True)
-    reg_a.upsert_binding(_make_binding(PROJ_B, shared_b, runtime_root=paths_a.root, machine_name=NODE_B))
+    reg_a.upsert_binding(
+        _make_binding(PROJ_B, shared_b, runtime_root=paths_a.root, machine_name=NODE_B, runtime_id=rid_a)
+    )
 
-    # Matching registry detects node-b binding collision on both APIs.
+    # Matching registry detects binding mismatch (binding is under NODE_B) when setting a different name on both APIs.
+    node_c = MachineName("node-c")
     with pytest.raises(MachineConfigError) as save_collision:
         store_a.save_config(
             AgentConfig(
-                schema_version=2, revision=Revision(2), machine_name=NODE_B, agent_mode="daemon", updated_at=LATER
+                schema_version=2, revision=Revision(2), machine_name=node_c, agent_mode="daemon", updated_at=LATER
             ),
             registry=reg_a,
         )
@@ -1404,7 +1418,7 @@ def test_config_save_and_rename_reject_foreign_registry_and_handle_busy(
     assert store_a.load_readonly() == initial
 
     with pytest.raises(MachineConfigError) as rename_collision:
-        store_a.rename_machine(NODE_B, registry=reg_a, now_iso=LATER)
+        store_a.rename_machine(node_c, registry=reg_a, now_iso=LATER)
     assert rename_collision.value.reason == MachineReasonCode.NAME_MISMATCH.to_reason_ref()
     assert paths_a.config_file.read_bytes() == initial_bytes
     assert store_a.load_readonly() == initial
@@ -1458,7 +1472,6 @@ def test_config_save_and_rename_reject_foreign_registry_and_handle_busy(
         thread_b.join(timeout=2.0)
 
     # Matching busy registry yields BusyLockYield("registry") with config untouched.
-    node_c = MachineName("node-c")
     _, release_a, thread_a = _hold_flock_in_background(paths_a.registry_lock)
     try:
         save_yield = store_a.save_config(
@@ -1482,25 +1495,25 @@ def test_config_save_and_rename_reject_foreign_registry_and_handle_busy(
         release_a.set()
         thread_a.join(timeout=2.0)
 
-    # Matching free registry succeeds for non-conflicting rename on both APIs.
+    # Matching free registry succeeds for non-conflicting rename to NODE_B (matches binding).
     renamed = store_a.rename_machine(
-        node_c,
+        NODE_B,
         registry=reg_a,
         expected_revision=ExpectedRevision(Revision(1)),
         now_iso=LATER,
     )
     assert isinstance(renamed, AgentConfig)
-    assert renamed.machine_name == node_c
+    assert renamed.machine_name == NODE_B
     assert renamed.revision == Revision(2)
 
-    node_d = MachineName("node-d")
+    # Subsequent save_config with the matching binding name succeeds cleanly.
     saved = store_a.save_config(
-        AgentConfig(schema_version=2, revision=Revision(3), machine_name=node_d, agent_mode="daemon", updated_at=LATER),
+        AgentConfig(schema_version=2, revision=Revision(3), machine_name=NODE_B, agent_mode="daemon", updated_at=LATER),
         registry=reg_a,
         expected_revision=ExpectedRevision(Revision(2)),
     )
     assert isinstance(saved, AgentConfig)
-    assert saved.machine_name == node_d
+    assert saved.machine_name == NODE_B
     assert saved.revision == Revision(3)
 
 

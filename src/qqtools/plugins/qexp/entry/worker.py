@@ -16,7 +16,7 @@ import posixpath
 import socket
 import subprocess
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,6 +29,7 @@ from .. import project as _p
 from .. import projections as _pj
 from .. import storage as _s
 from ..isolation.worker import BindingAuthorityFenced, WorkerMutationFence
+from ..projections.ready import inspect as _ready_inspect
 
 REGISTRY_FILENAME: Final[str] = "projects-registry.json"
 REGISTRY_SCHEMA_VERSION: Final[int] = 2
@@ -37,6 +38,7 @@ MAX_CONFIRMED_RECOVERIES: Final[int] = 128
 _MAX_PATH_BYTES: Final[int] = 4_096
 _MAX_PHASE_BYTES: Final[int] = 128
 _MAX_CURSOR_BYTES: Final[int] = 4_096
+_MAX_OUTBOX_CONTINUATIONS: Final[int] = 64
 _ARCHIVE_DIGEST_MAX_BYTES: Final[int] = 65_536
 
 _REGISTRY_REQUIRED_KEYS: Final[frozenset[str]] = frozenset(
@@ -411,10 +413,12 @@ class StorageBindingAuthorityGuard:
             and not entry.enabled
         ):
             raise _fenced("ObserveScopeState require_enabled_binding=True rejected disabled binding.")
+        from ..isolation.contracts import is_drain_allowed_obligation
+
         if (
             op is _iso.OperationKind.ADVANCE_OBLIGATION_STEP
             and not entry.enabled
-            and ob_kind not in _iso.DRAIN_CONVERGENCE_OBLIGATIONS
+            and not is_drain_allowed_obligation(payload)
         ):
             raise _fenced(f"disabled binding forbids non-drain obligation_kind={ob_kind!r}.")
 
@@ -449,6 +453,7 @@ class _CallCtx:
     durable: _s.DurableStore
     store: _p.ProjectStore
     runtime_root: Path | None = None
+    outbox_continuations: dict[str, tuple[tuple[Any, ...], Any, Any]] | None = None
 
 
 _TypedHandler = Callable[[_CallCtx, _iso.RequestEnvelope[Any], _k.WorkBudget], _iso.HandlerResult[Any]]
@@ -462,6 +467,7 @@ def _open_ctx(
     fence: WorkerMutationFence,
     *,
     verify_policy: bool,
+    outbox_continuations: dict[str, tuple[tuple[Any, ...], Any, Any]] | None = None,
 ) -> _CallCtx:
     resolved = guard.resolve_binding(envelope.binding_key)
     if os.fspath(resolved.canonical_shared_root) != envelope.canonical_shared_root:
@@ -520,6 +526,7 @@ def _open_ctx(
         durable=durable,
         store=store,
         runtime_root=runtime_root,
+        outbox_continuations=outbox_continuations,
     )
 
 
@@ -564,8 +571,32 @@ def _compute_machine_group_gpu_usage(ctx: _CallCtx) -> tuple[dict[_k.GroupName, 
         return ({}, False)
 
 
+_GATHER_PEER_SCAN_LIMIT: Final[int] = 16
+_GATHER_PEER_SCAN_ITERS: dict[tuple[str, str, str], tuple[Path, os.ScandirIterator[str]]] = {}
+_GATHER_PEER_SCAN_ITERS_MAX: Final[int] = 256
+
+
+def _close_peer_gather_scan_iters() -> None:
+    """Close and clear all cached peer Gather ``os.scandir`` iterators."""
+    for _dir_path, it in list(_GATHER_PEER_SCAN_ITERS.values()):
+        try:
+            it.close()
+        except OSError:
+            pass
+    _GATHER_PEER_SCAN_ITERS.clear()
+
+
 def _build_machine_view(ctx: _CallCtx) -> _k.MachineView | None:
-    snap = ctx.store.reader.read_machine_state(ctx.machine_name, "summary")
+    return _build_machine_view_for_machine(ctx, ctx.machine_name, registration_generation=ctx.registration_generation)
+
+
+def _build_machine_view_for_machine(
+    ctx: _CallCtx,
+    machine_name: _k.MachineName,
+    *,
+    registration_generation: _k.Generation | None = None,
+) -> _k.MachineView | None:
+    snap = ctx.store.reader.read_machine_state(machine_name, "summary")
     if not isinstance(snap, Mapping):
         return None
     try:
@@ -605,9 +636,20 @@ def _build_machine_view(ctx: _CallCtx) -> _k.MachineView | None:
     capacity_known = True
     gpu_capacity_known = snap.get("gpu_discovery_status") != "unavailable"
     has_reserved = bool(reserved) or max(0, usable_gpus - free_gpus) > 0
-    group_gpu_usage, group_usage_known = _compute_machine_group_gpu_usage(ctx) if has_reserved else ({}, True)
+    if machine_name == ctx.machine_name:
+        group_gpu_usage, group_usage_known = _compute_machine_group_gpu_usage(ctx) if has_reserved else ({}, True)
+        snap_gen = registration_generation if registration_generation is not None else ctx.registration_generation
+    else:
+        group_gpu_usage, group_usage_known = {}, True
+        snap_gen = registration_generation
+        if snap_gen is None:
+            try:
+                reg = ctx.store.reader.read_machine_registration(machine_name, ensure_durable=False)
+                snap_gen = None if reg is None else reg.registration_generation
+            except (_k.FailClosedError, _s.StorageError, OSError):
+                snap_gen = None
     return _k.MachineView(
-        machine_name=ctx.machine_name,
+        machine_name=machine_name,
         visible_gpus=visible,
         draining_gpus=draining,
         reserved_gpus=reserved,
@@ -622,7 +664,7 @@ def _build_machine_view(ctx: _CallCtx) -> _k.MachineView | None:
         capacity_known=capacity_known,
         group_usage_known=group_usage_known,
         is_stale=False,
-        snapshot_generation=ctx.registration_generation,
+        snapshot_generation=snap_gen,
         gpu_capacity_known=gpu_capacity_known,
     )
 
@@ -985,7 +1027,7 @@ def _handle_registration(
     reg_gen = payload.expected_registration_gen or ctx.registration_generation
     if payload.action == "renew" and payload.expected_revision is not None:
         current = ctx.store.reader.read_machine_registration(payload.machine_name)
-        if current is not None and current.rev != payload.expected_revision.value:
+        if current is not None and current.rev.value != payload.expected_revision.value:
             reason = _p.project_reason(_p.ProjectReasonCode.CAS_CONFLICT)
             return _iso.HandlerResult(
                 effect_status=_k.EffectStatus.PROVEN_NO_EFFECT,
@@ -1000,16 +1042,44 @@ def _handle_registration(
                     reason=reason,
                 ),
             )
-    outcome = ctx.store.validate_and_renew_registration(
-        _p.RegistrationRenewRequest(
-            machine_name=payload.machine_name,
-            runtime_id=envelope.runtime_id,
-            registration_generation=reg_gen,
-            validate_only=(payload.action == "validate"),
-        ),
-        actor=ctx.actor,
-        fence=ctx.mutation_fence,
+    lease_ttl = float(ctx.store.reader.read_lease_policy().ttl_seconds) if payload.action == "renew" else None
+    exp_rev = (
+        None
+        if (payload.action != "renew" or payload.expected_revision is None)
+        else _k.ExpectedRevision(payload.expected_revision)
     )
+    renew_req = _p.RegistrationRenewRequest(
+        machine_name=payload.machine_name,
+        runtime_id=envelope.runtime_id,
+        registration_generation=reg_gen,
+        validate_only=(payload.action == "validate"),
+        lease_ttl_seconds=lease_ttl,
+        expected_revision=exp_rev,
+    )
+    try:
+        outcome = ctx.store.validate_and_renew_registration(
+            renew_req,
+            actor=ctx.actor,
+            fence=ctx.mutation_fence,
+        )
+    except _k.ConflictError as exc:
+        if exc.code != "registration_cas_lost":
+            raise
+        reason = exc.reason or _p.project_reason(_p.ProjectReasonCode.CAS_CONFLICT)
+        current = ctx.store.reader.read_machine_registration(payload.machine_name)
+        return _iso.HandlerResult(
+            effect_status=_k.EffectStatus.PROVEN_NO_EFFECT,
+            reason=reason,
+            payload=_iso.ValidateAndRenewRegistrationResponsePayload(
+                action=payload.action,
+                machine_name=payload.machine_name,
+                registration_gen=reg_gen if current is None else current.registration_generation,
+                registration_revision=_k.Revision(0) if current is None else current.rev,
+                eligible=False,
+                lease_expires_at=None if current is None else current.lease_expires_at,
+                reason=reason,
+            ),
+        )
     record = outcome.record
     effect = (
         _k.EffectStatus.COMMITTED
@@ -1084,6 +1154,166 @@ def _handle_machine_snapshot(
             published_at=payload.observed_at,
         ),
     )
+
+
+def _read_outbox_revision_bounded(ctx: _CallCtx) -> int | None:
+    """Single bounded non-durable read of the obligation outbox revision header."""
+    try:
+        layout = getattr(ctx.store, "layout", None)
+        if layout is not None:
+            pending_sync = layout.obligation_outbox_dir / _p.OBLIGATION_PENDING_SYNC_FILENAME
+            if pending_sync.exists():
+                return None
+        return ctx.store.reader.read_obligation_outbox(ensure_durable=False).rev.value
+    except (_k.FailClosedError, _s.StorageError, OSError):
+        return None
+
+
+def _is_peer_machine_inactive(ctx: _CallCtx, machine_name: _k.MachineName) -> bool:
+    if machine_name == ctx.machine_name:
+        return False
+    try:
+        reg = ctx.store.reader.read_machine_registration(machine_name, ensure_durable=False)
+    except (AttributeError, _k.FailClosedError, _s.StorageError, OSError):
+        return False
+    return reg is not None and reg.status in {"retired", "superseded"}
+
+
+def _iter_peer_gather_machines_bounded(
+    ctx: _CallCtx,
+    *,
+    purpose: str = "discover",
+    limit: int = _GATHER_PEER_SCAN_LIMIT,
+) -> Iterator[_k.MachineName]:
+    """Lazily yield peer machine names using a resumable ``os.scandir`` iterator.
+
+    Advances at most ``limit`` raw directory entries per call (strict O(limit) per turn)
+    so an early caller return pauses the iterator at that peer rather than discarding the
+    remainder of the batch. Evicts only the single oldest cached iterator at capacity.
+    """
+    layout = getattr(ctx.store, "layout", None)
+    gathers_dir = None if layout is None else getattr(layout, "gathers_dir", None)
+    if gathers_dir is None or limit <= 0:
+        return
+    binding_key = getattr(ctx, "binding_key", None)
+    proj_key = "" if binding_key is None else binding_key.project_id.value
+    cursor_key = (proj_key, ctx.machine_name.value, purpose)
+
+    def _drop_iter(key: tuple[str, str, str]) -> None:
+        old = _GATHER_PEER_SCAN_ITERS.pop(key, None)
+        if old is not None:
+            try:
+                old[1].close()
+            except OSError:
+                pass
+
+    cached = _GATHER_PEER_SCAN_ITERS.get(cursor_key)
+    if cached is not None and cached[0] != gathers_dir:
+        _drop_iter(cursor_key)
+        cached = None
+    if cached is None:
+        try:
+            if gathers_dir.is_symlink() or not gathers_dir.is_dir():
+                return
+            if len(_GATHER_PEER_SCAN_ITERS) >= _GATHER_PEER_SCAN_ITERS_MAX:
+                _drop_iter(next(iter(_GATHER_PEER_SCAN_ITERS)))
+            it = os.scandir(gathers_dir)
+        except OSError:
+            return
+        cached = (gathers_dir, it)
+        _GATHER_PEER_SCAN_ITERS[cursor_key] = cached
+    else:
+        it = cached[1]
+        # Refresh insertion order for LRU eviction.
+        _GATHER_PEER_SCAN_ITERS[cursor_key] = _GATHER_PEER_SCAN_ITERS.pop(cursor_key)
+
+    exhausted = False
+    try:
+        for _ in range(limit):
+            entry = next(it, None)
+            if entry is None:
+                exhausted = True
+                break
+            name = entry.name
+            if name == ctx.machine_name.value:
+                continue
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            try:
+                yield _k.MachineName(name)
+            except _k.ValidationError:
+                continue
+    except OSError:
+        _drop_iter(cursor_key)
+        return
+    if exhausted:
+        _drop_iter(cursor_key)
+
+
+def _discover_gather_maintenance_for_machine(
+    ctx: _CallCtx,
+    machine_name: _k.MachineName,
+    machine_view: _k.MachineView | None,
+) -> _k.TaskId | None:
+    try:
+        slot = ctx.store.reader.read_gather_slot(machine_name, ensure_durable=False)
+    except (_k.FailClosedError, _s.StorageError, OSError):
+        return None
+    if slot is None or slot.phase == "IDLE":
+        return None
+    if slot.phase == "ARMING":
+        ref = slot.arming_new_target
+        return None if ref is None else ref.task_id
+    if slot.phase == "ACTIVE":
+        ref = slot.active_target
+        if ref is None:
+            return None
+        try:
+            reg = ctx.store.reader.read_machine_registration(machine_name, ensure_durable=False)
+        except (AttributeError, _k.FailClosedError, _s.StorageError, OSError):
+            reg = None
+        if reg is not None:
+            if machine_name != ctx.machine_name and reg.status in {"retired", "superseded"}:
+                return ref.task_id
+            if slot.registration_generation is not None and reg.registration_generation != slot.registration_generation:
+                return ref.task_id
+        effective_view = (
+            machine_view if machine_name == ctx.machine_name else _build_machine_view_for_machine(ctx, machine_name)
+        )
+        if effective_view is None:
+            return None
+        try:
+            decision = _ready_inspect.eval_gather_slot(
+                slot,
+                machine_name,
+                effective_view,
+                getattr(effective_view, "group_gpu_usage", {}),
+                ctx.store.reader,
+            )
+        except (_k.FailClosedError, _s.StorageError, OSError):
+            return None
+        if decision is not None and decision.state is _k.GatherPolicyState.PERMANENTLY_INFEASIBLE:
+            return ref.task_id
+    return None
+
+
+def _discover_gather_maintenance_task_id(
+    ctx: _CallCtx,
+    machine_view: _k.MachineView | None,
+) -> _k.TaskId | None:
+    """Bounded read-only discovery of interrupted ARMING or infeasible ACTIVE Gather slots.
+
+    Checks ``ctx.machine_name`` first, then scans a bounded rotating slice of peer Gather
+    slot directories using each peer's own MachineView and registration status (G-18).
+    """
+    local_hit = _discover_gather_maintenance_for_machine(ctx, ctx.machine_name, machine_view)
+    if local_hit is not None:
+        return local_hit
+    for peer_machine in _iter_peer_gather_machines_bounded(ctx):
+        hit = _discover_gather_maintenance_for_machine(ctx, peer_machine, None)
+        if hit is not None:
+            return hit
+    return None
 
 
 def _handle_observe_scope(
@@ -1193,6 +1423,7 @@ def _handle_observe_scope(
             ),
         )
     if kind == "scope_fence":
+        continuation = _decode_candidates_cursor(payload.continuation_cursor)
         scope_keys = (
             tuple(_k.ScopeKey(raw) for raw in payload.scope_keys) if payload.scope_keys else _DEFAULT_READY_SCOPES
         )
@@ -1215,32 +1446,73 @@ def _handle_observe_scope(
             )
         final = verifier.finalize_proof(vector)
         entries = vector.all_entries()
-        digest = (
+        catalog_digest = (
             final.proof.proof_digest
             if final.proof is not None
             else _k.Digest(_s.canonical_json_digest({entry.scope_key.value: entry.rev for entry in entries}))
         )
+        digest = catalog_digest
+        verdict = final.verdict
+        next_cursor: str | None = None
+        more = False
         has_demand: bool | None = None
         quiescent: bool | None = None
-        if final.verdict is _k.ProofVerdict.VERIFIED:
-            machine_view = _build_machine_view(ctx)
-            if machine_view is not None:
-                probe = _make_queue_engine(ctx).probe_quiescence(machine_view, mode="normal")
-                if probe.coverage is not None and probe.coverage.state is _pj.CoverageState.VERIFIED:
-                    has_demand = probe.has_primary_demand
-                    quiescent = probe.quiescent
-                    if probe.coverage_proof is not None:
-                        digest = probe.coverage_proof.proof_digest
+        machine_view = _build_machine_view(ctx) if final.verdict is _k.ProofVerdict.VERIFIED else None
+        if machine_view is not None:
+            probe = _make_queue_engine(ctx).probe_quiescence(
+                machine_view,
+                mode="normal",
+                continuation=continuation,
+                max_task_hydrations=budget.policy.items_limit,
+                max_page_reads=budget.policy.operations_limit,
+                budget=budget,
+            )
+            next_cont = getattr(probe, "next_continuation", None)
+            if next_cont is not None:
+                verdict = _k.ProofVerdict.INCOMPLETE
+                next_cursor = _encode_candidates_cursor(next_cont)
+                more = True
+            elif probe.coverage is not None and probe.coverage.state is _pj.CoverageState.VERIFIED:
+                has_demand = probe.has_primary_demand
+                quiescent = probe.quiescent
+                if probe.coverage_proof is not None:
+                    digest = probe.coverage_proof.proof_digest
+        gather_maint_task_id = _discover_gather_maintenance_task_id(ctx, machine_view)
+        if (
+            continuation is not None
+            and payload.expected_vector_digest is not None
+            and catalog_digest != payload.expected_vector_digest
+        ):
+            return _iso.HandlerResult(
+                effect_status=no_eff,
+                reason=_k.ReasonRef("ready", "stale_scope_vector"),
+                payload=_iso.ObserveScopeStateResponsePayload(
+                    scope_kind="scope_fence",
+                    verdict=_k.ProofVerdict.UNVERIFIED,
+                    scope_vector_digest=None,
+                    has_demand=None,
+                    quiescent=None,
+                    continuation_cursor=None,
+                    more=False,
+                    summary_entries={entry.scope_key.value: str(entry.rev) for entry in entries},
+                    outbox_revision=_read_outbox_revision_bounded(ctx),
+                    gather_maintenance_task_id=gather_maint_task_id,
+                ),
+            )
         return _iso.HandlerResult(
             effect_status=no_eff,
             reason=final.envelope.reason,
             payload=_iso.ObserveScopeStateResponsePayload(
                 scope_kind="scope_fence",
-                verdict=final.verdict,
+                verdict=verdict,
                 scope_vector_digest=digest,
                 has_demand=has_demand,
                 quiescent=quiescent,
+                continuation_cursor=next_cursor,
+                more=more,
                 summary_entries={entry.scope_key.value: str(entry.rev) for entry in entries},
+                outbox_revision=_read_outbox_revision_bounded(ctx),
+                gather_maintenance_task_id=gather_maint_task_id,
             ),
         )
     if kind == "drain_status":
@@ -1264,25 +1536,62 @@ def _handle_observe_scope(
                     "active_slot_count": str(tail.active_slot_count),
                     "deferred_count": str(tail.deferred_count),
                 },
+                outbox_revision=tail.outbox_rev.value,
             ),
         )
 
+    continuation = _decode_candidates_cursor(payload.continuation_cursor)
     machine_view = _build_machine_view(ctx)
+    gather_maint_task_id = _discover_gather_maintenance_task_id(ctx, machine_view)
     if machine_view is None:
         return _iso.HandlerResult(
             effect_status=no_eff,
-            payload=_iso.ObserveScopeStateResponsePayload(scope_kind=kind, verdict=_k.ProofVerdict.UNVERIFIED),
+            payload=_iso.ObserveScopeStateResponsePayload(
+                scope_kind=kind,
+                verdict=_k.ProofVerdict.UNVERIFIED,
+                outbox_revision=_read_outbox_revision_bounded(ctx),
+                gather_maintenance_task_id=gather_maint_task_id,
+            ),
         )
     engine = _make_queue_engine(ctx)
     if kind == "primary_demand":
         lane: Literal["gpu", "cpu"] = "cpu" if "cpu" in payload.scope_keys else "gpu"
         free_cap = machine_view.unreserved_cpu_capacity if lane == "cpu" else machine_view.unreserved_gpu_capacity
-        demand = engine.probe_primary_demand(machine_view, free_cap, lane)
+        demand = engine.probe_primary_demand(
+            machine_view,
+            free_cap,
+            lane,
+            continuation=continuation,
+            max_task_hydrations=budget.policy.items_limit,
+            max_page_reads=budget.policy.operations_limit,
+            budget=budget,
+        )
+        next_cont = getattr(demand, "next_continuation", None)
+        if next_cont is not None:
+            return _iso.HandlerResult(
+                effect_status=no_eff,
+                reason=demand.reason,
+                payload=_iso.ObserveScopeStateResponsePayload(
+                    scope_kind="primary_demand",
+                    verdict=_k.ProofVerdict.INCOMPLETE,
+                    scope_vector_digest=None if demand.coverage_proof is None else demand.coverage_proof.proof_digest,
+                    has_demand=None,
+                    quiescent=None,
+                    continuation_cursor=_encode_candidates_cursor(next_cont),
+                    more=True,
+                    min_aggregation_needed=None if demand.witness is None else demand.witness.min_aggregation_needed,
+                    outbox_revision=_read_outbox_revision_bounded(ctx),
+                    sampled_free_gpu_count=machine_view.unreserved_gpu_capacity,
+                    sampled_free_cpu_count=machine_view.unreserved_cpu_capacity,
+                    gather_maintenance_task_id=gather_maint_task_id,
+                ),
+            )
         has_demand = (
             True
             if demand.state is _k.PrimaryDemandState.PRIMARY_DEMAND
             else (False if demand.state is _k.PrimaryDemandState.NO_PRIMARY_DEMAND else None)
         )
+        min_agg = None if demand.witness is None else demand.witness.min_aggregation_needed
         return _iso.HandlerResult(
             effect_status=no_eff,
             reason=demand.reason,
@@ -1292,9 +1601,40 @@ def _handle_observe_scope(
                 scope_vector_digest=None if demand.coverage_proof is None else demand.coverage_proof.proof_digest,
                 has_demand=has_demand,
                 quiescent=None,
+                min_aggregation_needed=min_agg,
+                outbox_revision=_read_outbox_revision_bounded(ctx),
+                sampled_free_gpu_count=machine_view.unreserved_gpu_capacity,
+                sampled_free_cpu_count=machine_view.unreserved_cpu_capacity,
+                gather_maintenance_task_id=gather_maint_task_id,
             ),
         )
-    probe = engine.probe_quiescence(machine_view, mode="normal")
+    probe = engine.probe_quiescence(
+        machine_view,
+        mode="normal",
+        continuation=continuation,
+        max_task_hydrations=budget.policy.items_limit,
+        max_page_reads=budget.policy.operations_limit,
+        budget=budget,
+    )
+    next_cont = getattr(probe, "next_continuation", None)
+    if next_cont is not None:
+        return _iso.HandlerResult(
+            effect_status=no_eff,
+            reason=probe.reason,
+            payload=_iso.ObserveScopeStateResponsePayload(
+                scope_kind="quiescence",
+                verdict=_k.ProofVerdict.INCOMPLETE,
+                scope_vector_digest=None if probe.coverage_proof is None else probe.coverage_proof.proof_digest,
+                has_demand=None,
+                quiescent=None,
+                continuation_cursor=_encode_candidates_cursor(next_cont),
+                more=True,
+                outbox_revision=_read_outbox_revision_bounded(ctx),
+                sampled_free_gpu_count=machine_view.unreserved_gpu_capacity,
+                sampled_free_cpu_count=machine_view.unreserved_cpu_capacity,
+                gather_maintenance_task_id=gather_maint_task_id,
+            ),
+        )
     verified = bool(probe.coverage is not None and probe.coverage.state is _pj.CoverageState.VERIFIED)
     return _iso.HandlerResult(
         effect_status=no_eff,
@@ -1305,6 +1645,10 @@ def _handle_observe_scope(
             scope_vector_digest=None if probe.coverage_proof is None else probe.coverage_proof.proof_digest,
             has_demand=probe.has_primary_demand,
             quiescent=probe.quiescent,
+            outbox_revision=_read_outbox_revision_bounded(ctx),
+            sampled_free_gpu_count=machine_view.unreserved_gpu_capacity,
+            sampled_free_cpu_count=machine_view.unreserved_cpu_capacity,
+            gather_maintenance_task_id=gather_maint_task_id,
         ),
     )
 
@@ -1338,7 +1682,9 @@ def _handle_observe_candidates(
         ),
         machine_view,
         continuation=continuation,
-        max_task_hydrations=payload.max_candidates,
+        max_task_hydrations=min(payload.max_candidates, _budget.policy.items_limit),
+        max_page_reads=_budget.policy.operations_limit,
+        budget=_budget,
     )
     digest = None if result.coverage_proof is None else result.coverage_proof.proof_digest
     maint_kwargs: dict[str, str | None] = {}
@@ -1700,8 +2046,15 @@ def _handle_termination_signal(
     _budget: _k.WorkBudget,
 ) -> _iso.HandlerResult[_iso.CommitTerminationSignalResponsePayload]:
     payload = envelope.payload
-    task = ctx.store.reader.read_task(payload.task_id, ensure_durable=True)
-    proc_id = None if (task is None or task.current_attempt is None) else task.current_attempt.process_identity
+    proc_id = payload.process_identity
+    if proc_id is None:
+        task = ctx.store.reader.read_task(payload.task_id, ensure_durable=True)
+        if (
+            task is not None
+            and task.current_attempt is not None
+            and task.current_attempt.attempt_id == payload.attempt_id
+        ):
+            proc_id = task.current_attempt.process_identity
     if proc_id is None:
         reason = _p.project_reason(_p.ProjectReasonCode.CAS_CONFLICT)
         return _iso.HandlerResult(
@@ -1723,21 +2076,35 @@ def _handle_termination_signal(
         "fencing_token": payload.fencing_token.value,
         "requested_at": payload.requested_at,
     }
-    outcome = ctx.store.commit_termination_signal(
-        _p.CommitTerminationRequest(
-            task_id=payload.task_id,
-            attempt_id=payload.attempt_id,
-            fencing_token=payload.fencing_token,
-            decision_id=payload.decision_id.value,
-            signal_digest=_k.Digest(_s.canonical_json_digest(digest_doc)),
-            process_identity=proc_id,
-            tx_id=envelope.tx_id,
-            recorded_at=payload.requested_at,
-            signal=_SIGNAL_NUMBERS.get(payload.signal_kind),
-        ),
-        actor=ctx.actor,
-        fence=ctx.mutation_fence,
-    )
+    try:
+        outcome = ctx.store.commit_termination_signal(
+            _p.CommitTerminationRequest(
+                task_id=payload.task_id,
+                attempt_id=payload.attempt_id,
+                fencing_token=payload.fencing_token,
+                decision_id=payload.decision_id.value,
+                signal_digest=_k.Digest(_s.canonical_json_digest(digest_doc)),
+                process_identity=proc_id,
+                tx_id=envelope.tx_id,
+                recorded_at=payload.requested_at,
+                signal=_SIGNAL_NUMBERS.get(payload.signal_kind),
+            ),
+            actor=ctx.actor,
+            fence=ctx.mutation_fence,
+        )
+    except _k.ConflictError as exc:
+        reason = _k.ReasonRef("project", exc.code)
+        return _iso.HandlerResult(
+            effect_status=_k.EffectStatus.PROVEN_NO_EFFECT,
+            reason=reason,
+            payload=_iso.CommitTerminationSignalResponsePayload(
+                task_id=payload.task_id,
+                attempt_id=payload.attempt_id,
+                decision_id=payload.decision_id,
+                decision=_k.TxDecisionStatus.SEALED_REJECTED,
+                reason=reason,
+            ),
+        )
     effect = _status_effect(outcome.status)
     return _iso.HandlerResult(
         effect_status=effect,
@@ -1966,38 +2333,64 @@ def _handle_terminal_attempt(
     )
 
 
+def _slot_matches_task(slot: Any, target_task_id: str) -> bool:
+    if slot is None:
+        return False
+    if slot.phase == "ACTIVE" and slot.active_target is not None:
+        return slot.active_target.task_id.value == target_task_id
+    if slot.phase == "ARMING":
+        return (slot.arming_new_target is not None and slot.arming_new_target.task_id.value == target_task_id) or (
+            slot.arming_old_target is not None and slot.arming_old_target.task_id.value == target_task_id
+        )
+    return False
+
+
 def _maybe_reconcile_gather_maintenance(
     ctx: _CallCtx,
     budget: _k.WorkBudget,
     *,
     target_task_id: str,
 ) -> tuple[_k.ReasonRef | None, bool]:
-    """Run one bounded, fenced Gather reconciliation step when the slot matches ``target_task_id``.
+    """Run one bounded, fenced Gather reconciliation step for local or peer slot matching ``target_task_id``.
 
     Returns ``(reason, budget_exhausted)``.
     """
-    slot = ctx.store.reader.read_gather_slot(ctx.machine_name, ensure_durable=True)
-    matched = False
-    if slot.phase == "ACTIVE" and slot.active_target is not None:
-        matched = slot.active_target.task_id.value == target_task_id
-    elif slot.phase == "ARMING":
-        matched = (slot.arming_new_target is not None and slot.arming_new_target.task_id.value == target_task_id) or (
-            slot.arming_old_target is not None and slot.arming_old_target.task_id.value == target_task_id
-        )
-    if not matched:
+    target_machine = ctx.machine_name
+    slot = ctx.store.reader.read_gather_slot(target_machine, ensure_durable=True)
+    if not _slot_matches_task(slot, target_task_id):
+        resolved_machine: _k.MachineName | None = None
+        try:
+            task = ctx.store.reader.read_task(_k.TaskId(target_task_id), ensure_durable=True)
+        except (_k.ValidationError, _k.FailClosedError, _s.StorageError, OSError):
+            task = None
+        if task is not None and task.scheduling.gather is not None:
+            resolved_machine = task.scheduling.gather.target_machine
+        if resolved_machine is not None and resolved_machine != ctx.machine_name:
+            cand_slot = ctx.store.reader.read_gather_slot(resolved_machine, ensure_durable=True)
+            if _slot_matches_task(cand_slot, target_task_id):
+                target_machine, slot = resolved_machine, cand_slot
+        if not _slot_matches_task(slot, target_task_id):
+            for peer_machine in _iter_peer_gather_machines_bounded(ctx, purpose="reconcile"):
+                cand_slot = ctx.store.reader.read_gather_slot(peer_machine, ensure_durable=True)
+                if _slot_matches_task(cand_slot, target_task_id):
+                    target_machine, slot = peer_machine, cand_slot
+                    break
+    if not _slot_matches_task(slot, target_task_id):
         return None, False
     reservation = budget.reserve(max_operations=1, allow_first_overrun=False)
     if reservation is None:
         return None, True
     try:
-        machine_view = _build_machine_view(ctx)
+        machine_view = _build_machine_view_for_machine(ctx, target_machine)
+        peer_infeasible = slot.phase == "ACTIVE" and _is_peer_machine_inactive(ctx, target_machine)
         outcome = ctx.store.reconcile_gather_slot(
-            ctx.machine_name,
+            target_machine,
             now_utc=_utc_now(),
             expected_gather_generation=_k.Generation(slot.generation),
             actor=ctx.actor,
             fence=ctx.mutation_fence,
             machine_view=machine_view,
+            target_structurally_infeasible=peer_infeasible,
         )
     finally:
         reservation.commit(actual_operations=1)
@@ -2005,6 +2398,193 @@ def _maybe_reconcile_gather_maintenance(
         budget.consume_item()
         return _k.ReasonRef("projections", f"gather_recovery_{outcome.action}"), False
     return None, False
+
+
+def _encode_scan_cursor(cursor: _p.obligations.OutboxScanCursor | None) -> dict[str, Any] | None:
+    if cursor is None:
+        return None
+    return {
+        "outbox_rev": cursor.outbox_rev.value,
+        "cell_incarnation": cursor.cell_incarnation.value,
+        "pending_sync_digest": None if cursor.pending_sync_digest is None else cursor.pending_sync_digest.value,
+        "next_page_pos": cursor.next_page_pos,
+        "page_slot_offset": cursor.page_slot_offset,
+        "mode": cursor.mode,
+        "inputs_digest": None if cursor.inputs_digest is None else cursor.inputs_digest.value,
+        "min_deferred_at": cursor.min_deferred_at,
+        "seen_pending": cursor.seen_pending,
+        "best_rank": None if cursor.best_rank is None else list(cursor.best_rank),
+        "best_slot_id": None if cursor.best_slot_id is None else cursor.best_slot_id.value,
+        "best_slot_pos": None if cursor.best_slot_pos is None else list(cursor.best_slot_pos),
+        "excluded_ids": list(cursor.excluded_ids),
+        "has_due": cursor.has_due,
+        "any_idle_blocking": cursor.any_idle_blocking,
+        "deferred_count": cursor.deferred_count,
+        "checked_matched": cursor.checked_matched,
+        "checked_valid": cursor.checked_valid,
+        "index_page_ref": cursor.index_page_ref,
+        "index_page_digest": None if cursor.index_page_digest is None else cursor.index_page_digest.value,
+        "index_entry_offset": cursor.index_entry_offset,
+        "index_pages_seen": cursor.index_pages_seen,
+        "index_slots_seen": cursor.index_slots_seen,
+    }
+
+
+def _decode_scan_cursor(raw: Any, *, expected_mode: str) -> _p.obligations.OutboxScanCursor | None:
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        outbox_rev = raw["outbox_rev"]
+        next_page_pos = raw["next_page_pos"]
+        page_slot_offset = raw.get("page_slot_offset", 0)
+        mode = raw.get("mode", "")
+        deferred_count = raw.get("deferred_count", 0)
+        index_entry_offset = raw.get("index_entry_offset", 0)
+        index_pages_seen = raw.get("index_pages_seen", 0)
+        index_slots_seen = raw.get("index_slots_seen", 0)
+        if not all(
+            type(v) is int
+            for v in (
+                outbox_rev,
+                next_page_pos,
+                page_slot_offset,
+                deferred_count,
+                index_entry_offset,
+                index_pages_seen,
+                index_slots_seen,
+            )
+        ):
+            return None
+        if mode != expected_mode:
+            return None
+        bool_vals = {
+            name: raw.get(name, default)
+            for name, default in (
+                ("seen_pending", False),
+                ("has_due", False),
+                ("any_idle_blocking", False),
+                ("checked_matched", False),
+                ("checked_valid", True),
+            )
+        }
+        if not all(type(v) is bool for v in bool_vals.values()):
+            return None
+        idx_ref = raw.get("index_page_ref")
+        idx_dig = raw.get("index_page_digest")
+        if (idx_ref is None) != (idx_dig is None):
+            return None
+        if idx_ref is not None and (type(idx_ref) is not str or type(idx_dig) is not str):
+            return None
+        br = raw.get("best_rank")
+        if br is not None:
+            if not (
+                isinstance(br, list)
+                and len(br) == 3
+                and type(br[0]) is int
+                and type(br[1]) is str
+                and type(br[2]) is int
+            ):
+                return None
+            _k.parse_utc_strict(br[1])
+            br_t: tuple[int, str, int] | None = (br[0], br[1], br[2])
+        else:
+            br_t = None
+        bsp = raw.get("best_slot_pos")
+        if bsp is not None:
+            if not (isinstance(bsp, list) and len(bsp) == 2 and type(bsp[0]) is int and type(bsp[1]) is int):
+                return None
+            bsp_t: tuple[int, int] | None = (bsp[0], bsp[1])
+        else:
+            bsp_t = None
+        excluded_raw = raw.get("excluded_ids", [])
+        if not (isinstance(excluded_raw, list) and all(type(x) is str for x in excluded_raw)):
+            return None
+        return _p.obligations.OutboxScanCursor(
+            outbox_rev=_k.Revision(outbox_rev),
+            cell_incarnation=_k.Incarnation(raw["cell_incarnation"]),
+            pending_sync_digest=(
+                None if raw.get("pending_sync_digest") is None else _k.Digest(raw["pending_sync_digest"])
+            ),
+            next_page_pos=next_page_pos,
+            page_slot_offset=page_slot_offset,
+            mode=mode,  # type: ignore[arg-type]
+            inputs_digest=None if raw.get("inputs_digest") is None else _k.Digest(raw["inputs_digest"]),
+            min_deferred_at=raw.get("min_deferred_at"),
+            seen_pending=bool_vals["seen_pending"],
+            best_rank=br_t,
+            best_slot_id=None if raw.get("best_slot_id") is None else _k.OperationId(raw["best_slot_id"]),
+            best_slot_pos=bsp_t,
+            excluded_ids=tuple(excluded_raw),
+            has_due=bool_vals["has_due"],
+            any_idle_blocking=bool_vals["any_idle_blocking"],
+            deferred_count=deferred_count,
+            checked_matched=bool_vals["checked_matched"],
+            checked_valid=bool_vals["checked_valid"],
+            index_page_ref=idx_ref,
+            index_page_digest=None if idx_dig is None else _k.Digest(idx_dig),
+            index_entry_offset=index_entry_offset,
+            index_pages_seen=index_pages_seen,
+            index_slots_seen=index_slots_seen,
+        )
+    except (KeyError, IndexError, TypeError, ValueError, _k.ValidationError):
+        return None
+
+
+def _encode_outbox_continuation(
+    scope_sig: tuple[Any, ...],
+    sel_cont: Any,
+    tail_cont: Any,
+) -> str | None:
+    if sel_cont is None and tail_cont is None:
+        return None
+
+    def _enc_one(c: Any) -> dict[str, Any] | None:
+        if c is None:
+            return None
+        return {
+            "cursor": _encode_scan_cursor(c.cursor),
+            "now_utc": (
+                _k.format_utc_seconds(c.now_utc) if c.now_utc.microsecond == 0 else f"{c.now_utc:%Y-%m-%dT%H:%M:%S.%f}Z"
+            ),
+            "deferrals_digest": c.deferrals_digest,
+        }
+
+    doc = {"scope_sig": list(scope_sig), "select": _enc_one(sel_cont), "tail": _enc_one(tail_cont)}
+    return _s.canonical_json_bytes(doc).decode("utf-8")
+
+
+def _decode_outbox_continuation(
+    raw: str | None,
+    expected_scope_sig: tuple[Any, ...],
+) -> tuple[Any, Any]:
+    if not raw:
+        return None, None
+    try:
+        from ..projections.runner.contracts import OutboxScanContinuation
+
+        doc = _s.decode_strict_json(raw.encode("utf-8"), max_bytes=65_536)
+        if not isinstance(doc, Mapping) or doc.get("scope_sig") != list(expected_scope_sig):
+            return None, None
+
+        def _dec_one(entry: Any, *, expected_mode: str) -> OutboxScanContinuation | None:
+            if not isinstance(entry, Mapping):
+                return None
+            cur = _decode_scan_cursor(entry.get("cursor"), expected_mode=expected_mode)
+            if cur is None:
+                return None
+            now_raw = entry.get("now_utc")
+            def_raw = entry.get("deferrals_digest", "")
+            if type(now_raw) is not str or type(def_raw) is not str:
+                return None
+            return OutboxScanContinuation(
+                cursor=cur,
+                now_utc=_k.parse_utc_strict(now_raw),
+                deferrals_digest=def_raw,
+            )
+
+        return _dec_one(doc.get("select"), expected_mode="select"), _dec_one(doc.get("tail"), expected_mode="tail")
+    except (KeyError, TypeError, ValueError, _k.ValidationError, _s.StrictJsonError):
+        return None, None
 
 
 def _handle_advance_obligation(
@@ -2057,6 +2637,28 @@ def _handle_advance_obligation(
         if ctx.runtime_root is None
         else ctx.runtime_root / "maintenance-cursors" / f"outbox-eligibility-{ctx.binding_key.project_id.value}.json"
     )
+    pid_key = ctx.binding_key.project_id.value
+    draining = payload.draining_only or ctx.binding_state != "enabled"
+    scope_sig = (
+        ctx.binding_key.runtime_id.value,
+        ctx.binding_key.project_id.value,
+        ctx.binding_key.binding_gen.value,
+        draining,
+        None if expected_key is None else expected_key.obligation_id.value,
+        bool(acks),
+    )
+    prev_sel_cont = None
+    prev_tail_cont = None
+    if payload.outbox_continuation is not None:
+        prev_sel_cont, prev_tail_cont = _decode_outbox_continuation(payload.outbox_continuation, scope_sig)
+    cont_store = ctx.outbox_continuations
+    if cont_store is not None:
+        saved = cont_store.get(pid_key)
+        if prev_sel_cont is None and prev_tail_cont is None and saved is not None and saved[0] == scope_sig:
+            prev_sel_cont, prev_tail_cont = saved[1], saved[2]
+        elif saved is not None and saved[0] != scope_sig:
+            cont_store.pop(pid_key, None)
+
     runner_ctx = _pj.RunnerContext(
         project_id=ctx.binding_key.project_id,
         layout=ctx.store.layout,
@@ -2066,7 +2668,7 @@ def _handle_advance_obligation(
         now_utc=_utc_now,
         local_eligibility_path=local_elig_path,
         locks=ctx.store.locks.hierarchy,
-        draining_only=(payload.draining_only or ctx.binding_state != "enabled"),
+        draining_only=draining,
         mutation_fence=ctx.mutation_fence,
     )
     report = _pj.ObligationRunner().advance_step(
@@ -2076,13 +2678,28 @@ def _handle_advance_obligation(
         expected_key=expected_key,
         local_cleanup_port=None,
         completed_local_acks=acks,
+        select_continuation=prev_sel_cont,
+        tail_continuation=prev_tail_cont,
     )
+    wire_cont = _encode_outbox_continuation(scope_sig, report.select_continuation, report.tail_continuation)
+    if cont_store is not None:
+        cont_store.pop(pid_key, None)
+        if report.select_continuation is not None or report.tail_continuation is not None:
+            while len(cont_store) >= _MAX_OUTBOX_CONTINUATIONS:
+                cont_store.pop(next(iter(cont_store)), None)
+            cont_store[pid_key] = (scope_sig, report.select_continuation, report.tail_continuation)
     conflict = report.reason == _p.project_reason(_p.ProjectReasonCode.OBLIGATION_CONFLICT)
+    tail_proof = getattr(report, "tail_proof", None)
+    tail_outbox_rev_obj = getattr(tail_proof, "outbox_rev", None)
+    outbox_rev_val = tail_outbox_rev_obj.value if isinstance(tail_outbox_rev_obj, _k.Revision) else None
+    if outbox_rev_val is None:
+        outbox_rev_val = _read_outbox_revision_bounded(ctx)
     if (
         payload.gather_maintenance_task_id is not None
         and payload.obligation_id is None
         and not acks
         and not conflict
+        and report.shared_write_effect is not _k.EffectStatus.UNKNOWN
         and report.progress_scope in {_k.ProgressScope.NONE, _k.ProgressScope.OUTBOX_DRAINED}
         and report.local_cleanup_intent is None
     ):
@@ -2103,36 +2720,42 @@ def _handle_advance_obligation(
                     more=report.tail_proof.more,
                     idle_blocking=report.tail_proof.idle_blocking,
                     local_cleanup_intent=None,
+                    outbox_continuation=wire_cont,
+                    outbox_revision=outbox_rev_val,
                 ),
             )
         if gather_budget_exhausted:
             return _iso.HandlerResult(
-                effect_status=_k.EffectStatus.PROVEN_NO_EFFECT,
+                effect_status=report.shared_write_effect,
                 reason=report.reason,
                 payload=_iso.AdvanceObligationStepResponsePayload(
-                    obligation_id=None,
-                    progress_scope=_k.ProgressScope.NONE,
+                    obligation_id=report.obligation_id,
+                    progress_scope=report.progress_scope,
                     wait_scope=_k.WaitScope.BUDGET_EXHAUSTED,
                     next_cursor=None,
                     more=True,
                     idle_blocking=report.tail_proof.idle_blocking,
                     local_cleanup_intent=None,
+                    outbox_continuation=wire_cont,
+                    outbox_revision=outbox_rev_val,
                 ),
             )
     if acks:
         assert payload.obligation_id is not None and expected_key is not None
-        committed = _acks_durably_persisted(
+        all_persisted = _acks_durably_persisted(
             ctx,
             payload.obligation_id,
             acks,
             expected_generation=expected_key.generation,
         )
+        if all_persisted:
+            effect_status = _k.EffectStatus.COMMITTED
+        elif report.shared_write_effect in {_k.EffectStatus.COMMITTED, _k.EffectStatus.UNKNOWN}:
+            effect_status = _k.EffectStatus.UNKNOWN
+        else:
+            effect_status = _k.EffectStatus.PROVEN_NO_EFFECT
     else:
-        committed = (not conflict) and (
-            report.progress_scope is not _k.ProgressScope.NONE
-            or report.items_processed > 0
-            or report.local_cleanup_intent is not None
-        )
+        effect_status = report.shared_write_effect
 
     intent = report.local_cleanup_intent
     wire_intent = (
@@ -2150,7 +2773,7 @@ def _handle_advance_obligation(
         )
     )
     return _iso.HandlerResult(
-        effect_status=_k.EffectStatus.COMMITTED if committed else _k.EffectStatus.PROVEN_NO_EFFECT,
+        effect_status=effect_status,
         reason=report.reason,
         payload=_iso.AdvanceObligationStepResponsePayload(
             obligation_id=report.obligation_id,
@@ -2160,8 +2783,39 @@ def _handle_advance_obligation(
             more=report.tail_proof.more,
             idle_blocking=report.tail_proof.idle_blocking,
             local_cleanup_intent=wire_intent,
+            outbox_continuation=wire_cont,
+            outbox_revision=outbox_rev_val,
         ),
     )
+
+
+_PROGRESS_REG_AUTH_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "registration_not_registered",
+        "registration_retired",
+        "registration_superseded",
+        "registration_runtime_mismatch",
+        "registration_generation_mismatch",
+        "registration_machine_mismatch",
+        "registration_project_mismatch",
+        "registration_root_mismatch",
+        "registration_lock_unavailable",
+        "registration_indeterminate",
+        "corrupt_registration_record",
+    }
+)
+
+
+_PROGRESS_TERMINAL_REJECT_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "attempt_not_eligible",
+        "attempt_not_live",
+        "task_cleaned",
+        "task_not_found",
+        "attempt_mismatch",
+        "fencing_token_mismatch",
+    }
+)
 
 
 def _handle_publish_progress(
@@ -2171,13 +2825,39 @@ def _handle_publish_progress(
 ) -> _iso.HandlerResult[_iso.PublishProgressResponsePayload]:
     from ..app.progress.projector import publish_v3_snapshot
 
-    response = publish_v3_snapshot(
-        ctx.store,
-        envelope.payload,
-        actor=ctx.actor,
-        registration_generation=ctx.registration_generation,
-        fence=ctx.mutation_fence,
-    )
+    try:
+        response = publish_v3_snapshot(
+            ctx.store,
+            envelope.payload,
+            actor=ctx.actor,
+            registration_generation=ctx.registration_generation,
+            project_id=ctx.binding_key.project_id,
+            fence=ctx.mutation_fence,
+        )
+    except (_k.ConflictError, _k.AuthorityStaleError, _k.FailClosedError) as exc:
+        if exc.code in _PROGRESS_TERMINAL_REJECT_ERROR_CODES:
+            return _iso.HandlerResult(
+                effect_status=_k.EffectStatus.PROVEN_NO_EFFECT,
+                reason=exc.reason or _p.project_reason(_p.ProjectReasonCode.INVARIANT_VIOLATION),
+                payload=_iso.PublishProgressResponsePayload(
+                    task_id=envelope.payload.task_id,
+                    attempt_id=envelope.payload.attempt_id,
+                    accepted_progress_seq=envelope.payload.progress_seq,
+                    superseded=True,
+                ),
+            )
+        if exc.code not in _PROGRESS_REG_AUTH_ERROR_CODES:
+            raise
+        return _iso.HandlerResult(
+            effect_status=_k.EffectStatus.PROVEN_NO_EFFECT,
+            reason=exc.reason or _p.project_reason(_p.ProjectReasonCode.INVARIANT_VIOLATION),
+            payload=_iso.PublishProgressResponsePayload(
+                task_id=envelope.payload.task_id,
+                attempt_id=envelope.payload.attempt_id,
+                accepted_progress_seq=0,
+                superseded=True,
+            ),
+        )
     return _iso.HandlerResult(
         effect_status=_k.EffectStatus.PROVEN_NO_EFFECT if response.superseded else _k.EffectStatus.COMMITTED,
         payload=response,
@@ -2205,6 +2885,7 @@ def _wrap_handler(
     guard: StorageBindingAuthorityGuard,
     op_kind: _iso.OperationKind,
     fn: _TypedHandler,
+    outbox_continuations: dict[str, tuple[tuple[Any, ...], Any, Any]],
 ) -> _iso.WorkerHandler[Any, Any]:
     def _entry(
         envelope: _iso.RequestEnvelope[Any],
@@ -2216,7 +2897,15 @@ def _wrap_handler(
             op_kind is _iso.OperationKind.OBSERVE_SCOPE_STATE
             and getattr(envelope.payload, "require_enabled_binding", False)
         )
-        ctx = _open_ctx(runtime_root, guard, envelope, actor, fence, verify_policy=verify_policy)
+        ctx = _open_ctx(
+            runtime_root,
+            guard,
+            envelope,
+            actor,
+            fence,
+            verify_policy=verify_policy,
+            outbox_continuations=outbox_continuations,
+        )
         if _iso.is_operation_mutating(_iso.OPERATION_CONTRACTS[op_kind], envelope.payload):
             with _s.fenced_mutations(ctx.mutation_fence):
                 return fn(ctx, envelope, budget)
@@ -2233,9 +2922,10 @@ def build_worker_registry(
     """Build and freeze the exhaustive 12-family worker ``HandlerRegistry``."""
     resolved = Path(runtime_root)
     guard = StorageBindingAuthorityGuard(resolved) if authority_guard is None else authority_guard
+    outbox_continuations: dict[str, tuple[tuple[Any, ...], Any, Any]] = {}
     registry = _iso.HandlerRegistry()
     for op_kind, fn in _HANDLER_TABLE:
-        registry.register(op_kind, _wrap_handler(resolved, guard, op_kind, fn))
+        registry.register(op_kind, _wrap_handler(resolved, guard, op_kind, fn, outbox_continuations))
     return registry.freeze()
 
 

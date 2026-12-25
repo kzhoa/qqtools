@@ -229,13 +229,15 @@ def test_project_operation_and_register_dto_and_mapping() -> None:
         "machine_name": "g3",
         "enabled": True,
         "status": "registered",
-        "adopted_active_claims": [{"task_id": "task-adopt-9999", "attempt_id": "att-adopt-1"}],
+        "adopted_active_claims": [
+            {"task_id": "task-adopt-9999", "attempt_id": "att-adopt-1", "supersede_eligible": True}
+        ],
     }
     reg_out = views_lifecycle.render_project_register(reg_single, _TTY_COLOR_120)
     plain_reg = strip_ansi(reg_out)
     assert "task-adopt-9999" in plain_reg
     assert "att-adopt-1" in plain_reg
-    assert "unsupervised" in plain_reg
+    assert "held by prior g3 registration" in plain_reg
 
     reg_batch = {
         "revision": 4,

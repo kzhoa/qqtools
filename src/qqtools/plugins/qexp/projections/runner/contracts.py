@@ -16,14 +16,16 @@ from typing import Any, Final, Literal, Protocol, Union, get_args, get_origin, g
 
 from ... import kernel, project
 from ... import storage as _storage
-from ...kernel import BudgetReservation, ObligationKey, ProgressScope, WaitScope, WorkBudget
+from ...kernel import BudgetReservation, ObligationKey, ProgressScope, WaitScope, WorkBudget, WorkBudgetState
 from ...project import OutboxTailProof
+from ...project.obligations import OutboxScanCursor
 from .. import coverage as _cov
 
 SharedProofKind = Literal["task_terminal", "task_tombstone", "cleanup_operation"]
 CleanupProofKind = Literal["cleanup_receipt", "verified_no_local_residue"]
 LocalCleanupStepStatus = Literal["ready_to_ack", "in_progress", "blocked", "intervention"]
 AuditSeverity = Literal["info", "warning", "error", "critical"]
+AuditOutcome = Literal["completed", "partial", "blocked"]
 
 _INTENT_KEYS: Final = frozenset(
     "obligation_id task_id cleanup_revision required_local_machine expected_attempt_ids "
@@ -293,6 +295,20 @@ class RunnerContext:
 
 
 @dataclass(frozen=True, slots=True)
+class OutboxScanContinuation:
+    """Resumable outbox scan state carried across bounded worker invocations."""
+
+    cursor: OutboxScanCursor
+    now_utc: datetime
+    deferrals_digest: str = ""
+
+    def __post_init__(self) -> None:
+        _check_fields(self)
+        if self.now_utc.tzinfo is None:
+            raise kernel.ValidationError("invalid_now_utc", "OutboxScanContinuation.now_utc must be UTC-aware.")
+
+
+@dataclass(frozen=True, slots=True)
 class ObligationStepReport:
     """Structured report emitted by one bounded ``ObligationRunner.advance_step`` call."""
 
@@ -307,6 +323,10 @@ class ObligationStepReport:
     obligation_kind: str | None = None
     reason: kernel.ReasonRef | None = None
     items_processed: int = 0
+    shared_write_committed: bool = False
+    shared_write_effect: kernel.EffectStatus = kernel.EffectStatus.PROVEN_NO_EFFECT
+    select_continuation: OutboxScanContinuation | None = None
+    tail_continuation: OutboxScanContinuation | None = None
 
     def __post_init__(self) -> None:
         _check_fields(self)
@@ -340,7 +360,7 @@ class AuditFinding:
 
 @dataclass(frozen=True, slots=True)
 class AuditReport:
-    """Bounded audit result carrying explicit coverage metadata and findings."""
+    """Bounded audit result carrying explicit coverage metadata, findings, and verdict."""
 
     project_id: kernel.ProjectId
     healthy: bool
@@ -349,13 +369,44 @@ class AuditReport:
     phases_completed: tuple[str, ...] = ()
     incomplete: bool = False
     next_cursor: str | None = None
+    audit_id: str | None = None
+    current_phase: str | None = None
+    blocked_count: int = 0
+    findings_omitted: int = 0
+    budget_state: WorkBudgetState | None = None
+    next_due_at: str | None = None
+    outcome: AuditOutcome | None = None
 
     def __post_init__(self) -> None:
         _check_fields(self)
+        if self.audit_id is not None:
+            kernel.require_bounded_utf8(self.audit_id, "audit_id", max_bytes=128, allow_empty=False)
+        if self.current_phase is not None:
+            kernel.require_identifier(self.current_phase, "current_phase")
+        kernel.require_strict_int(self.blocked_count, "blocked_count", min_value=0)
+        kernel.require_strict_int(self.findings_omitted, "findings_omitted", min_value=0)
+        if self.next_due_at is not None:
+            kernel.parse_utc_strict(self.next_due_at)
+        if self.outcome == "completed" and (self.incomplete or not self.healthy or self.blocked_count > 0):
+            raise kernel.ValidationError(
+                "invalid_outcome",
+                "outcome='completed' requires incomplete=False, healthy=True, and blocked_count=0.",
+            )
+        if self.outcome == "partial" and (not self.incomplete or self.blocked_count > 0):
+            raise kernel.ValidationError(
+                "invalid_outcome",
+                "outcome='partial' requires incomplete=True and blocked_count=0.",
+            )
+        if self.outcome == "blocked" and self.healthy:
+            raise kernel.ValidationError(
+                "invalid_outcome",
+                "outcome='blocked' requires healthy=False.",
+            )
 
 
 __all__ = (
     "AuditFinding",
+    "AuditOutcome",
     "AuditReport",
     "AuditSeverity",
     "BudgetReservation",
@@ -367,11 +418,13 @@ __all__ = (
     "LocalCleanupStepStatus",
     "ObligationKey",
     "ObligationStepReport",
+    "OutboxScanContinuation",
     "OutboxTailProof",
     "ProgressScope",
     "RunnerContext",
     "SharedProofKind",
     "WaitScope",
     "WorkBudget",
+    "WorkBudgetState",
     "is_outbox_idle_clear",
 )

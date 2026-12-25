@@ -33,6 +33,7 @@ from ..kernel import (
     require_strict_int,
 )
 from ..storage import (
+    AtomicReplaceError,
     InvalidFileTypeError,
     LockHierarchy,
     LockKey,
@@ -46,7 +47,7 @@ from ..storage import (
     read_json_limited,
 )
 from .errors import BusyLockYield, MachineIdentityError, MachineReasonCode, RecoveryMutationBlocked, RegistryError
-from .identity import _validate_record_exact_keys, require_archived_replacement_transaction
+from .identity import MachineIdentity, _validate_record_exact_keys, require_archived_replacement_transaction
 from .paths import MACHINE_SCHEMA_VERSION, MachinePaths
 
 REGISTRY_MAX_BYTES: Final[int] = 1_048_576
@@ -721,6 +722,19 @@ def _normalize_selector_path(selector: str | Path, *, cwd: Path | None) -> str |
     return normalized
 
 
+def _binding_identity_tuple(
+    binding: ProjectBinding,
+) -> tuple[RuntimeId, ProjectId, str, MachineName, Incarnation, bool]:
+    return (
+        binding.runtime_id,
+        binding.project_id,
+        binding.shared_root,
+        binding.machine_name,
+        binding.binding_generation,
+        binding.enabled,
+    )
+
+
 def _with_shared_root(binding: ProjectBinding, canonical_shared_root: str) -> ProjectBinding:
     if binding.shared_root == canonical_shared_root:
         return binding
@@ -1049,13 +1063,31 @@ class ProjectRegistry:
             return reconciled, repaired, by_key
         return dict(inv), repaired, by_key
 
+    def _assert_registry_not_lost(self, inv: Mapping[str, Any]) -> None:
+        """Fail closed when ``projects-registry.json`` is missing while inventory records exist."""
+        if self._lstat_witness() is None and inv.get("entries"):
+            raise RegistryError(
+                "binding_registry_lost",
+                (
+                    f"Machine registry file is missing ({self._paths.projects_registry_file}) "
+                    "while saved project inventory has recorded entries; refusing to replay "
+                    "potentially stale inventory enablement."
+                ),
+                details={
+                    "registry_path": str(self._paths.projects_registry_file),
+                    "inventory_path": str(self._inventory_file()),
+                    "inventory_entry_count": len(inv["entries"]),
+                },
+            )
+
     def reconcile_inventory_from_registry(self, *, blocking: bool = True) -> dict[str, Any] | BusyLockYield:
         """Repair exact live bindings' ``enabled`` field in inventory from fresh registry evidence."""
         with self._acquire_mutation_guards(blocking=blocking) as busy:
             if busy is not None:
                 return busy
-            current = self.load_uncached()
             inv = self.load_inventory()
+            self._assert_registry_not_lost(inv)
+            current = self.load_uncached()
             reconciled, repaired, _ = self._reconcile_inventory_locked(current, inv)
             return {"repaired": repaired, "inventory_revision": reconciled["revision"]}
 
@@ -1070,8 +1102,9 @@ class ProjectRegistry:
         with self._acquire_mutation_guards(blocking=blocking) as busy:
             if busy is not None:
                 return busy
-            current = self.load_uncached()
             inv = self.load_inventory()
+            self._assert_registry_not_lost(inv)
+            current = self.load_uncached()
             candidates = _selector_candidates(selector, cwd=cwd)
             matched: list[dict[str, Any]] = []
             remaining: list[dict[str, Any]] = []
@@ -1127,22 +1160,154 @@ class ProjectRegistry:
             )
 
     def _write_snapshot(self, snapshot: RegistrySnapshot) -> None:
-        ensure_directory(self._paths.root, mode=0o755)
-        atomic_replace_json(
-            self._paths.projects_registry_file,
-            snapshot.to_dict(),
-            max_bytes=REGISTRY_MAX_BYTES,
-            mode=0o644,
-        )
-        fsync_directory(self._paths.root)
+        try:
+            ensure_directory(self._paths.root, mode=0o755)
+            payload = snapshot.to_dict()
+        except RegistryError:
+            raise
+        except Exception as exc:
+            raise RegistryError(
+                "registry_write_failed",
+                f"Failed to prepare registry snapshot: {exc}",
+                details={"publication_stage": "pre_replace", "error_type": type(exc).__name__},
+            ) from exc
+        try:
+            atomic_replace_json(
+                self._paths.projects_registry_file,
+                payload,
+                max_bytes=REGISTRY_MAX_BYTES,
+                mode=0o644,
+            )
+        except AtomicReplaceError as exc:
+            pub_stage = "pre_replace" if exc.stage == "pre_replace" else "post_replace_uncertain"
+            raise RegistryError(
+                "registry_write_failed",
+                f"Failed to replace registry snapshot ({exc.stage}): {exc}",
+                details={
+                    "publication_stage": pub_stage,
+                    "atomic_replace_stage": exc.stage,
+                    "error_type": type(exc).__name__,
+                },
+            ) from exc
+        except (RecordSizeError, StrictJsonError, SymlinkRejectedError, InvalidFileTypeError) as exc:
+            raise RegistryError(
+                "registry_write_failed",
+                f"Failed to serialize or validate registry snapshot: {exc}",
+                details={"publication_stage": "pre_replace", "error_type": type(exc).__name__},
+            ) from exc
+        except OSError as exc:
+            raise RegistryError(
+                "registry_write_failed",
+                f"Uncertain failure replacing registry snapshot: {exc}",
+                details={"publication_stage": "post_replace_uncertain", "error_type": type(exc).__name__},
+            ) from exc
+        try:
+            fsync_directory(self._paths.root)
+        except OSError as exc:
+            raise RegistryError(
+                "registry_write_failed",
+                f"Failed to fsync registry directory after replacement: {exc}",
+                details={"publication_stage": "post_replace_uncertain", "error_type": type(exc).__name__},
+            ) from exc
         self._cached_witness = self._lstat_witness()
         self._cached_snapshot = snapshot
+
+    def _assert_binding_runtime_current(self, binding: ProjectBinding) -> None:
+        tx_path = self._paths.replacement_transaction_file
+        try:
+            os.lstat(tx_path)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as exc:
+            raise RegistryError(
+                "identity_replacement_active",
+                f"Cannot verify replacement transaction state at {tx_path}: {exc}",
+            ) from exc
+        else:
+            raise RegistryError(
+                "identity_replacement_active",
+                f"Cannot mutate registry while identity replacement is active ({tx_path}).",
+                reason=MachineReasonCode.CAS_CONFLICT.to_reason_ref(),
+            )
+        identity_store = MachineIdentity(self._paths)
+        try:
+            id_record = identity_store.load_readonly()
+            gen_record = identity_store.load_current_generation_readonly()
+        except MachineIdentityError as exc:
+            raise RegistryError(exc.code, exc.message, details=exc.details) from exc
+        if id_record is None:
+            raise RegistryError(
+                "identity_missing",
+                f"Machine identity is required before mutating registry ({self._paths.identity_file}).",
+                reason=MachineReasonCode.CAS_CONFLICT.to_reason_ref(),
+            )
+        if gen_record is None:
+            raise RegistryError(
+                "current_generation_missing",
+                f"Current generation record is required before mutating registry ({self._paths.current_generation_file}).",
+                reason=MachineReasonCode.CAS_CONFLICT.to_reason_ref(),
+            )
+        if gen_record.runtime_id != id_record.runtime_id:
+            raise RegistryError(
+                MachineReasonCode.CAS_CONFLICT.value,
+                (
+                    f"current-generation.json runtime_id {gen_record.runtime_id.value!r} does not match "
+                    f"identity.json runtime_id {id_record.runtime_id.value!r}."
+                ),
+                reason=MachineReasonCode.CAS_CONFLICT.to_reason_ref(),
+                details={
+                    "identity_runtime_id": id_record.runtime_id.value,
+                    "current_generation_runtime_id": gen_record.runtime_id.value,
+                },
+            )
+        if id_record.runtime_id != binding.runtime_id:
+            raise RegistryError(
+                MachineReasonCode.CAS_CONFLICT.value,
+                (
+                    f"Binding runtime_id {binding.runtime_id.value!r} does not match current "
+                    f"machine identity {id_record.runtime_id.value!r}."
+                ),
+                reason=MachineReasonCode.CAS_CONFLICT.to_reason_ref(),
+                details={
+                    "expected_runtime_id": id_record.runtime_id.value,
+                    "binding_runtime_id": binding.runtime_id.value,
+                },
+            )
+
+    def _assert_expected_binding_match(
+        self,
+        actual: ProjectBinding,
+        expected: ProjectBinding | None,
+        project_id: ProjectId,
+    ) -> None:
+        if expected is None:
+            return
+        if type(expected) is not ProjectBinding:
+            raise RegistryError(
+                "invalid_project_binding",
+                f"Expected ProjectBinding or None, got {type(expected).__name__}.",
+            )
+        if _binding_identity_tuple(actual) != _binding_identity_tuple(expected):
+            raise RegistryError(
+                MachineReasonCode.CAS_CONFLICT.value,
+                f"Binding identity conflict for {project_id.value!r}.",
+                reason=MachineReasonCode.CAS_CONFLICT.to_reason_ref(),
+                details={
+                    "project_id": project_id.value,
+                    "expected_runtime_id": expected.runtime_id.value,
+                    "actual_runtime_id": actual.runtime_id.value,
+                    "expected_generation": expected.binding_generation.value,
+                    "actual_generation": actual.binding_generation.value,
+                },
+            )
 
     def upsert_binding(
         self,
         binding: ProjectBinding,
         *,
         expected_revision: ExpectedRevision | None = None,
+        expected_prior_binding: ProjectBinding | None = None,
+        expect_absent: bool = False,
         preserve_existing_enabled: bool = False,
         require_existing_inventory: bool = False,
         blocking: bool = True,
@@ -1153,6 +1318,20 @@ class ProjectRegistry:
                 "invalid_project_binding",
                 f"Expected ProjectBinding, got {type(binding).__name__}.",
             )
+        if expected_prior_binding is not None and type(expected_prior_binding) is not ProjectBinding:
+            raise RegistryError(
+                "invalid_project_binding",
+                f"Expected ProjectBinding or None for expected_prior_binding, got {type(expected_prior_binding).__name__}.",
+            )
+        try:
+            require_strict_bool(expect_absent, "expect_absent")
+        except ValidationError as exc:
+            raise RegistryError("invalid_expect_absent", exc.message) from exc
+        if expect_absent and expected_prior_binding is not None:
+            raise RegistryError(
+                "invalid_expected_binding",
+                "Cannot specify both expect_absent=True and expected_prior_binding.",
+            )
         canonical_root = validate_canonical_shared_root(binding.shared_root)
         normalized = _with_shared_root(binding, canonical_root)
 
@@ -1162,6 +1341,7 @@ class ProjectRegistry:
             current = self.load_uncached()
             self._check_expected_revision(current.revision, expected_revision)
             self._assert_no_active_recovery(current, normalized.project_id)
+            self._assert_binding_runtime_current(normalized)
 
             remaining: list[ProjectBinding] = []
             existing_match: ProjectBinding | None = None
@@ -1178,6 +1358,24 @@ class ProjectRegistry:
                         ),
                     )
                 remaining.append(existing)
+            if expect_absent and existing_match is not None:
+                raise RegistryError(
+                    MachineReasonCode.CAS_CONFLICT.value,
+                    f"Binding already exists for project {normalized.project_id.value!r}.",
+                    reason=MachineReasonCode.CAS_CONFLICT.to_reason_ref(),
+                )
+            if expected_prior_binding is not None:
+                if existing_match is None:
+                    raise RegistryError(
+                        MachineReasonCode.CAS_CONFLICT.value,
+                        f"Expected prior binding for project {normalized.project_id.value!r} is absent.",
+                        reason=MachineReasonCode.CAS_CONFLICT.to_reason_ref(),
+                    )
+                self._assert_expected_binding_match(
+                    existing_match,
+                    expected_prior_binding,
+                    normalized.project_id,
+                )
             if (
                 preserve_existing_enabled
                 and existing_match is not None
@@ -1210,6 +1408,8 @@ class ProjectRegistry:
                 inv_pre, normalized.project_id, normalized.shared_root, allow_create=allow_create
             )
             if found_idx is None:
+                if self._lstat_witness() is None:
+                    self._write_snapshot(_empty_snapshot())
                 self._create_inventory_entry_locked(
                     inv_pre, normalized.project_id, normalized.shared_root, normalized.enabled
                 )
@@ -1232,6 +1432,7 @@ class ProjectRegistry:
         *,
         expected_machine_name: MachineName,
         expected_revision: ExpectedRevision | None = None,
+        expected_binding: ProjectBinding | None = None,
         blocking: bool = True,
     ) -> tuple[RegistrySnapshot, ProjectBinding] | BusyLockYield:
         """Enable or disable a binding under Rank 30 after checking recovery fence and ``machine_name``."""
@@ -1245,6 +1446,11 @@ class ProjectRegistry:
             raise RegistryError(
                 "invalid_machine_name",
                 f"Expected MachineName, got {type(expected_machine_name).__name__}.",
+            )
+        if expected_binding is not None and type(expected_binding) is not ProjectBinding:
+            raise RegistryError(
+                "invalid_project_binding",
+                f"Expected ProjectBinding or None, got {type(expected_binding).__name__}.",
             )
 
         with self._acquire_mutation_guards(blocking=blocking) as busy:
@@ -1263,6 +1469,7 @@ class ProjectRegistry:
                     remaining.append(existing)
             if found is None:
                 raise RegistryError("project_not_found", f"Project binding not found: {project_id.value!r}.")
+            self._assert_expected_binding_match(found, expected_binding, project_id)
             if found.machine_name != expected_machine_name:
                 raise RegistryError(
                     MachineReasonCode.NAME_MISMATCH.value,
@@ -1310,13 +1517,20 @@ class ProjectRegistry:
         project_id: ProjectId,
         *,
         blocker_probe: Callable[[ProjectId], Sequence[ReasonRef]] | None = None,
+        binding_blocker_probe: Callable[[ProjectBinding], Sequence[ReasonRef]] | None = None,
         extra_blockers: Sequence[ReasonRef] = (),
         expected_revision: ExpectedRevision | None = None,
+        expected_binding: ProjectBinding | None = None,
         blocking: bool = True,
     ) -> tuple[RegistrySnapshot, ProjectBinding] | BusyLockYield:
         """Remove a binding under ordered guards after checking recovery fences and blockers."""
         if type(project_id) is not ProjectId:
             raise RegistryError("invalid_project_id", f"Expected ProjectId, got {type(project_id).__name__}.")
+        if expected_binding is not None and type(expected_binding) is not ProjectBinding:
+            raise RegistryError(
+                "invalid_project_binding",
+                f"Expected ProjectBinding or None, got {type(expected_binding).__name__}.",
+            )
 
         with self._acquire_mutation_guards(blocking=blocking) as busy:
             if busy is not None:
@@ -1334,9 +1548,11 @@ class ProjectRegistry:
                     remaining.append(existing)
             if found is None:
                 raise RegistryError("project_not_found", f"Project binding not found: {project_id.value!r}.")
+            self._assert_expected_binding_match(found, expected_binding, project_id)
 
-            probed = tuple(blocker_probe(project_id)) if blocker_probe is not None else ()
-            blockers = (*probed, *tuple(extra_blockers))
+            probed_by_id = tuple(blocker_probe(project_id)) if blocker_probe is not None else ()
+            probed_by_binding = tuple(binding_blocker_probe(found)) if binding_blocker_probe is not None else ()
+            blockers = (*probed_by_id, *probed_by_binding, *tuple(extra_blockers))
             if blockers:
                 raise RegistryError(
                     "binding_has_blockers",
@@ -1490,6 +1706,52 @@ class ProjectRegistry:
         self._write_snapshot(next_snapshot)
         return next_snapshot
 
+    def mirror_recovery_binding_to_inventory_locked(
+        self,
+        *,
+        project_id: ProjectId,
+        new_shared_root: str,
+        new_enabled: bool,
+        registry_revision: int,
+    ) -> None:
+        """Mirror a committed recovery transition's ``shared_root``/``enabled`` onto ``projects-inventory.json``."""
+        self._lock_hierarchy.assert_held(self._inventory_lock_key(), min_mode="exclusive")
+        self._lock_hierarchy.assert_held(self._lock_key(), min_mode="exclusive")
+        inv = self.load_inventory()
+        entries = list(inv["entries"])
+        found_idx: int | None = None
+        for idx, entry in enumerate(entries):
+            if entry["project_id"] == project_id.value:
+                found_idx = idx
+            elif entry["shared_root"] == new_shared_root:
+                raise self._committed_mirror_error(
+                    action="recovery",
+                    project_id=project_id,
+                    registry_revision=registry_revision,
+                    exc=RegistryError(
+                        "inventory_root_conflict",
+                        f"Inventory root {new_shared_root!r} already belongs to {entry['project_id']!r}.",
+                    ),
+                )
+        if found_idx is None:
+            return
+        cur_entry = entries[found_idx]
+        if cur_entry["shared_root"] == new_shared_root and cur_entry["enabled"] is new_enabled:
+            return
+        try:
+            updated = dict(cur_entry)
+            updated["shared_root"] = new_shared_root
+            updated["enabled"] = new_enabled
+            entries[found_idx] = updated
+            self._write_inventory({"schema_version": 2, "revision": inv["revision"] + 1, "entries": entries})
+        except (RegistryError, StorageError, OSError) as exc:
+            raise self._committed_mirror_error(
+                action="recovery",
+                project_id=project_id,
+                registry_revision=registry_revision,
+                exc=exc,
+            ) from exc
+
     def commit_recovery_transition(
         self,
         *,
@@ -1515,17 +1777,30 @@ class ProjectRegistry:
             canonical_root = validate_canonical_shared_root(next_binding.shared_root)
             normalized_next = _with_shared_root(next_binding, canonical_root)
 
-        with self._lock_hierarchy.exclusive(self._lock_key(), blocking=blocking, create=True) as acq:
-            if not acq.acquired:
-                return BusyLockYield(lock_name="registry")
-            return self._commit_recovery_transition_body(
-                operation_id=operation_id,
-                project_id=project_id,
-                expected_revision=expected_revision,
-                expected_old=expected_old,
-                normalized_next=normalized_next,
-                next_fence=next_fence,
-            )
+        with self._lock_hierarchy.exclusive(self._inventory_lock_key(), blocking=blocking, create=True) as inv_acq:
+            if not inv_acq.acquired:
+                return BusyLockYield(lock_name="inventory")
+            with self._lock_hierarchy.exclusive(self._lock_key(), blocking=blocking, create=True) as acq:
+                if not acq.acquired:
+                    return BusyLockYield(lock_name="registry")
+                nxt = self._commit_recovery_transition_body(
+                    operation_id=operation_id,
+                    project_id=project_id,
+                    expected_revision=expected_revision,
+                    expected_old=expected_old,
+                    normalized_next=normalized_next,
+                    next_fence=next_fence,
+                )
+                if normalized_next.shared_root != expected_old.shared_root or (
+                    normalized_next.enabled is not expected_old.enabled
+                ):
+                    self.mirror_recovery_binding_to_inventory_locked(
+                        project_id=project_id,
+                        new_shared_root=normalized_next.shared_root,
+                        new_enabled=normalized_next.enabled,
+                        registry_revision=nxt.revision.value,
+                    )
+                return nxt
 
     def commit_recovery_transition_locked(
         self,

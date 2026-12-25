@@ -6,7 +6,7 @@ import math
 import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from ... import kernel as _k
 from ... import storage as _s
@@ -349,6 +349,39 @@ def arbitrate_progress(
     return dict(push_observation)
 
 
+def _check_running_registration(
+    layout: ProjectLayout,
+    *,
+    machine_name: _k.MachineName,
+    registration_generation: _k.Incarnation,
+    store: _s.DurableStore | None = None,
+) -> Literal["valid", "superseded", "unreadable"]:
+    from ...project import ProjectTruthReader
+
+    eff_store = store if store is not None else _s.DurableStore()
+    try:
+        reg = ProjectTruthReader(layout, storage=eff_store).read_machine_registration(
+            machine_name, ensure_durable=False
+        )
+    except _GUARD_ERRORS:
+        raise
+    except (
+        OSError,
+        _s.StrictJsonError,
+        _s.RecordSizeError,
+        _s.SymlinkRejectedError,
+        _s.InvalidFileTypeError,
+        _k.ValidationError,
+        _k.FailClosedError,
+    ):
+        return "unreadable"
+    if reg is None:
+        return "unreadable"
+    if reg.status == "eligible" and reg.registration_generation == registration_generation:
+        return "valid"
+    return "superseded"
+
+
 def observe_attempt_progress(
     layout: ProjectLayout | Path,
     *,
@@ -372,16 +405,31 @@ def observe_attempt_progress(
         return _status_obs("unavailable", "cleanup", task_id.value, attempt_id.value)
     if task_phase == "queued" or (task_phase == "running" and attempt_phase == "claimed"):
         return _status_obs("pending", "not_started", task_id.value, attempt_id.value)
-    push_obs = read_push_v3_snapshot(
-        resolved,
-        task_id=task_id,
-        attempt_id=attempt_id,
-        fencing_token=fencing_token,
-        registration_generation=registration_generation,
-        machine_name=machine_name,
-        cleanup_pending=cleanup_pending,
-        store=store,
+    reg_state = (
+        _check_running_registration(
+            resolved,
+            machine_name=machine_name,
+            registration_generation=registration_generation,
+            store=store,
+        )
+        if task_phase == "running"
+        else "valid"
     )
+    if reg_state == "superseded":
+        push_obs = _status_obs("no_report", "registration_superseded", task_id.value, attempt_id.value)
+    elif reg_state == "unreadable":
+        push_obs = _status_obs("unavailable", "registration_unreadable", task_id.value, attempt_id.value)
+    else:
+        push_obs = read_push_v3_snapshot(
+            resolved,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            fencing_token=fencing_token,
+            registration_generation=registration_generation,
+            machine_name=machine_name,
+            cleanup_pending=cleanup_pending,
+            store=store,
+        )
     effective_pull: PullCallable | None = None
     if enable_pull:
         if pull_fn is not None:

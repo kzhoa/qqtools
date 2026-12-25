@@ -95,8 +95,11 @@ def _init_project(root: Path, pid: ProjectId) -> Path:
 
 
 def _register_project(runtime_root: Path, shared_root: Path, pid: ProjectId, *, enabled: bool = True) -> None:
+    from qqtools.plugins.qexp.machine import MachineIdentity
+
     paths = MachinePaths.resolve(runtime_root, allow_volatile_for_test=True)
     paths.ensure_layout()
+    ident = MachineIdentity(paths).load_or_initialize()
     registry = ProjectRegistry(paths)
     binding = ProjectBinding(
         project_id=pid,
@@ -104,7 +107,7 @@ def _register_project(runtime_root: Path, shared_root: Path, pid: ProjectId, *, 
         machine_name=MachineName("node0"),
         enabled=enabled,
         binding_generation=Incarnation("inc-0001"),
-        runtime_id=RuntimeId("a" * 64),
+        runtime_id=ident.runtime_id,
         runtime_root=str(paths.root),
     )
     registry.upsert_binding(binding)
@@ -139,22 +142,36 @@ def _make_fake_query_store(
 ) -> SimpleNamespace:
     env = coverage or CoverageEnvelope(state=CoverageState.VERIFIED, verdict=ProofVerdict.VERIFIED)
 
-    def lookup_prefix(prefix: str, *, limit: int = 20) -> PrefixLookupResult:
+    def lookup_id_prefix(prefix: str, *, limit: int = 20) -> PrefixLookupResult:
         if env.state is not CoverageState.VERIFIED:
             return PrefixLookupResult(prefix, "unverified", (), None, False, env)
-        matches = tuple(r for r in rows if r.task_id.startswith(prefix) or r.name.startswith(prefix))
+        matches = tuple(r for r in rows if r.task_id.startswith(prefix))
         if not matches:
             return PrefixLookupResult(prefix, "not_found", (), None, False, env)
         if len(matches) == 1:
             return PrefixLookupResult(prefix, "unique", matches, matches[0], False, env)
         return PrefixLookupResult(prefix, "ambiguous", matches[:limit], None, len(matches) > limit, env)
 
+    def lookup_exact_name(name: str, *, limit: int = 20) -> PrefixLookupResult:
+        if env.state is not CoverageState.VERIFIED:
+            return PrefixLookupResult(name, "unverified", (), None, False, env)
+        matches = tuple(r for r in rows if r.name == name)
+        if not matches:
+            return PrefixLookupResult(name, "not_found", (), None, False, env)
+        if len(matches) == 1:
+            return PrefixLookupResult(name, "unique", matches, matches[0], False, env)
+        return PrefixLookupResult(name, "ambiguous", matches[:limit], None, len(matches) > limit, env)
+
     def list_tasks(*, page_size: int = 50) -> TaskPageResult:
         if env.state is not CoverageState.VERIFIED:
             return TaskPageResult((), None, False, None, 0, env)
         return TaskPageResult(tuple(rows[:page_size]), None, has_more, len(rows), len(rows), env)
 
-    return SimpleNamespace(lookup_prefix=lookup_prefix, list_tasks=list_tasks)
+    return SimpleNamespace(
+        lookup_id_prefix=lookup_id_prefix,
+        lookup_exact_name=lookup_exact_name,
+        list_tasks=list_tasks,
+    )
 
 
 # ---------------------------------------------------------------------------

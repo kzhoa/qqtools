@@ -424,14 +424,25 @@ def test_task_cleanup_cli_port_runs_unlocked_and_finalizes_to_tombstone(tmp_path
     store.locks.assert_stack_empty()
 
 
-def test_task_cleanup_blocks_on_live_dependent_and_unavailable_dep_index(tmp_path: Path) -> None:
+def test_task_cleanup_blocks_on_live_dependent_and_unavailable_dep_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ctx, _durable, store, task_store, ptx, _fences, dep_graph, dep_index, _obs_index = _setup(tmp_path)
     prereq = _task_id(4)
     dependent = _task_id(5)
     _put_task(task_store, ptx, prereq, phase="succeeded")
     _put_task(task_store, ptx, dependent, phase="queued")
 
-    prepared, obl = _prepare_cleanup(store, prereq)
+    # Wire the live dependent edge before preparing cleanup, then bypass only prepare_task_cleanup's
+    # pre-check so we exercise the runner's defense-in-depth DependencyIndex guard.
+    dep_graph.edit_dependencies(
+        DependencyEditRequest(task_id=dependent, depends_on_task_ids=(prereq,)),
+        actor=_actor(principal=kernel.PrincipalKind.CLI),
+        updated_at=_UTC,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(DependencyGraphStore, "has_live_dependents", lambda *_a, **_kw: False)
+        prepared, obl = _prepare_cleanup(store, prereq)
     ack = _make_ack(prepared, receipt_id="rcpt-dep", label="rcpt-dep")
 
     # 1. DependencyIndex never built -> fail-closed block without creating tombstone.
@@ -441,12 +452,7 @@ def test_task_cleanup_blocks_on_live_dependent_and_unavailable_dep_index(tmp_pat
     assert blocked_unavail.idle_blocking is True
     assert store.reader.read_task_tombstone(prereq, ensure_durable=True) is None
 
-    # 2. Add a live dependent edge and rebuild DependencyIndex -> still blocked cleanly.
-    dep_graph.edit_dependencies(
-        DependencyEditRequest(task_id=dependent, depends_on_task_ids=(prereq,)),
-        actor=_actor(principal=kernel.PrincipalKind.CLI),
-        updated_at=_UTC,
-    )
+    # 2. Rebuild DependencyIndex with live dependent edge -> still blocked cleanly.
     _sync_dep_shards(store, dep_index, _actor(), tx_name="dep-clean-live")
     obl2 = store.reader.read_obligation_item(prepared.obligation_id, ensure_durable=True)
     assert obl2 is not None
@@ -836,3 +842,685 @@ def test_closed_gc_delegates_all_four_store_kinds_and_sweeps_retired_cow_pages(t
     assert symlink_in_pages.is_symlink()
     assert res_full.items_processed >= 5
     store.locks.assert_stack_empty()
+
+
+def _replace_obligation(
+    obl: project.ObligationRecord,
+    *,
+    state: project.ObligationState,
+    phase: str,
+    cursor: dict[str, object],
+    idle_blocking: bool | None = None,
+    wait_scope: WaitScope | None = None,
+) -> project.ObligationRecord:
+    from dataclasses import replace
+
+    return replace(
+        obl,
+        state=state,
+        phase=phase,
+        cursor=cursor,
+        cursor_digest=kernel.Digest(storage.canonical_json_digest(cursor)),
+        idle_blocking=obl.idle_blocking if idle_blocking is None else idle_blocking,
+        wait_scope=None if wait_scope is WaitScope.NONE else wait_scope,
+    )
+
+
+def _advance_repair_via_runner(
+    ctx: RunnerContext,
+    obl_id: kernel.OperationId,
+    *,
+    actor: kernel.VerifiedActor,
+    ops_limit: int = 32,
+    max_steps: int = 40,
+) -> tuple[list[object], list[int], list[dict[str, object]]]:
+    """Drive projection_repair through real ``ObligationRunner.advance_step`` + durable ``ObligationStore``."""
+    from qqtools.plugins.qexp.projections.runner.engine import ObligationRunner
+
+    runner = ObligationRunner()
+    reports = []
+    ops_used = []
+    observed_cursors = []
+    for _ in range(max_steps):
+        budget = _budget(items=64, ops=ops_limit)
+        rep = runner.advance_step(ctx, budget, actor=actor)
+        reports.append(rep)
+        ops_used.append(budget.snapshot().operations_consumed)
+        cur_rec = ctx.reader.read_obligation_item(obl_id, ensure_durable=True)
+        assert cur_rec is not None
+        observed_cursors.append(dict(cur_rec.cursor))
+        if cur_rec.state in project.TERMINAL_OBLIGATION_STATES:
+            break
+    return reports, ops_used, observed_cursors
+
+
+def test_projection_repair_resumable_observation_dependency_and_ready_rebuilds(tmp_path: Path) -> None:
+    ctx, durable, store, task_store, ptx, _fences, dep_graph, dep_index, obs_index = _setup(tmp_path)
+    actor = _actor()
+    obl_store = project.ObligationStore(store.layout, storage=durable, locks=store.locks)
+
+    # Enqueue real durable projection_repair obligations and advance via real ObligationRunner.
+    tasks = [_task_id(200 + i) for i in range(6)]
+    for i, tid in enumerate(tasks):
+        _put_task(task_store, ptx, tid, phase="queued", tx_suffix=f"obs-{i}")
+    obs_scope = observation_shard_scope_key(tasks[0])
+    obs_index.rebuild_shard(obs_scope.value.removeprefix("obs:"), actor=actor, updated_at=_UTC)
+    obs_fence_before = store.reader.read_scope_fence(obs_scope, ensure_durable=True)
+    assert obs_fence_before is not None
+    # Bump fence rev so covered_rev < rev triggers a genuine durable rebuild through ObligationRunner.
+    with (
+        store.locks.shared(store.locks.schema_key(), create=False),
+        store.locks.exclusive(store.locks.scope_key(obs_scope)),
+    ):
+        store._services().scope_fences.mark_pending_pre_write(
+            project.ScopeTouch(
+                scope_key=obs_scope,
+                entity_kind="task",
+                subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                subject_id=tasks[0].value,
+                min_source_rev=99,
+                op_kind="stale_trigger",
+            ),
+            tx_id=kernel.TxId("tx-obs-trigger-rebuild"),
+            updated_at=_UTC,
+            actor=actor,
+        )
+    obs_fence_dirty = store.reader.read_scope_fence(obs_scope, ensure_durable=True)
+    assert obs_fence_dirty is not None
+    obs_obl = obl_store.enqueue_obligation(
+        obligation_id=kernel.OperationId("repair-obs-resumable"),
+        obligation_kind="projection_repair",
+        target_id=obs_scope.value,
+        tx_id=kernel.TxId("tx-repair-obs-res"),
+        actor=actor,
+        payload={
+            "scope_key": obs_scope.value,
+            "scope_incarnation": obs_fence_dirty.scope_incarnation.value,
+        },
+        created_at=_UTC,
+        due_at=_UTC,
+    )
+    assert obs_obl.record is not None
+    obs_reports, obs_ops, obs_cursors = _advance_repair_via_runner(
+        ctx, obs_obl.record.obligation_id, actor=actor, ops_limit=32
+    )
+    assert len(obs_reports) >= 2
+    assert any("rebuild_cursor" in c for c in obs_cursors[:-1])
+    assert sum(obs_ops) > 32
+    obs_final_obl = store.reader.read_obligation_item(obs_obl.record.obligation_id, ensure_durable=True)
+    assert obs_final_obl is not None and obs_final_obl.state == "COMPLETED"
+    obs_fence = store.reader.read_scope_fence(obs_scope, ensure_durable=True)
+    assert obs_fence is not None and obs_fence.pending_empty and obs_fence.covered_rev == obs_fence.rev.value
+
+    # Dependency shard resumable rebuild with tight budget via direct handler (sub-budget headroom preserved).
+    dep_graph.edit_dependencies(
+        DependencyEditRequest(task_id=tasks[1], depends_on_task_ids=(tasks[0],)),
+        actor=_actor(principal=kernel.PrincipalKind.CLI),
+        updated_at=_UTC,
+    )
+    dep_scope = project.dependency_shard_scope_key(tasks[0])
+    dep_index.rebuild_shard(dep_scope.value.removeprefix("dep:"), actor=actor, updated_at=_UTC)
+    dep_fence_before = store.reader.read_scope_fence(dep_scope, ensure_durable=True)
+    assert dep_fence_before is not None
+    dep_obl = obl_store.enqueue_obligation(
+        obligation_id=kernel.OperationId("repair-dep-resumable"),
+        obligation_kind="projection_repair",
+        target_id=dep_scope.value,
+        tx_id=kernel.TxId("tx-repair-dep-res"),
+        actor=actor,
+        payload={
+            "scope_key": dep_scope.value,
+            "scope_incarnation": dep_fence_before.scope_incarnation.value,
+        },
+        created_at=_UTC,
+        due_at=_UTC,
+    )
+    assert dep_obl.record is not None
+    dep_cur = _replace_obligation(
+        dep_obl.record,
+        state="PENDING",
+        phase="rebuilding",
+        cursor={"stage": "rebuilding", "after_tx_id": None},
+    )
+    dep_steps = []
+    for _ in range(40):
+        dep_res = handle_projection_repair(ctx, dep_cur, _budget(items=64, ops=24), actor=actor)
+        dep_steps.append(dep_res)
+        if dep_res.completed:
+            break
+        assert dep_res.wait_scope is WaitScope.BUDGET_EXHAUSTED
+        assert dep_res.retry_after_seconds is None
+        dep_cur = _replace_obligation(
+            dep_cur,
+            state=dep_res.next_state,
+            phase=dep_res.next_phase,
+            cursor=dict(dep_res.next_cursor),
+            idle_blocking=dep_res.idle_blocking,
+            wait_scope=dep_res.wait_scope,
+        )
+    assert len(dep_steps) >= 2
+    assert any("rebuild_cursor" in r.next_cursor for r in dep_steps[:-1])
+    assert dep_steps[-1].completed is True
+    dep_fence = store.reader.read_scope_fence(dep_scope, ensure_durable=True)
+    assert dep_fence is not None and dep_fence.pending_empty and dep_fence.covered_rev == dep_fence.rev.value
+
+    # Ready owner resumable rebuild with tight budget via direct handler.
+    ready_scope = project.ready_owner_scope_key(
+        kernel.TaskPlacement(mode=kernel.PlacementMode.MACHINES, machines=(_MACHINE_A,))
+    )
+    ready_fence_before = store.reader.read_scope_fence(ready_scope, ensure_durable=True)
+    ready_obl = obl_store.enqueue_obligation(
+        obligation_id=kernel.OperationId("repair-ready-resumable"),
+        obligation_kind="projection_repair",
+        target_id=ready_scope.value,
+        tx_id=kernel.TxId("tx-repair-ready-res"),
+        actor=actor,
+        payload={
+            "scope_key": ready_scope.value,
+            "scope_incarnation": (
+                ready_fence_before.scope_incarnation.value
+                if ready_fence_before is not None
+                else kernel.Incarnation("init-ready").value
+            ),
+        },
+        created_at=_UTC,
+        due_at=_UTC,
+    )
+    assert ready_obl.record is not None
+    ready_cur = _replace_obligation(
+        ready_obl.record,
+        state="PENDING",
+        phase="rebuilding",
+        cursor={"stage": "rebuilding", "after_tx_id": None},
+    )
+    ready_steps = []
+    for _ in range(40):
+        ready_res = handle_projection_repair(ctx, ready_cur, _budget(items=64, ops=32), actor=actor)
+        ready_steps.append(ready_res)
+        if ready_res.completed:
+            break
+        assert ready_res.wait_scope is WaitScope.BUDGET_EXHAUSTED
+        assert ready_res.retry_after_seconds is None
+        ready_cur = _replace_obligation(
+            ready_cur,
+            state=ready_res.next_state,
+            phase=ready_res.next_phase,
+            cursor=dict(ready_res.next_cursor),
+            idle_blocking=ready_res.idle_blocking,
+            wait_scope=ready_res.wait_scope,
+        )
+    assert len(ready_steps) >= 2
+    assert any("rebuild_cursor" in r.next_cursor for r in ready_steps[:-1])
+    assert ready_steps[-1].completed is True
+    ready_fence = store.reader.read_scope_fence(ready_scope, ensure_durable=True)
+    assert ready_fence is not None and ready_fence.pending_empty and ready_fence.covered_rev == ready_fence.rev.value
+
+
+def test_projection_repair_candidate_in_use_and_stale_conflict_outcomes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from qqtools.plugins.qexp.projections.observation.index import ObservationRebuildStepResult
+
+    ctx, durable, store, task_store, ptx, _fences, _dep_graph, _dep_index, obs_index = _setup(tmp_path)
+    actor = _actor()
+    tid = _task_id(301)
+    _put_task(task_store, ptx, tid, phase="queued")
+    obs_scope = observation_shard_scope_key(tid)
+    obs_index.rebuild_shard(obs_scope.value.removeprefix("obs:"), actor=actor, updated_at=_UTC)
+    fence = store.reader.read_scope_fence(obs_scope, ensure_durable=True)
+    assert fence is not None
+    obl_store = project.ObligationStore(store.layout, storage=durable, locks=store.locks)
+    obl = obl_store.enqueue_obligation(
+        obligation_id=kernel.OperationId("repair-conflict"),
+        obligation_kind="projection_repair",
+        target_id=obs_scope.value,
+        tx_id=kernel.TxId("tx-repair-conflict"),
+        actor=actor,
+        payload={"scope_key": obs_scope.value, "scope_incarnation": fence.scope_incarnation.value},
+        created_at=_UTC,
+        due_at=_UTC,
+    ).record
+    assert obl is not None
+    seed_obl = _replace_obligation(
+        obl,
+        state="PENDING",
+        phase="rebuilding",
+        cursor={"stage": "rebuilding", "after_tx_id": None},
+    )
+
+    monkeypatch.setattr(
+        ObservationIndex,
+        "rebuild_shard_step",
+        lambda self, shard_hex, **kwargs: ObservationRebuildStepResult(
+            status="conflict",
+            scope_key=obs_scope,
+            cursor=None,
+            candidate_reclaimed=False,
+            reason="candidate_in_use",
+        ),
+    )
+    res_in_use = handle_projection_repair(ctx, seed_obl, _budget(ops=32), actor=actor)
+    assert res_in_use.next_state == "WAITING"
+    assert res_in_use.wait_scope is WaitScope.LOCK_CONTENDED
+    assert res_in_use.retry_after_seconds is None
+    assert "rebuild_cursor" not in res_in_use.next_cursor
+
+    monkeypatch.setattr(
+        ObservationIndex,
+        "rebuild_shard_step",
+        lambda self, shard_hex, **kwargs: ObservationRebuildStepResult(
+            status="conflict",
+            scope_key=obs_scope,
+            cursor=None,
+            candidate_reclaimed=True,
+            reason="scope_evidence_changed",
+        ),
+    )
+    res_stale = handle_projection_repair(ctx, seed_obl, _budget(ops=32), actor=actor)
+    assert res_stale.next_state == "WAITING"
+    assert res_stale.wait_scope is WaitScope.RETRY_BACKOFF
+    assert res_stale.retry_after_seconds is None
+    assert "rebuild_cursor" not in res_stale.next_cursor
+
+    # Non-reclaimed conflict that is NOT candidate_in_use still maps to RETRY_BACKOFF.
+    monkeypatch.setattr(
+        ObservationIndex,
+        "rebuild_shard_step",
+        lambda self, shard_hex, **kwargs: ObservationRebuildStepResult(
+            status="conflict",
+            scope_key=obs_scope,
+            cursor=None,
+            candidate_reclaimed=False,
+            reason="scope_evidence_changed",
+        ),
+    )
+    res_other = handle_projection_repair(ctx, seed_obl, _budget(ops=32), actor=actor)
+    assert res_other.next_state == "WAITING"
+    assert res_other.wait_scope is WaitScope.RETRY_BACKOFF
+    assert res_other.retry_after_seconds is None
+
+    # Dependency conflict with reclaimed=False and non-candidate_in_use detail maps to RETRY_BACKOFF.
+    from qqtools.plugins.qexp.projections.dependencies.index import DependencyRebuildStepResult
+
+    dep_scope = project.dependency_shard_scope_key(tid)
+    _dep_index.rebuild_shard(dep_scope.value.removeprefix("dep:"), actor=actor, updated_at=_UTC)
+    dep_fence = store.reader.read_scope_fence(dep_scope, ensure_durable=True)
+    assert dep_fence is not None
+    dep_obl = obl_store.enqueue_obligation(
+        obligation_id=kernel.OperationId("repair-dep-conflict"),
+        obligation_kind="projection_repair",
+        target_id=dep_scope.value,
+        tx_id=kernel.TxId("tx-repair-dep-conflict"),
+        actor=actor,
+        payload={"scope_key": dep_scope.value, "scope_incarnation": dep_fence.scope_incarnation.value},
+        created_at=_UTC,
+        due_at=_UTC,
+    ).record
+    assert dep_obl is not None
+    dep_seed = _replace_obligation(
+        dep_obl,
+        state="PENDING",
+        phase="rebuilding",
+        cursor={"stage": "rebuilding", "after_tx_id": None},
+    )
+    monkeypatch.setattr(
+        DependencyIndex,
+        "rebuild_shard_step",
+        lambda self, shard_hex, **kwargs: DependencyRebuildStepResult(
+            status="conflict",
+            cursor=None,
+            reclaimed=False,
+            detail="scope_evidence_changed",
+        ),
+    )
+    res_dep_other = handle_projection_repair(ctx, dep_seed, _budget(ops=32), actor=actor)
+    assert res_dep_other.wait_scope is WaitScope.RETRY_BACKOFF
+    assert res_dep_other.retry_after_seconds is None
+    monkeypatch.setattr(
+        DependencyIndex,
+        "rebuild_shard_step",
+        lambda self, shard_hex, **kwargs: DependencyRebuildStepResult(
+            status="conflict",
+            cursor=None,
+            reclaimed=False,
+            detail="candidate_in_use",
+        ),
+    )
+    res_dep_in_use = handle_projection_repair(ctx, dep_seed, _budget(ops=32), actor=actor)
+    assert res_dep_in_use.wait_scope is WaitScope.LOCK_CONTENDED
+    assert res_dep_in_use.retry_after_seconds is None
+
+
+def test_projection_repair_malformed_cursor_and_undersized_budget(tmp_path: Path) -> None:
+    ctx, durable, store, task_store, ptx, _fences, _dep_graph, _dep_index, obs_index = _setup(tmp_path)
+    actor = _actor()
+    tid = _task_id(401)
+    _put_task(task_store, ptx, tid, phase="queued")
+    obs_scope = observation_shard_scope_key(tid)
+    obs_index.rebuild_shard(obs_scope.value.removeprefix("obs:"), actor=actor, updated_at=_UTC)
+    fence = store.reader.read_scope_fence(obs_scope, ensure_durable=True)
+    assert fence is not None
+    obl_store = project.ObligationStore(store.layout, storage=durable, locks=store.locks)
+    obl = obl_store.enqueue_obligation(
+        obligation_id=kernel.OperationId("repair-malformed-cursor"),
+        obligation_kind="projection_repair",
+        target_id=obs_scope.value,
+        tx_id=kernel.TxId("tx-repair-malformed"),
+        actor=actor,
+        payload={"scope_key": obs_scope.value, "scope_incarnation": fence.scope_incarnation.value},
+        created_at=_UTC,
+        due_at=_UTC,
+    ).record
+    assert obl is not None
+
+    # Undersized budget (below rebuild step min + settlement headroom) yields cleanly instead of raising.
+    seed_obl = _replace_obligation(
+        obl,
+        state="PENDING",
+        phase="rebuilding",
+        cursor={"stage": "rebuilding", "after_tx_id": None},
+    )
+    res_small = handle_projection_repair(ctx, seed_obl, _budget(ops=12), actor=actor)
+    assert res_small.next_state == "PENDING"
+    assert res_small.wait_scope is WaitScope.BUDGET_EXHAUSTED
+    assert res_small.retry_after_seconds is None
+
+    # Malformed rebuild_cursor is cleared consistently and rebuild completes cleanly.
+    bad_cursor_obl = _replace_obligation(
+        obl,
+        state="PENDING",
+        phase="rebuilding",
+        cursor={"stage": "rebuilding", "after_tx_id": None, "rebuild_cursor": {"corrupt": True}},
+    )
+    res_recovered = handle_projection_repair(ctx, bad_cursor_obl, _budget(ops=256), actor=actor)
+    assert res_recovered.completed is True
+    assert res_recovered.progress_scope is ProgressScope.OBLIGATION_COMPLETE
+
+
+def test_closed_gc_tight_budget_delegates_shared_retry_backoff(tmp_path: Path) -> None:
+    ctx, durable, store, _task_store, _ptx, _fences, _dep_graph, _dep_index, _obs_index = _setup(tmp_path)
+    actor = _actor()
+    gen_dir = store.layout.tmp_dir / _RUNTIME_B.value / "old-gen-tight"
+    gen_dir.mkdir(parents=True)
+    (gen_dir / "a.tmp").write_bytes(b"a")
+    (gen_dir / "b.tmp").write_bytes(b"b")
+    (gen_dir / "c.tmp").write_bytes(b"c")
+    obl_store = project.ObligationStore(store.layout, storage=durable, locks=store.locks)
+    obl = obl_store.enqueue_obligation(
+        obligation_id=kernel.OperationId("gc-tight-budget"),
+        obligation_kind="closed_gc",
+        target_id="gc",
+        tx_id=kernel.TxId("tx-gc-tight"),
+        actor=actor,
+        payload={
+            "closed_tmp_generations": [{"runtime_id": _RUNTIME_B.value, "build_gen": "old-gen-tight"}],
+        },
+        created_at=_UTC,
+        due_at=_UTC,
+    ).record
+    assert obl is not None
+    res = handle_closed_gc(ctx, obl, _budget(items=1, ops=1), actor=actor)
+    assert res.completed is False
+    assert res.wait_scope is WaitScope.BUDGET_EXHAUSTED
+    assert res.retry_after_seconds is None
+
+
+def test_task_cleanup_exhausted_budget_during_ack_recording(tmp_path: Path) -> None:
+    ctx, _durable, store, task_store, ptx, _fences, _dep_graph, _dep_index, _obs_index = _setup(tmp_path)
+    _register_machine(store, _MACHINE_A, _RUNTIME_A, _HOST_A)
+    tid = _task_id(402)
+    _put_task(task_store, ptx, tid, phase="succeeded")
+    prepared, obl = _prepare_cleanup(store, tid, machines=(_MACHINE_A,))
+    ack = _make_ack(prepared, receipt_id="rcpt-exhausted", label="rcpt-exhausted")
+    exhausted = _budget(items=1, ops=1)
+    exhausted.consume_item()
+    res = handle_task_cleanup(ctx, obl, exhausted, actor=_actor(), completed_local_acks=(ack,))
+    assert res.next_state == "PENDING"
+    assert res.wait_scope is WaitScope.BUDGET_EXHAUSTED
+    assert res.retry_after_seconds is None
+    assert res.recorded_local_acks == ()
+
+
+def test_task_cleanup_clears_waiver_cursor_after_full_pass(tmp_path: Path) -> None:
+    ctx, _durable, store, task_store, ptx, _fences, _dep_graph, _dep_index, _obs_index = _setup(tmp_path)
+    _register_machine(store, _MACHINE_A, _RUNTIME_A, _HOST_A)
+    reg_b = store.register_machine(
+        project.RegisterMachineRequest(
+            machine_name=_MACHINE_B,
+            runtime_id=_RUNTIME_B,
+            shared_root=store.layout.shared_root,
+            host_id=_HOST_B,
+            lease_ttl_seconds=10.0,
+            now_utc=datetime(2026, 12, 21, 9, 59, 0, tzinfo=timezone.utc),
+        ),
+        actor=_actor(_MACHINE_B, kernel.PrincipalKind.CLI),
+    )
+    tid = _task_id(403)
+    _put_task(task_store, ptx, tid, phase="succeeded")
+    prepared, obl = _prepare_cleanup(store, tid, machines=(_MACHINE_A, _MACHINE_B))
+    # Persist a stale waiver_after_machine cursor into ObligationStore; full pass must clear it.
+    obl_store = project.ObligationStore(store.layout, storage=ctx.store._storage, locks=store.locks)
+    committed_stale = obl_store.commit_obligation_step(
+        project.CommitObligationStepRequest(
+            expected_key=obl.key,
+            tx_id=kernel.TxId("tx-seed-stale-waiver"),
+            next_state="PENDING",
+            next_phase="awaiting_acks",
+            next_cursor={"waiver_after_machine": "zzz-later"},
+            next_due_at=_UTC_STR,
+            updated_at=_UTC_STR,
+        ),
+        actor=_actor(principal=kernel.PrincipalKind.CLI),
+    )
+    assert committed_stale.status == "committed" and committed_stale.record is not None
+    stale_cursor_obl = committed_stale.record
+    clock_obs = kernel.ClockObservation(
+        observation_id="obs-retire-b-clear",
+        provider=kernel.ClockProviderKind.CHRONY,
+        observed_at=_UTC,
+        monotonic_observed_at=1.0,
+        boot_id=kernel.BootId("00000000-0000-4000-8000-000000000002"),
+        lower_error_seconds=0.0,
+        upper_error_seconds=0.0,
+        max_drift_rate=1e-4,
+        provider_margin_seconds=0.1,
+    )
+    store.retire_machine(
+        project.RetireMachineRequest(
+            machine_name=_MACHINE_B,
+            expected_generation=reg_b.registration_generation,
+            reason="decommissioned",
+            now_utc=_UTC,
+        ),
+        reclaimer_clock=clock_obs,
+        actor=_actor(_MACHINE_B, kernel.PrincipalKind.CLI),
+    )
+    ack = _make_ack(prepared, receipt_id="rcpt-waive-clear", label="rcpt-waive-clear")
+    res_clear = handle_task_cleanup(ctx, stale_cursor_obl, _budget(), actor=_actor(), completed_local_acks=(ack,))
+    assert "waiver_after_machine" not in res_clear.next_cursor
+    # Next step re-scans from the start and waives _MACHINE_B!
+    next_obl = _replace_obligation(
+        stale_cursor_obl,
+        state=res_clear.next_state,
+        phase=res_clear.next_phase,
+        cursor=dict(res_clear.next_cursor),
+    )
+    res_waived = handle_task_cleanup(ctx, next_obl, _budget(), actor=_actor())
+    assert res_waived.payload_updates is not None
+    assert res_waived.payload_updates["acknowledgements"][_MACHINE_B.value]["waived"] is True
+
+
+def test_compact_ready_breaks_on_live_head_and_compacts_stale_prefix(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.projections import ready as _ready
+    from qqtools.plugins.qexp.projections.runner.handlers_lifecycle import _compact_ready
+
+    ctx, durable, store, task_store, ptx, _fences, _dep_graph, _dep_index, _obs_index = _setup(tmp_path)
+    actor = _actor()
+    placement = kernel.TaskPlacement(mode=kernel.PlacementMode.MACHINES, machines=(_MACHINE_A,))
+    scope = project.ready_owner_scope_key(placement)
+    threshold = _ready.READY_STALE_PREFIX_COMPACT_THRESHOLD
+
+    # Create threshold+1 queued tasks, rebuild ready owner, then cancel the first `threshold` tasks so prefix is stale.
+    tids = [_task_id(500 + i) for i in range(threshold + 1)]
+    for i, tid in enumerate(tids):
+        _put_task(task_store, ptx, tid, phase="queued", tx_suffix=f"r-{i}")
+    ready_index = _ready.ReadyIndex(
+        ctx.layout,
+        project_id=ctx.project_id,
+        storage=durable,
+        locks=store.locks,
+        reader=ctx.reader,
+        project_store=store,
+    )
+    ready_index.rebuild_owner(scope, actor=actor, updated_at=_UTC)
+    for i, tid in enumerate(tids[:threshold]):
+        _put_task(task_store, ptx, tid, phase="cancelled", expected_rev=1, tx_suffix=f"c-{i}")
+
+    compacted, exhausted, resume_bucket = _compact_ready(ctx, scope, ready_index, _budget(ops=2 * threshold + 4), actor)
+    assert exhausted is False
+    assert resume_bucket is None
+    assert compacted >= 1
+
+    # Now entry 0 is live while trailing entries are stale -> must break immediately at entry 0 (0 compactions).
+    live_tid = tids[threshold]
+    trailing_tids = [_task_id(550 + i) for i in range(threshold)]
+    for i, tid in enumerate(trailing_tids):
+        _put_task(task_store, ptx, tid, phase="queued", tx_suffix=f"tr-{i}")
+    ready_index.rebuild_owner(scope, actor=actor, updated_at=_UTC)
+    for i, tid in enumerate(trailing_tids):
+        _put_task(task_store, ptx, tid, phase="cancelled", expected_rev=1, tx_suffix=f"tc-{i}")
+    assert store.reader.read_task(live_tid, ensure_durable=True).phase == "queued"
+    live_head_compacted, live_head_exhausted, _ = _compact_ready(
+        ctx, scope, ready_index, _budget(ops=2 * threshold + 4), actor
+    )
+    assert live_head_exhausted is False
+    assert live_head_compacted == 0
+
+
+def test_closed_gc_multi_turn_tight_budget_with_cow_pages(tmp_path: Path) -> None:
+    ctx, durable, store, task_store, ptx, _fences, _dep_graph, _dep_index, obs_index = _setup(tmp_path)
+    actor = _actor()
+    tid = _task_id(601)
+    _put_task(task_store, ptx, tid, phase="succeeded")
+    obs_scope = observation_shard_scope_key(tid)
+    obs_index.rebuild_shard(obs_scope.value.removeprefix("obs:"), actor=actor, updated_at=_UTC)
+
+    # Create several aged retired tmp files + retired CoW pages so multiple tight-budget turns are required.
+    gen_dir = store.layout.tmp_dir / _RUNTIME_B.value / "old-gen-mt"
+    gen_dir.mkdir(parents=True)
+    for i in range(4):
+        (gen_dir / f"f{i}.tmp").write_bytes(b"tmp")
+    leaf_dir = default_leaf_base_dir(store.layout, obs_scope)
+    cow = CowPageStore(leaf_dir, project_id=_PROJECT_ID, domain="observation", scope_key=obs_scope, storage=durable)
+    old_mtime = _UTC.timestamp() - 300.0
+    for i in range(2):
+        p = cow.write_page(
+            incarnation="2" * 32,
+            page_rev=1,
+            page_index=i,
+            entries=({"k": f"old-{i}"},),
+            min_key=(f"k{i}",),
+            max_key=(f"k{i}",),
+            rel_path=f"pages/mt-old-{i}.json",
+        )
+        os.utime(leaf_dir / p.page_path, (old_mtime, old_mtime))
+
+    obl_store = project.ObligationStore(store.layout, storage=durable, locks=store.locks)
+    obl = obl_store.enqueue_obligation(
+        obligation_id=kernel.OperationId("gc-multi-turn-tight"),
+        obligation_kind="closed_gc",
+        target_id="gc",
+        tx_id=kernel.TxId("tx-gc-mt"),
+        actor=actor,
+        payload={
+            "closed_tmp_generations": [{"runtime_id": _RUNTIME_B.value, "build_gen": "old-gen-mt"}],
+            "cow_gc_scopes": [obs_scope.value],
+            "grace_seconds": 60.0,
+            "retain_manifests": 2,
+        },
+        created_at=_UTC,
+        due_at=_UTC,
+    ).record
+    assert obl is not None
+
+    current = obl
+    steps = []
+    for _ in range(30):
+        res = handle_closed_gc(ctx, current, _budget(items=64, ops=10), actor=actor)
+        steps.append(res)
+        if res.completed:
+            break
+        assert res.wait_scope is WaitScope.BUDGET_EXHAUSTED
+        assert res.retry_after_seconds is None
+        current = _replace_obligation(
+            current,
+            state=res.next_state,
+            phase=res.next_phase,
+            cursor=dict(res.next_cursor),
+            idle_blocking=res.idle_blocking,
+            wait_scope=res.wait_scope,
+        )
+    assert len(steps) >= 2
+    assert steps[-1].completed is True
+    assert not gen_dir.exists()
+    assert not (leaf_dir / "pages/mt-old-0.json").exists()
+    assert not (leaf_dir / "pages/mt-old-1.json").exists()
+
+
+def test_closed_gc_auto_discovery_resumes_across_tight_budgets(tmp_path: Path) -> None:
+    ctx, durable, store, task_store, ptx, _fences, _dep_graph, _dep_index, obs_index = _setup(tmp_path)
+    actor = _actor()
+    tid = _task_id(701)
+    _put_task(task_store, ptx, tid, phase="succeeded")
+    obs_scope = observation_shard_scope_key(tid)
+    obs_index.rebuild_shard(obs_scope.value.removeprefix("obs:"), actor=actor, updated_at=_UTC)
+    leaf_dir = default_leaf_base_dir(store.layout, obs_scope)
+    cow = CowPageStore(leaf_dir, project_id=_PROJECT_ID, domain="observation", scope_key=obs_scope, storage=durable)
+    old_mtime = _UTC.timestamp() - 300.0
+    p = cow.write_page(
+        incarnation="3" * 32,
+        page_rev=1,
+        page_index=0,
+        entries=({"k": "disc-old"},),
+        min_key=("k0",),
+        max_key=("k0",),
+        rel_path="pages/disc-old.json",
+    )
+    os.utime(leaf_dir / p.page_path, (old_mtime, old_mtime))
+
+    obl_store = project.ObligationStore(store.layout, storage=durable, locks=store.locks)
+    # Omit cow_gc_scopes to exercise resumable automatic discovery across tight budgets.
+    obl = obl_store.enqueue_obligation(
+        obligation_id=kernel.OperationId("gc-auto-disc"),
+        obligation_kind="closed_gc",
+        target_id="gc",
+        tx_id=kernel.TxId("tx-gc-auto-disc"),
+        actor=actor,
+        payload={"grace_seconds": 60.0, "retain_manifests": 2},
+        created_at=_UTC,
+        due_at=_UTC,
+    ).record
+    assert obl is not None
+
+    current = obl
+    steps = []
+    for _ in range(30):
+        res = handle_closed_gc(ctx, current, _budget(items=64, ops=10), actor=actor)
+        steps.append(res)
+        if res.completed:
+            break
+        assert res.wait_scope is WaitScope.BUDGET_EXHAUSTED
+        assert res.retry_after_seconds is None
+        current = _replace_obligation(
+            current,
+            state=res.next_state,
+            phase=res.next_phase,
+            cursor=dict(res.next_cursor),
+            idle_blocking=res.idle_blocking,
+            wait_scope=res.wait_scope,
+        )
+    assert len(steps) >= 2
+    assert any("cow_disc_root_idx" in s.next_cursor for s in steps[:-1])
+    assert steps[-1].completed is True
+    assert not (leaf_dir / "pages/disc-old.json").exists()

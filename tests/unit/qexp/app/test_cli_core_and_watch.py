@@ -899,7 +899,12 @@ def test_shared_terminal_probes_and_runtime_root_fast_path_parity(tmp_path: Path
 
     cases = [
         (
-            ["--machine-runtime-root", str(canon_rt), "--runtime-root", str(alias_rt), "use", "--show"],
+            ["--machine-runtime-root", str(canon_rt), "use", "--show"],
+            {"HOME": str(home_dir), "QEXP_MACHINE_RUNTIME_ROOT": str(env_rt)},
+            canon_rt,
+        ),
+        (
+            ["--machine-runtime-root", str(canon_rt), "--runtime-root", str(canon_rt), "use", "--show"],
             {"HOME": str(home_dir), "QEXP_MACHINE_RUNTIME_ROOT": str(env_rt)},
             canon_rt,
         ),

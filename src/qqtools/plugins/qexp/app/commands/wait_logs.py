@@ -12,10 +12,12 @@ Strict contracts:
 
 from __future__ import annotations
 
-import errno
+import math
 import os
 import secrets
+import socket
 import stat
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -34,15 +36,30 @@ from ...isolation import (
     OneShotIsolatedPort,
     OperationKind,
     PortRequest,
+    run_isolated_readonly_json,
 )
+from ...isolation.codec import FRAME_FLAG_RESPONSE, FrameReader, FrameWriter
 from ...machine.paths import MachinePaths
 from ...machine.registry import ProjectRegistry
 from ...projections.coverage.vector import CoverageEnvelope, CoverageState, ProjectionReasonCode
+from ...storage.codec import StrictJsonCodec
+from ..queries._task_io import LogReadKind, classify_log_os_error
 from ..queries.facade import QueryFacade
 from ..queries.tasks import DEFAULT_LOG_RANGE_MAX_BYTES, inspect_task, list_task_attempts, read_task_log_range
-from .context import resolve_target
-from .models import MultiWaitResult, OperationalError, TimeoutCommandError, UsageError, WaitResult
-from .task_ops import coerce_task_id
+from .context import PHASE_HANDLES, resolve_project, resolve_target
+from .models import (
+    AmbiguousTargetError,
+    CommandError,
+    MultiWaitResult,
+    OperationalError,
+    ProjectResolution,
+    RemediationStep,
+    TargetCandidate,
+    TimeoutCommandError,
+    UsageError,
+    WaitResult,
+)
+from .task_ops import coerce_task_id, collect_frozen_targets
 
 _TERMINAL_PHASES: Final[frozenset[str]] = frozenset({"succeeded", "failed", "cancelled", "cleaned"})
 _STOP_FOLLOW_PHASES: Final[frozenset[str]] = _TERMINAL_PHASES | frozenset({"missing"})
@@ -216,6 +233,7 @@ def _reserve_next_attempt_number_direct(
 class _AttemptPinDecision:
     pinned_attempt_id: str | None
     superseded: bool = False
+    stale_attempt: bool = False
     reported_attempt_id: str | None = None
     detail: str | None = None
 
@@ -251,6 +269,8 @@ def _reconcile_attempt_pin(
                 reported_attempt_id=reserved_aid,
                 detail=f"Task {tid.value} reserved attempt #{expected_next} was superseded by attempt #{cur_att_num}.",
             )
+        if expected_next is not None and cur_att_num is not None and cur_att_num < expected_next:
+            return _AttemptPinDecision(pinned_attempt_id=None, stale_attempt=True)
         pinned_attempts[key] = observed_attempt_id
         pinned_id = observed_attempt_id
     elif pinned_id is None and observed_attempt_id is None and eff_phase in _WAIT_DONE_PHASES:
@@ -460,17 +480,20 @@ def _poll_task_isolated(
     att_id = entries.get("attempt_id")
     eff_att = att_id if type(att_id) is str else None
     next_att_num = _parse_next_attempt_number_from_entries(entries)
+    shared_outcome = entries.get("shared_outcome")
+    shared_terminal_proof = (
+        verdict is kernel.ProofVerdict.VERIFIED
+        and entries.get("shared_settled") == "true"
+        and entries.get("shared_proof_kind") == "terminal_attempt"
+        and type(shared_outcome) is str
+        and shared_outcome in _WAIT_DONE_PHASES
+    )
     if pinned_attempt_id is not None:
         if eff_att is not None and eff_att != pinned_attempt_id:
             return _TaskPollOutcome(
                 "superseded", pinned_attempt_id, True, False, True, kernel.ProofVerdict.VERIFIED, None, None
             )
-        shared_outcome = entries.get("shared_outcome")
-        if (
-            entries.get("shared_settled") == "true"
-            and type(shared_outcome) is str
-            and shared_outcome in _WAIT_DONE_PHASES
-        ):
+        if shared_terminal_proof:
             return _TaskPollOutcome(
                 shared_outcome,
                 pinned_attempt_id,
@@ -486,9 +509,10 @@ def _poll_task_isolated(
         return _TaskPollOutcome(
             None, None, False, False, False, kernel.ProofVerdict.UNVERIFIED, reason_ref, "missing task_phase"
         )
-    terminal = phase in _WAIT_DONE_PHASES or entries.get("shared_settled") == "true"
+    eff_phase = shared_outcome if shared_terminal_proof else phase
+    terminal = shared_terminal_proof or phase in _WAIT_DONE_PHASES
     return _TaskPollOutcome(
-        phase,
+        eff_phase,
         eff_att,
         bool(terminal),
         False,
@@ -901,6 +925,9 @@ def _poll_one(
                 view.coverage,
                 f"Task {tid.value} is {ovr_phase}.",
             ), False
+    if pin.stale_attempt:
+        cur_att_id = None
+        cur_att = None
     att_id = cur_att_id if cur_att_id is not None else (pinned_id or cur.attempt_id)
     exit_code = cur_att.exit_code if cur_att is not None else None
     return WaitResult(
@@ -936,20 +963,35 @@ def wait_for_tasks(
     facade: QueryFacade | None = None,
     pinned_attempts: Mapping[str, str | None] | None = None,
     scan_limit: int = 200,
+    deadline_mono: float | None = None,
+    started_mono: float | None = None,
     monotonic_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> MultiWaitResult:
     """Wait on multiple tasks or a group target in ``all`` or ``any`` mode."""
     if mode not in {"all", "any"}:
         raise UsageError(f"mode must be 'all' or 'any', got {mode!r}.", code="invalid_wait_mode")
-    if timeout_seconds is not None and timeout_seconds <= 0.0:
-        raise UsageError("timeout_seconds must be > 0 when provided.", code="invalid_timeout")
-    started = monotonic_fn()
-    deadline = None if timeout_seconds is None else started + timeout_seconds
+    if timeout_seconds is not None and (not math.isfinite(timeout_seconds) or timeout_seconds <= 0.0):
+        raise UsageError("timeout_seconds must be finite and > 0 when provided.", code="invalid_timeout")
+    if deadline_mono is not None and (
+        type(deadline_mono) is bool or not isinstance(deadline_mono, (int, float)) or not math.isfinite(deadline_mono)
+    ):
+        raise UsageError("deadline_mono must be finite when provided.", code="invalid_timeout")
+    if not math.isfinite(poll_interval_seconds) or poll_interval_seconds < 0.0:
+        raise UsageError("poll_interval_seconds must be finite and >= 0.", code="invalid_interval")
+    started = monotonic_fn() if started_mono is None else float(started_mono)
+    if deadline_mono is not None:
+        deadline: float | None = float(deadline_mono)
+    elif timeout_seconds is not None:
+        deadline = started + timeout_seconds
+    else:
+        deadline = None
+    is_timed = deadline is not None
     root_path = Path(shared_root)
     rt_path = None if runtime_root is None else Path(runtime_root)
 
-    if timeout_seconds is not None:
+    if is_timed:
+        assert deadline is not None
         if not use_isolation and isolated_port is None:
             raise UsageError(
                 "Timed wait requires isolated observation (use_isolation=False is forbidden with timeout_seconds).",
@@ -959,6 +1001,14 @@ def wait_for_tasks(
             raise UsageError(
                 "Timed wait requires runtime_root (or injected isolated_port) for OneShotIsolatedPort.",
                 code="isolation_required",
+            )
+        if deadline - monotonic_fn() <= 0.0:
+            elapsed_now = max(0.0, monotonic_fn() - started)
+            labels = [coerce_task_id(raw).value for raw in selectors] if selectors else [f"group:{group}"]
+            return _aggregate_wait_results(
+                [_timeout_result(label, elapsed_now, "timed out before polling") for label in labels],
+                elapsed=elapsed_now,
+                timed_out=True,
             )
         task_ids: list[kernel.TaskId] = []
         seen: set[kernel.TaskId] = set()
@@ -1241,7 +1291,7 @@ def wait_for_tasks(
     )
     if isolated_port is not None:
         port: Any | None = isolated_port
-    elif timeout_seconds is not None and use_isolation and rt_path is not None:
+    elif is_timed and use_isolation and rt_path is not None:
         port = OneShotIsolatedPort(
             rt_path,
             runtime_id=runtime_id or bk.runtime_id,
@@ -1339,6 +1389,8 @@ def wait_for_task(
     allow_volatile_for_test: bool = False,
     facade: QueryFacade | None = None,
     attempt_id: str | None = None,
+    deadline_mono: float | None = None,
+    started_mono: float | None = None,
     monotonic_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> WaitResult:
@@ -1361,23 +1413,67 @@ def wait_for_task(
         allow_volatile_for_test=allow_volatile_for_test,
         facade=facade,
         pinned_attempts={tid.value: attempt_id} if attempt_id is not None else None,
+        deadline_mono=deadline_mono,
+        started_mono=started_mono,
         monotonic_fn=monotonic_fn,
         sleep_fn=sleep_fn,
     ).results[0]
 
 
-def _read_raw_log_slice(
-    logs_root: Path, rel: Path, *, offset: int | None, max_bytes: int
-) -> tuple[bytes, int, int, tuple[int, int]] | tuple[None, str]:
+_FATAL_LOG_CODES: Final[frozenset[str]] = frozenset({"unsafe_log_path", "log_unreadable", "task_unreadable"})
+
+
+def check_finite_log_coverage(meta: Any, task_id: str, *, stderr_stream: StderrSink | None = None) -> None:
+    """Raise if a finite log probe failed with a fatal/unreadable code or unverified coverage."""
+    reason = getattr(meta, "reason", None)
+    reason_code = reason.code if reason is not None else "attempt_not_found"
+    if reason_code in _FATAL_LOG_CODES or reason_code == "log_transient_error":
+        _write_stderr_line(stderr_stream, f"qexp logs: {reason_code} for {task_id}.")
+        raise OperationalError(f"Log for {task_id} is unavailable ({reason_code}).", code=reason_code)
+    meta_cov = getattr(meta, "coverage", None)
+    if meta_cov is not None and meta_cov.state is not CoverageState.VERIFIED:
+        err_code = "coverage_unverified" if reason_code in {"attempt_not_found", "unknown"} else reason_code
+        _write_stderr_line(stderr_stream, f"qexp logs: {err_code} for {task_id}.")
+        raise OperationalError(
+            f"Cannot read logs for {task_id} while coverage is {meta_cov.state.value} ({reason_code}).",
+            code=err_code,
+            reason=reason or meta_cov.reason,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _LogReadResult:
+    kind: LogReadKind
+    data: bytes = b""
+    start: int = 0
+    total: int = 0
+    inode_key: tuple[int, int] | None = None
+    code: str = ""
+
+
+@dataclass(slots=True)
+class _LogFollowState:
+    last_inode: tuple[int, int] | None = None
+    file_observed: bool = False
+    tail_pending: bool = False
+    path_validated: bool = False
+    cursor_offset: int | None = None
+    read_cap: int = _READ_CHUNK_BYTES
+    transient_active: bool = False
+    transient_count: int = 0
+    terminal_checked: bool = False
+    terminal_retry_done: bool = False
+
+
+def _read_raw_log_slice(logs_root: Path, rel: Path, *, offset: int | None, max_bytes: int) -> _LogReadResult:
     """Read raw bytes via confined ``O_NOFOLLOW`` descriptors without decoding."""
     _st.check_io_boundary(logs_root)
     _st.check_io_boundary(logs_root / rel)
     try:
         dir_fd = os.open(logs_root, _DIR_FLAGS)
-    except FileNotFoundError:
-        return None, "log_not_found"
-    except OSError:
-        return None, "log_unreadable"
+    except OSError as exc:
+        err_kind, err_code = classify_log_os_error(exc)
+        return _LogReadResult(kind=err_kind, code=err_code)
     file_fd = -1
     try:
         for part in rel.parts[:-1]:
@@ -1387,29 +1483,132 @@ def _read_raw_log_slice(
         file_fd = os.open(rel.name, _FILE_FLAGS, dir_fd=dir_fd)
         st = os.fstat(file_fd)
         if not stat.S_ISREG(st.st_mode):
-            return None, "unsafe_log_path"
+            return _LogReadResult(kind="unsafe", code="unsafe_log_path")
         total = st.st_size
         start = max(0, total - max_bytes) if offset is None else offset
         if start >= total:
-            return b"", start, total, (st.st_dev, st.st_ino)
+            return _LogReadResult(kind="ok", data=b"", start=start, total=total, inode_key=(st.st_dev, st.st_ino))
         os.lseek(file_fd, start, os.SEEK_SET)
         remaining = min(max_bytes, total - start)
         chunks: list[bytes] = []
         while remaining > 0 and (chunk := os.read(file_fd, min(_READ_CHUNK_BYTES, remaining))):
             chunks.append(chunk)
             remaining -= len(chunk)
-        return b"".join(chunks), start, total, (st.st_dev, st.st_ino)
+        return _LogReadResult(
+            kind="ok",
+            data=b"".join(chunks),
+            start=start,
+            total=total,
+            inode_key=(st.st_dev, st.st_ino),
+        )
     except (_st.IoBoundaryViolationError, _st.ReadOnlyViolationError):
         raise
-    except FileNotFoundError:
-        return None, "log_not_found"
     except OSError as exc:
-        return None, "unsafe_log_path" if exc.errno == errno.ELOOP else "log_unreadable"
+        err_kind, err_code = classify_log_os_error(exc)
+        return _LogReadResult(kind=err_kind, code=err_code)
     finally:
         for fd in (file_fd, dir_fd):
             if fd >= 0:
                 with suppress(OSError):
                     os.close(fd)
+
+
+def _validate_log_path_outcome(
+    layout: project.ProjectLayout, tid: kernel.TaskId, aid: kernel.AttemptId
+) -> _LogReadResult | None:
+    """Validate attempt log path, returning a typed failure outcome or ``None`` when safe."""
+    try:
+        project.validate_safe_attempt_log_path(layout.shared_root, tid, aid)
+        return None
+    except (_st.SymlinkRejectedError, _st.InvalidFileTypeError, kernel.ValidationError):
+        return _LogReadResult(kind="unsafe", code="unsafe_log_path")
+    except OSError as exc:
+        err_kind, err_code = classify_log_os_error(exc)
+        return _LogReadResult(kind=err_kind, code=err_code)
+
+
+def _read_tail_lines_raw(
+    qf: QueryFacade,
+    logs_dir: Path,
+    rel: Path,
+    tail_lines: int,
+    *,
+    initial_chunk_bytes: int = _READ_CHUNK_BYTES,
+    max_scan_bytes: int = 16 * 1024 * 1024,
+) -> _LogReadResult:
+    """Read the last ``tail_lines`` raw ``\\n``-delimited lines with typed error classification."""
+    head = qf.run_read_only(lambda: _read_raw_log_slice(logs_dir, rel, offset=0, max_bytes=0))
+    if head.kind != "ok":
+        return head
+
+    total = head.total
+    expected_inode = head.inode_key
+    win_end = total
+    chunk_size = max(1, initial_chunk_bytes)
+    chunks: list[bytes] = []
+    scanned = 0
+    newline_count = 0
+    while win_end > 0 and scanned < max_scan_bytes:
+        win_len = min(win_end, chunk_size, max_scan_bytes - scanned)
+        win_start = win_end - win_len
+        part_res = qf.run_read_only(
+            lambda s=win_start, n=win_len: _read_raw_log_slice(logs_dir, rel, offset=s, max_bytes=n)
+        )
+        if part_res.kind != "ok":
+            return part_res
+        # Guard generation consistency across reopened backward scan windows.
+        if (
+            (expected_inode is not None and part_res.inode_key != expected_inode)
+            or part_res.total < total
+            or len(part_res.data) < win_len
+        ):
+            return _LogReadResult(kind="transient", code="log_transient_error")
+        chunks.append(part_res.data)
+        scanned += len(part_res.data)
+        newline_count += part_res.data.count(b"\n")
+        win_end = win_start
+        if win_start == 0 or newline_count > tail_lines:
+            break
+        chunk_size = min(chunk_size * 2, max_scan_bytes - scanned)
+    return _LogReadResult(
+        kind="ok",
+        data=_tail_newline_bytes(b"".join(reversed(chunks)), tail_lines),
+        start=0,
+        total=total,
+        inode_key=expected_inode,
+    )
+
+
+def _record_transient_error(
+    state: _LogFollowState,
+    err_code: str,
+    stderr_stream: StderrSink | None,
+    tid_value: str,
+    aid_value: str,
+) -> None:
+    if not state.transient_active:
+        state.transient_active = True
+        state.transient_count = 1
+        _write_stderr_line(
+            stderr_stream, f"qexp logs: temporary read error ({err_code}) for {tid_value}/{aid_value}; retrying."
+        )
+    else:
+        state.transient_count += 1
+
+
+def _record_transient_recovery(
+    state: _LogFollowState,
+    stderr_stream: StderrSink | None,
+    tid_value: str,
+    aid_value: str,
+) -> None:
+    if state.transient_active:
+        _write_stderr_line(
+            stderr_stream,
+            f"qexp logs: recovered reading log for {tid_value}/{aid_value} after {state.transient_count} transient error(s).",
+        )
+        state.transient_active = False
+        state.transient_count = 0
 
 
 def _is_attempt_finished(
@@ -1488,12 +1687,40 @@ def stream_task_logs(
         if init_att is not None:
             eff_attempt_id = init_att.attempt_id
 
+    use_tail_lines = tail_lines is not None and offset is None
+    state = _LogFollowState(tail_pending=use_tail_lines, cursor_offset=cursor_offset, read_cap=read_cap)
+
     meta = read_task_log_range(qf, tid, attempt_id=eff_attempt_id, max_bytes=1, shared_root=root_path)
-    while meta.attempt_id is None:
+    while True:
         reason_code = meta.reason.code if meta.reason is not None else "attempt_not_found"
-        if reason_code in {"unsafe_log_path", "log_unreadable"}:
-            _write_stderr_line(stderr_stream, f"qexp logs: no attempt log for {tid.value} ({reason_code}).")
+        if reason_code in _FATAL_LOG_CODES:
+            _write_stderr_line(stderr_stream, f"qexp logs: {reason_code} for {tid.value}.")
             raise OperationalError(f"Log for {tid.value} is unavailable ({reason_code}).", code=reason_code)
+        if reason_code == "log_transient_error":
+            if not follow:
+                _write_stderr_line(stderr_stream, f"qexp logs: {reason_code} for {tid.value}.")
+                raise OperationalError(f"Log for {tid.value} is unavailable ({reason_code}).", code=reason_code)
+            _record_transient_error(
+                state, reason_code, stderr_stream, tid.value, meta.attempt_id or eff_attempt_id or tid.value
+            )
+            if (stop_event is not None and stop_event.is_set()) or (
+                max_follow_seconds is not None and (monotonic_fn() - started) >= max_follow_seconds
+            ):
+                _write_stderr_line(stderr_stream, f"qexp logs: follow limit reached for {tid.value}.")
+                return 0
+            if inspect_task(qf, tid, shared_root=root_path, enable_pull=False).phase in _STOP_FOLLOW_PHASES:
+                if state.terminal_retry_done:
+                    _write_stderr_line(stderr_stream, f"qexp logs: {reason_code} for {tid.value}.")
+                    raise OperationalError(f"Log for {tid.value} is unavailable ({reason_code}).", code=reason_code)
+                state.terminal_retry_done = True
+            if poll_interval_seconds > 0.0:
+                sleep_fn(poll_interval_seconds)
+            meta = read_task_log_range(qf, tid, attempt_id=eff_attempt_id, max_bytes=1, shared_root=root_path)
+            continue
+        if not follow:
+            check_finite_log_coverage(meta, tid.value, stderr_stream=stderr_stream)
+        if meta.attempt_id is not None:
+            break
         if (
             follow
             and eff_attempt_id is None
@@ -1509,128 +1736,110 @@ def stream_task_logs(
         return 0
     try:
         aid = kernel.AttemptId.parse(meta.attempt_id)
-        project.validate_safe_attempt_log_path(layout.shared_root, tid, aid)
-    except (_st.SymlinkRejectedError, _st.InvalidFileTypeError, kernel.ValidationError) as exc:
+    except kernel.ValidationError as exc:
         _write_stderr_line(stderr_stream, f"qexp logs: unsafe log path for {tid.value}/{meta.attempt_id}.")
         raise OperationalError(f"Unsafe log path for {tid.value}/{meta.attempt_id}.", code="unsafe_log_path") from exc
 
     rel = Path(tid.value) / f"{aid.value}.log"
-    if tail_lines is not None and offset is None:
-        raw_tail, tail_total = read_task_log_tail_lines(
-            tid,
-            tail_lines,
-            shared_root=root_path,
-            attempt_id=aid.value,
-            runtime_root=rt_path,
-            stderr_stream=stderr_stream,
-            facade=qf,
-        )
-        if raw_tail:
-            _write_stdout_bytes(stdout_stream, raw_tail)
-            total_written += len(raw_tail)
-        cursor_offset = tail_total
-    last_inode: tuple[int, int] | None = None
-    terminal_retry_done = False
     while True:
-        res = qf.run_read_only(
-            lambda: _read_raw_log_slice(layout.logs_dir, rel, offset=cursor_offset, max_bytes=read_cap)
-        )
-        if res[0] is None:
-            err_code = res[1]
-            if err_code in {"unsafe_log_path", "log_unreadable"}:
-                _write_stderr_line(stderr_stream, f"qexp logs: {err_code} for {tid.value}/{aid.value}.")
-                raise OperationalError(f"Log for {tid.value}/{aid.value} is unavailable ({err_code}).", code=err_code)
-            if err_code != "log_not_found" or not follow:
-                _write_stderr_line(stderr_stream, f"qexp logs: {err_code} for {tid.value}/{aid.value}.")
-                if not follow:
-                    return total_written
+        was_tail = state.tail_pending and use_tail_lines
+        if not state.path_validated:
+            val_err = _validate_log_path_outcome(layout, tid, aid)
+            if val_err is None:
+                state.path_validated = True
+                res = (
+                    _read_tail_lines_raw(qf, layout.logs_dir, rel, tail_lines)
+                    if was_tail and tail_lines is not None
+                    else qf.run_read_only(
+                        lambda: _read_raw_log_slice(
+                            layout.logs_dir, rel, offset=state.cursor_offset, max_bytes=state.read_cap
+                        )
+                    )
+                )
+            else:
+                res = val_err
+        elif was_tail:
+            assert tail_lines is not None
+            res = _read_tail_lines_raw(qf, layout.logs_dir, rel, tail_lines)
         else:
-            raw_bytes, start_pos, file_size, inode_key = res  # type: ignore[misc]
-            if last_inode is not None and inode_key != last_inode:
-                _write_stderr_line(stderr_stream, f"qexp logs: log rotated for {tid.value}/{aid.value}; restarting.")
-                last_inode = inode_key
-                if tail_lines is not None:
-                    raw_tail, tail_total = read_task_log_tail_lines(
-                        tid,
-                        tail_lines,
-                        shared_root=root_path,
-                        attempt_id=aid.value,
-                        runtime_root=rt_path,
-                        stderr_stream=stderr_stream,
-                        facade=qf,
+            res = qf.run_read_only(
+                lambda: _read_raw_log_slice(layout.logs_dir, rel, offset=state.cursor_offset, max_bytes=state.read_cap)
+            )
+        if res.kind != "ok":
+            if res.kind in {"unsafe", "permanent"}:
+                _write_stderr_line(stderr_stream, f"qexp logs: {res.code} for {tid.value}/{aid.value}.")
+                raise OperationalError(f"Log for {tid.value}/{aid.value} is unavailable ({res.code}).", code=res.code)
+            if res.kind == "transient":
+                if not follow:
+                    _write_stderr_line(stderr_stream, f"qexp logs: {res.code} for {tid.value}/{aid.value}.")
+                    raise OperationalError(
+                        f"Log for {tid.value}/{aid.value} is unavailable ({res.code}).", code=res.code
                     )
-                    if raw_tail:
-                        _write_stdout_bytes(stdout_stream, raw_tail)
-                        total_written += len(raw_tail)
-                    cursor_offset = tail_total
+                _record_transient_error(state, res.code, stderr_stream, tid.value, aid.value)
+            elif not follow:
+                _write_stderr_line(stderr_stream, f"qexp logs: {res.code} for {tid.value}/{aid.value}.")
+                return total_written
+            if stop_event is not None and stop_event.is_set():
+                return total_written
+            if max_follow_seconds is not None and (monotonic_fn() - started) >= max_follow_seconds:
+                _write_stderr_line(stderr_stream, f"qexp logs: follow limit reached for {tid.value}.")
+                return total_written
+            if state.terminal_checked or _is_attempt_finished(qf, root_path, tid, aid):
+                state.terminal_checked = True
+                if not state.terminal_retry_done:
+                    state.terminal_retry_done = True
+                    if poll_interval_seconds > 0.0:
+                        sleep_fn(poll_interval_seconds)
+                    continue
+                _write_stderr_line(stderr_stream, f"qexp logs: {res.code} for {tid.value}/{aid.value}.")
+                raise OperationalError(
+                    f"Log for terminal task {tid.value}/{aid.value} is unavailable ({res.code}).",
+                    code=res.code,
+                )
+            if poll_interval_seconds > 0.0:
+                sleep_fn(poll_interval_seconds)
+            continue
+
+        _record_transient_recovery(state, stderr_stream, tid.value, aid.value)
+        if not was_tail and state.file_observed:
+            rotated = state.last_inode is not None and res.inode_key != state.last_inode
+            truncated = not rotated and state.cursor_offset is not None and res.total < state.cursor_offset
+            if rotated or truncated:
+                reason_word = "rotated" if rotated else "truncated"
+                _write_stderr_line(
+                    stderr_stream, f"qexp logs: log {reason_word} for {tid.value}/{aid.value}; restarting."
+                )
+                if use_tail_lines:
+                    state.tail_pending = True
                 elif tail_bytes is not None:
-                    cursor_offset, read_cap = None, tail_bytes
+                    state.cursor_offset, state.read_cap = None, tail_bytes
                 else:
-                    cursor_offset = 0
+                    state.cursor_offset = 0
+                state.file_observed = False
+                state.last_inode = None
                 continue
-            if cursor_offset is not None and file_size < cursor_offset:
-                _write_stderr_line(stderr_stream, f"qexp logs: log truncated for {tid.value}/{aid.value}; restarting.")
-                last_inode = inode_key
-                if tail_lines is not None:
-                    raw_tail, tail_total = read_task_log_tail_lines(
-                        tid,
-                        tail_lines,
-                        shared_root=root_path,
-                        attempt_id=aid.value,
-                        runtime_root=rt_path,
-                        stderr_stream=stderr_stream,
-                        facade=qf,
-                    )
-                    if raw_tail:
-                        _write_stdout_bytes(stdout_stream, raw_tail)
-                        total_written += len(raw_tail)
-                    cursor_offset = tail_total
-                elif tail_bytes is not None:
-                    cursor_offset, read_cap = None, tail_bytes
-                else:
-                    cursor_offset = 0
-                continue
-            last_inode = inode_key
-            if raw_bytes:
-                _write_stdout_bytes(stdout_stream, raw_bytes)
-                total_written += len(raw_bytes)
-            cursor_offset = start_pos + len(raw_bytes)
-            if cursor_offset < file_size:
-                read_cap = _READ_CHUNK_BYTES
-                continue
+
+        state.file_observed = True
+        state.tail_pending = False
+        state.last_inode = res.inode_key
+        if res.data:
+            _write_stdout_bytes(stdout_stream, res.data)
+            total_written += len(res.data)
+        state.cursor_offset = res.total if was_tail else (res.start + len(res.data))
+        if state.cursor_offset < res.total:
+            state.read_cap = _READ_CHUNK_BYTES
+            continue
 
         if not follow or (stop_event is not None and stop_event.is_set()):
             return total_written
         if max_follow_seconds is not None and (monotonic_fn() - started) >= max_follow_seconds:
             _write_stderr_line(stderr_stream, f"qexp logs: follow limit reached for {tid.value}.")
             return total_written
-        if _is_attempt_finished(qf, root_path, tid, aid):
-            tail = qf.run_read_only(
-                lambda: _read_raw_log_slice(layout.logs_dir, rel, offset=cursor_offset, max_bytes=_READ_CHUNK_BYTES)
-            )
-            if tail[0] is None:
-                tail_err = tail[1]
-                if tail_err == "unsafe_log_path":
-                    _write_stderr_line(stderr_stream, f"qexp logs: unsafe log path for {tid.value}/{aid.value}.")
-                    raise OperationalError(f"Unsafe log path for {tid.value}/{aid.value}.", code="unsafe_log_path")
-                if not terminal_retry_done:
-                    terminal_retry_done = True
-                    if poll_interval_seconds > 0.0:
-                        sleep_fn(poll_interval_seconds)
-                    continue
-                _write_stderr_line(stderr_stream, f"qexp logs: {tail_err} for {tid.value}/{aid.value}.")
-                raise OperationalError(
-                    f"Log for terminal task {tid.value}/{aid.value} is unavailable ({tail_err}).",
-                    code=tail_err,
-                )
-            if tail[0]:
-                raw_tail, tail_start, tail_total, _ = tail  # type: ignore[misc]
-                _write_stdout_bytes(stdout_stream, raw_tail)
-                total_written += len(raw_tail)
-                cursor_offset = tail_start + len(raw_tail)
-                if cursor_offset < tail_total:
-                    continue
+        if state.terminal_checked:
             return total_written
+        if _is_attempt_finished(qf, root_path, tid, aid):
+            state.terminal_checked = True
+            continue
         if poll_interval_seconds > 0.0:
             sleep_fn(poll_interval_seconds)
 
@@ -1667,11 +1876,10 @@ def read_task_log_tail_lines(
     qf = facade if facade is not None else QueryFacade(rt_path, shared_root=root_path, process_wide_guard=False)
     layout = project.ProjectLayout(root_path)
     meta = read_task_log_range(qf, tid, attempt_id=attempt_id, max_bytes=1, shared_root=root_path)
+    meta_reason_code = meta.reason.code if meta.reason is not None else "attempt_not_found"
+    check_finite_log_coverage(meta, tid.value, stderr_stream=stderr_stream)
     if meta.attempt_id is None:
-        reason_code = meta.reason.code if meta.reason is not None else "attempt_not_found"
-        _write_stderr_line(stderr_stream, f"qexp logs: no attempt log for {tid.value} ({reason_code}).")
-        if reason_code in {"unsafe_log_path", "log_unreadable"}:
-            raise OperationalError(f"Log for {tid.value} is unavailable ({reason_code}).", code=reason_code)
+        _write_stderr_line(stderr_stream, f"qexp logs: no attempt log for {tid.value} ({meta_reason_code}).")
         return b"", 0
     try:
         aid = kernel.AttemptId.parse(meta.attempt_id)
@@ -1679,50 +1887,508 @@ def read_task_log_tail_lines(
     except (_st.SymlinkRejectedError, _st.InvalidFileTypeError, kernel.ValidationError) as exc:
         _write_stderr_line(stderr_stream, f"qexp logs: unsafe log path for {tid.value}/{meta.attempt_id}.")
         raise OperationalError(f"Unsafe log path for {tid.value}/{meta.attempt_id}.", code="unsafe_log_path") from exc
+    except OSError as exc:
+        err_kind, err_code = classify_log_os_error(exc)
+        _write_stderr_line(stderr_stream, f"qexp logs: {err_code} for {tid.value}/{meta.attempt_id}.")
+        if err_kind == "missing":
+            return b"", 0
+        raise OperationalError(
+            f"Log for {tid.value}/{meta.attempt_id} is unavailable ({err_code}).", code=err_code
+        ) from exc
 
     rel = Path(tid.value) / f"{aid.value}.log"
-    head = qf.run_read_only(lambda: _read_raw_log_slice(layout.logs_dir, rel, offset=0, max_bytes=0))
-    if head[0] is None:
-        err_code = head[1]
-        _write_stderr_line(stderr_stream, f"qexp logs: {err_code} for {tid.value}/{aid.value}.")
-        if err_code in {"unsafe_log_path", "log_unreadable"}:
-            raise OperationalError(f"Log for {tid.value}/{aid.value} is unavailable ({err_code}).", code=err_code)
+    res = _read_tail_lines_raw(
+        qf,
+        layout.logs_dir,
+        rel,
+        tail_lines,
+        initial_chunk_bytes=initial_chunk_bytes,
+        max_scan_bytes=max_scan_bytes,
+    )
+    if res.kind != "ok":
+        _write_stderr_line(stderr_stream, f"qexp logs: {res.code} for {tid.value}/{aid.value}.")
+        if res.kind in {"unsafe", "permanent", "transient"}:
+            raise OperationalError(f"Log for {tid.value}/{aid.value} is unavailable ({res.code}).", code=res.code)
         return b"", 0
+    return res.data, res.total
 
-    total = int(head[2])  # type: ignore[misc]
-    win_end = total
-    chunk_size = max(1, initial_chunk_bytes)
-    chunks: list[bytes] = []
-    scanned = 0
-    newline_count = 0
-    while win_end > 0 and scanned < max_scan_bytes:
-        win_len = min(win_end, chunk_size, max_scan_bytes - scanned)
-        win_start = win_end - win_len
-        res = qf.run_read_only(
-            lambda s=win_start, n=win_len: _read_raw_log_slice(layout.logs_dir, rel, offset=s, max_bytes=n)
+
+_SETUP_ENV_KEYS: Final[tuple[str, ...]] = (
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "QEXP_SHARED_ROOT",
+    "QEXP_MACHINE_RUNTIME_ROOT",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+)
+_SETUP_MAX_REQUEST_BYTES: Final[int] = 65_536
+_SETUP_MAX_RESPONSE_BYTES: Final[int] = 262_144
+_SETUP_MISSING_CODES: Final[frozenset[str]] = frozenset({"task_not_found", "target_not_found", "not_found"})
+
+
+@dataclass(frozen=True, slots=True)
+class TimedWaitSetupResult:
+    """Normalized read-only result of isolated timed-wait setup (no TTY interaction in child)."""
+
+    status: Literal["ok", "timeout", "ambiguous"]
+    project: ProjectResolution | None = None
+    targets: tuple[str, ...] = ()
+    missing_targets: tuple[str, ...] = ()
+    pinned_attempts: dict[str, str | None] | None = None
+    binding_key: BindingKey | None = None
+    registry_revision: kernel.Revision | None = None
+    binding_enabled: bool | None = None
+    ambiguous_error: AmbiguousTargetError | None = None
+    ambiguous_index: int | None = None
+    detail: str | None = None
+
+
+def _is_exact_task_id(raw_target: str) -> bool:
+    try:
+        kernel.TaskId(raw_target)
+        return True
+    except kernel.ValidationError:
+        return False
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    if value is None or type(value) in (bool, int, str):
+        return value
+    if type(value) is float:
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(item) for item in value]
+    return str(value)
+
+
+def _serialize_remediation(steps: Sequence[RemediationStep]) -> list[dict[str, str | None]]:
+    return [{"label": step.label, "command": step.command, "detail": step.detail} for step in steps]
+
+
+def _deserialize_remediation(raw: Any) -> tuple[RemediationStep, ...]:
+    if not isinstance(raw, list):
+        return ()
+    out: list[RemediationStep] = []
+    for item in raw:
+        if isinstance(item, Mapping) and isinstance(item.get("label"), str):
+            cmd = item.get("command")
+            detail = item.get("detail")
+            out.append(
+                RemediationStep(
+                    item["label"],
+                    cmd if isinstance(cmd, str) else None,
+                    detail if isinstance(detail, str) else None,
+                )
+            )
+    return tuple(out)
+
+
+def _serialize_project_resolution(proj: ProjectResolution) -> dict[str, Any]:
+    return {
+        "shared_root": str(proj.shared_root),
+        "project_root": str(proj.project_root),
+        "project_id": proj.project_id.value,
+        "source": proj.source,
+        "machine_name": None if proj.machine_name is None else proj.machine_name.value,
+    }
+
+
+def _deserialize_project_resolution(data: Mapping[str, Any]) -> ProjectResolution:
+    mach = data.get("machine_name")
+    return ProjectResolution(
+        shared_root=Path(str(data["shared_root"])),
+        project_root=Path(str(data["project_root"])),
+        project_id=kernel.ProjectId(str(data["project_id"])),
+        source=data["source"],
+        machine_name=None if not isinstance(mach, str) else kernel.MachineName(mach),
+    )
+
+
+def _serialize_setup_error(exc: BaseException) -> dict[str, Any]:
+    if isinstance(exc, TimeoutCommandError):
+        kind = "timeout"
+    elif isinstance(exc, UsageError):
+        kind = "usage"
+    elif isinstance(exc, OperationalError):
+        kind = "operational"
+    elif isinstance(exc, CommandError):
+        kind = "command"
+    else:
+        kind = "operational"
+    code = getattr(exc, "code", None)
+    reason = getattr(exc, "reason", None)
+    remediation = getattr(exc, "remediation", ())
+    details = getattr(exc, "details", None)
+    exit_code = getattr(exc, "exit_code", None)
+    safe_details = _sanitize_json_value(details) if isinstance(details, Mapping) else {}
+    return {
+        "schema_version": 1,
+        "status": "error",
+        "error_kind": kind,
+        "message": str(exc),
+        "code": code if isinstance(code, str) else "wait_setup_failed",
+        "exit_code": exit_code if type(exit_code) is int else None,
+        "reason_namespace": reason.namespace if isinstance(reason, kernel.ReasonRef) else None,
+        "reason_code": reason.code if isinstance(reason, kernel.ReasonRef) else None,
+        "remediation": _serialize_remediation(remediation) if isinstance(remediation, (list, tuple)) else [],
+        "details": safe_details if isinstance(safe_details, dict) else {},
+    }
+
+
+def _raise_setup_error(data: Mapping[str, Any]) -> None:
+    msg = str(data.get("message") or "Timed wait setup failed.")
+    code = str(data.get("code") or "wait_setup_failed")
+    r_ns = data.get("reason_namespace")
+    r_cd = data.get("reason_code")
+    reason = kernel.ReasonRef(r_ns, r_cd) if isinstance(r_ns, str) and isinstance(r_cd, str) else None
+    rem = _deserialize_remediation(data.get("remediation"))
+    raw_details = data.get("details")
+    details = raw_details if isinstance(raw_details, Mapping) else {}
+    kind = data.get("error_kind")
+    exit_code = data.get("exit_code")
+    exc: CommandError
+    if kind == "timeout":
+        exc = TimeoutCommandError(msg, code=code, reason=reason, remediation=rem, details=details)
+    elif kind == "usage":
+        exc = UsageError(msg, code=code, reason=reason, remediation=rem, details=details)
+    elif kind == "command":
+        exc = CommandError(msg, code=code, reason=reason, remediation=rem, details=details)
+    else:
+        exc = OperationalError(msg, code=code, reason=reason, remediation=rem, details=details)
+    if type(exit_code) is int:
+        exc.exit_code = exit_code
+    raise exc
+
+
+def _perform_timed_wait_setup(request: Mapping[str, Any]) -> dict[str, Any]:
+    """Execute project resolution, binding resolution, target expansion, and phase pinning inside isolated child."""
+    raw_rt = request.get("runtime_root")
+    rt_root = Path(raw_rt) if isinstance(raw_rt, str) and raw_rt else None
+    raw_proj = request.get("project_arg")
+    project_arg = raw_proj if isinstance(raw_proj, str) else None
+    raw_cwd = request.get("cwd")
+    cwd = Path(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd else None
+    raw_env = request.get("env")
+    env_map = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, Mapping) else {}
+    raw_targets = request.get("targets")
+    targets = [str(t) for t in raw_targets] if isinstance(raw_targets, list) else []
+    passthrough_missing = bool(request.get("passthrough_missing", False))
+
+    try:
+        proj = resolve_project(
+            project_arg=project_arg,
+            runtime_root=rt_root,
+            env=env_map,
+            invocation_cwd=cwd,
+            allow_volatile_for_test=True,
+            allow_project_id=True,
+            require_local_binding=False,
         )
-        if res[0] is None:
-            err_code = res[1]
-            if err_code in {"unsafe_log_path", "log_unreadable"}:
-                _write_stderr_line(stderr_stream, f"qexp logs: {err_code} for {tid.value}/{aid.value}.")
-                raise OperationalError(f"Log for {tid.value}/{aid.value} is unavailable ({err_code}).", code=err_code)
-            break
-        if not res[0]:
-            break
-        part = res[0]
-        chunks.append(part)
-        scanned += len(part)
-        newline_count += part.count(b"\n")
-        win_end = win_start
-        if win_start == 0 or newline_count > tail_lines:
-            break
-        chunk_size = min(chunk_size * 2, max_scan_bytes - scanned)
-    return _tail_newline_bytes(b"".join(reversed(chunks)), tail_lines), total
+        bk, rev, enabled, _canonical = _resolve_isolated_binding(
+            proj.shared_root,
+            runtime_root=rt_root,
+            runtime_id=None,
+            binding_key=None,
+            registry_revision=None,
+            binding_enabled=None,
+            allow_volatile_for_test=True,
+        )
+        binding_meta: dict[str, Any] = {
+            "binding_runtime_id": bk.runtime_id.value,
+            "binding_project_id": bk.project_id.value,
+            "binding_gen": bk.binding_gen.value,
+            "registry_revision": rev.value,
+            "binding_enabled": bool(enabled),
+        }
+        needs_facade = any(t in PHASE_HANDLES or not _is_exact_task_id(t) for t in targets)
+        qf = QueryFacade(rt_root, shared_root=proj.shared_root, process_wide_guard=False) if needs_facade else None
+        resolved_targets: list[str] = []
+        missing_targets: list[str] = []
+        seen: set[str] = set()
+        seen_missing: set[str] = set()
+        pinned_attempts: dict[str, str | None] = {}
+
+        for idx, raw_target in enumerate(targets):
+            expanded: list[str]
+            if raw_target in PHASE_HANDLES:
+                assert qf is not None
+                frozen = collect_frozen_targets(
+                    proj.shared_root,
+                    [raw_target],
+                    runtime_root=rt_root,
+                    project_id=proj.project_id,
+                    facade=qf,
+                    allow_phase_handle=True,
+                )
+                expanded = []
+                for item in frozen:
+                    tid_val = item.task_id.value
+                    expanded.append(tid_val)
+                    if item.attempt_id is not None and tid_val not in pinned_attempts:
+                        pinned_attempts[tid_val] = item.attempt_id.value
+            elif _is_exact_task_id(raw_target):
+                expanded = [raw_target]
+            else:
+                assert qf is not None
+                obs = qf.observation_query_store(proj.shared_root)
+                try:
+                    res = resolve_target(
+                        raw_target,
+                        shared_root=proj.shared_root,
+                        runtime_root=rt_root,
+                        project_id=proj.project_id,
+                        query_store=obs,
+                        storage=qf.store,
+                        mode="read",
+                    )
+                    assert res.task_id is not None
+                    expanded = [res.task_id.value]
+                except AmbiguousTargetError as exc:
+                    payload = _serialize_project_resolution(proj)
+                    payload.update(binding_meta)
+                    payload.update(
+                        {
+                            "schema_version": 1,
+                            "status": "ambiguous",
+                            "selector": exc.selector,
+                            "selector_index": idx,
+                            "truncated": bool(exc.truncated),
+                            "candidates": [
+                                {
+                                    "task_id": c.task_id.value,
+                                    "name": c.name,
+                                    "phase": c.phase,
+                                    "group_name": c.group_name,
+                                    "created_at": c.created_at,
+                                }
+                                for c in exc.candidates
+                            ],
+                            "remediation": _serialize_remediation(exc.remediation),
+                        }
+                    )
+                    return payload
+                except Exception as exc:
+                    if passthrough_missing and (
+                        type(exc).__name__ == "NotFoundError" or getattr(exc, "code", None) in _SETUP_MISSING_CODES
+                    ):
+                        if raw_target not in seen_missing:
+                            seen_missing.add(raw_target)
+                            missing_targets.append(raw_target)
+                        expanded = []
+                    else:
+                        raise
+            for tid_val in expanded:
+                if tid_val not in seen:
+                    seen.add(tid_val)
+                    resolved_targets.append(tid_val)
+
+        out = _serialize_project_resolution(proj)
+        out.update(binding_meta)
+        out.update(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "targets": resolved_targets,
+                "missing_targets": missing_targets,
+                "pinned_attempts": pinned_attempts,
+            }
+        )
+        return out
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return _serialize_setup_error(exc)
+
+
+def _deserialize_binding_meta(
+    data: Mapping[str, Any],
+) -> tuple[BindingKey | None, kernel.Revision | None, bool | None]:
+    rt_id = data.get("binding_runtime_id")
+    proj_id = data.get("binding_project_id")
+    bgen = data.get("binding_gen")
+    rev = data.get("registry_revision")
+    enabled = data.get("binding_enabled")
+    bk: BindingKey | None = None
+    if isinstance(rt_id, str) and isinstance(proj_id, str) and isinstance(bgen, str):
+        bk = BindingKey(kernel.RuntimeId(rt_id), kernel.ProjectId(proj_id), kernel.Incarnation(bgen))
+    reg_rev = kernel.Revision(rev) if type(rev) is int and rev >= 0 else None
+    bind_en = enabled if type(enabled) is bool else None
+    return bk, reg_rev, bind_en
+
+
+def run_timed_wait_setup_isolated(
+    *,
+    project_arg: str | None,
+    runtime_root: Path | None,
+    cwd: Path,
+    env: Mapping[str, str],
+    targets: Sequence[str],
+    passthrough_missing: bool,
+    deadline_mono: float,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> TimedWaitSetupResult:
+    """Resolve project, binding metadata, and wait targets in a supervised read-only subprocess."""
+    if deadline_mono - monotonic_fn() <= 0.0:
+        return TimedWaitSetupResult(status="timeout", detail="timed out before setup")
+    forwarded_env = {k: str(env[k]) for k in _SETUP_ENV_KEYS if k in env}
+    req_payload: dict[str, Any] = {
+        "schema_version": 1,
+        "project_arg": project_arg,
+        "runtime_root": None if runtime_root is None else str(runtime_root),
+        "cwd": str(cwd),
+        "env": forwarded_env,
+        "targets": list(targets),
+        "passthrough_missing": bool(passthrough_missing),
+    }
+    cmd = (
+        sys.executable,
+        "-m",
+        _pkg.module_path("app.commands.wait_logs"),
+        "--timed-wait-setup-fd",
+    )
+    subprocess_env = dict(env)
+    if "PYTHONPATH" not in subprocess_env and "PYTHONPATH" in os.environ:
+        subprocess_env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+    response, timed_out, err_detail = run_isolated_readonly_json(
+        cmd,
+        req_payload,
+        deadline_mono=deadline_mono,
+        max_request_bytes=_SETUP_MAX_REQUEST_BYTES,
+        max_response_bytes=_SETUP_MAX_RESPONSE_BYTES,
+        env=subprocess_env,
+    )
+    if timed_out or monotonic_fn() >= deadline_mono:
+        return TimedWaitSetupResult(status="timeout", detail=err_detail or "isolated setup timed out")
+    if response is None:
+        raise OperationalError(
+            f"Isolated timed-wait setup failed: {err_detail or 'no response'}.",
+            code="wait_setup_failed",
+        )
+    status = response.get("status")
+    if status == "error":
+        _raise_setup_error(response)
+    if status == "ambiguous":
+        proj = _deserialize_project_resolution(response)
+        bk, reg_rev, bind_en = _deserialize_binding_meta(response)
+        raw_cands = response.get("candidates")
+        cands: list[TargetCandidate] = []
+        if isinstance(raw_cands, list):
+            for c in raw_cands:
+                if isinstance(c, Mapping):
+                    cands.append(
+                        TargetCandidate(
+                            task_id=kernel.TaskId(str(c["task_id"])),
+                            name=str(c.get("name", "")),
+                            phase=str(c.get("phase", "")),
+                            group_name=c.get("group_name") if isinstance(c.get("group_name"), str) else None,
+                            created_at=str(c.get("created_at", "")),
+                        )
+                    )
+        sel = str(response.get("selector", ""))
+        sel_idx_raw = response.get("selector_index")
+        sel_idx = int(sel_idx_raw) if isinstance(sel_idx_raw, int) and not isinstance(sel_idx_raw, bool) else -1
+        amb_err = AmbiguousTargetError(
+            sel,
+            tuple(cands),
+            truncated=bool(response.get("truncated", False)),
+            remediation=_deserialize_remediation(response.get("remediation")),
+        )
+        return TimedWaitSetupResult(
+            status="ambiguous",
+            project=proj,
+            binding_key=bk,
+            registry_revision=reg_rev,
+            binding_enabled=bind_en,
+            ambiguous_error=amb_err,
+            ambiguous_index=sel_idx,
+        )
+    if status == "ok":
+        proj = _deserialize_project_resolution(response)
+        bk, reg_rev, bind_en = _deserialize_binding_meta(response)
+        raw_targets = response.get("targets")
+        resolved = tuple(str(t) for t in raw_targets) if isinstance(raw_targets, list) else ()
+        raw_missing = response.get("missing_targets")
+        missing = tuple(str(t) for t in raw_missing) if isinstance(raw_missing, list) else ()
+        raw_pins = response.get("pinned_attempts")
+        pins: dict[str, str | None] = {}
+        if isinstance(raw_pins, Mapping):
+            for k, v in raw_pins.items():
+                if isinstance(k, str) and (v is None or isinstance(v, str)):
+                    pins[k] = v
+        return TimedWaitSetupResult(
+            status="ok",
+            project=proj,
+            targets=resolved,
+            missing_targets=missing,
+            pinned_attempts=pins or None,
+            binding_key=bk,
+            registry_revision=reg_rev,
+            binding_enabled=bind_en,
+        )
+    raise OperationalError(
+        f"Isolated timed-wait setup returned unexpected status: {status!r}.",
+        code="wait_setup_failed",
+    )
+
+
+def _timed_wait_setup_main(argv: Sequence[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) != 2 or args[0] != "--timed-wait-setup-fd":
+        return 2
+    try:
+        raw_fd = int(args[1], 10)
+    except ValueError:
+        return 2
+    sock: socket.socket | None = None
+    try:
+        sock = socket.socket(fileno=raw_fd)
+        sock.setblocking(True)
+        reader = FrameReader(max_frame_bytes=_SETUP_MAX_REQUEST_BYTES)
+        frames: list[tuple[int, bytes]] = []
+        while not frames:
+            chunk = sock.recv(_READ_CHUNK_BYTES)
+            if not chunk:
+                return 2
+            frames.extend(reader.feed(chunk))
+        _flags, req_bytes = frames[0]
+        json_codec = StrictJsonCodec(max_depth=32)
+        req_obj = json_codec.decode_bytes(req_bytes, max_bytes=_SETUP_MAX_REQUEST_BYTES, record_type="setup_req")
+        if type(req_obj) is not dict:
+            return 2
+        with _st.read_only_guard("timed_wait_setup", process_wide=True):
+            res_obj = _perform_timed_wait_setup(req_obj)
+        res_bytes = json_codec.encode_canonical_bytes(
+            res_obj, max_bytes=_SETUP_MAX_RESPONSE_BYTES, record_type="setup_res"
+        )
+        writer = FrameWriter()
+        writer.enqueue(FRAME_FLAG_RESPONSE, res_bytes, max_frame_bytes=_SETUP_MAX_RESPONSE_BYTES)
+        while writer.has_pending_bytes:
+            writer.flush(sock)
+        return 0
+    except OSError:
+        return 1
+    finally:
+        if sock is not None:
+            with suppress(OSError):
+                sock.close()
 
 
 __all__ = (
+    "TimedWaitSetupResult",
     "read_task_log_tail_lines",
+    "run_timed_wait_setup_isolated",
     "stream_task_logs",
     "wait_for_task",
     "wait_for_tasks",
 )
+
+
+if __name__ == "__main__":
+    raise SystemExit(_timed_wait_setup_main())

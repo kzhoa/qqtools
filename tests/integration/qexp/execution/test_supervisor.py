@@ -579,7 +579,9 @@ def _spawn_ignoring_sigterm() -> tuple[subprocess.Popen[bytes], ProcessIdentity]
             break
         time.sleep(0.01)
     assert obs is not None and obs.stat is not None
-    pi = ProcessIdentity(host_id, boot_id, pid_ns, None, None, proc.pid, obs.stat.start_time_ticks)
+    pi = ProcessIdentity(
+        host_id, boot_id, pid_ns, proc.pid, obs.stat.start_time_ticks, proc.pid, obs.stat.start_time_ticks
+    )
     return proc, pi
 
 

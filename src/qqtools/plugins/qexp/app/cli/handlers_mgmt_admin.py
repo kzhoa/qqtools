@@ -4,24 +4,30 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ...agent.telemetry import TelemetryReader, VerifiedProcessIdentity
 from ...kernel import (
     TERMINAL_TASK_PHASES,
     Digest,
+    GroupName,
     Incarnation,
     MachineName,
     OperationId,
     PlacementMode,
     QexpError,
     ReasonRef,
+    TaskId,
     TaskPlacement,
+    ValidationError,
     format_utc_seconds,
 )
 from ...machine import (
+    AgentLifecycleStore,
     CapacityLedger,
     MachineConfigStore,
     ProjectRegistry,
@@ -33,7 +39,9 @@ from ...machine import (
 from ...project import GroupObservationPolicy, ProjectStore, SuccessorPrecheckRequest
 from ...projections.coverage import CoverageState
 from ...projections.dependencies.index import read_task_depends_on_blob
+from ...storage import os_env
 from ...storage.codec import canonical_json_digest
+from ...storage.mount_qual import _validate_probe_run_id
 from ..commands.activation import restart_local_agent, start_local_agent, stop_local_agent
 from ..commands.admin_ops import (
     admin_upgrade_action,
@@ -52,7 +60,7 @@ from ..commands.admin_ops import (
 )
 from ..commands.context import load_saved_context, resolve_target
 from ..commands.group_ops import (
-    cancel_group,
+    cancel_group_with_outcome,
     create_group,
     drain_group_worker,
     pause_group,
@@ -74,19 +82,19 @@ from ..commands.machine_ctl import (
     show_agent_config,
     show_idle_job_config,
 )
-from ..commands.models import UNSET, BatchMutationResult, OperationalError, UsageError
+from ..commands.models import UNSET, BatchMutationResult, OperationalError, RemediationStep, UsageError
 from ..commands.setup_lifecycle import (
-    disable_project,
     drain_project,
-    enable_project,
     init_agent_runtime,
     init_project,
-    register_project,
+    register_project_detailed,
     register_projects_from_pool,
     remove_project,
+    set_project_enabled_outcome,
 )
 from ..commands.task_ops import (
     ALLOWED_PHASE_HANDLES_BY_COMMAND,
+    _summarize_batch,
     collect_frozen_targets,
     edit_task_dependencies,
     gather_tasks,
@@ -118,6 +126,7 @@ from ..queries import (
     show_task_attempt,
     verify_integrity,
 )
+from ..queries.agent_health import _diag_project_id
 from ..queries.groups import list_groups_page
 from ..queries.summary import _enrich_ps_rows
 from ..queries.tasks import enrich_task_list_records
@@ -130,15 +139,31 @@ from .dispatch import (
     resolve_machine_paths,
     resolve_project_ctx,
     resolve_runtime_root,
+    runtime_root_cli_flag,
+    select_project_or_path,
 )
 from .output import CliOutput, OutputKind
 from .output.views_task import _normalize_task_field
+from .parser import TASK_LIST_FIELDS
 
 _SECTION_MAP: Mapping[str, str] = {
     "lease": "lease",
     "progress": "progress",
     "launch-handoff": "launch_handoff",
     "launch_handoff": "launch_handoff",
+}
+_CONFIG_SECTION_OPTIONS: Mapping[str, tuple[tuple[str, str], ...]] = {
+    "progress": (("interval_seconds", "--interval"),),
+    "launch_handoff": (("timeout_seconds", "--timeout"),),
+    "lease": (
+        ("ttl_seconds", "--ttl"),
+        ("renew_interval_seconds", "--renew-interval"),
+        ("max_clock_skew_seconds", "--max-clock-skew"),
+        ("clock_observation_max_age_seconds", "--clock-observation-max-age"),
+        ("clock_provider_margin_seconds", "--clock-provider-margin"),
+        ("renewal_commit_margin_seconds", "--renewal-commit-margin"),
+        ("clock_provider_priority", "--clock-provider-priority"),
+    ),
 }
 _OBS_REASON_CODES: frozenset[str] = frozenset(
     {"coverage_unverified", "observation_unavailable", "index_unavailable", "index_not_ready", "search_incomplete"}
@@ -166,8 +191,15 @@ def _parse_int_opt(raw: object, *, default: int, name: str, max_value: int | Non
         raise UsageError(f"Invalid integer for {name}: {raw!r}.", code="invalid_integer") from exc
     if val < 1 or (max_value is not None and val > max_value):
         bound = f"between 1 and {max_value}" if max_value is not None else ">= 1"
-        raise UsageError(f"{name} must be {bound}.", code="invalid_integer")
+        raise UsageError(f"{name} must be {bound}.", code="invalid_argument")
     return val
+
+
+def _validate_cli_id(cls: Any, value: str) -> Any:
+    try:
+        return cls(value)
+    except ValidationError as exc:
+        raise UsageError(exc.message, code=exc.code or "invalid_argument") from exc
 
 
 def _retire_plan_id(
@@ -217,23 +249,32 @@ def _parse_older_than_seconds(raw: object) -> int:
     return int(text, 10)
 
 
-def _collect_clean_candidates(proj: Any, args: argparse.Namespace, ctx: CliRuntimeContext) -> tuple[list[str], str]:
+def _collect_clean_candidates(
+    proj: Any, args: argparse.Namespace, ctx: CliRuntimeContext
+) -> tuple[list[str], str, str | None]:
     raw_limit = getattr(args, "limit", None)
     limit = 100 if raw_limit is None else int(raw_limit)
     if limit < 1:
         raise UsageError("--limit must be >= 1.", code="invalid_argument")
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=bool(args.dry_run))
     if args.task_id is not None:
+        if args.older_than is not None:
+            raise UsageError(
+                "--task-id and --older-than cannot be combined; omit --older-than for exact-ID cleanup.",
+                code="invalid_argument",
+            )
         task_id = str(args.task_id).strip()
         if not task_id:
             raise UsageError("--task-id must be a non-empty identifier.", code="invalid_argument")
+        _validate_cli_id(TaskId, task_id)
         tview = inspect_task(facade, task_id, shared_root=proj.shared_root, enable_pull=False)
         cov_state = tview.coverage.state.value
         if cov_state != "verified":
-            return [], cov_state
-        return ([task_id] if tview.phase in TERMINAL_TASK_PHASES else []), cov_state
-    older_s = _parse_older_than_seconds(args.older_than)
+            return [], cov_state, None
+        return ([task_id] if tview.phase in TERMINAL_TASK_PHASES else []), cov_state, None
+    older_s = _parse_older_than_seconds("30d" if args.older_than is None else args.older_than)
     now_dt = datetime.now(timezone.utc)
+    cutoff_utc = format_utc_seconds(now_dt - timedelta(seconds=older_s)) if older_s > 0 else None
     obs = facade.observation_query_store(proj.shared_root)
     candidates: list[str] = []
     cov_state = "verified"
@@ -254,11 +295,18 @@ def _collect_clean_candidates(proj: Any, args: argparse.Namespace, ctx: CliRunti
         if not page.has_more or page.next_cursor is None:
             break
         cursor = page.next_cursor
-    return candidates, cov_state
+    return candidates, cov_state, cutoff_utc
 
 
 def _resolve_cli_path(raw: str, ctx: CliRuntimeContext) -> str:
-    expanded = os.path.expanduser(raw)
+    if raw == "~" or raw.startswith("~/"):
+        home = ctx.env.get("HOME")
+        if home:
+            expanded = home if raw == "~" else os.path.join(home, raw[2:])
+        else:
+            expanded = os.path.expanduser(raw)
+    else:
+        expanded = os.path.expanduser(raw)
     if os.path.isabs(expanded):
         return os.path.normpath(expanded)
     return os.path.normpath(os.path.join(os.fspath(ctx.cwd), expanded))
@@ -269,8 +317,15 @@ def _resolve_cli_path(raw: str, ctx: CliRuntimeContext) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _bound_actor(ctx: CliRuntimeContext, proj: Any) -> Any:
+    mach = getattr(proj, "machine_name", None)
+    return local_actor(ctx, machine_name=mach.value if mach is not None else None)
+
+
 def _project_init(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    target = _resolve_cli_path(args.path, ctx) if args.path else str(ctx.cwd)
+    if args.path is not None and not os.fspath(args.path).strip():
+        raise UsageError("Explicit project path cannot be empty.", code="invalid_project_arg")
+    target = _resolve_cli_path(args.path, ctx) if args.path is not None else str(ctx.cwd)
     res = init_project(target, machine_name=local_machine_name(ctx))
     return CliOutput(OutputKind.PROJECT_OPERATION, {"action": "init", "project": res.to_dict()})
 
@@ -289,9 +344,13 @@ def _project_register(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
         result = register_projects_from_pool(rt_root, env=ctx.env)
         exit_code = 1 if result.get("failed_count") else 0
         return CliOutput(OutputKind.PROJECT_REGISTER, result, exit_code=exit_code)
+    for raw_target in raw_targets:
+        if not os.fspath(raw_target).strip():
+            raise UsageError("Explicit project path cannot be empty.", code="invalid_project_arg")
     targets = [_resolve_cli_path(p, ctx) for p in raw_targets] if raw_targets else [str(ctx.cwd)]
     bindings = [
-        register_project(rt_root, path, allow_supersede=adopt_existing, env=ctx.env).to_dict() for path in targets
+        register_project_detailed(rt_root, path, allow_supersede=adopt_existing, env=ctx.env).to_dict()
+        for path in targets
     ]
     snap = ProjectRegistry(resolve_machine_paths(ctx)).load_snapshot()
     return CliOutput(
@@ -361,14 +420,22 @@ def _project_list(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
 
 
 def _project_drain(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    if not os.fspath(args.path).strip():
+        raise UsageError("Explicit project path cannot be empty.", code="invalid_project_arg")
     res = drain_project(
         resolve_runtime_root(ctx),
         _resolve_cli_path(args.path, ctx),
         wait=bool(args.wait),
         timeout_seconds=args.timeout,
+        require_disabled=True,
         env=ctx.env,
     )
-    exit_code = 0 if res.outcome == "drained" else (124 if res.outcome == "timed_out" else 1)
+    if res.outcome == "drained":
+        exit_code = 0
+    elif res.outcome in {"partial", "timed_out"}:
+        exit_code = 2
+    else:
+        exit_code = 1
     return CliOutput(
         OutputKind.PROJECT_OPERATION,
         {"action": "drain", "result": res.to_dict()},
@@ -378,15 +445,17 @@ def _project_drain(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutpu
 
 
 def _project_enable(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    selector = args.selector or ctx.project_arg or str(ctx.cwd)
-    binding = enable_project(resolve_runtime_root(ctx), selector, env=ctx.env)
-    return CliOutput(OutputKind.PROJECT_OPERATION, {"action": "enable", "binding": binding.to_dict()})
+    selector = select_project_or_path(args.selector, ctx.project_arg, default=str(ctx.cwd))
+    assert selector is not None
+    outcome = set_project_enabled_outcome(resolve_runtime_root(ctx), selector, True, env=ctx.env)
+    return CliOutput(OutputKind.PROJECT_OPERATION, outcome, exit_code=0 if outcome["status"] == "committed" else 1)
 
 
 def _project_disable(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    selector = args.selector or ctx.project_arg or str(ctx.cwd)
-    binding = disable_project(resolve_runtime_root(ctx), selector, env=ctx.env)
-    return CliOutput(OutputKind.PROJECT_OPERATION, {"action": "disable", "binding": binding.to_dict()})
+    selector = select_project_or_path(args.selector, ctx.project_arg, default=str(ctx.cwd))
+    assert selector is not None
+    outcome = set_project_enabled_outcome(resolve_runtime_root(ctx), selector, False, env=ctx.env)
+    return CliOutput(OutputKind.PROJECT_OPERATION, outcome, exit_code=0 if outcome["status"] == "committed" else 1)
 
 
 def _project_remove(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
@@ -429,7 +498,7 @@ def _config_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
         return reader.read_launch_handoff_policy().to_dict()
 
     def _read_notification() -> dict[str, Any]:
-        return notify_show(resolve_runtime_root(ctx), project_id=proj.project_id.value)
+        return notify_show(resolve_runtime_root(ctx), project_id=proj.project_id.value, env=ctx.env)
 
     if section is not None:
         loaders = {
@@ -466,8 +535,16 @@ def _config_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
 
 
 def _config_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
     section = _SECTION_MAP[args.section]
+    for other_section, opts in _CONFIG_SECTION_OPTIONS.items():
+        if other_section == section:
+            continue
+        for attr, flag in opts:
+            if getattr(args, attr, None) is not None:
+                raise UsageError(
+                    f"Option {flag} is not valid for project config section {section!r}.",
+                    code="invalid_config_option",
+                )
     values: dict[str, Any] = {}
     if section == "progress":
         if args.interval_seconds is not None:
@@ -476,29 +553,36 @@ def _config_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
         if args.timeout_seconds is not None:
             values["handoff_timeout_seconds"] = args.timeout_seconds
     else:
-        for attr in (
-            "ttl_seconds",
-            "renew_interval_seconds",
-            "max_clock_skew_seconds",
-            "clock_observation_max_age_seconds",
-            "clock_provider_margin_seconds",
-            "renewal_commit_margin_seconds",
-        ):
+        for attr, _flag in _CONFIG_SECTION_OPTIONS["lease"]:
             val = getattr(args, attr, None)
-            if val is not None:
+            if val is None:
+                continue
+            if attr == "clock_provider_priority":
+                items = [item.strip() for item in val.split(",") if item.strip()]
+                if not items:
+                    raise UsageError(
+                        "--clock-provider-priority must contain at least one non-empty provider name.",
+                        code="invalid_clock_provider_priority",
+                    )
+                values[attr] = items
+            else:
                 values[attr] = val
-        if args.clock_provider_priority:
-            values["clock_provider_priority"] = [
-                item.strip() for item in args.clock_provider_priority.split(",") if item.strip()
-            ]
-    res = set_project_config(proj.shared_root, section, values, machine_name=local_machine_name(ctx))  # type: ignore[arg-type]
+    if not values:
+        raise UsageError(
+            f"No configuration values provided for project config section {section!r}.",
+            code="empty_config_update",
+        )
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
+    machine_name = proj.machine_name.value if proj.machine_name is not None else local_machine_name(ctx)
+    res = set_project_config(proj.shared_root, section, values, machine_name=machine_name)  # type: ignore[arg-type]
     return CliOutput(OutputKind.CONFIG, res, project_header=_project_root_label(proj), project_source=proj.source)
 
 
 def _config_reset(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     section = _SECTION_MAP[args.section]
-    res = reset_project_config(proj.shared_root, section, machine_name=local_machine_name(ctx))  # type: ignore[arg-type]
+    machine_name = proj.machine_name.value if proj.machine_name is not None else local_machine_name(ctx)
+    res = reset_project_config(proj.shared_root, section, machine_name=machine_name)  # type: ignore[arg-type]
     return CliOutput(OutputKind.CONFIG, res, project_header=_project_root_label(proj), project_source=proj.source)
 
 
@@ -528,7 +612,7 @@ def _freeze_write(
 
 
 def _task_move(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     frozen = _freeze_write(
         ctx, proj, list(args.targets), allowed_phase_handles=ALLOWED_PHASE_HANDLES_BY_COMMAND["move"]
     )
@@ -537,7 +621,7 @@ def _task_move(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
         frozen,
         position="front" if args.front else "back",
         dry_run=bool(getattr(args, "dry_run", False)),
-        actor=local_actor(ctx),
+        actor=_bound_actor(ctx, proj),
     )
     return CliOutput(
         OutputKind.TASK_QUEUE_CONTROL,
@@ -549,7 +633,7 @@ def _task_move(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
 
 
 def _task_pause(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     frozen = _freeze_write(
         ctx, proj, list(args.targets), allowed_phase_handles=ALLOWED_PHASE_HANDLES_BY_COMMAND["pause"]
     )
@@ -557,7 +641,7 @@ def _task_pause(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
         proj.shared_root,
         frozen,
         dry_run=bool(getattr(args, "dry_run", False)),
-        actor=local_actor(ctx),
+        actor=_bound_actor(ctx, proj),
     )
     return CliOutput(
         OutputKind.TASK_QUEUE_CONTROL,
@@ -569,7 +653,7 @@ def _task_pause(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
 
 
 def _task_resume(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     frozen = _freeze_write(
         ctx, proj, list(args.targets), allowed_phase_handles=ALLOWED_PHASE_HANDLES_BY_COMMAND["resume"]
     )
@@ -577,7 +661,7 @@ def _task_resume(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
         proj.shared_root,
         frozen,
         dry_run=bool(getattr(args, "dry_run", False)),
-        actor=local_actor(ctx),
+        actor=_bound_actor(ctx, proj),
         runtime_root=resolve_runtime_root(ctx),
     )
     return CliOutput(
@@ -590,43 +674,44 @@ def _task_resume(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
 
 
 def _task_placement_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
+    actor = _bound_actor(ctx, proj)
     frozen = _freeze_write(
         ctx, proj, list(args.targets), allowed_phase_handles=ALLOWED_PHASE_HANDLES_BY_COMMAND["placement_set"]
     )
     if args.group_pool:
         placement = TaskPlacement(mode=PlacementMode.GROUP, machines=())
     else:
-        machines = tuple(sorted({MachineName(w) for w in (args.placement_workers or ())}, key=lambda m: m.value))
+        try:
+            machines = tuple(sorted({MachineName(w) for w in (args.placement_workers or ())}, key=lambda m: m.value))
+        except ValidationError as exc:
+            raise UsageError(f"Invalid machine name: {exc}", code="invalid_machine_name") from exc
         placement = TaskPlacement(mode=PlacementMode.MACHINES, machines=machines)
     is_dry = bool(getattr(args, "dry_run", False))
-    results = [
-        set_task_placement(proj.shared_root, item, placement, dry_run=is_dry, actor=local_actor(ctx)) for item in frozen
-    ]
-    exit_code = 1 if any(_batch_exit(r) != 0 for r in results) else 0
-    payload: Any = (
-        results[0]
-        if len(results) == 1
-        else {"operation": "placement_set", "dry_run": is_dry, "items": [r.to_dict() for r in results]}
-    )
+    results = [set_task_placement(proj.shared_root, item, placement, dry_run=is_dry, actor=actor) for item in frozen]
+    if len(results) == 1:
+        combined = results[0]
+    else:
+        all_items = tuple(it for r in results for it in r.items)
+        combined = _summarize_batch("placement_set", all_items, aborted=any(r.aborted for r in results))
     return CliOutput(
         OutputKind.TASK_QUEUE_CONTROL,
-        payload,
-        exit_code=exit_code,
+        combined,
+        exit_code=_batch_exit(combined),
         project_header=_project_root_label(proj),
         project_source=proj.source,
     )
 
 
 def _task_gather(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     frozen = _freeze_write(ctx, proj, [args.target], allow_phase_handle=False)
     res = gather_tasks(
         proj.shared_root,
         frozen,
         machine_name=args.worker,
         dry_run=bool(args.dry_run),
-        actor=local_actor(ctx),
+        actor=_bound_actor(ctx, proj),
     )
     return CliOutput(
         OutputKind.TASK_QUEUE_CONTROL,
@@ -638,9 +723,9 @@ def _task_gather(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
 
 
 def _task_ungather(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     frozen = _freeze_write(ctx, proj, [args.target], allow_phase_handle=False)
-    res = ungather_tasks(proj.shared_root, frozen, dry_run=bool(args.dry_run), actor=local_actor(ctx))
+    res = ungather_tasks(proj.shared_root, frozen, dry_run=bool(args.dry_run), actor=_bound_actor(ctx, proj))
     return CliOutput(
         OutputKind.TASK_QUEUE_CONTROL,
         res,
@@ -650,35 +735,6 @@ def _task_ungather(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutpu
     )
 
 
-_VALID_TASK_LIST_FIELDS: frozenset[str] = frozenset(
-    {
-        "task",
-        "state",
-        "phase",
-        "name",
-        "group",
-        "resources",
-        "requested-gpus",
-        "placement",
-        "queue-rank",
-        "rank",
-        "location",
-        "claimed-machine",
-        "paused",
-        "updated",
-        "dependency",
-        "dependencies",
-        "progress",
-        "activity",
-        "report-age",
-        "overall-progress",
-        "overall",
-        "metrics",
-        "eta",
-        "reason",
-        "note",
-    }
-)
 _ENRICH_TASK_LIST_FIELDS: frozenset[str] = frozenset(
     {
         "progress",
@@ -703,10 +759,10 @@ def _parse_task_list_fields(raw_fields: str | None) -> tuple[str, ...] | None:
     parts = [part.strip().lower() for part in raw_fields.split(",")]
     if any(not part for part in parts):
         raise UsageError("--fields must not contain empty field names.", code="invalid_argument")
-    unknown = [p for p in parts if p not in _VALID_TASK_LIST_FIELDS]
+    unknown = [p for p in parts if p not in TASK_LIST_FIELDS]
     if unknown:
         raise UsageError(
-            f"Unknown task list field(s): {', '.join(unknown)}. Valid fields: {', '.join(sorted(_VALID_TASK_LIST_FIELDS))}.",
+            f"Unknown task list field(s): {', '.join(unknown)}. Valid fields: {', '.join(sorted(TASK_LIST_FIELDS))}.",
             code="invalid_argument",
         )
     seen_canonical: set[str] = set()
@@ -729,7 +785,15 @@ def _parse_task_list_fields(raw_fields: str | None) -> tuple[str, ...] | None:
     return tuple(result)
 
 
+_VALID_TASK_LIST_PHASES: frozenset[str] = frozenset(
+    ("queued", "running", "succeeded", "failed", "cancelled", "blocked")
+)
+
+
 def _task_list(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    phase = getattr(args, "phase", None)
+    if phase is not None and phase not in _VALID_TASK_LIST_PHASES:
+        raise UsageError(f"Invalid task phase filter: {phase!r}.", code="invalid_task_phase")
     view_name = getattr(args, "view", None)
     raw_fields = getattr(args, "fields", None)
     if view_name is not None and raw_fields is not None:
@@ -746,6 +810,12 @@ def _task_list(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
         or (parsed_fields is not None and any(f in _ENRICH_TASK_LIST_FIELDS for f in parsed_fields))
     )
 
+    include_dependencies = bool(
+        parsed_fields is not None and any(f in {"dependency", "dependencies"} for f in parsed_fields)
+    )
+
+    if args.limit is not None and (args.page_size is not None or args.cursor is not None):
+        raise UsageError("--limit cannot be combined with --page-size or --cursor.", code="invalid_argument")
     proj = resolve_project_ctx(ctx)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
 
@@ -756,7 +826,16 @@ def _task_list(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
             return items
         layout = facade.project_layout(proj.shared_root)
         reader = facade.project_reader(proj.shared_root)
-        return facade.run_read_only(lambda: _enrich_ps_rows(facade, layout, reader, items, budget=[len(items)]))
+        return facade.run_read_only(
+            lambda: _enrich_ps_rows(
+                facade,
+                layout,
+                reader,
+                items,
+                budget=[len(items)],
+                include_dependencies=include_dependencies,
+            )
+        )
 
     if args.page_size is not None or args.cursor is not None:
         page_size = _parse_int_opt(args.page_size, default=50, name="page-size", max_value=1000)
@@ -771,19 +850,17 @@ def _task_list(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
             cursor=args.cursor,
         )
         items = _postprocess(page.items)
-        payload: Any = (
-            {
-                **page.to_dict(),
-                "items": list(items),
-                **(
-                    {"view": view_name, "fields": list(parsed_fields) if parsed_fields else None}
-                    if (view_name is not None or parsed_fields is not None)
-                    else {}
-                ),
-            }
-            if (view_name is not None or parsed_fields is not None or items is not page.items)
-            else page
-        )
+        extra_page: dict[str, Any] = {"page_size": page_size}
+        if view_name is not None:
+            extra_page["view"] = view_name
+        if parsed_fields is not None:
+            extra_page["fields"] = list(parsed_fields)
+        for key, val in (("phase", args.phase), ("group", args.group), ("name", args.name)):
+            if val is not None:
+                extra_page[key] = val
+        if order and order != "task-id":
+            extra_page["order"] = order
+        payload: Any = {**page.to_dict(), "items": list(items), **extra_page}
         return CliOutput(
             OutputKind.TASK_PAGE, payload, project_header=_project_root_label(proj), project_source=proj.source
         )
@@ -845,7 +922,7 @@ def _task_deps_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutp
 
 
 def _task_deps_edit(mode: str, args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     rt_root = resolve_runtime_root(ctx)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=False)
     obs = facade.observation_query_store(proj.shared_root)
@@ -871,7 +948,13 @@ def _task_deps_edit(mode: str, args: argparse.Namespace, ctx: CliRuntimeContext)
         ).task_id.value  # type: ignore[union-attr]
         for dep in (args.depends_on or ())
     ]
-    decision = edit_task_dependencies(proj.shared_root, target.task_id, dep_ids, mode=mode, actor=local_actor(ctx))  # type: ignore[arg-type]
+    decision = edit_task_dependencies(
+        proj.shared_root,
+        target.task_id,
+        dep_ids,
+        mode=mode,
+        actor=_bound_actor(ctx, proj),  # type: ignore[arg-type]
+    )
     return CliOutput(
         OutputKind.DEPENDENCIES, decision, project_header=_project_root_label(proj), project_source=proj.source
     )
@@ -883,13 +966,13 @@ def _task_deps_edit(mode: str, args: argparse.Namespace, ctx: CliRuntimeContext)
 
 
 def _group_create(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     workers = (
         None
         if args.workers is None
         else {w: {"scheduling_role": "primary", "gpu_limit_gpus": None} for w in args.workers}
     )
-    agg = create_group(proj.shared_root, args.name, workers=workers, actor=local_actor(ctx))
+    agg = create_group(proj.shared_root, args.name, workers=workers, actor=_bound_actor(ctx, proj))
     return CliOutput(
         OutputKind.GROUP_STATE_CHANGE, agg, project_header=_project_root_label(proj), project_source=proj.source
     )
@@ -898,17 +981,22 @@ def _group_create(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
 def _group_list(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     proj = resolve_project_ctx(ctx)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
-    page_size = _parse_int_opt(args.page_size, default=50, name="page-size")
-    payload = list_groups_page(
-        facade,
-        shared_root=proj.shared_root,
-        page_size=page_size,
-        cursor=args.cursor,
-        all_groups=bool(getattr(args, "all_groups", False)),
-        dispatch=args.dispatch,
-        worker_state=args.worker_state,
-        attention=bool(getattr(args, "attention", False)),
-    )
+    page_size = _parse_int_opt(args.page_size, default=50, name="page-size", max_value=1000)
+    try:
+        payload = list_groups_page(
+            facade,
+            shared_root=proj.shared_root,
+            page_size=page_size,
+            cursor=args.cursor,
+            all_groups=bool(getattr(args, "all_groups", False)),
+            dispatch=args.dispatch,
+            worker_state=args.worker_state,
+            attention=bool(getattr(args, "attention", False)),
+        )
+    except ValidationError as exc:
+        if args.cursor is not None and exc.code == "invalid_cursor":
+            raise UsageError(exc.message, code="invalid_cursor") from exc
+        raise
     filters = dict(payload.get("filters") or {})
     if ctx.project_arg is not None or proj.source in {"explicit", "flag"}:
         filters["project"] = _project_root_label(proj)
@@ -974,9 +1062,9 @@ def _group_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
 
 
 def _group_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     mode = "on" if args.live_progress_choice else "off"
-    agg = set_group_config(proj.shared_root, args.name, live_progress_mode=mode, actor=local_actor(ctx))
+    agg = set_group_config(proj.shared_root, args.name, live_progress_mode=mode, actor=_bound_actor(ctx, proj))
     payload = _group_progress_payload(agg.name.value, agg.observation_policy, revision=agg.rev.value)
     return CliOutput(
         OutputKind.GROUP_PROGRESS_POLICY,
@@ -987,47 +1075,62 @@ def _group_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
 
 
 def _group_pause(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     return CliOutput(
         OutputKind.GROUP_STATE_CHANGE,
-        pause_group(proj.shared_root, args.name, actor=local_actor(ctx)),
+        pause_group(proj.shared_root, args.name, actor=_bound_actor(ctx, proj)),
         project_header=_project_root_label(proj),
         project_source=proj.source,
     )
 
 
 def _group_resume(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     return CliOutput(
         OutputKind.GROUP_STATE_CHANGE,
-        resume_group(proj.shared_root, args.name, actor=local_actor(ctx), runtime_root=resolve_runtime_root(ctx)),
+        resume_group(
+            proj.shared_root, args.name, actor=_bound_actor(ctx, proj), runtime_root=resolve_runtime_root(ctx)
+        ),
         project_header=_project_root_label(proj),
         project_source=proj.source,
     )
 
 
 def _group_cancel(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
-    res = cancel_group(
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
+    res, completion_state, obligation_id = cancel_group_with_outcome(
         proj.shared_root,
         args.name,
         terminate_running=bool(args.all),
-        actor=local_actor(ctx),
+        actor=_bound_actor(ctx, proj),
         runtime_root=resolve_runtime_root(ctx),
     )
-    payload = {**res.to_dict(), "group_name": args.name}
+    payload = {
+        **res.to_dict(),
+        "group_name": args.name,
+        "completion_state": completion_state,
+        "obligation_id": obligation_id,
+    }
+    if completion_state in {"progressed", "waiting"}:
+        exit_code = 2
+    elif completion_state == "intervention":
+        exit_code = 1
+    else:
+        exit_code = _batch_exit(res)
     return CliOutput(
         OutputKind.GROUP_CANCEL,
         payload,
-        exit_code=_batch_exit(res),
+        exit_code=exit_code,
         project_header=_project_root_label(proj),
         project_source=proj.source,
     )
 
 
 def _group_retry(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
-    res = retry_group(proj.shared_root, args.name, actor=local_actor(ctx), runtime_root=resolve_runtime_root(ctx))
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
+    res = retry_group(
+        proj.shared_root, args.name, actor=_bound_actor(ctx, proj), runtime_root=resolve_runtime_root(ctx)
+    )
     payload = {**res.to_dict(), "group_name": args.name}
     return CliOutput(
         OutputKind.GROUP_RETRY,
@@ -1039,7 +1142,7 @@ def _group_retry(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
 
 
 def _group_wake(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     res = wake_group(proj.shared_root, args.name, runtime_root=resolve_runtime_root(ctx))
     return CliOutput(
         OutputKind.GROUP_STATE_CHANGE, res, project_header=_project_root_label(proj), project_source=proj.source
@@ -1047,6 +1150,7 @@ def _group_wake(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
 
 
 def _group_worker_list(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    _validate_cli_id(GroupName, args.group_name)
     proj = resolve_project_ctx(ctx)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
     return CliOutput(
@@ -1058,7 +1162,7 @@ def _group_worker_list(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliO
 
 
 def _group_worker_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     if args.gpu_limit_gpus is None:
         gpu_limit: Any = UNSET
     elif args.gpu_limit_gpus == "unlimited":
@@ -1072,7 +1176,7 @@ def _group_worker_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
         role=args.role,
         gpu_limit_gpus=gpu_limit,
         state="active" if args.should_add else None,
-        actor=local_actor(ctx),
+        actor=_bound_actor(ctx, proj),
     )
     return CliOutput(
         OutputKind.GROUP_WORKER_CHANGE, agg, project_header=_project_root_label(proj), project_source=proj.source
@@ -1080,29 +1184,30 @@ def _group_worker_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
 
 
 def _group_worker_drain(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
-    res = drain_group_worker(proj.shared_root, args.group_name, args.worker_machine, actor=local_actor(ctx))
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
+    res = drain_group_worker(proj.shared_root, args.group_name, args.worker_machine, actor=_bound_actor(ctx, proj))
     return CliOutput(
         OutputKind.GROUP_WORKER_CHANGE, res, project_header=_project_root_label(proj), project_source=proj.source
     )
 
 
 def _group_worker_resume(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
-    agg = resume_group_worker(proj.shared_root, args.group_name, args.worker_machine, actor=local_actor(ctx))
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
+    agg = resume_group_worker(proj.shared_root, args.group_name, args.worker_machine, actor=_bound_actor(ctx, proj))
     return CliOutput(
         OutputKind.GROUP_WORKER_CHANGE, agg, project_header=_project_root_label(proj), project_source=proj.source
     )
 
 
 def _group_worker_remove(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
     agg = remove_group_worker(
         proj.shared_root,
         args.group_name,
         args.worker_machine,
         terminate_running=bool(args.all),
-        actor=local_actor(ctx),
+        actor=_bound_actor(ctx, proj),
+        runtime_root=resolve_runtime_root(ctx),
     )
     return CliOutput(
         OutputKind.GROUP_WORKER_CHANGE, agg, project_header=_project_root_label(proj), project_source=proj.source
@@ -1126,6 +1231,7 @@ def _machine_list(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
 
 
 def _machine_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    _validate_cli_id(MachineName, args.name)
     proj = resolve_project_ctx(ctx)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
     return CliOutput(
@@ -1142,6 +1248,8 @@ def _machine_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
 
 
 def _agent_init(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    if args.init_machine is not None:
+        _validate_cli_id(MachineName, args.init_machine)
     res = init_agent_runtime(
         resolve_runtime_root(ctx),
         machine_name=args.init_machine,
@@ -1153,6 +1261,13 @@ def _agent_init(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     return CliOutput(OutputKind.MACHINE_INIT, res)
 
 
+def _active_fault_for_project(items: tuple[dict[str, Any], ...], pid: str) -> dict[str, Any] | None:
+    for item in items:
+        if _diag_project_id(item) == pid:
+            return item
+    return None
+
+
 def _agent_start(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     rt_root = resolve_runtime_root(ctx)
     res = start_local_agent(rt_root, timeout_seconds=args.timeout)
@@ -1160,16 +1275,70 @@ def _agent_start(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     projects: list[dict[str, Any]] = []
     try:
         snap = ProjectRegistry(resolve_machine_paths(ctx)).load_snapshot()
-        projects = [
-            {
-                "project_id": b.project_id.value,
-                "shared_root": b.shared_root,
-                "state": "enabled" if b.enabled else "disabled",
-                "write_eligible": b.enabled,
-                "reason": None,
-            }
-            for b in snap.bindings
-        ]
+        status: Any = None
+        diag: Any = None
+        if ok and any(b.enabled for b in snap.bindings):
+            facade = make_query_facade(ctx, process_wide=True)
+            try:
+                status = inspect_agent_status(facade, runtime_root=rt_root)
+            except (OperationalError, OSError):
+                status = None
+            if status is not None:
+                try:
+                    diag = inspect_diagnostics(facade, mode="active", runtime_root=rt_root, limit=128)
+                except (OperationalError, OSError):
+                    diag = None
+        has_mismatch = status is not None and (
+            (res.instance_id is not None and status.instance_id is not None and status.instance_id != res.instance_id)
+            or any(r.code == "telemetry_instance_mismatch" for r in status.reasons)
+        )
+        instance_matched = (
+            res.instance_id is not None
+            and status is not None
+            and status.instance_id == res.instance_id
+            and status.sample_seq is not None
+            and not has_mismatch
+        )
+        status_complete = status is not None and status.telemetry_coverage == "complete" and status.overflow_count == 0
+        diag_complete = (
+            diag is not None
+            and diag.telemetry_coverage == "complete"
+            and diag.next_cursor is None
+            and diag.overflow_count == 0
+            and not diag.full_rescan_required
+        )
+        diag_items: tuple[dict[str, Any], ...] = diag.items if diag is not None else ()
+        for b in snap.bindings:
+            pid = b.project_id.value
+            if not b.enabled:
+                state, write_eligible, reason = "disabled", False, None
+            elif not ok:
+                state, write_eligible, reason = "enabled", False, res.outcome
+            elif not instance_matched:
+                state, write_eligible, reason = (
+                    "enabled",
+                    None,
+                    "telemetry_instance_mismatch" if has_mismatch else "telemetry_unobserved",
+                )
+            elif (fault := _active_fault_for_project(diag_items, pid)) is not None:
+                state, write_eligible, reason = "enabled", False, str(fault.get("code") or "active_fault")
+            elif status_complete and diag_complete:
+                state, write_eligible, reason = "enabled", True, None
+            elif status.telemetry_coverage == "partial":
+                state, write_eligible, reason = "enabled", None, "telemetry_partial"
+            elif status.telemetry_coverage != "complete":
+                state, write_eligible, reason = "enabled", None, "telemetry_unobserved"
+            else:
+                state, write_eligible, reason = "enabled", None, "diagnostics_incomplete"
+            projects.append(
+                {
+                    "project_id": pid,
+                    "shared_root": b.shared_root,
+                    "state": state,
+                    "write_eligible": write_eligible,
+                    "reason": reason,
+                }
+            )
     except (OperationalError, OSError):
         pass
     return CliOutput(
@@ -1227,35 +1396,40 @@ def _agent_stop(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     )
 
 
-def _filter_diag_items(items: tuple[dict[str, Any], ...], args: argparse.Namespace) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for item in items:
-        if getattr(args, "project_id", None) and item.get("project_id") != args.project_id:
-            continue
-        if getattr(args, "reason", None) and item.get("code") != args.reason and item.get("reason") != args.reason:
-            continue
-        if getattr(args, "producer", None) and item.get("producer") != args.producer:
-            continue
-        if getattr(args, "scope", None) and item.get("scope") != args.scope:
-            continue
-        out.append(item)
-    return out
-
-
 def _agent_diag_active(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     facade = make_query_facade(ctx, process_wide=True)
-    view = inspect_diagnostics(facade, mode="active", runtime_root=resolve_runtime_root(ctx), limit=args.limit)
-    filtered = _filter_diag_items(view.items, args)
-    return CliOutput(OutputKind.SCHEDULER_DIAGNOSTICS, {**view.to_dict(), "items": filtered})
+    view = inspect_diagnostics(
+        facade,
+        mode="active",
+        runtime_root=resolve_runtime_root(ctx),
+        limit=args.limit,
+        project_id=getattr(args, "project_id", None),
+        reason=getattr(args, "reason", None),
+        producer=getattr(args, "producer", None),
+        scope=getattr(args, "scope", None),
+    )
+    return CliOutput(OutputKind.SCHEDULER_DIAGNOSTICS, view.to_dict())
 
 
 def _agent_diag_history(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     facade = make_query_facade(ctx, process_wide=True)
-    view = inspect_diagnostics(
-        facade, mode="history", runtime_root=resolve_runtime_root(ctx), limit=args.limit, cursor=args.cursor
-    )
-    filtered = _filter_diag_items(view.items, args)
-    return CliOutput(OutputKind.SCHEDULER_DIAGNOSTICS, {**view.to_dict(), "items": filtered})
+    try:
+        view = inspect_diagnostics(
+            facade,
+            mode="history",
+            runtime_root=resolve_runtime_root(ctx),
+            limit=args.limit,
+            cursor=args.cursor,
+            project_id=getattr(args, "project_id", None),
+            reason=getattr(args, "reason", None),
+            producer=getattr(args, "producer", None),
+            scope=getattr(args, "scope", None),
+        )
+    except ValidationError as exc:
+        if args.cursor is not None and exc.code == "invalid_cursor":
+            raise UsageError(exc.message, code="invalid_cursor") from exc
+        raise
+    return CliOutput(OutputKind.SCHEDULER_DIAGNOSTICS, view.to_dict())
 
 
 def _agent_diag_repair(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
@@ -1269,7 +1443,10 @@ def _agent_diag_repair(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliO
 
 def _agent_name(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     rt_root = resolve_runtime_root(ctx)
-    if args.set_to:
+    if args.set_to is not None:
+        if not args.set_to.strip():
+            raise UsageError("Machine name must be non-empty.", code="invalid_machine_name")
+        _validate_cli_id(MachineName, args.set_to)
         return CliOutput(OutputKind.AGENT_CONFIG, set_agent_name(rt_root, args.set_to, env=ctx.env))
     cfg = MachineConfigStore(resolve_machine_paths(ctx)).load_readonly()
     return CliOutput(OutputKind.AGENT_CONFIG, {"machine_name": None if cfg is None else cfg.machine_name.value})
@@ -1305,33 +1482,81 @@ def _agent_reservations(args: argparse.Namespace, ctx: CliRuntimeContext) -> Cli
     return CliOutput(OutputKind.AGENT_RESERVATIONS, payload)
 
 
+def _read_live_effective_log_max_bytes(paths: Any) -> tuple[int | None, str | None]:
+    """Return ``(effective_log_max_bytes, instance_id)`` from a verified active daemon, if any."""
+    try:
+        record = AgentLifecycleStore(paths).read_lifecycle_readonly()
+        if record is None or record.state != "ACTIVE" or record.owner is None or record.owner_exited:
+            return None, None
+        owner = record.owner
+        status = os_env.observe_exact_process(owner.pid, owner.start_ticks, expected_boot_id=owner.boot_id.value)
+        if status.state != "alive":
+            return None, None
+        verified = VerifiedProcessIdentity(owner.boot_id, owner.pid, owner.start_ticks)
+        snap = TelemetryReader(paths.root).read_snapshot(
+            verified_process=verified, expected_instance_id=owner.instance_id
+        )
+        if not isinstance(snap.instance, Mapping):
+            return None, None
+        inst_id = snap.instance.get("instance_id")
+        if inst_id != owner.instance_id.value:
+            return None, None
+        health = getattr(snap, "health", None)
+        if isinstance(health, Mapping) and health.get("instance_id") != owner.instance_id.value:
+            return None, None
+        log_section = snap.instance.get("log")
+        eff = log_section.get("effective_log_max_bytes") if isinstance(log_section, Mapping) else None
+        if type(eff) is not int:
+            return None, None
+        return eff, owner.instance_id.value
+    except Exception:
+        return None, None
+
+
 def _agent_config_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    cfg = show_agent_config(resolve_runtime_root(ctx), env=ctx.env)
-    return CliOutput(OutputKind.CONFIG, {"config": None if cfg is None else cfg.to_dict()})
+    rt_root = resolve_runtime_root(ctx)
+    cfg = show_agent_config(rt_root, env=ctx.env)
+    if cfg is None:
+        return CliOutput(OutputKind.CONFIG, {"config": None})
+    payload: dict[str, Any] = {
+        "config": cfg.to_dict(),
+        "configured_log_max_bytes": cfg.log_max_bytes,
+    }
+    effective_bytes, live_instance_id = _read_live_effective_log_max_bytes(resolve_machine_paths(ctx))
+    if effective_bytes is not None:
+        payload["effective_log_max_bytes"] = effective_bytes
+        if live_instance_id is not None:
+            payload["effective_instance_id"] = live_instance_id
+    return CliOutput(OutputKind.CONFIG, payload)
 
 
 def _agent_config_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    if getattr(args, "log_max_size", None) is not None:
-        raise UsageError(
-            "Unsupported agent config option(s) in current Format-7 AgentConfig: --log-max-size.",
-            code="unsupported_config_option",
-        )
+    if args.name is not None:
+        if not args.name.strip():
+            raise UsageError("Machine name must be non-empty.", code="invalid_machine_name")
+        _validate_cli_id(MachineName, args.name)
     rt_root = resolve_runtime_root(ctx)
-    results = []
-    if args.name:
-        results.append(set_agent_name(rt_root, args.name, env=ctx.env).to_dict())
     ext_policy = getattr(args, "external_vram_policy", None)
     ext_threshold = getattr(args, "external_vram_threshold_mib", None)
-    if args.agent_mode is not None or ext_policy is not None or ext_threshold is not None:
+    log_max_bytes = getattr(args, "log_max_size", None)
+    has_other = (
+        args.agent_mode is not None or ext_policy is not None or ext_threshold is not None or log_max_bytes is not None
+    )
+    results = []
+    if has_other:
         results.append(
             set_agent_config(
                 rt_root,
+                machine_name=args.name or None,
                 agent_mode=args.agent_mode,
                 external_vram_policy=ext_policy,
                 external_vram_threshold_mib=ext_threshold,
+                log_max_bytes=log_max_bytes,
                 env=ctx.env,
             ).to_dict()
         )
+    elif args.name:
+        results.append(set_agent_name(rt_root, args.name, env=ctx.env).to_dict())
     if not results:
         raise UsageError("Specify at least one agent config setting to update.", code="empty_config_update")
     return CliOutput(OutputKind.CONFIG, {"updates": results})
@@ -1367,23 +1592,35 @@ def _agent_idle_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutp
 
 
 def _admin_unstick(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
-    res = unstick_attempt(
-        proj.shared_root,
-        resolve_runtime_root(ctx),
-        args.task_id,
-        args.expected_target,
-        machine_name=local_machine_name(ctx),
-        actor=local_actor(ctx),
-        environ=ctx.env,
-    )
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
+    proj_mach = getattr(proj, "machine_name", None)
+    actor_machine = proj_mach.value if proj_mach is not None else local_machine_name(ctx)
+    try:
+        res = unstick_attempt(
+            proj.shared_root,
+            resolve_runtime_root(ctx),
+            args.task_id,
+            args.expected_target,
+            machine_name=actor_machine,
+            environ=ctx.env,
+        )
+    except ValidationError as exc:
+        if exc.code in {"invalid_task_id", "invalid_attempt_id", "invalid_expected_target", "invalid_fencing_token"}:
+            raise UsageError(exc.message, code=exc.code or "invalid_argument") from exc
+        raise
+    exit_code = 1 if res.get("outcome") in {"lost", "unknown"} else 0
     return CliOutput(
-        OutputKind.TASK_RECOVER_PRELAUNCH, res, project_header=_project_root_label(proj), project_source=proj.source
+        OutputKind.TASK_RECOVER_PRELAUNCH,
+        res,
+        exit_code=exit_code,
+        project_header=_project_root_label(proj),
+        project_source=proj.source,
     )
 
 
 def _admin_retire(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx, explicit_path=args.path, require_explicit=True)
+    _validate_cli_id(MachineName, args.project_machine)
+    proj = resolve_project_ctx(ctx, explicit_path=args.path, require_explicit=True, require_local_binding=True)
     preview = preview_retire_machine(
         proj.shared_root,
         args.project_machine,
@@ -1413,6 +1650,7 @@ def _admin_retire(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
             code="plan_id_mismatch",
             details={"expected_plan_id": plan_id, "provided_plan_id": args.apply},
         )
+    actor_machine = proj.machine_name.value if proj.machine_name is not None else local_machine_name(ctx)
     res = retire_machine(
         proj.shared_root,
         args.project_machine,
@@ -1421,15 +1659,75 @@ def _admin_retire(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
         expected_inventory_digest=preview["inventory_digest"],
         reason="admin_retire",
         reclaimer_clock=None,
-        actor=local_actor(ctx),
+        actor=local_actor(ctx, machine_name=actor_machine),
     )
     return CliOutput(OutputKind.PROJECT_OPERATION, {"action": "retire", "plan_id": plan_id, "result": res})
 
 
 def _admin_rebind(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    selector = select_project_or_path(args.selector, ctx.project_arg)
+    if selector is None:
+        raise UsageError("admin rebind requires a project selector.", code="project_required")
+    op_id_raw = getattr(args, "operation_id", None)
+    if op_id_raw is not None:
+        _validate_cli_id(OperationId, op_id_raw)
+    confirm_gen_raw = getattr(args, "confirm_generation", None)
+    if confirm_gen_raw is not None:
+        _validate_cli_id(Incarnation, confirm_gen_raw)
+    expected_raw = getattr(args, "expected", None)
+    if expected_raw is not None:
+        _validate_cli_id(Digest, expected_raw)
     paths = resolve_machine_paths(ctx)
     registry = ProjectRegistry(paths)
-    binding = registry.resolve_selector(registry.load_snapshot(), args.selector)
+    snap = registry.load_snapshot()
+    binding = registry.resolve_selector(snap, selector)
+    cfg = MachineConfigStore(paths).load_readonly()
+    if cfg is not None and binding.machine_name != cfg.machine_name:
+        rt_flag = runtime_root_cli_flag(ctx)
+        raise OperationalError(
+            f"Project binding machine name {binding.machine_name.value!r} does not match "
+            f"configured local machine name {cfg.machine_name.value!r}.",
+            code="name_mismatch",
+            details={
+                "binding_machine_name": binding.machine_name.value,
+                "configured_machine_name": cfg.machine_name.value,
+            },
+            remediation=(
+                RemediationStep(
+                    "Rename local machine back to match the binding",
+                    f"qexp {rt_flag}agent name --set-to {shlex.quote(binding.machine_name.value)}",
+                ),
+                RemediationStep(
+                    "Or remove the mismatched binding",
+                    f"qexp {rt_flag}project remove {shlex.quote(binding.project_id.value)}",
+                ),
+            ),
+        )
+    if args.confirm_generation and args.operation_id:
+        op_id = OperationId(args.operation_id)
+        existing_op = RecoveryStore(paths, registry, CapacityLedger(paths)).read_operation(op_id)
+        if (existing_op is not None and existing_op.phase == "confirmed") or op_id in snap.confirmed_recoveries:
+            res = rebind_project(
+                paths.root,
+                binding.project_id,
+                action="confirm",
+                operation_id=args.operation_id,
+                confirm_generation=args.confirm_generation,
+                env=ctx.env,
+            )
+            exit_code = 2 if res.get("status") == "busy" or res.get("phase") == "busy" else 0
+            return CliOutput(
+                OutputKind.PROJECT_OPERATION,
+                {
+                    **res,
+                    "action": "rebind",
+                    "rebind_step": "confirm",
+                    "project": binding.shared_root,
+                    "runtime_root": str(paths.root),
+                    "successor_generation": str(args.confirm_generation),
+                },
+                exit_code=exit_code,
+            )
     shared_root = Path(binding.shared_root)
     shared_proof: SharedRetirementEvidence | None = None
     pstore = ProjectStore(shared_root)
@@ -1459,12 +1757,14 @@ def _admin_rebind(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
             shared_root=binding.shared_root,
         )
     precheck_outcome: SharedPrecheckOutcome | None = None
+    op_obj: Any = None
     if args.confirm_generation:
         action = "confirm"
     elif args.authorize_rebind:
         action = "prepare"
     elif args.operation_id:
         op = RecoveryStore(paths, registry, CapacityLedger(paths)).read_operation(OperationId(args.operation_id))
+        op_obj = op
         if op is None:
             raise OperationalError(
                 f"Recovery operation {args.operation_id!r} not found.",
@@ -1479,30 +1779,35 @@ def _admin_rebind(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
             action = "install_successor"
         elif op.phase == "awaiting_precheck":
             action = "record_precheck"
-            precheck = pstore.precheck_successor_registration(
-                SuccessorPrecheckRequest(
-                    machine_name=op.machine_name,
-                    previous_generation=op.previous_generation,
-                    successor_runtime_id=binding.runtime_id,
-                    successor_generation=op.successor_generation,
-                    shared_root=binding.shared_root,
+            if op.precheck_outcome is not None and op.precheck_outcome.passed:
+                precheck_outcome = op.precheck_outcome
+            else:
+                precheck = pstore.precheck_successor_registration(
+                    SuccessorPrecheckRequest(
+                        machine_name=op.machine_name,
+                        previous_generation=op.previous_generation,
+                        successor_runtime_id=binding.runtime_id,
+                        successor_generation=op.successor_generation,
+                        shared_root=binding.shared_root,
+                    )
                 )
-            )
-            precheck_outcome = SharedPrecheckOutcome(
-                operation_id=op.operation_id,
-                project_id=op.project_id,
-                successor_generation=op.successor_generation,
-                passed=precheck.passed,
-                precheck_digest=precheck.precheck_digest,
-                checked_at=precheck.checked_at,
-                failure_reasons=precheck.failure_reasons,
-            )
+                precheck_outcome = SharedPrecheckOutcome(
+                    operation_id=op.operation_id,
+                    project_id=op.project_id,
+                    successor_generation=op.successor_generation,
+                    passed=precheck.passed,
+                    precheck_digest=precheck.precheck_digest,
+                    checked_at=precheck.checked_at,
+                    failure_reasons=precheck.failure_reasons,
+                )
         else:
             return CliOutput(
                 OutputKind.PROJECT_OPERATION,
                 {
                     "action": "rebind",
                     "project_id": binding.project_id.value,
+                    "project": binding.shared_root,
+                    "runtime_root": str(paths.root),
                     "operation_id": op.operation_id.value,
                     "phase": op.phase,
                     "successor_generation": op.successor_generation.value,
@@ -1522,25 +1827,46 @@ def _admin_rebind(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
         confirm_generation=args.confirm_generation,
         env=ctx.env,
     )
-    exit_code = (
-        1
-        if action == "record_precheck" and (res.get("precheck_passed") is False or res.get("status") == "failed")
-        else 0
-    )
-    return CliOutput(OutputKind.PROJECT_OPERATION, {**res, "action": "rebind"}, exit_code=exit_code)
+    payload: dict[str, Any] = {
+        **res,
+        "action": "rebind",
+        "rebind_step": action,
+        "project": binding.shared_root,
+        "runtime_root": str(paths.root),
+    }
+    if action == "prepare" and args.expected is not None:
+        payload["expected_digest"] = str(args.expected)
+    if "successor_generation" not in payload:
+        if op_obj is not None:
+            payload["successor_generation"] = op_obj.successor_generation.value
+        elif shared_proof is not None:
+            payload["successor_generation"] = shared_proof.successor_generation.value
+        elif args.confirm_generation is not None:
+            payload["successor_generation"] = str(args.confirm_generation)
+    if res.get("status") == "busy" or res.get("phase") == "busy":
+        exit_code = 2
+    elif action == "record_precheck" and (res.get("precheck_passed") is False or res.get("status") == "failed"):
+        exit_code = 1
+    else:
+        exit_code = 0
+    return CliOutput(OutputKind.PROJECT_OPERATION, payload, exit_code=exit_code)
 
 
 def _admin_binding(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     rt_root = resolve_runtime_root(ctx)
-    explicit = args.project if hasattr(args, "project") and args.project is not None else args.selector
+    explicit = select_project_or_path(args.selector, getattr(args, "project", None))
     facade = make_query_facade(ctx, process_wide=True)
     if explicit is not None:
         proj = resolve_project_ctx(ctx, explicit_path=explicit)
-        return CliOutput(
-            OutputKind.PROJECT_BINDING,
-            inspect_binding(facade, project_id=proj.project_id, shared_root=proj.shared_root, runtime_root=rt_root),
-        )
-    return CliOutput(OutputKind.PROJECT_BINDING, inspect_binding(facade, runtime_root=rt_root))
+    else:
+        try:
+            proj = resolve_project_ctx(ctx)
+        except (OperationalError, UsageError):
+            return CliOutput(OutputKind.PROJECT_BINDING, inspect_binding(facade, runtime_root=rt_root))
+    return CliOutput(
+        OutputKind.PROJECT_BINDING,
+        inspect_binding(facade, project_id=proj.project_id, shared_root=proj.shared_root, runtime_root=rt_root),
+    )
 
 
 def _admin_check(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
@@ -1569,7 +1895,9 @@ def _admin_check(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
 
 
 def _admin_repair(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx, require_explicit=True)
+    proj = resolve_project_ctx(ctx, require_explicit=True, require_local_binding=True)
+    proj_mach = getattr(proj, "machine_name", None)
+    actor_machine = proj_mach.value if proj_mach is not None else local_machine_name(ctx)
     raw_max = getattr(args, "max_work_items", None)
     max_items = 64 if raw_max is None else int(raw_max)
     if max_items < 1 or max_items > 64:
@@ -1577,16 +1905,24 @@ def _admin_repair(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
     retry_intervention = bool(getattr(args, "retry_intervention", False))
     res = audit_repair_project(
         proj.shared_root,
-        machine_name=local_machine_name(ctx),
+        machine_name=actor_machine,
         max_work_items=max_items,
         retry_intervention=retry_intervention,
-        actor=local_actor(ctx),
+        actor=_bound_actor(ctx, proj),
     )
+    outcome = res.get("outcome")
+    complete = bool(res.get("complete", False))
+    healthy = bool(res.get("healthy", outcome == "completed"))
     has_blocked = bool(res.get("blocked_count"))
-    strict_fail = bool(getattr(args, "strict", False)) and (
-        not res.get("complete", False) or bool(res.get("warnings")) or has_blocked
-    )
-    ok = (not has_blocked) and (not strict_fail)
+    is_blocked = outcome == "blocked" or has_blocked or (complete and not healthy)
+    is_partial = outcome == "partial" or (not complete and not is_blocked)
+    strict = bool(getattr(args, "strict", False))
+    if is_blocked:
+        ok = False
+    elif is_partial:
+        ok = not strict
+    else:
+        ok = healthy
     return CliOutput(
         OutputKind.DOCTOR_REPAIR,
         res,
@@ -1597,20 +1933,30 @@ def _admin_repair(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
 
 
 def _admin_qualify_mount(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    mode = getattr(args, "mode", "single_host_simulation")
+    role = getattr(args, "role", None)
+    probe_run_id = getattr(args, "probe_run_id", None)
+    if (role is not None or mode == "two_endpoint") and probe_run_id is not None:
+        try:
+            _validate_probe_run_id(probe_run_id)
+        except ValueError as exc:
+            raise UsageError(str(exc), code="invalid_probe_run_id") from exc
     proj = resolve_project_ctx(ctx, require_explicit=True)
+    force = bool(getattr(args, "force", False))
     res = qualify_mount(
         proj.shared_root,
         runtime_root=resolve_runtime_root(ctx),
         machine_name=local_machine_name(ctx),
         actor=local_actor(ctx),
-        mode=getattr(args, "mode", "single_host_simulation"),
-        role=getattr(args, "role", None),
-        probe_run_id=getattr(args, "probe_run_id", None),
+        mode=mode,
+        role=role,
+        probe_run_id=probe_run_id,
         rounds=getattr(args, "rounds", 32),
         barrier_timeout_seconds=getattr(args, "barrier_timeout", 30.0),
+        force=force,
     )
     exit_code = 0 if (res.qualified or not res.warnings) else 1
-    payload: Any = {**res.to_dict(), "forced": True} if getattr(args, "force", False) else res
+    payload: Any = {**res.to_dict(), "forced": True} if force else res
     return CliOutput(
         OutputKind.MOUNT_QUALIFICATION,
         payload,
@@ -1625,16 +1971,19 @@ def _admin_clean(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     max_work_items = 64 if raw_max is None else int(raw_max)
     if max_work_items < 1:
         raise UsageError("--max-work-items must be >= 1.", code="invalid_argument")
-    proj = resolve_project_ctx(ctx, require_explicit=True)
-    candidates, cov_state = _collect_clean_candidates(proj, args, ctx)
-    waived = list(getattr(args, "waive_unregistered_machines", ()) or ())
+    waived = [
+        _validate_cli_id(MachineName, name).value for name in (getattr(args, "waive_unregistered_machines", ()) or ())
+    ]
+    proj = resolve_project_ctx(ctx, require_explicit=True, require_local_binding=not bool(args.dry_run))
+    actor_machine = proj.machine_name.value if proj.machine_name is not None else local_machine_name(ctx)
+    candidates, cov_state, cutoff_utc = _collect_clean_candidates(proj, args, ctx)
     if args.dry_run:
         if waived:
             validate_clean_waivers(
                 proj.shared_root,
                 waive_unregistered_machines=waived,
-                machine_name=local_machine_name(ctx),
-                actor=local_actor(ctx),
+                machine_name=actor_machine,
+                actor=_bound_actor(ctx, proj),
             )
         if cov_state == "verified" and candidates:
             eligibility = assess_cleanup_eligibility(proj.shared_root, task_ids=candidates)
@@ -1656,7 +2005,11 @@ def _admin_clean(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
                 "skipped": blocked_map,
                 "count": len(eligible),
                 "coverage_state": cov_state,
-                "older_than_seconds": _parse_older_than_seconds(args.older_than),
+                "older_than_seconds": (
+                    None
+                    if args.task_id is not None
+                    else _parse_older_than_seconds("30d" if args.older_than is None else args.older_than)
+                ),
                 "waived_unregistered_machines": waived,
                 "prepared_obligations": [],
                 "obligation_steps": 0,
@@ -1687,16 +2040,25 @@ def _admin_clean(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     res = clean_project(
         proj.shared_root,
         task_ids=candidates,
-        machine_name=local_machine_name(ctx),
+        machine_name=actor_machine,
         prepare_only=False,
         max_steps=max_work_items,
         waive_unregistered_machines=waived,
-        actor=local_actor(ctx),
+        older_than_cutoff_utc=cutoff_utc,
+        actor=_bound_actor(ctx, proj),
     )
-    return CliOutput(OutputKind.CLEAN, res, project_header=_project_root_label(proj), project_source=proj.source)
+    exit_code = 1 if res.get("blocked_obligations") else 0
+    return CliOutput(
+        OutputKind.CLEAN,
+        res,
+        exit_code=exit_code,
+        project_header=_project_root_label(proj),
+        project_source=proj.source,
+    )
 
 
 def _admin_operation_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    _validate_cli_id(OperationId, args.reference)
     proj = resolve_project_ctx(ctx, require_explicit=True)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
     return CliOutput(
@@ -1708,16 +2070,19 @@ def _admin_operation_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> C
 
 
 def _admin_ready_inspect(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    limit = getattr(args, "limit", None)
+    limit_val: int | None = None
+    if limit is not None:
+        limit_val = int(limit)
+        if limit_val < 1 or limit_val > 200:
+            raise UsageError("--limit must be between 1 and 200.", code="invalid_argument")
     proj = resolve_project_ctx(ctx, require_explicit=True)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
     view = inspect_ready_index(facade, shared_root=proj.shared_root)
-    limit = getattr(args, "limit", None)
-    if limit is not None:
-        if int(limit) < 1:
-            raise UsageError("--limit must be >= 1.", code="invalid_argument")
+    if limit_val is not None:
         d = view.to_dict()
-        if isinstance(d.get("owner_scopes"), list):
-            d["owner_scopes"] = d["owner_scopes"][: int(limit)]
+        if isinstance(d.get("owners"), list):
+            d["owners"] = d["owners"][:limit_val]
         payload: Any = d
     else:
         payload = view
@@ -1730,6 +2095,10 @@ def _admin_ready_inspect(args: argparse.Namespace, ctx: CliRuntimeContext) -> Cl
 
 
 def _task_log_read(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    try:
+        TaskId(args.task_id)
+    except ValidationError as exc:
+        raise UsageError(f"Invalid task ID {args.task_id!r}: {exc.message}", code="invalid_task_id") from exc
     proj = resolve_project_ctx(ctx)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
     attempt_id: str | None = None
@@ -1755,6 +2124,16 @@ def _task_log_read(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutpu
 
 
 def _task_attempts(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    try:
+        TaskId(args.task_id)
+    except ValidationError as exc:
+        raise UsageError(f"Invalid task ID {args.task_id!r}: {exc.message}", code="invalid_task_id") from exc
+    limit_val = 20
+    if args.attempt_number is None:
+        raw_limit = getattr(args, "limit", None)
+        limit_val = 20 if raw_limit is None else int(raw_limit)
+        if limit_val < 1 or limit_val > 100:
+            raise UsageError("--limit must be between 1 and 100.", code="invalid_argument")
     proj = resolve_project_ctx(ctx)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
     if args.attempt_number is not None:
@@ -1779,17 +2158,18 @@ def _task_attempts(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutpu
             OutputKind.TASK_ATTEMPT_SHOW, detail, project_header=_project_root_label(proj), project_source=proj.source
         )
     raw_cursor = getattr(args, "cursor", None)
-    raw_limit = getattr(args, "limit", None)
-    limit_val = 20 if raw_limit is None else int(raw_limit)
-    if limit_val < 1 or limit_val > 100:
-        raise UsageError("--limit must be between 1 and 100.", code="invalid_argument")
-    listing = list_task_attempts(
-        facade,
-        args.task_id,
-        shared_root=proj.shared_root,
-        limit=limit_val,
-        cursor=raw_cursor,
-    )
+    try:
+        listing = list_task_attempts(
+            facade,
+            args.task_id,
+            shared_root=proj.shared_root,
+            limit=limit_val,
+            cursor=raw_cursor,
+        )
+    except ValidationError as exc:
+        if raw_cursor is not None and exc.code == "invalid_cursor":
+            raise UsageError(exc.message, code="invalid_cursor") from exc
+        raise
     return CliOutput(
         OutputKind.TASK_ATTEMPTS,
         listing,

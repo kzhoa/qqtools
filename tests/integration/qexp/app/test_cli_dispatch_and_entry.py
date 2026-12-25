@@ -544,6 +544,17 @@ def test_details_produces_byte_identical_json(cli_world: tuple[Path, Path, Path]
 
 def test_admin_qualify_mount_json(cli_world: tuple[Path, Path, Path]) -> None:
     rt_root, proj_dir, shared_root = cli_world
+    # Existing valid Class A certificate must not be overwritten by single-host simulation.
+    rc_prot, out_prot, err_prot = _invoke_cli(
+        ["admin", "qualify-mount", "--project", str(proj_dir), "--rounds", "2", "--json"],
+        runtime_root=rt_root,
+        cwd=proj_dir,
+    )
+    assert rc_prot == 1, f"err={err_prot}\nout={out_prot}"
+    assert _loads_json(out_prot)["error"]["code"] == "mount_qualification_protected"
+
+    # Without a Class A certificate, single-host simulation runs and emits the full JSON report.
+    ProjectLayout(shared_root).mount_qualification_file.unlink()
     rc, out, err = _invoke_cli(
         ["admin", "qualify-mount", "--project", str(proj_dir), "--rounds", "2", "--json"],
         runtime_root=rt_root,
@@ -911,6 +922,7 @@ def test_wait_multi_exit_precedence_and_timed_group_isolated(
             6,
         ),
     ]
+    monkeypatch.setattr(handlers_everyday, "_resolve_read_target", lambda raw, **_kw: str(raw))
     for items, expected_rc in cases:
         fake_res = MultiWaitResult(
             results=tuple(items),

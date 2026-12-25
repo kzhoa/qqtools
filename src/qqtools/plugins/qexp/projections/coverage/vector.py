@@ -11,6 +11,7 @@ from typing import Any, Final, Literal
 
 from ... import kernel, project
 from ... import storage as _storage
+from ...project.scope_fence import ScopeEvidence
 from .locks import scope_lock_key
 
 ProjectionDomain = Literal["ready", "observation", "dependency"]
@@ -157,6 +158,22 @@ class ScopeVectorEntry:
 
     def is_clean(self) -> bool:
         return self.pending_empty and self.covered_rev == self.rev
+
+    def matches_evidence(self, evidence: ScopeEvidence) -> bool:
+        """Return ``True`` iff this vector entry agrees with ``evidence`` on all shared fields."""
+        _require_type("evidence", evidence, ScopeEvidence)
+        return (
+            evidence.exists
+            and evidence.scope_key == self.scope_key
+            and evidence.scope_incarnation is not None
+            and evidence.scope_incarnation.value == self.incarnation
+            and evidence.rev == self.rev
+            and evidence.covered_rev == self.covered_rev
+            and evidence.pending_empty == self.pending_empty
+            and evidence.view_root == self.view_root
+            and evidence.view_root_digest == self.view_root_digest
+            and evidence.domain_meta_digest == self.domain_meta_digest
+        )
 
     def to_mapping(self) -> dict[str, Any]:
         return {

@@ -50,6 +50,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "DRAIN_CONVERGENCE_OBLIGATIONS": ("contracts", "DRAIN_CONVERGENCE_OBLIGATIONS"),
     "ISOLATION_REASON_NAMESPACE": ("contracts", "ISOLATION_REASON_NAMESPACE"),
     "OPERATION_CONTRACTS": ("contracts", "OPERATION_CONTRACTS"),
+    "is_drain_allowed_obligation": ("contracts", "is_drain_allowed_obligation"),
     "AdvanceObligationStepRequestPayload": ("contracts", "AdvanceObligationStepRequestPayload"),
     "AdvanceObligationStepResponsePayload": ("contracts", "AdvanceObligationStepResponsePayload"),
     "AuthorizeLaunchRequestPayload": ("contracts", "AuthorizeLaunchRequestPayload"),
@@ -102,6 +103,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     # oneshot
     "OneShotCommandBuilder": ("oneshot", "OneShotCommandBuilder"),
     "OneShotIsolatedPort": ("oneshot", "OneShotIsolatedPort"),
+    "run_isolated_readonly_json": ("oneshot", "run_isolated_readonly_json"),
     # pool
     "SHUTDOWN_TOTAL_BUDGET_SECONDS": ("pool", "SHUTDOWN_TOTAL_BUDGET_SECONDS"),
     "PooledWorkerPort": ("pool", "PooledWorkerPort"),

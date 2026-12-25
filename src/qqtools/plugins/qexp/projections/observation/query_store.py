@@ -1990,6 +1990,52 @@ class ObservationQueryStore:
     # Path L1: Prefix Lookup (View "0" + View "4", dedup before unique)
     # ------------------------------------------------------------------
 
+    def lookup_id_prefix(
+        self,
+        prefix: str,
+        *,
+        phase: str | None = None,
+        group: str | None = None,
+        lane: str | None = None,
+        limit: int = 20,
+        budget: kernel.WorkBudget | None = None,
+    ) -> PrefixLookupResult:
+        """Resolve a task_id prefix solely from View '0' with explicit coverage proof."""
+        return self._lookup_impl(
+            prefix,
+            phase=phase,
+            group=group,
+            lane=lane,
+            limit=limit,
+            budget=budget,
+            include_ids=True,
+            include_names=False,
+            exact_name=False,
+        )
+
+    def lookup_exact_name(
+        self,
+        name: str,
+        *,
+        phase: str | None = None,
+        group: str | None = None,
+        lane: str | None = None,
+        limit: int = 20,
+        budget: kernel.WorkBudget | None = None,
+    ) -> PrefixLookupResult:
+        """Resolve an exact task name solely from View '4' with explicit coverage proof."""
+        return self._lookup_impl(
+            name,
+            phase=phase,
+            group=group,
+            lane=lane,
+            limit=limit,
+            budget=budget,
+            include_ids=False,
+            include_names=True,
+            exact_name=True,
+        )
+
     def lookup_prefix(
         self,
         prefix: str,
@@ -2001,6 +2047,32 @@ class ObservationQueryStore:
         budget: kernel.WorkBudget | None = None,
     ) -> PrefixLookupResult:
         """Resolve a task_id or task name prefix with deduplication before uniqueness."""
+        return self._lookup_impl(
+            prefix,
+            phase=phase,
+            group=group,
+            lane=lane,
+            limit=limit,
+            budget=budget,
+            include_ids=True,
+            include_names=True,
+            exact_name=False,
+        )
+
+    def _lookup_impl(
+        self,
+        prefix: str,
+        *,
+        phase: str | None,
+        group: str | None,
+        lane: str | None,
+        limit: int,
+        budget: kernel.WorkBudget | None,
+        include_ids: bool,
+        include_names: bool,
+        exact_name: bool,
+    ) -> PrefixLookupResult:
+        """Shared bounded lookup over View '0' (task_id) and/or View '4' (by_name)."""
         kernel.require_bounded_utf8(prefix, "prefix", max_bytes=256, allow_empty=False)
         _validate_filters(phase, group, None, None, lane)
         kernel.require_strict_int(limit, "limit", min_value=1)
@@ -2017,62 +2089,88 @@ class ObservationQueryStore:
 
         try:
             # 1. View "0" (primary) prefix scan (skip if non-Base32 or longer than TaskId).
-            can_be_task_id = len(prefix) <= kernel.ProtocolBounds.TASK_ID_LENGTH and all(
-                ch in _TASK_ID_ALPHABET_SET for ch in prefix
-            )
-            if can_be_task_id:
-                target_shards = (
-                    (observation_shard_hex(prefix),)
-                    if len(prefix) == kernel.ProtocolBounds.TASK_ID_LENGTH
-                    else _ALL_SHARDS
+            if include_ids:
+                can_be_task_id = len(prefix) <= kernel.ProtocolBounds.TASK_ID_LENGTH and all(
+                    ch in _TASK_ID_ALPHABET_SET for ch in prefix
                 )
-                for hx in target_shards:
+                if can_be_task_id:
+                    target_shards = (
+                        (observation_shard_hex(prefix),)
+                        if len(prefix) == kernel.ProtocolBounds.TASK_ID_LENGTH
+                        else _ALL_SHARDS
+                    )
+                    for hx in target_shards:
+                        shard = session.shards.get(hx)
+                        if shard is None or shard.view_counts["0"] == 0:
+                            continue
+                        for ref in shard.cow.iter_page_refs_in_range(
+                            shard.manifest,
+                            min_key=("0", prefix),
+                            max_key=("1",),
+                            predicate=lambda r: prefix_interval_matches(
+                                r.min_key, r.max_key, view_tag="0", prefix=prefix
+                            ),
+                            read_dir_fn=lambda dref: session.io.read_dir_node(shard.cow, dref),
+                        ):
+                            env = session.io.read_page(shard.cow, ref)
+                            rows = [ObservationRow.from_dict(raw) for raw in env.entries]
+                            start = bisect_left(rows, prefix, key=lambda r: r.task_id)
+                            past_prefix = False
+                            for row in rows[start:]:
+                                if not row.task_id.startswith(prefix):
+                                    past_prefix = True
+                                    break
+                                hydrator.seed(row)
+                                candidate_ids.add(row.task_id)
+                            if past_prefix:
+                                break
+                else:
+                    # Non-Base32 or overlong selectors cannot match a TaskId; probe at most
+                    # the first View '0' page per non-empty shard (O(1) bounded <= 16 pages)
+                    # to detect page corruption without an unbounded full-table scan.
+                    for hx in _ALL_SHARDS:
+                        shard = session.shards.get(hx)
+                        if shard is None or shard.view_counts["0"] == 0:
+                            continue
+                        first_ref = next(
+                            shard.cow.iter_page_refs_in_range(
+                                shard.manifest,
+                                min_key=("0",),
+                                max_key=("1",),
+                                read_dir_fn=lambda dref: session.io.read_dir_node(shard.cow, dref),
+                            ),
+                            None,
+                        )
+                        if first_ref is not None:
+                            env = session.io.read_page(shard.cow, first_ref)
+                            if env.entries:
+                                ObservationRow.from_dict(env.entries[0])
+
+            # 2. View "4" (by_name) scan across shards (bounded by exclusive next view tag ("5",)).
+            if include_names:
+                for hx in _ALL_SHARDS:
                     shard = session.shards.get(hx)
-                    if shard is None or shard.view_counts["0"] == 0:
+                    if shard is None or shard.view_counts["4"] == 0:
                         continue
                     for ref in shard.cow.iter_page_refs_in_range(
                         shard.manifest,
-                        min_key=("0", prefix),
-                        max_key=("1",),
-                        predicate=lambda r: prefix_interval_matches(r.min_key, r.max_key, view_tag="0", prefix=prefix),
+                        min_key=("4", prefix),
+                        max_key=("5",),
+                        predicate=lambda r: prefix_interval_matches(r.min_key, r.max_key, view_tag="4", prefix=prefix),
                         read_dir_fn=lambda dref: session.io.read_dir_node(shard.cow, dref),
                     ):
                         env = session.io.read_page(shard.cow, ref)
-                        rows = [ObservationRow.from_dict(raw) for raw in env.entries]
-                        start = bisect_left(rows, prefix, key=lambda r: r.task_id)
+                        entries = [decode_name_entry(raw) for raw in env.entries]
+                        start = bisect_left(entries, prefix, key=lambda pair: pair[0])
                         past_prefix = False
-                        for row in rows[start:]:
-                            if not row.task_id.startswith(prefix):
+                        for n_val, tid in entries[start:]:
+                            matches_name = (n_val == prefix) if exact_name else n_val.startswith(prefix)
+                            if not matches_name:
                                 past_prefix = True
                                 break
-                            hydrator.seed(row)
-                            candidate_ids.add(row.task_id)
+                            candidate_ids.add(tid)
                         if past_prefix:
                             break
-
-            # 2. View "4" (by_name) prefix scan across shards (bounded by exclusive next view tag ("5",)).
-            for hx in _ALL_SHARDS:
-                shard = session.shards.get(hx)
-                if shard is None or shard.view_counts["4"] == 0:
-                    continue
-                for ref in shard.cow.iter_page_refs_in_range(
-                    shard.manifest,
-                    min_key=("4", prefix),
-                    max_key=("5",),
-                    predicate=lambda r: prefix_interval_matches(r.min_key, r.max_key, view_tag="4", prefix=prefix),
-                    read_dir_fn=lambda dref: session.io.read_dir_node(shard.cow, dref),
-                ):
-                    env = session.io.read_page(shard.cow, ref)
-                    entries = [decode_name_entry(raw) for raw in env.entries]
-                    start = bisect_left(entries, prefix, key=lambda pair: pair[0])
-                    past_prefix = False
-                    for n_val, tid in entries[start:]:
-                        if not n_val.startswith(prefix):
-                            past_prefix = True
-                            break
-                        candidate_ids.add(tid)
-                    if past_prefix:
-                        break
 
             # Deduplicate task_id BEFORE uniqueness, keep smallest limit+1 in task_id ASC.
             sorted_ids = sorted(candidate_ids)
@@ -2172,7 +2270,7 @@ class ObservationQueryStore:
         *,
         total_limit: int = 50,
         active_limit: int = 50,
-        recent_failed_limit: int = 10,
+        recent_failed_limit: int = 5,
         recent_terminal_limit: int = 5,
         group: str | None = None,
         recent_failed_since: str | None = None,
@@ -2233,13 +2331,20 @@ class ObservationQueryStore:
                         ]
 
                     # Recent failed & recent terminal from View "2".
-                    failed_top = self._collect_top_history(
-                        session, phases=("failed",), limit=recent_failed_limit, since_us=since_us
-                    )
-                    failed_ids = [r.task_id for r in failed_top]
-
+                    # Active dashboards show recent failures separately (bounded by since_us);
+                    # idle dashboards merge all terminal phases into recent_terminal_sample.
+                    is_idle = sum(counts.get(p, 0) for p in ACTIVE_PHASES) == 0
+                    if is_idle:
+                        failed_ids = []
+                        terminal_phases = tuple(sorted(TERMINAL_PHASES))
+                    else:
+                        failed_top = self._collect_top_history(
+                            session, phases=("failed",), limit=recent_failed_limit, since_us=since_us
+                        )
+                        failed_ids = [r.task_id for r in failed_top]
+                        terminal_phases = tuple(sorted(NON_FAILED_TERMINAL_PHASES))
                     terminal_top = self._collect_top_history(
-                        session, phases=("cancelled", "succeeded"), limit=recent_terminal_limit
+                        session, phases=terminal_phases, limit=recent_terminal_limit
                     )
                     terminal_ids = [r.task_id for r in terminal_top]
 
@@ -2354,19 +2459,22 @@ class ObservationQueryStore:
                             r.task_id for r in _fair_sample_from_buckets(act_by_pg_g, active_limit, active_order=True)
                         ]
 
-                    failed_rows = _sort_recent_items(
-                        [
-                            grow
-                            for grow in group_rows
-                            if grow.phase == "failed"
-                            and (since_us is None or encode_utc_us(grow.phase_changed_at) >= since_us)
-                        ]
-                    )
-                    failed_ids = [r.task_id for r in failed_rows[:recent_failed_limit]]
-
-                    term_rows = _sort_recent_items(
-                        [grow for grow in group_rows if grow.phase in NON_FAILED_TERMINAL_PHASES]
-                    )
+                    is_idle = sum(counts.get(p, 0) for p in ACTIVE_PHASES) == 0
+                    if is_idle:
+                        failed_ids = []
+                        term_phase_set = TERMINAL_PHASES
+                    else:
+                        failed_rows = _sort_recent_items(
+                            [
+                                grow
+                                for grow in group_rows
+                                if grow.phase == "failed"
+                                and (since_us is None or encode_utc_us(grow.phase_changed_at) >= since_us)
+                            ]
+                        )
+                        failed_ids = [r.task_id for r in failed_rows[:recent_failed_limit]]
+                        term_phase_set = NON_FAILED_TERMINAL_PHASES
+                    term_rows = _sort_recent_items([grow for grow in group_rows if grow.phase in term_phase_set])
                     terminal_ids = [r.task_id for r in term_rows[:recent_terminal_limit]]
 
                     sampled_ids = []

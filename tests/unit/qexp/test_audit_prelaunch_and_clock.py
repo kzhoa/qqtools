@@ -1521,12 +1521,13 @@ def test_r1_6_commit_claim_and_renew_include_clock_drift_and_validate_staleness(
     tid = _submit_simple_task(store, agent_actor)
     mach = agent_actor.machine_name
     now_dt = datetime.now(timezone.utc)
+    now_mono = time.monotonic()
     boot_id = _k.BootId(_s.current_process_scope().boot_id)
     stale_obs = _k.ClockObservation(
         observation_id="obs-stale",
         provider=_k.ClockProviderKind.CHRONY,
         observed_at=now_dt - timedelta(seconds=600),
-        monotonic_observed_at=100.0,
+        monotonic_observed_at=max(0.0, now_mono - 600.0),
         boot_id=boot_id,
         lower_error_seconds=-0.01,
         upper_error_seconds=0.01,
@@ -1555,7 +1556,7 @@ def test_r1_6_commit_claim_and_renew_include_clock_drift_and_validate_staleness(
         observation_id="obs-good",
         provider=_k.ClockProviderKind.CHRONY,
         observed_at=now_dt - timedelta(seconds=10),
-        monotonic_observed_at=100.0,
+        monotonic_observed_at=max(0.0, now_mono - 10.0),
         boot_id=boot_id,
         lower_error_seconds=-0.1,
         upper_error_seconds=0.1,
@@ -1586,7 +1587,7 @@ def test_r1_6_commit_claim_and_renew_include_clock_drift_and_validate_staleness(
         observation_id="obs-renew",
         provider=_k.ClockProviderKind.CHRONY,
         observed_at=now_dt - timedelta(seconds=20),
-        monotonic_observed_at=100.0,
+        monotonic_observed_at=max(0.0, now_mono - 20.0),
         boot_id=boot_id,
         lower_error_seconds=-0.1,
         upper_error_seconds=0.1,
@@ -1606,3 +1607,162 @@ def test_r1_6_commit_claim_and_renew_include_clock_drift_and_validate_staleness(
     )
     assert ren.status == "renewed" and ren.lease is not None
     assert ren.lease.clock_error_bound_seconds >= 0.1 + 19.0 * 0.005 + 0.02
+
+
+def test_same_holder_prelaunch_lease_expired_verifies_expiry_and_blocks_peer_and_authorized(tmp_path: Path) -> None:
+    """Same-holder prelaunch_lease_expired without reclaimer_clock rejects unexpired/authorized claims and accepts expired."""
+    store, _, holder_actor = _setup_project(tmp_path)
+    tid = _submit_simple_task(store, holder_actor)
+    mach = holder_actor.machine_name
+    peer_actor = _k.VerifiedActor(
+        principal=_k.PrincipalKind.LIVE_AGENT,
+        machine_name=_k.MachineName("host-peer"),
+        runtime_id=_k.RuntimeId("8" * 64),
+        registration_generation=_k.Incarnation("gen-peer-1"),
+        capabilities=_CAPS,
+        executor_epoch=_k.Epoch(1),
+    )
+    now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    boot_id = _k.BootId(_s.current_process_scope().boot_id)
+    obs = _k.ClockObservation(
+        observation_id="obs-claim-exp",
+        provider=_k.ClockProviderKind.CHRONY,
+        observed_at=now_dt,
+        monotonic_observed_at=time.monotonic(),
+        boot_id=boot_id,
+        lower_error_seconds=-0.01,
+        upper_error_seconds=0.01,
+        max_drift_rate=1e-6,
+        provider_margin_seconds=0.01,
+    )
+    claim_out = store.commit_claim(
+        _p.CommitClaimRequest(
+            task_id=tid,
+            tx_id=_k.TxId("tx-claim-exp"),
+            machine_name=mach,
+            acquisition_id=_k.AcquisitionId("acq-exp"),
+            assigned_gpus=(0,),
+            assigned_cpus=0,
+            authority_mode=_k.AuthorityMode.BOUNDED_LEASE,
+            clock_observation=obs,
+            lease_ttl_seconds=120.0,
+            updated_at=now_dt,
+        ),
+        actor=holder_actor,
+    )
+    assert claim_out.status == "committed" and claim_out.active_claim is not None
+    claim = claim_out.active_claim
+
+    # 1. Same-holder prelaunch_lease_expired MUST reject an UNEXPIRED bounded lease.
+    with pytest.raises(_k.ConflictError) as exc_unexp:
+        store.expire_prelaunch_claim(
+            _p.ExpirePrelaunchRequest(
+                task_id=tid,
+                attempt_id=claim.attempt_id,
+                fencing_token=claim.fencing_token,
+                reason="prelaunch_lease_expired",
+                expired_at=_k.format_utc_seconds(now_dt + timedelta(seconds=10)),
+            ),
+            reclaimer_clock=None,
+            actor=holder_actor,
+        )
+    assert exc_unexp.value.code == "lease_not_expired"
+
+    # 2. Cross-holder without reclaimer_clock MUST still be rejected even after expiry.
+    with pytest.raises(_k.ConflictError) as exc_peer:
+        store.expire_prelaunch_claim(
+            _p.ExpirePrelaunchRequest(
+                task_id=tid,
+                attempt_id=claim.attempt_id,
+                fencing_token=claim.fencing_token,
+                reason="prelaunch_lease_expired",
+                expired_at=_k.format_utc_seconds(now_dt + timedelta(seconds=300)),
+            ),
+            reclaimer_clock=None,
+            actor=peer_actor,
+        )
+    assert exc_peer.value.code == "reclaimer_clock_unhealthy"
+
+    # 2b. Different runtime_id sharing machine_name + registration_generation is NOT same holder.
+    wrong_rt_actor = _k.VerifiedActor(
+        principal=_k.PrincipalKind.LIVE_AGENT,
+        machine_name=mach,
+        runtime_id=_k.RuntimeId("7" * 64),
+        registration_generation=holder_actor.registration_generation,
+        capabilities=_CAPS,
+        executor_epoch=_k.Epoch(1),
+    )
+    with pytest.raises(_k.ConflictError) as exc_rt:
+        store.expire_prelaunch_claim(
+            _p.ExpirePrelaunchRequest(
+                task_id=tid,
+                attempt_id=claim.attempt_id,
+                fencing_token=claim.fencing_token,
+                reason="prelaunch_lease_expired",
+                expired_at=_k.format_utc_seconds(now_dt + timedelta(seconds=300)),
+            ),
+            reclaimer_clock=None,
+            actor=wrong_rt_actor,
+        )
+    assert exc_rt.value.code == "reclaimer_clock_unhealthy"
+
+    # 3. Same-holder after lease expiry succeeds without reclaimer_clock and emits ReleaseDue.
+    exp_ok = store.expire_prelaunch_claim(
+        _p.ExpirePrelaunchRequest(
+            task_id=tid,
+            attempt_id=claim.attempt_id,
+            fencing_token=claim.fencing_token,
+            reason="prelaunch_lease_expired",
+            expired_at=_k.format_utc_seconds(now_dt + timedelta(seconds=300)),
+        ),
+        reclaimer_clock=None,
+        actor=holder_actor,
+    )
+    assert exp_ok.status == "expired" and exp_ok.release_due is not None
+    assert exp_ok.task is not None and exp_ok.task.phase == "queued"
+
+    # 4. Once AuthorizeLaunch sets launch_id, expire_prelaunch_claim rejects even same-holder.
+    claim2 = store.commit_claim(
+        _p.CommitClaimRequest(
+            task_id=tid,
+            tx_id=_k.TxId("tx-claim-exp-2"),
+            machine_name=mach,
+            acquisition_id=_k.AcquisitionId("acq-exp-2"),
+            assigned_gpus=(0,),
+            assigned_cpus=0,
+            authority_mode=_k.AuthorityMode.BOUNDED_LEASE,
+            clock_observation=obs,
+            lease_ttl_seconds=120.0,
+            updated_at=now_dt,
+        ),
+        actor=holder_actor,
+    )
+    assert claim2.status == "committed" and claim2.active_claim is not None
+    auth2 = store.authorize_launch(
+        _p.AuthorizeLaunchRequest(
+            task_id=tid,
+            tx_id=_k.TxId("tx-auth-exp-2"),
+            attempt_id=claim2.active_claim.attempt_id,
+            fencing_token=claim2.active_claim.fencing_token,
+            machine_name=mach,
+            acquisition_id=_k.AcquisitionId("acq-exp-2"),
+            launch_id=_k.LaunchId("f" * 32),
+            caller_clock=obs,
+            updated_at=now_dt,
+        ),
+        actor=holder_actor,
+    )
+    assert auth2.status == "authorized"
+    with pytest.raises(_k.ConflictError) as exc_auth:
+        store.expire_prelaunch_claim(
+            _p.ExpirePrelaunchRequest(
+                task_id=tid,
+                attempt_id=claim2.active_claim.attempt_id,
+                fencing_token=claim2.active_claim.fencing_token,
+                reason="prelaunch_lease_expired",
+                expired_at=_k.format_utc_seconds(now_dt + timedelta(seconds=300)),
+            ),
+            reclaimer_clock=None,
+            actor=holder_actor,
+        )
+    assert exc_auth.value.code == "claim_already_holder_bound"

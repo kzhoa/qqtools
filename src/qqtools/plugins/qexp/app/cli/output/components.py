@@ -690,11 +690,12 @@ class TableColumn:
     max_width: int | None = None
     copyable_id: bool = False
     align: Literal["left", "right"] = "left"
+    no_truncate: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class Table:
-    """Width-aware table that never truncates copyable Task ID columns."""
+    """Width-aware table that never truncates copyable Task ID or non-truncatable columns."""
 
     columns: tuple[TableColumn, ...]
     rows: tuple[tuple[Any, ...], ...]
@@ -703,9 +704,17 @@ class Table:
     card_fallback: bool = True
 
 
-def _format_cell(value: Any, *, copyable_id: bool, max_width: int | None, ellipsis: str, empty: str = _EM_DASH) -> str:
+def _format_cell(
+    value: Any,
+    *,
+    copyable_id: bool,
+    no_truncate: bool = False,
+    max_width: int | None,
+    ellipsis: str,
+    empty: str = _EM_DASH,
+) -> str:
     text = format_placeholder(value, empty=empty)
-    if copyable_id or max_width is None or max_width <= 0:
+    if copyable_id or no_truncate or max_width is None or max_width <= 0:
         return text
     return truncate_text(text, max_width, ellipsis=ellipsis)
 
@@ -722,7 +731,7 @@ def _shrink_non_copyable_columns(
         candidates = [
             idx
             for idx, col in enumerate(columns)
-            if not col.copyable_id and widths[idx] > max(display_width(col.header), 6)
+            if not col.copyable_id and not col.no_truncate and widths[idx] > max(display_width(col.header), 6)
         ]
         if not candidates:
             return False
@@ -757,6 +766,7 @@ def render_table(table: Table, style: StyleContext) -> str:
             _format_cell(
                 row[idx],
                 copyable_id=col.copyable_id,
+                no_truncate=col.no_truncate,
                 max_width=col.max_width,
                 ellipsis=style.ellipsis,
                 empty=style.dash,

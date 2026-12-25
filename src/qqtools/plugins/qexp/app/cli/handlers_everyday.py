@@ -4,17 +4,32 @@ from __future__ import annotations
 
 import argparse
 import io
+import math
 import os
 import posixpath
+import selectors
+import shlex
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from ...kernel import GroupName, MachineName, PlacementMode, RuntimeId, TaskId, TaskPlacement, ValidationError
-from ...machine import MachineIdentity, ProjectRegistry
+from ...kernel import (
+    FailClosedError,
+    GroupName,
+    MachineName,
+    PlacementMode,
+    RuntimeId,
+    TaskId,
+    TaskPlacement,
+    ValidationError,
+    format_utc_seconds,
+)
+from ...machine import MachineError, MachineIdentity, ProjectRegistry, RegistryError
 from ...projections.coverage import CoverageState
+from ...storage import StorageError
 from ..commands.admin_ops import repair_agent_diagnostics, repair_project
 from ..commands.context import (
     PHASE_HANDLES,
@@ -48,10 +63,23 @@ from ..commands.models import (
     RemediationStep,
     UsageError,
 )
-from ..commands.setup_lifecycle import execute_down, execute_up, plan_up, register_project
-from ..commands.submission import clone_task, submit_tasks
-from ..commands.task_ops import ALLOWED_PHASE_HANDLES_BY_COMMAND, cancel_tasks, collect_frozen_targets, retry_tasks
-from ..commands.wait_logs import read_task_log_tail_lines, stream_task_logs, wait_for_task, wait_for_tasks
+from ..commands.setup_lifecycle import execute_down, execute_up, plan_up
+from ..commands.submission import _wrap_submission_error, clone_task, submit_tasks
+from ..commands.task_ops import (
+    ALLOWED_PHASE_HANDLES_BY_COMMAND,
+    SUPERSEDE_DUPLICATE_WARNING,
+    cancel_tasks,
+    collect_frozen_targets,
+    retry_tasks,
+)
+from ..commands.wait_logs import (
+    check_finite_log_coverage,
+    read_task_log_tail_lines,
+    run_timed_wait_setup_isolated,
+    stream_task_logs,
+    wait_for_task,
+    wait_for_tasks,
+)
 from ..progress.format import ProgressEtaTracker
 from ..queries import (
     build_history_page,
@@ -67,6 +95,7 @@ from ..queries import (
     list_task_attempts,
     read_task_log_range,
 )
+from ..queries.agent_health import _GUARD_ERRORS, _read_local_roster
 from .completion import complete_tokens, render_completion_script
 from .dispatch import (
     CliRuntimeContext,
@@ -80,6 +109,8 @@ from .dispatch import (
     resolve_machine_paths,
     resolve_project_ctx,
     resolve_runtime_root,
+    runtime_root_cli_flag,
+    select_project_or_path,
     write_advisory_stderr,
 )
 from .io_ux import ask_yes_no, is_interactive_tty, pick_ambiguous_target
@@ -129,8 +160,17 @@ def _parse_float_duration(raw: object, *, default: float | None = None, name: st
             val = float(text[:-1]) * _DURATION_MULT[suffix] if suffix in _DURATION_MULT else float(text)
         except ValueError as exc:
             raise UsageError(f"Invalid {name} value {raw!r}.", code="invalid_duration") from exc
-    if val < 0:
-        raise UsageError(f"{name} must be non-negative, got {raw!r}.", code="invalid_duration")
+    if not math.isfinite(val) or val < 0:
+        raise UsageError(f"{name} must be finite and non-negative, got {raw!r}.", code="invalid_duration")
+    return val
+
+
+def _resolve_interval(raw: object, *, default: float) -> float:
+    if raw is None:
+        return default
+    val = _parse_float_duration(raw, default=None, name="interval")
+    if val is None or val <= 0.0:
+        raise UsageError(f"interval must be finite and > 0, got {raw!r}.", code="invalid_duration")
     return val
 
 
@@ -152,32 +192,70 @@ def _parse_gpu_spec(raw: str) -> tuple[tuple[int, ...] | None, str]:
         return None, "auto"
     if text == "none":
         return (), "explicit"
-    parts = [item.strip() for item in text.split(",") if item.strip()]
-    if not parts:
-        raise UsageError(f"Invalid GPU spec {raw!r}; expected comma-separated integers, 'all', or 'none'.")
+    parts = [item.strip() for item in text.split(",")]
+    if not parts or any(not p for p in parts):
+        raise UsageError(
+            f"Invalid GPU spec {raw!r}; expected comma-separated integers, 'all', or 'none'.",
+            code="invalid_gpu_ids",
+        )
     try:
-        return tuple(int(p, 10) for p in parts), "explicit"
+        ids = tuple(int(p, 10) for p in parts)
     except ValueError as exc:
-        raise UsageError(f"Invalid GPU spec {raw!r}; expected comma-separated integers, 'all', or 'none'.") from exc
+        raise UsageError(
+            f"Invalid GPU spec {raw!r}; expected comma-separated integers, 'all', or 'none'.",
+            code="invalid_gpu_ids",
+        ) from exc
+    if any(gid < 0 for gid in ids):
+        raise UsageError(
+            f"Invalid GPU spec {raw!r}; GPU IDs must be non-negative integers.",
+            code="invalid_gpu_ids",
+        )
+    if len(set(ids)) != len(ids):
+        raise UsageError(
+            f"Invalid GPU spec {raw!r}; duplicate GPU IDs are not allowed.",
+            code="invalid_gpu_ids",
+        )
+    return ids, "explicit"
 
 
-def _parse_workers_delta(
+def _parse_workers_delta_with_raw(
     raw: str | None,
     *,
     group: str | None,
     current_machine: str | None = None,
-) -> dict[str, dict[str, Any]]:
+    eligible_machines: Sequence[str] | None = None,
+    allow_empty_all: bool = False,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     if raw is None:
-        return {}
+        return {}, {}
     if group is None:
         raise UsageError("--workers requires --group.", code="workers_without_group")
     text = raw.strip()
     if text == "@all":
-        return {}
+        raw_all: dict[str, dict[str, Any]] = {"@all": {"scheduling_role": "primary", "gpu_limit_gpus": None}}
+        if not eligible_machines:
+            if allow_empty_all:
+                return {}, raw_all
+            raise OperationalError(
+                "No eligible registered machines found for --workers @all.",
+                code="no_eligible_machines",
+            )
+        resolved_all: dict[str, dict[str, Any]] = {}
+        for name in eligible_machines:
+            try:
+                mach = MachineName(name).value
+            except ValidationError as exc:
+                raise UsageError(
+                    f"Invalid worker machine name {name!r}: {exc.message}", code="invalid_workers"
+                ) from exc
+            resolved_all[mach] = {"scheduling_role": "primary", "gpu_limit_gpus": None}
+        return resolved_all, raw_all
     names = [item.strip() for item in text.split(",") if item.strip()]
     if not names:
         raise UsageError(f"Invalid --workers value {raw!r}; expected comma-separated machines or '@all'.")
     delta: dict[str, dict[str, Any]] = {}
+    raw_delta: dict[str, dict[str, Any]] = {}
+    has_current = False
     for name in names:
         resolved_name = current_machine if name == "current" and current_machine else name
         try:
@@ -185,12 +263,25 @@ def _parse_workers_delta(
         except ValidationError as exc:
             raise UsageError(f"Invalid worker machine name {name!r}: {exc.message}", code="invalid_workers") from exc
         delta[mach] = {"scheduling_role": "primary", "gpu_limit_gpus": None}
-    return delta
+        if name == "current":
+            has_current = True
+            raw_delta["current"] = {"scheduling_role": "primary", "gpu_limit_gpus": None}
+        else:
+            raw_delta[mach] = {"scheduling_role": "primary", "gpu_limit_gpus": None}
+    return delta, (raw_delta if has_current else {})
 
 
 def _emit_implicit_project_stderr(proj: Any, ctx: CliRuntimeContext) -> None:
     if proj.source in _IMPLICIT_SOURCES and not ctx.project_notice_emitted:
-        write_advisory_stderr(ctx.stderr, format_project_line(_project_root_label(proj), proj.source, cwd=ctx.cwd))
+        write_advisory_stderr(
+            ctx.stderr,
+            format_project_line(
+                _project_root_label(proj),
+                proj.source,
+                cwd=ctx.cwd,
+                saved_context_path=saved_context_path(resolve_runtime_root(ctx)),
+            ),
+        )
         object.__setattr__(ctx, "project_notice_emitted", True)
 
 
@@ -264,19 +355,30 @@ def _watch_render(output: CliOutput, ctx: CliRuntimeContext, *, command: str, im
     )
     rendered = render(output, render_ctx)
     if output.kind is OutputKind.SUMMARY and output.project_header and not rendered.startswith("Project:"):
-        hdr = format_project_line(output.project_header, output.project_source, cwd=ctx.cwd)
+        hdr = format_project_line(
+            output.project_header,
+            output.project_source,
+            cwd=ctx.cwd,
+            saved_context_path=saved_context_path(resolve_runtime_root(ctx)),
+        )
         rendered = f"{hdr}\n{rendered}" if rendered else hdr
     return WatchFrame(payload=output.payload, rendered_human=rendered, terminal=False)
 
 
 def _porcelain_up(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    if args.adopt_existing and not args.path:
+    explicit = select_project_or_path(args.path, ctx.project_arg)
+    if args.adopt_existing and explicit is None:
         raise UsageError(
             "--adopt-existing requires a single explicit project path.",
             code="invalid_adopt_scope",
         )
+    if args.up_machine is not None:
+        try:
+            MachineName(args.up_machine)
+        except ValidationError as exc:
+            raise UsageError(exc.message, code="invalid_machine_name") from exc
     rt_root = resolve_runtime_root(ctx)
-    target = args.path or ctx.project_arg or str(ctx.cwd)
+    target = explicit if explicit is not None else str(ctx.cwd)
     plan = plan_up(rt_root, target, machine_name=args.up_machine, env=ctx.env)
     if plan.init_project and not args.init:
         raise OperationalError(
@@ -284,63 +386,193 @@ def _porcelain_up(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
             code="project_not_initialized",
             remediation=(RemediationStep("Initialize and bring up", f"qexp up --init {plan.project.project_root}"),),
         )
-    if plan.steps and not ctx.yes:
-        prompt = f"Bring up {plan.project.project_root} ({', '.join(plan.steps)})?"
+    if (plan.steps or args.adopt_existing) and not ctx.yes:
+        steps = list(plan.steps)
+        if args.adopt_existing and not steps:
+            steps.append("adopt_existing")
+        prompt = f"Bring up {plan.project.project_root} ({', '.join(steps)})?"
         if not ask_yes_no(
             prompt, yes=ctx.yes, no_input=ctx.no_input, stdin=ctx.stdin, stderr=ctx.stderr, activity=ctx.activity
         ):
             raise UsageError("Aborted by user.", code="cancelled_by_user")
-    if args.adopt_existing and plan.register_project and not plan.init_project:
-        register_project(
-            rt_root,
-            plan.project.shared_root,
-            enabled=True,
-            machine_name=args.up_machine,
-            allow_supersede=True,
-            env=ctx.env,
-        )
-    res = execute_up(rt_root, target, machine_name=args.up_machine, timeout_seconds=5.0, env=ctx.env)
+    res = execute_up(
+        rt_root,
+        target,
+        machine_name=args.up_machine,
+        allow_supersede=bool(args.adopt_existing),
+        allow_init=bool(args.init),
+        expected_shared_root=plan.project.shared_root,
+        expected_project_id=plan.project.project_id,
+        timeout_seconds=5.0,
+        env=ctx.env,
+    )
     exit_code = 0 if res.outcome in {"ready", "planned"} else 1
     return CliOutput(OutputKind.PROJECT_UP, res, exit_code=exit_code, stderr_lines=res.warnings)
 
 
 def _porcelain_down(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     rt_root = resolve_runtime_root(ctx)
-    explicit = args.path or ctx.project_arg
+    explicit = select_project_or_path(args.path, ctx.project_arg)
     proj = resolve_project_ctx(ctx, explicit_path=explicit) if explicit is not None else resolve_project_ctx(ctx)
     res = execute_down(rt_root, proj.shared_root, wait=bool(args.wait), stop_agent=bool(args.stop_agent), env=ctx.env)
     exit_code = 0 if res.outcome in {"stopped", "drained", "disabled"} else 1
     return CliOutput(OutputKind.PROJECT_DOWN, res, exit_code=exit_code, stderr_lines=res.warnings)
 
 
+def _match_deepest_unique_binding(bindings: Sequence[Any], target_path: str) -> Any | None:
+    """Lexically match ``target_path`` against the deepest unique registered Project dir."""
+    norm_target = posixpath.normpath(target_path)
+    best_depth = -1
+    matches: list[Any] = []
+    for binding in bindings:
+        root_norm = posixpath.normpath(binding.shared_root)
+        proj_dir = root_norm[:-6] if root_norm.endswith("/.qexp") else root_norm
+        proj_prefix = proj_dir.rstrip("/") + "/"
+        if norm_target == root_norm or norm_target == proj_dir or norm_target.startswith(proj_prefix):
+            depth = len(proj_dir.rstrip("/").split("/"))
+            if depth > best_depth:
+                best_depth = depth
+                matches = [binding]
+            elif depth == best_depth:
+                matches.append(binding)
+    if len(matches) > 1:
+        raise OperationalError(
+            f"Path {target_path!r} matches multiple registered Projects at the same depth.",
+            code="ambiguous_project",
+        )
+    return matches[0] if matches else None
+
+
 def _resolve_local_status_binding(ctx: CliRuntimeContext, *, explicit: str | None) -> Any | None:
     try:
         paths = resolve_machine_paths(ctx)
-        snap = ProjectRegistry(paths).load_snapshot()
+        warnings: list[str] = []
+        roster_known, bindings = _read_local_roster(paths, warnings)
+    except _GUARD_ERRORS:
+        raise
     except (OperationalError, OSError, ValueError):
         if explicit is not None:
             raise
         return None
+    if not roster_known:
+        if explicit is not None:
+            raise OperationalError(
+                f"Local project registry is unreadable: {'; '.join(warnings) or 'registry_unreadable'}.",
+                code="registry_unreadable",
+            )
+        return None
     if explicit is not None:
+        for binding in bindings:
+            if explicit == binding.project_id.value:
+                return binding
         exp_norm = posixpath.normpath(
             explicit if os.path.isabs(explicit) else os.path.join(os.fspath(ctx.cwd), explicit)
         )
-        for binding in snap.bindings:
-            root_norm = posixpath.normpath(binding.shared_root)
-            proj_dir = root_norm[:-6] if root_norm.endswith("/.qexp") else root_norm
-            if explicit == binding.project_id.value or exp_norm in {root_norm, proj_dir}:
+        matched = _match_deepest_unique_binding(bindings, exp_norm)
+        if matched is None:
+            raise OperationalError(f"Project {explicit!r} is not registered locally.", code="project_not_registered")
+        return matched
+    return _match_deepest_unique_binding(bindings, os.fspath(ctx.cwd))
+
+
+def _recent_failed_cutoff() -> str:
+    return format_utc_seconds(datetime.now(timezone.utc) - timedelta(hours=24))
+
+
+def _project_optional_actions(
+    ctx: CliRuntimeContext,
+    *,
+    facade: Any,
+    rt_root: Path,
+    shared_root: Path,
+    bindings: Sequence[Any] | None = None,
+    roster_known: bool | None = None,
+) -> list[dict[str, Any]]:
+    if roster_known is False:
+        return []
+    if bindings is None or roster_known is None:
+        try:
+            paths = resolve_machine_paths(ctx)
+            roster_known, bindings = _read_local_roster(paths, [])
+        except _GUARD_ERRORS:
+            raise
+        except (OperationalError, MachineError, StorageError, OSError, ValueError):
+            return []
+    if not roster_known:
+        return []
+    target_norm = posixpath.normpath(os.fspath(shared_root))
+    binding = next(
+        (b for b in bindings if posixpath.normpath(b.shared_root) == target_norm),
+        None,
+    )
+    if binding is None or binding.enabled:
+        return []
+    res_view = inspect_reservations(facade, runtime_root=rt_root)
+    pid = binding.project_id.value
+    has_held = bool(res_view.by_project_gpus.get(pid) or res_view.by_project_cpus.get(pid, 0))
+    quoted_root = shlex.quote(binding.shared_root)
+    rt_flag = runtime_root_cli_flag(ctx, rt_root=rt_root)
+    if (
+        has_held
+        or not res_view.census_complete
+        or res_view.capacity_uncertain
+        or res_view.backpressure_active
+        or res_view.drain_shared_count > 0
+        or res_view.cleanup_count > 0
+    ):
+        return [
+            {
+                "kind": "drain_disabled_project",
+                "command": f"qexp {rt_flag}down --wait {quoted_root}",
+                "summary": "Wait for remaining local work to drain on this disabled Project.",
+            }
+        ]
+    return [
+        {
+            "kind": "remove_disabled_project",
+            "command": f"qexp {rt_flag}project remove {quoted_root}",
+            "summary": "Remove this already-disabled Project binding locally.",
+        }
+    ]
+
+
+def _doctor_status_label(healthy: bool, checks: Sequence[Any]) -> str:
+    if not healthy:
+        return "blocked"
+    if any(getattr(c, "status", None) in {"warn", "warning", "degraded"} for c in checks):
+        return "warning"
+    return "healthy"
+
+
+def _binding_from_status_items(view: Any, *, explicit: str | None, cwd: Path) -> Any | None:
+    """Resolve binding strictly from the single roster snapshot already carried by ``view``."""
+    from types import SimpleNamespace
+
+    if not view.roster_known:
+        if explicit is not None:
+            raise OperationalError("Local project registry is unreadable.", code="registry_unreadable")
+        return None
+    raw_items = view.projects.get("items", ()) if isinstance(view.projects, Mapping) else ()
+    bindings = [
+        SimpleNamespace(
+            project_id=SimpleNamespace(value=item["project_id"]),
+            shared_root=item["shared_root"],
+            binding_generation=SimpleNamespace(value=item["binding_generation"]),
+            enabled=bool(item["enabled"]),
+        )
+        for item in raw_items
+        if isinstance(item, Mapping)
+    ]
+    if explicit is not None:
+        for binding in bindings:
+            if explicit == binding.project_id.value:
                 return binding
-        raise OperationalError(f"Project {explicit!r} is not registered locally.", code="project_not_registered")
-    cwd_norm = posixpath.normpath(os.fspath(ctx.cwd))
-    best: tuple[int, Any] | None = None
-    for binding in snap.bindings:
-        root_norm = posixpath.normpath(binding.shared_root)
-        proj_dir = root_norm[:-6] if root_norm.endswith("/.qexp") else root_norm
-        if cwd_norm == proj_dir or cwd_norm.startswith(proj_dir.rstrip("/") + "/"):
-            score = len(proj_dir)
-            if best is None or score > best[0]:
-                best = (score, binding)
-    return None if best is None else best[1]
+        exp_norm = posixpath.normpath(explicit if os.path.isabs(explicit) else os.path.join(os.fspath(cwd), explicit))
+        matched = _match_deepest_unique_binding(bindings, exp_norm)
+        if matched is None:
+            raise OperationalError(f"Project {explicit!r} is not registered locally.", code="project_not_registered")
+        return matched
+    return _match_deepest_unique_binding(bindings, os.fspath(cwd))
 
 
 def _porcelain_status(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
@@ -349,52 +581,101 @@ def _porcelain_status(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
     view = inspect_machine_status(facade, runtime_root=rt_root)
     explicit_project = ctx.project_arg is not None
     scope = "project" if explicit_project else "machine"
-    binding = _resolve_local_status_binding(ctx, explicit=ctx.project_arg)
+    binding = _binding_from_status_items(view, explicit=ctx.project_arg, cwd=ctx.cwd)
+    machine_intake = view.intake
+    machine_recovery = (
+        dict(view.recovery)
+        if isinstance(view.recovery, Mapping)
+        else {"state": "unknown", "required": False, "reasons": []}
+    )
     project_obj: dict[str, Any] | None = None
-    proj_ready = True
+    proj_intake = "unknown"
+    proj_requires_action = False
     proj_reason: str | None = None
+    proj_recovery: dict[str, Any] = dict(machine_recovery)
     if binding is not None:
         res_view = inspect_reservations(facade, runtime_root=rt_root)
         pid = binding.project_id.value
+        proj_reasons = list(machine_recovery.get("reasons", ()))
+        if res_view.capacity_uncertain:
+            proj_intake = "blocked"
+            proj_requires_action = True
+            proj_reason = "capacity_uncertain"
+            if "capacity_uncertain" not in proj_reasons:
+                proj_reasons.append("capacity_uncertain")
+            proj_recovery = {"state": "required", "required": True, "reasons": proj_reasons}
+        elif not binding.enabled:
+            if machine_intake in {"blocked", "unknown", "degraded", "starting"}:
+                proj_intake = machine_intake
+                proj_requires_action = bool(view.requires_action)
+                proj_reason = "project_disabled"
+            else:
+                proj_intake = "inactive"
+                proj_requires_action = bool(res_view.backpressure_active)
+                proj_reason = "project_disabled"
+            if res_view.backpressure_active and "backpressure_active" not in proj_reasons:
+                proj_reasons.append("backpressure_active")
+                proj_recovery = {
+                    "state": "required" if proj_recovery.get("required") else "pending",
+                    "required": bool(proj_recovery.get("required")),
+                    "reasons": proj_reasons,
+                }
+        elif res_view.backpressure_active:
+            proj_intake = "blocked" if machine_intake == "blocked" else "degraded"
+            proj_requires_action = True
+            proj_reason = "backpressure_active"
+            if "backpressure_active" not in proj_reasons:
+                proj_reasons.append("backpressure_active")
+            proj_recovery = {
+                "state": "required" if proj_recovery.get("required") else "pending",
+                "required": bool(proj_recovery.get("required")),
+                "reasons": proj_reasons,
+            }
+        elif machine_intake in {"blocked", "unknown", "degraded", "starting", "inactive"}:
+            proj_intake = machine_intake
+            proj_requires_action = bool(view.requires_action)
+        else:
+            proj_intake = "ready"
+            proj_requires_action = bool(view.requires_action)
         project_obj = {
             "project_id": pid,
             "shared_root": binding.shared_root,
             "binding_generation": binding.binding_generation.value,
-            "enabled": binding.enabled,
+            "enabled": bool(binding.enabled),
+            "intake": proj_intake,
+            "recovery": proj_recovery,
+            "requires_action": proj_requires_action,
             "held_gpu_ids": list(res_view.by_project_gpus.get(pid, ())),
             "held_cpu_slots": res_view.by_project_cpus.get(pid, 0),
             "capacity_uncertain": res_view.capacity_uncertain,
             "backpressure_active": res_view.backpressure_active,
         }
-        proj_ready = bool(binding.enabled and not res_view.capacity_uncertain and not res_view.backpressure_active)
-        if not binding.enabled:
-            proj_reason = "project_disabled"
-        elif res_view.capacity_uncertain:
-            proj_reason = "capacity_uncertain"
-        elif res_view.backpressure_active:
-            proj_reason = "backpressure_active"
 
-    machine_ready = bool(view.healthy and view.agent_running and view.lifecycle_state == "ACTIVE")
+    machine_ready = bool(machine_intake == "ready" and not view.requires_action)
+    proj_ready = bool(project_obj is not None and proj_intake == "ready" and not proj_requires_action)
+
     exit_code = 0
     check_verdict: dict[str, Any] | None = None
     if args.check:
-        ready = bool(machine_ready and proj_ready) if scope == "project" else machine_ready
+        ready = proj_ready if scope == "project" else machine_ready
         exit_code = 0 if ready else 1
         if ready:
             reason = "ready"
-        elif not view.agent_running:
-            reason = "agent_not_running"
-        elif view.lifecycle_state != "ACTIVE":
-            reason = "agent_not_active"
         elif scope == "project" and proj_reason is not None:
             reason = proj_reason
-        elif any(getattr(r, "code", r) == "backpressure_active" for r in getattr(view, "reasons", ())):
-            reason = "backpressure_active"
-        elif not view.healthy:
-            reason = "machine_unhealthy"
+        elif not view.roster_known:
+            reason = "registry_unreadable"
+        elif view.agent_running is False:
+            reason = "agent_not_running"
+        elif view.lifecycle_state is not None and view.lifecycle_state != "ACTIVE":
+            reason = "agent_not_active"
+        elif machine_intake == "inactive":
+            reason = "no_enabled_projects"
+        elif view.issues:
+            reason = str(view.issues[0].get("code") or f"machine_{machine_intake}")
         else:
-            reason = "project_not_ready"
-        check_verdict = {"passed": ready, "reason": reason}
+            reason = f"machine_{machine_intake}"
+        check_verdict = {"passed": ready, "reason": reason, "scope": scope}
 
     payload: dict[str, Any] = {
         **view.to_dict(),
@@ -404,12 +685,40 @@ def _porcelain_status(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
     }
     if project_obj is not None:
         payload["project"] = project_obj
+
+    selected_intake = proj_intake if (scope == "project" and project_obj is not None) else machine_intake
+    selected_requires_action = (
+        proj_requires_action if (scope == "project" and project_obj is not None) else view.requires_action
+    )
+    idle_cap = view.capabilities.get("idle_job") if isinstance(view.capabilities, Mapping) else None
+    idle_state = idle_cap.get("state") if isinstance(idle_cap, Mapping) else None
+    idle_impact = idle_cap.get("training_admission_impact") if isinstance(idle_cap, Mapping) else None
+    if (
+        not args.check
+        and selected_intake in {"ready", "inactive"}
+        and not selected_requires_action
+        and idle_state in {"degraded", "blocked", "unknown"}
+        and (scope == "machine" or idle_impact == "may_block")
+    ):
+        payload["next_action"] = "qexp agent config idle-job show"
+
     return CliOutput(OutputKind.MACHINE_STATUS, payload, exit_code=exit_code)
+
+
+def _safe_doctor_machine_context(facade: Any, rt_root: Path) -> tuple[bool, dict[str, Any]]:
+    """Read optional machine capability context for explicit Project Doctor, degrading cleanly if the runtime root fails resolution."""
+    try:
+        mstatus = inspect_machine_status(facade, runtime_root=rt_root)
+    except _GUARD_ERRORS:
+        raise
+    except (MachineError, ValidationError, StorageError, OSError):
+        return False, {}
+    return bool(mstatus.roster_known), dict(mstatus.capabilities)
 
 
 def _porcelain_doctor(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     rt_root = resolve_runtime_root(ctx)
-    explicit = args.path or ctx.project_arg
+    explicit = select_project_or_path(args.path, ctx.project_arg)
     if args.fix:
         if not ctx.is_tty or ctx.no_input or not is_interactive_tty(stdin=ctx.stdin, stdout=ctx.stderr):
             raise UsageError(
@@ -429,9 +738,16 @@ def _porcelain_doctor(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
             repair_res = repair_agent_diagnostics(rt_root, env=ctx.env)
             facade = make_query_facade(ctx, process_wide=False)
             mview = inspect_machine_doctor(facade, runtime_root=rt_root)
+            payload = {
+                **mview.to_dict(),
+                "kind": "machine_doctor",
+                "scope": "machine",
+                "status": _doctor_status_label(mview.healthy, mview.checks),
+                "repair": repair_res,
+            }
             return CliOutput(
                 OutputKind.MACHINE_DOCTOR,
-                {"doctor": mview.to_dict(), "repair": repair_res},
+                payload,
                 exit_code=0 if mview.healthy else 1,
             )
         if not ask_yes_no(
@@ -443,14 +759,34 @@ def _porcelain_doctor(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
             activity=ctx.activity,
         ):
             raise UsageError("Repair aborted by user.", code="cancelled_by_user")
-        proj = resolve_project_ctx(ctx, explicit_path=explicit, require_explicit=True)
-        repair_res = repair_project(proj.shared_root, actor=local_actor(ctx), machine_name=local_machine_name(ctx))
+        proj = resolve_project_ctx(ctx, explicit_path=explicit, require_explicit=True, require_local_binding=True)
+        actor_machine = proj.machine_name.value if proj.machine_name is not None else local_machine_name(ctx)
+        repair_res = repair_project(
+            proj.shared_root, actor=local_actor(ctx, machine_name=actor_machine), machine_name=actor_machine
+        )
         facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=False)
-        view = inspect_project_doctor(facade, shared_root=proj.shared_root, runtime_root=rt_root)
+        pview = inspect_project_doctor(facade, shared_root=proj.shared_root, runtime_root=rt_root)
+        roster_known, capabilities = _safe_doctor_machine_context(facade, rt_root)
+        opt_actions = _project_optional_actions(
+            ctx,
+            facade=facade,
+            rt_root=rt_root,
+            shared_root=proj.shared_root,
+            roster_known=roster_known,
+        )
+        payload = {
+            **pview.to_dict(),
+            "kind": "project_doctor",
+            "scope": "project",
+            "status": _doctor_status_label(pview.healthy, pview.checks),
+            "repair": repair_res,
+            "optional_actions": opt_actions,
+            "capabilities": capabilities,
+        }
         return CliOutput(
             OutputKind.PROJECT_DOCTOR,
-            {"doctor": view.to_dict(), "repair": repair_res},
-            exit_code=0 if view.healthy else 1,
+            payload,
+            exit_code=0 if pview.healthy else 1,
             project_header=_project_root_label(proj),
             project_source=proj.source,
         )
@@ -460,12 +796,29 @@ def _porcelain_doctor(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
         diag_res = resolve_doctor_project_root(explicit_path=explicit, cwd=ctx.cwd, runtime_root=rt_root, env=ctx.env)
         assert diag_res is not None
         diag_root, diag_source = diag_res
-        view = inspect_project_doctor(facade, shared_root=diag_root, runtime_root=rt_root)
+        pview = inspect_project_doctor(facade, shared_root=diag_root, runtime_root=rt_root)
+        roster_known, capabilities = _safe_doctor_machine_context(facade, rt_root)
+        opt_actions = _project_optional_actions(
+            ctx,
+            facade=facade,
+            rt_root=rt_root,
+            shared_root=diag_root,
+            roster_known=roster_known,
+        )
+        payload = {
+            **pview.to_dict(),
+            "kind": "project_doctor",
+            "scope": "project",
+            "status": _doctor_status_label(pview.healthy, pview.checks),
+            "repair": None,
+            "optional_actions": opt_actions,
+            "capabilities": capabilities,
+        }
         proj_label = os.fspath(diag_root.parent if diag_root.name == ".qexp" else diag_root)
         return CliOutput(
             OutputKind.PROJECT_DOCTOR,
-            view,
-            exit_code=0 if view.healthy else 1,
+            payload,
+            exit_code=0 if pview.healthy else 1,
             project_header=proj_label,
             project_source=diag_source,
         )
@@ -474,16 +827,52 @@ def _porcelain_doctor(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
     if diag_res is not None:
         diag_root, diag_source = diag_res
         pview = inspect_project_doctor(facade, shared_root=diag_root, runtime_root=rt_root)
-        combined = {**mview.to_dict(), "project": pview.to_dict()}
+        opt_actions = _project_optional_actions(
+            ctx,
+            facade=facade,
+            rt_root=rt_root,
+            shared_root=diag_root,
+            roster_known=mview.roster_known,
+        )
+        combined_healthy = bool(mview.healthy and pview.healthy)
+        mview_dict = mview.to_dict()
+        pview_dict = pview.to_dict()
+        use_machine_cov = pview.coverage.state is CoverageState.VERIFIED
+        combined: dict[str, Any] = {
+            **pview_dict,
+            "healthy": combined_healthy,
+            "coverage": mview_dict["coverage"] if use_machine_cov else pview_dict["coverage"],
+            "reason": mview_dict["reason"] if use_machine_cov else pview_dict["reason"],
+            "kind": "project_doctor",
+            "scope": "project",
+            "status": _doctor_status_label(combined_healthy, (*mview.checks, *pview.checks)),
+            "repair": None,
+            "optional_actions": opt_actions,
+            "capabilities": dict(mview.capabilities),
+            "intake": mview.intake,
+            "recovery": dict(mview.recovery),
+            "requires_action": mview.requires_action,
+            "roster_known": mview.roster_known,
+            "projects": dict(mview.projects),
+            "issues": list(mview.issues),
+            "machine": mview_dict,
+        }
         proj_label = os.fspath(diag_root.parent if diag_root.name == ".qexp" else diag_root)
         return CliOutput(
-            OutputKind.MACHINE_DOCTOR,
+            OutputKind.PROJECT_DOCTOR,
             combined,
-            exit_code=0 if (mview.healthy and pview.healthy) else 1,
+            exit_code=0 if combined_healthy else 1,
             project_header=proj_label,
             project_source=diag_source,
         )
-    return CliOutput(OutputKind.MACHINE_DOCTOR, mview, exit_code=0 if mview.healthy else 1)
+    payload = {
+        **mview.to_dict(),
+        "kind": "machine_doctor",
+        "scope": "machine",
+        "status": _doctor_status_label(mview.healthy, mview.checks),
+        "repair": None,
+    }
+    return CliOutput(OutputKind.MACHINE_DOCTOR, payload, exit_code=0 if mview.healthy else 1)
 
 
 def _porcelain_ps(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput | int:
@@ -498,25 +887,32 @@ def _porcelain_ps(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
         facade = make_query_facade(ctx, process_wide=True)
 
         def _sample_all() -> CliOutput:
+            cutoff = _recent_failed_cutoff()
             snap = ProjectRegistry(paths).load_snapshot()
             page_bindings = snap.bindings[offset : offset + limit]
             projects = [
-                build_ps_summary(facade, shared_root=Path(b.shared_root), group=args.group).to_dict()
+                build_ps_summary(
+                    facade,
+                    shared_root=Path(b.shared_root),
+                    group=args.group,
+                    recent_failed_since=cutoff,
+                ).to_dict()
                 for b in page_bindings
             ]
             next_cursor = str(offset + limit) if (offset + limit) < len(snap.bindings) else None
-            return CliOutput(
-                OutputKind.SUMMARY,
-                {
-                    "projects": projects,
-                    "total_projects": len(snap.bindings),
-                    "next_cursor": next_cursor,
-                    "has_more": next_cursor is not None,
-                },
-            )
+            payload: dict[str, Any] = {
+                "projects": projects,
+                "total_projects": len(snap.bindings),
+                "next_cursor": next_cursor,
+                "has_more": next_cursor is not None,
+                "limit": limit,
+            }
+            if args.group is not None:
+                payload["group"] = args.group
+            return CliOutput(OutputKind.SUMMARY, payload)
 
         if args.watch:
-            interval = _parse_float_duration(args.interval, default=2.0, name="interval") or 2.0
+            interval = _resolve_interval(args.interval, default=2.0)
             loop = WatchLoop(
                 lambda: _watch_render(_sample_all(), ctx, command="ps", implicit=False),
                 stdout=ctx.stdout,
@@ -535,7 +931,12 @@ def _porcelain_ps(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
     implicit = proj.source in _IMPLICIT_SOURCES
 
     def _sample() -> CliOutput:
-        summary = build_ps_summary(facade, shared_root=proj.shared_root, group=args.group)
+        summary = build_ps_summary(
+            facade,
+            shared_root=proj.shared_root,
+            group=args.group,
+            recent_failed_since=_recent_failed_cutoff(),
+        )
         return CliOutput(
             OutputKind.SUMMARY,
             summary,
@@ -544,7 +945,7 @@ def _porcelain_ps(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
         )
 
     if args.watch:
-        interval = _parse_float_duration(args.interval, default=2.0, name="interval") or 2.0
+        interval = _resolve_interval(args.interval, default=2.0)
         loop = WatchLoop(
             lambda: _watch_render(_sample(), ctx, command="ps", implicit=implicit),
             stdout=ctx.stdout,
@@ -560,6 +961,11 @@ def _porcelain_ps(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
 
 
 def _porcelain_queue(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput | int:
+    if args.worker is not None:
+        try:
+            MachineName(args.worker)
+        except ValidationError as exc:
+            raise UsageError(exc.message, code=exc.code or "invalid_machine_name") from exc
     proj = resolve_project_ctx(ctx)
     rt_root = resolve_runtime_root(ctx)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
@@ -582,7 +988,7 @@ def _porcelain_queue(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOut
 
     if args.watch:
         _emit_implicit_project_stderr(proj, ctx)
-        interval = _parse_float_duration(args.interval_seconds, default=2.0, name="interval") or 2.0
+        interval = _resolve_interval(args.interval_seconds, default=2.0)
         loop = WatchLoop(
             lambda: _watch_render(_sample(), ctx, command="queue", implicit=implicit),
             stdout=ctx.stdout,
@@ -598,6 +1004,9 @@ def _porcelain_queue(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOut
 
 
 def _porcelain_history(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    limit = args.page_size if args.page_size is not None else 20
+    if limit < 1 or limit > 1000:
+        raise UsageError("--page-size must be between 1 and 1000.", code="invalid_argument")
     proj = resolve_project_ctx(ctx)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
     page = build_history_page(
@@ -605,7 +1014,7 @@ def _porcelain_history(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliO
         shared_root=proj.shared_root,
         phase=args.phase,
         group=args.group,
-        limit=args.page_size or 20,
+        limit=limit,
         cursor=args.cursor,
     )
     return CliOutput(
@@ -663,6 +1072,10 @@ def _normalize_lane_overrides(
     gpus: int | None,
     cpus: int | None,
 ) -> tuple[int | object, int | None | object]:
+    if gpus is not None and gpus < 0:
+        raise UsageError("--gpus must be >= 0.", code="invalid_lane")
+    if cpus is not None and cpus < 0:
+        raise UsageError("--cpus must be >= 0.", code="invalid_lane")
     if cpu_flag:
         if gpus is not None and gpus > 0:
             raise UsageError("--cpu cannot be combined with --gpus > 0.", code="invalid_lane")
@@ -714,6 +1127,85 @@ def _local_runtime_id(ctx: CliRuntimeContext) -> RuntimeId | None:
     return None
 
 
+def _submission_interrupted(res: Any) -> bool:
+    res_err = getattr(res, "error", None)
+    if not isinstance(res_err, Mapping):
+        return False
+    if res_err.get("code") == "interrupted":
+        return True
+    err_details = res_err.get("details")
+    return isinstance(err_details, Mapping) and bool(err_details.get("interrupted"))
+
+
+def _eligible_machines_for_workers(
+    raw_workers: str | None, *, facade: Any, shared_root: Path
+) -> tuple[str, ...] | None:
+    if raw_workers is None or raw_workers.strip() != "@all":
+        return None
+    return tuple(m.value for m in facade.project_reader(shared_root).list_eligible_machine_names())
+
+
+def _make_deferred_all_resolver(
+    *,
+    group: str,
+    current_machine: str,
+    has_manifest_workers: bool = False,
+    enforce_expected_active: bool = True,
+) -> Any:
+    def _resolve(store: Any, current_req: Any) -> Any:
+        eligible = tuple(m.value for m in store.reader.list_eligible_machine_names())
+        delta, raw_delta = _parse_workers_delta_with_raw(
+            "@all",
+            group=group,
+            current_machine=current_machine,
+            eligible_machines=eligible,
+        )
+        if has_manifest_workers and current_req.worker_delta:
+            manifest_workers = set(current_req.worker_delta.keys())
+            cli_workers = set(delta.keys())
+            if cli_workers != manifest_workers:
+                raise UsageError(
+                    f"CLI --workers {sorted(cli_workers)} conflicts with manifest group.workers "
+                    f"{sorted(manifest_workers)}.",
+                    code="worker_set_mismatch",
+                )
+            return replace(
+                current_req,
+                expected_active_workers=tuple(sorted(manifest_workers)) if enforce_expected_active else None,
+                raw_worker_delta=dict(current_req.worker_delta),
+                raw_expected_active_workers=("@all",) if enforce_expected_active else None,
+            )
+        return replace(
+            current_req,
+            worker_delta=delta,
+            expected_active_workers=tuple(sorted(delta.keys())) if enforce_expected_active else None,
+            raw_worker_delta=raw_delta,
+            raw_expected_active_workers=("@all",) if enforce_expected_active else None,
+        )
+
+    return _resolve
+
+
+def _raise_with_submission_context(
+    exc: BaseException,
+    *,
+    project: Any,
+    group_name: str | None,
+    group_source: str,
+    idempotency_key: str | None,
+) -> None:
+    details = getattr(exc, "details", None)
+    if isinstance(details, Mapping) and "submission_context" in details:
+        raise exc
+    raise _wrap_submission_error(
+        exc,
+        project=project,
+        group_name=group_name,
+        group_source=group_source,
+        idempotency_key=idempotency_key,
+    ) from exc
+
+
 def _porcelain_run(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     _validate_submission_cli_options(args, ctx, is_clone=False)
     proj = resolve_project_ctx(ctx, manifest_path=args.manifest_file)
@@ -722,85 +1214,150 @@ def _porcelain_run(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutpu
     machine = proj.machine_name.value if proj.machine_name is not None else local_machine_name(ctx)
     actor = local_actor(ctx, machine_name=machine)
     submitting_rid = _local_runtime_id(ctx)
-    env_map = _parse_env_pairs(args.env_assignments)
-    pos_intent = "front" if args.front else "back"
-    ov_gpus, ov_cpus = _normalize_lane_overrides(bool(args.cpu), args.gpus, args.cpus)
-
-    if args.manifest_file:
-        manifest_path = args.manifest_file[0] if isinstance(args.manifest_file, (list, tuple)) else args.manifest_file
-        parsed = parse_manifest_file(
-            manifest_path,
-            group_name=args.group if args.group is not None else UNSET,
-            requested_gpus=ov_gpus,
-            requested_cpus=ov_cpus,
-            working_directory=args.cwd if args.cwd is not None else UNSET,
-            live_progress=args.live_progress_override if args.live_progress_override is not None else UNSET,
-            env_override=env_map or UNSET,
-            inherit_mode=args.inherit_env or "auto",
-            submission_env=ctx.env,
-            submitting_runtime_id=submitting_rid,
-            idempotency_key=args.idempotency_key,
-            position_intent=pos_intent,
-            create_group=True if args.group is not None else None,
-            submitting_machine=machine,
-            only=args.only,
-            deps_mode=args.deps or "fail",
-            project_root=proj.project_root,
-            invocation_cwd=ctx.cwd,
-        )
-        req = parsed.request
-        if getattr(args, "placement_workers", None):
-            override_place, raw_place_intent = _submission_placement(args, group=args.group, current_machine=machine)
-            req = replace(
-                req,
-                items=tuple(replace(item, placement=override_place) for item in req.items),
-                raw_placement_intents=tuple(raw_place_intent for _ in req.items),
-            )
-        mode = "file"
-    else:
-        cmd = list(args.argv or ())
-        if cmd and cmd[0] == "--":
-            cmd = cmd[1:]
-        req_gpus = 1 if ov_gpus is UNSET else int(ov_gpus)
-        req_cpus = None if ov_cpus is UNSET else ov_cpus
+    eff_group_for_err: str | None = args.group
+    eff_group_source_for_err: str = "cli" if args.group is not None else "none"
+    try:
+        env_map = _parse_env_pairs(args.env_assignments)
+        pos_intent = "front" if args.front else "back"
+        ov_gpus, ov_cpus = _normalize_lane_overrides(bool(args.cpu), args.gpus, args.cpus)
         facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=False)
-        deps = tuple(
-            _resolve_read_target(d, shared_root=proj.shared_root, ctx=ctx, project_id=proj.project_id, facade=facade)
-            for d in (args.depends_on or ())
-        )
-        cli_place, raw_place_intent = _submission_placement(args, group=args.group, current_machine=machine)
-        parsed = build_cli_submission_request(
-            cmd,
-            requested_gpus=req_gpus,
-            requested_cpus=req_cpus,  # type: ignore[arg-type]
-            name=args.name,
-            group=args.group,
-            working_directory=args.cwd,
-            placement=cli_place,
-            depends_on_task_ids=deps,
-            live_progress=args.live_progress_override,
-            env=env_map or None,
-            inherit_mode=args.inherit_env or "auto",
-            submission_env=ctx.env,
-            submitting_runtime_id=submitting_rid,
-            idempotency_key=args.idempotency_key,
-            position_intent=pos_intent,
-            create_group=bool(args.group),
-            submitting_machine=machine,
-            invocation_cwd=ctx.cwd,
-        )
-        req = replace(parsed.request, raw_placement_intents=(raw_place_intent,))
-        mode = "command"
 
-    eff_group = None if req.target_group is None else req.target_group.value
-    worker_delta = _parse_workers_delta(args.workers, group=eff_group, current_machine=machine)
-    if worker_delta:
-        merged_delta = dict(req.worker_delta)
-        merged_delta.update(worker_delta)
-        req = replace(
-            req,
-            worker_delta=merged_delta,
-            expected_active_workers=tuple(sorted(worker_delta.keys())),
+        if args.manifest_file:
+            manifest_path = (
+                args.manifest_file[0] if isinstance(args.manifest_file, (list, tuple)) else args.manifest_file
+            )
+            parsed = parse_manifest_file(
+                manifest_path,
+                group_name=args.group if args.group is not None else UNSET,
+                requested_gpus=ov_gpus,
+                requested_cpus=ov_cpus,
+                working_directory=args.cwd if args.cwd is not None else UNSET,
+                live_progress=args.live_progress_override if args.live_progress_override is not None else UNSET,
+                env_override=env_map or UNSET,
+                inherit_mode=args.inherit_env or "auto",
+                submission_env=ctx.env,
+                submitting_runtime_id=submitting_rid,
+                idempotency_key=args.idempotency_key,
+                position_intent=pos_intent,
+                create_group=True if args.group is not None else None,
+                submitting_machine=machine,
+                only=args.only,
+                deps_mode=args.deps or "fail",
+                project_root=proj.project_root,
+                invocation_cwd=ctx.cwd,
+            )
+            req = parsed.request
+            if getattr(args, "placement_workers", None):
+                override_place, raw_place_intent = _submission_placement(
+                    args, group=args.group, current_machine=machine
+                )
+                req = replace(
+                    req,
+                    items=tuple(replace(item, placement=override_place) for item in req.items),
+                    raw_placement_intents=tuple(raw_place_intent for _ in req.items),
+                )
+            mode = "file"
+        else:
+            cmd = list(args.argv or ())
+            if cmd and cmd[0] == "--":
+                cmd = cmd[1:]
+            req_gpus = 1 if ov_gpus is UNSET else int(ov_gpus)
+            req_cpus = None if ov_cpus is UNSET else ov_cpus
+            deps = tuple(
+                _resolve_write_target(
+                    d, shared_root=proj.shared_root, ctx=ctx, project_id=proj.project_id, facade=facade
+                )
+                for d in (args.depends_on or ())
+            )
+            cli_place, raw_place_intent = _submission_placement(args, group=args.group, current_machine=machine)
+            parsed = build_cli_submission_request(
+                cmd,
+                requested_gpus=req_gpus,
+                requested_cpus=req_cpus,  # type: ignore[arg-type]
+                name=args.name,
+                group=args.group,
+                working_directory=args.cwd,
+                placement=cli_place,
+                depends_on_task_ids=deps,
+                live_progress=args.live_progress_override,
+                env=env_map or None,
+                inherit_mode=args.inherit_env or "auto",
+                submission_env=ctx.env,
+                submitting_runtime_id=submitting_rid,
+                idempotency_key=args.idempotency_key,
+                position_intent=pos_intent,
+                create_group=bool(args.group),
+                submitting_machine=machine,
+                invocation_cwd=ctx.cwd,
+            )
+            req = replace(parsed.request, raw_placement_intents=(raw_place_intent,))
+            mode = "command"
+
+        eff_group = None if req.target_group is None else req.target_group.value
+        eff_group_for_err = eff_group
+        eff_group_source_for_err = getattr(parsed, "group_source", "manifest" if eff_group else "none")
+        deferred_all_resolver = None
+        if args.workers and args.workers.strip() == "@all" and args.idempotency_key and not args.dry_run:
+            if eff_group is None:
+                raise UsageError("--workers requires --group.", code="workers_without_group")
+            raw_all = {"@all": {"scheduling_role": "primary", "gpu_limit_gpus": None}}
+            if req.worker_delta:
+                req = replace(
+                    req,
+                    raw_worker_delta=dict(req.worker_delta),
+                    raw_expected_active_workers=("@all",),
+                )
+            else:
+                req = replace(
+                    req,
+                    raw_worker_delta=raw_all,
+                    raw_expected_active_workers=("@all",),
+                )
+            deferred_all_resolver = _make_deferred_all_resolver(
+                group=eff_group,
+                current_machine=machine,
+                has_manifest_workers=bool(req.worker_delta),
+            )
+        else:
+            eligible = _eligible_machines_for_workers(args.workers, facade=facade, shared_root=proj.shared_root)
+            worker_delta, raw_worker_delta = _parse_workers_delta_with_raw(
+                args.workers,
+                group=eff_group,
+                current_machine=machine,
+                eligible_machines=eligible,
+            )
+            if worker_delta or raw_worker_delta:
+                raw_expected = tuple(sorted(raw_worker_delta.keys())) if raw_worker_delta else None
+                if req.worker_delta:
+                    manifest_workers = set(req.worker_delta.keys())
+                    cli_workers = set(worker_delta.keys())
+                    if cli_workers != manifest_workers:
+                        raise UsageError(
+                            f"CLI --workers {sorted(cli_workers)} conflicts with manifest group.workers "
+                            f"{sorted(manifest_workers)}.",
+                            code="worker_set_mismatch",
+                        )
+                    req = replace(
+                        req,
+                        expected_active_workers=tuple(sorted(manifest_workers)),
+                        raw_worker_delta=dict(req.worker_delta) if raw_worker_delta else req.raw_worker_delta,
+                        raw_expected_active_workers=raw_expected,
+                    )
+                else:
+                    req = replace(
+                        req,
+                        worker_delta=worker_delta,
+                        expected_active_workers=tuple(sorted(worker_delta.keys())) if worker_delta else None,
+                        raw_worker_delta=raw_worker_delta or None,
+                        raw_expected_active_workers=raw_expected,
+                    )
+    except Exception as exc:
+        _raise_with_submission_context(
+            exc,
+            project=proj,
+            group_name=eff_group_for_err,
+            group_source=eff_group_source_for_err,
+            idempotency_key=args.idempotency_key,
         )
 
     res = submit_tasks(
@@ -815,9 +1372,11 @@ def _porcelain_run(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutpu
         activate=not bool(args.no_activate),
         disclosure_stream=ctx.stderr,
         group_source=parsed.group_source,
+        resolve_deferred_workers=deferred_all_resolver,
     )
+    interrupted = _submission_interrupted(res)
     act_failed = bool(res.activation and res.activation.get("activation_failed"))
-    exit_code = 0 if (res.outcome in {"committed", "preview"} and not act_failed) else 1
+    exit_code = 130 if interrupted else (0 if (res.outcome in {"committed", "preview"} and not act_failed) else 1)
     return CliOutput(
         OutputKind.SUBMISSION,
         res,
@@ -836,78 +1395,118 @@ def _porcelain_clone(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOut
     rt_root = resolve_runtime_root(ctx)
     machine = proj.machine_name.value if proj.machine_name is not None else local_machine_name(ctx)
     actor = local_actor(ctx, machine_name=machine)
-    facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=False)
-    src_tid = _resolve_write_target(
-        args.target, shared_root=proj.shared_root, ctx=ctx, project_id=proj.project_id, facade=facade
-    )
-    cmd = list(args.argv or ())
-    if cmd and cmd[0] == "--":
-        cmd = cmd[1:]
-    group_val: Any = None if args.no_group else (args.group if args.group is not None else UNSET)
-    worker_delta: dict[str, dict[str, Any]] = {}
-    if args.workers:
-        if args.no_group:
-            raise UsageError("--workers cannot be combined with --no-group.", code="workers_without_group")
-        if args.group is not None:
-            worker_delta = _parse_workers_delta(args.workers, group=args.group, current_machine=machine)
-        else:
-            src_task = facade.project_reader(proj.shared_root).read_task(TaskId(src_tid), ensure_durable=False)
-            if src_task is None or src_task.group_name is None:
-                raise UsageError("--workers requires a group.", code="workers_without_group")
-            worker_delta = _parse_workers_delta(args.workers, group=src_task.group_name.value, current_machine=machine)
-    env_override: Any = UNSET
-    parsed_env = _parse_env_pairs(args.env_assignments)
-    if parsed_env or args.unset_env:
-        reader = facade.project_reader(proj.shared_root)
-        src_env = reader.read_task_env(TaskId(src_tid), ensure_durable=False)
-        merged = dict(src_env.explicit_env) if src_env is not None else {}
-        for key in args.unset_env or ():
-            merged.pop(key, None)
-        merged.update(parsed_env)
-        env_override = merged
-    deps: Any = UNSET
-    if args.depends_on:
-        deps = tuple(
-            _resolve_write_target(d, shared_root=proj.shared_root, ctx=ctx, project_id=proj.project_id, facade=facade)
-            for d in args.depends_on
+    eff_group_for_err: str | None = args.group
+    eff_group_source_for_err: str = "cli" if args.group is not None else "none"
+    try:
+        facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=False)
+        src_tid = _resolve_write_target(
+            args.target, shared_root=proj.shared_root, ctx=ctx, project_id=proj.project_id, facade=facade
         )
-    placement: Any = UNSET
-    if getattr(args, "placement_workers", None):
-        _, placement = _submission_placement(args, group=None, current_machine=machine)
+        cmd = list(args.argv or ())
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        group_val: Any = None if args.no_group else (args.group if args.group is not None else UNSET)
+        worker_delta: dict[str, dict[str, Any]] = {}
+        raw_worker_delta: dict[str, dict[str, Any]] = {}
+        raw_expected_active: tuple[str, ...] | None = None
+        deferred_all_resolver = None
+        if args.workers:
+            if args.no_group:
+                raise UsageError("--workers cannot be combined with --no-group.", code="workers_without_group")
+            target_group_name = args.group
+            if target_group_name is None:
+                src_task = facade.project_reader(proj.shared_root).read_task(TaskId(src_tid), ensure_durable=False)
+                if src_task is None or src_task.group_name is None:
+                    raise UsageError("--workers requires a group.", code="workers_without_group")
+                target_group_name = src_task.group_name.value
+                eff_group_for_err = target_group_name
+                eff_group_source_for_err = "inherited"
+            if args.workers.strip() == "@all" and args.idempotency_key and not args.dry_run:
+                raw_worker_delta = {"@all": {"scheduling_role": "primary", "gpu_limit_gpus": None}}
+                raw_expected_active = None
+                deferred_all_resolver = _make_deferred_all_resolver(
+                    group=target_group_name,
+                    current_machine=machine,
+                    enforce_expected_active=False,
+                )
+            else:
+                eligible = _eligible_machines_for_workers(args.workers, facade=facade, shared_root=proj.shared_root)
+                worker_delta, raw_worker_delta = _parse_workers_delta_with_raw(
+                    args.workers,
+                    group=target_group_name,
+                    current_machine=machine,
+                    eligible_machines=eligible,
+                )
+                if raw_worker_delta:
+                    raw_expected_active = tuple(sorted(raw_worker_delta.keys()))
+        env_override: Any = UNSET
+        parsed_env = _parse_env_pairs(args.env_assignments)
+        if parsed_env or args.unset_env:
+            reader = facade.project_reader(proj.shared_root)
+            src_env = reader.read_task_env(TaskId(src_tid), ensure_durable=False)
+            merged = dict(src_env.explicit_env) if src_env is not None else {}
+            for key in args.unset_env or ():
+                merged.pop(key, None)
+            merged.update(parsed_env)
+            env_override = merged
+        deps: Any = UNSET
+        if args.depends_on:
+            deps = tuple(
+                _resolve_write_target(
+                    d, shared_root=proj.shared_root, ctx=ctx, project_id=proj.project_id, facade=facade
+                )
+                for d in args.depends_on
+            )
+        placement: Any = UNSET
+        if getattr(args, "placement_workers", None):
+            _, placement = _submission_placement(args, group=None, current_machine=machine)
 
-    ov_gpus, ov_cpus = _normalize_lane_overrides(bool(args.cpu), args.gpus, args.cpus)
-    submitting_rid = _local_runtime_id(ctx)
-    res = clone_task(
-        src_tid,
-        shared_root=proj.shared_root,
-        actor=actor,
-        runtime_root=rt_root,
-        project=proj,
-        project_id=proj.project_id,
-        command=cmd if cmd else UNSET,
-        requested_gpus=ov_gpus,
-        requested_cpus=ov_cpus,
-        name=args.name if args.name is not None else UNSET,
-        group=group_val,
-        working_directory=args.cwd if args.cwd is not None else UNSET,
-        env=env_override,
-        inherit_mode=args.inherit_env if args.inherit_env is not None else UNSET,
-        live_progress=args.live_progress_override if args.live_progress_override is not None else UNSET,
-        depends_on_task_ids=deps,
-        priority="front" if args.front else UNSET,
-        placement=placement,
-        create_group=bool(args.group),
-        worker_delta=worker_delta or None,
-        idempotency_key=args.idempotency_key,
-        submitting_machine=machine,
-        submission_env=ctx.env,
-        submitting_runtime_id=submitting_rid,
-        dry_run=bool(args.dry_run),
-        activate=not bool(args.no_activate),
-        disclosure_stream=ctx.stderr,
-    )
+        ov_gpus, ov_cpus = _normalize_lane_overrides(bool(args.cpu), args.gpus, args.cpus)
+        submitting_rid = _local_runtime_id(ctx)
+        res = clone_task(
+            src_tid,
+            shared_root=proj.shared_root,
+            actor=actor,
+            runtime_root=rt_root,
+            project=proj,
+            project_id=proj.project_id,
+            command=cmd if cmd else UNSET,
+            requested_gpus=ov_gpus,
+            requested_cpus=ov_cpus,
+            name=args.name if args.name is not None else UNSET,
+            group=group_val,
+            working_directory=args.cwd if args.cwd is not None else UNSET,
+            cwd=ctx.cwd,
+            env=env_override,
+            inherit_mode=args.inherit_env if args.inherit_env is not None else UNSET,
+            live_progress=args.live_progress_override if args.live_progress_override is not None else UNSET,
+            depends_on_task_ids=deps,
+            priority="front" if args.front else UNSET,
+            placement=placement,
+            create_group=bool(args.group),
+            worker_delta=worker_delta or None,
+            raw_worker_delta=raw_worker_delta or None,
+            raw_expected_active_workers=raw_expected_active,
+            idempotency_key=args.idempotency_key,
+            submitting_machine=machine,
+            submission_env=ctx.env,
+            submitting_runtime_id=submitting_rid,
+            dry_run=bool(args.dry_run),
+            activate=not bool(args.no_activate),
+            disclosure_stream=ctx.stderr,
+            resolve_deferred_workers=deferred_all_resolver,
+        )
+    except Exception as exc:
+        _raise_with_submission_context(
+            exc,
+            project=proj,
+            group_name=eff_group_for_err,
+            group_source=eff_group_source_for_err,
+            idempotency_key=args.idempotency_key,
+        )
+    interrupted = _submission_interrupted(res)
     act_failed = bool(res.activation and res.activation.get("activation_failed"))
-    exit_code = 0 if (res.outcome in {"committed", "preview"} and not act_failed) else 1
+    exit_code = 130 if interrupted else (0 if (res.outcome in {"committed", "preview"} and not act_failed) else 1)
     return CliOutput(
         OutputKind.SUBMISSION,
         res,
@@ -956,7 +1555,7 @@ def _porcelain_logs(args: argparse.Namespace, ctx: CliRuntimeContext) -> int:
         if args.attempt is not None
         else None
     )
-    interval = _parse_float_duration(args.interval, default=0.5, name="interval") or 0.5
+    interval = _resolve_interval(args.interval, default=0.5)
     tail_lines: int | None = None
     if args.tail is not None:
         try:
@@ -968,10 +1567,12 @@ def _porcelain_logs(args: argparse.Namespace, ctx: CliRuntimeContext) -> int:
 
     if not args.follow and not args.follow_retries:
         log_probe = read_task_log_range(facade, tid, attempt_id=attempt_id, max_bytes=1, shared_root=proj.shared_root)
-        if log_probe.reason is not None and log_probe.reason.code in {"log_not_found", "log_unreadable"}:
-            ctx.stderr.write(f"qexp logs: no log available for {tid} ({log_probe.reason.code}).\n")
+        probe_code = log_probe.reason.code if log_probe.reason is not None else None
+        if probe_code in {"log_not_found", "unsafe_log_path", "log_unreadable", "task_unreadable"}:
+            ctx.stderr.write(f"qexp logs: no log available for {tid} ({probe_code}).\n")
             ctx.stderr.flush()
             return 1
+        check_finite_log_coverage(log_probe, tid, stderr_stream=ctx.stderr)
         if tail_lines is not None:
             raw_tail, _ = read_task_log_tail_lines(
                 tid,
@@ -1085,7 +1686,7 @@ def _porcelain_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutp
     )
     if args.watch:
         _emit_implicit_project_stderr(proj, ctx)
-        interval = _parse_float_duration(args.interval, default=2.0, name="interval") or 2.0
+        interval = _resolve_interval(args.interval, default=2.0)
         eta_tracker = ProgressEtaTracker()
 
         def _sample() -> WatchFrame:
@@ -1103,7 +1704,7 @@ def _porcelain_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutp
                     },
                 }
                 att_id = view.current_attempt.attempt_id if view.current_attempt is not None else None
-                tracked_eta = eta_tracker.update(obs_dict, attempt_id=att_id)
+                tracked_eta = eta_tracker.update(obs_dict, attempt_id=att_id, source=view.progress.source)
                 if tracked_eta is not None:
                     view = replace(view, progress=replace(view.progress, eta_seconds=tracked_eta))
             out = CliOutput(
@@ -1146,8 +1747,15 @@ def _porcelain_why(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutpu
     tid = _resolve_read_target(
         args.target or "@last", shared_root=proj.shared_root, ctx=ctx, project_id=proj.project_id, facade=facade
     )
-    tail_bytes = max(4096, (args.tail or 10) * 256)
-    view = build_task_why(facade, tid, shared_root=proj.shared_root, failure_log_tail_bytes=tail_bytes)
+    tail_lines = args.tail if args.tail is not None else 10
+    tail_bytes = max(4096, tail_lines * 256)
+    view = build_task_why(
+        facade,
+        tid,
+        shared_root=proj.shared_root,
+        failure_log_tail_bytes=tail_bytes,
+        failure_log_tail_lines=tail_lines,
+    )
     return CliOutput(
         OutputKind.TASK_WHY,
         view,
@@ -1195,10 +1803,59 @@ def _validate_supersede_scope(
         )
 
 
+def _emit_supersede_warning(ctx: CliRuntimeContext) -> None:
+    ctx.stderr.write(f"qexp: warning: {SUPERSEDE_DUPLICATE_WARNING['message']}\n")
+    ctx.stderr.flush()
+
+
+def _wrap_supersede_output(res: BatchMutationResult) -> dict[str, Any]:
+    return {**res.to_dict(), "warnings": [dict(SUPERSEDE_DUPLICATE_WARNING)]}
+
+
+def _collect_frozen_targets_guarded(
+    shared_root: Path | str,
+    selectors: list[str],
+    *,
+    runtime_root: Path | str,
+    project_id: Any,
+    facade: Any,
+    allowed_phase_handles: Any,
+    group: str | None,
+) -> Any:
+    try:
+        frozen = collect_frozen_targets(
+            shared_root,
+            selectors,
+            runtime_root=runtime_root,
+            project_id=project_id,
+            facade=facade,
+            allowed_phase_handles=allowed_phase_handles,
+        )
+        return _filter_frozen_by_group(frozen, group, shared_root=shared_root, facade=facade)
+    except (OperationalError, StorageError, FailClosedError) as exc:
+        obs_code = exc.reason.code if getattr(exc, "reason", None) is not None else getattr(exc, "code", None)
+        if (
+            isinstance(exc, (StorageError, FailClosedError))
+            or exc.code in _OBS_REASON_CODES
+            or obs_code in _OBS_REASON_CODES
+            or exc.code == "task_unreadable"
+        ):
+            raw_details = getattr(exc, "details", None)
+            details = dict(raw_details) if isinstance(raw_details, Mapping) else {}
+            details["empty_items_on_observation_error"] = True
+            exc_code = getattr(exc, "code", None)
+            raise OperationalError(
+                str(exc),
+                code=exc_code if isinstance(exc_code, str) and exc_code in _OBS_REASON_CODES else "coverage_unverified",
+                reason=getattr(exc, "reason", None),
+                details=details,
+                remediation=getattr(exc, "remediation", ()),
+            ) from exc
+        raise
+
+
 def _porcelain_cancel(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
-    rt_root = resolve_runtime_root(ctx)
-    selectors = list(args.targets or ())
+    selectors = [sel.strip() for sel in (args.targets or ())]
     if not selectors:
         if args.all or args.group:
             selectors = ["@active"]
@@ -1207,25 +1864,32 @@ def _porcelain_cancel(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
     _validate_supersede_scope(
         selectors, group=args.group, all_flag=bool(args.all), supersede_attempt=args.supersede_attempt
     )
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
+    _emit_implicit_project_stderr(proj, ctx)
+    actor_machine = proj.machine_name.value if proj.machine_name is not None else local_machine_name(ctx)
+    rt_root = resolve_runtime_root(ctx)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=False)
-    frozen = collect_frozen_targets(
+    frozen = _collect_frozen_targets_guarded(
         proj.shared_root,
         selectors,
         runtime_root=rt_root,
         project_id=proj.project_id,
         facade=facade,
         allowed_phase_handles=ALLOWED_PHASE_HANDLES_BY_COMMAND["cancel"],
+        group=args.group,
     )
-    frozen = _filter_frozen_by_group(frozen, args.group, shared_root=proj.shared_root, facade=facade)
     if not frozen:
         raise OperationalError("No matching tasks found to cancel.", code="task_not_found")
     if args.supersede_attempt is not None and len(frozen) != 1:
         raise UsageError("--supersede-attempt must match exactly one task.", code="invalid_supersede_scope")
+    if args.supersede_attempt is not None:
+        _emit_supersede_warning(ctx)
     bulk_scope = (
         bool(args.all) or bool(args.group) or len(selectors) > 1 or any(sel in _BULK_HANDLES for sel in selectors)
     )
     needs_confirm = (
-        bulk_scope
+        args.supersede_attempt is not None
+        or bulk_scope
         or len(frozen) > 1
         or any(
             item.phase in {"running", "starting"} or item.attempt_id is not None or item.fencing_token is not None
@@ -1233,8 +1897,14 @@ def _porcelain_cancel(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
         )
     )
     if needs_confirm and not ctx.yes:
+        prompt = (
+            f"Supersede attempt {args.supersede_attempt} on {frozen[0].task_id.value} "
+            "(may cause duplicate execution and external output writes)?"
+            if args.supersede_attempt is not None
+            else f"Cancel {len(frozen)} task(s)?"
+        )
         if not ask_yes_no(
-            f"Cancel {len(frozen)} task(s)?",
+            prompt,
             yes=ctx.yes,
             no_input=ctx.no_input,
             stdin=ctx.stdin,
@@ -1246,12 +1916,13 @@ def _porcelain_cancel(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
         proj.shared_root,
         frozen,
         supersede_attempt_id=args.supersede_attempt,
-        actor=local_actor(ctx),
+        actor=local_actor(ctx, machine_name=actor_machine),
         runtime_root=rt_root,
     )
+    payload: Any = _wrap_supersede_output(res) if args.supersede_attempt is not None else res
     return CliOutput(
         OutputKind.BATCH_MUTATION,
-        res,
+        payload,
         exit_code=_batch_exit_code(res),
         project_header=_project_root_label(proj),
         project_source=proj.source,
@@ -1259,32 +1930,43 @@ def _porcelain_cancel(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
 
 
 def _porcelain_retry(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
-    rt_root = resolve_runtime_root(ctx)
-    selectors = list(args.targets or ())
+    selectors = [sel.strip() for sel in (args.targets or ())]
     if not selectors:
         if args.group:
             selectors = ["@failed"]
         else:
             raise UsageError("retry requires at least one target or --group.", code="empty_targets")
     _validate_supersede_scope(selectors, group=args.group, all_flag=False, supersede_attempt=args.supersede_attempt)
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
+    _emit_implicit_project_stderr(proj, ctx)
+    actor_machine = proj.machine_name.value if proj.machine_name is not None else local_machine_name(ctx)
+    rt_root = resolve_runtime_root(ctx)
     facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=False)
-    frozen = collect_frozen_targets(
+    frozen = _collect_frozen_targets_guarded(
         proj.shared_root,
         selectors,
         runtime_root=rt_root,
         project_id=proj.project_id,
         facade=facade,
         allowed_phase_handles=ALLOWED_PHASE_HANDLES_BY_COMMAND["retry"],
+        group=args.group,
     )
-    frozen = _filter_frozen_by_group(frozen, args.group, shared_root=proj.shared_root, facade=facade)
     if not frozen:
         raise OperationalError("No matching tasks found to retry.", code="task_not_found")
     if args.supersede_attempt is not None and len(frozen) != 1:
         raise UsageError("--supersede-attempt must match exactly one task.", code="invalid_supersede_scope")
-    if len(frozen) > 1 and not ctx.yes:
+    if args.supersede_attempt is not None:
+        _emit_supersede_warning(ctx)
+    needs_confirm = args.supersede_attempt is not None or len(frozen) > 1
+    if needs_confirm and not ctx.yes:
+        prompt = (
+            f"Supersede attempt {args.supersede_attempt} and retry {frozen[0].task_id.value} "
+            "(may cause duplicate execution and external output writes)?"
+            if args.supersede_attempt is not None
+            else f"Retry {len(frozen)} task(s)?"
+        )
         if not ask_yes_no(
-            f"Retry {len(frozen)} task(s)?",
+            prompt,
             yes=ctx.yes,
             no_input=ctx.no_input,
             stdin=ctx.stdin,
@@ -1296,13 +1978,14 @@ def _porcelain_retry(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOut
         proj.shared_root,
         frozen,
         supersede_attempt_id=args.supersede_attempt,
-        actor=local_actor(ctx),
+        actor=local_actor(ctx, machine_name=actor_machine),
         runtime_root=rt_root,
     )
     accepted_ids = tuple(item.task_id.value for item in res.items if item.status == "applied")
+    payload: Any = _wrap_supersede_output(res) if args.supersede_attempt is not None else res
     return CliOutput(
         OutputKind.BATCH_MUTATION,
-        res,
+        payload,
         exit_code=_batch_exit_code(res),
         project_header=_project_root_label(proj),
         project_source=proj.source,
@@ -1310,17 +1993,346 @@ def _porcelain_retry(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOut
     )
 
 
+def _timed_wait_timeout_output(
+    *,
+    targets: Sequence[str],
+    group: str | None,
+    elapsed: float,
+    detail: str | None = None,
+    project: Any | None = None,
+) -> CliOutput:
+    from ..commands.models import MultiWaitResult
+    from ..commands.wait_logs import _timeout_result
+
+    proj_header = None if project is None else _project_root_label(project)
+    proj_source = None if project is None else project.source
+    is_single = not group and len(targets) == 1 and targets[0] not in PHASE_HANDLES
+    if is_single:
+        res = _timeout_result(targets[0], elapsed, detail)
+        return CliOutput(
+            OutputKind.TASK_WAIT,
+            res,
+            exit_code=_wait_item_exit_code(res),
+            project_header=proj_header,
+            project_source=proj_source,
+        )
+    labels = list(targets) if targets else [f"group:{group}"]
+    items = tuple(_timeout_result(label, elapsed, detail) for label in labels)
+    multi = MultiWaitResult(
+        results=items,
+        all_terminal=False,
+        timed_out=True,
+        elapsed_seconds=max(0.0, elapsed),
+        pending_count=len(items),
+    )
+    return CliOutput(
+        OutputKind.MULTI_WAIT,
+        multi,
+        exit_code=4,
+        project_header=proj_header,
+        project_source=proj_source,
+    )
+
+
+def _pick_ambiguous_target_with_deadline(
+    err: AmbiguousTargetError,
+    *,
+    ctx: CliRuntimeContext,
+    deadline_mono: float,
+) -> str | None:
+    """Interactively pick a candidate within ``deadline_mono``; return ``None`` on timeout."""
+    if time.monotonic() >= deadline_mono:
+        return None
+    if ctx.no_input or not ctx.is_tty:
+        raise err
+    candidates = err.candidates
+    if not candidates:
+        raise err
+    try:
+        in_fd = ctx.stdin.fileno()
+    except (AttributeError, ValueError, OSError):
+        # Cannot enforce a wall-clock deadline on a non-selectable stream; fail closed.
+        raise err from None
+    if not os.isatty(in_fd):
+        raise err
+    remaining = deadline_mono - time.monotonic()
+    if remaining <= 0.0:
+        return None
+    sel = selectors.DefaultSelector()
+    buf = bytearray()
+    try:
+        sel.register(in_fd, selectors.EVENT_READ)
+        lines = [f"Multiple tasks matched {err.selector!r}:"]
+        for idx, candidate in enumerate(candidates, start=1):
+            meta_parts = [part for part in (candidate.name, candidate.phase, candidate.group_name) if part]
+            meta = f"  ({' · '.join(meta_parts)})" if meta_parts else ""
+            lines.append(f"  {idx}. {candidate.task_id.value}{meta}")
+        if err.truncated:
+            lines.append("  ... additional matches omitted; refine your selector if not listed.")
+        ctx.stderr.write("\n".join(lines) + f"\nSelect task [1-{len(candidates)}]: ")
+        ctx.stderr.flush()
+        while True:
+            remaining = deadline_mono - time.monotonic()
+            if remaining <= 0.0:
+                return None
+            ready = sel.select(timeout=remaining)
+            if not ready or time.monotonic() >= deadline_mono:
+                return None
+            chunk = os.read(in_fd, 1)
+            if not chunk:
+                break
+            if chunk == b"\n":
+                break
+            buf.extend(chunk)
+    finally:
+        sel.close()
+    raw = buf.decode("utf-8", errors="replace")
+    if not buf and not raw:
+        raise UsageError("Target selection cancelled on EOF.", code="selection_eof")
+    choice = raw.strip()
+    try:
+        index = int(choice, 10)
+    except ValueError as exc:
+        raise UsageError(
+            f"Invalid selection {choice!r}; expected integer 1-{len(candidates)}.",
+            code="invalid_selection",
+        ) from exc
+    if not (1 <= index <= len(candidates)):
+        raise UsageError(f"Selection {index} out of range 1-{len(candidates)}.", code="invalid_selection")
+    return candidates[index - 1].task_id.value
+
+
+def _execute_wait_and_build_output(
+    *,
+    proj: Any,
+    rt_root: Path,
+    facade: Any,
+    is_single: bool,
+    group: str | None,
+    resolved_targets: list[str],
+    missing_targets: Sequence[str],
+    pinned_attempts: dict[str, str | None],
+    interval: float,
+    deadline_mono: float | None = None,
+    started_mono: float | None = None,
+    binding_key: Any | None = None,
+    registry_revision: Any | None = None,
+    binding_enabled: bool | None = None,
+) -> CliOutput:
+    from ..commands.models import MultiWaitResult, WaitResult
+
+    proj_header = _project_root_label(proj)
+    if is_single:
+        tid = resolved_targets[0]
+        res = wait_for_task(
+            tid,
+            shared_root=proj.shared_root,
+            runtime_root=rt_root,
+            timeout_seconds=None,
+            poll_interval_seconds=interval,
+            facade=facade,
+            attempt_id=pinned_attempts.get(tid),
+            binding_key=binding_key,
+            registry_revision=registry_revision,
+            binding_enabled=binding_enabled,
+            deadline_mono=deadline_mono,
+            started_mono=started_mono,
+        )
+        return CliOutput(
+            OutputKind.TASK_WAIT,
+            res,
+            exit_code=_wait_item_exit_code(res),
+            project_header=proj_header,
+            project_source=proj.source,
+        )
+
+    from ...kernel import ProofVerdict, ReasonRef
+    from ...projections.coverage.vector import CoverageEnvelope
+
+    missing_items = tuple(
+        WaitResult(
+            mt,
+            True,
+            "missing",
+            0.0 if started_mono is None else max(0.0, time.monotonic() - started_mono),
+            False,
+            None,
+            None,
+            CoverageEnvelope(
+                state=CoverageState.VERIFIED,
+                verdict=ProofVerdict.VERIFIED,
+                reason=ReasonRef("task", "not_found"),
+            ),
+            f"Task {mt} is missing.",
+        )
+        for mt in missing_targets
+    )
+    if not group and not resolved_targets:
+        elapsed = 0.0 if started_mono is None else max(0.0, time.monotonic() - started_mono)
+        multi_only_missing = MultiWaitResult(
+            results=missing_items,
+            all_terminal=True,
+            timed_out=False,
+            elapsed_seconds=elapsed,
+        )
+        exit_code = (
+            min(
+                (_wait_item_exit_code(item) for item in missing_items),
+                key=lambda code: _WAIT_EXIT_PRECEDENCE[code],
+            )
+            if missing_items
+            else 0
+        )
+        return CliOutput(
+            OutputKind.MULTI_WAIT,
+            multi_only_missing,
+            exit_code=exit_code,
+            project_header=proj_header,
+            project_source=proj.source,
+        )
+
+    multi = wait_for_tasks(
+        resolved_targets,
+        shared_root=proj.shared_root,
+        runtime_root=rt_root,
+        group=group,
+        timeout_seconds=None,
+        poll_interval_seconds=interval,
+        facade=facade,
+        pinned_attempts=pinned_attempts or None,
+        binding_key=binding_key,
+        registry_revision=registry_revision,
+        binding_enabled=binding_enabled,
+        deadline_mono=deadline_mono,
+        started_mono=started_mono,
+    )
+    if missing_items:
+        merged = (*multi.results, *missing_items)
+        multi = MultiWaitResult(
+            results=merged,
+            all_terminal=all(item.terminal for item in merged),
+            timed_out=multi.timed_out,
+            elapsed_seconds=multi.elapsed_seconds,
+            succeeded_count=multi.succeeded_count,
+            failed_count=multi.failed_count,
+            cancelled_count=multi.cancelled_count,
+            pending_count=multi.pending_count,
+        )
+    if multi.results:
+        exit_code = min(
+            (_wait_item_exit_code(item) for item in multi.results),
+            key=lambda code: _WAIT_EXIT_PRECEDENCE[code],
+        )
+    else:
+        exit_code = 4 if multi.timed_out else 1
+    return CliOutput(
+        OutputKind.MULTI_WAIT,
+        multi,
+        exit_code=exit_code,
+        project_header=proj_header,
+        project_source=proj.source,
+    )
+
+
 def _porcelain_wait(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
-    proj = resolve_project_ctx(ctx)
-    rt_root = resolve_runtime_root(ctx)
+    if args.timeout is not None and not str(args.timeout).strip():
+        raise UsageError("timeout must be a non-empty finite positive duration.", code="invalid_duration")
     timeout = _parse_float_duration(args.timeout, default=None, name="timeout")
-    interval = _parse_float_duration(args.interval, default=0.5, name="interval") or 0.5
+    if timeout is not None and timeout <= 0.0:
+        raise UsageError("timeout_seconds must be finite and > 0 when provided.", code="invalid_timeout")
+    interval = _resolve_interval(args.interval, default=0.5)
     targets = list(args.targets or ())
     if not targets and not args.group:
         raise UsageError("wait requires at least one target or --group.", code="empty_targets")
-    facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
 
+    is_single = not args.group and len(targets) == 1 and targets[0] not in PHASE_HANDLES
+
+    if timeout is not None:
+        started_mono = time.monotonic()
+        deadline_mono = started_mono + timeout
+        rt_root = resolve_runtime_root(ctx)
+        working_targets = list(targets)
+        last_proj: Any | None = None
+
+        while True:
+            setup = run_timed_wait_setup_isolated(
+                project_arg=ctx.project_arg,
+                runtime_root=rt_root,
+                cwd=ctx.cwd,
+                env=ctx.env,
+                targets=working_targets,
+                passthrough_missing=not is_single,
+                deadline_mono=deadline_mono,
+            )
+            if setup.project is not None:
+                last_proj = setup.project
+                _emit_implicit_project_stderr(last_proj, ctx)
+            if setup.status == "timeout":
+                return _timed_wait_timeout_output(
+                    targets=working_targets,
+                    group=args.group,
+                    elapsed=max(0.0, time.monotonic() - started_mono),
+                    detail=setup.detail,
+                    project=last_proj,
+                )
+            if setup.status == "ambiguous":
+                assert setup.ambiguous_error is not None
+                picked = _pick_ambiguous_target_with_deadline(
+                    setup.ambiguous_error,
+                    ctx=ctx,
+                    deadline_mono=deadline_mono,
+                )
+                if picked is None:
+                    return _timed_wait_timeout_output(
+                        targets=working_targets,
+                        group=args.group,
+                        elapsed=max(0.0, time.monotonic() - started_mono),
+                        detail="timed out waiting for target selection",
+                        project=last_proj,
+                    )
+                sel_idx = setup.ambiguous_index
+                if sel_idx is None or not (0 <= sel_idx < len(working_targets)):
+                    raise OperationalError(
+                        f"Isolated timed-wait setup returned invalid ambiguous selector index: {sel_idx!r}.",
+                        code="wait_setup_failed",
+                    )
+                working_targets[sel_idx] = picked
+                continue
+            break
+
+        assert setup.project is not None
+        proj = setup.project
+        if time.monotonic() >= deadline_mono:
+            return _timed_wait_timeout_output(
+                targets=setup.targets or working_targets,
+                group=args.group,
+                elapsed=max(0.0, time.monotonic() - started_mono),
+                detail="timed out after setup",
+                project=proj,
+            )
+        facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
+        return _execute_wait_and_build_output(
+            proj=proj,
+            rt_root=rt_root,
+            facade=facade,
+            is_single=is_single,
+            group=args.group,
+            resolved_targets=list(setup.targets),
+            missing_targets=setup.missing_targets,
+            pinned_attempts=setup.pinned_attempts or {},
+            interval=interval,
+            deadline_mono=deadline_mono,
+            started_mono=started_mono,
+            binding_key=setup.binding_key,
+            registry_revision=setup.registry_revision,
+            binding_enabled=setup.binding_enabled,
+        )
+
+    rt_root = resolve_runtime_root(ctx)
+    proj = resolve_project_ctx(ctx)
+    facade = make_query_facade(ctx, shared_root=proj.shared_root, process_wide=True)
     pinned_attempts: dict[str, str | None] = {}
+    missing_targets: list[str] = []
 
     def _expand_wait_target(raw_target: str, *, passthrough_missing: bool = False) -> list[str]:
         if raw_target in PHASE_HANDLES:
@@ -1350,80 +2362,36 @@ def _porcelain_wait(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutp
                 type(exc).__name__ == "NotFoundError"
                 or getattr(exc, "code", None) in {"task_not_found", "target_not_found", "not_found"}
             ):
-                return [raw_target]
+                if raw_target not in missing_targets:
+                    missing_targets.append(raw_target)
+                return []
             raise
-
-    if not args.group and len(targets) == 1 and targets[0] not in PHASE_HANDLES:
-        tid = _expand_wait_target(targets[0])[0]
-        res = wait_for_task(
-            tid,
-            shared_root=proj.shared_root,
-            runtime_root=rt_root,
-            timeout_seconds=timeout,
-            poll_interval_seconds=interval,
-            facade=facade,
-            attempt_id=pinned_attempts.get(tid),
-        )
-        exit_code = _wait_item_exit_code(res)
-        return CliOutput(
-            OutputKind.TASK_WAIT,
-            res,
-            exit_code=exit_code,
-            project_header=_project_root_label(proj),
-            project_source=proj.source,
-        )
 
     resolved_targets: list[str] = []
     seen_targets: set[str] = set()
     for t in targets:
-        for tid in _expand_wait_target(t, passthrough_missing=True):
+        for tid in _expand_wait_target(t, passthrough_missing=not is_single):
             if tid not in seen_targets:
                 seen_targets.add(tid)
                 resolved_targets.append(tid)
-    if not args.group and not resolved_targets:
-        from ..commands.models import MultiWaitResult
 
-        empty_multi = MultiWaitResult(
-            results=(),
-            all_terminal=True,
-            timed_out=False,
-            elapsed_seconds=0.0,
-        )
-        return CliOutput(
-            OutputKind.MULTI_WAIT,
-            empty_multi,
-            exit_code=0,
-            project_header=_project_root_label(proj),
-            project_source=proj.source,
-        )
-    multi = wait_for_tasks(
-        resolved_targets,
-        shared_root=proj.shared_root,
-        runtime_root=rt_root,
-        group=args.group,
-        timeout_seconds=timeout,
-        poll_interval_seconds=interval,
+    return _execute_wait_and_build_output(
+        proj=proj,
+        rt_root=rt_root,
         facade=facade,
-        pinned_attempts=pinned_attempts or None,
-    )
-    if multi.results:
-        exit_code = min(
-            (_wait_item_exit_code(item) for item in multi.results),
-            key=lambda code: _WAIT_EXIT_PRECEDENCE[code],
-        )
-    else:
-        exit_code = 4 if multi.timed_out else 1
-    return CliOutput(
-        OutputKind.MULTI_WAIT,
-        multi,
-        exit_code=exit_code,
-        project_header=_project_root_label(proj),
-        project_source=proj.source,
+        is_single=is_single,
+        group=args.group,
+        resolved_targets=resolved_targets,
+        missing_targets=missing_targets,
+        pinned_attempts=pinned_attempts,
+        interval=interval,
     )
 
 
 def _porcelain_gpus(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     rt_root = resolve_runtime_root(ctx)
+    if args.expected_revision is not None and args.expected_revision < 0:
+        raise UsageError("--expected-revision must be >= 0.", code="invalid_expected_revision")
     if args.spec is None:
         return CliOutput(OutputKind.GPU_POLICY, show_gpu_policy(rt_root, env=ctx.env))
     gpu_ids, mode = _parse_gpu_spec(args.spec)
@@ -1451,7 +2419,9 @@ def _porcelain_cpus(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutp
 
 
 def _notify_scope(args: argparse.Namespace, ctx: CliRuntimeContext) -> tuple[str, str | None, Path | None]:
-    scope = args.scope or ("project" if ctx.project_arg else "global")
+    if ctx.project_arg is not None and not ctx.project_arg.strip():
+        raise UsageError("Explicit --project value cannot be empty.", code="invalid_project_arg")
+    scope = args.scope or ("project" if ctx.project_arg is not None else "global")
     if scope == "project":
         proj = resolve_project_ctx(ctx)
         return scope, None if proj.project_id is None else proj.project_id.value, proj.shared_root
@@ -1471,7 +2441,9 @@ def _read_webhook(args: argparse.Namespace, ctx: CliRuntimeContext, *, required:
             raise UsageError("No webhook URL provided on stdin.", code="missing_webhook")
         return stripped, None
     env_name = getattr(args, "webhook_env", None)
-    if env_name:
+    if env_name is not None:
+        if not env_name.strip():
+            raise UsageError("Webhook environment variable name must be non-empty.", code="invalid_webhook_env")
         return None, env_name
     if required:
         raise UsageError("Provide --webhook, --webhook-stdin, or --webhook-env.", code="missing_webhook")
@@ -1493,6 +2465,7 @@ def _porcelain_notify_setup(args: argparse.Namespace, ctx: CliRuntimeContext) ->
             webhook_env=webhook_env,
             signing_env=args.secret_env,
             unsigned=bool(getattr(args, "unsigned", False)),
+            env=ctx.env,
         )
     else:
         assert webhook is not None
@@ -1504,13 +2477,14 @@ def _porcelain_notify_setup(args: argparse.Namespace, ctx: CliRuntimeContext) ->
             events=args.events or "all",
             include_failure_tail=bool(args.include_failure_tail) if args.include_failure_tail is not None else False,
             signing_env=None if bool(getattr(args, "unsigned", False)) else args.secret_env,
+            env=ctx.env,
         )
     return CliOutput(OutputKind.CONFIG, res)
 
 
 def _porcelain_notify_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     _, pid, _ = _notify_scope(args, ctx)
-    return CliOutput(OutputKind.CONFIG, notify_show(resolve_runtime_root(ctx), project_id=pid))
+    return CliOutput(OutputKind.CONFIG, notify_show(resolve_runtime_root(ctx), project_id=pid, env=ctx.env))
 
 
 def _porcelain_notify_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
@@ -1527,13 +2501,17 @@ def _porcelain_notify_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> C
         webhook_env=webhook_env,
         signing_env=args.secret_env,
         unsigned=bool(getattr(args, "unsigned", False)),
+        env=ctx.env,
     )
     return CliOutput(OutputKind.CONFIG, res)
 
 
 def _porcelain_notify_reset(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     scope, pid, _ = _notify_scope(args, ctx)
-    return CliOutput(OutputKind.CONFIG, notify_reset(resolve_runtime_root(ctx), scope=scope, project_id=pid))
+    return CliOutput(
+        OutputKind.CONFIG,
+        notify_reset(resolve_runtime_root(ctx), scope=scope, project_id=pid, env=ctx.env),
+    )
 
 
 def _porcelain_notify_test(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
@@ -1550,22 +2528,34 @@ def _porcelain_notify_test(args: argparse.Namespace, ctx: CliRuntimeContext) -> 
 
 def _porcelain_notify_enable(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     scope, pid, _ = _notify_scope(args, ctx)
-    return CliOutput(OutputKind.CONFIG, notify_enable(resolve_runtime_root(ctx), scope=scope, project_id=pid))
+    return CliOutput(
+        OutputKind.CONFIG,
+        notify_enable(resolve_runtime_root(ctx), scope=scope, project_id=pid, env=ctx.env),
+    )
 
 
 def _porcelain_notify_disable(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     scope, pid, _ = _notify_scope(args, ctx)
-    return CliOutput(OutputKind.CONFIG, notify_disable(resolve_runtime_root(ctx), scope=scope, project_id=pid))
+    return CliOutput(
+        OutputKind.CONFIG,
+        notify_disable(resolve_runtime_root(ctx), scope=scope, project_id=pid, env=ctx.env),
+    )
 
 
 def _use(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     rt_root = resolve_runtime_root(ctx)
-    ctx_file = saved_context_path(rt_root)
+    ctx_file = saved_context_path(rt_root, env=ctx.env)
     if args.show and args.clear:
         raise UsageError("--show and --clear cannot be combined.", code="conflicting_flags")
-    target = args.project if hasattr(args, "project") and args.project is not None else args.use_path
+    target = select_project_or_path(
+        args.use_path, getattr(args, "project", None), cwd=ctx.cwd, env=ctx.env, paths_only=True
+    )
+    if args.show and target is not None:
+        raise UsageError("--show cannot be combined with a project path.", code="conflicting_flags")
     if args.clear:
-        cleared = clear_saved_context(rt_root)
+        if target is not None:
+            raise UsageError("--clear cannot be combined with a project path.", code="conflicting_flags")
+        cleared = clear_saved_context(rt_root, env=ctx.env)
         return CliOutput(
             OutputKind.CONTEXT,
             {
@@ -1578,8 +2568,8 @@ def _use(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
             },
         )
     if target and not args.show:
-        save_context(rt_root, target, invocation_cwd=ctx.cwd)
-        saved = load_saved_context(rt_root)
+        save_context(rt_root, target, invocation_cwd=ctx.cwd, env=ctx.env)
+        saved = load_saved_context(rt_root, env=ctx.env)
         assert saved is not None
         return CliOutput(
             OutputKind.CONTEXT,
@@ -1593,7 +2583,7 @@ def _use(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
             },
             quiet_lines=(saved.shared_root,),
         )
-    saved = load_saved_context(rt_root)
+    saved = load_saved_context(rt_root, env=ctx.env)
     return CliOutput(
         OutputKind.CONTEXT,
         {

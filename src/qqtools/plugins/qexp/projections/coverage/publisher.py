@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -18,7 +18,15 @@ from typing import Any, Final, Generic, Literal, Protocol, TypeVar
 
 from ... import kernel, project
 from ... import storage as _storage
-from .cow_pages import CowPageStore
+from ...project.scope_fence import ScopeEvidence
+from .cow_pages import (
+    COW_MANIFEST_MAX_BYTES,
+    CowCandidateState,
+    CowPageStore,
+    _bounded_file_bytes,
+    candidate_dir_rel,
+    candidate_manifest_rel,
+)
 from .locks import projection_leaf_lock_key
 from .vector import ProjectionReasonCode, ProjectionUnavailableError
 
@@ -408,6 +416,15 @@ def apply_monotonic_map_deltas(
     return next_entries, next_floors, changed
 
 
+def _classify_dep_intent(intent: project.PendingTxIntent, graph: project.DependencyGraphSnapshot) -> tuple[bool, bool]:
+    won = (graph.latest_tx_ref is not None and graph.latest_tx_ref.tx_id == intent.tx_id) or any(
+        ref.tx_id == intent.tx_id for ref in graph.unmaterialized_tx_refs
+    )
+    target_rev = intent.expected_graph_rev if intent.expected_graph_rev is not None else intent.min_source_rev
+    at_or_past = graph.graph_rev >= target_rev
+    return won, at_or_past
+
+
 @dataclass(frozen=True, slots=True)
 class _PreparedStalledItem:
     intent: project.PendingTxIntent
@@ -415,6 +432,7 @@ class _PreparedStalledItem:
     domain_meta_updates: Mapping[str, Any] | None
     decision: kernel.TxDecisionStatus | None = None
     effect: kernel.EffectStatus | None = None
+    clear_domain_meta_keys: tuple[str, ...] = ()
 
 
 class MonotonicProjectionPublisher(Generic[DeltaT]):
@@ -489,33 +507,53 @@ class MonotonicProjectionPublisher(Generic[DeltaT]):
     def _hold_scope_locks(
         self, scope_key: kernel.ScopeKey, *, scope_mode: Literal["shared", "exclusive"]
     ) -> Iterator[bool]:
-        """Acquire ``SCHEMA(10, SH)`` then ``SCOPE_*(80/81)``; yields ``False`` iff missing in shared mode."""
-        with self._locks.shared(self._locks.schema_key(), create=False) as schema_acq:
-            if not schema_acq.acquired:
-                if scope_mode == "shared" and schema_acq.is_missing:
-                    yield False
-                    return
-                raise _unavailable(
-                    "schema_lock_unavailable",
-                    f"Failed to acquire SCHEMA lock: {schema_acq.reason}",
-                    missing=schema_acq.is_missing,
-                )
+        """Acquire ``SCHEMA(10, SH)`` (unless already held) then ``SCOPE_*(80/81)``."""
+        schema_key = self._locks.schema_key()
+        schema_held = any(
+            k.domain == "shared" and k.canonical_path == schema_key.canonical_path for k, _ in self._locks.held_locks()
+        )
+        with ExitStack() as stack:
+            if not schema_held:
+                schema_acq = stack.enter_context(self._locks.shared(schema_key, create=False))
+                if not schema_acq.acquired:
+                    if scope_mode == "shared" and schema_acq.is_missing:
+                        yield False
+                        return
+                    raise _unavailable(
+                        "schema_lock_unavailable",
+                        f"Failed to acquire SCHEMA lock: {schema_acq.reason}",
+                        missing=schema_acq.is_missing,
+                    )
             scope_ctx = (
                 self._locks.shared(self._locks.scope_key(scope_key), create=False)
                 if scope_mode == "shared"
                 else self._locks.exclusive(self._locks.scope_key(scope_key))
             )
-            with scope_ctx as scope_acq:
-                if not scope_acq.acquired:
-                    if scope_mode == "shared" and scope_acq.is_missing:
-                        yield False
-                        return
-                    raise _unavailable(
-                        "scope_lock_unavailable",
-                        f"Failed to acquire scope lock for {scope_key.value}: {scope_acq.reason}",
-                        missing=scope_acq.is_missing,
-                    )
-                yield True
+            scope_acq = stack.enter_context(scope_ctx)
+            if not scope_acq.acquired:
+                if scope_mode == "shared" and scope_acq.is_missing:
+                    yield False
+                    return
+                raise _unavailable(
+                    "scope_lock_unavailable",
+                    f"Failed to acquire scope lock for {scope_key.value}: {scope_acq.reason}",
+                    missing=scope_acq.is_missing,
+                )
+            yield True
+
+    @contextmanager
+    def _hold_entity_lock(self, entity_key: project.LockKey, *, create: bool = True) -> Iterator[bool]:
+        """Acquire ``SCHEMA(10, SH)`` then an exclusive entity lock (ranks 30/40/60) without blocking."""
+        with ExitStack() as stack:
+            schema_acq = stack.enter_context(self._locks.shared(self._locks.schema_key(), blocking=False, create=False))
+            if not schema_acq.acquired:
+                yield False
+                return
+            entity_acq = stack.enter_context(self._locks.exclusive(entity_key, blocking=False, create=create))
+            if not entity_acq.acquired:
+                yield False
+                return
+            yield True
 
     @contextmanager
     def _hold_leaf_lock(self, scope_key: kernel.ScopeKey) -> Iterator[CowPageStore]:
@@ -548,6 +586,7 @@ class MonotonicProjectionPublisher(Generic[DeltaT]):
         expected_incarnation: str | kernel.Incarnation | None = None,
         expected_fence_rev: int | kernel.Revision | None = None,
         domain_meta_updates: Mapping[str, Any] | None = None,
+        clear_domain_meta_keys: Sequence[str] = (),
         clear_tx_id: kernel.TxId | None = None,
         updated_at: datetime | str | None = None,
     ) -> PublishOutcome:
@@ -620,12 +659,13 @@ class MonotonicProjectionPublisher(Generic[DeltaT]):
                         )
 
             merged_meta = _merge_meta(caller_meta, None if leaf_result is None else leaf_result.domain_meta_updates)
+            clear_keys = tuple(k for k in clear_domain_meta_keys if not merged_meta or k not in merged_meta)
             update_view = leaf_result is not None and leaf_result.changed
-            changed = (
-                leaf_result.changed
-                if leaf_result is not None
-                else bool(merged_meta and any(fence.domain_meta.get(k) != v for k, v in merged_meta.items()))
+            meta_changed = bool(
+                (merged_meta and any(fence.domain_meta.get(k) != v for k, v in merged_meta.items()))
+                or (clear_keys and any(k in fence.domain_meta for k in clear_keys))
             )
+            changed = leaf_result.changed if leaf_result is not None else meta_changed
             clear_req = project.ClearScopeTxRequest(
                 scope_key=scope_key,
                 expected_rev=kernel.ExpectedRevision(fence.rev),
@@ -636,6 +676,7 @@ class MonotonicProjectionPublisher(Generic[DeltaT]):
                 view_root_digest=leaf_result.view_root_digest if update_view and leaf_result is not None else None,
                 update_view=update_view,
                 domain_meta_updates=merged_meta,
+                clear_domain_meta_keys=clear_keys,
                 updated_at=updated_at,
             )
             self._project_store.clear_scope_tx(clear_req, actor=actor)
@@ -702,22 +743,210 @@ class MonotonicProjectionPublisher(Generic[DeltaT]):
                                 f"Manifest incarnation {manifest.get('incarnation')!r} != {inc.value!r}.",
                                 reason=ProjectionReasonCode.DIGEST_MISMATCH.to_ref(),
                             )
-            rebuild_req = project.CommitScopeRebuildRequest(
+            return self._commit_verified_rebuild(
                 scope_key=scope_key,
                 expected_rev=expected_rev,
-                tx_id=tx_id if tx_id is not None else _derived_rebuild_tx_id(scope_key, inc),
+                inc=inc,
                 covered_rev=covered_rev,
-                view_root=resolved_root,
-                view_root_digest=resolved_digest,
-                scope_incarnation=inc,
-                domain_meta=None if checked_meta is None else _storage.thaw_json_value(checked_meta),
-                clear_tx_ids=clear_ids,
+                resolved_root=resolved_root,
+                resolved_digest=resolved_digest,
+                checked_meta=checked_meta,
+                clear_ids=clear_ids,
+                actor=actor,
+                tx_id=tx_id,
                 updated_at=updated_at,
             )
-            snapshot = self._project_store.commit_scope_rebuild(rebuild_req, actor=actor)
-            return RebuildResult(
-                scope_key, snapshot, snapshot.scope_incarnation, snapshot.view_root, snapshot.view_root_digest
+
+    def _commit_verified_rebuild(
+        self,
+        *,
+        scope_key: kernel.ScopeKey,
+        expected_rev: kernel.ExpectedRevision,
+        inc: kernel.Incarnation,
+        covered_rev: int,
+        resolved_root: str | None,
+        resolved_digest: kernel.Digest | None,
+        checked_meta: Mapping[str, Any] | None,
+        clear_ids: tuple[kernel.TxId, ...],
+        actor: kernel.VerifiedActor,
+        tx_id: kernel.TxId | None,
+        updated_at: datetime | str | None,
+    ) -> RebuildResult:
+        """Issue ``commit_scope_rebuild`` after caller has verified leaf and released rank 90."""
+        rebuild_req = project.CommitScopeRebuildRequest(
+            scope_key=scope_key,
+            expected_rev=expected_rev,
+            tx_id=tx_id if tx_id is not None else _derived_rebuild_tx_id(scope_key, inc),
+            covered_rev=covered_rev,
+            view_root=resolved_root,
+            view_root_digest=resolved_digest,
+            scope_incarnation=inc,
+            domain_meta=None if checked_meta is None else _storage.thaw_json_value(checked_meta),
+            clear_tx_ids=clear_ids,
+            updated_at=updated_at,
+        )
+        snapshot = self._project_store.commit_scope_rebuild(rebuild_req, actor=actor)
+        return RebuildResult(
+            scope_key, snapshot, snapshot.scope_incarnation, snapshot.view_root, snapshot.view_root_digest
+        )
+
+    def publish_candidate_rebuild(
+        self,
+        scope_key: kernel.ScopeKey,
+        candidate: CowCandidateState,
+        *,
+        expected_evidence: ScopeEvidence,
+        covered_rev: int,
+        clear_tx_ids: Sequence[kernel.TxId] = (),
+        domain_meta: Mapping[str, Any] | None = None,
+        actor: kernel.VerifiedActor,
+        tx_id: kernel.TxId | None = None,
+        fail_on_pending: bool = False,
+        budget: kernel.WorkBudget | None = None,
+        updated_at: datetime | str | None = None,
+    ) -> RebuildResult:
+        """Revalidate ``expected_evidence`` under lock, verify bound candidate manifest, and CAS publish."""
+        _require_type("scope_key", scope_key, kernel.ScopeKey)
+        _require_type("candidate", candidate, CowCandidateState)
+        _require_type("expected_evidence", expected_evidence, ScopeEvidence)
+        _require_type("actor", actor, kernel.VerifiedActor)
+        _require_type("tx_id", tx_id, kernel.TxId, optional=True)
+        kernel.require_strict_int(covered_rev, "covered_rev", min_value=0)
+        kernel.require_strict_bool(fail_on_pending, "fail_on_pending")
+        actor.require(kernel.PrincipalCapabilities.ADVANCE_OBLIGATION, operation="publish_candidate_rebuild")
+        if not _is_leaf_scope(scope_key):
+            raise kernel.ValidationError("view_root_forbidden", f"{scope_key.value!r} forbids leaf manifests.")
+        if not candidate.is_finalized or candidate.manifest_path is None or candidate.manifest_digest is None:
+            raise kernel.ValidationError(
+                "candidate_not_finalized",
+                f"Candidate {candidate.candidate_gen!r} is incomplete and cannot be published.",
             )
+        expected_manifest_path = candidate_manifest_rel(candidate.candidate_gen, candidate.target_rev)
+        if candidate.manifest_path != expected_manifest_path:
+            raise kernel.ValidationError(
+                "invalid_candidate_manifest_path",
+                f"Candidate manifest path {candidate.manifest_path!r} != {expected_manifest_path!r}.",
+            )
+        if expected_evidence.scope_key != scope_key:
+            raise kernel.ValidationError(
+                "scope_evidence_mismatch",
+                f"expected_evidence scope {expected_evidence.scope_key.value!r} != {scope_key.value!r}.",
+            )
+        if candidate.source_scope_rev != expected_evidence.rev:
+            raise kernel.ConflictError(
+                "candidate_source_rev_mismatch",
+                f"Candidate source_scope_rev {candidate.source_scope_rev} != {expected_evidence.rev}.",
+            )
+        if candidate.source_evidence_digest != expected_evidence.digest():
+            raise kernel.ConflictError(
+                "candidate_source_evidence_mismatch",
+                f"Candidate {candidate.candidate_gen!r} source evidence digest does not match expected_evidence.",
+            )
+        checked_meta = _freeze_mapping(domain_meta, "domain_meta")
+        if isinstance(clear_tx_ids, (str, bytes, bytearray)) or not isinstance(clear_tx_ids, Sequence):
+            raise kernel.ValidationError("invalid_clear_tx_ids", "clear_tx_ids must be a sequence of TxId.")
+        clear_ids = tuple(clear_tx_ids)
+        inc = _require_incarnation(candidate.incarnation)
+        expected_rev = kernel.ExpectedRevision(kernel.Revision(expected_evidence.rev))
+
+        with self._hold_scope_locks(scope_key, scope_mode="exclusive"):
+            changed_scopes = self._get_scope_fences().verify_scope_evidence_unchanged(
+                (expected_evidence,),
+                ensure_durable=True,
+                fail_on_pending=fail_on_pending,
+            )
+            if changed_scopes:
+                raise kernel.ConflictError(
+                    "scope_evidence_changed",
+                    f"Source scope evidence changed for {scope_key.value!r}; candidate remains invisible.",
+                )
+            with self._hold_leaf_lock(scope_key) as cow_store:
+                manifest_max = min(
+                    COW_MANIFEST_MAX_BYTES,
+                    max(
+                        4096,
+                        _bounded_file_bytes(cow_store._base_dir / candidate.manifest_path, cap=COW_MANIFEST_MAX_BYTES),
+                    ),
+                )
+                manifest, _ = cow_store.read_manifest_measured(
+                    candidate.manifest_path,
+                    expected_digest=candidate.manifest_digest,
+                    max_bytes=manifest_max,
+                    budget=budget,
+                )
+                if manifest.get("incarnation") != inc.value or manifest.get("rev") != candidate.target_rev:
+                    raise ProjectionUnavailableError(
+                        "rebuild_incarnation_mismatch",
+                        f"Manifest identity ({manifest.get('incarnation')!r}, {manifest.get('rev')!r}) "
+                        f"!= ({inc.value!r}, {candidate.target_rev!r}).",
+                        reason=ProjectionReasonCode.DIGEST_MISMATCH.to_ref(),
+                    )
+                if manifest.get("candidate_meta") != candidate.candidate_meta():
+                    raise ProjectionUnavailableError(
+                        "candidate_metadata_mismatch",
+                        f"Candidate {candidate.candidate_gen!r} manifest candidate_meta does not match state.",
+                        reason=ProjectionReasonCode.DIGEST_MISMATCH.to_ref(),
+                    )
+            return self._commit_verified_rebuild(
+                scope_key=scope_key,
+                expected_rev=expected_rev,
+                inc=inc,
+                covered_rev=covered_rev,
+                resolved_root=candidate.manifest_path,
+                resolved_digest=candidate.manifest_digest,
+                checked_meta=checked_meta,
+                clear_ids=clear_ids,
+                actor=actor,
+                tx_id=tx_id,
+                updated_at=updated_at,
+            )
+
+    def reclaim_candidate(
+        self,
+        scope_key: kernel.ScopeKey,
+        candidate_gen: str,
+        *,
+        actor: kernel.VerifiedActor,
+    ) -> bool:
+        """Reclaim an unreferenced candidate generation under ``10(SH) -> 80/81(EX) -> 90(EX)``.
+
+        Refuses to delete any generation referenced by the live ``ScopeFence.view_root`` or
+        by any dir/page ref inside the live manifest.
+        """
+        _require_type("scope_key", scope_key, kernel.ScopeKey)
+        _require_type("actor", actor, kernel.VerifiedActor)
+        actor.require(kernel.PrincipalCapabilities.ADVANCE_OBLIGATION, operation="reclaim_candidate")
+        if not _is_leaf_scope(scope_key):
+            raise kernel.ValidationError("view_root_forbidden", f"{scope_key.value!r} forbids leaf manifests.")
+        prefix = f"{candidate_dir_rel(candidate_gen)}/"
+        with self._hold_scope_locks(scope_key, scope_mode="exclusive"):
+            fence = self._get_scope_fences().read_scope_fence(scope_key, ensure_durable=True)
+            with self._hold_leaf_lock(scope_key) as cow_store:
+                protected: list[str] = []
+                if fence is not None and fence.view_root is not None:
+                    protected.append(fence.view_root)
+                    manifest = cow_store.read_manifest(fence.view_root, expected_digest=fence.view_root_digest)
+                    for dref in manifest.get("page_dir_refs", ()):
+                        if isinstance(dref, Mapping) and isinstance(dref.get("dir_path"), str):
+                            protected.append(dref["dir_path"])
+                            exp_dig = (
+                                kernel.Digest(dref["content_digest"])
+                                if isinstance(dref.get("content_digest"), str)
+                                else None
+                            )
+                            dir_node = cow_store.read_dir_node(dref["dir_path"], expected_digest=exp_dig)
+                            for pref in dir_node.page_refs:
+                                protected.append(pref.page_path)
+                    for pref in manifest.get("page_refs", ()):
+                        if isinstance(pref, Mapping) and isinstance(pref.get("page_path"), str):
+                            protected.append(pref["page_path"])
+                for path in protected:
+                    if path.startswith(prefix):
+                        raise kernel.ConflictError(
+                            "candidate_in_use",
+                            f"Cannot reclaim candidate {candidate_gen!r}: still referenced by live scope.",
+                        )
+                return cow_store._reclaim_candidate_locked(candidate_gen, protected_manifest_paths=protected)
 
     def _sample_stalled_intents(
         self, scope_key: kernel.ScopeKey, max_intents: int, *, after_tx_id: kernel.TxId | None = None
@@ -790,39 +1019,105 @@ class MonotonicProjectionPublisher(Generic[DeltaT]):
                 )
                 return _PreparedStalledItem(intent, deltas, None)
             if kind == "dependency":
-                graph = reader.read_dependency_graph(ensure_durable=True)
-                won = (graph.latest_tx_ref is not None and graph.latest_tx_ref.tx_id == intent.tx_id) or any(
-                    ref.tx_id == intent.tx_id for ref in graph.unmaterialized_tx_refs
-                )
-                superseded = intent.expected_graph_rev is not None and graph.graph_rev > intent.expected_graph_rev
-                if not won and not superseded:
-                    return _skip(intent, "skipped_pending")
-                if won and is_leaf and dependency_delta_builder is None:
+                if intent.op_kind == "dependency_wakeup":
+                    task_id = kernel.TaskId(intent.subject_id)
+                    task_agg = reader.read_task(task_id, ensure_durable=True)
+                    tombstone = (
+                        None if task_agg is not None else reader.read_task_tombstone(task_id, ensure_durable=True)
+                    )
+                    if task_agg is not None and task_agg.rev.value >= intent.min_source_rev:
+                        return _PreparedStalledItem(
+                            intent,
+                            (),
+                            None,
+                            kernel.TxDecisionStatus.COMMITTED,
+                            kernel.EffectStatus.COMMITTED,
+                        )
+                    if tombstone is not None:
+                        return _PreparedStalledItem(
+                            intent,
+                            (),
+                            None,
+                            kernel.TxDecisionStatus.TASK_CLEANED,
+                            kernel.EffectStatus.COMMITTED,
+                        )
                     return _skip(intent, "skipped_unmaterializable")
-                deltas = (
-                    ()
-                    if not won or dependency_delta_builder is None
-                    else tuple(dependency_delta_builder(intent, graph))
-                )
-                return _PreparedStalledItem(intent, deltas, {"covered_graph_rev": graph.graph_rev} if won else None)
+                graph = reader.read_dependency_graph(ensure_durable=True)
+                won, at_or_past = _classify_dep_intent(intent, graph)
+                if won or at_or_past:
+                    if is_leaf and dependency_delta_builder is None:
+                        return _skip(intent, "skipped_unmaterializable")
+                    deltas = () if dependency_delta_builder is None else tuple(dependency_delta_builder(intent, graph))
+                    meta = {"covered_graph_rev": graph.graph_rev} if (won or graph.graph_rev > 0) else None
+                    return _PreparedStalledItem(intent, deltas, meta)
+                with self._hold_entity_lock(self._locks.dependency_graph_key(), create=True) as acquired:
+                    if not acquired:
+                        return _skip(intent, "skipped_pending")
+                    graph = reader.read_dependency_graph(ensure_durable=True)
+                    won, at_or_past = _classify_dep_intent(intent, graph)
+                    if won or at_or_past:
+                        if is_leaf and dependency_delta_builder is None:
+                            return _skip(intent, "skipped_unmaterializable")
+                        deltas = (
+                            () if dependency_delta_builder is None else tuple(dependency_delta_builder(intent, graph))
+                        )
+                        meta = {"covered_graph_rev": graph.graph_rev} if (won or graph.graph_rev > 0) else None
+                        return _PreparedStalledItem(intent, deltas, meta)
+                    return _PreparedStalledItem(intent, (), None)
             if kind == "group":
-                group = reader.read_group(kernel.GroupName(intent.subject_id), ensure_durable=True)
-                if group is None or group.rev.value < intent.min_source_rev:
-                    return _skip(intent, "skipped_pending")
-                meta = (
-                    {"group_epoch_digest": group.group_epoch_digest.value}
-                    if domain_meta_builder is None
-                    else domain_meta_builder(intent, group)
-                )
-                return _PreparedStalledItem(intent, (), meta)
+                gname = kernel.GroupName(intent.subject_id)
+                group = reader.read_group(gname, ensure_durable=True)
+                if group is not None and group.rev.value >= intent.min_source_rev:
+                    meta = (
+                        {"group_epoch_digest": group.group_epoch_digest.value}
+                        if domain_meta_builder is None
+                        else domain_meta_builder(intent, group)
+                    )
+                    return _PreparedStalledItem(intent, (), meta)
+                with self._hold_entity_lock(self._locks.group_key(gname), create=True) as acquired:
+                    if not acquired:
+                        return _skip(intent, "skipped_pending")
+                    group = reader.read_group(gname, ensure_durable=True)
+                    if group is not None and group.rev.value >= intent.min_source_rev:
+                        meta = (
+                            {"group_epoch_digest": group.group_epoch_digest.value}
+                            if domain_meta_builder is None
+                            else domain_meta_builder(intent, group)
+                        )
+                        return _PreparedStalledItem(intent, (), meta)
+                    if group is not None:
+                        return _PreparedStalledItem(intent, (), {"group_epoch_digest": group.group_epoch_digest.value})
+                    return _PreparedStalledItem(intent, (), None, clear_domain_meta_keys=("group_epoch_digest",))
             if kind == "gather":
-                slot = reader.read_gather_slot(kernel.MachineName(intent.subject_id), ensure_durable=True)
-                if slot.rev is None or slot.rev.value < intent.min_source_rev:
-                    return _skip(intent, "skipped_pending")
-                meta = (
-                    {"gather_rev": slot.rev.value} if domain_meta_builder is None else domain_meta_builder(intent, slot)
-                )
-                return _PreparedStalledItem(intent, (), meta)
+                mname = kernel.MachineName(intent.subject_id)
+                slot = reader.read_gather_slot(mname, ensure_durable=True)
+                if slot.rev is not None and slot.rev.value >= intent.min_source_rev:
+                    if is_leaf:
+                        return _skip(intent, "skipped_unmaterializable")
+                    meta = (
+                        {"gather_rev": slot.rev.value}
+                        if domain_meta_builder is None
+                        else domain_meta_builder(intent, slot)
+                    )
+                    return _PreparedStalledItem(intent, (), meta)
+                with self._hold_entity_lock(self._locks.gather_key(mname), create=True) as acquired:
+                    if not acquired:
+                        return _skip(intent, "skipped_pending")
+                    slot = reader.read_gather_slot(mname, ensure_durable=True)
+                    if slot.rev is not None and slot.rev.value >= intent.min_source_rev:
+                        if is_leaf:
+                            return _skip(intent, "skipped_unmaterializable")
+                        meta = (
+                            {"gather_rev": slot.rev.value}
+                            if domain_meta_builder is None
+                            else domain_meta_builder(intent, slot)
+                        )
+                        return _PreparedStalledItem(intent, (), meta)
+                    if is_leaf:
+                        return _skip(intent, "skipped_unmaterializable")
+                    if slot.rev is not None:
+                        return _PreparedStalledItem(intent, (), {"gather_rev": slot.rev.value})
+                    return _PreparedStalledItem(intent, (), None, clear_domain_meta_keys=("gather_rev",))
             catalog = reader.read_scope_catalog(ensure_durable=True)
             if catalog.rev.value < intent.min_source_rev:
                 return _skip(intent, "skipped_pending")
@@ -889,6 +1184,7 @@ class MonotonicProjectionPublisher(Generic[DeltaT]):
                 expected_incarnation=sampled_inc,
                 expected_fence_rev=expected_rev,
                 domain_meta_updates=item.domain_meta_updates,
+                clear_domain_meta_keys=item.clear_domain_meta_keys,
             )
             if pub_outcome in ("published", "noop_monotonic"):
                 expected_rev += 1

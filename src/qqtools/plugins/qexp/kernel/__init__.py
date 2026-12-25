@@ -72,6 +72,7 @@ from .errors import (
     ValidationError,
 )
 from .ids import (
+    MAX_GPU_INDEX,
     AcquisitionId,
     AttemptId,
     BindingOwner,
@@ -167,6 +168,8 @@ from .models import (
     is_valid_env_key,
 )
 from .policies import (
+    EVIDENCE_MAX_BYTES,
+    WINNER_PROOF_NONCE_MAX_BYTES,
     GatherCompetitorDecision,
     GatherPolicyDecision,
     GatherPolicyState,
@@ -180,6 +183,7 @@ from .policies import (
     candidate_sort_key,
     compute_usable_gpus,
     dispatch_blocker,
+    estimate_launch_intent_max_bytes,
     evaluate_dependency_gate,
     evaluate_gather_competitor_admission,
     evaluate_gather_policy,
@@ -200,10 +204,13 @@ from .policies import (
 
 __all__ = (
     "ENV_KEY_RE",
+    "EVIDENCE_MAX_BYTES",
+    "MAX_GPU_INDEX",
     "PRINCIPAL_CAPABILITY_CEILINGS",
     "RESERVED_ENV_KEYS",
     "RESERVED_ENV_PREFIXES",
     "TERMINAL_TASK_PHASES",
+    "WINNER_PROOF_NONCE_MAX_BYTES",
     "WORKER_SANDBOX_CEILING",
     "AcquisitionId",
     "ActiveClaim",
@@ -339,6 +346,7 @@ __all__ = (
     "compute_usable_gpus",
     "dispatch_blocker",
     "effective_capabilities",
+    "estimate_launch_intent_max_bytes",
     "evaluate_clock_capability",
     "evaluate_dependency_gate",
     "evaluate_gather_competitor_admission",

@@ -134,7 +134,7 @@ EXPECTED_STORAGE_EXPORTS: frozenset[str] = frozenset(
         "VersionedCasCell",
         "WinnerProof",
         "Won",
-        # journal (20)
+        # journal (22)
         "DecodedFrame",
         "DirectoryPage",
         "DirectoryScanner",
@@ -146,6 +146,7 @@ EXPECTED_STORAGE_EXPORTS: frozenset[str] = frozenset(
         "PageBudget",
         "PageDigestRef",
         "PageSlice",
+        "ResumableDirectoryPage",
         "decode_frames",
         "directory_stamp",
         "encode_frame",
@@ -153,6 +154,7 @@ EXPECTED_STORAGE_EXPORTS: frozenset[str] = frozenset(
         "pack_pages",
         "read_immutable_page",
         "scan_directory_lex_page",
+        "scan_directory_resumable_page",
         "validate_regular_within_root",
         "write_immutable_page",
         # os_env (31)

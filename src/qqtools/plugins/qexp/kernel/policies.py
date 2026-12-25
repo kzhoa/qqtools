@@ -10,8 +10,10 @@ from typing import Final, Literal
 
 from .errors import ReasonRef, ValidationError
 from .ids import (
+    MAX_GPU_INDEX,
     GroupName,
     MachineName,
+    ProtocolBounds,
     TaskId,
     machine_subset_id,
     require_hex_token,
@@ -1081,7 +1083,116 @@ def reduce_dependency_gate_state(
     return DependencyGateState.READY
 
 
+# ---------------------------------------------------------------------------
+# LaunchIntent Evidence Encoding Budget (Shared Single Source of Truth)
+# ---------------------------------------------------------------------------
+
+EVIDENCE_MAX_BYTES: Final[int] = 65_536
+WINNER_PROOF_NONCE_MAX_BYTES: Final[int] = 128
+
+_MAX_INT_DIGITS_ESTIMATE: Final[int] = 20  # covers unsigned 64-bit integers (max 20 decimal digits)
+_MAX_UTC_TIMESTAMP_BYTES: Final[int] = 32  # e.g. "2026-12-31T23:59:59.999999+00:00"
+_MAX_ID_JSON_BYTES: Final[int] = ProtocolBounds.MAX_IDENTIFIER_LENGTH + 2
+_MAX_GPU_INDEX_TOKEN_BYTES: Final[int] = len(str(MAX_GPU_INDEX)) + 1  # digits + comma separator
+
+
+def _canonical_json_str_bytes(value: str) -> int:
+    """Return exact UTF-8 byte length of ``json.dumps(value, ensure_ascii=False)``."""
+    total = 2  # surrounding double quotes
+    for ch in value:
+        code = ord(ch)
+        if code in (0x08, 0x09, 0x0A, 0x0C, 0x0D, 0x22, 0x5C):
+            total += 2  # \b, \t, \n, \f, \r, \", \\
+        elif code < 0x20:
+            total += 6  # \u00xx
+        elif code < 0x80:
+            total += 1
+        elif code < 0x800:
+            total += 2
+        elif code < 0x10000:
+            total += 3
+        else:
+            total += 4
+    return total
+
+
+def _json_object_overhead(fields: tuple[tuple[str, int], ...]) -> int:
+    return 2 + max(0, len(fields) - 1) + sum(_canonical_json_str_bytes(k) + 1 + v for k, v in fields)
+
+
+_CLAIMANT_MAX_BYTES: Final[int] = _json_object_overhead(
+    (
+        ("acquisition_id", _MAX_ID_JSON_BYTES),
+        ("attempt_id", ProtocolBounds.TASK_ID_LENGTH + len("-attempt-") + _MAX_INT_DIGITS_ESTIMATE + 2),
+        ("binding_gen", _MAX_ID_JSON_BYTES),
+        ("boot_id", 36 + 2),
+        ("fencing_token", _MAX_INT_DIGITS_ESTIMATE),
+        ("host_id", _MAX_ID_JSON_BYTES),
+        ("launch_id", _MAX_ID_JSON_BYTES),
+        ("pid_ns", _MAX_INT_DIGITS_ESTIMATE),
+        ("project_id", _MAX_ID_JSON_BYTES),
+        ("runner_nonce", 64 + 2),
+        ("runtime_id", 64 + 2),
+        ("wrapper_pid", _MAX_INT_DIGITS_ESTIMATE),
+        ("wrapper_start_ticks", _MAX_INT_DIGITS_ESTIMATE),
+    )
+)
+_WINNER_PROOF_MAX_BYTES: Final[int] = _json_object_overhead(
+    (
+        ("cell_incarnation", _MAX_ID_JSON_BYTES),
+        ("commit_nonce", WINNER_PROOF_NONCE_MAX_BYTES + 2),
+        ("rev", _MAX_INT_DIGITS_ESTIMATE),
+        ("tx_id", _MAX_ID_JSON_BYTES),
+    )
+)
+_LAUNCH_INTENT_FIXED_OVERHEAD_BYTES: Final[int] = _json_object_overhead(
+    (
+        ("assigned_gpus", 2),  # []
+        ("attempt_number", _MAX_INT_DIGITS_ESTIMATE),
+        ("claimant", _CLAIMANT_MAX_BYTES),
+        ("command", 2),  # []
+        ("consume_winner_proof", _WINNER_PROOF_MAX_BYTES),
+        ("created_at", _MAX_UTC_TIMESTAMP_BYTES + 2),
+        ("is_cpu_only", 5),  # "false"
+        ("kind", _canonical_json_str_bytes("intent")),
+        ("schema_version", 1),  # "2"
+        ("task_id", ProtocolBounds.TASK_ID_LENGTH + 2),
+        ("working_directory", 0),  # quoted string added separately
+    )
+)
+
+
+def estimate_launch_intent_max_bytes(
+    command: Sequence[str],
+    working_directory: str,
+    *,
+    requested_gpus: int = 0,
+) -> int:
+    """Return a provable worst-case canonical UTF-8 JSON size for ``LaunchIntentRecord``.
+
+    Pure L0 calculation matching ``json.dumps(..., ensure_ascii=False, sort_keys=True,
+    separators=(",", ":"))`` without importing ``json``. Assumes assigned GPU indices
+    are strictly ``<= MAX_GPU_INDEX`` and cardinality matches ``requested_gpus``.
+    """
+    if isinstance(command, (str, bytes, bytearray)) or not isinstance(command, Sequence):
+        raise ValidationError("invalid_command", "command must be a non-empty sequence of strings.")
+    cmd = tuple(command)
+    if not cmd:
+        raise ValidationError("invalid_command", "command must not be empty.")
+    if type(working_directory) is not str:
+        raise ValidationError("invalid_working_directory", "working_directory must be a str.")
+    gpus = require_strict_int(requested_gpus, "requested_gpus", min_value=0)
+
+    cmd_bytes = sum(_canonical_json_str_bytes(token) for token in cmd) + max(0, len(cmd) - 1)
+    workdir_bytes = _canonical_json_str_bytes(working_directory)
+    gpu_bytes = 0 if gpus == 0 else (gpus * _MAX_GPU_INDEX_TOKEN_BYTES - 1)
+    return _LAUNCH_INTENT_FIXED_OVERHEAD_BYTES + cmd_bytes + workdir_bytes + gpu_bytes
+
+
 __all__ = (
+    "EVIDENCE_MAX_BYTES",
+    "MAX_GPU_INDEX",
+    "WINNER_PROOF_NONCE_MAX_BYTES",
     "GatherCompetitorDecision",
     "GatherPolicyDecision",
     "GatherPolicyState",
@@ -1095,6 +1206,7 @@ __all__ = (
     "candidate_sort_key",
     "compute_usable_gpus",
     "dispatch_blocker",
+    "estimate_launch_intent_max_bytes",
     "evaluate_dependency_gate",
     "evaluate_gather_competitor_admission",
     "evaluate_gather_policy",

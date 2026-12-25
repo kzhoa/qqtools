@@ -1962,6 +1962,9 @@ def test_wave0_closure_st07_codec_parity_and_st09_registry_symlink_rejection(tmp
 
     # ST-09: real ProjectRegistry.upsert_binding rejects leaf and intermediate symlinked shared roots.
     paths = MachinePaths.resolve(tmp_path / "machine-st09", allow_volatile_for_test=True)
+    from qqtools.plugins.qexp.machine import MachineIdentity
+
+    ident = MachineIdentity(paths).load_or_initialize()
     registry = ProjectRegistry(paths)
 
     real_parent = tmp_path / "real-parent"
@@ -1984,7 +1987,7 @@ def test_wave0_closure_st07_codec_parity_and_st09_registry_symlink_rejection(tmp
             machine_name=_MACHINE,
             enabled=True,
             binding_generation=_GEN_1,
-            runtime_id=_RUNTIME_ID,
+            runtime_id=ident.runtime_id,
             runtime_root=os.fspath(paths.root),
         )
 

@@ -3566,11 +3566,23 @@ def test_p0_c8_p1_p2_p3_p4_p5_end_to_end_mailbox_and_dispatch(tmp_path: Path) ->
     )
     try:
         # P1: Valid wire v3 mailbox (<= 8 KiB) dispatches #12 PublishProgress with LIVE_AGENT & exact progress_seq.
-        assert PROGRESS_MAILBOX_SDK_MAX_BYTES == 8_192 and PROGRESS_MAILBOX_READ_MAX_BYTES == 16_384
+        assert PROGRESS_MAILBOX_SDK_MAX_BYTES == 8_192 and PROGRESS_MAILBOX_READ_MAX_BYTES == 8_192
+
+        def _v3(local_seq: int, step: int = 1, message: str | None = None) -> dict[str, Any]:
+            return {
+                "protocol_version": 3,
+                "update_id": f"u-{local_seq}",
+                "local_seq": local_seq,
+                "activity": {"stage": "train", "current": step, "total": 10, "unit": "step", "message": message},
+                "overall": {"current": step, "total": 10, "unit": "step", "label": None},
+                "metrics": {},
+                "completeness": {"complete": True, "omitted_metrics": 0, "reasons": []},
+            }
+
         t1 = TaskId("000000000801")
         a1 = AttemptId(t1, 1)
         mb1 = paths.attempt_evidence_dir(b1.project_id, a1) / "progress.json"
-        _write_progress(mb1, {"protocol_version": 3, "local_seq": 50, "step": 5})
+        _write_progress(mb1, _v3(50, step=5))
         ref1 = LiveAttemptRef(b1.project_id, t1, a1, FencingToken(1))
         coord.run_tick(now_mono=1.0, live_attempts=(ref1,), enable_renewals=False, enable_snapshots=False)
         p_reqs = [r for r, _ in port.submitted if r.operation_kind is OperationKind.PUBLISH_PROGRESS]
@@ -3589,7 +3601,7 @@ def test_p0_c8_p1_p2_p3_p4_p5_end_to_end_mailbox_and_dispatch(tmp_path: Path) ->
         )
         assert isinstance(s2, LifecycleHandoffRecord) and s2.startup_sequence == 3
         reader2 = ProgressMailboxReader(paths, startup_sequence=s2.startup_sequence, fault_store=faults)
-        _write_progress(mb1, {"protocol_version": 3, "local_seq": 0, "step": 0})
+        _write_progress(mb1, _v3(0, step=0))
         restarted = reader2.poll_batch((ref1,))
         assert len(restarted) == 1
         assert restarted[0].progress_seq == s2.startup_sequence * PROGRESS_SEQ_STRIDE
@@ -3602,7 +3614,7 @@ def test_p0_c8_p1_p2_p3_p4_p5_end_to_end_mailbox_and_dispatch(tmp_path: Path) ->
             ai = AttemptId(ti, 1)
             _write_progress(
                 paths.attempt_evidence_dir(b1.project_id, ai) / "progress.json",
-                {"protocol_version": 3, "local_seq": idx + 1},
+                _v3(idx + 1),
             )
             refs9.append(LiveAttemptRef(b1.project_id, ti, ai, FencingToken(idx + 1)))
         rr = ProgressMailboxReader(paths, startup_sequence=2)
@@ -3634,13 +3646,13 @@ def test_p0_c8_p1_p2_p3_p4_p5_end_to_end_mailbox_and_dispatch(tmp_path: Path) ->
             bad_defs.append(LiveAttemptRef(b1.project_id, ti, ai, FencingToken(10 + idx)))
         # 0: symlink (O_NOFOLLOW)
         real_target = tmp_path / "sym-target.json"
-        _write_progress(real_target, {"protocol_version": 3, "local_seq": 1})
+        _write_progress(real_target, _v3(1))
         sym_path = paths.attempt_evidence_dir(b1.project_id, bad_defs[0].attempt_id) / "progress.json"
         sym_path.parent.mkdir(parents=True, exist_ok=True)
         os.symlink(real_target, sym_path)
         # 1: semantically VALID wire v3 JSON made > 16 KiB via valid long string field
         short_valid_mb = paths.attempt_evidence_dir(b1.project_id, bad_defs[1].attempt_id) / "progress.json"
-        _write_progress(short_valid_mb, {"protocol_version": 3, "local_seq": 2, "stage": "train", "message": "ok"})
+        _write_progress(short_valid_mb, _v3(2, message="ok"))
         ctl_reader = ProgressMailboxReader(paths, startup_sequence=2)
         assert len(ctl_reader.poll_batch((bad_defs[1],), limit=4)) == 1
         oversized_valid = {"protocol_version": 3, "local_seq": 3, "stage": "train", "message": "x" * 17_000}
@@ -3657,7 +3669,7 @@ def test_p0_c8_p1_p2_p3_p4_p5_end_to_end_mailbox_and_dispatch(tmp_path: Path) ->
         ok_a = AttemptId(ok_t, 1)
         _write_progress(
             paths.attempt_evidence_dir(b1.project_id, ok_a) / "progress.json",
-            {"protocol_version": 3, "local_seq": 7, "stage": "train", "message": "healthy"},
+            _v3(7, message="healthy"),
         )
         ok_ref = LiveAttemptRef(b1.project_id, ok_t, ok_a, FencingToken(99))
 
@@ -3716,7 +3728,7 @@ def test_p0_c8_p1_p2_p3_p4_p5_end_to_end_mailbox_and_dispatch(tmp_path: Path) ->
             p12_sent = [r for r, _ in p4_port.submitted if r.operation_kind is OperationKind.PUBLISH_PROGRESS]
             assert [r.payload.task_id for r in p12_sent] == [ok_t]
             # Re-writing a valid small local_seq on ov_ref remains permanently halted across subsequent reactor ticks!
-            _write_progress(ov_mb, {"protocol_version": 3, "local_seq": 1})
+            _write_progress(ov_mb, _v3(1))
             for tick_idx in range(2, 4):
                 assert p4_reactor.run_once(now_mono=1.0 + tick_idx, now_wall=1_766_365_201.0 + tick_idx).errors == ()
                 p4_port.in_flight.clear()

@@ -983,7 +983,8 @@ EXPECTED_KERNEL_EXPORTS: frozenset[str] = frozenset(
         "QexpError",
         "ReasonRef",
         "ValidationError",
-        # ids.py (44 + ResourceVector shared with budget.py)
+        # ids.py (45 + ResourceVector shared with budget.py)
+        "MAX_GPU_INDEX",
         "AcquisitionId",
         "AttemptId",
         "BindingOwner",
@@ -1130,7 +1131,9 @@ EXPECTED_KERNEL_EXPORTS: frozenset[str] = frozenset(
         "WorkerState",
         "is_reserved_env_key",
         "is_valid_env_key",
-        # policies.py (28)
+        # policies.py (32)
+        "EVIDENCE_MAX_BYTES",
+        "WINNER_PROOF_NONCE_MAX_BYTES",
         "GatherCompetitorDecision",
         "GatherPolicyDecision",
         "GatherPolicyState",
@@ -1144,6 +1147,7 @@ EXPECTED_KERNEL_EXPORTS: frozenset[str] = frozenset(
         "candidate_sort_key",
         "compute_usable_gpus",
         "dispatch_blocker",
+        "estimate_launch_intent_max_bytes",
         "evaluate_dependency_gate",
         "evaluate_gather_competitor_admission",
         "evaluate_gather_policy",
@@ -1170,7 +1174,7 @@ def test_t1_kernel_nine_file_facade_and_purity() -> None:
     assert py_files == sorted(["__init__.py", *(f"{m}.py" for m in _KERNEL_MODULES)])
 
     facade_all = tuple(kernel.__all__)
-    assert len(facade_all) == len(set(facade_all)) == len(EXPECTED_KERNEL_EXPORTS) == 179
+    assert len(facade_all) == len(set(facade_all)) == len(EXPECTED_KERNEL_EXPORTS) == 183
     assert not any(name.startswith("_") for name in facade_all)
     assert set(facade_all) == EXPECTED_KERNEL_EXPORTS
 

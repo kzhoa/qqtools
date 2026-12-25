@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import secrets
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -50,7 +52,8 @@ from ..formatting import encode_display_text
 from ..notifications.delivery import CompositeProjectionSink, NotificationEventSink
 from ..queries import QueryFacade, inspect_task
 from .activation import ActivationResult, ensure_local_agent_active
-from .context import save_last_pointer
+from .context import runtime_root_flag, save_last_pointer
+from .manifest import _parse_workdir
 from .models import (
     UNSET,
     CommandError,
@@ -65,6 +68,74 @@ from .task_ops import LateBoundProjectionSink
 _DISCLOSURE_ABORT_REASON: Final[ReasonRef] = ReasonRef("submission", "disclosure_interrupted")
 _COMMIT_UNKNOWN_REASON: Final[ReasonRef] = ReasonRef("submission", "commit_unknown")
 _ACTIVATION_REMEDIATION_CMD: Final[str] = "qexp agent start"
+
+
+def _load_frozen_plan_items(
+    store: ProjectStore,
+    prepared: PreparedSubmission,
+    *,
+    limit: int = 20,
+) -> tuple[Any, ...]:
+    """Load bounded frozen ``SubmissionTaskPlanItem`` entries from persisted submission pages."""
+    page_count = int(prepared.manifest.page_count)
+    if page_count <= 0 or limit <= 0:
+        return ()
+    collected: list[Any] = []
+    for page_idx in range(page_count):
+        try:
+            page = store.reader.read_submission_page(prepared.operation_id, page_idx, ensure_durable=False)
+        except Exception:
+            break
+        for item in page.items:
+            collected.append(item)
+            if len(collected) >= limit:
+                return tuple(collected)
+    return tuple(collected)
+
+
+def _build_submitted_tasks_meta(
+    request: SubmissionRequest,
+    task_ids: tuple[str, ...],
+    *,
+    plan_items: tuple[Any, ...] = (),
+) -> tuple[dict[str, Any], ...]:
+    items = getattr(request, "items", ())
+    rows: list[dict[str, Any]] = []
+    for idx, tid in enumerate(task_ids[: len(plan_items)] if plan_items else task_ids):
+        req_item = items[idx] if idx < len(items) else None
+        plan_item = plan_items[idx] if idx < len(plan_items) else None
+        if req_item is None and plan_item is None:
+            rows.append({"key": None, "task_id": tid, "name": None, "resources": "", "placement": None})
+            continue
+        placement = plan_item.placement if plan_item is not None else getattr(req_item, "placement", None)
+        place_obj = (
+            None
+            if placement is None
+            else {
+                "mode": placement.mode.value,
+                "machines": [m.value for m in placement.machines],
+            }
+        )
+        name = plan_item.name if plan_item is not None else getattr(req_item, "name", None)
+        res_src = plan_item if plan_item is not None else req_item
+        spec = getattr(res_src, "spec_ref", None)
+        gpus = getattr(spec, "requested_gpus", None) if spec is not None else getattr(res_src, "requested_gpus", None)
+        cpus = getattr(spec, "requested_cpus", None) if spec is not None else getattr(res_src, "requested_cpus", None)
+        parts: list[str] = []
+        if gpus is not None:
+            parts.append(f"{gpus} GPU" if gpus == 1 else f"{gpus} GPUs")
+        if cpus is not None:
+            parts.append(f"{cpus} CPU" if cpus == 1 else f"{cpus} CPUs")
+        rows.append(
+            {
+                "key": None if req_item is None else getattr(req_item, "manifest_key", None),
+                "task_id": tid,
+                "name": name,
+                "resources": ", ".join(parts),
+                "placement": place_obj,
+            }
+        )
+    return tuple(rows)
 
 
 def _disp(value: object) -> str:
@@ -280,6 +351,7 @@ def _preview_payload(
         "create_group": preview.create_group,
         "group_action": group_action,
         "worker_additions": worker_additions,
+        # O1=A enforces strict target registration admission before preview/commit.
         "evidence_gaps": [],
         "position_intent": preview.position_intent,
         "item_count": len(preview.items),
@@ -293,7 +365,15 @@ def _preview_payload(
     }
 
 
-def _activation_payload(res: ActivationResult) -> tuple[dict[str, Any], list[str]]:
+def _activation_remediation_cmd(runtime_root: Path | str | None) -> str:
+    return f"qexp {runtime_root_flag(runtime_root)}agent start"
+
+
+def _activation_payload(
+    res: ActivationResult,
+    *,
+    runtime_root: Path | str | None = None,
+) -> tuple[dict[str, Any], list[str]]:
     failed = res.outcome == "failed"
     payload: dict[str, Any] = {
         "outcome": res.outcome,
@@ -305,11 +385,11 @@ def _activation_payload(res: ActivationResult) -> tuple[dict[str, Any], list[str
     }
     warnings: list[str] = []
     if failed:
-        payload["remediation"] = _ACTIVATION_REMEDIATION_CMD
+        remediation_cmd = _activation_remediation_cmd(runtime_root)
+        payload["remediation"] = remediation_cmd
         detail = f" ({_disp(res.detail)})" if res.detail else ""
         warnings.append(
-            f"Submission is committed; local Agent activation failed{detail}. "
-            f"Do not resubmit; run '{_ACTIVATION_REMEDIATION_CMD}'."
+            f"Submission is committed; local Agent activation failed{detail}. Do not resubmit; run '{remediation_cmd}'."
         )
     return payload, warnings
 
@@ -358,12 +438,17 @@ def _raise_commit_unknown(
         details["disclosure_error"] = disclosure_error
     if abort_error is not None:
         details["abort_error"] = abort_error
+    op_cmd = (
+        f"qexp admin operation {op_val} --project {shlex.quote(str(project.project_root))}"
+        if project is not None
+        else f"qexp admin operation {op_val}"
+    )
     raise OperationalError(
         message,
         code="commit_unknown",
         reason=_COMMIT_UNKNOWN_REASON,
         remediation=(
-            RemediationStep("Inspect submission operation", f"qexp admin operation {op_val}"),
+            RemediationStep("Inspect submission operation", op_cmd),
             RemediationStep("Re-run with the same idempotency key to reconcile instead of resubmitting blindly"),
         ),
         details=details,
@@ -421,6 +506,15 @@ def _handle_disclosure_failure(
             abort_error=f"abort_status={abort_res.status}",
             cause=disclosure_exc,
         )
+    error_payload: dict[str, Any] = {
+        "code": "submission_aborted",
+        "status": "aborted",
+        "message": f"Submission {prepared.operation_id.value} aborted after disclosure failure.",
+        "disclosure_error": disp_err,
+        "reason": {"namespace": _DISCLOSURE_ABORT_REASON.namespace, "code": _DISCLOSURE_ABORT_REASON.code},
+    }
+    if isinstance(disclosure_exc, KeyboardInterrupt):
+        error_payload["details"] = {"interrupted": True}
     return SubmissionCommandResult(
         mode=mode,
         outcome="rejected",
@@ -431,13 +525,7 @@ def _handle_disclosure_failure(
         task_ids=(),
         prepared_rev=prepared.prepared_rev.value,
         group_source=group_source,
-        error={
-            "code": "submission_aborted",
-            "status": "aborted",
-            "message": f"Submission {prepared.operation_id.value} aborted after disclosure failure.",
-            "disclosure_error": disp_err,
-            "reason": {"namespace": _DISCLOSURE_ABORT_REASON.namespace, "code": _DISCLOSURE_ABORT_REASON.code},
-        },
+        error=error_payload,
     )
 
 
@@ -458,6 +546,44 @@ def _resolve_submitting_runtime_id(
     return actor.runtime_id
 
 
+def _find_ineligible_target_machines(
+    reader: Any,
+    req: SubmissionRequest,
+    *,
+    actor: VerifiedActor,
+    require_registered_actor: bool = False,
+) -> tuple[dict[str, str], ...]:
+    """Return explicit target machines lacking an eligible project registration.
+
+    Checks durable registration status only (``missing`` when absent, otherwise
+    ``reg.status``). Never inspects agent liveness or heartbeat timestamps: an
+    ``eligible`` registration with an offline agent must be admitted.
+    """
+    checked_machines: set[MachineName] = set()
+    for item in req.items:
+        if item.placement is not None:
+            checked_machines.update(item.placement.machines)
+    invalid: list[dict[str, str]] = []
+    for machine in sorted(checked_machines, key=lambda x: x.value):
+        reg = reader.read_machine_registration(machine, ensure_durable=True)
+        if machine != actor.machine_name or require_registered_actor:
+            if reg is None or reg.status != "eligible":
+                invalid.append(
+                    {
+                        "machine_name": machine.value,
+                        "registration_status": "missing" if reg is None else str(reg.status),
+                    }
+                )
+        elif reg is not None and reg.status != "eligible":
+            invalid.append(
+                {
+                    "machine_name": machine.value,
+                    "registration_status": str(reg.status),
+                }
+            )
+    return tuple(invalid)
+
+
 def _validate_submission_targets_cmd(
     store: ProjectStore,
     req: SubmissionRequest,
@@ -465,24 +591,71 @@ def _validate_submission_targets_cmd(
     actor: VerifiedActor,
     existing_group: Any,
     require_registered_actor: bool = False,
+    project_root: Path | str | None = None,
 ) -> None:
-    checked_machines: set[MachineName] = set()
-    for item in req.items:
-        if item.placement is not None:
-            checked_machines.update(item.placement.machines)
-    for m in sorted(checked_machines, key=lambda x: x.value):
-        reg = store.reader.read_machine_registration(m, ensure_durable=True)
-        if m != actor.machine_name or require_registered_actor:
-            if reg is None or reg.status != "eligible":
-                raise OperationalError(
-                    f"Target machine {m.value!r} does not have an eligible registration in this project.",
-                    code="unregistered_target_machine",
+    invalid_targets = _find_ineligible_target_machines(
+        store.reader,
+        req,
+        actor=actor,
+        require_registered_actor=require_registered_actor,
+    )
+    if invalid_targets:
+        missing_hosts = [e["machine_name"] for e in invalid_targets if e["registration_status"] == "missing"]
+        ineligible_hosts = [e["machine_name"] for e in invalid_targets if e["registration_status"] != "missing"]
+        first = invalid_targets[0]
+        if len(invalid_targets) == 1:
+            machine_name = first["machine_name"]
+            status = first["registration_status"]
+            if status == "missing":
+                message = (
+                    f"Target machine {machine_name!r} does not have an eligible registration "
+                    f"in this project (status: missing)."
                 )
-        elif reg is not None and reg.status != "eligible":
-            raise OperationalError(
-                f"Target machine {m.value!r} registration is {reg.status!r}, not eligible.",
-                code="unregistered_target_machine",
+            else:
+                message = f"Target machine {machine_name!r} registration is {status!r}, not eligible."
+        else:
+            summary = ", ".join(f"{e['machine_name']} ({e['registration_status']})" for e in invalid_targets)
+            message = f"Target machines do not have eligible registrations in this project: {summary}."
+        quoted_proj = shlex.quote(str(project_root)) if project_root is not None else ""
+        if not quoted_proj:
+            layout_shared = getattr(getattr(store, "layout", None), "shared_root", None)
+            if layout_shared is not None:
+                sr_path = Path(layout_shared)
+                quoted_proj = shlex.quote(str(sr_path.parent if sr_path.name == ".qexp" else sr_path))
+        remediation_steps: list[RemediationStep] = [
+            RemediationStep(
+                "Inspect registered machines for this project",
+                f"qexp machine list -p {quoted_proj}" if quoted_proj else "qexp machine list",
             )
+        ]
+        if missing_hosts:
+            host_label = ", ".join(missing_hosts)
+            remediation_steps.append(
+                RemediationStep(
+                    f"On host {host_label}, register with this project",
+                    f"qexp project register {quoted_proj}" if quoted_proj else "qexp project register",
+                )
+            )
+        if ineligible_hosts:
+            host_label = ", ".join(ineligible_hosts)
+            remediation_steps.append(
+                RemediationStep(
+                    f"On host {host_label}, adopt the existing registration for this project",
+                    f"qexp project register --adopt-existing {quoted_proj}"
+                    if quoted_proj
+                    else "qexp project register --adopt-existing",
+                )
+            )
+        raise OperationalError(
+            message,
+            code="unregistered_target_machine",
+            remediation=tuple(remediation_steps),
+            details={
+                "machine_name": first["machine_name"],
+                "registration_status": first["registration_status"],
+                "invalid_targets": [dict(entry) for entry in invalid_targets],
+            },
+        )
 
     if req.target_group is None:
         return
@@ -552,6 +725,7 @@ def submit_tasks(
     submission_env: Mapping[str, str] | None = None,
     submitting_runtime_id: RuntimeId | str | None = None,
     group_source: Literal["cli", "manifest", "inherited", "none"] | None = None,
+    resolve_deferred_workers: Callable[[Any, SubmissionRequest], SubmissionRequest] | None = None,
 ) -> SubmissionCommandResult:
     """Execute the two-phase ``PREPARED`` submission protocol with lock-free disclosure."""
     dur_store = storage if storage is not None else DurableStore()
@@ -609,6 +783,8 @@ def submit_tasks(
             )
 
         if existing_prepared is None:
+            if resolve_deferred_workers is not None:
+                request = resolve_deferred_workers(store, request)
             if request.target_group is not None and not request.create_group:
                 if existing_group is None:
                     raise OperationalError(
@@ -626,9 +802,15 @@ def submit_tasks(
                 request,
                 actor=actor,
                 existing_group=existing_group,
-                require_registered_actor=(project is not None),
+                require_registered_actor=False,
             )
             if not dry_run:
+                raw_wd = getattr(request, "raw_worker_delta", None)
+                if raw_wd and "@all" in raw_wd and not getattr(request, "worker_delta", None):
+                    raise OperationalError(
+                        "No eligible registered machines found for --workers @all.",
+                        code="no_eligible_machines",
+                    )
                 store.validate_submission_prerequisites(request, actor=actor)
 
         if dry_run:
@@ -709,6 +891,25 @@ def submit_tasks(
                 group_source=eff_group_source,
                 error={"code": "submission_aborted", "status": "aborted", "message": _disp(exc)},
             )
+        if exc.code in {"unregistered_target_machine", "worker_not_active"}:
+            try:
+                manifest = store.reader.read_submission_manifest(prepared.operation_id, ensure_durable=True)
+            except Exception:
+                manifest = None
+            if manifest is not None and manifest.state == "ABORTED":
+                return SubmissionCommandResult(
+                    mode=mode,
+                    outcome="rejected",
+                    project=project,
+                    operation_id=prepared.operation_id.value,
+                    idempotency_key=prepared.idempotency_key,
+                    group_name=group_name,
+                    task_ids=(),
+                    prepared_rev=prepared.prepared_rev.value,
+                    group_source=eff_group_source,
+                    operation_state="ABORTED",
+                    error={"code": exc.code, "status": "aborted", "message": _disp(exc)},
+                )
         _raise_commit_unknown(
             prepared,
             message=f"Submission {prepared.operation_id.value} failed during continue: {_disp(exc)}",
@@ -716,6 +917,17 @@ def submit_tasks(
             group_name=group_name,
             group_source=eff_group_source,
             abort_error=f"{type(exc).__name__}: {_disp(exc)}",
+            cause=exc,
+        )
+        raise AssertionError("unreachable")  # pragma: no cover
+    except KeyboardInterrupt as exc:
+        _raise_commit_unknown(
+            prepared,
+            message=f"Submission {prepared.operation_id.value} interrupted during continue; outcome is unknown.",
+            project=project,
+            group_name=group_name,
+            group_source=eff_group_source,
+            abort_error=f"{type(exc).__name__}: interrupted",
             cause=exc,
         )
         raise AssertionError("unreachable")  # pragma: no cover
@@ -744,11 +956,12 @@ def submit_tasks(
     task_ids = tuple(tid.value for tid in sub_result.task_ids)
     eff_group = None if sub_result.group_name is None else sub_result.group_name.value
     warnings: list[str] = []
+    interrupted_post_commit = False
 
     if not sub_result.replayed and rt_path is not None and task_ids:
-        resolved_pid = _resolve_project_id(store, project, project_id)
-        if resolved_pid is not None:
-            try:
+        try:
+            resolved_pid = _resolve_project_id(store, project, project_id)
+            if resolved_pid is not None:
                 save_last_pointer(
                     rt_path,
                     resolved_pid,
@@ -756,18 +969,17 @@ def submit_tasks(
                     group_name=sub_result.group_name,
                     storage=dur_store,
                 )
-            except Exception as exc:
-                msg = f"Failed to update @last pointer: {_disp(exc)}"
-                warnings.append(msg)
-                try:
-                    stream.write(f"qexp: warning: {msg}\n")
-                    stream.flush()
-                except (OSError, ValueError):
-                    pass
+        except KeyboardInterrupt:
+            interrupted_post_commit = True
+            msg = "Interrupted after submission commit while updating @last pointer; task(s) are already committed."
+            warnings.append(msg)
+        except Exception as exc:
+            msg = f"Failed to update @last pointer: {_disp(exc)}"
+            warnings.append(msg)
 
     activation_data: dict[str, Any] | None = None
     post_commit_error: dict[str, Any] | None = None
-    if activate and rt_path is not None:
+    if activate and rt_path is not None and not interrupted_post_commit:
         try:
             act_res = ensure_local_agent_active(
                 rt_path,
@@ -775,13 +987,20 @@ def submit_tasks(
                 allow_volatile_for_test=allow_volatile_for_test,
                 spawn_agent=spawn_agent,
             )
-        except (KeyboardInterrupt, Exception) as exc:
+        except KeyboardInterrupt:
+            interrupted_post_commit = True
+            act_res = ActivationResult(
+                outcome="failed",
+                reason=ReasonRef("activation", "interrupted"),
+                detail="Interrupted after submission commit during agent activation.",
+            )
+        except Exception as exc:
             act_res = ActivationResult(
                 outcome="failed",
                 reason=ReasonRef("activation", "activation_error"),
                 detail=f"{type(exc).__name__}: {exc}",
             )
-        activation_data, act_warnings = _activation_payload(act_res)
+        activation_data, act_warnings = _activation_payload(act_res, runtime_root=rt_path)
         warnings.extend(act_warnings)
         if activation_data.get("activation_failed"):
             reason_obj = activation_data.get("reason")
@@ -795,6 +1014,21 @@ def submit_tasks(
                 "message": activation_data.get("detail") or "Local Agent activation failed after submission commit.",
             }
 
+    if interrupted_post_commit:
+        plan_items: tuple[Any, ...] = ()
+        post_commit_error = {
+            "code": "interrupted",
+            "message": "Interrupted after submission commit; task(s) are already committed.",
+        }
+    else:
+        try:
+            plan_items = _load_frozen_plan_items(store, prepared, limit=min(len(task_ids), 20))
+        except KeyboardInterrupt:
+            plan_items = ()
+            post_commit_error = {
+                "code": "interrupted",
+                "message": "Interrupted after submission commit; task(s) are already committed.",
+            }
     return SubmissionCommandResult(
         mode=mode,
         outcome="committed",
@@ -810,6 +1044,7 @@ def submit_tasks(
         group_source=eff_group_source,
         group_disposition="none" if eff_group is None else ("created" if existing_group is None else "existing"),
         operation_state="COMMITTED",
+        submitted_tasks=_build_submitted_tasks_meta(request, task_ids, plan_items=plan_items),
     )
 
 
@@ -955,6 +1190,7 @@ def clone_task(
     name: str | None | object = UNSET,
     group: str | None | object = UNSET,
     working_directory: str | Path | object = UNSET,
+    cwd: str | Path | None = None,
     env: Mapping[str, str] | None | object = UNSET,
     inherit_mode: Literal["auto", "none", "local"] | object = UNSET,
     live_progress: bool | None | object = UNSET,
@@ -963,6 +1199,8 @@ def clone_task(
     placement: Mapping[str, Any] | TaskPlacement | object = UNSET,
     create_group: bool = False,
     worker_delta: Mapping[str, Mapping[str, Any]] | None = None,
+    raw_worker_delta: Mapping[str, Mapping[str, Any]] | None = None,
+    raw_expected_active_workers: tuple[str, ...] | None = None,
     idempotency_key: str | None = None,
     submitting_machine: str | None = None,
     submission_env: Mapping[str, str] | None = None,
@@ -979,6 +1217,7 @@ def clone_task(
     project_store: ProjectStore | None = None,
     storage: DurableStore | None = None,
     fence: MutationFence | None = None,
+    resolve_deferred_workers: Callable[[Any, SubmissionRequest], SubmissionRequest] | None = None,
 ) -> SubmissionCommandResult:
     """Read a source task strictly read-only, apply overrides, and delegate to :func:`submit_tasks`."""
     dur_store = storage if storage is not None else DurableStore()
@@ -988,9 +1227,14 @@ def clone_task(
 
     try:
         eff_cmd = source["command"] if command is UNSET else tuple(command)  # type: ignore[arg-type]
-        eff_wd = (
-            source["working_directory"] if working_directory is UNSET else str(lexical_absolute_path(working_directory))  # type: ignore[arg-type]
-        )
+        if working_directory is UNSET:
+            eff_wd = source["working_directory"]
+        else:
+            raw_wd = os.fspath(working_directory) if isinstance(working_directory, Path) else working_directory
+            if isinstance(raw_wd, str) and "\x00" in raw_wd:
+                raise UsageError("working_directory must not contain NUL bytes.", code="invalid_working_directory")
+            base_dir = Path.cwd() if cwd is None else Path(cwd)
+            eff_wd = _parse_workdir(raw_wd, base_dir=base_dir, label="working_directory")
         eff_gpus = source["requested_gpus"] if requested_gpus is UNSET else requested_gpus
         if type(eff_gpus) is not int or eff_gpus < 0:
             raise UsageError("requested_gpus must be int >= 0.", code="invalid_requested_gpus")
@@ -1115,6 +1359,8 @@ def clone_task(
             idempotency_key=eff_key,
             env_capture=eff_capture,
             raw_placement_intents=(raw_placement_intent,),
+            raw_worker_delta=raw_worker_delta,
+            raw_expected_active_workers=raw_expected_active_workers,
         )
     except UsageError:
         raise
@@ -1142,6 +1388,7 @@ def clone_task(
         storage=dur_store,
         fence=fence,
         group_source="none" if eff_group is None else ("inherited" if group is UNSET else "cli"),
+        resolve_deferred_workers=resolve_deferred_workers,
     )
 
 

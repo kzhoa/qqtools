@@ -952,3 +952,309 @@ def test_carried_waiting_pins_detect_stale_prereq_and_preserve_waiting_on_exhaus
     assert isinstance(step2_stale.outcome, kernel.Unresolved)
     assert step2_stale.outcome.reason.code == "vector_changed"
     assert step2_stale.coverage_proof is None
+
+
+def test_one_item_work_budget_advances_ordinary_and_gather_pending_dep_continuations(tmp_path: Path) -> None:
+    """WorkBudget(items_limit=1) with max_task_hydrations=None must advance pending_dep on resume without stalling."""
+    env = _Env(tmp_path)
+    env.put_group(_G1)
+    p1 = env.put_task(_tid(101), group=_G1, rank=0, gpus=1, phase="succeeded")
+    p2 = env.put_task(_tid(102), group=_G1, rank=1, gpus=1, phase="succeeded")
+    t_ord = env.put_task(_tid(103), group=_G1, rank=2, gpus=1, deps=(p1.task_id, p2.task_id))
+    scopes = [kernel.ScopeKey(f"ready:group.{_G1.value}")]
+    env.publish_obs([p1, p2, t_ord], "wb1")
+    env.rebuild_owners(scopes, "wb1")
+    env.clean_all_obs_and_catalog("wb1")
+
+    def _one_item_budget() -> kernel.WorkBudget:
+        import time
+
+        return kernel.WorkBudget(
+            kernel.WorkBudgetPolicy(
+                items_limit=1,
+                operations_limit=32,
+                bytes_limit=1024 * 1024,
+                soft_deadline_ms=10_000,
+                initial_batch_size=1,
+            ),
+            clock_ns=time.monotonic_ns,
+        )
+
+    # Ordinary target with 2 prerequisites under 1-item WorkBudget (max_task_hydrations=None).
+    cont = None
+    saw_pending_dep = False
+    final_ord = None
+    for _ in range(8):
+        final_ord = env.engine.select_next(_ctx(1), _mv(), continuation=cont, budget=_one_item_budget())
+        if not isinstance(final_ord.outcome, kernel.BudgetExhausted):
+            break
+        if "pending_dep" in final_ord.outcome.next_continuation:
+            saw_pending_dep = True
+        cont = final_ord.outcome.next_continuation
+    assert saw_pending_dep is True
+    assert final_ord is not None and isinstance(final_ord.outcome, kernel.Selected)
+    assert final_ord.outcome.candidate.task_id == t_ord.task_id
+
+    # Gather target with 2 prerequisites under 1-item WorkBudget (max_task_hydrations=None).
+    g_id = kernel.GatherId("gth-wb1-1")
+    t_gather = TaskAggregate(
+        task_id=_tid(104),
+        name="gather-target-wb1",
+        group_name=_G1,
+        phase="queued",
+        placement=kernel.TaskPlacement(mode=kernel.PlacementMode.GROUP),
+        spec_ref=TaskSpecRef(
+            lane=kernel.Lane.GPU,
+            requested_gpus=4,
+            requested_cpus=None,
+            working_directory="/tmp/work",
+            spec_digest=_dig("gth-wb1"),
+            inline_spec={"cmd": ["echo", "gwb1"]},
+        ),
+        actor=TaskActor(principal=kernel.PrincipalKind.CLI, machine_name=_M1),
+        scheduling=TaskSchedulingState(
+            ready_generation=1,
+            queue_rank=0,
+            gather=kernel.GatherBinding(g_id, _M1, kernel.Generation(1)),
+        ),
+        depends_on_task_ids=tuple(sorted((p1.task_id, p2.task_id))),
+        phase_changed_at=_UTC_STR,
+        created_at=_UTC_STR,
+        updated_at=_UTC_STR,
+    )
+    res_g = env.tasks.publish_task_via_tx(
+        env.ptx,
+        t_gather.task_id,
+        expected_rev=kernel.ExpectedRevision(kernel.Revision(0)),
+        tx_id=kernel.TxId("put-gth-wb1"),
+        build_update=lambda _c: (t_gather, lambda: None, ()),
+        actor=_actor(kernel.PrincipalKind.CLI),
+        updated_at=_UTC_STR,
+    )
+    assert res_g.task is not None
+    env.publish_obs([res_g.task], "wb1g")
+    env.rebuild_owners(scopes, "wb1g")
+    env.clean_all_obs_and_catalog("wb1g")
+    with env.locks.shared(env.locks.schema_key()):
+        with env.locks.exclusive(env.locks.gather_key(_M1)):
+            cell = storage.VersionedCasCell(
+                env.layout.gather_dir(_M1),
+                storage.StagingArea(env.layout.tmp_dir, "test", "gather"),
+                max_bytes=project.GATHER_SLOT_MAX_BYTES,
+                lock_key=env.locks.gather_key(_M1),
+            )
+            snap = project.GatherSlotSnapshot(
+                machine_name=_M1,
+                phase="ACTIVE",
+                generation=1,
+                op_id=kernel.OperationId("gthop-wb1-1"),
+                gather_id=g_id,
+                active_target=project.GatherTargetRef(t_gather.task_id, _G1, g_id, kernel.Generation(1)),
+                requested_gpus=4,
+                updated_at=_UTC_STR,
+            )
+            cell.cas_publish(
+                0,
+                snap.to_payload(),
+                tx_id="wb1-gcell",
+                commit_nonce=secrets.token_hex(16),
+                causal_chain_verifier=lambda hr, _t, n: cell.verify_hash_chain_membership(hr, 1, n),
+            )
+    env.clean_scope(kernel.ScopeKey(f"ready:gather.{_M1.value}"), "wb1-gcln")
+
+    cont_g = None
+    saw_gather_pending = False
+    final_g = None
+    for _ in range(8):
+        final_g = env.engine.select_next(
+            _ctx(4), _mv(visible=(0, 1, 2, 3)), continuation=cont_g, budget=_one_item_budget()
+        )
+        if not isinstance(final_g.outcome, kernel.BudgetExhausted):
+            break
+        if "gather_pending_dep" in final_g.outcome.next_continuation:
+            saw_gather_pending = True
+        cont_g = final_g.outcome.next_continuation
+    assert saw_gather_pending is True
+    assert final_g is not None and isinstance(final_g.outcome, kernel.Selected)
+    assert final_g.outcome.candidate.task_id == t_gather.task_id
+
+
+def test_work_budget_exhaustion_preserves_pending_dep_and_reports_budget_reason(tmp_path: Path) -> None:
+    """Zero-progress manifest exhaustion reports budget_exhausted; ops exhaustion preserves pending_dep cursors."""
+    import time
+
+    env = _Env(tmp_path)
+    env.put_group(_G1)
+    p1 = env.put_task(_tid(111), group=_G1, rank=0, gpus=1, phase="succeeded")
+    p2 = env.put_task(_tid(112), group=_G1, rank=1, gpus=1, phase="succeeded")
+    t_ord = env.put_task(_tid(113), group=_G1, rank=2, gpus=1, deps=(p1.task_id, p2.task_id))
+    scopes = [kernel.ScopeKey(f"ready:group.{_G1.value}")]
+    env.publish_obs([p1, p2, t_ord], "wb2")
+    env.rebuild_owners(scopes, "wb2")
+    env.clean_all_obs_and_catalog("wb2")
+
+    # 1. Zero-progress manifest budget exhaustion (already expired deadline, ops=1 consumed before manifest).
+    expired_budget = kernel.WorkBudget(
+        kernel.WorkBudgetPolicy(
+            items_limit=1, operations_limit=1, bytes_limit=1024 * 1024, soft_deadline_ms=1, initial_batch_size=1
+        ),
+        clock_ns=lambda: 10_000_000_000,
+    )
+    res_zero_prog = expired_budget.reserve(max_operations=1)
+    assert res_zero_prog is not None
+    res_zero_prog.commit(actual_operations=1)
+    unres = env.engine.select_next(_ctx(1), _mv(), budget=expired_budget)
+    assert isinstance(unres.outcome, kernel.Unresolved)
+    assert unres.outcome.reason.code == "budget_exhausted"
+
+    # 2. Obtain an ordinary pending_dep continuation (1-item slice), then resume with an ops-exhausted budget
+    #    at manifest load (1 op) and at task revalidation (2 ops): pending_dep cursor MUST be preserved both times.
+    s1 = env.engine.select_next(
+        _ctx(1),
+        _mv(),
+        budget=kernel.WorkBudget(
+            kernel.WorkBudgetPolicy(
+                items_limit=1,
+                operations_limit=32,
+                bytes_limit=1024 * 1024,
+                soft_deadline_ms=10_000,
+                initial_batch_size=1,
+            ),
+            clock_ns=time.monotonic_ns,
+        ),
+    )
+    assert isinstance(s1.outcome, kernel.BudgetExhausted)
+    assert "pending_dep" in s1.outcome.next_continuation
+    saved_pd = s1.outcome.next_continuation["pending_dep"]
+
+    # Ops=1: hits budget at _load_owners or page read -> preserves pending_dep.
+    s2_ops1 = env.engine.select_next(
+        _ctx(1),
+        _mv(),
+        continuation=s1.outcome.next_continuation,
+        budget=kernel.WorkBudget(
+            kernel.WorkBudgetPolicy(
+                items_limit=4, operations_limit=1, bytes_limit=1024 * 1024, soft_deadline_ms=10_000
+            ),
+            clock_ns=time.monotonic_ns,
+        ),
+    )
+    assert isinstance(s2_ops1.outcome, kernel.BudgetExhausted)
+    assert s2_ops1.outcome.next_continuation.get("pending_dep") == saved_pd
+
+    # Ops=2 (1 manifest + 1 page, 0 left for target revalidation): hits budget at resume admission -> preserves pending_dep.
+    s2_ops2 = env.engine.select_next(
+        _ctx(1),
+        _mv(),
+        continuation=s1.outcome.next_continuation,
+        budget=kernel.WorkBudget(
+            kernel.WorkBudgetPolicy(
+                items_limit=4, operations_limit=2, bytes_limit=1024 * 1024, soft_deadline_ms=10_000
+            ),
+            clock_ns=time.monotonic_ns,
+        ),
+    )
+    assert isinstance(s2_ops2.outcome, kernel.BudgetExhausted)
+    assert s2_ops2.outcome.next_continuation.get("pending_dep") == saved_pd
+
+    # 3. Active Gather admission failure on ops exhaustion preserves both gather_pending_dep and pending_dep.
+    g_id = kernel.GatherId("gth-wb2-1")
+    t_gather = TaskAggregate(
+        task_id=_tid(114),
+        name="gather-target-wb2",
+        group_name=_G1,
+        phase="queued",
+        placement=kernel.TaskPlacement(mode=kernel.PlacementMode.GROUP),
+        spec_ref=TaskSpecRef(
+            lane=kernel.Lane.GPU,
+            requested_gpus=4,
+            requested_cpus=None,
+            working_directory="/tmp/work",
+            spec_digest=_dig("gth-wb2"),
+            inline_spec={"cmd": ["echo", "gwb2"]},
+        ),
+        actor=TaskActor(principal=kernel.PrincipalKind.CLI, machine_name=_M1),
+        scheduling=TaskSchedulingState(
+            ready_generation=1,
+            queue_rank=0,
+            gather=kernel.GatherBinding(g_id, _M1, kernel.Generation(1)),
+        ),
+        depends_on_task_ids=tuple(sorted((p1.task_id, p2.task_id))),
+        phase_changed_at=_UTC_STR,
+        created_at=_UTC_STR,
+        updated_at=_UTC_STR,
+    )
+    res_g = env.tasks.publish_task_via_tx(
+        env.ptx,
+        t_gather.task_id,
+        expected_rev=kernel.ExpectedRevision(kernel.Revision(0)),
+        tx_id=kernel.TxId("put-gth-wb2"),
+        build_update=lambda _c: (t_gather, lambda: None, ()),
+        actor=_actor(kernel.PrincipalKind.CLI),
+        updated_at=_UTC_STR,
+    )
+    assert res_g.task is not None
+    env.publish_obs([res_g.task], "wb2g")
+    env.rebuild_owners(scopes, "wb2g")
+    env.clean_all_obs_and_catalog("wb2g")
+    with env.locks.shared(env.locks.schema_key()):
+        with env.locks.exclusive(env.locks.gather_key(_M1)):
+            cell = storage.VersionedCasCell(
+                env.layout.gather_dir(_M1),
+                storage.StagingArea(env.layout.tmp_dir, "test", "gather"),
+                max_bytes=project.GATHER_SLOT_MAX_BYTES,
+                lock_key=env.locks.gather_key(_M1),
+            )
+            snap = project.GatherSlotSnapshot(
+                machine_name=_M1,
+                phase="ACTIVE",
+                generation=1,
+                op_id=kernel.OperationId("gthop-wb2-1"),
+                gather_id=g_id,
+                active_target=project.GatherTargetRef(t_gather.task_id, _G1, g_id, kernel.Generation(1)),
+                requested_gpus=4,
+                updated_at=_UTC_STR,
+            )
+            cell.cas_publish(
+                0,
+                snap.to_payload(),
+                tx_id="wb2-gcell",
+                commit_nonce=secrets.token_hex(16),
+                causal_chain_verifier=lambda hr, _t, n: cell.verify_hash_chain_membership(hr, 1, n),
+            )
+    env.clean_scope(kernel.ScopeKey(f"ready:gather.{_M1.value}"), "wb2-gcln")
+
+    gs1 = env.engine.select_next(
+        _ctx(4),
+        _mv(visible=(0, 1, 2, 3)),
+        budget=kernel.WorkBudget(
+            kernel.WorkBudgetPolicy(
+                items_limit=1,
+                operations_limit=32,
+                bytes_limit=1024 * 1024,
+                soft_deadline_ms=10_000,
+                initial_batch_size=1,
+            ),
+            clock_ns=time.monotonic_ns,
+        ),
+    )
+    assert isinstance(gs1.outcome, kernel.BudgetExhausted)
+    assert "gather_pending_dep" in gs1.outcome.next_continuation
+    saved_gpd = gs1.outcome.next_continuation["gather_pending_dep"]
+
+    # Pre-exhausted budget fails Gather admission immediately -> preserves gather_pending_dep!
+    exhausted_for_gather = kernel.WorkBudget(
+        kernel.WorkBudgetPolicy(items_limit=4, operations_limit=1, bytes_limit=1024 * 1024, soft_deadline_ms=10_000),
+        clock_ns=time.monotonic_ns,
+    )
+    gr = exhausted_for_gather.reserve(max_operations=1)
+    assert gr is not None
+    gr.commit(actual_operations=1)
+    gs2 = env.engine.select_next(
+        _ctx(4),
+        _mv(visible=(0, 1, 2, 3)),
+        continuation=gs1.outcome.next_continuation,
+        budget=exhausted_for_gather,
+    )
+    assert isinstance(gs2.outcome, kernel.BudgetExhausted)
+    assert gs2.outcome.next_continuation.get("gather_pending_dep") == saved_gpd

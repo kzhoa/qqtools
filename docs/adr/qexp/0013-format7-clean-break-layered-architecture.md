@@ -40,9 +40,10 @@ Execute an owner-approved **L3 clean-break cutover** to the Format-7 layered arc
    - Organize `src/qqtools/plugins/qexp/` into L0 (`kernel`, `storage`), L1 (`machine`, `project`,
      `isolation`), L2 (`execution`, `projections`), L3 (`agent`), and L4 (`app`, `entry`), alongside
      the 3-file pure-stdlib `src/qqtools/qexp/` progress SDK.
-   - Enforce layer DAG imports, L4 boundaries (`agent ↛ project`, `execution ↛ project/isolation`,
-     `entry/worker ↛ machine/app`), and explicit shared (15) + local (9) lock-rank ownership via
-     static unit gates (`tests/unit/qexp/gates/`).
+   - Enforce layer DAG imports, L4 boundaries (`agent ↛ project/projections`, `execution ↛ project/isolation`,
+     `entry/worker ↛ machine` and `app` except the two AST-allowlisted advisory publishers
+     `app.notifications.delivery` and `app.progress.projector`), and explicit shared (15) + local (9)
+     lock-rank ownership via static unit gates (`tests/unit/qexp/gates/`).
    - Replace `SOCK_SEQPACKET` project I/O with `AF_UNIX SOCK_STREAM` `QXP2` 4-slot isolated workers
      governed by explicit `OperationContract` bounds, executor epoch fencing, and binding authority
      guards.

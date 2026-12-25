@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Final, Literal
+from typing import Any, Literal
 
 from ... import kernel, project
 from .. import coverage as _cov
@@ -30,18 +30,6 @@ WorkloadStepStatus = Literal[
     "intervention",
     "superseded",
 ]
-
-_BUDGET_RETRY_SECONDS: Final[int] = 1
-_LOCK_RETRY_SECONDS: Final[int] = 1
-_SHARED_RETRY_SECONDS: Final[int] = 2
-_BACKOFF_RETRY_SECONDS: Final[int] = 5
-
-_RETRY_AFTER_BY_WAIT_SCOPE: Final[dict[WaitScope, int]] = {
-    WaitScope.BUDGET_EXHAUSTED: _BUDGET_RETRY_SECONDS,
-    WaitScope.LOCK_CONTENDED: _LOCK_RETRY_SECONDS,
-    WaitScope.SHARED: _SHARED_RETRY_SECONDS,
-    WaitScope.RETRY_BACKOFF: _BACKOFF_RETRY_SECONDS,
-}
 
 
 def _freeze_mapping(mapping: Mapping[str, Any] | None) -> Mapping[str, Any]:
@@ -70,10 +58,6 @@ def _parse_progress_scope(cursor: Mapping[str, Any] | None, *, default: Progress
         except ValueError:
             return default
     return default
-
-
-def _retry_after_for_wait(wait_scope: WaitScope) -> int | None:
-    return _RETRY_AFTER_BY_WAIT_SCOPE.get(wait_scope)
 
 
 def _assert_phase2_lock_free(ctx: RunnerContext) -> None:
@@ -181,7 +165,7 @@ def _early_gate_result(
             next_cursor=obligation.cursor,
             items_processed=0,
             idle_blocking=True,
-            retry_after_seconds=_SHARED_RETRY_SECONDS,
+            retry_after_seconds=None,
             reason=_cov.ProjectionReasonCode.INDEX_NOT_READY.to_ref()
             if obligation.phase == "repair"
             else project.project_reason(project.ProjectReasonCode.OBLIGATION_CONFLICT),
@@ -206,7 +190,7 @@ def _budget_exhausted_result(
         next_cursor=obligation.cursor,
         items_processed=items_processed,
         idle_blocking=True,
-        retry_after_seconds=_BUDGET_RETRY_SECONDS,
+        retry_after_seconds=None,
     )
 
 
@@ -287,7 +271,7 @@ def _from_business_result(
             next_cursor=next_cursor,
             items_processed=processed,
             idle_blocking=res.idle_blocking,
-            retry_after_seconds=_retry_after_for_wait(wait_scope),
+            retry_after_seconds=None,
             retirement_proof=res.retirement_proof,
             reason=res.reason,
             business_result=res,
@@ -307,7 +291,7 @@ def _from_business_result(
         next_cursor=next_cursor,
         items_processed=processed,
         idle_blocking=res.idle_blocking,
-        retry_after_seconds=_retry_after_for_wait(wait_scope),
+        retry_after_seconds=None,
         retirement_proof=res.retirement_proof,
         reason=res.reason,
         business_result=res,
@@ -518,54 +502,37 @@ def handle_worker_remove(
         try:
             ops_used += 1
             grp = ctx.reader.read_group(req.group_name, ensure_durable=True)
-            w = grp.worker_set.get(req.machine_name.value) if grp is not None else None
-            if (
-                w is not None
-                and w.state == "removing"
-                and w.state_epoch == req.expected_worker_state_epoch + 1
-                and w.removal_obligation_id is None
-            ):
+
+            def _read_durable_obl() -> project.ObligationRecord | None:
+                nonlocal ops_used
                 ops_used += 1
-                durable_obl = ctx.reader.read_obligation_item(obligation.obligation_id, ensure_durable=True)
-                if (
-                    durable_obl is not None
-                    and durable_obl.state not in project.TERMINAL_OBLIGATION_STATES
-                    and durable_obl.obligation_kind == "worker_remove"
-                    and durable_obl.target_id == obligation.target_id
-                    and durable_obl.payload.get("removal_obligation_id") == obligation.obligation_id.value
-                    and durable_obl.payload.get("expected_worker_state_epoch") == req.expected_worker_state_epoch
-                    and durable_obl.payload.get("terminate_running") == req.terminate_running
-                ):
-                    ops_used += 1
-                    if ctx.store.verify_worker_removal_obligation_binding(
-                        obligation_id=obligation.obligation_id,
-                        group_name=req.group_name,
-                        machine_name=req.machine_name,
-                        expected_worker_state_epoch=req.expected_worker_state_epoch,
-                        terminate_running=req.terminate_running,
-                        cursor=durable_obl.cursor,
-                    ):
-                        return WorkloadStepResult(
-                            obligation_id=obligation.obligation_id,
-                            obligation_kind="worker_remove",
-                            status="completed",
-                            progress_scope=ProgressScope.OBLIGATION_COMPLETE,
-                            wait_scope=WaitScope.NONE,
-                            completed=True,
-                            next_phase="done",
-                            next_cursor=obligation.cursor,
-                            items_processed=items_processed,
-                            idle_blocking=False,
-                            retry_after_seconds=None,
-                            retirement_proof={
-                                "group_name": req.group_name.value,
-                                "machine_name": req.machine_name.value,
-                                "obligation_id": obligation.obligation_id.value,
-                                "removed_worker_state_epoch": req.expected_worker_state_epoch,
-                            },
-                            reason=None,
-                            business_result=res,
-                        )
+                return ctx.reader.read_obligation_item(obligation.obligation_id, ensure_durable=True)
+
+            def _verify_binding(cursor: Mapping[str, Any]) -> bool:
+                nonlocal ops_used
+                ops_used += 1
+                return ctx.store.verify_worker_removal_obligation_binding(
+                    obligation_id=obligation.obligation_id,
+                    group_name=req.group_name,
+                    machine_name=req.machine_name,
+                    expected_worker_state_epoch=req.expected_worker_state_epoch,
+                    terminate_running=req.terminate_running,
+                    cursor=cursor,
+                )
+
+            classified = project.group_control.classify_worker_removal_stale_outcome(
+                group=grp,
+                read_durable_obligation=_read_durable_obl,
+                obligation_id=obligation.obligation_id,
+                group_name=req.group_name,
+                machine_name=req.machine_name,
+                expected_worker_state_epoch=req.expected_worker_state_epoch,
+                terminate_running=req.terminate_running,
+                verify_binding=_verify_binding,
+                raw_result=res,
+            )
+            if classified.status == "completed":
+                res = classified
         finally:
             resv.commit(actual_operations=ops_used)
     return _from_business_result(
@@ -668,7 +635,7 @@ def handle_gather_recovery(
         next_cursor=obligation.cursor,
         items_processed=0,
         idle_blocking=True,
-        retry_after_seconds=_retry_after_for_wait(wait_scope),
+        retry_after_seconds=None,
         reason=outcome.reason,
         gather_outcome=outcome,
     )

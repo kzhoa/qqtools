@@ -51,6 +51,7 @@ from qqtools.plugins.qexp.project.execution_lifecycle import (
     ExecutionLifecycleService,
     TaskUpsertedEvent,
 )
+from qqtools.plugins.qexp.project.registration import RegisterMachineRequest
 from qqtools.plugins.qexp.project.scope_fence import ScopeFenceStore
 from qqtools.plugins.qexp.project.store import ProjectStore
 from qqtools.plugins.qexp.project.task_cell import (
@@ -136,8 +137,18 @@ def _seed_task(
     phase: str = "running",
 ) -> tuple[ProjectStore, TaskAggregate]:
     durable = DurableStore(codec=_CODEC)
-    store = ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    shared_root = tmp_path / ".qexp"
+    store = ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=False)
     store.initialize_project(actor=_CLI_ACTOR, project_id=_PROJECT_ID)
+    store.register_machine(
+        RegisterMachineRequest(
+            machine_name=_MACHINE,
+            runtime_id=_RUNTIME_ID,
+            shared_root=shared_root,
+            registration_generation=_REG_GEN,
+        ),
+        actor=_CLI_ACTOR,
+    )
     tid = _task_id(seed)
     aid = AttemptId(task_id=tid, attempt_number=1)
     token = FencingToken(1)
@@ -174,6 +185,7 @@ def _seed_task(
         ),
         placement=TaskPlacement(mode=PlacementMode.MACHINES, machines=(_MACHINE,)),
         scheduling=TaskSchedulingState(queue_rank=1),
+        next_attempt_number=2 if phase == "running" else 1,
         active_claim=claim,
         current_attempt=attempt,
     )
@@ -374,7 +386,16 @@ def test_a1_21_mailbox_forget_attempt_evicts_high_water_and_errors(tmp_path: Pat
     aid1, aid2 = AttemptId(tid1, 1), AttemptId(tid2, 1)
     ref1 = LiveAttemptRef(_PROJECT_ID, tid1, aid1, FencingToken(1), mailbox_path=tmp_path / "m1.json")
     ref2 = LiveAttemptRef(_PROJECT_ID, tid2, aid2, FencingToken(1), mailbox_path=tmp_path / "missing.json")
-    (tmp_path / "m1.json").write_text(json.dumps({"local_seq": 7}), encoding="utf-8")
+    valid_v3 = {
+        "protocol_version": 3,
+        "update_id": "u-7",
+        "local_seq": 7,
+        "activity": {"stage": "train", "current": 7, "total": 100, "unit": "step", "message": None},
+        "overall": None,
+        "metrics": {"loss": 0.5},
+        "completeness": {"complete": True, "omitted_metrics": 0, "reasons": []},
+    }
+    (tmp_path / "m1.json").write_text(json.dumps(valid_v3), encoding="utf-8")
 
     samples = reader.poll_batch([ref1, ref2])
     assert len(samples) == 1

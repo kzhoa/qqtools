@@ -704,8 +704,8 @@ def test_stalled_local_commit_lane_degrades_while_phase0_advances_in_subsecond(t
             HostId(scope.host_id),
             BootId(scope.boot_id),
             scope.pid_ns_inode,
-            None,
-            None,
+            child.pid,
+            obs.stat.start_time_ticks,
             child.pid,
             obs.stat.start_time_ticks,
         )
@@ -1187,7 +1187,11 @@ def _complete_normal_quiescence(
         obs_reqs[-1],
         effect=EffectStatus.COMMITTED,
         payload=ObserveScopeStateResponsePayload(
-            scope_kind="scope_fence", verdict=ProofVerdict.VERIFIED, scope_vector_digest=DIG_1, quiescent=True
+            scope_kind="scope_fence",
+            verdict=ProofVerdict.VERIFIED,
+            scope_vector_digest=DIG_1,
+            quiescent=True,
+            outbox_revision=1,
         ),
     )
 
@@ -1199,7 +1203,9 @@ def _complete_normal_quiescence(
     port.queue_event(
         adv_reqs[-1],
         effect=EffectStatus.COMMITTED,
-        payload=AdvanceObligationStepResponsePayload(None, ProgressScope.LOCAL, WaitScope.NONE, None, False, False),
+        payload=AdvanceObligationStepResponsePayload(
+            None, ProgressScope.LOCAL, WaitScope.NONE, None, False, False, outbox_revision=1
+        ),
     )
 
 
@@ -1278,7 +1284,11 @@ def test_phase5_idle_exit_proof_abort_and_commit(tmp_path: Path) -> None:
             cold_req,
             effect=EffectStatus.COMMITTED,
             payload=ObserveScopeStateResponsePayload(
-                scope_kind="scope_fence", verdict=ProofVerdict.VERIFIED, scope_vector_digest=DIG_1, quiescent=True
+                scope_kind="scope_fence",
+                verdict=ProofVerdict.VERIFIED,
+                scope_vector_digest=DIG_1,
+                quiescent=True,
+                outbox_revision=1,
             ),
         )
         # While cold probe is in flight, exit is blocked; after reply, window restarts and commits exit.
@@ -1460,7 +1470,11 @@ def test_wake_turn_invalidation_clears_stale_proof_inputs_until_reobserved(tmp_p
             obs_t2,
             effect=EffectStatus.COMMITTED,
             payload=ObserveScopeStateResponsePayload(
-                scope_kind="scope_fence", verdict=ProofVerdict.VERIFIED, scope_vector_digest=DIG_1, quiescent=True
+                scope_kind="scope_fence",
+                verdict=ProofVerdict.VERIFIED,
+                scope_vector_digest=DIG_1,
+                quiescent=True,
+                outbox_revision=1,
             ),
         )
         adv_before = sum(1 for r, _ in port.submitted if r.operation_kind is OperationKind.ADVANCE_OBLIGATION_STEP)
@@ -1475,7 +1489,9 @@ def test_wake_turn_invalidation_clears_stale_proof_inputs_until_reobserved(tmp_p
         port.queue_event(
             late_adv_req,
             effect=EffectStatus.COMMITTED,
-            payload=AdvanceObligationStepResponsePayload(None, ProgressScope.LOCAL, WaitScope.NONE, None, False, False),
+            payload=AdvanceObligationStepResponsePayload(
+                None, ProgressScope.LOCAL, WaitScope.NONE, None, False, False, outbox_revision=1
+            ),
         )
         o_late_adv = reactor.run_once(now_mono=75.5, now_wall=1_766_365_275.5)
         assert e.outbox_tail_confirmed is False
@@ -1490,7 +1506,11 @@ def test_wake_turn_invalidation_clears_stale_proof_inputs_until_reobserved(tmp_p
             obs_t3,
             effect=EffectStatus.COMMITTED,
             payload=ObserveScopeStateResponsePayload(
-                scope_kind="scope_fence", verdict=ProofVerdict.VERIFIED, scope_vector_digest=DIG_1, quiescent=True
+                scope_kind="scope_fence",
+                verdict=ProofVerdict.VERIFIED,
+                scope_vector_digest=DIG_1,
+                quiescent=True,
+                outbox_revision=1,
             ),
         )
         reactor.run_once(now_mono=76.0, now_wall=1_766_365_276.0)
@@ -1499,7 +1519,9 @@ def test_wake_turn_invalidation_clears_stale_proof_inputs_until_reobserved(tmp_p
         port.queue_event(
             adv_t3,
             effect=EffectStatus.COMMITTED,
-            payload=AdvanceObligationStepResponsePayload(None, ProgressScope.LOCAL, WaitScope.NONE, None, False, False),
+            payload=AdvanceObligationStepResponsePayload(
+                None, ProgressScope.LOCAL, WaitScope.NONE, None, False, False, outbox_revision=1
+            ),
         )
         o_back = reactor.run_once(now_mono=76.5, now_wall=1_766_365_276.5)
         assert e.residency == "dormant"
@@ -1554,6 +1576,7 @@ def test_active_scheduler_binding_reobserves_and_returns_dormant(tmp_path: Path)
                 scope_vector_digest=DIG_1,
                 has_demand=True,
                 quiescent=False,
+                outbox_revision=1,
             ),
         )
         reactor.run_once(now_mono=12.5, now_wall=1_766_365_212.5)
@@ -1588,7 +1611,11 @@ def test_active_scheduler_binding_reobserves_and_returns_dormant(tmp_path: Path)
             obs_after[-1],
             effect=EffectStatus.COMMITTED,
             payload=ObserveScopeStateResponsePayload(
-                scope_kind="scope_fence", verdict=ProofVerdict.VERIFIED, scope_vector_digest=DIG_1, quiescent=True
+                scope_kind="scope_fence",
+                verdict=ProofVerdict.VERIFIED,
+                scope_vector_digest=DIG_1,
+                quiescent=True,
+                outbox_revision=1,
             ),
         )
         o_ret = reactor.run_once(now_mono=18.6, now_wall=1_766_365_218.6)
@@ -1678,6 +1705,7 @@ def test_training_signal_demand_and_unknown_gpu_propagation(tmp_path: Path) -> N
                 scope_vector_digest=DIG_1,
                 has_demand=True,
                 quiescent=False,
+                outbox_revision=1,
             ),
         )
         reactor.run_once(now_mono=11.0, now_wall=1_766_365_211.0)
@@ -2150,7 +2178,11 @@ def test_heartbeat_lane_tracks_local_enqueue_failure_not_remote_snapshot_overdue
             obs_req,
             effect=EffectStatus.COMMITTED,
             payload=ObserveScopeStateResponsePayload(
-                scope_kind="scope_fence", verdict=ProofVerdict.VERIFIED, scope_vector_digest=DIG_1, quiescent=True
+                scope_kind="scope_fence",
+                verdict=ProofVerdict.VERIFIED,
+                scope_vector_digest=DIG_1,
+                quiescent=True,
+                outbox_revision=1,
             ),
         )
         reactor.run_once(now_mono=12.0, now_wall=1_766_365_212.0)
@@ -2158,7 +2190,9 @@ def test_heartbeat_lane_tracks_local_enqueue_failure_not_remote_snapshot_overdue
         port.queue_event(
             adv_req,
             effect=EffectStatus.COMMITTED,
-            payload=AdvanceObligationStepResponsePayload(None, ProgressScope.LOCAL, WaitScope.NONE, None, False, False),
+            payload=AdvanceObligationStepResponsePayload(
+                None, ProgressScope.LOCAL, WaitScope.NONE, None, False, False, outbox_revision=1
+            ),
         )
         reactor.run_once(now_mono=12.5, now_wall=1_766_365_212.5)
 

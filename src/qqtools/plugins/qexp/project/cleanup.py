@@ -36,6 +36,7 @@ from .events import (
     ProjectionSink,
     ProjectReasonCode,
     TaskCleanedEvent,
+    TaskUpsertedEvent,
     project_reason,
     write_activity_hint_monotonic,
 )
@@ -352,6 +353,7 @@ class CleanupPrepareRequest:
     expected_attempt_ids_by_machine: Mapping[str, frozenset[kernel.AttemptId]] = field(default_factory=_empty_mapping)
     operator_waived_unregistered_machine: Mapping[str, str] = field(default_factory=_empty_mapping)
     due_at: datetime | str | None = None
+    older_than_cutoff_utc: str | None = None
 
     def __post_init__(self) -> None:
         _require_type("task_id", self.task_id, kernel.TaskId)
@@ -379,6 +381,11 @@ class CleanupPrepareRequest:
         )
         if self.due_at is not None:
             object.__setattr__(self, "due_at", _normalize_utc(self.due_at, "due_at"))
+        if self.older_than_cutoff_utc is not None and not kernel.is_valid_utc_timestamp(self.older_than_cutoff_utc):
+            raise kernel.ValidationError(
+                "invalid_older_than_cutoff_utc",
+                f"older_than_cutoff_utc must be strict UTC ISO-8601, got {self.older_than_cutoff_utc!r}.",
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1380,6 +1387,7 @@ class CleanupService:
         actor: kernel.VerifiedActor,
         updated_at: datetime | str | None = None,
         fence: storage.MutationFence | None = None,
+        verify_reverse_coverage: Callable[[kernel.TaskId], None] | None = None,
     ) -> CleanupPrepared:
         """Validate cleanability, freeze participating machines, set ``cleanup_pending``, and enqueue obligation."""
         _require_type("req", req, CleanupPrepareRequest)
@@ -1418,6 +1426,7 @@ class CleanupService:
 
         obl_payload: dict[str, Any] | None = None
         final_task_rev: kernel.Revision | None = None
+        committed_task: TaskAggregate | None = None
         marked_task = False
 
         for _attempt in range(_MAX_PLAN_RETRIES):
@@ -1447,21 +1456,24 @@ class CleanupService:
                 )
             pre_owner = _task_ready_owner(pre_task)
             obs_scope = observation_shard_scope_key(req.task_id)
-            lock_specs: list[LockSpec] = [
+            core_lock_specs: list[LockSpec] = [
                 LockSpec(self._locks.schema_key(), mode="shared", create=False),
                 LockSpec(self._locks.dependency_graph_key(), mode="exclusive"),
             ]
             if pre_task.group_name is not None:
-                lock_specs.append(LockSpec(self._locks.group_key(pre_task.group_name), mode="exclusive"))
-            lock_specs.append(LockSpec(self._locks.task_key(req.task_id), mode="exclusive"))
+                core_lock_specs.append(LockSpec(self._locks.group_key(pre_task.group_name), mode="exclusive"))
+            core_lock_specs.append(LockSpec(self._locks.task_key(req.task_id), mode="exclusive"))
             # Serialize machine registrations against concurrent register_machine (66 -> 67 EX).
             for machine in machines_to_lock:
-                lock_specs.append(LockSpec(self._locks.machine_key(machine), mode="shared", create=True))
+                core_lock_specs.append(LockSpec(self._locks.machine_key(machine), mode="shared", create=True))
             if self._tx.require_class_a_for_multiwriter:
-                lock_specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
-            lock_specs.append(LockSpec(self._locks.scope_key(pre_owner), mode="exclusive"))
+                core_lock_specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
+            scope_lock_specs: list[LockSpec] = [LockSpec(self._locks.scope_key(pre_owner), mode="exclusive")]
             if obs_scope != pre_owner:
-                lock_specs.append(LockSpec(self._locks.scope_key(obs_scope), mode="exclusive"))
+                scope_lock_specs.append(LockSpec(self._locks.scope_key(obs_scope), mode="exclusive"))
+            lock_specs = (
+                core_lock_specs if verify_reverse_coverage is not None else [*core_lock_specs, *scope_lock_specs]
+            )
 
             replan = False
             with storage.fenced_mutations(fence), ExitStack() as stack:
@@ -1506,7 +1518,27 @@ class CleanupService:
                     if pre_task.control.cleanup_pending:
                         replan = True
                     else:
+                        self._validate_task_cleanable_fields(task)
+                        if verify_reverse_coverage is not None:
+                            verify_reverse_coverage(task.task_id)
+                            scope_acqs = stack.enter_context(self._locks.acquire_specs(scope_lock_specs))
+                            failed_scope = next((item for item in scope_acqs if not item.acquired), None)
+                            if failed_scope is not None:
+                                _fail(
+                                    "lock_unavailable",
+                                    f"Failed acquiring {failed_scope.key.canonical_path}: {failed_scope.reason}",
+                                    ProjectReasonCode.LOCK_CONTENDED,
+                                )
                         self._validate_task_cleanable_locked(task)
+                        if req.older_than_cutoff_utc is not None:
+                            cutoff_dt = kernel.parse_utc_strict(req.older_than_cutoff_utc)
+                            terminal_ts = task.phase_changed_at
+                            if terminal_ts is None or kernel.parse_utc_strict(terminal_ts) > cutoff_dt:
+                                _conflict(
+                                    "not_older_than_cutoff",
+                                    f"Task {req.task_id.value!r} terminal timestamp {terminal_ts!r} "
+                                    f"is newer than cutoff {req.older_than_cutoff_utc!r}.",
+                                )
                         locked_machines, expected_by_machine = self._collect_participation(
                             task, req, actor=checked_actor
                         )
@@ -1598,6 +1630,7 @@ class CleanupService:
                                     tx_id=tx_id,
                                     updated_at=now_str,
                                     actor=checked_actor,
+                                    bump_on_existing=True,
                                 )
                             pre_commit()
                             cas_outcome = self._tasks.cell(req.task_id).cas_publish(
@@ -1633,12 +1666,31 @@ class CleanupService:
                                     "plan_blob_ref": plan_blob_ref,
                                     "plan_digest": plan_digest.value,
                                 }
+                                committed_task = bounded_task
                                 marked_task = True
             self._locks.assert_stack_empty()
             if not replan:
                 break
         else:
             _conflict("cleanup_prepare_conflict", f"Exceeded retries preparing cleanup for {req.task_id.value!r}.")
+
+        if marked_task and committed_task is not None and final_task_rev is not None:
+            committed_owner = _task_ready_owner(committed_task)
+            self._emit_post_lock(
+                (
+                    TaskUpsertedEvent(
+                        task_id=req.task_id,
+                        task_rev=final_task_rev,
+                        tx_id=tx_id,
+                        previous_ready_owner=committed_owner,
+                        current_ready_owner=committed_owner,
+                        entered_terminal=False,
+                        snapshot=committed_task,
+                    ),
+                ),
+                tx_id=tx_id,
+                updated_at=now_str,
+            )
 
         assert obl_payload is not None and final_task_rev is not None
         acks_init = obl_payload.get("acknowledgements", {})
@@ -1877,8 +1929,11 @@ class CleanupService:
         payload = obligation.payload
         required = tuple(kernel.MachineName(str(m)) for m in payload.get("required_machines", ()))
         acks = {str(m): dict(entry) for m, entry in payload.get("acknowledgements", {}).items()}
+        # Acquire SCHEMA(10, SH) -> DEPENDENCY_GRAPH(30, EX) -> TASK(50, EX) in strict ascending rank
+        # order so no new dependent can commit between zero-dependent proof and tombstone creation.
         lock_specs = (
             LockSpec(self._locks.schema_key(), mode="shared", create=False),
+            LockSpec(self._locks.dependency_graph_key(), mode="exclusive"),
             LockSpec(self._locks.task_key(req.task_id), mode="exclusive"),
         )
         with storage.fenced_mutations(fence), self._locks.acquire_specs(lock_specs) as acqs:
@@ -1898,6 +1953,11 @@ class CleanupService:
                         f"{existing.cleanup_obligation_id.value!r}.",
                     )
                 return existing
+            if self._deps.has_live_dependents(req.task_id, ensure_durable=True):
+                _conflict(
+                    "task_has_dependents",
+                    f"Cannot finalize cleanup of task {req.task_id.value!r}: live dependent tasks exist.",
+                )
             # Derive final_task_rev from the latest durable Task head under TASK(50, EX).
             task = self._tasks.read_task(req.task_id, ensure_durable=True)
             if task is None:
@@ -2024,6 +2084,7 @@ class CleanupService:
                     tx_id=tx_id,
                     updated_at=cleaned_at_str,
                     actor=actor,
+                    bump_on_existing=True,
                 )
             if has_outgoing_edges:
                 target_graph_rev = graph_now.graph_rev + 1
@@ -2039,6 +2100,7 @@ class CleanupService:
                     tx_id=tx_id,
                     updated_at=cleaned_at_str,
                     actor=actor,
+                    bump_on_existing=True,
                 )
             _next_graph_snap, dep_event = self._deps.remove_task_edges_locked(
                 task_id,
@@ -2274,48 +2336,110 @@ class CleanupService:
         )
         return outcome.status == "deleted"
 
-    def _collect_referenced_task_artifacts(self, head: TaskAggregate, subdir: str) -> set[str]:
-        """Collect all task-relative references currently reachable from winning ``head``."""
-        refs: set[str] = set()
+    def _is_artifact_referenced(
+        self,
+        head: TaskAggregate,
+        subdir: str,
+        rel_key: str,
+        *,
+        budget: kernel.WorkBudget | None = None,
+        scan_cursor: dict[str, Any] | None = None,
+    ) -> bool:
+        """Return ``True`` iff task-relative ``rel_key`` is reachable from winning ``head``.
+
+        When ``budget`` and ``scan_cursor`` are provided, traverses strictly from the saved
+        ``(task_rev, target_rel, stage, next_ref)`` cursor with zero re-reads of earlier pages.
+        """
+        head_rev = 0 if head.rev is None else head.rev.value
+        resume_ref: str | None = None
+        resume_digest: kernel.Digest | None = None
+        if (
+            isinstance(scan_cursor, dict)
+            and scan_cursor.get("task_rev") == head_rev
+            and scan_cursor.get("target_rel") == rel_key
+            and scan_cursor.get("stage") == subdir
+            and type(scan_cursor.get("next_ref")) is str
+            and type(scan_cursor.get("next_digest")) is str
+        ):
+            try:
+                resume_digest = kernel.Digest(scan_cursor["next_digest"])
+                resume_ref = str(scan_cursor["next_ref"])
+            except kernel.ValidationError:
+                resume_ref = None
+                resume_digest = None
+
+        def _charge_page(page_ref: str, page_digest: kernel.Digest) -> None:
+            if budget is None:
+                return
+            res = budget.reserve(max_operations=1)
+            if res is None:
+                if isinstance(scan_cursor, dict):
+                    scan_cursor.clear()
+                    scan_cursor["task_rev"] = head_rev
+                    scan_cursor["target_rel"] = rel_key
+                    scan_cursor["stage"] = subdir
+                    scan_cursor["next_ref"] = page_ref
+                    scan_cursor["next_digest"] = page_digest.value
+                raise kernel.FailClosedError(
+                    "budget_exhausted",
+                    "Budget exhausted while traversing task artifact reference chain.",
+                    reason=kernel.ReasonRef("projections", "budget_exhausted"),
+                )
+            budget.commit(res, actual_operations=1)
+
         if subdir == "detached":
             cursor = head.detached_live_attempts.detached_attempts_root
+            if resume_ref is not None and resume_digest is not None and cursor is not None:
+                cursor = PageChainRoot(page_ref=resume_ref, page_index=0, digest=resume_digest, total_live=1)
             seen: set[str] = set()
             while cursor is not None:
                 if cursor.page_ref in seen:
                     _fail("detached_page_cycle", f"Cycle in detached chain for {head.task_id.value!r}.")
                 seen.add(cursor.page_ref)
-                refs.add(cursor.page_ref)
+                if rel_key == cursor.page_ref:
+                    return True
+                _charge_page(cursor.page_ref, cursor.digest)
                 page = self._tasks.read_detached_attempts_page(
                     head.task_id, cursor.page_ref, expected_digest=cursor.digest, ensure_durable=True
                 )
                 cursor = page.prev_page
-            return refs
+            return False
 
         if subdir == "releases":
             cursor = head.pending_releases.pending_releases_root
+            if resume_ref is not None and resume_digest is not None and cursor is not None:
+                cursor = PageChainRoot(page_ref=resume_ref, page_index=0, digest=resume_digest, total_live=1)
             seen = set()
             while cursor is not None:
                 if cursor.page_ref in seen:
                     _fail("release_page_cycle", f"Cycle in releases chain for {head.task_id.value!r}.")
                 seen.add(cursor.page_ref)
-                refs.add(cursor.page_ref)
+                if rel_key == cursor.page_ref:
+                    return True
+                _charge_page(cursor.page_ref, cursor.digest)
                 page = self._tasks.read_pending_releases_page(
                     head.task_id, cursor.page_ref, expected_digest=cursor.digest, ensure_durable=True
                 )
                 cursor = page.prev_page
-            return refs
+            return False
 
-        # subdir == "decisions": protect hot tx_ids, cold index pages, and indexed cold decision files.
-        for hot_tx_id in head.tx_decisions.hot:
-            refs.add(f"decisions/{hot_tx_id}.json")
+        # subdir == "decisions": check hot tx_ids on fresh scan, then walk cold index pages.
+        if resume_ref is None:
+            for hot_tx_id in head.tx_decisions.hot:
+                if rel_key == f"decisions/{hot_tx_id}.json":
+                    return True
         cursor = head.tx_decisions.cold_index_root
+        if resume_ref is not None and resume_digest is not None and cursor is not None:
+            cursor = PageChainRoot(page_ref=resume_ref, page_index=0, digest=resume_digest, total_live=1)
         seen = set()
         base_dir = self._layout.task_dir(head.task_id)
         while cursor is not None:
             if cursor.page_ref in seen:
                 _fail("decision_index_cycle", f"Cycle in decision index chain for {head.task_id.value!r}.")
             seen.add(cursor.page_ref)
-            refs.add(cursor.page_ref)
+            if rel_key == cursor.page_ref:
+                return True
+            _charge_page(cursor.page_ref, cursor.digest)
             raw_page = storage.read_immutable_page(
                 base_dir / cursor.page_ref,
                 max_bytes=_DECISION_INDEX_PAGE_MAX_BYTES,
@@ -2328,7 +2452,8 @@ class CleanupService:
             for item in items:
                 if not isinstance(item, Mapping) or type(item.get("tx_id")) is not str:
                     _fail("corrupt_decision_index", f"Invalid entry in {cursor.page_ref}.")
-                refs.add(f"decisions/{item['tx_id']}.json")
+                if rel_key == f"decisions/{item['tx_id']}.json":
+                    return True
             prev_raw = raw_page.get("prev_page")
             if prev_raw is None:
                 cursor = None
@@ -2336,7 +2461,7 @@ class CleanupService:
                 if not isinstance(prev_raw, Mapping):
                     _fail("corrupt_decision_index", f"Invalid prev_page in {cursor.page_ref}.")
                 cursor = _page_ref_cursor(prev_raw)
-        return refs
+        return False
 
     def gc_orphan_task_artifact(
         self,
@@ -2345,6 +2470,8 @@ class CleanupService:
         *,
         actor: kernel.VerifiedActor,
         fence: storage.MutationFence | None = None,
+        budget: kernel.WorkBudget | None = None,
+        scan_cursor: dict[str, Any] | None = None,
     ) -> bool:
         """Delete an unreferenced file under ``tasks/<id>/{detached,releases,decisions}/``."""
         _require_actor(actor).require(
@@ -2352,6 +2479,7 @@ class CleanupService:
         )
         _require_type("task_id", task_id, kernel.TaskId)
         _require_type("fence", fence, storage.MutationFence, optional=True)
+        _require_type("budget", budget, kernel.WorkBudget, optional=True)
         subdir, leaf = _parse_orphan_artifact_ref(task_id, artifact_ref)
         rel_key = f"{subdir}/{leaf}"
 
@@ -2374,7 +2502,9 @@ class CleanupService:
             head = self._tasks.read_task(task_id, ensure_durable=True)
             if head is None and not tombstoned:
                 return False
-            if head is not None and rel_key in self._collect_referenced_task_artifacts(head, subdir):
+            if head is not None and self._is_artifact_referenced(
+                head, subdir, rel_key, budget=budget, scan_cursor=scan_cursor
+            ):
                 return False
             if not _check_ancestor_dirs_no_symlink((self._layout.tasks_dir, task_dir, subdir_dir)):
                 return False

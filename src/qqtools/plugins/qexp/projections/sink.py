@@ -180,9 +180,11 @@ class ProjectionSinkImpl:
             return None
         tgt, rev = _sub_tx("sub-task", op_id.value, d.entity_id), d.monotonic_key[0]
         it = pending.get(tgt)
-        if not it or it.op_kind != "submission_create" or it.entity_kind != "task":
+        if not it or it.op_kind != "submission_create" or it.min_source_rev != rev:
             return None
-        if it.subject_id != d.entity_id or it.min_source_rev != rev:
+        matches_submission = it.entity_kind == "submission" and it.subject_id == op_id.value
+        matches_legacy_task = it.entity_kind == "task" and it.subject_id == d.entity_id
+        if not (matches_submission or matches_legacy_task):
             return None
         if op_id not in mans:
             mans[op_id] = self._reader.read_submission_manifest(op_id, ensure_durable=True)

@@ -9,8 +9,10 @@ from typing import Any, Final, Literal
 
 from ...kernel import (
     ClockProviderKind,
+    ConflictError,
     ExpectedRevision,
     ExternalVramPolicy,
+    FailClosedError,
     LeasePolicy,
     MachineName,
     PrincipalKind,
@@ -46,6 +48,27 @@ from .models import UNSET, ConfigUpdateResult, OperationalError, UsageError
 ProjectConfigSection = Literal["launch_handoff", "lease", "progress"]
 _PROJECT_CONFIG_SECTIONS: Final[frozenset[str]] = frozenset({"launch_handoff", "lease", "progress"})
 _NOTIFY_SCOPES: Final[frozenset[str]] = frozenset({"global", "project"})
+_IDLE_JOB_USAGE_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "cuda_visible_devices_override",
+        "duplicate_gpu_ids",
+        "empty_gpu_ids",
+        "empty_idle_command",
+        "env_split_string_forbidden",
+        "idle_command_too_long",
+        "invalid_gpu_ids",
+        "invalid_idle_command",
+        "invalid_idle_command_quoting",
+        "invalid_idle_delay_seconds",
+        "invalid_idle_job_enabled",
+        "invalid_stop_timeout_seconds",
+        "invalid_working_directory",
+        "multiline_idle_command",
+        "shell_env_prefix_forbidden",
+        "shell_operator_forbidden",
+        "too_many_gpu_ids",
+    }
+)
 _LEASE_FIELDS: Final[tuple[str, ...]] = (
     "ttl_seconds",
     "renew_interval_seconds",
@@ -227,20 +250,27 @@ def set_agent_name(
 def set_agent_config(
     runtime_root: Path | str,
     *,
+    machine_name: MachineName | str | None = None,
     agent_mode: AgentMode | None = None,
     loop_interval_s: float | None = None,
     external_vram_policy: ExternalVramPolicy | str | None = None,
     external_vram_threshold_mib: int | None = None,
+    log_max_bytes: int | None = None,
     expected_revision: ExpectedRevision | int | None = None,
     allow_volatile_for_test: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> ConfigUpdateResult:
-    """Update ``agent_mode``, ``loop_interval_s``, or external VRAM settings in ``config.json`` under Rank 20."""
+    """Update ``machine_name``, ``agent_mode``, ``loop_interval_s``, external VRAM, or ``log_max_bytes`` atomically."""
     paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
     cfg_store = MachineConfigStore(paths)
     current = cfg_store.load_readonly()
     if current is None:
         raise OperationalError(f"Machine runtime at {paths.root} is not initialized.", code="runtime_not_initialized")
+    target_name = (
+        current.machine_name
+        if machine_name is None
+        else (machine_name if type(machine_name) is MachineName else MachineName(machine_name))
+    )
     eff_policy = (
         current.external_vram_policy
         if external_vram_policy is None
@@ -251,26 +281,34 @@ def set_agent_config(
     eff_threshold = (
         current.external_vram_threshold_mib if external_vram_threshold_mib is None else external_vram_threshold_mib
     )
+    eff_log_max_bytes = current.log_max_bytes if log_max_bytes is None else log_max_bytes
     eff_expected = ExpectedRevision(current.revision) if expected_revision is None else _expected_rev(expected_revision)
     try:
         candidate = AgentConfig(
             2,
             current.revision,
-            current.machine_name,
+            target_name,
             current.agent_mode if agent_mode is None else agent_mode,
             current.loop_interval_s if loop_interval_s is None else float(loop_interval_s),
             _utc_now(),
             external_vram_policy=eff_policy,  # type: ignore[arg-type]
             external_vram_threshold_mib=eff_threshold,
+            log_max_bytes=eff_log_max_bytes,
         )
-        updated = _unwrap_busy(cfg_store.save_config(candidate, expected_revision=eff_expected), "set_agent_config")
+        registry = ProjectRegistry(paths) if machine_name is not None else None
+        updated = _unwrap_busy(
+            cfg_store.save_config(candidate, registry=registry, expected_revision=eff_expected),
+            "set_agent_config",
+        )
     except MachineConfigError as exc:
         raise OperationalError(f"Failed to update agent config: {exc}", code=exc.code, reason=exc.reason) from exc
     changed = (
-        current.agent_mode != updated.agent_mode
+        current.machine_name != updated.machine_name
+        or current.agent_mode != updated.agent_mode
         or current.loop_interval_s != updated.loop_interval_s
         or current.external_vram_policy != updated.external_vram_policy
         or current.external_vram_threshold_mib != updated.external_vram_threshold_mib
+        or current.log_max_bytes != updated.log_max_bytes
     )
     return ConfigUpdateResult(
         "machine", "agent.config", current.to_dict(), updated.to_dict(), changed, str(paths.config_file)
@@ -315,6 +353,8 @@ def set_idle_job_config(
     try:
         updated = _unwrap_busy(MachineConfigStore(paths).set_idle_job_config(**kwargs), "set_idle_job_config")
     except MachineConfigError as exc:
+        if exc.code in _IDLE_JOB_USAGE_ERROR_CODES:
+            raise UsageError(str(exc), code=exc.code, reason=exc.reason) from exc
         raise OperationalError(f"Failed to update idle-job config: {exc}", code=exc.code, reason=exc.reason) from exc
     return ConfigUpdateResult(
         "machine",
@@ -360,13 +400,16 @@ def set_project_config(
     pstore, actor = ProjectStore(shared_root, storage=store), _cli_actor(machine_name)
     try:
         if sec == "launch_handoff":
-            cur = pstore.read_launch_handoff_policy()
-            updated = LaunchHandoffPolicy(
-                handoff_timeout_seconds=values.get("handoff_timeout_seconds", cur.handoff_timeout_seconds),
-                max_handoff_timeout_seconds=values.get("max_handoff_timeout_seconds", cur.max_handoff_timeout_seconds),
-                updated_at=_utc_now(),
+            cur, saved = pstore.update_launch_handoff_policy(
+                lambda cur: LaunchHandoffPolicy(
+                    handoff_timeout_seconds=values.get("handoff_timeout_seconds", cur.handoff_timeout_seconds),
+                    max_handoff_timeout_seconds=values.get(
+                        "max_handoff_timeout_seconds", cur.max_handoff_timeout_seconds
+                    ),
+                    updated_at=_utc_now(),
+                ),
+                actor=actor,
             )
-            saved = pstore.save_launch_handoff_policy(updated, actor=actor)
             return ConfigUpdateResult(
                 "project",
                 sec,
@@ -376,11 +419,14 @@ def set_project_config(
                 str(pstore.layout.launch_handoff_policy_file),
             )
         if sec == "lease":
-            cur_lease = pstore.reader.read_lease_policy()
-            raw_prio = values.get("clock_provider_priority", cur_lease.clock_provider_priority)
-            prio = tuple(p if type(p) is ClockProviderKind else ClockProviderKind(p) for p in raw_prio)
-            kwargs = {name: values.get(name, getattr(cur_lease, name)) for name in _LEASE_FIELDS}
-            saved_lease = pstore.save_lease_policy(LeasePolicy(**kwargs, clock_provider_priority=prio), actor=actor)
+
+            def _merge_lease(cur_lease: LeasePolicy) -> LeasePolicy:
+                raw_prio = values.get("clock_provider_priority", cur_lease.clock_provider_priority)
+                prio = tuple(p if type(p) is ClockProviderKind else ClockProviderKind(p) for p in raw_prio)
+                kwargs = {name: values.get(name, getattr(cur_lease, name)) for name in _LEASE_FIELDS}
+                return LeasePolicy(**kwargs, clock_provider_priority=prio)
+
+            cur_lease, saved_lease = pstore.update_lease_policy(_merge_lease, actor=actor)
             return ConfigUpdateResult(
                 "project",
                 sec,
@@ -406,7 +452,13 @@ def set_project_config(
             cur_prog.to_dict() != saved_prog.to_dict(),
             str(pstore.layout.progress_policy_file),
         )
-    except (ValidationError, ValueError, StorageError) as exc:
+    except (ConflictError, FailClosedError) as exc:
+        raise OperationalError(f"Failed to update project {sec} config: {exc}", code=exc.code) from exc
+    except ValidationError as exc:
+        raise UsageError(str(exc), code=exc.code or "invalid_argument") from exc
+    except ValueError as exc:
+        raise UsageError(str(exc), code="invalid_argument") from exc
+    except StorageError as exc:
         raise OperationalError(f"Failed to update project {sec} config: {exc}", code="project_config_error") from exc
 
 
@@ -422,14 +474,20 @@ def reset_project_config(
     store = storage if storage is not None else DurableStore()
     pstore, actor = ProjectStore(shared_root, storage=store), _cli_actor(machine_name)
     if sec == "launch_handoff":
-        cur = pstore.read_launch_handoff_policy()
-        saved = pstore.save_launch_handoff_policy(LaunchHandoffPolicy(updated_at=_utc_now()), actor=actor)
+        cur, saved = pstore.update_launch_handoff_policy(
+            lambda _cur: LaunchHandoffPolicy(updated_at=_utc_now()),
+            actor=actor,
+        )
         return ConfigUpdateResult(
             "project", sec, cur.to_dict(), saved.to_dict(), True, str(pstore.layout.launch_handoff_policy_file)
         )
     if sec == "lease":
-        cur_lease = pstore.reader.read_lease_policy()
-        saved_lease = pstore.save_lease_policy(LeasePolicy(), actor=actor)
+        try:
+            cur_lease, saved_lease = pstore.update_lease_policy(lambda _cur: LeasePolicy(), actor=actor)
+        except (ConflictError, FailClosedError) as exc:
+            raise OperationalError(f"Failed to reset project {sec} config: {exc}", code=exc.code) from exc
+        except (ValidationError, ValueError, StorageError) as exc:
+            raise OperationalError(f"Failed to reset project {sec} config: {exc}", code="project_config_error") from exc
         return ConfigUpdateResult(
             "project",
             sec,
@@ -466,17 +524,28 @@ def _apply_notify_update(
     mutator: Callable[[dict[str, Any] | None], dict[str, Any] | None],
     *,
     expected_revision: int | None,
+    env: Mapping[str, str] | None = None,
     allow_volatile_for_test: bool,
     storage: DurableStore | None,
     error_code: str,
 ) -> ConfigUpdateResult:
     _check_notify_scope(scope, project_id)
-    paths = _resolve_paths(runtime_root, allow_volatile_for_test=allow_volatile_for_test)
+    if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
+        raise UsageError(
+            f"expected_revision must be a nonnegative int, got {expected_revision!r}.",
+            code="invalid_argument",
+        )
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
     try:
         with notif_store.policy_guard(paths.root, store=storage):
             previous = notif_store.load_policy_unlocked(paths.root, scope, project_id, store=storage)
             rev = previous["revision"] if expected_revision is None else expected_revision
             next_override = mutator(None if previous["override"] is None else dict(previous["override"]))
+            if next_override is not None:
+                try:
+                    notif_store.validate_override(next_override)
+                except ValueError as exc:
+                    raise UsageError(str(exc), code="invalid_argument") from exc
             updated = notif_store.replace_policy_unlocked(
                 paths.root, scope, rev, next_override, project_id, store=storage
             )
@@ -504,12 +573,17 @@ def notify_setup(
     include_failure_tail: bool = False,
     signing_env: str | None = None,
     expected_revision: int | None = None,
+    env: Mapping[str, str] | None = None,
     allow_volatile_for_test: bool = False,
     storage: DurableStore | None = None,
 ) -> ConfigUpdateResult:
     """Stage a ``0o600`` private webhook credential and configure the notification policy."""
     _check_notify_scope(scope, project_id)
-    paths = _resolve_paths(runtime_root, allow_volatile_for_test=allow_volatile_for_test)
+    try:
+        notif_store.validate_webhook(webhook)
+    except ValueError as exc:
+        raise UsageError(str(exc), code="invalid_webhook_url") from exc
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
     try:
         cred_id = notif_store.stage_webhook(paths.root, webhook, store=storage)
     except (ValueError, StorageError) as exc:
@@ -527,6 +601,7 @@ def notify_setup(
         project_id,
         lambda _cur: override,
         expected_revision=expected_revision,
+        env=env,
         allow_volatile_for_test=allow_volatile_for_test,
         storage=storage,
         error_code="notify_setup_failed",
@@ -537,11 +612,12 @@ def notify_show(
     runtime_root: Path | str,
     *,
     project_id: str | None = None,
+    env: Mapping[str, str] | None = None,
     allow_volatile_for_test: bool = False,
     storage: DurableStore | None = None,
 ) -> dict[str, Any]:
     """Return resolved notification policy metadata without exposing webhook secrets."""
-    paths = _resolve_paths(runtime_root, allow_volatile_for_test=allow_volatile_for_test)
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
     return notif_store.resolve_policy(paths.root, project_id, store=storage)
 
 
@@ -559,6 +635,7 @@ def notify_set(
     signing_env: str | None = None,
     unsigned: bool = False,
     expected_revision: int | None = None,
+    env: Mapping[str, str] | None = None,
     allow_volatile_for_test: bool = False,
     storage: DurableStore | None = None,
 ) -> ConfigUpdateResult:
@@ -568,8 +645,17 @@ def notify_set(
         raise UsageError("Specify either webhook or webhook_env, not both.", code="conflicting_webhook_source")
     if signing_env is not None and unsigned:
         raise UsageError("Specify either signing_env or unsigned, not both.", code="conflicting_signing_source")
-    paths = _resolve_paths(runtime_root, allow_volatile_for_test=allow_volatile_for_test)
-    cred_id = None if webhook is None else notif_store.stage_webhook(paths.root, webhook, store=storage)
+    paths = _resolve_paths(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    cred_id: str | None = None
+    if webhook is not None:
+        try:
+            notif_store.validate_webhook(webhook)
+        except ValueError as exc:
+            raise UsageError(str(exc), code="invalid_webhook_url") from exc
+        try:
+            cred_id = notif_store.stage_webhook(paths.root, webhook, store=storage)
+        except (ValueError, StorageError) as exc:
+            raise OperationalError(f"Notification update failed: {exc}", code="notify_update_failed") from exc
 
     def _mutate(cur: dict[str, Any] | None) -> dict[str, Any]:
         nxt = {} if cur is None else dict(cur)
@@ -601,6 +687,7 @@ def notify_set(
         project_id,
         _mutate,
         expected_revision=expected_revision,
+        env=env,
         allow_volatile_for_test=allow_volatile_for_test,
         storage=storage,
         error_code="notify_update_failed",
@@ -613,6 +700,7 @@ def notify_reset(
     scope: str = "global",
     project_id: str | None = None,
     expected_revision: int | None = None,
+    env: Mapping[str, str] | None = None,
     allow_volatile_for_test: bool = False,
     storage: DurableStore | None = None,
 ) -> ConfigUpdateResult:
@@ -623,6 +711,7 @@ def notify_reset(
         project_id,
         lambda _cur: None,
         expected_revision=expected_revision,
+        env=env,
         allow_volatile_for_test=allow_volatile_for_test,
         storage=storage,
         error_code="notify_update_failed",
@@ -635,6 +724,7 @@ def notify_enable(
     scope: str = "global",
     project_id: str | None = None,
     expected_revision: int | None = None,
+    env: Mapping[str, str] | None = None,
     allow_volatile_for_test: bool = False,
     storage: DurableStore | None = None,
 ) -> ConfigUpdateResult:
@@ -645,6 +735,7 @@ def notify_enable(
         project_id=project_id,
         enabled=True,
         expected_revision=expected_revision,
+        env=env,
         allow_volatile_for_test=allow_volatile_for_test,
         storage=storage,
     )
@@ -656,6 +747,7 @@ def notify_disable(
     scope: str = "global",
     project_id: str | None = None,
     expected_revision: int | None = None,
+    env: Mapping[str, str] | None = None,
     allow_volatile_for_test: bool = False,
     storage: DurableStore | None = None,
 ) -> ConfigUpdateResult:
@@ -666,6 +758,7 @@ def notify_disable(
         project_id=project_id,
         enabled=False,
         expected_revision=expected_revision,
+        env=env,
         allow_volatile_for_test=allow_volatile_for_test,
         storage=storage,
     )

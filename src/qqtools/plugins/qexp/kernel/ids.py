@@ -25,6 +25,7 @@ _GPU_LIST_RE = re.compile(r"^[0-9]+(?:,[0-9]+)*\Z", re.ASCII)
 
 _RESERVED_GROUP_NAMES: frozenset[str] = frozenset({"experiments", "qqtools_internal"})
 _FIXED_SCOPE_KEYS: frozenset[str] = frozenset({"ready:catalog", "ready:standalone", "dep:graph"})
+MAX_GPU_INDEX: Final[int] = 9_999
 
 
 class ProtocolBounds:
@@ -210,7 +211,7 @@ def canonical_gpu_ids(ids: Iterable[int], *, allow_empty: bool = True) -> tuple[
         raise ValidationError("invalid_gpu_ids", "GPU IDs must be an iterable of nonnegative integers.")
     values = tuple(ids)
     for item in values:
-        require_strict_int(item, "gpu_id", min_value=0)
+        require_strict_int(item, "gpu_id", min_value=0, max_value=MAX_GPU_INDEX)
     if not allow_empty and not values:
         raise ValidationError("empty_gpu_ids", "GPU ID list must not be empty.")
     if len(set(values)) != len(values):
@@ -933,6 +934,7 @@ def machine_subset_id(machines: Iterable[MachineName]) -> str:
 
 
 __all__ = (
+    "MAX_GPU_INDEX",
     "AcquisitionId",
     "AttemptId",
     "BindingOwner",

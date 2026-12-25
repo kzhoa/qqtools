@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from qqtools.plugins.qexp.kernel import (
+    PRINCIPAL_CAPABILITY_CEILINGS,
     CapabilityDeniedError,
     ConflictError,
     Digest,
@@ -56,6 +57,7 @@ from qqtools.plugins.qexp.project.layout import ProjectLayout, observation_shard
 from qqtools.plugins.qexp.project.locks import SHARED_LOCK_RANKS, ProjectLockManager
 from qqtools.plugins.qexp.project.obligations import ObligationStore
 from qqtools.plugins.qexp.project.rank_authority import RankAuthorityStore
+from qqtools.plugins.qexp.project.registration import RegisterMachineRequest, RegistrationStore
 from qqtools.plugins.qexp.project.scope_fence import ScopeFenceStore
 from qqtools.plugins.qexp.project.submission import (
     FinalizeSubmissionStepRequest,
@@ -188,6 +190,32 @@ class _Harness:
             dependency_graph=self.dep_graph,
             project_tx=self.tx,
         )
+        self.registrations = RegistrationStore(
+            self.layout,
+            storage=self.storage,
+            locks=self.locks,
+        )
+        for idx, mach in enumerate((_MACHINE_A, _MACHINE_B), start=1):
+            rid = RuntimeId(f"{idx:064x}")
+            gen = Incarnation(f"gen-{mach.value}-1")
+            reg_actor = VerifiedActor(
+                principal=PrincipalKind.CLI,
+                machine_name=mach,
+                runtime_id=rid,
+                registration_generation=gen,
+                capabilities=PRINCIPAL_CAPABILITY_CEILINGS[PrincipalKind.CLI],
+            )
+            self.registrations.register_machine(
+                RegisterMachineRequest(
+                    machine_name=mach,
+                    runtime_id=rid,
+                    shared_root=self.root,
+                    registration_generation=gen,
+                    now_utc=_T0,
+                ),
+                actor=reg_actor,
+            )
+        self.sink.events.clear()
 
 
 def _gpu_item(

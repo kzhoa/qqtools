@@ -693,6 +693,9 @@ def test_dirty_and_corrupt_shard_degrade_honestly(tmp_path: Path) -> None:
     assert res_corrupt.items == ()
     assert qstore.dashboard_summary().coverage.state is CoverageState.UNVERIFIED
     assert qstore.lookup_prefix("dirty-").status == "unverified"
+    id_corrupt = qstore.lookup_id_prefix("dirty-")
+    assert id_corrupt.status == "unverified"
+    assert id_corrupt.coverage.verdict is kernel.ProofVerdict.CORRUPT
 
 
 def test_uninitialized_shards_degrade_honestly(tmp_path: Path) -> None:
@@ -713,6 +716,159 @@ def test_uninitialized_shards_degrade_honestly(tmp_path: Path) -> None:
         assert page.coverage.state is CoverageState.UNVERIFIED
         assert page.items == ()
         assert qstore.lookup_prefix("abc").status == "unverified"
+        assert qstore.lookup_id_prefix("abc").status == "unverified"
+        assert qstore.lookup_exact_name("abc").status == "unverified"
         assert qstore.dashboard_summary().coverage.state is CoverageState.UNVERIFIED
         paused_ids, p_env = qstore.query_paused_queued()
         assert paused_ids == () and p_env.state is CoverageState.UNVERIFIED
+
+
+def test_separated_id_prefix_and_exact_name_lookups_d08(tmp_path: Path) -> None:
+    _layout, _store, proj_store, _ts, _gs, _ptx, obs_index, _verifier, qstore = _setup_env(tmp_path)
+    tid_id = kernel.TaskId("abcd00000001")
+    tid_id_2 = kernel.TaskId("abcd00000002")
+    tid_name = kernel.TaskId("zzzz00000003")
+    tid_name_prefix = kernel.TaskId("zzzz00000004")
+
+    _publish_rows(
+        proj_store,
+        obs_index,
+        [
+            _make_row(tid_id, phase="queued", group_name=_GROUP_A.value, name="other-a"),
+            _make_row(tid_name, phase="queued", group_name=_GROUP_A.value, name="abcd"),
+            _make_row(tid_name_prefix, phase="queued", group_name=_GROUP_A.value, name="abcd-longer"),
+        ],
+    )
+
+    # Combined lookup_prefix remains backward-compatible and sees both ID and name matches.
+    assert qstore.lookup_prefix("abcd").status == "ambiguous"
+
+    # Separated ID-prefix lookup proves unique ID match without name interference.
+    id_res = qstore.lookup_id_prefix("abcd")
+    assert id_res.coverage.state is CoverageState.VERIFIED
+    assert id_res.status == "unique"
+    assert id_res.match is not None and id_res.match.task_id == tid_id.value
+
+    # Separated exact-name lookup matches only exact name (not "abcd-longer" and not ID).
+    name_res = qstore.lookup_exact_name("abcd")
+    assert name_res.coverage.state is CoverageState.VERIFIED
+    assert name_res.status == "unique"
+    assert name_res.match is not None and name_res.match.task_id == tid_name.value
+
+    # Non-existent exact name returns verified not_found even when a longer name starts with it.
+    assert qstore.lookup_exact_name("abc").status == "not_found"
+
+    # Add a second task sharing the ID prefix: lookup_id_prefix becomes ambiguous with only ID matches.
+    _publish_rows(
+        proj_store,
+        obs_index,
+        [_make_row(tid_id_2, phase="queued", group_name=_GROUP_A.value, name="other-b")],
+    )
+    amb_id = qstore.lookup_id_prefix("abcd")
+    assert amb_id.coverage.state is CoverageState.VERIFIED
+    assert amb_id.status == "ambiguous"
+    assert {r.task_id for r in amb_id.matches} == {tid_id.value, tid_id_2.value}
+
+    # Duplicate exact names: 2 matches at limit=2 -> truncated=False; 3rd -> truncated=True.
+    tid_dup_1 = kernel.TaskId("zzzz00000011")
+    tid_dup_2 = kernel.TaskId("zzzz00000012")
+    tid_dup_3 = kernel.TaskId("zzzz00000013")
+    _publish_rows(
+        proj_store,
+        obs_index,
+        [
+            _make_row(tid_dup_1, phase="queued", group_name=_GROUP_A.value, name="dup-exact"),
+            _make_row(tid_dup_2, phase="queued", group_name=_GROUP_A.value, name="dup-exact"),
+        ],
+    )
+    dup2 = qstore.lookup_exact_name("dup-exact", limit=2)
+    assert dup2.coverage.state is CoverageState.VERIFIED
+    assert dup2.status == "ambiguous"
+    assert len(dup2.matches) == 2
+    assert dup2.truncated is False
+
+    _publish_rows(
+        proj_store,
+        obs_index,
+        [_make_row(tid_dup_3, phase="queued", group_name=_GROUP_A.value, name="dup-exact")],
+    )
+    dup3 = qstore.lookup_exact_name("dup-exact", limit=2)
+    assert dup3.coverage.state is CoverageState.VERIFIED
+    assert dup3.status == "ambiguous"
+    assert len(dup3.matches) == 2
+    assert dup3.truncated is True
+
+    # Tombstone/deletion removes task from both lookup_id_prefix and lookup_exact_name.
+    del_scope = observation_shard_scope_key(tid_dup_3)
+    del_tx = kernel.TxId("tx-d08-del-01")
+    proj_store.bump_scope_fences(
+        project.BumpScopeFencesRequest(
+            touches=(
+                project.ScopeTouch(
+                    scope_key=del_scope,
+                    entity_kind="task",
+                    subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                    subject_id=tid_dup_3.value,
+                    min_source_rev=2,
+                    op_kind="delete",
+                ),
+            ),
+            tx_id=del_tx,
+            updated_at=_UTC,
+        ),
+        actor=_actor(),
+    )
+    assert (
+        obs_index.apply_task_deltas(
+            del_scope,
+            del_tx,
+            (MonotonicDelta(del_tx, tid_dup_3.value, (2,), "delete", 1, None),),
+            actor=_actor(),
+        )
+        == "published"
+    )
+    after_del_name = qstore.lookup_exact_name("dup-exact", limit=2)
+    assert after_del_name.status == "ambiguous"
+    assert {r.task_id for r in after_del_name.matches} == {tid_dup_1.value, tid_dup_2.value}
+    assert after_del_name.truncated is False
+    assert qstore.lookup_id_prefix(tid_dup_3.value).status == "not_found"
+
+    # Tight WorkBudget exhaustion returns unverified + truncated with BUDGET_EXHAUSTED.
+    tight_policy = kernel.WorkBudgetPolicy(
+        items_limit=1, operations_limit=1, bytes_limit=64, soft_deadline_ms=1000, initial_batch_size=1
+    )
+    tight_budget = kernel.WorkBudget(tight_policy, clock_ns=lambda: 0)
+    id_exhausted = qstore.lookup_id_prefix("abcd", budget=tight_budget)
+    assert id_exhausted.status == "unverified"
+    assert id_exhausted.truncated is True
+    assert id_exhausted.coverage.reason == ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref()
+    tight_budget_2 = kernel.WorkBudget(tight_policy, clock_ns=lambda: 0)
+    name_exhausted = qstore.lookup_exact_name("dup-exact", budget=tight_budget_2)
+    assert name_exhausted.status == "unverified"
+    assert name_exhausted.truncated is True
+    assert name_exhausted.coverage.reason == ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref()
+
+    # Non-Base32 selector also enforces budget exhaustion during its bounded View '0' read_page probe.
+    # Measure exact ops consumed by a full healthy non-Base32 lookup, then subtract 1 so
+    # session open + manifests succeed and read_page hits BUDGET_EXHAUSTED.
+    measure_policy = kernel.WorkBudgetPolicy(
+        items_limit=64, operations_limit=1000, bytes_limit=16 * 1024 * 1024, soft_deadline_ms=5000, initial_batch_size=1
+    )
+    measure_budget = kernel.WorkBudget(measure_policy, clock_ns=lambda: 0)
+    assert qstore.lookup_id_prefix("dirty-", budget=measure_budget).status == "not_found"
+    probe_ops_limit = measure_budget.snapshot().operations_consumed - 1
+    assert probe_ops_limit >= 1
+    tight_budget_3 = kernel.WorkBudget(
+        kernel.WorkBudgetPolicy(
+            items_limit=64,
+            operations_limit=probe_ops_limit,
+            bytes_limit=16 * 1024 * 1024,
+            soft_deadline_ms=5000,
+            initial_batch_size=1,
+        ),
+        clock_ns=lambda: 0,
+    )
+    non_b32_exhausted = qstore.lookup_id_prefix("dirty-", budget=tight_budget_3)
+    assert non_b32_exhausted.status == "unverified"
+    assert non_b32_exhausted.truncated is True
+    assert non_b32_exhausted.coverage.reason == ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref()

@@ -319,20 +319,38 @@ def compute_task_relative_position(
     return bisect_left(ordered_entries, target_key, key=lambda entry: entry.sort_key)
 
 
-def write_bucket_pages(
-    cow: CowPageStore, inc: str, addr: PersistedBucketAddress, brev: int, entries: Sequence[BucketEntry]
-) -> BucketMeta:
-    """Pack entries strictly sorted by ``(queue_rank, task_id)`` into immutable CoW pages."""
-    ordered = sorted(entries, key=lambda e: e.sort_key)
+def pack_bucket_entry_chunks(
+    entries: Sequence[BucketEntry],
+    *,
+    key_prefix: tuple[Any, ...] = (),
+    already_sorted: bool = False,
+) -> list[list[dict[str, Any]]]:
+    """Pack sorted bucket entries into page-sized row chunks respecting Ready page bounds.
+
+    ``key_prefix`` accounts for exact encoded key bounds (``()`` for legacy 2-tuple pages,
+    ``(bucket_name,)`` for 3-tuple candidate pages).
+    """
+    ordered = entries if already_sorted else sorted(entries, key=lambda e: e.sort_key)
     chunks: list[list[dict[str, Any]]] = []
+    prefix_list = list(key_prefix)
     for row in (e.to_dict() for e in ordered):
         cand = [*chunks[-1], row] if chunks else [row]
-        lo, hi = [cand[0]["queue_rank"], cand[0]["task_id"]], [cand[-1]["queue_rank"], cand[-1]["task_id"]]
+        lo = [*prefix_list, cand[0]["queue_rank"], cand[0]["task_id"]]
+        hi = [*prefix_list, cand[-1]["queue_rank"], cand[-1]["task_id"]]
         size = len(_storage.canonical_json_bytes({"entries": cand, "min_key": lo, "max_key": hi}))
         if chunks and len(cand) <= READY_PAGE_MAX_ENTRIES and size + _HEADER_RESERVE <= READY_PAGE_MAX_BYTES:
             chunks[-1].append(row)
         else:
             chunks.append([row])
+    return chunks
+
+
+def write_bucket_pages(
+    cow: CowPageStore, inc: str, addr: PersistedBucketAddress, brev: int, entries: Sequence[BucketEntry]
+) -> BucketMeta:
+    """Pack entries strictly sorted by ``(queue_rank, task_id)`` into immutable CoW pages."""
+    ordered = sorted(entries, key=lambda e: e.sort_key)
+    chunks = pack_bucket_entry_chunks(ordered, already_sorted=True)
     bhash = _storage.canonical_json_digest(addr.bucket_name)[:8]
     refs = []
     for i, c in enumerate(chunks):

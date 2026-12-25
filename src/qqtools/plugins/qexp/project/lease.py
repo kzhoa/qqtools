@@ -6,7 +6,7 @@ zero ``IntEnum`` lock ranks. Never reads local machine clock cache files.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Final
@@ -21,8 +21,11 @@ from ..kernel import (
     FencingToken,
     LeasePolicy,
     MachineName,
+    PrincipalKind,
+    ScopeKey,
     TaskId,
     ValidationError,
+    VerifiedActor,
     format_utc_seconds,
     is_valid_utc_timestamp,
     parse_utc_strict,
@@ -32,18 +35,35 @@ from ..kernel import (
 )
 from ..storage import (
     AlreadyExistsError,
+    DirectoryStamp,
     DurableStore,
     LockKey,
     MutationFence,
+    StagingArea,
     StrictJsonError,
     canonical_json_bytes,
     canonical_json_digest,
     fenced_mutations,
     require_mapping_exact_keys,
+    scan_directory_resumable_page,
 )
-from .format import FORMAT_VERSION
-from .layout import CLOCK_OBSERVATION_MAX_BYTES, LEASE_MAX_BYTES, LEASE_POLICY_MAX_BYTES, ProjectLayout
+from .format import FORMAT_VERSION, read_project_identity
+from .layout import (
+    CLOCK_OBSERVATION_MAX_BYTES,
+    LEASE_MAX_BYTES,
+    LEASE_POLICY_MAX_BYTES,
+    OBSERVATION_SHARD_COUNT,
+    ProjectLayout,
+)
 from .locks import LockSpec, ProjectLockManager
+from .scope_fence import ScopeEvidence, ScopeFenceStore
+from .task_cell import TaskCellStore
+
+_ALL_OBS_SCOPE_KEYS: Final[tuple[ScopeKey, ...]] = tuple(
+    ScopeKey(f"obs:{idx:02x}") for idx in range(OBSERVATION_SHARD_COUNT)
+)
+_POLICY_GUARD_MAX_ATTEMPTS: Final[int] = 3
+_TASK_SCAN_PAGE_LIMIT: Final[int] = 128
 
 _POLICY_FIELDS: Final[tuple[str, ...]] = tuple(f.name for f in fields(LeasePolicy))
 _POLICY_KEYS: Final[frozenset[str]] = frozenset({"schema_format", *_POLICY_FIELDS})
@@ -70,7 +90,9 @@ def _require_keys(data: object, expected: frozenset[str], record_type: str) -> M
         raise FailClosedError("corrupt_lease_record", str(exc)) from exc
 
 
-def _lock_specs(locks: ProjectLockManager, target: LockKey, *, write: bool) -> tuple[LockSpec, ...]:
+def _lock_specs(
+    locks: ProjectLockManager, target: LockKey, *, write: bool, create: bool | None = None
+) -> tuple[LockSpec, ...]:
     schema_key = locks.schema_key()
     held_paths = {key.canonical_path for key, _ in locks.held_locks() if key.domain == "shared"}
     if target.canonical_path in held_paths:
@@ -78,7 +100,8 @@ def _lock_specs(locks: ProjectLockManager, target: LockKey, *, write: bool) -> t
         if write:
             locks.assert_held(target, min_mode="exclusive")
         return ()
-    target_spec = LockSpec(target, mode="exclusive" if write else "shared", create=write)
+    effective_create = write if create is None else create
+    target_spec = LockSpec(target, mode="exclusive" if write else "shared", create=effective_create)
     if schema_key.canonical_path in held_paths:
         return (target_spec,)
     return (LockSpec(schema_key, mode="shared", create=False), target_spec)
@@ -207,6 +230,11 @@ class LeasePolicyStore:
         with self._locks.acquire_specs(_lock_specs(self._locks, self._locks.project_config_key(), write=False)) as acqs:
             if any(not a.acquired for a in acqs):
                 if all(a.is_missing for a in acqs if not a.acquired):
+                    if self._layout.lease_policy_file.exists() or self._layout.schema_version_file.exists():
+                        raise FailClosedError(
+                            "lease_policy_lock_unavailable",
+                            "Missing lock file for lease_policy on initialized project or existing policy file.",
+                        )
                     return LeasePolicy()
                 raise FailClosedError("lease_policy_lock_unavailable", "Failed to acquire lease policy read lock.")
             try:
@@ -217,19 +245,204 @@ class LeasePolicyStore:
                 return LeasePolicy()
             return _policy_from_dict(raw)
 
+    def _is_initialized(self) -> bool:
+        return self._layout.schema_version_file.exists()
+
+    def _scope_fences(self) -> ScopeFenceStore:
+        identity = read_project_identity(
+            self._layout.shared_root,
+            storage=self._storage,
+            locks=self._locks.hierarchy,
+        )
+        return ScopeFenceStore(
+            self._layout,
+            project_id=identity.project_id,
+            storage=self._storage,
+            locks=self._locks,
+        )
+
+    def _scan_active_claims_unlocked(self) -> bool:
+        """Stream authoritative Task heads outside Rank 69.
+
+        Returns ``True`` if the scan completed cleanly with zero active claims,
+        or ``False`` if ``tasks_dir`` changed during the scan (caller should retry).
+        Raises ``ConflictError`` on any active claim and ``FailClosedError`` on
+        unreadable/corrupt task entries.
+        """
+        tasks_dir = self._layout.tasks_dir
+        task_store = TaskCellStore(
+            self._layout,
+            storage=self._storage,
+            locks=self._locks,
+            staging=StagingArea(self._layout.tmp_dir, "project", "lease_guard"),
+        )
+        cookie: int | None = None
+        stamp: DirectoryStamp | None = None
+        while True:
+            try:
+                page = scan_directory_resumable_page(
+                    tasks_dir,
+                    limit=_TASK_SCAN_PAGE_LIMIT,
+                    resume_cookie=cookie,
+                    expected_stamp=stamp,
+                    suffix="",
+                    select_dirs=True,
+                )
+            except FileNotFoundError as exc:
+                raise FailClosedError(
+                    "tasks_dir_missing",
+                    f"Mandatory tasks directory {tasks_dir} is missing on initialized project.",
+                ) from exc
+            except OSError as exc:
+                raise FailClosedError(
+                    "task_scan_failed",
+                    f"Failed to scan tasks directory {tasks_dir} for active claims: {exc}",
+                ) from exc
+            if page.stamp_changed:
+                return False
+            stamp = page.stamp
+            for task_dir in page.paths:
+                try:
+                    task_id = TaskId(task_dir.name)
+                except ValidationError as exc:
+                    raise FailClosedError(
+                        "corrupt_task_directory",
+                        f"Unrecognized task directory {task_dir.name!r} while checking active claims.",
+                    ) from exc
+                agg = task_store.read_task(task_id, ensure_durable=True)
+                if agg is None:
+                    if task_store.read_tombstone(task_id, ensure_durable=True) is not None:
+                        continue
+                    raise FailClosedError(
+                        "task_head_missing",
+                        f"Task directory {task_dir.name!r} has neither a valid task head nor a tombstone.",
+                    )
+                if agg.active_claim is not None:
+                    raise ConflictError(
+                        "active_claims_present",
+                        f"Cannot modify lease policy while task {task_id.value!r} has an active claim.",
+                    )
+            if page.is_complete:
+                return True
+            cookie = page.next_cookie
+
+    def _capture_obs_evidence_unlocked(self, scope_fences: ScopeFenceStore) -> tuple[ScopeEvidence, ...]:
+        evidence = scope_fences.capture_scope_evidence(_ALL_OBS_SCOPE_KEYS, ensure_durable=True)
+        pending_scopes = [ev.scope_key.value for ev in evidence if not ev.pending_empty]
+        if pending_scopes:
+            raise ConflictError(
+                "active_claims_or_pending_intents",
+                f"Cannot modify lease policy while observation scopes have pending intents: "
+                f"{', '.join(pending_scopes)}.",
+            )
+        return evidence
+
+    def _apply_policy_mutation_unlocked(
+        self,
+        updater: Callable[[LeasePolicy], LeasePolicy],
+        *,
+        read_current: bool,
+    ) -> tuple[LeasePolicy, LeasePolicy]:
+        current = self._read_policy_unlocked() if read_current else LeasePolicy()
+        updated = updater(current)
+        if type(updated) is not LeasePolicy:
+            raise ValidationError("invalid_lease_policy", "Expected LeasePolicy.")
+        self._storage.atomic_replace_json(
+            self._layout.lease_policy_file, _policy_to_dict(updated), max_bytes=LEASE_POLICY_MAX_BYTES
+        )
+        return current, updated
+
+    def _mutate_with_active_claim_guard(
+        self,
+        updater: Callable[[LeasePolicy], LeasePolicy],
+        *,
+        read_current: bool,
+        mutation_fence: MutationFence | None = None,
+    ) -> tuple[LeasePolicy, LeasePolicy]:
+        last_offending: tuple[ScopeKey, ...] = ()
+        became_initialized = False
+        for _ in range(_POLICY_GUARD_MAX_ATTEMPTS):
+            if not self._is_initialized():
+                create_lock = not self._layout.lease_policy_file.exists()
+                with fenced_mutations(mutation_fence):
+                    with self._locks.acquire_specs(
+                        _lock_specs(self._locks, self._locks.project_config_key(), write=True, create=create_lock)
+                    ) as acqs:
+                        if any(not a.acquired for a in acqs):
+                            raise FailClosedError(
+                                "lease_policy_lock_unavailable", "Failed to acquire lease policy write lock."
+                            )
+                        # Re-check under SCHEMA(10, SH) -> PROJECT_CONFIG(69, EX) to close bootstrap TOCTOU.
+                        if self._is_initialized():
+                            became_initialized = True
+                            continue
+                        return self._apply_policy_mutation_unlocked(updater, read_current=read_current)
+
+            # Initialized project: lock-free authoritative Task scan + lock-held obs scope vector proof (N03).
+            became_initialized = False
+            scope_fences = self._scope_fences()
+            before_evidence = self._capture_obs_evidence_unlocked(scope_fences)
+            if not self._scan_active_claims_unlocked():
+                last_offending = ()
+                continue
+            with fenced_mutations(mutation_fence):
+                with self._locks.acquire_specs(
+                    _lock_specs(self._locks, self._locks.project_config_key(), write=True, create=False)
+                ) as acqs:
+                    if any(not a.acquired for a in acqs):
+                        raise FailClosedError(
+                            "lease_policy_lock_unavailable", "Failed to acquire lease policy write lock."
+                        )
+                    offending = scope_fences.verify_scope_evidence_unchanged(
+                        before_evidence,
+                        ensure_durable=True,
+                        fail_on_pending=True,
+                    )
+                    if offending:
+                        last_offending = offending
+                        continue
+                    return self._apply_policy_mutation_unlocked(updater, read_current=read_current)
+        if last_offending:
+            detail = f"changed/pending scopes: {', '.join(k.value for k in last_offending)}"
+        elif became_initialized:
+            detail = "project initialized concurrently"
+        else:
+            detail = "tasks directory changed concurrently"
+        raise ConflictError(
+            "active_claims_or_concurrent_claim",
+            f"Cannot modify lease policy due to concurrent claim activity ({detail}).",
+        )
+
+    def _read_policy_unlocked(self) -> LeasePolicy:
+        try:
+            raw = self._storage.read_json_limited(
+                self._layout.lease_policy_file, max_bytes=LEASE_POLICY_MAX_BYTES, record_type="lease_policy"
+            )
+            return _policy_from_dict(raw)
+        except FileNotFoundError:
+            return LeasePolicy()
+
     def save_lease_policy(self, policy: LeasePolicy, *, mutation_fence: MutationFence | None = None) -> LeasePolicy:
         if type(policy) is not LeasePolicy:
             raise ValidationError("invalid_lease_policy", "Expected LeasePolicy.")
-        with fenced_mutations(mutation_fence):
-            with self._locks.acquire_specs(
-                _lock_specs(self._locks, self._locks.project_config_key(), write=True)
-            ) as acqs:
-                if any(not a.acquired for a in acqs):
-                    raise FailClosedError("lease_policy_lock_unavailable", "Failed to acquire lease policy write lock.")
-                self._storage.atomic_replace_json(
-                    self._layout.lease_policy_file, _policy_to_dict(policy), max_bytes=LEASE_POLICY_MAX_BYTES
-                )
-        return policy
+        _, saved = self._mutate_with_active_claim_guard(
+            lambda _cur: policy,
+            read_current=False,
+            mutation_fence=mutation_fence,
+        )
+        return saved
+
+    def update_lease_policy(
+        self,
+        updater: Callable[[LeasePolicy], LeasePolicy],
+        *,
+        mutation_fence: MutationFence | None = None,
+    ) -> tuple[LeasePolicy, LeasePolicy]:
+        return self._mutate_with_active_claim_guard(
+            updater,
+            read_current=True,
+            mutation_fence=mutation_fence,
+        )
 
 
 def archive_clock_observation(
@@ -289,6 +502,28 @@ def read_task_lease(
     return record
 
 
+def is_live_agent_actor(actor: VerifiedActor) -> bool:
+    """Return True for direct LIVE_AGENT actors and WORKER actors delegated by LIVE_AGENT."""
+    return actor.principal is PrincipalKind.LIVE_AGENT or (
+        actor.principal is PrincipalKind.WORKER and actor.delegator is PrincipalKind.LIVE_AGENT
+    )
+
+
+def claim_holder_matches_actor(
+    claim: Any,
+    actor: VerifiedActor,
+    machine_name: MachineName | None = None,
+) -> bool:
+    """Check exact (machine_name, runtime_id, registration_generation) match against active claim."""
+    if machine_name is not None and claim.machine_name != machine_name:
+        return False
+    return (
+        actor.machine_name == claim.machine_name
+        and actor.runtime_id == claim.runtime_id
+        and actor.registration_generation == claim.registration_generation
+    )
+
+
 def write_task_lease(
     layout: ProjectLayout,
     *,
@@ -296,13 +531,17 @@ def write_task_lease(
     locks: ProjectLockManager,
     record: TaskLeaseRecord,
     mutation_fence: MutationFence | None = None,
+    allow_orphan_initial_replace: bool = False,
+    before_replace: Callable[[], None] | None = None,
 ) -> TaskLeaseRecord:
     """Monotonically update ``tasks/<id>/lease.<token>.json`` without touching ``v<N>.json``.
 
     Caller authority contract: higher-level services (e.g., ``ExecutionClaimService``)
     must hold ``SCHEMA(10, SH) -> TASK(50, EX)`` continuously while verifying that the
     current Task head still carries a matching ``active_claim`` in ``bounded_lease`` mode
-    and ``claimed`` phase before calling this helper.
+    and ``claimed`` phase before calling this helper. When ``allow_orphan_initial_replace``
+    is True and ``record.lease_seq == 1``, an uncommitted orphan sidecar left behind by a
+    crash before initial claim CAS publication may be replaced.
     """
     if type(layout) is not ProjectLayout or type(record) is not TaskLeaseRecord:
         raise ValidationError("invalid_task_lease", "Expected ProjectLayout and TaskLeaseRecord.")
@@ -314,7 +553,9 @@ def write_task_lease(
             existing = read_task_lease(
                 layout, storage=storage, task_id=record.task_id, fencing_token=record.fencing_token
             )
-            if existing is not None:
+            if existing is not None and not (
+                allow_orphan_initial_replace and record.lease_seq == 1 and existing.lease_seq == 1
+            ):
                 if (existing.task_id, existing.attempt_id, existing.fencing_token, existing.machine_name) != (
                     record.task_id,
                     record.attempt_id,
@@ -333,6 +574,7 @@ def write_task_lease(
                 layout.task_lease_file(record.task_id, record.fencing_token),
                 record.to_dict(),
                 max_bytes=LEASE_MAX_BYTES,
+                before_replace=(None if before_replace is None else lambda _tmp_stat: before_replace()),
             )
     return record
 
@@ -341,6 +583,8 @@ __all__ = (
     "LeasePolicyStore",
     "TaskLeaseRecord",
     "archive_clock_observation",
+    "claim_holder_matches_actor",
+    "is_live_agent_actor",
     "read_task_lease",
     "write_task_lease",
 )

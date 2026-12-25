@@ -231,12 +231,11 @@ def _machine_caps(
 
 
 def is_group_working_set_active(_group_summary: Mapping[str, Any]) -> bool:
-    """Return True for published groups in the Project working set.
+    """Return True for all published groups (no age-based eviction or TTL).
 
-    Per qexp_product_spec.md, working-set eviction is agent-owned after seven days of
-    inactivity once coverage is complete and obligations are resolved; offline agents
-    never hide groups. Format 7 v1.5.0 has no eviction producer yet, so published
-    groups remain visible without a read-time TTL or standalone wake sidecar.
+    Per Owner Decision O3=A, Format 7 v1.5.0 keeps all published groups visible
+    regardless of age or inactivity; there is no 7-day eviction producer,
+    separate visibility index, or read-time TTL.
     """
     return True
 
@@ -492,7 +491,7 @@ def list_groups_page(
     attention: bool = False,
     candidate_limit: int = 500,
 ) -> dict[str, Any]:
-    """Bounded cursor-paginated group listing with filter-bound cursors and working-set visibility."""
+    """Bounded cursor-paginated group listing with filter-bound cursors; all published groups remain visible."""
     kernel.require_strict_int(page_size, "page_size", min_value=1, max_value=1000)
     kernel.require_strict_int(candidate_limit, "candidate_limit", min_value=1)
     filters = {

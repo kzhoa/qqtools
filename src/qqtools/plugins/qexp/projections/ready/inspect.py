@@ -274,10 +274,10 @@ def err_env(exc: BaseException, scopes: Sequence[kernel.ScopeKey] = ()) -> cover
 
 
 def _safe_listdir(path: Any) -> list[str]:
-    """Return sorted directory entries or ``[]`` on missing/unreadable paths."""
+    """Return sorted directory entries, or ``[]`` only when the path does not exist."""
     try:
-        return sorted(os.listdir(path)) if path.is_dir() else []
-    except OSError:
+        return sorted(os.listdir(path))
+    except FileNotFoundError:
         return []
 
 

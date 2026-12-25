@@ -10,6 +10,7 @@ from ... import kernel as _k
 from ... import storage as _s
 from ...isolation.contracts import PublishProgressRequestPayload, PublishProgressResponsePayload
 from ...project.layout import TASK_MAX_BYTES, TOMBSTONE_MAX_BYTES, ProjectLayout
+from ...project.registration import RegistrationStore
 from ...project.store import ProjectStore
 from ...project.task_cell import TaskAggregate
 from .reader import (
@@ -84,7 +85,7 @@ def _check_request(
     validated = validate_payload_v3(decoded)
     if _k.Digest(_CODEC.digest(validated)) != req.payload_digest:
         raise _k.ValidationError("payload_digest_mismatch", "payload_digest does not match canonical payload digest.")
-    accepted_ts = now_utc if now_utc is not None else getattr(req, "observed_at", None)
+    accepted_ts = req.observed_at if req.observed_at is not None else now_utc
     stamp = _k.format_utc_seconds(datetime.now(timezone.utc)) if accepted_ts is None else accepted_ts
     if not _k.is_valid_utc_timestamp(stamp):
         raise _k.ValidationError("invalid_utc_timestamp", f"Invalid now_utc: {stamp!r}.")
@@ -153,23 +154,59 @@ def publish_v3_snapshot(
     *,
     actor: _k.VerifiedActor,
     registration_generation: _k.Incarnation,
+    project_id: _k.ProjectId | None = None,
     now_utc: str | None = None,
     fence: _s.MutationFence | None = None,
 ) -> PublishProgressResponsePayload:
-    """Validate and atomically publish a monotonic wire v3 snapshot under ``SHARED:75``."""
+    """Validate and atomically publish a monotonic wire v3 snapshot under ``10 -> 67 -> 75``."""
     payload, stamp = _check_request(req, actor, registration_generation, now_utc)
-    # Eligibility read runs strictly BEFORE acquiring PROGRESS_PROJECTION(75).
-    _verify_task_eligible(project_store.reader.read_task(req.task_id), req, registration_generation)
+    if actor.runtime_id is None:
+        raise _k.AuthorityStaleError(
+            "registration_runtime_mismatch",
+            "PublishProgress actor is missing runtime_id for shared registration verification.",
+        )
+    # Eligibility read runs strictly BEFORE acquiring SCHEMA(10)/MACHINE(67)/PROGRESS_PROJECTION(75).
+    pre_task = _verify_task_eligible(project_store.reader.read_task(req.task_id), req, registration_generation)
+    pre_claim = pre_task.active_claim
+    assert pre_claim is not None
+    if pre_claim.machine_name != actor.machine_name:
+        raise _k.AuthorityStaleError(
+            "registration_machine_mismatch",
+            f"Claim machine {pre_claim.machine_name.value!r} does not match actor {actor.machine_name.value!r}.",
+        )
+    if pre_claim.runtime_id != actor.runtime_id:
+        raise _k.AuthorityStaleError(
+            "registration_runtime_mismatch",
+            "Claim runtime_id does not match actor runtime_id.",
+        )
 
+    expected_project_id = (
+        project_id if project_id is not None else project_store.reader.read_project_identity().project_id
+    )
     layout = project_store.layout
     snap_path = progress_snapshot_path(layout, req.task_id, req.attempt_id)
     lock_key = progress_projection_lock_key(layout, req.task_id)
     durable = _s.DurableStore(codec=_CODEC)
-    with _s.fenced_mutations(fence), project_store.locks.exclusive(lock_key, create=True):
+    reg_store = RegistrationStore(layout, storage=durable, locks=project_store.locks)
+    with (
+        _s.fenced_mutations(fence),
+        reg_store.verify_and_hold_eligible_registration_shared(
+            actor.machine_name,
+            runtime_id=actor.runtime_id,
+            registration_generation=registration_generation,
+            project_id=expected_project_id,
+        ),
+        project_store.locks.exclusive(lock_key, create=True),
+    ):
         # Lock-free revalidation closes cleanup (50 -> 75) race without inverting lock ranks.
         live_task = _revalidate_task_lock_free(project_store, durable, req, registration_generation)
         claim = live_task.active_claim
         assert claim is not None
+        if claim.machine_name != actor.machine_name or claim.runtime_id != actor.runtime_id:
+            raise _k.AuthorityStaleError(
+                "registration_runtime_mismatch",
+                "Live claim machine/runtime changed before progress publication.",
+            )
         existing: dict[str, Any] | None = None
         try:
             raw = durable.read_json_limited(

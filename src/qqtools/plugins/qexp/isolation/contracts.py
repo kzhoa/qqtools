@@ -46,6 +46,7 @@ from ..kernel import (
     ValidationError,
     WaitScope,
     effective_capabilities,
+    is_valid_utc_timestamp,
 )
 from .codec import PROTOCOL_VERSION, CodecError, IntRange, SchemaCodec, StrRule, TupleRule
 
@@ -98,6 +99,19 @@ DRAIN_CONVERGENCE_OBLIGATIONS: Final[frozenset[str]] = frozenset(
         "recovery_rebind_convergence",
     }
 )
+
+
+def is_drain_allowed_obligation(payload: Any) -> bool:
+    """Return True for frozen drain obligations or pinned ``task_cleanup`` acks with evidence."""
+    ob_kind = getattr(payload, "obligation_kind", None)
+    if ob_kind in DRAIN_CONVERGENCE_OBLIGATIONS:
+        return True
+    return (
+        ob_kind == "task_cleanup"
+        and getattr(payload, "obligation_id", None) is not None
+        and bool(getattr(payload, "completed_local_cleanup_acks", ()))
+    )
+
 
 _DEFAULT_MAX_PAYLOAD_BYTES: Final[int] = 65_536
 _LARGE_OBSERVE_MAX_RESPONSE_BYTES: Final[int] = 131_072
@@ -285,6 +299,11 @@ class ObserveScopeStateResponsePayload:
     summary_entries: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     more: bool = False
     task_states: Annotated[tuple[ObservedTaskState, ...], TupleRule(max_len=_OBSERVE_SCOPE_MAX_TASK_STATES)] = ()
+    min_aggregation_needed: int | None = field(default=None, metadata={"omit_if_none": True})
+    outbox_revision: int | None = field(default=None, metadata={"omit_if_none": True})
+    sampled_free_gpu_count: int | None = field(default=None, metadata={"omit_if_none": True})
+    sampled_free_cpu_count: int | None = field(default=None, metadata={"omit_if_none": True})
+    gather_maintenance_task_id: TaskId | None = field(default=None, metadata={"omit_if_none": True})
 
 
 # #4 ObserveCandidates
@@ -447,6 +466,7 @@ class CommitTerminationSignalRequestPayload:
     decision_id: OperationId
     requested_at: str
     reason: ReasonRef | None = None
+    process_identity: ProcessIdentity | None = field(default=None, metadata={"omit_if_none": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -552,6 +572,7 @@ class AdvanceObligationStepRequestPayload:
     draining_only: bool = False
     completed_local_cleanup_acks: tuple[LocalCleanupAckEvidence, ...] = ()
     gather_maintenance_task_id: str | None = field(default=None, metadata={"omit_if_none": True})
+    outbox_continuation: str | None = field(default=None, metadata={"omit_if_none": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -565,6 +586,8 @@ class AdvanceObligationStepResponsePayload:
     more: bool
     idle_blocking: bool
     local_cleanup_intent: LocalCleanupIntent | None = None
+    outbox_continuation: str | None = field(default=None, metadata={"omit_if_none": True})
+    outbox_revision: int | None = field(default=None, metadata={"omit_if_none": True})
 
 
 # #12 PublishProgress
@@ -579,6 +602,16 @@ class PublishProgressRequestPayload:
     progress_seq: Annotated[int, IntRange(min_value=0)]
     payload_json: str
     payload_digest: Digest
+    observed_at: str | None = field(default=None, metadata={"omit_if_none": True})
+
+    def __post_init__(self) -> None:
+        if self.observed_at is not None and (
+            type(self.observed_at) is not str or not is_valid_utc_timestamp(self.observed_at)
+        ):
+            raise ValidationError(
+                "invalid_observed_at",
+                f"observed_at must be a strict UTC timestamp or None, got {self.observed_at!r}.",
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1112,10 +1145,11 @@ def _validate_operation_rules(request: PortRequest[Any], contract: OperationCont
             or delegator is PrincipalKind.CLI_DRAIN
             or not _has_capability(caps, PrincipalCapabilities.ADVANCE_OBLIGATION)
         )
-        if drain_restricted and payload.obligation_kind not in DRAIN_CONVERGENCE_OBLIGATIONS:
+        if drain_restricted and not is_drain_allowed_obligation(payload):
             raise ContractViolationError(
                 f"{kind.value}: obligation_kind {payload.obligation_kind!r} is forbidden under "
-                f"ALLOW_DRAINING / CLI_DRAIN (allowed: {sorted(DRAIN_CONVERGENCE_OBLIGATIONS)!r})",
+                f"ALLOW_DRAINING / CLI_DRAIN (allowed: {sorted(DRAIN_CONVERGENCE_OBLIGATIONS)!r} "
+                "or pinned task_cleanup ack with evidence)",
                 reason=IsolationReasonCode.ALLOW_DRAINING_VIOLATION.to_ref(),
                 operation_kind=kind,
             )
@@ -1275,5 +1309,6 @@ __all__ = (
     "TerminalCommitMode",
     "ValidateAndRenewRegistrationRequestPayload",
     "ValidateAndRenewRegistrationResponsePayload",
+    "is_drain_allowed_obligation",
     "validate_port_request",
 )

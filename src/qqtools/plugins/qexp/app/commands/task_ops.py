@@ -26,6 +26,7 @@ from ...projections.dependencies.index import read_task_depends_on_blob
 from ...projections.observation import ObservationQueryStore
 from ...projections.sink import ProjectionSinkImpl
 from ..notifications.delivery import CompositeProjectionSink, NotificationEventSink
+from ..queries._task_io import assess_claim_ownership, is_supersede_attempt_eligible
 from ..queries.facade import QueryFacade
 from .context import PHASE_HANDLES, resolve_target
 from .models import (
@@ -272,11 +273,37 @@ def invoke_post_mutation_activation(
         return False, warning
 
 
-def _freeze_task(task: project.TaskAggregate) -> FrozenTaskTarget:
+def _freeze_task(
+    task: project.TaskAggregate,
+    *,
+    shared_root: Path | None = None,
+    store: Any = None,
+) -> FrozenTaskTarget:
     rev = task.rev if task.rev is not None else kernel.Revision(0)
     att_id = task.current_attempt.attempt_id if task.current_attempt is not None else None
     ftok = task.active_claim.fencing_token if task.active_claim is not None else None
-    summary = f"{task.name} (group={task.group_name.value})" if task.group_name is not None else task.name
+    group_name = task.group_name.value if task.group_name is not None else None
+    failed_att_id: kernel.AttemptId | None = None
+    if (
+        task.phase == "failed"
+        and task.current_attempt is None
+        and task.last_archive_ref is not None
+        and shared_root is not None
+        and store is not None
+    ):
+        try:
+            verified = project.TaskCellStore(shared_root, storage=store).verify_winning_archive_pair(
+                task, ensure_durable=False
+            )
+            raw_aid = verified.attempt_data.get("attempt_id")
+            if type(raw_aid) is str and raw_aid:
+                failed_att_id = kernel.AttemptId.parse(raw_aid)
+        except _GUARD_ERRORS:
+            raise
+        except (kernel.FailClosedError, kernel.ValidationError, _st.StorageError, OSError, ValueError, TypeError):
+            # Defer authoritative fail-closed error to lock-time retry validation.
+            failed_att_id = None
+    summary = f"{task.name} (group={group_name})" if group_name is not None else task.name
     return FrozenTaskTarget(
         task_id=task.task_id,
         expected_task_rev=kernel.ExpectedRevision(rev),
@@ -284,6 +311,8 @@ def _freeze_task(task: project.TaskAggregate) -> FrozenTaskTarget:
         attempt_id=att_id,
         fencing_token=ftok,
         summary=summary,
+        failed_attempt_id=failed_att_id,
+        group_name=group_name,
     )
 
 
@@ -329,7 +358,7 @@ def _expand_phase_handle(
                     t.task_id.value,
                 )
             )
-        collected.extend(_freeze_task(task) for task in phase_tasks)
+        collected.extend(_freeze_task(task, shared_root=shared_root, store=facade.store) for task in phase_tasks)
     return tuple(collected)
 
 
@@ -386,7 +415,7 @@ def collect_frozen_targets(
                 if task is None:
                     raise OperationalError(f"Task {tid.value} does not exist.", code="task_not_found")
                 seen.add(tid)
-                frozen.append(_freeze_task(task))
+                frozen.append(_freeze_task(task, shared_root=root_path, store=qf.store))
         return tuple(frozen)
 
     return qf.run_read_only(_collect)
@@ -576,6 +605,15 @@ def _check_expected_active_attempt(
     return None
 
 
+SUPERSEDE_DUPLICATE_WARNING: Mapping[str, str] = {
+    "code": "duplicate_execution_warning",
+    "message": (
+        "Superseding an active attempt may leave the previous execution running "
+        "and writing external outputs (duplicate execution risk)."
+    ),
+}
+
+
 def _execute_supersede_step(
     ps: project.ProjectStore,
     act: kernel.VerifiedActor,
@@ -606,6 +644,8 @@ def _execute_supersede_step(
             "mode": "supersede_attempt",
             "attempt_id": target_aid.value,
             "status": outcome.status,
+            "duplicate_execution_warning": True,
+            "warning": SUPERSEDE_DUPLICATE_WARNING["message"],
         }
         if include_reason_detail:
             details["reason"] = reason
@@ -694,14 +734,32 @@ def cancel_tasks(
             expected_rev=exp_rev,
             expected_phase=None if frozen is None else frozen.phase,
         )
+        pending_termination = updated.phase != "cancelled"
+        details: dict[str, Any] = {
+            "phase": updated.phase,
+            "terminate_running": terminate_running,
+            "reason": reason,
+            "pending_termination": pending_termination,
+        }
+        if pending_termination:
+            ownership = assess_claim_ownership(ps.reader, updated)
+            if ownership is not None:
+                details["ownership_observation"] = ownership.to_dict()
+                if ownership.unsupervised:
+                    details["unsupervised_claim"] = True
+                    if is_supersede_attempt_eligible(updated, ownership) and ownership.attempt_id is not None:
+                        details["unsupervised_attempt_id"] = ownership.attempt_id
+            msg = f"Pending termination: {tid.value} ({updated.phase})."
+        else:
+            msg = f"Cancelled {tid.value} (phase={updated.phase})."
         return BatchMutationItem(
             tid,
             "applied",
-            f"Cancelled {tid.value} (phase={updated.phase}).",
+            msg,
             None,
             exp_rev,
             updated.rev,
-            {"phase": updated.phase, "terminate_running": terminate_running, "reason": reason},
+            details,
         )
 
     return _run_item_batch("cancel", shared_root, targets, _step, options=opts, default_error_code="cancel_failed")
@@ -756,6 +814,8 @@ def retry_tasks(
             actor=act,
             expected_rev=exp_rev,
             expected_phase=None if frozen is None else frozen.phase,
+            expected_failed_attempt_id=None if frozen is None else frozen.failed_attempt_id,
+            expected_group_name=None if frozen is None else frozen.group_name,
         )
         return BatchMutationItem(
             tid,
@@ -1020,6 +1080,30 @@ def set_task_placement(
     )
 
 
+def _preserved_placement_details(task: project.TaskAggregate) -> dict[str, Any]:
+    return {
+        "preserved_placement_mode": task.placement.mode.value,
+        "preserved_placement_machines": [m.value for m in task.placement.machines],
+    }
+
+
+def _gather_dry_run_details(
+    machine: kernel.MachineName,
+    slot_phase: str | None,
+    placement_details: Mapping[str, Any],
+    **extra: Any,
+) -> dict[str, Any]:
+    return {
+        "dry_run": True,
+        "machine_name": machine.value,
+        "target_machine": machine.value,
+        "worker": machine.value,
+        "slot_phase": slot_phase,
+        **placement_details,
+        **extra,
+    }
+
+
 def _dry_run_gather(
     operation: str,
     shared_root: Path,
@@ -1054,6 +1138,7 @@ def _dry_run_gather(
                 )
             elif machine is not None:
                 assert slot is not None
+                placement_details = _preserved_placement_details(task)
                 same_active = (
                     slot.phase == "ACTIVE"
                     and slot.active_target is not None
@@ -1071,12 +1156,7 @@ def _dry_run_gather(
                             f"Machine {machine.value} is not eligible for gather.",
                             kernel.ReasonRef("gather", "machine_not_eligible"),
                             expected_rev=kernel.ExpectedRevision(task.rev) if task.rev is not None else None,
-                            details={
-                                "dry_run": True,
-                                "machine_name": machine.value,
-                                "slot_phase": slot_phase,
-                                "eligible": False,
-                            },
+                            details=_gather_dry_run_details(machine, slot_phase, placement_details, eligible=False),
                         )
                     )
                 elif slot_conflict:
@@ -1087,12 +1167,7 @@ def _dry_run_gather(
                             f"Gather slot on {machine.value} is already occupied (phase={slot_phase}).",
                             kernel.ReasonRef("gather", "slot_occupied"),
                             expected_rev=kernel.ExpectedRevision(task.rev) if task.rev is not None else None,
-                            details={
-                                "dry_run": True,
-                                "machine_name": machine.value,
-                                "slot_phase": slot_phase,
-                                "eligible": False,
-                            },
+                            details=_gather_dry_run_details(machine, slot_phase, placement_details, eligible=False),
                         )
                     )
                 elif same_active:
@@ -1102,12 +1177,9 @@ def _dry_run_gather(
                             "skipped",
                             f"Gather noop on {machine.value} (already active for {tid.value}).",
                             expected_rev=kernel.ExpectedRevision(task.rev) if task.rev is not None else None,
-                            details={
-                                "dry_run": True,
-                                "machine_name": machine.value,
-                                "slot_phase": slot_phase,
-                                "gather_status": "noop",
-                            },
+                            details=_gather_dry_run_details(
+                                machine, slot_phase, placement_details, gather_status="noop"
+                            ),
                         )
                     )
                 else:
@@ -1127,12 +1199,7 @@ def _dry_run_gather(
                                 f"Task {tid.value} is not eligible for gather on {machine.value}.",
                                 rej_reason,
                                 expected_rev=kernel.ExpectedRevision(task.rev) if task.rev is not None else None,
-                                details={
-                                    "dry_run": True,
-                                    "machine_name": machine.value,
-                                    "slot_phase": slot_phase,
-                                    "eligible": False,
-                                },
+                                details=_gather_dry_run_details(machine, slot_phase, placement_details, eligible=False),
                             )
                         )
                     else:
@@ -1142,24 +1209,33 @@ def _dry_run_gather(
                                 "skipped",
                                 f"Would arm gather on {machine.value} (slot_phase={slot_phase}).",
                                 expected_rev=kernel.ExpectedRevision(task.rev) if task.rev is not None else None,
-                                details={
-                                    "dry_run": True,
-                                    "machine_name": machine.value,
-                                    "slot_phase": slot_phase,
-                                    "replace_existing": replace_existing,
-                                    "eligible": True,
-                                },
+                                details=_gather_dry_run_details(
+                                    machine,
+                                    slot_phase,
+                                    placement_details,
+                                    replace_existing=replace_existing,
+                                    eligible=True,
+                                ),
                             )
                         )
             else:
                 cur_mach = task.scheduling.gather.target_machine.value if task.scheduling.gather is not None else None
+                ungather_details: dict[str, Any] = {
+                    "dry_run": True,
+                    "current_target_machine": cur_mach,
+                    "eligible": cur_mach is not None,
+                    **_preserved_placement_details(task),
+                }
+                if cur_mach is not None:
+                    ungather_details["target_machine"] = cur_mach
+                    ungather_details["worker"] = cur_mach
                 items.append(
                     BatchMutationItem(
                         tid,
                         "skipped",
                         f"Would ungather {tid.value} (current={cur_mach}).",
                         expected_rev=kernel.ExpectedRevision(task.rev) if task.rev is not None else None,
-                        details={"dry_run": True, "current_target_machine": cur_mach},
+                        details=ungather_details,
                     )
                 )
         return _summarize_batch(f"{operation}:dry_run", items)
@@ -1199,7 +1275,7 @@ def gather_tasks(
         act: kernel.VerifiedActor,
         tid: kernel.TaskId,
         frozen: FrozenTaskTarget | None,
-        _cur: project.TaskAggregate,
+        cur: project.TaskAggregate,
     ) -> BatchMutationItem:
         exp_rev = None if frozen is None else frozen.expected_task_rev
         out = ps.arm_gather(
@@ -1211,6 +1287,7 @@ def gather_tasks(
             ),
             actor=act,
         )
+        src_task = out.task if out.task is not None else cur
         return BatchMutationItem(
             tid,
             _gather_outcome_status(out.status, applied_values=frozenset({"armed"})),
@@ -1218,7 +1295,13 @@ def gather_tasks(
             out.reason,
             exp_rev,
             out.task.rev if out.task else None,
-            {"machine_name": mach.value, "gather_status": out.status},
+            {
+                "machine_name": mach.value,
+                "target_machine": mach.value,
+                "worker": mach.value,
+                "gather_status": out.status,
+                **_preserved_placement_details(src_task),
+            },
         )
 
     return _run_item_batch(
@@ -1252,10 +1335,19 @@ def ungather_tasks(
         act: kernel.VerifiedActor,
         tid: kernel.TaskId,
         frozen: FrozenTaskTarget | None,
-        _cur: project.TaskAggregate,
+        cur: project.TaskAggregate,
     ) -> BatchMutationItem:
         exp_rev = None if frozen is None else frozen.expected_task_rev
         out = ps.ungather(tid, actor=act, expected_rev=exp_rev)
+        src_task = out.task if out.task is not None else cur
+        prev_mach = cur.scheduling.gather.target_machine.value if cur.scheduling.gather is not None else None
+        details: dict[str, Any] = {
+            "gather_status": out.status,
+            **_preserved_placement_details(src_task),
+        }
+        if prev_mach is not None:
+            details["target_machine"] = prev_mach
+            details["worker"] = prev_mach
         return BatchMutationItem(
             tid,
             _gather_outcome_status(out.status, applied_values=frozenset({"ungathered", "cleared"})),
@@ -1263,7 +1355,7 @@ def ungather_tasks(
             out.reason,
             exp_rev,
             out.task.rev if out.task else None,
-            {"gather_status": out.status},
+            details,
         )
 
     return _run_item_batch(

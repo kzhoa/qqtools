@@ -66,6 +66,52 @@ class WatchFrame:
     terminal: bool = False
 
 
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _scalar_str(val: Any) -> str:
+    if isinstance(val, Enum):
+        val = val.value
+    return str(val or "").strip().lower()
+
+
+def _is_reliable_terminal_payload(payload: Any) -> bool:
+    """Return False when a terminal-looking payload reflects a stale/unverified concurrent transition."""
+    if not isinstance(payload, Mapping) and not is_dataclass(payload) and not hasattr(payload, "phase"):
+        return True
+    cov = _field(payload, "coverage")
+    cov_state = _scalar_str(_field(cov, "state")) if cov is not None else ""
+    verdict = _scalar_str(_field(cov, "verdict")) if cov is not None else ""
+    raw_reason = _field(payload, "reason")
+    reason_code = (
+        _scalar_str(_field(raw_reason, "code"))
+        if raw_reason is not None and not isinstance(raw_reason, str)
+        else _scalar_str(raw_reason)
+    )
+    raw_warnings = _field(payload, "warnings")
+    warnings = (
+        {str(w).strip().lower() for w in raw_warnings}
+        if isinstance(raw_warnings, Sequence) and not isinstance(raw_warnings, (str, bytes))
+        else set()
+    )
+    phase = _scalar_str(_field(payload, "phase"))
+    obs_state = _scalar_str(_field(payload, "observation_state"))
+    if phase in {"cleaned", "missing"}:
+        return not cov_state or cov_state == "verified"
+    if (
+        cov_state == "unverified"
+        or verdict == "stale"
+        or reason_code == "concurrent_transition"
+        or "concurrent_transition_detected" in warnings
+        or obs_state == "unavailable"
+    ):
+        return False
+    return True
+
+
 def _terminal_size(width: int | None, height: int | None) -> tuple[int, int]:
     if width is not None and height is not None:
         return (max(1, int(width)), max(1, int(height)))
@@ -549,6 +595,9 @@ class WatchLoop:
                     else:
                         active_text = frame.rendered_human
                     terminal = bool(frame.terminal)
+                    if terminal and not _is_reliable_terminal_payload(payload):
+                        terminal = False
+                        obs_status = "stale"
                 self._last_observation_status = obs_status
 
                 rc = self._render_frame(payload, active_text, terminal=terminal, status=obs_status)

@@ -23,6 +23,7 @@ MAX_CONTINUATION_BYTES: Final[int] = 4_096
 
 _INDEX_UNAVAILABLE = coverage.ProjectionReasonCode.INDEX_UNAVAILABLE
 _VECTOR_CHANGED = coverage.ProjectionReasonCode.VECTOR_CHANGED
+_BUDGET_EXHAUSTED = coverage.ProjectionReasonCode.BUDGET_EXHAUSTED
 _LANES: Final[frozenset[str]] = frozenset({"gpu", "cpu"})
 _QUIESCENCE_MODES: Final[frozenset[str]] = frozenset(
     {"binding_dormancy", "idle_job_probe", "scheduling_readiness", "normal"}
@@ -351,6 +352,7 @@ class _ScanOptions:
     allow_borrow: bool
     stop_on_runnable: bool
     stop_on_primary_demand: bool
+    budget: kernel.WorkBudget | None = None
 
 
 @dataclass(slots=True)
@@ -370,6 +372,11 @@ class _ScanState:
     gather_pending_dep: _PendingDep | None = None
     page_hints: dict[str, tuple[int, int, str]] | None = None
     failure_envelope: coverage.CoverageEnvelope | None = None
+    owner_offset: int | None = None
+    owner_batch_end: int | None = None
+    owner_vector_digest: str | None = None
+    best_candidate: tuple[int, int, str, str] | None = None
+    gather_blocked: bool = False
 
     def note_waiting(self, task_id: kernel.TaskId, scope_keys: Sequence[kernel.ScopeKey]) -> None:
         self.waiting_task_ids.add(task_id)
@@ -388,9 +395,31 @@ class _ScanState:
     def continuation(self, *, max_bytes: int = MAX_CONTINUATION_BYTES) -> dict[str, object] | None:
         if not self.budget_hit:
             return None
-        if self.last_key is None and self.pending_dep is None and self.gather_pending_dep is None:
+        if (
+            self.last_key is None
+            and self.pending_dep is None
+            and self.gather_pending_dep is None
+            and self.owner_offset is None
+            and self.best_candidate is None
+        ):
             return None
         out: dict[str, object] = {}
+        if self.owner_offset is not None:
+            out["owner_offset"] = self.owner_offset
+        if self.owner_batch_end is not None:
+            out["owner_batch_end"] = self.owner_batch_end
+        if self.owner_vector_digest is not None:
+            out["owner_vector_digest"] = self.owner_vector_digest
+        if self.best_candidate is not None:
+            out["best_candidate"] = list(self.best_candidate)
+        if self.gather_blocked:
+            out["gather_blocked"] = True
+        if self.min_aggregation_needed is not None:
+            out["min_aggregation_needed"] = self.min_aggregation_needed
+        if self.min_exceeded_visible_needed is not None:
+            out["min_exceeded_visible_needed"] = self.min_exceeded_visible_needed
+        if self.limit_blocked_group_usage:
+            out["limit_blocked_group_usage"] = dict(sorted(self.limit_blocked_group_usage.items()))
         if self.last_key is not None:
             out["after_key"] = list(self.last_key)
         if self.pending_dep is not None:
@@ -430,6 +459,10 @@ class _ScanState:
                 return out
         if "page_hints" in out:
             out.pop("page_hints", None)
+            if len(_storage.canonical_json_bytes(out, record_type="candidates_cursor")) <= max_bytes:
+                return out
+        if "limit_blocked_group_usage" in out:
+            out.pop("limit_blocked_group_usage", None)
             if len(_storage.canonical_json_bytes(out, record_type="candidates_cursor")) <= max_bytes:
                 return out
         raise kernel.ValidationError(
@@ -534,6 +567,20 @@ def _parse_page_hints(raw: object) -> dict[str, tuple[int, int, str]]:
     return hints
 
 
+def _vector_digest(vector: coverage.CoverageVector) -> str:
+    payload = [
+        [
+            e.scope_key.value,
+            e.incarnation,
+            e.rev,
+            e.view_root,
+            None if e.view_root_digest is None else e.view_root_digest.value,
+        ]
+        for e in sorted(vector.all_entries(), key=lambda x: x.scope_key.value)
+    ]
+    return _storage.canonical_json_digest(payload)
+
+
 def _parse_continuation(
     continuation: Mapping[str, Any] | None,
 ) -> tuple[
@@ -543,9 +590,17 @@ def _parse_continuation(
     _PendingDep | None,
     tuple[kernel.TaskId, ...],
     dict[kernel.ScopeKey, tuple[str, int]],
+    int,
+    int | None,
+    str | None,
+    tuple[int, int, str, str] | None,
+    int | None,
+    int | None,
+    dict[str, int],
+    bool,
 ]:
     if continuation is None:
-        return None, {}, None, None, (), {}
+        return None, {}, None, None, (), {}, 0, None, None, None, None, None, {}, False
     if not isinstance(continuation, Mapping):
         raise kernel.ValidationError("invalid_continuation", "continuation must be a mapping.")
     try:
@@ -574,7 +629,66 @@ def _parse_continuation(
     )
     if waiting_ids and not pinned_versions:
         raise kernel.ValidationError("invalid_continuation", "waiting_task_ids requires pinned_prereq_versions.")
-    return after_key, page_hints, pending_dep, gather_pending_dep, waiting_ids, pinned_versions
+    raw_owner_offset = continuation.get("owner_offset")
+    owner_offset = (
+        0 if raw_owner_offset is None else kernel.require_strict_int(raw_owner_offset, "owner_offset", min_value=0)
+    )
+    raw_owner_batch_end = continuation.get("owner_batch_end")
+    owner_batch_end = (
+        None
+        if raw_owner_batch_end is None
+        else kernel.require_strict_int(raw_owner_batch_end, "owner_batch_end", min_value=owner_offset)
+    )
+    raw_ovd = continuation.get("owner_vector_digest")
+    if raw_ovd is not None and (type(raw_ovd) is not str or not raw_ovd):
+        raise kernel.ValidationError("invalid_continuation", "owner_vector_digest must be a non-empty str.")
+    raw_best = continuation.get("best_candidate")
+    best_candidate: tuple[int, int, str, str] | None = None
+    if raw_best is not None:
+        if type(raw_best) not in (list, tuple) or len(raw_best) != 4:
+            raise kernel.ValidationError("invalid_continuation", "best_candidate must be a 4-item sequence.")
+        role_rank, queue_rank, tid_val = _parse_task_key(raw_best[:3], "best_candidate")
+        scope_val = kernel.ScopeKey(raw_best[3]).value
+        best_candidate = (role_rank, queue_rank, tid_val, scope_val)
+    raw_min_agg = continuation.get("min_aggregation_needed")
+    min_agg = (
+        None if raw_min_agg is None else kernel.require_strict_int(raw_min_agg, "min_aggregation_needed", min_value=0)
+    )
+    raw_min_exc = continuation.get("min_exceeded_visible_needed")
+    min_exc = (
+        None
+        if raw_min_exc is None
+        else kernel.require_strict_int(raw_min_exc, "min_exceeded_visible_needed", min_value=0)
+    )
+    raw_lb = continuation.get("limit_blocked_group_usage")
+    limit_blocked: dict[str, int] = {}
+    if raw_lb is not None:
+        if not isinstance(raw_lb, Mapping):
+            raise kernel.ValidationError("invalid_continuation", "limit_blocked_group_usage must be a mapping.")
+        for k, v in raw_lb.items():
+            if type(k) is not str or not k:
+                raise kernel.ValidationError(
+                    "invalid_continuation", "limit_blocked_group_usage keys must be non-empty str."
+                )
+            limit_blocked[k] = kernel.require_strict_int(v, f"limit_blocked_group_usage[{k}]", min_value=0)
+    raw_gb = continuation.get("gather_blocked", False)
+    gather_blocked = kernel.require_strict_bool(raw_gb, "gather_blocked")
+    return (
+        after_key,
+        page_hints,
+        pending_dep,
+        gather_pending_dep,
+        waiting_ids,
+        pinned_versions,
+        owner_offset,
+        owner_batch_end,
+        raw_ovd,
+        best_candidate,
+        min_agg,
+        min_exc,
+        limit_blocked,
+        gather_blocked,
+    )
 
 
 def _lane_capacities(machine_view: kernel.MachineView, lane: str, cap: int) -> tuple[int, int]:
@@ -589,6 +703,36 @@ def _lane_capacities(machine_view: kernel.MachineView, lane: str, cap: int) -> t
         else 0
     )
     return free_gpus, free_cpus
+
+
+def _admit_hydration_budget(
+    budget: kernel.WorkBudget | None,
+    scan_state: _ScanState,
+) -> tuple[bool, kernel.BudgetReservation | None]:
+    if budget is None:
+        return True, None
+    snap = budget.snapshot()
+    if snap.items_consumed >= budget.policy.items_limit:
+        scan_state.budget_hit = True
+        return False, None
+    res = budget.reserve(max_operations=1)
+    if res is None:
+        scan_state.budget_hit = True
+        return False, None
+    return True, res
+
+
+def _finish_hydration_budget(
+    budget: kernel.WorkBudget | None,
+    res: kernel.BudgetReservation | None,
+    *,
+    consume_item: bool = True,
+) -> None:
+    if res is not None:
+        res.commit(actual_operations=1)
+        if consume_item:
+            assert budget is not None
+            budget.consume_item()
 
 
 class QueueEngine:
@@ -714,30 +858,66 @@ class QueueEngine:
         machine: kernel.MachineName,
         allow_borrow: bool,
         vector_map: Mapping[kernel.ScopeKey, coverage.ScopeVectorEntry],
+        budget: kernel.WorkBudget | None = None,
     ) -> tuple[list[_OwnerContext], coverage.CoverageEnvelope | None]:
+        owners, err, _next_idx = self._load_owners_resumable(
+            scope_keys, machine, allow_borrow, vector_map, budget=budget, start_index=0
+        )
+        return owners, err
+
+    def _read_manifest_budgeted(
+        self,
+        scope_key: kernel.ScopeKey,
+        entry: coverage.ScopeVectorEntry,
+        budget: kernel.WorkBudget | None,
+    ) -> tuple[Any, coverage.CoverageEnvelope | None]:
+        if not entry.view_root:
+            return None, None
+        try:
+            manifest = self._ready_index.read_owner_manifest(
+                scope_key,
+                view_root=entry.view_root,
+                view_root_digest=entry.view_root_digest,
+                budget=budget,
+            )
+            return manifest, None
+        except coverage.ProjectionUnavailableError as exc:
+            if exc.reason is not None and exc.reason.code == _BUDGET_EXHAUSTED.value:
+                return None, _unverified_envelope(_BUDGET_EXHAUSTED, (scope_key,))
+            raise
+
+    def _load_owners_resumable(
+        self,
+        scope_keys: Sequence[kernel.ScopeKey],
+        machine: kernel.MachineName,
+        allow_borrow: bool,
+        vector_map: Mapping[kernel.ScopeKey, coverage.ScopeVectorEntry],
+        budget: kernel.WorkBudget | None = None,
+        *,
+        start_index: int = 0,
+        end_index: int | None = None,
+        reserve_ops: int = 0,
+    ) -> tuple[list[_OwnerContext], coverage.CoverageEnvelope | None, int]:
         owners: list[_OwnerContext] = []
-        for scope_key in scope_keys:
+        stop_index = len(scope_keys) if end_index is None else min(len(scope_keys), end_index)
+        for idx in range(start_index, stop_index):
+            scope_key = scope_keys[idx]
             owner_key = layout.owner_key_from_scope_key(scope_key)
             entry = vector_map.get(scope_key)
             if entry is None:
                 continue
-            manifest = (
-                self._ready_index.read_owner_manifest(
-                    scope_key,
-                    view_root=entry.view_root,
-                    view_root_digest=entry.view_root_digest,
-                )
-                if entry.view_root
-                else None
-            )
             group: project.GroupAggregate | None = None
             worker_entry: project.GroupWorkerEntry | None = None
             role = kernel.AdmissionRole.PRIMARY
             if owner_key.startswith("group."):
                 group = self._reader.read_group(kernel.GroupName(owner_key[6:]), ensure_durable=False)
                 if group is None:
+                    # Only inspect manifest when the group aggregate is missing.
+                    manifest, m_err = self._read_manifest_budgeted(scope_key, entry, budget)
+                    if m_err is not None:
+                        return owners, m_err, idx
                     if manifest and manifest.buckets:
-                        return [], _unverified_envelope(_INDEX_UNAVAILABLE, (scope_key,))
+                        return [], _unverified_envelope(_INDEX_UNAVAILABLE, (scope_key,)), idx
                     continue
                 worker_entry = group.worker_set.get(machine.value)
                 if group.dispatch_state != "active" or worker_entry is None or worker_entry.state != "active":
@@ -747,19 +927,28 @@ class QueueEngine:
                     if worker_entry.scheduling_role == "primary"
                     else kernel.AdmissionRole.BORROW
                 )
-            if role is kernel.AdmissionRole.PRIMARY or allow_borrow:
-                owners.append(
-                    _OwnerContext(
-                        scope_key=scope_key,
-                        owner_key=owner_key,
-                        admission_role=role,
-                        role_rank=0 if role is kernel.AdmissionRole.PRIMARY else 1,
-                        group=group,
-                        worker_entry=worker_entry,
-                        manifest=manifest,
-                    )
+            if role is not kernel.AdmissionRole.PRIMARY and not allow_borrow:
+                continue
+            if budget is not None and owners and reserve_ops > 0:
+                snap = budget.snapshot()
+                rem_ops = budget.policy.operations_limit - snap.operations_consumed - snap.operations_reserved
+                if rem_ops <= reserve_ops:
+                    return owners, _unverified_envelope(_BUDGET_EXHAUSTED, (scope_key,)), idx
+            manifest, m_err = self._read_manifest_budgeted(scope_key, entry, budget)
+            if m_err is not None:
+                return owners, m_err, idx
+            owners.append(
+                _OwnerContext(
+                    scope_key=scope_key,
+                    owner_key=owner_key,
+                    admission_role=role,
+                    role_rank=0 if role is kernel.AdmissionRole.PRIMARY else 1,
+                    group=group,
+                    worker_entry=worker_entry,
+                    manifest=manifest,
                 )
-        return owners, None
+            )
+        return owners, None, stop_index
 
     def _capture_obs_prereq_scopes(
         self,
@@ -795,6 +984,8 @@ class QueueEngine:
         prior_next_index: int = 0,
         prior_gate_state: kernel.DependencyGateState | None = None,
         prior_obs_versions_digest: str | None = None,
+        budget: kernel.WorkBudget | None = None,
+        consume_item: bool = True,
     ) -> tuple[kernel.DependencyGateState | None, tuple[kernel.ScopeKey, ...]]:
         if not prereqs:
             return kernel.DependencyGateState.READY, ()
@@ -821,25 +1012,36 @@ class QueueEngine:
             start_idx = 0
             gate_state = kernel.DependencyGateState.READY
         p_digest = _prereqs_digest(prereqs)
+
+        def _pause_dep(idx: int) -> None:
+            scan_state.pending_dep = _PendingDep(
+                task_key=task_key,
+                bucket_key=bucket_key,
+                bucket_rev=bucket_rev,
+                task_id=task_id,
+                task_rev=task_rev,
+                ready_generation=ready_generation,
+                next_index=idx,
+                prereq_count=len(prereqs),
+                prereqs_digest=p_digest,
+                gate_state=gate_state.value,
+                obs_versions_digest=current_obs_digest,
+            )
+
         for idx in range(start_idx, len(prereqs)):
             if max_hydrations is not None and scan_state.hydrations >= max_hydrations:
                 scan_state.budget_hit = True
-                scan_state.pending_dep = _PendingDep(
-                    task_key=task_key,
-                    bucket_key=bucket_key,
-                    bucket_rev=bucket_rev,
-                    task_id=task_id,
-                    task_rev=task_rev,
-                    ready_generation=ready_generation,
-                    next_index=idx,
-                    prereq_count=len(prereqs),
-                    prereqs_digest=p_digest,
-                    gate_state=gate_state.value,
-                    obs_versions_digest=current_obs_digest,
-                )
+                _pause_dep(idx)
+                return None, prereq_scopes
+            admitted, dep_res = _admit_hydration_budget(budget, scan_state)
+            if not admitted:
+                _pause_dep(idx)
                 return None, prereq_scopes
             scan_state.hydrations += 1
-            status = _inspect.prereq_evidence(prereqs[idx], self._reader).status
+            try:
+                status = _inspect.prereq_evidence(prereqs[idx], self._reader).status
+            finally:
+                _finish_hydration_budget(budget, dep_res, consume_item=consume_item)
             gate_state = _policies.reduce_dependency_gate_state(gate_state, status)
         return gate_state, prereq_scopes
 
@@ -852,6 +1054,7 @@ class QueueEngine:
         task_key: tuple[int, int, str] | None = None,
         bucket_key: str = "",
         bucket_rev: int = 0,
+        budget: kernel.WorkBudget | None = None,
     ) -> tuple[kernel.DependencyGateState | None, tuple[kernel.ScopeKey, ...]]:
         prereqs = _inspect.read_task_prereqs(task, self._reader)
         resolved_key = task_key if task_key is not None else (0, task.scheduling.queue_rank, task.task_id.value)
@@ -865,6 +1068,7 @@ class QueueEngine:
             prereqs,
             scan_state,
             max_hydrations,
+            budget=budget,
         )
 
     def _read_bucket_page(
@@ -1098,13 +1302,27 @@ class QueueEngine:
                 resume_gather_pending_dep,
                 carried_waiting_ids,
                 carried_pinned_versions,
+                resume_owner_offset,
+                resume_owner_batch_end,
+                resume_owner_vector_digest,
+                resume_best_candidate,
+                resume_min_agg,
+                resume_min_exc,
+                resume_limit_blocked,
+                resume_gather_blocked,
             ) = _parse_continuation(continuation)
             scan_state.last_key = after_key
             scan_state.waiting_task_ids.update(carried_waiting_ids)
+            scan_state.best_candidate = resume_best_candidate
+            scan_state.min_aggregation_needed = resume_min_agg
+            scan_state.min_exceeded_visible_needed = resume_min_exc
+            scan_state.limit_blocked_group_usage.update(resume_limit_blocked)
+            scan_state.gather_blocked = resume_gather_blocked
             machine = machine_view.machine_name
             partial_envelope = coverage.CoverageEnvelope(
                 coverage.CoverageState.PARTIAL,
                 kernel.ProofVerdict.INCOMPLETE,
+                reason=_BUDGET_EXHAUSTED.to_ref(),
             )
             if (
                 machine_view.is_stale
@@ -1137,6 +1355,9 @@ class QueueEngine:
             vector_before, capture_fail = self._capture_ready_vector(owner_scopes, extra_scopes)
             if capture_fail is not None or vector_before is None:
                 return capture_fail or _unverified_envelope(_INDEX_UNAVAILABLE)
+            current_vector_digest = _vector_digest(vector_before)
+            if resume_owner_vector_digest is not None and resume_owner_vector_digest != current_vector_digest:
+                return _unverified_envelope(_VECTOR_CHANGED, tuple(owner_scopes), kernel.ProofVerdict.STALE)
 
             def _gather_dep_hook(target: project.TaskAggregate) -> tuple[bool, bool]:
                 gather_state = _ScanState(
@@ -1148,6 +1369,11 @@ class QueueEngine:
                 target_key = (0, target.scheduling.queue_rank, target.task_id.value)
                 target_rev = 0 if target.rev is None else target.rev.value
                 live_prereqs = _inspect.read_task_prereqs(target, self._reader)
+                gather_max_hydrations = (
+                    options.max_task_hydrations
+                    if options.max_task_hydrations is not None
+                    else (options.budget.policy.items_limit if options.budget is not None else None)
+                )
                 gp = resume_gather_pending_dep
                 if (
                     gp is not None
@@ -1167,19 +1393,26 @@ class QueueEngine:
                         gp.ready_generation,
                         live_prereqs,
                         gather_state,
-                        options.max_task_hydrations,
+                        gather_max_hydrations,
                         prior_next_index=gp.next_index,
                         prior_gate_state=kernel.DependencyGateState(gp.gate_state),
                         prior_obs_versions_digest=gp.obs_versions_digest,
+                        budget=options.budget,
+                        consume_item=False,
                     )
                 else:
-                    dep_gate, prereq_scopes = self._evaluate_dependencies(
-                        target,
+                    dep_gate, prereq_scopes = self._hydrate_prereqs(
+                        target_key,
+                        f"gather.{machine.value}",
+                        0,
+                        target.task_id.value,
+                        target_rev,
+                        target.scheduling.ready_generation,
+                        live_prereqs,
                         gather_state,
-                        options.max_task_hydrations,
-                        task_key=target_key,
-                        bucket_key=f"gather.{machine.value}",
-                        bucket_rev=0,
+                        gather_max_hydrations,
+                        budget=options.budget,
+                        consume_item=False,
                     )
                 if gather_state.failure_envelope is not None:
                     scan_state.failure_envelope = gather_state.failure_envelope
@@ -1199,6 +1432,32 @@ class QueueEngine:
                 return is_known, is_infeasible
 
             slot = self._reader.read_gather_slot(machine, ensure_durable=False)
+            gather_decision = None
+            if slot is not None and slot.phase != "IDLE":
+                # Pre-admit and consume the Gather target hydration budget BEFORE eval_gather_slot reads
+                # the target (so infeasible targets are metered too, and nested prereq checks never double-claim).
+                admitted_g, g_res = _admit_hydration_budget(options.budget, scan_state)
+                if not admitted_g:
+                    scan_state.pending_dep = resume_pending_dep
+                    scan_state.gather_pending_dep = resume_gather_pending_dep
+                    if resume_owner_offset > 0 or resume_owner_batch_end is not None:
+                        scan_state.owner_offset = resume_owner_offset
+                        scan_state.owner_batch_end = resume_owner_batch_end
+                        scan_state.owner_vector_digest = resume_owner_vector_digest or current_vector_digest
+                    scan_state.budget_hit = True
+                    scan_state.page_hints = dict(page_hints)
+                    return _ScanOutcome(
+                        candidate=None,
+                        demand_task_id=None,
+                        gather_decision=None,
+                        coverage_proof=None,
+                        coverage_envelope=partial_envelope,
+                        scan_state=scan_state,
+                        gather_blocked=False,
+                    )
+                # Gather prelude charges 1 read op without consuming bucket-scan items so 1-item
+                # WorkBudget slices can still advance Ready bucket progress after Gather evaluation.
+                _finish_hydration_budget(options.budget, g_res, consume_item=False)
             gather_decision = _inspect.eval_gather_slot(
                 slot,
                 machine,
@@ -1208,6 +1467,10 @@ class QueueEngine:
                 _gather_dep_hook,
             )
             if scan_state.budget_hit and scan_state.failure_envelope is None:
+                if resume_owner_offset > 0 or resume_owner_batch_end is not None:
+                    scan_state.owner_offset = resume_owner_offset
+                    scan_state.owner_batch_end = resume_owner_batch_end
+                    scan_state.owner_vector_digest = resume_owner_vector_digest or current_vector_digest
                 scan_state.page_hints = dict(page_hints)
                 return _ScanOutcome(
                     candidate=None,
@@ -1219,10 +1482,54 @@ class QueueEngine:
                     gather_blocked=False,
                 )
             vector_map = {entry.scope_key: entry for entry in vector_before.all_entries()}
+            load_budget_exhausted = False
+            resuming_mid_batch = resume_owner_batch_end is not None and (
+                after_key is not None or resume_pending_dep is not None
+            )
+            effective_batch_cap = resume_owner_batch_end if resuming_mid_batch else None
             if scan_state.failure_envelope is not None:
-                owners, load_err = [], scan_state.failure_envelope
+                owners, load_err, batch_end_idx = [], scan_state.failure_envelope, resume_owner_offset
             else:
-                owners, load_err = self._load_owners(owner_scopes, machine, options.allow_borrow, vector_map)
+                owners, load_err, batch_end_idx = self._load_owners_resumable(
+                    owner_scopes,
+                    machine,
+                    options.allow_borrow,
+                    vector_map,
+                    budget=options.budget,
+                    start_index=resume_owner_offset,
+                    end_index=effective_batch_cap,
+                    reserve_ops=4,
+                )
+            if (
+                scan_state.failure_envelope is None
+                and load_err is not None
+                and load_err.reason is not None
+                and load_err.reason.code == _BUDGET_EXHAUSTED.value
+            ):
+                load_budget_exhausted = True
+                if not owners:
+                    scan_state.pending_dep = resume_pending_dep
+                    scan_state.gather_pending_dep = resume_gather_pending_dep
+                    if batch_end_idx > resume_owner_offset:
+                        scan_state.owner_offset = batch_end_idx
+                        scan_state.owner_batch_end = None
+                        scan_state.owner_vector_digest = current_vector_digest
+                    elif resume_owner_offset > 0:
+                        scan_state.owner_offset = resume_owner_offset
+                        scan_state.owner_batch_end = resume_owner_batch_end
+                        scan_state.owner_vector_digest = resume_owner_vector_digest or current_vector_digest
+                    scan_state.budget_hit = True
+                    scan_state.page_hints = dict(page_hints)
+                    return _ScanOutcome(
+                        candidate=None,
+                        demand_task_id=None,
+                        gather_decision=gather_decision,
+                        coverage_proof=None,
+                        coverage_envelope=partial_envelope,
+                        scan_state=scan_state,
+                        gather_blocked=scan_state.gather_blocked,
+                    )
+                load_err = None
             if scan_state.failure_envelope is not None or load_err is not None:
                 return _ScanOutcome(
                     candidate=None,
@@ -1249,8 +1556,9 @@ class QueueEngine:
             visible_gpu_count = kernel.compute_usable_gpus(machine_view)[0]
             seq = len(heap)
             selected_candidate: kernel.Candidate | None = None
+            selected_candidate_scope: str | None = None
             demand_task_id: kernel.TaskId | None = None
-            gather_blocked_any = False
+            gather_blocked_any = resume_gather_blocked
 
             while heap:
                 if options.max_task_hydrations is not None and scan_state.hydrations >= options.max_task_hydrations:
@@ -1259,11 +1567,23 @@ class QueueEngine:
                 top_kind = heap[0][3]
                 if top_kind == _HEAP_PAGE:
                     if options.max_page_reads is not None and scan_state.page_reads >= options.max_page_reads:
+                        scan_state.pending_dep = resume_pending_dep
                         scan_state.budget_hit = True
                         break
+                    page_res = None
+                    if options.budget is not None:
+                        page_res = options.budget.reserve(max_operations=1)
+                        if page_res is None:
+                            scan_state.pending_dep = resume_pending_dep
+                            scan_state.budget_hit = True
+                            break
                     role_rank, _qk, _tk, _kind, owner_idx, _seq, cursor = heapq.heappop(heap)
                     scan_state.page_reads += 1
-                    raw_entries = self._read_bucket_page(cursor.owner_ctx, cursor.meta.page_refs[cursor.page_idx])
+                    try:
+                        raw_entries = self._read_bucket_page(cursor.owner_ctx, cursor.meta.page_refs[cursor.page_idx])
+                    finally:
+                        if page_res is not None:
+                            page_res.commit(actual_operations=1)
                     after_sort_key = (
                         (after_key[1], after_key[2]) if (after_key is not None and role_rank == after_key[0]) else None
                     )
@@ -1380,9 +1700,18 @@ class QueueEngine:
                     # Charge the live-task read against max_task_hydrations except when budget <= 1,
                     # where a single bounded continuation revalidation preserves forward progress.
                     charged_resume_read = options.max_task_hydrations is None or options.max_task_hydrations > 1
+                    admitted, task_res = _admit_hydration_budget(options.budget, scan_state)
+                    if not admitted:
+                        scan_state.pending_dep = active_pd
+                        break
                     if charged_resume_read:
                         scan_state.hydrations += 1
-                    task, live_ok = self._hydrate_live_task(entry, owner_ctx, machine, scan_state)
+                    try:
+                        task, live_ok = self._hydrate_live_task(entry, owner_ctx, machine, scan_state)
+                    finally:
+                        # Target revalidation on continuation resume charges 1 read op without consuming
+                        # an item so 1-item WorkBudget slices can advance pending_dep.next_index.
+                        _finish_hydration_budget(options.budget, task_res, consume_item=False)
                     if not live_ok:
                         return _ScanOutcome(
                             candidate=None,
@@ -1419,6 +1748,7 @@ class QueueEngine:
                             prior_next_index=active_pd.next_index,
                             prior_gate_state=kernel.DependencyGateState(active_pd.gate_state),
                             prior_obs_versions_digest=active_pd.obs_versions_digest,
+                            budget=options.budget,
                         )
                     else:
                         if not charged_resume_read:
@@ -1430,12 +1760,19 @@ class QueueEngine:
                             task_key=current_key,
                             bucket_key=bucket_key,
                             bucket_rev=bucket_rev,
+                            budget=options.budget,
                         )
                     if scan_state.budget_hit or scan_state.failure_envelope is not None:
                         break
                 else:
+                    admitted, task_res = _admit_hydration_budget(options.budget, scan_state)
+                    if not admitted:
+                        break
                     scan_state.hydrations += 1
-                    task, live_ok = self._hydrate_live_task(entry, owner_ctx, machine, scan_state)
+                    try:
+                        task, live_ok = self._hydrate_live_task(entry, owner_ctx, machine, scan_state)
+                    finally:
+                        _finish_hydration_budget(options.budget, task_res)
                     if not live_ok:
                         return _ScanOutcome(
                             candidate=None,
@@ -1456,6 +1793,7 @@ class QueueEngine:
                         task_key=current_key,
                         bucket_key=bucket_key,
                         bucket_rev=bucket_rev,
+                        budget=options.budget,
                     )
                     if scan_state.budget_hit or scan_state.failure_envelope is not None:
                         break
@@ -1504,11 +1842,23 @@ class QueueEngine:
 
                 if fits_capacity and fits_limit and gather_ok and selected_candidate is None:
                     selected_candidate = self._build_candidate(task, owner_ctx, lane)
+                    selected_candidate_scope = owner_ctx.scope_key.value
                     if options.stop_on_runnable:
                         break
 
+            if selected_candidate is not None and selected_candidate_scope is not None:
+                cur_role_rank = 0 if selected_candidate.admission_role is kernel.AdmissionRole.PRIMARY else 1
+                cur_key = (cur_role_rank, selected_candidate.queue_rank, selected_candidate.task_id.value)
+                if scan_state.best_candidate is None or cur_key < scan_state.best_candidate[:3]:
+                    scan_state.best_candidate = (*cur_key, selected_candidate_scope)
+            scan_state.gather_blocked = gather_blocked_any
+
             if scan_state.failure_envelope is not None or scan_state.budget_hit:
                 if scan_state.budget_hit:
+                    if resume_owner_offset > 0 or load_budget_exhausted or resuming_mid_batch:
+                        scan_state.owner_offset = resume_owner_offset
+                        scan_state.owner_batch_end = batch_end_idx
+                        scan_state.owner_vector_digest = current_vector_digest
                     scan_state.page_hints = self._collect_page_hints(
                         heap,
                         scan_state.last_key,
@@ -1524,6 +1874,95 @@ class QueueEngine:
                     scan_state=scan_state,
                     gather_blocked=gather_blocked_any,
                 )
+
+            if batch_end_idx < len(owner_scopes) and not (
+                options.stop_on_primary_demand and demand_task_id is not None
+            ):
+                scan_state.owner_offset = batch_end_idx
+                scan_state.owner_batch_end = None
+                scan_state.owner_vector_digest = current_vector_digest
+                scan_state.last_key = None
+                scan_state.pending_dep = None
+                scan_state.gather_pending_dep = None
+                scan_state.page_hints = None
+                scan_state.budget_hit = True
+                return _ScanOutcome(
+                    candidate=None,
+                    demand_task_id=None,
+                    gather_decision=gather_decision,
+                    coverage_proof=None,
+                    coverage_envelope=partial_envelope,
+                    scan_state=scan_state,
+                    gather_blocked=gather_blocked_any,
+                )
+
+            if scan_state.best_candidate is not None and not (
+                options.stop_on_primary_demand and demand_task_id is not None
+            ):
+                best_role_rank, _best_qrank, best_tid_str, best_scope_str = scan_state.best_candidate
+                cur_wins = False
+                if selected_candidate is not None:
+                    cur_role_rank = 0 if selected_candidate.admission_role is kernel.AdmissionRole.PRIMARY else 1
+                    cur_key = (cur_role_rank, selected_candidate.queue_rank, selected_candidate.task_id.value)
+                    cur_wins = cur_key <= scan_state.best_candidate[:3]
+                if not cur_wins:
+                    admitted_b, b_res = _admit_hydration_budget(options.budget, scan_state)
+                    if not admitted_b:
+                        scan_state.owner_offset = len(owner_scopes)
+                        scan_state.owner_batch_end = None
+                        scan_state.owner_vector_digest = current_vector_digest
+                        scan_state.budget_hit = True
+                        return _ScanOutcome(
+                            candidate=None,
+                            demand_task_id=None,
+                            gather_decision=gather_decision,
+                            coverage_proof=None,
+                            coverage_envelope=partial_envelope,
+                            scan_state=scan_state,
+                            gather_blocked=gather_blocked_any,
+                        )
+                    try:
+                        best_task = self._reader.read_task(kernel.TaskId(best_tid_str), ensure_durable=False)
+                    finally:
+                        _finish_hydration_budget(options.budget, b_res)
+                    best_owner_key = layout.owner_key_from_scope_key(kernel.ScopeKey(best_scope_str))
+                    best_group = (
+                        self._reader.read_group(kernel.GroupName(best_owner_key[6:]), ensure_durable=False)
+                        if best_owner_key.startswith("group.")
+                        else None
+                    )
+                    best_worker = None if best_group is None else best_group.worker_set.get(machine.value)
+                    group_ok = (not best_owner_key.startswith("group.")) or (
+                        best_group is not None
+                        and best_group.dispatch_state == "active"
+                        and best_worker is not None
+                        and best_worker.state == "active"
+                    )
+                    if best_task is None or best_task.phase != "queued" or best_task.scheduling.paused or not group_ok:
+                        return _ScanOutcome(
+                            candidate=None,
+                            demand_task_id=None,
+                            gather_decision=gather_decision,
+                            coverage_proof=None,
+                            coverage_envelope=_unverified_envelope(
+                                _VECTOR_CHANGED, (kernel.ScopeKey(best_scope_str),), kernel.ProofVerdict.STALE
+                            ),
+                            scan_state=scan_state,
+                            gather_blocked=gather_blocked_any,
+                        )
+                    best_ctx = _OwnerContext(
+                        scope_key=kernel.ScopeKey(best_scope_str),
+                        owner_key=best_owner_key,
+                        admission_role=(
+                            kernel.AdmissionRole.PRIMARY if best_role_rank == 0 else kernel.AdmissionRole.BORROW
+                        ),
+                        role_rank=best_role_rank,
+                        group=best_group,
+                        worker_entry=best_worker,
+                        manifest=None,
+                    )
+                    best_lane, _best_width = _inspect.task_lane_width(best_task)
+                    selected_candidate = self._build_candidate(best_task, best_ctx, best_lane)
 
             proof, envelope = self._finalize_ready_proof(vector_before, scan_state)
             if proof is None:
@@ -1551,6 +1990,7 @@ class QueueEngine:
         *,
         max_task_hydrations: int | None = None,
         max_page_reads: int | None = None,
+        budget: kernel.WorkBudget | None = None,
     ) -> SelectionResult:
         """Select the first fitting runnable task via First-Fit k-way merge and Primary-Before-Borrow."""
         if type(selection_ctx) is not kernel.SelectionContext or type(machine_view) is not kernel.MachineView:
@@ -1577,6 +2017,7 @@ class QueueEngine:
             allow_borrow=selection_ctx.admission_role is kernel.AdmissionRole.BORROW,
             stop_on_runnable=True,
             stop_on_primary_demand=False,
+            budget=budget,
         )
         outcome = self._scan_one(machine_view, frozenset({lane}), usage, continuation, scan_options)
         if isinstance(outcome, coverage.CoverageEnvelope):
@@ -1627,6 +2068,7 @@ class QueueEngine:
         *,
         max_task_hydrations: int | None = None,
         max_page_reads: int | None = None,
+        budget: kernel.WorkBudget | None = None,
     ) -> PrimaryDemandResult:
         """Probe primary demand and mint ``PrimaryEmptinessWitness`` iff proof is clean and empty."""
         checked_lane = _validate_lane(lane)
@@ -1644,6 +2086,7 @@ class QueueEngine:
             allow_borrow=False,
             stop_on_runnable=False,
             stop_on_primary_demand=True,
+            budget=budget,
         )
         outcome = self._scan_one(
             machine_view,
@@ -1754,6 +2197,7 @@ class QueueEngine:
         *,
         max_task_hydrations: int | None = None,
         max_page_reads: int | None = None,
+        budget: kernel.WorkBudget | None = None,
     ) -> QuiescenceProbeResult:
         """Dual-lane quiescence scan; ``idle_job_probe`` separates Gather blocks from runnable work (G-13)."""
         if type(machine_view) is not kernel.MachineView or mode not in _QUIESCENCE_MODES:
@@ -1767,8 +2211,9 @@ class QueueEngine:
             max_task_hydrations=max_task_hydrations,
             max_page_reads=max_page_reads,
             allow_borrow=True,
-            stop_on_runnable=False,
+            stop_on_runnable=(mode == "normal"),
             stop_on_primary_demand=False,
+            budget=budget,
         )
         outcome = self._scan_one(
             machine_view,

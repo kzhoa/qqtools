@@ -45,7 +45,13 @@ from .layout import (
     observation_shard_scope_key,
     ready_owner_scope_key,
 )
-from .lease import LeasePolicyStore, archive_clock_observation, read_task_lease
+from .lease import (
+    LeasePolicyStore,
+    archive_clock_observation,
+    claim_holder_matches_actor,
+    is_live_agent_actor,
+    read_task_lease,
+)
 from .locks import LockSpec, ProjectLockManager
 from .scope_fence import ScopeTouch
 from .task_cell import (
@@ -60,6 +66,7 @@ from .task_cell import (
     TaskCurrentAttempt,
     TaskPublishResult,
     TxDecisionRecord,
+    resolve_archive_terminal_phase,
 )
 from .tx import ProjectTx
 
@@ -951,6 +958,11 @@ class ExecutionLifecycleService:
                 raise kernel.ConflictError("attempt_id_mismatch", "Active attempt_id does not match request.")
             if claim.fencing_token != req.fencing_token:
                 raise kernel.ConflictError("fencing_token_mismatch", "Active fencing_token does not match request.")
+            if is_live_agent_actor(actor) and not claim_holder_matches_actor(claim, actor):
+                raise kernel.ConflictError(
+                    "claim_holder_mismatch",
+                    "LIVE_AGENT actor does not match active claim holder.",
+                )
             if not attempt.launch_consumed:
                 raise kernel.ConflictError("launch_not_consumed", "Cannot sync running before launch is consumed.")
             if attempt.launch_claimant is None:
@@ -1046,7 +1058,7 @@ class ExecutionLifecycleService:
         actor: kernel.VerifiedActor,
         fence: storage.MutationFence | None = None,
     ) -> CommitTerminationOutcome:
-        """Record durable termination-signal evidence on an active or detached live attempt.
+        """Record durable termination-signal evidence on an active live attempt.
 
         Hard invariant (#9): checks ONLY ``PrincipalCapabilities.PUBLISH_EXECUTION_STATE``
         and never requires ``PrincipalCapabilities.SEND_SIGNAL``.
@@ -1090,6 +1102,11 @@ class ExecutionLifecycleService:
             if claim is not None and claim.attempt_id == req.attempt_id:
                 if claim.fencing_token != req.fencing_token:
                     raise kernel.ConflictError("fencing_token_mismatch", "Active fencing_token does not match request.")
+                if is_live_agent_actor(actor) and not claim_holder_matches_actor(claim, actor):
+                    raise kernel.ConflictError(
+                        "claim_holder_mismatch",
+                        "LIVE_AGENT actor does not match active claim holder.",
+                    )
                 if attempt is None or attempt.attempt_id != req.attempt_id:
                     raise kernel.ConflictError("no_active_attempt", "Active attempt record is missing or mismatched.")
                 if attempt.phase != "running":
@@ -1148,29 +1165,10 @@ class ExecutionLifecycleService:
                     raise kernel.ConflictError(
                         "fencing_token_mismatch", "Detached fencing_token does not match request."
                     )
-                target_holder[0] = "detached"
-                decision = TxDecisionRecord(
-                    tx_id=tx_id,
-                    subject_kind=kernel.TxSubjectKind.TERMINATION_SIGNAL,
-                    op_kind="termination_signal",
-                    outcome="committed",
-                    commit_nonce=commit_nonce,
-                    input_digest=input_digest,
-                    rev=target_rev,
-                    summary={
-                        "attempt_id": req.attempt_id.value,
-                        "fencing_token": req.fencing_token.value,
-                        "decision_id": req.decision_id,
-                        "digest": req.signal_digest.value,
-                        "target": "detached",
-                    },
-                )
-                next_agg, pre_commit = self._tasks.prepare_overflows(
-                    agg,
-                    tx_id=tx_id,
-                    add_decisions=(decision,),
-                    updated_at=now_str,
-                    actor=TaskActor.from_verified(actor),
+                raise kernel.ConflictError(
+                    "attempt_superseded",
+                    f"Attempt {req.attempt_id.value!r} was superseded into detached_live_attempts; "
+                    "ordinary termination signal is refused.",
                 )
             event = _upserted_event(
                 next_agg,
@@ -1264,6 +1262,11 @@ class ExecutionLifecycleService:
                 raise kernel.ConflictError("attempt_id_mismatch", "Active attempt_id does not match request.")
             if claim.fencing_token != req.fencing_token:
                 raise kernel.ConflictError("fencing_token_mismatch", "Active fencing_token does not match request.")
+            if is_live_agent_actor(actor) and not claim_holder_matches_actor(claim, actor):
+                raise kernel.ConflictError(
+                    "claim_holder_mismatch",
+                    "LIVE_AGENT actor does not match active claim holder.",
+                )
             if attempt is not None and attempt.attempt_id != req.attempt_id:
                 raise kernel.ConflictError("attempt_id_mismatch", "Current attempt_id does not match request.")
             if (
@@ -1606,13 +1609,16 @@ class ExecutionLifecycleService:
                 raise kernel.ConflictError("attempt_id_mismatch", "Active attempt_id does not match request.")
             if claim.fencing_token != req.fencing_token:
                 raise kernel.ConflictError("fencing_token_mismatch", "Active fencing_token does not match request.")
-            if attempt is not None and (attempt.phase in _POST_LAUNCH_ATTEMPT_PHASES or attempt.launch_consumed):
+            if attempt is not None and (
+                attempt.phase in _POST_LAUNCH_ATTEMPT_PHASES or attempt.launch_consumed or attempt.launch_id is not None
+            ):
                 raise kernel.ConflictError(
                     "claim_already_holder_bound",
                     "Cannot expire a holder_bound claim once launch is authorized or consumed.",
                 )
             is_same_holder = (
                 claim.machine_name == actor.machine_name
+                and claim.runtime_id == actor.runtime_id
                 and claim.registration_generation == actor.registration_generation
             )
             if claim.authority_mode is kernel.AuthorityMode.HOLDER_BOUND and not is_same_holder:
@@ -1623,29 +1629,50 @@ class ExecutionLifecycleService:
             is_holder_prelaunch_close = is_same_holder and (
                 claim.authority_mode is kernel.AuthorityMode.HOLDER_BOUND or req.reason == "authorize_launch_rejected"
             )
+            # Same-holder recovery closing its own unlaunched expired bounded_lease does not need
+            # cross-machine NTP proof against itself, but MUST still verify the lease record exists
+            # and satisfies conservative same-holder expiry (now_utc >= expires_at + holder_bound).
+            is_same_holder_local_expiry = (
+                is_same_holder and req.reason == "prelaunch_lease_expired" and reclaimer_clock is None
+            )
 
             lease_rec: Any = None
             reclaimer_bound: float | None = None
             if not is_holder_prelaunch_close:
-                eval_mono = req.now_monotonic if req.now_monotonic is not None else time.monotonic()
-                if reclaimer_clock is None:
-                    raise kernel.ConflictError(
-                        "reclaimer_clock_unhealthy", "Reclaimer clock observation is required for bounded_lease expiry."
+                if not is_same_holder_local_expiry:
+                    eval_mono = req.now_monotonic if req.now_monotonic is not None else time.monotonic()
+                    if reclaimer_clock is None:
+                        raise kernel.ConflictError(
+                            "reclaimer_clock_unhealthy",
+                            "Reclaimer clock observation is required for bounded_lease expiry.",
+                        )
+                    if reclaimer_clock.provider not in lease_policy.clock_provider_priority:
+                        raise kernel.ConflictError(
+                            "reclaimer_clock_provider_disallowed",
+                            f"Reclaimer clock provider {reclaimer_clock.provider.value!r} is not permitted by lease policy.",
+                        )
+                    obs_age = eval_mono - reclaimer_clock.monotonic_observed_at
+                    if obs_age < 0.0:
+                        raise kernel.ConflictError(
+                            "clock_monotonic_regression", "now_monotonic precedes reclaimer clock observation."
+                        )
+                    if obs_age > lease_policy.clock_observation_max_age_seconds:
+                        raise kernel.ConflictError(
+                            "reclaimer_clock_stale", "Reclaimer clock observation exceeds max age policy."
+                        )
+                    effective_margin = max(
+                        reclaimer_clock.provider_margin_seconds,
+                        lease_policy.clock_provider_margin_seconds,
                     )
-                obs_age = eval_mono - reclaimer_clock.monotonic_observed_at
-                if obs_age < 0.0:
-                    raise kernel.ConflictError(
-                        "clock_monotonic_regression", "now_monotonic precedes reclaimer clock observation."
+                    reclaimer_bound = (
+                        reclaimer_clock.observed_bound_seconds
+                        + obs_age * reclaimer_clock.max_drift_rate
+                        + effective_margin
                     )
-                if obs_age > lease_policy.clock_observation_max_age_seconds:
-                    raise kernel.ConflictError(
-                        "reclaimer_clock_stale", "Reclaimer clock observation exceeds max age policy."
-                    )
-                reclaimer_bound = reclaimer_clock.bound_at(eval_mono)
-                if reclaimer_bound > lease_policy.max_clock_skew_seconds:
-                    raise kernel.ConflictError(
-                        "reclaimer_clock_unhealthy", "Reclaimer clock error bound exceeds lease policy limit."
-                    )
+                    if reclaimer_bound > lease_policy.max_clock_skew_seconds:
+                        raise kernel.ConflictError(
+                            "reclaimer_clock_unhealthy", "Reclaimer clock error bound exceeds lease policy limit."
+                        )
 
                 lease_rec = read_task_lease(
                     self._layout,
@@ -1671,14 +1698,15 @@ class ExecutionLifecycleService:
                     )
 
                 expires_at = kernel.parse_utc_strict(lease_rec.lease_expires_at)
+                eff_reclaimer_bound = 0.0 if reclaimer_bound is None else reclaimer_bound
                 if not kernel.can_reclaim_prelaunch_lease(
                     expires_at,
                     lease_rec.clock_error_bound_seconds,
-                    reclaimer_bound,
+                    eff_reclaimer_bound,
                     now_utc=now_utc,
                 ):
                     allowed_at = kernel.reclaim_allowed_at(
-                        expires_at, lease_rec.clock_error_bound_seconds, reclaimer_bound
+                        expires_at, lease_rec.clock_error_bound_seconds, eff_reclaimer_bound
                     )
                     raise kernel.ConflictError(
                         "lease_not_expired",
@@ -2136,24 +2164,80 @@ class ExecutionLifecycleService:
         actor: kernel.VerifiedActor,
         expected_rev: kernel.ExpectedRevision | int | None = None,
         expected_phase: str | None = None,
+        expected_failed_attempt_id: kernel.AttemptId | str | None = None,
+        expected_group_name: kernel.GroupName | str | None = None,
         tx_id: kernel.TxId | None = None,
         updated_at: datetime | str | None = None,
         fence: storage.MutationFence | None = None,
     ) -> TaskAggregate:
-        """Re-queue a terminal ``failed`` or ``cancelled`` task that is not cleanup-pending."""
+        """Re-queue a terminal ``failed`` task after validating its winning archive pair."""
         _require_type("task_id", task_id, kernel.TaskId)
         _require_type("actor", actor, kernel.VerifiedActor)
         _require_type("tx_id", tx_id, kernel.TxId, optional=True)
         _require_type("fence", fence, storage.MutationFence, optional=True)
         actor.require(kernel.PrincipalCapabilities.MUTATE_QUEUE_CONTROL, operation="retry_task")
         exp_rev_obj = _normalize_expected_rev(expected_rev)
+        exp_failed_aid = (
+            None
+            if expected_failed_attempt_id is None
+            else (
+                expected_failed_attempt_id
+                if type(expected_failed_attempt_id) is kernel.AttemptId
+                else kernel.AttemptId.parse(expected_failed_attempt_id)
+            )
+        )
+        exp_group = (
+            None
+            if expected_group_name is None
+            else (
+                expected_group_name
+                if type(expected_group_name) is kernel.GroupName
+                else kernel.GroupName(expected_group_name)
+            )
+        )
 
         resolved_tx_id = tx_id if tx_id is not None else _generate_tx_id("retry")
         commit_nonce = secrets.token_hex(16)
         now_str = _normalize_utc(updated_at, "updated_at")
         input_digest = _canonical_input_digest("retry", {"task_id": task_id.value})
         head, resolved_exp_rev = self._require_task_head(task_id, expected_rev=exp_rev_obj)
+
+        def _check_replay_decision(existing: TxDecisionRecord) -> None:
+            if (
+                existing.subject_kind is not kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION
+                or existing.op_kind != "retry"
+                or existing.input_digest != input_digest
+            ):
+                raise kernel.ConflictError(
+                    "tx_decision_already_exists",
+                    f"Decision already exists for tx_id={resolved_tx_id.value!r}.",
+                )
+            if exp_failed_aid is not None:
+                recorded_aid = existing.summary.get("failed_attempt_id")
+                if recorded_aid != exp_failed_aid.value:
+                    raise kernel.ConflictError(
+                        "failed_attempt_mismatch",
+                        f"Replayed retry for {task_id.value!r} recorded failed_attempt_id {recorded_aid!r}, expected {exp_failed_aid.value!r}.",
+                    )
+
+        if tx_id is not None:
+            existing_replay = self._tasks.lookup_tx_decision(
+                task_id, resolved_tx_id, snapshot=head, ensure_durable=True
+            )
+            if existing_replay is not None:
+                _check_replay_decision(existing_replay)
+                return head
+
         _check_expected_rev_and_phase(task_id, head, resolved_exp_rev, expected_phase)
+        if exp_group is not None and head.group_name != exp_group:
+            raise kernel.ConflictError(
+                "group_membership_mismatch",
+                f"Task {task_id.value!r} belongs to group {head.group_name!r}, expected {exp_group.value!r}.",
+            )
+        lock_group = head.group_name if head.group_name is not None else exp_group
+        extra_locks: tuple[LockSpec, ...] = (
+            (LockSpec(self._locks.group_key(lock_group), mode="exclusive"),) if lock_group is not None else ()
+        )
         touches = _scope_touches(
             head,
             min_source_rev=head.rev.value + 1,  # type: ignore[union-attr]
@@ -2165,6 +2249,25 @@ class ExecutionLifecycleService:
         def _build(current: TaskAggregate | None) -> tuple[TaskAggregate, Callable[[], None], Sequence[DomainEvent]]:
             agg, target_rev = self._require_current(current, task_id)
             _check_expected_rev_and_phase(task_id, agg, exp_rev_obj, expected_phase, under_lock=True)
+            if agg.group_name != head.group_name:
+                raise kernel.ConflictError(
+                    "group_membership_mismatch",
+                    f"Task {task_id.value!r} group changed from {head.group_name!r} to {agg.group_name!r}.",
+                )
+            if exp_group is not None and agg.group_name != exp_group:
+                raise kernel.ConflictError(
+                    "group_membership_mismatch",
+                    f"Task {task_id.value!r} belongs to group {agg.group_name!r}, expected {exp_group.value!r}.",
+                )
+            if agg.group_name is not None:
+                grp = GroupCellStore(self._layout, storage=self._storage, locks=self._locks).read_group(
+                    agg.group_name, ensure_durable=True
+                )
+                if grp is None:
+                    raise kernel.ConflictError(
+                        "group_not_found",
+                        f"Group {agg.group_name.value!r} does not exist for task {task_id.value!r}.",
+                    )
             if agg.control.cleanup_pending:
                 raise kernel.ConflictError("task_cleanup_pending", f"Task {task_id.value!r} is pending cleanup.")
             if agg.phase not in _RETRYABLE_PHASES:
@@ -2173,6 +2276,67 @@ class ExecutionLifecycleService:
                 )
             if agg.active_claim is not None or agg.current_attempt is not None:
                 raise kernel.ConflictError("task_has_active_attempt", f"Task {task_id.value!r} still has active state.")
+            if agg.detached_live_attempts.total_live_count != 0:
+                raise kernel.ConflictError(
+                    "detached_live_attempts_present",
+                    f"Task {task_id.value!r} still has {agg.detached_live_attempts.total_live_count} "
+                    "detached live attempt(s).",
+                )
+
+            verified = self._tasks.verify_winning_archive_pair(agg, ensure_durable=True)
+            att = verified.attempt_data
+            clm = verified.claim_data
+            att_task_id = att.get("task_id")
+            clm_task_id = clm.get("task_id")
+            att_id = att.get("attempt_id")
+            clm_att_id = clm.get("attempt_id")
+            att_token = att.get("fencing_token")
+            clm_token = clm.get("fencing_token")
+            att_num = att.get("attempt_number")
+            if type(att_num) is not int or att_num < 1:
+                raise kernel.FailClosedError(
+                    "archive_pair_mismatch",
+                    f"Winning archive attempt_number {att_num!r} is invalid for {task_id.value!r}.",
+                    reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+                )
+            expected_att_id = kernel.AttemptId(task_id, att_num).value
+            if (
+                att_task_id != task_id.value
+                or clm_task_id != task_id.value
+                or type(att_id) is not str
+                or att_id != expected_att_id
+                or att_id != clm_att_id
+                or type(att_token) is not int
+                or att_token < 1
+                or type(clm_token) is not int
+                or clm_token < 1
+                or att_token != clm_token
+            ):
+                raise kernel.FailClosedError(
+                    "archive_pair_mismatch",
+                    f"Winning archive pair identity mismatch for {task_id.value!r}.",
+                    reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+                )
+            expected_attempt_number = agg.next_attempt_number - 1
+            if att_num != expected_attempt_number:
+                raise kernel.FailClosedError(
+                    "archive_attempt_stale",
+                    f"Winning archive attempt_number {att_num!r} does not match latest attempt {expected_attempt_number} for {task_id.value!r}.",
+                    reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+                )
+            archived_phase = resolve_archive_terminal_phase(att)
+            if archived_phase != "failed":
+                raise kernel.FailClosedError(
+                    "archive_phase_not_failed",
+                    f"Winning archive terminal phase for {task_id.value!r} is {archived_phase!r}, expected 'failed'.",
+                    reason=project_reason(ProjectReasonCode.DURABILITY_UNKNOWN),
+                )
+            if exp_failed_aid is not None and att_id != exp_failed_aid.value:
+                raise kernel.ConflictError(
+                    "failed_attempt_mismatch",
+                    f"Task {task_id.value!r} latest failed attempt is {att_id!r}, expected {exp_failed_aid.value!r}.",
+                )
+
             new_control = replace(
                 agg.control,
                 cancellation_requested_at=None,
@@ -2188,7 +2352,7 @@ class ExecutionLifecycleService:
                 commit_nonce=commit_nonce,
                 input_digest=input_digest,
                 rev=target_rev,
-                summary={"previous_phase": agg.phase},
+                summary={"previous_phase": agg.phase, "failed_attempt_id": att_id},
             )
             next_agg, pre_commit = self._tasks.prepare_overflows(
                 agg,
@@ -2223,7 +2387,10 @@ class ExecutionLifecycleService:
             actor=actor,
             updated_at=now_str,
             fence=fence,
+            extra_locks=extra_locks,
         )
+        if res.outcome == "replayed" and res.decision is not None:
+            _check_replay_decision(res.decision)
         return _unwrap_task_publish(res, task_id, "retry")
 
     def cancel_task_in_tx(

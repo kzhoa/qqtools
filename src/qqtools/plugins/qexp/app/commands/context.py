@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import shlex
 import stat
 from collections.abc import Mapping
 from dataclasses import replace
@@ -15,7 +16,7 @@ from typing import Any, Final, Literal
 from ...kernel import FailClosedError, GroupName, MachineName, ProjectId, TaskId, ValidationError, format_utc_seconds
 from ...machine.config import MachineConfigStore
 from ...machine.errors import MachineError
-from ...machine.paths import MachinePaths
+from ...machine.paths import DEFAULT_MACHINE_RUNTIME_ROOT, MachinePaths
 from ...machine.registry import ProjectBinding, ProjectRegistry, RegistrySnapshot, validate_canonical_shared_root
 from ...project.format import FORMAT_VERSION, read_project_identity, validate_project_schema
 from ...project.layout import ProjectLayout, lexical_absolute_path, validate_no_symlink_components
@@ -68,8 +69,17 @@ def _utc_now() -> str:
     return format_utc_seconds(datetime.now(timezone.utc))
 
 
-def _runtime_path(runtime_root: Path | str) -> Path:
-    return lexical_absolute_path(os.path.expanduser(os.fspath(runtime_root)))
+def _expand_home(raw: str, env: Mapping[str, str] | None = None) -> str:
+    """Expand ``~`` / ``~/...`` using ``env["HOME"]`` when provided, else ``os.path.expanduser``."""
+    if env is not None and (raw == "~" or raw.startswith("~/")):
+        home = env.get("HOME")
+        if home:
+            return home if raw == "~" else f"{home.rstrip('/')}/{raw[2:]}"
+    return os.path.expanduser(raw)
+
+
+def _runtime_path(runtime_root: Path | str, *, env: Mapping[str, str] | None = None) -> Path:
+    return lexical_absolute_path(_expand_home(os.fspath(runtime_root), env))
 
 
 def _cwd_path(invocation_cwd: Path | str | None) -> Path:
@@ -97,14 +107,22 @@ def _read_local_json(
         ) from exc
 
 
-def _normalize_shared_root(value: str | Path, *, invocation_cwd: Path) -> Path:
-    raw = os.path.expanduser(os.fspath(value))
+def _normalize_shared_root(
+    value: str | Path,
+    *,
+    invocation_cwd: Path,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    raw = _expand_home(os.fspath(value), env)
     if not raw or "\x00" in raw:
         raise UsageError("Project path must be non-empty without NUL bytes.", code="invalid_project_path")
     joined = raw if posixpath.isabs(raw) else posixpath.join(os.fspath(invocation_cwd), raw)
-    raw_clean = joined.rstrip("/") or "/"
-    raw_control = raw_clean if posixpath.basename(raw_clean) == ".qexp" else f"{raw_clean}/.qexp"
     try:
+        validate_no_symlink_components(joined)
+        raw_clean = posixpath.normpath(joined)
+        if not raw_clean.startswith("/"):
+            raw_clean = f"/{raw_clean}"
+        raw_control = raw_clean if posixpath.basename(raw_clean) == ".qexp" else f"{raw_clean.rstrip('/')}/.qexp"
         validate_no_symlink_components(raw_control)
     except (SymlinkRejectedError, InvalidFileTypeError, ValidationError) as exc:
         raise OperationalError(
@@ -113,6 +131,17 @@ def _normalize_shared_root(value: str | Path, *, invocation_cwd: Path) -> Path:
             remediation=(RemediationStep("Use a real directory path with no symlink components"),),
         ) from exc
     return lexical_absolute_path(raw_control)
+
+
+def runtime_root_flag(runtime_root: Path | str | None, *, env: Mapping[str, str] | None = None) -> str:
+    """Return ``'--runtime-root <quoted> '`` when ``runtime_root`` differs from default, else ``''``."""
+    if runtime_root is None:
+        return ""
+    env_map = os.environ if env is None else env
+    default_raw = _expand_home(DEFAULT_MACHINE_RUNTIME_ROOT, env_map)
+    default_root = os.path.normpath(os.path.abspath(default_raw))
+    actual_root = os.path.normpath(os.path.abspath(_expand_home(os.fspath(runtime_root), env_map)))
+    return f"--runtime-root {shlex.quote(os.fspath(runtime_root))} " if actual_root != default_root else ""
 
 
 def _load_schema_and_identity(
@@ -128,7 +157,12 @@ def _load_schema_and_identity(
         raise OperationalError(
             f"Project root (source: {source}) is not initialized: {_disp(shared_root)}",
             code="project_not_initialized",
-            remediation=(RemediationStep("Initialize a Format-7 project", f"qexp project init {_disp(shared_root)}"),),
+            remediation=(
+                RemediationStep(
+                    "Initialize a Format-7 project",
+                    f"qexp project init {shlex.quote(os.fspath(shared_root))}",
+                ),
+            ),
             details={"shared_root": str(shared_root), "source": source},
         )
     try:
@@ -136,7 +170,11 @@ def _load_schema_and_identity(
         identity = read_project_identity(shared_root, storage=store)
     except FailClosedError as exc:
         rem = (
-            (RemediationStep("Upgrade legacy projects with the external offline migration tool"),)
+            (
+                RemediationStep(
+                    "Follow the Format-7 L3 archive-and-reinitialize cutover runbook in docs/spec/qexp/qexp_upgrade_guide.md"
+                ),
+            )
             if exc.code == "unsupported_project_format"
             else ()
         )
@@ -175,7 +213,7 @@ def _load_registry_snapshot(
         return None
     try:
         paths = MachinePaths.resolve(
-            _runtime_path(runtime_root), env=env, allow_volatile_for_test=allow_volatile_for_test
+            _runtime_path(runtime_root, env=env), env=env, allow_volatile_for_test=allow_volatile_for_test
         )
         return ProjectRegistry(paths).load_snapshot()
     except MachineError as exc:
@@ -184,9 +222,9 @@ def _load_registry_snapshot(
         ) from exc
 
 
-def saved_context_path(runtime_root: Path | str) -> Path:
+def saved_context_path(runtime_root: Path | str, *, env: Mapping[str, str] | None = None) -> Path:
     """Return ``<runtime_root>/cli/saved-context.json`` without dereferencing symlinks."""
-    return _runtime_path(runtime_root) / "cli" / "saved-context.json"
+    return _runtime_path(runtime_root, env=env) / "cli" / "saved-context.json"
 
 
 def _coerce(value: Any, cls: type[Any]) -> Any:
@@ -215,20 +253,29 @@ def save_context(
     project_id: ProjectId | str | None = None,
     storage: DurableStore | None = None,
     invocation_cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> Path:
     """Persist the default project context atomically via ``DurableStore``."""
     store = storage if storage is not None else DurableStore()
-    canonical = _normalize_shared_root(shared_root, invocation_cwd=_cwd_path(invocation_cwd))
+    canonical = _normalize_shared_root(shared_root, invocation_cwd=_cwd_path(invocation_cwd), env=env)
     pid_val = None if project_id is None else _coerce(project_id, ProjectId).value
     record = SavedContextRecord(shared_root=str(canonical), project_id=pid_val, updated_at=_utc_now())
-    return _write_local_json(store, saved_context_path(runtime_root), record.to_dict(), SAVED_CONTEXT_MAX_BYTES)
+    return _write_local_json(
+        store, saved_context_path(runtime_root, env=env), record.to_dict(), SAVED_CONTEXT_MAX_BYTES
+    )
 
 
-def load_saved_context(runtime_root: Path | str, *, storage: DurableStore | None = None) -> SavedContextRecord | None:
+def load_saved_context(
+    runtime_root: Path | str,
+    *,
+    storage: DurableStore | None = None,
+    env: Mapping[str, str] | None = None,
+) -> SavedContextRecord | None:
     """Load the persisted default project context, returning ``None`` when absent."""
     store = storage if storage is not None else DurableStore()
-    target = saved_context_path(runtime_root)
-    rem = (RemediationStep("Reset saved project context", "qexp use --clear"),)
+    target = saved_context_path(runtime_root, env=env)
+    rt_flag = runtime_root_flag(runtime_root, env=env)
+    rem = (RemediationStep("Reset saved project context", f"qexp {rt_flag}use --clear"),)
     data = _read_local_json(
         target,
         store=store,
@@ -243,7 +290,7 @@ def load_saved_context(runtime_root: Path | str, *, storage: DurableStore | None
     try:
         ver = require_strict_int(data["schema_version"], field_name="schema_version", min_value=1, max_value=1)
         shared_root = require_strict_str(data["shared_root"], field_name="shared_root")
-        if not shared_root:
+        if not shared_root.strip():
             raise StrictJsonError("invalid_field_value", "saved_context", "shared_root must be non-empty.")
         return SavedContextRecord(
             shared_root, _opt_str(data, "project_id", ProjectId), _opt_str(data, "updated_at"), ver
@@ -256,10 +303,15 @@ def load_saved_context(runtime_root: Path | str, *, storage: DurableStore | None
         ) from exc
 
 
-def clear_saved_context(runtime_root: Path | str, *, storage: DurableStore | None = None) -> bool:
+def clear_saved_context(
+    runtime_root: Path | str,
+    *,
+    storage: DurableStore | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
     """Delete ``<runtime_root>/cli/saved-context.json`` if present (same-inode safe)."""
     store = storage if storage is not None else DurableStore()
-    target = saved_context_path(runtime_root)
+    target = saved_context_path(runtime_root, env=env)
     try:
         st = os.lstat(target)
     except FileNotFoundError:
@@ -342,8 +394,13 @@ def _parse_optional_pid(raw: object) -> ProjectId | None:
     raise OperationalError(f"Invalid expected project_id type: {type(raw).__name__}.", code="corrupt_saved_context")
 
 
-def _resolve_manifest_path(manifest_path: str | Path, *, invocation_cwd: Path) -> Path:
-    raw = os.path.expanduser(os.fspath(manifest_path))
+def _resolve_manifest_path(
+    manifest_path: str | Path,
+    *,
+    invocation_cwd: Path,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    raw = _expand_home(os.fspath(manifest_path), env)
     if not raw or "\x00" in raw:
         raise UsageError("Manifest path must be non-empty without NUL bytes.", code="invalid_manifest_path")
     joined = raw if posixpath.isabs(raw) else posixpath.join(os.fspath(invocation_cwd), raw)
@@ -377,12 +434,18 @@ def _discover_ancestor_project(start_dir: Path) -> Path | None:
     return None
 
 
-def machine_not_initialized_error() -> OperationalError:
+def machine_not_initialized_error(
+    *,
+    runtime_root: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> OperationalError:
     """Construct the standard error when local agent runtime configuration is missing."""
+    rt_flag = runtime_root_flag(runtime_root, env=env)
+    cmd = f"qexp {rt_flag}agent init --machine <name>"
     return OperationalError(
-        "Local agent runtime is not initialized; run 'qexp agent init --machine <name>' first.",
+        f"Local agent runtime is not initialized; run '{cmd}' first.",
         code="machine_not_initialized",
-        remediation=(RemediationStep("Initialize local agent runtime", "qexp agent init --machine <name>"),),
+        remediation=(RemediationStep("Initialize local agent runtime", cmd),),
     )
 
 
@@ -394,13 +457,37 @@ def _verify_local_binding(
     allow_volatile_for_test: bool = False,
 ) -> ProjectResolution:
     if runtime_root is None:
-        raise machine_not_initialized_error()
+        raise machine_not_initialized_error(runtime_root=runtime_root, env=env)
     paths = MachinePaths.resolve(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
     cfg = MachineConfigStore(paths).load_readonly()
     if cfg is None:
-        raise machine_not_initialized_error()
+        raise machine_not_initialized_error(runtime_root=paths.root, env=env)
     canonical_root = validate_canonical_shared_root(res.shared_root)
     snap = _load_registry_snapshot(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
+    mismatched = (
+        None
+        if snap is None
+        else next(
+            (
+                b
+                for b in snap.bindings
+                if b.project_id == res.project_id
+                and b.shared_root == canonical_root
+                and b.machine_name != cfg.machine_name
+            ),
+            None,
+        )
+    )
+    if mismatched is not None:
+        raise OperationalError(
+            f"Project binding machine name {mismatched.machine_name.value!r} does not match "
+            f"configured local machine name {cfg.machine_name.value!r}.",
+            code="name_mismatch",
+            details={
+                "binding_machine_name": mismatched.machine_name.value,
+                "configured_machine_name": cfg.machine_name.value,
+            },
+        )
     binding = (
         None
         if snap is None
@@ -417,11 +504,15 @@ def _verify_local_binding(
         )
     )
     if binding is None:
+        rt_flag = runtime_root_flag(paths.root, env=env)
         raise OperationalError(
             f"Current machine {cfg.machine_name.value!r} does not have an enabled local binding for project {res.project_root}.",
             code="project_not_bound",
             remediation=(
-                RemediationStep("Register this project locally", f"qexp project register {res.project_root}"),
+                RemediationStep(
+                    "Register this project locally",
+                    f"qexp {rt_flag}project register {shlex.quote(os.fspath(res.project_root))}",
+                ),
             ),
         )
     return replace(res, machine_name=cfg.machine_name) if res.machine_name is None else res
@@ -444,13 +535,15 @@ def resolve_project(
     store = storage if storage is not None else DurableStore()
     env_map: Mapping[str, str] = os.environ if env is None else env
     cwd = _cwd_path(invocation_cwd)
-    resolved_manifest = None if manifest_path is None else _resolve_manifest_path(manifest_path, invocation_cwd=cwd)
+    resolved_manifest = (
+        None if manifest_path is None else _resolve_manifest_path(manifest_path, invocation_cwd=cwd, env=env_map)
+    )
 
     def _open(
         raw: str | Path, src: ProjectSource, mach: MachineName | None = None, pid: ProjectId | None = None
     ) -> ProjectResolution:
         res = _load_schema_and_identity(
-            _normalize_shared_root(raw, invocation_cwd=cwd),
+            _normalize_shared_root(raw, invocation_cwd=cwd, env=env_map),
             source=src,
             store=store,
             machine_name=mach,
@@ -508,7 +601,10 @@ def resolve_project(
         saved_pid = _parse_optional_pid(saved_context.get("project_id"))
     elif isinstance(saved_context, (str, Path)):
         saved_root = saved_context
-    elif runtime_root is not None and (loaded := load_saved_context(runtime_root, storage=store)) is not None:
+    elif (
+        runtime_root is not None
+        and (loaded := load_saved_context(runtime_root, storage=store, env=env_map)) is not None
+    ):
         saved_root, saved_pid = loaded.shared_root, _parse_optional_pid(loaded.project_id)
     if saved_root is not None:
         return _open(saved_root, "saved", pid=saved_pid)
@@ -568,11 +664,11 @@ def resolve_doctor_project_root(
                     binding = next((b for b in snap.bindings if b.project_id.value == raw_arg), None)
                     if binding is not None:
                         return Path(binding.shared_root), "cli"
-        return _normalize_shared_root(raw_arg, invocation_cwd=invocation_cwd), "cli"
+        return _normalize_shared_root(raw_arg, invocation_cwd=invocation_cwd, env=env_map), "cli"
 
     discovered_cwd = _discover_ancestor_project(invocation_cwd)
     if discovered_cwd is not None:
-        return _normalize_shared_root(discovered_cwd, invocation_cwd=invocation_cwd), "cwd_ancestor"
+        return _normalize_shared_root(discovered_cwd, invocation_cwd=invocation_cwd, env=env_map), "cwd_ancestor"
     return None
 
 
@@ -589,7 +685,7 @@ def _task_dir_exists(layout: ProjectLayout, task_id: TaskId) -> bool:
 
 
 def _require_verified_coverage(state: CoverageState, selector: str, *, reason_code: str | None = None) -> None:
-    if state in {CoverageState.UNVERIFIED, CoverageState.INCOMPLETE}:
+    if state is not CoverageState.VERIFIED:
         raise OperationalError(
             f"Cannot safely resolve target {_disp(selector)!r} while observation coverage is {state.value}.",
             code="coverage_unverified",
@@ -654,44 +750,57 @@ def resolve_target(
         exact_tid: TaskId | None = TaskId(target)
     except ValidationError:
         exact_tid = None
-    if (
-        exact_tid is not None
-        and shared_root is not None
-        and _task_dir_exists(ProjectLayout(lexical_absolute_path(shared_root)), exact_tid)
-    ):
-        return TargetResolution(selector=target, kind="exact_id", task_id=exact_tid, task_ids=(exact_tid,))
+    if exact_tid is not None and shared_root is not None:
+        if _task_dir_exists(ProjectLayout(lexical_absolute_path(shared_root)), exact_tid):
+            return TargetResolution(selector=target, kind="exact_id", task_id=exact_tid, task_ids=(exact_tid,))
+        if mode == "plumbing":
+            return TargetResolution(selector=target, kind="exact_id", task_id=exact_tid, task_ids=(exact_tid,))
+        raise OperationalError(
+            f"Task {_disp(target)!r} was not found.",
+            code="task_not_found",
+            remediation=(RemediationStep("List recent tasks", "qexp ps"),),
+        )
 
     is_glob = any(ch in _GLOB_CHARS for ch in target)
     if query_store is not None and not is_glob:
-        prefix_res = query_store.lookup_prefix(target, limit=candidate_limit)
-        reason_code = None if prefix_res.coverage.reason is None else prefix_res.coverage.reason.code
-        state = CoverageState.UNVERIFIED if prefix_res.status == "unverified" else prefix_res.coverage.state
-        _require_verified_coverage(state, target, reason_code=reason_code)
-        if prefix_res.status == "unique" and prefix_res.match is not None:
-            if mode != "read" and not prefix_res.match.task_id.startswith(target):
-                raise UsageError(
-                    f"Target {_disp(target)!r} matched a name, not a TaskId prefix.", code="invalid_mutation_target"
-                )
-            tid = TaskId(prefix_res.match.task_id)
+        id_res = query_store.lookup_id_prefix(target, limit=candidate_limit)
+        id_reason = None if id_res.coverage.reason is None else id_res.coverage.reason.code
+        id_state = CoverageState.UNVERIFIED if id_res.status == "unverified" else id_res.coverage.state
+        _require_verified_coverage(id_state, target, reason_code=id_reason)
+        if id_res.status == "unique" and id_res.match is not None:
+            tid = TaskId(id_res.match.task_id)
             return TargetResolution(
-                selector=target, kind="unique_prefix", task_id=tid, task_ids=(tid,), coverage=prefix_res.coverage
+                selector=target, kind="unique_prefix", task_id=tid, task_ids=(tid,), coverage=id_res.coverage
             )
-        if prefix_res.status == "ambiguous":
-            cands = (
-                prefix_res.matches
-                if mode == "read"
-                else tuple(r for r in prefix_res.matches if r.task_id.startswith(target))
-            )
-            if mode != "read" and not cands:
-                raise UsageError(
-                    f"Target {_disp(target)!r} did not match a TaskId prefix.", code="invalid_mutation_target"
-                )
+        if id_res.status == "ambiguous":
             raise AmbiguousTargetError(
                 target,
-                tuple(_candidate_from_row(r) for r in cands),
-                truncated=prefix_res.truncated,
+                tuple(_candidate_from_row(r) for r in id_res.matches),
+                truncated=id_res.truncated,
                 remediation=(RemediationStep("Pass a longer TaskId prefix or full TaskId"),),
             )
+        if mode == "read":
+            name_res = query_store.lookup_exact_name(target, limit=candidate_limit)
+            name_reason = None if name_res.coverage.reason is None else name_res.coverage.reason.code
+            name_state = CoverageState.UNVERIFIED if name_res.status == "unverified" else name_res.coverage.state
+            _require_verified_coverage(name_state, target, reason_code=name_reason)
+            if name_res.status == "unique" and name_res.match is not None:
+                tid = TaskId(name_res.match.task_id)
+                return TargetResolution(
+                    selector=target,
+                    kind="exact_name",
+                    task_id=tid,
+                    task_ids=(tid,),
+                    candidates=(_candidate_from_row(name_res.match),),
+                    coverage=name_res.coverage,
+                )
+            if name_res.status == "ambiguous":
+                raise AmbiguousTargetError(
+                    target,
+                    tuple(_candidate_from_row(r) for r in name_res.matches),
+                    truncated=name_res.truncated,
+                    remediation=(RemediationStep("Refine the selector or pass an exact TaskId"),),
+                )
 
     if mode != "read":
         if exact_tid is not None and mode == "plumbing":

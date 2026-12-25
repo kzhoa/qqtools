@@ -42,7 +42,7 @@ from ._common import normalize_utc as _normalize_utc
 from ._common import require_type as _require_type
 from .events import ProjectReasonCode, project_reason
 from .format import FORMAT_VERSION
-from .group_cell import GroupAggregate, GroupMemberInterval
+from .group_cell import GroupAggregate, GroupMemberInterval, GroupWorkerEntry
 from .obligations import ObligationBusinessStepResult
 from .submission_pages import SubmissionPageRef
 
@@ -65,6 +65,27 @@ _OBLIGATION_INTENT_KEYS: Final[frozenset[str]] = frozenset(
 _VALID_INTENT_OBLIGATION_KINDS: Final[frozenset[str]] = frozenset({"group_cancel", "worker_remove"})
 _TERMINAL_TASK_PHASES: Final[frozenset[str]] = frozenset({"succeeded", "failed", "cancelled"})
 _VALID_INTERVAL_SOURCES: Final[frozenset[str]] = frozenset({"hot", "cold"})
+_SCAN_BASELINE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "group_rev",
+        "worker_set_epoch",
+        "worker_state_epoch",
+        "obligation_id",
+        "next_seq",
+        "completed_high_watermark",
+        "pending_submission_op_id",
+        "ready_scope_header",
+    }
+)
+_SCOPE_HEADER_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "scope_key",
+        "present",
+        "scope_incarnation",
+        "cell_incarnation",
+        "rev",
+    }
+)
 
 _CancelMemberOutcome = Literal["cancelled", "unchanged", "guard_failed", "claim_changed", "retry", "budget_exhausted"]
 
@@ -134,6 +155,7 @@ class _ScanCursor:
     obligation_id: str | None = None
     group_name: str | None = None
     generation: int | None = None
+    scan_baseline: Mapping[str, Any] | None = None
     cursor_mac: str | None = None
 
     def base_position(self) -> dict[str, Any]:
@@ -242,6 +264,8 @@ class _ScanCursor:
             "group_name": self.group_name,
             "generation": self.generation,
         }
+        if self.scan_baseline is not None:
+            payload["scan_baseline"] = _plain_json_copy(self.scan_baseline)
         if mac_key is not None:
             payload["cursor_mac"] = _sign_cursor_dict(payload, mac_key)
         elif self.cursor_mac is not None:
@@ -249,6 +273,161 @@ class _ScanCursor:
         if progress_scope is not None:
             payload["progress_scope"] = progress_scope.value
         return payload
+
+
+def _plain_json_copy(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _plain_json_copy(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_json_copy(v) for v in value]
+    return value
+
+
+def _build_ready_scope_header(
+    scope_key: ScopeKey,
+    snapshot: Any | None,
+) -> Mapping[str, Any]:
+    """Capture O(1) single-file header identity for ``ready:group.<name>`` (zero overflow reads)."""
+    if snapshot is None:
+        return MappingProxyType(
+            {
+                "scope_key": scope_key.value,
+                "present": False,
+                "scope_incarnation": None,
+                "cell_incarnation": None,
+                "rev": 0,
+            }
+        )
+    return MappingProxyType(
+        {
+            "scope_key": scope_key.value,
+            "present": True,
+            "scope_incarnation": snapshot.scope_incarnation.value,
+            "cell_incarnation": snapshot.cell_incarnation.value,
+            "rev": int(snapshot.rev.value),
+        }
+    )
+
+
+def _parse_ready_scope_header(raw: object) -> Mapping[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ValidationError("invalid_cursor", "cursor.scan_baseline.ready_scope_header must be a Mapping.")
+    if set(raw.keys()) != _SCOPE_HEADER_KEYS:
+        raise ValidationError(
+            "invalid_cursor",
+            f"cursor.scan_baseline.ready_scope_header must have exact keys {sorted(_SCOPE_HEADER_KEYS)}.",
+        )
+    raw_sk = raw["scope_key"]
+    if type(raw_sk) is not str:
+        raise ValidationError("invalid_cursor", "ready_scope_header.scope_key must be str.")
+    sk = ScopeKey(raw_sk).value
+    present = require_strict_bool(raw["present"], "ready_scope_header.present")
+    rev = require_strict_int(raw["rev"], "ready_scope_header.rev", min_value=0)
+    raw_si = raw["scope_incarnation"]
+    raw_ci = raw["cell_incarnation"]
+    if present:
+        if type(raw_si) is not str or type(raw_ci) is not str or rev < 1:
+            raise ValidationError("invalid_cursor", "Present ready_scope_header requires incarnations and rev >= 1.")
+    elif raw_si is not None or raw_ci is not None or rev != 0:
+        raise ValidationError("invalid_cursor", "Absent ready_scope_header requires null incarnations and rev == 0.")
+    return MappingProxyType(
+        {
+            "scope_key": sk,
+            "present": present,
+            "scope_incarnation": raw_si,
+            "cell_incarnation": raw_ci,
+            "rev": rev,
+        }
+    )
+
+
+def _build_worker_removal_scan_baseline(
+    group: GroupAggregate,
+    worker: GroupWorkerEntry,
+    obligation_id: OperationId,
+    ready_scope_key: ScopeKey,
+    ready_scope_snapshot: Any | None,
+) -> Mapping[str, Any]:
+    """Capture fixed-size O(1) baseline evidence binding a worker-removal scan pass to Group and Ready header."""
+    return MappingProxyType(
+        {
+            "group_rev": 0 if group.rev is None else int(group.rev.value),
+            "worker_set_epoch": int(group.worker_set_epoch),
+            "worker_state_epoch": int(worker.state_epoch),
+            "obligation_id": obligation_id.value,
+            "next_seq": int(group.next_seq),
+            "completed_high_watermark": int(group.completed_high_watermark),
+            "pending_submission_op_id": (
+                None if group.pending_submission is None else group.pending_submission.op_id.value
+            ),
+            "ready_scope_header": _build_ready_scope_header(ready_scope_key, ready_scope_snapshot),
+        }
+    )
+
+
+def _parse_scan_baseline(raw: object) -> Mapping[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ValidationError("invalid_cursor", "cursor.scan_baseline must be a Mapping or None.")
+    if set(raw.keys()) != _SCAN_BASELINE_KEYS:
+        raise ValidationError(
+            "invalid_cursor",
+            f"cursor.scan_baseline must have exact keys {sorted(_SCAN_BASELINE_KEYS)}.",
+        )
+    group_rev = require_strict_int(raw["group_rev"], "cursor.scan_baseline.group_rev", min_value=0)
+    worker_set_epoch = require_strict_int(raw["worker_set_epoch"], "cursor.scan_baseline.worker_set_epoch", min_value=0)
+    worker_state_epoch = require_strict_int(
+        raw["worker_state_epoch"], "cursor.scan_baseline.worker_state_epoch", min_value=0
+    )
+    raw_obl = raw["obligation_id"]
+    if type(raw_obl) is not str:
+        raise ValidationError("invalid_cursor", "cursor.scan_baseline.obligation_id must be str.")
+    obl_id = OperationId(raw_obl).value
+    next_seq = require_strict_int(raw["next_seq"], "cursor.scan_baseline.next_seq", min_value=1)
+    completed_hwm = require_strict_int(
+        raw["completed_high_watermark"], "cursor.scan_baseline.completed_high_watermark", min_value=0
+    )
+    raw_pending = raw["pending_submission_op_id"]
+    if raw_pending is not None:
+        if type(raw_pending) is not str:
+            raise ValidationError(
+                "invalid_cursor", "cursor.scan_baseline.pending_submission_op_id must be str or None."
+            )
+        pending_op_id: str | None = OperationId(raw_pending).value
+    else:
+        pending_op_id = None
+    header = _parse_ready_scope_header(raw["ready_scope_header"])
+    return MappingProxyType(
+        {
+            "group_rev": group_rev,
+            "worker_set_epoch": worker_set_epoch,
+            "worker_state_epoch": worker_state_epoch,
+            "obligation_id": obl_id,
+            "next_seq": next_seq,
+            "completed_high_watermark": completed_hwm,
+            "pending_submission_op_id": pending_op_id,
+            "ready_scope_header": header,
+        }
+    )
+
+
+def _baseline_matches_group(
+    baseline: Mapping[str, Any],
+    group: GroupAggregate,
+    worker: GroupWorkerEntry,
+    obligation_id: OperationId,
+) -> bool:
+    """Return True iff authoritative Group & worker boundary fields still match ``baseline``."""
+    pending_op_id = None if group.pending_submission is None else group.pending_submission.op_id.value
+    group_rev = 0 if group.rev is None else int(group.rev.value)
+    return (
+        baseline.get("group_rev") == group_rev
+        and baseline.get("worker_set_epoch") == group.worker_set_epoch
+        and baseline.get("worker_state_epoch") == worker.state_epoch
+        and baseline.get("obligation_id") == obligation_id.value
+        and baseline.get("next_seq") == group.next_seq
+        and baseline.get("completed_high_watermark") == group.completed_high_watermark
+        and baseline.get("pending_submission_op_id") == pending_op_id
+    )
 
 
 def _sign_cursor_dict(doc: Mapping[str, Any], mac_key: str) -> str:
@@ -374,6 +553,10 @@ def _parse_scan_cursor(cursor: Mapping[str, Any]) -> _ScanCursor:
     generation = cursor.get("generation")
     if generation is not None:
         generation = require_strict_int(generation, "cursor.generation", min_value=0)
+    raw_baseline = cursor.get("scan_baseline")
+    scan_baseline: Mapping[str, Any] | None = None
+    if raw_baseline is not None:
+        scan_baseline = _parse_scan_baseline(raw_baseline)
     cursor_mac = cursor.get("cursor_mac")
     if cursor_mac is not None and type(cursor_mac) is not str:
         raise ValidationError("invalid_cursor", "cursor.cursor_mac must be str or None.")
@@ -405,6 +588,7 @@ def _parse_scan_cursor(cursor: Mapping[str, Any]) -> _ScanCursor:
         obligation_id=obligation_id,
         group_name=group_name,
         generation=generation,
+        scan_baseline=scan_baseline,
         cursor_mac=cursor_mac,
     )
 

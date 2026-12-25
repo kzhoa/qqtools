@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime
+from types import MappingProxyType
 from typing import Any, Literal
 
 from .. import storage as storage_mod
@@ -25,6 +26,7 @@ from ..kernel import (
     TxId,
     ValidationError,
     VerifiedActor,
+    WaitScope,
     WorkBudget,
     require_strict_bool,
     require_strict_int,
@@ -644,6 +646,18 @@ def advance_group_cancel_step(
     state = _ScanStepState(cur=cur)
     cancelled_count = 0
 
+    def _record_active(c: _ScanCursor) -> _ScanCursor:
+        if c.earliest_active is None:
+            return replace(c, earliest_active=MappingProxyType(c.base_position()))
+        return c
+
+    def _is_task_non_terminal(task: Any | None) -> bool:
+        if task is None:
+            return False
+        return (
+            task.active_claim is not None or task.current_attempt is not None or task.phase not in _TERMINAL_TASK_PHASES
+        )
+
     def _cancel_one_staged(
         task_id: TaskId,
         c: _ScanCursor,
@@ -658,6 +672,12 @@ def advance_group_cancel_step(
         if c.staged_owner_scope is not None:
             owner_scope = ScopeKey(c.staged_owner_scope)
             for attempt in range(_MAX_CAS_RETRIES):
+                committed_active = False
+
+                def _on_committed_active(is_active: bool) -> None:
+                    nonlocal committed_active
+                    committed_active = is_active
+
                 out = scanner.run_cancel_staged_task_budgeted(
                     group_name=req.group_name,
                     task_id=task_id,
@@ -674,19 +694,24 @@ def advance_group_cancel_step(
                     allow_first_overrun=(allow_first_overrun and attempt == 0),
                     expected_interval=interval,
                     expected_high_watermark=high_watermark,
+                    on_committed_active=_on_committed_active,
                 )
                 if out == "budget":
                     return "budget", c
                 if out != "retry":
                     assert out != "claim_changed"
-                    return out, c.cleared_staged_plan()
+                    next_c = c.cleared_staged_plan()
+                    if terminate_running and (out == "unchanged" or (out == "cancelled" and committed_active)):
+                        next_c = _record_active(next_c)
+                    return out, next_c
                 c = c.cleared_staged_plan()
                 state.cursor_advanced = True
                 r_stat, head = scanner.read_task_budgeted(task_id, budget=budget, allow_first_overrun=False)
                 if r_stat == "budget":
                     return "budget_exhausted", c
-                if head is None or head.phase in _TERMINAL_TASK_PHASES:
+                if not _is_task_non_terminal(head):
                     return "unchanged", c
+                assert head is not None
                 scanner.assert_task_membership(
                     head,
                     task_id=task_id,
@@ -694,6 +719,12 @@ def advance_group_cancel_step(
                     expected_interval=interval,
                     expected_high_watermark=high_watermark,
                 )
+                if (
+                    (head.active_claim is not None or head.current_attempt is not None)
+                    and head.control.cancellation_requested_at is not None
+                    and (not terminate_running or head.control.terminate_running)
+                ):
+                    return "unchanged", (_record_active(c) if terminate_running else c)
                 owner_scope = ready_owner_scope_key(head.placement, group_name=head.group_name)
                 c = replace(
                     c,
@@ -707,6 +738,8 @@ def advance_group_cancel_step(
         if r_stat == "budget":
             return "budget", c
         if head is None or head.phase in _TERMINAL_TASK_PHASES:
+            if terminate_running and _is_task_non_terminal(head):
+                return "unchanged", _record_active(c)
             return "unchanged", c
         scanner.assert_task_membership(
             head,
@@ -715,6 +748,12 @@ def advance_group_cancel_step(
             expected_interval=interval,
             expected_high_watermark=high_watermark,
         )
+        if (
+            (head.active_claim is not None or head.current_attempt is not None)
+            and head.control.cancellation_requested_at is not None
+            and (not terminate_running or head.control.terminate_running)
+        ):
+            return "unchanged", (_record_active(c) if terminate_running else c)
         owner_scope = ready_owner_scope_key(head.placement, group_name=head.group_name)
         staged_c = replace(
             c,
@@ -722,6 +761,12 @@ def advance_group_cancel_step(
             staged_task_incarnation=None if head.cell_incarnation is None else head.cell_incarnation.value,
             staged_owner_scope=owner_scope.value,
         )
+        committed_active = False
+
+        def _on_committed_active(is_active: bool) -> None:
+            nonlocal committed_active
+            committed_active = is_active
+
         out = scanner.run_cancel_staged_task_budgeted(
             group_name=req.group_name,
             task_id=task_id,
@@ -738,13 +783,17 @@ def advance_group_cancel_step(
             allow_first_overrun=False,
             expected_interval=interval,
             expected_high_watermark=high_watermark,
+            on_committed_active=_on_committed_active,
         )
         if out == "budget":
             state.cursor_advanced = True
             return "staged", staged_c
         if out != "retry":
             assert out != "claim_changed"
-            return out, c.cleared_staged_plan()
+            next_c = c.cleared_staged_plan()
+            if terminate_running and (out == "unchanged" or (out == "cancelled" and committed_active)):
+                next_c = _record_active(next_c)
+            return out, next_c
         return _cancel_one_staged(task_id, staged_c, interval, allow_first_overrun=False)
 
     def _handle_cancel_item(
@@ -816,7 +865,7 @@ def advance_group_cancel_step(
         budget=budget,
         next_phase="scan_intervals",
         cursor_hmac_key=cursor_hmac_key,
-        keep_earliest_active=False,
+        keep_earliest_active=terminate_running,
         high_watermark=high_watermark,
         handle_item=_handle_cancel_item,
     )
@@ -825,6 +874,22 @@ def advance_group_cancel_step(
         merged_updates["cancelled_tasks"] = cancelled_count
         return replace(early_result, payload_updates=merged_updates)
     cur = state.cur
+
+    # When terminate_running=True, wrap back to earliest_active until all targeted tasks reach terminal state.
+    if terminate_running and cur.earliest_active is not None:
+        wrap_cursor = _ScanCursor(**cur.earliest_active).bound(
+            obligation_id=req.obligation_id,
+            group_name=req.group_name,
+            generation=high_watermark,
+        )
+        return ObligationBusinessStepResult(
+            status="waiting",
+            next_phase="scan_intervals",
+            next_cursor=wrap_cursor.to_dict(progress_scope=ProgressScope.NONE, mac_key=cursor_hmac_key),
+            wait_scope=WaitScope.SHARED,
+            idle_blocking=True,
+            payload_updates={"cancelled_tasks": cancelled_count},
+        )
 
     # Complete barrier and compact completed_high_watermark under 10(SH) -> 40(EX) -> 81(EX).
     complete_tx_id = req.tx_id if req.tx_id is not None else _hash_tx_id("gcancel-done", req.obligation_id.value)

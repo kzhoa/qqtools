@@ -436,6 +436,7 @@ class AgentExecutionSyncSink(_p.ExecutionSyncSink):
             decision_id=req.decision_id,
             requested_at=req.requested_at,
             reason=req.reason,
+            process_identity=req.process_identity,
         )
         key = _p.sync_operation_key_for_request(req)
         return self._submit(req.project_id, op, _k.PrincipalCapabilities.PUBLISH_EXECUTION_STATE, payload, key)

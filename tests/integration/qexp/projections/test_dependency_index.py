@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+import time
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,6 +41,7 @@ from qqtools.plugins.qexp.projections.dependencies import (
     dependency_shard_hex,
     dependency_shard_scope_key,
 )
+from qqtools.plugins.qexp.projections.dependencies.index import DependencyRebuildCursor
 
 _UTC = datetime(2026, 12, 21, 17, 30, 0, tzinfo=timezone.utc)
 _UTC_STR = "2026-12-21T17:30:00Z"
@@ -618,3 +621,633 @@ def test_rebuild_shard_new_incarnation_and_health_readonly(tmp_path: Path) -> No
         corrupt_health = dep_index.check_health_readonly(hx)
     assert corrupt_health[0].healthy is False
     assert corrupt_health[0].coverage.verdict is kernel.ProofVerdict.CORRUPT
+
+
+def _find_tasks_in_diff_shards(seed_start: int, count: int) -> list[kernel.TaskId]:
+    """Return ``count`` task IDs that each map to a distinct dependency shard."""
+    seen: set[str] = set()
+    picked: list[kernel.TaskId] = []
+    seed = seed_start
+    while len(picked) < count:
+        tid = _task_id(seed)
+        seed += 1
+        hx = dependency_shard_hex(tid)
+        if hx not in seen:
+            seen.add(hx)
+            picked.append(tid)
+    return picked
+
+
+def _turn_budget(ops: int = 12, max_bytes: int = 256 * 1024) -> kernel.WorkBudget:
+    return kernel.WorkBudget(
+        kernel.WorkBudgetPolicy(
+            items_limit=64,
+            operations_limit=ops,
+            bytes_limit=max_bytes,
+            soft_deadline_ms=10_000,
+        ),
+        clock_ns=time.monotonic_ns,
+    )
+
+
+def test_rebuild_shard_step_multi_turn_resumable_and_parity(tmp_path: Path) -> None:
+    layout, store, proj_store, task_store, ptx, dep_graph, dep_index = _setup_env(tmp_path)
+    prereq = _task_id(500)
+    hx = dependency_shard_hex(prereq)
+    scope_key = kernel.ScopeKey(f"dep:{hx}")
+    # Pick dependents in distinct forward-edge shards so merge phase runs.
+    dep_a, dep_b, dep_c, dep_dead = _find_tasks_in_diff_shards(600, 4)
+    _put_task(task_store, ptx, prereq)
+    for dep in (dep_a, dep_b, dep_c, dep_dead):
+        _put_task(task_store, ptx, dep)
+
+    actor_cli = _actor(kernel.PrincipalKind.CLI)
+    for dep in (dep_a, dep_b, dep_c, dep_dead):
+        dec = dep_graph.edit_dependencies(
+            DependencyEditRequest(task_id=dep, depends_on_task_ids=(prereq,)), actor=actor_cli
+        )
+    _mark_dep_graph_clean(proj_store, graph_rev=dec.graph_rev.value)
+
+    # Tombstone dep_dead after edge registration so rebuild must filter it out.
+    tombstone = TaskTombstone(
+        task_id=dep_dead,
+        cleanup_obligation_id=kernel.OperationId("op-clean-dead"),
+        cleaned_at=_UTC_STR,
+        cleaned_by_machine=_MACHINE_A,
+        final_task_rev=kernel.Revision(2),
+        required_machines=(_MACHINE_A,),
+        last_attempt_number=0,
+        fencing_epoch=0,
+    )
+    store.create_if_absent_json(layout.tombstone_file(dep_dead), tombstone.to_dict(), max_bytes=8_192)
+
+    actor = _actor()
+    cursor: DependencyRebuildCursor | None = None
+    seen_phases: list[str] = []
+    max_cursor_bytes = 0
+    turns = 0
+
+    while True:
+        turns += 1
+        assert turns <= 40, f"rebuild_shard_step failed to converge; phases={seen_phases}"
+        step = dep_index.rebuild_shard_step(hx, actor=actor, budget=_turn_budget(), cursor=cursor)
+        if step.status == "published":
+            assert step.cursor is None
+            assert step.result is not None
+            break
+        assert step.status == "in_progress", f"Unexpected step status: {step}"
+        assert step.cursor is not None
+        seen_phases.append(step.cursor.phase)
+        # Round-trip cursor through JSON to prove stateless cross-turn resumability & O(1) size.
+        encoded = json.dumps(step.cursor.to_dict(), sort_keys=True)
+        max_cursor_bytes = max(max_cursor_bytes, len(encoded.encode("utf-8")))
+        cursor = DependencyRebuildCursor.from_dict(json.loads(encoded))
+        # Partial candidate must remain invisible to read-only readers before publish.
+        with storage.read_only_guard("test_partial_candidate_invisible"):
+            mid_health = dep_index.check_health_readonly(hx)
+        assert mid_health[0].healthy is False
+
+    assert turns >= 5
+    assert max_cursor_bytes < 4_096
+    assert "merge" in seen_phases
+    assert "emit_pages" in seen_phases
+    assert "finalize" in seen_phases
+    assert "publish" in seen_phases
+
+    expected_deps = tuple(sorted((dep_a, dep_b, dep_c)))
+    with storage.read_only_guard("test_after_step_rebuild"):
+        health = dep_index.check_health_readonly(hx)
+        targets = dep_index.resolve_wakeup_targets(prereq)
+    assert health[0].healthy is True
+    assert health[0].covered_graph_rev == dec.graph_rev.value
+    assert health[0].entry_count == 1
+    assert not targets.fallback_bump_catalog
+    assert targets.dependent_task_ids == expected_deps
+
+    # Parity check against monolithic rebuild_shard().
+    dep_index.rebuild_shard(hx, actor=actor)
+    with storage.read_only_guard("test_parity_monolithic"):
+        mono_targets = dep_index.resolve_wakeup_targets(prereq)
+    assert mono_targets.dependent_task_ids == targets.dependent_task_ids
+    assert mono_targets.ready_scope_keys == targets.ready_scope_keys
+    assert scope_key == health[0].scope_key
+
+
+def test_rebuild_shard_step_concurrent_graph_mutation_aborts_and_reclaims(tmp_path: Path) -> None:
+    layout, _store, proj_store, task_store, ptx, dep_graph, dep_index = _setup_env(tmp_path)
+    prereq = _task_id(700)
+    hx = dependency_shard_hex(prereq)
+    scope_key = kernel.ScopeKey(f"dep:{hx}")
+    dep_a, dep_b = _find_tasks_in_diff_shards(710, 2)
+    _put_task(task_store, ptx, prereq)
+    _put_task(task_store, ptx, dep_a)
+    _put_task(task_store, ptx, dep_b)
+
+    actor_cli = _actor(kernel.PrincipalKind.CLI)
+    dec = dep_graph.edit_dependencies(
+        DependencyEditRequest(task_id=dep_a, depends_on_task_ids=(prereq,)), actor=actor_cli
+    )
+    _mark_dep_graph_clean(proj_store, graph_rev=dec.graph_rev.value)
+
+    actor = _actor()
+    step = dep_index.rebuild_shard_step(hx, actor=actor, budget=_turn_budget())
+    assert step.status == "in_progress" and step.cursor is not None
+    cand_gen = step.cursor.candidate.candidate_gen
+    cand_dir = default_leaf_base_dir(layout, scope_key) / "candidates" / cand_gen
+    assert cand_dir.exists()
+    saved_cursor = DependencyRebuildCursor.from_dict(json.loads(json.dumps(step.cursor.to_dict())))
+
+    # Mutate dependency graph mid-rebuild.
+    dep_graph.edit_dependencies(DependencyEditRequest(task_id=dep_b, depends_on_task_ids=(prereq,)), actor=actor_cli)
+
+    aborted = dep_index.rebuild_shard_step(hx, actor=actor, budget=_turn_budget(), cursor=saved_cursor)
+    assert aborted.status == "stale"
+    assert aborted.cursor is None
+    assert aborted.reclaimed is True
+    assert not cand_dir.exists()
+    with storage.read_only_guard("test_no_stale_publish"):
+        health = dep_index.check_health_readonly(hx)
+    assert health[0].healthy is False
+
+
+def test_rebuild_shard_step_concurrent_scope_mutation_conflict_and_reclaims(tmp_path: Path) -> None:
+    layout, _store, proj_store, task_store, ptx, dep_graph, dep_index = _setup_env(tmp_path)
+    prereq = _task_id(800)
+    hx = dependency_shard_hex(prereq)
+    scope_key = kernel.ScopeKey(f"dep:{hx}")
+    (dep_a,) = _find_tasks_in_diff_shards(810, 1)
+    _put_task(task_store, ptx, prereq)
+    _put_task(task_store, ptx, dep_a)
+
+    actor_cli = _actor(kernel.PrincipalKind.CLI)
+    dec = dep_graph.edit_dependencies(
+        DependencyEditRequest(task_id=dep_a, depends_on_task_ids=(prereq,)), actor=actor_cli
+    )
+    _mark_dep_graph_clean(proj_store, graph_rev=dec.graph_rev.value)
+
+    actor = _actor()
+    cursor: DependencyRebuildCursor | None = None
+    while True:
+        step = dep_index.rebuild_shard_step(hx, actor=actor, budget=_turn_budget(), cursor=cursor)
+        assert step.status == "in_progress" and step.cursor is not None
+        cursor = step.cursor
+        if cursor.phase == "publish":
+            break
+
+    cand_dir = default_leaf_base_dir(layout, scope_key) / "candidates" / cursor.candidate.candidate_gen
+    assert cand_dir.exists()
+
+    # Bump only the dep:<shard> ScopeFence (leaving graph_rev unchanged) to trigger ScopeEvidence conflict.
+    _bump_scope(proj_store, scope_key, "tx-concurrent-scope-bump", min_source_rev=dec.graph_rev.value)
+
+    conflict = dep_index.rebuild_shard_step(hx, actor=actor, budget=_turn_budget(), cursor=cursor)
+    assert conflict.status == "conflict"
+    assert conflict.cursor is None
+    assert conflict.reclaimed is True
+    assert not cand_dir.exists()
+
+
+def test_read_edge_page_step_budget_and_staleness(tmp_path: Path) -> None:
+    _layout, _store, proj_store, task_store, ptx, dep_graph, _dep_index = _setup_env(tmp_path)
+    prereq = _task_id(900)
+    dep_a, dep_b = _find_tasks_in_diff_shards(910, 2)
+    _put_task(task_store, ptx, prereq)
+    _put_task(task_store, ptx, dep_a)
+    _put_task(task_store, ptx, dep_b)
+
+    actor_cli = _actor(kernel.PrincipalKind.CLI)
+    dep_graph.edit_dependencies(DependencyEditRequest(task_id=dep_a, depends_on_task_ids=(prereq,)), actor=actor_cli)
+    dep_graph.edit_dependencies(DependencyEditRequest(task_id=dep_b, depends_on_task_ids=(prereq,)), actor=actor_cli)
+
+    snap = proj_store.reader.read_dependency_graph(ensure_durable=True)
+    tight = kernel.WorkBudget(
+        kernel.WorkBudgetPolicy(items_limit=8, operations_limit=1, bytes_limit=64 * 1024, soft_deadline_ms=10_000),
+        clock_ns=time.monotonic_ns,
+    )
+    step1 = dep_graph.read_edge_page_step(snap, budget=tight)
+    assert step1.done is False
+    assert step1.stale is False
+    assert step1.page is not None
+    assert step1.next_cursor is not None
+
+    # Exhausted budget leaves continuation cursor intact.
+    exhausted = dep_graph.read_edge_page_step(snap, cursor=step1.next_cursor, budget=tight)
+    assert exhausted.done is False
+    assert exhausted.exhausted_reason is kernel.ExhaustionReason.OPERATIONS
+    assert exhausted.next_cursor == step1.next_cursor
+
+    # Mismatched graph_rev snapshot reports stale=True immediately.
+    stale_snap = project.DependencyGraphSnapshot(graph_rev=snap.graph_rev + 1, cell_incarnation=snap.cell_incarnation)
+    stale_step = dep_graph.read_edge_page_step(stale_snap, cursor=step1.next_cursor)
+    assert stale_step.stale is True
+    assert stale_step.done is False
+
+
+def test_rebuild_shard_step_empty_graph_publishes_empty_manifest(tmp_path: Path) -> None:
+    _layout, _store, proj_store, _task_store, _ptx, _dep_graph, dep_index = _setup_env(tmp_path)
+    _mark_dep_graph_clean(proj_store, graph_rev=0)
+    hx = "00"
+    actor = _actor()
+    cursor: DependencyRebuildCursor | None = None
+    for _ in range(10):
+        step = dep_index.rebuild_shard_step(hx, actor=actor, budget=_turn_budget(), cursor=cursor)
+        if step.status == "published":
+            assert step.result is not None and step.result.view_root is not None
+            break
+        assert step.status == "in_progress" and step.cursor is not None
+        cursor = DependencyRebuildCursor.from_dict(json.loads(json.dumps(step.cursor.to_dict())))
+    else:
+        raise AssertionError("Empty graph rebuild did not publish")
+
+    with storage.read_only_guard("test_empty_graph_healthy"):
+        health = dep_index.check_health_readonly(hx)
+    assert health[0].healthy is True
+    assert health[0].entry_count == 0
+    assert health[0].covered_graph_rev == 0
+
+
+def test_rebuild_shard_step_high_out_degree_multi_page_overflow(tmp_path: Path) -> None:
+    layout, _store, proj_store, task_store, ptx, dep_graph, dep_index = _setup_env(tmp_path)
+    prereq = _task_id(1500)
+    hx = dependency_shard_hex(prereq)
+    scope_key = kernel.ScopeKey(f"dep:{hx}")
+    dep_ids = tuple(sorted(_task_id(2000 + i) for i in range(280)))
+    assert len(dep_ids) > DEPENDENCY_OUT_DEGREE_OVERFLOW_LIMIT
+
+    _put_task(task_store, ptx, prereq)
+    for dep_id in dep_ids:
+        _put_task(task_store, ptx, dep_id)
+    actor_cli = _actor(kernel.PrincipalKind.CLI)
+    batch_edges = {dep_id: (prereq,) for dep_id in dep_ids}
+    snap = dep_graph.register_submission_edges(batch_edges, tx_id=kernel.TxId("tx-ovf-batch"), actor=actor_cli)
+    _mark_dep_graph_clean(proj_store, graph_rev=snap.graph_rev)
+
+    actor = _actor()
+    cursor: DependencyRebuildCursor | None = None
+    seen_phases: list[str] = []
+    tested_exhaustion = False
+    turns = 0
+    while True:
+        turns += 1
+        assert turns <= 120, f"did not converge; turns={turns}, phases={seen_phases[-10:]}"
+        if not tested_exhaustion and cursor is not None and cursor.phase == "emit_pages":
+            ex = dep_index.rebuild_shard_step(
+                hx, actor=actor, budget=_turn_budget(ops=1, max_bytes=16 * 1024), cursor=cursor
+            )
+            assert ex.status == "budget_exhausted"
+            assert ex.cursor == cursor
+            tested_exhaustion = True
+        step = dep_index.rebuild_shard_step(
+            hx, actor=actor, budget=_turn_budget(ops=24, max_bytes=512 * 1024), cursor=cursor
+        )
+        if step.status == "published":
+            assert step.result is not None
+            cand_gen = step.result.view_root.split("/")[1] if step.result.view_root else ""
+            break
+        assert step.status == "in_progress" and step.cursor is not None
+        seen_phases.append(step.cursor.phase)
+        cursor = DependencyRebuildCursor.from_dict(json.loads(json.dumps(step.cursor.to_dict())))
+
+    assert tested_exhaustion is True
+
+    # Candidate overflow files must live under top-level pages/, NOT inside candidates/<gen>/pages/.
+    top_ovf = sorted(
+        (default_leaf_base_dir(layout, scope_key) / "pages").glob(f"dep_overflow.{prereq.value}.{cand_gen}.*.json")
+    )
+    assert len(top_ovf) >= 2
+    cand_ovf = sorted(
+        (default_leaf_base_dir(layout, scope_key) / "candidates" / cand_gen / "pages").glob("dep_overflow.*")
+    )
+    assert cand_ovf == []
+
+    # Candidate-relative overflow chain must read back cleanly through the published reader.
+    with storage.read_only_guard("test_step_overflow_read"):
+        targets = dep_index.resolve_wakeup_targets(prereq)
+        health = dep_index.check_health_readonly(hx)
+    assert health[0].healthy is True
+    assert not targets.fallback_bump_catalog
+    assert targets.dependent_task_ids == dep_ids
+
+
+def test_rebuild_shard_step_publish_race_graph_mutation_and_incarnation(tmp_path: Path) -> None:
+    layout, _store, proj_store, task_store, ptx, dep_graph, dep_index = _setup_env(tmp_path)
+    prereq = _task_id(3000)
+    hx = dependency_shard_hex(prereq)
+    scope_key = kernel.ScopeKey(f"dep:{hx}")
+    other_a, other_b = _task_id(3001), _task_id(3002)
+    dep_a = _task_id(3003)
+    _put_task(task_store, ptx, prereq)
+    _put_task(task_store, ptx, other_a)
+    _put_task(task_store, ptx, other_b)
+    _put_task(task_store, ptx, dep_a)
+
+    actor_cli = _actor(kernel.PrincipalKind.CLI)
+    dec = dep_graph.edit_dependencies(
+        DependencyEditRequest(task_id=dep_a, depends_on_task_ids=(prereq,)), actor=actor_cli
+    )
+    _mark_dep_graph_clean(proj_store, graph_rev=dec.graph_rev.value)
+
+    actor = _actor()
+    cursor: DependencyRebuildCursor | None = None
+    while True:
+        step = dep_index.rebuild_shard_step(hx, actor=actor, budget=_turn_budget(), cursor=cursor)
+        assert step.status == "in_progress" and step.cursor is not None
+        cursor = step.cursor
+        if cursor.phase == "publish":
+            break
+
+    # 1. Incarnation-only change (same graph_rev, different cell_incarnation) must abort stale.
+    fake_inc_cursor = DependencyRebuildCursor.from_dict({**cursor.to_dict(), "graph_incarnation": "f" * 32})
+    inc_step = dep_index.rebuild_shard_step(hx, actor=actor, budget=_turn_budget(), cursor=fake_inc_cursor)
+    assert inc_step.status == "stale"
+    assert inc_step.cursor is None
+
+    # Re-run to publish phase cleanly.
+    cursor2: DependencyRebuildCursor | None = None
+    while True:
+        step = dep_index.rebuild_shard_step(hx, actor=actor, budget=_turn_budget(), cursor=cursor2)
+        assert step.status == "in_progress" and step.cursor is not None
+        cursor2 = step.cursor
+        if cursor2.phase == "publish":
+            break
+    cand_dir = default_leaf_base_dir(layout, scope_key) / "candidates" / cursor2.candidate.candidate_gen
+
+    # 2. Mutate an unrelated shard (does NOT bump dep:<hx> scope fence) right before publish.
+    dep_graph.register_submission_edges({other_a: (other_b,)}, tx_id=kernel.TxId("tx-unrelated"), actor=actor_cli)
+    aborted = dep_index.rebuild_shard_step(hx, actor=actor, budget=_turn_budget(), cursor=cursor2)
+    assert aborted.status == "stale"
+    assert aborted.reclaimed is True
+    assert not cand_dir.exists()
+
+
+def test_rebuild_shard_step_malformed_chunks_and_reservation_cleanup(tmp_path: Path) -> None:
+    _layout, _store, proj_store, task_store, ptx, dep_graph, dep_index = _setup_env(tmp_path)
+    prereq = _task_id(4000)
+    dep_a = _task_id(4001)
+    _put_task(task_store, ptx, prereq)
+    _put_task(task_store, ptx, dep_a)
+    actor_cli = _actor(kernel.PrincipalKind.CLI)
+    dep_graph.edit_dependencies(DependencyEditRequest(task_id=dep_a, depends_on_task_ids=(prereq,)), actor=actor_cli)
+    snap = proj_store.reader.read_dependency_graph(ensure_durable=True)
+
+    # Inject a failing page reader to prove budget reservation is released cleanly on exception.
+    budget = _turn_budget(ops=4, max_bytes=128 * 1024)
+
+    class _BoomReader:
+        def read_dependency_edge_page(self, *_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("boom_io")
+
+    with pytest.raises(RuntimeError, match="boom_io"):
+        project.dependency_graph.read_dependency_edge_page_step(_BoomReader(), snap, budget=budget)
+    bs = budget.snapshot()
+    assert bs.operations_reserved == 0
+    assert bs.bytes_reserved == 0
+    assert bs.operations_consumed == 0
+
+    # Duplicate chunk in a single-page shard fails closed.
+    hx = dependency_shard_hex(prereq)
+    _mark_dep_graph_clean(proj_store, graph_rev=snap.graph_rev)
+
+    dup_entry = project.DependencyEdgeEntry(task_id=dep_a, depends_on=(prereq,), chunk_index=0, chunk_count=2)
+    dup_page = project.DependencyEdgePage(
+        shard=hx, rev=1, tx_id=kernel.TxId("tx-dup"), prev_page=None, items=(dup_entry, dup_entry)
+    )
+
+    class _DupPageReader:
+        def read_dependency_edge_page(self, *_args: object, **_kwargs: object) -> project.DependencyEdgePage:
+            return dup_page
+
+    orig_reader = dep_index._reader
+    try:
+
+        class _ProxyReader:
+            def __getattr__(self, name: str) -> object:
+                return getattr(orig_reader, name)
+
+            def read_dependency_graph(self, *, ensure_durable: bool = False) -> project.DependencyGraphSnapshot:
+                s = orig_reader.read_dependency_graph(ensure_durable=ensure_durable)
+                patched_shards = {
+                    k: project.DependencyEdgeShardRef(ref=v.ref, digest=v.digest, page_count=1, entry_count=2)
+                    for k, v in s.edge_shards.items()
+                }
+                return project.DependencyGraphSnapshot(
+                    graph_rev=s.graph_rev,
+                    cell_incarnation=s.cell_incarnation,
+                    latest_tx_ref=s.latest_tx_ref,
+                    unmaterialized_tx_refs=s.unmaterialized_tx_refs,
+                    edge_shards=patched_shards,
+                    updated_at=s.updated_at,
+                )
+
+            def read_dependency_edge_page(self, *_args: object, **_kwargs: object) -> project.DependencyEdgePage:
+                return dup_page
+
+        dep_index._reader = _ProxyReader()  # type: ignore[assignment]
+        with pytest.raises(
+            ProjectionUnavailableError, match="Incomplete/out-of-order chunk|Duplicate or missing chunk"
+        ):
+            dep_index.rebuild_shard_step(hx, actor=_actor(), budget=_turn_budget())
+    finally:
+        dep_index._reader = orig_reader
+
+
+def test_rebuild_shard_step_stale_replay_preserves_live_generation(tmp_path: Path) -> None:
+    layout, _store, proj_store, task_store, ptx, dep_graph, dep_index = _setup_env(tmp_path)
+    prereq = _task_id(4500)
+    hx = dependency_shard_hex(prereq)
+    scope_key = kernel.ScopeKey(f"dep:{hx}")
+    dep_a = _task_id(4501)
+    _put_task(task_store, ptx, prereq)
+    _put_task(task_store, ptx, dep_a)
+    actor_cli = _actor(kernel.PrincipalKind.CLI)
+    dec = dep_graph.edit_dependencies(
+        DependencyEditRequest(task_id=dep_a, depends_on_task_ids=(prereq,)), actor=actor_cli
+    )
+    _mark_dep_graph_clean(proj_store, graph_rev=dec.graph_rev.value)
+
+    actor = _actor()
+    cursor: DependencyRebuildCursor | None = None
+    saved_mid: DependencyRebuildCursor | None = None
+    while True:
+        step = dep_index.rebuild_shard_step(hx, actor=actor, budget=_turn_budget(), cursor=cursor)
+        if step.status == "published":
+            assert step.result is not None and step.result.view_root is not None
+            live_manifest = default_leaf_base_dir(layout, scope_key) / step.result.view_root
+            break
+        assert step.status == "in_progress" and step.cursor is not None
+        if saved_mid is None and step.cursor.phase == "publish":
+            saved_mid = DependencyRebuildCursor.from_dict(json.loads(json.dumps(step.cursor.to_dict())))
+        cursor = step.cursor
+
+    assert saved_mid is not None and live_manifest.exists()
+    # Replaying the already-published cursor must conflict (scope rev moved) and refuse to delete live manifest.
+    replayed = dep_index.rebuild_shard_step(hx, actor=actor, budget=_turn_budget(), cursor=saved_mid)
+    assert replayed.status == "conflict"
+    assert live_manifest.exists()
+    with storage.read_only_guard("test_live_still_healthy"):
+        health = dep_index.check_health_readonly(hx)
+    assert health[0].healthy is True
+
+
+def test_rebuild_shard_step_mixed_prereq_spill_boundary_and_overflow_survives_replay(tmp_path: Path) -> None:
+    layout, _store, proj_store, task_store, ptx, dep_graph, dep_index = _setup_env(tmp_path)
+    # Find two prerequisites in the same shard_hex with deterministic ordering prereq_a < prereq_b.
+    prereq_a = _task_id(5000)
+    hx = dependency_shard_hex(prereq_a)
+    scope_key = kernel.ScopeKey(f"dep:{hx}")
+    seed = 5001
+    while True:
+        cand = _task_id(seed)
+        seed += 1
+        if dependency_shard_hex(cand) == hx:
+            prereq_b = cand
+            break
+    if prereq_b.value < prereq_a.value:
+        prereq_a, prereq_b = prereq_b, prereq_a
+
+    # Exact 256 deps on prereq_a (_SPILL_PAGE_MAX_ITEMS) + 2 deps on prereq_b:
+    # spill page 0 ends with prereq_a and spill page 1 starts with prereq_b!
+    deps_a = tuple(sorted(_task_id(6000 + i) for i in range(256)))
+    deps_b = tuple(sorted(_task_id(6500 + i) for i in range(2)))
+    for tid in (prereq_a, prereq_b, *deps_a, *deps_b):
+        _put_task(task_store, ptx, tid)
+
+    actor_cli = _actor(kernel.PrincipalKind.CLI)
+    batch: dict[kernel.TaskId, tuple[kernel.TaskId, ...]] = {d: (prereq_a,) for d in deps_a}
+    for d in deps_b:
+        batch[d] = (prereq_b,)
+    snap = dep_graph.register_submission_edges(batch, tx_id=kernel.TxId("tx-mixed-boundary"), actor=actor_cli)
+    _mark_dep_graph_clean(proj_store, graph_rev=snap.graph_rev)
+
+    actor = _actor()
+    cursor: DependencyRebuildCursor | None = None
+    saved_publish_cursor: DependencyRebuildCursor | None = None
+    for _ in range(150):
+        step = dep_index.rebuild_shard_step(
+            hx, actor=actor, budget=_turn_budget(ops=24, max_bytes=512 * 1024), cursor=cursor
+        )
+        if step.status == "published":
+            assert step.result is not None
+            break
+        assert step.cursor is not None
+        if saved_publish_cursor is None and step.cursor.phase == "publish":
+            saved_publish_cursor = DependencyRebuildCursor.from_dict(json.loads(json.dumps(step.cursor.to_dict())))
+        cursor = DependencyRebuildCursor.from_dict(json.loads(json.dumps(step.cursor.to_dict())))
+    else:
+        raise AssertionError("Mixed-prereq rebuild did not publish")
+
+    assert saved_publish_cursor is not None
+    # Verify actual spill-page boundary: page 0 ends with prereq_a, page 1 starts with prereq_b.
+    spill_dir = (
+        default_leaf_base_dir(layout, scope_key) / "candidates" / saved_publish_cursor.candidate.candidate_gen / "spill"
+    )
+    run_idx = saved_publish_cursor.merge_head
+    p0_doc = json.loads((spill_dir / f"r{run_idx:06d}_p000000.json").read_text(encoding="utf-8"))
+    p1_doc = json.loads((spill_dir / f"r{run_idx:06d}_p000001.json").read_text(encoding="utf-8"))
+    assert p0_doc["entries"][-1]["p"] == prereq_a.value
+    assert p1_doc["entries"][0]["p"] == prereq_b.value
+
+    with storage.read_only_guard("test_mixed_prereq_wakeup"):
+        ta = dep_index.resolve_wakeup_targets(prereq_a)
+        tb = dep_index.resolve_wakeup_targets(prereq_b)
+    assert not ta.fallback_bump_catalog and ta.dependent_task_ids == deps_a
+    assert not tb.fallback_bump_catalog and tb.dependent_task_ids == deps_b
+
+    # Replaying the stale publish cursor must conflict AND preserve all live entries.
+    replayed = dep_index.rebuild_shard_step(hx, actor=actor, budget=_turn_budget(), cursor=saved_publish_cursor)
+    assert replayed.status == "conflict"
+    with storage.read_only_guard("test_mixed_prereq_after_replay"):
+        ta_after = dep_index.resolve_wakeup_targets(prereq_a)
+        tb_after = dep_index.resolve_wakeup_targets(prereq_b)
+    assert ta_after.dependent_task_ids == deps_a
+    assert tb_after.dependent_task_ids == deps_b
+
+
+def test_rebuild_shard_step_rejected_commit_releases_reservation(tmp_path: Path) -> None:
+    _layout, _store, proj_store, task_store, ptx, dep_graph, _dep_index = _setup_env(tmp_path)
+    prereq = _task_id(7000)
+    dep_a = _task_id(7001)
+    _put_task(task_store, ptx, prereq)
+    _put_task(task_store, ptx, dep_a)
+    actor_cli = _actor(kernel.PrincipalKind.CLI)
+    dep_graph.edit_dependencies(DependencyEditRequest(task_id=dep_a, depends_on_task_ids=(prereq,)), actor=actor_cli)
+    snap = proj_store.reader.read_dependency_graph(ensure_durable=True)
+
+    inner = _turn_budget(ops=4, max_bytes=128 * 1024)
+
+    class _RejectCommitBudget:
+        def __getattr__(self, name: str) -> object:
+            return getattr(inner, name)
+
+        def commit(self, *_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("commit_rejected")
+
+    with pytest.raises(RuntimeError, match="commit_rejected"):
+        project.dependency_graph.read_dependency_edge_page_step(
+            proj_store.reader,
+            snap,
+            budget=_RejectCommitBudget(),  # type: ignore[arg-type]
+        )
+    bs = inner.snapshot()
+    assert bs.operations_reserved == 0
+    assert bs.bytes_reserved == 0
+
+
+def test_rebuild_shard_step_cross_page_malformed_chunks_rejected(tmp_path: Path) -> None:
+    _layout, _store, proj_store, task_store, ptx, dep_graph, dep_index = _setup_env(tmp_path)
+    prereq = _task_id(7100)
+    dep_a = _task_id(7101)
+    _put_task(task_store, ptx, prereq)
+    _put_task(task_store, ptx, dep_a)
+    hx = dependency_shard_hex(prereq)
+    actor_cli = _actor(kernel.PrincipalKind.CLI)
+    dep_graph.edit_dependencies(DependencyEditRequest(task_id=dep_a, depends_on_task_ids=(prereq,)), actor=actor_cli)
+    _mark_dep_graph_clean(proj_store, graph_rev=proj_store.reader.read_dependency_graph(ensure_durable=True).graph_rev)
+
+    # Craft a 2-page chain where chunk (1/2) on head page is followed by chunk (1/2) on prev page (duplicate cross-page).
+    c1 = project.DependencyEdgeEntry(task_id=dep_a, depends_on=(prereq,), chunk_index=1, chunk_count=2)
+    prev_ref = project.DependencyEdgeShardRef(
+        ref="pages/s00.r0000000001.dup.p0000.00000000.json",
+        digest=_digest("prev"),
+        page_count=1,
+        entry_count=1,
+    )
+    head_page = project.DependencyEdgePage(
+        shard=hx, rev=1, tx_id=kernel.TxId("tx-cp1"), prev_page=prev_ref, items=(c1,)
+    )
+    prev_page = project.DependencyEdgePage(shard=hx, rev=1, tx_id=kernel.TxId("tx-cp0"), prev_page=None, items=(c1,))
+
+    orig_reader = dep_index._reader
+    try:
+
+        class _CrossPageReader:
+            def __getattr__(self, name: str) -> object:
+                return getattr(orig_reader, name)
+
+            def read_dependency_graph(self, *, ensure_durable: bool = False) -> project.DependencyGraphSnapshot:
+                s = orig_reader.read_dependency_graph(ensure_durable=ensure_durable)
+                patched = {
+                    k: project.DependencyEdgeShardRef(ref=v.ref, digest=v.digest, page_count=2, entry_count=2)
+                    for k, v in s.edge_shards.items()
+                }
+                return project.DependencyGraphSnapshot(
+                    graph_rev=s.graph_rev,
+                    cell_incarnation=s.cell_incarnation,
+                    latest_tx_ref=s.latest_tx_ref,
+                    unmaterialized_tx_refs=s.unmaterialized_tx_refs,
+                    edge_shards=patched,
+                    updated_at=s.updated_at,
+                )
+
+            def read_dependency_edge_page(
+                self, page_ref: str, *, expected_digest: object = None, ensure_durable: bool = False
+            ) -> project.DependencyEdgePage:
+                return prev_page if page_ref == prev_ref.ref else head_page
+
+        dep_index._reader = _CrossPageReader()  # type: ignore[assignment]
+        step1 = dep_index.rebuild_shard_step(hx, actor=_actor(), budget=_turn_budget())
+        assert step1.status == "in_progress" and step1.cursor is not None
+        with pytest.raises(ProjectionUnavailableError, match="Duplicate or missing chunk"):
+            dep_index.rebuild_shard_step(hx, actor=_actor(), budget=_turn_budget(), cursor=step1.cursor)
+    finally:
+        dep_index._reader = orig_reader

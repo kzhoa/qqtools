@@ -871,6 +871,7 @@ class VersionedCasCell:
         expected_incarnation: str | None = None,
         base_snapshot: CellSnapshot | None = None,
         io_step_observer: Callable[[str], None] | None = None,
+        before_link_check: Callable[[], None] | None = None,
     ) -> CasOutcome:
         """Publish ``payload`` as ``v<expected_rev + 1>.json`` via non-overwriting ``os.link``."""
         stage_dir = self._staging.generation_dir()
@@ -1063,6 +1064,9 @@ class VersionedCasCell:
                                 base_prev_err_now, _ = self._verify_predecessor_continuity(cell_fd, base_now)
                                 if base_prev_err_now is not None:
                                     return Unknown(f"base_predecessor_invalid:{base_prev_err_now}", stage="pre_link")
+                        check_mutation_fence(target_path)
+                        if before_link_check is not None:
+                            before_link_check()
                         try:
                             os.link(
                                 tmp_name,

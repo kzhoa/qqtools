@@ -104,6 +104,7 @@ class RenderContext:
     quiet: bool = False
     project_path: str | None = None
     project_source: str | None = None
+    saved_context_path: str | None = None
     local_agent_running: bool | None = None
     local_machine_name: str | None = None
 
@@ -477,11 +478,24 @@ def _load_view_renderer(kind: OutputKind) -> Renderer:
     )
 
 
+def _abbreviate_home_path(raw_path: str | Path) -> str:
+    text = os.fspath(raw_path)
+    norm = os.path.normpath(os.path.expanduser(text))
+    home = os.path.normpath(os.path.expanduser("~"))
+    if norm == home:
+        return "~"
+    prefix = home + os.sep
+    if norm.startswith(prefix):
+        return "~/" + norm[len(prefix) :]
+    return norm
+
+
 def format_project_source_suffix(
     source: str | None,
     *,
     project_root: str | Path | None = None,
     cwd: Path | None = None,
+    saved_context_path: str | Path | None = None,
 ) -> str | None:
     """Format a human-readable provenance suffix for ``Project: <path>`` notices."""
     if not source:
@@ -499,6 +513,13 @@ def format_project_source_suffix(
         return "from manifest directory"
     if source == "environment":
         return "from $QEXP_SHARED_ROOT"
+    if source == "saved":
+        raw_path = (
+            os.fspath(saved_context_path)
+            if saved_context_path is not None
+            else "~/.qqtools/qexp-machine/cli/saved-context.json"
+        )
+        return _abbreviate_home_path(raw_path)
     return source
 
 

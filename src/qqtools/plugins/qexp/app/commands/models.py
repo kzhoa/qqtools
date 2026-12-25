@@ -267,6 +267,8 @@ class FrozenTaskTarget(_DictModel):
     attempt_id: AttemptId | None = None
     fencing_token: FencingToken | None = None
     summary: str = ""
+    failed_attempt_id: AttemptId | None = None
+    group_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,6 +336,7 @@ class SubmissionCommandResult(_DictModel):
     group_source: Literal["cli", "manifest", "inherited", "none"] | None = None
     group_disposition: str | None = None
     operation_state: str | None = None
+    submitted_tasks: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         for attr in ("preview", "activation", "error"):
@@ -383,6 +386,62 @@ class SubmissionCommandResult(_DictModel):
 
 
 @dataclass(frozen=True, slots=True)
+class AdoptionDisclosure(_DictModel):
+    """Read-only disclosure of active claims held by a superseded registration."""
+
+    adopted: bool = False
+    machine_name: str | None = None
+    previous_runtime_id: str | None = None
+    previous_registration_generation: str | None = None
+    new_registration_generation: str | None = None
+    active_claims_verified: bool = True
+    active_claims_status: Literal["verified", "unknown"] = "verified"
+    active_claims: tuple[Mapping[str, Any], ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if type(self.active_claims_verified) is not bool:
+            raise TypeError(f"active_claims_verified must be a bool, got {type(self.active_claims_verified).__name__}.")
+        expected_status: Literal["verified", "unknown"] = "verified" if self.active_claims_verified else "unknown"
+        if self.active_claims_status != expected_status:
+            raise ValueError(
+                f"active_claims_status must be {expected_status!r} when "
+                f"active_claims_verified is {self.active_claims_verified!r}."
+            )
+        frozen_claims = tuple(
+            _freeze_map(item, field_name=f"active_claims[{i}]") for i, item in enumerate(self.active_claims)
+        )
+        object.__setattr__(self, "active_claims", frozen_claims)
+        object.__setattr__(self, "warnings", tuple(self.warnings))
+
+    def to_payload_fields(self) -> dict[str, Any]:
+        return {
+            "adopted": self.adopted,
+            "previous_runtime_id": self.previous_runtime_id,
+            "previous_registration_generation": self.previous_registration_generation,
+            "adopted_active_claims": [_thaw_map(c, field_name="active_claim") for c in self.active_claims],
+            "adopted_active_claims_verified": self.active_claims_verified,
+            "adopted_active_claims_status": self.active_claims_status,
+            "adoption_warnings": list(self.warnings),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectRegistrationResult(_DictModel):
+    """Project registration binding paired with optional adoption disclosure."""
+
+    binding: Any
+    adoption: AdoptionDisclosure | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **self.binding.to_dict(),
+            **(self.adoption.to_payload_fields() if self.adoption is not None else {}),
+            **({"adoption": self.adoption.to_dict()} if self.adoption is not None else {}),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class UpPlan(_DictModel):
     """Planned actions for bringing a project and local agent up."""
 
@@ -406,6 +465,13 @@ class UpResult(_DictModel):
     agent_started: bool = False
     agent_status: str | None = None
     warnings: tuple[str, ...] = ()
+    adoption: AdoptionDisclosure | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out = {f.name: _encode_value(getattr(self, f.name)) for f in fields(self)}
+        if self.adoption is not None:
+            out.update(self.adoption.to_payload_fields())
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -514,6 +580,7 @@ class MountQualificationCommandResult(_DictModel):
 
 __all__ = (
     "UNSET",
+    "AdoptionDisclosure",
     "AmbiguousTargetError",
     "BatchMutationItem",
     "BatchMutationResult",
@@ -529,6 +596,7 @@ __all__ = (
     "MountQualificationCommandResult",
     "MultiWaitResult",
     "OperationalError",
+    "ProjectRegistrationResult",
     "ProjectResolution",
     "ProjectSource",
     "RemediationStep",

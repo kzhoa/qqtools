@@ -32,18 +32,38 @@ def _parse_timestamp(stamp: object) -> datetime | None:
         return None
 
 
+CLOCK_DIFFERENCE_LABEL: Final[str] = "unknown (clock difference)"
+
+
 def _relative_age(stamp: datetime, now: datetime) -> str:
     try:
         seconds = (now - stamp).total_seconds()
     except (TypeError, ValueError, OverflowError):
         return "unknown"
     if seconds < 0:
-        return "unknown (clock difference)"
+        return CLOCK_DIFFERENCE_LABEL
     if seconds < 60:
         return f"{int(seconds)}s ago"
     if seconds < 3600:
         return f"{int(seconds // 60)}m ago"
     return f"{int(seconds // 3600)}h ago"
+
+
+def format_progress_age(stamp: object, *, now: datetime | None = None, empty: str = "unknown") -> str:
+    """Format elapsed age for a progress timestamp without clamping clock skew to ``0s``."""
+    parsed = _parse_timestamp(stamp)
+    if parsed is None:
+        return empty
+    captured_now = datetime.now(timezone.utc) if now is None else now
+    if captured_now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    try:
+        seconds = (captured_now - parsed).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return empty
+    if seconds < 0:
+        return CLOCK_DIFFERENCE_LABEL
+    return format_duration(int(seconds))
 
 
 def _timestamp_with_age(stamp: object, now: datetime) -> str:
@@ -63,6 +83,21 @@ def format_scoped_counter(counter: Mapping[str, object], *, label: bool = False)
     total = counter.get("total")
     cur_val = current if type(current) is int else None
     tot_val = total if type(total) is int else None
+    if cur_val is None and tot_val is None:
+        parts: list[str] = []
+        stage = counter.get("stage")
+        if isinstance(stage, str) and stage:
+            parts.append(stage)
+        message = counter.get("message")
+        if isinstance(message, str) and message:
+            parts.append(message)
+        if parts:
+            text = ": ".join(parts)
+            if label:
+                scope = counter.get("label")
+                if isinstance(scope, str) and scope:
+                    text = f"{scope}: {text}"
+            return text
     cur_text = "?" if cur_val is None else f"{cur_val:,}"
     count = cur_text if tot_val is None else f"{cur_text}/{tot_val:,}"
     unit = counter.get("unit")
@@ -88,7 +123,9 @@ def format_progress_eta(seconds: float | None) -> str | None:
     return format_duration(int(round(seconds)))
 
 
-def _extract_eta_sample(observation: Mapping[str, object] | None) -> tuple[str | None, int, int, datetime] | None:
+def _extract_eta_sample(
+    observation: Mapping[str, object] | None,
+) -> tuple[str | None, str | None, int, int, datetime] | None:
     if not isinstance(observation, Mapping) or observation.get("status") != "available":
         return None
     payload = observation.get("progress")
@@ -104,7 +141,14 @@ def _extract_eta_sample(observation: Mapping[str, object] | None) -> tuple[str |
     if sample_ts is None:
         return None
     stage = activity.get("stage")
-    return (stage if isinstance(stage, str) else None, current, total, sample_ts)
+    unit = activity.get("unit")
+    return (
+        stage if isinstance(stage, str) else None,
+        unit if isinstance(unit, str) else None,
+        current,
+        total,
+        sample_ts,
+    )
 
 
 def compute_progress_eta_seconds(
@@ -117,7 +161,7 @@ def compute_progress_eta_seconds(
     sample = _extract_eta_sample(observation)
     if sample is None:
         return None
-    _, current, total, sample_ts = sample
+    _, _, current, total, sample_ts = sample
     if current >= total:
         return 0.0 if sample_ts >= baseline_ts else None
     delta_work = current - baseline_current
@@ -128,34 +172,43 @@ def compute_progress_eta_seconds(
 
 
 class ProgressEtaTracker:
-    """Observer-side ETA tracker anchored on the first seen sample of a stage."""
+    """Observer-side ETA tracker anchored on the first seen sample of a stage and source."""
 
     def __init__(self) -> None:
-        self._key: tuple[str | None, str | None, int] | None = None
+        self._key: tuple[str | None, str | None, str | None, int, str | None] | None = None
         self._baseline_ts: datetime | None = None
         self._baseline_current: int | None = None
+        self._last_current: int | None = None
 
     def update(
         self,
         observation: Mapping[str, object] | None,
         *,
         attempt_id: str | None = None,
+        source: str | None = None,
     ) -> float | None:
         sample = _extract_eta_sample(observation)
         if sample is None:
             return None
-        stage, current, total, sample_ts = sample
-        key = (attempt_id, stage, total)
+        stage, unit, current, total, sample_ts = sample
+        raw_source = (
+            source if source is not None else (observation.get("source") if isinstance(observation, Mapping) else None)
+        )
+        obs_source = raw_source if isinstance(raw_source, str) else None
+        key = (attempt_id, obs_source, stage, total, unit)
         if (
             self._key != key
             or self._baseline_ts is None
             or self._baseline_current is None
-            or current < self._baseline_current
+            or self._last_current is None
+            or current < self._last_current
         ):
             self._key = key
             self._baseline_ts = sample_ts
             self._baseline_current = current
+            self._last_current = current
             return 0.0 if current >= total else None
+        self._last_current = current
         return compute_progress_eta_seconds(
             observation,
             baseline_ts=self._baseline_ts,
@@ -296,8 +349,10 @@ def format_progress_compact(
 
 
 __all__ = (
+    "CLOCK_DIFFERENCE_LABEL",
     "ProgressEtaTracker",
     "compute_progress_eta_seconds",
+    "format_progress_age",
     "format_progress_compact",
     "format_progress_details",
     "format_progress_eta",

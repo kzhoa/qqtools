@@ -40,6 +40,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -1383,6 +1384,9 @@ def test_p0_c1_slow_local_commit_and_telemetry_isolation_and_stale_completion(
             term_proc.pid,
             int(term_pi.wrapper_start_ticks or 1),
         )
+        term_pi_wrapped = replace(
+            term_pi, wrapper_pid=term_proc.pid, wrapper_start_ticks=term_pi.process_group_start_ticks
+        )
         dec, created = create_or_load_termination_decision(
             paths.root,
             project_id=b_a.project_id,
@@ -1392,7 +1396,7 @@ def test_p0_c1_slow_local_commit_and_telemetry_isolation_and_stale_completion(
             attempt_id=aid_term,
             fencing_token=FencingToken(1),
             cause="cancel_requested",
-            process_identity=term_pi,
+            process_identity=term_pi_wrapped,
             grace_seconds=0.15,
             now_utc=_NOW_UTC,
             locks=locks,
@@ -2850,6 +2854,9 @@ def test_p0_c2_four_hung_workers_cross_restart_local_safety_and_shutdown(tmp_pat
             term_proc.pid,
             int(term_pi.wrapper_start_ticks or 1),
         )
+        term_pi_wrapped = replace(
+            term_pi, wrapper_pid=term_proc.pid, wrapper_start_ticks=term_pi.process_group_start_ticks
+        )
         dec, created = create_or_load_termination_decision(
             paths.root,
             project_id=b1.project_id,
@@ -2859,7 +2866,7 @@ def test_p0_c2_four_hung_workers_cross_restart_local_safety_and_shutdown(tmp_pat
             attempt_id=aid_term,
             fencing_token=FencingToken(1),
             cause="cancel_requested",
-            process_identity=term_pi,
+            process_identity=term_pi_wrapped,
             grace_seconds=0.15,
             now_utc=_NOW_UTC,
             locks=locks,
@@ -3992,6 +3999,9 @@ def test_p0_c6_forbid_root_io_guard_zero_lstat_four_threads_and_lock_hierarchy(
         proj_id = ProjectId("proj-lock-40")
         tid = _task_id(0xC601)
         aid = AttemptId(tid, 1)
+        term_pi_wrapped = replace(
+            term_pi, wrapper_pid=term_proc.pid, wrapper_start_ticks=term_pi.process_group_start_ticks
+        )
         dec, created = create_or_load_termination_decision(
             paths.root,
             project_id=proj_id,
@@ -4001,7 +4011,7 @@ def test_p0_c6_forbid_root_io_guard_zero_lstat_four_threads_and_lock_hierarchy(
             attempt_id=aid,
             fencing_token=FencingToken(1),
             cause="cancel_requested",
-            process_identity=term_pi,
+            process_identity=term_pi_wrapped,
             grace_seconds=0.1,
             now_utc=_NOW_UTC,
             locks=locks,
@@ -4036,7 +4046,7 @@ def test_p0_c6_forbid_root_io_guard_zero_lstat_four_threads_and_lock_hierarchy(
                     attempt_id=aid,
                     fencing_token=FencingToken(1),
                     cause="other_cause",
-                    process_identity=term_pi,
+                    process_identity=term_pi_wrapped,
                     grace_seconds=0.1,
                     now_utc=_NOW_UTC,
                     locks=locks,

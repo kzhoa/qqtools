@@ -75,6 +75,7 @@ from .journal import (
     PageBudget,
     PageDigestRef,
     PageSlice,
+    ResumableDirectoryPage,
     decode_frames,
     directory_stamp,
     encode_frame,
@@ -82,6 +83,7 @@ from .journal import (
     pack_pages,
     read_immutable_page,
     scan_directory_lex_page,
+    scan_directory_resumable_page,
     validate_regular_within_root,
     write_immutable_page,
 )
@@ -277,6 +279,7 @@ __all__ = (
     "PageBudget",
     "PageDigestRef",
     "PageSlice",
+    "ResumableDirectoryPage",
     "decode_frames",
     "directory_stamp",
     "encode_frame",
@@ -284,6 +287,7 @@ __all__ = (
     "pack_pages",
     "read_immutable_page",
     "scan_directory_lex_page",
+    "scan_directory_resumable_page",
     "validate_regular_within_root",
     "write_immutable_page",
     # os_env

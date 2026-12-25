@@ -354,6 +354,8 @@ class WorkingSetManager:
     def _set_tail(self, key: BindingKey, entry: BindingRuntimeState, more: bool, blk: bool) -> bool:
         self._outbox_tail[key] = (more, blk)
         entry.outbox_tail_confirmed = not more and not blk
+        if not entry.outbox_tail_confirmed:
+            entry.outbox_revision = None
         return more or blk
 
     def sync_registry_bindings(
@@ -388,11 +390,15 @@ class WorkingSetManager:
             was_en, entry.binding, entry.validated_registry_rev = entry.binding.enabled, b, registry_revision
             if rev_changed or was_en != b.enabled:
                 had_p = key in self._proofs
+                entry.primary_emptiness_proof = None
+                if rev_changed:
+                    entry.outbox_revision = None
                 if self._wake(key, entry) or had_p:
                     invalidated.append(key)
             elif not b.enabled:
                 self._dormant_roster.pop(key, None)
                 self._proofs.pop(key, None)
+                entry.primary_emptiness_proof = None
         self._by_project = {k.project_id: k for k in self._bindings}
         return tuple(invalidated)
 
@@ -452,6 +458,9 @@ class WorkingSetManager:
             if entry.scope_vector_digest not in (None, scope_vector_digest):
                 entry.primary_emptiness_proof, inv = None, True
             entry.scope_vector_digest = scope_vector_digest
+        elif lane is QuiescenceLane.SCHEDULER and state == "unknown":
+            entry.primary_emptiness_proof = None
+            entry.scope_vector_digest = None
         entry.lane_states[lane] = LaneQuiescence(state=state, reason=reason, updated_mono=mono)
         if outbox_more is not None or idle_blocking is not None:
             pm, pb = self._outbox_tail.get(key, (True, True))

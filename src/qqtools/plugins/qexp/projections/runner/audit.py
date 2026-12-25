@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
-import time
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +16,12 @@ from .. import coverage as _cov
 from .. import dependencies as _deps
 from .. import observation as _obs
 from .. import ready as _ready
-from .contracts import AuditFinding, AuditReport, AuditSeverity, RunnerContext, WorkBudget
+from ..dependencies.index import DependencyRebuildCursor as _DependencyRebuildCursor
+from ..observation import index as _obs_index
+from ..observation.index import ObservationRebuildCursor as _ObservationRebuildCursor
+from ..ready import index as _ready_index
+from ..ready.index import ReadyRebuildCursor as _ReadyRebuildCursor
+from .contracts import AuditFinding, AuditOutcome, AuditReport, AuditSeverity, RunnerContext, WorkBudget
 
 FULL_AUDIT_PHASE_ORDER: Final[tuple[str, ...]] = (
     "format_identity",
@@ -37,14 +40,20 @@ AUDIT_CURSOR_SCHEMA_VERSION: Final[int] = 1
 AUDIT_CURSOR_MAX_BYTES: Final[int] = 64 * 1024
 
 _CURSOR_SAFE_BYTES: Final[int] = 60_000
-_SCAN_BATCH_SIZE: Final[int] = 32
+_SCAN_BATCH_SIZE: Final[int] = 8
+_SCAN_MAX_ENTRIES_INSPECTED: Final[int] = 8
+_SCAN_BUFFER_BYTES: Final[int] = 8_192
+_SCAN_RESERVE_BYTES: Final[int] = _SCAN_MAX_ENTRIES_INSPECTED * _SCAN_BUFFER_BYTES
+_COOKIE_INT64_MIN: Final[int] = -(1 << 63)
+_COOKIE_INT64_MAX: Final[int] = (1 << 63) - 1
+_OPTIONAL_SCAN_DIRS: Final[frozenset[str]] = frozenset(("indexes/ready/owners",))
 _MAX_FINDINGS: Final[int] = 128
 _MAX_FINDINGS_BYTES: Final[int] = 24 * 1024
 _MAX_DIRTY_SCOPES: Final[int] = 64
 _MAX_RETRIED_IDS: Final[int] = 32
 
 _INNER_META_INT_KEYS: Final[frozenset[str]] = frozenset(
-    ("skip", "pg", "ent", "loaded", "pgs", "ridx", "exp", "exp_p", "exp_ip", "steps", "idx")
+    ("pg", "ent", "loaded", "pgs", "ridx", "exp", "exp_p", "exp_ip", "steps", "idx")
 )
 _SCAN_DIRS_BY_PHASE: Final[dict[str, str]] = {
     "registrations": "machines",
@@ -66,6 +75,7 @@ _UNVERIFIED_FINDING_CODES: Final[frozenset[str]] = frozenset(
         "schema_unavailable",
         "identity_unavailable",
         "directory_unreadable",
+        "missing_directory",
         "lock_file_invalid",
     )
 )
@@ -137,21 +147,22 @@ def _payload_digest(obj: Any) -> str:
 
 def _dir_stamp(path: Path) -> list[int] | None:
     try:
-        with _storage.open_directory_nofollow(path) as fd:
-            stat_result = os.fstat(fd)
-            return [
-                stat_result.st_dev,
-                stat_result.st_ino,
-                stat_result.st_mtime_ns,
-                stat_result.st_ctime_ns,
-                stat_result.st_size,
-            ]
+        stamp = _storage.directory_stamp(path)
+        return [stamp.dev, stamp.ino, stamp.ctime_ns]
     except FileNotFoundError:
         return None
     except _PASSTHROUGH_ERRORS:
         raise
     except (_storage.StorageError, OSError):
         return [-1]
+
+
+def _stamp_from_raw(raw: Any) -> _storage.DirectoryStamp | None:
+    if type(raw) is not list or len(raw) != 3:
+        return None
+    if not all(type(x) is int for x in raw):
+        return None
+    return _storage.DirectoryStamp(dev=raw[0], ino=raw[1], ctime_ns=raw[2])
 
 
 def _chain_step(meta: dict[str, Any], ref: str, code: str, expected_pages: int | None = None) -> None:
@@ -169,6 +180,58 @@ def _validate_outbox_page_ref(raw: Any) -> str:
     return raw
 
 
+def _is_valid_rebuild_meta(
+    raw: Any,
+    *,
+    expected_kind: str | None = None,
+    expected_target: str | None = None,
+) -> bool:
+    if type(raw) is not dict or set(raw) != {"kind", "target", "cur"}:
+        return False
+    kind = raw["kind"]
+    target = raw["target"]
+    cur = raw["cur"]
+    if type(kind) is not str or kind not in {"ready", "obs", "dep"}:
+        return False
+    if type(target) is not str or not target or type(cur) is not dict:
+        return False
+    if expected_kind is not None and kind != expected_kind:
+        return False
+    if expected_target is not None and target != expected_target:
+        return False
+    try:
+        if kind == "ready":
+            _ReadyRebuildCursor.from_dict(cur)
+        elif kind == "obs":
+            _ObservationRebuildCursor.from_dict(cur)
+        else:
+            _DependencyRebuildCursor.from_dict(cur)
+    except (kernel.ValidationError, kernel.FailClosedError, _storage.StrictJsonError, KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _is_valid_rb_pending_meta(
+    raw: Any,
+    *,
+    expected_kind: str | None = None,
+    expected_target: str | None = None,
+) -> bool:
+    if type(raw) is not dict or set(raw) != {"kind", "target"}:
+        return False
+    kind = raw["kind"]
+    target = raw["target"]
+    if type(kind) is not str or kind not in {"ready", "obs", "dep"}:
+        return False
+    if type(target) is not str or not target:
+        return False
+    if expected_kind is not None and kind != expected_kind:
+        return False
+    if expected_target is not None and target != expected_target:
+        return False
+    return True
+
+
 def _validate_phase_state(
     phase_index: int,
     payload: Mapping[str, Any],
@@ -184,14 +247,22 @@ def _validate_phase_state(
         return
 
     phase = FULL_AUDIT_PHASE_ORDER[phase_index]
-    started = bool(pending_keys or inner_meta.get("more") is False or inner_meta.get("skip", 0) > 0)
-    done_empty = inner_meta.get("more") is False and not pending_keys
+    more_val = inner_meta.get("more")
+    bad_more = "more" in inner_meta and type(more_val) is not bool
+    started = bool(pending_keys or more_val is False or more_val is True or "cookie" in inner_meta)
+    done_empty = more_val is False and not pending_keys
+    bad_cookie = (
+        bad_more
+        or ("cookie" in inner_meta and more_val is not True)
+        or (more_val is True and "cookie" not in inner_meta)
+    )
 
     if phase in _SCAN_DIRS_BY_PHASE:
         scan_dir_rel = _SCAN_DIRS_BY_PHASE[phase]
         check(
             inner_key is None
-            and set(inner_meta) <= {"skip", "more"}
+            and set(inner_meta) <= {"cookie", "more"}
+            and not bad_cookie
             and not done_empty
             and (not started or scan_dir_rel in dir_stamps),
             "scan.",
@@ -204,36 +275,90 @@ def _validate_phase_state(
             check(not pending_keys and not inner_meta, "proj cat state.")
         elif inner_key in {"o0", "o1"}:
             target_rel = owners_rel if inner_key == "o0" else scopes_rel
+            ok_rb = "rb" not in inner_meta or (
+                bool(pending_keys)
+                and _is_valid_rebuild_meta(
+                    inner_meta["rb"],
+                    expected_kind="ready",
+                    expected_target=f"ready:{pending_keys[0]}",
+                )
+            )
+            ok_rb_pending = "rb_pending" not in inner_meta or (
+                bool(pending_keys)
+                and _is_valid_rb_pending_meta(
+                    inner_meta["rb_pending"],
+                    expected_kind="ready",
+                    expected_target=f"ready:{pending_keys[0]}",
+                )
+            )
             ok_owner = (
-                set(inner_meta) <= {"skip", "more"} and not done_empty and (not started or target_rel in dir_stamps)
+                set(inner_meta) <= {"cookie", "more", "rb", "rb_pending"}
+                and ok_rb
+                and ok_rb_pending
+                and not bad_cookie
+                and not done_empty
+                and (not started or target_rel in dir_stamps)
             )
             check(ok_owner, "proj owner state.")
         else:
             shard_limit = project.DEPENDENCY_SHARD_COUNT if inner_key == "dep" else project.OBSERVATION_SHARD_COUNT
+            shard_idx = int(inner_meta.get("idx", 0))
+            ok_rb = "rb" not in inner_meta or _is_valid_rebuild_meta(
+                inner_meta["rb"],
+                expected_kind=inner_key,
+                expected_target=f"{shard_idx:02x}",
+            )
+            ok_rb_pending = "rb_pending" not in inner_meta or _is_valid_rb_pending_meta(
+                inner_meta["rb_pending"],
+                expected_kind=inner_key,
+                expected_target=f"{shard_idx:02x}",
+            )
             check(
                 owners_rel in dir_stamps
                 and scopes_rel in dir_stamps
                 and not pending_keys
-                and set(inner_meta) <= {"idx"}
-                and 0 <= int(inner_meta.get("idx", 0)) < shard_limit,
+                and set(inner_meta) <= {"idx", "rb", "rb_pending"}
+                and ok_rb
+                and ok_rb_pending
+                and 0 <= shard_idx < shard_limit,
                 "shard.",
             )
     elif phase == "dependencies":
         check(
             inner_key in {None, "shards"}
+            and set(inner_meta) <= {"ref", "dig", "pg", "ent", "steps", "rec"}
+            and not bad_more
             and (not (inner_key == "shards" or inner_meta or pending_keys) or payload["dep_dig"] is not None),
             "dep state.",
         )
     elif phase == "obligations" and payload["last_key"] is None:
         check(
             inner_key in {None, "inline", "index", "done"}
+            and set(inner_meta)
+            <= {
+                "loaded",
+                "pgs",
+                "ridx",
+                "exp",
+                "exp_p",
+                "exp_ip",
+                "mode",
+                "iref",
+                "idig",
+                "steps",
+                "rec",
+                "refs",
+                "prev",
+            }
+            and not bad_more
             and (not (inner_key or inner_meta or pending_keys) or payload["ob_dig"] is not None),
             "ob state.",
         )
     elif phase == "obligations":
         ok_items = (
             inner_key is None
-            and set(inner_meta) <= {"skip", "more"}
+            and set(inner_meta) <= {"cookie", "more"}
+            and not bad_cookie
             and not done_empty
             and (not started or "obligations/items" in dir_stamps)
         )
@@ -250,14 +375,10 @@ def _validate_phase_state(
             and (last_key is None or bool(pending_keys)),
             "format state.",
         )
+    elif phase == "final_verification":
+        check(inner_key in {None, "pins"} and not inner_meta and not pending_keys, "final state.")
     else:
         check(inner_key is None and not inner_meta and not pending_keys, "phase state.")
-
-
-def _close_scans(scans: dict[tuple[str, str], Any], audit_id: str | None = None) -> None:
-    keys = [key for key in scans if audit_id is None or key[0] == audit_id]
-    for key in keys:
-        scans.pop(key)[0].close()
 
 
 def _decode_finding_reason(entry: Mapping[str, Any]) -> kernel.ReasonRef | None:
@@ -440,6 +561,16 @@ class _AuditState:
             )
         for dict_key in ("counts", "inner_meta", "dir_stamps"):
             _check(type(payload[dict_key]) is dict, f"{dict_key} must be dict.")
+        for stamp_key, stamp_val in payload["dir_stamps"].items():
+            _check(type(stamp_key) is str and bool(stamp_key), "dir_stamps key invalid.")
+            valid_stamp = (
+                stamp_val is None
+                or (
+                    type(stamp_val) is list and len(stamp_val) == 1 and type(stamp_val[0]) is int and stamp_val[0] == -1
+                )
+                or (type(stamp_val) is list and len(stamp_val) == 3 and all(type(x) is int for x in stamp_val))
+            )
+            _check(valid_stamp, f"dir_stamps[{stamp_key!r}] invalid.")
         _check(set(payload["counts"]) == set(_COUNT_KEYS), "counts keys mismatch.")
         for list_key in ("pending_keys", "completed_phases", "intervention_retried", "findings", "dirty_scopes"):
             _check(type(payload[list_key]) is list, f"{list_key} must be list.")
@@ -456,6 +587,13 @@ class _AuditState:
         for meta_key, meta_val in inner_meta.items():
             if meta_key in _INNER_META_INT_KEYS:
                 kernel.require_strict_int(meta_val, f"inner_meta.{meta_key}", min_value=0)
+            elif meta_key == "cookie":
+                kernel.require_strict_int(
+                    meta_val,
+                    "inner_meta.cookie",
+                    min_value=_COOKIE_INT64_MIN,
+                    max_value=_COOKIE_INT64_MAX,
+                )
             elif meta_key == "rec":
                 _check(
                     type(meta_val) is list
@@ -489,6 +627,7 @@ class _AuditRunOptions:
     now_utc: datetime
     retry_intervention: bool
     repair_projections: bool
+    repair_ranks: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,22 +639,36 @@ class _PhaseEnv:
     durable: _storage.DurableStore
     locks: project.ProjectLockManager
     budget: WorkBudget | None
-    scans: dict[tuple[str, str], Any]
     options: _AuditRunOptions | None = None
 
-    def admit(self, fn: Callable[[], Any]) -> bool:
+    def admit_ops(
+        self, max_ops: int, fn: Callable[[list[int]], Any] | Callable[[], Any], *, counted: bool = False
+    ) -> bool:
+        ops = max(1, max_ops)
+        used = [ops]
         if self.budget is None:
-            fn()
+            if counted:
+                fn(used)  # type: ignore[call-arg]
+            else:
+                fn()  # type: ignore[call-arg]
             return True
-        reservation = self.budget.reserve(max_operations=1, allow_first_overrun=False)
+        reservation = self.budget.reserve(max_operations=ops, allow_first_overrun=False)
         if reservation is None:
             return False
         try:
-            fn()
+            if counted:
+                used[0] = 0
+                fn(used)  # type: ignore[call-arg]
+            else:
+                fn()  # type: ignore[call-arg]
         finally:
-            reservation.commit(actual_operations=1)
+            actual = min(ops, max(1, used[0])) if counted else ops
+            reservation.commit(actual_operations=actual)
         self.budget.consume_item()
         return True
+
+    def admit(self, fn: Callable[[], Any]) -> bool:
+        return self.admit_ops(1, fn)
 
     def safe(
         self,
@@ -539,11 +692,13 @@ class _PhaseEnv:
         code: str,
         fn: Callable[[], Any],
         target_id: str | None = None,
+        *,
+        ops: int = 1,
     ) -> bool:
         def _guarded() -> None:
             self.safe(phase, code, "error", fn, target_id)
 
-        return self.admit(_guarded)
+        return self.admit_ops(ops, _guarded)
 
     def pin_check(self, key: str, digest: str, phase: str) -> bool:
         data = self.state.d
@@ -569,77 +724,91 @@ class _PhaseEnv:
                     _REASON_VECTOR_CHANGED,
                 )
 
-    def _refill(self, phase: str, directory: Path, rel: str, visited: list[int]) -> None:
+    def _refill(self, phase: str, directory: Path, rel: str, visited: list[int], bytes_read: list[int]) -> None:
         data = self.state.d
         meta = data["inner_meta"]
-        cache_key = (data["audit_id"], rel)
-        current_stamp = _dir_stamp(directory)
-        if rel not in data["dir_stamps"]:
-            data["dir_stamps"][rel] = current_stamp
-        elif current_stamp != data["dir_stamps"][rel]:
-            data["dir_changed"] = True
+        cookie_raw = meta.get("cookie")
+        cookie = None if cookie_raw is None else int(cookie_raw)
+
+        expected_stamp: _storage.DirectoryStamp | None = None
+        if rel in data["dir_stamps"]:
+            raw_stamp = data["dir_stamps"][rel]
+            if raw_stamp is not None:
+                expected_stamp = _stamp_from_raw(raw_stamp)
+                if expected_stamp is None:
+                    data["dir_changed"] = True
+                    meta.pop("cookie", None)
+                    meta["more"] = False
+                    self.state.add(
+                        phase,
+                        "error",
+                        "directory_changed_during_audit",
+                        f"{rel} has invalid recorded stamp.",
+                        rel,
+                        _REASON_VECTOR_CHANGED,
+                    )
+                    return
+
+        try:
+            page = _storage.scan_directory_resumable_page(
+                directory,
+                limit=_SCAN_BATCH_SIZE,
+                resume_cookie=cookie,
+                expected_stamp=expected_stamp,
+                suffix="",
+                select_dirs=True,
+                max_entries_inspected=_SCAN_MAX_ENTRIES_INSPECTED,
+                buffer_bytes=_SCAN_BUFFER_BYTES,
+            )
+        except FileNotFoundError:
+            had_stamp = rel in data["dir_stamps"] and data["dir_stamps"][rel] is not None
+            data["dir_stamps"][rel] = None
+            meta.pop("cookie", None)
+            meta["more"] = False
+            if had_stamp:
+                data["dir_changed"] = True
+                self.state.add(
+                    phase,
+                    "error",
+                    "directory_changed_during_audit",
+                    f"{rel} disappeared.",
+                    rel,
+                    _REASON_VECTOR_CHANGED,
+                )
+            elif rel not in _OPTIONAL_SCAN_DIRS:
+                self.state.add(
+                    phase,
+                    "error",
+                    "missing_directory",
+                    f"Missing mandatory directory {rel}.",
+                    rel,
+                    _REASON_INDEX_UNAVAILABLE,
+                )
+            return
+        except _storage.SymlinkRejectedError as exc:
+            visited[0] = max(visited[0], _SCAN_MAX_ENTRIES_INSPECTED)
+            bytes_read[0] = max(bytes_read[0], _SCAN_BUFFER_BYTES)
+            if rel not in data["dir_stamps"]:
+                data["dir_stamps"][rel] = [-1]
+            meta.pop("cookie", None)
             meta["more"] = False
             self.state.add(
                 phase,
                 "error",
-                "directory_changed_during_audit",
-                f"{rel} changed.",
+                "symlink_rejected",
+                str(exc),
                 rel,
-                _REASON_VECTOR_CHANGED,
+                _REASON_DIGEST_MISMATCH,
             )
             return
-
-        skip = int(meta.get("skip", 0))
-        cached_scan = self.scans.get(cache_key)
-
-        def _drop_scan() -> None:
-            if cache_key in self.scans:
-                self.scans.pop(cache_key)[0].close()
-
-        try:
-            if cached_scan is None or cached_scan[1] != skip:
-                _drop_scan()
-                stack = ExitStack()
-                self.scans[cache_key] = (stack, skip, None)
-                dir_fd = stack.enter_context(_storage.open_directory_nofollow(directory))
-                iterator = stack.enter_context(os.scandir(dir_fd))
-                for _ in range(skip):
-                    if next(iterator, None) is None:
-                        break
-                    visited[0] += 1
-                cached_scan = (stack, skip, iterator)
-                self.scans[cache_key] = cached_scan
-
-            batch: list[os.DirEntry[str]] = []
-            for _ in range(_SCAN_BATCH_SIZE):
-                item = next(cached_scan[2], None)
-                if item is None:
-                    break
-                visited[0] += 1
-                batch.append(item)
-
-            names: list[str] = []
-            for entry in batch:
-                if entry.is_symlink():
-                    self.state.add(
-                        phase,
-                        "error",
-                        "symlink_rejected",
-                        f"Symlink {entry.name!r}.",
-                        entry.name,
-                        _REASON_DIGEST_MISMATCH,
-                    )
-                elif entry.is_dir(follow_symlinks=False):
-                    names.append(entry.name)
-        except FileNotFoundError:
-            _drop_scan()
-            meta["more"] = False
-            return
         except _PASSTHROUGH_ERRORS:
-            _drop_scan()
             raise
         except (_storage.StorageError, OSError) as exc:
-            _drop_scan()
+            visited[0] = max(visited[0], _SCAN_MAX_ENTRIES_INSPECTED)
+            bytes_read[0] = max(bytes_read[0], _SCAN_BUFFER_BYTES)
+            if rel not in data["dir_stamps"]:
+                data["dir_stamps"][rel] = [-1]
+            meta.pop("cookie", None)
             meta["more"] = False
             self.state.add(
                 phase,
@@ -651,50 +820,71 @@ class _PhaseEnv:
             )
             return
 
-        if skip == 0 and len(batch) < _SCAN_BATCH_SIZE:
+        visited[0] = page.entries_visited
+        bytes_read[0] = page.bytes_read
+
+        if page.stamp_changed:
+            if rel not in data["dir_stamps"]:
+                data["dir_stamps"][rel] = [page.stamp.dev, page.stamp.ino, page.stamp.ctime_ns]
+            data["dir_changed"] = True
+            meta.pop("cookie", None)
+            meta["more"] = False
+            self.state.add(
+                phase,
+                "error",
+                "directory_changed_during_audit",
+                f"{rel} changed.",
+                rel,
+                _REASON_VECTOR_CHANGED,
+            )
+            return
+        if rel not in data["dir_stamps"]:
+            data["dir_stamps"][rel] = [page.stamp.dev, page.stamp.ino, page.stamp.ctime_ns]
+        elif data["dir_stamps"][rel] is None:
+            data["dir_changed"] = True
+            meta.pop("cookie", None)
+            meta["more"] = False
+            self.state.add(
+                phase,
+                "error",
+                "directory_changed_during_audit",
+                f"{rel} changed.",
+                rel,
+                _REASON_VECTOR_CHANGED,
+            )
+            return
+
+        names = [p.name for p in page.paths]
+        if cookie is None and page.is_complete:
             names.sort()
-        next_skip = skip + len(batch)
         data["pending_keys"][:] = names
-        meta["skip"] = next_skip
-        meta["more"] = len(batch) == _SCAN_BATCH_SIZE
-        if meta["more"]:
-            self.scans[cache_key] = (cached_scan[0], next_skip, cached_scan[2])
+        if page.is_complete:
+            meta.pop("cookie", None)
+            meta["more"] = False
         else:
-            _drop_scan()
+            meta["cookie"] = page.next_cookie
+            meta["more"] = True
 
     def _admit_refill(self, phase: str, directory: Path, rel: str) -> bool:
-        data = self.state.d
-        meta = data["inner_meta"]
-        skip = int(meta.get("skip", 0))
-        cached_scan = self.scans.get((data["audit_id"], rel))
-        is_cold_resume = (cached_scan is None or cached_scan[1] != skip) and skip > 0
-        needed_ops = ((skip + _SCAN_BATCH_SIZE - 1) // _SCAN_BATCH_SIZE + 1) if is_cold_resume else 1
         visited = [0]
+        bytes_read = [0]
         if self.budget is None:
-            self._refill(phase, directory, rel, visited)
+            self._refill(phase, directory, rel, visited, bytes_read)
             return True
-        reservation = self.budget.reserve(max_operations=needed_ops, allow_first_overrun=False)
+        reservation = self.budget.reserve(
+            max_operations=_SCAN_MAX_ENTRIES_INSPECTED,
+            max_bytes=_SCAN_RESERVE_BYTES,
+            allow_first_overrun=False,
+        )
         if reservation is None:
-            snap = self.budget.snapshot()
-            is_op_cap = snap.exhaustion_reason is kernel.ExhaustionReason.OPERATIONS
-            if is_cold_resume and is_op_cap and not (snap.operations_consumed or snap.operations_reserved):
-                data["dir_changed"] = True
-                meta["more"] = False
-                self.state.add(
-                    phase,
-                    "error",
-                    "cold_resume_reseek_exceeds_budget",
-                    f"{rel} needs {needed_ops} ops.",
-                    rel,
-                    _REASON_VECTOR_CHANGED,
-                )
-                return True
             return False
         try:
-            self._refill(phase, directory, rel, visited)
+            self._refill(phase, directory, rel, visited, bytes_read)
         finally:
-            actual_ops = min(needed_ops, max(1, (visited[0] + _SCAN_BATCH_SIZE - 1) // _SCAN_BATCH_SIZE))
-            reservation.commit(actual_operations=actual_ops)
+            reservation.commit(
+                actual_operations=max(1, visited[0]),
+                actual_bytes=bytes_read[0],
+            )
         self.budget.consume_item()
         return True
 
@@ -702,7 +892,7 @@ class _PhaseEnv:
         self,
         phase: str,
         directory: Path,
-        handle: Callable[[str], None],
+        handle: Callable[[str], bool | None],
         *,
         reset: bool = True,
     ) -> bool:
@@ -723,11 +913,8 @@ class _PhaseEnv:
                     return True
             while pending_keys:
                 entry_name = pending_keys[0]
-
-                def _handle_one(name: str = entry_name) -> None:
-                    handle(name)
-
-                if not self.admit(_handle_one):
+                outcome = handle(entry_name)
+                if outcome is False:
                     return False
                 data["last_key"] = pending_keys.pop(0)
 
@@ -792,7 +979,7 @@ def _phase_format(env: _PhaseEnv) -> bool:
             ):
                 env.safe(phase, "policy_invalid", "error", policy_fn, "policy")
 
-        if not env.admit(_check_header):
+        if not env.admit_ops(6, _check_header):
             return False
         data["pending_keys"][:] = sorted(
             str(path.relative_to(layout.shared_root)) for path in layout.precreated_lock_files()
@@ -837,7 +1024,7 @@ def _phase_dependencies(env: _PhaseEnv) -> bool:
             data["dep_dig"] = _payload_digest(graph)
             pending_keys[:] = sorted(graph.edge_shards)
 
-        if not env.admit_safe(phase, "dependency_graph_corrupt", _check_dep_header, "dependency-graph"):
+        if not env.admit_safe(phase, "dependency_graph_corrupt", _check_dep_header, "dependency-graph", ops=3):
             return False
         data["inner_key"] = "shards"
 
@@ -890,7 +1077,7 @@ def _phase_dependencies(env: _PhaseEnv) -> bool:
         def _run_shard(target_shard: str = shard_hex) -> None:
             _step_shard(target_shard)
 
-        if not env.admit_safe(phase, "dependency_graph_corrupt", _run_shard, shard_hex):
+        if not env.admit_safe(phase, "dependency_graph_corrupt", _run_shard, shard_hex, ops=2):
             return False
 
     env.state.reset()
@@ -1007,21 +1194,25 @@ def _phase_obligations(env: _PhaseEnv) -> bool:
                             "exp_ip": index_ref.page_count,
                         }
 
-                if not env.admit_safe("obligations", "outbox_corrupt", _check_outbox_header, "outbox"):
+                if not env.admit_safe("obligations", "outbox_corrupt", _check_outbox_header, "outbox", ops=3):
                     return False
                 data["inner_key"] = data["inner_key"] or "done"
-            elif not env.admit_safe("obligations", "outbox_corrupt", lambda: _outbox_step(env), "outbox"):
+            elif not env.admit_safe("obligations", "outbox_corrupt", lambda: _outbox_step(env), "outbox", ops=2):
                 return False
 
         data["last_key"] = ""
         data["inner_key"] = None
         data["inner_meta"].clear()
 
-    def _check_obligation_item(obligation_id: kernel.OperationId) -> None:
+    def _check_obligation_item(obligation_id: kernel.OperationId, used: list[int] | None = None) -> None:
         item = env.reader.read_obligation_item(obligation_id)
+        if used is not None:
+            used[0] += 1
         if item is None or item.state != "INTERVENTION":
             return
         if env.options is not None and env.options.retry_intervention and item.obligation_kind != "worker_remove":
+            if used is not None:
+                used[0] += 1
             _retry_int(env, obligation_id, item)
             return
         state.add(
@@ -1039,6 +1230,8 @@ def _phase_obligations(env: _PhaseEnv) -> bool:
         kernel.OperationId,
         "obligation_corrupt",
         _check_obligation_item,
+        ops=2 if (env.options is not None and env.options.retry_intervention) else 1,
+        counted=True,
     )
 
 
@@ -1084,21 +1277,41 @@ def _scan_parsed(
     directory: Path,
     id_cls: Any,
     error_code: str,
-    handler: Callable[[Any], Any],
+    handler: Callable[..., Any],
+    *,
+    ops: int = 1,
+    counted: bool = False,
 ) -> bool:
-    def _handle_name(name: str) -> None:
-        try:
-            ident = id_cls(name)
-        except kernel.ValidationError as exc:
-            env.state.add(phase, "warning", f"invalid_{phase}_dir", str(exc), name)
-            return
-        env.safe(phase, error_code, "error", lambda: handler(ident), name)
+    def _handle_name(name: str) -> bool:
+        if counted:
+
+            def _run_counted(used: list[int]) -> None:
+                try:
+                    ident = id_cls(name)
+                except kernel.ValidationError as exc:
+                    used[0] = 1
+                    env.state.add(phase, "warning", f"invalid_{phase}_dir", str(exc), name)
+                    return
+                env.safe(phase, error_code, "error", lambda: handler(ident, used), name)
+
+            return env.admit_ops(ops, _run_counted, counted=True)
+
+        def _run_one() -> None:
+            try:
+                ident = id_cls(name)
+            except kernel.ValidationError as exc:
+                env.state.add(phase, "warning", f"invalid_{phase}_dir", str(exc), name)
+                return
+            env.safe(phase, error_code, "error", lambda: handler(ident), name)
+
+        return env.admit_ops(ops, _run_one)
 
     return env.scan_dir(phase, directory, _handle_name)
 
 
 def _phase_rank(env: _PhaseEnv) -> bool:
-    def _check_rank_authority() -> None:
+    def _check_rank_authority(used: list[int]) -> None:
+        used[0] = 1
         bounds = env.reader.read_rank_authority()
         data = env.state.d
         if not data["observed_ranks_seen"]:
@@ -1107,11 +1320,12 @@ def _phase_rank(env: _PhaseEnv) -> bool:
         hi = data["observed_max_rank"]
         if not bounds.empty and lo >= bounds.min_rank and hi <= bounds.max_rank:
             return
-        if env.options is None:
+        if env.options is None or not env.options.repair_ranks:
             env.state.add("rank_authority", "error", "rank_authority_out_of_bounds", f"[{lo}, {hi}] out of bounds.")
             return
         opts = env.options
         tx_id = kernel.TxId(f"tx-audit-rank-{secrets.token_hex(8)}")
+        used[0] = 2
         opts.ctx.store.repair_rank_authority(
             actor=opts.actor,
             observed_ranks=(lo, hi),
@@ -1121,7 +1335,12 @@ def _phase_rank(env: _PhaseEnv) -> bool:
         data["repaired_rank"] = True
         env.state.add("rank_authority", "info", "rank_authority_repaired", f"Widened [{lo}, {hi}].")
 
-    return env.admit_safe("rank_authority", "rank_authority_corrupt", _check_rank_authority, "rank-authority")
+    def _guarded(used: list[int]) -> None:
+        env.safe(
+            "rank_authority", "rank_authority_corrupt", "error", lambda: _check_rank_authority(used), "rank-authority"
+        )
+
+    return env.admit_ops(2 if (env.options is not None and env.options.repair_ranks) else 1, _guarded, counted=True)
 
 
 def _phase_projections(env: _PhaseEnv) -> bool:
@@ -1164,77 +1383,147 @@ def _phase_projections(env: _PhaseEnv) -> bool:
         verifier=verifier,
     )
 
-    def _check_projection(kind: str, target: str) -> None:
-        if kind == "cat":
-            scope_key = kernel.ScopeKey(target)
-            if env.check_lock("projections", layout.scope_lock_file(scope_key), scope_key):
-                status, _vector, dirty = verifier.capture_vector("ready", (), include_catalog=True)
-                if status is not _cov.CoverageStatus.VERIFIED:
-                    for dirty_scope in dirty or (scope_key,):
-                        state.add_dirty(dirty_scope)
-                    reason = (
-                        _REASON_PENDING_WRITES
-                        if status is _cov.CoverageStatus.PENDING_WRITES
-                        else _REASON_INDEX_UNAVAILABLE
-                    )
-                    state.add(
-                        "projections", "error", "projection_unverified", f"{target}={status.value}.", target, reason
-                    )
-            return
+    def _probe_health(kind: str, target: str) -> Any:
+        if kind == "ready":
+            return ready_index.check_health_readonly(kernel.ScopeKey(target))
+        if kind == "obs":
+            return obs_index.check_health_readonly(target)[0]
+        return dep_index.check_health_readonly(target)[0]
 
-        def _probe_health() -> Any:
-            if kind == "ready":
-                return ready_index.check_health_readonly(kernel.ScopeKey(target))
-            if kind == "obs":
-                return obs_index.check_health_readonly(target)[0]
-            return dep_index.check_health_readonly(target)[0]
+    def _compact_obs_scope(shard_hex: str, *, fence: Any = None, probe_fence: bool = True) -> bool:
+        if env.options is None or not env.options.repair_projections or write_store is None or env.budget is None:
+            return True
+        scope_key = kernel.ScopeKey(f"obs:{shard_hex}")
+        if probe_fence:
+            fence_holder: list[Any] = []
+            if not env.admit(lambda: fence_holder.append(env.reader.read_scope_fence(scope_key, ensure_durable=False))):
+                return False
+            fence = fence_holder[0]
+        if fence is None or fence.rev.value <= kernel.ProtocolBounds.CAS_NO_REUSE_DEPTH_THRESHOLD:
+            return True
+        compact_budget = env.budget.sub_budget()
+        write_store.compact_authority_cell(
+            "scope",
+            scope_key.value,
+            budget=compact_budget,
+            actor=env.options.actor,
+            fence=env.options.ctx.mutation_fence,
+        )
+        return True
 
-        def _compact_obs_scope(shard_hex: str) -> None:
-            if env.options is None or not env.options.repair_projections or write_store is None:
-                return
-            scope_key = kernel.ScopeKey(f"obs:{shard_hex}")
-            fence = env.reader.read_scope_fence(scope_key, ensure_durable=False)
-            if fence is None or fence.rev.value <= kernel.ProtocolBounds.CAS_NO_REUSE_DEPTH_THRESHOLD:
-                return
-            compact_budget = kernel.WorkBudget(
-                kernel.WorkBudgetPolicy(
-                    items_limit=256,
-                    operations_limit=512,
-                    bytes_limit=4 * 1024 * 1024,
-                    soft_deadline_ms=2_000,
-                ),
-                clock_ns=time.monotonic_ns,
+    def _save_rb(kind: str, target: str, cur_obj: Any) -> None:
+        data["inner_meta"]["rb"] = {"kind": kind, "target": target, "cur": cur_obj.to_dict()}
+        data["inner_meta"].pop("rb_pending", None)
+
+    def _is_rb_pending(kind: str, target: str) -> bool:
+        if "rb_pending" not in data["inner_meta"]:
+            return False
+        raw = data["inner_meta"]["rb_pending"]
+        if not _is_valid_rb_pending_meta(raw, expected_kind=kind, expected_target=target):
+            raise kernel.ValidationError(
+                "invalid_audit_cursor",
+                f"Invalid pending rebuild marker for ({kind!r}, {target!r}).",
             )
-            write_store.compact_authority_cell(
-                "scope",
-                scope_key.value,
-                budget=compact_budget,
-                actor=env.options.actor,
-                fence=env.options.ctx.mutation_fence,
+        return True
+
+    def _load_rb(kind: str, target: str) -> dict[str, Any] | None:
+        if "rb" not in data["inner_meta"]:
+            return None
+        raw = data["inner_meta"]["rb"]
+        if not _is_valid_rebuild_meta(raw, expected_kind=kind, expected_target=target):
+            raise kernel.ValidationError(
+                "invalid_audit_cursor",
+                f"Invalid nested rebuild cursor for ({kind!r}, {target!r}).",
+            )
+        return raw["cur"]
+
+    def _run_rebuild_resumable(kind: str, target: str, saved_cur: dict[str, Any] | None) -> bool | None:
+        """Advance resumable projection rebuild under ``env.budget``.
+
+        Returns ``None`` when resumable pause occurred (caller must yield cursor),
+        ``True`` when rebuild published/completed, or ``False`` when rebuild ended
+        in conflict or the budget policy itself is permanently smaller than
+        ``MIN_REBUILD_STEP_OPS``.
+        """
+        assert env.options is not None and env.budget is not None
+        opts = env.options
+        budget = env.budget
+        if kind == "ready":
+            min_ops = _ready_index.MIN_REBUILD_STEP_OPS
+            cur_cls: Any = _ReadyRebuildCursor
+            done_statuses = ("complete",)
+            conflict_statuses = ("conflict",)
+            step_fn: Callable[[Any], Any] = lambda cur: ready_index.rebuild_owner_step(
+                kernel.ScopeKey(target), actor=opts.actor, budget=budget, cursor=cur, updated_at=opts.now_utc
+            )
+        elif kind == "obs":
+            min_ops = _obs_index.MIN_REBUILD_STEP_OPS
+            cur_cls = _ObservationRebuildCursor
+            done_statuses = ("completed",)
+            conflict_statuses = ("conflict",)
+            step_fn = lambda cur: obs_index.rebuild_shard_step(
+                target, actor=opts.actor, budget=budget, cursor=cur, updated_at=opts.now_utc
+            )
+        else:
+            min_ops = 1
+            cur_cls = _DependencyRebuildCursor
+            done_statuses = ("published",)
+            conflict_statuses = ("stale", "conflict")
+            step_fn = lambda cur: dep_index.rebuild_shard_step(
+                target, actor=opts.actor, budget=budget, cursor=cur, updated_at=opts.now_utc
             )
 
-        health = _probe_health()
-        if health.healthy:
-            if kind == "obs":
-                _compact_obs_scope(target)
-            return
-        finding_code = "projection_unverified"
-        if env.options is not None and env.options.repair_projections:
-            if kind == "ready":
-                ready_index.rebuild_owner(
-                    kernel.ScopeKey(target),
-                    actor=env.options.actor,
-                    updated_at=env.options.now_utc,
+        if budget.policy.operations_limit < min_ops:
+            data["inner_meta"].pop("rb", None)
+            data["inner_meta"].pop("rb_pending", None)
+            return False
+
+        cur: Any = None if saved_cur is None else cur_cls.from_dict(saved_cur)
+        while True:
+            prev = cur
+            res = step_fn(cur)
+            if res.status in done_statuses:
+                data["inner_meta"].pop("rb", None)
+                data["inner_meta"].pop("rb_pending", None)
+                if kind == "ready" and "indexes/ready/owners" in data["dir_stamps"]:
+                    data["dir_stamps"]["indexes/ready/owners"] = _dir_stamp(layout.ready_indexes_dir / "owners")
+                scope_label = target if kind == "ready" else f"{kind}:{target}"
+                state.add(
+                    "projections",
+                    "info",
+                    "projection_rebuilt",
+                    f"Rebuilt {scope_label}.",
+                    scope_label,
                 )
-            elif kind == "obs":
-                obs_index.rebuild_shard(target, actor=env.options.actor, updated_at=env.options.now_utc)
-                _compact_obs_scope(target)
-            else:
-                dep_index.rebuild_shard(target, actor=env.options.actor, updated_at=env.options.now_utc)
-            health = _probe_health()
-            if health.healthy:
-                return
-            finding_code = "projection_repair_incomplete"
+                return True
+            if res.status in conflict_statuses:
+                data["inner_meta"].pop("rb", None)
+                data["inner_meta"].pop("rb_pending", None)
+                return False
+            if res.cursor is not None:
+                _save_rb(kind, target, res.cursor)
+            cur = res.cursor
+            exhausted = (
+                res.status == "budget_exhausted"
+                or getattr(res, "exhaustion_reason", None) is not None
+                or getattr(res, "exhausted_reason", None) is not None
+                or budget.snapshot().exhaustion_reason is not None
+            )
+            if exhausted or cur is None or cur == prev:
+                return None
+
+    def _finish_after_rebuild(kind: str, target: str, rebuilt: bool) -> bool:
+        if kind == "obs" and rebuilt and not _compact_obs_scope(target):
+            return False
+        holder: list[Any] = []
+        if not env.admit(lambda: holder.append(_probe_health(kind, target))):
+            return False
+        health = holder[0]
+        if not health.healthy:
+            _record_unhealthy(health, "projection_repair_incomplete")
+        return True
+
+    def _record_unhealthy(health: Any, finding_code: str) -> None:
         state.add_dirty(health.scope_key)
         state.add(
             "projections",
@@ -1245,19 +1534,91 @@ def _phase_projections(env: _PhaseEnv) -> bool:
             health.coverage.reason,
         )
 
-    def _check_ready_owner(name: str) -> None:
+    def _check_catalog() -> None:
+        scope_key = kernel.ScopeKey("ready:catalog")
+        if env.check_lock("projections", layout.scope_lock_file(scope_key), scope_key):
+            status, _vector, dirty = verifier.capture_vector("ready", (), include_catalog=True)
+            if status is not _cov.CoverageStatus.VERIFIED:
+                for dirty_scope in dirty or (scope_key,):
+                    state.add_dirty(dirty_scope)
+                reason = (
+                    _REASON_PENDING_WRITES
+                    if status is _cov.CoverageStatus.PENDING_WRITES
+                    else _REASON_INDEX_UNAVAILABLE
+                )
+                state.add(
+                    "projections",
+                    "error",
+                    "projection_unverified",
+                    f"ready:catalog={status.value}.",
+                    "ready:catalog",
+                    reason,
+                )
+
+    def _process_projection(kind: str, target: str) -> bool:
+        """Check, optionally resumably rebuild, and compact one projection scope.
+
+        Returns ``False`` when budget is exhausted and the audit must yield its cursor.
+        """
+        saved_rb = _load_rb(kind, target)
+        pending_rb = _is_rb_pending(kind, target)
+        can_repair = env.options is not None and env.options.repair_projections and env.budget is not None
+        if (saved_rb is not None or pending_rb) and can_repair:
+            rebuilt = _run_rebuild_resumable(kind, target, saved_rb)
+            if rebuilt is None:
+                return False
+            return _finish_after_rebuild(kind, target, rebuilt)
+
+        holder: list[Any] = []
+        fence_holder: list[Any] = [None]
+        if kind == "obs" and can_repair:
+
+            def _probe_obs_and_fence(used: list[int]) -> None:
+                used[0] = 1
+                h = _probe_health(kind, target)
+                holder.append(h)
+                if h.healthy:
+                    used[0] = 2
+                    fence_holder[0] = env.reader.read_scope_fence(
+                        kernel.ScopeKey(f"obs:{target}"), ensure_durable=False
+                    )
+
+            if not env.admit_ops(2, _probe_obs_and_fence, counted=True):
+                return False
+        elif not env.admit(lambda: holder.append(_probe_health(kind, target))):
+            return False
+        health = holder[0]
+        if health.healthy:
+            if kind == "obs" and can_repair:
+                return _compact_obs_scope(target, fence=fence_holder[0], probe_fence=False)
+            return True
+        if can_repair:
+            rebuilt = _run_rebuild_resumable(kind, target, None)
+            if rebuilt is None:
+                if "rb" not in data["inner_meta"]:
+                    data["inner_meta"]["rb_pending"] = {"kind": kind, "target": target}
+                return False
+            if rebuilt is False:
+                _record_unhealthy(health, "projection_repair_incomplete")
+                return True
+            return _finish_after_rebuild(kind, target, rebuilt)
+        _record_unhealthy(health, "projection_unverified")
+        return True
+
+    def _check_ready_owner(name: str) -> bool:
         if name == "catalog" or name.startswith("gather."):
-            return
+            return True
         try:
             scope_key = kernel.ScopeKey(f"ready:{name}")
         except kernel.ValidationError:
-            state.add("projections", "warning", "invalid_ready_owner_dir", f"Bad owner {name!r}.", name)
-            return
-        _check_projection("ready", scope_key.value)
+            return env.admit(
+                lambda: state.add("projections", "warning", "invalid_ready_owner_dir", f"Bad owner {name!r}.", name)
+            )
+        return _process_projection("ready", scope_key.value)
 
     stage_index = {"cat": 0, "o0": 1, "o1": 2, "obs": 3, "dep": 4}.get(data["inner_key"] or "cat", 0)
     if stage_index == 0:
-        if not env.admit(lambda: _check_projection("cat", "ready:catalog")):
+        if not env.admit_ops(2, _check_catalog):
             return False
         data["inner_key"] = "o0"
         stage_index = 1
@@ -1282,11 +1643,7 @@ def _phase_projections(env: _PhaseEnv) -> bool:
             shard_idx = int(data["inner_meta"].get("idx", 0))
             while shard_idx < shard_count:
                 shard_hex = f"{shard_idx:02x}"
-
-                def _check_shard(tag: str = kind_tag, target_hex: str = shard_hex) -> None:
-                    _check_projection(tag, target_hex)
-
-                if not env.admit(_check_shard):
+                if not _process_projection(kind_tag, shard_hex):
                     return False
                 shard_idx += 1
                 data["inner_meta"]["idx"] = shard_idx
@@ -1318,9 +1675,13 @@ def _run_phase(phase: str, env: _PhaseEnv) -> bool:
     layout = env.layout
 
     if phase == "final_verification":
+        if data["inner_key"] is None:
+            dir_ops = max(1, len(data["dir_stamps"]))
+            if not env.admit_ops(dir_ops, lambda: env.verify_dirs(phase)):
+                return False
+            data["inner_key"] = "pins"
 
-        def _verify_final() -> None:
-            env.verify_dirs(phase)
+        def _verify_pins() -> None:
             pinned_checks = (
                 ("dep_dig", "dependency_graph_corrupt", reader.read_dependency_graph, "dependency-graph"),
                 ("ob_dig", "outbox_corrupt", reader.read_obligation_outbox, "outbox"),
@@ -1338,7 +1699,15 @@ def _run_phase(phase: str, env: _PhaseEnv) -> bool:
                 dirty_total = len(state.dirty) + data["counts"]["dirty_ovf"]
                 state.add(phase, "error", "unresolved_dirty_scopes", f"{dirty_total} dirty scopes remain.")
 
-        return env.admit(_verify_final)
+        pin_ops = (
+            int(data["dep_dig"] is not None)
+            + int(data["ob_dig"] is not None)
+            + int(data["observed_ranks_seen"] and not data["repaired_rank"])
+        )
+        if not env.admit_ops(max(1, pin_ops), _verify_pins):
+            return False
+        state.reset()
+        return True
 
     if phase == "registrations":
 
@@ -1353,6 +1722,7 @@ def _run_phase(phase: str, env: _PhaseEnv) -> bool:
             kernel.MachineName,
             "registration_corrupt",
             _check_registration,
+            ops=2,
         )
 
     if phase == "submissions":
@@ -1403,7 +1773,7 @@ def _run_phase(phase: str, env: _PhaseEnv) -> bool:
             data["observed_max_rank"] = queue_rank if hi is None else max(hi, queue_rank)
             data["observed_ranks_seen"] = True
 
-    return _scan_parsed(env, phase, layout.tasks_dir, kernel.TaskId, "task_corrupt", _check_task)
+    return _scan_parsed(env, phase, layout.tasks_dir, kernel.TaskId, "task_corrupt", _check_task, ops=2)
 
 
 def _finalize(
@@ -1412,6 +1782,8 @@ def _finalize(
     *,
     incomplete: bool,
     partial: bool | None = None,
+    budget: WorkBudget | None = None,
+    emit_cursor: bool = True,
 ) -> AuditReport:
     data = state.d
     dirty_scopes = tuple(sorted(state.dirty))
@@ -1457,7 +1829,22 @@ def _finalize(
         and done_all
         and cov_state is _cov.CoverageState.VERIFIED
     )
-    next_cursor = state.encode() if incomplete else None
+    blocked_count = counts["err"] + counts["crit"]
+    if not healthy and not is_partial and blocked_count == 0:
+        blocked_count = max(1, len(dirty_scopes) + overflow_count)
+    if not incomplete and healthy and blocked_count == 0:
+        outcome: AuditOutcome = "completed"
+    elif blocked_count > 0 or not incomplete:
+        outcome = "blocked"
+    else:
+        outcome = "partial"
+    phase_index = data["phase_index"]
+    current_phase = (
+        FULL_AUDIT_PHASE_ORDER[phase_index]
+        if 0 <= phase_index < len(FULL_AUDIT_PHASE_ORDER)
+        else FULL_AUDIT_PHASE_ORDER[-1]
+    )
+    next_cursor = state.encode() if (incomplete and emit_cursor) else None
     return AuditReport(
         project_id=project_id,
         healthy=healthy,
@@ -1466,6 +1853,13 @@ def _finalize(
         phases_completed=tuple(data["completed_phases"]),
         incomplete=incomplete,
         next_cursor=next_cursor,
+        audit_id=str(data["audit_id"]),
+        current_phase=current_phase,
+        blocked_count=blocked_count,
+        findings_omitted=omitted_count,
+        budget_state=None if budget is None else budget.snapshot(),
+        next_due_at=None,
+        outcome=outcome,
     )
 
 
@@ -1475,7 +1869,6 @@ class FullAuditCoordinator:
     def __init__(self, *, cursor_path: Path | None = None, durable: _storage.DurableStore | None = None) -> None:
         self._cursor_path = None if cursor_path is None else Path(cursor_path)
         self._durable = durable or _storage.DurableStore()
-        self._scans: dict[tuple[str, str], Any] = {}
 
     def _save_cursor(self, state: _AuditState | None) -> None:
         if self._cursor_path is None:
@@ -1500,6 +1893,7 @@ class FullAuditCoordinator:
         cursor: str | None = None,
         retry_intervention: bool = False,
         repair_projections: bool = False,
+        repair_ranks: bool = True,
     ) -> AuditReport:
         """Advance one bounded slice of the 11-phase audit and persist progress."""
         if type(ctx) is not RunnerContext or type(budget) is not WorkBudget or type(actor) is not kernel.VerifiedActor:
@@ -1507,6 +1901,7 @@ class FullAuditCoordinator:
         actor.require(kernel.PrincipalCapabilities.ADVANCE_OBLIGATION, operation="full_audit")
         kernel.require_strict_bool(retry_intervention, "retry_intervention")
         kernel.require_strict_bool(repair_projections, "repair_projections")
+        kernel.require_strict_bool(repair_ranks, "repair_ranks")
         ctx.store.locks.assert_stack_empty()
         if ctx.locks is not None and ctx.locks is not ctx.store.locks.hierarchy:
             ctx.locks.assert_stack_empty()
@@ -1534,7 +1929,6 @@ class FullAuditCoordinator:
             state = _AuditState.decode(raw_cursor, project_id, lock_keys=lock_keys)
         else:
             state = _AuditState.new(project_id.value, audit_id, _format_utc(now_dt))
-            _close_scans(self._scans)
 
         data = state.d
         options = _AuditRunOptions(
@@ -1543,6 +1937,7 @@ class FullAuditCoordinator:
             now_utc=now_dt,
             retry_intervention=retry_intervention,
             repair_projections=repair_projections,
+            repair_ranks=repair_ranks,
         )
         env = _PhaseEnv(
             state=state,
@@ -1552,28 +1947,21 @@ class FullAuditCoordinator:
             durable=self._durable,
             locks=ctx.store.locks,
             budget=budget,
-            scans=self._scans,
             options=options,
         )
-        try:
-            while data["phase_index"] < len(FULL_AUDIT_PHASE_ORDER):
-                phase = FULL_AUDIT_PHASE_ORDER[data["phase_index"]]
-                if not _run_phase(phase, env):
-                    ctx.store.locks.assert_stack_empty()
-                    self._save_cursor(state)
-                    return _finalize(project_id, state, incomplete=True)
+        while data["phase_index"] < len(FULL_AUDIT_PHASE_ORDER):
+            phase = FULL_AUDIT_PHASE_ORDER[data["phase_index"]]
+            if not _run_phase(phase, env):
                 ctx.store.locks.assert_stack_empty()
-                _close_scans(self._scans, data["audit_id"])
-                if phase not in data["completed_phases"]:
-                    data["completed_phases"].append(phase)
-                data["phase_index"] += 1
-                state.reset()
-        except BaseException:
-            _close_scans(self._scans, data["audit_id"])
-            raise
-        _close_scans(self._scans, data["audit_id"])
+                self._save_cursor(state)
+                return _finalize(project_id, state, incomplete=True, budget=budget)
+            ctx.store.locks.assert_stack_empty()
+            if phase not in data["completed_phases"]:
+                data["completed_phases"].append(phase)
+            data["phase_index"] += 1
+            state.reset()
         self._save_cursor(None)
-        return _finalize(project_id, state, incomplete=False)
+        return _finalize(project_id, state, incomplete=False, budget=budget)
 
 
 class ProjectAuditEngine:
@@ -1594,7 +1982,6 @@ class ProjectAuditEngine:
         kernel.require_strict_bool(include_projections, "include_projections")
         if budget is not None and type(budget) is not WorkBudget:
             raise kernel.ValidationError("invalid_budget", "budget must be WorkBudget or None.")
-        scans: dict[tuple[str, str], Any] = {}
         with _storage.read_only_guard("project_audit_engine"):
             store = durable or _storage.DurableStore()
             if type(src) is RunnerContext:
@@ -1625,25 +2012,26 @@ class ProjectAuditEngine:
                 durable=store,
                 locks=resolved_locks,
                 budget=budget,
-                scans=scans,
                 options=None,
             )
-            try:
-                incomplete = False
-                for phase in FULL_AUDIT_PHASE_ORDER:
-                    if phase != "projections" or include_projections:
-                        if not _run_phase(phase, env):
-                            incomplete = True
-                            break
-                        state.d["completed_phases"].append(phase)
-                return _finalize(
-                    resolved_project_id,
-                    state,
-                    incomplete=incomplete,
-                    partial=incomplete or (not include_projections),
-                )
-            finally:
-                _close_scans(scans)
+            incomplete = False
+            for idx, phase in enumerate(FULL_AUDIT_PHASE_ORDER):
+                state.d["phase_index"] = idx
+                if phase != "projections" or include_projections:
+                    if not _run_phase(phase, env):
+                        incomplete = True
+                        break
+                    state.d["completed_phases"].append(phase)
+            else:
+                state.d["phase_index"] = len(FULL_AUDIT_PHASE_ORDER)
+            return _finalize(
+                resolved_project_id,
+                state,
+                incomplete=incomplete or (not include_projections),
+                partial=incomplete or (not include_projections),
+                budget=budget,
+                emit_cursor=False,
+            )
 
 
 __all__ = (

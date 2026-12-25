@@ -376,7 +376,7 @@ def _raise_if_blocked(pid: kernel.ProjectId, action: str, blockers: tuple[kernel
 
 
 class RecoveryStore:
-    """Explicit retired-generation rebind state machine under ``REGISTRY(30) -> LOCAL_ADMISSION(40, NB)``."""
+    """Explicit retired-generation rebind state machine under ``INVENTORY(25) -> REGISTRY(30) -> LOCAL_ADMISSION(40, NB)``."""
 
     def __init__(self, mp: paths.MachinePaths, reg: registry.ProjectRegistry, ledger: capacity.CapacityLedger) -> None:
         _check_types((mp, paths.MachinePaths, "mp"), (reg, registry.ProjectRegistry, "reg"))
@@ -387,11 +387,15 @@ class RecoveryStore:
 
     @contextmanager
     def _hold_locks(self) -> Iterator[bool]:
+        ik = storage.LockKey(
+            "local", int(registry.LocalRegistryLockRank.INVENTORY), self._paths.root / "projects-inventory.lock"
+        )
         rk = storage.LockKey("local", int(registry.LocalRegistryLockRank.REGISTRY), self._paths.registry_lock)
         ak = storage.LockKey(
             "local", int(capacity.LocalAdmissionLockRank.LOCAL_ADMISSION), self._paths.local_admission_lock
         )
         with (
+            self._locks.exclusive(ik, blocking=True, create=True),
             self._locks.exclusive(rk, blocking=True, create=True),
             self._locks.exclusive(ak, blocking=False, create=True) as acq,
         ):
@@ -475,6 +479,12 @@ class RecoveryStore:
         if op.phase == "prepared" and fence.phase == "awaiting_precheck":
             if _binding_fenced_for(b, op, op.successor_generation, check_target=True):
                 self._ensure_registry_durable()
+                self._registry.mirror_recovery_binding_to_inventory_locked(
+                    project_id=b.project_id,
+                    new_shared_root=b.shared_root,
+                    new_enabled=b.enabled,
+                    registry_revision=snap.revision.value,
+                )
                 op = replace(op, phase="awaiting_precheck", registry_revision=snap.revision, updated_at=_now())
                 self._save_op(op, create=False)
         if op.phase == "awaiting_precheck" and fence.phase == "awaiting_confirmation":
@@ -484,6 +494,12 @@ class RecoveryStore:
                 and _binding_fenced_for(b, op, op.successor_generation, check_target=True)
             ):
                 self._ensure_registry_durable()
+                self._registry.mirror_recovery_binding_to_inventory_locked(
+                    project_id=b.project_id,
+                    new_shared_root=b.shared_root,
+                    new_enabled=b.enabled,
+                    registry_revision=snap.revision.value,
+                )
                 self._ensure_op_durable(op.operation_id)
                 op = replace(op, phase="awaiting_confirmation", registry_revision=snap.revision, updated_at=_now())
                 self._save_op(op, create=False)
@@ -515,7 +531,7 @@ class RecoveryStore:
         confirmed_recovery: registry.ConfirmedRecoveryRecord | None = None,
     ) -> registry.RegistrySnapshot:
         fence = None if phase is None else registry.ActiveRecoveryFence(op_id, phase)
-        return self._registry.commit_recovery_transition_locked(
+        nxt = self._registry.commit_recovery_transition_locked(
             operation_id=op_id,
             project_id=old.project_id,
             expected_revision=kernel.ExpectedRevision(snap.revision),
@@ -525,6 +541,14 @@ class RecoveryStore:
             verified_shared_root=vroot,
             confirmed_recovery=confirmed_recovery,
         )
+        if new.shared_root != old.shared_root or new.enabled is not old.enabled:
+            self._registry.mirror_recovery_binding_to_inventory_locked(
+                project_id=old.project_id,
+                new_shared_root=new.shared_root,
+                new_enabled=new.enabled,
+                registry_revision=nxt.revision.value,
+            )
+        return nxt
 
     def _verify_cross_root(self, pid: kernel.ProjectId, dst: str | None) -> registry.VerifiedCanonicalSharedRoot | None:
         pre = next((b for b in self._registry.load_uncached().bindings if b.project_id == pid), None)
@@ -608,6 +632,12 @@ class RecoveryStore:
                 if fence == registry.ActiveRecoveryFence(operation_id, "prepared") and _binding_fenced_for(
                     binding, existing, existing.previous_generation, check_target=False
                 ):
+                    self._registry.mirror_recovery_binding_to_inventory_locked(
+                        project_id=binding.project_id,
+                        new_shared_root=binding.shared_root,
+                        new_enabled=binding.enabled,
+                        registry_revision=snap.revision.value,
+                    )
                     return existing
                 op = existing
             else:
@@ -676,6 +706,12 @@ class RecoveryStore:
                 self._assert_active(snap, binding, op, "awaiting_precheck")
                 self._ensure_registry_durable()
                 self._ensure_op_durable(operation_id)
+                self._registry.mirror_recovery_binding_to_inventory_locked(
+                    project_id=binding.project_id,
+                    new_shared_root=binding.shared_root,
+                    new_enabled=binding.enabled,
+                    registry_revision=snap.revision.value,
+                )
                 return op
             self._assert_active(snap, binding, op, "prepared")
             if op.shared_root != binding.shared_root and (vroot is None or vroot.path != op.shared_root):
@@ -880,6 +916,19 @@ class RecoveryStore:
                 )
                 if receipt.receipt_digest != confirmed_rec.receipt_digest:
                     raise errors.MachineError("recovery_receipt_conflict", "Rebuilt receipt digest mismatch.")
+                live_binding = next((b for b in snap.bindings if b.project_id == project_id), None)
+                if (
+                    live_binding is not None
+                    and live_binding.recovery_operation_id == operation_id
+                    and live_binding.binding_generation == op.successor_generation
+                    and live_binding.enabled
+                ):
+                    self._registry.mirror_recovery_binding_to_inventory_locked(
+                        project_id=project_id,
+                        new_shared_root=live_binding.shared_root,
+                        new_enabled=True,
+                        registry_revision=snap.revision.value,
+                    )
                 self._save_receipt(receipt)
                 return self._mark_op_confirmed(op, receipt)
 

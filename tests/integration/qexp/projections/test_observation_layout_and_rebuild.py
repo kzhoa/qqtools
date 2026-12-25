@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -245,7 +246,16 @@ def test_view5_scales_past_1400_floors_sealed_applier_gc_and_capacity_gate(
     fence = proj.reader.read_scope_fence(scope, ensure_durable=True)
     assert fence is not None and fence.view_root is not None
     cow = obs.cow_store_for_shard(hx)
-    live_paths = _collect_live_cow_paths(cow, "observation", fence.view_root, fence.view_root_digest)
+    gc_budget = kernel.WorkBudget(
+        kernel.WorkBudgetPolicy(
+            items_limit=256, operations_limit=256, bytes_limit=4 * 1024 * 1024, soft_deadline_ms=5_000
+        ),
+        clock_ns=time.monotonic_ns,
+    )
+    live_paths, truncated = _collect_live_cow_paths(
+        cow, "observation", fence.view_root, fence.view_root_digest, budget=gc_budget
+    )
+    assert truncated is False
     v5_refs = list(cow.iter_page_refs_in_range(manifest, min_key=("5",), max_key=("5", "\U0010ffff")))
     assert len(v5_refs) >= 2
     assert all(r.page_path in live_paths for r in v5_refs)
@@ -365,7 +375,7 @@ def test_rebuild_tombstone_clearance_targeted_pruning_and_gather_floor_preservat
     # Clear tx_t3_pending so shard 07 returns clean before Part B.
     assert obs.apply_task_deltas(scope, tx_t3_pending, (), actor=actor) == "published"
 
-    # Part B: Format-7 View "5" floor + pending entity_kind="gather" rebuild preservation.
+    # Part B: Format-7 View "5" floor + pending non-task submission rebuild preservation.
     hx2 = "08"
     scope2 = kernel.ScopeKey(f"obs:{hx2}")
     t_g_id = _find_in_shard(hx2, 1)[0]
@@ -374,10 +384,10 @@ def test_rebuild_tombstone_clearance_targeted_pruning_and_gather_floor_preservat
         proj,
         scope2,
         tx_gather,
-        _MACHINE_A.value,
-        entity_kind="gather",
+        "op-sub-pending-gather",
+        entity_kind="submission",
         min_source_rev=1,
-        op_kind="gather_batch",
+        op_kind="batch_submit",
     )
     tx_del_g = kernel.TxId("tx-del-gather-target")
     _register_pending(proj, scope2, tx_del_g, t_g_id.value, min_source_rev=7, op_kind="delete", permanent_delete=True)
@@ -530,16 +540,16 @@ def test_rebuild_aborts_fail_closed_on_view5_eio_and_prevents_resurrection(
     )
     shutil.rmtree(layout.task_dir(t_cleaned))
 
-    # Plant View "5" floors for both t_cleaned and t_floor_only alongside a pending gather intent.
+    # Plant View "5" floors for both t_cleaned and t_floor_only alongside a pending submission intent.
     tx_gather = kernel.TxId("tx-gather-eio-guard")
     _register_pending(
         proj,
         scope,
         tx_gather,
-        _MACHINE_A.value,
-        entity_kind="gather",
+        "op-sub-eio-guard",
+        entity_kind="submission",
         min_source_rev=1,
-        op_kind="gather_batch",
+        op_kind="batch_submit",
     )
     tx_del = kernel.TxId("tx-del-eio-guard")
     _register_pending(
@@ -613,10 +623,10 @@ def test_rebuild_rejects_manifest_with_invalid_or_missing_version_preserving_flo
         proj,
         scope,
         tx_gather,
-        _MACHINE_A.value,
-        entity_kind="gather",
+        "op-sub-corrupt-ver",
+        entity_kind="submission",
         min_source_rev=1,
-        op_kind="gather_batch",
+        op_kind="batch_submit",
     )
     tx_del = kernel.TxId("tx-del-corrupt-ver")
     _register_pending(proj, scope, tx_del, t_cleaned.value, min_source_rev=5, op_kind="delete", permanent_delete=True)
@@ -743,3 +753,613 @@ def test_rebuild_rejects_manifest_with_invalid_or_missing_version_preserving_flo
     with pytest.raises(ProjectionUnavailableError) as clean_read_exc:
         obs.read_shard_rows(hx_clean, view_root=clean_rel, view_root_digest=clean_digest)
     assert clean_read_exc.value.code == "corrupt_observation_manifest"
+
+
+def test_rebuild_shard_step_resumable_invisibility_parity_and_tombstone_floor_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multi-turn resumable rebuild_shard_step uses bounded cold-resumable scans, unchanged tight budget, and preserves View '5' floors."""
+    import json
+
+    from qqtools.plugins.qexp.projections.observation.index import MIN_REBUILD_STEP_OPS, ObservationRebuildCursor
+
+    layout, _store, proj, task_store, ptx, obs, qstore = _setup(tmp_path)
+    actor = _actor()
+    hx = "0d"
+    scope = kernel.ScopeKey(f"obs:{hx}")
+    t_queued, t_term, t_tomb, t_floor = _find_in_shard(hx, 4)
+
+    _put_task(task_store, ptx, t_queued, phase="queued", name="resumable-q")
+    _put_task(task_store, ptx, t_term, phase="succeeded", name="resumable-s")
+    t_tomb_agg = _put_task(task_store, ptx, t_tomb, phase="failed", name="resumable-tomb")
+    assert t_tomb_agg.rev is not None
+    task_store.write_tombstone(
+        TaskTombstone(
+            task_id=t_tomb,
+            cleanup_obligation_id=kernel.OperationId("op-clean-resumable"),
+            cleaned_at=_UTC_STR,
+            cleaned_by_machine=_MACHINE_A,
+            final_task_rev=t_tomb_agg.rev,
+            required_machines=(_MACHINE_A,),
+            last_attempt_number=0,
+            fencing_epoch=0,
+        )
+    )
+    shutil.rmtree(layout.task_dir(t_tomb))
+
+    # Pending non-task submission intent keeps View '5' floors active across rebuild;
+    # satisfied pending task intent tx_tomb_pending MUST be cleared via tombstone!
+    tx_gather = kernel.TxId("tx-gather-resumable")
+    _register_pending(
+        proj,
+        scope,
+        tx_gather,
+        "op-sub-resumable",
+        entity_kind="submission",
+        min_source_rev=1,
+        op_kind="batch_submit",
+    )
+    tx_tomb_pending = kernel.TxId("tx-tomb-pending-resumable")
+    _register_pending(proj, scope, tx_tomb_pending, t_tomb.value, min_source_rev=1)
+    tx_del = kernel.TxId("tx-del-resumable")
+    _register_pending(proj, scope, tx_del, t_floor.value, min_source_rev=6, op_kind="delete", permanent_delete=True)
+    assert (
+        obs.apply_task_deltas(
+            scope,
+            tx_del,
+            (MonotonicDelta(tx_del, t_floor.value, (6, 1), "delete", 1),),
+            actor=actor,
+        )
+        == "published"
+    )
+    fence_before = proj.reader.read_scope_fence(scope, ensure_durable=True)
+    assert fence_before is not None and fence_before.view_root is not None
+    rows_before = obs.read_shard_rows(hx)
+    cow = obs.cow_store_for_shard(hx)
+
+    def _budget(ops: int = MIN_REBUILD_STEP_OPS, max_bytes: int = 256 * 1024) -> kernel.WorkBudget:
+        return kernel.WorkBudget(
+            kernel.WorkBudgetPolicy(
+                items_limit=64,
+                operations_limit=ops,
+                bytes_limit=max_bytes,
+                soft_deadline_ms=60_000,
+            ),
+            clock_ns=lambda: 0,
+        )
+
+    # Minimum viable budget gate rejects operations_limit < MIN_REBUILD_STEP_OPS.
+    with pytest.raises(kernel.ValidationError) as small_exc:
+        obs.rebuild_shard_step(hx, actor=actor, budget=_budget(MIN_REBUILD_STEP_OPS - 1), updated_at=_UTC)
+    assert small_exc.value.code == "budget_too_small"
+
+    # Instrument authoritative task reads to prove cold resumes do NOT rescan the entire shard.
+    read_task_calls = 0
+    orig_read_task = project.ProjectTruthReader.read_task
+
+    def _spy_read_task(self, tid: kernel.TaskId, **kwargs):
+        nonlocal read_task_calls
+        read_task_calls += 1
+        return orig_read_task(self, tid, **kwargs)
+
+    monkeypatch.setattr(project.ProjectTruthReader, "read_task", _spy_read_task)
+
+    cursor: ObservationRebuildCursor | None = None
+    incomplete_turns = 0
+    candidate_gen: str | None = None
+    last_incomplete_cursor: ObservationRebuildCursor | None = None
+    total_bytes_consumed = 0
+    seen_phases: set[str] = set()
+    spill_files_checked = 0
+    max_spill_bytes = 0
+
+    for _ in range(64):
+        b = _budget(MIN_REBUILD_STEP_OPS)
+        res = obs.rebuild_shard_step(hx, actor=actor, budget=b, cursor=cursor, updated_at=_UTC)
+        snap = b.snapshot()
+        assert snap.operations_reserved == 0 and snap.bytes_reserved == 0
+        assert snap.bytes_consumed > 0
+        total_bytes_consumed += snap.bytes_consumed
+        if res.status == "completed":
+            assert res.cursor is None
+            assert res.rebuild_result is not None
+            break
+        assert res.status == "incomplete"
+        assert res.cursor is not None
+        incomplete_turns += 1
+        seen_phases.add(res.cursor.phase)
+        candidate_gen = res.cursor.candidate_state.candidate_gen
+        last_incomplete_cursor = res.cursor
+
+        # Verify all spill files stay strictly <= COW_PAGE_MAX_BYTES (57,344).
+        spill_dir = cow._base_dir / "candidates" / candidate_gen / "spill"
+        if spill_dir.exists():
+            for p in spill_dir.rglob("*.json"):
+                spill_files_checked += 1
+                max_spill_bytes = max(max_spill_bytes, p.stat().st_size)
+
+        # Candidate pages exist invisibly while live ScopeFence & QueryStore remain untouched.
+        assert candidate_gen in cow.list_candidates()
+        live_fence = proj.reader.read_scope_fence(scope, ensure_durable=True)
+        assert live_fence is not None and live_fence.view_root == fence_before.view_root
+        assert obs.read_shard_rows(hx) == rows_before
+        dash = qstore.list_tasks(page_size=20)
+        assert dash.coverage.verdict is kernel.ProofVerdict.INCOMPLETE
+        assert candidate_gen not in (live_fence.view_root or "")
+
+        # Round-trip cursor through JSON and verify compact O(1) size (no full task rows).
+        encoded_cursor = json.dumps(res.cursor.to_dict(), sort_keys=True)
+        assert len(encoded_cursor.encode("utf-8")) < 2048
+        assert "submission_op_id" not in encoded_cursor
+        assert "requested_gpus" not in encoded_cursor
+        assert "created_at" not in encoded_cursor
+        cursor = ObservationRebuildCursor.from_dict(json.loads(encoded_cursor))
+    else:
+        raise AssertionError("rebuild_shard_step did not converge within 64 tight-budget turns")
+
+    monkeypatch.setattr(project.ProjectTruthReader, "read_task", orig_read_task)
+    assert incomplete_turns >= 2
+    assert seen_phases <= {
+        "scan_tasks",
+        "scan_tombstones",
+        "plan_floors",
+        "merge_views",
+        "emit_views",
+        "finalize",
+        "publish",
+    }
+    assert "finalize" in seen_phases or "emit_views" in seen_phases
+    assert spill_files_checked > 0
+    assert total_bytes_consumed > 0
+    assert max_spill_bytes <= 49_152
+    # Bounded O(N) authoritative task reads across all turns (not O(N * turns) rescans!).
+    assert read_task_calls <= 4
+    assert read_task_calls < 2 * incomplete_turns
+
+    # P1-4: Replaying a successfully published cursor returns conflict with candidate_reclaimed=False.
+    assert last_incomplete_cursor is not None
+    replay_res = obs.rebuild_shard_step(
+        hx, actor=actor, budget=_budget(MIN_REBUILD_STEP_OPS), cursor=last_incomplete_cursor, updated_at=_UTC
+    )
+    assert replay_res.status == "conflict"
+    assert replay_res.candidate_reclaimed is False
+    assert replay_res.reason == "scope_evidence_changed"
+
+    # Verify rebuilt manifest metadata, View '5' floors, and tombstone clearance (P1-3).
+    step_manifest = obs.read_shard_manifest(hx)
+    assert step_manifest is not None
+    assert step_manifest["obs_layout_version"] == OBSERVATION_LAYOUT_VERSION == 1
+    assert step_manifest["entry_count"] == 2
+    assert step_manifest["phase_counts"] == {"queued": 1, "succeeded": 1}
+    assert step_manifest["paused_queued_count"] == 0
+    assert step_manifest["view_counts"] == {"0": 2, "1": 2, "2": 1, "3": 1, "4": 2, "5": 2}
+    floors_after = obs.read_shard_deletion_floors(hx)
+    assert set(floors_after) == {t_tomb.value, t_floor.value}
+    assert floors_after[t_tomb.value].sort_key == (t_tomb_agg.rev.value, 1)
+    assert floors_after[t_floor.value].sort_key == (6, 1)
+
+    # tx_tomb_pending was ALREADY cleared by rebuild_shard_step via tombstone check!
+    assert (
+        obs.apply_task_deltas(
+            scope,
+            tx_tomb_pending,
+            (MonotonicDelta(tx_tomb_pending, t_tomb.value, (1,), "upsert", 0, _make_row(t_tomb, rev=1).to_dict()),),
+            actor=actor,
+        )
+        == "already_reconciled"
+    )
+    # Delayed gather replay MUST NOT resurrect either task!
+    outcome = obs.apply_task_deltas(
+        scope,
+        tx_gather,
+        (
+            MonotonicDelta(tx_gather, t_tomb.value, (1,), "upsert", 0, _make_row(t_tomb, rev=1).to_dict()),
+            MonotonicDelta(tx_gather, t_floor.value, (5,), "upsert", 0, _make_row(t_floor, rev=5).to_dict()),
+        ),
+        actor=actor,
+    )
+    assert outcome == "published"
+    assert {r.task_id for r in obs.read_shard_rows(hx)} == {t_queued.value, t_term.value}
+    assert obs.read_shard_deletion_floors(hx) == {}
+
+    # On a clean shard, resumable rebuild_shard_step matches rebuild_shard() metadata & health.
+    clean_hx = "0e"
+    t_c1, t_c2 = _find_in_shard(clean_hx, 2)
+    _put_task(task_store, ptx, t_c1, phase="queued", name="clean-q")
+    _put_task(task_store, ptx, t_c2, phase="cancelled", name="clean-c")
+    obs.rebuild_shard(clean_hx, actor=actor, updated_at=_UTC)
+    mono_m = obs.read_shard_manifest(clean_hx)
+    assert mono_m is not None
+    mono_rows = obs.read_shard_rows(clean_hx)
+
+    c_cursor: ObservationRebuildCursor | None = None
+    for _ in range(32):
+        c_res = obs.rebuild_shard_step(
+            clean_hx, actor=actor, budget=_budget(MIN_REBUILD_STEP_OPS), cursor=c_cursor, updated_at=_UTC
+        )
+        if c_res.status == "completed":
+            break
+        assert c_res.status == "incomplete" and c_res.cursor is not None
+        c_cursor = c_res.cursor
+    else:
+        raise AssertionError("clean shard rebuild_shard_step did not converge")
+    resumable_m = obs.read_shard_manifest(clean_hx)
+    assert resumable_m is not None
+    for key in ("obs_layout_version", "entry_count", "phase_counts", "paused_queued_count", "view_counts"):
+        assert resumable_m[key] == mono_m[key]
+    assert obs.read_shard_rows(clean_hx) == mono_rows
+    assert obs.check_health_readonly(clean_hx)[0].healthy is True
+
+
+def test_rebuild_shard_step_cursor_validation_and_targeted_pruning(tmp_path: Path) -> None:
+    """Reject tampered cross-field cursors before I/O and verify targeted View '5' pruning."""
+    from qqtools.plugins.qexp.projections.observation.index import MIN_REBUILD_STEP_OPS, ObservationRebuildCursor
+
+    _layout, _store, proj, task_store, ptx, obs, _qstore = _setup(tmp_path)
+    actor = _actor()
+    hx = "0c"
+    scope = kernel.ScopeKey(f"obs:{hx}")
+    t1, t2, t3 = _find_in_shard(hx, 3)
+
+    _put_task(task_store, ptx, t1, phase="queued", name="prune-t1")
+    tx_t3_pending = kernel.TxId("tx-prune-t3")
+    tx_seed_floors = kernel.TxId("tx-prune-seed")
+    _register_pending(proj, scope, tx_t3_pending, t3.value, min_source_rev=4)
+    _register_pending(proj, scope, tx_seed_floors, t2.value, min_source_rev=3, op_kind="delete", permanent_delete=True)
+    assert (
+        obs.apply_task_deltas(
+            scope,
+            tx_seed_floors,
+            (
+                MonotonicDelta(tx_seed_floors, t2.value, (3, 1), "delete", 1),
+                MonotonicDelta(tx_seed_floors, t3.value, (4, 1), "delete", 1),
+            ),
+            actor=actor,
+        )
+        == "published"
+    )
+    assert set(obs.read_shard_deletion_floors(hx)) == {t2.value, t3.value}
+
+    def _budget() -> kernel.WorkBudget:
+        return kernel.WorkBudget(
+            kernel.WorkBudgetPolicy(
+                items_limit=64, operations_limit=MIN_REBUILD_STEP_OPS, bytes_limit=256 * 1024, soft_deadline_ms=60_000
+            ),
+            clock_ns=lambda: 0,
+        )
+
+    step1 = obs.rebuild_shard_step(hx, actor=actor, budget=_budget(), updated_at=_UTC)
+    assert step1.status == "incomplete" and step1.cursor is not None
+    raw = step1.cursor.to_dict()
+
+    # Tamper phase='finalize', view_index=6 with incomplete entries_written -> rejected fail-closed!
+    tampered = {**raw, "phase": "finalize", "view_index": 6, "emit_page_idx": 0}
+    with pytest.raises(ProjectionUnavailableError) as bad_cur_exc:
+        ObservationRebuildCursor.from_dict(tampered)
+    assert bad_cur_exc.value.code == "corrupt_observation_rebuild_cursor"
+
+    # Tamper source_evidence rev -> rejected fail-closed!
+    bad_ev = {**raw, "source_evidence": {**raw["source_evidence"], "rev": raw["source_evidence"]["rev"] + 99}}
+    with pytest.raises(ProjectionUnavailableError):
+        ObservationRebuildCursor.from_dict(bad_ev)
+
+    # Tamper emit_views view_index=5 (skipping Views 1..4) -> rejected fail-closed!
+    skip_secondary = {
+        **raw,
+        "phase": "emit_views",
+        "view_index": 5,
+        "emit_page_idx": 0,
+        "entry_count": 1,
+        "phase_counts": {"queued": 1},
+        "view_counts": {"0": 1, "1": 0, "2": 0, "3": 0, "4": 0, "5": 0},
+        "expected_view_counts": {"0": 1, "1": 1, "2": 0, "3": 1, "4": 1, "5": 0},
+    }
+    with pytest.raises(ProjectionUnavailableError) as skip_exc:
+        ObservationRebuildCursor.from_dict(skip_secondary)
+    assert skip_exc.value.code == "corrupt_observation_rebuild_cursor"
+
+    # Tamper emit_views skipping ONLY View '1' (by_group) -> rejected fail-closed!
+    skip_v1 = {
+        **raw,
+        "phase": "emit_views",
+        "view_index": 2,
+        "emit_page_idx": 0,
+        "entry_count": 1,
+        "phase_counts": {"queued": 1},
+        "view_counts": {"0": 1, "1": 0, "2": 0, "3": 0, "4": 0, "5": 0},
+        "expected_view_counts": {"0": 1, "1": 1, "2": 0, "3": 1, "4": 1, "5": 0},
+    }
+    with pytest.raises(ProjectionUnavailableError) as skip_v1_exc:
+        ObservationRebuildCursor.from_dict(skip_v1)
+    assert skip_v1_exc.value.code == "corrupt_observation_rebuild_cursor"
+
+    # Tamper finalize skipping ONLY View '5' (deletion_floors) -> rejected fail-closed!
+    skip_v5 = {
+        **raw,
+        "phase": "finalize",
+        "view_index": 6,
+        "emit_page_idx": 0,
+        "entry_count": 1,
+        "phase_counts": {"queued": 1},
+        "view_counts": {"0": 1, "1": 1, "2": 0, "3": 1, "4": 1, "5": 0},
+        "expected_view_counts": {"0": 1, "1": 1, "2": 0, "3": 1, "4": 1, "5": 1},
+    }
+    with pytest.raises(ProjectionUnavailableError) as skip_v5_exc:
+        ObservationRebuildCursor.from_dict(skip_v5)
+    assert skip_v5_exc.value.code == "corrupt_observation_rebuild_cursor"
+
+    # Complete resumable rebuild: unrelated historical floor t2 pruned, remaining pending t3 retained!
+    cur: ObservationRebuildCursor | None = step1.cursor
+    for _ in range(32):
+        res = obs.rebuild_shard_step(hx, actor=actor, budget=_budget(), cursor=cur, updated_at=_UTC)
+        if res.status == "completed":
+            break
+        assert res.status == "incomplete" and res.cursor is not None
+        cur = res.cursor
+    else:
+        raise AssertionError("targeted pruning rebuild_shard_step did not converge")
+
+    floors_after = obs.read_shard_deletion_floors(hx)
+    assert t2.value not in floors_after
+    assert t3.value in floors_after and floors_after[t3.value].sort_key == (4, 1)
+
+
+def test_rebuild_shard_step_concurrent_mutation_refuses_stale_and_reclaims_candidate(tmp_path: Path) -> None:
+    """Concurrent shard write mid-rebuild triggers ScopeEvidence mismatch and reclaims the abandoned candidate."""
+    from qqtools.plugins.qexp.projections.observation.index import MIN_REBUILD_STEP_OPS
+
+    _layout, _store, proj, task_store, ptx, obs, _qstore = _setup(tmp_path)
+    actor = _actor()
+    hx = "0f"
+    scope = kernel.ScopeKey(f"obs:{hx}")
+    t1, t2 = _find_in_shard(hx, 2)
+    _put_task(task_store, ptx, t1, phase="queued", name="race-t1")
+    obs.rebuild_shard(hx, actor=actor, updated_at=_UTC)
+    cow = obs.cow_store_for_shard(hx)
+
+    budget_1 = kernel.WorkBudget(
+        kernel.WorkBudgetPolicy(
+            items_limit=64, operations_limit=MIN_REBUILD_STEP_OPS, bytes_limit=256 * 1024, soft_deadline_ms=60_000
+        ),
+        clock_ns=lambda: 0,
+    )
+    step1 = obs.rebuild_shard_step(hx, actor=actor, budget=budget_1, updated_at=_UTC)
+    assert step1.status == "incomplete" and step1.cursor is not None
+    abandoned_gen = step1.cursor.candidate_state.candidate_gen
+    assert abandoned_gen in cow.list_candidates()
+
+    # Mutate shard concurrently via ScopeFence bump + task write before resume.
+    _put_task(task_store, ptx, t2, phase="queued", name="race-t2")
+    _register_pending(proj, scope, kernel.TxId("tx-race-t2"), t2.value, min_source_rev=1)
+    fence_after_race = proj.reader.read_scope_fence(scope, ensure_durable=True)
+    assert fence_after_race is not None and fence_after_race.rev.value > step1.cursor.source_evidence.rev
+
+    # Resume detects ScopeEvidence mismatch, refuses stale VERIFIED publish, and reclaims candidate.
+    budget_2 = kernel.WorkBudget(
+        kernel.WorkBudgetPolicy(
+            items_limit=64, operations_limit=MIN_REBUILD_STEP_OPS, bytes_limit=256 * 1024, soft_deadline_ms=60_000
+        ),
+        clock_ns=lambda: 0,
+    )
+    step2 = obs.rebuild_shard_step(hx, actor=actor, budget=budget_2, cursor=step1.cursor, updated_at=_UTC)
+    assert step2.status == "conflict"
+    assert step2.cursor is None
+    assert step2.candidate_reclaimed is True
+    assert step2.reason == "scope_evidence_changed"
+    assert abandoned_gen not in cow.list_candidates()
+
+    # Live fence was NOT overwritten with stale candidate!
+    fence_final = proj.reader.read_scope_fence(scope, ensure_durable=True)
+    assert fence_final is not None
+    assert fence_final.rev == fence_after_race.rev
+    assert fence_final.view_root == fence_after_race.view_root
+    assert abandoned_gen not in (fence_final.view_root or "")
+
+
+def test_rebuild_shard_step_dense_tombstones_paused_count_and_exception_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dense tombstones (>=14) + paused queued task converge under unchanged tight budget; exceptions release reservations."""
+    from qqtools.plugins.qexp.projections.observation.index import MIN_REBUILD_STEP_OPS, ObservationRebuildCursor
+
+    layout, _store, proj, task_store, ptx, obs, _qstore = _setup(tmp_path)
+    actor = _actor()
+    hx = "01"
+    scope = kernel.ScopeKey(f"obs:{hx}")
+    t_ids = _find_in_shard(hx, 15)
+    t_paused = t_ids[0]
+    t_tombs = t_ids[1:]
+
+    # Put 1 paused queued task so paused_queued_count == 1.
+    paused_agg = TaskAggregate(
+        task_id=t_paused,
+        name="paused-q-task",
+        group_name=_GROUP_A,
+        phase="queued",
+        placement=kernel.TaskPlacement(mode=kernel.PlacementMode.GROUP),
+        spec_ref=TaskSpecRef(
+            lane=kernel.Lane.GPU,
+            requested_gpus=1,
+            requested_cpus=None,
+            working_directory="/tmp/work",
+            spec_digest=kernel.Digest(storage.canonical_json_digest({"tid": t_paused.value})),
+            inline_spec={"cmd": ["echo", "paused"]},
+        ),
+        actor=TaskActor(principal=kernel.PrincipalKind.CLI, machine_name=_MACHINE_A),
+        scheduling=TaskSchedulingState(ready_generation=1, queue_rank=5, paused=True, paused_at=_UTC_STR),
+        phase_changed_at=_UTC_STR,
+        created_at=_UTC_STR,
+        updated_at=_UTC_STR,
+    )
+    res_p = task_store.publish_task_via_tx(
+        ptx,
+        t_paused,
+        expected_rev=kernel.ExpectedRevision(kernel.Revision(0)),
+        tx_id=kernel.TxId("seed-paused-dense"),
+        build_update=lambda _cur: (paused_agg, lambda: None, ()),
+        actor=_actor(kernel.PrincipalKind.CLI),
+        updated_at=_UTC_STR,
+    )
+    assert res_p.outcome == "won"
+
+    # Write 14 standalone tombstones in shard 01 (triggers tombstone byte/op capping).
+    for idx, t_tomb in enumerate(t_tombs):
+        task_store.write_tombstone(
+            TaskTombstone(
+                task_id=t_tomb,
+                cleanup_obligation_id=kernel.OperationId(f"op-dense-{idx}"),
+                cleaned_at=_UTC_STR,
+                cleaned_by_machine=_MACHINE_A,
+                final_task_rev=kernel.Revision(idx + 1),
+                required_machines=(_MACHINE_A,),
+                last_attempt_number=0,
+                fencing_epoch=0,
+            )
+        )
+    # Register a pending submission intent so scan_tombstones and plan_floors both execute!
+    tx_g = kernel.TxId("tx-dense-gather")
+    _register_pending(
+        proj, scope, tx_g, "op-sub-dense", entity_kind="submission", min_source_rev=1, op_kind="batch_submit"
+    )
+
+    def _budget() -> kernel.WorkBudget:
+        return kernel.WorkBudget(
+            kernel.WorkBudgetPolicy(
+                items_limit=64,
+                operations_limit=MIN_REBUILD_STEP_OPS,
+                bytes_limit=256 * 1024,
+                soft_deadline_ms=60_000,
+            ),
+            clock_ns=lambda: 0,
+        )
+
+    # Exception-path reservation cleanup: inject RuntimeError in read_task.
+    orig_read_task = project.ProjectTruthReader.read_task
+
+    def _boom_read_task(self, tid: kernel.TaskId, **kwargs):
+        raise RuntimeError("injected read_task failure")
+
+    monkeypatch.setattr(project.ProjectTruthReader, "read_task", _boom_read_task)
+    err_budget = _budget()
+    with pytest.raises(RuntimeError, match="injected read_task failure"):
+        obs.rebuild_shard_step(hx, actor=actor, budget=err_budget, updated_at=_UTC)
+    err_snap = err_budget.snapshot()
+    assert err_snap.operations_reserved == 0 and err_snap.bytes_reserved == 0
+    monkeypatch.setattr(project.ProjectTruthReader, "read_task", orig_read_task)
+
+    # Full convergence under unchanged tight budget (operations_limit=16, bytes_limit=256 KiB).
+    cursor: ObservationRebuildCursor | None = None
+    seen_phases: set[str] = set()
+    for _ in range(64):
+        b = _budget()
+        res = obs.rebuild_shard_step(hx, actor=actor, budget=b, cursor=cursor, updated_at=_UTC)
+        snap = b.snapshot()
+        assert snap.operations_reserved == 0 and snap.bytes_reserved == 0
+        if res.status == "completed":
+            break
+        assert res.status == "incomplete" and res.cursor is not None
+        seen_phases.add(res.cursor.phase)
+        cursor = res.cursor
+    else:
+        raise AssertionError("dense tombstone rebuild_shard_step did not converge within 64 tight-budget turns")
+
+    assert "scan_tombstones" in seen_phases
+    m = obs.read_shard_manifest(hx)
+    assert m is not None
+    assert m["entry_count"] == 1
+    assert m["phase_counts"] == {"queued": 1}
+    assert m["paused_queued_count"] == 1
+    assert m["view_counts"]["0"] == 1
+    assert m["view_counts"]["5"] == 0
+
+
+def test_rebuild_shard_step_resumes_partial_clear_tx_pages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resuming plan_floors after partial clear_tx_p0.json write emits remaining clear_tx_p*.json pages cleanly."""
+    from qqtools.plugins.qexp.projections.observation import index as obs_index
+
+    _layout, _store, proj, task_store, ptx, obs, _qstore = _setup(tmp_path)
+    actor = _actor()
+    hx = "02"
+    scope = kernel.ScopeKey(f"obs:{hx}")
+    (t1,) = _find_in_shard(hx, 1)
+    _put_task(task_store, ptx, t1, phase="queued", name="partial-clear-t1")
+
+    tx_a = kernel.TxId("tx-clear-a")
+    tx_b = kernel.TxId("tx-clear-b")
+    _register_pending(proj, scope, tx_a, t1.value, min_source_rev=1)
+    _register_pending(proj, scope, tx_b, t1.value, min_source_rev=1)
+
+    def _budget() -> kernel.WorkBudget:
+        return kernel.WorkBudget(
+            kernel.WorkBudgetPolicy(
+                items_limit=64,
+                operations_limit=obs_index.MIN_REBUILD_STEP_OPS,
+                bytes_limit=256 * 1024,
+                soft_deadline_ms=60_000,
+            ),
+            clock_ns=lambda: 0,
+        )
+
+    # Force 1 tx_id per clear_tx_p<k>.json page by shrinking the chunk cap momentarily.
+    orig_max_bytes = obs_index.OBSERVATION_PAGE_MAX_BYTES
+    monkeypatch.setattr(obs_index, "OBSERVATION_PAGE_MAX_BYTES", 24)
+    cow = obs.cow_store_for_shard(hx)
+    cur = None
+    for _ in range(32):
+        res = obs.rebuild_shard_step(hx, actor=actor, budget=_budget(), cursor=cur, updated_at=_UTC)
+        if res.status == "completed":
+            break
+        assert res.status == "incomplete" and res.cursor is not None
+        cur = res.cursor
+        if cur.phase == "plan_floors":
+            break
+    else:
+        raise AssertionError("did not reach plan_floors")
+
+    # Simulate partial write of page 0 followed by resume: page 1 MUST still be written!
+    orig_write = obs_index._write_spill_json
+    written_clear_rels: list[str] = []
+
+    def _spy_write(cow_s, rel, payload, **kw):
+        if "/clear_tx_p" in rel:
+            written_clear_rels.append(rel)
+            if len(written_clear_rels) == 2 and cur is not None and cur.clear_tx_pages == 0:
+                raise obs_index._cov.ProjectionUnavailableError(
+                    "cow_budget_exhausted",
+                    "simulated budget exhaustion on clear_tx_p1",
+                    reason=ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref(),
+                )
+        return orig_write(cow_s, rel, payload, **kw)
+
+    monkeypatch.setattr(obs_index, "_write_spill_json", _spy_write)
+    assert cur is not None
+    step_partial = obs.rebuild_shard_step(hx, actor=actor, budget=_budget(), cursor=cur, updated_at=_UTC)
+    assert step_partial.status == "incomplete" and step_partial.cursor is not None
+    assert step_partial.cursor.clear_tx_pages == 1
+    assert step_partial.cursor.clear_tx_count == 1
+
+    # Resume _step_plan_floors with same chunk cap: page 1 MUST be written and BOTH tx_a & tx_b cleared!
+    monkeypatch.setattr(obs_index, "_write_spill_json", orig_write)
+    cur_after_plan, early = obs._step_plan_floors(
+        hx, scope, step_partial.cursor, cow, obs._get_publisher(), budget=_budget()
+    )
+    assert early is None
+    assert cur_after_plan.clear_tx_pages == 2
+    assert cur_after_plan.clear_tx_count == 2
+
+    # Finish emit/finalize/publish with normal page cap and assert both pending intents cleared!
+    monkeypatch.setattr(obs_index, "OBSERVATION_PAGE_MAX_BYTES", orig_max_bytes)
+    cur = cur_after_plan
+    for _ in range(32):
+        res = obs.rebuild_shard_step(hx, actor=actor, budget=_budget(), cursor=cur, updated_at=_UTC)
+        if res.status == "completed":
+            break
+        assert res.status == "incomplete" and res.cursor is not None
+        cur = res.cursor
+    else:
+        raise AssertionError("did not converge after resuming partial clear_tx_pages")
+
+    assert obs.read_shard_deletion_floors(hx) == {}
+    fence_after = proj.reader.read_scope_fence(scope, ensure_durable=True)
+    assert fence_after is not None and fence_after.pending_empty is True
+    assert cow.list_candidates()  # published candidate holds live view_root

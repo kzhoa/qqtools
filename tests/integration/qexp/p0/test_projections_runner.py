@@ -1095,7 +1095,9 @@ def test_p0_ab02_outbox_tail_proof_all_four_combinations(tmp_path: Path) -> None
     assert rep_ex.idle_clear is False
 
 
-def test_p0_ad02_worker_local_cleanup_intent_ack_roundtrip_and_live_dependent(tmp_path: Path) -> None:
+def test_p0_ad02_worker_local_cleanup_intent_ack_roundtrip_and_live_dependent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store, ctx, _obl_store, durable = _make_env(tmp_path)
     prereq = _task_id(301)
     dependent = _task_id(302)
@@ -1103,17 +1105,44 @@ def test_p0_ad02_worker_local_cleanup_intent_ack_roundtrip_and_live_dependent(tm
     _put_task(store, durable, prereq, phase="succeeded")
     _put_task(store, durable, dependent, phase="queued")
 
-    # Prepare cleanup first (prepare_task_cleanup rejects already-wired live dependents).
-    prepared = store.prepare_task_cleanup(
-        project.CleanupPrepareRequest(
-            task_id=prereq,
-            participating_machines=(_MACHINE_A,),
-            expected_attempt_ids_by_machine={_MACHINE_A.value: frozenset({prereq_attempt})},
-            due_at=_T0,
-        ),
+    # Wire live dependent edge before cleanup preparation, then bypass only prepare_task_cleanup's
+    # pre-check so we exercise the runner's defense-in-depth DependencyIndex guard.
+    task_store = TaskCellStore(store.layout, storage=durable, locks=store.locks)
+    fences = project.ScopeFenceStore(store.layout, project_id=_PROJECT_ID, storage=durable, locks=store.locks)
+    ptx = ProjectTx(
+        store.layout,
+        project_id=_PROJECT_ID,
+        storage=durable,
+        locks=store.locks,
+        scope_fences=fences,
+        require_class_a_for_multiwriter=False,
+    )
+    dep_graph = DependencyGraphStore(
+        store.layout,
+        project_id=_PROJECT_ID,
+        storage_store=durable,
+        locks=store.locks,
+        task_store=task_store,
+        project_tx=ptx,
+    )
+    dep_graph.edit_dependencies(
+        DependencyEditRequest(task_id=dependent, depends_on_task_ids=(prereq,)),
         actor=_CLI,
         updated_at=_T0,
     )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(DependencyGraphStore, "has_live_dependents", lambda *_a, **_kw: False)
+        prepared = store.prepare_task_cleanup(
+            project.CleanupPrepareRequest(
+                task_id=prereq,
+                participating_machines=(_MACHINE_A,),
+                expected_attempt_ids_by_machine={_MACHINE_A.value: frozenset({prereq_attempt})},
+                due_at=_T0,
+            ),
+            actor=_CLI,
+            updated_at=_T0,
+        )
     obl = store.reader.read_obligation_item(prepared.obligation_id, ensure_durable=True)
     assert obl is not None
 
@@ -1155,30 +1184,7 @@ def test_p0_ad02_worker_local_cleanup_intent_ack_roundtrip_and_live_dependent(tm
             completed_at=_T0_STR,
         )
 
-    # Wire live dependent edge + rebuild DependencyIndex before finalization to exercise runner dep proof.
-    task_store = TaskCellStore(store.layout, storage=durable, locks=store.locks)
-    fences = project.ScopeFenceStore(store.layout, project_id=_PROJECT_ID, storage=durable, locks=store.locks)
-    ptx = ProjectTx(
-        store.layout,
-        project_id=_PROJECT_ID,
-        storage=durable,
-        locks=store.locks,
-        scope_fences=fences,
-        require_class_a_for_multiwriter=False,
-    )
-    dep_graph = DependencyGraphStore(
-        store.layout,
-        project_id=_PROJECT_ID,
-        storage_store=durable,
-        locks=store.locks,
-        task_store=task_store,
-        project_tx=ptx,
-    )
-    dep_graph.edit_dependencies(
-        DependencyEditRequest(task_id=dependent, depends_on_task_ids=(prereq,)),
-        actor=_CLI,
-        updated_at=_T0,
-    )
+    # Rebuild DependencyIndex before finalization to exercise runner dep proof.
     _sync_dep_shards(store, durable, tag="ad02-init")
 
     # Build valid 10-field ack via wire-field factory and verify 1-to-1 CleanupAckRequest mapping.

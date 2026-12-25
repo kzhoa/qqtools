@@ -52,7 +52,7 @@ ObligationKind = Literal[
     "closed_gc",
 ]
 ObligationState = Literal["PREPARED", "PENDING", "WAITING", "COMPLETED", "INTERVENTION", "SUPERSEDED"]
-ObligationSelectionStatus = Literal["selected", "empty", "deferred_only"]
+ObligationSelectionStatus = Literal["selected", "empty", "deferred_only", "incomplete"]
 ObligationBusinessStepStatus = Literal["progressed", "completed", "waiting", "noop_stale", "intervention", "superseded"]
 ObligationStepStatus = Literal["committed", "conflict", "not_found", "already_terminal", "unknown"]
 PendingSyncOperation = Literal["enqueue", "advance", "retire"]
@@ -735,6 +735,60 @@ class ObligationOutboxSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class OutboxScanCursor:
+    """Bounded continuation cursor bound to scan mode, outbox snapshot, pending-sync, and inputs."""
+
+    outbox_rev: Revision
+    cell_incarnation: Incarnation
+    pending_sync_digest: Digest | None
+    next_page_pos: int
+    page_slot_offset: int = 0
+    mode: Literal["select", "tail"] = "select"
+    inputs_digest: Digest | None = None
+    # Accumulated selection state (mode == "select"):
+    min_deferred_at: str | None = None
+    seen_pending: bool = False
+    best_rank: tuple[int, str, int] | None = None
+    best_slot_id: OperationId | None = None
+    best_slot_pos: tuple[int, int] | None = None
+    excluded_ids: tuple[str, ...] = ()
+    # Accumulated tail proof state (mode == "tail"):
+    has_due: bool = False
+    any_idle_blocking: bool = False
+    deferred_count: int = 0
+    checked_matched: bool = False
+    checked_valid: bool = True
+    # Optional incremental index-page resumption (indexed outboxes):
+    index_page_ref: str | None = None
+    index_page_digest: Digest | None = None
+    index_entry_offset: int = 0
+    index_pages_seen: int = 0
+    index_slots_seen: int = 0
+
+    def __post_init__(self) -> None:
+        _require_type("outbox_rev", self.outbox_rev, Revision)
+        _require_type("cell_incarnation", self.cell_incarnation, Incarnation)
+        _require_type("pending_sync_digest", self.pending_sync_digest, Digest, optional=True)
+        kernel.require_strict_int(self.next_page_pos, "next_page_pos", min_value=0)
+        kernel.require_strict_int(self.page_slot_offset, "page_slot_offset", min_value=0)
+        _require_literal("mode", self.mode, frozenset({"select", "tail"}))
+        _require_type("inputs_digest", self.inputs_digest, Digest, optional=True)
+        _check_timestamps(self, "min_deferred_at")
+        for flag in ("seen_pending", "has_due", "any_idle_blocking", "checked_matched", "checked_valid"):
+            kernel.require_strict_bool(getattr(self, flag), flag)
+        _require_type("best_slot_id", self.best_slot_id, OperationId, optional=True)
+        kernel.require_strict_int(self.deferred_count, "deferred_count", min_value=0)
+        if type(self.excluded_ids) is not tuple or any(type(item) is not str for item in self.excluded_ids):
+            raise kernel.ValidationError("invalid_excluded_ids", "excluded_ids must be a tuple of str.")
+        if self.index_page_ref is not None:
+            _validate_page_ref(self.index_page_ref)
+        _require_type("index_page_digest", self.index_page_digest, Digest, optional=True)
+        kernel.require_strict_int(self.index_entry_offset, "index_entry_offset", min_value=0)
+        kernel.require_strict_int(self.index_pages_seen, "index_pages_seen", min_value=0)
+        kernel.require_strict_int(self.index_slots_seen, "index_slots_seen", min_value=0)
+
+
+@dataclass(frozen=True, slots=True)
 class ObligationSelection:
     """Result returned by Phase-1 read-only ``select_due_obligation``."""
 
@@ -744,6 +798,8 @@ class ObligationSelection:
     outbox_rev: Revision
     checked_slot: ObligationKey | None
     next_due_at: str | None = None
+    continuation: OutboxScanCursor | None = None
+    budget_exhausted: bool = False
 
     def __post_init__(self) -> None:
         _require_literal("status", self.status, _SELECTION_STATUSES)
@@ -752,6 +808,8 @@ class ObligationSelection:
         _require_type("outbox_rev", self.outbox_rev, Revision)
         _require_type("checked_slot", self.checked_slot, ObligationKey, optional=True)
         _check_timestamps(self, "next_due_at")
+        _require_type("continuation", self.continuation, OutboxScanCursor, optional=True)
+        kernel.require_strict_bool(self.budget_exhausted, "budget_exhausted")
 
 
 @dataclass(frozen=True, slots=True)
@@ -856,6 +914,8 @@ class OutboxTailProof:
     active_slot_count: int
     deferred_count: int
     reason: ReasonRef | None = None
+    continuation: OutboxScanCursor | None = None
+    budget_exhausted: bool = False
 
     def __post_init__(self) -> None:
         for name in ("more", "idle_blocking", "confirmed_global_empty"):
@@ -864,6 +924,8 @@ class OutboxTailProof:
         kernel.require_strict_int(self.active_slot_count, "active_slot_count", min_value=0)
         kernel.require_strict_int(self.deferred_count, "deferred_count", min_value=0)
         _require_type("reason", self.reason, ReasonRef, optional=True)
+        _require_type("continuation", self.continuation, OutboxScanCursor, optional=True)
+        kernel.require_strict_bool(self.budget_exhausted, "budget_exhausted")
 
 
 @dataclass(frozen=True, slots=True)
@@ -910,6 +972,336 @@ def _empty_outbox() -> ObligationOutboxSnapshot:
     return ObligationOutboxSnapshot(Revision(0), _ZERO_INCARNATION, _ZERO_INCARNATION, Revision(1), 0, 1, 0, ())
 
 
+class _BudgetExhaustedError(Exception):
+    """Internal control-flow signal when a WorkBudget cannot admit the next bounded I/O step."""
+
+
+class _OpAccount:
+    """Mutable actual usage recorder for one active ``_budget_op`` scope."""
+
+    __slots__ = ("ops", "bytes", "_committed")
+
+    def __init__(self) -> None:
+        self.ops = 0
+        self.bytes = 0
+        self._committed = False
+
+    def record(self, *, ops: int = 1, bytes_amount: int = 0) -> None:
+        self.ops += ops
+        self.bytes += bytes_amount
+        self._committed = True
+
+
+def _items_only_exhausted(budget: kernel.WorkBudget) -> bool:
+    cur: kernel.WorkBudget | None = budget
+    any_items_exhausted = False
+    while cur is not None:
+        snap = cur.snapshot()
+        policy = cur.policy
+        if (
+            snap.operations_consumed + snap.operations_reserved >= policy.operations_limit
+            or snap.bytes_consumed + snap.bytes_reserved >= policy.bytes_limit
+            or cur.deadline_exceeded()
+        ):
+            return False
+        if snap.items_consumed >= policy.items_limit:
+            any_items_exhausted = True
+        cur = cur._parent
+    return any_items_exhausted
+
+
+def _admits_settlement_io(budget: kernel.WorkBudget, *, max_operations: int, max_bytes: int) -> bool:
+    cur: kernel.WorkBudget | None = budget
+    while cur is not None:
+        snap = cur.snapshot()
+        policy = cur.policy
+        if (
+            snap.operations_consumed + snap.operations_reserved + max_operations > policy.operations_limit
+            or snap.bytes_consumed + snap.bytes_reserved + max_bytes > policy.bytes_limit
+            or cur.deadline_exceeded()
+        ):
+            return False
+        cur = cur._parent
+    return True
+
+
+@contextmanager
+def _budget_op(
+    budget: kernel.WorkBudget | None,
+    *,
+    max_operations: int = 1,
+    max_bytes: int = 0,
+    ignore_items_limit: bool = False,
+) -> Iterator[_OpAccount]:
+    """Reserve budget and immediately enter ownership; commit exact usage on exit without clamping."""
+    acct = _OpAccount()
+    if budget is None:
+        yield acct
+        return
+    if ignore_items_limit and _items_only_exhausted(budget):
+        if not _admits_settlement_io(budget, max_operations=max_operations, max_bytes=max_bytes):
+            raise _BudgetExhaustedError()
+        try:
+            yield acct
+        except BaseException:
+            if not acct._committed:
+                budget.charge_unreserved(operations=1, bytes_amount=0)
+            else:
+                budget.charge_unreserved(operations=acct.ops, bytes_amount=acct.bytes)
+            raise
+        if acct._committed:
+            budget.charge_unreserved(operations=acct.ops, bytes_amount=acct.bytes)
+        return
+    reservation = budget.reserve(max_operations=max_operations, max_bytes=max_bytes)
+    if reservation is None:
+        raise _BudgetExhaustedError()
+    with reservation:
+        try:
+            yield acct
+        except BaseException:
+            if not acct._committed:
+                reservation.commit(actual_operations=1, actual_bytes=0)
+            else:
+                reservation.commit(actual_operations=acct.ops, actual_bytes=acct.bytes)
+            raise
+        if acct._committed:
+            reservation.commit(actual_operations=acct.ops, actual_bytes=acct.bytes)
+
+
+def _pending_sync_digest(pending: _PendingSyncIntent | None) -> Digest | None:
+    return None if pending is None else Digest(storage.canonical_json_digest(pending.to_dict()))
+
+
+def _cursor_matches(
+    cursor: OutboxScanCursor | None,
+    outbox: ObligationOutboxSnapshot,
+    pending_digest: Digest | None,
+    *,
+    mode: Literal["select", "tail"],
+    inputs_digest: Digest,
+) -> bool:
+    return (
+        cursor is not None
+        and cursor.mode == mode
+        and cursor.outbox_rev == outbox.rev
+        and cursor.cell_incarnation == outbox.cell_incarnation
+        and cursor.pending_sync_digest == pending_digest
+        and cursor.inputs_digest == inputs_digest
+    )
+
+
+def _validate_page_refs(
+    refs: Sequence[ObligationOutboxPageRef],
+    *,
+    expected_page_count: int,
+    expected_active_slots: int,
+    record_type: str = "obligation_outbox_index",
+) -> None:
+    if len(refs) != expected_page_count:
+        _fail(f"corrupt_{record_type}", f"Page count mismatch: loaded {len(refs)} != {expected_page_count}.")
+    seen_paths: set[str] = set()
+    seen_indices: set[int] = set()
+    slot_total = 0
+    for ref in refs:
+        if ref.ref in seen_paths:
+            _fail(f"corrupt_{record_type}", f"Duplicate outbox page ref: {ref.ref}.")
+        if ref.page_index in seen_indices:
+            _fail(f"corrupt_{record_type}", f"Duplicate outbox page_index: {ref.page_index}.")
+        seen_paths.add(ref.ref)
+        seen_indices.add(ref.page_index)
+        slot_total += ref.slot_count
+    if slot_total != expected_active_slots:
+        _fail(f"corrupt_{record_type}", f"Slot count mismatch: summed {slot_total} != {expected_active_slots}.")
+
+
+class _TxAccount:
+    """Tracks actual consumption inside one single upfront transaction reservation."""
+
+    __slots__ = ("ops", "bytes", "_res", "_charge_budget")
+
+    def __init__(
+        self,
+        res: kernel.BudgetReservation | None,
+        *,
+        charge_budget: kernel.WorkBudget | None = None,
+    ) -> None:
+        self.ops = 0
+        self.bytes = 0
+        self._res = res
+        self._charge_budget = charge_budget
+
+    def add(self, *, ops: int = 1, bytes_amount: int = 0) -> None:
+        self.ops += ops
+        self.bytes += bytes_amount
+
+    def commit(self) -> None:
+        if self._res is not None and self._res.active:
+            self._res.commit(actual_operations=self.ops, actual_bytes=self.bytes)
+        elif self._charge_budget is not None and (self.ops > 0 or self.bytes > 0):
+            self._charge_budget.charge_unreserved(operations=self.ops, bytes_amount=self.bytes)
+            self._charge_budget = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedPageWrite:
+    page_index: int
+    items: tuple[dict[str, Any], ...]
+    envelope_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CowPlan:
+    """Pure in-memory plan for an outbox CoW update (zero durable writes performed)."""
+
+    writes: tuple[tuple[int, _PlannedPageWrite], ...]  # (slot_pos_in_new_refs, write_spec)
+    reused_refs: tuple[ObligationOutboxPageRef | None, ...]  # None placeholders filled by writes
+    active_slot_count: int
+    next_slot_position: int
+    requires_index: bool
+    index_page_count_bound: int
+
+
+@dataclass(slots=True)
+class _OutboxPageStream:
+    """Streams outbox data page refs inline or one index page at a time with full resume state."""
+
+    store: ObligationStore
+    outbox: ObligationOutboxSnapshot
+    budget: kernel.WorkBudget | None
+    indexed: bool
+    page_pos: int
+    index_ref: str | None
+    index_digest: Digest | None
+    entry_offset: int
+    pages_seen: int
+    slots_seen: int
+    finished: bool = False
+    ignore_items_limit: bool = False
+
+    def __iter__(self) -> Iterator[ObligationOutboxPageRef]:
+        if not self.indexed:
+            refs = self.outbox.pages
+            _validate_page_refs(
+                refs,
+                expected_page_count=self.outbox.page_count,
+                expected_active_slots=self.outbox.active_slot_count,
+                record_type="obligation_outbox",
+            )
+            if self.page_pos > len(refs):
+                raise kernel.ValidationError(
+                    "invalid_cursor_position",
+                    f"Cursor next_page_pos {self.page_pos} exceeds page count {len(refs)}.",
+                )
+            while self.page_pos < len(refs):
+                ref = refs[self.page_pos]
+                yield ref
+                self.page_pos += 1
+                self.pages_seen += 1
+                self.slots_seen += ref.slot_count
+            self.finished = True
+            return
+
+        if self.page_pos > self.outbox.page_count:
+            raise kernel.ValidationError(
+                "invalid_cursor_position",
+                f"Cursor next_page_pos {self.page_pos} exceeds page count {self.outbox.page_count}.",
+            )
+        while self.index_ref is not None:
+            assert self.index_digest is not None
+            refs, prev_info = self.store._read_index_page_unlocked(
+                self.index_ref,
+                expected_digest=self.index_digest.value,
+                ensure_durable=False,
+                budget=self.budget,
+                ignore_items_limit=self.ignore_items_limit,
+            )
+            if self.entry_offset > len(refs):
+                raise kernel.ValidationError(
+                    "invalid_cursor_position",
+                    f"Cursor index_entry_offset {self.entry_offset} exceeds index page length {len(refs)}.",
+                )
+            while self.entry_offset < len(refs):
+                ref = refs[self.entry_offset]
+                yield ref
+                self.entry_offset += 1
+                self.page_pos += 1
+                self.pages_seen += 1
+                self.slots_seen += ref.slot_count
+            if prev_info is None:
+                self.index_ref = None
+                self.index_digest = None
+                self.entry_offset = 0
+                break
+            self.index_ref = prev_info[0]
+            self.index_digest = Digest(prev_info[1])
+            self.entry_offset = 0
+
+        if self.pages_seen != self.outbox.page_count:
+            _fail(
+                "corrupt_obligation_outbox_index",
+                f"Index page count mismatch: loaded {self.pages_seen} != {self.outbox.page_count}.",
+            )
+        if self.slots_seen != self.outbox.active_slot_count:
+            _fail(
+                "corrupt_obligation_outbox_index",
+                f"Index slot count mismatch: summed {self.slots_seen} != {self.outbox.active_slot_count}.",
+            )
+        self.finished = True
+
+    @classmethod
+    def open(
+        cls,
+        store: ObligationStore,
+        outbox: ObligationOutboxSnapshot,
+        budget: kernel.WorkBudget | None,
+        *,
+        page_pos: int = 0,
+        cursor: OutboxScanCursor | None = None,
+        ignore_items_limit: bool = False,
+    ) -> _OutboxPageStream:
+        if outbox.pages_index_ref is None:
+            return cls(
+                store,
+                outbox,
+                budget,
+                False,
+                page_pos,
+                None,
+                None,
+                0,
+                page_pos,
+                0,
+                ignore_items_limit=ignore_items_limit,
+            )
+        if cursor is not None:
+            return cls(
+                store,
+                outbox,
+                budget,
+                True,
+                cursor.next_page_pos,
+                cursor.index_page_ref,
+                cursor.index_page_digest,
+                cursor.index_entry_offset,
+                cursor.index_pages_seen,
+                cursor.index_slots_seen,
+                ignore_items_limit=ignore_items_limit,
+            )
+        return cls(
+            store,
+            outbox,
+            budget,
+            True,
+            0,
+            outbox.pages_index_ref.ref,
+            outbox.pages_index_ref.digest,
+            0,
+            0,
+            0,
+            ignore_items_limit=ignore_items_limit,
+        )
+
+
 class ObligationStore:
     """Single-lock (``OBLIGATIONS = 70``) Format-7 obligation and paginated outbox store."""
 
@@ -925,6 +1317,39 @@ class ObligationStore:
         self._storage = storage if storage is not None else DurableStore()
         self._locks = locks if locks is not None else ProjectLockManager(self._layout)
         self._staging = staging if staging is not None else StagingArea(self._layout.tmp_dir, "project", "obligations")
+        self._hint_snapshot: tuple[int, str] | None = None
+        self._slot_page_hint: dict[str, int] = {}
+        self._slot_stream_page_hint: dict[str, int] = {}
+        self._stream_to_commit_pos: tuple[int, ...] | None = None
+        self._page_refs_cache: tuple[tuple[int, str], tuple[ObligationOutboxPageRef, ...]] | None = None
+
+    def _sync_hint_snapshot(self, outbox: ObligationOutboxSnapshot) -> None:
+        key = (outbox.rev.value, outbox.cell_incarnation.value)
+        if self._hint_snapshot != key:
+            self._hint_snapshot = key
+            self._slot_page_hint.clear()
+            self._slot_stream_page_hint.clear()
+            self._stream_to_commit_pos = None
+            self._page_refs_cache = None
+
+    def _record_page_hints(
+        self,
+        outbox: ObligationOutboxSnapshot,
+        page_pos: int,
+        page: ObligationOutboxPage,
+        *,
+        stream_order: bool = False,
+    ) -> None:
+        self._sync_hint_snapshot(outbox)
+        target = (
+            self._slot_stream_page_hint
+            if (stream_order and outbox.pages_index_ref is not None)
+            else self._slot_page_hint
+        )
+        if len(target) > MAX_ACTIVE_OBLIGATIONS * 2:
+            target.clear()
+        for slot in page.items:
+            target[slot.obligation_id.value] = page_pos
 
     @property
     def _pending_sync_path(self) -> Path:
@@ -961,77 +1386,158 @@ class ObligationStore:
                     _fail("obligations_lock_unavailable", "Failed to acquire obligations locks.")
                 yield
 
-    def _read_pending_sync_unlocked(self) -> _PendingSyncIntent | None:
-        try:
-            raw = self._storage.read_json_limited(
-                self._pending_sync_path,
-                max_bytes=OBLIGATION_PENDING_SYNC_MAX_BYTES,
-                record_type="obligation_pending_sync",
-            )
-        except FileNotFoundError:
-            return None
-        except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError):
-            raise
-        except (storage.StorageError, OSError) as exc:
-            _fail("corrupt_obligation_pending_sync", str(exc), cause=exc)
+    def _read_pending_sync_unlocked(
+        self,
+        *,
+        budget: kernel.WorkBudget | None = None,
+        ignore_items_limit: bool = False,
+    ) -> _PendingSyncIntent | None:
+        with _budget_op(
+            budget,
+            max_operations=1,
+            max_bytes=OBLIGATION_PENDING_SYNC_MAX_BYTES,
+            ignore_items_limit=ignore_items_limit,
+        ) as acct:
+            try:
+                raw = self._storage.read_json_limited(
+                    self._pending_sync_path,
+                    max_bytes=OBLIGATION_PENDING_SYNC_MAX_BYTES,
+                    record_type="obligation_pending_sync",
+                )
+            except FileNotFoundError:
+                acct.record(ops=1, bytes_amount=0)
+                return None
+            except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError):
+                raise
+            except (storage.StorageError, OSError) as exc:
+                acct.record(ops=1, bytes_amount=0)
+                _fail("corrupt_obligation_pending_sync", str(exc), cause=exc)
+            acct.record(ops=1, bytes_amount=storage.encoded_json_size(raw))
         return _PendingSyncIntent.from_dict(raw)
 
-    def _write_pending_sync_unlocked(self, intent: _PendingSyncIntent) -> os.stat_result | None:
+    def _write_pending_sync_unlocked(
+        self,
+        intent: _PendingSyncIntent,
+        *,
+        tx_acct: _TxAccount | None = None,
+    ) -> os.stat_result | None:
+        payload = intent.to_dict()
+        actual_bytes = storage.encoded_json_size(payload)
         self._storage.ensure_directory(self._layout.obligation_outbox_dir, mode=0o755)
         st = self._storage.atomic_replace_json(
             self._pending_sync_path,
-            intent.to_dict(),
+            payload,
             max_bytes=OBLIGATION_PENDING_SYNC_MAX_BYTES,
         )
         self._storage.fsync_directory(self._layout.obligation_outbox_dir)
+        if tx_acct is not None:
+            tx_acct.add(ops=1, bytes_amount=actual_bytes)
         return st
 
-    def _unlink_pending_sync_unlocked(self, stat_hint: os.stat_result | None = None) -> None:
+    def _unlink_pending_sync_unlocked(
+        self,
+        stat_hint: os.stat_result | None = None,
+        *,
+        tx_acct: _TxAccount | None = None,
+    ) -> None:
         path = self._pending_sync_path
         if stat_hint is not None:
             self._storage.unlink_if_same_inode(path, stat_hint.st_dev, stat_hint.st_ino, sync_parent=True)
+            if tx_acct is not None:
+                tx_acct.add(ops=1, bytes_amount=0)
             return
         try:
             st = os.lstat(path)
         except FileNotFoundError:
             return
         self._storage.unlink_if_same_inode(path, st.st_dev, st.st_ino, sync_parent=True)
+        if tx_acct is not None:
+            tx_acct.add(ops=1, bytes_amount=0)
 
-    def _read_item_unlocked(self, obligation_id: OperationId, *, ensure_durable: bool) -> ObligationRecord | None:
-        res = self._cell(self._layout.obligation_item_dir(obligation_id), OBLIGATION_ITEM_MAX_BYTES).read_latest(
-            ensure_durable=ensure_durable
-        )
-        if isinstance(res, storage.CellReadEmpty):
+    def _read_item_unlocked(
+        self,
+        obligation_id: OperationId,
+        *,
+        ensure_durable: bool,
+        budget: kernel.WorkBudget | None = None,
+        ignore_items_limit: bool = False,
+    ) -> ObligationRecord | None:
+        cell = self._cell(self._layout.obligation_item_dir(obligation_id), OBLIGATION_ITEM_MAX_BYTES)
+        with _budget_op(
+            budget,
+            max_operations=1,
+            max_bytes=OBLIGATION_ITEM_MAX_BYTES,
+            ignore_items_limit=ignore_items_limit,
+        ) as acct:
+            read_res = cell.read_latest(ensure_durable=ensure_durable)
+            actual_bytes = (
+                storage.encoded_json_size(read_res.snapshot.payload)
+                if isinstance(read_res, storage.CellReadPresent)
+                else 0
+            )
+            acct.record(ops=1, bytes_amount=actual_bytes)
+        if isinstance(read_res, storage.CellReadEmpty):
             return None
-        if isinstance(res, storage.CellReadIndeterminate):
-            _fail("obligation_item_indeterminate", res.reason)
-        return ObligationRecord.from_cell_snapshot(res.snapshot)
+        if isinstance(read_res, storage.CellReadIndeterminate):
+            _fail("obligation_item_indeterminate", read_res.reason)
+        return ObligationRecord.from_cell_snapshot(read_res.snapshot)
 
-    def _read_outbox_unlocked(self, *, ensure_durable: bool) -> ObligationOutboxSnapshot:
-        res = self._cell(self._layout.obligation_outbox_dir, OBLIGATION_OUTBOX_MAX_BYTES).read_latest(
-            ensure_durable=ensure_durable
-        )
-        if isinstance(res, storage.CellReadEmpty):
+    def _read_outbox_unlocked(
+        self,
+        *,
+        ensure_durable: bool,
+        budget: kernel.WorkBudget | None = None,
+        ignore_items_limit: bool = False,
+    ) -> ObligationOutboxSnapshot:
+        cell = self._cell(self._layout.obligation_outbox_dir, OBLIGATION_OUTBOX_MAX_BYTES)
+        with _budget_op(
+            budget,
+            max_operations=1,
+            max_bytes=OBLIGATION_OUTBOX_MAX_BYTES,
+            ignore_items_limit=ignore_items_limit,
+        ) as acct:
+            read_res = cell.read_latest(ensure_durable=ensure_durable)
+            actual_bytes = (
+                storage.encoded_json_size(read_res.snapshot.payload)
+                if isinstance(read_res, storage.CellReadPresent)
+                else 0
+            )
+            acct.record(ops=1, bytes_amount=actual_bytes)
+        if isinstance(read_res, storage.CellReadEmpty):
             return _empty_outbox()
-        if isinstance(res, storage.CellReadIndeterminate):
-            _fail("obligation_outbox_indeterminate", res.reason)
-        return ObligationOutboxSnapshot.from_cell_snapshot(res.snapshot)
+        if isinstance(read_res, storage.CellReadIndeterminate):
+            _fail("obligation_outbox_indeterminate", read_res.reason)
+        return ObligationOutboxSnapshot.from_cell_snapshot(read_res.snapshot)
 
     def _read_page_unlocked(
-        self, page_ref: str, *, expected_digest: Digest | None, ensure_durable: bool
+        self,
+        page_ref: str,
+        *,
+        expected_digest: Digest | None,
+        ensure_durable: bool,
+        budget: kernel.WorkBudget | None = None,
+        ignore_items_limit: bool = False,
     ) -> ObligationOutboxPage:
         safe_ref = _validate_page_ref(page_ref)
-        try:
-            raw = storage.read_immutable_page(
-                self._layout.obligation_outbox_dir / safe_ref,
-                max_bytes=OBLIGATION_OUTBOX_PAGE_MAX_BYTES,
-                expected_sha256=None if expected_digest is None else expected_digest.value,
-                ensure_durable=ensure_durable,
-            )
-        except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError):
-            raise
-        except (storage.StorageError, OSError) as exc:
-            _fail("corrupt_obligation_outbox_page", str(exc), cause=exc)
+        with _budget_op(
+            budget,
+            max_operations=1,
+            max_bytes=OBLIGATION_OUTBOX_PAGE_MAX_BYTES,
+            ignore_items_limit=ignore_items_limit,
+        ) as acct:
+            try:
+                raw = storage.read_immutable_page(
+                    self._layout.obligation_outbox_dir / safe_ref,
+                    max_bytes=OBLIGATION_OUTBOX_PAGE_MAX_BYTES,
+                    expected_sha256=None if expected_digest is None else expected_digest.value,
+                    ensure_durable=ensure_durable,
+                )
+            except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError):
+                raise
+            except (storage.StorageError, OSError) as exc:
+                acct.record(ops=1, bytes_amount=0)
+                _fail("corrupt_obligation_outbox_page", str(exc), cause=exc)
+            acct.record(ops=1, bytes_amount=storage.encoded_json_size(raw))
         header = _require_keys(raw, _PAGE_ENVELOPE_KEYS, "obligation_outbox_page")
         if type(header["items"]) is not list:
             _fail("corrupt_obligation_outbox_page", "items must be a list.")
@@ -1041,20 +1547,22 @@ class ObligationStore:
         except (kernel.ValidationError, ValueError, TypeError) as exc:
             _fail("corrupt_obligation_outbox_page", str(exc), cause=exc)
 
-    def _read_outbox_page_refs_unlocked(
-        self, outbox: ObligationOutboxSnapshot, *, ensure_durable: bool
-    ) -> tuple[ObligationOutboxPageRef, ...]:
-        if outbox.pages_index_ref is None:
-            return outbox.pages
-        chunks: list[list[ObligationOutboxPageRef]] = []
-        seen_refs: set[str] = set()
-        page_ref: str | None = outbox.pages_index_ref.ref
-        expected_digest: str = outbox.pages_index_ref.digest.value
-        total_refs = 0
-        while page_ref is not None:
-            if page_ref in seen_refs:
-                _fail("corrupt_obligation_outbox_index", f"Cycle detected in outbox index: {page_ref}.")
-            seen_refs.add(page_ref)
+    def _read_index_page_unlocked(
+        self,
+        page_ref: str,
+        *,
+        expected_digest: str,
+        ensure_durable: bool,
+        budget: kernel.WorkBudget | None = None,
+        ignore_items_limit: bool = False,
+    ) -> tuple[tuple[ObligationOutboxPageRef, ...], tuple[str, str] | None]:
+        """Read one immutable index page and return ``(refs, prev_ref_and_digest_or_none)``."""
+        with _budget_op(
+            budget,
+            max_operations=1,
+            max_bytes=OBLIGATION_OUTBOX_PAGE_MAX_BYTES,
+            ignore_items_limit=ignore_items_limit,
+        ) as acct:
             try:
                 raw = storage.read_immutable_page(
                     self._layout.obligation_outbox_dir / _validate_page_ref(page_ref),
@@ -1065,35 +1573,87 @@ class ObligationStore:
             except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError):
                 raise
             except (storage.StorageError, OSError) as exc:
+                acct.record(ops=1, bytes_amount=0)
                 _fail("corrupt_obligation_outbox_index", str(exc), cause=exc)
-            header = _require_keys(raw, _INDEX_ENVELOPE_KEYS, "obligation_outbox_index")
-            if (
-                kernel.require_strict_int(header["schema_version"], "schema_version")
-                != OBLIGATION_OUTBOX_INDEX_SCHEMA_VERSION
-                or type(header["items"]) is not list
-            ):
-                _fail("corrupt_obligation_outbox_index", f"Invalid outbox index header: {page_ref}.")
-            refs = [ObligationOutboxPageRef.from_dict(item) for item in header["items"]]
+            acct.record(ops=1, bytes_amount=storage.encoded_json_size(raw))
+        header = _require_keys(raw, _INDEX_ENVELOPE_KEYS, "obligation_outbox_index")
+        if (
+            kernel.require_strict_int(header["schema_version"], "schema_version")
+            != OBLIGATION_OUTBOX_INDEX_SCHEMA_VERSION
+            or type(header["items"]) is not list
+        ):
+            _fail("corrupt_obligation_outbox_index", f"Invalid outbox index header: {page_ref}.")
+        refs = tuple(ObligationOutboxPageRef.from_dict(item) for item in header["items"])
+        prev_raw = header["prev_index_page"]
+        if prev_raw is None:
+            return refs, None
+        prev_meta = _require_keys(prev_raw, _PREV_INDEX_KEYS, "obligation_outbox_index.prev")
+        try:
+            return refs, (_validate_page_ref(prev_meta["ref"]), Digest(prev_meta["digest"]).value)
+        except kernel.ValidationError as exc:
+            _fail("corrupt_obligation_outbox_index", str(exc), cause=exc)
+
+    def _read_outbox_page_refs_unlocked(
+        self,
+        outbox: ObligationOutboxSnapshot,
+        *,
+        ensure_durable: bool,
+        budget: kernel.WorkBudget | None = None,
+        ignore_items_limit: bool = False,
+    ) -> tuple[ObligationOutboxPageRef, ...]:
+        if outbox.pages_index_ref is None:
+            _validate_page_refs(
+                outbox.pages,
+                expected_page_count=outbox.page_count,
+                expected_active_slots=outbox.active_slot_count,
+                record_type="obligation_outbox",
+            )
+            return outbox.pages
+        snap_key = (outbox.rev.value, outbox.cell_incarnation.value)
+        if not ensure_durable and self._page_refs_cache is not None and self._page_refs_cache[0] == snap_key:
+            return self._page_refs_cache[1]
+        chunks: list[tuple[ObligationOutboxPageRef, ...]] = []
+        seen_refs: set[str] = set()
+        page_ref: str | None = outbox.pages_index_ref.ref
+        expected_digest: str = outbox.pages_index_ref.digest.value
+        while page_ref is not None:
+            if page_ref in seen_refs:
+                _fail("corrupt_obligation_outbox_index", f"Cycle detected in outbox index: {page_ref}.")
+            seen_refs.add(page_ref)
+            refs, prev_info = self._read_index_page_unlocked(
+                page_ref,
+                expected_digest=expected_digest,
+                ensure_durable=ensure_durable,
+                budget=budget,
+                ignore_items_limit=ignore_items_limit,
+            )
             chunks.append(refs)
-            total_refs += len(refs)
-            prev_raw = header["prev_index_page"]
-            if prev_raw is None:
+            if prev_info is None:
                 page_ref = None
                 expected_digest = ""
             else:
-                prev_meta = _require_keys(prev_raw, _PREV_INDEX_KEYS, "obligation_outbox_index.prev")
-                try:
-                    page_ref = _validate_page_ref(prev_meta["ref"])
-                    expected_digest = Digest(prev_meta["digest"]).value
-                except kernel.ValidationError as exc:
-                    _fail("corrupt_obligation_outbox_index", str(exc), cause=exc)
-        if total_refs != outbox.pages_index_ref.page_count or total_refs != outbox.page_count:
-            _fail(
-                "corrupt_obligation_outbox_index",
-                f"Index page count mismatch: loaded {total_refs} != {outbox.pages_index_ref.page_count}.",
-            )
+                page_ref, expected_digest = prev_info
+        chunk_lens = [len(chunk) for chunk in chunks]
         chunks.reverse()
-        return tuple(ref for chunk in chunks for ref in chunk)
+        ordered = tuple(ref for chunk in chunks for ref in chunk)
+        _validate_page_refs(
+            ordered,
+            expected_page_count=outbox.pages_index_ref.page_count,
+            expected_active_slots=outbox.active_slot_count,
+            record_type="obligation_outbox_index",
+        )
+        # Build stream-order (newest chunk first) -> commit-order (oldest chunk first) index mapping.
+        total_len = len(ordered)
+        stream_to_commit: list[int] = []
+        end_offset = total_len
+        for clen in chunk_lens:
+            start_offset = end_offset - clen
+            stream_to_commit.extend(range(start_offset, end_offset))
+            end_offset = start_offset
+        self._sync_hint_snapshot(outbox)
+        self._stream_to_commit_pos = tuple(stream_to_commit)
+        self._page_refs_cache = (snap_key, ordered)
+        return ordered
 
     def _read_all_slots_unlocked(
         self, outbox: ObligationOutboxSnapshot, *, ensure_durable: bool
@@ -1125,42 +1685,66 @@ class ObligationStore:
         remaining.append(_make_slot(item, pos))
         return remaining
 
-    def _write_outbox_pages(
-        self, slots: Sequence[ObligationOutboxSlot], tx_id: TxId
-    ) -> tuple[ObligationOutboxPageRef, ...]:
-        if not slots:
-            return ()
-        budget = storage.PageBudget(
+    def _write_single_page_items(
+        self,
+        page_index: int,
+        items: Sequence[Mapping[str, Any]],
+        tx_id: TxId,
+        *,
+        tx_acct: _TxAccount | None = None,
+    ) -> ObligationOutboxPageRef:
+        page_budget = storage.PageBudget(
             max_items=OBLIGATION_OUTBOX_PAGE_MAX_ITEMS, max_bytes=OBLIGATION_OUTBOX_PAGE_MAX_BYTES
         )
-        rows = [slot.to_dict() for slot in sorted(slots, key=lambda item: item.slot_position)]
-        slices = storage.pack_pages(rows, budget=budget, header_overhead_bytes=_PAGE_HEADER_OVERHEAD_BYTES)
         pages_dir = self._layout.obligation_outbox_pages_dir
         staging_dir = self._staging.generation_dir()
         self._storage.ensure_directory(pages_dir, mode=0o755)
         self._storage.ensure_directory(staging_dir, mode=0o755)
         tx_hash = hashlib.sha256(tx_id.value.encode("utf-8")).hexdigest()[:16]
-        refs: list[ObligationOutboxPageRef] = []
-        for page_slice in slices:
-            filename = f"p{page_slice.page_index:06d}.{tx_hash}.{secrets.token_hex(4)}.json"
-            envelope = {
-                "schema_version": OBLIGATION_OUTBOX_PAGE_SCHEMA_VERSION,
-                "page_index": page_slice.page_index,
-                "items": list(page_slice.items),
-            }
-            receipt = storage.write_immutable_page(
-                pages_dir / filename, envelope, budget=budget, staging_dir=staging_dir
-            )
-            min_due = _format_utc(min(kernel.parse_utc_strict(item["due_at"]) for item in page_slice.items))
-            refs.append(
-                ObligationOutboxPageRef(
-                    page_slice.page_index, f"pages/{filename}", receipt.item_count, min_due, Digest(receipt.sha256)
-                )
-            )
-        return tuple(refs)
+        filename = f"p{page_index:06d}.{tx_hash}.{secrets.token_hex(4)}.json"
+        envelope = {
+            "schema_version": OBLIGATION_OUTBOX_PAGE_SCHEMA_VERSION,
+            "page_index": page_index,
+            "items": list(items),
+        }
+        receipt = storage.write_immutable_page(
+            pages_dir / filename, envelope, budget=page_budget, staging_dir=staging_dir
+        )
+        if tx_acct is not None:
+            tx_acct.add(ops=1, bytes_amount=receipt.byte_size)
+        min_due = _format_utc(min(kernel.parse_utc_strict(item["due_at"]) for item in items))
+        return ObligationOutboxPageRef(
+            page_index, f"pages/{filename}", receipt.item_count, min_due, Digest(receipt.sha256)
+        )
+
+    def _write_outbox_pages(
+        self,
+        slots: Sequence[ObligationOutboxSlot],
+        tx_id: TxId,
+        *,
+        tx_acct: _TxAccount | None = None,
+    ) -> tuple[ObligationOutboxPageRef, ...]:
+        if not slots:
+            return ()
+        page_budget = storage.PageBudget(
+            max_items=OBLIGATION_OUTBOX_PAGE_MAX_ITEMS, max_bytes=OBLIGATION_OUTBOX_PAGE_MAX_BYTES
+        )
+        rows = [slot.to_dict() for slot in sorted(slots, key=lambda item: item.slot_position)]
+        slices = storage.pack_pages(rows, budget=page_budget, header_overhead_bytes=_PAGE_HEADER_OVERHEAD_BYTES)
+        return tuple(
+            self._write_single_page_items(page_slice.page_index, page_slice.items, tx_id, tx_acct=tx_acct)
+            for page_slice in slices
+        )
 
     def _publish_cell(
-        self, cell: VersionedCasCell, expected_rev: int, payload: Mapping[str, Any], tx_id: TxId, inc: str | None
+        self,
+        cell: VersionedCasCell,
+        expected_rev: int,
+        payload: Mapping[str, Any],
+        tx_id: TxId,
+        inc: str | None,
+        *,
+        tx_acct: _TxAccount | None = None,
     ) -> storage.CellSnapshot | Lost | Unknown:
         target_rev = expected_rev + 1
         outcome = cell.cas_publish(
@@ -1173,22 +1757,35 @@ class ObligationStore:
             ),
             expected_incarnation=inc,
         )
+        if tx_acct is not None:
+            tx_acct.add(ops=1, bytes_amount=storage.encoded_json_size(payload))
         if isinstance(outcome, (Lost, Unknown)):
             return outcome
         read_back = cell.read_version(outcome.proof.rev, ensure_durable=False)
+        if tx_acct is not None:
+            rb_bytes = (
+                storage.encoded_json_size(read_back.snapshot.payload)
+                if isinstance(read_back, storage.CellReadPresent)
+                else 0
+            )
+            tx_acct.add(ops=1, bytes_amount=rb_bytes)
         if isinstance(read_back, storage.CellReadPresent):
             return read_back.snapshot
         return Unknown(f"post_commit_read_failed:{read_back}", stage="verify_unknown")
 
     def _write_outbox_index_pages(
-        self, page_refs: Sequence[ObligationOutboxPageRef], tx_id: TxId
+        self,
+        page_refs: Sequence[ObligationOutboxPageRef],
+        tx_id: TxId,
+        *,
+        tx_acct: _TxAccount | None = None,
     ) -> ObligationOutboxIndexRef:
-        budget = storage.PageBudget(
+        page_budget = storage.PageBudget(
             max_items=OBLIGATION_OUTBOX_PAGE_MAX_ITEMS, max_bytes=OBLIGATION_OUTBOX_PAGE_MAX_BYTES
         )
         slices = storage.pack_pages(
             [ref.to_dict() for ref in page_refs],
-            budget=budget,
+            budget=page_budget,
             header_overhead_bytes=_INDEX_HEADER_OVERHEAD_BYTES,
         )
         pages_dir = self._layout.obligation_outbox_pages_dir
@@ -1205,21 +1802,24 @@ class ObligationStore:
                 "items": list(page_slice.items),
             }
             receipt = storage.write_immutable_page(
-                pages_dir / filename, envelope, budget=budget, staging_dir=staging_dir
+                pages_dir / filename, envelope, budget=page_budget, staging_dir=staging_dir
             )
+            if tx_acct is not None:
+                tx_acct.add(ops=1, bytes_amount=receipt.byte_size)
             prev_meta = {"ref": f"pages/{filename}", "digest": receipt.sha256}
         assert prev_meta is not None
         return ObligationOutboxIndexRef(prev_meta["ref"], Digest(prev_meta["digest"]), len(page_refs))
 
-    def _publish_outbox(
+    def _publish_outbox_refs(
         self,
         current: ObligationOutboxSnapshot,
-        slots: Sequence[ObligationOutboxSlot],
+        page_refs: tuple[ObligationOutboxPageRef, ...],
+        active_slot_count: int,
         tx_id: TxId,
         *,
         next_slot_position: int,
+        tx_acct: _TxAccount | None = None,
     ) -> ObligationOutboxSnapshot | Lost | Unknown:
-        page_refs = self._write_outbox_pages(slots, tx_id)
         is_new = current.rev.value == 0
         queue_epoch = Incarnation(secrets.token_hex(16)) if is_new else current.queue_epoch
         cell_inc = queue_epoch if is_new else current.cell_incarnation
@@ -1229,7 +1829,7 @@ class ObligationStore:
             cell_inc,
             queue_epoch,
             sel_rev,
-            len(slots),
+            active_slot_count,
             next_slot_position,
             len(page_refs),
             page_refs,
@@ -1238,13 +1838,13 @@ class ObligationStore:
             len(page_refs) > OBLIGATION_OUTBOX_INLINE_MAX_PAGES
             or storage.encoded_json_size(candidate.to_payload()) > OBLIGATION_OUTBOX_HEAD_MAX_BYTES
         ):
-            index_ref = self._write_outbox_index_pages(page_refs, tx_id)
+            index_ref = self._write_outbox_index_pages(page_refs, tx_id, tx_acct=tx_acct)
             candidate = ObligationOutboxSnapshot(
                 current.rev.next(),
                 cell_inc,
                 queue_epoch,
                 sel_rev,
-                len(slots),
+                active_slot_count,
                 next_slot_position,
                 len(page_refs),
                 (),
@@ -1252,13 +1852,255 @@ class ObligationStore:
             )
         cell = self._cell(self._layout.obligation_outbox_dir, OBLIGATION_OUTBOX_MAX_BYTES)
         published = self._publish_cell(
-            cell, current.rev.value, candidate.to_payload(), tx_id, None if is_new else current.cell_incarnation.value
+            cell,
+            current.rev.value,
+            candidate.to_payload(),
+            tx_id,
+            None if is_new else current.cell_incarnation.value,
+            tx_acct=tx_acct,
         )
         if isinstance(published, (Lost, Unknown)):
             return published
         return replace(candidate, rev=Revision(published.rev), cell_incarnation=Incarnation(published.cell_incarnation))
 
-    def _write_retirement_archive(self, record: ObligationRecord, tx_id: TxId) -> str:
+    def _publish_outbox(
+        self,
+        current: ObligationOutboxSnapshot,
+        slots: Sequence[ObligationOutboxSlot],
+        tx_id: TxId,
+        *,
+        next_slot_position: int,
+        tx_acct: _TxAccount | None = None,
+        page_refs: tuple[ObligationOutboxPageRef, ...] | None = None,
+        active_slot_count: int | None = None,
+    ) -> ObligationOutboxSnapshot | Lost | Unknown:
+        resolved_refs = self._write_outbox_pages(slots, tx_id, tx_acct=tx_acct) if page_refs is None else page_refs
+        resolved_count = len(slots) if active_slot_count is None else active_slot_count
+        return self._publish_outbox_refs(
+            current,
+            resolved_refs,
+            resolved_count,
+            tx_id,
+            next_slot_position=next_slot_position,
+            tx_acct=tx_acct,
+        )
+
+    def _materialize_cow_plan(
+        self,
+        plan: _CowPlan,
+        tx_id: TxId,
+        *,
+        tx_acct: _TxAccount | None = None,
+    ) -> tuple[ObligationOutboxPageRef, ...]:
+        refs = list(plan.reused_refs)
+        for pos, write_spec in plan.writes:
+            refs[pos] = self._write_single_page_items(write_spec.page_index, write_spec.items, tx_id, tx_acct=tx_acct)
+        return tuple(ref for ref in refs if ref is not None)
+
+    def _plan_cow_page_refs(
+        self,
+        outbox: ObligationOutboxSnapshot,
+        old_refs: tuple[ObligationOutboxPageRef, ...],
+        candidate: ObligationRecord,
+        *,
+        is_terminal: bool,
+        next_slot_position: int,
+        budget: kernel.WorkBudget | None = None,
+        ignore_items_limit: bool = False,
+    ) -> _CowPlan:
+        """Compute a pure in-memory CoW page update plan with zero durable writes.
+
+        Checks the cached ``_slot_page_hint`` first so single-slot updates/retirements
+        read only the affected page when known instead of scanning preceding pages.
+        """
+        self._sync_hint_snapshot(outbox)
+        page_budget = storage.PageBudget(
+            max_items=OBLIGATION_OUTBOX_PAGE_MAX_ITEMS, max_bytes=OBLIGATION_OUTBOX_PAGE_MAX_BYTES
+        )
+        total_slots = sum(ref.slot_count for ref in old_refs)
+        hit_idx: int | None = None
+        hit_page: ObligationOutboxPage | None = None
+        last_page: ObligationOutboxPage | None = None
+        read_indices: set[int] = set()
+
+        def _load_at(idx: int) -> ObligationOutboxPage:
+            ref = old_refs[idx]
+            page = self._read_page_unlocked(
+                ref.ref,
+                expected_digest=ref.digest,
+                ensure_durable=True,
+                budget=budget,
+                ignore_items_limit=ignore_items_limit,
+            )
+            if page.page_index != ref.page_index or len(page.items) != ref.slot_count:
+                _fail("corrupt_obligation_outbox_page", f"Outbox page metadata mismatch: {ref.ref}.")
+            self._record_page_hints(outbox, idx, page)
+            read_indices.add(idx)
+            return page
+
+        hinted_idx = self._slot_page_hint.get(candidate.obligation_id.value)
+        if hinted_idx is None:
+            stream_pos = self._slot_stream_page_hint.get(candidate.obligation_id.value)
+            if (
+                stream_pos is not None
+                and self._stream_to_commit_pos is not None
+                and 0 <= stream_pos < len(self._stream_to_commit_pos)
+            ):
+                hinted_idx = self._stream_to_commit_pos[stream_pos]
+        if hinted_idx is not None and 0 <= hinted_idx < len(old_refs):
+            page = _load_at(hinted_idx)
+            if hinted_idx == len(old_refs) - 1:
+                last_page = page
+            if any(slot.obligation_id == candidate.obligation_id for slot in page.items):
+                hit_idx = hinted_idx
+                hit_page = page
+
+        if hit_idx is None:
+            for idx in range(len(old_refs)):
+                if idx in read_indices:
+                    continue
+                page = _load_at(idx)
+                if idx == len(old_refs) - 1:
+                    last_page = page
+                if any(slot.obligation_id == candidate.obligation_id for slot in page.items):
+                    hit_idx = idx
+                    hit_page = page
+                    break
+
+        def _make_write(page_index: int, items: Sequence[dict[str, Any]]) -> _PlannedPageWrite:
+            env = {
+                "schema_version": OBLIGATION_OUTBOX_PAGE_SCHEMA_VERSION,
+                "page_index": page_index,
+                "items": list(items),
+            }
+            return _PlannedPageWrite(page_index, tuple(items), storage.encoded_json_size(env))
+
+        def _index_bound(page_count: int) -> tuple[bool, int]:
+            # Conservative bound: inline when <= OBLIGATION_OUTBOX_INLINE_MAX_PAGES and head fits;
+            # otherwise index packs refs at ~16+ refs per 16 KiB index page (worst case 1 per 16 refs + 1).
+            needs_idx = page_count > OBLIGATION_OUTBOX_INLINE_MAX_PAGES or (
+                page_count > 0 and page_count * 256 > OBLIGATION_OUTBOX_HEAD_MAX_BYTES
+            )
+            return needs_idx, (0 if not needs_idx else max(1, (page_count + 15) // 16))
+
+        refs_list: list[ObligationOutboxPageRef | None] = list(old_refs)
+        if hit_idx is not None and hit_page is not None:
+            if is_terminal:
+                remaining = [slot.to_dict() for slot in hit_page.items if slot.obligation_id != candidate.obligation_id]
+                new_active = total_slots - 1
+                if not remaining:
+                    refs_list.pop(hit_idx)
+                    needs_idx, idx_bound = _index_bound(len(refs_list))
+                    return _CowPlan((), tuple(refs_list), new_active, next_slot_position, needs_idx, idx_bound)
+                write_spec = _make_write(hit_page.page_index, remaining)
+                refs_list[hit_idx] = None
+                needs_idx, idx_bound = _index_bound(len(refs_list))
+                return _CowPlan(
+                    ((hit_idx, write_spec),), tuple(refs_list), new_active, next_slot_position, needs_idx, idx_bound
+                )
+            updated_rows = [
+                _make_slot(candidate, slot.slot_position).to_dict()
+                if slot.obligation_id == candidate.obligation_id
+                else slot.to_dict()
+                for slot in hit_page.items
+            ]
+            single_write = _make_write(hit_page.page_index, updated_rows)
+            if single_write.envelope_bytes <= OBLIGATION_OUTBOX_PAGE_MAX_BYTES:
+                refs_list[hit_idx] = None
+                needs_idx, idx_bound = _index_bound(len(refs_list))
+                return _CowPlan(
+                    ((hit_idx, single_write),), tuple(refs_list), total_slots, next_slot_position, needs_idx, idx_bound
+                )
+            slices = storage.pack_pages(
+                updated_rows, budget=page_budget, header_overhead_bytes=_PAGE_HEADER_OVERHEAD_BYTES
+            )
+            next_idx = max(ref.page_index for ref in old_refs) + 1
+            placeholders: list[ObligationOutboxPageRef | None] = [None] * len(slices)
+            refs_list[hit_idx : hit_idx + 1] = placeholders
+            planned_writes: list[tuple[int, _PlannedPageWrite]] = []
+            for s_pos, page_slice in enumerate(slices):
+                p_idx = hit_page.page_index if s_pos == 0 else next_idx
+                if s_pos > 0:
+                    next_idx += 1
+                planned_writes.append((hit_idx + s_pos, _make_write(p_idx, page_slice.items)))
+            needs_idx, idx_bound = _index_bound(len(refs_list))
+            return _CowPlan(
+                tuple(planned_writes), tuple(refs_list), total_slots, next_slot_position, needs_idx, idx_bound
+            )
+
+        if is_terminal:
+            needs_idx, idx_bound = _index_bound(len(refs_list))
+            return _CowPlan((), tuple(refs_list), total_slots, next_slot_position, needs_idx, idx_bound)
+        new_slot_row = _make_slot(candidate, next_slot_position).to_dict()
+        new_pos = next_slot_position + 1
+        new_active = total_slots + 1
+        if old_refs and last_page is not None and len(last_page.items) < OBLIGATION_OUTBOX_PAGE_MAX_ITEMS:
+            candidate_rows = [slot.to_dict() for slot in last_page.items] + [new_slot_row]
+            append_write = _make_write(last_page.page_index, candidate_rows)
+            if append_write.envelope_bytes <= OBLIGATION_OUTBOX_PAGE_MAX_BYTES:
+                refs_list[-1] = None
+                needs_idx, idx_bound = _index_bound(len(refs_list))
+                return _CowPlan(
+                    ((len(refs_list) - 1, append_write),), tuple(refs_list), new_active, new_pos, needs_idx, idx_bound
+                )
+        new_page_index = 0 if not old_refs else (max(ref.page_index for ref in old_refs) + 1)
+        refs_list.append(None)
+        needs_idx, idx_bound = _index_bound(len(refs_list))
+        return _CowPlan(
+            ((len(refs_list) - 1, _make_write(new_page_index, [new_slot_row])),),
+            tuple(refs_list),
+            new_active,
+            new_pos,
+            needs_idx,
+            idx_bound,
+        )
+
+    def _estimate_tx_cost(
+        self,
+        *,
+        candidate: ObligationRecord,
+        tx_id: TxId,
+        operation: PendingSyncOperation,
+        is_terminal: bool,
+        cow_plan: _CowPlan | None = None,
+        slots: Sequence[ObligationOutboxSlot] | None = None,
+    ) -> tuple[int, int]:
+        """Return exact conservative (max_operations, max_bytes) for an entire atomic pair."""
+        intent = _PendingSyncIntent(
+            OBLIGATION_SCHEMA_FORMAT,
+            candidate.obligation_id,
+            tx_id,
+            operation,
+            candidate.rev.value,
+            candidate.state,
+            candidate.updated_at,
+        )
+        pending_bytes = storage.encoded_json_size(intent.to_dict())
+        item_bytes = storage.encoded_json_size(candidate.to_payload())
+        # pending-sync write + item cas + item read-back + outbox cas + outbox read-back + pending-sync unlink
+        ops = 6
+        bts = pending_bytes + 2 * item_bytes + 2 * OBLIGATION_OUTBOX_MAX_BYTES
+        if is_terminal:
+            ops += 2  # archive create + potential AlreadyExistsError read-back
+            bts += 2 * OBLIGATION_RETIRED_MAX_BYTES
+        if cow_plan is not None:
+            ops += len(cow_plan.writes) + cow_plan.index_page_count_bound
+            bts += sum(w.envelope_bytes for _, w in cow_plan.writes)
+            bts += cow_plan.index_page_count_bound * OBLIGATION_OUTBOX_PAGE_MAX_BYTES
+        elif slots is not None and slots:
+            page_bound = (len(slots) + OBLIGATION_OUTBOX_PAGE_MAX_ITEMS - 1) // OBLIGATION_OUTBOX_PAGE_MAX_ITEMS
+            idx_bound = 0 if page_bound <= OBLIGATION_OUTBOX_INLINE_MAX_PAGES else max(1, (page_bound + 15) // 16)
+            ops += page_bound + idx_bound
+            bts += (page_bound + idx_bound) * OBLIGATION_OUTBOX_PAGE_MAX_BYTES
+        return ops, bts
+
+    def _write_retirement_archive(
+        self,
+        record: ObligationRecord,
+        tx_id: TxId,
+        *,
+        tx_acct: _TxAccount | None = None,
+    ) -> str:
         retired_name = f"{record.obligation_id.value}.{record.generation.value}.json"
         retired_path = self._layout.obligation_retired_dir / retired_name
         archive_payload = record.to_retired_archive(tx_id=tx_id)
@@ -1272,10 +2114,13 @@ class ObligationStore:
                 staging_dir=self._staging.generation_dir(),
             )
         except storage.AlreadyExistsError:
+            raw_existing = self._storage.read_json_limited(
+                retired_path, max_bytes=OBLIGATION_RETIRED_MAX_BYTES, record_type="obligation_retired"
+            )
+            if tx_acct is not None:
+                tx_acct.add(ops=1, bytes_amount=storage.encoded_json_size(raw_existing))
             existing = _require_keys(
-                self._storage.read_json_limited(
-                    retired_path, max_bytes=OBLIGATION_RETIRED_MAX_BYTES, record_type="obligation_retired"
-                ),
+                raw_existing,
                 _RETIRED_KEYS,
                 "obligation_retired",
             )
@@ -1286,40 +2131,90 @@ class ObligationStore:
                     reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
                 )
         self._storage.ensure_file_and_parent_durable(retired_path, max_bytes=OBLIGATION_RETIRED_MAX_BYTES)
+        if tx_acct is not None:
+            tx_acct.add(ops=1, bytes_amount=storage.encoded_json_size(archive_payload))
         return f"retired/{retired_name}"
 
-    def _reconcile_pending_sync_locked(self, *, actor: VerifiedActor) -> bool:
-        pending = self._read_pending_sync_unlocked()
+    def _reconcile_pending_sync_locked(
+        self,
+        *,
+        actor: VerifiedActor,
+        budget: kernel.WorkBudget | None = None,
+        ignore_items_limit: bool = False,
+    ) -> bool:
+        pending = (
+            self._read_pending_sync_unlocked()
+            if budget is None
+            else self._read_pending_sync_unlocked(budget=budget, ignore_items_limit=ignore_items_limit)
+        )
         if pending is None:
             return False
-        item = self._read_item_unlocked(pending.obligation_id, ensure_durable=True)
+        item = self._read_item_unlocked(
+            pending.obligation_id, ensure_durable=True, budget=budget, ignore_items_limit=ignore_items_limit
+        )
         _check_actor_for_item(actor, item=item, operation="reconcile_pending_sync")
-        outbox = self._read_outbox_unlocked(ensure_durable=True)
-        slots = list(self._read_all_slots_unlocked(outbox, ensure_durable=True))
+        outbox = self._read_outbox_unlocked(ensure_durable=True, budget=budget, ignore_items_limit=ignore_items_limit)
         if item is not None:
-            existing = next((slot for slot in slots if slot.obligation_id == item.obligation_id), None)
-            if item.state in TERMINAL_OBLIGATION_STATES:
-                self._write_retirement_archive(item, pending.tx_id)
-                if existing is not None:
-                    new_slots = [slot for slot in slots if slot.obligation_id != item.obligation_id]
-                    pub = self._publish_outbox(
-                        outbox, new_slots, pending.tx_id, next_slot_position=outbox.next_slot_position
-                    )
-                    if isinstance(pub, (Lost, Unknown)):
-                        _fail("pending_sync_reconcile_failed", f"Failed to reconcile terminal outbox slot: {pub}")
-            else:
-                pos = existing.slot_position if existing is not None else outbox.next_slot_position
-                desired = _make_slot(item, pos)
-                if existing != desired:
-                    new_slots = [desired if slot.obligation_id == item.obligation_id else slot for slot in slots]
-                    next_pos = outbox.next_slot_position
-                    if existing is None:
-                        new_slots.append(desired)
-                        next_pos += 1
-                    pub = self._publish_outbox(outbox, new_slots, pending.tx_id, next_slot_position=next_pos)
-                    if isinstance(pub, (Lost, Unknown)):
-                        _fail("pending_sync_reconcile_failed", f"Failed to reconcile active outbox slot: {pub}")
-        self._unlink_pending_sync_unlocked()
+            old_refs = (
+                self._read_outbox_page_refs_unlocked(
+                    outbox, ensure_durable=True, budget=budget, ignore_items_limit=ignore_items_limit
+                )
+                if outbox.active_slot_count
+                else ()
+            )
+            is_term = item.state in TERMINAL_OBLIGATION_STATES
+            plan = self._plan_cow_page_refs(
+                outbox,
+                old_refs,
+                item,
+                is_terminal=is_term,
+                next_slot_position=outbox.next_slot_position,
+                budget=budget,
+                ignore_items_limit=ignore_items_limit,
+            )
+            ops = 3 + len(plan.writes) + plan.index_page_count_bound + (2 if is_term else 0)
+            bts = (
+                2 * OBLIGATION_OUTBOX_MAX_BYTES
+                + sum(w.envelope_bytes for _, w in plan.writes)
+                + plan.index_page_count_bound * OBLIGATION_OUTBOX_PAGE_MAX_BYTES
+                + (2 * OBLIGATION_RETIRED_MAX_BYTES if is_term else 0)
+            )
+            tx_res: kernel.BudgetReservation | None = None
+            charge_budget: kernel.WorkBudget | None = None
+            if budget is not None:
+                if ignore_items_limit and _items_only_exhausted(budget):
+                    if not _admits_settlement_io(budget, max_operations=ops, max_bytes=bts):
+                        raise _BudgetExhaustedError()
+                    charge_budget = budget
+                else:
+                    tx_res = budget.reserve(max_operations=ops, max_bytes=bts)
+                    if tx_res is None:
+                        raise _BudgetExhaustedError()
+            with ExitStack() as stack:
+                if tx_res is not None:
+                    stack.enter_context(tx_res)
+                tx_acct = _TxAccount(tx_res, charge_budget=charge_budget)
+                if is_term:
+                    self._write_retirement_archive(item, pending.tx_id, tx_acct=tx_acct)
+                new_refs = self._materialize_cow_plan(plan, pending.tx_id, tx_acct=tx_acct)
+                pub = self._publish_outbox(
+                    outbox,
+                    (),
+                    pending.tx_id,
+                    next_slot_position=plan.next_slot_position,
+                    tx_acct=tx_acct,
+                    page_refs=new_refs,
+                    active_slot_count=plan.active_slot_count,
+                )
+                if isinstance(pub, (Lost, Unknown)):
+                    tx_acct.commit()
+                    _fail("pending_sync_reconcile_failed", f"Failed to reconcile outbox slot: {pub}")
+                self._unlink_pending_sync_unlocked(tx_acct=tx_acct)
+                tx_acct.commit()
+            return True
+        with _budget_op(budget, max_operations=1, max_bytes=0, ignore_items_limit=ignore_items_limit) as acct:
+            self._unlink_pending_sync_unlocked()
+            acct.record(ops=1, bytes_amount=0)
         return True
 
     def _execute_atomic_pair(
@@ -1328,51 +2223,130 @@ class ObligationStore:
         operation: PendingSyncOperation,
         candidate: ObligationRecord,
         outbox: ObligationOutboxSnapshot,
-        slots: Sequence[ObligationOutboxSlot],
         tx_id: TxId,
         expected_rev: int,
         expected_incarnation: str | None,
         next_slot_position: int,
         is_terminal: bool,
+        slots: Sequence[ObligationOutboxSlot] | None = None,
+        cow_plan: _CowPlan | None = None,
+        budget: kernel.WorkBudget | None = None,
     ) -> ObligationStepOutcome:
-        intent = _PendingSyncIntent(
-            OBLIGATION_SCHEMA_FORMAT,
-            candidate.obligation_id,
-            tx_id,
-            operation,
-            candidate.rev.value,
-            candidate.state,
-            candidate.updated_at,
-        )
-        pending_stat = self._write_pending_sync_unlocked(intent)
-        # Publish terminal item Cell before writing the immutable retirement archive.
-        item_cell = self._cell(self._layout.obligation_item_dir(candidate.obligation_id), OBLIGATION_ITEM_MAX_BYTES)
-        item_pub = self._publish_cell(item_cell, expected_rev, candidate.to_payload(), tx_id, expected_incarnation)
-        fallback = None if expected_rev == 0 else replace(candidate, rev=Revision(expected_rev))
-        if isinstance(item_pub, Lost):
-            self._unlink_pending_sync_unlocked(pending_stat)
-            return _cas_failure(item_pub, record=fallback, outbox_rev=outbox.rev)
-        if isinstance(item_pub, Unknown):
-            return _cas_failure(item_pub, record=fallback, outbox_rev=outbox.rev)
-        saved = replace(candidate, rev=Revision(item_pub.rev), cell_incarnation=Incarnation(item_pub.cell_incarnation))
-        retired_ref = self._write_retirement_archive(saved, tx_id) if is_terminal else None
-        outbox_pub = self._publish_outbox(outbox, slots, tx_id, next_slot_position=next_slot_position)
-        if isinstance(outbox_pub, (Lost, Unknown)):
-            return _cas_failure(outbox_pub, record=saved, outbox_rev=None, retired_ref=retired_ref)
-        self._unlink_pending_sync_unlocked(pending_stat)
-        return ObligationStepOutcome("committed", saved, outbox_pub.rev, retired_ref)
+        """Execute one crash-atomic obligation pair under a single upfront WorkBudget reservation."""
+        tx_res: kernel.BudgetReservation | None = None
+        charge_budget: kernel.WorkBudget | None = None
+        if budget is not None:
+            max_ops, max_bytes = self._estimate_tx_cost(
+                candidate=candidate,
+                tx_id=tx_id,
+                operation=operation,
+                is_terminal=is_terminal,
+                cow_plan=cow_plan,
+                slots=slots,
+            )
+            if _items_only_exhausted(budget):
+                if not _admits_settlement_io(budget, max_operations=max_ops, max_bytes=max_bytes):
+                    fallback = None if expected_rev == 0 else replace(candidate, rev=Revision(expected_rev))
+                    return ObligationStepOutcome(
+                        "conflict",
+                        fallback,
+                        outbox.rev,
+                        reason=project_reason(ProjectReasonCode.TX_INDETERMINATE),
+                    )
+                charge_budget = budget
+            else:
+                tx_res = budget.reserve(max_operations=max_ops, max_bytes=max_bytes)
+                if tx_res is None:
+                    fallback = None if expected_rev == 0 else replace(candidate, rev=Revision(expected_rev))
+                    return ObligationStepOutcome(
+                        "conflict",
+                        fallback,
+                        outbox.rev,
+                        reason=project_reason(ProjectReasonCode.TX_INDETERMINATE),
+                    )
+        with ExitStack() as stack:
+            if tx_res is not None:
+                stack.enter_context(tx_res)
+            tx_acct = _TxAccount(tx_res, charge_budget=charge_budget)
+            try:
+                intent = _PendingSyncIntent(
+                    OBLIGATION_SCHEMA_FORMAT,
+                    candidate.obligation_id,
+                    tx_id,
+                    operation,
+                    candidate.rev.value,
+                    candidate.state,
+                    candidate.updated_at,
+                )
+                pending_stat = self._write_pending_sync_unlocked(intent, tx_acct=tx_acct)
+                item_cell = self._cell(
+                    self._layout.obligation_item_dir(candidate.obligation_id), OBLIGATION_ITEM_MAX_BYTES
+                )
+                item_pub = self._publish_cell(
+                    item_cell,
+                    expected_rev,
+                    candidate.to_payload(),
+                    tx_id,
+                    expected_incarnation,
+                    tx_acct=tx_acct,
+                )
+                fallback = None if expected_rev == 0 else replace(candidate, rev=Revision(expected_rev))
+                if isinstance(item_pub, Lost):
+                    self._unlink_pending_sync_unlocked(pending_stat, tx_acct=tx_acct)
+                    tx_acct.commit()
+                    return _cas_failure(item_pub, record=fallback, outbox_rev=outbox.rev)
+                if isinstance(item_pub, Unknown):
+                    tx_acct.commit()
+                    return _cas_failure(item_pub, record=fallback, outbox_rev=outbox.rev)
+                saved = replace(
+                    candidate, rev=Revision(item_pub.rev), cell_incarnation=Incarnation(item_pub.cell_incarnation)
+                )
+                retired_ref = self._write_retirement_archive(saved, tx_id, tx_acct=tx_acct) if is_terminal else None
+                if cow_plan is not None:
+                    new_refs = self._materialize_cow_plan(cow_plan, tx_id, tx_acct=tx_acct)
+                    outbox_pub = self._publish_outbox(
+                        outbox,
+                        (),
+                        tx_id,
+                        next_slot_position=cow_plan.next_slot_position,
+                        tx_acct=tx_acct,
+                        page_refs=new_refs,
+                        active_slot_count=cow_plan.active_slot_count,
+                    )
+                else:
+                    outbox_pub = self._publish_outbox(
+                        outbox,
+                        () if slots is None else slots,
+                        tx_id,
+                        next_slot_position=next_slot_position,
+                        tx_acct=tx_acct,
+                    )
+                if isinstance(outbox_pub, (Lost, Unknown)):
+                    tx_acct.commit()
+                    return _cas_failure(outbox_pub, record=saved, outbox_rev=None, retired_ref=retired_ref)
+                self._unlink_pending_sync_unlocked(pending_stat, tx_acct=tx_acct)
+                tx_acct.commit()
+                return ObligationStepOutcome("committed", saved, outbox_pub.rev, retired_ref)
+            except BaseException:
+                if tx_acct.ops > 0:
+                    tx_acct.commit()
+                elif tx_res is not None and tx_res.active:
+                    tx_res.commit(actual_operations=1, actual_bytes=0)
+                raise
 
     def reconcile_pending_sync(
         self,
         *,
         actor: VerifiedActor,
         mutation_fence: MutationFence | None = None,
+        budget: kernel.WorkBudget | None = None,
     ) -> bool:
         """Recover any interrupted ``pending-sync.json`` operation under ``10(SH) -> 70(EX)``."""
         _require_actor(actor)
         _require_type("mutation_fence", mutation_fence, MutationFence, optional=True)
+        _require_type("budget", budget, kernel.WorkBudget, optional=True)
         with self._with_write_locks(mutation_fence):
-            return self._reconcile_pending_sync_locked(actor=actor)
+            return self._reconcile_pending_sync_locked(actor=actor, budget=budget)
 
     def read_obligation_outbox_page_refs(
         self, outbox: ObligationOutboxSnapshot | None = None, *, ensure_durable: bool = False
@@ -1554,6 +2528,8 @@ class ObligationStore:
         local_order: Sequence[tuple[int, str | None]] | None = None,
         draining_only: bool = False,
         target_obligation_id: OperationId | None = None,
+        budget: kernel.WorkBudget | None = None,
+        cursor: OutboxScanCursor | None = None,
     ) -> ObligationSelection:
         """Select one due active obligation under ``10(SH) -> 70(SH, create=False)`` and release immediately."""
         now_dt = _require_utc_datetime("now_utc", now_utc)
@@ -1561,38 +2537,242 @@ class ObligationStore:
         priorities, default_priority = _build_priority_lookup(local_order)
         kernel.require_strict_bool(draining_only, "draining_only")
         _require_type("target_obligation_id", target_obligation_id, OperationId, optional=True)
+        _require_type("budget", budget, kernel.WorkBudget, optional=True)
+        _require_type("cursor", cursor, OutboxScanCursor, optional=True)
+        if cursor is not None and cursor.mode != "select":
+            raise kernel.ValidationError("invalid_cursor_mode", f"Expected select cursor, got {cursor.mode!r}.")
+
+        inputs_digest = Digest(
+            storage.canonical_json_digest(
+                {
+                    "now_utc": _format_utc(now_dt),
+                    "deferrals": {k: _format_utc(v) for k, v in sorted(deferrals.items())},
+                    "local_order": [] if local_order is None else [[p, oid] for p, oid in local_order],
+                    "draining_only": draining_only,
+                    "target_obligation_id": None if target_obligation_id is None else target_obligation_id.value,
+                }
+            )
+        )
 
         with self._with_read_locks() as ready:
             if not ready:
                 return ObligationSelection("empty", None, None, Revision(0), None)
-            outbox = self._read_outbox_unlocked(ensure_durable=False)
-            slots = self._effective_slots_readonly(outbox)
-            if not slots:
-                return ObligationSelection("empty", None, None, outbox.rev, None)
-            due_candidates: list[tuple[int, datetime, int, ObligationOutboxSlot]] = []
+            outbox_rev = Revision(0)
+            outbox_inc = _ZERO_INCARNATION
+            pending_digest: Digest | None = None
+            page_pos = 0
+            slot_offset = 0
             min_deferred: datetime | None = None
-            for slot in slots:
-                if (target_obligation_id is not None and slot.obligation_id != target_obligation_id) or (
-                    draining_only and not slot.draining_eligible
+            seen_pending = False
+            best_rank: tuple[int, str, int] | None = None
+            best_slot_id: OperationId | None = None
+            best_slot_pos: tuple[int, int] | None = None
+            best_slot_obj: ObligationOutboxSlot | None = None
+            excluded_ids: set[str] = set()
+            stream: _OutboxPageStream | None = None
+
+            def _make_cursor(cur_page: int, cur_offset: int) -> OutboxScanCursor:
+                return OutboxScanCursor(
+                    outbox_rev=outbox_rev,
+                    cell_incarnation=outbox_inc,
+                    pending_sync_digest=pending_digest,
+                    next_page_pos=cur_page,
+                    page_slot_offset=cur_offset,
+                    mode="select",
+                    inputs_digest=inputs_digest,
+                    min_deferred_at=None if min_deferred is None else _format_utc(min_deferred),
+                    seen_pending=seen_pending,
+                    best_rank=best_rank,
+                    best_slot_id=best_slot_id,
+                    best_slot_pos=best_slot_pos,
+                    excluded_ids=tuple(sorted(excluded_ids)),
+                    index_page_ref=None if stream is None else stream.index_ref,
+                    index_page_digest=None if stream is None else stream.index_digest,
+                    index_entry_offset=0 if stream is None else stream.entry_offset,
+                    index_pages_seen=0 if stream is None else stream.pages_seen,
+                    index_slots_seen=0 if stream is None else stream.slots_seen,
+                )
+
+            try:
+                outbox = (
+                    self._read_outbox_unlocked(ensure_durable=False)
+                    if budget is None
+                    else self._read_outbox_unlocked(ensure_durable=False, budget=budget)
+                )
+                outbox_rev = outbox.rev
+                outbox_inc = outbox.cell_incarnation
+                pending = (
+                    self._read_pending_sync_unlocked()
+                    if budget is None
+                    else self._read_pending_sync_unlocked(budget=budget)
+                )
+                pending_digest = _pending_sync_digest(pending)
+                pending_item: ObligationRecord | None = None
+                if pending is not None:
+                    pending_item = self._read_item_unlocked(pending.obligation_id, ensure_durable=False, budget=budget)
+                if outbox.active_slot_count == 0 and (
+                    pending_item is None or pending_item.state in TERMINAL_OBLIGATION_STATES
                 ):
-                    continue
-                effective_due = kernel.parse_utc_strict(slot.due_at)
-                defer_until = deferrals.get(slot.obligation_id.value)
-                if defer_until is not None and defer_until > effective_due:
-                    effective_due = defer_until
-                if effective_due > now_dt:
-                    min_deferred = effective_due if min_deferred is None else min(min_deferred, effective_due)
-                else:
+                    return ObligationSelection("empty", None, None, outbox.rev, None)
+
+                matched_cursor: OutboxScanCursor | None = None
+                if _cursor_matches(cursor, outbox, pending_digest, mode="select", inputs_digest=inputs_digest):
+                    assert cursor is not None
+                    if cursor.next_page_pos > outbox.page_count or (
+                        cursor.next_page_pos == outbox.page_count and cursor.page_slot_offset > 0
+                    ):
+                        raise kernel.ValidationError(
+                            "invalid_cursor_position",
+                            f"Cursor next_page_pos {cursor.next_page_pos} / offset {cursor.page_slot_offset} exceeds page count {outbox.page_count}.",
+                        )
+                    matched_cursor = cursor
+                    page_pos = cursor.next_page_pos
+                    slot_offset = cursor.page_slot_offset
+                    min_deferred = (
+                        None if cursor.min_deferred_at is None else kernel.parse_utc_strict(cursor.min_deferred_at)
+                    )
+                    seen_pending = cursor.seen_pending
+                    best_rank = cursor.best_rank
+                    best_slot_id = cursor.best_slot_id
+                    best_slot_pos = cursor.best_slot_pos
+                    if best_slot_id is not None and best_slot_pos is not None:
+                        self._sync_hint_snapshot(outbox)
+                        if outbox.pages_index_ref is None:
+                            self._slot_page_hint[best_slot_id.value] = best_slot_pos[0]
+                        else:
+                            self._slot_stream_page_hint[best_slot_id.value] = best_slot_pos[0]
+                    excluded_ids = set(cursor.excluded_ids)
+                stream = _OutboxPageStream.open(self, outbox, budget, page_pos=page_pos, cursor=matched_cursor)
+
+                def _consider_slot(slot: ObligationOutboxSlot, cur_page: int, cur_idx: int) -> None:
+                    nonlocal min_deferred, best_rank, best_slot_id, best_slot_pos, best_slot_obj
+                    if slot.obligation_id.value in excluded_ids:
+                        return
+                    if (target_obligation_id is not None and slot.obligation_id != target_obligation_id) or (
+                        draining_only and not slot.draining_eligible
+                    ):
+                        return
+                    effective_due = kernel.parse_utc_strict(slot.due_at)
+                    defer_until = deferrals.get(slot.obligation_id.value)
+                    if defer_until is not None and defer_until > effective_due:
+                        effective_due = defer_until
+                    if effective_due > now_dt:
+                        min_deferred = effective_due if min_deferred is None else min(min_deferred, effective_due)
+                        return
                     prio = priorities.get(slot.obligation_id.value, default_priority)
-                    due_candidates.append((prio, effective_due, slot.slot_position, slot))
-            due_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-            for _, _, _, slot in due_candidates:
-                record = self._read_item_unlocked(slot.obligation_id, ensure_durable=False)
-                if record is not None and record.state in ACTIVE_OBLIGATION_STATES:
-                    return ObligationSelection("selected", record, slot, outbox.rev, record.key)
-            if min_deferred is not None:
-                return ObligationSelection("deferred_only", None, None, outbox.rev, None, _format_utc(min_deferred))
-            return ObligationSelection("empty", None, None, outbox.rev, None)
+                    rank_dt = (prio, effective_due, slot.slot_position)
+                    best_dt = (
+                        None
+                        if best_rank is None
+                        else (best_rank[0], kernel.parse_utc_strict(best_rank[1]), best_rank[2])
+                    )
+                    if best_dt is None or rank_dt < best_dt:
+                        best_rank = (prio, _format_utc(effective_due), slot.slot_position)
+                        best_slot_id = slot.obligation_id
+                        best_slot_pos = (cur_page, cur_idx)
+                        best_slot_obj = slot
+
+                while True:
+                    # Global ordering: stream ALL remaining pages (inline or 1 index page at a time)
+                    # before finalizing any candidate.
+                    for ref in stream:
+                        page_pos = stream.page_pos
+                        page = self._read_page_unlocked(
+                            ref.ref, expected_digest=ref.digest, ensure_durable=False, budget=budget
+                        )
+                        if page.page_index != ref.page_index or len(page.items) != ref.slot_count:
+                            _fail("corrupt_obligation_outbox_page", f"Outbox page metadata mismatch: {ref.ref}.")
+                        self._record_page_hints(outbox, page_pos, page, stream_order=True)
+                        if slot_offset > len(page.items):
+                            raise kernel.ValidationError(
+                                "invalid_cursor_position",
+                                f"Cursor page_slot_offset {slot_offset} exceeds page length {len(page.items)}.",
+                            )
+                        start_idx = slot_offset
+                        slot_offset = 0
+                        for idx in range(start_idx, len(page.items)):
+                            slot = page.items[idx]
+                            if pending_item is not None and slot.obligation_id == pending_item.obligation_id:
+                                seen_pending = True
+                                if pending_item.state in TERMINAL_OBLIGATION_STATES:
+                                    continue
+                                slot = _make_slot(pending_item, slot.slot_position)
+                            _consider_slot(slot, page_pos, idx)
+                        page_pos += 1
+
+                    # Evaluate unpaged active pending-sync item once all pages are scanned.
+                    if pending_item is not None and not seen_pending and pending_item.state in ACTIVE_OBLIGATION_STATES:
+                        seen_pending = True
+                        _consider_slot(_make_slot(pending_item, outbox.next_slot_position), page_pos, 0)
+
+                    if best_slot_id is None:
+                        if min_deferred is not None:
+                            return ObligationSelection(
+                                "deferred_only", None, None, outbox.rev, None, _format_utc(min_deferred)
+                            )
+                        return ObligationSelection("empty", None, None, outbox.rev, None)
+
+                    # Finalize candidate directly (if budget exhausts here, cursor stays at len(page_refs)
+                    # with best_slot_id set so the next call fetches it immediately with zero livelock).
+                    if pending_item is not None and best_slot_id == pending_item.obligation_id:
+                        record = pending_item if pending_item.state in ACTIVE_OBLIGATION_STATES else None
+                        slot_out = (
+                            best_slot_obj
+                            if best_slot_obj is not None
+                            else _make_slot(
+                                pending_item,
+                                best_rank[2] if best_rank is not None else outbox.next_slot_position,
+                            )
+                        )
+                    else:
+                        record = self._read_item_unlocked(best_slot_id, ensure_durable=False, budget=budget)
+                        slot_out = best_slot_obj
+                        if record is not None and slot_out is None:
+                            slot_out = _make_slot(record, best_rank[2] if best_rank is not None else 1)
+
+                    if record is not None and record.state in ACTIVE_OBLIGATION_STATES:
+                        if best_slot_pos is not None:
+                            self._sync_hint_snapshot(outbox)
+                            if outbox.pages_index_ref is None:
+                                self._slot_page_hint[record.obligation_id.value] = best_slot_pos[0]
+                            else:
+                                self._slot_stream_page_hint[record.obligation_id.value] = best_slot_pos[0]
+                        winner_cont = (
+                            None
+                            if outbox_rev.value == 0 and outbox_inc == _ZERO_INCARNATION
+                            else _make_cursor(outbox.page_count, 0)
+                        )
+                        return ObligationSelection(
+                            "selected", record, slot_out, outbox.rev, record.key, continuation=winner_cont
+                        )
+
+                    # Winning record vanished or became terminal: exclude and rescan for next-best candidate.
+                    excluded_ids.add(best_slot_id.value)
+                    best_rank = None
+                    best_slot_id = None
+                    best_slot_pos = None
+                    best_slot_obj = None
+                    page_pos = 0
+                    slot_offset = 0
+                    min_deferred = None
+                    seen_pending = False
+                    stream = _OutboxPageStream.open(self, outbox, budget, page_pos=0, cursor=None)
+            except _BudgetExhaustedError:
+                cont = (
+                    None
+                    if outbox_rev.value == 0 and outbox_inc == _ZERO_INCARNATION
+                    else _make_cursor(page_pos, slot_offset)
+                )
+                return ObligationSelection(
+                    "incomplete",
+                    None,
+                    None,
+                    outbox_rev,
+                    None,
+                    None if min_deferred is None else _format_utc(min_deferred),
+                    cont,
+                    True,
+                )
 
     def commit_obligation_step(
         self,
@@ -1600,16 +2780,25 @@ class ObligationStore:
         *,
         actor: VerifiedActor,
         mutation_fence: MutationFence | None = None,
+        budget: kernel.WorkBudget | None = None,
     ) -> ObligationStepOutcome:
         """Commit one obligation step or terminal retirement crash-atomically under ``10(SH) -> 70(EX)``."""
         _require_type("req", req, CommitObligationStepRequest)
         has_advance = _check_commit_actor(actor, operation="commit_obligation_step")
         _require_type("mutation_fence", mutation_fence, MutationFence, optional=True)
+        _require_type("budget", budget, kernel.WorkBudget, optional=True)
 
         with self._with_write_locks(mutation_fence):
-            self._reconcile_pending_sync_locked(actor=actor)
-            outbox = self._read_outbox_unlocked(ensure_durable=True)
-            current = self._read_item_unlocked(req.expected_key.obligation_id, ensure_durable=True)
+            try:
+                self._reconcile_pending_sync_locked(actor=actor, budget=budget, ignore_items_limit=True)
+                outbox = self._read_outbox_unlocked(ensure_durable=True, budget=budget, ignore_items_limit=True)
+                current = self._read_item_unlocked(
+                    req.expected_key.obligation_id, ensure_durable=True, budget=budget, ignore_items_limit=True
+                )
+            except _BudgetExhaustedError:
+                return ObligationStepOutcome(
+                    "conflict", None, None, reason=project_reason(ProjectReasonCode.TX_INDETERMINATE)
+                )
             if current is None:
                 return ObligationStepOutcome(
                     "not_found", None, outbox.rev, reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT)
@@ -1652,6 +2841,12 @@ class ObligationStore:
                         key
                         for key in immutable_keys
                         if key in encoded_updates
+                        and not (
+                            current.obligation_kind == "worker_remove"
+                            and key == "terminate_running"
+                            and current.payload.get("terminate_running") is False
+                            and encoded_updates[key] is True
+                        )
                         and (
                             key not in current.payload
                             or type(encoded_updates[key]) is not type(current.payload[key])
@@ -1688,28 +2883,39 @@ class ObligationStore:
                 OBLIGATION_SCHEMA_FORMAT,
                 req.wait_scope,
             )
-            existing_slots = self._read_all_slots_unlocked(outbox, ensure_durable=True)
-            next_pos = outbox.next_slot_position
-            if is_terminal:
-                new_slots = [slot for slot in existing_slots if slot.obligation_id != candidate.obligation_id]
-            else:
-                new_slots = [
-                    _make_slot(candidate, slot.slot_position) if slot.obligation_id == candidate.obligation_id else slot
-                    for slot in existing_slots
-                ]
-                if not any(slot.obligation_id == candidate.obligation_id for slot in existing_slots):
-                    new_slots.append(_make_slot(candidate, next_pos))
-                    next_pos += 1
+            try:
+                old_refs = (
+                    self._read_outbox_page_refs_unlocked(
+                        outbox, ensure_durable=True, budget=budget, ignore_items_limit=True
+                    )
+                    if outbox.active_slot_count
+                    else ()
+                )
+                # Pure in-memory CoW plan: zero durable writes before upfront atomic reservation!
+                cow_plan = self._plan_cow_page_refs(
+                    outbox,
+                    old_refs,
+                    candidate,
+                    is_terminal=is_terminal,
+                    next_slot_position=outbox.next_slot_position,
+                    budget=budget,
+                    ignore_items_limit=True,
+                )
+            except _BudgetExhaustedError:
+                return ObligationStepOutcome(
+                    "conflict", current, outbox.rev, reason=project_reason(ProjectReasonCode.TX_INDETERMINATE)
+                )
             return self._execute_atomic_pair(
                 operation="retire" if is_terminal else "advance",
                 candidate=candidate,
                 outbox=outbox,
-                slots=new_slots,
+                cow_plan=cow_plan,
                 tx_id=req.tx_id,
                 expected_rev=current.rev.value,
                 expected_incarnation=current.cell_incarnation.value,
-                next_slot_position=next_pos,
+                next_slot_position=cow_plan.next_slot_position,
                 is_terminal=is_terminal,
+                budget=budget,
             )
 
     def confirm_outbox_tail(
@@ -1719,6 +2925,8 @@ class ObligationStore:
         checked_slot: ObligationKey | None = None,
         local_deferrals: Mapping[str, datetime] | None = None,
         local_machine_name: kernel.MachineName | str | None = None,
+        budget: kernel.WorkBudget | None = None,
+        cursor: OutboxScanCursor | None = None,
     ) -> OutboxTailProof:
         """Verify all active pages at one consistent ``outbox_rev`` for quiescence."""
         now_dt = _require_utc_datetime("now_utc", now_utc)
@@ -1734,15 +2942,86 @@ class ObligationStore:
                     "invalid_local_machine_name",
                     "local_machine_name must be a MachineName, non-empty str, or None.",
                 )
+        _require_type("budget", budget, kernel.WorkBudget, optional=True)
+        _require_type("cursor", cursor, OutboxScanCursor, optional=True)
+        if cursor is not None and cursor.mode != "tail":
+            raise kernel.ValidationError("invalid_cursor_mode", f"Expected tail cursor, got {cursor.mode!r}.")
+        inputs_digest = Digest(
+            storage.canonical_json_digest(
+                {
+                    "now_utc": _format_utc(now_dt),
+                    "checked_slot": None
+                    if checked_slot is None
+                    else {
+                        "obligation_id": checked_slot.obligation_id.value,
+                        "generation": checked_slot.generation.value,
+                        "phase": checked_slot.phase,
+                        "expected_cursor_digest": None
+                        if checked_slot.expected_cursor_digest is None
+                        else checked_slot.expected_cursor_digest.value,
+                        "expected_progress_rev": None
+                        if checked_slot.expected_progress_rev is None
+                        else checked_slot.expected_progress_rev.value,
+                    },
+                    "deferrals": {k: _format_utc(v) for k, v in sorted(deferrals.items())},
+                    "local_machine": local_machine,
+                }
+            )
+        )
         indeterminate = OutboxTailProof(
             True, True, False, Revision(0), 0, 0, project_reason(ProjectReasonCode.TX_INDETERMINATE)
         )
         with self._with_read_locks() as ready:
             if not ready:
                 return indeterminate
+            outbox_rev = Revision(0)
+            outbox_inc = _ZERO_INCARNATION
+            active_count = 0
+            page_pos = 0
+            slot_offset = 0
+            has_due = False
+            any_idle_blocking = False
+            deferred_count = 0
+            checked_matched = False
+            checked_valid = True
+            stream_t: _OutboxPageStream | None = None
+
+            def _make_tail_cursor(cur_page: int, cur_offset: int) -> OutboxScanCursor:
+                return OutboxScanCursor(
+                    outbox_rev=outbox_rev,
+                    cell_incarnation=outbox_inc,
+                    pending_sync_digest=None,
+                    next_page_pos=cur_page,
+                    page_slot_offset=cur_offset,
+                    mode="tail",
+                    inputs_digest=inputs_digest,
+                    has_due=has_due,
+                    any_idle_blocking=any_idle_blocking,
+                    deferred_count=deferred_count,
+                    checked_matched=checked_matched,
+                    checked_valid=checked_valid,
+                    index_page_ref=None if stream_t is None else stream_t.index_ref,
+                    index_page_digest=None if stream_t is None else stream_t.index_digest,
+                    index_entry_offset=0 if stream_t is None else stream_t.entry_offset,
+                    index_pages_seen=0 if stream_t is None else stream_t.pages_seen,
+                    index_slots_seen=0 if stream_t is None else stream_t.slots_seen,
+                )
+
             try:
-                outbox = self._read_outbox_unlocked(ensure_durable=False)
-                if self._read_pending_sync_unlocked() is not None:
+                outbox = (
+                    self._read_outbox_unlocked(ensure_durable=False)
+                    if budget is None
+                    else self._read_outbox_unlocked(ensure_durable=False, budget=budget, ignore_items_limit=True)
+                )
+                outbox_rev = outbox.rev
+                outbox_inc = outbox.cell_incarnation
+                active_count = outbox.active_slot_count
+                pending_head = (
+                    self._read_pending_sync_unlocked()
+                    if budget is None
+                    else self._read_pending_sync_unlocked(budget=budget, ignore_items_limit=True)
+                )
+                if pending_head is not None:
                     return OutboxTailProof(
                         True,
                         True,
@@ -1752,37 +3031,110 @@ class ObligationStore:
                         0,
                         project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
                     )
-                slots = self._read_all_slots_unlocked(outbox, ensure_durable=False) if outbox.active_slot_count else ()
-                outbox_after = self._read_outbox_unlocked(ensure_durable=False)
-                pending_after = self._read_pending_sync_unlocked()
-            except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError, storage.LockOrderViolationError):
-                raise
-            except kernel.FailClosedError:
-                return indeterminate
-            if pending_after is not None:
-                return OutboxTailProof(
-                    True,
-                    True,
-                    False,
-                    outbox_after.rev,
-                    outbox_after.active_slot_count,
-                    0,
-                    project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+                matched_tail_cursor: OutboxScanCursor | None = None
+                if _cursor_matches(cursor, outbox, None, mode="tail", inputs_digest=inputs_digest):
+                    assert cursor is not None
+                    if cursor.next_page_pos > outbox.page_count or (
+                        cursor.next_page_pos == outbox.page_count and cursor.page_slot_offset > 0
+                    ):
+                        raise kernel.ValidationError(
+                            "invalid_cursor_position",
+                            f"Tail cursor next_page_pos {cursor.next_page_pos} / offset {cursor.page_slot_offset} exceeds page count {outbox.page_count}.",
+                        )
+                    matched_tail_cursor = cursor
+                    page_pos = cursor.next_page_pos
+                    slot_offset = cursor.page_slot_offset
+                    has_due = cursor.has_due
+                    any_idle_blocking = cursor.any_idle_blocking
+                    deferred_count = cursor.deferred_count
+                    checked_matched = cursor.checked_matched
+                    checked_valid = cursor.checked_valid
+                stream_t = _OutboxPageStream.open(
+                    self, outbox, budget, page_pos=page_pos, cursor=matched_tail_cursor, ignore_items_limit=True
                 )
-            if outbox_after.rev != outbox.rev or outbox_after.cell_incarnation != outbox.cell_incarnation:
-                return OutboxTailProof(
-                    True,
-                    True,
-                    False,
-                    outbox_after.rev,
-                    outbox_after.active_slot_count,
-                    0,
-                    project_reason(ProjectReasonCode.CAS_CONFLICT),
+                for ref in stream_t:
+                    page_pos = stream_t.page_pos
+                    page = self._read_page_unlocked(
+                        ref.ref,
+                        expected_digest=ref.digest,
+                        ensure_durable=False,
+                        budget=budget,
+                        ignore_items_limit=True,
+                    )
+                    if page.page_index != ref.page_index or len(page.items) != ref.slot_count:
+                        _fail("corrupt_obligation_outbox_page", f"Outbox page metadata mismatch: {ref.ref}.")
+                    self._record_page_hints(outbox, page_pos, page, stream_order=True)
+                    if slot_offset > len(page.items):
+                        raise kernel.ValidationError(
+                            "invalid_cursor_position",
+                            f"Tail cursor page_slot_offset {slot_offset} exceeds page length {len(page.items)}.",
+                        )
+                    start_idx = slot_offset
+                    for idx in range(start_idx, len(page.items)):
+                        slot_offset = idx
+                        slot = page.items[idx]
+                        if checked_slot is not None and slot.obligation_id == checked_slot.obligation_id:
+                            rec = self._read_item_unlocked(
+                                slot.obligation_id, ensure_durable=False, budget=budget, ignore_items_limit=True
+                            )
+                            checked_matched = True
+                            if rec is None or not _key_matches(checked_slot, rec):
+                                checked_valid = False
+                        slot_due_dt = kernel.parse_utc_strict(slot.due_at)
+                        defer_until = deferrals.get(slot.obligation_id.value)
+                        if defer_until is not None and defer_until > now_dt:
+                            deferred_count += 1
+                            any_idle_blocking = True
+                        elif _is_non_blocking_peer_slot(slot):
+                            if local_machine is not None and slot.obligation_kind == "task_cleanup":
+                                cleanup_rec = self._read_item_unlocked(
+                                    slot.obligation_id, ensure_durable=False, budget=budget, ignore_items_limit=True
+                                )
+                                if cleanup_rec is None or _is_locally_actionable_cleanup(cleanup_rec, local_machine):
+                                    any_idle_blocking = True
+                                    deferred_count += int(slot_due_dt > now_dt)
+                                    has_due = has_due or slot_due_dt <= now_dt
+                                else:
+                                    deferred_count += int(slot_due_dt > now_dt)
+                            else:
+                                deferred_count += int(slot_due_dt > now_dt)
+                        else:
+                            any_idle_blocking = True
+                            deferred_count += int(slot_due_dt > now_dt)
+                            has_due = has_due or slot_due_dt <= now_dt
+                    page_pos += 1
+                    slot_offset = 0
+                outbox_after = (
+                    self._read_outbox_unlocked(ensure_durable=False)
+                    if budget is None
+                    else self._read_outbox_unlocked(ensure_durable=False, budget=budget, ignore_items_limit=True)
                 )
-            if checked_slot is not None:
-                matched = next((slot for slot in slots if slot.obligation_id == checked_slot.obligation_id), None)
-                rec = None if matched is None else self._read_item_unlocked(matched.obligation_id, ensure_durable=False)
-                if matched is None or rec is None or not _key_matches(checked_slot, rec):
+                pending_after = (
+                    self._read_pending_sync_unlocked()
+                    if budget is None
+                    else self._read_pending_sync_unlocked(budget=budget, ignore_items_limit=True)
+                )
+                if pending_after is not None:
+                    return OutboxTailProof(
+                        True,
+                        True,
+                        False,
+                        outbox_after.rev,
+                        outbox_after.active_slot_count,
+                        0,
+                        project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+                    )
+                if outbox_after.rev != outbox.rev or outbox_after.cell_incarnation != outbox.cell_incarnation:
+                    return OutboxTailProof(
+                        True,
+                        True,
+                        False,
+                        outbox_after.rev,
+                        outbox_after.active_slot_count,
+                        0,
+                        project_reason(ProjectReasonCode.CAS_CONFLICT),
+                    )
+                if checked_slot is not None and (not checked_matched or not checked_valid):
                     return OutboxTailProof(
                         True,
                         True,
@@ -1792,40 +3144,35 @@ class ObligationStore:
                         0,
                         project_reason(ProjectReasonCode.CAS_CONFLICT),
                     )
-            has_due = False
-            any_idle_blocking = False
-            deferred_count = 0
-            for slot in slots:
-                slot_due_dt = kernel.parse_utc_strict(slot.due_at)
-                defer_until = deferrals.get(slot.obligation_id.value)
-                if defer_until is not None and defer_until > now_dt:
-                    deferred_count += 1
-                    any_idle_blocking = True
-                elif _is_non_blocking_peer_slot(slot):
-                    if local_machine is not None and slot.obligation_kind == "task_cleanup":
-                        try:
-                            cleanup_rec = self._read_item_unlocked(slot.obligation_id, ensure_durable=False)
-                        except (
-                            storage.IoBoundaryViolationError,
-                            storage.ReadOnlyViolationError,
-                            storage.LockOrderViolationError,
-                        ):
-                            raise
-                        except kernel.FailClosedError:
-                            return indeterminate
-                        if cleanup_rec is None or _is_locally_actionable_cleanup(cleanup_rec, local_machine):
-                            any_idle_blocking = True
-                            deferred_count += int(slot_due_dt > now_dt)
-                            has_due = has_due or slot_due_dt <= now_dt
-                        else:
-                            deferred_count += int(slot_due_dt > now_dt)
-                    else:
-                        deferred_count += int(slot_due_dt > now_dt)
-                else:
-                    any_idle_blocking = True
-                    deferred_count += int(slot_due_dt > now_dt)
-                    has_due = has_due or slot_due_dt <= now_dt
-            return OutboxTailProof(has_due, any_idle_blocking, not slots, outbox.rev, len(slots), deferred_count)
+            except _BudgetExhaustedError:
+                cont = (
+                    None
+                    if outbox_rev.value == 0 and outbox_inc == _ZERO_INCARNATION
+                    else _make_tail_cursor(page_pos, slot_offset)
+                )
+                return OutboxTailProof(
+                    True,
+                    True,
+                    False,
+                    outbox_rev,
+                    active_count,
+                    deferred_count,
+                    project_reason(ProjectReasonCode.TX_INDETERMINATE),
+                    cont,
+                    True,
+                )
+            except (storage.IoBoundaryViolationError, storage.ReadOnlyViolationError, storage.LockOrderViolationError):
+                raise
+            except kernel.FailClosedError:
+                return indeterminate
+            return OutboxTailProof(
+                has_due,
+                any_idle_blocking,
+                outbox.active_slot_count == 0,
+                outbox.rev,
+                outbox.active_slot_count,
+                deferred_count,
+            )
 
 
 __all__ = (
@@ -1855,6 +3202,7 @@ __all__ = (
     "ObligationState",
     "ObligationStepOutcome",
     "ObligationStore",
+    "OutboxScanCursor",
     "OutboxTailProof",
     "PendingSyncOperation",
     "SharedObligationLockRank",

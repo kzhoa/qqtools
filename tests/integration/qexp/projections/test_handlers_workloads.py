@@ -924,3 +924,41 @@ def test_budget_exhaustion_draining_only_and_lock_free_guard(tmp_path: Path) -> 
         for handler, obl in handlers:
             with pytest.raises(storage.LockOrderViolationError):
                 handler(ctx, obl, _budget(items_limit=4), actor=_CLI_ACTOR)
+
+
+def test_workload_handlers_delegate_shared_retry_backoff_to_runner(tmp_path: Path) -> None:
+    store, ctx, obl_store = _make_env(tmp_path)
+    o_sub = _enqueue_synthetic_obligation(
+        obl_store,
+        obligation_id="obl-bo-sub",
+        obligation_kind="submission_finalize",
+        target_id="sub-nonexistent",
+        payload={"operation_id": "sub-nonexistent"},
+    )
+    o_gth = _enqueue_synthetic_obligation(
+        obl_store,
+        obligation_id="obl-bo-gth",
+        obligation_kind="gather_recovery",
+        target_id=_MACHINE_A.value,
+        payload={"machine_name": _MACHINE_A.value, "generation": 1},
+    )
+
+    exhausted = _budget(items_limit=1, operations_limit=10)
+    exhausted.consume_item()
+    res_budget = hw.handle_submission_finalize(ctx, o_sub, exhausted, actor=_CLI_ACTOR)
+    assert res_budget.wait_scope is contracts.WaitScope.BUDGET_EXHAUSTED
+    assert res_budget.retry_after_seconds is None
+
+    drain_ctx = contracts.RunnerContext(
+        project_id=_PROJECT_ID,
+        layout=store.layout,
+        local_machine_name=_MACHINE_A,
+        store=store,
+        reader=store.reader,
+        now_utc=lambda: _T0,
+        locks=store.locks.hierarchy,
+        draining_only=True,
+    )
+    res_drain = hw.handle_gather_recovery(drain_ctx, o_gth, _budget(items_limit=4), actor=_CLI_ACTOR)
+    assert res_drain.wait_scope is contracts.WaitScope.DRAINING_ONLY
+    assert res_drain.retry_after_seconds is None

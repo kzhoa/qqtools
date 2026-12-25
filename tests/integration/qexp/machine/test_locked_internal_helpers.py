@@ -372,8 +372,8 @@ def test_replacement_snapshot_blocks_active_recoveries_and_requires_verified_roo
     registry = ProjectRegistry(paths)
     pid = ProjectId("proj-fence-01")
     op_id = OperationId("op-fence-01")
-    rid = compute_runtime_id("1" * 64, HostId(read_host_machine_id()))
-    _write_replacement_tx(paths, stage="archived", new_runtime_id=rid.value)
+    ident = MachineIdentity(paths).load_or_initialize()
+    rid = ident.runtime_id
 
     binding = ProjectBinding(
         project_id=pid,
@@ -385,6 +385,7 @@ def test_replacement_snapshot_blocks_active_recoveries_and_requires_verified_roo
         runtime_root=str(paths.root),
     )
     snap0 = registry.upsert_binding(binding)
+    _write_replacement_tx(paths, stage="archived", new_runtime_id=rid.value)
     assert isinstance(snap0, RegistrySnapshot)
     fence = ActiveRecoveryFence(operation_id=op_id, phase="awaiting_precheck")
     fenced_snap = registry.commit_recovery_transition(
@@ -495,7 +496,7 @@ def test_recovery_chain_under_30_40_enforces_verified_changed_root_and_zero_shar
     ledger = CapacityLedger(paths)
     pid = ProjectId("proj-rec-01")
     op_id = OperationId("op-rec-01")
-    rid = compute_runtime_id("d" * 64, HostId(read_host_machine_id()))
+    rid = MachineIdentity(paths).load_or_initialize().runtime_id
 
     initial_binding = ProjectBinding(
         project_id=pid,

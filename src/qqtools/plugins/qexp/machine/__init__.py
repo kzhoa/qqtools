@@ -52,7 +52,16 @@ from .capacity import (
     evaluate_preemptible_go,
     resolve_preemptible_gpu_ids,
 )
-from .config import CONFIG_MAX_BYTES, AgentConfig, AgentMode, LocalConfigLockRank, MachineConfigStore
+from .config import (
+    CONFIG_MAX_BYTES,
+    DEFAULT_LOG_MAX_BYTES,
+    MAX_LOG_MAX_BYTES,
+    MIN_LOG_MAX_BYTES,
+    AgentConfig,
+    AgentMode,
+    LocalConfigLockRank,
+    MachineConfigStore,
+)
 from .errors import (
     MACHINE_REASON_NAMESPACE,
     BusyLockYield,
@@ -244,6 +253,7 @@ from .responsibilities import (
     RetainProcessAndEvidenceAction,
     RetireResponsibility,
     ScopedResolution,
+    SettleTombstonedMayHaveSent,
     SharedProofKind,
     VerifyTombstoneAndSettleAction,
     WritersQuiescentProof,
@@ -277,6 +287,7 @@ __all__ = (
     "CurrentGenerationRecord",
     "DEFAULT_EXTERNAL_VRAM_THRESHOLD_MIB",
     "DEFAULT_IDLE_DELAY_SECONDS",
+    "DEFAULT_LOG_MAX_BYTES",
     "DEFAULT_MACHINE_RUNTIME_ROOT",
     "DEFAULT_STOP_TIMEOUT_SECONDS",
     "DEMAND_DETAIL_MAX_LIVE_AGE_SECONDS",
@@ -338,7 +349,9 @@ __all__ = (
     "MAX_IDLE_JOB_GPU_SELECTORS",
     "MAX_IDLE_JOB_STOP_TIMEOUT_SECONDS",
     "MAX_IDLE_STATUS_BYTES",
+    "MAX_LOG_MAX_BYTES",
     "MAX_RESPONSIBILITY_RECORDS",
+    "MIN_LOG_MAX_BYTES",
     "MachineConfigError",
     "MachineConfigStore",
     "MachineError",
@@ -437,6 +450,7 @@ __all__ = (
     "RetireResponsibility",
     "ScopedResolution",
     "SendGateCommitted",
+    "SettleTombstonedMayHaveSent",
     "SharedPrecheckOutcome",
     "SharedProofKind",
     "SharedRetirementEvidence",

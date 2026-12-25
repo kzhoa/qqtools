@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
@@ -49,20 +50,56 @@ from .views_task import (
     _unwrap_str,
 )
 
+_IDLE_JOB_REMEDIATION_CMD = "qexp agent config idle-job show"
 
-def _idle_job_cue(idle_summary: Any, style: StyleContext) -> str | None:
+
+_IDLE_TIER3_RE = re.compile(
+    r"\b(?:binding|binding_generation|snapshot|runtime_id|fencing_token|registration_generation|"
+    r"lease|lane|revision|idempotency|scope_fence|machineruntime)\b",
+    re.IGNORECASE,
+)
+
+
+def _humanize_idle_detail(raw_detail: Any) -> str:
+    text = sanitize_text(raw_detail, empty="")
+    if not text:
+        return ""
+    # Translate raw internal/Tier-3 error codes into readable Tier-1/2 wording.
+    norm = text.replace("_", " ").lower()
+    if re.search(r"\b(?:corrupt|invalid)\b", norm):
+        return "configuration could not be read"
+    if re.search(r"\blegacy\b", norm):
+        return "unsupported legacy settings detected"
+    if re.search(r"\blease\b", norm):
+        return "GPU reservation is unavailable"
+    if _IDLE_TIER3_RE.search(norm):
+        return "idle job configuration or status needs attention"
+    if "_" in text and " " not in text:
+        return text.replace("_", " ")
+    return text
+
+
+def _idle_job_cue(idle_summary: Any, style: StyleContext, *, compact_scope: bool = False) -> str | None:
     if idle_summary is None:
         return None
-    cap = sanitize_text(_get(idle_summary, "capability_status"), empty="unknown").lower()
+    raw_status = _get(idle_summary, "capability_status")
+    if raw_status is None:
+        raw_status = _get(idle_summary, "state")
+    cap = sanitize_text(raw_status, empty="unknown").lower()
     if cap == "disabled":
         return None
     if cap == "healthy":
         return render_cue(Cue("Idle job healthy", tone="info"), style)
     impact = _get(idle_summary, "training_admission_impact")
+    if compact_scope and impact != "may_block":
+        return None
     suffix = " (may block training admission)" if impact == "may_block" else ""
-    detail = _get(idle_summary, "detail")
-    text = f"Idle job {cap}{suffix}" + (f": {sanitize_text(detail)}" if detail else "")
-    return render_cue(Cue(text, tone="blocking" if cap == "blocked" else "advisory"), style)
+    detail = _humanize_idle_detail(_get(idle_summary, "detail"))
+    text = f"Idle job {cap}{suffix}" + (f": {detail}" if detail else "")
+    return render_cue(
+        Cue(text, command=_IDLE_JOB_REMEDIATION_CMD, tone="blocking" if cap == "blocked" else "advisory"),
+        style,
+    )
 
 
 def _version_cue(payload: Any, style: StyleContext) -> str | None:
@@ -80,15 +117,27 @@ def _version_cue(payload: Any, style: StyleContext) -> str | None:
     )
 
 
-def _health_cues(payload: Any, ctx: RenderContext, style: StyleContext) -> list[str]:
+def _health_cues(
+    payload: Any,
+    ctx: RenderContext,
+    style: StyleContext,
+    *,
+    include_idle: bool = True,
+    compact_scope: bool = False,
+) -> list[str]:
     cues: list[str] = []
     for item in (_coverage_cue(payload, style), _version_cue(payload, style), _unsupervised_cue(payload, ctx, style)):
         if item:
             cues.append(item)
     if _get(payload, "progress_evidence_stale"):
         cues.append(render_cue(Cue("Progress evidence is stale", tone="advisory"), style))
-    if idle_cue := _idle_job_cue(_get(payload, "idle_summary"), style):
-        cues.append(idle_cue)
+    if include_idle:
+        idle_src = _get(payload, "idle_summary")
+        if idle_src is None:
+            caps = _get(payload, "capabilities")
+            idle_src = caps.get("idle_job") if isinstance(caps, Mapping) else None
+        if idle_cue := _idle_job_cue(idle_src, style, compact_scope=compact_scope):
+            cues.append(idle_cue)
     cues.extend(_hint_cues(payload, style))
     for reason in _seq(_get(payload, "reasons")):
         cues.append(render_cue(Cue(_reason_text(reason, empty=style.dash), tone="advisory"), style))
@@ -269,9 +318,18 @@ def render_machine_status(payload: Any, ctx: RenderContext) -> str:
     verified = _is_verified(cov_state)
     name = sanitize_text(_unwrap(_get(payload, "machine_name")), empty="machine")
     healthy = _get(payload, "healthy")
-    state = _honest_health_state(payload, default_healthy=healthy if isinstance(healthy, bool) else None)
+    intake = _unwrap_str(_get(payload, "intake"))
+    state = (
+        sanitize_text(intake, empty="").lower()
+        if intake and verified
+        else _honest_health_state(payload, default_healthy=healthy if isinstance(healthy, bool) else None)
+    )
+    compact_scope = bool(_get(payload, "scope") == "project" or _get(payload, "check") is not None)
     meta = _dedup_coverage_meta(state, cov_state)
-    head = [render_hero(Hero(state, f"Machine {name}", meta=meta), style), *_health_cues(payload, ctx, style)]
+    head = [
+        render_hero(Hero(state, f"Machine {name}", meta=meta), style),
+        *_health_cues(payload, ctx, style, compact_scope=compact_scope),
+    ]
     held_gpus = _seq(_get(payload, "held_gpu_ids"))
     held_cpus = _get(payload, "held_cpu_slots")
     agent_txt = (
@@ -293,7 +351,11 @@ def render_machine_status(payload: Any, ctx: RenderContext) -> str:
             clean_proj, max_width=max(20, style.width - 18), style=style, allow_elide=not ctx.details
         )
         enabled = proj_info.get("enabled")
-        p_state = "enabled" if enabled is True else ("disabled" if enabled is False else "unknown")
+        p_state = (
+            sanitize_text(proj_info.get("intake"), empty="").lower()
+            if proj_info.get("intake")
+            else ("enabled" if enabled is True else ("disabled" if enabled is False else "unknown"))
+        )
         p_lines = [render_hero(Hero(p_state, f"Project {disp_proj}"), style)]
         if proj_info.get("capacity_uncertain"):
             p_lines.append(render_cue(Cue("Local capacity census is uncertain", tone="advisory"), style))
@@ -316,6 +378,19 @@ def render_machine_status(payload: Any, ctx: RenderContext) -> str:
         ctx,
         style,
     )
+    if next_action := _unwrap_str(_get(payload, "next_action")):
+        # Suppress duplicate or compact-suppressed Idle Job remediation Next: line.
+        already_shown = _IDLE_JOB_REMEDIATION_CMD in "\n".join(head)
+        if next_action == _IDLE_JOB_REMEDIATION_CMD:
+            idle_src = _get(payload, "idle_summary")
+            if idle_src is None:
+                caps = _get(payload, "capabilities")
+                idle_src = caps.get("idle_job") if isinstance(caps, Mapping) else None
+            idle_impact = _get(idle_src, "training_admission_impact")
+            if not already_shown and (not compact_scope or idle_impact == "may_block"):
+                hint_lines.append(style.dim(f"Next: {next_action}"))
+        else:
+            hint_lines.append(style.dim(f"Next: {next_action}"))
     if hint_lines:
         blocks.append("\n".join(hint_lines))
     if ctx.details:
@@ -436,12 +511,12 @@ def render_status(payload: Any, ctx: RenderContext) -> str:
         if intake and verified
         else _honest_health_state(payload, default_healthy=healthy if isinstance(healthy, bool) else None)
     )
+    compact_scope = bool(_get(payload, "scope") == "project" or _get(payload, "check") is not None)
     meta = _dedup_coverage_meta(state, cov_state)
-    head = [render_hero(Hero(state, f"Machine {name}", meta=meta), style), *_health_cues(payload, ctx, style)]
-    caps = _get(payload, "capabilities")
-    if isinstance(caps, Mapping) and caps.get("idle_job") is not None and _get(payload, "idle_summary") is None:
-        if idle_cue := _idle_job_cue(caps.get("idle_job"), style):
-            head.append(idle_cue)
+    head = [
+        render_hero(Hero(state, f"Machine {name}", meta=meta), style),
+        *_health_cues(payload, ctx, style, compact_scope=compact_scope),
+    ]
     held_gpus = _seq(_get(payload, "held_gpu_ids"))
     agent_txt = (
         "running"
@@ -688,13 +763,29 @@ def render_agent_readiness(payload: Any, ctx: RenderContext) -> str:
     if cov_cue := _coverage_cue(payload, style):
         lines.append(cov_cue)
     blocks: list[str | None] = ["\n".join(lines)]
+    summary_rows: list[tuple[str, Any]] = []
+    outcome = _get(payload, "outcome")
+    if outcome is not None and outcome != "":
+        summary_rows.append(("Outcome", sanitize_text(outcome)))
+    pid = _get(payload, "pid")
+    if pid is not None:
+        summary_rows.append(("PID", pid))
+    detail = _get(payload, "detail")
+    if detail is not None and detail != "":
+        summary_rows.append(("Detail", sanitize_text(detail)))
+    if summary_rows:
+        blocks.append(render_kv_details(Section("Agent", tuple(summary_rows)), style))
     if projects := _seq(_get(payload, "projects")):
         rows = [
             (
                 _unwrap(_get(p, "project_id", _get(p, "shared_root"))),
                 _unwrap(_get(p, "state")),
                 _reason_text(_get(p, "reason"), empty=style.dash),
-                "yes" if _get(p, "write_eligible") else "no",
+                (
+                    "yes"
+                    if _get(p, "write_eligible") is True
+                    else ("no" if _get(p, "write_eligible") is False else "unknown")
+                ),
             )
             for p in projects
         ]
@@ -705,7 +796,7 @@ def render_agent_readiness(payload: Any, ctx: RenderContext) -> str:
                         TableColumn("Project", max_width=28),
                         TableColumn("State", max_width=14),
                         TableColumn("Reason", max_width=32),
-                        TableColumn("Ready", max_width=6),
+                        TableColumn("Ready", max_width=8),
                     ),
                     rows=tuple(rows),
                     empty_message="No projects.",
@@ -714,7 +805,16 @@ def render_agent_readiness(payload: Any, ctx: RenderContext) -> str:
             )
         )
     if ctx.details:
-        blocks.append(_details_section(payload, (("Runtime root", _get(payload, "runtime_root")),), style))
+        blocks.append(
+            _details_section(
+                payload,
+                (
+                    ("Runtime root", _get(payload, "runtime_root")),
+                    ("Instance ID", _get(payload, "instance_id")),
+                ),
+                style,
+            )
+        )
     return _join_blocks(blocks)
 
 
@@ -800,16 +900,25 @@ def render_scheduler_diagnostics(payload: Any, ctx: RenderContext) -> str:
         _get(payload, "dry_run") is not None
         or _get(payload, "repaired") is not None
         or _get(payload, "removed_files") is not None
+        or _get(payload, "actions") is not None
     ):
         is_dry = bool(_get(payload, "dry_run", False))
         repaired = _get(payload, "repaired")
-        hero_state = "starting" if is_dry else ("healthy" if repaired is not False else "degraded")
+        changed = _get(payload, "changed")
+        actions = _seq(_get(payload, "actions"))
+        hero_state = "starting" if is_dry else ("degraded" if repaired is False else "healthy")
         title = "Agent diagnostics repair (dry run)" if is_dry else "Agent diagnostics repair"
         lines = [render_hero(Hero(hero_state, title), style)]
-        active = _seq(_get(payload, "active"))
+        active_raw = _get(payload, "active")
+        active = _seq(_get(active_raw, "items")) if isinstance(active_raw, Mapping) else _seq(active_raw)
         removed = _seq(_get(payload, "removed_files"))
         if is_dry:
             lines.append(rail_indent(f"Active diagnostic entries: {len(active)}", style))
+        elif _get(payload, "actions") is not None or changed is not None:
+            is_changed = bool(changed) if changed is not None else bool(actions)
+            status = "yes" if is_changed else "no"
+            detail = f" ({', '.join(sanitize_text(a) for a in actions)})" if actions else ""
+            lines.append(rail_indent(f"Changed: {status}{detail}", style))
         else:
             lines.append(
                 rail_indent(
@@ -947,13 +1056,19 @@ def render_gpu_policy(payload: Any, ctx: RenderContext) -> str:
         changed = bool(_get(payload, "changed", True))
         mode = _get(new_val, "mode") if isinstance(new_val, Mapping) else None
         raw_ids = (
-            _get(new_val, "gpu_ids", _get(new_val, "visible_gpu_ids", _get(new_val, "allowed_gpu_ids")))
+            _get(
+                new_val,
+                "configured_gpu_ids",
+                _get(new_val, "gpu_ids", _get(new_val, "visible_gpu_ids", _get(new_val, "allowed_gpu_ids"))),
+            )
             if isinstance(new_val, Mapping)
             else new_val
         )
         ids = _seq(raw_ids) if not isinstance(raw_ids, (str, bytes)) else ()
         if ids:
             spec_text = ",".join(str(g) for g in ids)
+        elif mode == "explicit" and raw_ids is not None and not isinstance(raw_ids, (str, bytes)):
+            spec_text = "none"
         elif mode:
             spec_text = sanitize_text(mode)
         else:
@@ -1134,6 +1249,8 @@ def render_agent_reservations(payload: Any, ctx: RenderContext) -> str:
 def _unwrap_doctor_envelope(payload: Any) -> tuple[Any, Any]:
     if isinstance(payload, Mapping) and "doctor" in payload:
         return payload["doctor"], payload.get("repair")
+    if isinstance(payload, Mapping) and "repair" in payload:
+        return payload, payload.get("repair")
     return payload, None
 
 
@@ -1172,7 +1289,16 @@ def _doctor_machine_info(doc: Any, checks: Sequence[Any]) -> tuple[str | None, b
     return m_name, agent_running
 
 
-def render_machine_doctor(payload: Any, ctx: RenderContext) -> str:
+def _optional_action_cues(doc: Any, style: StyleContext) -> list[str]:
+    cues: list[str] = []
+    for action in _seq(_get(doc, "optional_actions")):
+        cmd = _unwrap_str(_get(action, "command"))
+        summary = _unwrap_str(_get(action, "summary")) or "Optional action"
+        cues.append(render_cue(Cue(summary, command=cmd, tone="info"), style))
+    return cues
+
+
+def _render_machine_doctor_inner(payload: Any, ctx: RenderContext, *, include_idle: bool = True) -> str:
     """Render ``qexp doctor`` machine view (``OutputKind.MACHINE_DOCTOR``)."""
     style = _style(ctx)
     doc, repair = _unwrap_doctor_envelope(payload)
@@ -1193,7 +1319,10 @@ def render_machine_doctor(payload: Any, ctx: RenderContext) -> str:
         scalar = "0 issues" if _is_verified(cov_state) else style.placeholder()
     m_name, agent_running = _doctor_machine_info(doc, checks)
     title = f"Machine {sanitize_text(m_name)}" if m_name else "Machine doctor"
-    head = [render_hero(Hero(state, title, scalar=scalar), style), *_health_cues(doc, ctx, style)]
+    head = [
+        render_hero(Hero(state, title, scalar=scalar), style),
+        *_health_cues(doc, ctx, style, include_idle=include_idle),
+    ]
     blocks: list[str | None] = [
         "\n".join(head),
         "\n".join(_check_lines(checks, style, show_detail=ctx.details)),
@@ -1215,6 +1344,11 @@ def render_machine_doctor(payload: Any, ctx: RenderContext) -> str:
     return _join_blocks(blocks)
 
 
+def render_machine_doctor(payload: Any, ctx: RenderContext) -> str:
+    """Render ``qexp doctor`` machine view (``OutputKind.MACHINE_DOCTOR``)."""
+    return _render_machine_doctor_inner(payload, ctx, include_idle=True)
+
+
 def render_project_doctor(payload: Any, ctx: RenderContext) -> str:
     """Render ``qexp doctor`` project view (``OutputKind.PROJECT_DOCTOR``)."""
     style = _style(ctx)
@@ -1228,12 +1362,22 @@ def render_project_doctor(payload: Any, ctx: RenderContext) -> str:
         if raw_root
         else None
     )
-    head = [render_hero(Hero(state, "Project doctor", scalar=proj_disp), style), *_health_cues(doc, ctx, style)]
+    head = [
+        render_hero(Hero(state, "Project doctor", scalar=proj_disp), style),
+        *_health_cues(doc, ctx, style, include_idle=True),
+    ]
     blocks: list[str | None] = [
         "\n".join(head),
         "\n".join(_check_lines(checks, style, show_detail=ctx.details)),
         _repair_block(repair, style),
     ]
+    if opt_lines := _optional_action_cues(doc, style):
+        blocks.append("\n".join(opt_lines))
+    if isinstance((mach_doc := _get(doc, "machine")), Mapping):
+        parent_has_idle = _get(doc, "idle_summary") is not None or (
+            isinstance(_get(doc, "capabilities"), Mapping) and _get(doc, "capabilities").get("idle_job") is not None
+        )
+        blocks.append(_render_machine_doctor_inner(mach_doc, ctx, include_idle=not parent_has_idle))
     hint_state = {
         "task_id": _unwrap_str(_get(doc, "task_id")),
         "unsupervised_claim": bool(_get(doc, "unsupervised_claim") or _get(doc, "unsupervised_active_claim")),

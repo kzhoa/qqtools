@@ -67,6 +67,7 @@ def _make_proj(tmp_path: Path) -> SimpleNamespace:
         shared_root=tmp_path / "proj" / ".qexp",
         project_id=ProjectId("proj-test-001"),
         source="explicit",
+        machine_name=None,
     )
 
 
@@ -274,12 +275,16 @@ def test_admin_rebind_advances_full_sequence_and_renders_expected_digest(
         inspect_retirement_evidence=lambda *_a, **_kw: SimpleNamespace(record=reg),
         precheck_successor_registration=fake_precheck,
     )
-    monkeypatch.setattr(h, "resolve_machine_paths", lambda _ctx: SimpleNamespace(root=tmp_path / "rt"))
+    monkeypatch.setattr(
+        h,
+        "resolve_machine_paths",
+        lambda _ctx: SimpleNamespace(root=tmp_path / "rt", config_file=tmp_path / "rt" / "config.json"),
+    )
     monkeypatch.setattr(
         h,
         "ProjectRegistry",
         lambda _paths: SimpleNamespace(
-            load_snapshot=lambda: object(),
+            load_snapshot=lambda: SimpleNamespace(confirmed_recoveries={}),
             resolve_selector=lambda _snap, _sel: binding,
         ),
     )
@@ -299,6 +304,7 @@ def test_admin_rebind_advances_full_sequence_and_renders_expected_digest(
                 previous_generation=Incarnation("gen-old"),
                 successor_generation=Incarnation("gen-succ"),
                 phase=op_state["phase"],
+                precheck_outcome=None,
             )
         )
 
@@ -422,16 +428,21 @@ def test_admin_rebind_failed_precheck_returns_nonzero_and_renders_failed(
             previous_generation=Incarnation("gen-old"),
             successor_generation=Incarnation("gen-succ"),
             phase="awaiting_precheck",
+            precheck_outcome=None,
         ),
         record_precheck_result=lambda _pid, _op_id, _outcome: SimpleNamespace(phase="awaiting_precheck"),
     )
 
-    monkeypatch.setattr(h, "resolve_machine_paths", lambda _ctx: SimpleNamespace(root=rt_root))
+    monkeypatch.setattr(
+        h,
+        "resolve_machine_paths",
+        lambda _ctx: SimpleNamespace(root=rt_root, config_file=rt_root / "config.json"),
+    )
     monkeypatch.setattr(
         h,
         "ProjectRegistry",
         lambda _paths: SimpleNamespace(
-            load_snapshot=lambda: object(),
+            load_snapshot=lambda: SimpleNamespace(confirmed_recoveries={}),
             resolve_selector=lambda _snap, _sel: binding,
         ),
     )
@@ -474,7 +485,7 @@ def test_group_create_distinguishes_empty_workers_from_omitted(tmp_path: Path, m
     ctx = _make_ctx(tmp_path)
     seen: list[object] = []
     monkeypatch.setattr(h, "resolve_project_ctx", lambda *_a, **_kw: proj)
-    monkeypatch.setattr(h, "local_actor", lambda _ctx: None)
+    monkeypatch.setattr(h, "local_actor", lambda *_a, **_kw: None)
     monkeypatch.setattr(
         h, "create_group", lambda _root, _name, *, workers=None, actor=None: seen.append(workers) or {"ok": True}
     )
@@ -605,7 +616,9 @@ def test_task_list_order_view_fields_and_page_aware_enrichment(tmp_path: Path, m
     facade = MagicMock()
     facade.run_read_only.side_effect = lambda fn: fn()
     monkeypatch.setattr(h, "make_query_facade", lambda *_a, **_kw: facade)
-    monkeypatch.setattr(h, "_enrich_ps_rows", lambda _f, _l, _r, rows, *, budget: (seen_budget.extend(budget), rows)[1])
+    monkeypatch.setattr(
+        h, "_enrich_ps_rows", lambda _f, _l, _r, rows, *, budget, **_kw: (seen_budget.extend(budget), rows)[1]
+    )
     page_mock = MagicMock(return_value=SimpleNamespace(items=items, to_dict=lambda: {"items": list(items)}))
     monkeypatch.setattr(h, "list_tasks_page", page_mock)
 
@@ -648,7 +661,7 @@ def test_admin_clean_dry_run_uses_assess_cleanup_eligibility(tmp_path: Path, mon
     proj = _make_proj(tmp_path)
     ctx = _make_ctx(tmp_path)
     monkeypatch.setattr(h, "resolve_project_ctx", lambda *_a, **_kw: proj)
-    monkeypatch.setattr(h, "_collect_clean_candidates", lambda *_a, **_kw: (["t1", "t2"], "verified"))
+    monkeypatch.setattr(h, "_collect_clean_candidates", lambda *_a, **_kw: (["t1", "t2"], "verified", None))
     monkeypatch.setattr(
         h,
         "assess_cleanup_eligibility",
@@ -659,7 +672,9 @@ def test_admin_clean_dry_run_uses_assess_cleanup_eligibility(tmp_path: Path, mon
         },
     )
     out = h._admin_clean(
-        argparse.Namespace(dry_run=True, max_work_items=64, older_than="30d", waive_unregistered_machines=[]),
+        argparse.Namespace(
+            dry_run=True, max_work_items=64, older_than="30d", task_id=None, waive_unregistered_machines=[]
+        ),
         ctx,
     )
     assert out.payload["eligible_task_ids"] == ["t1"]
@@ -668,9 +683,11 @@ def test_admin_clean_dry_run_uses_assess_cleanup_eligibility(tmp_path: Path, mon
     assert out.payload["count"] == 1
 
     # Unverified coverage dry-run must NOT report candidates as eligible.
-    monkeypatch.setattr(h, "_collect_clean_candidates", lambda *_a, **_kw: (["t1", "t2"], "unverified"))
+    monkeypatch.setattr(h, "_collect_clean_candidates", lambda *_a, **_kw: (["t1", "t2"], "unverified", None))
     unver = h._admin_clean(
-        argparse.Namespace(dry_run=True, max_work_items=64, older_than="30d", waive_unregistered_machines=[]),
+        argparse.Namespace(
+            dry_run=True, max_work_items=64, older_than="30d", task_id=None, waive_unregistered_machines=[]
+        ),
         ctx,
     )
     assert unver.exit_code == 6
@@ -678,7 +695,7 @@ def test_admin_clean_dry_run_uses_assess_cleanup_eligibility(tmp_path: Path, mon
     assert unver.payload["count"] == 0
 
     # Non-dry-run returns clean_project mapping directly with completion-state keys intact.
-    monkeypatch.setattr(h, "_collect_clean_candidates", lambda *_a, **_kw: (["t1"], "verified"))
+    monkeypatch.setattr(h, "_collect_clean_candidates", lambda *_a, **_kw: (["t1"], "verified", None))
     clean_res = {
         "cleaned": ["t1"],
         "obligation_states": {"o1": "completed"},
@@ -688,7 +705,9 @@ def test_admin_clean_dry_run_uses_assess_cleanup_eligibility(tmp_path: Path, mon
     }
     monkeypatch.setattr(h, "clean_project", lambda *_a, **_kw: clean_res)
     done = h._admin_clean(
-        argparse.Namespace(dry_run=False, max_work_items=64, older_than="30d", waive_unregistered_machines=[]),
+        argparse.Namespace(
+            dry_run=False, max_work_items=64, older_than="30d", task_id=None, waive_unregistered_machines=[]
+        ),
         ctx,
     )
     assert done.payload is clean_res
@@ -716,13 +735,14 @@ def test_task_attempts_bounds_cursor_and_single_numbered_lookup(
     monkeypatch.setattr(h, "make_query_facade", lambda *_a, **_kw: object())
 
     # Numbered lookup calls show_task_attempt once (no list_task_attempts double-collect).
+    tid = "0123456789ab"
     cov = CoverageEnvelope(state=CoverageState.VERIFIED, verdict=ProofVerdict.VERIFIED)
-    att_mock = MagicMock(return_value=TaskAttemptsView("t1", (), 0, coverage=cov))
+    att_mock = MagicMock(return_value=TaskAttemptsView(tid, (), 0, coverage=cov))
     show_mock = MagicMock(return_value=SimpleNamespace(attempt_id="a2", phase="succeeded", reason=None))
     monkeypatch.setattr(h, "list_task_attempts", att_mock)
     monkeypatch.setattr(h, "show_task_attempt", show_mock)
 
-    h._task_attempts(argparse.Namespace(task_id="t1", attempt_number=2, limit=20, cursor=None), ctx)
+    h._task_attempts(argparse.Namespace(task_id=tid, attempt_number=2, limit=20, cursor=None), ctx)
     att_mock.assert_not_called()
     assert show_mock.call_args.kwargs["attempt_number"] == 2
 
@@ -731,16 +751,16 @@ def test_task_attempts_bounds_cursor_and_single_numbered_lookup(
         attempt_id="unavailable", phase="unavailable", reason=ReasonRef("query", "task_unreadable")
     )
     with pytest.raises(OperationalError) as exc_info:
-        h._task_attempts(argparse.Namespace(task_id="t1", attempt_number=2, limit=20, cursor=None), ctx)
+        h._task_attempts(argparse.Namespace(task_id=tid, attempt_number=2, limit=20, cursor=None), ctx)
     assert exc_info.value.code == "task_unreadable"
 
     # Default limit is 20; out-of-range limits fail with UsageError.
-    h._task_attempts(argparse.Namespace(task_id="t1", attempt_number=None, limit=None, cursor="cur"), ctx)
+    h._task_attempts(argparse.Namespace(task_id=tid, attempt_number=None, limit=None, cursor="cur"), ctx)
     assert att_mock.call_args.kwargs["limit"] == 20
     assert att_mock.call_args.kwargs["cursor"] == "cur"
     for bad_limit in (0, 101):
         with pytest.raises(UsageError):
-            h._task_attempts(argparse.Namespace(task_id="t1", attempt_number=None, limit=bad_limit, cursor=None), ctx)
+            h._task_attempts(argparse.Namespace(task_id=tid, attempt_number=None, limit=bad_limit, cursor=None), ctx)
 
 
 def test_list_task_attempts_populates_next_cursor_has_more_and_total_count(tmp_path: Path) -> None:
@@ -860,7 +880,7 @@ def test_mutation_handlers_pass_allowed_phase_handles_and_placement_dry_run(
     seen: list[tuple[str, object]] = []
     monkeypatch.setattr(h, "resolve_project_ctx", lambda *_a, **_kw: proj)
     monkeypatch.setattr(h, "make_query_facade", lambda *_a, **_kw: object())
-    monkeypatch.setattr(h, "local_actor", lambda _ctx: None)
+    monkeypatch.setattr(h, "local_actor", lambda *_a, **_kw: None)
     monkeypatch.setattr(
         h,
         "collect_frozen_targets",
@@ -872,7 +892,12 @@ def test_mutation_handlers_pass_allowed_phase_handles_and_placement_dry_run(
     monkeypatch.setattr(h, "pause_tasks", lambda *_a, **_kw: res_obj)
     monkeypatch.setattr(h, "resume_tasks", lambda *_a, **_kw: res_obj)
     monkeypatch.setattr(h, "move_tasks", lambda *_a, **_kw: res_obj)
-    monkeypatch.setattr(h, "set_task_placement", lambda *_a, **_kw: res_obj)
+    seen_placement_dry_runs: list[bool] = []
+    monkeypatch.setattr(
+        h,
+        "set_task_placement",
+        lambda *_a, **kw: (seen_placement_dry_runs.append(bool(kw.get("dry_run"))), res_obj)[1],
+    )
 
     h._task_pause(argparse.Namespace(targets=["@queued"], dry_run=True), ctx)
     h._task_resume(argparse.Namespace(targets=["@queued"], dry_run=True), ctx)
@@ -887,7 +912,8 @@ def test_mutation_handlers_pass_allowed_phase_handles_and_placement_dry_run(
         ("handles", ALLOWED_PHASE_HANDLES_BY_COMMAND["move"]),
         ("handles", ALLOWED_PHASE_HANDLES_BY_COMMAND["placement_set"]),
     ]
-    assert out.payload["dry_run"] is True
+    assert seen_placement_dry_runs == [True, True]
+    assert out.payload.operation == "placement_set"
 
 
 def test_register_projects_from_pool_does_not_recreate_removed_inventory_entry(
@@ -949,10 +975,17 @@ def test_upsert_binding_first_enrollment_inventory_before_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """M2: first enrollment persists inventory before registry and remains cleanly retryable."""
-    from qqtools.plugins.qexp.machine import MachinePaths, ProjectBinding, ProjectRegistry, RegistryError
+    from qqtools.plugins.qexp.machine import (
+        MachineIdentity,
+        MachinePaths,
+        ProjectBinding,
+        ProjectRegistry,
+        RegistryError,
+    )
 
     paths = MachinePaths.resolve(tmp_path / "rt", allow_volatile_for_test=True)
     paths.ensure_layout()
+    ident = MachineIdentity(paths).load_or_initialize()
     reg = ProjectRegistry(paths)
     shared = tmp_path / "proj-a" / ".qexp"
     shared.mkdir(parents=True)
@@ -962,7 +995,7 @@ def test_upsert_binding_first_enrollment_inventory_before_registry(
         machine_name=MachineName("node-a"),
         enabled=True,
         binding_generation=Incarnation("gen-001"),
-        runtime_id=RuntimeId("a" * 64),
+        runtime_id=ident.runtime_id,
         runtime_root=str(paths.root),
     )
 

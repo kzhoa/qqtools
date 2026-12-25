@@ -6,6 +6,7 @@ import argparse
 import io
 import os
 import posixpath
+import shlex
 import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -19,7 +20,7 @@ from ...kernel.errors import FailClosedError, QexpError
 from ...machine import DEFAULT_MACHINE_RUNTIME_ROOT, MACHINE_RUNTIME_ROOT_ENV, MachineConfigStore, MachinePaths
 from ...storage import StorageError, read_only_guard
 from ...storage.codec import StrictJsonCodec
-from ..commands.context import machine_not_initialized_error, resolve_project
+from ..commands.context import _expand_home, machine_not_initialized_error, resolve_project, saved_context_path
 from ..commands.models import CommandError, OperationalError, ProjectResolution, RemediationStep, UsageError
 from ..formatting import encode_display_text
 from ..queries.facade import QueryFacade
@@ -40,6 +41,7 @@ from .parser import (
     _SubmissionParseError,
     build_parser,
     parse_error_mode,
+    selector_kind,
 )
 from .spec import CommandSpec, OutputMode, get_command_spec
 
@@ -128,15 +130,7 @@ class CliRuntimeContext:
 
 
 def _lexical_abs(raw: str | Path, *, cwd: Path, env: Mapping[str, str]) -> Path:
-    text = os.fspath(raw)
-    if text == "~" or text.startswith("~/"):
-        home = env.get("HOME")
-        if home:
-            text = home if text == "~" else posixpath.join(home, text[2:])
-        else:
-            text = os.path.expanduser(text)
-    elif text.startswith("~"):
-        text = os.path.expanduser(text)
+    text = _expand_home(os.fspath(raw), env)
     joined = text if posixpath.isabs(text) else posixpath.join(os.fspath(cwd), text)
     norm = posixpath.normpath(joined)
     if norm.startswith("//") and not norm.startswith("///"):
@@ -159,12 +153,11 @@ def _detect_terminal_width(env: Mapping[str, str] | None = None) -> int:
 
 
 def _want_json_from_argv(argv: Sequence[str]) -> bool:
-    for idx, tok in enumerate(argv):
-        if tok == "--":
-            break
+    prefix = _cli_arguments(argv)
+    for idx, tok in enumerate(prefix):
         if tok in {"--json", "--format=json"}:
             return True
-        if tok == "--format" and idx + 1 < len(argv) and argv[idx + 1] == "json":
+        if tok == "--format" and idx + 1 < len(prefix) and prefix[idx + 1] == "json":
             return True
     return False
 
@@ -182,6 +175,17 @@ def resolve_machine_paths(ctx: CliRuntimeContext) -> MachinePaths:
     return MachinePaths.resolve(resolve_runtime_root(ctx), env=ctx.env)
 
 
+def runtime_root_cli_flag(ctx: CliRuntimeContext, *, rt_root: Path | None = None) -> str:
+    """Return shell-quoted ``--runtime-root <path> `` when non-default or explicit, else empty string."""
+    env_map: Mapping[str, str] = getattr(ctx, "env", None) or os.environ
+    cwd = getattr(ctx, "cwd", None) or Path(os.getcwd())
+    rt = rt_root if rt_root is not None else resolve_runtime_root(ctx)
+    default_rt = _lexical_abs(DEFAULT_MACHINE_RUNTIME_ROOT, cwd=cwd, env=env_map)
+    if getattr(ctx, "runtime_root", None) is not None or rt != default_rt:
+        return f"--runtime-root {shlex.quote(os.fspath(rt))} "
+    return ""
+
+
 def _detect_submission_mode(argv: Sequence[str]) -> Literal["command", "file"] | None:
     """Best-effort detection of ``run``/``clone`` submission mode using parser prefix helpers."""
     prefix = _cli_arguments(argv)
@@ -191,7 +195,10 @@ def _detect_submission_mode(argv: Sequence[str]) -> Literal["command", "file"] |
         return "command"
     if cmd == "run":
         opts = prefix[root_idx + 1 :]
-        has_file = any(tok in {"-f", "--file"} or tok.startswith("--file=") for tok in opts)
+        has_file = any(
+            tok in {"-f", "--file"} or tok.startswith("--file=") or (tok.startswith("-f") and tok != "-f")
+            for tok in opts
+        )
         return "file" if has_file else "command"
     return None
 
@@ -202,7 +209,7 @@ def local_machine_name(ctx: CliRuntimeContext, *, default: str = "local") -> str
         paths = resolve_machine_paths(ctx)
         cfg = MachineConfigStore(paths).load_readonly()
         if cfg is None:
-            raise machine_not_initialized_error()
+            raise machine_not_initialized_error(runtime_root=resolve_runtime_root(ctx))
         return cfg.machine_name.value
     try:
         paths = resolve_machine_paths(ctx)
@@ -220,12 +227,76 @@ def local_actor(ctx: CliRuntimeContext, *, machine_name: str | None = None) -> V
     return VerifiedActor.for_principal(PrincipalKind.CLI, machine_name=MachineName(name))
 
 
+def _norm_project_selector_path(
+    raw: str,
+    *,
+    cwd: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    expanded = _expand_home(raw, env)
+    base = os.getcwd() if cwd is None else os.fspath(cwd)
+    joined = expanded if posixpath.isabs(expanded) else posixpath.join(base, expanded)
+    norm = posixpath.normpath(joined).rstrip("/") or "/"
+    if norm.endswith("/.qexp"):
+        norm = norm[:-6] or "/"
+    return norm
+
+
+def select_project_or_path(
+    positional: str | None,
+    flag_project: str | None,
+    *,
+    default: str | None = None,
+    cwd: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    paths_only: bool = False,
+) -> str | None:
+    """Resolve one explicit positional or ``-p``/``--project`` selector, rejecting blanks and conflicts."""
+    if positional is not None and not os.fspath(positional).strip():
+        raise UsageError("Explicit project path cannot be empty.", code="invalid_project_arg")
+    if flag_project is not None and not os.fspath(flag_project).strip():
+        raise UsageError("Explicit --project value cannot be empty.", code="invalid_project_arg")
+    if positional is not None and flag_project is not None:
+        pos_str = os.fspath(positional)
+        flag_str = os.fspath(flag_project)
+        if paths_only:
+            same = _norm_project_selector_path(pos_str, cwd=cwd, env=env) == _norm_project_selector_path(
+                flag_str, cwd=cwd, env=env
+            )
+        else:
+            pos_kind = selector_kind(pos_str)
+            flag_kind = selector_kind(flag_str)
+            if pos_kind != flag_kind:
+                raise UsageError(
+                    f"Conflicting project selectors: positional {positional!r} != --project {flag_project!r}.",
+                    code="conflicting_project_selector",
+                )
+            same = (
+                _norm_project_selector_path(pos_str, cwd=cwd, env=env)
+                == _norm_project_selector_path(flag_str, cwd=cwd, env=env)
+                if pos_kind == "path"
+                else pos_str == flag_str
+            )
+        if not same:
+            raise UsageError(
+                f"Conflicting project selectors: positional {positional!r} != --project {flag_project!r}.",
+                code="conflicting_project_selector",
+            )
+        return positional
+    if positional is not None:
+        return positional
+    if flag_project is not None:
+        return flag_project
+    return default
+
+
 def resolve_project_ctx(
     ctx: CliRuntimeContext,
     *,
     explicit_path: str | Path | None = None,
     manifest_path: str | Path | None = None,
     require_explicit: bool = False,
+    require_local_binding: bool | None = None,
 ) -> ProjectResolution:
     """Resolve one Format-7 project, enforcing explicit ``--project`` when required."""
     candidate = explicit_path if explicit_path is not None else ctx.project_arg
@@ -235,7 +306,10 @@ def resolve_project_ctx(
             code="project_required",
             remediation=(RemediationStep("Pass --project PATH explicitly"),),
         )
+    if candidate is not None and not os.fspath(candidate).strip():
+        raise UsageError("Explicit --project value cannot be empty.", code="invalid_project_arg")
     is_submission = ctx.submission_mode is not None
+    enforce_binding = is_submission if require_local_binding is None else require_local_binding
     return resolve_project(
         project_arg=candidate,
         manifest_path=manifest_path,
@@ -243,7 +317,7 @@ def resolve_project_ctx(
         env=ctx.env,
         invocation_cwd=ctx.cwd,
         allow_project_id=not is_submission,
-        require_local_binding=is_submission,
+        require_local_binding=enforce_binding,
     )
 
 
@@ -328,6 +402,8 @@ def make_render_context(
         kwargs["project_source"] = project_source
     if "local_agent_running" in rc_fields:
         kwargs["local_agent_running"] = local_agent_running
+    if "saved_context_path" in rc_fields:
+        kwargs["saved_context_path"] = str(saved_context_path(resolve_runtime_root(ctx)))
     if "local_machine_name" in rc_fields:
         kwargs["local_machine_name"] = local_machine_name
     return RenderContext(**kwargs)
@@ -396,29 +472,40 @@ def assert_expected_machine(ctx: CliRuntimeContext, *, honor_env: bool = True) -
             if cfg is not None:
                 actual = cfg.machine_name.value
         except (QexpError, StorageError, OSError) as exc:
+            rt_flag = runtime_root_cli_flag(ctx)
             raise OperationalError(
                 f"Cannot verify {source_label} {expected!r}: local machine identity is unreadable.",
                 code="machine_mismatch",
                 reason=ReasonRef("machine", "name_mismatch"),
                 details={"expected_machine": expected, "actual_machine": None, "cause": str(exc)},
                 remediation=(
-                    RemediationStep("Initialize or inspect local machine identity", "qexp admin check --identity"),
+                    RemediationStep(
+                        "Initialize or inspect local machine identity",
+                        f"qexp {rt_flag}admin check --identity",
+                    ),
                 ),
             ) from exc
         if actual != expected:
+            rt_flag = runtime_root_cli_flag(ctx)
             label = actual if actual is not None else "<uninitialized>"
             raise OperationalError(
                 f"Local machine name {label!r} does not match {source_label} {expected!r}.",
                 code="machine_mismatch",
                 reason=ReasonRef("machine", "name_mismatch"),
                 details={"expected_machine": expected, "actual_machine": actual},
-                remediation=(RemediationStep("Inspect local machine identity", "qexp agent name"),),
+                remediation=(RemediationStep("Inspect local machine identity", f"qexp {rt_flag}agent name"),),
             )
 
 
-def format_project_line(header: str, source: str | None, *, cwd: Path | None = None) -> str:
+def format_project_line(
+    header: str,
+    source: str | None,
+    *,
+    cwd: Path | None = None,
+    saved_context_path: str | Path | None = None,
+) -> str:
     shown = encode_display_text(header)
-    suffix = format_project_source_suffix(source, project_root=header, cwd=cwd)
+    suffix = format_project_source_suffix(source, project_root=header, cwd=cwd, saved_context_path=saved_context_path)
     return f"Project: {shown} ({suffix})" if suffix else f"Project: {shown}"
 
 
@@ -476,22 +563,21 @@ _INLINE_PROJECT_HEADER_KINDS: frozenset[OutputKind] = frozenset(
 )
 
 
-def _emit_output(output: CliOutput, spec: CommandSpec, ctx: CliRuntimeContext, args: argparse.Namespace) -> int:
+def _emit_output(
+    output: CliOutput,
+    spec: CommandSpec,
+    ctx: CliRuntimeContext,
+    args: argparse.Namespace,
+    *,
+    emitted_committed: list[CliOutput] | None = None,
+) -> int:
     if output.kind.value not in spec.output_kinds:
         raise RuntimeError(
             f"Handler {spec.handler!r} emitted disallowed OutputKind {output.kind.value!r} "
             f"(expected one of {sorted(spec.output_kinds)})"
         )
-    for err_line in output.stderr_lines:
-        _write_line(ctx.stderr, err_line)
-
     implicit = bool(output.project_source in _IMPLICIT_PROJECT_SOURCES)
     has_inline_header = ctx.output_format == "human" and not ctx.quiet and output.kind in _INLINE_PROJECT_HEADER_KINDS
-    if output.project_header and not has_inline_header and implicit and not ctx.project_notice_emitted:
-        write_advisory_stderr(
-            ctx.stderr, format_project_line(output.project_header, output.project_source, cwd=ctx.cwd)
-        )
-        object.__setattr__(ctx, "project_notice_emitted", True)
 
     local_agent_running: bool | None = None
     local_machine_name: str | None = None
@@ -507,19 +593,102 @@ def _emit_output(output: CliOutput, spec: CommandSpec, ctx: CliRuntimeContext, a
         local_agent_running=local_agent_running,
         local_machine_name=local_machine_name,
     )
-    rendered = render(output, render_ctx)
+    try:
+        rendered = render(output, render_ctx)
+    except Exception as exc:
+        if (
+            ctx.output_format == "json"
+            and output.kind is OutputKind.SUBMISSION
+            and getattr(output.payload, "outcome", None) == "committed"
+        ):
+            res = output.payload
+            proj = getattr(res, "project", None)
+            op_id = getattr(res, "operation_id", None)
+            grp = getattr(res, "group_name", None)
+            grp_src = getattr(res, "group_source", None)
+            receipt: dict[str, Any] = {
+                "schema_version": 1,
+                "mode": getattr(res, "mode", None) or ctx.submission_mode or "command",
+                "outcome": "committed",
+                "project": None
+                if proj is None
+                else {"path": str(proj.project_root), "source": getattr(proj, "source", output.project_source)},
+                "group": {"name": grp, "source": grp_src, "disposition": None},
+                "operation": None if op_id is None else {"id": op_id, "state": "committed"},
+                "idempotency_key": getattr(res, "idempotency_key", None),
+                "task_ids": list(getattr(res, "task_ids", ()) or ()),
+                "preview": None,
+                "error": {
+                    "code": "render_error",
+                    "message": str(exc) or type(exc).__name__,
+                    "exit_code": 1,
+                    "reason": None,
+                    "cause": str(exc) or type(exc).__name__,
+                    "remediation": [],
+                    "details": {},
+                },
+            }
+            encoded = _JSON_CODEC.encode_pretty_bytes(receipt, record_type="submission_error").decode("utf-8")
+            _write_line(ctx.stdout, encoded)
+            if emitted_committed is not None:
+                emitted_committed.append(output)
+            return 1
+        raise
 
     is_summary_human = ctx.output_format == "human" and not ctx.quiet and output.kind is OutputKind.SUMMARY
+    saved_ctx_path = saved_context_path(resolve_runtime_root(ctx))
     if is_summary_human and output.project_header and not rendered.startswith("Project:"):
-        header_line = format_project_line(output.project_header, output.project_source, cwd=ctx.cwd)
+        header_line = format_project_line(
+            output.project_header, output.project_source, cwd=ctx.cwd, saved_context_path=saved_ctx_path
+        )
         rendered = f"{header_line}\n{rendered}" if rendered else header_line
 
     if rendered:
         _write_line(ctx.stdout, rendered)
-    return int(output.exit_code)
+        if (
+            emitted_committed is not None
+            and output.kind is OutputKind.SUBMISSION
+            and getattr(output.payload, "outcome", None) == "committed"
+        ):
+            emitted_committed.append(output)
+
+    exit_code = int(output.exit_code)
+    interrupted = False
+    for err_line in output.stderr_lines:
+        try:
+            write_advisory_stderr(ctx.stderr, err_line)
+        except (OSError, ValueError):
+            pass
+        except KeyboardInterrupt:
+            interrupted = True
+            break
+
+    if (
+        not interrupted
+        and output.project_header
+        and not has_inline_header
+        and implicit
+        and not ctx.project_notice_emitted
+    ):
+        try:
+            write_advisory_stderr(
+                ctx.stderr,
+                format_project_line(
+                    output.project_header, output.project_source, cwd=ctx.cwd, saved_context_path=saved_ctx_path
+                ),
+            )
+            object.__setattr__(ctx, "project_notice_emitted", True)
+        except (OSError, ValueError):
+            pass
+        except KeyboardInterrupt:
+            interrupted = True
+
+    return 130 if interrupted else exit_code
 
 
 def _effective_error_exit_code(exc: BaseException) -> int:
+    if isinstance(exc, KeyboardInterrupt) or isinstance(getattr(exc, "__cause__", None), KeyboardInterrupt):
+        return 130
     code = getattr(exc, "code", None)
     if isinstance(code, str) and code in _OBSERVATION_ERROR_CODES:
         return 6
@@ -532,6 +701,7 @@ def _emit_error(exc: BaseException, ctx: CliRuntimeContext) -> int:
         base_payload = format_json_error(exc)
         err_obj = base_payload["error"]
         err_obj["exit_code"] = exit_code
+        details = getattr(exc, "details", None)
         if ctx.submission_mode is not None:
             code = err_obj.get("code")
             if code == "commit_unknown":
@@ -540,7 +710,6 @@ def _emit_error(exc: BaseException, ctx: CliRuntimeContext) -> int:
                 outcome = "pending"
             else:
                 outcome = "rejected"
-            details = getattr(exc, "details", None)
             sub_ctx = details.get("submission_context") if isinstance(details, Mapping) else None
             sub_map = sub_ctx if isinstance(sub_ctx, Mapping) else {}
             op_obj = sub_map.get("operation")
@@ -571,6 +740,12 @@ def _emit_error(exc: BaseException, ctx: CliRuntimeContext) -> int:
             }
             encoded = _JSON_CODEC.encode_pretty_bytes(payload, record_type="submission_error").decode("utf-8")
         else:
+            if (
+                exit_code == 6
+                and isinstance(details, Mapping)
+                and bool(details.get("empty_items_on_observation_error"))
+            ):
+                base_payload["items"] = []
             encoded = _JSON_CODEC.encode_pretty_bytes(base_payload, record_type="cli_error").decode("utf-8")
         _write_line(ctx.stdout, encoded)
     else:
@@ -590,8 +765,15 @@ def _build_runtime_context(
     agent_run_handler: Callable[[Sequence[str]], int] | None,
     command_handler: str | None = None,
 ) -> CliRuntimeContext:
-    raw_rt = getattr(args, "machine_runtime_root", None) or getattr(args, "runtime_root", None)
-    resolved_rt = _lexical_abs(raw_rt, cwd=cwd, env=env) if raw_rt else runtime_root
+    raw_mrr = getattr(args, "machine_runtime_root", None)
+    raw_rr = getattr(args, "runtime_root", None)
+    raw_rt = raw_mrr if raw_mrr is not None else raw_rr
+    if raw_rt is not None and not os.fspath(raw_rt).strip():
+        raise UsageError("Explicit --runtime-root value cannot be empty.", code="invalid_runtime_root")
+    raw_project = getattr(args, "project", None)
+    if raw_project is not None and not os.fspath(raw_project).strip():
+        raise UsageError("Explicit --project value cannot be empty.", code="invalid_project_arg")
+    resolved_rt = _lexical_abs(raw_rt, cwd=cwd, env=env) if raw_rt is not None else runtime_root
     output_format: Literal["human", "json"] = "json" if getattr(args, "format", "human") == "json" else "human"
     out_tty = is_output_tty(stdout)
     term = env.get("TERM", "")
@@ -687,17 +869,20 @@ def dispatch_cli(
             OperationalError(f"Handler {spec.handler!r} is not registered.", code="missing_handler"), fallback_ctx
         )
 
-    ctx = _build_runtime_context(
-        args,
-        runtime_root=runtime_root,
-        stdin=in_stream,
-        stdout=out_stream,
-        stderr=err_stream,
-        cwd=cur_cwd,
-        env=env_map,
-        agent_run_handler=agent_run_handler,
-        command_handler=spec.handler,
-    )
+    try:
+        ctx = _build_runtime_context(
+            args,
+            runtime_root=runtime_root,
+            stdin=in_stream,
+            stdout=out_stream,
+            stderr=err_stream,
+            cwd=cur_cwd,
+            env=env_map,
+            agent_run_handler=agent_run_handler,
+            command_handler=spec.handler,
+        )
+    except CommandError as exc:
+        return _emit_error(exc, fallback_ctx)
     is_watch = bool(getattr(args, "watch", False))
     allow_activity = (
         ctx.output_format == "human"
@@ -722,6 +907,7 @@ def dispatch_cli(
     active_ctx = ctx if indicator is None else replace(ctx, activity=indicator)
 
     guard_ctx = read_only_guard("query_facade", process_wide=True) if is_pure_read_only(spec, args) else nullcontext()
+    emitted_committed: list[CliOutput] = []
     try:
         assert_expected_machine(active_ctx, honor_env=spec.handler not in _MACHINE_ASSERTION_EXEMPT_HANDLERS)
         act_mgr = indicator if indicator is not None else nullcontext()
@@ -731,16 +917,22 @@ def dispatch_cli(
                 indicator.stop()
             if isinstance(result, int):
                 return result
-            return _emit_output(result, spec, active_ctx, args)
+            return _emit_output(result, spec, active_ctx, args, emitted_committed=emitted_committed)
     except BrokenPipeError:
-        return 0
+        return int(emitted_committed[0].exit_code) if emitted_committed else 0
     except KeyboardInterrupt as exc:
+        if emitted_committed:
+            return 130
         return _emit_error(exc, active_ctx)
     except SystemExit as exc:
         return map_exception_to_exit_code(exc)
     except (CommandError, QexpError, FailClosedError, StorageError, argparse.ArgumentError) as exc:
+        if emitted_committed:
+            return int(emitted_committed[0].exit_code)
         return _emit_error(exc, active_ctx)
     except Exception as exc:
+        if emitted_committed:
+            return int(emitted_committed[0].exit_code)
         return _emit_error(exc, active_ctx)
 
 
@@ -759,5 +951,7 @@ __all__ = (
     "resolve_machine_paths",
     "resolve_project_ctx",
     "resolve_runtime_root",
+    "runtime_root_cli_flag",
+    "select_project_or_path",
     "write_advisory_stderr",
 )

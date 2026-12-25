@@ -744,7 +744,11 @@ def test_claim_rejection_cleaned_and_unknown_effect(tmp_path: Path) -> None:
         assert coord.ingest_port_event(recon_ev, now_mono=8.5)
         rec_cln_after = ledger.get_responsibility(acq_cln)
         assert rec_cln_after is not None and rec_cln_after.state.value == "MAY_HAVE_SENT"
-        assert not coord._port_q  # Zero tight loop on TASK_CLEANED!
+        assert all(
+            wi.operation_kind is OperationKind.OBSERVE_SCOPE_STATE for wi, _ in coord._port_q
+        )  # Zero RECONCILE_TX tight loop!
+        coord._port_q.clear()
+        coord.pending_tombstone_verifications.clear()
 
         # UNKNOWN effect and STALE_FENCED authority keep MAY_HAVE_SENT and enqueue #7 ReconcileTx.
         for idx, (eff, auth) in enumerate(
@@ -1391,7 +1395,18 @@ def test_obligation_local_blocker_dedup_ack_before_retire_and_progress_dispatch(
             t_i = TaskId(f"00000001{i:04d}")
             a_i = AttemptId(t_i, 1)
             mb = tmp_path / "evidence" / bk1.project_id.value / a_i.value / "progress.json"
-            atomic_replace_json(mb, {"local_seq": PROGRESS_SEQ_STRIDE if i == 0 else i + 1, "step": i})
+            atomic_replace_json(
+                mb,
+                {
+                    "protocol_version": 3,
+                    "update_id": f"u-{i}",
+                    "local_seq": PROGRESS_SEQ_STRIDE if i == 0 else i + 1,
+                    "activity": {"stage": "train", "current": i, "total": 10, "unit": "step", "message": None},
+                    "overall": None,
+                    "metrics": {},
+                    "completeness": {"complete": True, "omitted_metrics": 0, "reasons": []},
+                },
+            )
             refs.append(LiveAttemptRef(bk1.project_id, t_i, a_i, FencingToken(i + 1), mb))
         coord.run_tick(now_mono=28.0, live_attempts=refs, enable_renewals=False, enable_snapshots=False)
         assert prog_reader.is_halted_overflow(bk1.project_id, refs[0].attempt_id)
@@ -2008,7 +2023,7 @@ def test_per_source_exception_isolation_in_collect_and_cleanups(tmp_path: Path) 
             (),
             {"advance_local_cleanup_intent": lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cln_boom"))},
         )()  # type: ignore[assignment]
-        coord._prog_intents = lambda: (_ for _ in ()).throw(RuntimeError("prog_boom"))  # type: ignore[method-assign]
+        coord._prog_intents = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("prog_boom"))  # type: ignore[method-assign]
         coord.mark_renewal_unknown(bk2, now_mono=1.0)
         tid_l = TaskId("000000050001")
         coord.queue_launch_ticket(

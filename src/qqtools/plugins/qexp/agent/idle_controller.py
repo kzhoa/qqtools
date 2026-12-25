@@ -191,6 +191,20 @@ class IdleController:
         self._last_retry: _m.PreemptibleRetryReceipt | None = None
         self._orphans: list[_Run] = []
         self._pend: tuple[_k.OperationId, _st.IdleCommitKey] | None = None
+        self._retiring_pend: tuple[_k.OperationId, _st.IdleCommitKey, _k.InstanceId, _k.Epoch, _k.Revision] | None = (
+            None
+        )
+        self._retiring_rel: (
+            tuple[
+                _k.OperationId,
+                _st.IdleCommitKey,
+                _k.InstanceId,
+                _k.Epoch,
+                _k.Revision,
+                tuple[float | None, str | None, str] | None,
+            ]
+            | None
+        ) = None
         self._idle_since: float | None = None
         self._retry_mono: float | None = None
         self._last_reset: dict[str, object] | None = None
@@ -213,7 +227,7 @@ class IdleController:
 
     def has_pending_commit(self) -> bool:
         """Return True while a local commit operation for the idle lease is in flight."""
-        return self._pend is not None
+        return self._pend is not None or self._retiring_pend is not None or self._retiring_rel is not None
 
     def poll_fds(self) -> tuple[tuple[int, int], ...]:
         if self._run is not None and self._run.ready_fd is not None:
@@ -395,7 +409,58 @@ class IdleController:
                 run.kill_dl = now_mono + DEFAULT_KILL_DRAIN_GRACE_SECONDS
         return False
 
-    def _reload_slot(self, *, need_lease: bool = False, err: str | None = None) -> None:
+    def _retire_released_run(
+        self,
+        slot: _m.PreemptibleLeaseSlot,
+        rel_meta: tuple[float | None, str | None, str] | None,
+        run: _Run | None,
+    ) -> None:
+        self._sync(slot)
+        if rel_meta is not None:
+            self._retry_mono, self._retry_utc, self._last_exit = rel_meta
+        retry_receipt = slot.retry_receipt
+        if retry_receipt is not None:
+            self._fails = retry_receipt.failure_count
+            if retry_receipt.outcome == "succeeded":
+                self._retry_mono = None
+                self._retry_utc = None
+            elif retry_receipt.outcome == "failed" and retry_receipt.exit_code is not None and rel_meta is None:
+                self._last_exit = f"exit_code_{retry_receipt.exit_code}"
+            elif rel_meta is None:
+                self._last_exit = retry_receipt.outcome
+            next_retry_str = (
+                retry_receipt.next_retry_at if retry_receipt.outcome in ("failed", "unstarted_sealed") else None
+            )
+            if rel_meta is None and next_retry_str is not None:
+                retry_ts = _parse_utc_epoch(next_retry_str)
+                wall = self._wall()
+                if retry_ts is not None and retry_ts > wall:
+                    self._retry_mono = self._last_mono + (retry_ts - wall)
+                    self._retry_utc = next_retry_str
+        stop_code = run.stop_reason.code if run is not None and run.stop_reason is not None else "released"
+        released_id = (
+            run.idle_id.value
+            if run is not None
+            else (retry_receipt.idle_instance_id.value if retry_receipt is not None else "released")
+        )
+        self._last_stop = {
+            "check": _sanitize_token(stop_code, "released"),
+            "instance_id": released_id,
+            "stopped_at": _format_utc(self._wall()),
+        }
+        self._blocked = None
+        self._retiring_rel = None
+        if run is not None:
+            self._clear()
+        self.prune_completed_instance_dirs()
+
+    def _reload_slot(
+        self,
+        *,
+        need_lease: bool = False,
+        err: str | None = None,
+        rel_meta: tuple[float | None, str | None, str] | None = None,
+    ) -> None:
         obs = self._ledger.observe_preemptible_lease_readonly()
         run = self._run
         slot_err = self._slot_err(obs)
@@ -405,6 +470,14 @@ class IdleController:
                 self._orphans.append(run)
             self._clear()
             self._blocked = slot_err or "foreign_lease_instance"
+        elif (
+            obs.slot is not None
+            and lease is None
+            and run is not None
+            and obs.slot.retry_receipt is not None
+            and obs.slot.retry_receipt.idle_instance_id == run.idle_id
+        ):
+            self._retire_released_run(obs.slot, rel_meta or run.rel_meta, run)
         elif obs.slot is not None and (not need_lease or lease is not None):
             self._sync(obs.slot)
         elif err is not None:
@@ -703,6 +776,63 @@ class IdleController:
     def ingest_completion(self, comp: _ll.LocalCommitCompletion) -> bool:
         if type(comp.commit_key) is not _st.IdleCommitKey:
             return False
+        got_retiring = (
+            comp.op_id,
+            comp.commit_key,
+            comp.owner_instance_id,
+            comp.executor_epoch,
+            comp.registry_revision,
+        )
+        retiring_rel = getattr(self, "_retiring_rel", None)
+        if retiring_rel is not None and got_retiring == retiring_rel[:5]:
+            rel_meta = retiring_rel[5]
+            self._retiring_rel = None
+            if (
+                comp.kind is _st.LocalCommitKind.RELEASE_PREEMPTIBLE_LEASE
+                and isinstance(comp.payload, _m.PreemptibleTransitionCommitted)
+                and comp.payload.operation == "release"
+            ):
+                run_match = (
+                    self._run
+                    if self._run is not None and self._run.idle_id == comp.commit_key.idle_instance_id
+                    else None
+                )
+                if self._run is None or run_match is not None:
+                    self._retire_released_run(comp.payload.slot, rel_meta, run_match)
+            return True
+        if self._retiring_pend is not None and got_retiring == self._retiring_pend:
+            self._retiring_pend = None
+            if (
+                comp.kind is _st.LocalCommitKind.BEGIN_PREEMPTIBLE_LEASE
+                and isinstance(comp.payload, _m.PreemptiblePrepareCommitted)
+                and comp.payload.slot.lease is not None
+                and comp.payload.slot.lease.phase == "PREPARING"
+                and self._run is None
+                and self._pend is None
+            ):
+                slot = comp.payload.slot
+                lease = slot.lease
+                if (
+                    lease.owner_instance_id == self._iid
+                    and slot.runtime_generation == self._rgen
+                    and lease.idle_instance_id == comp.commit_key.idle_instance_id
+                ):
+                    self._drev = slot.demand_revision
+                    self._last_retry = slot.retry_receipt
+                    self._run = _Run(
+                        idle_id=lease.idle_instance_id,
+                        rev=slot.record_rev,
+                        lease=lease,
+                        started_at=lease.command_started_at,
+                        adopted=False,
+                        stopping=True,
+                        stopped_by_controller=True,
+                        sealed=lease.process_identity is None,
+                        stop_saved=False,
+                        stop_reason=_agent_reason("generation_changed"),
+                        stop_dl=self._mono() + lease.stop_timeout_seconds,
+                    )
+            return True
         got = ((comp.op_id, comp.commit_key), comp.owner_instance_id, comp.executor_epoch, comp.registry_revision)
         if self._pend is None or got != (self._pend, self._iid, self._epoch, self._reg_rev):
             return True
@@ -765,28 +895,9 @@ class IdleController:
             rel_meta = run.rel_meta
             run.rel_meta = None
             if isinstance(payload, _m.PreemptibleTransitionRejected) and payload.operation == "release":
-                self._reload_slot(need_lease=True, err=payload.detail)
+                self._reload_slot(need_lease=True, err=payload.detail, rel_meta=rel_meta)
             elif isinstance(payload, _m.PreemptibleTransitionCommitted) and payload.operation == "release":
-                self._sync(payload.slot)
-                if rel_meta is not None:
-                    self._retry_mono, self._retry_utc, self._last_exit = rel_meta
-                retry_receipt = payload.slot.retry_receipt
-                if retry_receipt is not None:
-                    self._fails = retry_receipt.failure_count
-                    if retry_receipt.outcome == "succeeded":
-                        self._retry_mono = None
-                        self._retry_utc = None
-                check_token = _sanitize_token(
-                    run.stop_reason.code if run.stop_reason is not None else "released",
-                    "released",
-                )
-                self._last_stop = {
-                    "check": check_token,
-                    "instance_id": run.idle_id.value,
-                    "stopped_at": _format_utc(self._wall()),
-                }
-                self._clear()
-                self.prune_completed_instance_dirs()
+                self._retire_released_run(payload.slot, rel_meta, run)
         return True
 
     def _drive_active(
@@ -1049,18 +1160,29 @@ class IdleController:
         if agent_mode is not None:
             self._mode = agent_mode
 
+        prev_epoch, prev_reg_rev = self._epoch, self._reg_rev
         next_epoch = executor_epoch or self._epoch
         next_reg_rev = registry_revision or self._reg_rev
         generation_advanced = (next_epoch, next_reg_rev) != (self._epoch, self._reg_rev)
         self._epoch = next_epoch
         self._reg_rev = next_reg_rev
         if generation_advanced and self._pend is not None:
+            pend = self._pend
+            prev_run = self._run
             self._pend = None
-            self._reload_slot()
+            prev_rel_meta: tuple[float | None, str | None, str] | None = None
+            if prev_run is not None and prev_run.lease is None and prev_run.prep is not None:
+                self._retiring_pend = (pend[0], pend[1], self._iid, prev_epoch, prev_reg_rev)
+            elif prev_run is not None and prev_run.rel_meta is not None:
+                prev_rel_meta = prev_run.rel_meta
+                prev_run.rel_meta = None
+                self._retiring_rel = (pend[0], pend[1], self._iid, prev_epoch, prev_reg_rev, prev_rel_meta)
+            self._reload_slot(rel_meta=prev_rel_meta)
             run = self._run
             if run is not None and run.lease is None:
                 self._clear()
             elif run is not None and run.lease is not None and run.lease.phase == "PREPARING":
+                self._retiring_pend = None
                 self._latch(_agent_reason("generation_changed"), by_controller=True)
 
         if not self._cold_done:
@@ -1093,6 +1215,9 @@ class IdleController:
         reset_reason: str | None = None
         if self._run is not None:
             self._drive_active(self._run, training_signal, config, gpu_probe, admission_allowed, now, wall)
+        elif self._retiring_pend is not None:
+            self._phase = "waiting"
+            self._reason = "preparing"
         elif self._blocked or (self._last_retry is not None and self._last_retry.outcome == "unknown"):
             self._phase = "blocked"
             self._reason = self._blocked or "exit_outcome_unknown"

@@ -429,6 +429,7 @@ def test_exports_and_import_hygiene() -> None:
         "GroupWorkerUpdateRequest",
         "WorkerRemovalStarted",
         "WorkerRemovalStepRequest",
+        "classify_worker_removal_stale_outcome",
     }
     assert set(group_control_mod.__all__) == expected
     assert all(not name.startswith("_") for name in group_control_mod.__all__)
@@ -1029,6 +1030,21 @@ def test_worker_removal_wraps_back_to_earliest_active_after_later_retry(
         budget=_budget(items_limit=10),
         actor=_CLI_ACTOR,
     )
+    if step3.status == "waiting":
+        h.commit_step(started.obligation_id, step3, tx_id="tx-wrap-s3-rescan", offset_s=21)
+        step3 = h.control.complete_worker_removal_step(
+            WorkerRemovalStepRequest(
+                group_name=_GROUP,
+                machine_name=_MACHINE_B,
+                obligation_id=started.obligation_id,
+                expected_worker_state_epoch=started.expected_worker_state_epoch,
+                terminate_running=True,
+                cursor=step3.next_cursor or {},
+                updated_at=_ts(22),
+            ),
+            budget=_budget(items_limit=10),
+            actor=_CLI_ACTOR,
+        )
     assert step3.status == "completed"
     assert h.groups.read_group(_GROUP, ensure_durable=True).worker_set[_MACHINE_B.value].state == "removing"  # type: ignore[union-attr]
 
@@ -2125,6 +2141,21 @@ def test_worker_removal_wait_drain_complete_and_ab01_guards(tmp_path: Path) -> N
         budget=_budget(items_limit=10),
         actor=_CLI_ACTOR,
     )
+    if completed.status == "waiting":
+        h.commit_step(started.obligation_id, completed, tx_id="tx-wrem-rescan-1", offset_s=26)
+        completed = h.control.complete_worker_removal_step(
+            WorkerRemovalStepRequest(
+                group_name=_GROUP,
+                machine_name=_MACHINE_B,
+                obligation_id=started.obligation_id,
+                expected_worker_state_epoch=started.expected_worker_state_epoch,
+                terminate_running=True,
+                cursor=completed.next_cursor or {},
+                updated_at=_ts(27),
+            ),
+            budget=_budget(items_limit=10),
+            actor=_CLI_ACTOR,
+        )
     assert completed.status == "completed"
     final_group = h.groups.read_group(_GROUP, ensure_durable=True)
     assert final_group is not None
@@ -4117,8 +4148,23 @@ def test_same_group_interleaved_group_cancel_and_worker_removal(tmp_path: Path) 
         budget=_budget(items_limit=10),
         actor=_CLI_ACTOR,
     )
+    if w_final.status == "waiting":
+        h.commit_step(wrem_started.obligation_id, w_final, tx_id="tx-interleave-wrem-rescan", offset_s=56)
+        w_final = h.control.complete_worker_removal_step(
+            WorkerRemovalStepRequest(
+                group_name=_GROUP,
+                machine_name=_MACHINE_B,
+                obligation_id=wrem_started.obligation_id,
+                expected_worker_state_epoch=wrem_started.expected_worker_state_epoch,
+                terminate_running=True,
+                cursor=w_final.next_cursor or {},
+                updated_at=_ts(57),
+            ),
+            budget=_budget(items_limit=10),
+            actor=_CLI_ACTOR,
+        )
     assert w_final.status == "completed"
-    h.commit_step(wrem_started.obligation_id, w_final, tx_id="tx-interleave-wrem-final", offset_s=56)
+    h.commit_step(wrem_started.obligation_id, w_final, tx_id="tx-interleave-wrem-final", offset_s=58)
 
     grp_final = h.groups.read_group(_GROUP, ensure_durable=True)
     assert grp_final is not None
@@ -4149,3 +4195,604 @@ def test_same_group_interleaved_group_cancel_and_worker_removal(tmp_path: Path) 
     assert stale_cancel.status == "noop_stale"
     assert stale_wrem.status == "noop_stale"
     assert h.groups.read_group(_GROUP, ensure_durable=True) == grp_final
+
+
+@pytest.mark.parametrize("overflow_intent", [False, True])
+def test_a6_single_call_retry_after_scan_refuses_removing_and_catches_stranded_task(
+    tmp_path: Path, overflow_intent: bool
+) -> None:
+    """A-6: real production retry_task crash replay (hot or overflow pending intent) aborts removing and rescans."""
+    from qqtools.plugins.qexp.kernel import TxSubjectKind
+    from qqtools.plugins.qexp.project.execution_lifecycle import CommitTerminalRequest
+    from qqtools.plugins.qexp.project.scope_fence import SCOPE_PENDING_MAX_ITEMS, ScopeTouch
+
+    h = _Harness(tmp_path)
+    (t1,) = h.submit_group(
+        ["a6-single-1"],
+        worker_delta={
+            _MACHINE_A.value: {"scheduling_role": "primary", "gpu_limit_gpus": 4},
+            _MACHINE_B.value: {"scheduling_role": "primary", "gpu_limit_gpus": 4},
+        },
+        idem_key="idem-a6-single",
+        offset_s=0,
+    )
+    # Pin t1 exclusively to _MACHINE_A, run attempt 1, and commit a real failed terminal archive pair.
+    h.rewrite_task(
+        t1,
+        tx_id="tx-a6-pin-t1",
+        offset_s=1,
+        placement=TaskPlacement(mode=PlacementMode.MACHINES, machines=(_MACHINE_A,)),
+    )
+    active = h.set_task_active(
+        t1, machine_name=_MACHINE_A, attempt_number=1, fencing_token=1, attempt_phase="running", launch_consumed=True
+    )
+    assert active.active_claim is not None
+    agent_a = VerifiedActor.for_principal(
+        PrincipalKind.LIVE_AGENT,
+        machine_name=_MACHINE_A,
+        runtime_id=_RUNTIME_A,
+        registration_generation=_INC_A,
+        executor_epoch=Epoch(1),
+    )
+    term_out = h.lifecycle.commit_terminal(
+        CommitTerminalRequest(
+            task_id=t1,
+            attempt_id=active.active_claim.attempt_id,
+            fencing_token=active.active_claim.fencing_token,
+            terminal_phase="failed",
+            exit_code=1,
+            completed_at=_ts(2),
+            tx_id=TxId("tx-a6-fail-t1"),
+        ),
+        actor=agent_a,
+    )
+    failed_head = term_out.task
+    assert failed_head.phase == "failed" and failed_head.rev is not None
+
+    # Pre-register the EXACT pending intent that retry_task(tx_id="tx-a6-retry-t1") will produce,
+    # BEFORE the worker-removal scan starts (simulating a crash between ScopeFence mark and Task CAS).
+    scope_key = ScopeKey(f"ready:group.{_GROUP.value}")
+    retry_tx = TxId("tx-a6-retry-t1")
+    retry_touch = ScopeTouch(
+        scope_key=scope_key,
+        entity_kind="task",
+        subject_kind=TxSubjectKind.TASK_WORKLOAD_MUTATION,
+        subject_id=t1.value,
+        min_source_rev=failed_head.rev.value + 1,
+        op_kind="retry",
+    )
+    with h.locks.acquire_specs(
+        (
+            LockSpec(h.locks.schema_key(), mode="shared", create=False),
+            LockSpec(h.locks.scope_key(scope_key), mode="exclusive"),
+        )
+    ):
+        pre_snap = h.control._rt.deps.scope_fences.mark_pending_pre_write(  # noqa: SLF001
+            retry_touch,
+            tx_id=retry_tx,
+            updated_at=_ts(2),
+            actor=_CLI_ACTOR,
+            bump_on_existing=True,
+        )
+        if overflow_intent:
+            # Push tx-a6-retry-t1 out of the hot dict and into ScopeFence overflow pages.
+            for idx in range(SCOPE_PENDING_MAX_ITEMS + 2):
+                pre_snap = h.control._rt.deps.scope_fences.mark_pending_pre_write(  # noqa: SLF001
+                    ScopeTouch(
+                        scope_key=scope_key,
+                        entity_kind="task",
+                        subject_kind=TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                        subject_id=t1.value,
+                        min_source_rev=1,
+                        op_kind="noop_pad",
+                    ),
+                    tx_id=TxId(f"tx-a6-pad-{idx:03d}"),
+                    updated_at=_ts(3 + idx),
+                    actor=_CLI_ACTOR,
+                    bump_on_existing=True,
+                )
+            assert retry_tx.value not in pre_snap.pending
+            assert pre_snap.overflow_count > 0
+    rev_before = pre_snap.rev.value
+
+    started = h.control.begin_worker_removal(_GROUP, _MACHINE_A, terminate_running=False, actor=_CLI_ACTOR)
+
+    # Inside the SAME complete_worker_removal_step call right after t1 is read as failed,
+    # invoke the REAL production ExecutionLifecycleService.retry_task(..., tx_id=retry_tx)!
+    # Removing bump_on_existing=True from ProjectTx._mark_scope_fences causes this test to FAIL.
+    orig_read = h.control._scanner.read_task_budgeted  # noqa: SLF001
+    injected = {"done": False, "rev_after": 0}
+
+    def _read_then_retry(task_id: TaskId, **kwargs: Any) -> Any:
+        out = orig_read(task_id, **kwargs)
+        if task_id == t1 and not injected["done"]:
+            injected["done"] = True
+            retried = h.lifecycle.retry_task(
+                t1,
+                actor=_CLI_ACTOR,
+                tx_id=retry_tx,
+                updated_at=_ts(100),
+            )
+            assert retried.phase == "queued"
+            post_snap = h.control._rt.deps.scope_fences.read_scope_fence(scope_key, ensure_durable=True)  # noqa: SLF001
+            assert post_snap is not None
+            injected["rev_after"] = post_snap.rev.value
+        return out
+
+    h.control._scanner.read_task_budgeted = _read_then_retry  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        first_res = h.control.complete_worker_removal_step(
+            WorkerRemovalStepRequest(
+                group_name=_GROUP,
+                machine_name=_MACHINE_A,
+                obligation_id=started.obligation_id,
+                expected_worker_state_epoch=started.expected_worker_state_epoch,
+                terminate_running=False,
+                updated_at=_ts(101),
+            ),
+            budget=_budget(items_limit=10),
+            actor=_CLI_ACTOR,
+        )
+    finally:
+        h.control._scanner.read_task_budgeted = orig_read  # type: ignore[method-assign]  # noqa: SLF001
+
+    assert injected["done"] is True
+    # begin_worker_removal bumps rev once (+1); real retry_task replay MUST bump it at least once more (+2 total).
+    assert injected["rev_after"] >= rev_before + 2
+    assert first_res.status == "waiting"
+    assert first_res.reason is not None and first_res.reason.code == "cas_conflict"
+    assert first_res.payload_updates == {"blocking_task_ids": ()}
+    grp_after_first = h.groups.read_group(_GROUP, ensure_durable=True)
+    assert grp_after_first is not None
+    assert grp_after_first.worker_set[_MACHINE_A.value].state == "draining"
+    assert first_res.next_cursor is not None
+    assert first_res.next_cursor.get("scan_baseline") is not None
+    h.commit_step(started.obligation_id, first_res, tx_id="tx-a6-step-1", offset_s=102)
+
+    # Next bounded rescan catches t1 as a stranded queued task.
+    second_res = h.control.complete_worker_removal_step(
+        WorkerRemovalStepRequest(
+            group_name=_GROUP,
+            machine_name=_MACHINE_A,
+            obligation_id=started.obligation_id,
+            expected_worker_state_epoch=started.expected_worker_state_epoch,
+            terminate_running=False,
+            cursor=dict(first_res.next_cursor),
+            updated_at=_ts(103),
+        ),
+        budget=_budget(items_limit=10),
+        actor=_CLI_ACTOR,
+    )
+    assert second_res.status == "waiting"
+    assert second_res.payload_updates is not None
+    assert second_res.payload_updates.get("blocking_task_ids") == (t1.value,)
+    h.commit_step(started.obligation_id, second_res, tx_id="tx-a6-step-2", offset_s=104)
+
+    # Once t1 is cancelled/resolved, the removal wraps cleanly from earliest_active and converges to removing.
+    h.rewrite_task(
+        t1, tx_id="tx-a6-cancel-t1", offset_s=105, phase="cancelled", active_claim=None, current_attempt=None
+    )
+    wrap_res = h.control.complete_worker_removal_step(
+        WorkerRemovalStepRequest(
+            group_name=_GROUP,
+            machine_name=_MACHINE_A,
+            obligation_id=started.obligation_id,
+            expected_worker_state_epoch=started.expected_worker_state_epoch,
+            terminate_running=False,
+            cursor=dict(second_res.next_cursor or {}),
+            updated_at=_ts(106),
+        ),
+        budget=_budget(items_limit=10),
+        actor=_CLI_ACTOR,
+    )
+    assert wrap_res.status == "waiting"
+    h.commit_step(started.obligation_id, wrap_res, tx_id="tx-a6-step-3", offset_s=107)
+    final_res = h.control.complete_worker_removal_step(
+        WorkerRemovalStepRequest(
+            group_name=_GROUP,
+            machine_name=_MACHINE_A,
+            obligation_id=started.obligation_id,
+            expected_worker_state_epoch=started.expected_worker_state_epoch,
+            terminate_running=False,
+            cursor=dict(wrap_res.next_cursor or {}),
+            updated_at=_ts(108),
+        ),
+        budget=_budget(items_limit=10),
+        actor=_CLI_ACTOR,
+    )
+    assert final_res.status == "completed"
+    grp_final = h.groups.read_group(_GROUP, ensure_durable=True)
+    assert grp_final is not None
+    assert grp_final.worker_set[_MACHINE_A.value].state == "removing"
+
+
+def test_a6_cross_page_retry_and_gpu_limit_change_trigger_rescan(tmp_path: Path) -> None:
+    """A-6: reducing gpu_limit_gpus after scanning a 2-GPU task t1 invalidates baseline and forces rescan."""
+    h = _Harness(tmp_path)
+    t1, t2 = h.submit_group(
+        ["a6-cross-1", "a6-cross-2"],
+        worker_delta={
+            _MACHINE_A.value: {"scheduling_role": "primary", "gpu_limit_gpus": 4},
+            _MACHINE_B.value: {"scheduling_role": "primary", "gpu_limit_gpus": 4},
+        },
+        idem_key="idem-a6-cross",
+        offset_s=0,
+    )
+    # t1 is ALREADY queued and needs 2 GPUs (eligible on _MACHINE_B with gpu_limit_gpus=4 during step 1).
+    t1_snap = h.tasks.read_task(t1, ensure_durable=True)
+    assert t1_snap is not None
+    h.rewrite_task(
+        t1,
+        tx_id="tx-a6c-gpu-t1",
+        offset_s=2,
+        spec_ref=t1_snap.spec_ref.__class__(
+            **{
+                **{k: getattr(t1_snap.spec_ref, k) for k in t1_snap.spec_ref.__slots__},
+                "lane": Lane.GPU,
+                "requested_gpus": 2,
+            }
+        ),
+    )
+    h.rewrite_task(t2, tx_id="tx-a6c-fail-t2", offset_s=2, phase="failed", active_claim=None, current_attempt=None)
+
+    started = h.control.begin_worker_removal(_GROUP, _MACHINE_A, terminate_running=False, actor=_CLI_ACTOR)
+
+    # Step 1 scans t1 (queued 2-GPU, eligible on m2=4) with budget=1 and yields a cursor carrying scan_baseline.
+    step1 = h.control.complete_worker_removal_step(
+        WorkerRemovalStepRequest(
+            group_name=_GROUP,
+            machine_name=_MACHINE_A,
+            obligation_id=started.obligation_id,
+            expected_worker_state_epoch=started.expected_worker_state_epoch,
+            terminate_running=False,
+            updated_at=_ts(3),
+        ),
+        budget=_budget(items_limit=1),
+        actor=_CLI_ACTOR,
+    )
+    assert step1.status == "progressed"
+    assert step1.next_cursor is not None
+    assert step1.next_cursor.get("scan_baseline") is not None
+    h.commit_step(started.obligation_id, step1, tx_id="tx-a6c-step-1", offset_s=4)
+
+    # Between page 1 and page 2: reduce m2 gpu_limit_gpus so already-scanned t1 (2 GPUs) becomes stranded!
+    h.control.update_group_workers(
+        GroupWorkerUpdateRequest(group_name=_GROUP, worker_updates={_MACHINE_B.value: {"gpu_limit_gpus": 1}}),
+        actor=_CLI_ACTOR,
+        updated_at=_ts(5),
+    )
+
+    # Step 2 scans t2 (failed), hits final commit, detects baseline drift (CAS_CONFLICT),
+    # refuses removing, and returns a reset cursor with empty blocking_task_ids.
+    step2 = h.control.complete_worker_removal_step(
+        WorkerRemovalStepRequest(
+            group_name=_GROUP,
+            machine_name=_MACHINE_A,
+            obligation_id=started.obligation_id,
+            expected_worker_state_epoch=started.expected_worker_state_epoch,
+            terminate_running=False,
+            cursor=dict(step1.next_cursor),
+            updated_at=_ts(6),
+        ),
+        budget=_budget(items_limit=10),
+        actor=_CLI_ACTOR,
+    )
+    assert step2.status == "waiting"
+    assert step2.reason is not None and step2.reason.code == "cas_conflict"
+    assert step2.payload_updates == {"blocking_task_ids": ()}
+    assert step2.next_cursor is not None
+    assert step2.next_cursor.get("item_index") == 0
+    grp_mid = h.groups.read_group(_GROUP, ensure_durable=True)
+    assert grp_mid is not None and grp_mid.worker_set[_MACHINE_A.value].state == "draining"
+    h.commit_step(started.obligation_id, step2, tx_id="tx-a6c-step-2", offset_s=7)
+
+    # Step 3 rescans and catches t1 as stranded under the reduced gpu_limit_gpus=1 policy.
+    step3 = h.control.complete_worker_removal_step(
+        WorkerRemovalStepRequest(
+            group_name=_GROUP,
+            machine_name=_MACHINE_A,
+            obligation_id=started.obligation_id,
+            expected_worker_state_epoch=started.expected_worker_state_epoch,
+            terminate_running=False,
+            cursor=dict(step2.next_cursor),
+            updated_at=_ts(8),
+        ),
+        budget=_budget(items_limit=10),
+        actor=_CLI_ACTOR,
+    )
+    assert step3.status == "waiting"
+    assert step3.payload_updates is not None
+    assert step3.payload_updates.get("blocking_task_ids") == (t1.value,)
+
+
+def test_a6_earliest_active_wrap_preserves_scan_baseline_and_catches_retried_task(tmp_path: Path) -> None:
+    """A-6: wrapping to earliest_active MUST preserve scan_baseline so an earlier retried task is not missed."""
+    from qqtools.plugins.qexp.kernel import TxSubjectKind
+    from qqtools.plugins.qexp.project.scope_fence import ScopeTouch
+
+    h = _Harness(tmp_path)
+    t_a, t_b = h.submit_group(
+        ["a6-wrap-a", "a6-wrap-b"],
+        worker_delta={
+            _MACHINE_A.value: {"scheduling_role": "primary", "gpu_limit_gpus": 4},
+            _MACHINE_B.value: {"scheduling_role": "primary", "gpu_limit_gpus": 4},
+        },
+        idem_key="idem-a6-wrap",
+        offset_s=0,
+    )
+    h.rewrite_task(
+        t_a,
+        tx_id="tx-a6w-fail-a",
+        offset_s=2,
+        phase="failed",
+        placement=TaskPlacement(mode=PlacementMode.MACHINES, machines=(_MACHINE_A,)),
+        active_claim=None,
+        current_attempt=None,
+    )
+    h.set_task_active(t_b, machine_name=_MACHINE_A, attempt_number=1, fencing_token=1, attempt_phase="running")
+
+    started = h.control.begin_worker_removal(_GROUP, _MACHINE_A, terminate_running=False, actor=_CLI_ACTOR)
+
+    # Pass 1: scans t_a (failed), sees t_b (active on _MACHINE_A), wraps to earliest_active=t_b WITH scan_baseline.
+    pass1 = h.control.complete_worker_removal_step(
+        WorkerRemovalStepRequest(
+            group_name=_GROUP,
+            machine_name=_MACHINE_A,
+            obligation_id=started.obligation_id,
+            expected_worker_state_epoch=started.expected_worker_state_epoch,
+            terminate_running=False,
+            updated_at=_ts(3),
+        ),
+        budget=_budget(items_limit=10),
+        actor=_CLI_ACTOR,
+    )
+    assert pass1.status == "waiting"
+    assert pass1.next_cursor is not None
+    assert pass1.next_cursor.get("item_index") == 1
+    assert pass1.next_cursor.get("scan_baseline") is not None
+    h.commit_step(started.obligation_id, pass1, tx_id="tx-a6w-step-1", offset_s=4)
+
+    # Retry t_a (failed -> queued) and bump ready:group.<name>, then finish t_b.
+    scope_key = ScopeKey(f"ready:group.{_GROUP.value}")
+    h.rewrite_task(t_a, tx_id="tx-a6w-retry-a", offset_s=5, phase="queued", active_claim=None, current_attempt=None)
+    with h.locks.acquire_specs(
+        (
+            LockSpec(h.locks.schema_key(), mode="shared", create=False),
+            LockSpec(h.locks.scope_key(scope_key), mode="exclusive"),
+        )
+    ):
+        h.control._rt.deps.scope_fences.mark_pending_pre_write(  # noqa: SLF001
+            ScopeTouch(
+                scope_key=scope_key,
+                entity_kind="task",
+                subject_kind=TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                subject_id=t_a.value,
+                min_source_rev=3,
+                op_kind="retry",
+            ),
+            tx_id=TxId("tx-a6w-retry-a"),
+            updated_at=_ts(5),
+            actor=_CLI_ACTOR,
+            bump_on_existing=True,
+        )
+    h.rewrite_task(t_b, tx_id="tx-a6w-done-b", offset_s=6, phase="succeeded", active_claim=None, current_attempt=None)
+
+    # Pass 2 resumes at t_b (now succeeded), reaches final commit, MUST detect drift against preserved scan_baseline!
+    pass2 = h.control.complete_worker_removal_step(
+        WorkerRemovalStepRequest(
+            group_name=_GROUP,
+            machine_name=_MACHINE_A,
+            obligation_id=started.obligation_id,
+            expected_worker_state_epoch=started.expected_worker_state_epoch,
+            terminate_running=False,
+            cursor=dict(pass1.next_cursor),
+            updated_at=_ts(7),
+        ),
+        budget=_budget(items_limit=10),
+        actor=_CLI_ACTOR,
+    )
+    assert pass2.status == "waiting"
+    assert pass2.reason is not None and pass2.reason.code == "cas_conflict"
+    grp_mid = h.groups.read_group(_GROUP, ensure_durable=True)
+    assert grp_mid is not None and grp_mid.worker_set[_MACHINE_A.value].state == "draining"
+    h.commit_step(started.obligation_id, pass2, tx_id="tx-a6w-step-2", offset_s=8)
+
+    # Pass 3 rescans from index 0 and catches retried t_a as stranded!
+    pass3 = h.control.complete_worker_removal_step(
+        WorkerRemovalStepRequest(
+            group_name=_GROUP,
+            machine_name=_MACHINE_A,
+            obligation_id=started.obligation_id,
+            expected_worker_state_epoch=started.expected_worker_state_epoch,
+            terminate_running=False,
+            cursor=dict(pass2.next_cursor or {}),
+            updated_at=_ts(9),
+        ),
+        budget=_budget(items_limit=10),
+        actor=_CLI_ACTOR,
+    )
+    assert pass3.status == "waiting"
+    assert pass3.payload_updates is not None
+    assert pass3.payload_updates.get("blocking_task_ids") == (t_a.value,)
+
+
+def test_a6_legacy_signed_cursor_without_baseline_verifies_and_restarts(tmp_path: Path) -> None:
+    """A-6: pre-change raw HMAC-signed cursors omitting 'scan_baseline' verify cleanly for both families."""
+    import hashlib
+    import hmac
+
+    from qqtools.plugins.qexp import storage as st_mod
+    from qqtools.plugins.qexp.project.obligations import CommitObligationStepRequest
+
+    def _raw_legacy_signed_cursor(
+        *,
+        obligation_id: str,
+        group_name: str,
+        generation: int,
+        item_index: int,
+        mac_key: str,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "interval_source": "hot",
+            "interval_page_ref": None,
+            "interval_page_digest": None,
+            "interval_index": 0,
+            "interval_op_id": None,
+            "page_index": 0,
+            "item_index": item_index,
+            "resolved_interval": None,
+            "pending_task_id": None,
+            "pending_task_seq": None,
+            "pending_page_item_count": 0,
+            "manifest_verified": False,
+            "manifest_index_ref": None,
+            "manifest_index_digest": None,
+            "resolved_page_ref": None,
+            "index_stack": [],
+            "index_leaves_seen": 0,
+            "index_leaf_ref": None,
+            "index_leaf_digest": None,
+            "index_leaf_start_page": 0,
+            "index_leaf_count": 0,
+            "detached_page_ref": None,
+            "detached_page_digest": None,
+            "earliest_active": None,
+            "staged_task_rev": None,
+            "staged_task_incarnation": None,
+            "staged_owner_scope": None,
+            "staged_claim_machine": None,
+            "staged_claim_attempt_id": None,
+            "staged_claim_fencing_token": None,
+            "obligation_id": obligation_id,
+            "group_name": group_name,
+            "generation": generation,
+        }
+        assert "scan_baseline" not in body
+        mac = hmac.new(
+            bytes.fromhex(mac_key),
+            st_mod.canonical_json_bytes(body, record_type="cursor_mac_body"),
+            hashlib.sha256,
+        ).hexdigest()
+        return {**body, "cursor_mac": mac}
+
+    h = _Harness(tmp_path)
+    t1, t2 = h.submit_group(
+        ["a6-leg-1", "a6-leg-2"],
+        worker_delta={
+            _MACHINE_A.value: {"scheduling_role": "primary", "gpu_limit_gpus": 4},
+            _MACHINE_B.value: {"scheduling_role": "primary", "gpu_limit_gpus": 4},
+        },
+        idem_key="idem-a6-legacy",
+        offset_s=0,
+    )
+    # 1. Verify raw pre-change group_cancel signed cursor verifies and resumes cleanly at item_index=1.
+    cancel_started = h.control.begin_group_cancel(_GROUP, terminate_running=False, actor=_CLI_ACTOR, updated_at=_ts(1))
+    cancel_mac_key = h.control._rt.read_obligation_hmac_key(cancel_started.obligation_id)  # noqa: SLF001
+    assert cancel_mac_key is not None
+    legacy_cancel_cursor = _raw_legacy_signed_cursor(
+        obligation_id=cancel_started.obligation_id.value,
+        group_name=_GROUP.value,
+        generation=cancel_started.high_watermark,
+        item_index=1,
+        mac_key=cancel_mac_key,
+    )
+    cancel_obl = h.obligations.read_obligation_item(cancel_started.obligation_id, ensure_durable=True)
+    assert cancel_obl is not None
+    h.obligations.commit_obligation_step(
+        CommitObligationStepRequest(
+            expected_key=cancel_obl.key,
+            tx_id=TxId("tx-a6l-seed-legacy-cancel"),
+            next_state="PENDING",
+            next_phase="scan_intervals",
+            next_cursor=legacy_cancel_cursor,
+            next_due_at=_ts(2),
+        ),
+        actor=_CLI_ACTOR,
+    )
+    cancel_res = h.control.advance_group_cancel_step(
+        GroupCancelStepRequest(
+            group_name=_GROUP,
+            obligation_id=cancel_started.obligation_id,
+            cursor=legacy_cancel_cursor,
+            updated_at=_ts(2),
+        ),
+        budget=_budget(items_limit=10),
+        actor=_CLI_ACTOR,
+    )
+    assert cancel_res.status == "completed"
+
+    # 2. Verify raw pre-change worker_remove signed cursor verifies cleanly AND restarts from item_index=0.
+    h.rewrite_task(
+        t1,
+        tx_id="tx-a6l-pin-t1",
+        offset_s=3,
+        phase="queued",
+        placement=TaskPlacement(mode=PlacementMode.MACHINES, machines=(_MACHINE_A,)),
+        active_claim=None,
+        current_attempt=None,
+    )
+    h.rewrite_task(t2, tx_id="tx-a6l-fail-t2", offset_s=3, phase="failed", active_claim=None, current_attempt=None)
+
+    started = h.control.begin_worker_removal(_GROUP, _MACHINE_A, terminate_running=False, actor=_CLI_ACTOR)
+    mac_key = h.control._rt.read_obligation_hmac_key(started.obligation_id)  # noqa: SLF001
+    assert mac_key is not None
+    legacy_cursor = _raw_legacy_signed_cursor(
+        obligation_id=started.obligation_id.value,
+        group_name=_GROUP.value,
+        generation=started.expected_worker_state_epoch,
+        item_index=1,
+        mac_key=mac_key,
+    )
+
+    obl = h.obligations.read_obligation_item(started.obligation_id, ensure_durable=True)
+    assert obl is not None
+    h.obligations.commit_obligation_step(
+        CommitObligationStepRequest(
+            expected_key=obl.key,
+            tx_id=TxId("tx-a6l-seed-legacy"),
+            next_state="PENDING",
+            next_phase="drain_worker",
+            next_cursor=legacy_cursor,
+            next_due_at=_ts(4),
+        ),
+        actor=_CLI_ACTOR,
+    )
+
+    # First step verifies legacy HMAC cleanly, refuses to attach a baseline to item_index=1, and restarts at index 0.
+    step1 = h.control.complete_worker_removal_step(
+        WorkerRemovalStepRequest(
+            group_name=_GROUP,
+            machine_name=_MACHINE_A,
+            obligation_id=started.obligation_id,
+            expected_worker_state_epoch=started.expected_worker_state_epoch,
+            terminate_running=False,
+            cursor=legacy_cursor,
+            updated_at=_ts(5),
+        ),
+        budget=_budget(items_limit=10),
+        actor=_CLI_ACTOR,
+    )
+    assert step1.status == "waiting"
+    assert step1.reason is not None and step1.reason.code == "cas_conflict"
+    assert step1.next_cursor is not None
+    assert step1.next_cursor.get("item_index") == 0
+    assert step1.next_cursor.get("scan_baseline") is not None
+    h.commit_step(started.obligation_id, step1, tx_id="tx-a6l-step-1", offset_s=6)
+
+    # Second step scans from index 0 and catches t1!
+    step2 = h.control.complete_worker_removal_step(
+        WorkerRemovalStepRequest(
+            group_name=_GROUP,
+            machine_name=_MACHINE_A,
+            obligation_id=started.obligation_id,
+            expected_worker_state_epoch=started.expected_worker_state_epoch,
+            terminate_running=False,
+            cursor=dict(step1.next_cursor),
+            updated_at=_ts(7),
+        ),
+        budget=_budget(items_limit=10),
+        actor=_CLI_ACTOR,
+    )
+    assert step2.status == "waiting"
+    assert step2.payload_updates is not None
+    assert step2.payload_updates.get("blocking_task_ids") == (t1.value,)

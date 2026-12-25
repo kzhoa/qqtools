@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-23
+updated_at: 2026-12-24
 archived_at:
 ---
 
@@ -21,8 +21,8 @@ Governing budgets (Linux, Python 3.13, healthy local storage, default 120s bound
 | Budget / Gate | Limit | Enforcement / Live Path |
 | --- | --- | --- |
 | Format-7 static architecture & lock-rank gates | Fast unit gate | `tests/unit/qexp/gates/` (`test_layer_dag.py`, `test_l4_boundaries.py`, `test_lock_ranks.py`) & `tests/unit/qexp/project/test_group_control_boundaries.py` |
-| Return-to-convergence (4 healthy-storage Attempts) | ≤ 15 s | Real-process lifecycle convergence assertions in `tests/integration/qexp/test_agent_lifecycle_independence.py`; do not raise to accept failures |
-| Representative lifecycle pytest gate | ≤ 90 s | `tests/integration/qexp/test_agent_lifecycle_independence.py` |
+| Return-to-convergence (4 healthy-storage Attempts) | < 15 s | Real-process 4-Attempt cross-restart convergence assertion (`elapsed < 15.0`) in `tests/integration/qexp/p0/test_execution_lifecycle.py`; do not raise to accept failures |
+| Representative lifecycle performance target | ≤ 90 s (target) | `tests/integration/qexp/test_agent_lifecycle_independence.py` enforces individual convergence deadlines; `scripts/qexp_integration_gate.py` applies the aggregate hard deadline below (no separately enforced 90 s lifecycle gate) |
 | Complete `qexp-integration` aggregate gate | ≤ 600 s soft / 1200 s hard | `scripts/qexp_integration_gate.py` (`DEFAULT_BUDGET_SECONDS = 600.0`, `DEFAULT_HARD_TIMEOUT_SECONDS = 1200.0`, local `ordinary` + serial `epoch_io` + `lifecycle` phases; CI shards preserve 2-phase `ordinary` + `lifecycle`) |
 
 Invariants:
@@ -36,9 +36,17 @@ Invariants:
   `summary.json` under `QEXP_GATE_REPORT_DIR` (default `qexp-gate-reports`), clearing only its own
   known report files on startup. Skipped tests inside the `qexp` integration gate are forbidden;
   over-budget runs fail as `budget_exceeded` and stuck runs terminate as `hard_timeout`.
-- Coverage matrix (LI-01 through LI-09, global idle exit, storage/capacity outage isolation, and
-  protocol contracts) is enforced across `tests/integration/qexp/test_agent_lifecycle_independence.py`,
-  `tests/integration/qexp/p0/`, and `tests/integration/qexp/`.
+- Coverage matrix in `tests/integration/qexp/test_agent_lifecycle_independence.py`:
+  - `LI-01`: `test_li01_training_remains_live_and_is_not_relaunched`
+  - `LI-02`: `test_li02_offline_completion_preserves_exit_results`
+  - `LI-03`: `test_li03_real_peer_cannot_expire_durable_execution`
+  - `LI-04`: `test_li04_sigkill_agent_does_not_kill_runner`
+  - `LI-05`: `test_li05_launch_boundary_has_no_duplicate_authorized_process`, `test_li05_crash_before_and_after_authorization_recovers_without_stranding`, `test_li05_crash_between_process_creation_and_registration_no_duplicate_launch`
+  - `LI-06`: `test_li06_terminal_publication_is_idempotent`, `test_li06_crash_during_terminal_publication_is_idempotent`
+  - `LI-07`: `test_li07_cold_start_and_dynamic_bindings_isolate_identity`
+  - `LI-08`: `test_li08_offline_cancellation_is_honored`
+  - `LI-09`: *Unmapped* (no `LI-09` test label currently exists under `tests/`).
+- Additional lifecycle coverage (global idle exit in `tests/integration/qexp/test_agent_lifecycle_independence.py` and `tests/integration/qexp/agent/test_reactor.py`, storage/capacity outage isolation, and protocol contracts) remains enforced across `tests/integration/qexp/test_agent_lifecycle_independence.py`, `tests/integration/qexp/p0/`, and `tests/integration/qexp/`.
 
 ## Active work and indexed history
 
@@ -57,8 +65,9 @@ only, retained as a historical reference point rather than a Format-7 benchmark)
 - **Format-7 Observation & Group-wait bounds:** Format-7 replaces legacy SQLite caches with 6
   key-prefixed CoW views (`0` primary, `1` `by_group`, `2` `by_history`, `3` `by_active`, `4`
   `by_name`, `5` `deletion_floors`) inside 16 `obs:00..0f` shards governed by `kernel.WorkBudget`
-  and paginated `#3 ObserveScopeState` (supporting Groups `> 200` tasks within the 128 KiB / 256 KiB
-  `QXP2` worker frame bounds).
+  and paginated `#3 ObserveScopeState` (supporting Groups `> 200` tasks within the 64 KiB default
+  request/response payload limits, 128 KiB observation response cap, and 256 KiB global `QXP2`
+  frame bound).
 
 ### Current gate scope
 
@@ -73,6 +82,12 @@ only, retained as a historical reference point rather than a Format-7 benchmark)
   Group-wait pagination beyond 200 tasks through the real `QXP2` worker codec, `WorkBudget`
   exhaustion fail-closed guarantees, and two-endpoint Class A mount qualification logic (noting
   single-host tests validate probe logic and state machines, not physical multi-host NFS semantics).
+  Targeted W6 suites under `tests/integration/qexp/` cover authority races
+  (`project/test_authority_races.py`), progress registration fencing races
+  (`app/test_progress_registration_races.py`), maintenance convergence
+  (`projections/test_maintenance_convergence.py`), public CLI/JSON contracts
+  (`app/test_public_contracts.py`), timed wait setup (`app/test_timed_wait_setup.py`), and
+  v1.5.0 compatibility freeze checks (`test_v150_compatibility_and_freeze.py`).
 - Task pagination is opt-in live keyset traversal (`ObservationCursor`, not a frozen snapshot);
   unlimited full-history dumps remain outside the bounded-history promise.
 
@@ -81,11 +96,15 @@ only, retained as a historical reference point rather than a Format-7 benchmark)
 *Historical reference qualification snapshot (`2026-10-03`, Linux, Python 3.13, warm-cache `/tmp`,
 stubbed lease eligibility isolating roster selection; retained as a reference envelope):*
 
-Declared steady-state agent bounds:
-- ≤ `4` dormant checkpoint/hint probes per scheduler cycle
-- ≤ `64` dormant registration renewals per heartbeat
-- `ceil(N / 4)` probe rounds worst-case to observe a wake
-- ≤ `100 ms` p95 for one unchanged steady cycle (`O(N)` work confined to startup/handoff)
+Current Format-7 selection caps (not standalone end-to-end latency guarantees):
+- ≤ `4` dormant cold probes per cycle (`DORMANT_COLD_PROBES_PER_CYCLE = 4` in `agent/working_set.py`, gated by `DAEMON_COLD_RESCAN_SECONDS = 5.0` / `ON_DEMAND_COLD_RESCAN_SECONDS = 60.0`, exclusions, and busy bindings)
+- ≤ `64` dormant registration renewals per selection window (`RENEWAL_ROTATION_WINDOW = 64` in `agent/dispatch.py`)
+- Selection passes iterate `tuple(self._dormant_roster)` / `tuple(self._roster)` (`O(N)` traversal per pass); wake latency depends on eligible-probe rounds, cold-rescan interval delay, and host/storage contention.
+
+The dated `2026-10-03` table below is preserved as a **historical warm-cache reference envelope**,
+not a current Format-7 benchmark or proof that `O(N)` work is confined to startup/handoff.
+Requalification is required before citing the `100 ms` p95 or `ceil(N / 4)` figures as Format-7
+guarantees.
 
 | Registered Projects | Startup (s) | Steady mean / p95 (ms) | Project truth probes (200 cycles) | Lease renewals | Wake rounds / bound | FD delta | RSS delta |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

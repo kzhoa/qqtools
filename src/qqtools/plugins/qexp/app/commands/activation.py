@@ -40,6 +40,7 @@ from ...machine import (
     LifecycleHandoffRecord,
     LifecycleHandover,
     LifecycleOwner,
+    MachineConfigStore,
     MachineError,
     MachineIdentity,
     MachinePaths,
@@ -468,6 +469,12 @@ def _spawn_locked(
             box.append(("recheck", None, None, None))
             return None
         new_id = InstanceId(secrets.token_hex(16))
+        if spawn_agent is None:
+            try:
+                MachineConfigStore(paths).load_readonly()
+            except MachineError as exc:
+                box.append(("done", None, None, _failed(exc.code, str(exc))))
+                return _to_stopped(cur, handover=None)
         try:
             handle = (
                 _default_spawn_agent(paths, instance_id=new_id)

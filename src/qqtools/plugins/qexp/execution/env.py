@@ -73,7 +73,7 @@ TASK_ENV_CURATED_KEYS: Final[frozenset[str]] = TOOLCHAIN_ENV_KEYS | PORTABLE_ENV
 
 GUARDIAN_TARGET_ENV_PREFIX: Final[str] = "QEXP_GUARDIAN_TARGET_"
 _PROGRESS_ENV_PREFIX: Final[str] = "QEXP_PROGRESS_"
-_RUN_METADATA_ENV_KEYS: Final[frozenset[str]] = frozenset({"QEXP_TASK_ID", "QEXP_GROUP_NAME", "QEXP_ATTEMPT_NUMBER"})
+_RESERVED_ENV_PREFIX: Final[str] = "QEXP_"
 _INHERIT_MODES: Final[frozenset[str]] = frozenset({"auto", "local", "none"})
 
 _TASK_ENV_DOC_KEYS: Final[frozenset[str]] = frozenset(
@@ -296,8 +296,7 @@ def resolve_task_env(
     """Resolve the exact child environment for one Attempt launch.
 
     Precedence (lowest to highest):
-    1. ``base_env`` with stale ``QEXP_TASK_ID``, ``QEXP_GROUP_NAME``,
-       ``QEXP_ATTEMPT_NUMBER``, ``QEXP_PROGRESS_*``, and ``QEXP_GUARDIAN_TARGET_*`` stripped.
+    1. ``base_env`` with all inherited ``QEXP_*`` variables stripped.
     2. Curated 15-key submit-time env according to ``inherit_mode`` and machine equality.
     3. Validated ``explicit_env`` overrides (reserved keys strictly rejected).
     4. qexp-owned run metadata (``QEXP_TASK_ID``, ``QEXP_GROUP_NAME``,
@@ -349,13 +348,7 @@ def resolve_task_env(
             raise _fail_env(f"attempt_number is invalid: {exc}") from exc
 
     validated_progress = _validate_progress_env(progress_env)
-    child_env = {
-        key: value
-        for key, value in base_env.items()
-        if key not in _RUN_METADATA_ENV_KEYS
-        and not key.startswith(_PROGRESS_ENV_PREFIX)
-        and not key.startswith(GUARDIAN_TARGET_ENV_PREFIX)
-    }
+    child_env = {key: value for key, value in base_env.items() if not key.startswith(_RESERVED_ENV_PREFIX)}
 
     resolved_task_id = validated_task_id
     if task_env_doc is not None:

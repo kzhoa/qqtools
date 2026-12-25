@@ -39,7 +39,10 @@ from .registry import OutputKind, RenderContext, Renderer, format_reason_ref
 
 _EM_DASH: Final[str] = "\u2014"
 _FORMAT7_GUIDANCE: Final[str] = (
-    "Format-7 projects require no in-place upgrade. Use the external offline migration tool for legacy Format 5/6 roots."
+    "Format-7 projects require no in-place upgrade and no offline migration converter is shipped. "
+    "For legacy Format 5/6 roots, follow the L3 archive-and-reinitialize cutover runbook in "
+    "docs/spec/qexp/qexp_upgrade_guide.md: drain and stop v1.4 agents/workloads, archive legacy "
+    ".qexp and machine runtime roots, then reinitialize with `qexp agent init` and `qexp project init`."
 )
 
 
@@ -359,20 +362,39 @@ def render_doctor_verify(payload: Any, ctx: RenderContext) -> str:
     return "\n".join(p for p in blocks if p)
 
 
+def _is_stale_converter_text(text: str) -> bool:
+    low = text.lower()
+    return "external offline migration" in low or "external migration tool" in low
+
+
 def render_doctor_repair(payload: Any, ctx: RenderContext) -> str:
     """Render ``DOCTOR_REPAIR`` for project or agent diagnostics repair results."""
     data, style = _as_map(payload), _style(ctx)
     shared_root, runtime_root = _scalar(data.get("shared_root")), _scalar(data.get("runtime_root"))
+    outcome = _scalar(data.get("outcome"))
     blocked = data["blocked"] if _is_seq(data.get("blocked")) else ()
     blocked_count = data.get("blocked_count", len(blocked))
-    hero_state = "blocked" if blocked_count else ("degraded" if data.get("complete") is False else "completed")
+    if outcome == "blocked" or blocked_count:
+        hero_state = "blocked"
+    elif outcome == "partial" or data.get("complete") is False:
+        hero_state = "degraded"
+    else:
+        hero_state = "completed"
     blocks = [render_hero(Hero(state=hero_state, title=f"Repair {shared_root or runtime_root or 'target'}"), style)]
+    blocks.extend(_cov_cues(data, style, ctx.details))
+    findings_omitted = data.get("findings_omitted")
+    omitted_in_blocked = any("omitted" in str(b).lower() for b in blocked)
+    show_omitted_row = bool(findings_omitted) and not omitted_in_blocked
     if "rebuilt_observation_shards" in data or "rank_repaired" in data:
         _kv(
             blocks,
             "Repair Summary",
             (
                 ("Shared root", shared_root),
+                ("Outcome", outcome),
+                ("Phase", _scalar(data.get("phase"))),
+                ("Complete", data.get("complete")),
+                ("Rerun required", data.get("rerun_required")),
                 ("Rank repaired", data.get("rank_repaired")),
                 ("Rank max", data.get("rank_max")),
                 ("Obligation steps", data.get("obligation_steps")),
@@ -380,6 +402,8 @@ def render_doctor_repair(payload: Any, ctx: RenderContext) -> str:
                 ("Observation shards rebuilt", data.get("rebuilt_observation_shards")),
                 ("Ready owners rebuilt", data.get("rebuilt_ready_owners")),
                 ("Dependency shards rebuilt", data.get("rebuilt_dependency_shards")),
+                ("Blocked count", blocked_count if "blocked_count" in data else None),
+                ("Findings omitted", findings_omitted if show_omitted_row else None),
             ),
             style,
         )
@@ -401,14 +425,49 @@ def render_doctor_repair(payload: Any, ctx: RenderContext) -> str:
             blocks,
             "Repair Summary",
             (
+                ("Outcome", outcome),
                 ("Repaired count", data.get("repaired_count", len(repaired))),
                 ("Blocked count", blocked_count),
+                ("Findings omitted", findings_omitted if show_omitted_row else None),
                 ("Complete", data.get("complete")),
+                ("Rerun required", data.get("rerun_required")),
                 ("Phase", _scalar(data.get("phase"))),
+                ("Next due at", _scalar(data.get("next_due_at"))),
                 ("Message", _scalar(data.get("message"))),
             ),
             style,
         )
+    if ctx.details:
+        scope = data.get("scope")
+        if isinstance(scope, Mapping) and scope:
+            _kv(
+                blocks,
+                "Scope",
+                (
+                    ("Kind", _scalar(scope.get("kind"))),
+                    ("Project ID", _scalar(scope.get("project_id"))),
+                    ("Work generation", _scalar(scope.get("work_generation"))),
+                    ("Next cursor", "available" if data.get("next_cursor") else "none"),
+                ),
+                style,
+            )
+        budget = data.get("budget")
+        if isinstance(budget, Mapping) and budget:
+            exhausted = budget.get("exhausted")
+            reason = _scalar(budget.get("exhausted_reason"))
+            _kv(
+                blocks,
+                "Budget",
+                (
+                    ("Items", f"{budget.get('items_used', 0)}/{budget.get('items_limit', 0)}"),
+                    ("Operations", f"{budget.get('operations_used', 0)}/{budget.get('operations_limit', 0)}"),
+                    ("Bytes", f"{budget.get('bytes_used', 0)}/{budget.get('bytes_limit', 0)}"),
+                    ("Elapsed ms", budget.get("elapsed_ms")),
+                    ("Soft deadline ms", budget.get("soft_deadline_ms")),
+                    ("Exhausted", f"yes ({reason})" if exhausted and reason else ("yes" if exhausted else "no")),
+                ),
+                style,
+            )
     blocks.extend(
         render_cue(Cue(text=f"Blocked: {encode_display_text(str(item))}", tone="blocking"), style) for item in blocked
     )
@@ -489,7 +548,12 @@ def render_clean(payload: Any, ctx: RenderContext) -> str:
         blocks.extend(rail_indent(f"obligation  {encode_display_text(str(oid))}", style) for oid in obs)
         return "\n".join(p for p in blocks if p)
     if dry_run:
-        eligible = [str(t) for t in candidates if str(t) not in blockers]
+        if unverified:
+            eligible = []
+        elif _is_seq(data.get("eligible_task_ids")):
+            eligible = [str(t) for t in data["eligible_task_ids"]]
+        else:
+            eligible = [str(t) for t in candidates if str(t) not in blockers]
         blocks.append(rail_indent(f"{len(eligible)} eligible, {len(blockers)} blocked. No metadata deleted.", style))
         blocks.extend(rail_indent(f"eligible  {encode_display_text(t)}", style) for t in eligible)
     else:
@@ -865,22 +929,41 @@ def _render_upgrade_view(title: str, payload: Any, ctx: RenderContext) -> str:
         hero_state, scalar = "unverified", status or "unverified"
     else:
         hero_state, scalar = "degraded", status or "unverified"
+    cov_data = data
+    raw_cov = data.get("coverage")
+    if raw_cov is not None:
+        cmap = dict(_as_map(raw_cov))
+        cov_reason = cmap.get("reason")
+        if cov_reason is not None and _is_stale_converter_text(_reason_text(cov_reason)):
+            cmap["reason"] = None
+            cov_data = {**data, "coverage": cmap}
     blocks = [
         render_hero(Hero(state=hero_state, title=title, scalar=scalar), style),
-        *_cov_cues(data, style, ctx.details),
+        *_cov_cues(cov_data, style, ctx.details),
     ]
     msg = _scalar(data.get("message"))
+    if msg and _is_stale_converter_text(msg):
+        msg = (
+            f"Legacy Format-{schema_format} project is unsupported; no in-place upgrade is available."
+            if schema_format in {5, 6}
+            else "Legacy project format is unsupported; no in-place upgrade is available."
+        )
+    guidance = _scalar(data.get("guidance"))
+    if not guidance or _is_stale_converter_text(guidance):
+        guidance = _FORMAT7_GUIDANCE
     fallback_msg = (
         "No in-place upgrade is active; core runtime supports Format-7 only."
         if verified_format7
         else "Project schema format could not be verified."
     )
     blocks.append(rail_indent(encode_display_text(msg) if msg else fallback_msg, style))
-    blocks.append(
-        render_cue(
-            Cue(text=_scalar(data.get("guidance")) or _FORMAT7_GUIDANCE, tone="blocking" if legacy else "info"), style
-        )
-    )
+    blocks.append(render_cue(Cue(text=guidance, tone="blocking" if legacy else "info"), style))
+    err_text = _reason_text(data["error"]) if data.get("error") is not None else None
+    if err_text and _is_stale_converter_text(err_text):
+        err_text = None
+    reason_text = _reason_text(reason) if reason is not None else None
+    if reason_text and _is_stale_converter_text(reason_text):
+        reason_text = None
     _kv(
         blocks,
         "Upgrade Details",
@@ -894,12 +977,16 @@ def _render_upgrade_view(title: str, payload: Any, ctx: RenderContext) -> str:
             ("Changed", data.get("changed")),
             ("Repair ID", _scalar(data.get("repair_id"))),
             ("Target", _scalar(data.get("target"))),
-            ("Error", _reason_text(data["error"]) if data.get("error") is not None else None),
-            ("Reason", _reason_text(reason) if reason is not None else None),
+            ("Error", err_text),
+            ("Reason", reason_text),
         ),
         style,
     )
-    blocks.extend(_warn_cues(data.get("warnings"), style))
+    raw_warnings = data.get("warnings")
+    warnings = (
+        [w for w in raw_warnings if not _is_stale_converter_text(str(w))] if _is_seq(raw_warnings) else raw_warnings
+    )
+    blocks.extend(_warn_cues(warnings, style))
     return "\n".join(p for p in blocks if p)
 
 

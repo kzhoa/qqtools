@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from enum import IntEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, Literal, NoReturn
+from typing import Any, Final, Literal, NoReturn, Protocol
 
 from .. import kernel
 from .. import storage as storage_mod
@@ -704,12 +704,23 @@ def _build_lock_specs(
     return tuple(specs)
 
 
+class _MarkScopesFn(Protocol):
+    def __call__(
+        self,
+        live_slot: GatherSlotSnapshot,
+        mutated_tasks: Sequence[TaskAggregate | None] = (),
+        *,
+        mark_slot: bool = True,
+    ) -> None: ...
+
+
 def _build_scope_touches(
     *,
     machine_name: kernel.MachineName,
     next_gather_rev: int,
     op_kind: str,
     task_entries: Sequence[tuple[kernel.TaskId, kernel.ScopeKey | None, int]],
+    include_slot: bool = True,
 ) -> tuple[ScopeTouch, ...]:
     """Build coalesced pre-write touches for ``ready:gather.<machine>`` and all owner/obs scopes."""
     by_scope: dict[kernel.ScopeKey, list[tuple[kernel.TaskId, int]]] = {}
@@ -718,17 +729,19 @@ def _build_scope_touches(
             by_scope.setdefault(owner_scope, []).append((task_id, min_rev))
         by_scope.setdefault(observation_shard_scope_key(task_id), []).append((task_id, min_rev))
 
-    touches: list[ScopeTouch] = [
-        ScopeTouch(
-            scope_key=kernel.ScopeKey(f"ready:gather.{machine_name.value}"),
-            entity_kind="gather",
-            subject_kind=None,
-            subject_id=machine_name.value,
-            min_source_rev=next_gather_rev,
-            op_kind=op_kind,
-            domain_meta_updates={"gather_rev": next_gather_rev},
+    touches: list[ScopeTouch] = []
+    if include_slot:
+        touches.append(
+            ScopeTouch(
+                scope_key=kernel.ScopeKey(f"ready:gather.{machine_name.value}"),
+                entity_kind="gather",
+                subject_kind=None,
+                subject_id=machine_name.value,
+                min_source_rev=next_gather_rev,
+                op_kind=op_kind,
+                domain_meta_updates={"gather_rev": next_gather_rev},
+            )
         )
-    ]
     for scope_key in sorted(by_scope):
         entries = by_scope[scope_key]
         unique_tasks = {tid for tid, _ in entries}
@@ -1174,37 +1187,58 @@ class GatherStore:
         machine_name: kernel.MachineName,
         slot: GatherSlotSnapshot,
         loaded_tasks: Sequence[TaskAggregate | None],
+        mutated_tasks: Sequence[TaskAggregate | None],
+        mark_slot: bool,
         op_kind: str,
         tx_id: kernel.TxId,
         actor: kernel.VerifiedActor,
         updated_at: str,
     ) -> None:
-        """Acquire ``PROJECT_CONFIG(69, SH)`` (if Class A) + ``sorted 81(EX)`` and mark scopes dirty."""
+        """Acquire ``PROJECT_CONFIG(69, SH)`` (if Class A) + ``sorted 81(EX)`` and mark only mutated scopes dirty."""
         next_gather_rev = 1 if slot.rev is None else slot.rev.value + 1
-        task_entries: list[tuple[kernel.TaskId, kernel.ScopeKey | None, int]] = []
+        lock_task_entries: list[tuple[kernel.TaskId, kernel.ScopeKey | None, int]] = []
         for ref in (slot.active_target, slot.arming_old_target, slot.arming_new_target):
             if ref is not None:
-                task_entries.append((ref.task_id, _owner_scope_from_ref(ref), 0))
+                lock_task_entries.append((ref.task_id, _owner_scope_from_ref(ref), 0))
         for task in loaded_tasks:
             if task is not None:
                 min_rev = 1 if task.rev is None else task.rev.value + 1
-                task_entries.append((task.task_id, _owner_scope_from_task(task), min_rev))
-        touches = _build_scope_touches(
+                lock_task_entries.append((task.task_id, _owner_scope_from_task(task), min_rev))
+        lock_touches = _build_scope_touches(
             machine_name=machine_name,
             next_gather_rev=next_gather_rev,
             op_kind=op_kind,
-            task_entries=task_entries,
+            task_entries=lock_task_entries,
+            include_slot=True,
+        )
+        mark_task_entries: list[tuple[kernel.TaskId, kernel.ScopeKey | None, int]] = []
+        for task in mutated_tasks:
+            if task is not None:
+                min_rev = 1 if task.rev is None else task.rev.value + 1
+                mark_task_entries.append((task.task_id, _owner_scope_from_task(task), min_rev))
+        mark_touches = _build_scope_touches(
+            machine_name=machine_name,
+            next_gather_rev=next_gather_rev,
+            op_kind=op_kind,
+            task_entries=mark_task_entries,
+            include_slot=mark_slot,
         )
         post_specs: list[LockSpec] = []
         if self._tx.require_class_a_for_multiwriter:
             post_specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
-        post_specs.extend(LockSpec(self._locks.scope_key(touch.scope_key), mode="exclusive") for touch in touches)
+        post_specs.extend(LockSpec(self._locks.scope_key(touch.scope_key), mode="exclusive") for touch in lock_touches)
         acquisitions = stack.enter_context(self._locks.acquire_specs(post_specs))
         self._ensure_acquisitions(acquisitions)
         if self._tx.require_class_a_for_multiwriter:
             self._tx.config_store.require_multiwriter_qualified()
-        for touch in touches:
-            self._scope_fences.mark_pending_pre_write(touch, tx_id=tx_id, updated_at=updated_at, actor=actor)
+        for touch in mark_touches:
+            self._scope_fences.mark_pending_pre_write(
+                touch,
+                tx_id=tx_id,
+                updated_at=updated_at,
+                actor=actor,
+                bump_on_existing=True,
+            )
 
     def _run_gather_step(
         self,
@@ -1220,7 +1254,10 @@ class GatherStore:
         actor: kernel.VerifiedActor,
         updated_at: str,
         mutation_fence: storage_mod.MutationFence | None,
-        action: Callable[[set[kernel.ScopeKey]], tuple[Any, Sequence[DomainEvent]]],
+        action: Callable[
+            [set[kernel.ScopeKey], _MarkScopesFn],
+            tuple[Any, Sequence[DomainEvent]],
+        ],
         extra_task_entries: Sequence[tuple[kernel.TaskId, kernel.ScopeKey | None, int]] = (),
     ) -> TxCommitResult[Any]:
         lock_specs = _build_lock_specs(
@@ -1240,15 +1277,82 @@ class GatherStore:
             ],
         )
         planned_scopes = {touch.scope_key for touch in touches}
+        seen_paths = {spec.key.canonical_path for spec in lock_specs}
+        scope_locks: list[LockSpec] = []
+        for touch in touches:
+            sk_lock = LockSpec(self._locks.scope_key(touch.scope_key), mode="exclusive")
+            if sk_lock.key.canonical_path not in seen_paths:
+                seen_paths.add(sk_lock.key.canonical_path)
+                scope_locks.append(sk_lock)
+        marked = False
+
+        def _mark_scopes(
+            live_slot: GatherSlotSnapshot,
+            mutated_tasks: Sequence[TaskAggregate | None] = (),
+            *,
+            mark_slot: bool = True,
+        ) -> None:
+            nonlocal marked
+            if marked:
+                return
+            live_gather_rev = 1 if live_slot.rev is None else live_slot.rev.value + 1
+            live_task_entries: list[tuple[kernel.TaskId, kernel.ScopeKey | None, int]] = []
+            for task in mutated_tasks:
+                if task is not None:
+                    live_task_entries.append(
+                        (task.task_id, _owner_scope_from_task(task), 1 if task.rev is None else task.rev.value + 1)
+                    )
+            fresh_touches = _build_scope_touches(
+                machine_name=machine_name,
+                next_gather_rev=live_gather_rev,
+                op_kind=op_kind,
+                task_entries=live_task_entries,
+                include_slot=mark_slot,
+            )
+            if not {touch.scope_key for touch in fresh_touches}.issubset(planned_scopes):
+                raise _PlanChanged()
+            for touch in fresh_touches:
+                self._scope_fences.mark_pending_pre_write(
+                    touch,
+                    tx_id=tx_id,
+                    updated_at=updated_at,
+                    actor=actor,
+                    bump_on_existing=True,
+                )
+            marked = True
+
         return self._tx.run_locked_tx(
-            locks=lock_specs,
-            scope_touches=touches,
+            locks=(*lock_specs, *scope_locks),
+            scope_touches=(),
             tx_id=tx_id,
             actor=actor,
             updated_at=updated_at,
             mutation_fence=mutation_fence,
-            action=lambda: action(planned_scopes),
+            action=lambda: action(planned_scopes, _mark_scopes),
         )
+
+    @staticmethod
+    def _rollback_mutated_tasks(
+        slot: GatherSlotSnapshot,
+        *,
+        new_task: TaskAggregate | None,
+        old_task: TaskAggregate | None,
+    ) -> tuple[TaskAggregate, ...]:
+        mutated: list[TaskAggregate] = []
+        if (
+            slot.arming_old_target is not None
+            and old_task is not None
+            and _matches_binding(old_task, slot.machine_name, slot.arming_old_target)
+        ):
+            mutated.append(old_task)
+        if (
+            slot.arming_new_target is not None
+            and new_task is not None
+            and _matches_binding(new_task, slot.machine_name, slot.arming_new_target)
+            and all(t.task_id != new_task.task_id for t in mutated)
+        ):
+            mutated.append(new_task)
+        return tuple(mutated)
 
     def _rollback_arming_in_lock(
         self,
@@ -1311,7 +1415,10 @@ class GatherStore:
             tx_id = _new_tx_id("gth-arm")
             try:
 
-                def _phase1(planned_scopes: set[kernel.ScopeKey]) -> tuple[Any, Sequence[DomainEvent]]:
+                def _phase1(
+                    planned_scopes: set[kernel.ScopeKey],
+                    mark_scopes: _MarkScopesFn,
+                ) -> tuple[Any, Sequence[DomainEvent]]:
                     slot = self._read_slot_unlocked(req.machine_name, ensure_durable=True)
                     self._assert_locks_cover_slot(slot, groups, tasks, planned_scopes)
                     reg = self._read_registration_under_lock(req.machine_name, machine_lock_held=include_machine)
@@ -1409,6 +1516,7 @@ class GatherStore:
                         updated_at=updated_at,
                         actor=_actor_payload(actor),
                     )
+                    mark_scopes(slot, (), mark_slot=True)
                     committed = self._cas_slot(slot, arming, tx_id=tx_id)
                     affected = [new_target.task_id] + ([] if old_target is None else [old_target.task_id])
                     return ("armed", committed, new_task, decision, None), (_gather_event(committed, tx_id, affected),)
@@ -1456,7 +1564,10 @@ class GatherStore:
             tx_id = _new_tx_id("gth-clr")
             try:
 
-                def _phase2a(planned_scopes: set[kernel.ScopeKey]) -> tuple[Any, Sequence[DomainEvent]]:
+                def _phase2a(
+                    planned_scopes: set[kernel.ScopeKey],
+                    mark_scopes: _MarkScopesFn,
+                ) -> tuple[Any, Sequence[DomainEvent]]:
                     slot = self._read_slot_unlocked(machine_name, ensure_durable=True)
                     self._assert_locks_cover_slot(slot, groups, tasks, planned_scopes)
                     if slot.phase != "ARMING" or slot.op_id != op_id or slot.generation != armed_gen:
@@ -1464,6 +1575,7 @@ class GatherStore:
                     old_task, old_tomb = self._read_task_under_lock(old_target.task_id)
                     self._assert_locks_cover_task(old_task, groups, tasks)
                     if not old_tomb and old_task is not None and _matches_binding(old_task, machine_name, old_target):
+                        mark_scopes(slot, (old_task,), mark_slot=False)
                         updated = self._cas_task_gather_overlay(
                             old_task, None, tx_id=tx_id, actor=actor, updated_at=updated_at, op_id=op_id
                         )
@@ -1514,7 +1626,10 @@ class GatherStore:
             tx_id = _new_tx_id("gth-set")
             try:
 
-                def _phase2b(planned_scopes: set[kernel.ScopeKey]) -> tuple[Any, Sequence[DomainEvent]]:
+                def _phase2b(
+                    planned_scopes: set[kernel.ScopeKey],
+                    mark_scopes: _MarkScopesFn,
+                ) -> tuple[Any, Sequence[DomainEvent]]:
                     slot = self._read_slot_unlocked(machine_name, ensure_durable=True)
                     self._assert_locks_cover_slot(slot, groups, tasks, planned_scopes)
                     if slot.phase != "ARMING" or slot.op_id != op_id or slot.generation != armed_gen:
@@ -1529,6 +1644,11 @@ class GatherStore:
                     )
                     if expected_rev is not None and (new_task is None or new_task.rev != expected_rev):
                         if not (new_task is not None and _matches_binding(new_task, machine_name, new_target)):
+                            mark_scopes(
+                                slot,
+                                self._rollback_mutated_tasks(slot, new_task=new_task, old_task=old_task),
+                                mark_slot=True,
+                            )
                             idle_slot, _cleared, events = self._rollback_arming_in_lock(
                                 slot,
                                 new_task=new_task,
@@ -1560,6 +1680,11 @@ class GatherStore:
                         allow_existing_target=new_target,
                     )
                     if not reg_ok or not eligible:
+                        mark_scopes(
+                            slot,
+                            self._rollback_mutated_tasks(slot, new_task=new_task, old_task=old_task),
+                            mark_slot=True,
+                        )
                         idle_slot, _cleared, events = self._rollback_arming_in_lock(
                             slot,
                             new_task=new_task,
@@ -1578,6 +1703,7 @@ class GatherStore:
                         target_machine=machine_name,
                         generation=new_target.generation,
                     )
+                    mark_scopes(slot, (new_task,), mark_slot=False)
                     updated = self._cas_task_gather_overlay(
                         new_task, binding, tx_id=tx_id, actor=actor, updated_at=updated_at, op_id=op_id
                     )
@@ -1626,7 +1752,10 @@ class GatherStore:
             tx_id = _new_tx_id("gth-act")
             try:
 
-                def _phase3(planned_scopes: set[kernel.ScopeKey]) -> tuple[Any, Sequence[DomainEvent]]:
+                def _phase3(
+                    planned_scopes: set[kernel.ScopeKey],
+                    mark_scopes: _MarkScopesFn,
+                ) -> tuple[Any, Sequence[DomainEvent]]:
                     slot = self._read_slot_unlocked(machine_name, ensure_durable=True)
                     self._assert_locks_cover_slot(slot, groups, tasks, planned_scopes)
                     if slot.phase != "ARMING" or slot.op_id != op_id or slot.generation != armed_gen:
@@ -1658,6 +1787,11 @@ class GatherStore:
                     )
                     overlay_ok = new_task is not None and _matches_binding(new_task, machine_name, new_target)
                     if not reg_ok or not eligible or not overlay_ok:
+                        mark_scopes(
+                            slot,
+                            self._rollback_mutated_tasks(slot, new_task=new_task, old_task=old_task),
+                            mark_slot=True,
+                        )
                         idle_slot, _cleared, events = self._rollback_arming_in_lock(
                             slot,
                             new_task=new_task,
@@ -1668,6 +1802,7 @@ class GatherStore:
                         )
                         fail_reason = reason if not eligible else project_reason(ProjectReasonCode.VALIDATION_FAILED)
                         return ("rejected", idle_slot, new_task, fail_reason), events
+                    mark_scopes(slot, (), mark_slot=True)
                     active_slot = self._cas_slot(
                         slot,
                         GatherSlotSnapshot(
@@ -1915,7 +2050,10 @@ class GatherStore:
             tx_id = _new_tx_id("gth-unl")
             try:
 
-                def _action(planned_scopes: set[kernel.ScopeKey]) -> tuple[Any, Sequence[DomainEvent]]:
+                def _action(
+                    planned_scopes: set[kernel.ScopeKey],
+                    mark_scopes: _MarkScopesFn,
+                ) -> tuple[Any, Sequence[DomainEvent]]:
                     slot = self._read_slot_unlocked(target_machine, ensure_durable=True)
                     self._assert_locks_cover_slot(slot, groups, tasks, planned_scopes)
                     task, is_tomb = self._read_task_under_lock(task_id)
@@ -1969,6 +2107,11 @@ class GatherStore:
                         )
                         self._assert_locks_cover_task(old_task, groups, tasks)
                         self._assert_locks_cover_task(new_task, groups, tasks)
+                        mark_scopes(
+                            slot,
+                            self._rollback_mutated_tasks(slot, new_task=new_task, old_task=old_task),
+                            mark_slot=True,
+                        )
                         idle_slot, _cleared, rb_events = self._rollback_arming_in_lock(
                             slot,
                             new_task=new_task,
@@ -1980,22 +2123,29 @@ class GatherStore:
                         final_task = self._read_task_under_lock(task_id)[0] if task_id in _cleared else task
                         return (success_status, idle_slot, final_task, None), rb_events
 
+                    will_clear_task = cur_binding is not None
+                    will_cas_slot = slot.phase == "ACTIVE" and _target_matches(slot.active_target)
+                    if not will_clear_task and not will_cas_slot:
+                        return ("noop", slot, task, None), ()
+                    mark_scopes(
+                        slot,
+                        (task,) if will_clear_task else (),
+                        mark_slot=will_cas_slot,
+                    )
                     events: list[DomainEvent] = []
                     updated_task = task
-                    if cur_binding is not None:
+                    if will_clear_task:
                         updated_task = self._cas_task_gather_overlay(
                             task, None, tx_id=tx_id, actor=actor, updated_at=ts, op_id=slot.op_id
                         )
                         events.append(_task_event(updated_task, tx_id))
 
                     updated_slot = slot
-                    if slot.phase == "ACTIVE" and _target_matches(slot.active_target):
+                    if will_cas_slot:
                         updated_slot = self._cas_slot(
                             slot, _build_idle_slot(slot, updated_at=ts, actor=actor), tx_id=tx_id
                         )
                         events.append(_gather_event(updated_slot, tx_id, (task_id,)))
-                    if not events:
-                        return ("noop", updated_slot, updated_task, None), ()
                     return (success_status, updated_slot, updated_task, None), events
 
                 res = self._run_gather_step(
@@ -2328,11 +2478,14 @@ class GatherStore:
                                 slot=slot,
                                 policy_decision=decision,
                             )
+                        will_clear_act = overlay_matches and act_task is not None
                         self._enter_scopes_and_mark(
                             stack,
                             machine_name=machine_name,
                             slot=slot,
                             loaded_tasks=(act_task,),
+                            mutated_tasks=(act_task,) if will_clear_act else (),
+                            mark_slot=True,
                             op_kind="gather_reconcile",
                             tx_id=tx_id,
                             actor=actor,
@@ -2340,7 +2493,8 @@ class GatherStore:
                         )
                         events: list[DomainEvent] = []
                         cleared: list[kernel.TaskId] = []
-                        if overlay_matches and act_task is not None:
+                        if will_clear_act:
+                            assert act_task is not None
                             updated_act = self._cas_task_gather_overlay(
                                 act_task, None, tx_id=tx_id, actor=actor, updated_at=ts, op_id=slot.op_id
                             )
@@ -2368,11 +2522,51 @@ class GatherStore:
                         self._assert_locks_cover_task(new_task, groups, tasks)
                         new_group = None if new_task is None else self._read_group_under_lock(new_task.group_name)
 
+                        will_clear_old = (
+                            old_target is not None
+                            and not old_tomb
+                            and old_task is not None
+                            and _matches_binding(old_task, machine_name, old_target)
+                        )
+                        new_has_overlay = (
+                            not new_tomb
+                            and new_task is not None
+                            and _matches_binding(new_task, machine_name, new_target)
+                        )
+                        new_ok = False
+                        decision: kernel.GatherPolicyDecision | None = None
+                        reason: kernel.ReasonRef | None = None
+                        if new_has_overlay:
+                            assert new_task is not None
+                            new_ok, decision, reason = self._is_target_still_eligible(
+                                slot,
+                                new_target,
+                                reg=reg,
+                                task=new_task,
+                                is_tombstone=new_tomb,
+                                group=new_group,
+                                machine_view=machine_view,
+                                group_gpu_usage=group_gpu_usage,
+                                group_gpu_limit=group_gpu_limit,
+                                target_structurally_infeasible=target_structurally_infeasible,
+                                authority_known=authority_known,
+                            )
+                        mutated_rec: list[TaskAggregate] = []
+                        if will_clear_old:
+                            assert old_task is not None
+                            mutated_rec.append(old_task)
+                        if new_has_overlay and not new_ok:
+                            assert new_task is not None
+                            if all(t.task_id != new_task.task_id for t in mutated_rec):
+                                mutated_rec.append(new_task)
+
                         self._enter_scopes_and_mark(
                             stack,
                             machine_name=machine_name,
                             slot=slot,
                             loaded_tasks=(old_task, new_task),
+                            mutated_tasks=tuple(mutated_rec),
+                            mark_slot=True,
                             op_kind="gather_reconcile",
                             tx_id=tx_id,
                             actor=actor,
@@ -2380,12 +2574,8 @@ class GatherStore:
                         )
                         events = []
                         cleared = []
-                        if (
-                            old_target is not None
-                            and not old_tomb
-                            and old_task is not None
-                            and _matches_binding(old_task, machine_name, old_target)
-                        ):
+                        if will_clear_old:
+                            assert old_target is not None and old_task is not None
                             old_tx = _new_tx_id("gth-rcl") if old_target.task_id == new_target.task_id else tx_id
                             updated_old = self._cas_task_gather_overlay(
                                 old_task, None, tx_id=old_tx, actor=actor, updated_at=ts, op_id=slot.op_id
@@ -2413,19 +2603,6 @@ class GatherStore:
                         else:
                             # Crash 3C: old is clear and new holds matching overlay.
                             assert new_task is not None
-                            new_ok, decision, reason = self._is_target_still_eligible(
-                                slot,
-                                new_target,
-                                reg=reg,
-                                task=new_task,
-                                is_tombstone=new_tomb,
-                                group=new_group,
-                                machine_view=machine_view,
-                                group_gpu_usage=group_gpu_usage,
-                                group_gpu_limit=group_gpu_limit,
-                                target_structurally_infeasible=target_structurally_infeasible,
-                                authority_known=authority_known,
-                            )
                             if new_ok:
                                 active_slot = self._cas_slot(
                                     slot,

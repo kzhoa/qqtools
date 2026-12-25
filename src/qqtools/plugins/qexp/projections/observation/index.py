@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import os
 from bisect import bisect_left
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from ... import kernel, project
 from ... import storage as _storage
 from ...project.layout import OBSERVATION_SHARD_COUNT
+from ...project.scope_fence import ScopeEvidence
 from .. import coverage as _cov
+from ..coverage import cow_pages as _cow_pages
 from .layout import (
     OBSERVATION_LAYOUT_VERSION,
     OBSERVATION_PAGE_MAX_BYTES,
@@ -21,6 +24,7 @@ from .layout import (
     OBSERVATION_VIEW_MAX_ENTRIES,
     OBSERVATION_VIEW_TAGS,
     TERMINAL_PHASES,
+    VALID_PHASES,
     ActiveIndexRow,
     GroupMemberRow,
     HistoryIndexRow,
@@ -42,7 +46,51 @@ from .layout import (
     view_page_rel_path,
 )
 
+MIN_REBUILD_STEP_OPS: Final[int] = 16
+_GETDENTS_BUF_BYTES: Final[int] = 16_384
+_OBS_SPILL_MAX_BYTES: Final[int] = 24 * 1024
+_SPILL_SCAN_BATCH_ITEMS: Final[int] = 16
+_SPILL_MAX_ENTRIES_INSPECTED: Final[int] = 64
 _VALID_SHARDS: Final = frozenset(f"{i:02x}" for i in range(OBSERVATION_SHARD_COUNT))
+_VALID_REBUILD_PHASES: Final = frozenset(
+    ("scan_tasks", "scan_tombstones", "plan_floors", "merge_views", "emit_views", "finalize", "publish")
+)
+_REBUILD_CURSOR_KEYS: Final = frozenset(
+    (
+        "shard_hex",
+        "phase",
+        "view_index",
+        "emit_page_idx",
+        "tasks_dir_stamp",
+        "tasks_dir_cookie",
+        "tomb_dir_stamp",
+        "tomb_dir_cookie",
+        "run_heads",
+        "run_tails",
+        "merge_active",
+        "merge_left_page",
+        "merge_left_idx",
+        "merge_right_page",
+        "merge_right_idx",
+        "merge_out_page",
+        "obs_pages_written",
+        "plan_obs_page_idx",
+        "candidate_state",
+        "source_evidence",
+        "covered_rev",
+        "entry_count",
+        "phase_counts",
+        "paused_queued_count",
+        "view_counts",
+        "expected_view_counts",
+        "clear_tx_count",
+        "clear_tx_pages",
+        "spill_view_idx",
+        "spill_scan_limit",
+    )
+)
+_VIEW_TAG_SET: Final = frozenset(OBSERVATION_VIEW_TAGS)
+_ZERO_VIEW_MAP: Final = MappingProxyType({tag: 0 for tag in OBSERVATION_VIEW_TAGS})
 _PAGE_HEADER_RESERVE: Final[int] = 768
 _COALESCE_UNDERFULL_ENTRIES: Final[int] = 32
 _COALESCE_UNDERFULL_BYTES: Final[int] = 8_192
@@ -125,13 +173,15 @@ def _chunk_encoded_size(items: Sequence[tuple[tuple[str, ...], dict[str, Any]]])
 def _split_view_chunks(
     view_tag: str,
     sorted_items: Sequence[tuple[tuple[str, ...], dict[str, Any]]],
+    *,
+    max_bytes: int = OBSERVATION_PAGE_MAX_BYTES,
 ) -> list[list[tuple[tuple[str, ...], dict[str, Any]]]]:
     max_entries = OBSERVATION_VIEW_MAX_ENTRIES[view_tag]
     chunks: list[list[tuple[tuple[str, ...], dict[str, Any]]]] = []
     for item in sorted_items:
         if chunks:
             cand = [*chunks[-1], item]
-            if len(cand) <= max_entries and _chunk_encoded_size(cand) <= OBSERVATION_PAGE_MAX_BYTES:
+            if len(cand) <= max_entries and _chunk_encoded_size(cand) <= max_bytes:
                 chunks[-1].append(item)
                 continue
         chunks.append([item])
@@ -553,6 +603,476 @@ class ObservationShardHealth:
         kernel.require_strict_int(self.entry_count, "entry_count", min_value=0)
 
 
+def _measure_file_bytes(path: Path) -> int:
+    try:
+        return max(1, os.stat(path, follow_symlinks=False).st_size)
+    except OSError:
+        return 1
+
+
+def _stamp_to_dict(stamp: _storage.DirectoryStamp | None) -> dict[str, int] | None:
+    if stamp is None:
+        return None
+    return {"dev": stamp.dev, "ino": stamp.ino, "ctime_ns": stamp.ctime_ns}
+
+
+def _stamp_from_dict(raw: object) -> _storage.DirectoryStamp | None:
+    if raw is None:
+        return None
+    p = _storage.require_mapping_exact_keys(raw, frozenset(("dev", "ino", "ctime_ns")), record_type="dir_stamp")
+    return _storage.DirectoryStamp(
+        dev=kernel.require_strict_int(p["dev"], "dev"),
+        ino=kernel.require_strict_int(p["ino"], "ino"),
+        ctime_ns=kernel.require_strict_int(p["ctime_ns"], "ctime_ns"),
+    )
+
+
+def _spill_run_meta_rel(gen: str, tag: str, run_id: int) -> str:
+    return f"candidates/{gen}/spill/v{tag}_r{run_id:06d}.meta.json"
+
+
+def _spill_run_page_rel(gen: str, tag: str, run_id: int, page_idx: int) -> str:
+    return f"candidates/{gen}/spill/v{tag}_r{run_id:06d}_p{page_idx:04d}.json"
+
+
+def _obs_page_rel(gen: str, page_idx: int) -> str:
+    return f"candidates/{gen}/pending/obs_p{page_idx:06d}.json"
+
+
+def _clear_tx_ids_rel(gen: str, page_idx: int) -> str:
+    return f"candidates/{gen}/pending/clear_tx_p{page_idx:06d}.json"
+
+
+def _obs_state_rel(gen: str, page_idx: int) -> str:
+    return f"candidates/{gen}/pending/obs_state_{page_idx:06d}.json"
+
+
+def _clear_decision_rel(gen: str) -> str:
+    return f"candidates/{gen}/pending/clear_decision.json"
+
+
+def _pre_gather_revs_rel(gen: str) -> str:
+    return f"candidates/{gen}/pending/pre_gather_revs.json"
+
+
+def _budget_exhausted_result(
+    scope: kernel.ScopeKey,
+    cursor: ObservationRebuildCursor,
+    budget: kernel.WorkBudget,
+) -> ObservationRebuildStepResult:
+    return ObservationRebuildStepResult(
+        status="incomplete",
+        scope_key=scope,
+        cursor=cursor,
+        exhausted_reason=budget.snapshot().exhaustion_reason,
+    )
+
+
+def _is_budget_err(exc: _cov.ProjectionUnavailableError) -> bool:
+    return exc.reason is not None and exc.reason.code == _cov.ProjectionReasonCode.BUDGET_EXHAUSTED.value
+
+
+def _write_spill_json(
+    cow: _cov.CowPageStore,
+    rel: str,
+    payload: Mapping[str, Any],
+    *,
+    max_bytes: int = _OBS_SPILL_MAX_BYTES,
+    budget: kernel.WorkBudget | None = None,
+) -> int:
+    encoded = _storage.canonical_json_bytes(payload, record_type="obs_spill")
+    if len(encoded) > max_bytes:
+        raise _storage.RecordSizeError("obs_spill", len(encoded), max_bytes)
+    cow._write(rel, encoded, budget=budget)
+    return len(encoded)
+
+
+def _read_spill_json(
+    cow: _cov.CowPageStore,
+    rel: str,
+    *,
+    max_bytes: int = OBSERVATION_PAGE_MAX_BYTES,
+    budget: kernel.WorkBudget | None = None,
+) -> dict[str, Any]:
+    eff_max = min(max_bytes, max(4096, _cow_pages._bounded_file_bytes(cow._base_dir / rel, cap=max_bytes)))
+    data, _ = cow._read_json_measured(rel, eff_max, "obs_spill", None, budget=budget)
+    return data
+
+
+def _write_sorted_spill_run(
+    cow: _cov.CowPageStore,
+    gen: str,
+    tag: str,
+    run_id: int,
+    sorted_items: Sequence[tuple[tuple[str, ...], dict[str, Any]]],
+    *,
+    budget: kernel.WorkBudget,
+) -> int:
+    """Write ``sorted_items`` as bounded immutable spill pages (<= _OBS_SPILL_MAX_BYTES)."""
+    chunks = _split_view_chunks(tag, sorted_items, max_bytes=_OBS_SPILL_MAX_BYTES)
+    payloads = [
+        {
+            "entries": [entry for _, entry in chunk],
+            "min_key": list(chunk[0][0]),
+            "max_key": list(chunk[-1][0]),
+        }
+        for chunk in chunks
+    ]
+    meta = {"page_count": len(chunks), "entry_count": len(sorted_items)}
+    est_spill_bytes = sum(len(_storage.canonical_json_bytes(p)) for p in payloads) + len(
+        _storage.canonical_json_bytes(meta)
+    )
+    if not budget.can_admit(max_operations=len(payloads) + 1, max_bytes=est_spill_bytes):
+        raise _cov.ProjectionUnavailableError(
+            "budget_exhausted",
+            f"Budget exhausted before writing observation spill run {tag}/r{run_id}.",
+            reason=_cov.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref(),
+        )
+    for page_idx, payload in enumerate(payloads):
+        _write_spill_json(cow, _spill_run_page_rel(gen, tag, run_id, page_idx), payload, budget=budget)
+    _write_spill_json(cow, _spill_run_meta_rel(gen, tag, run_id), meta, budget=budget)
+    return len(chunks)
+
+
+def _read_spill_page_items(
+    cow: _cov.CowPageStore,
+    gen: str,
+    tag: str,
+    run_id: int,
+    page_idx: int,
+    *,
+    budget: kernel.WorkBudget,
+) -> list[tuple[tuple[str, ...], dict[str, Any]]]:
+    data = _read_spill_json(cow, _spill_run_page_rel(gen, tag, run_id, page_idx), budget=budget)
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        raise _corrupt("corrupt_obs_spill_page", f"Spill page {tag}/r{run_id}/p{page_idx} missing entries list.")
+    return _decode_view_page_items(tag, entries)
+
+
+def _pick_merged_item(
+    tag: str,
+    left: tuple[tuple[str, ...], dict[str, Any]],
+    right: tuple[tuple[str, ...], dict[str, Any]],
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    if tag == "5":
+        _, fl = decode_floor_entry(left[1])
+        _, fr = decode_floor_entry(right[1])
+        return left if fl.sort_key >= fr.sort_key else right
+    return right
+
+
+def _validate_view_int_map(raw: object, field_name: str) -> MappingProxyType[str, int]:
+    if not isinstance(raw, Mapping) or set(raw) != _VIEW_TAG_SET:
+        raise kernel.ValidationError(f"invalid_{field_name}", f"{field_name} must contain exact keys '0'..'5'.")
+    return MappingProxyType(
+        {tag: kernel.require_strict_int(raw[tag], f"{field_name}[{tag}]", min_value=0) for tag in OBSERVATION_VIEW_TAGS}
+    )
+
+
+ObservationRebuildPhase = Literal[
+    "scan_tasks", "scan_tombstones", "plan_floors", "merge_views", "emit_views", "finalize", "publish"
+]
+ObservationRebuildStatus = Literal["incomplete", "completed", "conflict"]
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationRebuildCursor:
+    """Compact O(1) serializable continuation cursor for bounded observation shard rebuilds."""
+
+    shard_hex: str
+    phase: ObservationRebuildPhase
+    view_index: int
+    emit_page_idx: int
+    tasks_dir_stamp: _storage.DirectoryStamp | None
+    tasks_dir_cookie: int | None
+    tomb_dir_stamp: _storage.DirectoryStamp | None
+    tomb_dir_cookie: int | None
+    run_heads: Mapping[str, int]
+    run_tails: Mapping[str, int]
+    merge_active: bool
+    merge_left_page: int
+    merge_left_idx: int
+    merge_right_page: int
+    merge_right_idx: int
+    merge_out_page: int
+    obs_pages_written: int
+    plan_obs_page_idx: int
+    candidate_state: _cow_pages.CowCandidateState
+    source_evidence: ScopeEvidence
+    covered_rev: int
+    entry_count: int
+    phase_counts: Mapping[str, int]
+    paused_queued_count: int
+    view_counts: Mapping[str, int]
+    expected_view_counts: Mapping[str, int]
+    clear_tx_count: int
+    clear_tx_pages: int
+    spill_view_idx: int = 0
+    spill_scan_limit: int = 0
+    plan_v5_pages_written: int = 0
+    plan_obs_state_idx: int = -1
+
+    def __post_init__(self) -> None:
+        _req_shard(self.shard_hex)
+        if type(self.phase) is not str or self.phase not in _VALID_REBUILD_PHASES:
+            raise kernel.ValidationError("invalid_rebuild_phase", f"Invalid rebuild phase: {self.phase!r}.")
+        kernel.require_strict_int(self.view_index, "view_index", min_value=0, max_value=len(OBSERVATION_VIEW_TAGS))
+        kernel.require_strict_int(self.emit_page_idx, "emit_page_idx", min_value=0)
+        for name, stamp in (("tasks_dir_stamp", self.tasks_dir_stamp), ("tomb_dir_stamp", self.tomb_dir_stamp)):
+            if stamp is not None and type(stamp) is not _storage.DirectoryStamp:
+                raise kernel.ValidationError(f"invalid_{name}", f"{name} must be DirectoryStamp or None.")
+        for name, cookie in (("tasks_dir_cookie", self.tasks_dir_cookie), ("tomb_dir_cookie", self.tomb_dir_cookie)):
+            if cookie is not None:
+                kernel.require_strict_int(cookie, name)
+        if (self.tasks_dir_stamp is None) != (self.tasks_dir_cookie is None):
+            raise kernel.ValidationError(
+                "invalid_tasks_dir_cursor", "tasks_dir_stamp and tasks_dir_cookie must both be set or both be None."
+            )
+        if (self.tomb_dir_stamp is None) != (self.tomb_dir_cookie is None):
+            raise kernel.ValidationError(
+                "invalid_tomb_dir_cursor", "tomb_dir_stamp and tomb_dir_cookie must both be set or both be None."
+            )
+        run_heads = _validate_view_int_map(self.run_heads, "run_heads")
+        run_tails = _validate_view_int_map(self.run_tails, "run_tails")
+        for tag in OBSERVATION_VIEW_TAGS:
+            if run_heads[tag] > run_tails[tag]:
+                raise kernel.ValidationError(
+                    "invalid_run_bounds",
+                    f"View {tag!r} run_heads ({run_heads[tag]}) > run_tails ({run_tails[tag]}).",
+                )
+        object.__setattr__(self, "run_heads", run_heads)
+        object.__setattr__(self, "run_tails", run_tails)
+        kernel.require_strict_bool(self.merge_active, "merge_active")
+        for name in ("merge_left_page", "merge_left_idx", "merge_right_page", "merge_right_idx", "merge_out_page"):
+            kernel.require_strict_int(getattr(self, name), name, min_value=0)
+        if self.phase != "merge_views" and (
+            self.merge_active
+            or self.merge_left_page
+            or self.merge_left_idx
+            or self.merge_right_page
+            or self.merge_right_idx
+            or self.merge_out_page
+        ):
+            raise kernel.ValidationError(
+                "invalid_merge_offsets", f"Phase {self.phase!r} must have inactive/zero merge offsets."
+            )
+        kernel.require_strict_int(self.obs_pages_written, "obs_pages_written", min_value=0)
+        kernel.require_strict_int(
+            self.plan_obs_page_idx, "plan_obs_page_idx", min_value=0, max_value=self.obs_pages_written
+        )
+        kernel.require_strict_int(self.plan_v5_pages_written, "plan_v5_pages_written", min_value=0)
+        kernel.require_strict_int(self.plan_obs_state_idx, "plan_obs_state_idx", min_value=-1)
+        if self.phase != "plan_floors" and (self.plan_v5_pages_written != 0 or self.plan_obs_state_idx != -1):
+            raise kernel.ValidationError(
+                "invalid_plan_v5_progress",
+                f"Phase {self.phase!r} must have plan_v5_pages_written == 0 and plan_obs_state_idx == -1.",
+            )
+        if type(self.candidate_state) is not _cow_pages.CowCandidateState:
+            raise kernel.ValidationError("invalid_candidate_state", "Expected CowCandidateState.")
+        if type(self.source_evidence) is not ScopeEvidence:
+            raise kernel.ValidationError("invalid_scope_evidence", "Expected ScopeEvidence.")
+        if self.source_evidence.scope_key.value != f"obs:{self.shard_hex}":
+            raise kernel.ValidationError(
+                "cursor_scope_mismatch",
+                f"Cursor shard {self.shard_hex!r} disagrees with scope {self.source_evidence.scope_key.value!r}.",
+            )
+        if self.candidate_state.source_scope_rev != self.source_evidence.rev:
+            raise kernel.ValidationError(
+                "candidate_source_rev_mismatch",
+                "Cursor candidate_state.source_scope_rev does not match source_evidence.rev.",
+            )
+        if self.candidate_state.source_evidence_digest != self.source_evidence.digest():
+            raise kernel.ValidationError(
+                "candidate_source_evidence_mismatch",
+                "Cursor candidate_state.source_evidence_digest does not match source_evidence.digest().",
+            )
+        kernel.require_strict_int(self.covered_rev, "covered_rev", min_value=0)
+        kernel.require_strict_int(self.entry_count, "entry_count", min_value=0)
+        kernel.require_strict_int(self.paused_queued_count, "paused_queued_count", min_value=0)
+        kernel.require_strict_int(self.clear_tx_count, "clear_tx_count", min_value=0)
+        kernel.require_strict_int(self.clear_tx_pages, "clear_tx_pages", min_value=0)
+        kernel.require_strict_int(self.spill_view_idx, "spill_view_idx", min_value=0, max_value=6)
+        kernel.require_strict_int(self.spill_scan_limit, "spill_scan_limit", min_value=0)
+        if self.spill_view_idx > 0 and self.spill_scan_limit == 0:
+            raise kernel.ValidationError(
+                "invalid_spill_scan_limit", "spill_scan_limit must be > 0 when spill_view_idx > 0."
+            )
+        if self.phase != "scan_tasks" and (self.spill_view_idx != 0 or self.spill_scan_limit != 0):
+            raise kernel.ValidationError(
+                "invalid_spill_view_idx", f"Phase {self.phase!r} must have spill_view_idx/spill_scan_limit == 0."
+            )
+        if self.clear_tx_count == 0 and self.clear_tx_pages != 0:
+            raise kernel.ValidationError("invalid_clear_tx_pages", "clear_tx_pages must be 0 when clear_tx_count is 0.")
+        if self.clear_tx_count > 0 and self.clear_tx_pages == 0:
+            raise kernel.ValidationError("invalid_clear_tx_pages", "clear_tx_count > 0 requires clear_tx_pages > 0.")
+        if self.source_evidence.pending_empty and self.clear_tx_count != 0:
+            raise kernel.ValidationError("invalid_clear_tx_count", "pending_empty scope cannot have clear_tx_count.")
+        if not isinstance(self.phase_counts, Mapping):
+            raise kernel.ValidationError("invalid_phase_counts", "phase_counts must be a mapping.")
+        frozen_phases: dict[str, int] = {}
+        for phase, count in sorted(self.phase_counts.items()):
+            if type(phase) is not str or phase not in VALID_PHASES:
+                raise kernel.ValidationError("invalid_phase_counts", f"Invalid phase key: {phase!r}.")
+            cnt = kernel.require_strict_int(count, "phase_counts", min_value=0)
+            if cnt > 0:
+                frozen_phases[phase] = cnt
+        if sum(frozen_phases.values()) != self.entry_count:
+            raise kernel.ValidationError(
+                "cursor_phase_counts_mismatch",
+                f"sum(phase_counts) ({sum(frozen_phases.values())}) != entry_count ({self.entry_count}).",
+            )
+        if self.paused_queued_count > frozen_phases.get("queued", 0):
+            raise kernel.ValidationError(
+                "cursor_paused_count_mismatch",
+                f"paused_queued_count ({self.paused_queued_count}) > queued ({frozen_phases.get('queued', 0)}).",
+            )
+        object.__setattr__(self, "phase_counts", MappingProxyType(frozen_phases))
+        view_counts = _validate_view_int_map(self.view_counts, "view_counts")
+        expected_view_counts = _validate_view_int_map(self.expected_view_counts, "expected_view_counts")
+        object.__setattr__(self, "view_counts", view_counts)
+        object.__setattr__(self, "expected_view_counts", expected_view_counts)
+
+        # Strict cross-field phase invariants (P1-2): reject impossible cursor combinations before any I/O.
+        if self.phase in ("merge_views", "emit_views") and self.view_index >= len(OBSERVATION_VIEW_TAGS):
+            raise kernel.ValidationError("invalid_view_index", f"Phase {self.phase!r} requires view_index < 6.")
+        if self.phase == "emit_views":
+            for t in OBSERVATION_VIEW_TAGS[: self.view_index]:
+                if view_counts[t] != expected_view_counts[t]:
+                    raise kernel.ValidationError(
+                        "cursor_view_skipped",
+                        f"View {t!r} emitted count ({view_counts[t]}) != expected ({expected_view_counts[t]}).",
+                    )
+        if self.phase in ("finalize", "publish"):
+            if self.view_index != len(OBSERVATION_VIEW_TAGS) or self.emit_page_idx != 0:
+                raise kernel.ValidationError("incomplete_cursor_staging", f"Phase {self.phase!r} requires EOF staging.")
+            if any(run_tails[t] - run_heads[t] > 1 for t in OBSERVATION_VIEW_TAGS):
+                raise kernel.ValidationError("unmerged_cursor_runs", f"Phase {self.phase!r} has unmerged runs.")
+            for t in OBSERVATION_VIEW_TAGS:
+                if view_counts[t] != expected_view_counts[t]:
+                    raise kernel.ValidationError(
+                        "cursor_view_skipped",
+                        f"View {t!r} emitted count ({view_counts[t]}) != expected ({expected_view_counts[t]}).",
+                    )
+            if view_counts["0"] != self.entry_count:
+                raise kernel.ValidationError(
+                    "cursor_entry_count_mismatch",
+                    f"view_counts['0'] ({view_counts['0']}) != entry_count ({self.entry_count}).",
+                )
+            if sum(view_counts.values()) != self.candidate_state.entries_written:
+                raise kernel.ValidationError(
+                    "cursor_entries_written_mismatch",
+                    f"sum(view_counts) ({sum(view_counts.values())}) != entries_written "
+                    f"({self.candidate_state.entries_written}).",
+                )
+        if self.phase == "publish" and not self.candidate_state.is_finalized:
+            raise kernel.ValidationError("candidate_not_finalized", "Phase 'publish' requires finalized candidate.")
+        if self.phase != "publish" and self.candidate_state.is_finalized:
+            raise kernel.ValidationError(
+                "candidate_already_finalized", f"Phase {self.phase!r} cannot hold finalized candidate."
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to canonical O(1) JSON-compatible mapping."""
+        data: dict[str, Any] = {
+            "shard_hex": self.shard_hex,
+            "phase": self.phase,
+            "view_index": self.view_index,
+            "emit_page_idx": self.emit_page_idx,
+            "tasks_dir_stamp": _stamp_to_dict(self.tasks_dir_stamp),
+            "tasks_dir_cookie": self.tasks_dir_cookie,
+            "tomb_dir_stamp": _stamp_to_dict(self.tomb_dir_stamp),
+            "tomb_dir_cookie": self.tomb_dir_cookie,
+            "run_heads": dict(self.run_heads),
+            "run_tails": dict(self.run_tails),
+            "merge_active": self.merge_active,
+            "merge_left_page": self.merge_left_page,
+            "merge_left_idx": self.merge_left_idx,
+            "merge_right_page": self.merge_right_page,
+            "merge_right_idx": self.merge_right_idx,
+            "merge_out_page": self.merge_out_page,
+            "obs_pages_written": self.obs_pages_written,
+            "plan_obs_page_idx": self.plan_obs_page_idx,
+            "candidate_state": self.candidate_state.to_dict(),
+            "source_evidence": self.source_evidence.to_dict(),
+            "covered_rev": self.covered_rev,
+            "entry_count": self.entry_count,
+            "phase_counts": dict(self.phase_counts),
+            "paused_queued_count": self.paused_queued_count,
+            "view_counts": dict(self.view_counts),
+            "expected_view_counts": dict(self.expected_view_counts),
+            "clear_tx_count": self.clear_tx_count,
+            "clear_tx_pages": self.clear_tx_pages,
+            "spill_view_idx": self.spill_view_idx,
+            "spill_scan_limit": self.spill_scan_limit,
+        }
+        if self.plan_v5_pages_written:
+            data["plan_v5_pages_written"] = self.plan_v5_pages_written
+        if self.plan_obs_state_idx >= 0:
+            data["plan_obs_state_idx"] = self.plan_obs_state_idx
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: object) -> ObservationRebuildCursor:
+        """Strictly deserialize an ``ObservationRebuildCursor`` mapping."""
+        try:
+            p = _storage.require_mapping_exact_keys(
+                raw,
+                _REBUILD_CURSOR_KEYS,
+                optional=frozenset(("plan_v5_pages_written", "plan_obs_state_idx")),
+                record_type="observation_rebuild_cursor",
+            )
+            return cls(
+                shard_hex=p["shard_hex"],
+                phase=p["phase"],
+                view_index=p["view_index"],
+                emit_page_idx=p["emit_page_idx"],
+                tasks_dir_stamp=_stamp_from_dict(p["tasks_dir_stamp"]),
+                tasks_dir_cookie=p["tasks_dir_cookie"],
+                tomb_dir_stamp=_stamp_from_dict(p["tomb_dir_stamp"]),
+                tomb_dir_cookie=p["tomb_dir_cookie"],
+                run_heads=p["run_heads"],
+                run_tails=p["run_tails"],
+                merge_active=p["merge_active"],
+                merge_left_page=p["merge_left_page"],
+                merge_left_idx=p["merge_left_idx"],
+                merge_right_page=p["merge_right_page"],
+                merge_right_idx=p["merge_right_idx"],
+                merge_out_page=p["merge_out_page"],
+                obs_pages_written=p["obs_pages_written"],
+                plan_obs_page_idx=p["plan_obs_page_idx"],
+                plan_v5_pages_written=p.get("plan_v5_pages_written", 0),
+                plan_obs_state_idx=p.get("plan_obs_state_idx", -1),
+                candidate_state=_cow_pages.CowCandidateState.from_dict(p["candidate_state"]),
+                source_evidence=ScopeEvidence.from_dict(p["source_evidence"]),
+                covered_rev=p["covered_rev"],
+                entry_count=p["entry_count"],
+                phase_counts=p["phase_counts"],
+                paused_queued_count=p["paused_queued_count"],
+                view_counts=p["view_counts"],
+                expected_view_counts=p["expected_view_counts"],
+                clear_tx_count=p["clear_tx_count"],
+                clear_tx_pages=p["clear_tx_pages"],
+                spill_view_idx=p["spill_view_idx"],
+                spill_scan_limit=p["spill_scan_limit"],
+            )
+        except (_storage.StrictJsonError, kernel.ValidationError, _cov.ProjectionUnavailableError) as exc:
+            raise _corrupt("corrupt_observation_rebuild_cursor", str(exc), exc) from exc
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationRebuildStepResult:
+    """Outcome of one bounded ``ObservationIndex.rebuild_shard_step`` invocation."""
+
+    status: ObservationRebuildStatus
+    scope_key: kernel.ScopeKey
+    cursor: ObservationRebuildCursor | None = None
+    rebuild_result: _cov.RebuildResult | None = None
+    exhausted_reason: kernel.ExhaustionReason | None = None
+    candidate_reclaimed: bool = False
+    reason: str | None = None
+
+
 class _ObservationLeafApplier:
     """Incremental 6-view CoW leaf applier rewriting only touched shard pages."""
 
@@ -954,6 +1474,59 @@ class ObservationIndex:
             )
         return floors
 
+    def _collect_authoritative_shard_state(
+        self,
+        hx: str,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, int], set[str], dict[str, _cov.DeletionFloor]]:
+        rebuilt: dict[str, dict[str, Any]] = {}
+        rebuilt_revs: dict[str, int] = {}
+        tombstoned: set[str] = set()
+        tombstone_floors: dict[str, _cov.DeletionFloor] = {}
+        for tid in self._scan_shard_tasks(hx):
+            tomb = self._reader.read_task_tombstone(tid, ensure_durable=True)
+            if tomb is not None:
+                tombstoned.add(tid.value)
+                tombstone_floors[tid.value] = _cov.DeletionFloor(rev=(tomb.final_task_rev.value,), tombstone_bit=1)
+            elif (agg := self._reader.read_task(tid, ensure_durable=True)) is not None:
+                row = ObservationRow.from_task_aggregate(agg)
+                rebuilt[tid.value] = row.to_dict()
+                rebuilt_revs[tid.value] = row.source_task_rev
+        return rebuilt, rebuilt_revs, tombstoned, tombstone_floors
+
+    def _compute_next_manifest_rev(self, fence: project.ScopeFenceSnapshot | None) -> int:
+        if fence is None:
+            return 1
+        tail = (fence.view_root or "").rsplit("/m", 1)[-1].split(".", 1)[0]
+        return max(
+            fence.rev.value + 1,
+            (int(tail) if fence.view_root and "/m" in fence.view_root and tail.isdigit() else 0) + 1,
+        )
+
+    def _compute_preserved_floors(
+        self,
+        hx: str,
+        fence: project.ScopeFenceSnapshot,
+        rebuilt_revs: Mapping[str, int],
+        tombstone_floors: Mapping[str, _cov.DeletionFloor],
+        *,
+        candidate_task_ids: set[str] | None,
+    ) -> dict[str, _cov.DeletionFloor]:
+        """Compute View '5' deletion floors to carry across rebuild without dropping active guards."""
+        if candidate_task_ids is not None and not candidate_task_ids:
+            return {}
+        existing_floors = self._read_existing_floors_for_rebuild(hx, fence)
+        ids = candidate_task_ids if candidate_task_ids is not None else (set(existing_floors) | set(tombstone_floors))
+        rebuilt_floors: dict[str, _cov.DeletionFloor] = {}
+        for tid_str in sorted(ids):
+            floor = _max_floor(tombstone_floors.get(tid_str), existing_floors.get(tid_str))
+            if floor is None:
+                continue
+            live_rev = rebuilt_revs.get(tid_str)
+            if live_rev is not None and (live_rev, 0) >= floor.sort_key:
+                continue
+            rebuilt_floors[tid_str] = floor
+        return rebuilt_floors
+
     def _rebuild_shard_from_fence(
         self,
         hx: str,
@@ -965,30 +1538,18 @@ class ObservationIndex:
         updated_at: datetime | str | None = None,
     ) -> _cov.RebuildResult:
         publisher = self._get_publisher()
-        rebuilt: dict[str, dict[str, Any]] = {}
-        rebuilt_revs: dict[str, int] = {}
-        tombstoned: set[str] = set()
-        tombstone_floors: dict[str, _cov.DeletionFloor] = {}
-
-        for tid in self._scan_shard_tasks(hx):
-            tomb = self._reader.read_task_tombstone(tid, ensure_durable=True)
-            if tomb is not None:
-                tombstoned.add(tid.value)
-                tombstone_floors[tid.value] = _cov.DeletionFloor(rev=(tomb.final_task_rev.value,), tombstone_bit=1)
-            elif (agg := self._reader.read_task(tid, ensure_durable=True)) is not None:
-                row = ObservationRow.from_task_aggregate(agg)
-                rebuilt[tid.value] = row.to_dict()
-                rebuilt_revs[tid.value] = row.source_task_rev
+        pending = () if fence is None else publisher.read_all_pending_intents(fence, ensure_durable=True)
+        pre_gather_revs = self._snapshot_pre_scan_gather_revs(pending)
+        rebuilt, rebuilt_revs, tombstoned, tombstone_floors = self._collect_authoritative_shard_state(hx)
+        m_rev = self._compute_next_manifest_rev(fence)
 
         rebuilt_floors: dict[str, _cov.DeletionFloor] = {}
         if fence is None:
             exp_rev = kernel.ExpectedRevision(kernel.Revision(0))
             clear_ids: tuple[kernel.TxId, ...] = ()
             covered_rev = 1
-            m_rev = 1
         else:
             exp_rev = kernel.ExpectedRevision(fence.rev)
-            pending = publisher.read_all_pending_intents(fence, ensure_durable=True)
             # Tombstone-aware pending task check even after tasks/<tid>/ directory removal.
             for intent in pending:
                 if intent.entity_kind != "task":
@@ -1010,9 +1571,25 @@ class ObservationIndex:
             clear_ids = tuple(
                 i.tx_id
                 for i in pending
-                if i.entity_kind == "task"
-                and observation_shard_hex(i.subject_id) == hx
-                and (i.subject_id in tombstoned or i.min_source_rev <= rebuilt_revs.get(i.subject_id, -1))
+                if (
+                    i.entity_kind == "task"
+                    and observation_shard_hex(i.subject_id) == hx
+                    and (i.subject_id in tombstoned or i.min_source_rev <= rebuilt_revs.get(i.subject_id, -1))
+                )
+                or (
+                    i.entity_kind == "submission"
+                    and (
+                        sm := self._reader.read_submission_manifest(
+                            kernel.OperationId(i.subject_id), ensure_durable=True
+                        )
+                    )
+                    is not None
+                    and sm.state in ("COMMITTED", "ABORTED")
+                )
+                or (
+                    i.entity_kind == "gather"
+                    and self._gather_intent_clearable(i, pre_scan_rev=pre_gather_revs.get(i.subject_id))
+                )
             )
             clear_id_set = {tx.value for tx in clear_ids}
             remaining_pending = tuple(i for i in pending if i.tx_id.value not in clear_id_set)
@@ -1029,31 +1606,13 @@ class ObservationIndex:
                     if i.entity_kind == "task" and observation_shard_hex(i.subject_id) == hx
                 }
                 has_non_task_pending = any(i.entity_kind != "task" for i in remaining_pending)
-                if not has_non_task_pending and not remaining_task_ids:
-                    existing_floors: dict[str, _cov.DeletionFloor] = {}
-                    candidate_ids: set[str] = set()
-                else:
-                    existing_floors = self._read_existing_floors_for_rebuild(hx, fence)
-                    if not has_non_task_pending:
-                        # Case 2: task-only remaining pending intents -> prune strictly to remaining_task_ids.
-                        candidate_ids = remaining_task_ids
-                    else:
-                        # Case 3: non-task pending intent (e.g. gather) -> carry all View '5' + tombstone floors.
-                        candidate_ids = set(existing_floors) | set(tombstone_floors)
-                for tid_str in sorted(candidate_ids):
-                    floor = _max_floor(tombstone_floors.get(tid_str), existing_floors.get(tid_str))
-                    if floor is None:
-                        continue
-                    live_rev = rebuilt_revs.get(tid_str)
-                    if live_rev is not None and (live_rev, 0) >= floor.sort_key:
-                        continue
-                    rebuilt_floors[tid_str] = floor
-
-            tail = (fence.view_root or "").rsplit("/m", 1)[-1].split(".", 1)[0]
-            m_rev = max(
-                fence.rev.value + 1,
-                (int(tail) if fence.view_root and "/m" in fence.view_root and tail.isdigit() else 0) + 1,
-            )
+                rebuilt_floors = self._compute_preserved_floors(
+                    hx,
+                    fence,
+                    rebuilt_revs,
+                    tombstone_floors,
+                    candidate_task_ids=None if has_non_task_pending else remaining_task_ids,
+                )
 
         prev_inc = None if fence is None else fence.scope_incarnation.value
         prev_rev = 0 if fence is None else fence.rev.value
@@ -1100,6 +1659,1238 @@ class ObservationIndex:
         fence = self._reader.read_scope_fence(scope, ensure_durable=True)
         return self._rebuild_shard_from_fence(
             hx, scope, fence, actor=actor, new_incarnation=new_incarnation, updated_at=updated_at
+        )
+
+    def _scope_fence_store(self) -> project.ScopeFenceStore:
+        return project.ScopeFenceStore(
+            self._layout,
+            project_id=self._pid(),
+            storage=self._storage,
+            locks=self._locks,
+        )
+
+    def _reclaim_abandoned_candidate(
+        self,
+        publisher: _cov.MonotonicProjectionPublisher[_cov.MonotonicDelta],
+        scope: kernel.ScopeKey,
+        candidate_gen: str,
+        *,
+        actor: kernel.VerifiedActor,
+    ) -> bool:
+        try:
+            return publisher.reclaim_candidate(scope, candidate_gen, actor=actor)
+        except kernel.ConflictError as exc:
+            if exc.code == "candidate_in_use":
+                return False
+            raise
+
+    def _charge_read_task(
+        self,
+        tid: kernel.TaskId,
+        budget: kernel.WorkBudget,
+    ) -> tuple[project.TaskAggregate | None, bool]:
+        max_task_bytes = 16_384
+        res = budget.reserve(max_operations=1, max_bytes=max_task_bytes)
+        if res is None:
+            return None, False
+        try:
+            agg = self._reader.read_task(tid, ensure_durable=True)
+            actual = (
+                1
+                if agg is None
+                else min(
+                    max_task_bytes,
+                    len(_storage.canonical_json_bytes(ObservationRow.from_task_aggregate(agg).to_dict())),
+                )
+            )
+            res.commit(actual_operations=1, actual_bytes=actual)
+            return agg, True
+        finally:
+            if res.active:
+                res.release()
+
+    def _charge_read_tombstone(
+        self,
+        tid: kernel.TaskId,
+        budget: kernel.WorkBudget,
+    ) -> tuple[project.TaskTombstone | None, bool]:
+        tomb_path = self._layout.tombstone_file(tid)
+        size = _measure_file_bytes(tomb_path)
+        res = budget.reserve(max_operations=1, max_bytes=size)
+        if res is None:
+            return None, False
+        try:
+            tomb = self._reader.read_task_tombstone(tid, ensure_durable=True)
+            res.commit(actual_operations=1, actual_bytes=size)
+            return tomb, True
+        finally:
+            if res.active:
+                res.release()
+
+    def _step_scan_tasks(
+        self,
+        hx: str,
+        scope: kernel.ScopeKey,
+        current: ObservationRebuildCursor,
+        cow: _cov.CowPageStore,
+        publisher: _cov.MonotonicProjectionPublisher[_cov.MonotonicDelta],
+        *,
+        actor: kernel.VerifiedActor,
+        budget: kernel.WorkBudget,
+    ) -> tuple[ObservationRebuildCursor, ObservationRebuildStepResult | None]:
+        gen = current.candidate_state.candidate_gen
+        made_progress = False
+        while current.phase == "scan_tasks":
+            if not self._layout.tasks_dir.exists():
+                if current.tasks_dir_stamp is not None:
+                    reclaimed = self._reclaim_abandoned_candidate(publisher, scope, gen, actor=actor)
+                    return current, ObservationRebuildStepResult(
+                        status="conflict",
+                        scope_key=scope,
+                        cursor=None,
+                        candidate_reclaimed=reclaimed,
+                        reason="tasks_dir_changed",
+                    )
+                current = replace(current, phase="scan_tombstones")
+                break
+            # Reserve 1 getdents scan op + worst-case buffer bytes before scanning.
+            # When resuming mid-task spill, keep the original scan_limit so budget changes across slices
+            # never alter the directory batch boundaries.
+            rem_ops = _cow_pages.effective_remaining_ops(budget)
+            rem_bytes = _cow_pages.effective_remaining_bytes(budget)
+            if made_progress and rem_bytes < _GETDENTS_BUF_BYTES + _OBS_SPILL_MAX_BYTES + 16_384:
+                return current, _budget_exhausted_result(scope, current, budget)
+            if current.spill_view_idx > 0 and current.spill_scan_limit > 0:
+                scan_limit = current.spill_scan_limit
+            else:
+                op_cap = max(1, (rem_ops - 14) // 2)
+                byte_cap = max(1, (rem_bytes - _GETDENTS_BUF_BYTES - _OBS_SPILL_MAX_BYTES) // 16_384)
+                scan_limit = max(1, min(_SPILL_SCAN_BATCH_ITEMS, op_cap, byte_cap))
+            scan_res = budget.reserve(max_operations=1, max_bytes=_GETDENTS_BUF_BYTES)
+            if scan_res is None:
+                return current, _budget_exhausted_result(scope, current, budget)
+            try:
+                try:
+                    page = _storage.scan_directory_resumable_page(
+                        self._layout.tasks_dir,
+                        limit=scan_limit,
+                        resume_cookie=current.tasks_dir_cookie,
+                        expected_stamp=current.tasks_dir_stamp,
+                        suffix="",
+                        select_dirs=True,
+                        max_entries_inspected=_SPILL_MAX_ENTRIES_INSPECTED,
+                        buffer_bytes=_GETDENTS_BUF_BYTES,
+                    )
+                except FileNotFoundError:
+                    scan_res.commit(actual_operations=1, actual_bytes=0)
+                    if current.tasks_dir_stamp is not None:
+                        reclaimed = self._reclaim_abandoned_candidate(publisher, scope, gen, actor=actor)
+                        return current, ObservationRebuildStepResult(
+                            status="conflict",
+                            scope_key=scope,
+                            cursor=None,
+                            candidate_reclaimed=reclaimed,
+                            reason="tasks_dir_changed",
+                        )
+                    current = replace(current, phase="scan_tombstones")
+                    break
+                scan_res.commit(actual_operations=1, actual_bytes=min(_GETDENTS_BUF_BYTES, max(0, page.bytes_read)))
+            finally:
+                if scan_res.active:
+                    scan_res.release()
+
+            if page.stamp_changed:
+                reclaimed = self._reclaim_abandoned_candidate(publisher, scope, gen, actor=actor)
+                return current, ObservationRebuildStepResult(
+                    status="conflict",
+                    scope_key=scope,
+                    cursor=None,
+                    candidate_reclaimed=reclaimed,
+                    reason="tasks_dir_changed",
+                )
+
+            # Collect matching task aggregates for this bounded page.
+            v_items: dict[str, list[tuple[tuple[str, ...], dict[str, Any]]]] = {t: [] for t in OBSERVATION_VIEW_TAGS}
+            obs_records: list[dict[str, Any]] = []
+            counts = dict(current.phase_counts)
+            paused = current.paused_queued_count
+            entry_count = current.entry_count
+
+            for path in page.paths:
+                try:
+                    tid = kernel.TaskId(path.name)
+                except kernel.ValidationError:
+                    continue
+                if observation_shard_hex(tid) != hx:
+                    continue
+                tomb, ok = self._charge_read_tombstone(tid, budget)
+                if not ok:
+                    return current, _budget_exhausted_result(scope, current, budget)
+                if tomb is not None:
+                    if not current.source_evidence.pending_empty:
+                        obs_records.append({"t": tid.value, "r": tomb.final_task_rev.value, "b": 1, "s": "d"})
+                    continue
+                agg, ok = self._charge_read_task(tid, budget)
+                if not ok:
+                    return current, _budget_exhausted_result(scope, current, budget)
+                if agg is None:
+                    continue
+                row = ObservationRow.from_task_aggregate(agg).to_dict()
+                v_items["0"].append((primary_key(tid.value), row))
+                if row["group_name"] is not None:
+                    g_dict = GroupMemberRow.from_observation_dict(row).to_dict()
+                    v_items["1"].append((group_key(g_dict["group_name"], tid.value), g_dict))
+                if row["phase"] in TERMINAL_PHASES:
+                    h_dict = HistoryIndexRow.from_observation_dict(row).to_dict()
+                    v_items["2"].append((history_key(h_dict["phase"], h_dict["phase_changed_at"], tid.value), h_dict))
+                else:
+                    bucket = active_bucket_for_row(row["phase"], row["paused"])
+                    assert bucket is not None
+                    a_dict = ActiveIndexRow.from_observation_dict(row).to_dict()
+                    v_items["3"].append((active_key(bucket, tid.value), a_dict))
+                n_dict = encode_name_entry(row["name"], tid.value)
+                v_items["4"].append((name_key(n_dict["name"], tid.value), n_dict))
+                if not current.source_evidence.pending_empty:
+                    obs_records.append({"t": tid.value, "r": row["source_task_rev"], "b": 0, "s": "d"})
+                entry_count += 1
+                paused = _adjust_counts(counts, paused, row, 1)
+
+            # Flush Views '0'..'4' only (View '5' is built once in plan_floors!).
+            # Persist per-view spill progress so mid-task exhaustion never stalls re-verifying prior views.
+            tails = dict(current.run_tails)
+            exp_views = dict(current.expected_view_counts)
+            obs_pages = current.obs_pages_written
+            spill_idx = current.spill_view_idx
+            page_resume_cookie = 0 if current.tasks_dir_cookie is None else current.tasks_dir_cookie
+            try:
+                for view_i, tag in enumerate(("0", "1", "2", "3", "4")):
+                    if view_i < spill_idx:
+                        continue
+                    items = v_items[tag]
+                    if items:
+                        items.sort(key=lambda kv: kv[0])
+                        run_id = tails[tag]
+                        _write_sorted_spill_run(cow, gen, tag, run_id, items, budget=budget)
+                        tails[tag] = run_id + 1
+                        exp_views[tag] += len(items)
+                    spill_idx = view_i + 1
+                if spill_idx <= 5:
+                    if obs_records:
+                        _write_spill_json(cow, _obs_page_rel(gen, obs_pages), {"records": obs_records}, budget=budget)
+                        obs_pages += 1
+                    spill_idx = 6
+            except _cov.ProjectionUnavailableError as exc:
+                if _is_budget_err(exc):
+                    if spill_idx > current.spill_view_idx:
+                        current = replace(
+                            current,
+                            tasks_dir_stamp=page.stamp,
+                            tasks_dir_cookie=page_resume_cookie,
+                            run_tails=tails,
+                            obs_pages_written=obs_pages,
+                            expected_view_counts=exp_views,
+                            spill_view_idx=spill_idx,
+                            spill_scan_limit=scan_limit,
+                        )
+                    return current, _budget_exhausted_result(scope, current, budget)
+                raise
+
+            if page.is_complete:
+                next_phase: ObservationRebuildPhase = (
+                    "merge_views" if current.source_evidence.pending_empty else "scan_tombstones"
+                )
+            else:
+                next_phase = "scan_tasks"
+            current = replace(
+                current,
+                phase=next_phase,
+                tasks_dir_stamp=None if page.is_complete else page.stamp,
+                tasks_dir_cookie=None if page.is_complete else page.next_cookie,
+                run_tails=tails,
+                obs_pages_written=obs_pages,
+                entry_count=entry_count,
+                phase_counts=counts,
+                paused_queued_count=paused,
+                expected_view_counts=exp_views,
+                spill_view_idx=0,
+                spill_scan_limit=0,
+            )
+            made_progress = True
+        return current, None
+
+    def _step_scan_tombstones(
+        self,
+        hx: str,
+        scope: kernel.ScopeKey,
+        current: ObservationRebuildCursor,
+        cow: _cov.CowPageStore,
+        publisher: _cov.MonotonicProjectionPublisher[_cov.MonotonicDelta],
+        *,
+        actor: kernel.VerifiedActor,
+        budget: kernel.WorkBudget,
+    ) -> tuple[ObservationRebuildCursor, ObservationRebuildStepResult | None]:
+        gen = current.candidate_state.candidate_gen
+        while current.phase == "scan_tombstones":
+            if not self._layout.tombstones_dir.exists():
+                if current.tomb_dir_stamp is not None:
+                    reclaimed = self._reclaim_abandoned_candidate(publisher, scope, gen, actor=actor)
+                    return current, ObservationRebuildStepResult(
+                        status="conflict",
+                        scope_key=scope,
+                        cursor=None,
+                        candidate_reclaimed=reclaimed,
+                        reason="tombstones_dir_changed",
+                    )
+                current = replace(current, phase="plan_floors")
+                break
+            rem_ops = _cow_pages.effective_remaining_ops(budget)
+            rem_bytes = _cow_pages.effective_remaining_bytes(budget)
+            op_cap = max(1, rem_ops - 3)
+            byte_cap = max(1, (rem_bytes - _GETDENTS_BUF_BYTES - _OBS_SPILL_MAX_BYTES) // 8_192)
+            tomb_limit = max(1, min(_SPILL_SCAN_BATCH_ITEMS, op_cap, byte_cap))
+            scan_res = budget.reserve(max_operations=1, max_bytes=_GETDENTS_BUF_BYTES)
+            if scan_res is None:
+                return current, _budget_exhausted_result(scope, current, budget)
+            try:
+                try:
+                    page = _storage.scan_directory_resumable_page(
+                        self._layout.tombstones_dir,
+                        limit=tomb_limit,
+                        resume_cookie=current.tomb_dir_cookie,
+                        expected_stamp=current.tomb_dir_stamp,
+                        suffix=".json",
+                        select_dirs=False,
+                        max_entries_inspected=_SPILL_MAX_ENTRIES_INSPECTED,
+                        buffer_bytes=_GETDENTS_BUF_BYTES,
+                    )
+                except FileNotFoundError:
+                    scan_res.commit(actual_operations=1, actual_bytes=0)
+                    if current.tomb_dir_stamp is not None:
+                        reclaimed = self._reclaim_abandoned_candidate(publisher, scope, gen, actor=actor)
+                        return current, ObservationRebuildStepResult(
+                            status="conflict",
+                            scope_key=scope,
+                            cursor=None,
+                            candidate_reclaimed=reclaimed,
+                            reason="tombstones_dir_changed",
+                        )
+                    current = replace(current, phase="plan_floors")
+                    break
+                scan_res.commit(actual_operations=1, actual_bytes=min(_GETDENTS_BUF_BYTES, max(0, page.bytes_read)))
+            finally:
+                if scan_res.active:
+                    scan_res.release()
+
+            if page.stamp_changed:
+                reclaimed = self._reclaim_abandoned_candidate(publisher, scope, gen, actor=actor)
+                return current, ObservationRebuildStepResult(
+                    status="conflict",
+                    scope_key=scope,
+                    cursor=None,
+                    candidate_reclaimed=reclaimed,
+                    reason="tombstones_dir_changed",
+                )
+
+            obs_records: list[dict[str, Any]] = []
+            for path in page.paths:
+                try:
+                    tid = kernel.TaskId(path.stem)
+                except kernel.ValidationError:
+                    continue
+                if observation_shard_hex(tid) != hx:
+                    continue
+                tomb, ok = self._charge_read_tombstone(tid, budget)
+                if not ok:
+                    return current, _budget_exhausted_result(scope, current, budget)
+                if tomb is None:
+                    continue
+                obs_records.append({"t": tid.value, "r": tomb.final_task_rev.value, "b": 1, "s": "t"})
+
+            obs_pages = current.obs_pages_written
+            try:
+                if obs_records:
+                    _write_spill_json(cow, _obs_page_rel(gen, obs_pages), {"records": obs_records}, budget=budget)
+                    obs_pages += 1
+            except _cov.ProjectionUnavailableError as exc:
+                if _is_budget_err(exc):
+                    return current, _budget_exhausted_result(scope, current, budget)
+                raise
+
+            next_phase: ObservationRebuildPhase = "plan_floors" if page.is_complete else "scan_tombstones"
+            current = replace(
+                current,
+                phase=next_phase,
+                tomb_dir_stamp=None if page.is_complete else page.stamp,
+                tomb_dir_cookie=None if page.is_complete else page.next_cookie,
+                obs_pages_written=obs_pages,
+            )
+        return current, None
+
+    def _snapshot_pre_scan_gather_revs(self, pending: Sequence[Any]) -> dict[str, int | None]:
+        """Snapshot live gather slot revisions for pending gather intents before scanning tasks."""
+        revs: dict[str, int | None] = {}
+        for intent in pending:
+            if intent.entity_kind != "gather" or intent.subject_id in revs:
+                continue
+            slot = self._reader.read_gather_slot(kernel.MachineName(intent.subject_id), ensure_durable=True)
+            revs[intent.subject_id] = None if slot.rev is None else slot.rev.value
+        return revs
+
+    def _gather_intent_clearable(self, intent: Any, *, pre_scan_rev: int | None = None) -> bool:
+        """Return True if a pending gather intent committed before scan or is strictly unborn."""
+        if pre_scan_rev is not None and pre_scan_rev >= intent.min_source_rev:
+            return True
+        machine = kernel.MachineName(intent.subject_id)
+        self._locks.assert_stack_empty()
+        with self._locks.shared(self._locks.schema_key(), create=False, blocking=False) as s_acq:
+            if not s_acq.acquired:
+                return False
+            with self._locks.exclusive(self._locks.gather_key(machine), create=True, blocking=False) as g_acq:
+                if not g_acq.acquired:
+                    return False
+                slot = self._reader.read_gather_slot(machine, ensure_durable=True)
+                # ONLY clear if strictly unborn (rev is None or < min_source_rev).
+                # A coalesced gather committed after scan began must NOT be cleared.
+                return slot.rev is None or slot.rev.value < intent.min_source_rev
+
+    def _step_plan_floors(
+        self,
+        hx: str,
+        scope: kernel.ScopeKey,
+        current: ObservationRebuildCursor,
+        cow: _cov.CowPageStore,
+        publisher: _cov.MonotonicProjectionPublisher[_cov.MonotonicDelta],
+        *,
+        budget: kernel.WorkBudget,
+    ) -> tuple[ObservationRebuildCursor, ObservationRebuildStepResult | None]:
+        """Paginated, resumable Format-7 pending clearance & View '5' deletion_floors pruning."""
+        if current.source_evidence.pending_empty:
+            return replace(
+                current,
+                phase="merge_views",
+                view_index=0,
+                covered_rev=current.source_evidence.rev + 1,
+                clear_tx_count=0,
+                clear_tx_pages=0,
+                plan_v5_pages_written=0,
+            ), None
+
+        gen = current.candidate_state.candidate_gen
+        fence = self._reader.read_scope_fence(scope, ensure_durable=True)
+        if fence is None:
+            return replace(
+                current,
+                phase="merge_views",
+                view_index=0,
+                covered_rev=1,
+                clear_tx_count=0,
+                clear_tx_pages=0,
+                plan_v5_pages_written=0,
+            ), None
+
+        # Step 1: O(1) per-page fold into a single bounded obs_state (pending_task_ids ONLY) plus
+        # bounded View '5' spill runs for extra non-pending dir_tombs when has_non_task_pending is True.
+        try:
+            pending = publisher.read_all_pending_intents(fence, ensure_durable=True)
+            pending_task_ids = {
+                i.subject_id for i in pending if i.entity_kind == "task" and observation_shard_hex(i.subject_id) == hx
+            }
+            has_non_task_pending = any(i.entity_kind != "task" for i in pending)
+            obs_idx = current.plan_obs_page_idx
+            state_idx = current.plan_obs_state_idx
+            tails = dict(current.run_tails)
+            exp_views = dict(current.expected_view_counts)
+            folded_any = False
+            while obs_idx < current.obs_pages_written:
+                data = _read_spill_json(cow, _obs_page_rel(gen, obs_idx), budget=budget)
+                pending_recs: list[tuple[str, int, bool, bool]] = []
+                extra_dir_tombs: dict[str, int] = {}
+                for rec in data.get("records", ()):
+                    tid_str = str(rec["t"])
+                    rev_val = int(rec["r"])
+                    is_tomb = bool(rec["b"])
+                    is_dir = rec.get("s") == "d"
+                    if tid_str in pending_task_ids:
+                        pending_recs.append((tid_str, rev_val, is_tomb, is_dir))
+                    elif is_tomb and is_dir and has_non_task_pending:
+                        extra_dir_tombs[tid_str] = max(extra_dir_tombs.get(tid_str, -1), rev_val)
+
+                # Guard combined writes so obs_p<k> never partially advances on tight budget.
+                if pending_recs and extra_dir_tombs:
+                    if (
+                        _cow_pages.effective_remaining_bytes(budget) < 2 * _OBS_SPILL_MAX_BYTES + 8_192
+                        or _cow_pages.effective_remaining_ops(budget) < 5
+                    ):
+                        return current, _budget_exhausted_result(scope, current, budget)
+
+                if extra_dir_tombs:
+                    v5_extra = [
+                        (floor_key(t), encode_floor_entry(t, _cov.DeletionFloor(rev=(r,), tombstone_bit=1)))
+                        for t, r in sorted(extra_dir_tombs.items())
+                    ]
+                    run_id = tails["5"]
+                    _write_sorted_spill_run(cow, gen, "5", run_id, v5_extra, budget=budget)
+                    tails["5"] = run_id + 1
+                    exp_views["5"] += len(v5_extra)
+
+                if pending_recs:
+                    if state_idx >= 0:
+                        prev_st = _read_spill_json(cow, _obs_state_rel(gen, state_idx), budget=budget)
+                        live_map: dict[str, int] = dict(prev_st.get("l", prev_st.get("live", {})))
+                        dir_tomb_map: dict[str, int] = dict(prev_st.get("d", prev_st.get("dir_tomb", {})))
+                        all_tomb_map: dict[str, int] = dict(prev_st.get("a", prev_st.get("all_tomb", {})))
+                    else:
+                        live_map = {}
+                        dir_tomb_map = {}
+                        all_tomb_map = {}
+                    for tid_str, rev_val, is_tomb, is_dir in pending_recs:
+                        if is_tomb:
+                            all_tomb_map[tid_str] = max(all_tomb_map.get(tid_str, -1), rev_val)
+                            if is_dir:
+                                dir_tomb_map[tid_str] = max(dir_tomb_map.get(tid_str, -1), rev_val)
+                        else:
+                            live_map[tid_str] = max(live_map.get(tid_str, -1), rev_val)
+                    _write_spill_json(
+                        cow,
+                        _obs_state_rel(gen, obs_idx),
+                        {"l": live_map, "d": dir_tomb_map, "a": all_tomb_map},
+                        max_bytes=max(_OBS_SPILL_MAX_BYTES, OBSERVATION_PAGE_MAX_BYTES),
+                        budget=budget,
+                    )
+                    state_idx = obs_idx
+
+                obs_idx += 1
+                folded_any = True
+                current = replace(
+                    current,
+                    plan_obs_page_idx=obs_idx,
+                    plan_obs_state_idx=state_idx,
+                    run_tails=tails,
+                    expected_view_counts=exp_views,
+                )
+
+            if folded_any and _cow_pages.effective_remaining_bytes(budget) < 2 * _OBS_SPILL_MAX_BYTES + 8_192:
+                return current, _budget_exhausted_result(scope, current, budget)
+
+            # Step 2: O(1) read of the single cumulative obs_state (<= 1 op, <= 24 KiB).
+            if state_idx >= 0:
+                st = _read_spill_json(cow, _obs_state_rel(gen, state_idx), budget=budget)
+                observed_live: dict[str, int] = {k: int(v) for k, v in st.get("l", st.get("live", {})).items()}
+                observed_dir_tomb: dict[str, int] = {k: int(v) for k, v in st.get("d", st.get("dir_tomb", {})).items()}
+                observed_all_tomb: dict[str, int] = {k: int(v) for k, v in st.get("a", st.get("all_tomb", {})).items()}
+            else:
+                observed_live, observed_dir_tomb, observed_all_tomb = {}, {}, {}
+
+            tombstone_floors: dict[str, _cov.DeletionFloor] = {
+                tid_str: _cov.DeletionFloor(rev=(rev_val,), tombstone_bit=1)
+                for tid_str, rev_val in observed_dir_tomb.items()
+            }
+            # Match rebuild_shard(): discover removed-directory tombstones via pending task subjects.
+            for intent in pending:
+                if intent.entity_kind != "task":
+                    continue
+                try:
+                    intent_tid = kernel.TaskId(intent.subject_id)
+                except kernel.ValidationError:
+                    continue
+                if observation_shard_hex(intent_tid) != hx:
+                    continue
+                if intent.subject_id in observed_all_tomb and intent.subject_id not in tombstone_floors:
+                    tombstone_floors[intent.subject_id] = _cov.DeletionFloor(
+                        rev=(observed_all_tomb[intent.subject_id],), tombstone_bit=1
+                    )
+
+            # Freeze clear_ids & covered_rev once in clear_decision.json so resume turns never re-evaluate
+            # live submission manifests or gather slots.
+            decision_rel = _clear_decision_rel(gen)
+            if (cow._base_dir / decision_rel).exists():
+                decision = _read_spill_json(cow, decision_rel, budget=budget)
+                clear_pages = int(decision["p"])
+                clear_written = int(decision["n"])
+                covered_rev = int(decision["r"])
+                clear_id_set: set[str] = set()
+                for p_idx in range(clear_pages):
+                    c_data = _read_spill_json(cow, _clear_tx_ids_rel(gen, p_idx), budget=budget)
+                    clear_id_set.update(str(v) for v in c_data.get("tx_ids", ()))
+                remaining_pending = tuple(i for i in pending if i.tx_id.value not in clear_id_set)
+            else:
+                # Preserve any clear_tx_p* pages written by an earlier turn before clear_decision.json existed.
+                already_written_ids: set[str] = set()
+                for p_idx in range(current.clear_tx_pages):
+                    c_data = _read_spill_json(cow, _clear_tx_ids_rel(gen, p_idx), budget=budget)
+                    already_written_ids.update(str(v) for v in c_data.get("tx_ids", ()))
+
+                pre_gather_revs: dict[str, int | None] = {}
+                pre_gather_rel = _pre_gather_revs_rel(gen)
+                if any(i.entity_kind == "gather" for i in pending) and (cow._base_dir / pre_gather_rel).exists():
+                    pre_data = _read_spill_json(cow, pre_gather_rel, budget=budget)
+                    pre_gather_revs = {
+                        str(k): (None if v is None else int(v)) for k, v in pre_data.get("revs", {}).items()
+                    }
+
+                new_clear_ids = tuple(
+                    i.tx_id
+                    for i in pending
+                    if i.tx_id.value not in already_written_ids
+                    and (
+                        (
+                            i.entity_kind == "task"
+                            and observation_shard_hex(i.subject_id) == hx
+                            and (
+                                i.subject_id in tombstone_floors
+                                or i.min_source_rev <= observed_live.get(i.subject_id, -1)
+                            )
+                        )
+                        or (
+                            i.entity_kind == "submission"
+                            and (
+                                sm := self._reader.read_submission_manifest(
+                                    kernel.OperationId(i.subject_id), ensure_durable=True
+                                )
+                            )
+                            is not None
+                            and sm.state in ("COMMITTED", "ABORTED")
+                        )
+                        or (
+                            i.entity_kind == "gather"
+                            and self._gather_intent_clearable(i, pre_scan_rev=pre_gather_revs.get(i.subject_id))
+                        )
+                    )
+                )
+                clear_id_set = already_written_ids | {tx.value for tx in new_clear_ids}
+                remaining_pending = tuple(i for i in pending if i.tx_id.value not in clear_id_set)
+                covered_rev = (
+                    current.source_evidence.rev + 1 if not remaining_pending else current.source_evidence.covered_rev
+                )
+
+                clear_pages = current.clear_tx_pages
+                clear_written = current.clear_tx_count
+                if new_clear_ids:
+                    clear_chunks: list[list[str]] = []
+                    chunk: list[str] = []
+                    clear_limit = min(_OBS_SPILL_MAX_BYTES, OBSERVATION_PAGE_MAX_BYTES)
+                    for tx in new_clear_ids:
+                        cand = [*chunk, tx.value]
+                        if chunk and len(_storage.canonical_json_bytes({"tx_ids": cand})) > clear_limit:
+                            clear_chunks.append(chunk)
+                            chunk = [tx.value]
+                        else:
+                            chunk = cand
+                    if chunk:
+                        clear_chunks.append(chunk)
+                    for page_chunk in clear_chunks:
+                        _write_spill_json(
+                            cow, _clear_tx_ids_rel(gen, clear_pages), {"tx_ids": page_chunk}, budget=budget
+                        )
+                        clear_pages += 1
+                        clear_written += len(page_chunk)
+                        current = replace(current, clear_tx_pages=clear_pages, clear_tx_count=clear_written)
+                _write_spill_json(
+                    cow,
+                    decision_rel,
+                    {"r": covered_rev, "n": clear_written, "p": clear_pages},
+                    budget=budget,
+                )
+
+            heads = dict(current.run_heads)
+            if not remaining_pending:
+                heads["5"] = tails["5"]
+                exp_views["5"] = 0
+            else:
+                remaining_task_ids = {
+                    i.subject_id
+                    for i in remaining_pending
+                    if i.entity_kind == "task" and observation_shard_hex(i.subject_id) == hx
+                }
+                rebuilt_floors = self._compute_preserved_floors(
+                    hx,
+                    fence,
+                    observed_live,
+                    tombstone_floors,
+                    candidate_task_ids=None if has_non_task_pending else remaining_task_ids,
+                )
+                if rebuilt_floors:
+                    v5_sorted = [
+                        (floor_key(tid_str), encode_floor_entry(tid_str, rebuilt_floors[tid_str]))
+                        for tid_str in sorted(rebuilt_floors)
+                    ]
+                    run_id = tails["5"]
+                    v5_chunks = _split_view_chunks("5", v5_sorted, max_bytes=_OBS_SPILL_MAX_BYTES)
+                    v5_pages = current.plan_v5_pages_written
+                    for p_idx, v5_chunk in enumerate(v5_chunks):
+                        if p_idx < v5_pages:
+                            continue
+                        payload = {
+                            "entries": [entry for _, entry in v5_chunk],
+                            "min_key": list(v5_chunk[0][0]),
+                            "max_key": list(v5_chunk[-1][0]),
+                        }
+                        _write_spill_json(cow, _spill_run_page_rel(gen, "5", run_id, p_idx), payload, budget=budget)
+                        v5_pages = p_idx + 1
+                        current = replace(current, plan_v5_pages_written=v5_pages)
+                    meta = {"page_count": len(v5_chunks), "entry_count": len(v5_sorted)}
+                    _write_spill_json(cow, _spill_run_meta_rel(gen, "5", run_id), meta, budget=budget)
+                    tails["5"] = run_id + 1
+                    exp_views["5"] += len(v5_sorted)
+        except _cov.ProjectionUnavailableError as exc:
+            if _is_budget_err(exc):
+                return current, _budget_exhausted_result(scope, current, budget)
+            raise
+
+        return replace(
+            current,
+            phase="merge_views",
+            view_index=0,
+            run_heads=heads,
+            run_tails=tails,
+            covered_rev=covered_rev,
+            expected_view_counts=exp_views,
+            clear_tx_count=clear_written,
+            clear_tx_pages=clear_pages,
+            plan_v5_pages_written=0,
+            plan_obs_state_idx=-1,
+        ), None
+
+    def _step_merge_views(
+        self,
+        scope: kernel.ScopeKey,
+        current: ObservationRebuildCursor,
+        cow: _cov.CowPageStore,
+        *,
+        budget: kernel.WorkBudget,
+    ) -> tuple[ObservationRebuildCursor, ObservationRebuildStepResult | None]:
+        """Pairwise page-by-page external merge for each view with >1 spill runs."""
+        gen = current.candidate_state.candidate_gen
+        view_idx = current.view_index
+        heads = dict(current.run_heads)
+        tails = dict(current.run_tails)
+
+        while view_idx < len(OBSERVATION_VIEW_TAGS):
+            tag = OBSERVATION_VIEW_TAGS[view_idx]
+            if tails[tag] - heads[tag] <= 1:
+                view_idx += 1
+                if view_idx < len(OBSERVATION_VIEW_TAGS):
+                    current = replace(current, view_index=view_idx, merge_active=False)
+                continue
+
+            left_id = heads[tag]
+            right_id = heads[tag] + 1
+            out_id = tails[tag]
+            try:
+                left_meta = _read_spill_json(cow, _spill_run_meta_rel(gen, tag, left_id), budget=budget)
+                right_meta = _read_spill_json(cow, _spill_run_meta_rel(gen, tag, right_id), budget=budget)
+                l_pages = int(left_meta["page_count"])
+                r_pages = int(right_meta["page_count"])
+
+                lp, li = current.merge_left_page, current.merge_left_idx
+                rp, ri = current.merge_right_page, current.merge_right_idx
+                out_page = current.merge_out_page
+
+                l_items = _read_spill_page_items(cow, gen, tag, left_id, lp, budget=budget) if lp < l_pages else []
+                r_items = _read_spill_page_items(cow, gen, tag, right_id, rp, budget=budget) if rp < r_pages else []
+
+                max_entries = OBSERVATION_VIEW_MAX_ENTRIES[tag]
+                avail_write_bytes = _cow_pages.effective_remaining_bytes(budget)
+                page_cap = min(_OBS_SPILL_MAX_BYTES, avail_write_bytes)
+                merged_buf: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+                dedup_dropped = 0
+                while (li < len(l_items) or lp + 1 < l_pages) or (ri < len(r_items) or rp + 1 < r_pages):
+                    if li >= len(l_items) and lp + 1 < l_pages:
+                        break
+                    if ri >= len(r_items) and rp + 1 < r_pages:
+                        break
+                    has_l = li < len(l_items)
+                    has_r = ri < len(r_items)
+                    next_li, next_ri = li, ri
+                    is_dup = False
+                    if has_l and has_r:
+                        lk, lv = l_items[li]
+                        rk, rv = r_items[ri]
+                        if lk < rk:
+                            picked = (lk, lv)
+                            next_li += 1
+                        elif rk < lk:
+                            picked = (rk, rv)
+                            next_ri += 1
+                        else:
+                            picked = _pick_merged_item(tag, (lk, lv), (rk, rv))
+                            next_li += 1
+                            next_ri += 1
+                            is_dup = True
+                    elif has_l:
+                        picked = l_items[li]
+                        next_li += 1
+                    else:
+                        picked = r_items[ri]
+                        next_ri += 1
+                    if merged_buf:
+                        cand = [*merged_buf, picked]
+                        if len(cand) > max_entries or _chunk_encoded_size(cand) > page_cap:
+                            break
+                    li, ri = next_li, next_ri
+                    if is_dup and tag == "5":
+                        dedup_dropped += 1
+                    merged_buf.append(picked)
+
+                if li >= len(l_items) and lp < l_pages:
+                    lp += 1
+                    li = 0
+                if ri >= len(r_items) and rp < r_pages:
+                    rp += 1
+                    ri = 0
+
+                if merged_buf:
+                    payload = {
+                        "entries": [e for _, e in merged_buf],
+                        "min_key": list(merged_buf[0][0]),
+                        "max_key": list(merged_buf[-1][0]),
+                    }
+                    _write_spill_json(cow, _spill_run_page_rel(gen, tag, out_id, out_page), payload, budget=budget)
+                    out_page += 1
+                    exp_views = dict(current.expected_view_counts)
+                    if dedup_dropped:
+                        exp_views[tag] = max(0, exp_views[tag] - dedup_dropped)
+                    current = replace(
+                        current,
+                        expected_view_counts=exp_views,
+                        merge_active=True,
+                        merge_left_page=lp,
+                        merge_left_idx=li,
+                        merge_right_page=rp,
+                        merge_right_idx=ri,
+                        merge_out_page=out_page,
+                    )
+                    continue
+
+                done = lp >= l_pages and rp >= r_pages
+                if done:
+                    _write_spill_json(
+                        cow, _spill_run_meta_rel(gen, tag, out_id), {"page_count": out_page}, budget=budget
+                    )
+                    heads[tag] = right_id + 1
+                    tails[tag] = out_id + 1
+                    current = replace(
+                        current,
+                        run_heads=heads,
+                        run_tails=tails,
+                        merge_active=False,
+                        merge_left_page=0,
+                        merge_left_idx=0,
+                        merge_right_page=0,
+                        merge_right_idx=0,
+                        merge_out_page=0,
+                    )
+                else:
+                    current = replace(
+                        current,
+                        merge_active=True,
+                        merge_left_page=lp,
+                        merge_left_idx=li,
+                        merge_right_page=rp,
+                        merge_right_idx=ri,
+                        merge_out_page=out_page,
+                    )
+            except _cov.ProjectionUnavailableError as exc:
+                if _is_budget_err(exc):
+                    return current, _budget_exhausted_result(scope, current, budget)
+                raise
+
+        return replace(current, phase="emit_views", view_index=0, emit_page_idx=0, merge_active=False), None
+
+    def _step_emit_views(
+        self,
+        scope: kernel.ScopeKey,
+        current: ObservationRebuildCursor,
+        cow: _cov.CowPageStore,
+        builder: _cow_pages.CowCandidateBuilder,
+        *,
+        budget: kernel.WorkBudget,
+    ) -> tuple[ObservationRebuildCursor, ObservationRebuildStepResult | None]:
+        """Stream merged sorted spill pages into invisible CoW candidate pages."""
+        gen = current.candidate_state.candidate_gen
+        view_idx = current.view_index
+        emit_idx = current.emit_page_idx
+        cand_state = current.candidate_state
+        view_counts = dict(current.view_counts)
+
+        while view_idx < len(OBSERVATION_VIEW_TAGS):
+            tag = OBSERVATION_VIEW_TAGS[view_idx]
+            if current.run_tails[tag] - current.run_heads[tag] == 0:
+                view_idx += 1
+                emit_idx = 0
+                if view_idx < len(OBSERVATION_VIEW_TAGS):
+                    current = replace(current, view_index=view_idx, emit_page_idx=0)
+                continue
+            run_id = current.run_heads[tag]
+            try:
+                meta = _read_spill_json(cow, _spill_run_meta_rel(gen, tag, run_id), budget=budget)
+                page_count = int(meta["page_count"])
+                while emit_idx < page_count:
+                    items = _read_spill_page_items(cow, gen, tag, run_id, emit_idx, budget=budget)
+                    step = builder.append_page(
+                        cand_state,
+                        entries=[entry for _, entry in items],
+                        min_key=items[0][0],
+                        max_key=items[-1][0],
+                        scan_cursor=f"{tag}:{emit_idx + 1}",
+                        budget=budget,
+                        max_bytes=OBSERVATION_PAGE_MAX_BYTES,
+                    )
+                    if not step.committed:
+                        return current, ObservationRebuildStepResult(
+                            status="incomplete",
+                            scope_key=scope,
+                            cursor=current,
+                            exhausted_reason=step.exhausted_reason,
+                        )
+                    cand_state = step.state
+                    view_counts[tag] += len(items)
+                    emit_idx += 1
+                    current = replace(
+                        current,
+                        emit_page_idx=emit_idx,
+                        candidate_state=cand_state,
+                        view_counts=view_counts,
+                    )
+            except _cov.ProjectionUnavailableError as exc:
+                if _is_budget_err(exc):
+                    return current, _budget_exhausted_result(scope, current, budget)
+                raise
+            view_idx += 1
+            emit_idx = 0
+            if view_idx < len(OBSERVATION_VIEW_TAGS):
+                current = replace(current, view_index=view_idx, emit_page_idx=0)
+
+        return replace(
+            current,
+            phase="finalize",
+            view_index=len(OBSERVATION_VIEW_TAGS),
+            emit_page_idx=0,
+        ), None
+
+    def rebuild_shard_step(
+        self,
+        shard_hex: str,
+        *,
+        actor: kernel.VerifiedActor,
+        budget: kernel.WorkBudget,
+        cursor: ObservationRebuildCursor | None = None,
+        new_incarnation: kernel.Incarnation | str | None = None,
+        updated_at: datetime | str | None = None,
+    ) -> ObservationRebuildStepResult:
+        """Bounded, cold-resumable observation shard rebuild using invisible CoW candidate pages.
+
+        Pipeline: ``scan_tasks -> scan_tombstones -> plan_floors -> merge_views -> emit_views -> finalize -> publish``.
+        Enforces ``budget.policy.operations_limit >= MIN_REBUILD_STEP_OPS`` (16) so unchanged tight
+        budgets always make monotonic progress without livelock.
+        """
+        hx = _req_shard(shard_hex)
+        scope = kernel.ScopeKey(f"obs:{hx}")
+        if type(actor) is not kernel.VerifiedActor:
+            raise kernel.ValidationError("invalid_actor", f"Expected VerifiedActor, got {type(actor).__name__}.")
+        if type(budget) is not kernel.WorkBudget:
+            raise kernel.ValidationError("invalid_budget", f"Expected WorkBudget, got {type(budget).__name__}.")
+        if budget.policy.operations_limit < MIN_REBUILD_STEP_OPS:
+            raise kernel.ValidationError(
+                "budget_too_small",
+                f"rebuild_shard_step requires operations_limit >= {MIN_REBUILD_STEP_OPS}, "
+                f"got {budget.policy.operations_limit}.",
+            )
+        actor.require(kernel.PrincipalCapabilities.ADVANCE_OBLIGATION, operation="rebuild_shard_step")
+
+        publisher = self._get_publisher()
+        scope_fences = self._scope_fence_store()
+        cow = self.cow_store_for_shard(hx)
+        builder = _cow_pages.CowCandidateBuilder(cow)
+
+        if cursor is None:
+            ev_res = budget.reserve(max_operations=1, max_bytes=4096)
+            if ev_res is None:
+                return ObservationRebuildStepResult(
+                    status="incomplete",
+                    scope_key=scope,
+                    cursor=None,
+                    exhausted_reason=budget.snapshot().exhaustion_reason,
+                )
+            try:
+                source_evidence = scope_fences.capture_scope_evidence((scope,), ensure_durable=True)[0]
+                fence = self._reader.read_scope_fence(scope, ensure_durable=True)
+                ev_bytes = min(4096, len(_storage.canonical_json_bytes(source_evidence.to_dict())))
+                ev_res.commit(actual_operations=1, actual_bytes=ev_bytes)
+            finally:
+                if ev_res.active:
+                    ev_res.release()
+            live_rev = 0 if fence is None else fence.rev.value
+            if live_rev != source_evidence.rev:
+                return ObservationRebuildStepResult(
+                    status="conflict",
+                    scope_key=scope,
+                    cursor=None,
+                    candidate_reclaimed=False,
+                    reason="scope_evidence_changed",
+                )
+            m_rev = self._compute_next_manifest_rev(fence)
+            covered_rev = source_evidence.rev + 1 if source_evidence.pending_empty else source_evidence.covered_rev
+            prev_inc = None if fence is None else fence.scope_incarnation.value
+            inc_digest = _storage.canonical_json_digest(
+                {
+                    "scope": scope.value,
+                    "prev_incarnation": prev_inc,
+                    "prev_rev": source_evidence.rev,
+                    "source_evidence": source_evidence.digest().value,
+                }
+            )
+            target_inc = (
+                kernel.Incarnation(f"obs-{hx}-{inc_digest[:24]}")
+                if new_incarnation is None
+                else (
+                    new_incarnation
+                    if type(new_incarnation) is kernel.Incarnation
+                    else kernel.Incarnation(new_incarnation)
+                )
+            )
+            cand_state = builder.begin(
+                incarnation=target_inc,
+                target_rev=m_rev,
+                source_evidence_digest=source_evidence.digest(),
+                source_scope_rev=source_evidence.rev,
+            )
+            if fence is not None and not source_evidence.pending_empty:
+                pending = publisher.read_all_pending_intents(fence, ensure_durable=True)
+                pre_gather_revs = self._snapshot_pre_scan_gather_revs(pending)
+                if pre_gather_revs:
+                    try:
+                        _write_spill_json(
+                            cow,
+                            _pre_gather_revs_rel(cand_state.candidate_gen),
+                            {"revs": pre_gather_revs},
+                            budget=budget,
+                        )
+                    except _cov.ProjectionUnavailableError as exc:
+                        if _is_budget_err(exc):
+                            reclaimed = self._reclaim_abandoned_candidate(
+                                publisher, scope, cand_state.candidate_gen, actor=actor
+                            )
+                            return ObservationRebuildStepResult(
+                                status="incomplete",
+                                scope_key=scope,
+                                cursor=None,
+                                candidate_reclaimed=reclaimed,
+                                exhausted_reason=budget.snapshot().exhaustion_reason,
+                            )
+                        raise
+            current = ObservationRebuildCursor(
+                shard_hex=hx,
+                phase="scan_tasks",
+                view_index=0,
+                emit_page_idx=0,
+                tasks_dir_stamp=None,
+                tasks_dir_cookie=None,
+                tomb_dir_stamp=None,
+                tomb_dir_cookie=None,
+                run_heads=_ZERO_VIEW_MAP,
+                run_tails=_ZERO_VIEW_MAP,
+                merge_active=False,
+                merge_left_page=0,
+                merge_left_idx=0,
+                merge_right_page=0,
+                merge_right_idx=0,
+                merge_out_page=0,
+                obs_pages_written=0,
+                plan_obs_page_idx=0,
+                candidate_state=cand_state,
+                source_evidence=source_evidence,
+                covered_rev=covered_rev,
+                entry_count=0,
+                phase_counts={},
+                paused_queued_count=0,
+                view_counts=_ZERO_VIEW_MAP,
+                expected_view_counts=_ZERO_VIEW_MAP,
+                clear_tx_count=0,
+                clear_tx_pages=0,
+            )
+        else:
+            if type(cursor) is not ObservationRebuildCursor:
+                raise kernel.ValidationError("invalid_rebuild_cursor", "Expected ObservationRebuildCursor.")
+            if cursor.shard_hex != hx:
+                raise kernel.ValidationError(
+                    "cursor_shard_mismatch",
+                    f"Cursor shard {cursor.shard_hex!r} != requested {hx!r}.",
+                )
+            ev_res = budget.reserve(max_operations=1, max_bytes=4096)
+            if ev_res is None:
+                return _budget_exhausted_result(scope, cursor, budget)
+            try:
+                changed = scope_fences.verify_scope_evidence_unchanged((cursor.source_evidence,), ensure_durable=True)
+                ev_bytes = min(4096, len(_storage.canonical_json_bytes(cursor.source_evidence.to_dict())))
+                ev_res.commit(actual_operations=1, actual_bytes=ev_bytes)
+            finally:
+                if ev_res.active:
+                    ev_res.release()
+            if changed:
+                reclaimed = self._reclaim_abandoned_candidate(
+                    publisher, scope, cursor.candidate_state.candidate_gen, actor=actor
+                )
+                return ObservationRebuildStepResult(
+                    status="conflict",
+                    scope_key=scope,
+                    cursor=None,
+                    candidate_reclaimed=reclaimed,
+                    reason="scope_evidence_changed",
+                )
+            current = cursor
+
+        if current.phase == "scan_tasks":
+            current, early = self._step_scan_tasks(hx, scope, current, cow, publisher, actor=actor, budget=budget)
+            if early is not None:
+                return early
+
+        if current.phase == "scan_tombstones":
+            current, early = self._step_scan_tombstones(hx, scope, current, cow, publisher, actor=actor, budget=budget)
+            if early is not None:
+                return early
+
+        if current.phase == "plan_floors":
+            current, early = self._step_plan_floors(hx, scope, current, cow, publisher, budget=budget)
+            if early is not None:
+                return early
+
+        if current.phase == "merge_views":
+            current, early = self._step_merge_views(scope, current, cow, budget=budget)
+            if early is not None:
+                return early
+
+        if current.phase == "emit_views":
+            current, early = self._step_emit_views(scope, current, cow, builder, budget=budget)
+            if early is not None:
+                return early
+
+        just_finalized = False
+        if current.phase == "finalize":
+            extra = build_observation_manifest_extra(
+                entry_count=current.entry_count,
+                phase_counts=current.phase_counts,
+                paused_queued_count=current.paused_queued_count,
+                view_counts=current.view_counts,
+            )
+            rem_ops = _cow_pages.effective_remaining_ops(budget)
+            rem_bytes = _cow_pages.effective_remaining_bytes(budget)
+            # Reserve 6 ops: 1 prev_idx + 1 tail_dir + 2 dir_node write/verify + 2 dir_index write/verify.
+            avail_ops = max(1, rem_ops - 6)
+            if current.candidate_state.dirs_written > 0:
+                prev_idx_rel = builder._resolve_dir_index_rel(current.candidate_state)
+                prev_idx_bytes = max(
+                    4096,
+                    _cow_pages._bounded_file_bytes(
+                        cow._base_dir / prev_idx_rel,
+                        cap=_cow_pages.COW_MANIFEST_MAX_BYTES,
+                    ),
+                )
+            else:
+                prev_idx_bytes = 4096
+            avail_bytes = max(0, rem_bytes - (2 * prev_idx_bytes + 12_288))
+            ckpt_refs = min(
+                _cow_pages.COW_CANDIDATE_CHECKPOINT_REFS,
+                avail_ops,
+                max(1, avail_bytes // 12_288),
+            )
+            step = builder.finalize_manifest(
+                current.candidate_state, extra_fields=extra, budget=budget, checkpoint_refs=ckpt_refs
+            )
+            if not step.committed:
+                return ObservationRebuildStepResult(
+                    status="incomplete",
+                    scope_key=scope,
+                    cursor=replace(current, candidate_state=step.state),
+                    exhausted_reason=step.exhausted_reason,
+                )
+            current = replace(current, phase="publish", candidate_state=step.state)
+            just_finalized = True
+
+        if just_finalized:
+            gen = current.candidate_state.candidate_gen
+            clear_bytes_est = (
+                sum(
+                    max(
+                        4096,
+                        _cow_pages._bounded_file_bytes(
+                            cow._base_dir / _clear_tx_ids_rel(gen, p_idx),
+                            cap=OBSERVATION_PAGE_MAX_BYTES,
+                        ),
+                    )
+                    for p_idx in range(current.clear_tx_pages)
+                )
+                if current.clear_tx_count > 0
+                else 0
+            )
+            clear_ops_est = current.clear_tx_pages if current.clear_tx_count > 0 else 0
+            manifest_path = current.candidate_state.manifest_path
+            manifest_bytes_est = (
+                max(
+                    4096,
+                    _cow_pages._bounded_file_bytes(
+                        cow._base_dir / manifest_path,
+                        cap=_cow_pages.COW_MANIFEST_MAX_BYTES,
+                    ),
+                )
+                if manifest_path is not None
+                else _cow_pages.COW_MANIFEST_MAX_BYTES
+            )
+            if (
+                _cow_pages.effective_remaining_bytes(budget) < clear_bytes_est + manifest_bytes_est
+                or _cow_pages.effective_remaining_ops(budget) < clear_ops_est + 1
+            ):
+                return _budget_exhausted_result(scope, current, budget)
+
+        clear_tx_ids: list[kernel.TxId] = []
+        if current.clear_tx_count > 0:
+            try:
+                gen = current.candidate_state.candidate_gen
+                for p_idx in range(current.clear_tx_pages):
+                    clear_data = _read_spill_json(cow, _clear_tx_ids_rel(gen, p_idx), budget=budget)
+                    clear_tx_ids.extend(kernel.TxId(str(v)) for v in clear_data.get("tx_ids", ()))
+            except _cov.ProjectionUnavailableError as exc:
+                if _is_budget_err(exc):
+                    return _budget_exhausted_result(scope, current, budget)
+                raise
+            if len(clear_tx_ids) != current.clear_tx_count:
+                raise _corrupt(
+                    "corrupt_clear_tx_ids",
+                    f"Loaded clear_tx_ids count ({len(clear_tx_ids)}) != cursor clear_tx_count ({current.clear_tx_count}).",
+                )
+
+        try:
+            rebuild_result = publisher.publish_candidate_rebuild(
+                scope,
+                current.candidate_state,
+                expected_evidence=current.source_evidence,
+                covered_rev=current.covered_rev,
+                clear_tx_ids=tuple(clear_tx_ids),
+                domain_meta=None,
+                actor=actor,
+                budget=budget,
+                updated_at=updated_at,
+            )
+        except _cov.ProjectionUnavailableError as exc:
+            if _is_budget_err(exc):
+                return _budget_exhausted_result(scope, current, budget)
+            raise
+        except kernel.ConflictError as exc:
+            reclaimed = self._reclaim_abandoned_candidate(
+                publisher, scope, current.candidate_state.candidate_gen, actor=actor
+            )
+            return ObservationRebuildStepResult(
+                status="conflict",
+                scope_key=scope,
+                cursor=None,
+                candidate_reclaimed=reclaimed,
+                reason=exc.code,
+            )
+        return ObservationRebuildStepResult(
+            status="completed",
+            scope_key=scope,
+            cursor=None,
+            rebuild_result=rebuild_result,
         )
 
     def bootstrap_shard_if_missing(
@@ -1217,10 +3008,15 @@ class ObservationIndex:
 
 
 __all__ = (
+    "MIN_REBUILD_STEP_OPS",
     "OBSERVATION_LAYOUT_VERSION",
     "OBSERVATION_PAGE_MAX_BYTES",
     "OBSERVATION_PAGE_MAX_ENTRIES",
     "ObservationIndex",
+    "ObservationRebuildCursor",
+    "ObservationRebuildPhase",
+    "ObservationRebuildStatus",
+    "ObservationRebuildStepResult",
     "ObservationRow",
     "ObservationShardHealth",
     "ObservationShardSummary",

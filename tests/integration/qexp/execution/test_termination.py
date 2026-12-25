@@ -385,6 +385,7 @@ def test_monotonic_state_machine_and_idempotence(tmp_path: Path) -> None:
         attempt_id=_ATTEMPT_ID,
         decision_id=decision.decision_id,
         now_utc=_T2,
+        now_mono=100.0,
         locks=locks,
         storage=storage,
         probe_fn=lambda _pi: ProcessProbeResult(verdict=ProbeVerdict.ALIVE, reason=None, exact_state="alive"),
@@ -425,6 +426,7 @@ def test_monotonic_state_machine_and_idempotence(tmp_path: Path) -> None:
         attempt_id=_ATTEMPT_ID,
         decision_id=decision.decision_id,
         now_utc=_T3,
+        now_mono=101.0,
         locks=locks,
         storage=storage,
         probe_fn=lambda _pi: ProcessProbeResult(verdict=ProbeVerdict.ALIVE, reason=None, exact_state="alive"),
@@ -440,6 +442,7 @@ def test_monotonic_state_machine_and_idempotence(tmp_path: Path) -> None:
         attempt_id=_ATTEMPT_ID,
         decision_id=decision.decision_id,
         now_utc=_T4,
+        now_mono=110.0,
         locks=locks,
         storage=storage,
         probe_fn=lambda _pi: ProcessProbeResult(verdict=ProbeVerdict.ALIVE, reason=None, exact_state="alive"),
@@ -455,6 +458,7 @@ def test_monotonic_state_machine_and_idempotence(tmp_path: Path) -> None:
         attempt_id=_ATTEMPT_ID,
         decision_id=decision.decision_id,
         now_utc=_T5,
+        now_mono=115.0,
         locks=locks,
         storage=storage,
         probe_fn=lambda _pi: ProcessProbeResult(verdict=ProbeVerdict.ALIVE, reason=None, exact_state="alive"),
@@ -729,6 +733,7 @@ def test_list_read_strict_validation_and_signal_edge_cases(tmp_path: Path) -> No
         storage=storage,
     )
     cur_dt = parse_utc_strict(_T3)
+    cur_mono = 200.0
     alive_probe = lambda _pi: ProcessProbeResult(verdict=ProbeVerdict.ALIVE, reason=None, exact_state="alive")
     ok_sig: Any = lambda _p, _s: "delivered"
     step_termination_signal(
@@ -737,12 +742,14 @@ def test_list_read_strict_validation_and_signal_edge_cases(tmp_path: Path) -> No
         attempt_id=_ATTEMPT_ID,
         decision_id=d_late.decision_id,
         now_utc=_fmt_utc(cur_dt),
+        now_mono=cur_mono,
         locks=locks,
         storage=storage,
         probe_fn=alive_probe,
         signal_fn=ok_sig,
     )
     cur_dt += timedelta(seconds=20)
+    cur_mono += 20.0
     last_outcome: SignalStepOutcome | None = None
     for _ in range(132):
         last_outcome = step_termination_signal(
@@ -751,12 +758,14 @@ def test_list_read_strict_validation_and_signal_edge_cases(tmp_path: Path) -> No
             attempt_id=_ATTEMPT_ID,
             decision_id=d_late.decision_id,
             now_utc=_fmt_utc(cur_dt),
+            now_mono=cur_mono,
             locks=locks,
             storage=storage,
             probe_fn=alive_probe,
             signal_fn=ok_sig,
         )
         cur_dt += timedelta(milliseconds=10)
+        cur_mono += 0.01
     assert last_outcome is not None
     assert last_outcome.status == "sigkill_sent"
     assert last_outcome.decision is not None

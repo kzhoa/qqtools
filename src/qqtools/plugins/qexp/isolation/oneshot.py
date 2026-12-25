@@ -24,6 +24,7 @@ from typing import Any, Final, TypeVar
 
 from .._pkg import PACKAGE_ROOT
 from ..kernel import AuthorityStatus, EffectStatus, Epoch, PrincipalKind, ReasonRef, RuntimeId
+from ..storage.codec import StrictJsonCodec
 from ..storage.errors import RecordSizeError, StrictJsonError
 from ..storage.os_env import ProcessScope, current_process_scope, observe_process_identity, signal_exact_process
 from .codec import (
@@ -68,6 +69,7 @@ _ONESHOT_TIMEOUT_REAP_BUDGET_SECONDS: Final[float] = 0.05
 _POLL_SLEEP_SLICE_SECONDS: Final[float] = 0.005
 _DeferredEntry = tuple[object, subprocess.Popen[bytes], ProcessScope | None, int | None]
 _DEFERRED_UNREAPED_CHILDREN: deque[_DeferredEntry] = deque()
+_READONLY_HELPER_OWNER_TOKEN: Final[object] = object()
 
 
 def _record_deferred_unreaped(
@@ -675,7 +677,186 @@ class OneShotIsolatedPort:
                     _record_deferred_unreaped(self._owner_token, proc, scope, start_ticks)
 
 
+def run_isolated_readonly_json(
+    command: Sequence[str],
+    request_payload: Mapping[str, Any],
+    *,
+    timeout_seconds: float | None = None,
+    deadline_mono: float | None = None,
+    max_request_bytes: int = 65_536,
+    max_response_bytes: int = 262_144,
+    env: Mapping[str, str] | None = None,
+) -> tuple[dict[str, Any] | None, bool, str | None]:
+    """Run a read-only helper command over one AF_UNIX socketpair frame bounded by one deadline.
+
+    Supply either ``deadline_mono`` (preferred absolute ``time.monotonic()`` deadline) or
+    ``timeout_seconds`` (positive finite duration). Returns ``(response_dict, timed_out, error_detail)``.
+    Never touches stdin/stdout/stderr of the parent process. On expiry or late reply, discards the
+    reply and performs zero-budget non-blocking kill/reap via the shared deferred-reap queue.
+    """
+    if deadline_mono is not None:
+        if (
+            type(deadline_mono) is bool
+            or not isinstance(deadline_mono, (int, float))
+            or not math.isfinite(deadline_mono)
+        ):
+            raise ValueError(f"deadline_mono must be finite, got {deadline_mono!r}.")
+        deadline = float(deadline_mono)
+    elif timeout_seconds is not None:
+        deadline = time.monotonic() + _require_positive_finite(timeout_seconds, "timeout_seconds")
+    else:
+        raise ValueError("Either deadline_mono or timeout_seconds must be provided.")
+
+    if time.monotonic() >= deadline:
+        return None, True, "isolated setup timed out"
+
+    _reap_deferred_entries(budget_seconds=0.0)
+
+    json_codec = StrictJsonCodec(max_depth=32)
+    encoded_req = json_codec.encode_canonical_bytes(
+        dict(request_payload), max_bytes=max_request_bytes, record_type="setup_req"
+    )
+    writer = FrameWriter()
+    writer.enqueue(0, encoded_req, max_frame_bytes=max_request_bytes)
+    reader = FrameReader(max_frame_bytes=max_response_bytes)
+
+    parent_sock: socket.socket | None = None
+    child_sock: socket.socket | None = None
+    proc: subprocess.Popen[bytes] | None = None
+    scope: ProcessScope | None = None
+    start_ticks: int | None = None
+    selector: selectors.BaseSelector | None = None
+    reaped = False
+    deferred_tracked = False
+
+    def _timeout_cleanup() -> tuple[None, bool, str]:
+        nonlocal parent_sock, reaped, deferred_tracked
+        _safe_close_socket(parent_sock)
+        parent_sock = None
+        # Zero-budget reap after expiry: signal and poll once without sleeping, defer if still alive.
+        reaped = _bounded_kill_and_reap(
+            proc,
+            scope=scope,
+            start_ticks=start_ticks,
+            budget_seconds=0.0,
+        )
+        if not reaped and proc is not None:
+            _record_deferred_unreaped(_READONLY_HELPER_OWNER_TOKEN, proc, scope, start_ticks)
+            deferred_tracked = True
+        return None, True, "isolated setup timed out"
+
+    try:
+        if time.monotonic() >= deadline:
+            return None, True, "isolated setup timed out"
+
+        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        parent_sock.setblocking(False)
+        os.set_inheritable(parent_sock.fileno(), False)
+        os.set_inheritable(child_sock.fileno(), True)
+
+        cmd = list(command)
+        cmd.append(str(child_sock.fileno()))
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(child_sock.fileno(),),
+            close_fds=True,
+            env=None if env is None else dict(env),
+        )
+        _safe_close_socket(child_sock)
+        child_sock = None
+
+        scope = current_process_scope()
+        observed = observe_process_identity(proc.pid)
+        start_ticks = observed.stat.start_time_ticks if observed.state == "present" and observed.stat else None
+
+        selector = selectors.DefaultSelector()
+        selector.register(parent_sock, selectors.EVENT_READ | selectors.EVENT_WRITE)
+
+        frames: list[tuple[int, bytes]] = []
+        eof_seen = False
+        while not frames and not eof_seen:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return _timeout_cleanup()
+            ready = selector.select(timeout=remaining)
+            if not ready:
+                continue
+            for _key, mask in ready:
+                if (mask & selectors.EVENT_WRITE) != 0 and writer.has_pending_bytes:
+                    try:
+                        flushed = writer.flush(parent_sock)
+                    except OSError as exc:
+                        return None, False, f"isolated setup write failed: {exc}"
+                    if flushed:
+                        selector.modify(parent_sock, selectors.EVENT_READ)
+                if (mask & selectors.EVENT_READ) != 0:
+                    while True:
+                        try:
+                            chunk = parent_sock.recv(_RECV_CHUNK_BYTES)
+                        except BlockingIOError:
+                            break
+                        except OSError as exc:
+                            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                                break
+                            return None, False, f"isolated setup read failed: {exc}"
+                        if chunk == b"":
+                            eof_seen = True
+                            break
+                        try:
+                            received = reader.feed(chunk)
+                        except FrameProtocolError as exc:
+                            return None, False, f"isolated setup frame error: {exc}"
+                        if received:
+                            frames.extend(received)
+                            break
+
+        if time.monotonic() >= deadline:
+            return _timeout_cleanup()
+        if not frames:
+            try:
+                reader.on_eof()
+            except FrameTruncatedError:
+                return None, False, "isolated setup frame truncated"
+            return None, False, "isolated setup exited without response"
+        if len(frames) != 1 or reader.has_buffered_bytes:
+            return None, False, "isolated setup returned unexpected extra frames"
+        frame_flags, frame_payload = frames[0]
+        if (frame_flags & FRAME_FLAG_RESPONSE) == 0:
+            return None, False, "isolated setup response missing response flag"
+        try:
+            decoded = json_codec.decode_bytes(frame_payload, max_bytes=max_response_bytes, record_type="setup_res")
+        except (RecordSizeError, StrictJsonError) as exc:
+            return None, False, f"isolated setup response invalid: {exc}"
+        if type(decoded) is not dict:
+            return None, False, "isolated setup response must be a JSON object"
+        # Final deadline check immediately before accepting decoded response.
+        if time.monotonic() >= deadline:
+            return _timeout_cleanup()
+        return decoded, False, None
+    finally:
+        if selector is not None:
+            try:
+                selector.close()
+            except OSError:
+                pass
+        _safe_close_socket(child_sock)
+        _safe_close_socket(parent_sock)
+        if not reaped and not deferred_tracked and proc is not None:
+            reaped = _bounded_kill_and_reap(
+                proc,
+                scope=scope,
+                start_ticks=start_ticks,
+                budget_seconds=max(0.0, min(_ONESHOT_REAP_TIMEOUT_SECONDS, deadline - time.monotonic())),
+            )
+            if not reaped:
+                _record_deferred_unreaped(_READONLY_HELPER_OWNER_TOKEN, proc, scope, start_ticks)
+
+
 __all__ = (
     "OneShotCommandBuilder",
     "OneShotIsolatedPort",
+    "run_isolated_readonly_json",
 )
