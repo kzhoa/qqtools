@@ -182,7 +182,6 @@ class _Harness:
             locks=self.locks,
             scope_fences=self.scopes,
             projection_sink=self.sink,
-            require_class_a_for_multiwriter=False,
         )
         self.dep_graph = DependencyGraphStore(
             self.layout,
@@ -1081,7 +1080,6 @@ def test_begin_cancel_and_worker_removal_recover_from_fresh_store_without_obliga
         h.layout,
         project_id=_PROJECT_ID,
         storage=h.storage,
-        require_class_a_for_multiwriter=False,
     )
     recovered_gc = fresh_control.begin_group_cancel(
         _GROUP,

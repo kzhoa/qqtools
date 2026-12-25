@@ -31,7 +31,6 @@ from .. import storage as storage_mod
 from ._common import empty_mapping as _empty_mapping
 from ._common import fail_closed as _fail
 from ._common import normalize_utc as _normalize_utc
-from .config import ProjectConfigStore
 from .events import (
     NULL_PROJECTION_SINK,
     DomainEvent,
@@ -439,9 +438,7 @@ class QueueControlService:
         rank_authority: RankAuthorityStore | None = None,
         scope_fences: ScopeFenceStore | None = None,
         project_tx: ProjectTx | None = None,
-        config_store: ProjectConfigStore | None = None,
         projection_sink: ProjectionSink = NULL_PROJECTION_SINK,
-        require_class_a_for_multiwriter: bool = False,
         staging: storage_mod.StagingArea | None = None,
     ) -> None:
         self._layout = layout if type(layout) is ProjectLayout else ProjectLayout(layout)
@@ -473,11 +470,6 @@ class QueueControlService:
             if scope_fences is not None
             else ScopeFenceStore(self._layout, project_id=self._project_id, storage=self._storage, locks=self._locks)
         )
-        self._config_store = (
-            config_store
-            if config_store is not None
-            else ProjectConfigStore(self._layout, storage=self._storage, locks=self._locks)
-        )
         self._registrations = RegistrationStore(self._layout, storage=self._storage, locks=self._locks)
         self._tx = (
             project_tx
@@ -488,9 +480,7 @@ class QueueControlService:
                 storage=self._storage,
                 locks=self._locks,
                 scope_fences=self._scope_fences,
-                config_store=self._config_store,
                 projection_sink=projection_sink,
-                require_class_a_for_multiwriter=require_class_a_for_multiwriter,
             )
         )
         self._gathers = GatherStore(

@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-24
+updated_at: 2026-12-25
 archived_at:
 ---
 
@@ -18,6 +18,7 @@ closed before mutation (`FailClosedError`). See
 [Format-7 Clean-Break Cutover (Owner-Approved L3)](qexp_upgrade_guide.md#format-7-clean-break-cutover-owner-approved-l3)
 for the L3 operational cutover, rollback boundary, and forward-recovery procedure, and
 [qexp-architecture.md](../../development/qexp-architecture.md) for the package DAG and file map.
+See [ADR-QEXP-0013](../../adr/qexp/0013-format7-clean-break-layered-architecture.md) for the schema and isolation boundaries.
 
 ### Invariant ownership consolidation (Format-7)
 
@@ -55,6 +56,9 @@ registration, adoption, and peer retirement honor active reservations inside the
 for retired pre-Format-7 registration conversion and rename-journal history.
 
 ## Format-7 clock-capability authority contract
+
+Cross-host locking and claim fencing remain mandatory in both authority modes.
+Time-based takeover additionally requires bounded clock evidence. See [ADR-QEXP-0001](../../adr/qexp/0001-shared-filesystem-coordination.md).
 
 This section defines the current clock-qualified execution authority contract (`kernel/clock.py`,
 `project/task_cell.py`, `project/lease.py`).
@@ -136,6 +140,12 @@ API.
 5. **Cross-runtime replacement safety**: if explicit registration adoption replaces a registration
    owned by another machine runtime, its shared write eligibility must first expire; local PID and
    runtime-path observations cannot shorten that interval.
+6. **Mount diagnostics**: machine count and diagnostic results cannot enable a mandatory
+   qualification check on normal write paths. An actual lock failure still blocks the write.
+   See [ADR-QEXP-0014](../../adr/qexp/0014-direct-registration-and-project-paths.md#direct-registration).
+7. **Project paths**: resolve CLI directory aliases before binding lookup, outside machine locks.
+   Persist only the physical root and reject linked control directories and archive components.
+   See [ADR-QEXP-0014](../../adr/qexp/0014-direct-registration-and-project-paths.md#project-directory-aliases).
 
 Identity validation reads and validates the persisted identity before operational configuration
 loading. Missing identity permits fresh initialization only when a read-only inspection finds
@@ -540,7 +550,7 @@ a machine-local lock across unbounded I/O:
 65  RANK_AUTHORITY      (locks/rank-authority.lock)
 66  REGISTRATIONS       (locks/registrations.lock)
 67  MACHINE             (locks/machines/<machine>.lock)
-69  PROJECT_CONFIG      (locks/project-config.lock; SH inserted by ProjectTx when Class A multi-writer check is active)
+69  PROJECT_CONFIG      (locks/project-config.lock)
 70  OBLIGATIONS         (locks/obligations.lock)
 75  PROGRESS_PROJECTION (locks/progress/<task_id>.lock)
 80  SCOPE_ROOT          (locks/scopes/{dependency/graph,ready/catalog}.lock)
@@ -569,9 +579,9 @@ Rules:
   and rank-authority repair acquire `SCHEMA(10, EX)`
 - multi-Group, multi-Task, and multi-Gather operations acquire sibling keys in strict lexicographical
   order; no path acquires `DEPENDENCY_GRAPH(30)` or `GROUP(40)` while holding `TASK(50)`
-- `PROJECT_CONFIG(69, SH)` is inserted in rank order by `ProjectTx` when Class A multi-writer
-  qualification enforcement is enabled; direct acquisitions (`OBLIGATIONS(70)`, AB-01 `10->40`,
-  budgeted `10->50`) do not acquire Rank `69`
+- `ProjectTx` acquires `PROJECT_CONFIG(69)` only when requested by the caller. Mount diagnostics
+  never add a lock to a transaction. Direct acquisitions (`OBLIGATIONS(70)`, AB-01 `10->40`,
+  budgeted `10->50`) do not acquire Rank `69`.
 - `SCOPE_ROOT(80)`, `SCOPE_SHARD(81)`, and `PROJECTION_LEAF(90)` are leaf projection locks;
   writers mark `ScopeFence` pending under `80`/`81` *before* committing authoritative CAS truth and
   dispatch `ProjectionSink` only after releasing locks
@@ -724,11 +734,10 @@ cannot collide on local responsibilities, reservations, or evidence.
 
 The optional probe identifies endpoints by Linux boot UUID, independent of the image machine ID.
 Both sides must use the same probe protocol. Boot UUIDs identify kernel boots, not physical hardware.
-Registration, submission, and execution ignore the report. Explicit internal strict checks can validate
-Class A evidence persisted at
-`project/mount-qualification.json` (`qualification_mode: "two_endpoint"`, 2 distinct endpoints, and
+Registration, submission, and execution ignore the report. A positive Class A report in
+`project/mount-qualification.json` requires `qualification_mode: "two_endpoint"`, two distinct endpoints, and
 all 5 `REQUIRED_CLASS_A_CHECKS` passing: `atomic_link_excl`, `fsync_durability_path`,
-`flock_cross_endpoint_mutex`, `flock_handoff_visibility`, `class_a_exclusive_isolation`).
+`flock_cross_endpoint_mutex`, `flock_handoff_visibility`, `class_a_exclusive_isolation`.
 
 ### 8.2 Group Truth
 
@@ -1362,8 +1371,7 @@ cells:
    `idempotency_key_conflict` only when both differ), while CLI submission enforces strict raw
    idempotency (see §8.5); replay reuses the persisted `SubmissionManifest`, immutable plan pages,
    and Task identities within that Project's `.qexp` store
-5. if new, verify no requested Task ID is permanently tombstoned, optionally acquire shared
-   `PROJECT_CONFIG` (69 SH) to check multiwriter Class A qualification when required, and persist
+5. if new, verify no requested Task ID is permanently tombstoned, then persist
    the `PREPARED` `SubmissionManifest`, immutable plan pages, and idempotency binding
 6. during continuation (`continue_submission`), execute strictly separated lock scopes matching the
    lock-rank DAG:

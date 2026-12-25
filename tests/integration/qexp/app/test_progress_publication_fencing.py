@@ -140,7 +140,7 @@ def _init_project_and_task(
 ) -> tuple[Path, ProjectStore, TaskAggregate]:
     shared_root = tmp_path / ".qexp"
     durable = DurableStore(codec=_CODEC)
-    store = ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=False)
+    store = ProjectStore(shared_root, storage=durable)
     store.initialize_project(actor=_CLI_ACTOR, project_id=_PROJECT_ID)
     if register:
         store.register_machine(
@@ -198,7 +198,6 @@ def _init_project_and_task(
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     res = cell_store.publish_task_via_tx(
         tx,

@@ -141,7 +141,6 @@ def _make_env(tmp_path: Path) -> dict[str, Any]:
         locks=locks,
         scope_fences=scope_fences,
         projection_sink=sink,
-        require_class_a_for_multiwriter=False,
     )
     tasks = TaskCellStore(layout, storage=store, locks=locks, blob_store=blobs)
     groups = GroupCellStore(layout, storage=store, locks=locks)
@@ -701,7 +700,6 @@ def test_t1_p1_3_materialize_multi_task_same_owner_reconciles_both(tmp_path: Pat
         root,
         storage=store,
         projection_sink=sink,
-        require_class_a_for_multiwriter=False,
     )
     scopes = proj.reader._scope_fences()
     deps = proj.reader._dependency_graph()
@@ -714,7 +712,6 @@ def test_t1_p1_3_materialize_multi_task_same_owner_reconciles_both(tmp_path: Pat
             locks=proj.locks,
             scope_fences=scopes,
             projection_sink=sink,
-            require_class_a_for_multiwriter=False,
         ),
         "locks": proj.locks,
     }

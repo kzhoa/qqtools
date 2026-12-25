@@ -9,7 +9,7 @@ Audience split: `README.md` and `docs/guides/` target human users (readable walk
 | Root `AGENTS.md` | Mandatory execution contract, gates, scenario navigation |
 | `docs/development/` | Agent-facing engineering rules: style, tooling, workflow, testing, compatibility, architecture, governance |
 | `docs/spec/` | Authoritative product/runtime contracts, persisted formats, [compatibility-registry.toml](../spec/compatibility-registry.toml) |
-| `docs/adr/` | Accepted/historical architectural trade-offs and rejected alternatives |
+| `docs/adr/` | Current design rationale only. Cite the ADR at the behavior it protects in the spec. Update it in place and keep superseded versions in Git. |
 | `README.md`, `docs/guides/` | Human-facing installation, usage, and workflows |
 | `tests/readme.md` | Test directory map and common entry commands |
 | `.dev/work-item.md` | Disposable, non-sensitive feature-branch state (stripped on promotion) |

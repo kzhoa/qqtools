@@ -144,7 +144,6 @@ def test_t3_p1_01_last_pointer_warning_not_written_twice_or_interrupted_in_submi
         activate=False,
         disclosure_stream=stream,
         project_store=_FakeStore(),
-        require_class_a_for_multiwriter=False,
     )
     assert res.outcome == "committed"
     assert res.task_ids == ("a" * 12,)
@@ -167,7 +166,6 @@ def test_t3_p1_01_last_pointer_warning_not_written_twice_or_interrupted_in_submi
             activate=False,
             disclosure_stream=stream2,
             project_store=_FakeStore(),
-            require_class_a_for_multiwriter=False,
         )
     assert res2.outcome == "committed"
     assert res2.task_ids == ("a" * 12,)
@@ -367,7 +365,6 @@ def test_t3_p1_03_workers_all_retains_raw_selector_and_allows_empty_roster_looku
             actor=_actor(),
             activate=False,
             project_store=store_miss,
-            require_class_a_for_multiwriter=False,
         )
     assert store_miss.looked_up is True
     assert exc_miss.value.code == "no_eligible_machines"
@@ -410,7 +407,6 @@ def test_t3_p1_03_workers_all_retains_raw_selector_and_allows_empty_roster_looku
         actor=_actor(),
         activate=False,
         project_store=_ReplayStore(),
-        require_class_a_for_multiwriter=False,
     )
     assert replay_res.outcome == "committed"
     assert replay_res.task_ids == ("b" * 12,)

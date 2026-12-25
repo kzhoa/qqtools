@@ -137,7 +137,6 @@ def _setup_env(
         locks=locks,
         scope_fences=scope_store,
         projection_sink=sink,
-        require_class_a_for_multiwriter=False,
     )
     return layout, storage, locks, group_store, scope_store, tx, sink
 

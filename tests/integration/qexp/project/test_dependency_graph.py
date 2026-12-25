@@ -140,7 +140,6 @@ def _setup(
         locks=locks,
         scope_fences=scope_fences,
         projection_sink=sink,
-        require_class_a_for_multiwriter=False,
     )
     blobs = ProjectBlobStore(layout, storage=storage, locks=locks)
     tasks = TaskCellStore(layout, storage=storage, locks=locks, blob_store=blobs)
@@ -458,7 +457,6 @@ def test_concurrent_uv_vs_vu_threaded_race(tmp_path: Path) -> None:
             storage=storage,
             locks=local_locks,
             scope_fences=local_fences,
-            require_class_a_for_multiwriter=False,
         )
         local_tasks = TaskCellStore(layout, storage=storage, locks=local_locks)
         local_graph = DependencyGraphStore(

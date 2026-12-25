@@ -96,10 +96,7 @@ from qqtools.plugins.qexp.kernel import (
     effective_capabilities,
 )
 from qqtools.plugins.qexp.project import (
-    REQUIRED_CLASS_A_CHECKS,
     CommitScopeRebuildRequest,
-    MountQualificationRecord,
-    ObligationRecord,
     ObligationStore,
     PageChainRoot,
     PendingReleasesState,
@@ -235,21 +232,8 @@ def _init_project(
     enabled: bool = True,
 ) -> tuple[ProjectStore, TaskAggregate | None]:
     durable = DurableStore(codec=_CODEC)
-    store = ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=True)
+    store = ProjectStore(shared_root, storage=durable)
     store.initialize_project(actor=_CLI_ACTOR, project_id=_PROJECT_ID)
-    store.write_mount_qualification(
-        MountQualificationRecord(
-            qualified=True,
-            qualification_mode="two_endpoint",
-            class_a_qualified=True,
-            canonical_shared_root=os.fspath(shared_root),
-            qualified_at=_NOW_UTC,
-            endpoints=("node-a", "node-b"),
-            report_digest=Digest("b" * 64),
-            checks=tuple((name, True) for name in sorted(REQUIRED_CLASS_A_CHECKS)),
-        ),
-        actor=_CLI_ACTOR,
-    )
     store.register_machine(
         RegisterMachineRequest(
             machine_name=_MACHINE,
@@ -327,7 +311,6 @@ def _init_project(
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=True,
     )
 
     def _build(_cur: TaskAggregate | None) -> tuple[TaskAggregate, Any, tuple[Any, ...]]:
@@ -749,7 +732,7 @@ def test_oneshot_worker_registration_observe_obligation_and_fencing(work_dir: Pa
     assert ev_sf_init.payload.verdict is ProofVerdict.VERIFIED
     assert ev_sf_init.payload.scope_vector_digest is not None
 
-    init_store = ProjectStore(shared, storage=DurableStore(codec=_CODEC), require_class_a_for_multiwriter=True)
+    init_store = ProjectStore(shared, storage=DurableStore(codec=_CODEC))
     cat_snap = init_store.reader.read_scope_fence(ScopeKey("ready:catalog"))
     assert cat_snap is not None
     with (
@@ -1098,7 +1081,6 @@ def _seed_queued_task(store: ProjectStore, seed: int, *, rank: int, requested_gp
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=True,
     )
 
     def _build(_cur: TaskAggregate | None) -> tuple[TaskAggregate, Any, tuple[Any, ...]]:
@@ -1519,7 +1501,6 @@ def test_r1_findings_6_7_8_cold_release_proof_dispatch_fencing_and_renewed_lease
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=True,
     )
 
     def _update(_cur: TaskAggregate | None) -> tuple[TaskAggregate, Any, tuple[Any, ...]]:
@@ -1825,7 +1806,6 @@ def test_r2_finding_1_claim_replay_rejects_mismatched_acquisition_and_reconstruc
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=True,
     )
     upd = cell.publish_task_via_tx(
         tx,
@@ -1891,7 +1871,6 @@ def test_r2_finding_2_historical_terminal_observable_from_decision(work_dir: Pat
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=True,
     )
     upd = cell.publish_task_via_tx(
         tx,
@@ -2107,7 +2086,6 @@ def test_r3_finding_1_cancelled_supersede_prefers_historical_terminal_over_last_
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=True,
     )
     upd = cell.publish_task_via_tx(
         tx,
@@ -2266,7 +2244,6 @@ def test_r4_corrupt_cold_decision_index_fails_closed(work_dir: Path) -> None:
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=True,
     )
     cur = task
     cancel_ref = TaskArchiveRef(

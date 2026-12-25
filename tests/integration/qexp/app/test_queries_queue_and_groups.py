@@ -112,7 +112,7 @@ class _FixtureEnv:
         self.store = storage.DurableStore()
         self.shared_root = tmp_path / "shared" / ".qexp"
         self.runtime_root = tmp_path / "machine-runtime"
-        self.proj = project.ProjectStore(self.shared_root, storage=self.store, require_class_a_for_multiwriter=False)
+        self.proj = project.ProjectStore(self.shared_root, storage=self.store)
         self.proj.initialize_project(actor=_actor(), project_id=_PID, updated_at=_UTC)
         self.layout = self.proj.layout
         self.locks = self.proj.locks
@@ -125,7 +125,6 @@ class _FixtureEnv:
             storage=self.store,
             locks=self.locks,
             scope_fences=self.fences,
-            require_class_a_for_multiwriter=False,
         )
         self.ready = ReadyIndex(
             self.layout, project_id=_PID, storage=self.store, locks=self.locks, project_store=self.proj

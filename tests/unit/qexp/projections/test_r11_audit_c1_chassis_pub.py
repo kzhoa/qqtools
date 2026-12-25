@@ -49,7 +49,7 @@ def _live_actor() -> kernel.VerifiedActor:
 def _setup_project(tmp_path: Path):
     durable = storage.DurableStore()
     root = tmp_path / "shared" / ".qexp"
-    store = project.ProjectStore(root, storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(root, storage=durable)
     actor = _live_actor()
     store.initialize_project(actor=actor, project_id=_PROJECT_ID, updated_at=_UTC)
     fences = project.ScopeFenceStore(store.layout, project_id=_PROJECT_ID, storage=durable, locks=store.locks)

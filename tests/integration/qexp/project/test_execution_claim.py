@@ -193,7 +193,7 @@ class _SpyLockHierarchy(storage.LockHierarchy):
 
 
 class _ClaimEnv:
-    def __init__(self, shared_root: Path, *, require_class_a: bool = False) -> None:
+    def __init__(self, shared_root: Path) -> None:
         self.shared_root = shared_root
         self.layout = ProjectLayout(shared_root)
         self.storage = storage.DurableStore()
@@ -210,9 +210,7 @@ class _ClaimEnv:
             storage=self.storage,
             locks=self.locks,
             scope_fences=self.scopes,
-            config_store=self.config,
             projection_sink=self.sink,
-            require_class_a_for_multiwriter=require_class_a,
         )
         self.tasks = TaskCellStore(self.layout, storage=self.storage, locks=self.locks, staging=self.staging)
         self.groups = GroupCellStore(self.layout, storage=self.storage, locks=self.locks, staging=self.staging)
@@ -2151,37 +2149,23 @@ def test_consume_launch_requires_authoritative_host_evidence_without_rank67(tmp_
     assert SHARED_LOCK_RANKS["MACHINE"] not in {r for _d, r, _m, _p in env_rev.hierarchy.acquisitions}
 
 
-def _assert_consume_lock_trajectory(
-    hierarchy: _SpyLockHierarchy,
-    *,
-    require_rank69: bool,
-) -> None:
-    forbidden = {
-        SHARED_LOCK_RANKS["MACHINE"],
-        SHARED_LOCK_RANKS["DEPENDENCY_GRAPH"],
-        SHARED_LOCK_RANKS["GROUP"],
-        SHARED_LOCK_RANKS["GATHER"],
-    }
+def _assert_consume_lock_trajectory(hierarchy: _SpyLockHierarchy) -> None:
     allowed = {
         SHARED_LOCK_RANKS["SCHEMA"],
         SHARED_LOCK_RANKS["TASK"],
-        SHARED_LOCK_RANKS["PROJECT_CONFIG"],
         SHARED_LOCK_RANKS["SCOPE_SHARD"],
     }
     observed_ranks = {rank for _dom, rank, _mode, _p in hierarchy.acquisitions}
     assert all(dom == "shared" for dom, _r, _m, _p in hierarchy.acquisitions)
-    assert observed_ranks <= allowed
-    assert observed_ranks.isdisjoint(forbidden)
-    if require_rank69:
-        assert SHARED_LOCK_RANKS["PROJECT_CONFIG"] in observed_ranks
+    assert observed_ranks == allowed
     for stack in hierarchy.stacks:
         assert all(dom == "shared" for dom, _r, _m, _p in stack)
         order_keys = [(rank, path) for _dom, rank, _mode, path in stack]
         assert order_keys == sorted(order_keys) and len(order_keys) == len(set(order_keys))
 
 
-def test_consume_launch_class_a_enabled_lock_trajectory_and_rank69(tmp_path: Path) -> None:
-    env = _ClaimEnv(tmp_path / ".qexp", require_class_a=True)
+def test_consume_launch_with_mount_report_skips_config_lock(tmp_path: Path) -> None:
+    env = _ClaimEnv(tmp_path / ".qexp")
     env.install_class_a_cert()
     env.register_machine()
     env.create_group()
@@ -2192,22 +2176,13 @@ def test_consume_launch_class_a_enabled_lock_trajectory_and_rank69(tmp_path: Pat
     out = env.service.consume_launch(claimant, actor=_runner_actor())
     assert out.status is kernel.ConsumeLaunchStatus.FIRST_GRANTED
     assert out.winner_claimant == claimant
-    _assert_consume_lock_trajectory(env.hierarchy, require_rank69=True)
-    observed_ranks = {rank for _dom, rank, _mode, _p in env.hierarchy.acquisitions}
-    assert {
-        SHARED_LOCK_RANKS["SCHEMA"],
-        SHARED_LOCK_RANKS["TASK"],
-        SHARED_LOCK_RANKS["PROJECT_CONFIG"],
-        SHARED_LOCK_RANKS["SCOPE_SHARD"],
-    } == observed_ranks
+    _assert_consume_lock_trajectory(env.hierarchy)
 
 
-def test_consume_launch_class_a_missing_and_invalid_certs_fail_closed(tmp_path: Path) -> None:
-    # MountQualificationRecord carries no expiry/TTL field; invalid states cover
-    # missing, unqualified (class_a_qualified=False), mismatched root, and corrupt JSON.
+def test_consume_launch_ignores_missing_or_invalid_mount_reports(tmp_path: Path) -> None:
     cases = ("missing", "unqualified", "wrong_root", "corrupt")
     for case in cases:
-        env = _ClaimEnv(tmp_path / case / ".qexp", require_class_a=True)
+        env = _ClaimEnv(tmp_path / case / ".qexp")
         env.install_class_a_cert()
         env.register_machine()
         env.create_group()
@@ -2226,18 +2201,17 @@ def test_consume_launch_class_a_missing_and_invalid_certs_fail_closed(tmp_path: 
 
         env.hierarchy.clear()
         out = env.service.consume_launch(claimant, actor=_runner_actor())
-        assert out.status is kernel.ConsumeLaunchStatus.UNKNOWN, case
-        assert out.winner_claimant is None, case
+        assert out.status is kernel.ConsumeLaunchStatus.FIRST_GRANTED, case
+        assert out.winner_claimant == claimant, case
         assert out.revocation_proof is None, case
-        assert out.reason is not None, case
-        _assert_consume_lock_trajectory(env.hierarchy, require_rank69=True)
+        _assert_consume_lock_trajectory(env.hierarchy)
         task_after = env.tasks.read_task(_TASK_1, ensure_durable=True)
         assert task_after is not None and task_after.current_attempt is not None
-        assert task_after.current_attempt.launch_consumed is False, case
+        assert task_after.current_attempt.launch_consumed is True, case
 
 
-def test_consume_launch_class_a_revoked_during_wait_fails_closed(tmp_path: Path) -> None:
-    env = _ClaimEnv(tmp_path / ".qexp", require_class_a=True)
+def test_consume_launch_ignores_mount_report_replaced_during_wait(tmp_path: Path) -> None:
+    env = _ClaimEnv(tmp_path / ".qexp")
     env.install_class_a_cert()
     env.register_machine()
     env.create_group()
@@ -2247,14 +2221,6 @@ def test_consume_launch_class_a_revoked_during_wait_fails_closed(tmp_path: Path)
     holder_ready = threading.Event()
     waiting_on_task = threading.Event()
     holder_errors: list[BaseException] = []
-    qual_checks_held_ranks: list[tuple[int, ...]] = []
-    real_require = env.config.require_multiwriter_qualified
-
-    def _spy_require() -> MountQualificationRecord:
-        qual_checks_held_ranks.append(tuple(key.rank for key, _ in env.locks.held_locks()))
-        return real_require()
-
-    env.config.require_multiwriter_qualified = _spy_require  # type: ignore[method-assign]
 
     def _holder() -> None:
         try:
@@ -2303,19 +2269,12 @@ def test_consume_launch_class_a_revoked_during_wait_fails_closed(tmp_path: Path)
 
     t_holder.join(timeout=5.0)
     assert not holder_errors, f"holder thread failed: {holder_errors}"
-    assert out.status is kernel.ConsumeLaunchStatus.UNKNOWN
-    assert out.winner_claimant is None
+    assert out.status is kernel.ConsumeLaunchStatus.FIRST_GRANTED
+    assert out.winner_claimant == claimant
     assert out.revocation_proof is None
-    assert qual_checks_held_ranks == [
-        (),
-        (
-            SHARED_LOCK_RANKS["SCHEMA"],
-            SHARED_LOCK_RANKS["TASK"],
-            SHARED_LOCK_RANKS["PROJECT_CONFIG"],
-            SHARED_LOCK_RANKS["SCOPE_SHARD"],
-        ),
-    ]
-    _assert_consume_lock_trajectory(env.hierarchy, require_rank69=True)
+    _assert_consume_lock_trajectory(env.hierarchy)
+    report = env.config.read_mount_qualification()
+    assert report is not None and not report.qualified
     task_after = env.tasks.read_task(_TASK_1, ensure_durable=True)
     assert task_after is not None and task_after.current_attempt is not None
-    assert task_after.current_attempt.launch_consumed is False
+    assert task_after.current_attempt.launch_consumed is True

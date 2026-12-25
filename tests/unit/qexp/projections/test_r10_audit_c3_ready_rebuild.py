@@ -72,7 +72,7 @@ def _actor() -> kernel.VerifiedActor:
 
 def _init_project(root: Path) -> tuple[project.ProjectLayout, project.ProjectStore, _ready_index.ReadyIndex]:
     durable = storage.DurableStore()
-    pstore = project.ProjectStore(root / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    pstore = project.ProjectStore(root / ".qexp", storage=durable)
     pstore.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     ready = _ready_index.ReadyIndex(
         pstore.layout,

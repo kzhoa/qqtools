@@ -72,7 +72,7 @@ def _row(
 def _setup_project(tmp_path: Path, rows: list[ObservationRow]) -> QueryFacade:
     dstore = storage.DurableStore()
     root = tmp_path / "shared" / ".qexp"
-    proj_store = project.ProjectStore(root, storage=dstore, require_class_a_for_multiwriter=False)
+    proj_store = project.ProjectStore(root, storage=dstore)
     actor = _actor()
     proj_store.initialize_project(actor=actor, project_id=_PROJECT_ID, updated_at=_NOW)
     obs_index = ObservationIndex(

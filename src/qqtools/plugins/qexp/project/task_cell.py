@@ -2141,7 +2141,6 @@ class TaskCellStore:
         commit_nonce: kernel.Nonce | str | None = None,
         expected_incarnation: kernel.Incarnation | str | None = None,
         mutation_fence: storage.MutationFence | None = None,
-        require_class_a: bool | None = None,
         expected_subject_kind: kernel.TxSubjectKind | None = None,
         expected_input_digest: kernel.Digest | None = None,
     ) -> TaskPublishResult:
@@ -2304,7 +2303,6 @@ class TaskCellStore:
                 actor=actor,
                 updated_at=updated_at,
                 mutation_fence=mutation_fence,
-                require_class_a=require_class_a,
             )
         except _IdempotentReplayHit as hit:
             return hit.result

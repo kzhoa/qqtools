@@ -270,7 +270,7 @@ def test_c4_merge_views_completes_under_96k_sub_budget(tmp_path: Path) -> None:
 
 def test_c4_scan_tasks_makes_progress_under_64k_sub_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     proj_root = tmp_path / "proj-c4-scan-64k"
-    store = project.ProjectStore(proj_root, storage=storage.DurableStore(), require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(proj_root, storage=storage.DurableStore())
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     layout = store.layout
     obs = _obs_index.ObservationIndex(layout, project_id=_PROJECT_ID, project_store=store)
@@ -495,7 +495,7 @@ def test_c4_finalize_ckpt_refs_gt_1_and_publish_yields_with_clear_tx_pages(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     proj_root = tmp_path / "proj-c4-fin-pub"
-    store = project.ProjectStore(proj_root, storage=storage.DurableStore(), require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(proj_root, storage=storage.DurableStore())
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     layout = store.layout
     obs = _obs_index.ObservationIndex(layout, project_id=_PROJECT_ID, project_store=store)
@@ -578,7 +578,7 @@ def test_c4_finalize_ckpt_refs_gt_1_and_publish_yields_with_clear_tx_pages(
 
 def test_c4_unborn_gather_intent_cleared_in_plan_floors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     proj_root = tmp_path / "proj-c4-unborn-gather"
-    store = project.ProjectStore(proj_root, storage=storage.DurableStore(), require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(proj_root, storage=storage.DurableStore())
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     layout = store.layout
     obs = _obs_index.ObservationIndex(layout, project_id=_PROJECT_ID, project_store=store)
@@ -629,7 +629,7 @@ def test_c4_plan_floors_large_40k_obs_state_under_96k_and_gather_busy_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     proj_root = tmp_path / "proj-c4-large-obs"
-    store = project.ProjectStore(proj_root, storage=storage.DurableStore(), require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(proj_root, storage=storage.DurableStore())
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     layout = store.layout
     obs = _obs_index.ObservationIndex(layout, project_id=_PROJECT_ID, project_store=store)
@@ -706,7 +706,7 @@ def test_c4_plan_floors_16_obs_pages_under_min_ops_and_pre_decision_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     proj_root = tmp_path / "proj-c4-16pages"
-    store = project.ProjectStore(proj_root, storage=storage.DurableStore(), require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(proj_root, storage=storage.DurableStore())
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     layout = store.layout
     obs = _obs_index.ObservationIndex(layout, project_id=_PROJECT_ID, project_store=store)

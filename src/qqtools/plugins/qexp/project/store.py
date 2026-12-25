@@ -799,14 +799,12 @@ class ProjectStore:
         *,
         storage: DurableStore,
         projection_sink: ProjectionSink = NULL_PROJECTION_SINK,
-        require_class_a_for_multiwriter: bool = False,
         locks: ProjectLockManager | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._layout = ProjectLayout(lexical_absolute_path(shared_root))
         self._storage = storage
         self._projection_sink = projection_sink
-        self._require_class_a_for_multiwriter = require_class_a_for_multiwriter
         self._locks = locks if locks is not None else ProjectLockManager(self._layout)
         self._now_fn = now_fn
         self._staging = StagingArea(self._layout.tmp_dir, "project", "store")
@@ -838,9 +836,6 @@ class ProjectStore:
             storage=self._storage,
             locks=self._locks,
             staging=self._staging,
-            validate_multiwriter=(
-                self._config_store.require_multiwriter_qualified if self._require_class_a_for_multiwriter else None
-            ),
         )
         self._obligation_store = ObligationStore(
             self._layout,
@@ -905,9 +900,7 @@ class ProjectStore:
             storage=self._storage,
             locks=self._locks,
             scope_fences=scope_fences,
-            config_store=self._config_store,
             projection_sink=self._projection_sink,
-            require_class_a_for_multiwriter=self._require_class_a_for_multiwriter,
         )
         dependency_graph = DependencyGraphStore(
             self._layout,
@@ -945,7 +938,6 @@ class ProjectStore:
             dependency_graph=dependency_graph,
             project_tx=project_tx,
             projection_sink=self._projection_sink,
-            require_class_a_for_multiwriter=self._require_class_a_for_multiwriter,
         )
         claim_kwargs: dict[str, Any] = {
             "project_id": project_id,
@@ -975,7 +967,6 @@ class ProjectStore:
             lease_policy_store=self._lease_policy_store,
             project_tx=project_tx,
             projection_sink=self._projection_sink,
-            require_class_a_for_multiwriter=self._require_class_a_for_multiwriter,
         )
         reconcile_service = ReconcileService(
             self._layout,
@@ -984,7 +975,6 @@ class ProjectStore:
             locks=self._locks,
             task_store=self._task_store,
             project_tx=project_tx,
-            require_class_a_for_multiwriter=self._require_class_a_for_multiwriter,
         )
         queue_control_service = QueueControlService(
             self._layout,
@@ -996,9 +986,7 @@ class ProjectStore:
             rank_authority=self._rank_authority,
             scope_fences=scope_fences,
             project_tx=project_tx,
-            config_store=self._config_store,
             projection_sink=self._projection_sink,
-            require_class_a_for_multiwriter=self._require_class_a_for_multiwriter,
             staging=self._staging,
         )
         cleanup_service = CleanupService(
@@ -1008,14 +996,12 @@ class ProjectStore:
             locks=self._locks,
             scope_fences=scope_fences,
             blob_store=self._blob_store,
-            config_store=self._config_store,
             task_store=self._task_store,
             registration_store=self._registration_store,
             obligation_store=self._obligation_store,
             dependency_graph=dependency_graph,
             project_tx=project_tx,
             projection_sink=self._projection_sink,
-            require_class_a_for_multiwriter=self._require_class_a_for_multiwriter,
             staging=self._staging,
         )
         group_control_service = GroupControlService(
@@ -1032,7 +1018,6 @@ class ProjectStore:
             lifecycle_service=execution_lifecycle_service,
             project_tx=project_tx,
             projection_sink=self._projection_sink,
-            require_class_a_for_multiwriter=self._require_class_a_for_multiwriter,
         )
         return _ProjectServices(
             project_id=project_id,
@@ -1138,19 +1123,12 @@ class ProjectStore:
                     )
         return identity
 
-    def validate_project_contract(
-        self,
-        *,
-        check_multiwriter_qualification: bool = False,
-    ) -> ProjectSchema:
-        schema = validate_project_schema(
+    def validate_project_contract(self) -> ProjectSchema:
+        return validate_project_schema(
             self._layout.shared_root,
             storage=self._storage,
             locks=self._locks.hierarchy,
         )
-        if check_multiwriter_qualification:
-            self._config_store.require_multiwriter_qualified()
-        return schema
 
     def write_mount_qualification(
         self,

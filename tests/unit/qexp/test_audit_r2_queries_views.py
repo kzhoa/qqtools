@@ -54,7 +54,7 @@ def _init_project(
     rt = tmp_path / "rt"
     rt.mkdir(parents=True, exist_ok=True)
     store = storage.DurableStore()
-    proj = project.ProjectStore(root, storage=store, require_class_a_for_multiwriter=False)
+    proj = project.ProjectStore(root, storage=store)
     proj.initialize_project(actor=_actor(), project_id=_PID, updated_at=_UTC_DT)
     facade = QueryFacade(rt, shared_root=root, process_wide_guard=False, store=store)
     return proj, proj.layout, facade, store

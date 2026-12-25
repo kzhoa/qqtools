@@ -47,14 +47,13 @@ def _actor(machine: str = "node-a") -> VerifiedActor:
     )
 
 
-def _init_project(tmp_path: Path, *, require_class_a_for_multiwriter: bool = True) -> tuple[Path, ProjectStore]:
+def _init_project(tmp_path: Path) -> tuple[Path, ProjectStore]:
     root = tmp_path / "shared"
     root.mkdir(parents=True)
     store = DurableStore()
     pstore = ProjectStore(
         root,
         storage=store,
-        require_class_a_for_multiwriter=require_class_a_for_multiwriter,
     )
     pstore.initialize_project(actor=_actor("node-a"), project_id="proj-r3b")
     return root, pstore
@@ -84,30 +83,38 @@ def _reg_req(root: Path, machine: str, gen: str = "gen-1") -> RegisterMachineReq
     )
 
 
-# --- N01: Class A multi-writer qualification enforced inside global reg lock ---
+# --- N01: registration is independent of mount diagnostics ---
 
 
-def test_n01_second_machine_rejected_without_class_a_cert(tmp_path: Path) -> None:
-    root, pstore = _init_project(tmp_path, require_class_a_for_multiwriter=True)
-    pstore.register_machine(_reg_req(root, "node-a"), actor=_actor("node-a"))
+@pytest.mark.parametrize("report_kind", ["missing", "corrupt", "verified"])
+def test_n01_registration_ignores_mount_report(tmp_path: Path, report_kind: str) -> None:
+    root, pstore = _init_project(tmp_path)
+    report_path = pstore.layout.mount_qualification_file
+    if report_kind == "verified":
+        pstore.write_mount_qualification(_valid_class_a_cert(root), actor=_actor("node-a"))
+    elif report_kind == "corrupt":
+        report_path.write_text("{corrupt", encoding="utf-8")
+    before = report_path.read_bytes() if report_kind != "missing" else None
 
-    # Re-registering the sole eligible machine does not require Class A cert.
-    pstore.register_machine(_reg_req(root, "node-a"), actor=_actor("node-a"))
+    for machine in ("node-a", "node-a", "node-b"):
+        pstore.register_machine(_reg_req(root, machine), actor=_actor(machine))
+    for machine in ("node-a", "node-b"):
+        registration = pstore.reader.read_machine_registration(MachineName(machine))
+        assert registration is not None and registration.status == "eligible"
+    if before is None:
+        assert not report_path.exists()
+    else:
+        assert report_path.read_bytes() == before
 
-    with pytest.raises(FailClosedError, match="mount_unqualified|Missing certificate") as exc_info:
-        pstore.register_machine(_reg_req(root, "node-b"), actor=_actor("node-b"))
-    assert exc_info.value.code == "mount_unqualified"
-    assert pstore.reader.read_machine_registration(MachineName("node-b")) is None
 
-
-def test_n01_concurrent_registration_allows_only_one_without_class_a_cert(tmp_path: Path) -> None:
-    root, _ = _init_project(tmp_path, require_class_a_for_multiwriter=True)
+def test_n01_concurrent_registration_without_mount_report(tmp_path: Path) -> None:
+    root, pstore = _init_project(tmp_path)
     barrier = threading.Barrier(2)
     results: dict[str, str] = {}
     lock = threading.Lock()
 
     def _worker(machine: str) -> None:
-        ps = ProjectStore(root, storage=DurableStore(), require_class_a_for_multiwriter=True)
+        ps = ProjectStore(root, storage=DurableStore())
         barrier.wait()
         try:
             ps.register_machine(_reg_req(root, machine), actor=_actor(machine))
@@ -124,20 +131,27 @@ def test_n01_concurrent_registration_allows_only_one_without_class_a_cert(tmp_pa
     t1.join(timeout=15)
     t2.join(timeout=15)
 
-    assert sorted(results.values()) == ["mount_unqualified", "ok"]
+    assert results == {"node-a": "ok", "node-b": "ok"}
+    for machine in results:
+        assert pstore.reader.read_machine_registration(MachineName(machine)).status == "eligible"
 
 
-def test_n01_second_machine_allowed_with_disabled_flag_or_valid_cert(tmp_path: Path) -> None:
-    root_a, pstore_disabled = _init_project(tmp_path / "a", require_class_a_for_multiwriter=False)
-    pstore_disabled.register_machine(_reg_req(root_a, "node-a"), actor=_actor("node-a"))
-    pstore_disabled.register_machine(_reg_req(root_a, "node-b"), actor=_actor("node-b"))
-    assert pstore_disabled.reader.read_machine_registration(MachineName("node-b")) is not None
+def test_n01_registration_ignores_unrelated_corrupt_peer(tmp_path: Path) -> None:
+    root, pstore = _init_project(tmp_path)
+    pstore.register_machine(_reg_req(root, "node-a"), actor=_actor("node-a"))
+    pstore.register_machine(_reg_req(root, "node-b"), actor=_actor("node-b"))
+    # Corrupt node-b's committed cell so reading it after eligible node-a fails closed.
+    corrupt_dir = pstore.layout.machine_registration_dir(MachineName("node-b"))
+    json_files = sorted(corrupt_dir.rglob("*.json"))
+    assert json_files
+    for jf in json_files:
+        jf.write_text("{not valid json", encoding="utf-8")
 
-    root_b, pstore_cert = _init_project(tmp_path / "b", require_class_a_for_multiwriter=True)
-    pstore_cert.write_mount_qualification(_valid_class_a_cert(root_b), actor=_actor("node-a"))
-    pstore_cert.register_machine(_reg_req(root_b, "node-a"), actor=_actor("node-a"))
-    pstore_cert.register_machine(_reg_req(root_b, "node-b"), actor=_actor("node-b"))
-    assert pstore_cert.reader.read_machine_registration(MachineName("node-b")) is not None
+    pstore.register_machine(_reg_req(root, "node-c"), actor=_actor("node-c"))
+    assert pstore.reader.read_machine_registration(MachineName("node-c")).status == "eligible"
+    with pytest.raises(FailClosedError) as exc_info:
+        pstore.reader.read_machine_registration(MachineName("node-b"))
+    assert exc_info.value.code == "registration_indeterminate"
 
 
 # --- D04: ProgressPolicy enforces sample_interval_seconds >= 1.0 ---
@@ -156,23 +170,6 @@ def test_d04_progress_policy_accepts_one_second() -> None:
 
 
 # --- N04: Missing project-config.lock fails closed when initialized or policy exists ---
-
-
-def test_n01_corrupt_peer_after_eligible_peer_is_not_short_circuited(tmp_path: Path) -> None:
-    root, pstore = _init_project(tmp_path, require_class_a_for_multiwriter=True)
-    pstore.write_mount_qualification(_valid_class_a_cert(root), actor=_actor("node-a"))
-    pstore.register_machine(_reg_req(root, "node-a"), actor=_actor("node-a"))
-    pstore.register_machine(_reg_req(root, "node-b"), actor=_actor("node-b"))
-    # Corrupt node-b's committed cell so reading it after eligible node-a fails closed.
-    corrupt_dir = pstore.layout.machine_registration_dir(MachineName("node-b"))
-    json_files = sorted(corrupt_dir.rglob("*.json"))
-    assert json_files
-    for jf in json_files:
-        jf.write_text("{not valid json", encoding="utf-8")
-
-    with pytest.raises(FailClosedError) as exc_info:
-        pstore.register_machine(_reg_req(root, "node-c"), actor=_actor("node-c"))
-    assert exc_info.value.code == "registration_indeterminate"
 
 
 def test_n04_missing_config_lock_fails_closed_on_initialized_project(tmp_path: Path) -> None:

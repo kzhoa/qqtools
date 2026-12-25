@@ -93,7 +93,7 @@ def _make_project(
 ) -> tuple[project.ProjectStore, runner.RunnerContext, project.ObligationStore, LocalEligibilityStore | None]:
     root = tmp_path / "shared" / ".qexp"
     durable = storage.DurableStore()
-    store = project.ProjectStore(root, storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(root, storage=durable)
     store.initialize_project(actor=_CLI, project_id=_PROJECT_ID, updated_at=_T0)
     store.register_machine(
         project.RegisterMachineRequest(
@@ -141,7 +141,6 @@ def _put_task(
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     agg = TaskAggregate(
         task_id=task_id,
@@ -251,7 +250,7 @@ repair_projections = sys.argv[6] == "1"
 max_slices = int(sys.argv[7])
 
 durable = storage.DurableStore()
-store = project.ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=False)
+store = project.ProjectStore(shared_root, storage=durable)
 ident = store.reader.read_project_identity()
 actor = kernel.VerifiedActor.for_principal(kernel.PrincipalKind.CLI, machine_name=kernel.MachineName("gpu-01"))
 ctx = runner.RunnerContext(
@@ -490,7 +489,6 @@ def test_parent_work_budget_not_reset_across_audit_repair_delegation(tmp_path: P
         max_work_items=8,
         budget=tight_parent,
         actor=_CLI,
-        require_class_a_for_multiwriter=False,
     )
     tight_snap = tight_parent.snapshot()
     assert tight_res["complete"] is False
@@ -514,7 +512,6 @@ def test_parent_work_budget_not_reset_across_audit_repair_delegation(tmp_path: P
             max_work_items=8,
             budget=parent_budget,
             actor=_CLI,
-            require_class_a_for_multiwriter=False,
         )
         cur_parent = parent_budget.snapshot()
         assert res["budget"]["items_limit"] <= parent_budget.policy.items_limit

@@ -75,7 +75,6 @@ def _init_store(tmp_path: Path, *, now_utc: datetime = _T0) -> tuple[Path, proje
     base_store = project.ProjectStore(
         root,
         storage=durable,
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: now_utc,
     )
     sink = ProjectionSinkImpl(base_store, default_actor=_cli_actor(), storage=durable, locks=base_store.locks)
@@ -83,7 +82,6 @@ def _init_store(tmp_path: Path, *, now_utc: datetime = _T0) -> tuple[Path, proje
         root,
         storage=durable,
         projection_sink=sink,
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: now_utc,
     )
     for idx, mach in enumerate((_M1, _M2), start=1):

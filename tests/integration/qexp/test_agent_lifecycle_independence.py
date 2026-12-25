@@ -25,7 +25,6 @@ from qqtools.plugins.qexp.execution.evidence import attempt_evidence_dir, read_e
 from qqtools.plugins.qexp.execution.process_probe import current_process_identity_parts
 from qqtools.plugins.qexp.execution.runner import run_attempt
 from qqtools.plugins.qexp.execution.runner_port import RunnerClaimantSeed
-from qqtools.plugins.qexp.project.config import REQUIRED_CLASS_A_CHECKS, MountQualificationRecord
 from qqtools.plugins.qexp.project.execution_claim import AuthorizeLaunchRequest, CommitClaimRequest
 from qqtools.plugins.qexp.project.execution_lifecycle import CommitTerminalRequest, ExpirePrelaunchRequest
 from qqtools.plugins.qexp.project.registration import RegisterMachineRequest
@@ -137,7 +136,7 @@ def _setup_world(
     project_id = kernel.ProjectId(project_id_str)
     reg_gen = kernel.Incarnation(f"inc-{name}-0001")
     durable = storage.DurableStore()
-    store = project.ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=True)
+    store = project.ProjectStore(shared_root, storage=durable)
     cli_actor = _cli_actor(machine_name)
     store.initialize_project(actor=cli_actor, project_id=project_id)
     cat_snap = store.reader.read_scope_fence(kernel.ScopeKey("ready:catalog"))
@@ -157,19 +156,6 @@ def _setup_world(
             ),
             actor=cli_actor,
         )
-    store.write_mount_qualification(
-        MountQualificationRecord(
-            qualified=True,
-            qualification_mode="two_endpoint",
-            class_a_qualified=True,
-            canonical_shared_root=os.fspath(shared_root),
-            qualified_at=_NOW_UTC,
-            endpoints=("node-a", "node-b"),
-            report_digest=kernel.Digest("a" * 64),
-            checks=tuple((check_name, True) for check_name in sorted(REQUIRED_CLASS_A_CHECKS)),
-        ),
-        actor=cli_actor,
-    )
     host_id, _boot_id, _pid_ns, _pid, _ticks = current_process_identity_parts()
     store.register_machine(
         RegisterMachineRequest(
@@ -605,9 +591,7 @@ def test_li05_crash_before_and_after_authorization_recovers_without_stranding(pe
                 self._inner.on_committed_events(events)
 
     fwd = _FwdSink()
-    store = project.ProjectStore(
-        world["shared_root"], storage=storage.DurableStore(), require_class_a_for_multiwriter=True, projection_sink=fwd
-    )
+    store = project.ProjectStore(world["shared_root"], storage=storage.DurableStore(), projection_sink=fwd)
     fwd.attach(ProjectionSinkImpl(store, default_actor=_cli_actor(world["machine_name"])))
     ledger = machine.CapacityLedger(world["paths"], runtime_id=world["ident"].runtime_id, runtime_generation=1)
     past_utc = kernel.format_utc_seconds(datetime.now(timezone.utc) - timedelta(seconds=120))
@@ -1212,7 +1196,7 @@ def test_li07_cold_start_and_dynamic_bindings_isolate_identity(persistent_base: 
     proj_b_work.mkdir(parents=True, exist_ok=True)
     proj_b_id = kernel.ProjectId("proj-li07-b")
     reg_gen_b = kernel.Incarnation("inc-li07-b-0001")
-    store_b = project.ProjectStore(proj_b_shared, storage=storage.DurableStore(), require_class_a_for_multiwriter=True)
+    store_b = project.ProjectStore(proj_b_shared, storage=storage.DurableStore())
     cli_actor = _cli_actor(world_a["machine_name"])
     store_b.initialize_project(actor=cli_actor, project_id=proj_b_id)
     cat_b = store_b.reader.read_scope_fence(kernel.ScopeKey("ready:catalog"))
@@ -1232,19 +1216,6 @@ def test_li07_cold_start_and_dynamic_bindings_isolate_identity(persistent_base: 
             ),
             actor=cli_actor,
         )
-    store_b.write_mount_qualification(
-        MountQualificationRecord(
-            qualified=True,
-            qualification_mode="two_endpoint",
-            class_a_qualified=True,
-            canonical_shared_root=os.fspath(proj_b_shared),
-            qualified_at=_NOW_UTC,
-            endpoints=("node-a", "node-b"),
-            report_digest=kernel.Digest("b" * 64),
-            checks=tuple((check_name, True) for check_name in sorted(REQUIRED_CLASS_A_CHECKS)),
-        ),
-        actor=cli_actor,
-    )
     host_id, _boot_id, _pid_ns, _pid, _ticks = current_process_identity_parts()
     store_b.register_machine(
         RegisterMachineRequest(
@@ -1317,7 +1288,6 @@ def test_li08_offline_cancellation_is_honored(persistent_base: Path) -> None:
             world["shared_root"],
             storage=storage.DurableStore(),
             projection_sink=proj_sink,
-            require_class_a_for_multiwriter=False,
         )
         frozen = task_ops.collect_frozen_targets(
             world["shared_root"], (task_id.value,), runtime_root=world["runtime_root"], project_id=world["project_id"]
@@ -1325,9 +1295,7 @@ def test_li08_offline_cancellation_is_honored(persistent_base: Path) -> None:
         cancel_res = task_ops.cancel_tasks(
             world["shared_root"],
             frozen,
-            options=task_ops.CommandStoreOptions(
-                actor=_cli_actor(), store=store_with_sink, require_class_a_for_multiwriter=False
-            ),
+            options=task_ops.CommandStoreOptions(actor=_cli_actor(), store=store_with_sink),
         )
         assert cancel_res.applied_count == 1
 

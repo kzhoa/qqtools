@@ -129,7 +129,6 @@ def _init_project(tmp_path: Path) -> tuple[Path, Path, project.ProjectStore, sto
     store = project.ProjectStore(
         shared_root,
         storage=durable,
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: _T0 + timedelta(seconds=1),
     )
     store.initialize_project(actor=_cli_actor(), project_id=_PROJECT_ID, updated_at=_T0)
@@ -366,7 +365,6 @@ def test_task_ops_collect_cancel_drift_and_notification_sink(tmp_path: Path) -> 
             actor=_cli_actor(),
             runtime_root=runtime_root,
             projection_sink=rec_sink,
-            require_class_a_for_multiwriter=False,
         ),
     )
     assert res.applied_count == 1 and res.failed_count == 0
@@ -562,7 +560,6 @@ def test_group_ops_lifecycle_and_workers(tmp_path: Path) -> None:
             actor=_cli_actor(),
             runtime_root=runtime_root,
             projection_sink=rec_sink,
-            require_class_a_for_multiwriter=False,
         ),
     )
     assert gc.failed_count == 0 and gc.requested_count == 2
@@ -579,7 +576,6 @@ def test_group_ops_lifecycle_and_workers(tmp_path: Path) -> None:
         options=CommandStoreOptions(
             actor=_cli_actor(),
             runtime_root=runtime_root,
-            require_class_a_for_multiwriter=False,
         ),
     )
     assert gr.applied_count == 0
@@ -996,7 +992,6 @@ def test_r1_multistep_group_cancel_pagination_and_worker_guards(tmp_path: Path) 
             actor=_cli_actor(),
             runtime_root=runtime_root,
             projection_sink=rec_sink,
-            require_class_a_for_multiwriter=False,
         ),
     )
     assert full_c.failed_count == 0 and full_c.applied_count == 3
@@ -1010,9 +1005,7 @@ def test_r1_multistep_group_cancel_pagination_and_worker_guards(tmp_path: Path) 
         g_full,
         activate=False,
         scan_limit=1,
-        options=CommandStoreOptions(
-            actor=_cli_actor(), runtime_root=runtime_root, require_class_a_for_multiwriter=False
-        ),
+        options=CommandStoreOptions(actor=_cli_actor(), runtime_root=runtime_root),
     )
     assert rg.applied_count == 0
     assert all(store.reader.read_task(t, ensure_durable=True).phase == "cancelled" for t in (f1, f2, f3))  # type: ignore[union-attr]
@@ -1071,7 +1064,6 @@ def test_r1_real_notification_event_sink_post_lock_delivery(tmp_path: Path, monk
             actor=_cli_actor(),
             runtime_root=runtime_root,
             project_id=_PROJECT_ID,
-            require_class_a_for_multiwriter=False,
         ),
     )
     assert res.applied_count == 1

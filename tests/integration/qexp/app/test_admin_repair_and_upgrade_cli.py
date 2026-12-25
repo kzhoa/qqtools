@@ -320,7 +320,6 @@ def test_repair_project_delegates_with_shared_work_budget(tmp_path: Path) -> Non
         machine_name="node-a",
         max_steps=4,
         budget=caller_budget,
-        require_class_a_for_multiwriter=False,
     )
 
     assert rep["rank_repaired"] is False
@@ -366,7 +365,6 @@ def test_repair_project_honors_disabled_flags_and_exhausted_budget(
         repair_ranks=False,
         run_obligations=False,
         rebuild_projections=False,
-        require_class_a_for_multiwriter=False,
     )
     assert noop["complete"] is True
     assert noop["healthy"] is True
@@ -383,7 +381,6 @@ def test_repair_project_honors_disabled_flags_and_exhausted_budget(
         repair_ranks=False,
         run_obligations=True,
         rebuild_projections=False,
-        require_class_a_for_multiwriter=False,
     )
     assert obl_only["complete"] is True
     assert obl_only["rank_repaired"] is False
@@ -425,7 +422,6 @@ def test_repair_project_honors_disabled_flags_and_exhausted_budget(
         run_obligations=True,
         rebuild_projections=True,
         budget=fresh_budget,
-        require_class_a_for_multiwriter=False,
     )
     assert obl_exhausted["complete"] is False
     assert obl_exhausted["outcome"] == "partial"
@@ -450,7 +446,6 @@ def test_repair_project_honors_disabled_flags_and_exhausted_budget(
         run_obligations=False,
         rebuild_projections=True,
         budget=exhausted,
-        require_class_a_for_multiwriter=False,
     )
     assert partial["complete"] is False
     assert partial["outcome"] == "partial"
@@ -567,7 +562,6 @@ def test_repair_project_rebuild_counters_exclude_errors_and_catalog(
         shared_root,
         machine_name="node-a",
         run_obligations=False,
-        require_class_a_for_multiwriter=False,
     )
     assert rep["rank_repaired"] is True
     assert rep["rebuilt_observation_shards"] == 1
@@ -642,7 +636,7 @@ def test_repair_project_repair_ranks_false_delegates_to_coordinator_without_rank
         activate=False,
         allow_volatile_for_test=True,
     )
-    pstore = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    pstore = ProjectStore(shared_root, storage=DurableStore())
     # Force rank_authority out of bounds (empty cell) AND corrupt obs:00 fence.
     import shutil
 
@@ -673,7 +667,6 @@ def test_repair_project_repair_ranks_false_delegates_to_coordinator_without_rank
             repair_ranks=False,
             run_obligations=False,
             rebuild_projections=True,
-            require_class_a_for_multiwriter=False,
         )
         if rep["complete"]:
             break

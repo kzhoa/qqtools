@@ -244,7 +244,7 @@ def test_unchanged_qpipeline_command_reaches_task_show_progress(monkeypatch):
         workdir.mkdir(parents=True, exist_ok=True)
 
         durable = DurableStore(codec=_CODEC)
-        store = ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=False)
+        store = ProjectStore(shared_root, storage=durable)
         store.initialize_project(actor=_cli_actor(), project_id=_PROJECT_ID)
         host_id, _boot_id, _pid_ns, _pid, _ticks = current_process_identity_parts()
         store.register_machine(

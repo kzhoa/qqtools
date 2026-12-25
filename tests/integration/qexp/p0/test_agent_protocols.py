@@ -1006,7 +1006,7 @@ def _exit_proof(
 def _make_project_env(tmp_path: Path) -> tuple[project.ProjectStore, proj_runner.RunnerContext, storage.DurableStore]:
     root = tmp_path / "shared" / "proj-c2-001" / ".qexp"
     durable = storage.DurableStore()
-    store = project.ProjectStore(root, storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(root, storage=durable)
     store.initialize_project(actor=_CLI_ACTOR, project_id=ProjectId("proj-c2-001"), updated_at=_T0)
     store.register_machine(
         project.RegisterMachineRequest(
@@ -1042,7 +1042,6 @@ def _put_succeeded_task(store: project.ProjectStore, durable: storage.DurableSto
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     agg = TaskAggregate(
         task_id=task_id,

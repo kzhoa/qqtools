@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-24
+updated_at: 2026-12-25
 archived_at:
 ---
 
@@ -71,13 +71,16 @@ only, retained as a historical reference point rather than a Format-7 benchmark)
 
 ### Current gate scope
 
+Integration tests isolate runtime roots and check for leaked resources ([ADR-QEXP-0006](../../adr/qexp/0006-main-first-test-architecture.md)).
+
 - **Feature preflight (`./scripts/dev preflight`):** Runs static/governance checks, Unit tests
   (including `tests/unit/qexp/gates/`), `tests/unit/torch`, non-`qexp` integration tests, and the
   representative `qexp` integration subset.
 - **Release preflight (`./scripts/dev preflight --profile release --release-actor kzhoa`):** Runs
   `release-source` checks plus the full `scripts/qexp_integration_gate.py` in a minimal `qexp`
   environment (no optional `rich`), enforcing the `600 s` soft / `1200 s` hard wall-clock budget
-  and zero skips.
+  and zero skips. Release approval requires evidence for the exact candidate
+  ([ADR-0003](../../adr/0003-exact-sha-release-gate.md)).
 - **Routine bounded-scale coverage:** Routine integration tests verify multi-page CoW pagination,
   Group-wait pagination beyond 200 tasks through the real `QXP2` worker codec, `WorkBudget`
   exhaustion fail-closed guarantees, and two-endpoint Class A mount qualification logic (noting

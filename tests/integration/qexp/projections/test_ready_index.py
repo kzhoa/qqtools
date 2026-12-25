@@ -83,7 +83,7 @@ def _setup_env(
 ]:
     store = storage.DurableStore()
     root = tmp_path / "shared" / ".qexp"
-    proj_store = project.ProjectStore(root, storage=store, require_class_a_for_multiwriter=False)
+    proj_store = project.ProjectStore(root, storage=store)
     proj_store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     layout = proj_store.layout
     locks = proj_store.locks
@@ -95,7 +95,6 @@ def _setup_env(
         storage=store,
         locks=locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     ready_index = ReadyIndex(
         layout,

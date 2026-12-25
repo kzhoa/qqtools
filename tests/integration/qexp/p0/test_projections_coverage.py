@@ -227,7 +227,6 @@ class _RecordingProjectStore(project.ProjectStore):
             storage=storage_store,
             locks=locks,
             projection_sink=projection_sink,
-            require_class_a_for_multiwriter=False,
             now_fn=lambda: _UTC,
         )
         self.clear_held_snapshots: list[tuple[tuple[int, str], ...]] = []
@@ -288,7 +287,6 @@ class _Harness:
                 storage=self.store,
                 locks=self.locks,
                 projection_sink=self.fwd,
-                require_class_a_for_multiwriter=False,
                 now_fn=lambda: _UTC,
             )
         self.agent1 = _actor(kernel.PrincipalKind.LIVE_AGENT, machine=_M1, runtime_id=_RT_1, reg_gen="reg-gen-1")
@@ -1680,9 +1678,7 @@ def test_p0_a1_stalled_writer_help_repair_zero_lock_inversion(
     tasks = TaskCellStore(h.layout, storage=h.store, locks=h.locks)
     cur_task = tasks.read_task(t_live, ensure_durable=True)
     assert cur_task is not None and cur_task.rev is not None
-    ptx = project.ProjectTx(
-        h.layout, project_id=_PROJECT_ID, storage=h.store, locks=h.locks, require_class_a_for_multiwriter=False
-    )
+    ptx = project.ProjectTx(h.layout, project_id=_PROJECT_ID, storage=h.store, locks=h.locks)
     late_cas = tasks.publish_task_via_tx(
         ptx,
         t_live,
@@ -1692,7 +1688,6 @@ def test_p0_a1_stalled_writer_help_repair_zero_lock_inversion(
         scope_touches=(),
         actor=h.agent1,
         updated_at=_UTC_STR,
-        require_class_a=False,
     )
     assert late_cas.outcome == "lost"
 
@@ -1733,7 +1728,6 @@ def test_p0_a1_stalled_writer_help_repair_zero_lock_inversion(
         h.root,
         storage=h.store,
         locks=real_locks,
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: _UTC,
     )
     handler_edges: list[tuple[tuple[str, int], tuple[str, int]]] = []

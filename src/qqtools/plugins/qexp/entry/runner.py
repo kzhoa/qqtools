@@ -221,7 +221,6 @@ class ProjectRunnerLaunchGatePort:
         working_directory_override: str | None = None,
         store: Any | None = None,
         reader: Any | None = None,
-        require_class_a_for_multiwriter: bool = False,
     ) -> None:
         from ..project.layout import ProjectLayout
         from ..project.store import ProjectStore, ProjectTruthReader
@@ -236,7 +235,6 @@ class ProjectRunnerLaunchGatePort:
             self._store = ProjectStore(
                 self._shared_root,
                 storage=durable,
-                require_class_a_for_multiwriter=require_class_a_for_multiwriter,
             )
         else:
             self._store = store

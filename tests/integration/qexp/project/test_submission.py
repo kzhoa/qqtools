@@ -143,7 +143,7 @@ class _RecordingSink:
 
 
 class _Harness:
-    def __init__(self, tmp_path: Path, *, require_class_a: bool = False) -> None:
+    def __init__(self, tmp_path: Path) -> None:
         self.storage = DurableStore()
         self.root = tmp_path / ".qexp"
         initialize_shared_root(self.root, storage=self.storage, project_id=_PROJECT_ID, created_at=_T0)
@@ -164,9 +164,7 @@ class _Harness:
             locks=self.locks,
             scope_fences=self.scopes,
             projection_sink=self.sink,
-            require_class_a_for_multiwriter=require_class_a,
         )
-        self.config = self.tx.config_store
         self.dep_graph = DependencyGraphStore(
             self.layout,
             project_id=_PROJECT_ID,
@@ -1200,14 +1198,12 @@ def test_standalone_abort_unconditionally_enqueues_finalize(tmp_path: Path) -> N
     assert h.tasks.read_task(_tid(241)) is None
 
 
-def test_prepare_submission_holds_project_config_lock_through_publication(tmp_path: Path) -> None:
-    """R3 P1 #3: prepare_submission retains PROJECT_CONFIG(69, SH) through page/manifest/idempotency writes."""
+def test_prepare_submission_allows_concurrent_mount_report_update(tmp_path: Path) -> None:
     import threading
 
-    from qqtools.plugins.qexp.kernel import FailClosedError
     from qqtools.plugins.qexp.project.config import MountQualificationRecord, ProjectConfigStore
 
-    h = _Harness(tmp_path / "class-a-lock", require_class_a=True)
+    h = _Harness(tmp_path / "class-a-lock")
     canon_root = os.path.realpath(h.root)
     cert_ok = MountQualificationRecord(
         qualified=True,
@@ -1225,7 +1221,7 @@ def test_prepare_submission_holds_project_config_lock_through_publication(tmp_pa
             "fsync_durability_path": True,
         },
     )
-    h.config.write_mount_qualification(cert_ok)
+    ProjectConfigStore(h.layout, storage=h.storage, locks=h.locks).write_mount_qualification(cert_ok)
 
     def _item(tid: TaskId) -> SubmissionItemInput:
         return SubmissionItemInput(
@@ -1245,7 +1241,7 @@ def test_prepare_submission_holds_project_config_lock_through_publication(tmp_pa
 
     def _wrapped_prepare_pages(*args: Any, **kwargs: Any) -> Any:
         held_ranks = {key.rank for key, _mode in h.locks.held_locks()}
-        assert SHARED_LOCK_RANKS["PROJECT_CONFIG"] in held_ranks
+        assert SHARED_LOCK_RANKS["PROJECT_CONFIG"] not in held_ranks
         in_publish.set()
         assert release_publish.wait(timeout=5.0)
         return orig_prepare_pages(*args, **kwargs)
@@ -1309,27 +1305,26 @@ def test_prepare_submission_holds_project_config_lock_through_publication(tmp_pa
 
     t_writer = threading.Thread(target=_replace_cert)
     t_writer.start()
-    # Concurrent PROJECT_CONFIG(69, EX) writer must block while prepare_submission is publishing!
-    assert not writer_acquired.wait(timeout=0.15)
-    release_publish.set()
+    try:
+        assert writer_acquired.wait(timeout=3.0)
+    finally:
+        release_publish.set()
 
     t_prep.join(timeout=5.0)
     t_writer.join(timeout=5.0)
     assert not prep_errors
     assert not writer_errors
     assert len(prep_holder) == 1
-    assert idem_held_config == [True]
+    assert idem_held_config == [False]
     assert writer_acquired.is_set()
 
-    # Subsequent prepare_submission immediately sees the replaced unqualified certificate and fails closed.
-    with pytest.raises(FailClosedError) as exc_info:
-        h.service.prepare_submission(
-            SubmissionRequest(items=(_item(_tid(901)),), idempotency_key="class-a-post-replace"),
-            actor=_CLI_ACTOR,
-            updated_at=_ts(3),
-        )
-    assert exc_info.value.code == "mount_unqualified"
-    assert h.pages.read_idempotency_binding(compute_idempotency_key_digest("class-a-post-replace")) is None
+    h.service.prepare_submission(
+        SubmissionRequest(items=(_item(_tid(901)),), idempotency_key="class-a-post-replace"),
+        actor=_CLI_ACTOR,
+        updated_at=_ts(3),
+    )
+    assert h.pages.read_idempotency_binding(compute_idempotency_key_digest("class-a-post-replace")) is not None
+    assert idem_held_config == [False, False]
 
 
 def test_concurrent_abort_after_pre_mark_before_dep_cas_recovers_cleanly(tmp_path: Path) -> None:
@@ -1376,7 +1371,6 @@ def test_concurrent_abort_after_pre_mark_before_dep_cas_recovers_cleanly(tmp_pat
         project_id=_PROJECT_ID,
         storage=h.storage,
         locks=ProjectLockManager(h.layout),
-        require_class_a_for_multiwriter=False,
     )
 
     def _abort_with_separate_locks(*args: Any, **kwargs: Any) -> Any:
@@ -1481,7 +1475,6 @@ def test_continue_submission_replans_stale_dep_graph_rev_without_scope_conflict(
             project_id=_PROJECT_ID,
             storage=h.storage,
             locks=comp_locks,
-            require_class_a_for_multiwriter=False,
         ),
     )
     orig_read = h.dep_graph.read_dependency_graph
@@ -1522,7 +1515,7 @@ def test_group_live_progress_authoritative_inheritance_policy_change_and_crash_r
     from qqtools.plugins.qexp.project.store import ProjectStore
 
     shared_root = tmp_path / "lp_store" / ".qexp"
-    store = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    store = ProjectStore(shared_root, storage=DurableStore())
     store.initialize_project(actor=_CLI_ACTOR, project_id=_PROJECT_ID)
     grp = GroupName("lp-authoritative")
     store.create_group(grp, actor=_CLI_ACTOR)

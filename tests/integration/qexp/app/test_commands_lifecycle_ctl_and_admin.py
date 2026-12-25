@@ -141,7 +141,7 @@ def _agent_actor(runtime_id: RuntimeId, reg_gen: Incarnation, machine_name: Mach
 
 def _submit_one_task(shared_root: Path, task_name: str = "train-1") -> TaskId:
     store = DurableStore()
-    pstore = ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=False)
+    pstore = ProjectStore(shared_root, storage=store)
     actor = _cli_actor()
     req = SubmissionRequest(
         idempotency_key=f"idem-{task_name}",
@@ -499,7 +499,7 @@ def test_admin_ops_qualify_retire_rebind_repair_clean_unstick_and_upgrade_stub(
     webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/unstick-secret-token"
     machine_ctl.notify_setup(runtime_root, webhook=webhook, events="all")
     tid = _submit_one_task(shared_root, "stuck-task")
-    pstore = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    pstore = ProjectStore(shared_root, storage=DurableStore())
     task_agg = pstore.reader.read_task(tid)
     assert task_agg is not None
     agent_actor = _agent_actor(ident.runtime_id, binding.binding_generation)
@@ -540,7 +540,6 @@ def test_admin_ops_qualify_retire_rebind_repair_clean_unstick_and_upgrade_stub(
         fencing_token=claim_out.active_claim.fencing_token,
         terminal_phase="failed",
         notifier_registry={"feishu": _FakeNotifier()},
-        require_class_a_for_multiwriter=False,
     )
     assert unstick["outcome"] == "committed"
     assert sent == [tid.value]
@@ -549,9 +548,7 @@ def test_admin_ops_qualify_retire_rebind_repair_clean_unstick_and_upgrade_stub(
     #    (commit_claim above used a sinkless ProjectStore, leaving fresh pending_writes on ready scopes.)
     rep: dict[str, Any] = {}
     for _ in range(4):
-        rep = admin_ops.repair_project(
-            shared_root, machine_name=NODE_A, max_steps=4, require_class_a_for_multiwriter=False
-        )
+        rep = admin_ops.repair_project(shared_root, machine_name=NODE_A, max_steps=4)
         if rep["complete"]:
             break
     assert rep["complete"] is True
@@ -560,9 +557,7 @@ def test_admin_ops_qualify_retire_rebind_repair_clean_unstick_and_upgrade_stub(
     assert any(f.get("reason") == {"namespace": "projections", "code": "pending_writes"} for f in rep["findings"])
 
     # 4. clean_project prepares cleanup tombstone and advances obligation steps.
-    cleaned = admin_ops.clean_project(
-        shared_root, task_ids=(tid,), machine_name=NODE_A, prepare_only=True, require_class_a_for_multiwriter=False
-    )
+    cleaned = admin_ops.clean_project(shared_root, task_ids=(tid,), machine_name=NODE_A, prepare_only=True)
     assert len(cleaned["prepared_obligations"]) == 1
 
     # 5. retire_machine requires an expired lease and retires the registered machine.
@@ -721,7 +716,7 @@ def test_setup_lifecycle_adversarial_supersede_format_outcomes_and_sibling_drain
         setup_lifecycle.register_project(rt_b, proj_a, enabled=False, machine_name=NODE_A, allow_supersede=True)
     assert active_sup_exc.value.code == "registration_still_eligible"
     # Once the old lease has expired, allow_supersede=True succeeds.
-    pstore_a = ProjectStore(proj_a, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    pstore_a = ProjectStore(proj_a, storage=DurableStore())
     reg_store_a = pstore_a._registration_store  # noqa: SLF001
     with reg_store_a._locked(NODE_A, write=True, global_reg=False):  # noqa: SLF001
         head_reg_a = reg_store_a._cell(NODE_A).read_latest(ensure_durable=True)  # noqa: SLF001
@@ -929,7 +924,7 @@ def test_admin_ops_dual_crash_unstick_delivery_fence_and_full_recovery_lifecycle
     paths = MachinePaths.resolve(runtime_root)
     ident = MachineIdentity(paths).load_readonly()
     assert ident is not None
-    pstore = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    pstore = ProjectStore(shared_root, storage=DurableStore())
     agent_actor = _agent_actor(ident.runtime_id, binding.binding_generation)
     from qqtools.plugins.qexp.kernel import AuthorityMode
 
@@ -999,7 +994,6 @@ def test_admin_ops_dual_crash_unstick_delivery_fence_and_full_recovery_lifecycle
         claim_p.active_claim.attempt_id,
         action="auto",
         machine_name=NODE_A,
-        require_class_a_for_multiwriter=False,
     )
     assert closed["action"] == "close_unconsumed"
     assert closed["outcome"] == "closed_unconsumed"
@@ -1061,7 +1055,6 @@ def test_admin_ops_dual_crash_unstick_delivery_fence_and_full_recovery_lifecycle
             claim_c.active_claim.attempt_id,
             action="auto",
             machine_name=NODE_A,
-            require_class_a_for_multiwriter=False,
         )
     assert cons_exc.value.code == "launch_unverifiable"
 
@@ -1093,7 +1086,6 @@ def test_admin_ops_dual_crash_unstick_delivery_fence_and_full_recovery_lifecycle
             claim_e.active_claim.attempt_id,
             action="auto",
             machine_name=NODE_A,
-            require_class_a_for_multiwriter=False,
         )
     assert emp_exc.value.code == "unstick_requires_explicit_action"
 
@@ -1352,7 +1344,6 @@ def test_admin_ops_dual_crash_unstick_delivery_fence_and_full_recovery_lifecycle
             action="auto",
             acquisition_id=acq_bx,
             machine_name=NODE_A,
-            require_class_a_for_multiwriter=False,
         )
     assert bx_exc.value.code == "exit_identity_mismatch"
 
@@ -1427,7 +1418,6 @@ def test_admin_ops_dual_crash_unstick_delivery_fence_and_full_recovery_lifecycle
             action="auto",
             acquisition_id=acq_cap,
             machine_name=NODE_A,
-            require_class_a_for_multiwriter=False,
         )
     assert cap_exc.value.code == "requires_agent_capacity_authority"
 
@@ -1441,7 +1431,6 @@ def test_admin_ops_dual_crash_unstick_delivery_fence_and_full_recovery_lifecycle
             action="auto",
             acquisition_id=AcquisitionId("acq-wrong-999"),
             machine_name=NODE_A,
-            require_class_a_for_multiwriter=False,
         )
     assert mis_exc.value.code == "acquisition_id_mismatch"
 
@@ -1457,7 +1446,6 @@ def test_admin_ops_dual_crash_unstick_delivery_fence_and_full_recovery_lifecycle
             claim_e.active_claim.attempt_id,
             action="auto",
             machine_name=NODE_A,
-            require_class_a_for_multiwriter=False,
         )
     assert busy_exc.value.code == "local_admission_busy_or_unverified"
 

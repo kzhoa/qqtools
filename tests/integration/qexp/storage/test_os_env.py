@@ -30,13 +30,14 @@ def _wait_until(predicate, *, timeout: float = 5.0, interval: float = 0.02) -> N
     raise AssertionError("condition did not become true before timeout")
 
 
-def _spawn_sleeper(*, start_new_session: bool = False) -> subprocess.Popen[str]:
+def _spawn_sleeper(*, start_new_session: bool = False, process_group: int | None = None) -> subprocess.Popen[str]:
     return subprocess.Popen(
         [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=start_new_session,
+        process_group=process_group,
     )
 
 
@@ -312,28 +313,15 @@ def test_observe_exact_process_group_zombie_leader_only_and_with_live_child() ->
     finally:
         _cleanup_proc(solo)
 
-    # Case 2: Group leader becomes zombie WHILE a grandchild in the same pgrp stays alive.
-    script = (
-        "import os, subprocess, sys; "
-        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
-        "print(f'{os.getpid()} {gc.pid}', flush=True); "
-        "os._exit(0)"
-    )
-    leader = subprocess.Popen(
-        [sys.executable, "-c", script],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+    # Own both members so group disappearance does not depend on an external orphan reaper.
+    leader = _spawn_sleeper(process_group=0)
     leader_pid = leader.pid
+    member = None
     try:
-        assert leader.stdout is not None
-        parts = leader.stdout.readline().strip().split()
-        assert len(parts) == 2
-        assert int(parts[0]) == leader_pid
-        grandchild_pid = int(parts[1])
-
+        _await_ready(leader)
+        member = _spawn_sleeper(process_group=leader_pid)
+        _await_ready(member)
+        leader.kill()
         _wait_until(
             lambda: (
                 (cur := os_env.observe_process_identity(leader_pid)).state == "present"
@@ -356,9 +344,10 @@ def test_observe_exact_process_group_zombie_leader_only_and_with_live_child() ->
             ).state
             == "exited_zombie"
         )
-        gc_obs = os_env.observe_process_identity(grandchild_pid)
-        assert gc_obs.state == "present" and gc_obs.stat is not None
-        assert gc_obs.stat.pgrp == leader_pid
+        member_obs = os_env.observe_process_identity(member.pid)
+        assert member_obs.state == "present" and member_obs.stat is not None
+        assert member_obs.stat.pgrp == leader_pid
+        assert member.poll() is None
 
         group_status = os_env.observe_exact_process_group(
             leader_pid,
@@ -370,6 +359,7 @@ def test_observe_exact_process_group_zombie_leader_only_and_with_live_child() ->
         assert group_status.state == "alive"
 
         assert os_env.signal_process_group(leader_pid, signal.SIGKILL) == "delivered"
+        assert member.wait(timeout=5.0) == -signal.SIGKILL
         leader.wait(timeout=5.0)
         _wait_until(
             lambda: (
@@ -384,7 +374,8 @@ def test_observe_exact_process_group_zombie_leader_only_and_with_live_child() ->
             )
         )
     finally:
-        os_env.signal_process_group(leader_pid, signal.SIGKILL)
+        if member is not None:
+            _cleanup_proc(member)
         _cleanup_proc(leader)
 
 

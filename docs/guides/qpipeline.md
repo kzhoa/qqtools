@@ -112,3 +112,82 @@ python entry.py \
 ```
 
 Configuration follows a standard YAML structure. See [qConfig Reference](../spec/qconfig.md) for details.
+
+## Enabling EMA from a non-EMA checkpoint
+
+### Start a new EMA stage from model weights
+
+Use `init_file` (or implement `task.init_train_model(self, model, args)`)
+instead of `ckp_file`. `qPipeline.init_for_train()` loads the weights into the
+model before constructing `qEMA`, so the EMA copy is automatically seeded from
+those weights.
+
+Note that `init_file` loads into the unwrapped logical model using
+`torch.load(..., weights_only=True)`, and `task.init_train_model` takes
+precedence over `init_file` when implemented. If the source checkpoint was saved
+from a DDP-wrapped model (carrying a leading `module.` prefix) or contains
+custom pickled objects, strip the DDP wrapper prefix first or load it inside
+`task.init_train_model`.
+
+### Preserve optimizer and progress state with an offline conversion
+
+To keep optimizer, scheduler and progress state, add `ema_state_dict` offline before
+resuming. [qEMA](../../src/qqtools/plugins/qpipeline/entry_utils/qema.py) wraps the
+unwrapped model. Its state contains one `module.<name>` per model parameter or buffer
+and a scalar `torch.long` counter named `n_averaged`.
+
+- Set `saved_with_ddp=True` only for a DDP checkpoint. Strip one wrapper prefix when
+  constructing EMA keys. Leave `model_state_dict` intact and match the original DDP
+  wrapping when you resume.
+- Set `n_averaged` to 1 to include the seed in the next average, or 0 to replace it
+  with the weights from the first update.
+- When switching checkpoint or early-stop targets from `val_metric` to `ema_val_metric`,
+  reset the trackers and best-file metadata as shown below. This keeps the new tracker
+  from comparing incompatible scores or deleting the previous best file.
+
+Save the converted checkpoint to a separate file so you can recover the original.
+
+```python
+import torch
+
+src = "path/to/non_ema_checkpoint.pt"
+dst = "path/to/ema_bootstrapped_checkpoint.pt"
+saved_with_ddp = False  # Set True if `src` was saved from a DDP-wrapped model
+switching_target_to_ema = False  # Set True if changing target to `ema_val_metric`
+
+# Pass weights_only=False on trusted local checkpoints if task_state_dict contains custom objects.
+ckp = torch.load(src, map_location="cpu")
+model_sd = ckp["model_state_dict"]
+
+if saved_with_ddp and not all(k.startswith("module.") for k in model_sd):
+    raise ValueError(
+        "saved_with_ddp=True, but model_state_dict has keys without a leading 'module.' prefix."
+    )
+
+ema_sd = {}
+for key, tensor in model_sd.items():
+    logical_key = key[len("module.") :] if saved_with_ddp else key
+    ema_sd[f"module.{logical_key}"] = tensor.detach().clone()
+
+# Use 1 to treat the seeded weights as the initial EMA average immediately,
+# or 0 to re-copy from the live model on the first optimizer step.
+ema_sd["n_averaged"] = torch.tensor(1, dtype=torch.long)
+ckp["ema_state_dict"] = ema_sd
+
+if switching_target_to_ema:
+    ckp.pop("best_model_state_dict", None)
+    ckp.pop("earlystop_state_dict", None)
+    if isinstance(ckp.get("state"), dict):
+        ckp["state"]["best_epoch"] = 0
+        ckp["state"]["best_step"] = 0
+        ckp["state"]["best_monitored_key"] = None
+        ckp["state"]["best_monitored_metric"] = None
+        ckp["state"]["best_model_metrics_snapshot"] = {}
+        ckp["state"]["best_ckp_file"] = None
+
+torch.save(ckp, dst)
+```
+
+After patching `dst` once, resume normally with `ckp_file: dst` and `ema: true`.
+Subsequent checkpoints saved by `CheckpointManager` naturally include
+`ema_state_dict`.

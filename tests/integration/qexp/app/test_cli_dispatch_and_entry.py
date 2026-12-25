@@ -189,18 +189,6 @@ def cli_world(tmp_path: Path, volatile_allowed: None) -> tuple[Path, Path, Path]
     init_agent_runtime(rt_root, machine_name="host-a", agent_mode="on_demand", allow_volatile_for_test=True)
     res = init_project(proj_dir, machine_name="host-a")
     register_project(rt_root, res.shared_root, enabled=True, machine_name="host-a", allow_volatile_for_test=True)
-    actor = VerifiedActor.for_principal(PrincipalKind.CLI, machine_name=MachineName("host-a"))
-    cert = MountQualificationRecord(
-        qualified=True,
-        qualification_mode="two_endpoint",
-        class_a_qualified=True,
-        canonical_shared_root=str(res.shared_root),
-        qualified_at="2026-12-22T00:00:00Z",
-        endpoints=("host-a", "host-b"),
-        report_digest=Digest("a" * 64),
-        checks={name: True for name in REQUIRED_CLASS_A_CHECKS},
-    )
-    ProjectStore(res.shared_root, storage=DurableStore()).write_mount_qualification(cert, actor=actor)
     return rt_root, proj_dir, res.shared_root
 
 
@@ -544,6 +532,18 @@ def test_details_produces_byte_identical_json(cli_world: tuple[Path, Path, Path]
 
 def test_admin_qualify_mount_json(cli_world: tuple[Path, Path, Path]) -> None:
     rt_root, proj_dir, shared_root = cli_world
+    actor = VerifiedActor.for_principal(PrincipalKind.CLI, machine_name=MachineName("host-a"))
+    cert = MountQualificationRecord(
+        qualified=True,
+        qualification_mode="two_endpoint",
+        class_a_qualified=True,
+        canonical_shared_root=str(shared_root),
+        qualified_at="2026-12-22T00:00:00Z",
+        endpoints=("host-a", "host-b"),
+        report_digest=Digest("a" * 64),
+        checks={name: True for name in REQUIRED_CLASS_A_CHECKS},
+    )
+    ProjectStore(shared_root, storage=DurableStore()).write_mount_qualification(cert, actor=actor)
     # Existing valid Class A certificate must not be overwritten by single-host simulation.
     rc_prot, out_prot, err_prot = _invoke_cli(
         ["admin", "qualify-mount", "--project", str(proj_dir), "--rounds", "2", "--json"],
@@ -1531,17 +1531,11 @@ def test_init_obs_bootstrap_catalog_clear_stdout_tty_color_and_cwd_paths() -> No
     import json
     import os
     import tempfile
-    import typing
 
     from qqtools.plugins.qexp.app.cli.io_ux import is_interactive_tty, is_output_tty
     from qqtools.plugins.qexp.app.commands.setup_lifecycle import _cli_actor
-    from qqtools.plugins.qexp.kernel import Digest, MachineName
-    from qqtools.plugins.qexp.project import (
-        REQUIRED_CLASS_A_CHECKS,
-        MountQualificationRecord,
-        ProjectStore,
-        QualificationMode,
-    )
+    from qqtools.plugins.qexp.kernel import MachineName
+    from qqtools.plugins.qexp.project import ProjectStore
     from qqtools.plugins.qexp.storage import DurableStore
 
     class _FakeTTY(io.StringIO):
@@ -1639,20 +1633,6 @@ def test_init_obs_bootstrap_catalog_clear_stdout_tty_color_and_cwd_paths() -> No
         rc_reg, _, err_reg = _run(["project", "register", "."])
         assert rc_reg == 0, err_reg
 
-        mode_val = next(m for m in typing.get_args(QualificationMode) if "two" in m or "multi" in m)
-        pstore.write_mount_qualification(
-            MountQualificationRecord(
-                qualified=True,
-                class_a_qualified=True,
-                qualification_mode=mode_val,
-                canonical_shared_root=str((proj_dir / ".qexp").resolve()),
-                qualified_at="2026-12-22T13:00:00Z",
-                endpoints=("gpu-01", "gpu-02"),
-                checks=tuple((k, True) for k in REQUIRED_CLASS_A_CHECKS),
-                report_digest=Digest("a" * 64),
-            ),
-            actor=_cli_actor(MachineName("gpu-01")),
-        )
         assert _run(["group", "create", "sweep-lr", "--workers", "gpu-01"])[0] == 0
         rc1, out1, err1 = _run(
             [
@@ -1745,18 +1725,6 @@ def test_cli_cwd_and_manifest_ancestor_discovery_notices_and_fail_closed(
     proj_b_shared = proj_b_dir / ".qexp"
     init_project(proj_b_shared, machine_name="host-a")
     register_project(rt_root, proj_b_shared, machine_name="host-a", enabled=True, allow_volatile_for_test=True)
-    actor = VerifiedActor.for_principal(PrincipalKind.CLI, machine_name=MachineName("host-a"))
-    cert_b = MountQualificationRecord(
-        qualified=True,
-        qualification_mode="two_endpoint",
-        class_a_qualified=True,
-        canonical_shared_root=str(proj_b_shared),
-        qualified_at="2026-12-22T00:00:00Z",
-        endpoints=("host-a", "host-b"),
-        report_digest=Digest("b" * 64),
-        checks={name: True for name in REQUIRED_CLASS_A_CHECKS},
-    )
-    ProjectStore(proj_b_shared, storage=DurableStore()).write_mount_qualification(cert_b, actor=actor)
 
     # Save proj_a as default context so we prove cwd_ancestor & manifest_ancestor beat saved context
     rc_use, _, err_use = _invoke_cli(["use", str(proj_a_dir), "--json"], runtime_root=rt_root, cwd=tmp_path)
@@ -1870,7 +1838,7 @@ def test_phase1b_cli_env_capture_replay_clone_and_group_live_progress_precedence
     from qqtools.plugins.qexp.machine import MachineIdentity
 
     rt_root, proj_dir, shared_root = cli_world
-    store = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    store = ProjectStore(shared_root, storage=DurableStore())
     ident = MachineIdentity(MachinePaths.resolve(rt_root)).load_readonly()
     assert ident is not None
 
@@ -2178,7 +2146,7 @@ def test_clone_resamples_env_capture_and_omits_source_dependencies_by_default(
     cli_world: tuple[Path, Path, Path],
 ) -> None:
     rt_root, proj_dir, shared_root = cli_world
-    store = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    store = ProjectStore(shared_root, storage=DurableStore())
 
     # Create upstream dependency task and source task depending on it with explicit env & inherit_mode=local.
     rc_dep, out_dep, err_dep = _invoke_cli(

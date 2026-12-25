@@ -74,7 +74,7 @@ class _Env:
     def __init__(self, tmp_path: Path) -> None:
         self.store = storage.DurableStore()
         self.root = tmp_path / "shared" / ".qexp"
-        self.proj = project.ProjectStore(self.root, storage=self.store, require_class_a_for_multiwriter=False)
+        self.proj = project.ProjectStore(self.root, storage=self.store)
         self.proj.initialize_project(actor=_actor(), project_id=_PID, updated_at=_UTC)
         self.layout = self.proj.layout
         self.locks = self.proj.locks
@@ -96,7 +96,6 @@ class _Env:
             storage=self.store,
             locks=self.locks,
             scope_fences=self.fences,
-            require_class_a_for_multiwriter=False,
         )
         self.ready = ReadyIndex(
             self.layout, project_id=_PID, storage=self.store, locks=self.locks, project_store=self.proj

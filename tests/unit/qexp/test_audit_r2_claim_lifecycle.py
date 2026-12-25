@@ -107,7 +107,6 @@ def _init_store(tmp_path: Path, *, now_utc: datetime = _T0) -> tuple[Path, proje
     store = project.ProjectStore(
         root,
         storage=durable,
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: now_utc,
     )
     sink = ProjectionSinkImpl(store, default_actor=_cli_actor(), storage=durable, locks=store.locks)
@@ -115,7 +114,6 @@ def _init_store(tmp_path: Path, *, now_utc: datetime = _T0) -> tuple[Path, proje
         root,
         storage=durable,
         projection_sink=sink,
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: now_utc,
     )
     for idx, mach in enumerate((_M1, _M2), start=1):
@@ -581,7 +579,6 @@ def test_rt7_cli17_gather_auto_release_and_standalone_machine_validation(tmp_pat
         project_id=store.reader.read_project_identity().project_id,
         storage=storage.DurableStore(),
         locks=store.locks,
-        require_class_a_for_multiwriter=False,
     ).run_cell_tx(
         locks=(LockSpec(store.locks.task_key(t_stale), mode="exclusive"),),
         scope_touches=(),
@@ -946,7 +943,6 @@ def test_cli10_cli26_cli38_retry_wake_and_phase_handle_allowlists(tmp_path: Path
         project_id=store.reader.read_project_identity().project_id,
         storage=storage.DurableStore(),
         locks=store.locks,
-        require_class_a_for_multiwriter=False,
     ).run_cell_tx(
         locks=(LockSpec(store.locks.task_key(t_fail), mode="exclusive"),),
         scope_touches=(),

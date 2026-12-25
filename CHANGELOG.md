@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `qexp` Python API (L0 from v1.5.1) — Remove the `require_class_a_for_multiwriter` keyword from calls such as `submit`, `batch_submit`, `clean`, and `ProjectStore`, even when passing `False`. Omit `check_multiwriter_qualification` when calling `ProjectStore.validate_project_contract()`. For an explicit storage diagnostic, run `qexp admin qualify-mount` separately. CLI usage and stored data are unchanged.
+
 ## v1.5.1
 
 - `qexp` (compatibility level L1 from v1.5.0):

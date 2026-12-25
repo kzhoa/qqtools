@@ -1894,7 +1894,6 @@ class DependencyGraphStore:
         actor: kernel.VerifiedActor,
         updated_at: datetime | str | None = None,
         mutation_fence: storage.MutationFence | None = None,
-        require_class_a: bool | None = None,
         _inject_before_graph_cas: Callable[[int], None] | None = None,
         _inject_crash_after_graph_cas: Callable[[int], None] | None = None,
     ) -> DependencyGraphDecision:
@@ -1917,7 +1916,6 @@ class DependencyGraphStore:
                     actor=actor,
                     updated_at=resolved_updated_at,
                     mutation_fence=mutation_fence,
-                    require_class_a=require_class_a,
                 )
                 pre_graph = self.read_dependency_graph(ensure_durable=False)
                 if len(pre_graph.unmaterialized_tx_refs) >= MAX_UNMATERIALIZED_TX_REFS:
@@ -2171,7 +2169,6 @@ class DependencyGraphStore:
                 actor=actor,
                 updated_at=resolved_updated_at,
                 mutation_fence=mutation_fence,
-                require_class_a=require_class_a,
             )
             if not retry_needed:
                 assert tx_result.value is not None
@@ -2189,7 +2186,6 @@ class DependencyGraphStore:
         max_txs: int | None = None,
         updated_at: datetime | str | None = None,
         mutation_fence: storage.MutationFence | None = None,
-        require_class_a: bool | None = None,
         _inject_before_task_cas: Callable[[kernel.TaskId, int], None] | None = None,
     ) -> int:
         """Idempotently materialize ``unmaterialized_tx_refs`` onto affected Tasks and clear refs."""
@@ -2420,7 +2416,6 @@ class DependencyGraphStore:
                         actor=actor,
                         updated_at=resolved_updated_at,
                         mutation_fence=mutation_fence,
-                        require_class_a=require_class_a,
                     )
                     if not replan_needed:
                         if res.value:
@@ -2573,7 +2568,6 @@ class DependencyGraphStore:
         track_unmaterialized: bool = False,
         updated_at: datetime | str | None = None,
         mutation_fence: storage.MutationFence | None = None,
-        require_class_a: bool | None = None,
         extra_locks: Sequence[LockSpec] = (),
         before_publish_locked: Callable[[], None] | None = None,
         tx_id_factory: Callable[[int], kernel.TxId] | None = None,
@@ -2808,7 +2802,6 @@ class DependencyGraphStore:
                     actor=actor,
                     updated_at=resolved_updated_at,
                     mutation_fence=mutation_fence,
-                    require_class_a=require_class_a,
                 )
             except _StaleGraphRev:
                 continue
@@ -2922,7 +2915,6 @@ class DependencyGraphStore:
         op_kind: str = "remove_task_edges",
         updated_at: datetime | str | None = None,
         mutation_fence: storage.MutationFence | None = None,
-        require_class_a: bool | None = None,
     ) -> DependencyGraphSnapshot:
         """Remove ``task_id``'s outgoing edges from the dependency graph."""
         _require_any_capability(
@@ -3002,7 +2994,6 @@ class DependencyGraphStore:
             actor=actor,
             updated_at=resolved_updated_at,
             mutation_fence=mutation_fence,
-            require_class_a=require_class_a,
         )
         assert res.value is not None
         return res.value

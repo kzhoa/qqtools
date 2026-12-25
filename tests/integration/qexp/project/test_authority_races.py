@@ -99,7 +99,7 @@ def _task_id(seed: int) -> kernel.TaskId:
 
 def _make_store(shared_root: Path) -> ProjectStore:
     durable = DurableStore(codec=_CODEC)
-    return ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=False)
+    return ProjectStore(shared_root, storage=durable)
 
 
 def _init_project(
@@ -159,7 +159,6 @@ def _seed_queued_task(
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     agg = TaskAggregate(
         task_id=task_id,

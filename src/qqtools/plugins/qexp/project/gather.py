@@ -1194,7 +1194,7 @@ class GatherStore:
         actor: kernel.VerifiedActor,
         updated_at: str,
     ) -> None:
-        """Acquire ``PROJECT_CONFIG(69, SH)`` (if Class A) + ``sorted 81(EX)`` and mark only mutated scopes dirty."""
+        """Acquire ``sorted 81(EX)`` and mark only mutated scopes dirty."""
         next_gather_rev = 1 if slot.rev is None else slot.rev.value + 1
         lock_task_entries: list[tuple[kernel.TaskId, kernel.ScopeKey | None, int]] = []
         for ref in (slot.active_target, slot.arming_old_target, slot.arming_new_target):
@@ -1223,14 +1223,9 @@ class GatherStore:
             task_entries=mark_task_entries,
             include_slot=mark_slot,
         )
-        post_specs: list[LockSpec] = []
-        if self._tx.require_class_a_for_multiwriter:
-            post_specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
-        post_specs.extend(LockSpec(self._locks.scope_key(touch.scope_key), mode="exclusive") for touch in lock_touches)
+        post_specs = [LockSpec(self._locks.scope_key(touch.scope_key), mode="exclusive") for touch in lock_touches]
         acquisitions = stack.enter_context(self._locks.acquire_specs(post_specs))
         self._ensure_acquisitions(acquisitions)
-        if self._tx.require_class_a_for_multiwriter:
-            self._tx.config_store.require_multiwriter_qualified()
         for touch in mark_touches:
             self._scope_fences.mark_pending_pre_write(
                 touch,

@@ -906,7 +906,6 @@ class SubmissionService:
         dependency_graph: DependencyGraphStore | None = None,
         project_tx: ProjectTx | None = None,
         projection_sink: ProjectionSink = NULL_PROJECTION_SINK,
-        require_class_a_for_multiwriter: bool = False,
     ) -> None:
         self._layout = layout if type(layout) is ProjectLayout else ProjectLayout(layout)
         self._project_id = project_id if type(project_id) is ProjectId else ProjectId(project_id)
@@ -966,7 +965,6 @@ class SubmissionService:
                 locks=self._locks,
                 scope_fences=self._scope_fences,
                 projection_sink=projection_sink,
-                require_class_a_for_multiwriter=require_class_a_for_multiwriter,
             )
         )
         self._projection_sink = self._project_tx.projection_sink
@@ -2512,59 +2510,48 @@ class SubmissionService:
                         reason=project_reason(ProjectReasonCode.TASK_CLEANED),
                     )
 
-            config_lock_specs: list[LockSpec] = []
-            if self._project_tx.require_class_a_for_multiwriter:
-                config_lock_specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
-
-            with self._locks.acquire_specs(config_lock_specs) as cfg_acquisitions:
-                _ensure_all_acquired(cfg_acquisitions)
-                if self._project_tx.require_class_a_for_multiwriter:
-                    self._project_tx.config_store.require_multiwriter_qualified()
-
-                op_id = (
-                    req.operation_id if req.operation_id is not None else OperationId(f"sub_{secrets.token_hex(12)}")
+            op_id = req.operation_id if req.operation_id is not None else OperationId(f"sub_{secrets.token_hex(12)}")
+            manifest_idem_key = req.idempotency_key if req.idempotency_key is not None else f"auto:{op_id.value}"
+            manifest = self._pages.prepare_pages_and_manifest(
+                operation_id=op_id,
+                idempotency_key=manifest_idem_key,
+                raw_request_digest=normalized.raw_request_digest,
+                items=normalized.store_items,
+                target_group=req.target_group,
+                create_group=req.create_group,
+                worker_delta=req.worker_delta,
+                expected_active_workers=req.expected_active_workers,
+                position_intent=req.position_intent,
+                actor=checked_actor,
+                updated_at=resolved_updated_at,
+                mutation_fence=mutation_fence,
+                ensure_durable=True,
+            )
+            if manifest.semantic_digest != normalized.semantic_digest:
+                _fail(
+                    "submission_semantic_digest_mismatch",
+                    f"Prepared manifest semantic_digest disagrees with normalized plan for {op_id.value!r}.",
                 )
-                manifest_idem_key = req.idempotency_key if req.idempotency_key is not None else f"auto:{op_id.value}"
-                manifest = self._pages.prepare_pages_and_manifest(
+            if key_digest is not None:
+                self._pages.bind_idempotency_key(
+                    key_digest,
                     operation_id=op_id,
-                    idempotency_key=manifest_idem_key,
-                    raw_request_digest=normalized.raw_request_digest,
-                    items=normalized.store_items,
-                    target_group=req.target_group,
-                    create_group=req.create_group,
-                    worker_delta=req.worker_delta,
-                    expected_active_workers=req.expected_active_workers,
-                    position_intent=req.position_intent,
-                    actor=checked_actor,
-                    updated_at=resolved_updated_at,
-                    mutation_fence=mutation_fence,
-                    ensure_durable=True,
-                )
-                if manifest.semantic_digest != normalized.semantic_digest:
-                    _fail(
-                        "submission_semantic_digest_mismatch",
-                        f"Prepared manifest semantic_digest disagrees with normalized plan for {op_id.value!r}.",
-                    )
-                if key_digest is not None:
-                    self._pages.bind_idempotency_key(
-                        key_digest,
-                        operation_id=op_id,
-                        semantic_digest=manifest.semantic_digest,
-                        raw_request_digest=normalized.raw_request_digest,
-                        created_at=resolved_updated_at,
-                        mutation_fence=mutation_fence,
-                    )
-
-                return PreparedSubmission(
-                    operation_id=op_id,
-                    prepared_rev=manifest.rev if manifest.rev is not None else Revision(manifest.prepared_rev),
-                    idempotency_key=manifest_idem_key,
-                    idempotency_key_digest=key_digest,
                     semantic_digest=manifest.semantic_digest,
-                    raw_request_digest=manifest.raw_request_digest,
-                    manifest=manifest,
-                    reused_existing=False,
+                    raw_request_digest=normalized.raw_request_digest,
+                    created_at=resolved_updated_at,
+                    mutation_fence=mutation_fence,
                 )
+
+            return PreparedSubmission(
+                operation_id=op_id,
+                prepared_rev=manifest.rev if manifest.rev is not None else Revision(manifest.prepared_rev),
+                idempotency_key=manifest_idem_key,
+                idempotency_key_digest=key_digest,
+                semantic_digest=manifest.semantic_digest,
+                raw_request_digest=manifest.raw_request_digest,
+                manifest=manifest,
+                reused_existing=False,
+            )
 
     def _load_rank_reservation(
         self,
@@ -2857,7 +2844,6 @@ class SubmissionService:
                     op_kind="submission_edges",
                     updated_at=resolved_updated_at,
                     mutation_fence=mutation_fence,
-                    require_class_a=self._project_tx.require_class_a_for_multiwriter,
                     extra_locks=extra_locks,
                     before_publish_locked=_before_dep_publish_locked,
                     tx_id_factory=lambda attempt: _hash_tx_id("sub-dep", op_id_for_check.value, str(attempt)),

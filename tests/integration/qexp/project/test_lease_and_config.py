@@ -291,7 +291,7 @@ def test_read_only_guard_zero_writes_and_missing_locks(tmp_path: Path) -> None:
     uninit_locks.assert_stack_empty()
 
 
-def test_require_multiwriter_qualified_fail_closed(tmp_path: Path) -> None:
+def test_optional_mount_report_validates_class_a_evidence(tmp_path: Path) -> None:
     store = DurableStore()
     root = tmp_path / "qual" / ".qexp"
     initialize_shared_root(root, storage=store, created_at=_UTC)
@@ -310,12 +310,8 @@ def test_require_multiwriter_qualified_fail_closed(tmp_path: Path) -> None:
         }
     )
 
-    # 1. Missing certificate.
-    with pytest.raises(FailClosedError) as exc_info:
-        cfg_store.require_multiwriter_qualified()
-    assert exc_info.value.code == "mount_unqualified"
+    assert cfg_store.read_mount_qualification() is None
 
-    # 2. Single-host simulation report constructs as unqualified and fails closed.
     sim_report = MountQualificationReport(
         probe_run_id="sim-1",
         target_root=canonical_root,
@@ -330,11 +326,10 @@ def test_require_multiwriter_qualified_fail_closed(tmp_path: Path) -> None:
         failure_reasons=("single_host_simulation_cannot_certify_cross_host",),
     )
     cfg_store.write_mount_qualification(MountQualificationRecord.from_report(sim_report, qualified_at=_UTC))
-    with pytest.raises(FailClosedError) as exc_info:
-        cfg_store.require_multiwriter_qualified()
-    assert exc_info.value.code == "mount_unqualified"
+    simulation = cfg_store.read_mount_qualification()
+    assert simulation is not None and not simulation.qualified and not simulation.class_a_qualified
 
-    # 3. Incomplete, missing-isolation, unknown-check, failing, and contradictory positive records are rejected.
+    # Incomplete, missing-isolation, unknown-check, failing, and contradictory positive records are rejected.
     with pytest.raises(ValidationError, match="missing required checks"):
         MountQualificationRecord(
             qualified=True,
@@ -420,23 +415,7 @@ def test_require_multiwriter_qualified_fail_closed(tmp_path: Path) -> None:
             checks=all_passing,
         )
 
-    # 4. Mismatched canonical_shared_root on a valid positive record fails closed.
-    wrong_root = MountQualificationRecord(
-        qualified=True,
-        qualification_mode="two_endpoint",
-        class_a_qualified=True,
-        canonical_shared_root=os.fspath(tmp_path / "other" / ".qexp"),
-        qualified_at="2026-12-21T09:00:00Z",
-        endpoints=("host-a", "host-b"),
-        report_digest=_DIGEST,
-        checks=all_passing,
-    )
-    cfg_store.write_mount_qualification(wrong_root)
-    with pytest.raises(FailClosedError) as exc_info:
-        cfg_store.require_multiwriter_qualified()
-    assert exc_info.value.code == "mount_unqualified"
-
-    # 5. Valid two-endpoint Class A report succeeds, and redirecting it to another root is rejected.
+    # Valid two-endpoint Class A report succeeds, and redirecting it to another root is rejected.
     good_report = MountQualificationReport(
         probe_run_id="prod-1",
         target_root=canonical_root,
@@ -461,7 +440,7 @@ def test_require_multiwriter_qualified_fail_closed(tmp_path: Path) -> None:
     saved = cfg_store.write_mount_qualification(
         MountQualificationRecord.from_report(good_report, qualified_at=_UTC, canonical_shared_root=f"{canonical_root}/")
     )
-    assert cfg_store.require_multiwriter_qualified() == saved
+    assert cfg_store.read_mount_qualification() == saved
     assert saved.qualification_mode == "two_endpoint"
     assert saved.class_a_qualified is True
 

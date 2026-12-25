@@ -139,7 +139,7 @@ def test_cli_02_adopt_existing_rejects_actively_eligible_registration(
     ident_a = MachineIdentity(MachinePaths.resolve(rt_a, allow_volatile_for_test=True)).load_readonly()
     assert ident_a is not None
     # Advance the clock past node-a's registration lease expiry so adoption succeeds without backdating.
-    pstore = ProjectStore(proj, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    pstore = ProjectStore(proj, storage=DurableStore())
     reg_a_cur = pstore.reader.read_machine_registration(MachineName("node-a"), ensure_durable=True)
     assert reg_a_cur is not None and reg_a_cur.lease_expires_at is not None
     future_now = datetime(2099, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
@@ -198,7 +198,7 @@ def test_cli_03_and_35_agent_init_detach_disabled_mode_residency_and_replace(tmp
 
 def test_cli_04_cleanup_required_machines_waiver_validation_and_l1_acks(tmp_path: Path) -> None:
     shared_root = tmp_path / "proj" / ".qexp"
-    pstore = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    pstore = ProjectStore(shared_root, storage=DurableStore())
     pstore.initialize_project(actor=_cli_actor("node-b"), updated_at=_T0)
     for idx, name in enumerate(("node-a", "node-b"), start=1):
         pstore.register_machine(
@@ -229,7 +229,6 @@ def test_cli_04_cleanup_required_machines_waiver_validation_and_l1_acks(tmp_path
             shared_root,
             waive_unregistered_machines=("unregistered-local",),
             machine_name="unregistered-local",
-            require_class_a_for_multiwriter=False,
         )
     assert exc_local.value.code == "cannot_waive_local_machine"
 
@@ -238,7 +237,6 @@ def test_cli_04_cleanup_required_machines_waiver_validation_and_l1_acks(tmp_path
             shared_root,
             waive_unregistered_machines=("node-a",),
             machine_name="node-b",
-            require_class_a_for_multiwriter=False,
         )
     assert exc_elig.value.code == "cannot_waive_eligible_machine"
 
@@ -255,7 +253,6 @@ def test_cli_04_cleanup_required_machines_waiver_validation_and_l1_acks(tmp_path
             shared_root,
             waive_unregistered_machines=("node-c",),
             machine_name="node-b",
-            require_class_a_for_multiwriter=False,
         )
     assert exc_res.value.code == "cannot_waive_reserved_machine"
 
@@ -298,13 +295,13 @@ def test_cli_13_14_37_pool_preserve_disabled_machine_mismatch_and_dot_selector(
 
 def test_cli_30_and_31_cleanup_eligibility_render_and_bounded_integrity(tmp_path: Path) -> None:
     shared_root = tmp_path / "proj" / ".qexp"
-    pstore = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    pstore = ProjectStore(shared_root, storage=DurableStore())
     pstore.initialize_project(actor=_cli_actor("node-a"), updated_at=_T0)
     prereq = _submit_task(pstore, name="prereq", placement_machines=("node-a",))
     _dep = _submit_task(pstore, name="child", placement_machines=("node-a",), depends_on=(prereq,))
     pstore.cancel_task(prereq, terminate_running=False, actor=_cli_actor("node-a"), updated_at=_T0)
 
-    elig = admin_ops.assess_cleanup_eligibility(shared_root, task_ids=(prereq,), require_class_a_for_multiwriter=False)
+    elig = admin_ops.assess_cleanup_eligibility(shared_root, task_ids=(prereq,))
     assert elig["eligible_task_ids"] == []
     assert elig["blocked_task_ids"] == [prereq.value]
 
@@ -329,7 +326,7 @@ def test_rt_11_and_13_cleanup_wait_scope_and_retire_ownership_fence(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     shared_root = tmp_path / "proj" / ".qexp"
-    pstore = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    pstore = ProjectStore(shared_root, storage=DurableStore())
     pstore.initialize_project(actor=_cli_actor("node-a"), updated_at=_T0)
     reg_a = pstore.register_machine(
         RegisterMachineRequest(
@@ -551,7 +548,7 @@ def test_b3_r3_superseded_cleanup_tombstone_only_not_completed(monkeypatch: pyte
     from qqtools.plugins.qexp.project.task_cell import TaskTombstone
 
     shared_root = tmp_path / "proj" / ".qexp"
-    pstore = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    pstore = ProjectStore(shared_root, storage=DurableStore())
     pstore.initialize_project(actor=_cli_actor("node-a"), updated_at=_T0)
     tid = _submit_task(pstore, name="sup-task", placement_machines=("node-a",))
     pstore.cancel_task(tid, terminate_running=False, actor=_cli_actor("node-a"), updated_at=_T0)
@@ -594,7 +591,6 @@ def test_b3_r3_superseded_cleanup_tombstone_only_not_completed(monkeypatch: pyte
         task_ids=(tid,),
         machine_name="node-a",
         prepare_only=True,
-        require_class_a_for_multiwriter=False,
     )
     assert res_wait["obligations_drained"] is False
     assert prep.obligation_id.value not in res_wait["completed_obligations"]
@@ -607,7 +603,6 @@ def test_b3_r3_superseded_cleanup_tombstone_only_not_completed(monkeypatch: pyte
         task_ids=(tid,),
         machine_name="node-a",
         prepare_only=True,
-        require_class_a_for_multiwriter=False,
     )
     assert prep.obligation_id.value in res_done["completed_obligations"]
     assert prep.obligation_id.value not in res_done["waiting_obligations"]
@@ -650,7 +645,7 @@ def test_w3_waiver_validation_early_exits_and_fails_closed(monkeypatch: pytest.M
     from qqtools.plugins.qexp.project.task_cell import TaskCellStore
 
     shared_root = tmp_path / "proj" / ".qexp"
-    pstore = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    pstore = ProjectStore(shared_root, storage=DurableStore())
     pstore.initialize_project(actor=_cli_actor("node-a"), updated_at=_T0)
     reg_ghost = pstore.register_machine(
         RegisterMachineRequest(
@@ -715,7 +710,6 @@ def test_w3_waiver_validation_early_exits_and_fails_closed(monkeypatch: pytest.M
             shared_root,
             waive_unregistered_machines=("ghost-node",),
             machine_name="node-b",
-            require_class_a_for_multiwriter=False,
         )
     assert exc_waive.value.code == "cannot_waive_machine_with_unresolved_work"
     assert exc_waive.value.message == (
@@ -730,7 +724,6 @@ def test_w3_waiver_validation_early_exits_and_fails_closed(monkeypatch: pytest.M
         shared_root,
         waive_unregistered_machines=("clean-node",),
         machine_name="node-b",
-        require_class_a_for_multiwriter=False,
     )
     assert waived == {"clean-node": "unregistered_machine_waived"} or "clean-node" in waived
     assert read_calls == [first_tid, mid_tid, last_tid]
@@ -750,7 +743,6 @@ def test_w3_waiver_validation_early_exits_and_fails_closed(monkeypatch: pytest.M
             shared_root,
             waive_unregistered_machines=("clean-node",),
             machine_name="node-b",
-            require_class_a_for_multiwriter=False,
         )
     assert exc_fc.value.code == "task_cell_indeterminate"
     assert read_calls == [first_tid, mid_tid, last_tid]

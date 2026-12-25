@@ -111,7 +111,6 @@ class CommandStoreOptions:
     projection_sink: ProjectionSink | None = None
     delivery_fence: Callable[[], None] | None = None
     storage: _st.DurableStore | None = None
-    require_class_a_for_multiwriter: bool = False
 
 
 def default_cli_actor(machine_name: kernel.MachineName | str | None = None) -> kernel.VerifiedActor:
@@ -169,7 +168,6 @@ def build_project_store(
     storage: _st.DurableStore | None = None,
     projection_sink: ProjectionSink | None = None,
     delivery_fence: Callable[[], None] | None = None,
-    require_class_a_for_multiwriter: bool = False,
 ) -> project.ProjectStore:
     """Build a ``ProjectStore`` wired with ``CompositeProjectionSink`` for post-lock fan-out."""
     durable = _st.DurableStore() if storage is None else storage
@@ -180,7 +178,6 @@ def build_project_store(
         root_path,
         storage=durable,
         projection_sink=forwarder,
-        require_class_a_for_multiwriter=require_class_a_for_multiwriter,
     )
     primary = ProjectionSinkImpl(store, default_actor=eff_actor, storage=durable, locks=store.locks)
     if projection_sink is not None:
@@ -227,7 +224,6 @@ def resolve_project_store(
         storage=durable,
         projection_sink=opts.projection_sink,
         delivery_fence=opts.delivery_fence,
-        require_class_a_for_multiwriter=opts.require_class_a_for_multiwriter,
     )
     return store, actor, durable
 

@@ -113,7 +113,6 @@ from qqtools.plugins.qexp.kernel import (
     AuthorityMode,
     ClockObservation,
     ClockProviderKind,
-    Digest,
     Epoch,
     ExpectedRevision,
     Incarnation,
@@ -146,7 +145,6 @@ from qqtools.plugins.qexp.machine import (
 from qqtools.plugins.qexp.project import (
     AuthorizeLaunchRequest,
     CommitClaimRequest,
-    MountQualificationRecord,
     ProgressPolicy,
     ProjectLayout,
     ProjectStore,
@@ -154,7 +152,6 @@ from qqtools.plugins.qexp.project import (
     SubmissionItemInput,
     SubmissionRequest,
 )
-from qqtools.plugins.qexp.project.config import REQUIRED_CLASS_A_CHECKS
 from qqtools.plugins.qexp.projections.coverage.vector import CoverageEnvelope, CoverageState
 from qqtools.plugins.qexp.storage import DurableStore
 from qqtools.plugins.qexp.storage.codec import canonical_json_bytes, decode_strict_json
@@ -619,21 +616,8 @@ def _seed_authorized_task(
         executor_epoch=Epoch(1),
         registration_generation=binding_gen,
     )
-    store = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=True)
+    store = ProjectStore(shared_root, storage=DurableStore())
     store.initialize_project(actor=cli_actor, project_id=project_id)
-    store.write_mount_qualification(
-        MountQualificationRecord(
-            qualified=True,
-            qualification_mode="two_endpoint",
-            class_a_qualified=True,
-            canonical_shared_root=os.fspath(shared_root),
-            qualified_at=_NOW_UTC,
-            endpoints=("ep-a", "ep-b"),
-            report_digest=Digest("a" * 64),
-            checks=tuple((name, True) for name in sorted(REQUIRED_CLASS_A_CHECKS)),
-        ),
-        actor=cli_actor,
-    )
     if progress_policy is not None:
         store.save_progress_policy(progress_policy, actor=cli_actor)
     store.register_machine(
@@ -769,18 +753,6 @@ def cli_world(tmp_path: Path, volatile_allowed: None) -> tuple[Path, Path, Path]
     init_agent_runtime(rt_root, machine_name="host-p0", agent_mode="on_demand", allow_volatile_for_test=True)
     res = init_project(proj_dir, machine_name="host-p0")
     register_project(rt_root, res.shared_root, enabled=True, machine_name="host-p0", allow_volatile_for_test=True)
-    actor = VerifiedActor.for_principal(PrincipalKind.CLI, machine_name=MachineName("host-p0"))
-    cert = MountQualificationRecord(
-        qualified=True,
-        qualification_mode="two_endpoint",
-        class_a_qualified=True,
-        canonical_shared_root=os.fspath(res.shared_root),
-        qualified_at=_NOW_UTC,
-        endpoints=("host-p0", "host-p1"),
-        report_digest=Digest("a" * 64),
-        checks=tuple((name, True) for name in sorted(REQUIRED_CLASS_A_CHECKS)),
-    )
-    ProjectStore(res.shared_root, storage=DurableStore()).write_mount_qualification(cert, actor=actor)
     return rt_root, proj_dir, res.shared_root
 
 

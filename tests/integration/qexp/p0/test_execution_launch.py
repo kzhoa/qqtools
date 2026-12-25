@@ -375,7 +375,7 @@ seed = RunnerClaimantSeed(
     launch_id=launch_id,
 )
 
-store = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+store = ProjectStore(shared_root, storage=DurableStore())
 runner_actor = VerifiedActor(
     principal=PrincipalKind.RUNNER,
     machine_name=machine_name,
@@ -1066,7 +1066,6 @@ class _LaunchHarness:
             self.shared_root,
             storage=self.durable,
             projection_sink=self.sink,
-            require_class_a_for_multiwriter=False,
         )
         self.cli_actor = VerifiedActor(
             principal=PrincipalKind.CLI,
@@ -2031,7 +2030,6 @@ def test_p0_b3_duplicate_runner_local_gate_and_shared_cas_competition(tmp_path: 
             local_store = ProjectStore(
                 h.shared_root,
                 storage=DurableStore(),
-                require_class_a_for_multiwriter=False,
             )
             barrier.wait()
             results[label] = local_store.consume_launch(clm, actor=h.runner_actor)

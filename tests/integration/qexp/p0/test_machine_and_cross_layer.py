@@ -471,7 +471,7 @@ def _reserve_req(
 def _new_project_store(tmp_path: Path, name: str = "shared") -> tuple[Path, DurableStore, ProjectStore]:
     root = tmp_path / name
     durable = DurableStore()
-    store = ProjectStore(root, storage=durable, require_class_a_for_multiwriter=False, now_fn=lambda: _T0)
+    store = ProjectStore(root, storage=durable, now_fn=lambda: _T0)
     return root, durable, store
 
 
@@ -997,12 +997,12 @@ def test_st09_aa03_symlink_rejection_and_process_wide_guard_zero_lstat(
 
     # ProjectStore.initialize_project rejects symlinked roots (leaf + intermediate).
     for bad_root in (leaf_symlink, intermediate_symlink):
-        bad_store = ProjectStore(bad_root, storage=durable, require_class_a_for_multiwriter=False)
+        bad_store = ProjectStore(bad_root, storage=durable)
         with pytest.raises(SymlinkRejectedError):
             bad_store.initialize_project(actor=cli, updated_at=_T0)
 
     # Canonical root succeeds and persists zero-symlink canonical_shared_root.
-    store = ProjectStore(canonical_root, storage=durable, require_class_a_for_multiwriter=False)
+    store = ProjectStore(canonical_root, storage=durable)
     ident = store.initialize_project(actor=cli, updated_at=_T0)
     assert ident.canonical_shared_root == os.fspath(canonical_root)
 

@@ -34,12 +34,10 @@ from qqtools.plugins.qexp.machine import MachinePaths
 from qqtools.plugins.qexp.project import (
     CommitClaimRequest,
     CommitTerminalRequest,
-    MountQualificationRecord,
     ProjectStore,
     SubmissionItemInput,
     SubmissionRequest,
 )
-from qqtools.plugins.qexp.project.config import REQUIRED_CLASS_A_CHECKS
 from qqtools.plugins.qexp.projections.observation import ObservationIndex
 from qqtools.plugins.qexp.projections.sink import ProjectionSinkImpl
 from qqtools.plugins.qexp.storage import DurableStore
@@ -81,18 +79,6 @@ def _init_project_and_machine(tmp_path: Path) -> tuple[Path, Path, Path, kernel.
     init_agent_runtime(rt_root, machine_name="node-a", agent_mode="on_demand", allow_volatile_for_test=True)
     res = init_project(proj_dir, machine_name="node-a")
     register_project(rt_root, res.shared_root, enabled=True, machine_name="node-a", allow_volatile_for_test=True)
-    actor = kernel.VerifiedActor.for_principal(kernel.PrincipalKind.CLI, machine_name=kernel.MachineName("node-a"))
-    cert = MountQualificationRecord(
-        qualified=True,
-        qualification_mode="two_endpoint",
-        class_a_qualified=True,
-        canonical_shared_root=str(res.shared_root),
-        qualified_at="2026-12-22T00:00:00Z",
-        endpoints=("node-a", "node-b"),
-        report_digest=kernel.Digest("a" * 64),
-        checks={name: True for name in REQUIRED_CLASS_A_CHECKS},
-    )
-    ProjectStore(res.shared_root, storage=DurableStore()).write_mount_qualification(cert, actor=actor)
     return rt_root, proj_dir, res.shared_root, res.project_id
 
 
@@ -105,7 +91,7 @@ def _seed_terminal_task(
 ) -> kernel.TaskId:
     now = datetime.now(timezone.utc)
     durable = DurableStore()
-    store = ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=False)
+    store = ProjectStore(shared_root, storage=durable)
     machine = kernel.MachineName("node-a")
     cli_actor = kernel.VerifiedActor.for_principal(kernel.PrincipalKind.CLI, machine_name=machine)
     existing_reg = store.reader.read_machine_registration(machine, ensure_durable=False)

@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-24
+updated_at: 2026-12-25
 archived_at:
 ---
 
@@ -77,6 +77,9 @@ it, what physical or logical fact it describes, and whose consent it represents*
 | `working_directory` | `str \| null`, absolute path syntax validated at config time (directory availability checked at launch time) | `null` | Working directory for the Idle Job process (defaults to `<MachineRuntime>/idle-job/instances/<id>/` when `null`). | Modify: `--working-directory PATH`<br>Clear: `--working-directory ""` |
 
 ### 3.3 Machine-Local GPU & CPU Resource Policies (`Machine`)
+
+CPU and GPU Tasks use separate admission budgets. A GPU reservation never consumes CPU-lane slots.
+See [ADR-QEXP-0007](../../adr/qexp/0007-cpu-only-lane-isolation.md).
 
 | Field | Storage | Type & Allowed Values | Default | Effect | View / Modify / Reset |
 | --- | --- | --- | --- | --- | --- |

@@ -39,7 +39,7 @@ def _init_project(tmp_path: Path) -> tuple[Path, Path, project.ProjectStore]:
     shared_root = tmp_path / "proj" / ".qexp"
     runtime_root = tmp_path / "runtime"
     dur = storage.DurableStore()
-    store = project.ProjectStore(shared_root, storage=dur, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(shared_root, storage=dur)
     store.initialize_project(actor=_cli_actor(), project_id=_PROJECT_ID)
     paths = machine.MachinePaths.resolve(runtime_root, allow_volatile_for_test=True)
     paths.ensure_layout()
@@ -211,7 +211,6 @@ def test_submit_two_phase_commit_disclosure_last_pointer_and_replay(tmp_path: Pa
         dry_run=True,
         activate=False,
         disclosure_stream=preview_buf,
-        require_class_a_for_multiwriter=False,
     )
     assert preview_res.outcome == "preview"
     assert preview_res.preview is not None and preview_res.preview["item_count"] == 1
@@ -234,7 +233,6 @@ def test_submit_two_phase_commit_disclosure_last_pointer_and_replay(tmp_path: Pa
         activate=False,
         disclosure_stream=buf1,
         on_prepared=_on_prepared,
-        require_class_a_for_multiwriter=False,
     )
     assert res1.outcome == "committed"
     assert len(res1.task_ids) == 1
@@ -253,7 +251,6 @@ def test_submit_two_phase_commit_disclosure_last_pointer_and_replay(tmp_path: Pa
         actor=actor,
         activate=False,
         disclosure_stream=buf2,
-        require_class_a_for_multiwriter=False,
     )
     assert res2.outcome == "committed"
     last2 = context.load_last_pointer(runtime_root, _PROJECT_ID)
@@ -267,7 +264,6 @@ def test_submit_two_phase_commit_disclosure_last_pointer_and_replay(tmp_path: Pa
         actor=actor,
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     assert replay_res.outcome == "committed"
     assert replay_res.task_ids == res1.task_ids
@@ -289,7 +285,6 @@ def test_submit_last_pointer_failure_is_warning_only(tmp_path: Path, monkeypatch
         actor=_cli_actor(),
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     assert res.outcome == "committed"
     assert len(res.task_ids) == 1
@@ -333,7 +328,6 @@ def test_submit_disclosure_fault_aborts_when_cas_wins(tmp_path: Path, exc: BaseE
         activate=False,
         disclosure_stream=io.StringIO() if use_callback else _FailingStream(exc),  # type: ignore[arg-type]
         on_prepared=_cb if use_callback else None,
-        require_class_a_for_multiwriter=False,
     )
     assert res.outcome == "rejected"
     assert res.task_ids == ()
@@ -364,7 +358,6 @@ def test_submit_disclosure_fault_with_failed_abort_raises_commit_unknown(tmp_pat
             activate=False,
             disclosure_stream=_FailingStream(BrokenPipeError("pipe closed")),  # type: ignore[arg-type]
             project_store=_AbortFailingStore(),  # type: ignore[arg-type]
-            require_class_a_for_multiwriter=False,
         )
     err = exc_info.value
     assert err.code == "commit_unknown"
@@ -395,7 +388,6 @@ def test_submit_disclosure_fault_with_already_committed_abort_raises_commit_unkn
             activate=False,
             disclosure_stream=_FailingStream(OSError("stderr closed")),  # type: ignore[arg-type]
             project_store=_AlreadyCommittedAbortStore(),  # type: ignore[arg-type]
-            require_class_a_for_multiwriter=False,
         )
     assert exc_info.value.code == "commit_unknown"
     assert exc_info.value.details["idempotency_key"] == "idem-unknown-2"
@@ -427,7 +419,6 @@ def test_submit_activation_failure_preserves_committed_and_task_ids(
         actor=_cli_actor(),
         activate=True,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     assert res.outcome == "committed"
     assert len(res.task_ids) == 1
@@ -452,7 +443,6 @@ def test_submit_activation_exception_preserves_committed(tmp_path: Path, monkeyp
         actor=_cli_actor(),
         activate=True,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     assert res.outcome == "committed"
     assert len(res.task_ids) == 1
@@ -476,7 +466,6 @@ def test_clone_task_reads_source_readonly_and_applies_overrides(tmp_path: Path) 
         actor=actor,
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     dep_tid = kernel.TaskId(dep_res.task_ids[0])
 
@@ -493,7 +482,6 @@ def test_clone_task_reads_source_readonly_and_applies_overrides(tmp_path: Path) 
         actor=actor,
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     src_tid = src_res.task_ids[0]
 
@@ -514,7 +502,6 @@ def test_clone_task_reads_source_readonly_and_applies_overrides(tmp_path: Path) 
         placement={"mode": "group"},
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     assert cloned.outcome == "committed"
     assert len(cloned.task_ids) == 1
@@ -544,7 +531,6 @@ def test_clone_task_reads_source_readonly_and_applies_overrides(tmp_path: Path) 
             actor=actor,
             activate=False,
             disclosure_stream=io.StringIO(),
-            require_class_a_for_multiwriter=False,
         )
     assert exc_info.value.code == "clone_source_unavailable"
 
@@ -786,7 +772,6 @@ def test_submit_keyless_commit_unknown_reconciles_with_disclosed_key(tmp_path: P
             activate=False,
             disclosure_stream=_FailingStream(BrokenPipeError("pipe gone")),  # type: ignore[arg-type]
             project_store=_AbortFailingStore(),  # type: ignore[arg-type]
-            require_class_a_for_multiwriter=False,
         )
     disclosed_key = str(exc_info.value.details["idempotency_key"])
     op_id = str(exc_info.value.details["operation_id"])
@@ -800,7 +785,6 @@ def test_submit_keyless_commit_unknown_reconciles_with_disclosed_key(tmp_path: P
         actor=_cli_actor(),
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     assert reconciled.outcome == "committed"
     assert reconciled.operation_id == op_id
@@ -813,7 +797,6 @@ def test_submit_keyless_commit_unknown_reconciles_with_disclosed_key(tmp_path: P
         actor=_cli_actor(),
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     assert replayed.outcome == "committed"
     assert replayed.operation_id == op_id
@@ -866,7 +849,6 @@ def test_submit_multi_task_activation_failure_keyboard_interrupt_and_closed_stre
         actor=_cli_actor(),
         activate=True,
         disclosure_stream=_CloseAfterDisclosure(),  # type: ignore[arg-type]
-        require_class_a_for_multiwriter=False,
     )
     assert res.outcome == "committed"
     assert len(res.task_ids) == 3
@@ -899,7 +881,6 @@ def test_submit_wires_composite_projection_sink_and_isolates_notification_error(
         actor=_cli_actor(),
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     assert res.outcome == "committed"
     assert len(seen_events) == 1
@@ -948,7 +929,6 @@ def test_clone_task_spilled_spec_and_deps_under_read_only_guard_and_corrupt_dep_
         actor=actor,
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     big_item = project.SubmissionItemInput(
         command=("python3", "-c", "print('spilled')"),
@@ -967,7 +947,6 @@ def test_clone_task_spilled_spec_and_deps_under_read_only_guard_and_corrupt_dep_
         actor=actor,
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     src_tid = kernel.TaskId(src_res.task_ids[0])
     src_agg = store.reader.read_task(src_tid, ensure_durable=True)
@@ -993,7 +972,6 @@ def test_clone_task_spilled_spec_and_deps_under_read_only_guard_and_corrupt_dep_
         name="spilled-clone",
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     assert guard_checked == [True]
     assert cloned.outcome == "committed"
@@ -1014,7 +992,6 @@ def test_clone_task_spilled_spec_and_deps_under_read_only_guard_and_corrupt_dep_
         depends_on_task_ids=deps,
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     assert cloned_with_deps.outcome == "committed"
     cloned_deps_agg = store.reader.read_task(kernel.TaskId(cloned_with_deps.task_ids[0]), ensure_durable=True)
@@ -1045,7 +1022,6 @@ def test_clone_task_spilled_spec_and_deps_under_read_only_guard_and_corrupt_dep_
             actor=actor,
             activate=False,
             disclosure_stream=io.StringIO(),
-            require_class_a_for_multiwriter=False,
         )
     assert exc_info.value.code == "clone_source_unavailable"
 

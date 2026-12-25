@@ -17,7 +17,6 @@ from qqtools.plugins.qexp.kernel import (
     Digest,
     Epoch,
     ExpectedRevision,
-    FailClosedError,
     GroupName,
     Incarnation,
     MachineName,
@@ -139,7 +138,6 @@ def _install_class_a_cert(layout: ProjectLayout, storage: DurableStore, locks: P
 def _setup(
     tmp_path: Path,
     *,
-    require_class_a: bool = False,
     sink_fail: bool = False,
 ) -> tuple[
     ProjectLayout, DurableStore, ProjectLockManager, ScopeFenceStore, _RecordingSink, ProjectTx, VersionedCasCell
@@ -158,7 +156,6 @@ def _setup(
         locks=locks,
         scope_fences=scope_fences,
         projection_sink=sink,
-        require_class_a_for_multiwriter=require_class_a,
     )
     staging = StagingArea(layout.tmp_dir, "a" * 64, "gen-1")
     cell = VersionedCasCell(
@@ -550,27 +547,13 @@ def test_mutation_fence_denies_before_creating_dynamic_locks_or_advancing_state(
     locks.assert_stack_empty()
 
 
-def test_require_class_a_rejects_unqualified_and_succeeds_after_cert(tmp_path: Path) -> None:
-    layout, storage, locks, scope_fences, sink, tx_engine, cell = _setup(tmp_path, require_class_a=True)
+@pytest.mark.parametrize("with_report", [False, True])
+def test_cell_tx_independent_of_mount_report(tmp_path: Path, with_report: bool) -> None:
+    layout, storage, locks, scope_fences, sink, tx_engine, cell = _setup(tmp_path)
     tx1 = TxId("tx-class-a")
 
-    with pytest.raises(FailClosedError) as exc_info:
-        tx_engine.run_cell_tx(
-            locks=(LockSpec(locks.task_key(_TASK_ID), mode="exclusive"),),
-            scope_touches=(_touch(min_source_rev=1),),
-            cell=cell,
-            expected_rev=ExpectedRevision(Revision(0)),
-            tx_id=tx1,
-            build_payload=lambda _snap: ({"step": 1}, (_event(tx1, 1),)),
-            updated_at=_UTC,
-        )
-    assert exc_info.value.code == "mount_unqualified"
-    assert not layout.task_lock_file(_TASK_ID).exists()
-    assert scope_fences.read_scope_fence(_SCOPE_GROUP) is None
-    assert sink.calls == []
-    locks.assert_stack_empty()
-
-    _install_class_a_cert(layout, storage, locks)
+    if with_report:
+        _install_class_a_cert(layout, storage, locks)
 
     res = tx_engine.run_cell_tx(
         locks=(LockSpec(locks.task_key(_TASK_ID), mode="exclusive"),),
@@ -581,6 +564,7 @@ def test_require_class_a_rejects_unqualified_and_succeeds_after_cert(tmp_path: P
         build_payload=lambda _snap: ({"step": 1}, (_event(tx1, 1),)),
         updated_at=_UTC,
     )
+    assert scope_fences.read_scope_fence(_SCOPE_GROUP) is not None
     assert res.outcome == "won"
     assert res.value is not None and res.value.rev == 1
     assert len(sink.calls) == 1
@@ -678,21 +662,13 @@ def test_run_locked_tx_ordering_scope_fence_post_lock_sink_and_schema_ex_overrid
     locks.assert_stack_empty()
 
 
-def test_class_a_revoked_while_waiting_on_task_lock_fails_closed(tmp_path: Path) -> None:
-    layout, storage, locks, scope_fences, sink, tx_engine, cell = _setup(tmp_path, require_class_a=True)
+def test_tx_ignores_mount_report_replaced_while_waiting_on_task_lock(tmp_path: Path) -> None:
+    layout, storage, locks, scope_fences, sink, tx_engine, cell = _setup(tmp_path)
     _install_class_a_cert(layout, storage, locks)
 
     w2_holds_task = threading.Event()
     w1_waiting_on_task = threading.Event()
     w2_error: list[BaseException] = []
-    qual_checks_held_ranks: list[tuple[int, ...]] = []
-    real_require = tx_engine.config_store.require_multiwriter_qualified
-
-    def _spy_require() -> MountQualificationRecord:
-        qual_checks_held_ranks.append(tuple(key.rank for key, _ in locks.held_locks()))
-        return real_require()
-
-    tx_engine.config_store.require_multiwriter_qualified = _spy_require  # type: ignore[method-assign]
 
     def _writer2() -> None:
         try:
@@ -737,30 +713,29 @@ def test_class_a_revoked_while_waiting_on_task_lock_fails_closed(tmp_path: Path)
 
     tx1 = TxId("tx-class-a-race")
     with observe_lock_contention(_WaitObserver()):
-        with pytest.raises(FailClosedError) as exc_info:
-            tx_engine.run_cell_tx(
-                locks=(LockSpec(locks.task_key(_TASK_ID), mode="exclusive"),),
-                scope_touches=(_touch(min_source_rev=1),),
-                cell=cell,
-                expected_rev=ExpectedRevision(Revision(0)),
-                tx_id=tx1,
-                build_payload=lambda _snap: ({"step": 1}, (_event(tx1, 1),)),
-                updated_at=_UTC,
-            )
+        result = tx_engine.run_cell_tx(
+            locks=(LockSpec(locks.task_key(_TASK_ID), mode="exclusive"),),
+            scope_touches=(_touch(min_source_rev=1),),
+            cell=cell,
+            expected_rev=ExpectedRevision(Revision(0)),
+            tx_id=tx1,
+            build_payload=lambda _snap: ({"step": 1}, (_event(tx1, 1),)),
+            updated_at=_UTC,
+        )
 
     t2.join(timeout=5.0)
     assert not w2_error, f"writer2 failed: {w2_error}"
-    assert exc_info.value.code == "mount_unqualified"
-    # First check ran pre-lock; second check ran while SCHEMA(10), TASK(50), PROJECT_CONFIG(69), SCOPE(81) were held.
-    assert qual_checks_held_ranks == [(), (10, 50, 69, 81)]
-    assert scope_fences.read_scope_fence(_SCOPE_GROUP) is None
-    assert not (layout.task_dir(_TASK_ID) / "v0000000001.json").exists()
-    assert sink.calls == []
+    assert result.outcome == "won"
+    assert result.value is not None and result.value.rev == 1
+    assert scope_fences.read_scope_fence(_SCOPE_GROUP) is not None
+    assert len(sink.calls) == 1
+    report = ProjectConfigStore(layout, storage=storage, locks=locks).read_mount_qualification()
+    assert report is not None and not report.qualified
     locks.assert_stack_empty()
 
 
-def test_class_a_reuses_caller_project_config_ex_lock(tmp_path: Path) -> None:
-    layout, storage, locks, _scope_fences, sink, tx_engine, _cell = _setup(tmp_path, require_class_a=True)
+def test_tx_respects_caller_project_config_ex_lock(tmp_path: Path) -> None:
+    layout, storage, locks, _scope_fences, sink, tx_engine, _cell = _setup(tmp_path)
     _install_class_a_cert(layout, storage, locks)
     observed: list[tuple[int, str]] = []
     tx1 = TxId("tx-cfg-ex")

@@ -82,7 +82,6 @@ def _open_store(shared_root: Path, rt_old: Path) -> tuple[ProjectStore, object]:
     pstore = ProjectStore(
         shared_root,
         storage=storage.DurableStore(),
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: _T1,
     )
     ident_old = MachineIdentity(MachinePaths.resolve(rt_old, allow_volatile_for_test=True)).load_readonly()

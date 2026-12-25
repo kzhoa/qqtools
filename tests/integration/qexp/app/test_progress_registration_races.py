@@ -68,7 +68,7 @@ def _task_id(seed: int) -> kernel.TaskId:
 
 def _make_store(shared_root: Path) -> ProjectStore:
     durable = DurableStore(codec=_CODEC)
-    return ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=False)
+    return ProjectStore(shared_root, storage=durable)
 
 
 def _make_req(
@@ -113,7 +113,7 @@ def _init_running_task(
 ) -> tuple[Path, ProjectStore, TaskAggregate]:
     shared_root = tmp_path / ".qexp"
     durable = DurableStore(codec=_CODEC)
-    store = ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=False)
+    store = ProjectStore(shared_root, storage=durable)
     store.initialize_project(actor=_CLI_ACTOR, project_id=_PROJECT_ID)
     store.register_machine(
         RegisterMachineRequest(
@@ -168,7 +168,6 @@ def _init_running_task(
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     res = cell_store.publish_task_via_tx(
         tx,

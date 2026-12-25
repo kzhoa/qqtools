@@ -58,7 +58,7 @@ from qqtools.plugins.qexp.kernel import (
     TxId,
     VerifiedActor,
 )
-from qqtools.plugins.qexp.project.config import REQUIRED_CLASS_A_CHECKS, MountQualificationRecord, ProgressPolicy
+from qqtools.plugins.qexp.project.config import ProgressPolicy
 from qqtools.plugins.qexp.project.execution_claim import (
     AuthorizeLaunchRequest,
     CloseUnconsumedLaunchRequest,
@@ -136,22 +136,11 @@ def _setup_authorized_task(
     workdir.mkdir(parents=True, exist_ok=True)
 
     host_id, boot_id, pid_ns, pid, ticks = current_process_identity_parts()
-    store = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=True)
+    store = ProjectStore(shared_root, storage=DurableStore())
     cli_actor = _cli_actor()
     agent_actor = _agent_actor()
 
     store.initialize_project(actor=cli_actor, project_id=_PROJECT_ID)
-    cert = MountQualificationRecord(
-        qualified=True,
-        qualification_mode="two_endpoint",
-        class_a_qualified=True,
-        canonical_shared_root=os.fspath(shared_root),
-        qualified_at="2026-12-22T00:00:00Z",
-        endpoints=("ep-a", "ep-b"),
-        report_digest=Digest("1" * 64),
-        checks=tuple((name, True) for name in sorted(REQUIRED_CLASS_A_CHECKS)),
-    )
-    store.write_mount_qualification(cert, actor=cli_actor)
     if progress_policy is not None:
         store.save_progress_policy(progress_policy, actor=cli_actor)
 
@@ -881,7 +870,7 @@ def test_end_to_end_submit_capture_modes_and_frozen_live_progress_detail(tmp_pat
     remote_rid = RuntimeId("b" * 64)
     remote_binding_gen = Incarnation("bind-gen-0002")
     host_id, _boot_id, _pid_ns, _pid, _ticks = current_process_identity_parts()
-    store = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    store = ProjectStore(shared_root, storage=DurableStore())
     cli_actor = _cli_actor()
     store.initialize_project(actor=cli_actor, project_id=_PROJECT_ID)
     store.save_progress_policy(
@@ -973,7 +962,6 @@ def test_end_to_end_submit_capture_modes_and_frozen_live_progress_detail(tmp_pat
             activate=False,
             disclosure_stream=io.StringIO(),
             project_store=store,
-            require_class_a_for_multiwriter=False,
         )
         assert sub.outcome == "committed"
         tid = TaskId(sub.task_ids[0])

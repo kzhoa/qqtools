@@ -89,7 +89,7 @@ def _local_mount_classifier(locality: str = "local_persistent"):
 def _setup_env(tmp_path: Path):
     store = storage.DurableStore()
     root = tmp_path / "shared" / ".qexp"
-    proj_store = project.ProjectStore(root, storage=store, require_class_a_for_multiwriter=False)
+    proj_store = project.ProjectStore(root, storage=store)
     proj_store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     layout = proj_store.layout
     locks = proj_store.locks
@@ -102,7 +102,6 @@ def _setup_env(tmp_path: Path):
         storage=store,
         locks=locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     obs_index = ObservationIndex(layout, project_id=_PROJECT_ID, storage=store, locks=locks, project_store=proj_store)
     for idx in range(project.OBSERVATION_SHARD_COUNT):
@@ -701,7 +700,7 @@ def test_dirty_and_corrupt_shard_degrade_honestly(tmp_path: Path) -> None:
 def test_uninitialized_shards_degrade_honestly(tmp_path: Path) -> None:
     store = storage.DurableStore()
     root = tmp_path / "fresh" / ".qexp"
-    proj_store = project.ProjectStore(root, storage=store, require_class_a_for_multiwriter=False)
+    proj_store = project.ProjectStore(root, storage=store)
     proj_store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     obs_index = ObservationIndex(
         proj_store.layout,

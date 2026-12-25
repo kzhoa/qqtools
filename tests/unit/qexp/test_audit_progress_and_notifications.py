@@ -138,7 +138,7 @@ def _seed_task(
 ) -> tuple[ProjectStore, TaskAggregate]:
     durable = DurableStore(codec=_CODEC)
     shared_root = tmp_path / ".qexp"
-    store = ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=False)
+    store = ProjectStore(shared_root, storage=durable)
     store.initialize_project(actor=_CLI_ACTOR, project_id=_PROJECT_ID)
     store.register_machine(
         RegisterMachineRequest(
@@ -197,7 +197,6 @@ def _seed_task(
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     res = cell_store.publish_task_via_tx(
         tx,
@@ -325,7 +324,6 @@ def test_a1_19_queued_retry_cancel_does_not_attribute_prior_attempt(tmp_path: Pa
         project_id=_PROJECT_ID,
         storage=durable,
         locks=store.locks,
-        require_class_a_for_multiwriter=False,
     )
     term_out = lifecycle.commit_terminal(
         CommitTerminalRequest(
@@ -423,7 +421,6 @@ def test_a2_26_enrich_ps_rows_populates_terminal_archived_progress(tmp_path: Pat
         project_id=_PROJECT_ID,
         storage=durable,
         locks=store.locks,
-        require_class_a_for_multiwriter=False,
     )
     term_out = lifecycle.commit_terminal(
         CommitTerminalRequest(

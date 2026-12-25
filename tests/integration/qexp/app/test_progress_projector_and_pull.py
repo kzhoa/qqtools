@@ -150,7 +150,7 @@ def _init_store_with_task(
 ) -> tuple[ProjectStore, TaskAggregate]:
     shared_root = tmp_path / ".qexp"
     durable = DurableStore(codec=_CODEC)
-    store = ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=False)
+    store = ProjectStore(shared_root, storage=durable)
     store.initialize_project(actor=_CLI_ACTOR, project_id=_PROJECT_ID)
     store.register_machine(
         RegisterMachineRequest(
@@ -216,7 +216,6 @@ def _init_store_with_task(
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
 
     def _build(_cur: TaskAggregate | None) -> tuple[TaskAggregate, Any, tuple[Any, ...]]:

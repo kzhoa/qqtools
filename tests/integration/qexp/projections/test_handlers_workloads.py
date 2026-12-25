@@ -75,7 +75,6 @@ def _make_env(
     store = project.ProjectStore(
         root,
         storage=durable,
-        require_class_a_for_multiwriter=False,
     )
     store.initialize_project(actor=_CLI_ACTOR, project_id=_PROJECT_ID, updated_at=_T0)
     store.register_machine(

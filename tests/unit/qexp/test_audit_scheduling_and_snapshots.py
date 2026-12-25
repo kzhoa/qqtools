@@ -101,7 +101,7 @@ class _FakePort:
 
 def _init_project(root: Path, machine_name: str = "box1") -> tuple[project.ProjectStore, kernel.MachineName]:
     res = setup_lifecycle.init_project(root, project_id="proj-audit")
-    store = project.ProjectStore(res.shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(res.shared_root, storage=DurableStore())
     mach = kernel.MachineName(machine_name)
     actor = kernel.VerifiedActor.for_principal(
         kernel.PrincipalKind.CLI,

@@ -61,7 +61,6 @@ def _init_obs(tmp_path: Path, name: str) -> tuple[project.ProjectStore, _obs_ind
     store = project.ProjectStore(
         tmp_path / name,
         storage=storage.DurableStore(),
-        require_class_a_for_multiwriter=False,
     )
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     obs = _obs_index.ObservationIndex(store.layout, project_id=_PROJECT_ID, project_store=store)

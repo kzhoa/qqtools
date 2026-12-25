@@ -10,7 +10,7 @@ import os
 import secrets
 import stat
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta, timezone
@@ -578,7 +578,6 @@ class RegistrationStore:
         storage: DurableStore,
         locks: ProjectLockManager | None = None,
         staging: StagingArea | None = None,
-        validate_multiwriter: Callable[[], object] | None = None,
     ) -> None:
         self._layout = root if type(root) is lay.ProjectLayout else lay.ProjectLayout(root)
         if not isinstance(storage, DurableStore):
@@ -586,7 +585,6 @@ class RegistrationStore:
         self._storage = storage
         self._locks = locks or ProjectLockManager(self._layout)
         self._staging = staging or StagingArea(self._layout.tmp_dir, "project", "registration")
-        self._validate_multiwriter = validate_multiwriter
 
     def _cell(self, name: MachineName) -> VersionedCasCell:
         return VersionedCasCell(
@@ -685,24 +683,6 @@ class RegistrationStore:
         if rec.machine_name != name:
             raise _fail("corrupt_registration_record", f"machine_name mismatch for {name.value}.")
         return rec
-
-    def _has_other_eligible_machine(self, machine_name: MachineName) -> bool:
-        try:
-            entries = sorted(os.listdir(self._layout.machines_dir))
-        except FileNotFoundError:
-            return False
-        found = False
-        for entry in entries:
-            if entry == machine_name.value:
-                continue
-            try:
-                other = MachineName(entry)
-            except kernel.ValidationError:
-                continue
-            rec = self._read_cell(other, durable=True)
-            if rec is not None and rec.status == "eligible":
-                found = True
-        return found
 
     def _read_file(self, path: Path, limit: int, kind: str, cls: type[Any], name: MachineName) -> Any:
         try:
@@ -1136,8 +1116,6 @@ class RegistrationStore:
                         ),
                         RC.CAS_CONFLICT,
                     )
-            if self._validate_multiwriter is not None and self._has_other_eligible_machine(req.machine_name):
-                self._validate_multiwriter()
             exp_rev, reg_at = (0 if cur is None else cur.rev.value), ts
             if cur is not None and cur.status == "eligible":
                 if cur.runtime_id == req.runtime_id and cur.registration_generation == new_gen:

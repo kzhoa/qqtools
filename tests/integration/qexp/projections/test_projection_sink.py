@@ -77,7 +77,6 @@ def _setup_project(
         tmp_path / "shared" / ".qexp",
         storage=store,
         projection_sink=fwd,
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: _UTC,
     )
     agent = _actor(kernel.PrincipalKind.LIVE_AGENT)
@@ -768,7 +767,6 @@ def test_unrelated_or_stale_delta_does_not_rebind_pending_submission_create(tmp_
         tmp_path / "shared" / ".qexp",
         storage=store,
         projection_sink=_CaptureOnly(),
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: _UTC,
     )
     agent = _actor(kernel.PrincipalKind.LIVE_AGENT)

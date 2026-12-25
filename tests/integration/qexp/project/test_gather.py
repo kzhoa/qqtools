@@ -152,7 +152,6 @@ class _GatherEnv:
             locks=self.locks,
             scope_fences=self.scopes,
             projection_sink=self.sink,
-            require_class_a_for_multiwriter=False,
         )
         self.tasks = TaskCellStore(self.layout, storage=self.storage, locks=self.locks, staging=self.staging)
         self.groups = GroupCellStore(self.layout, storage=self.storage, locks=self.locks, staging=self.staging)
@@ -902,7 +901,6 @@ def test_reconcile_ab01_race_after_plan_zero_scope_fence_writes(
             project_id=_PROJECT_ID,
             storage=env.storage,
             locks=ProjectLockManager(env.layout, hierarchy=LockHierarchy()),
-            require_class_a_for_multiwriter=False,
         ),
     )
 

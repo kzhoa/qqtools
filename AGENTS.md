@@ -15,6 +15,11 @@ Shared execution contract for agents working on qqtools. Private config (read `.
 - Keep affected public contracts and docs aligned with behavior; private planning docs are never public deliverables.
 - Use standard project tooling; do not modify shared/system environments, dependency installs, or unrelated external files unless explicitly required.
 
+## ADR-protected behavior
+
+- A spec behavior that cites an ADR is protected. Read the cited rationale before changing it. Obtain explicit repository owner approval for the specific behavior change in the current task **before editing**. Approval to refactor, harden, or upgrade does not authorize adding prerequisites or changing the workflow.
+- Never remove a citation, rewrite an ADR, or weaken a test to bypass approval. Behavior-preserving edits need no additional approval. Keep one concise, current rationale per decision. Put behavior in the spec and leave history in Git.
+
 ## Scenario navigation
 
 Load only the guide needed for the current task:

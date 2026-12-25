@@ -20,12 +20,10 @@ from qqtools.plugins.qexp.machine import MachineIdentity, MachinePaths
 from qqtools.plugins.qexp.project import (
     CommitClaimRequest,
     CommitTerminalRequest,
-    MountQualificationRecord,
     ProjectStore,
     SubmissionItemInput,
     SubmissionRequest,
 )
-from qqtools.plugins.qexp.project.config import REQUIRED_CLASS_A_CHECKS
 from qqtools.plugins.qexp.projections.observation import ObservationIndex
 from qqtools.plugins.qexp.projections.sink import ProjectionSinkImpl
 from qqtools.plugins.qexp.storage import DurableStore
@@ -191,19 +189,8 @@ def _setup_workspace(
         register_project(rt_root, res.shared_root, enabled=True, machine_name="node-a", allow_volatile_for_test=True)
 
     durable = DurableStore()
-    store = ProjectStore(res.shared_root, storage=durable, require_class_a_for_multiwriter=False)
+    store = ProjectStore(res.shared_root, storage=durable)
     cli_actor = kernel.VerifiedActor.for_principal(kernel.PrincipalKind.CLI, machine_name=_MACHINE)
-    cert = MountQualificationRecord(
-        qualified=True,
-        qualification_mode="two_endpoint",
-        class_a_qualified=True,
-        canonical_shared_root=str(res.shared_root),
-        qualified_at="2026-12-22T00:00:00Z",
-        endpoints=("node-a", "node-b"),
-        report_digest=kernel.Digest("a" * 64),
-        checks={name: True for name in REQUIRED_CLASS_A_CHECKS},
-    )
-    store.write_mount_qualification(cert, actor=cli_actor)
 
     task_ids: dict[str, str] = {}
     if with_tasks:
@@ -334,7 +321,7 @@ def _setup_two_runtimes_for_adoption(tmp_path: Path) -> tuple[Path, Path, Path, 
     init_agent_runtime(rt_b, machine_name="node-a", agent_mode="on_demand", allow_volatile_for_test=True)
     res = init_project(proj_dir, machine_name="node-a")
     register_project(rt_a, res.shared_root, enabled=True, machine_name="node-a", allow_volatile_for_test=True)
-    store = ProjectStore(res.shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    store = ProjectStore(res.shared_root, storage=DurableStore())
     reg = store.reader.read_machine_registration(_MACHINE, ensure_durable=False)
     assert reg is not None
     ident_a = MachineIdentity(MachinePaths.resolve(rt_a, allow_volatile_for_test=True)).load_readonly()
@@ -544,7 +531,7 @@ def test_status_doctor_and_module_entrypoint_no_rich_contracts(tmp_path: Path) -
 
 def test_admin_repair_upgrade_ps_task_list_and_gather_contracts(tmp_path: Path) -> None:
     rt_root, proj_dir, shared_root, ids = _setup_workspace(tmp_path, register=True, with_tasks=True)
-    store = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    store = ProjectStore(shared_root, storage=DurableStore())
 
     # 1. admin upgrade status --json (D17 Format-7 healthy + legacy Format-6 / missing / corrupt honesty checks).
     rc_up, out_up, err_up = _run_cli(["admin", "upgrade", "status", "--json"], runtime_root=rt_root, cwd=proj_dir)

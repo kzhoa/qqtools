@@ -11,11 +11,9 @@ import pytest
 from qqtools.plugins.qexp.app.cli import dispatch
 from qqtools.plugins.qexp.app.commands.group_ops import create_group, drain_group_worker
 from qqtools.plugins.qexp.app.commands.setup_lifecycle import init_agent_runtime, init_project, register_project
-from qqtools.plugins.qexp.kernel import Digest, MachineName, PrincipalCapabilities, PrincipalKind, VerifiedActor
+from qqtools.plugins.qexp.kernel import MachineName, PrincipalCapabilities, PrincipalKind, VerifiedActor
 from qqtools.plugins.qexp.machine.paths import MachinePaths
 from qqtools.plugins.qexp.project import ProjectStore
-from qqtools.plugins.qexp.project.config import REQUIRED_CLASS_A_CHECKS, MountQualificationRecord, ProjectConfigStore
-from qqtools.plugins.qexp.project.layout import ProjectLayout
 from qqtools.plugins.qexp.storage import DurableStore
 
 
@@ -94,19 +92,6 @@ def test_a2_2_submission_option_matrix_rejects_invalid_combinations(tmp_path: Pa
 def _register_extra_machine(tmp_path: Path, proj: Path, *, machine: str) -> Path:
     rt = tmp_path / f"rt-{machine}"
     init_agent_runtime(rt, machine_name=machine, allow_volatile_for_test=True)
-    layout = ProjectLayout(proj / ".qexp")
-    if not layout.mount_qualification_file.exists():
-        rec = MountQualificationRecord(
-            qualified=True,
-            qualification_mode="two_endpoint",
-            class_a_qualified=True,
-            canonical_shared_root=str(layout.shared_root),
-            qualified_at="2026-01-01T00:00:00Z",
-            endpoints=("host-a", machine),
-            report_digest=Digest("0" * 64),
-            checks={name: True for name in REQUIRED_CLASS_A_CHECKS},
-        )
-        ProjectConfigStore(layout, storage=DurableStore()).write_mount_qualification(rec)
     register_project(rt, proj, allow_volatile_for_test=True)
     return rt
 

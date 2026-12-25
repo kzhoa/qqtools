@@ -77,7 +77,7 @@ def _make_store(
 ) -> tuple[project.ProjectStore, runner.RunnerContext, project.ObligationStore]:
     root = tmp_path / "shared" / ".qexp"
     durable = storage.DurableStore()
-    store = project.ProjectStore(root, storage=durable, locks=locks, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(root, storage=durable, locks=locks)
     if not (root / "schema" / "version.json").exists():
         store.initialize_project(actor=_CLI, project_id=_PROJECT_ID, updated_at=now_dt)
         store.register_machine(
@@ -122,7 +122,6 @@ def _put_task(
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     agg = TaskAggregate(
         task_id=task_id,
@@ -476,9 +475,7 @@ def test_expected_key_exact_routing_and_conflict_rejection(tmp_path: Path) -> No
 
 def test_concurrent_dual_runners_converge_idempotently(tmp_path: Path) -> None:
     store, ctx_a, obl_store = _make_store(tmp_path)
-    store_b = project.ProjectStore(
-        store.layout.shared_root, storage=storage.DurableStore(), require_class_a_for_multiwriter=False
-    )
+    store_b = project.ProjectStore(store.layout.shared_root, storage=storage.DurableStore())
     ctx_b = runner.RunnerContext(
         project_id=_PROJECT_ID,
         layout=store.layout,

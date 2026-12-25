@@ -2,7 +2,7 @@
 
 Owns ``TxCommitResult`` and ``ProjectTx`` (replacing legacy ``mutation_coordinator.py``).
 Declares ZERO lock-rank ``IntEnum`` constants; delegates ordering and execution to
-``ProjectLockManager``, ``ScopeFenceStore``, ``ProjectConfigStore``, and ``VersionedCasCell``.
+``ProjectLockManager``, ``ScopeFenceStore``, and ``VersionedCasCell``.
 """
 
 from __future__ import annotations
@@ -30,7 +30,6 @@ from ..kernel import (
     VerifiedActor,
     format_utc_seconds,
     is_valid_utc_timestamp,
-    require_strict_bool,
 )
 from ..storage import (
     CellReadEmpty,
@@ -51,7 +50,6 @@ from ..storage import (
     fenced_mutations,
     sha256_bytes,
 )
-from .config import ProjectConfigStore
 from .events import (
     NULL_PROJECTION_SINK,
     DomainEvent,
@@ -155,10 +153,8 @@ def _plan_lock_specs(
     lock_manager: ProjectLockManager,
     caller_specs: Sequence[LockSpec],
     touches: tuple[ScopeTouch, ...],
-    *,
-    include_project_config: bool,
 ) -> tuple[LockSpec, ...]:
-    """Build one lock plan with ``SCHEMA(10, SH)``, optional ``PROJECT_CONFIG(69, SH)``, and ``80/81(EX)``."""
+    """Build one lock plan with ``SCHEMA(10, SH)``, caller locks, and ``80/81(EX)``."""
     if isinstance(caller_specs, (str, bytes, bytearray)) or not isinstance(caller_specs, Sequence):
         raise ValidationError("invalid_locks", "locks must be a sequence of LockSpec.")
     validated: list[LockSpec] = []
@@ -175,13 +171,6 @@ def _plan_lock_specs(
     if schema_key.canonical_path not in by_path:
         planned.append(LockSpec(schema_key, mode="shared", create=False))
     planned.extend(validated)
-
-    if include_project_config:
-        config_key = lock_manager.project_config_key()
-        if config_key.canonical_path not in by_path:
-            config_spec = LockSpec(config_key, mode="shared", create=False)
-            by_path[config_key.canonical_path] = config_spec
-            planned.append(config_spec)
 
     for touch in touches:
         scope_lock_key = lock_manager.scope_key(touch.scope_key)
@@ -287,9 +276,7 @@ class ProjectTx:
         storage: DurableStore,
         locks: ProjectLockManager | None = None,
         scope_fences: ScopeFenceStore | None = None,
-        config_store: ProjectConfigStore | None = None,
         projection_sink: ProjectionSink = NULL_PROJECTION_SINK,
-        require_class_a_for_multiwriter: bool = False,
     ) -> None:
         self._layout = layout if type(layout) is ProjectLayout else ProjectLayout(layout)
         self._project_id = project_id if type(project_id) is ProjectId else ProjectId(project_id)
@@ -300,15 +287,7 @@ class ProjectTx:
             if scope_fences is not None
             else ScopeFenceStore(self._layout, project_id=self._project_id, storage=self._storage, locks=self._locks)
         )
-        self._config_store = (
-            config_store
-            if config_store is not None
-            else ProjectConfigStore(self._layout, storage=self._storage, locks=self._locks)
-        )
         self._projection_sink = projection_sink
-        self._require_class_a_for_multiwriter = require_strict_bool(
-            require_class_a_for_multiwriter, "require_class_a_for_multiwriter"
-        )
 
     @property
     def layout(self) -> ProjectLayout:
@@ -327,16 +306,8 @@ class ProjectTx:
         return self._scope_fences
 
     @property
-    def config_store(self) -> ProjectConfigStore:
-        return self._config_store
-
-    @property
     def projection_sink(self) -> ProjectionSink:
         return self._projection_sink
-
-    @property
-    def require_class_a_for_multiwriter(self) -> bool:
-        return self._require_class_a_for_multiwriter
 
     def _prepare_common(
         self,
@@ -347,21 +318,15 @@ class ProjectTx:
         actor: VerifiedActor | None,
         updated_at: datetime | str | None,
         mutation_fence: MutationFence | None,
-        require_class_a: bool | None,
-    ) -> tuple[tuple[ScopeTouch, ...], tuple[LockSpec, ...], str, bool]:
+    ) -> tuple[tuple[ScopeTouch, ...], tuple[LockSpec, ...], str]:
         self._locks.assert_stack_empty()
         _require_type("tx_id", tx_id, TxId)
         _require_type("actor", actor, VerifiedActor, optional=True)
         _require_type("mutation_fence", mutation_fence, MutationFence, optional=True)
         resolved_updated_at = _normalize_timestamp(updated_at)
         coalesced = _coalesce_scope_touches(scope_touches, tx_id)
-        effective_class_a = (
-            self._require_class_a_for_multiwriter
-            if require_class_a is None
-            else require_strict_bool(require_class_a, "require_class_a")
-        )
-        planned = _plan_lock_specs(self._locks, locks, coalesced, include_project_config=effective_class_a)
-        return coalesced, planned, resolved_updated_at, effective_class_a
+        planned = _plan_lock_specs(self._locks, locks, coalesced)
+        return coalesced, planned, resolved_updated_at
 
     def _enter_tx_locks(
         self,
@@ -369,15 +334,10 @@ class ProjectTx:
         planned: tuple[LockSpec, ...],
         *,
         mutation_fence: MutationFence | None,
-        effective_class_a: bool,
     ) -> None:
         stack.enter_context(fenced_mutations(mutation_fence))
-        if effective_class_a:
-            self._config_store.require_multiwriter_qualified()
         acquisitions = stack.enter_context(self._locks.acquire_specs(planned))
         _ensure_all_acquired(acquisitions)
-        if effective_class_a:
-            self._config_store.require_multiwriter_qualified()
 
     def _mark_scope_fences(
         self, touches: tuple[ScopeTouch, ...], *, tx_id: TxId, updated_at: str, actor: VerifiedActor | None
@@ -557,7 +517,6 @@ class ProjectTx:
         actor: VerifiedActor | None = None,
         updated_at: datetime | str | None = None,
         mutation_fence: MutationFence | None = None,
-        require_class_a: bool | None = None,
     ) -> TxCommitResult[CellSnapshot]:
         """Run a fenced, scope-prefenced single-``VersionedCasCell`` transaction."""
         _require_type("cell", cell, VersionedCasCell)
@@ -571,17 +530,16 @@ class ProjectTx:
         resolved_nonce = _normalize_token(commit_nonce, Nonce, "commit_nonce", generate=True)
         assert resolved_nonce is not None
         resolved_incarnation = _normalize_token(expected_incarnation, Incarnation, "incarnation")
-        coalesced, planned, resolved_updated_at, effective_class_a = self._prepare_common(
+        coalesced, planned, resolved_updated_at = self._prepare_common(
             locks=locks,
             scope_touches=scope_touches,
             tx_id=tx_id,
             actor=actor,
             updated_at=updated_at,
             mutation_fence=mutation_fence,
-            require_class_a=require_class_a,
         )
         with ExitStack() as stack:
-            self._enter_tx_locks(stack, planned, mutation_fence=mutation_fence, effective_class_a=effective_class_a)
+            self._enter_tx_locks(stack, planned, mutation_fence=mutation_fence)
             if cell.lock_key is not None:
                 self._locks.assert_held(cell.lock_key, min_mode="exclusive")
             result = self._execute_cell_body(
@@ -612,26 +570,24 @@ class ProjectTx:
         actor: VerifiedActor | None = None,
         updated_at: datetime | str | None = None,
         mutation_fence: MutationFence | None = None,
-        require_class_a: bool | None = None,
     ) -> TxCommitResult[_T]:
         """Run a multi-step shared transaction with the same fence, lock, scope, and post-commit contract."""
         if not callable(action):
             raise ValidationError("invalid_tx_action", "action must be callable.")
         if pre_mark_check is not None and not callable(pre_mark_check):
             raise ValidationError("invalid_pre_mark_check", "pre_mark_check must be callable or None.")
-        coalesced, planned, resolved_updated_at, effective_class_a = self._prepare_common(
+        coalesced, planned, resolved_updated_at = self._prepare_common(
             locks=locks,
             scope_touches=scope_touches,
             tx_id=tx_id,
             actor=actor,
             updated_at=updated_at,
             mutation_fence=mutation_fence,
-            require_class_a=require_class_a,
         )
 
         result: TxCommitResult[_T]
         with ExitStack() as stack:
-            self._enter_tx_locks(stack, planned, mutation_fence=mutation_fence, effective_class_a=effective_class_a)
+            self._enter_tx_locks(stack, planned, mutation_fence=mutation_fence)
             if pre_mark_check is not None:
                 pre_mark_check()
             self._mark_scope_fences(coalesced, tx_id=tx_id, updated_at=resolved_updated_at, actor=actor)

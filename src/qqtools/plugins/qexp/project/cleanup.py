@@ -28,7 +28,6 @@ from ._common import fail_closed as _fail
 from ._common import normalize_utc as _normalize_utc
 from ._common import require_type as _require_type
 from .blobs import ProjectBlobStore, format_blob_ref
-from .config import ProjectConfigStore
 from .dependency_graph import DependencyGraphStore
 from .events import (
     NULL_PROJECTION_SINK,
@@ -844,14 +843,12 @@ class CleanupService:
         locks: ProjectLockManager | None = None,
         scope_fences: ScopeFenceStore | None = None,
         blob_store: ProjectBlobStore | None = None,
-        config_store: ProjectConfigStore | None = None,
         task_store: TaskCellStore | None = None,
         registration_store: RegistrationStore | None = None,
         obligation_store: ObligationStore | None = None,
         dependency_graph: DependencyGraphStore | None = None,
         project_tx: ProjectTx | None = None,
         projection_sink: ProjectionSink = NULL_PROJECTION_SINK,
-        require_class_a_for_multiwriter: bool = False,
         staging: storage.StagingArea | None = None,
     ) -> None:
         self._layout = layout if type(layout) is ProjectLayout else ProjectLayout(layout)
@@ -869,11 +866,6 @@ class CleanupService:
             if blob_store is not None
             else ProjectBlobStore(self._layout, storage=self._storage, locks=self._locks)
         )
-        self._config = (
-            config_store
-            if config_store is not None
-            else ProjectConfigStore(self._layout, storage=self._storage, locks=self._locks)
-        )
         self._tx = (
             project_tx
             if project_tx is not None
@@ -883,9 +875,7 @@ class CleanupService:
                 storage=self._storage,
                 locks=self._locks,
                 scope_fences=self._scope_fences,
-                config_store=self._config,
                 projection_sink=projection_sink,
-                require_class_a_for_multiwriter=require_class_a_for_multiwriter,
             )
         )
         self._tasks = (
@@ -1466,8 +1456,6 @@ class CleanupService:
             # Serialize machine registrations against concurrent register_machine (66 -> 67 EX).
             for machine in machines_to_lock:
                 core_lock_specs.append(LockSpec(self._locks.machine_key(machine), mode="shared", create=True))
-            if self._tx.require_class_a_for_multiwriter:
-                core_lock_specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
             scope_lock_specs: list[LockSpec] = [LockSpec(self._locks.scope_key(pre_owner), mode="exclusive")]
             if obs_scope != pre_owner:
                 scope_lock_specs.append(LockSpec(self._locks.scope_key(obs_scope), mode="exclusive"))
@@ -1477,8 +1465,6 @@ class CleanupService:
 
             replan = False
             with storage.fenced_mutations(fence), ExitStack() as stack:
-                if self._tx.require_class_a_for_multiwriter:
-                    self._config.require_multiwriter_qualified()
                 acqs = stack.enter_context(self._locks.acquire_specs(lock_specs))
                 failed = next((item for item in acqs if not item.acquired), None)
                 if failed is not None:
@@ -1487,8 +1473,6 @@ class CleanupService:
                         f"Failed acquiring {failed.key.canonical_path}: {failed.reason}",
                         ProjectReasonCode.LOCK_CONTENDED,
                     )
-                if self._tx.require_class_a_for_multiwriter:
-                    self._config.require_multiwriter_qualified()
                 if self._tasks.has_tombstone(req.task_id):
                     _conflict(
                         "task_cleaned",
@@ -2039,8 +2023,6 @@ class CleanupService:
             LockSpec(self._locks.dependency_graph_key(), mode="exclusive"),
             LockSpec(self._locks.scope_key(dep_graph_scope), mode="exclusive"),
         ]
-        if self._tx.require_class_a_for_multiwriter:
-            lock_specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
         for sk in dict.fromkeys(permanent_scopes):
             lock_specs.append(LockSpec(self._locks.scope_key(sk), mode="exclusive"))
 
@@ -2053,8 +2035,6 @@ class CleanupService:
                     f"Failed acquiring {failed.key.canonical_path}: {failed.reason}",
                     ProjectReasonCode.LOCK_CONTENDED,
                 )
-            if self._tx.require_class_a_for_multiwriter:
-                self._config.require_multiwriter_qualified()
             has_outgoing_edges = False
             graph_now = self._deps.read_dependency_graph(ensure_durable=True)
             if shard_key in graph_now.edge_shards:

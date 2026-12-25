@@ -188,14 +188,12 @@ def _build_notifying_store(
     delivery_fence: Callable[[], None] | None,
     notifier_registry: Mapping[str, Any] | None,
     environ: Mapping[str, str] | None,
-    require_class_a_for_multiwriter: bool = False,
 ) -> ProjectStore:
     proxy = LateBoundProjectionSink()
     pstore = ProjectStore(
         shared_root,
         storage=storage,
         projection_sink=proxy,
-        require_class_a_for_multiwriter=require_class_a_for_multiwriter,
     )
     primary = ProjectionSinkImpl(pstore, default_actor=_cli_actor(machine_name), storage=storage, locks=pstore.locks)
     obs_store = ObservationQueryStore(
@@ -716,7 +714,6 @@ def unstick_attempt(
     delivery_fence: Callable[[], None] | None = None,
     notifier_registry: Mapping[str, Any] | None = None,
     allow_volatile_for_test: bool = False,
-    require_class_a_for_multiwriter: bool = False,
     storage: DurableStore | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -760,7 +757,6 @@ def unstick_attempt(
         delivery_fence=eff_fence,
         notifier_registry=notifier_registry,
         environ=environ,
-        require_class_a_for_multiwriter=require_class_a_for_multiwriter,
     )
     acq_arg = (
         acquisition_id
@@ -1407,14 +1403,13 @@ def repair_project(
     max_steps: int = 16,
     budget: WorkBudget | None = None,
     actor: VerifiedActor | None = None,
-    require_class_a_for_multiwriter: bool = False,
     storage: DurableStore | None = None,
 ) -> dict[str, Any]:
     """Explicit opt-in L1/L2 repair bounded by a single shared ``WorkBudget``."""
     store = storage if storage is not None else DurableStore()
     mname = machine_name if type(machine_name) is MachineName else MachineName(machine_name or "local")
     resolved_actor = actor if actor is not None else _cli_actor(mname)
-    pstore = ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=require_class_a_for_multiwriter)
+    pstore = ProjectStore(shared_root, storage=store)
     project_id = pstore.reader.read_project_identity().project_id.value
     work_budget = (
         budget
@@ -1509,7 +1504,6 @@ def repair_project(
         repair_ranks=repair_ranks,
         budget=work_budget,
         actor=resolved_actor,
-        require_class_a_for_multiwriter=require_class_a_for_multiwriter,
         storage=store,
     )
     rank_repaired = any(
@@ -1550,7 +1544,6 @@ def audit_repair_project(
     repair_ranks: bool = True,
     budget: WorkBudget | None = None,
     actor: VerifiedActor | None = None,
-    require_class_a_for_multiwriter: bool = False,
     storage: DurableStore | None = None,
 ) -> dict[str, Any]:
     """Run one bounded slice of the resumable 11-phase ``FullAuditCoordinator``."""
@@ -1559,7 +1552,7 @@ def audit_repair_project(
     store = storage if storage is not None else DurableStore()
     mname = machine_name if type(machine_name) is MachineName else MachineName(machine_name or "local")
     resolved_actor = actor if actor is not None else _cli_actor(mname)
-    pstore = ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=require_class_a_for_multiwriter)
+    pstore = ProjectStore(shared_root, storage=store)
     if budget is not None:
         work_budget = (
             budget.sub_budget(items_limit=max_work_items) if budget.policy.items_limit > max_work_items else budget
@@ -1697,7 +1690,6 @@ def validate_clean_waivers(
     waive_unregistered_machines: Sequence[MachineName | str] | Mapping[str, str] = (),
     machine_name: MachineName | str | None = None,
     actor: VerifiedActor | None = None,
-    require_class_a_for_multiwriter: bool = False,
     storage: DurableStore | None = None,
 ) -> Mapping[str, str]:
     """Validate unregistered-machine cleanup waivers in read-only preview mode."""
@@ -1707,7 +1699,7 @@ def validate_clean_waivers(
     mname = machine_name if type(machine_name) is MachineName else MachineName(machine_name or "local")
     resolved_actor = actor if actor is not None else _cli_actor(mname)
     waiver_map = _normalize_clean_waivers(waive_unregistered_machines, resolved_actor)
-    pstore = ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=require_class_a_for_multiwriter)
+    pstore = ProjectStore(shared_root, storage=store)
     return pstore.validate_cleanup_waivers(
         waiver_map,
         local_machine_name=resolved_actor.machine_name,
@@ -1719,12 +1711,11 @@ def assess_cleanup_eligibility(
     shared_root: Path | str,
     *,
     task_ids: Sequence[TaskId | str] = (),
-    require_class_a_for_multiwriter: bool = False,
     storage: DurableStore | None = None,
 ) -> dict[str, Any]:
     """Assess read-only cleanup eligibility for candidate tasks including retained dependents."""
     store = storage if storage is not None else DurableStore()
-    pstore = ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=require_class_a_for_multiwriter)
+    pstore = ProjectStore(shared_root, storage=store)
     coerced = tuple(t if type(t) is TaskId else TaskId(t) for t in task_ids)
     return pstore.assess_cleanup_eligibility(coerced)
 
@@ -1803,7 +1794,6 @@ def clean_project(
     budget: WorkBudget | None = None,
     local_cleanup_port: LocalCleanupPort | None = None,
     actor: VerifiedActor | None = None,
-    require_class_a_for_multiwriter: bool = False,
     storage: DurableStore | None = None,
 ) -> dict[str, Any]:
     """Prepare task cleanup tombstones and advance obligation/GC steps explicitly."""
@@ -1813,7 +1803,7 @@ def clean_project(
     mname = machine_name if type(machine_name) is MachineName else MachineName(machine_name or "local")
     resolved_actor = actor if actor is not None else _cli_actor(mname)
     waiver_map = _normalize_clean_waivers(waive_unregistered_machines, resolved_actor)
-    pstore = ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=require_class_a_for_multiwriter)
+    pstore = ProjectStore(shared_root, storage=store)
     normalized_task_ids = tuple(t if type(t) is TaskId else TaskId(t) for t in task_ids)
     verify_cb = (
         _build_cleanup_reverse_coverage_verifier(pstore, store)

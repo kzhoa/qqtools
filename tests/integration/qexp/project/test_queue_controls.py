@@ -185,7 +185,6 @@ def _build_env(tmp_path: Path, *, use_spy: bool = False) -> dict[str, Any]:
         rank_authority=ranks,
         scope_fences=scopes,
         projection_sink=sink,
-        require_class_a_for_multiwriter=False,
     )
     return {
         "store": store,
@@ -851,7 +850,6 @@ def test_multitask_batch_crash_is_independently_reconcilable(tmp_path: Path) -> 
         storage=env["store"],
         locks=env["locks"],
         task_store=env["tasks"],
-        require_class_a_for_multiwriter=False,
     )
     res_t1 = reconciler.resolve_or_seal_tx(
         ReconcileTxRequest(

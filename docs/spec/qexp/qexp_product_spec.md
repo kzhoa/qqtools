@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-24
+updated_at: 2026-12-25
 archived_at:
 ---
 
@@ -188,6 +188,15 @@ pitch or delivery change description, with explicit approval.
 
 ## Protected workflows
 
+- **Additional machines join directly.** After local Agent initialization, a second or later
+  machine can run `qexp project register PATH` without coordinating with another host.
+  A missing or failed mount report must never block registration, submission, claim, launch
+  or retry. Keep lock, identity and fencing checks in place.
+  See [ADR-QEXP-0014](../../adr/qexp/0014-direct-registration-and-project-paths.md#direct-registration).
+- **Project directory aliases work at CLI input.** Users can initialize, register and select
+  a Project through a valid directory symlink, including a linked parent. Save the physical
+  Project root and reject a linked `.qexp` control directory.
+  See [ADR-QEXP-0014](../../adr/qexp/0014-direct-registration-and-project-paths.md#project-directory-aliases).
 - **Agent lifecycle independence:** submit and launch a Task, stop or crash only the machine agent,
   allow the real runner to finish, then start the agent and observe the original Task/Attempt
   terminal outcome without manual repair or a successor launch.
@@ -1872,7 +1881,8 @@ submitted command's stdout/stderr descriptors, training control,
 or cancellation authority. The application may report progress without an
 observer, and exiting a viewer leaves training running. Attempt logs remain
 available alongside structured progress reports. A Task without structured reports keeps its log
-view; attachment does not instrument an already running process.
+view. Attachment does not instrument an already running process.
+See [ADR-QEXP-0011](../../adr/qexp/0011-training-safe-observation-without-pty.md).
 
 `qexp run --live-progress` and `--no-live-progress` are mutually exclusive
 for command and file input. Omission inherits. A manifest accepts exact boolean
@@ -2018,7 +2028,7 @@ for the canonical shared root and stable Project ID. Pass `--expect-machine` or 
 to assert the local identity. A mismatch reports the expected and actual names, fails
 before mutation, and suggests `--worker` for placement intent where applicable. Saved-context machine/runtime fields do not select operational identity or local resource
 ownership. `--runtime-root` is an alias for `--machine-runtime-root` and selects the
-MachineRuntime root.
+MachineRuntime root. See [ADR-QEXP-0004](../../adr/qexp/0004-separate-machine-identity-from-task-placement.md).
 
 Equal `--expect-machine` values at multiple command levels are accepted. Conflicting assertions
 fail before dispatch. `agent init --machine NAME` names the machine-global identity that every Project

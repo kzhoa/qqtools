@@ -11,7 +11,7 @@ Covers all 14 veto redlines (A1-A7, B1-B7) plus S1 through real Format-7
       dual-limit pagination, and blob spill.
 - A5: Single-slot dependency graph concurrent U->V vs V->U anti-cycle & materialization.
 - A6: Gather ``ARMING`` all 3 crash points (3A/3B/3C eligible & cancelled) + gen guard.
-- A7: Class A mount qualification gate & AA-03 zero-symlink root normalization.
+- A7: Optional mount diagnostics & AA-03 zero-symlink root normalization.
 - B1: Cold-archive ``tx_decisions`` overflow (40+) hot/cold dual lookup & anti-forge.
 - B2: Dual-mode ``resolve_or_seal_tx`` routed through ``machine.route_resolution()``.
 - B3: 4-state ``ConsumeLaunch`` vs ``Supersede`` / ``CloseUnconsumedLaunch`` & soft cancel.
@@ -276,7 +276,6 @@ def _new_store(
     tmp_path: Path,
     *,
     name: str = "shared",
-    require_class_a: bool = False,
     spy_locks: bool = False,
     initialize: bool = True,
     register_a: bool = True,
@@ -291,7 +290,6 @@ def _new_store(
         root,
         storage=durable,
         projection_sink=sink,
-        require_class_a_for_multiwriter=require_class_a,
         locks=spy,
         now_fn=lambda: _T0,
     )
@@ -1637,7 +1635,6 @@ def test_a5_dependency_graph_concurrent_uv_vu_and_materialization_recovery(tmp_p
         local_store = ProjectStore(
             store.layout.shared_root,
             storage=durable,
-            require_class_a_for_multiwriter=False,
         )
         barrier.wait()
         try:
@@ -1783,26 +1780,22 @@ def test_a6_gather_arming_all_three_crash_points_and_generation_guard(tmp_path: 
 
 
 # ---------------------------------------------------------------------------
-# A7: Class A Mount Qualification Gate & AA-03 Zero-Symlink Normalization
+# A7: Optional Mount Diagnostics & AA-03 Zero-Symlink Normalization
 # ---------------------------------------------------------------------------
 
 
-def test_a7_class_a_mount_qualification_and_aa03_zero_symlink(tmp_path: Path) -> None:
+@pytest.mark.parametrize("report_kind", ["missing", "simulation", "verified"])
+def test_a7_optional_mount_report_and_aa03_zero_symlink(tmp_path: Path, report_kind: str) -> None:
     root, _durable, store, _sink, spy = _new_store(
         tmp_path,
         name="a7-shared",
-        require_class_a=True,
         spy_locks=True,
         register_a=False,
     )
     assert spy is not None
     cli = _actor(kernel.PrincipalKind.CLI)
 
-    # Missing cert fails closed directly at prepare_submission AND leaves zero submission artifacts.
-    with pytest.raises(kernel.FailClosedError) as missing_cert_exc:
-        store.validate_project_contract(check_multiwriter_qualification=True)
-    assert missing_cert_exc.value.code == "mount_unqualified"
-    unqual_sub_req = SubmissionRequest(
+    submission_request = SubmissionRequest(
         items=(
             SubmissionItemInput(
                 command=("echo", "hi"),
@@ -1812,10 +1805,6 @@ def test_a7_class_a_mount_qualification_and_aa03_zero_symlink(tmp_path: Path) ->
             ),
         )
     )
-    with pytest.raises(kernel.FailClosedError) as prep_unqual_exc:
-        store.prepare_submission(unqual_sub_req, actor=cli, updated_at=_T0)
-    assert prep_unqual_exc.value.code == "mount_unqualified"
-    assert not store.layout.submissions_dir.exists() or list(store.layout.submissions_dir.iterdir()) == []
 
     # Single-host simulation with ALL checks=True MUST still be rejected (isolates mode from failed checks).
     with pytest.raises(kernel.ValidationError):
@@ -1839,20 +1828,13 @@ def test_a7_class_a_mount_qualification_and_aa03_zero_symlink(tmp_path: Path) ->
         report_digest=_digest("sim-all-pass"),
         checks=tuple((name, True) for name in sorted(REQUIRED_CLASS_A_CHECKS)),
     )
-    store.write_mount_qualification(sim_all_pass, actor=cli)
-    with pytest.raises(kernel.FailClosedError) as sim_cert_exc:
-        store.validate_project_contract(check_multiwriter_qualification=True)
-    assert sim_cert_exc.value.code == "mount_unqualified"
-    with pytest.raises(kernel.FailClosedError) as sim_prep_exc:
-        store.prepare_submission(unqual_sub_req, actor=cli, updated_at=_T0)
-    assert sim_prep_exc.value.code == "mount_unqualified"
-
-    # Valid Class A cert written under PROJECT_CONFIG(69) unblocks multiwriter operations.
-    spy.events.clear()
-    store.write_mount_qualification(_class_a_cert(root, mode="two_endpoint", passed=True), actor=cli)
-    assert (69, "exclusive") in [(r, m) for r, m, _ in spy.events]
-    assert store.validate_project_contract(check_multiwriter_qualification=True).format == 7
-    prep_ok = store.prepare_submission(unqual_sub_req, actor=cli, updated_at=_T0)
+    if report_kind != "missing":
+        spy.events.clear()
+        report = sim_all_pass if report_kind == "simulation" else _class_a_cert(root)
+        store.write_mount_qualification(report, actor=cli)
+        assert (69, "exclusive") in [(r, m) for r, m, _ in spy.events]
+    assert store.validate_project_contract().format == 7
+    prep_ok = store.prepare_submission(submission_request, actor=cli, updated_at=_T0)
     cont_ok = store.continue_submission(
         prep_ok.operation_id,
         kernel.ExpectedRevision(prep_ok.prepared_rev),
@@ -1886,7 +1868,7 @@ def test_a7_class_a_mount_qualification_and_aa03_zero_symlink(tmp_path: Path) ->
     nested_under_link = mid_link / "proj"
 
     for bad_root in (leaf_link, nested_under_link):
-        bad_store = ProjectStore(bad_root, storage=storage.DurableStore(), require_class_a_for_multiwriter=False)
+        bad_store = ProjectStore(bad_root, storage=storage.DurableStore())
         with pytest.raises(storage.SymlinkRejectedError):
             bad_store.initialize_project(actor=cli, updated_at=_T0)
         with pytest.raises(storage.SymlinkRejectedError):
@@ -2339,7 +2321,6 @@ def test_b3_consume_launch_4_states_supersede_close_and_non_terminating_cancel(
         local = ProjectStore(
             store.layout.shared_root,
             storage=storage.DurableStore(),
-            require_class_a_for_multiwriter=False,
             now_fn=lambda: _T0,
         )
         barrier.wait()
@@ -2363,7 +2344,6 @@ def test_b3_consume_launch_4_states_supersede_close_and_non_terminating_cancel(
         local = ProjectStore(
             store.layout.shared_root,
             storage=storage.DurableStore(),
-            require_class_a_for_multiwriter=False,
             now_fn=lambda: _T0,
         )
         barrier.wait()
@@ -3286,7 +3266,6 @@ def test_b7_independent_lease_zero_lease_4phase_obligations_blob_gc_and_tail(tmp
         local = ProjectStore(
             store.layout.shared_root,
             storage=storage.DurableStore(),
-            require_class_a_for_multiwriter=False,
             now_fn=lambda: _T0,
         )
         barrier.wait()
@@ -3304,7 +3283,6 @@ def test_b7_independent_lease_zero_lease_4phase_obligations_blob_gc_and_tail(tmp
         local = ProjectStore(
             store.layout.shared_root,
             storage=storage.DurableStore(),
-            require_class_a_for_multiwriter=False,
             now_fn=lambda: _T0,
         )
         barrier.wait()

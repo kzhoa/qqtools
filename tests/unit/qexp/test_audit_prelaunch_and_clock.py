@@ -92,18 +92,6 @@ def _setup_project(
         ),
     )
     cfg_store = _p.ProjectConfigStore(layout, storage=store._storage, locks=store.locks)
-    cfg_store.write_mount_qualification(
-        _p.MountQualificationRecord(
-            qualified=True,
-            qualification_mode="two_endpoint",
-            class_a_qualified=True,
-            canonical_shared_root=str(layout.shared_root),
-            qualified_at=_NOW,
-            endpoints=("host-a", "host-b"),
-            report_digest=_k.Digest("c" * 64),
-            checks=tuple((name, True) for name in sorted(_p.REQUIRED_CLASS_A_CHECKS)),
-        )
-    )
     if handoff_timeout_s != 30.0:
         cfg_store.save_launch_handoff_policy(
             _p.LaunchHandoffPolicy(handoff_timeout_seconds=handoff_timeout_s),

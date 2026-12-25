@@ -14,7 +14,6 @@ from qqtools.plugins.qexp.app.commands.group_ops import create_group, drain_grou
 from qqtools.plugins.qexp.app.commands.setup_lifecycle import init_agent_runtime, init_project, register_project
 from qqtools.plugins.qexp.app.commands.submission import clone_task, submit_tasks
 from qqtools.plugins.qexp.kernel import (
-    Digest,
     GroupName,
     Incarnation,
     Lane,
@@ -27,7 +26,6 @@ from qqtools.plugins.qexp.kernel import (
 )
 from qqtools.plugins.qexp.machine.paths import MachinePaths
 from qqtools.plugins.qexp.project import ProjectStore, SubmissionItemInput, SubmissionRequest
-from qqtools.plugins.qexp.project.config import REQUIRED_CLASS_A_CHECKS, MountQualificationRecord, ProjectConfigStore
 from qqtools.plugins.qexp.project.layout import ProjectLayout
 from qqtools.plugins.qexp.project.registration import RegistrationStore
 from qqtools.plugins.qexp.storage import DurableStore
@@ -83,19 +81,6 @@ def _setup_proj(tmp_path: Path, *, machine: str = "host-a") -> tuple[Path, Path]
 def _register_peer(tmp_path: Path, proj: Path, *, machine: str) -> Path:
     rt = tmp_path / f"rt-{machine}"
     init_agent_runtime(rt, machine_name=machine, allow_volatile_for_test=True)
-    layout = ProjectLayout(proj / ".qexp")
-    if not layout.mount_qualification_file.exists():
-        rec = MountQualificationRecord(
-            qualified=True,
-            qualification_mode="two_endpoint",
-            class_a_qualified=True,
-            canonical_shared_root=str(layout.shared_root),
-            qualified_at="2026-01-01T00:00:00Z",
-            endpoints=("host-a", machine),
-            report_digest=Digest("0" * 64),
-            checks={name: True for name in REQUIRED_CLASS_A_CHECKS},
-        )
-        ProjectConfigStore(layout, storage=DurableStore()).write_mount_qualification(rec)
     register_project(rt, proj, allow_volatile_for_test=True)
     return rt
 
@@ -487,9 +472,8 @@ def test_p03_manifest_mixed_batch_rejects_atomically(tmp_path: Path) -> None:
     assert _count_tasks(proj) == 0
 
 
-def test_p03_class_a_qualification_still_enforced_for_multiwriter(tmp_path: Path) -> None:
+def test_p03_submit_without_mount_report(tmp_path: Path) -> None:
     rt_a, proj = _setup_proj(tmp_path, machine="host-a")
-    # Remove any mount qualification record so multi-writer commit must fail closed.
     layout = ProjectLayout(proj / ".qexp")
     assert not layout.mount_qualification_file.exists()
 
@@ -504,13 +488,5 @@ def test_p03_class_a_qualification_still_enforced_for_multiwriter(tmp_path: Path
             ),
         )
     )
-    with pytest.raises(Exception) as exc_info:
-        submit_tasks(
-            req,
-            shared_root=proj / ".qexp",
-            actor=_actor("host-a"),
-            require_class_a_for_multiwriter=True,
-            activate=False,
-        )
-    assert getattr(exc_info.value, "code", None) in {"mount_unqualified", "multiwriter_unqualified"}
-    assert _count_tasks(proj) == 0
+    submit_tasks(req, shared_root=proj / ".qexp", actor=_actor("host-a"), activate=False)
+    assert _count_tasks(proj) == 1

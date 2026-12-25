@@ -294,7 +294,7 @@ def _push_v3(
 def _build_fixture(tmp_path: Path) -> dict[str, Any]:
     dstore = storage.DurableStore()
     root = tmp_path / "shared" / ".qexp"
-    proj_store = project.ProjectStore(root, storage=dstore, require_class_a_for_multiwriter=False, now_fn=lambda: _T1)
+    proj_store = project.ProjectStore(root, storage=dstore, now_fn=lambda: _T1)
     agent = _agent_actor()
     proj_store.initialize_project(actor=agent, project_id=_PROJECT_ID, updated_at=_T0)
     proj_store.register_machine(

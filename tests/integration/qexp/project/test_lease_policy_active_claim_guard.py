@@ -96,7 +96,6 @@ def _build_env(tmp_path: Path) -> dict[str, Any]:
         root,
         storage=durable,
         locks=locks,
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: _UTC,
     )
     scope_fences = ScopeFenceStore(layout, project_id=_PROJECT_ID, storage=durable, locks=locks, staging=staging)
@@ -112,7 +111,6 @@ def _build_env(tmp_path: Path) -> dict[str, Any]:
         storage=durable,
         locks=locks,
         scope_fences=scope_fences,
-        require_class_a_for_multiwriter=False,
     )
     gathers = GatherStore(
         layout,
@@ -258,7 +256,7 @@ def test_n03_set_reset_save_rejected_with_active_claim_and_allowed_when_idle(tmp
     assert res_reset.new_value["ttl_seconds"] == kernel.LeasePolicy().ttl_seconds
     locks.assert_stack_empty()
 
-    # Commit a HOLDER_BOUND claim (previously skipped Rank 69 when Class A disabled!).
+    # Commit a HOLDER_BOUND claim.
     outcome = _claim_task(claims, authority_mode=kernel.AuthorityMode.HOLDER_BOUND)
     assert outcome.status == "committed", outcome.reason
     # Clear the obs pending intent so rejection specifically proves authoritative Task scan.
@@ -319,7 +317,7 @@ def test_n03_race_claim_wins_during_scan_rejects_policy_update(tmp_path: Path, m
     t.start()
     assert scan_finished.wait(timeout=10)
 
-    # HOLDER_BOUND claim with Class A disabled MUST still bump obs:<shard> and commit cleanly.
+    # HOLDER_BOUND claim MUST still bump obs:<shard> and commit cleanly.
     outcome = _claim_task(claims, authority_mode=kernel.AuthorityMode.HOLDER_BOUND, tx_id="claim-race-1")
     assert outcome.status == "committed", outcome.reason
     claim_finished.set()

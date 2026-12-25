@@ -91,7 +91,7 @@ def _digest(label: str) -> kernel.Digest:
 def _setup(tmp_path: Path):
     durable = storage.DurableStore()
     root = tmp_path / "shared" / ".qexp"
-    store = project.ProjectStore(root, storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(root, storage=durable)
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     layout = store.layout
     locks = store.locks
@@ -103,7 +103,6 @@ def _setup(tmp_path: Path):
         storage=durable,
         locks=locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     dep_graph = DependencyGraphStore(
         layout,

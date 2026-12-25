@@ -17,7 +17,6 @@ from qqtools.plugins.qexp.app.commands.setup_lifecycle import init_agent_runtime
 from qqtools.plugins.qexp.app.commands.submission import clone_task, submit_tasks
 from qqtools.plugins.qexp.kernel import (
     ConflictError,
-    Digest,
     ExpectedRevision,
     GroupName,
     Lane,
@@ -33,8 +32,6 @@ from qqtools.plugins.qexp.kernel import (
 )
 from qqtools.plugins.qexp.machine.paths import MachinePaths
 from qqtools.plugins.qexp.project import ProjectStore, SubmissionItemInput, SubmissionRequest
-from qqtools.plugins.qexp.project.config import REQUIRED_CLASS_A_CHECKS, MountQualificationRecord, ProjectConfigStore
-from qqtools.plugins.qexp.project.layout import ProjectLayout
 from qqtools.plugins.qexp.storage import DurableStore
 
 
@@ -87,26 +84,13 @@ def _setup_proj(tmp_path: Path, *, machine: str = "host-a") -> tuple[Path, Path]
 def _register_extra_machine(tmp_path: Path, proj: Path, *, machine: str) -> Path:
     rt = tmp_path / f"rt-{machine}"
     init_agent_runtime(rt, machine_name=machine, allow_volatile_for_test=True)
-    layout = ProjectLayout(proj / ".qexp")
-    if not layout.mount_qualification_file.exists():
-        rec = MountQualificationRecord(
-            qualified=True,
-            qualification_mode="two_endpoint",
-            class_a_qualified=True,
-            canonical_shared_root=str(layout.shared_root),
-            qualified_at="2026-01-01T00:00:00Z",
-            endpoints=("host-a", machine),
-            report_digest=Digest("0" * 64),
-            checks={name: True for name in REQUIRED_CLASS_A_CHECKS},
-        )
-        ProjectConfigStore(layout, storage=DurableStore()).write_mount_qualification(rec)
     register_project(rt, proj, allow_volatile_for_test=True)
     return rt
 
 
 def test_r2_6_rejects_nonexistent_uncommitted_and_cleaned_prerequisites(tmp_path: Path) -> None:
     rt, proj = _setup_proj(tmp_path)
-    store = ProjectStore(proj / ".qexp", storage=DurableStore(), require_class_a_for_multiwriter=False)
+    store = ProjectStore(proj / ".qexp", storage=DurableStore())
     actor = _actor("host-a")
     missing_tid = TaskId.from_entropy(b"missing1")
 
@@ -328,7 +312,7 @@ def test_r2_8_cross_machine_replay_clone_intent_and_prepared_worker_delta(tmp_pa
     assert cl1.task_ids == cl2.task_ids
 
     # 8c: PREPARED new-group submission resumed from host-b freezes host-a in group worker set
-    store = ProjectStore(proj / ".qexp", storage=DurableStore(), require_class_a_for_multiwriter=False)
+    store = ProjectStore(proj / ".qexp", storage=DurableStore())
     prep_req = SubmissionRequest(
         items=(
             SubmissionItemInput(
@@ -396,7 +380,7 @@ def test_r2_9_idempotency_rejects_different_raw_request_even_when_semantic_match
 def test_r2_9_l1_prepare_submission_accepts_matching_semantic_digest_with_different_raw_intent(tmp_path: Path) -> None:
     """L1 prepare_submission() preserves dual-digest replay per qexp_runtime_spec.md."""
     _rt_a, proj = _setup_proj(tmp_path, machine="host-a")
-    store = ProjectStore(proj / ".qexp", storage=DurableStore(), require_class_a_for_multiwriter=False)
+    store = ProjectStore(proj / ".qexp", storage=DurableStore())
     actor = _actor("host-a")
     item = SubmissionItemInput(
         command=("true",),
@@ -457,7 +441,7 @@ def test_r2_15_submission_requires_verified_local_binding_and_allows_remote_targ
 
 def test_r2_16_preview_preserves_spilled_dependencies(tmp_path: Path) -> None:
     rt, proj = _setup_proj(tmp_path)
-    store = ProjectStore(proj / ".qexp", storage=DurableStore(), require_class_a_for_multiwriter=False)
+    store = ProjectStore(proj / ".qexp", storage=DurableStore())
     actor = _actor("host-a")
     prereqs: list[TaskId] = []
     # Seed 65 committed prerequisite tasks

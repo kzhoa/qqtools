@@ -51,7 +51,7 @@ def _setup_project(
 ) -> tuple[project.ProjectLayout, storage.DurableStore, project.ProjectStore, project.ScopeFenceStore]:
     root = tmp_path / name / ".qexp"
     store = storage.DurableStore()
-    proj_store = project.ProjectStore(root, storage=store, require_class_a_for_multiwriter=False)
+    proj_store = project.ProjectStore(root, storage=store)
     proj_store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     layout = proj_store.layout
     fences = project.ScopeFenceStore(layout, project_id=_PROJECT_ID, storage=store, locks=proj_store.locks)
@@ -62,7 +62,7 @@ class _RecordingProjectStore(project.ProjectStore):
     """ProjectStore wrapper asserting lock invariants across handoff boundaries."""
 
     def __init__(self, shared_root: Path, *, storage: storage.DurableStore, scope_key: kernel.ScopeKey) -> None:
-        super().__init__(shared_root, storage=storage, require_class_a_for_multiwriter=False)
+        super().__init__(shared_root, storage=storage)
         self._observed_scope_key = scope_key
         self.clear_held_ranks: list[tuple[tuple[int, str], ...]] = []
         self.rebuild_held_ranks: list[tuple[tuple[int, str], ...]] = []
@@ -234,7 +234,6 @@ def _seed_task(
         project_id=_PROJECT_ID,
         storage=store,
         locks=proj_store.locks,
-        require_class_a_for_multiwriter=False,
     )
     resolved_tx = tx_id if tx_id is not None else kernel.TxId("tx-seed-task")
     spec_payload = {"argv": ["echo", "ok"]}
@@ -284,7 +283,6 @@ def _seed_task(
         scope_touches=(),
         actor=actor,
         updated_at=_UTC_STR,
-        require_class_a=False,
     )
     assert result.outcome == "won"
     assert result.snapshot is not None
@@ -654,7 +652,6 @@ def test_reconcile_stalled_pending_seals_zombie_and_blocks_via_membership_gate(t
         project_id=_PROJECT_ID,
         storage=store,
         locks=spy_store.locks,
-        require_class_a_for_multiwriter=False,
     )
     current = tasks.read_task(task_id, ensure_durable=True)
     assert current is not None and current.rev == kernel.Revision(2)
@@ -667,7 +664,6 @@ def test_reconcile_stalled_pending_seals_zombie_and_blocks_via_membership_gate(t
         scope_touches=(),
         actor=actor,
         updated_at=_UTC_STR,
-        require_class_a=False,
     )
     assert late_res.outcome == "lost"
 

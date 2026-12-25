@@ -46,7 +46,7 @@ def _setup_project(
 ) -> tuple[project.ProjectLayout, storage.DurableStore, project.ProjectStore, project.ScopeFenceStore]:
     root = tmp_path / name / ".qexp"
     store = storage.DurableStore()
-    proj_store = project.ProjectStore(root, storage=store, require_class_a_for_multiwriter=False)
+    proj_store = project.ProjectStore(root, storage=store)
     proj_store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     layout = proj_store.layout
     fences = project.ScopeFenceStore(layout, project_id=_PROJECT_ID, storage=store, locks=proj_store.locks)

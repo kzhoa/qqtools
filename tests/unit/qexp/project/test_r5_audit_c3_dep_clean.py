@@ -31,7 +31,6 @@ def _setup_store(tmp_path: Path) -> tuple[ProjectStore, kernel.VerifiedActor, ke
         shared,
         storage=dstore,
         now_fn=lambda: datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc),
-        require_class_a_for_multiwriter=False,
     )
     rt = kernel.RuntimeId(_RT_A)
     gen = kernel.Incarnation(_GEN_A)
@@ -343,7 +342,6 @@ def test_t1_f7_clean_project_fails_closed_when_dependency_index_unverified(tmp_p
             task_ids=(t,),
             machine_name=_MACH,
             prepare_only=True,
-            require_class_a_for_multiwriter=False,
         )
     assert exc_info.value.code == "dependency_index_unverified"
     assert "qexp admin repair" in str(exc_info.value)
@@ -419,7 +417,6 @@ def test_t1_f7_clean_project_blocks_live_dependents_and_allows_clean_leaf_after_
             task_ids=(p,),
             machine_name=_MACH,
             prepare_only=True,
-            require_class_a_for_multiwriter=False,
         )
     assert exc_dep.value.code == "task_has_live_dependents"
     p_after = proj.reader.read_task(p, ensure_durable=True)
@@ -431,7 +428,6 @@ def test_t1_f7_clean_project_blocks_live_dependents_and_allows_clean_leaf_after_
         task_ids=(t,),
         machine_name=_MACH,
         prepare_only=True,
-        require_class_a_for_multiwriter=False,
     )
     assert len(res["prepared_obligations"]) == 1
 
@@ -537,7 +533,6 @@ def test_t1_f7_missing_dep_graph_fence_on_empty_graph_fails_closed(tmp_path: Pat
             task_ids=(t,),
             machine_name=_MACH,
             prepare_only=True,
-            require_class_a_for_multiwriter=False,
         )
     assert exc_info.value.code == "dependency_index_unverified"
     after = proj.reader.read_task(t, ensure_durable=True)
@@ -671,7 +666,6 @@ def test_t1_f7_empty_graph_clean_vs_dirty_dep_graph_on_prepare_only_false(tmp_pa
         task_ids=(t_clean,),
         machine_name=_MACH,
         prepare_only=True,
-        require_class_a_for_multiwriter=False,
     )
     assert len(res_clean["prepared_obligations"]) == 1
 
@@ -700,7 +694,6 @@ def test_t1_f7_empty_graph_clean_vs_dirty_dep_graph_on_prepare_only_false(tmp_pa
             task_ids=(t_dirty,),
             machine_name=_MACH,
             prepare_only=False,
-            require_class_a_for_multiwriter=False,
         )
     assert exc_info.value.code == "dependency_index_unverified"
     after = proj.reader.read_task(t_dirty, ensure_durable=True)
@@ -738,6 +731,5 @@ def test_t1_f7_empty_graph_clean_vs_dirty_dep_graph_on_prepare_only_false(tmp_pa
         task_ids=(t_dirty,),
         machine_name=_MACH,
         prepare_only=True,
-        require_class_a_for_multiwriter=False,
     )
     assert len(res["prepared_obligations"]) == 1

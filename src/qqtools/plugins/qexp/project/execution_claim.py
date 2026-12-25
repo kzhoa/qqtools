@@ -933,7 +933,6 @@ class ExecutionClaimService:
                 storage=self._storage,
                 locks=self._locks,
                 scope_fences=self._scope_fences,
-                config_store=self._config,
             )
         )
         self._gathers = (
@@ -1689,11 +1688,7 @@ class ExecutionClaimService:
             try:
                 with ExitStack() as stack:
                     stack.enter_context(storage.fenced_mutations(fence))
-                    if self._tx.require_class_a_for_multiwriter:
-                        self._config.require_multiwriter_qualified()
                     _ensure_all_acquired(stack.enter_context(self._locks.acquire_specs(specs)))
-                    if self._tx.require_class_a_for_multiwriter:
-                        self._config.require_multiwriter_qualified()
 
                     if self._tasks.has_tombstone(req.task_id):
                         return CommitClaimOutcome(
@@ -2240,12 +2235,8 @@ class ExecutionClaimService:
 
         self._locks.assert_stack_empty()
         with storage.fenced_mutations(fence):
-            if self._tx.require_class_a_for_multiwriter:
-                self._config.require_multiwriter_qualified()
             with self._locks.acquire_specs(specs) as acqs:
                 _ensure_all_acquired(acqs)
-                if self._tx.require_class_a_for_multiwriter:
-                    self._config.require_multiwriter_qualified()
 
                 if self._tasks.has_tombstone(req.task_id):
                     return RenewLeaseOutcome(
@@ -2495,11 +2486,7 @@ class ExecutionClaimService:
             try:
                 with ExitStack() as stack:
                     stack.enter_context(storage.fenced_mutations(fence))
-                    if self._tx.require_class_a_for_multiwriter:
-                        self._config.require_multiwriter_qualified()
                     _ensure_all_acquired(stack.enter_context(self._locks.acquire_specs(specs)))
-                    if self._tx.require_class_a_for_multiwriter:
-                        self._config.require_multiwriter_qualified()
 
                     if self._tasks.has_tombstone(req.task_id):
                         return AuthorizeLaunchOutcome(
@@ -3499,18 +3486,12 @@ class ExecutionClaimService:
             if pre_group is not None:
                 specs.append(LockSpec(self._locks.group_key(pre_group), mode="exclusive"))
             specs.append(LockSpec(self._locks.task_key(req.task_id), mode="exclusive"))
-            if self._tx.require_class_a_for_multiwriter:
-                specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=False))
 
             committed_outcome: CloseLaunchOutcome | None = None
             try:
                 with ExitStack() as stack:
                     stack.enter_context(storage.fenced_mutations(fence))
-                    if self._tx.require_class_a_for_multiwriter:
-                        self._config.require_multiwriter_qualified()
                     _ensure_all_acquired(stack.enter_context(self._locks.acquire_specs(specs)))
-                    if self._tx.require_class_a_for_multiwriter:
-                        self._config.require_multiwriter_qualified()
 
                     if self._tasks.has_tombstone(req.task_id):
                         return CloseLaunchOutcome(

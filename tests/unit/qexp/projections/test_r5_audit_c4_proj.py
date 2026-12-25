@@ -121,7 +121,7 @@ def test_t2_p1_05_safe_listdir_propagates_non_missing_os_errors(
 
 def test_t2_p1_05_probes_fail_closed_on_unreadable_ready_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     ready_idx = _ready_index.ReadyIndex(
         store.layout,
@@ -193,7 +193,7 @@ def _make_group(
 
 def test_t2_p1_01_load_owners_filters_irrelevant_groups_before_manifest_read(tmp_path: Path) -> None:
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
 
     groups = {
@@ -247,7 +247,7 @@ def test_t2_p1_01_load_owners_filters_irrelevant_groups_before_manifest_read(tmp
 
 def test_t2_p1_01_load_owners_resumable_owner_offset_and_zero_progress_guard(tmp_path: Path) -> None:
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
 
     scopes = [kernel.ScopeKey(f"ready:group.g{i:03d}") for i in range(4)]
@@ -330,7 +330,7 @@ def test_t2_p1_03_projection_repair_reserves_settlement_headroom(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior_bytes: int
 ) -> None:
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
 
     tid = _task_id(101)
@@ -381,7 +381,7 @@ def test_t2_p1_03_projection_repair_dynamic_reserve_scales_with_outbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
 
     tid = _task_id(102)
@@ -439,7 +439,7 @@ def test_t2_p1_03_projection_repair_dynamic_reserve_scales_with_outbox(
 
 def test_t2_p1_04_gc_protects_active_candidate_dep_overflow_and_reclaims_abandoned(tmp_path: Path) -> None:
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
 
     tid = _task_id(201)
@@ -487,7 +487,7 @@ def test_t2_p1_04_gc_protects_active_candidate_dep_overflow_and_reclaims_abandon
 
 def test_t2_p1_04_health_probe_fails_closed_on_missing_overflow_page(tmp_path: Path) -> None:
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
 
     prereq = _task_id(300)
@@ -603,7 +603,7 @@ def test_t2_p1_03_projection_repair_shortens_child_deadline_and_ops_reserve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
 
     tid = _task_id(105)
@@ -656,7 +656,7 @@ def test_t2_p1_03_projection_repair_shortens_child_deadline_and_ops_reserve(
 
 def test_t2_p1_04_gc_reclaims_overflow_of_stale_abandoned_candidate_dir(tmp_path: Path) -> None:
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
 
     tid = _task_id(205)
@@ -694,7 +694,7 @@ def test_t2_p1_04_gc_reclaims_overflow_of_stale_abandoned_candidate_dir(tmp_path
 
 def test_t2_p1_04_verify_overflow_chain_rejects_missing_intermediate_chunk(tmp_path: Path) -> None:
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
 
     prereq = _task_id(305)
@@ -737,7 +737,7 @@ def test_t2_p1_04_write_ovf_chunk_refreshes_cand_dir_mtime_without_attr_error(tm
     from qqtools.plugins.qexp.projections.coverage.cow_pages import CowCandidateState
 
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
 
     prereq = _task_id(401)
@@ -816,7 +816,7 @@ def test_t2_p1_03_real_projection_repair_commits_cursor_under_256k_budget(tmp_pa
     from qqtools.plugins.qexp.project.obligations import CommitObligationStepRequest, ObligationKey
 
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     store.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
 
     tid = _task_id(501)

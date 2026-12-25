@@ -74,7 +74,6 @@ def _init_project_store(tmp_path: Path) -> project.ProjectStore:
     base = project.ProjectStore(
         root,
         storage=durable,
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: _T0,
     )
     sink = ProjectionSinkImpl(base, default_actor=_cli_actor(), storage=durable, locks=base.locks)
@@ -82,7 +81,6 @@ def _init_project_store(tmp_path: Path) -> project.ProjectStore:
         root,
         storage=durable,
         projection_sink=sink,
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: _T0,
     )
     store.register_machine(

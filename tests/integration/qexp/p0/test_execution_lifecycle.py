@@ -344,7 +344,7 @@ def _make_project_store(
 ) -> tuple[ProjectStore, Path, VerifiedActor, VerifiedActor]:
     shared_root = base_dir / name / ".qexp"
     durable = DurableStore()
-    store = ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=False)
+    store = ProjectStore(shared_root, storage=durable)
     now = _utc_dt()
     cli = VerifiedActor.for_principal(PrincipalKind.CLI, machine_name=_MACHINE)
     agent = VerifiedActor.for_principal(
@@ -1071,7 +1071,7 @@ def test_p0_b6a_sigkill_agent_preserves_4_real_trainers_and_restarts_converge_un
         "    class RealPort:\n"
         "        def consume_launch(self, claimant):\n"
         "            assert_lock_stack_empty()\n"
-        "            st = ProjectStore(s_root, storage=DurableStore(), require_class_a_for_multiwriter=False)\n"
+        "            st = ProjectStore(s_root, storage=DurableStore())\n"
         "            out = st.consume_launch(claimant, actor=actor)\n"
         "            if out.status is ConsumeLaunchStatus.FIRST_GRANTED:\n"
         "                payload = LaunchExecutionPayload(\n"

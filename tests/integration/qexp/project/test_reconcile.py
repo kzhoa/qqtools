@@ -108,7 +108,6 @@ class _SpyLockManager(ProjectLockManager):
 def _setup(
     tmp_path: Path,
     *,
-    require_class_a: bool = False,
     install_class_a: bool = False,
 ) -> tuple[ProjectLayout, storage.DurableStore, _SpyLockManager, TaskCellStore, ProjectTx, ReconcileService]:
     store = storage.DurableStore()
@@ -124,7 +123,6 @@ def _setup(
         project_id=_PROJECT_ID,
         storage=store,
         locks=locks,
-        require_class_a_for_multiwriter=require_class_a,
     )
     service = ReconcileService(
         layout,
@@ -133,7 +131,6 @@ def _setup(
         locks=locks,
         task_store=task_store,
         project_tx=project_tx,
-        require_class_a_for_multiwriter=require_class_a,
     )
     return layout, store, locks, task_store, project_tx, service
 
@@ -708,15 +705,14 @@ def test_seal_when_hot_table_full_triggers_cold_eviction_and_persists_durably(tm
     assert oldest_res.effect_status is expected_effect
 
 
-@pytest.mark.parametrize("require_class_a", [False, True])
-def test_scope_fence_seal_acquires_only_schema_task_and_optional_config_locks(
+@pytest.mark.parametrize("with_report", [False, True])
+def test_scope_fence_seal_acquires_only_schema_task_locks(
     tmp_path: Path,
-    require_class_a: bool,
+    with_report: bool,
 ) -> None:
     _layout, _store, locks, task_store, project_tx, service = _setup(
         tmp_path,
-        require_class_a=require_class_a,
-        install_class_a=require_class_a,
+        install_class_a=with_report,
     )
     _create_task(task_store, project_tx)
     locks.acquired_specs.clear()
@@ -736,8 +732,7 @@ def test_scope_fence_seal_acquires_only_schema_task_and_optional_config_locks(
     all_ranks = {rank for batch in locks.acquired_specs for rank, _mode, _path in batch}
     assert 80 not in all_ranks and 81 not in all_ranks
     expected = [(10, "shared"), (50, "exclusive")]
-    if require_class_a:
-        expected.append((69, "shared"))
+    assert 69 not in all_ranks
     tx_batches = [
         [(rank, mode) for rank, mode, _path in batch]
         for batch in locks.acquired_specs

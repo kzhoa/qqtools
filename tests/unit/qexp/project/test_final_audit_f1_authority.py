@@ -82,7 +82,6 @@ def _setup_store(
         shared,
         storage=store,
         now_fn=now_fn or (lambda: datetime.now(timezone.utc)),
-        require_class_a_for_multiwriter=False,
     )
     layout = proj.layout
     mach = kernel.MachineName("gpu-a")

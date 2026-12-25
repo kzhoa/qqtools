@@ -34,7 +34,6 @@ def _setup_store(
         shared,
         storage=dstore,
         now_fn=now_fn or (lambda: datetime.now(timezone.utc)),
-        require_class_a_for_multiwriter=False,
     )
     mach = kernel.MachineName(machine_name)
     rt = kernel.RuntimeId(_RT_A)

@@ -151,7 +151,6 @@ def _new_store(
     tmp_path: Path,
     *,
     name: str = "shared",
-    require_class_a: bool = False,
 ) -> tuple[Path, storage.DurableStore, ProjectStore, _RecordingSink]:
     root = tmp_path / name
     durable = storage.DurableStore()
@@ -160,7 +159,6 @@ def _new_store(
         root,
         storage=durable,
         projection_sink=sink,
-        require_class_a_for_multiwriter=require_class_a,
         now_fn=lambda: _T0,
     )
     sink.attach(store.locks)
@@ -242,7 +240,7 @@ def test_end_to_end_lifecycle_through_store_facade(tmp_path: Path) -> None:
     cli = _actor(kernel.PrincipalKind.CLI)
 
     # Validate contract & policy saves through ProjectStore.
-    schema = store.validate_project_contract(check_multiwriter_qualification=False)
+    schema = store.validate_project_contract()
     assert schema.format == 7
     handoff = store.read_launch_handoff_policy()
     saved_handoff = store.save_launch_handoff_policy(

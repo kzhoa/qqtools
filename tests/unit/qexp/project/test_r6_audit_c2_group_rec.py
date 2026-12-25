@@ -115,7 +115,6 @@ def _make_project_env(tmp_path: Path) -> dict[str, Any]:
         storage=storage,
         locks=locks,
         scope_fences=scopes,
-        require_class_a_for_multiwriter=False,
     )
     dep_graph = DependencyGraphStore(
         layout,

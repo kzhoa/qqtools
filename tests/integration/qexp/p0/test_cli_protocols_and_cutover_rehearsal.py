@@ -284,7 +284,7 @@ def _init_basic_project_and_runtime(
     shared_root = base / "proj" / ".qexp"
     runtime_root = base / "rt"
     dur = storage.DurableStore(codec=_CODEC)
-    store = project.ProjectStore(shared_root, storage=dur, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(shared_root, storage=dur)
     store.initialize_project(actor=_cli_actor(), project_id=_PROJECT_ID)
     paths = machine.MachinePaths.resolve(runtime_root, allow_volatile_for_test=allow_volatile_for_test)
     paths.ensure_layout()
@@ -414,7 +414,6 @@ def test_p0_g3_1_prepared_submission_adversarial_suite(tmp_path: Path, monkeypat
         activate=False,
         disclosure_stream=_FailingStream(BrokenPipeError("stderr closed")),  # type: ignore[arg-type]
         on_prepared=_on_prepared,
-        require_class_a_for_multiwriter=False,
     )
     assert saw_empty_lock_stack is True
     assert len(prepared_seen) == 1
@@ -464,7 +463,6 @@ def test_p0_g3_1_prepared_submission_adversarial_suite(tmp_path: Path, monkeypat
             disclosure_stream=_FailingStream(BrokenPipeError("pipe dropped")),  # type: ignore[arg-type]
             on_prepared=_on_prepared_keyless,
             project_store=_AbortFailingProxy(),  # type: ignore[arg-type]
-            require_class_a_for_multiwriter=False,
         )
     assert keyless_saw_empty is True
     assert exc_info.value.code == "commit_unknown"
@@ -490,7 +488,6 @@ def test_p0_g3_1_prepared_submission_adversarial_suite(tmp_path: Path, monkeypat
         actor=_cli_actor(),
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     assert reconciled.outcome == "committed"
     assert reconciled.operation_id == disclosed_op_id
@@ -505,7 +502,6 @@ def test_p0_g3_1_prepared_submission_adversarial_suite(tmp_path: Path, monkeypat
         actor=_cli_actor(),
         activate=False,
         disclosure_stream=io.StringIO(),
-        require_class_a_for_multiwriter=False,
     )
     assert replayed.outcome == "committed"
     assert replayed.operation_id == disclosed_op_id
@@ -536,7 +532,6 @@ def test_p0_g3_1_prepared_submission_adversarial_suite(tmp_path: Path, monkeypat
             actor=_cli_actor(),
             activate=False,
             disclosure_stream=io.StringIO(),
-            require_class_a_for_multiwriter=False,
         )
     assert conflict_err.value.code == "idempotency_key_conflict"
     assert isinstance(conflict_err.value.__cause__, kernel.ConflictError)
@@ -552,7 +547,6 @@ def test_p0_g3_1_prepared_submission_adversarial_suite(tmp_path: Path, monkeypat
     fresh_store = project.ProjectStore(
         shared_root,
         storage=storage.DurableStore(codec=_CODEC),
-        require_class_a_for_multiwriter=False,
     )
     reopened_manifest = fresh_store.reader.read_submission_manifest(prepared_only.operation_id)
     assert reopened_manifest is not None and reopened_manifest.state == "PREPARED"
@@ -566,7 +560,6 @@ def test_p0_g3_1_prepared_submission_adversarial_suite(tmp_path: Path, monkeypat
         activate=False,
         disclosure_stream=io.StringIO(),
         project_store=fresh_store,
-        require_class_a_for_multiwriter=False,
     )
     assert recovered.outcome == "committed"
     assert recovered.operation_id == prepared_only.operation_id.value
@@ -606,7 +599,6 @@ def test_p0_g3_1_prepared_submission_adversarial_suite(tmp_path: Path, monkeypat
             actor=_cli_actor(),
             activate=True,
             disclosure_stream=io.StringIO(),
-            require_class_a_for_multiwriter=False,
         )
         assert batch_res.outcome == "committed"
         assert len(batch_res.task_ids) == 3
@@ -652,7 +644,6 @@ def test_p0_g3_2_oneshot_hung_subprocess_timeout_zero_main_io(tmp_path: Path, mo
         activate=False,
         disclosure_stream=io.StringIO(),
         project_store=store,
-        require_class_a_for_multiwriter=False,
     )
     assert sub.outcome == "committed" and len(sub.task_ids) == 1
     task_id = kernel.TaskId(sub.task_ids[0])
@@ -1109,21 +1100,8 @@ def _seed_running_task_for_worker(
     shared_root: Path,
 ) -> tuple[project.ProjectStore, project.TaskAggregate]:
     durable = storage.DurableStore(codec=_CODEC)
-    store = project.ProjectStore(shared_root, storage=durable, require_class_a_for_multiwriter=True)
+    store = project.ProjectStore(shared_root, storage=durable)
     store.initialize_project(actor=_cli_actor(), project_id=_PROJECT_ID)
-    store.write_mount_qualification(
-        project.MountQualificationRecord(
-            qualified=True,
-            qualification_mode="two_endpoint",
-            class_a_qualified=True,
-            canonical_shared_root=os.fspath(shared_root),
-            qualified_at=_NOW_UTC,
-            endpoints=("node-a", "node-b"),
-            report_digest=kernel.Digest("b" * 64),
-            checks=tuple((name, True) for name in sorted(project.REQUIRED_CLASS_A_CHECKS)),
-        ),
-        actor=_cli_actor(),
-    )
     store.register_machine(
         project.RegisterMachineRequest(
             machine_name=_MACHINE,
@@ -1219,7 +1197,6 @@ def _seed_running_task_for_worker(
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=True,
     )
 
     def _build(_cur: project.TaskAggregate | None) -> tuple[project.TaskAggregate, Any, tuple[Any, ...]]:
@@ -1600,7 +1577,6 @@ def test_p0_g3_5_composite_sink_notification_dedup_and_notify_test_isolation(
         shared_root,
         storage=durable,
         projection_sink=late_sink,
-        require_class_a_for_multiwriter=False,
     )
     store.initialize_project(actor=_cli_actor(), project_id=_PROJECT_ID)
     proj_sink = ProjectionSinkImpl(store, default_actor=_cli_actor(), storage=durable, locks=store.locks)
@@ -1636,7 +1612,6 @@ def test_p0_g3_5_composite_sink_notification_dedup_and_notify_test_isolation(
         activate=False,
         disclosure_stream=io.StringIO(),
         project_store=store,
-        require_class_a_for_multiwriter=False,
     )
     assert sub.outcome == "committed" and len(sub.task_ids) == 1
     tid = kernel.TaskId(sub.task_ids[0])
@@ -1651,7 +1626,7 @@ def test_p0_g3_5_composite_sink_notification_dedup_and_notify_test_isolation(
         cancel_res = cancel_tasks(
             shared_root,
             frozen,
-            options=CommandStoreOptions(actor=_cli_actor(), store=store, require_class_a_for_multiwriter=False),
+            options=CommandStoreOptions(actor=_cli_actor(), store=store),
         )
     storage.locks.assert_lock_stack_empty()
     assert any(

@@ -124,7 +124,6 @@ def _make_env(tmp_path: Path) -> dict[str, Any]:
         locks=locks,
         scope_fences=scope_fences,
         projection_sink=sink,
-        require_class_a_for_multiwriter=False,
     )
     tasks = TaskCellStore(layout, storage=store, locks=locks, blob_store=blobs)
     groups = GroupCellStore(layout, storage=store, locks=locks)
@@ -159,7 +158,6 @@ def _make_env(tmp_path: Path) -> dict[str, Any]:
         group_store=groups,
         project_tx=tx,
         projection_sink=sink,
-        require_class_a_for_multiwriter=False,
     )
     pages = SubmissionPagesStore(layout, storage=store, locks=locks)
     submissions = SubmissionService(
@@ -176,7 +174,6 @@ def _make_env(tmp_path: Path) -> dict[str, Any]:
         dependency_graph=deps,
         project_tx=tx,
         projection_sink=sink,
-        require_class_a_for_multiwriter=False,
     )
     cleanup = CleanupService(
         layout,
@@ -191,7 +188,6 @@ def _make_env(tmp_path: Path) -> dict[str, Any]:
         dependency_graph=deps,
         project_tx=tx,
         projection_sink=sink,
-        require_class_a_for_multiwriter=False,
     )
     return {
         "layout": layout,

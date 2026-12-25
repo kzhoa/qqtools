@@ -60,7 +60,7 @@ def _init_project(tmp_path: Path) -> tuple[Path, Path, storage.DurableStore, pro
     shared_root = tmp_path / "shared" / ".qexp"
     runtime_root = tmp_path / "runtime"
     runtime_root.mkdir(parents=True, exist_ok=True)
-    proj = project.ProjectStore(shared_root, storage=store, require_class_a_for_multiwriter=False)
+    proj = project.ProjectStore(shared_root, storage=store)
     proj.initialize_project(actor=_agent_actor(), project_id=_PID, updated_at=_OLD_UTC)
     return shared_root, runtime_root, store, proj
 

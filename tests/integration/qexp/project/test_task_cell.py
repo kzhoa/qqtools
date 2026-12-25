@@ -129,7 +129,6 @@ def _setup(
         project_id=_PROJECT_ID,
         storage=storage,
         locks=locks,
-        require_class_a_for_multiwriter=False,
     )
     store = TaskCellStore(layout, storage=storage, locks=locks, blob_store=blobs)
     return layout, storage, locks, blobs, tx, store

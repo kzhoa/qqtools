@@ -218,7 +218,7 @@ class _ReadyEnv:
         self.m1 = kernel.MachineName("m1")
         self.store = DurableStore()
         self.root = tmp_path / "shared" / ".qexp"
-        self.proj = project.ProjectStore(self.root, storage=self.store, require_class_a_for_multiwriter=False)
+        self.proj = project.ProjectStore(self.root, storage=self.store)
         self.proj.initialize_project(actor=_actor(), project_id=self.pid, updated_at=_NOW_DT)
         self.layout = self.proj.layout
         self.locks = self.proj.locks
@@ -231,7 +231,6 @@ class _ReadyEnv:
             storage=self.store,
             locks=self.locks,
             scope_fences=self.fences,
-            require_class_a_for_multiwriter=False,
         )
         self.ready = ReadyIndex(
             self.layout, project_id=self.pid, storage=self.store, locks=self.locks, project_store=self.proj

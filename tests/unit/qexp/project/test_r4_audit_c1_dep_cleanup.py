@@ -39,7 +39,6 @@ def _setup_store(tmp_path: Path) -> tuple[ProjectStore, kernel.VerifiedActor, ke
         shared,
         storage=dstore,
         now_fn=lambda: datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc),
-        require_class_a_for_multiwriter=False,
     )
     mach = kernel.MachineName("gpu-a")
     rt = kernel.RuntimeId(_RT_A)

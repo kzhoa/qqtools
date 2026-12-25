@@ -173,7 +173,7 @@ def _make_env(
 ) -> tuple[project.ProjectStore, runner.RunnerContext, project.ObligationStore, storage.DurableStore]:
     root = tmp_path / "shared" / ".qexp"
     durable = storage.DurableStore()
-    store = project.ProjectStore(root, storage=durable, locks=locks, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(root, storage=durable, locks=locks)
     store.initialize_project(actor=_CLI, project_id=_PROJECT_ID, updated_at=now_dt)
     store.register_machine(
         project.RegisterMachineRequest(
@@ -284,7 +284,6 @@ def _put_task(
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     placement = (
         kernel.TaskPlacement(mode=kernel.PlacementMode.GROUP)
@@ -743,9 +742,7 @@ def test_p0_worker_remove_epoch_guard_and_concurrent_runner_double_run(
         assert term.status == "committed"
 
     # Synchronize two independent runners strictly INSIDE Phase 2 (after both select the same obligation).
-    store_b = project.ProjectStore(
-        root, storage=storage.DurableStore(), locks=locks_b, require_class_a_for_multiwriter=False
-    )
+    store_b = project.ProjectStore(root, storage=storage.DurableStore(), locks=locks_b)
     ctx_a_due = runner.RunnerContext(
         project_id=_PROJECT_ID,
         layout=layout,
@@ -1115,7 +1112,6 @@ def test_p0_ad02_worker_local_cleanup_intent_ack_roundtrip_and_live_dependent(
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     dep_graph = DependencyGraphStore(
         store.layout,
@@ -1358,9 +1354,7 @@ def test_p0_ab01_concurrent_phase2_double_run_and_lock_order(
     locks_b = project.ProjectLockManager(layout, hierarchy=rec_b)
 
     store_a, ctx_a, _obl_store, _durable = _make_env(tmp_path, locks=locks_a)
-    store_b = project.ProjectStore(
-        root, storage=storage.DurableStore(), locks=locks_b, require_class_a_for_multiwriter=False
-    )
+    store_b = project.ProjectStore(root, storage=storage.DurableStore(), locks=locks_b)
     ctx_b = runner.RunnerContext(
         project_id=_PROJECT_ID,
         layout=layout,
@@ -1574,7 +1568,6 @@ def test_p0_ab01_closed_gc_schema_ex_race_protection_and_cow_reclaim(
         root,
         storage=storage.DurableStore(),
         locks=project.ProjectLockManager(layout, hierarchy=_ReuseLockHierarchy()),
-        require_class_a_for_multiwriter=False,
     )
     enq_race = obl_store.enqueue_obligation(
         obligation_id=kernel.OperationId("obl-gc-reuse-race"),
@@ -1656,7 +1649,6 @@ def test_p0_ab01_closed_gc_schema_ex_race_protection_and_cow_reclaim(
         root,
         storage=storage.DurableStore(),
         locks=project.ProjectLockManager(layout, hierarchy=rec_b),
-        require_class_a_for_multiwriter=False,
     )
     ctx_b = runner.RunnerContext(
         project_id=_PROJECT_ID,

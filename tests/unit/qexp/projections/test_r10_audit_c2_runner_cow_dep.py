@@ -111,7 +111,7 @@ def _runner_ctx(store: project.ProjectStore) -> RunnerContext:
 
 def _setup_dep(tmp_path: Path):
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     actor = _actor()
     store.initialize_project(actor=actor, project_id=_PROJECT_ID, updated_at=_UTC)
     fences = project.ScopeFenceStore(store.layout, project_id=_PROJECT_ID, storage=durable, locks=store.locks)
@@ -122,7 +122,6 @@ def _setup_dep(tmp_path: Path):
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     dep_idx = _dep_index.DependencyIndex(
         store.layout,
@@ -182,7 +181,7 @@ def test_t2_p0_1_runner_yields_winner_cont_when_phase1_consumes_140k_for_project
 ) -> None:
     """When Phase 1 consumes ~140 KiB of a 256 KiB budget, runner preserves winner_cont instead of dead-zoning."""
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     actor = _actor()
     store.initialize_project(actor=actor, project_id=_PROJECT_ID, updated_at=_UTC)
 

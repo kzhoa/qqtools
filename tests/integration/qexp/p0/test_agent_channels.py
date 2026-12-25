@@ -1004,7 +1004,6 @@ _REAL_WORKER_BODY = """
         return ProjectStore(
             Path(env.canonical_shared_root),
             storage=DurableStore(),
-            require_class_a_for_multiwriter=False,
         )
 
     def handle_observe(env, actor, fence, budget):
@@ -2106,7 +2105,7 @@ def test_p0_c2_two_hung_workers_healthy_b_renewal_and_primary_claim_under_15s(tm
 
         # Initialize a REAL ProjectStore on proj-b with custom LeasePolicy(ttl_seconds=45, renew_interval_seconds=5.0).
         b_shared = Path(b_b.shared_root)
-        proj_store = ProjectStore(b_shared, storage=DurableStore(), require_class_a_for_multiwriter=False)
+        proj_store = ProjectStore(b_shared, storage=DurableStore())
         cli_actor = VerifiedActor.for_principal(PrincipalKind.CLI, machine_name=_MACH)
         agent_actor = VerifiedActor.for_principal(
             PrincipalKind.LIVE_AGENT,

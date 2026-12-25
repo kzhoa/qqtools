@@ -20,12 +20,10 @@ from qqtools.plugins.qexp.app.commands.wait_logs import run_timed_wait_setup_iso
 from qqtools.plugins.qexp.project import (
     CommitClaimRequest,
     CommitTerminalRequest,
-    MountQualificationRecord,
     ProjectStore,
     SubmissionItemInput,
     SubmissionRequest,
 )
-from qqtools.plugins.qexp.project.config import REQUIRED_CLASS_A_CHECKS
 from qqtools.plugins.qexp.projections.observation import ObservationIndex
 from qqtools.plugins.qexp.projections.sink import ProjectionSinkImpl
 from qqtools.plugins.qexp.storage import DurableStore
@@ -154,18 +152,7 @@ def _setup_project_with_tasks(tmp_path: Path) -> tuple[Path, Path, Path]:
 
     cli_actor = kernel.VerifiedActor.for_principal(kernel.PrincipalKind.CLI, machine_name=_MACHINE)
     durable = DurableStore()
-    store = ProjectStore(res.shared_root, storage=durable, require_class_a_for_multiwriter=False)
-    cert = MountQualificationRecord(
-        qualified=True,
-        qualification_mode="two_endpoint",
-        class_a_qualified=True,
-        canonical_shared_root=str(res.shared_root),
-        qualified_at="2026-12-22T00:00:00Z",
-        endpoints=("node-a", "node-b"),
-        report_digest=kernel.Digest("a" * 64),
-        checks={name: True for name in REQUIRED_CLASS_A_CHECKS},
-    )
-    store.write_mount_qualification(cert, actor=cli_actor)
+    store = ProjectStore(res.shared_root, storage=durable)
 
     now = datetime.now(timezone.utc)
     existing_reg = store.reader.read_machine_registration(_MACHINE, ensure_durable=False)

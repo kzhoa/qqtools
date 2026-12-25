@@ -102,7 +102,6 @@ def _setup(tmp_path: Path) -> tuple[ProjectLayout, DurableStore, TaskCellStore, 
         storage=store,
         locks=locks,
         task_store=tasks,
-        require_class_a_for_multiwriter=False,
     )
     return layout, store, tasks, lifecycle
 
@@ -339,7 +338,6 @@ def _seed_failed_task(
         project_id=_PROJECT_ID,
         storage=tasks._storage,
         locks=tasks._locks,
-        require_class_a_for_multiwriter=False,
     )
     res = tasks.publish_task_via_tx(
         tx_for_seed,
@@ -530,7 +528,7 @@ def test_retry_rejects_stale_historical_attempt_number(tmp_path: Path) -> None:
 
 def test_retry_rejects_stale_frozen_attempt_and_group_and_rev(tmp_path: Path) -> None:
     layout, store, tasks, lifecycle = _setup(tmp_path)
-    ps = ProjectStore(layout.shared_root, storage=store, require_class_a_for_multiwriter=False)
+    ps = ProjectStore(layout.shared_root, storage=store)
     ps.create_group(
         _GROUP,
         worker_set={
@@ -603,7 +601,7 @@ def test_retry_rejects_stale_frozen_attempt_and_group_and_rev(tmp_path: Path) ->
 
 def test_freeze_task_captures_failed_attempt_id_and_group_and_forwards_in_retry_tasks(tmp_path: Path) -> None:
     layout, store, tasks, _lifecycle = _setup(tmp_path)
-    ps = ProjectStore(layout.shared_root, storage=store, require_class_a_for_multiwriter=False)
+    ps = ProjectStore(layout.shared_root, storage=store)
     ps.create_group(
         _GROUP,
         worker_set={
@@ -728,7 +726,6 @@ def test_retry_rejects_noncanonical_archive_ref_path(tmp_path: Path) -> None:
         project_id=_PROJECT_ID,
         storage=tasks._storage,
         locks=tasks._locks,
-        require_class_a_for_multiwriter=False,
     )
     tasks.publish_task_via_tx(
         tx_for_seed,

@@ -50,7 +50,6 @@ def _init_project(tmp_path: Path) -> tuple[ProjectStore, MonotonicProjectionPubl
         root,
         storage=storage.DurableStore(),
         projection_sink=NULL_PROJECTION_SINK,
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: _T0,
     )
     store.initialize_project(actor=_CLI_ACTOR, updated_at=_ts(0))
@@ -421,7 +420,6 @@ def test_committed_submission_clears_via_live_projection_sink(tmp_path: Path) ->
         root,
         storage=durable,
         projection_sink=fwd,  # type: ignore[arg-type]
-        require_class_a_for_multiwriter=False,
         now_fn=lambda: _T0,
     )
     store.initialize_project(actor=_CLI_ACTOR, updated_at=_ts(0))

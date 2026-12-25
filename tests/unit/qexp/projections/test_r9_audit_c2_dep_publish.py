@@ -85,7 +85,7 @@ def _sub_budget(*, items: int = 64, ops: int = 256, nbytes: int = _SUB_BYTES) ->
 def _setup_dep(tmp_path: Path):
     durable = storage.DurableStore()
     root = tmp_path / "shared" / ".qexp"
-    store = project.ProjectStore(root, storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(root, storage=durable)
     actor = _actor()
     store.initialize_project(actor=actor, project_id=_PROJECT_ID, updated_at=_UTC)
     layout = store.layout
@@ -98,7 +98,6 @@ def _setup_dep(tmp_path: Path):
         storage=durable,
         locks=locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     idx = _dep_index.DependencyIndex(
         layout,

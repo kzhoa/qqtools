@@ -54,9 +54,7 @@ def _init_project(
     res = setup_lifecycle.init_project(root / "shared", project_id="proj-r2-glue")
     durable = s.DurableStore()
     forwarder = worker_entry._ForwardingSink()
-    store = p.ProjectStore(
-        res.shared_root, storage=durable, projection_sink=forwarder, require_class_a_for_multiwriter=False
-    )
+    store = p.ProjectStore(res.shared_root, storage=durable, projection_sink=forwarder)
     cli = k.VerifiedActor.for_principal(
         k.PrincipalKind.CLI,
         machine_name=machines[0] if machines else _M1,

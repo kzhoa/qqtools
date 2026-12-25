@@ -784,7 +784,7 @@ def test_list_task_attempts_populates_next_cursor_has_more_and_total_count(tmp_p
     rt.mkdir(parents=True, exist_ok=True)
     store = storage.DurableStore()
     actor = kernel.VerifiedActor.for_principal(kernel.PrincipalKind.CLI, machine_name=kernel.MachineName("m1"))
-    proj = project.ProjectStore(root, storage=store, require_class_a_for_multiwriter=False)
+    proj = project.ProjectStore(root, storage=store)
     proj.initialize_project(
         actor=actor,
         project_id=ProjectId("proj-page-real"),

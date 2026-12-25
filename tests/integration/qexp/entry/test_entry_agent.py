@@ -490,7 +490,6 @@ def test_live_daemon_idle_gpu_does_not_starve_cpu_only_task(
     from qqtools.plugins.qexp.app.commands import submission as sub_cmd
     from qqtools.plugins.qexp.execution.process_probe import current_process_identity_parts
     from qqtools.plugins.qexp.machine.external_vram import NvmlGpuSample
-    from qqtools.plugins.qexp.project.config import REQUIRED_CLASS_A_CHECKS, MountQualificationRecord
     from qqtools.plugins.qexp.project.registration import RegisterMachineRequest
     from qqtools.plugins.qexp.project.scope_fence import CommitScopeRebuildRequest
     from qqtools.plugins.qexp.project.submission import SubmissionItemInput, SubmissionRequest
@@ -510,7 +509,7 @@ def test_live_daemon_idle_gpu_does_not_starve_cpu_only_task(
 
     project_id = kernel.ProjectId("proj-gpu-cpu-live")
     reg_gen = kernel.Incarnation("inc-gpu-cpu-0001")
-    store = project.ProjectStore(shared_root, storage=storage.DurableStore(), require_class_a_for_multiwriter=True)
+    store = project.ProjectStore(shared_root, storage=storage.DurableStore())
     cli_actor = kernel.VerifiedActor.for_principal(kernel.PrincipalKind.CLI, machine_name=machine_name)
     store.initialize_project(actor=cli_actor, project_id=project_id)
     cat_snap = store.reader.read_scope_fence(kernel.ScopeKey("ready:catalog"))
@@ -530,19 +529,6 @@ def test_live_daemon_idle_gpu_does_not_starve_cpu_only_task(
             ),
             actor=cli_actor,
         )
-    store.write_mount_qualification(
-        MountQualificationRecord(
-            qualified=True,
-            qualification_mode="two_endpoint",
-            class_a_qualified=True,
-            canonical_shared_root=os.fspath(shared_root),
-            qualified_at=now_utc,
-            endpoints=("node-a", "node-b"),
-            report_digest=kernel.Digest("a" * 64),
-            checks=tuple((c, True) for c in sorted(REQUIRED_CLASS_A_CHECKS)),
-        ),
-        actor=cli_actor,
-    )
     host_id, _boot_id, _pid_ns, _pid, _ticks = current_process_identity_parts()
     store.register_machine(
         RegisterMachineRequest(

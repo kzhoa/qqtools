@@ -327,6 +327,8 @@ optim:
 - For non-plateau schedulers, `step_on=optimizer_step` means scheduler hyperparameters are interpreted in completed optimizer-update units
 - For non-plateau schedulers, `step_on=valid_end` means scheduler hyperparameters are interpreted in validation-trigger units
 
+See [ADR-QPIPELINE-0003](../adr/qpipeline/0003-scheduler-step-trigger-semantics.md).
+
 ##### Cosine Annealing
 
 ```yaml
@@ -488,6 +490,11 @@ optim:
 
 ### ema_params (Exponential Moving Average Parameters)
 
+With EMA enabled, resuming via `ckp_file` requires a non-null `ema_state_dict`.
+A missing value raises `ValueError` before restoring any component.
+For a new EMA stage, use [weight initialization or offline conversion](../guides/qpipeline.md#enabling-ema-from-a-non-ema-checkpoint).
+See [ADR-QPIPELINE-0006](../adr/qpipeline/0006-strict-ema-checkpoint-resume-and-manual-migration.md).
+
 EMA maintains a moving average of model parameters, usually with better generalization.
 
 ```yaml
@@ -571,6 +578,8 @@ runner:
 
 When `accum_grad=N`, an optimizer step normally occurs after every `N` microbatches. If an epoch ends with an incomplete accumulation window, the remaining gradients are applied at epoch end, and that optimizer update also increments `global_step`.
 
+See [ADR-QPIPELINE-0002](../adr/qpipeline/0002-gradient-accumulation-step-semantics.md).
+
 In `run_mode: step`, the following values are measured in completed optimizer steps:
 
 - `global_step`
@@ -626,7 +635,18 @@ runner:
   - `run_mode='step'`: Controlled by explicit `max_steps`, or by an inferred `max_steps` derived from `max_epochs`, train-loader length, and `accum_grad`; `max_epochs` can also remain as a secondary epoch cap
   - `max_steps` in epoch mode is ignored with a warning
 
+See [ADR-QPIPELINE-0001](../adr/qpipeline/0001-runner-boundary-ownership.md).
+
 ### eval_interval (Evaluation Interval)
+
+At each boundary the runner reads `task.val_loader` and `task.test_loader` once and shares
+the same snapshot across standard and EMA evaluation. Each accepts `None`, one loader, or a nonempty ordered mapping
+of names to loaders. The task reduces the full stage result via `post_metrics_to_value`.
+Raw loader metrics remain available. Only the test stage may omit its score by returning `None`.
+
+An absent target leaves best-model tracking, patience and metric-driven scheduler state
+unchanged. The current score clears while the latest valid score persists. Other boundary
+events still run. See [ADR-QPIPELINE-0004](../adr/qpipeline/0004-task-owned-evaluation-semantics.md).
 
 ```yaml
 runner:
@@ -679,6 +699,12 @@ runner:
   - Protects against interruption during long training
 
 ### checkpoint.regular_latest_only (Keep Latest Regular Checkpoint Only)
+
+Regular and completion checkpoints save finalized progress before advancing the epoch.
+Recovery skips consumed batches, advances once at natural exhaustion and rejects invalid
+cursors or an empty loader. It never replays finalization. A deliberately shortened epoch
+resumes like a partial epoch. Best checkpoints capture selection-time state and can omit
+later task changes. See [ADR-QPIPELINE-0005](../adr/qpipeline/0005-checkpoint-progress-cursor-semantics.md).
 
 ```yaml
 runner:

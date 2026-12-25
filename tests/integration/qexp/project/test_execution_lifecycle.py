@@ -175,7 +175,6 @@ def _setup(
         locks=locks,
         scope_fences=scope_fences,
         projection_sink=sink,
-        require_class_a_for_multiwriter=False,
     )
     tasks = TaskCellStore(layout, storage=store, locks=locks)
     service = ExecutionLifecycleService(
@@ -325,7 +324,6 @@ def _seed_task(
         project_id=_PROJECT_ID,
         storage=tasks._storage,
         locks=tasks._locks,
-        require_class_a_for_multiwriter=False,
     )
     if extra_releases:
         res = tasks.publish_task_via_tx(
@@ -621,7 +619,6 @@ def test_commit_termination_signal_invariant_9_active_and_detached(tmp_path: Pat
         project_id=_PROJECT_ID,
         storage=tasks._storage,
         locks=tasks._locks,
-        require_class_a_for_multiwriter=False,
     )
     _attach_next_attempt(tasks, tx_helper, tid_det, 2, launch_consumed=True)
 
@@ -878,7 +875,6 @@ def test_consecutive_supersessions_spilling_cold_detached_and_historical_a1_sett
         project_id=_PROJECT_ID,
         storage=store,
         locks=locks,
-        require_class_a_for_multiwriter=False,
     )
     tid = _task_id(40)
     _seed_task(tasks, tid, phase="running", attempt_number=1, fencing_token=1, launch_consumed=True)
@@ -960,7 +956,7 @@ def test_cancel_task_and_retry_task_invariants(tmp_path: Path) -> None:
     from qqtools.plugins.qexp.project.group_cell import GroupObservationPolicy, GroupWorkerEntry
     from qqtools.plugins.qexp.project.store import ProjectStore
 
-    ProjectStore(_layout.shared_root, storage=_store, require_class_a_for_multiwriter=False).create_group(
+    ProjectStore(_layout.shared_root, storage=_store).create_group(
         _GROUP,
         worker_set={
             _MACHINE.value: GroupWorkerEntry(
@@ -1123,7 +1119,6 @@ def test_ack_release_due_hot_cold_and_idempotent(tmp_path: Path) -> None:
         project_id=_PROJECT_ID,
         storage=store,
         locks=locks,
-        require_class_a_for_multiwriter=False,
     )
     for filler_idx in range(1, 40):
         head = tasks.read_task(tid, ensure_durable=True)
@@ -1433,7 +1428,6 @@ def test_ack_release_due_rejects_sealed_rejected_same_tx_decision(tmp_path: Path
         project_id=_PROJECT_ID,
         storage=store,
         locks=locks,
-        require_class_a_for_multiwriter=False,
     )
     head = tasks.read_task(tid, ensure_durable=True)
     assert head is not None and head.rev is not None

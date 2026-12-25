@@ -132,7 +132,7 @@ def _runner_ctx(store: project.ProjectStore) -> RunnerContext:
 
 def _setup_dep(tmp_path: Path):
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     actor = _actor()
     store.initialize_project(actor=actor, project_id=_PROJECT_ID, updated_at=_UTC)
     fences = project.ScopeFenceStore(store.layout, project_id=_PROJECT_ID, storage=durable, locks=store.locks)
@@ -143,7 +143,6 @@ def _setup_dep(tmp_path: Path):
         storage=durable,
         locks=store.locks,
         scope_fences=fences,
-        require_class_a_for_multiwriter=False,
     )
     dep_idx = _dep_index.DependencyIndex(
         store.layout,
@@ -461,7 +460,7 @@ def test_t2_p0_5_runner_preserves_winner_cont_on_headroom_or_phase2_exhaustion(
     tmp_path: Path, bytes_limit: int, p1_consumed: int
 ) -> None:
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     actor = _actor()
     store.initialize_project(actor=actor, project_id=_PROJECT_ID, updated_at=_UTC)
     obl_id = _seed_repair_obligation(store, durable, actor)
@@ -505,7 +504,7 @@ def test_t2_p0_5_runner_preserves_winner_cont_on_headroom_or_phase2_exhaustion(
 
 def test_t2_p0_5_safety_net_does_not_drop_changed_cursor_phase3_commit(tmp_path: Path) -> None:
     durable = storage.DurableStore()
-    store = project.ProjectStore(tmp_path / ".qexp", storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(tmp_path / ".qexp", storage=durable)
     actor = _actor()
     store.initialize_project(actor=actor, project_id=_PROJECT_ID, updated_at=_UTC)
     obl_id = _seed_repair_obligation(store, durable, actor)

@@ -78,7 +78,7 @@ def _find_in_shard(shard_hex: str, count: int, *, start_seed: int = 1) -> list[k
 def _setup(tmp_path: Path):
     store = storage.DurableStore()
     root = tmp_path / "shared" / ".qexp"
-    proj = project.ProjectStore(root, storage=store, require_class_a_for_multiwriter=False)
+    proj = project.ProjectStore(root, storage=store)
     proj.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     layout = proj.layout
     locks = proj.locks
@@ -89,7 +89,6 @@ def _setup(tmp_path: Path):
         storage=store,
         locks=locks,
         scope_fences=project.ScopeFenceStore(layout, project_id=_PROJECT_ID, storage=store, locks=locks),
-        require_class_a_for_multiwriter=False,
     )
     verifier = CoverageVerifier(
         layout, project_id=_PROJECT_ID, reader=proj.reader, storage=store, locks=locks.hierarchy

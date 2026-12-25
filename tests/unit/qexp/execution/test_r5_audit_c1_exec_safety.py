@@ -176,7 +176,6 @@ def _setup_project(tmp_path: Path) -> tuple[ProjectLayout, TaskCellStore, Execut
         storage=storage,
         locks=locks,
         scope_fences=scope_fences,
-        require_class_a_for_multiwriter=False,
     )
     tasks = TaskCellStore(layout, storage=storage, locks=locks)
     service = ExecutionLifecycleService(

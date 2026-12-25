@@ -214,7 +214,7 @@ def _new_project(
 ) -> tuple[project.ProjectStore, storage.DurableStore, QueryFacade, Path]:
     dstore = storage.DurableStore()
     root = tmp_path / "shared" / ".qexp"
-    store = project.ProjectStore(root, storage=dstore, require_class_a_for_multiwriter=False, now_fn=lambda: _T1)
+    store = project.ProjectStore(root, storage=dstore, now_fn=lambda: _T1)
     agent = _agent_actor()
     store.initialize_project(actor=agent, project_id=_PROJECT_ID, updated_at=_T0)
     store.register_machine(

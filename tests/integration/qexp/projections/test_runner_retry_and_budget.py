@@ -70,7 +70,7 @@ def _make_env(
 ) -> tuple[project.ProjectStore, runner.RunnerContext, project.ObligationStore, LocalEligibilityStore | None]:
     root = tmp_path / "shared" / ".qexp"
     durable = storage.DurableStore()
-    store = project.ProjectStore(root, storage=durable, require_class_a_for_multiwriter=False)
+    store = project.ProjectStore(root, storage=durable)
     store.initialize_project(actor=_CLI, project_id=_PROJECT_ID, updated_at=now_dt)
     store.register_machine(
         project.RegisterMachineRequest(
@@ -845,7 +845,6 @@ def test_concurrent_agent_and_cli_select_same_obligation_converges(
     store_agent = project.ProjectStore(
         store_cli.layout.shared_root,
         storage=storage.DurableStore(),
-        require_class_a_for_multiwriter=False,
     )
     ctx_agent = runner.RunnerContext(
         project_id=_PROJECT_ID,

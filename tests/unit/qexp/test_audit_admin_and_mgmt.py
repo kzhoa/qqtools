@@ -121,7 +121,7 @@ def test_a2_1_clean_limits_rejected_at_parser_and_command(tmp_path: Path) -> Non
     rt, proj, shared_root = _setup_env(tmp_path)
     _commit_terminal_task(shared_root, name="done-1")
     with pytest.raises(UsageError):
-        admin_ops.clean_project(shared_root, task_ids=(), max_steps=0, require_class_a_for_multiwriter=False)
+        admin_ops.clean_project(shared_root, task_ids=(), max_steps=0)
 
 
 # ---------------------------------------------------------------------------
@@ -220,7 +220,7 @@ def test_a1_17_agent_config_external_vram_wiring(tmp_path: Path) -> None:
 
 def test_a2_16_bulk_move_queued_preserves_queue_rank_order(tmp_path: Path) -> None:
     rt, proj, shared_root = _setup_env(tmp_path)
-    pstore = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    pstore = ProjectStore(shared_root, storage=DurableStore())
     act = _actor()
     sub = submit_tasks(
         SubmissionRequest(
@@ -392,7 +392,7 @@ def test_a2_23_admin_repair_budget_and_retry_intervention(tmp_path: Path) -> Non
         assert exc.value.code == 2
 
     rt, proj, shared_root = _setup_env(tmp_path)
-    pstore = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    pstore = ProjectStore(shared_root, storage=DurableStore())
     act = _actor()
     oid = kernel.OperationId("op-interv-1")
     ostore = ObligationStore(pstore.layout, storage=DurableStore(), locks=pstore.locks)
@@ -558,7 +558,7 @@ def test_a2_28_group_list_pagination_beyond_300(tmp_path: Path) -> None:
 
 def test_a2_30_project_config_show_includes_redacted_notification(tmp_path: Path) -> None:
     rt, proj, shared_root = _setup_env(tmp_path)
-    pstore = ProjectStore(shared_root, storage=DurableStore(), require_class_a_for_multiwriter=False)
+    pstore = ProjectStore(shared_root, storage=DurableStore())
     pid = pstore.reader.read_project_identity().project_id.value
 
     rc1, out1, err1 = _cli(["project", "config", "show", "--json"], rt=rt, cwd=proj)

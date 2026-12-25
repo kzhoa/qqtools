@@ -1150,7 +1150,6 @@ def test_s2_4_real_project_store_register_machine_enforces_expected_retired_gene
         tmp_path / "shared",
         storage=DurableStore(),
         now_fn=lambda: clock_now[0],
-        require_class_a_for_multiwriter=False,
     )
     pstore.initialize_project(actor=actor, project_id=ProjectId(_PID))
     reg_old = pstore.register_machine(

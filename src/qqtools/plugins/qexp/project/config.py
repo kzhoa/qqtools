@@ -385,23 +385,6 @@ class ProjectConfigStore:
     ) -> MountQualificationRecord:
         return self._write("mount_qualification", record, mutation_fence)
 
-    def require_multiwriter_qualified(self) -> MountQualificationRecord:
-        """Fail-closed gate rejecting missing, simulated, incomplete, failed, or mismatched-root certificates."""
-        record = self.read_mount_qualification()
-        expected_root = os.fspath(self._layout.shared_root)
-        _require(
-            record is not None, "mount_unqualified", f"Missing certificate at {expected_root!r}.", fail_closed=True
-        )
-        assert record is not None
-        checks: tuple[tuple[str, bool], ...] = record.checks  # type: ignore[assignment]
-        errors = _class_a_evidence_errors(record.qualification_mode, record.endpoints, checks)
-        if not record.qualified or not record.class_a_qualified:
-            errors.append("mount is not Class A qualified")
-        if record.canonical_shared_root != expected_root:
-            errors.append(f"canonical_shared_root {record.canonical_shared_root!r} != {expected_root!r}")
-        _require(not errors, "mount_unqualified", f"Unqualified mount: {'; '.join(errors)}.", fail_closed=True)
-        return record
-
 
 __all__ = (
     "DEFAULT_PROGRESS_INTERVAL_SECONDS",

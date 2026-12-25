@@ -58,7 +58,7 @@ def _tid(seed: int) -> kernel.TaskId:
 def _setup(tmp_path: Path):
     store = storage.DurableStore()
     root = tmp_path / "shared" / ".qexp"
-    proj = project.ProjectStore(root, storage=store, require_class_a_for_multiwriter=False)
+    proj = project.ProjectStore(root, storage=store)
     proj.initialize_project(actor=_actor(), project_id=_PROJECT_ID, updated_at=_UTC)
     layout = proj.layout
     locks = proj.locks
