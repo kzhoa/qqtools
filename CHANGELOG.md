@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v1.5.1
+
+- `qexp` (compatibility level L1 from v1.5.0):
+  - Register additional machines directly with `qexp project register PATH`. Missing or failed Class A mount reports no longer block registration, submission, or scheduling. Shared storage still needs reliable cross-host locking, atomic hard links, visibility after lock handoff, and durable file and directory sync.
+  - Keep `qexp admin qualify-mount` as an optional diagnostic. The probe uses Linux boot UUIDs to avoid comparing monotonic timestamps across hosts whose containers share an image machine ID. Run both endpoints with the same qexp version.
+  - Accept symlinks to Project directories in the CLI and save the physical path. Continue to reject linked `.qexp` directories and archive paths. Guard physical path resolution under machine locks.
+  - Upgrade from v1.5.0 one machine at a time with `python -m pip install --upgrade qqtools==1.5.1` and `qexp agent restart`. Existing Format-7 projects need no migration. Older clients and agents may still enforce mount qualification until upgraded.
+
 ## v1.5.0
 
 - `qexp` (compatibility level L3 workload-drain clean-break cutover; owner-approved):
