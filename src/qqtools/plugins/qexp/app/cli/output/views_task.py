@@ -1032,9 +1032,23 @@ def render_summary(payload: Any, ctx: RenderContext) -> str:
     counts = _get(payload, "phase_counts")
     counts_map = counts if isinstance(counts, Mapping) else {}
     total_raw = _get(payload, "total_tasks")
+    active_sample = _seq(_get(payload, "active_sample"))
+    reclassified_blocked = sum(
+        1
+        for item in active_sample
+        if _normalize_ps_phase(sanitize_text(_unwrap(_get(item, "phase", _get(item, "state"))), empty="queued"))
+        == "queued"
+        and str(_unwrap(_get(item, "reason")) or "").strip().lower() == "dependencies_blocked"
+    )
     running_count = int(counts_map.get("running", 0) or 0) if verified else 0
-    queued_count = int(counts_map.get("queued", 0) or 0) if verified else 0
-    blocked_count = int(counts_map.get("blocked", 0) or 0) if verified else 0
+    raw_queued_count = int(counts_map.get("queued", 0) or 0) if verified else 0
+    raw_blocked_count = int(counts_map.get("blocked", 0) or 0) if verified else 0
+    blocked_shift = min(raw_queued_count, reclassified_blocked) if verified else 0
+    queued_count = raw_queued_count - blocked_shift
+    blocked_count = raw_blocked_count + blocked_shift
+    display_counts_map = (
+        {**counts_map, "queued": queued_count, "blocked": blocked_count} if blocked_shift > 0 else counts_map
+    )
     active_count = (running_count + queued_count + blocked_count) if verified else None
     failed = int(counts_map.get("failed", 0) or 0) if verified else None
 
@@ -1097,7 +1111,7 @@ def render_summary(payload: Any, ctx: RenderContext) -> str:
     hero_lines.extend(_hint_cues(payload, style))
 
     ctx_items = [
-        f"{label} {int(counts_map.get(label, 0) or 0)}" if verified else f"{label} {style.placeholder()}"
+        f"{label} {int(display_counts_map.get(label, 0) or 0)}" if verified else f"{label} {style.placeholder()}"
         for label in _PHASE_KEYS
     ]
     paused_q = _get(payload, "paused_queued_count")
@@ -1106,7 +1120,6 @@ def render_summary(payload: Any, ctx: RenderContext) -> str:
     hero_lines.append(render_context_line(ContextLine(tuple(ctx_items)), style))
 
     blocks: list[str | None] = ["\n".join(hero_lines)]
-    active_sample = _seq(_get(payload, "active_sample"))
     failed_sample = _seq(_get(payload, "recent_failed_sample"))
     terminal_sample = _seq(_get(payload, "recent_terminal_sample"))
     all_sample = _seq(_get(payload, "sampled_tasks"))
@@ -1152,7 +1165,7 @@ def render_summary(payload: Any, ctx: RenderContext) -> str:
         if not sec_items:
             continue
         sec_count = (
-            int(counts_map.get(phase_key, len(sec_items)) or len(sec_items))
+            int(display_counts_map.get(phase_key, len(sec_items)) or len(sec_items))
             if verified and phase_key != "failed"
             else len(sec_items)
         )

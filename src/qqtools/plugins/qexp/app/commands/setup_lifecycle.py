@@ -1486,6 +1486,66 @@ def _is_verified_observe_event(event: Any, *, scope_kind: str) -> bool:
     )
 
 
+def _is_retryable_up_probe_event(event: Any) -> bool:
+    payload = getattr(event, "payload", None)
+    if (
+        event.authority_status is not AuthorityStatus.CURRENT
+        or event.effect_status is EffectStatus.UNKNOWN
+        or payload is None
+        or getattr(payload, "scope_kind", None) != "primary_demand"
+        or getattr(payload, "verdict", None) is not ProofVerdict.UNVERIFIED
+    ):
+        return False
+    reason = getattr(event, "reason", None)
+    return reason is None or reason.code in {"index_unavailable", "telemetry_unavailable"}
+
+
+def _probe_up_readiness(
+    paths: MachinePaths,
+    runtime_id: RuntimeId,
+    binding: ProjectBinding,
+    *,
+    timeout_seconds: float,
+    oneshot_port_factory: Callable[[Path, RuntimeId], Any] | None,
+) -> Any:
+    """Wait within ``timeout_seconds`` for initial machine telemetry and a verified primary-demand probe."""
+    budget_s = max(0.0, float(timeout_seconds))
+    deadline = time.monotonic() + budget_s
+    if oneshot_port_factory is None and budget_s > 0.0:
+        summary_file = ProjectLayout(binding.shared_root).machine_state_file(binding.machine_name, "summary")
+        pre_wait_deadline = min(deadline, time.monotonic() + min(budget_s * 0.6, max(0.0, budget_s - 1.0)))
+        while not summary_file.exists():
+            now = time.monotonic()
+            if now >= pre_wait_deadline:
+                break
+            time.sleep(min(0.05, pre_wait_deadline - now))
+
+    event: Any = None
+    while True:
+        remaining = max(0.05, deadline - time.monotonic()) if budget_s > 0.0 else 0.0
+        probe_start = time.monotonic()
+        event = _observe_isolated(
+            paths,
+            runtime_id,
+            binding,
+            scope_kind="primary_demand",
+            delegator=PrincipalKind.CLI,
+            capabilities=PrincipalCapabilities.OBSERVE,
+            registry_revision=ProjectRegistry(paths).load_uncached().revision,
+            timeout_seconds=remaining,
+            oneshot_port_factory=oneshot_port_factory,
+            require_enabled_binding=True,
+        )
+        probe_dur = time.monotonic() - probe_start
+        if _is_verified_observe_event(event, scope_kind="primary_demand") or not _is_retryable_up_probe_event(event):
+            return event
+        min_retry_budget = 0.05 if oneshot_port_factory is not None else max(0.5, probe_dur)
+        left = deadline - time.monotonic()
+        if left <= min_retry_budget:
+            return event
+        time.sleep(min(0.15, (left - min_retry_budget) * 0.5))
+
+
 def _check_local_quiescence(ledger: CapacityLedger, quiescence: Any) -> tuple[bool, ReasonRef | None]:
     if not ledger.census_summary().census_complete:
         boot = ledger.run_cold_start_census(blocking=False)
@@ -1630,17 +1690,12 @@ def execute_up(
 
     if outcome == "ready" and timeout_seconds is not None:
         ident, _ = _require_initialized_runtime(paths)
-        event = _observe_isolated(
+        event = _probe_up_readiness(
             paths,
             ident.runtime_id,
             binding,
-            scope_kind="primary_demand",
-            delegator=PrincipalKind.CLI,
-            capabilities=PrincipalCapabilities.OBSERVE,
-            registry_revision=ProjectRegistry(paths).load_uncached().revision,
             timeout_seconds=timeout_seconds,
             oneshot_port_factory=oneshot_port_factory,
-            require_enabled_binding=True,
         )
         if not _is_verified_observe_event(event, scope_kind="primary_demand"):
             outcome = "partial"

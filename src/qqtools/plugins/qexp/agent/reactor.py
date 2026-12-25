@@ -188,6 +188,24 @@ class ReactorTickOutcome:
     errors: tuple[str, ...] = ()
 
 
+def _gpu_probe_snapshot_changed(
+    prev: _lp.GpuProbeSnapshot | None,
+    curr: _lp.GpuProbeSnapshot,
+) -> bool:
+    if prev is None:
+        return True
+    prev_status = None if prev.gpu_view is None else prev.gpu_view.discovery_status
+    curr_status = None if curr.gpu_view is None else curr.gpu_view.discovery_status
+    return (
+        prev.status != curr.status
+        or prev_status != curr_status
+        or prev.visible_gpu_ids != curr.visible_gpu_ids
+        or prev.draining_gpu_ids != curr.draining_gpu_ids
+        or prev.external_busy_gpu_ids != curr.external_busy_gpu_ids
+        or prev.policy_revision != curr.policy_revision
+    )
+
+
 class AgentReactor:
     """Single-writer 6-phase reactor multiplexing port, lane, idle, and wakeup FDs."""
 
@@ -992,8 +1010,11 @@ class AgentReactor:
         if (gpu_slot := self._gpu_probe_slot) is not None:
 
             def _run_gpu_probe() -> None:
+                prev_probe = self._state.gpu_probe
                 if (snap := gpu_slot.drain_latest(now_mono=now, max_age_s=max_age)) is not None:
                     self._state.gpu_probe = snap
+                    if _gpu_probe_snapshot_changed(prev_probe, snap):
+                        self._dispatch.mark_snapshots_due(now_mono=now)
                 elif self._state.gpu_probe is not None:
                     self._state.gpu_probe = self._state.gpu_probe.expired(now_mono=now, max_age_s=max_age)
                 if not gpu_slot.is_busy() and (now - self._last_gpu_mono) >= self._state.loop_interval_s:

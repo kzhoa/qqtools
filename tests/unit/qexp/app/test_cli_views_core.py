@@ -2097,3 +2097,60 @@ def test_progress_summary_preserves_validation_stage_and_activity_context() -> N
     assert "1,250" in rendered_open
     assert "step" in rendered_open
     assert "Epoch 2" in rendered_open
+
+
+def test_render_summary_reconciles_dependency_blocked_counts() -> None:
+    payload = {
+        "coverage": _cov(),
+        "shared_root": "/work/proj/.qexp",
+        "project_name": "proj",
+        "total_tasks": 2,
+        "phase_counts": {"running": 0, "queued": 1, "blocked": 0, "failed": 1},
+        "active_sample": (
+            {
+                "task_id": "t-dep-0002",
+                "name": "downstream",
+                "phase": "queued",
+                "reason": "dependencies_blocked",
+                "blocking_dependencies": ("t-up-0001",),
+                "lane": "gpu",
+                "requested_gpus": 1,
+            },
+        ),
+        "recent_failed_sample": (
+            {
+                "task_id": "t-up-0001",
+                "name": "upstream",
+                "phase": "failed",
+                "lane": "gpu",
+                "requested_gpus": 1,
+                "exit_code": 1,
+            },
+        ),
+    }
+    rendered = strip_ansi(views_task.render_summary(payload, _TTY_120))
+    assert "● proj · blocked · 1 active" in rendered
+    assert "running 0 · queued 0 · blocked 1 · failed 1" in rendered
+    assert "◇ Blocked (1)" in rendered
+    assert "◌ Queued" not in rendered
+
+    mixed_payload = {
+        **payload,
+        "total_tasks": 3,
+        "phase_counts": {"running": 0, "queued": 2, "blocked": 0, "failed": 1},
+        "active_sample": (
+            {
+                "task_id": "t-q-0003",
+                "name": "runnable",
+                "phase": "queued",
+                "lane": "gpu",
+                "requested_gpus": 1,
+            },
+            *payload["active_sample"],
+        ),
+    }
+    mixed = strip_ansi(views_task.render_summary(mixed_payload, _TTY_120))
+    assert "● proj · queued · 2 active" in mixed
+    assert "running 0 · queued 1 · blocked 1 · failed 1" in mixed
+    assert "◌ Queued (1)" in mixed
+    assert "◇ Blocked (1)" in mixed

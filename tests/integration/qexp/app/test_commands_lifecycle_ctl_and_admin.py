@@ -1460,3 +1460,79 @@ def test_admin_ops_dual_crash_unstick_delivery_fence_and_full_recovery_lifecycle
             require_class_a_for_multiwriter=False,
         )
     assert busy_exc.value.code == "local_admission_busy_or_unverified"
+
+
+def test_execute_up_readiness_probe_retries_transient_unverified_and_fails_fast(tmp_path: Path) -> None:
+    runtime_root = tmp_path / "rt-up-probe"
+    proj_root = tmp_path / "proj-up-probe" / ".qexp"
+    setup_lifecycle.init_agent_runtime(runtime_root, machine_name=NODE_A, allow_volatile_for_test=True)
+    setup_lifecycle.init_project(proj_root, machine_name=NODE_A)
+
+    calls = 0
+
+    class _TransientThenVerifiedPort:
+        def execute(self, req: PortRequest[Any], *, timeout_seconds: float, gate_token: Any = None) -> PortEvent[Any]:
+            nonlocal calls
+            calls += 1
+            verdict = ProofVerdict.UNVERIFIED if calls == 1 else ProofVerdict.VERIFIED
+            return PortEvent(
+                request_id=req.request_id,
+                tx_id=req.tx_id,
+                operation_kind=req.operation_kind,
+                binding_key=req.binding_key,
+                executor_epoch=req.registry_revision,  # type: ignore[arg-type]
+                registry_revision=req.registry_revision,
+                authority_status=AuthorityStatus.CURRENT,
+                effect_status=EffectStatus.PROVEN_NO_EFFECT,
+                reason=None,
+                payload=ObserveScopeStateResponsePayload(scope_kind="primary_demand", verdict=verdict),
+                worker_slot=None,
+                latency_ms=1.0,
+            )
+
+    res_ok = setup_lifecycle.execute_up(
+        runtime_root,
+        proj_root,
+        machine_name=NODE_A,
+        timeout_seconds=2.0,
+        allow_volatile_for_test=True,
+        activate_cb=lambda _rt: ActivationResult(outcome="started"),
+        oneshot_port_factory=lambda _rt, _rid: _TransientThenVerifiedPort(),
+    )
+    assert calls == 2
+    assert res_ok.outcome == "ready"
+    assert res_ok.warnings == ()
+
+    non_retry_calls = 0
+
+    class _NonRetryablePort:
+        def execute(self, req: PortRequest[Any], *, timeout_seconds: float, gate_token: Any = None) -> PortEvent[Any]:
+            nonlocal non_retry_calls
+            non_retry_calls += 1
+            return PortEvent(
+                request_id=req.request_id,
+                tx_id=req.tx_id,
+                operation_kind=req.operation_kind,
+                binding_key=req.binding_key,
+                executor_epoch=req.registry_revision,  # type: ignore[arg-type]
+                registry_revision=req.registry_revision,
+                authority_status=AuthorityStatus.CURRENT,
+                effect_status=EffectStatus.PROVEN_NO_EFFECT,
+                reason=ReasonRef("isolation", "binding_disabled"),
+                payload=ObserveScopeStateResponsePayload(scope_kind="primary_demand", verdict=ProofVerdict.UNVERIFIED),
+                worker_slot=None,
+                latency_ms=1.0,
+            )
+
+    res_partial = setup_lifecycle.execute_up(
+        runtime_root,
+        proj_root,
+        machine_name=NODE_A,
+        timeout_seconds=2.0,
+        allow_volatile_for_test=True,
+        activate_cb=lambda _rt: ActivationResult(outcome="already_running"),
+        oneshot_port_factory=lambda _rt, _rid: _NonRetryablePort(),
+    )
+    assert non_retry_calls == 1
+    assert res_partial.outcome == "partial"
+    assert any("binding_disabled" in w for w in res_partial.warnings)

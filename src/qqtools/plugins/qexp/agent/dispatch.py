@@ -273,6 +273,7 @@ class _SnapTrack:
     last_ok: float | None = None
     fails: int = 0
     due: float = 0.0
+    dirty: bool = False
     overdue: bool = False
     reason: str | None = None
     ep_id: str | None = None
@@ -515,6 +516,15 @@ class DispatchCoordinator:
     def held_gpu_ids(self) -> tuple[int, ...]:
         """Return currently held local GPU IDs from the read-only occupancy snapshot."""
         return self._ledger.observe_readonly().held_gpu_ids
+
+    def mark_snapshots_due(self, *, now_mono: float) -> None:
+        """Schedule an immediate snapshot republish for all tracked bindings."""
+        for track in self._snaps.values():
+            if track.act_req is not None:
+                track.dirty = True
+            else:
+                track.due = min(track.due, now_mono)
+                track.dirty = False
 
     def _local_capacity_snapshot(self) -> tuple[tuple[int, ...], tuple[int, ...], int, int, bool]:
         """Return ``(usable_gpus, free_gpus, usable_cpus, free_cpus, drain_active)``."""
@@ -1472,7 +1482,8 @@ class DispatchCoordinator:
             tr.fails, tr.reason = tr.fails + 1, _ev_reason(ev)
             tr.due = self._arb.record_failure(bk, ev.operation_kind, now_mono=now)
             return
-        tr.fails, tr.last_ok, tr.reason, tr.due = 0, now, None, now + self._st.loop_interval_s
+        next_due = now if tr.dirty else now + self._st.loop_interval_s
+        tr.fails, tr.last_ok, tr.reason, tr.due, tr.dirty = 0, now, None, next_due, False
         if e is not None:
             e.snapshot_instance_id = self._st.instance_id
         self._arb.record_success(bk, ev.operation_kind)
@@ -3164,7 +3175,13 @@ class DispatchCoordinator:
             elif op is _OP.PUBLISH_MACHINE_SNAPSHOT and m.snap_seq is not None:
                 t = self._snaps.setdefault(bk, _SnapTrack())
                 t.seq = t.act_seq = m.snap_seq
-                t.act_req, t.act_mono, t.last_try, boosts = req.request_id, now, now, boosts + int(m.boost)
+                t.act_req, t.act_mono, t.last_try, t.dirty, boosts = (
+                    req.request_id,
+                    now,
+                    now,
+                    False,
+                    boosts + int(m.boost),
+                )
             elif op is _OP.PUBLISH_PROGRESS and m.prog_key is not None:
                 self._prog_buf.pop(m.prog_key, None)
                 prog += 1

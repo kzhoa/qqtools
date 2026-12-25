@@ -901,3 +901,62 @@ def test_widths_and_plain_non_tty_have_no_ansi() -> None:
         assert out_80.strip()
         assert out_120.strip()
         assert display_width(out_80.splitlines()[0]) <= 120
+
+
+def test_render_project_up_deduplicates_agent_status() -> None:
+    res = _proj_res("/shared/alpha")
+    plan = UpPlan(
+        project=res, runtime_root="/rt", register_project=True, start_agent=True, steps=("register", "start_agent")
+    )
+
+    started_out = views_lifecycle.render_project_up(
+        UpResult(
+            outcome="ready",
+            plan=plan,
+            completed_steps=("register", "start_agent"),
+            agent_started=True,
+            agent_status="started",
+        ),
+        _PLAIN_120,
+    )
+    assert started_out.count("Agent started") == 1
+
+    already_running_out = views_lifecycle.render_project_up(
+        UpResult(
+            outcome="ready",
+            plan=plan,
+            completed_steps=("start_agent",),
+            agent_started=True,
+            agent_status="already_running",
+        ),
+        _PLAIN_120,
+    )
+    assert "Agent already running" in already_running_out
+    assert "already_running" not in already_running_out
+    assert "Agent started" not in already_running_out
+
+    running_false_out = views_lifecycle.render_project_up(
+        UpResult(
+            outcome="ready",
+            plan=plan,
+            completed_steps=(),
+            agent_started=False,
+            agent_status="running",
+        ),
+        _PLAIN_120,
+    )
+    assert "Agent already running" in running_false_out
+    assert "Agent running" not in running_false_out
+
+    failed_out = views_lifecycle.render_project_up(
+        UpResult(
+            outcome="failed",
+            plan=plan,
+            completed_steps=(),
+            agent_started=False,
+            agent_status="failed",
+        ),
+        _PLAIN_120,
+    )
+    assert "Agent not started" in failed_out
+    assert "Agent failed" in failed_out

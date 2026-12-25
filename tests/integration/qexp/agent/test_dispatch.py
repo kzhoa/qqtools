@@ -3473,3 +3473,97 @@ def test_authorize_launch_ensure_directory_failure_retains_pending_auth_and_retr
         assert len(launched) == 1 and launched[0].launch_id == auth_req1.payload.launch_id
     finally:
         lane.stop()
+
+
+def test_mark_snapshots_due_republishes_immediately_idle_and_inflight(tmp_path: Path) -> None:
+    """GPU probe state transitions trigger an immediate snapshot republish without waiting loop_interval_s."""
+    from qqtools.plugins.qexp.agent.local_probes import GpuProbeSnapshot
+    from qqtools.plugins.qexp.agent.reactor import _gpu_probe_snapshot_changed
+
+    _, ledger = _mk_ledger(tmp_path)
+    lane = LocalCommitLane(ledger)
+    try:
+        b1 = _binding(1, tmp_path)
+        st = _state([b1])
+        st.loop_interval_s = 5.0
+        bk1 = next(iter(st.bindings))
+        port = FakeProjectPort(free_slots=4)
+        coord = DispatchCoordinator(
+            st,
+            port,
+            lane,
+            machine_name=MACH_1,
+            local_capabilities=LOCAL_CAPS,
+            shared_capabilities=SHARED_CAPS,
+            clock_utc_fn=lambda: NOW_UTC,
+        )
+
+        # 1. Tick 0 publishes seq=1 while gpu_probe is still None.
+        coord.run_tick(now_mono=0.0, enable_renewals=False, enable_snapshots=True)
+        snaps = [r for r, _ in port.submitted if r.operation_kind is OperationKind.PUBLISH_MACHINE_SNAPSHOT]
+        assert len(snaps) == 1
+        assert snaps[0].payload.gpu_discovery_status == "unavailable"
+
+        # 2. In-flight invalidation: mark_snapshots_due while seq=1 is in flight sets dirty,
+        #    so completion schedules seq=2 immediately instead of waiting +5.0s.
+        coord.mark_snapshots_due(now_mono=0.1)
+        ev1 = port.complete(
+            snaps[0], effect=EffectStatus.COMMITTED, payload=PublishMachineSnapshotResponsePayload(MACH_1, Revision(1))
+        )
+        assert coord.ingest_port_event(ev1, now_mono=0.2) is True
+        coord.run_tick(now_mono=0.2, enable_renewals=False, enable_snapshots=True)
+        snaps = [r for r, _ in port.submitted if r.operation_kind is OperationKind.PUBLISH_MACHINE_SNAPSHOT]
+        assert len(snaps) == 2
+
+        # 3. Complete seq=2 (next scheduled due = 5.3); idle mark_snapshots_due pulls due back to 0.5.
+        ev2 = port.complete(
+            snaps[1], effect=EffectStatus.COMMITTED, payload=PublishMachineSnapshotResponsePayload(MACH_1, Revision(2))
+        )
+        assert coord.ingest_port_event(ev2, now_mono=0.3) is True
+        coord.run_tick(now_mono=0.4, enable_renewals=False, enable_snapshots=True)
+        assert len([r for r, _ in port.submitted if r.operation_kind is OperationKind.PUBLISH_MACHINE_SNAPSHOT]) == 2
+        coord.mark_snapshots_due(now_mono=0.5)
+        coord.run_tick(now_mono=0.5, enable_renewals=False, enable_snapshots=True)
+        snaps = [r for r, _ in port.submitted if r.operation_kind is OperationKind.PUBLISH_MACHINE_SNAPSHOT]
+        assert len(snaps) == 3
+
+        # 4. _gpu_probe_snapshot_changed ignores timestamp-only refreshes and flags visibility/status changes.
+        p_ok_1 = GpuProbeSnapshot(
+            status="available",
+            observed_mono=1.0,
+            observed_at="2026-12-25T00:00:00Z",
+            visible_gpu_ids=(0, 1),
+            draining_gpu_ids=(),
+            external_busy_gpu_ids=(),
+            idle_excluded_gpu_ids=(),
+            external_vram_policy="prefer-clean",
+            policy_revision=Revision(1),
+        )
+        p_ok_2 = GpuProbeSnapshot(
+            status="available",
+            observed_mono=6.0,
+            observed_at="2026-12-25T00:00:05Z",
+            visible_gpu_ids=(0, 1),
+            draining_gpu_ids=(),
+            external_busy_gpu_ids=(),
+            idle_excluded_gpu_ids=(),
+            external_vram_policy="prefer-clean",
+            policy_revision=Revision(1),
+        )
+        p_changed = GpuProbeSnapshot(
+            status="available",
+            observed_mono=7.0,
+            observed_at="2026-12-25T00:00:06Z",
+            visible_gpu_ids=(0,),
+            draining_gpu_ids=(),
+            external_busy_gpu_ids=(),
+            idle_excluded_gpu_ids=(),
+            external_vram_policy="prefer-clean",
+            policy_revision=Revision(2),
+        )
+        assert _gpu_probe_snapshot_changed(None, p_ok_1) is True
+        assert _gpu_probe_snapshot_changed(p_ok_1, p_ok_2) is False
+        assert _gpu_probe_snapshot_changed(p_ok_2, p_changed) is True
+        assert bk1 in coord._snaps
+    finally:
+        lane.stop()

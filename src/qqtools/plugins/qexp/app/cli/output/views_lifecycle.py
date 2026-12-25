@@ -961,14 +961,23 @@ def render_project_up(payload: Any, ctx: RenderContext) -> str:
     meta = tuple(m for m in (f"on {machine}" if machine else None, label if label != hero_state else None) if m)
     blocks = [render_hero(Hero(state=hero_state, title=f"Project {shown}", meta=meta), style)]
     agent_started, agent_status = data.get("agent_started"), _scalar(data.get("agent_status"))
+    agent_status_norm = agent_status.lower() if agent_status else ""
     ctx_parts = [f"Machine {machine}"] if machine else []
     if agent_started is True:
-        ctx_parts.append("Agent started")
+        if agent_status_norm == "already_running":
+            ctx_parts.append("Agent already running")
+        else:
+            ctx_parts.append("Agent started")
+            if agent_status and agent_status_norm not in {"started", "running", "ready", "healthy"}:
+                ctx_parts.append(f"Agent {agent_status}")
     elif agent_started is False:
-        ctx_parts.append(
-            "Agent already running" if agent_status in {"running", "ready", "healthy"} else "Agent not started"
-        )
-    if agent_status:
+        if agent_status_norm in {"running", "ready", "healthy", "already_running"}:
+            ctx_parts.append("Agent already running")
+        else:
+            ctx_parts.append("Agent not started")
+            if agent_status:
+                ctx_parts.append(f"Agent {agent_status}")
+    elif agent_status:
         ctx_parts.append(f"Agent {agent_status}")
     done_steps, plan_steps = data.get("completed_steps") or (), plan.get("steps") or data.get("steps") or ()
     if _is_seq(done_steps) and done_steps:
