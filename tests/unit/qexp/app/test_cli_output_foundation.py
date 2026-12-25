@@ -474,11 +474,58 @@ def test_progress_bar_width_threshold_and_below_100_guard() -> None:
         render_progress_bar(2, 4, style=wide) == "[\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591]   2/4"
     )
     assert render_progress_bar(2, 4, style=narrow) == "2/4"
+    narrow_color = StyleContext(color=True, unicode=True, width=59, is_tty=True)
+    assert render_progress_bar(2, 4, style=narrow_color) == "2/4"
     assert render_progress_bar(999, 1000, style=wide).startswith(
         "[\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258c]"
     )
     assert render_progress_bar(999, 1000, style=wide_ascii).startswith("[#########-] 999/1000"[:12])
     assert ProgressBar(2, 4).width == 10
+
+    pct_bar = render_progress_bar(
+        25100,
+        48000,
+        width=10,
+        style=wide,
+        label=format_progress_percent(25100, 48000),
+        label_width=4,
+        show_bar=True,
+    )
+    assert pct_bar == "[\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591]  52%"
+    assert (
+        render_progress_bar(
+            25100,
+            48000,
+            style=wide,
+            label=format_progress_percent(25100, 48000),
+            show_bar=False,
+        )
+        == "52%"
+    )
+    assert (
+        render_progress_bar(
+            999,
+            1000,
+            width=8,
+            style=wide,
+            label=format_progress_percent(999, 1000),
+            label_width=4,
+            show_bar=True,
+        )
+        == "[\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258c] <100%"
+    )
+    assert (
+        render_progress_bar(
+            1000,
+            1000,
+            width=8,
+            style=wide,
+            label=format_progress_percent(1000, 1000),
+            label_width=4,
+            show_bar=True,
+        )
+        == "[\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588] 100%"
+    )
 
 
 def test_hints_quoting_project_omission_max2_and_equivalence_filter() -> None:

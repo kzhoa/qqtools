@@ -829,18 +829,22 @@ def render_progress_bar(
     width: int = 10,
     style: StyleContext | None = None,
     label: str | None = None,
+    label_width: int = 5,
+    show_bar: bool | None = None,
 ) -> str:
-    """Render ``[█████░░░░░]   2/4`` when terminal width >= 60, else compact ``2/4``."""
+    """Render ``[█████░░░░░]   2/4`` when the bar is shown (default: width >= 60), else compact ``2/4``."""
     active_style = StyleContext() if style is None else style
     safe_total = max(0, int(total))
     if safe_total <= 0:
         return active_style.dash
     completed = max(0, min(safe_total, int(current)))
     count_text = label if label is not None else f"{completed}/{safe_total}"
-    if active_style.width < 60:
+    is_complete = completed >= safe_total
+    fill_color = "green" if is_complete else "cyan"
+    use_bar = active_style.width >= 60 if show_bar is None else show_bar
+    if not use_bar:
         return count_text
 
-    is_complete = completed >= safe_total
     ratio = completed / safe_total
     bar_width = max(1, int(width))
     if active_style.unicode:
@@ -859,11 +863,11 @@ def render_progress_bar(
         filled = "#" * full_cells
         empty = "-" * (bar_width - full_cells)
 
-    fill_color = "green" if is_complete else "cyan"
     bar = (
         f"{active_style.dim('[')}{active_style.fg(fill_color, filled)}{active_style.dim(empty)}{active_style.dim(']')}"
     )
-    count_col = f"{count_text:>5}"
+    pad_width = max(0, int(label_width))
+    count_col = f"{count_text:>{pad_width}}" if pad_width > 0 else count_text
     styled_count = active_style.bold(active_style.fg(fill_color, count_col))
     return f"{bar} {styled_count}"
 

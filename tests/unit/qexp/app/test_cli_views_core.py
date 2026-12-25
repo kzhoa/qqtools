@@ -1958,7 +1958,8 @@ def test_all_output_kinds_ascii_fallback_and_queue_narrow_pool_dep_honesty() -> 
                         project_context_implicit=True,
                     ),
                 )
-                assert "1200/10000" in out_w
+                assert "12%" in out_w
+                assert "1,200/10,000 batches" in out_w
                 for line in out_w.splitlines():
                     if line.startswith("Next: "):
                         continue
@@ -2056,7 +2057,8 @@ def test_progress_summary_preserves_validation_stage_and_activity_context() -> N
     }
     rendered_val = views_task._progress_summary(val_prog, style)
     assert "Training" in rendered_val
-    assert "14/40" in rendered_val
+    assert "35%" in rendered_val
+    assert "14/40 batch" in rendered_val
     assert "validation 10/20 batch" in rendered_val
     assert "Dataset B | Standard" in rendered_val
 
@@ -2066,7 +2068,8 @@ def test_progress_summary_preserves_validation_stage_and_activity_context() -> N
         "eta_seconds": 120.0,
     }
     rendered_train = views_task._progress_summary(train_prog, style)
-    assert "14/40" in rendered_train
+    assert "35%" in rendered_train
+    assert "14/40 batch" in rendered_train
     assert "4/10 batch" in rendered_train
     assert "Input batching enabled" in rendered_train
     assert "ETA 2m 00s" in rendered_train
@@ -2077,6 +2080,7 @@ def test_progress_summary_preserves_validation_stage_and_activity_context() -> N
         "overall": {"current": 45, "total": 200, "unit": "step", "label": "Training"},
     }
     rendered_step = views_task._progress_summary(step_prog, style)
+    assert "23%" in rendered_step
     assert rendered_step.count("45/200") == 1
     assert "Epoch 3" in rendered_step
 
@@ -2085,18 +2089,348 @@ def test_progress_summary_preserves_validation_stage_and_activity_context() -> N
         "overall": None,
     }
     rendered_act = views_task._progress_summary(act_only, style)
-    assert "5700/6250" in rendered_act
+    assert "91%" in rendered_act
+    assert "5,700/6,250 batch" in rendered_act
     assert "Epoch 4" in rendered_act
 
-    # Activity-only without total still renders known current count.
+    # Activity-only without total still renders known current count with no fabricated percent.
     open_act = {
         "activity": {"stage": "train", "current": 1250, "total": None, "unit": "step", "message": "Epoch 2"},
         "overall": None,
     }
     rendered_open = views_task._progress_summary(open_act, style)
-    assert "1,250" in rendered_open
-    assert "step" in rendered_open
+    assert "%" not in rendered_open
+    assert "1,250 step" in rendered_open
     assert "Epoch 2" in rendered_open
+
+    # Zero-total counter stays honest (0/0 with no bar and no fabricated percentage).
+    zero_act = {
+        "activity": {"stage": "validation", "current": 0, "total": 0, "unit": "batch", "message": None},
+        "overall": None,
+    }
+    rendered_zero = views_task._progress_summary(zero_act, style)
+    assert "%" not in rendered_zero
+    assert "[" not in rendered_zero
+    assert "0/0 batch" in rendered_zero
+
+
+def test_progress_summary_percent_mode_differentiation_and_width_adaptation() -> None:
+    from qqtools.plugins.qexp.app.cli.output.components import StyleContext, display_width
+
+    # 1. Step mode (Pull): percent next to bar, coarse-to-fine order, progressive drop on narrow ps.
+    pull_step = {
+        "source": "log",
+        "activity": {"stage": "train", "current": 100, "total": 6250, "unit": "batch", "message": "Epoch 5/10"},
+        "overall": {"current": 25100, "total": 48000, "unit": "step", "label": "Training"},
+        "eta_seconds": 3301.0,
+    }
+    ps_step_payload = PsSummaryView(
+        coverage=_cov(),
+        meta=_meta(),
+        project_name="lieformer",
+        phase_counts={"running": 1},
+        paused_queued_count=0,
+        total_tasks=1,
+        active_sample=(
+            {
+                "task_id": "v6p1xeqfrjjc",
+                "name": "QO2Mol-step-run",
+                "phase": "running",
+                "lane": "gpu",
+                "requested_gpus": 2,
+                "claim_machine": "g2",
+                "group": "wave1",
+                "progress": pull_step,
+            },
+        ),
+    )
+
+    out_120 = strip_ansi(views_task.render_summary(ps_step_payload, _TTY_120))
+    line2_120 = next(line for line in out_120.splitlines() if "›" in line)
+    assert "Training [\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591]  52%" in line2_120
+    assert "25,100/48,000 step" in line2_120
+    assert "Epoch 5/10" in line2_120
+    assert "100/6,250 batch" in line2_120
+    assert "ETA 55m 01s" in line2_120
+    assert line2_120.index("Epoch 5/10") < line2_120.index("100/6,250 batch")
+    assert display_width(line2_120) <= 120
+
+    out_80 = strip_ansi(
+        views_task.render_summary(
+            ps_step_payload,
+            RenderContext(format="human", color=True, unicode=True, terminal_width=80, is_tty=True),
+        )
+    )
+    line2_80 = next(line for line in out_80.splitlines() if "›" in line)
+    assert "Training [\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591]  52%" in line2_80
+    assert "25,100/48,000 step" in line2_80
+    assert "Epoch 5/10" in line2_80
+    assert "ETA 55m 01s" in line2_80
+    assert "100/6,250 batch" not in line2_80
+    assert display_width(line2_80) <= 80
+
+    out_55 = strip_ansi(
+        views_task.render_summary(
+            ps_step_payload,
+            RenderContext(format="human", color=False, unicode=True, terminal_width=55, is_tty=True),
+        )
+    )
+    line2_55 = next(line for line in out_55.splitlines() if "›" in line)
+    assert "Training \u00b7 52%" in line2_55
+    assert "25,100/48,000 step" in line2_55
+    assert "ETA 55m 01s" in line2_55
+    assert "[" not in line2_55
+    assert display_width(line2_55) <= 55
+
+    # 2. Step mode (Push): same rules work without source branching; long message truncates cleanly at 80 cols.
+    push_step = {
+        "source": "push",
+        "activity": {
+            "stage": "train",
+            "current": 25100,
+            "total": 48000,
+            "unit": "step",
+            "message": "Epoch 5/10 \u00b7 Batch 100/6250",
+        },
+        "overall": {"current": 25100, "total": 48000, "unit": "step", "label": "Training"},
+    }
+    push_80 = views_task._progress_summary(
+        push_step,
+        StyleContext(color=False, unicode=True, width=80),
+        max_width=74,
+    )
+    assert "Training [\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591]  52%" in push_80
+    assert push_80.count("25,100/48,000 step") == 1
+    assert "Epoch 5/10" in push_80
+    assert display_width(push_80) <= 74
+
+    # 3. Epoch mode (Pull): suppresses synthetic total-batch ratio in summary while keeping percent + Epoch + batch + ETA;
+    # qexp show still exposes the full Overall counter on its detail line.
+    pull_epoch = {
+        "status": "available",
+        "observation_state": "available",
+        "source": "log",
+        "activity": {"stage": "train", "current": 100, "total": 6250, "unit": "batch", "message": "Epoch 5/10"},
+        "overall": {"current": 25100, "total": 62500, "unit": "batch", "label": "Training"},
+        "eta_seconds": 4320.0,
+    }
+    epoch_80 = views_task._progress_summary(
+        pull_epoch,
+        StyleContext(color=False, unicode=True, width=80),
+        max_width=74,
+    )
+    assert "40%" in epoch_80
+    assert "Epoch 5/10" in epoch_80
+    assert "100/6,250 batch" in epoch_80
+    assert "ETA 1h 12m" in epoch_80
+    assert "25,100/62,500" not in epoch_80
+    assert display_width(epoch_80) <= 74
+
+    show_epoch = views_task.render_task_show(
+        {
+            "task_id": "v6p1xeqfrjjc",
+            "name": "epoch-run",
+            "phase": "running",
+            "lane": "gpu",
+            "requested_gpus": 1,
+            "progress": pull_epoch,
+        },
+        _PLAIN,
+    )
+    assert (
+        "Progress: Training [\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591]  40% \u00b7 Epoch 5/10 \u00b7 100/6,250 batch \u00b7 ETA 1h 12m"
+        in show_epoch
+    )
+    assert "Overall: Training: 40% \u00b7 25,100/62,500 batch" in show_epoch
+
+    # 4. Validation during training drops background step counter at 80 cols so active validation stays on 1 line.
+    val_during_train = {
+        "source": "log",
+        "activity": {
+            "stage": "validation",
+            "current": 10,
+            "total": 20,
+            "unit": "batch",
+            "message": "Dataset B | Standard",
+        },
+        "overall": {"current": 25100, "total": 48000, "unit": "step", "label": "Training"},
+    }
+    val_80 = views_task._progress_summary(
+        val_during_train,
+        StyleContext(color=False, unicode=True, width=80),
+        max_width=74,
+    )
+    assert "52%" in val_80
+    assert "validation 10/20 batch" in val_80
+    assert "Dataset B | Standard" in val_80
+    assert "25,100/48,000 step" not in val_80
+    assert display_width(val_80) <= 74
+
+    # 5. <100% rounding guard and task list --fields progress compact 36-col budget.
+    near_done = {
+        "source": "log",
+        "activity": {"stage": "train", "current": 999, "total": 1000, "unit": "step", "message": "Epoch 10/10"},
+        "overall": {"current": 999, "total": 1000, "unit": "step", "label": "Training"},
+    }
+    near_out = views_task._progress_summary(near_done, StyleContext(color=False, unicode=True, width=120))
+    assert "<100%" in near_out
+    assert "100%" not in near_out.replace("<100%", "")
+
+    compact_cell = views_task._format_task_field(
+        {"progress": pull_step},
+        "progress",
+        StyleContext(color=True, unicode=True, width=120, is_tty=True),
+    )
+    assert "52%" in compact_cell
+    assert "25,100/48,000 step" in compact_cell
+    assert "[" not in compact_cell
+    assert "\x1b" not in compact_cell
+    assert display_width(compact_cell) <= 36
+
+    # End-to-end colored task-list table must never escape literal ANSI and must keep percent even with long/backslash labels or narrow width.
+    long_label_step = {
+        **pull_step,
+        "overall": {"current": 25100, "total": 48000, "unit": "step", "label": "x" * 64},
+    }
+    backslash_label_step = {
+        **pull_step,
+        "overall": {"current": 25100, "total": 48000, "unit": "step", "label": r"C:\data\train\runs\fold\batch"},
+    }
+    tl_colored = strip_ansi(
+        views_task.render_task_list(
+            {
+                "items": [
+                    {"task_id": "v6p1xeqfrjjc", "progress": pull_step},
+                    {"task_id": "b660v5q22emv", "progress": long_label_step},
+                    {"task_id": "8e3w5stbv99a", "progress": backslash_label_step},
+                ],
+                "fields": ["task", "progress"],
+            },
+            RenderContext(format="human", color=True, unicode=True, terminal_width=120, is_tty=True),
+        )
+    )
+    assert "\\x1b" not in tl_colored
+    assert "52% \u00b7 Training \u00b7 25,100/48,000 step" in tl_colored
+    for tid in ("v6p1xeqfrjjc", "b660v5q22emv", "8e3w5stbv99a"):
+        row = next(line for line in tl_colored.splitlines() if tid in line)
+        assert "52%" in row
+
+    tl_narrow_40 = views_task.render_task_list(
+        {
+            "items": [{"task_id": "b660v5q22emv", "progress": long_label_step}],
+            "fields": ["task", "progress"],
+        },
+        RenderContext(format="human", color=False, unicode=False, terminal_width=40, is_tty=False),
+    )
+    assert "52%" in tl_narrow_40
+
+    # Pull Epoch completion after validation must not reintroduce the synthesized batch total as a validation counter,
+    # while genuine equal-valued incomplete validation/single-epoch counters remain visible.
+    from datetime import datetime, timezone
+
+    from qqtools.plugins.qexp.app.progress.pull_log import parse_progress_from_log_text
+    from qqtools.plugins.qexp.app.queries._task_io import _to_progress_view
+
+    fin_obs = parse_progress_from_log_text(
+        "\n".join(
+            [
+                "[Train] Epoch 5/10 Batch 100/6250",
+                "[Val] Batch 10/20",
+                "Training finished: reason=max_epochs",
+            ]
+        ),
+        task_id="v6p1xeqfrjjc",
+        attempt_id="v6p1xeqfrjjc-attempt-1",
+        attempt_number=1,
+        machine_name="g2",
+        default_timestamp=datetime(2026, 12, 25, 0, 0, tzinfo=timezone.utc),
+    )
+    assert fin_obs is not None
+    fin_dto = _to_progress_view(fin_obs)
+    assert fin_dto is not None
+    fin_summary = views_task._progress_summary(fin_dto, StyleContext(color=False, unicode=True, width=120))
+    assert "100%" in fin_summary
+    assert "validation" in fin_summary
+    assert "reason=max_epochs" in fin_summary
+    assert "62,500/62,500" not in fin_summary
+
+    same_val_obs = parse_progress_from_log_text(
+        "[Train] Epoch 1/2 Batch 3/10\n[Val] Batch 3/20\n",
+        task_id="v6p1xeqfrjjc",
+        attempt_id="v6p1xeqfrjjc-attempt-1",
+        attempt_number=1,
+        machine_name="g2",
+        default_timestamp=datetime(2026, 12, 25, 0, 0, tzinfo=timezone.utc),
+    )
+    assert same_val_obs is not None
+    same_val_summary = views_task._progress_summary(
+        _to_progress_view(same_val_obs),
+        StyleContext(color=False, unicode=True, width=120),
+    )
+    assert "15%" in same_val_summary
+    assert "validation 3/20 batch" in same_val_summary
+
+    single_ep_obs = parse_progress_from_log_text(
+        "[Train] Epoch 1/1 Batch 3/20\n",
+        task_id="v6p1xeqfrjjc",
+        attempt_id="v6p1xeqfrjjc-attempt-1",
+        attempt_number=1,
+        machine_name="g2",
+        default_timestamp=datetime(2026, 12, 25, 0, 0, tzinfo=timezone.utc),
+    )
+    assert single_ep_obs is not None
+    single_ep_summary = views_task._progress_summary(
+        _to_progress_view(single_ep_obs),
+        StyleContext(color=False, unicode=True, width=120),
+    )
+    assert "15%" in single_ep_summary
+    assert "Epoch 1/1" in single_ep_summary
+    assert "3/20 batch" in single_ep_summary
+
+    # ASCII mode (unicode=False) emits strictly ASCII across show and task list even for Push messages containing "·".
+    ascii_ctx = RenderContext(format="human", color=False, unicode=False, terminal_width=80, is_tty=False)
+    show_push_ascii = views_task.render_task_show(
+        {
+            "task_id": "v6p1xeqfrjjc",
+            "name": "push-step-run",
+            "phase": "running",
+            "lane": "gpu",
+            "requested_gpus": 2,
+            "progress": {**push_step, "status": "available", "observation_state": "available"},
+        },
+        ascii_ctx,
+    )
+    assert show_push_ascii.isascii(), f"Non-ASCII in show output: {show_push_ascii!r}"
+    assert "52%" in show_push_ascii
+    assert "Epoch 5/10 | Batch 100/6250" in show_push_ascii
+    assert "Overall: Training: 52% | 25,100/48,000 step" in show_push_ascii
+
+    # 6. Long 64-char label under colored 60-col TTY never overflows terminal width.
+    long_lbl_ps = PsSummaryView(
+        coverage=_cov(),
+        meta=_meta(),
+        project_name="vision_bench",
+        phase_counts={"running": 1},
+        paused_queued_count=0,
+        total_tasks=1,
+        active_sample=(
+            {
+                "task_id": "t-run-long",
+                "name": "eval-sweep",
+                "phase": "running",
+                "lane": "gpu",
+                "requested_gpus": 1,
+                "progress": {"overall": {"label": "x" * 64, "current": 1200, "total": 10000, "unit": "batches"}},
+            },
+        ),
+    )
+    colored_60 = views_task.render_summary(
+        long_lbl_ps,
+        RenderContext(format="human", color=True, unicode=True, terminal_width=60, is_tty=True),
+    )
+    for line in colored_60.splitlines():
+        if not line.startswith("Next: "):
+            assert display_width(line) <= 60, f"colored 60-col line overflowed: {strip_ansi(line)!r}"
 
 
 def test_render_summary_reconciles_dependency_blocked_counts() -> None:

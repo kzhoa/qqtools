@@ -27,6 +27,7 @@ from .components import (
     format_display_path,
     format_duration,
     format_placeholder,
+    format_progress_percent,
     pad_text,
     rail_indent,
     render_context_line,
@@ -346,42 +347,65 @@ def _hero_with_spinner(hero: Hero, style: StyleContext, *, spin: bool, step: int
     return "\n".join(lines)
 
 
-def _activity_context_cue(
-    activity: Mapping[str, Any],
-    *,
-    overall: Mapping[str, Any] | None,
-    separator: str,
-) -> str | None:
-    stage = _unwrap_str(activity.get("stage"))
-    msg = _unwrap_str(activity.get("message"))
-    cur, tot = activity.get("current"), activity.get("total")
+def _ascii_text(text: str, style: StyleContext) -> str:
+    """Normalize display chrome separators/placeholders when rendering in ASCII mode."""
+    if style.unicode or text.isascii():
+        return text
+    return text.replace(" \u00b7 ", " | ").replace("\u00b7", "|").replace("\u2014", "-").replace("\u2026", "...")
+
+
+def _format_count_with_unit(cur: Any, tot: Any, unit: str | None) -> str:
+    """Format a comma-grouped counter with its unit attached directly (e.g. ``25,100/48,000 step``)."""
     has_cur = isinstance(cur, int) and not isinstance(cur, bool)
-    has_tot = isinstance(tot, int) and not isinstance(tot, bool) and tot > 0
-    unit = _unwrap_str(activity.get("unit"))
-    parts: list[str] = []
-    if overall is not None:
-        is_non_train = bool(stage and stage.lower() not in {"train", "training"})
-        count_text = f"{cur}/{tot}" if (has_cur and has_tot) else (str(cur) if has_cur else "")
-        if is_non_train and stage:
-            if count_text and unit:
-                parts.append(f"{sanitize_text(stage)} {count_text} {sanitize_text(unit)}")
-            elif count_text:
-                parts.append(f"{sanitize_text(stage)} {count_text}")
-            else:
-                parts.append(sanitize_text(stage))
-        elif count_text:
-            same_as_overall = (
-                cur == overall.get("current")
-                and (tot if has_tot else None) == overall.get("total")
-                and unit == _unwrap_str(overall.get("unit"))
-            )
-            if not same_as_overall:
-                parts.append(f"{count_text} {sanitize_text(unit)}" if unit else count_text)
-        if msg:
-            parts.append(truncate_text(sanitize_text(msg), 32))
-    elif msg:
-        parts.append(truncate_text(sanitize_text(msg), 32))
-    return separator.join(parts) if parts else None
+    has_tot = isinstance(tot, int) and not isinstance(tot, bool) and tot >= 0
+    if has_cur and has_tot:
+        base = f"{cur:,}/{tot:,}"
+    elif has_cur:
+        base = f"{cur:,}"
+    else:
+        return ""
+    clean_unit = sanitize_text(unit, empty="") if unit else ""
+    return f"{base} {clean_unit}" if clean_unit else base
+
+
+def _fit_progress_segments(
+    slots: Sequence[tuple[str, int, bool]],
+    *,
+    sep: str,
+    max_width: int | None,
+    ellipsis: str,
+    min_trunc: int = 10,
+) -> list[str]:
+    """Fit ordered ``(text, drop_rank, can_truncate)`` segments within ``max_width``.
+
+    Segments with ``drop_rank == 0`` are protected; higher ``drop_rank`` values are dropped first.
+    """
+    items: list[list[Any]] = [[text, rank, trunc] for text, rank, trunc in slots if text]
+    if max_width is None or not items:
+        return [item[0] for item in items]
+    sep_w = display_width(sep)
+
+    def _joined_width(entries: Sequence[Sequence[Any]]) -> int:
+        if not entries:
+            return 0
+        return sum(display_width(entry[0]) for entry in entries) + sep_w * (len(entries) - 1)
+
+    while _joined_width(items) > max_width:
+        max_rank = max((item[1] for item in items), default=0)
+        if max_rank <= 0:
+            break
+        victim_idx = max(idx for idx, item in enumerate(items) if item[1] == max_rank)
+        victim = items[victim_idx]
+        if victim[2]:
+            others = [item for idx, item in enumerate(items) if idx != victim_idx]
+            other_w = _joined_width(others)
+            rem = max_width - other_w - (sep_w if others else 0)
+            if rem >= min_trunc:
+                victim[0] = truncate_text(victim[0], rem, ellipsis=ellipsis)
+                victim[2] = False
+                continue
+        items.pop(victim_idx)
+    return [item[0] for item in items]
 
 
 def _format_progress_absence(
@@ -425,33 +449,151 @@ def _format_progress_absence(
     return f"unavailable ({obs_detail})", obs_detail
 
 
-def _progress_summary(progress: Any, style: StyleContext) -> str:
+def _progress_summary(
+    progress: Any,
+    style: StyleContext,
+    *,
+    max_width: int | None = None,
+    single_line: bool = False,
+) -> str:
     if progress is None:
         return style.placeholder()
     activity, overall = _get(progress, "activity"), _get(progress, "overall")
-    active_overall = overall if isinstance(overall, Mapping) and bool(overall.get("total")) else None
-    source = active_overall if active_overall is not None else activity
-    parts: list[str] = []
+    act_map = activity if isinstance(activity, Mapping) else None
+    ov_tot = overall.get("total") if isinstance(overall, Mapping) else None
+    active_overall = (
+        overall
+        if isinstance(overall, Mapping) and isinstance(ov_tot, int) and not isinstance(ov_tot, bool) and ov_tot > 0
+        else None
+    )
+    source = active_overall if active_overall is not None else act_map
+    obs_source = (_unwrap_str(_get(progress, "source")) or "").strip().lower()
+
+    eff_width = min(style.width, max_width + 6) if max_width is not None else style.width
+    show_bar = not single_line and eff_width >= 60
+    bar_width = 10 if eff_width >= 90 else 8
+
+    head_slots: list[tuple[str, int, bool]] = []
+    primary_counter = ""
+    src_cur: Any = None
+    src_tot: Any = None
+    src_unit: str | None = None
     if isinstance(source, Mapping):
-        if source.get("stage") or source.get("label"):
-            parts.append(sanitize_text(source.get("stage") or source.get("label")))
-        cur, tot = source.get("current"), source.get("total")
-        has_cur = isinstance(cur, int) and not isinstance(cur, bool)
-        has_tot = isinstance(tot, int) and not isinstance(tot, bool) and tot > 0
-        if has_cur and has_tot:
-            parts.append(render_progress_bar(cur, tot, style=style))
-        elif has_cur:
-            parts.append(f"{cur:,}")
-        if source.get("unit"):
-            parts.append(sanitize_text(source.get("unit")))
-    if isinstance(activity, Mapping):
-        cue = _activity_context_cue(activity, overall=active_overall, separator=style.separator)
-        if cue:
-            parts.append(cue)
-    eta = _get(progress, "eta_seconds")
-    if isinstance(eta, (int, float)) and not isinstance(eta, bool):
-        parts.append(f"ETA {format_duration(eta)}")
-    return style.separator.join(parts) if parts else sanitize_text(_get(progress, "status"))
+        head_label = _ascii_text(sanitize_text(source.get("stage") or source.get("label"), empty=""), style)
+        src_cur, src_tot = source.get("current"), source.get("total")
+        src_unit = _unwrap_str(source.get("unit"))
+        has_cur = isinstance(src_cur, int) and not isinstance(src_cur, bool)
+        has_pos_tot = isinstance(src_tot, int) and not isinstance(src_tot, bool) and src_tot > 0
+        if has_cur and has_pos_tot:
+            pct = format_progress_percent(src_cur, src_tot)
+            bar_or_pct = render_progress_bar(
+                src_cur,
+                src_tot,
+                width=bar_width,
+                style=style,
+                label=pct,
+                label_width=4,
+                show_bar=show_bar,
+            )
+            if head_label:
+                if single_line:
+                    # Put percentage first in compact table cells so right-truncation or column shrinking never drops it.
+                    head_slots.append((bar_or_pct, 0, False))
+                    head_slots.append((head_label, 1, True))
+                else:
+                    combined = (
+                        f"{head_label} {bar_or_pct}" if show_bar else f"{head_label}{style.separator}{bar_or_pct}"
+                    )
+                    if max_width is not None and display_width(combined) > max_width:
+                        head_slots.append((head_label, 0, False))
+                        head_slots.append((bar_or_pct, 0, False))
+                    else:
+                        head_slots.append((combined, 0, False))
+            else:
+                head_slots.append((bar_or_pct, 0, False))
+        elif head_label:
+            head_slots.append((head_label, 1 if single_line else 0, single_line))
+        primary_counter = _ascii_text(_format_count_with_unit(src_cur, src_tot, src_unit), style)
+
+    eta_str = format_progress_eta(_get(progress, "eta_seconds"))
+    eta_seg = f"ETA {eta_str}" if eta_str else ""
+
+    # In single-line table cells (e.g. task list --fields progress, 36 cols), drop ETA/context before counter/label,
+    # and keep the percentage itself protected at rank 0 so table truncation never erases the percentage.
+    primary_rank = 2 if single_line else 0
+    eta_rank = 4 if single_line else 0
+    msg_rank = 3 if single_line else 1
+    sub_rank = 5 if single_line else 2
+
+    slots: list[tuple[str, int, bool]] = list(head_slots)
+    if active_overall is None:
+        if primary_counter:
+            slots.append((primary_counter, primary_rank, False))
+        raw_msg = _unwrap_str(act_map.get("message")) if act_map is not None else None
+        if raw_msg:
+            clean_msg = _ascii_text(sanitize_text(raw_msg), style)
+            slots.append((truncate_text(clean_msg, 32, ellipsis=style.ellipsis), msg_rank, True))
+        if eta_seg:
+            slots.append((eta_seg, eta_rank, False))
+    else:
+        act_stage = _unwrap_str(act_map.get("stage")) if act_map is not None else None
+        act_msg_raw = _unwrap_str(act_map.get("message")) if act_map is not None else None
+        act_msg = (
+            truncate_text(_ascii_text(sanitize_text(act_msg_raw), style), 32, ellipsis=style.ellipsis)
+            if act_msg_raw
+            else ""
+        )
+        act_cur = act_map.get("current") if act_map is not None else None
+        act_tot = act_map.get("total") if act_map is not None else None
+        act_unit = _unwrap_str(act_map.get("unit")) if act_map is not None else None
+        act_has_pos_tot = isinstance(act_tot, int) and not isinstance(act_tot, bool) and act_tot > 0
+        act_count = _ascii_text(_format_count_with_unit(act_cur, act_tot, act_unit), style)
+        same_as_overall = (
+            act_cur == src_cur and (act_tot if act_has_pos_tot else None) == src_tot and act_unit == src_unit
+        )
+        is_non_train = bool(act_stage and act_stage.lower() not in {"train", "training"})
+        # Pull-mode epoch-estimated overall synthesizes total batches across epochs; omit it in summary
+        # when epoch/batch/validation context is present so synthetic batch totals never compete visually.
+        is_pull_epoch_est = obs_source == "log" and src_unit == "batch" and bool(act_count or act_msg or is_non_train)
+        is_completed_copy = same_as_overall and isinstance(src_cur, int) and src_cur == src_tot
+
+        if is_non_train and act_stage:
+            if primary_counter and not is_pull_epoch_est:
+                slots.append((primary_counter, sub_rank, False))
+            clean_stage = _ascii_text(sanitize_text(act_stage), style)
+            # Only drop a matching validation counter when pull_log copied the completed training overall on finish.
+            val_count = "" if (is_pull_epoch_est and is_completed_copy) else act_count
+            val_seg = f"{clean_stage} {val_count}" if val_count else clean_stage
+            slots.append((val_seg, primary_rank, False))
+            if act_msg:
+                slots.append((act_msg, msg_rank, True))
+            if eta_seg:
+                slots.append((eta_seg, eta_rank, False))
+        elif is_pull_epoch_est:
+            if act_msg:
+                slots.append((act_msg, msg_rank, True))
+            if act_count and not is_completed_copy:
+                slots.append((act_count, sub_rank, False))
+            if eta_seg:
+                slots.append((eta_seg, eta_rank, False))
+        else:
+            if primary_counter:
+                slots.append((primary_counter, primary_rank, False))
+            if act_msg:
+                slots.append((act_msg, msg_rank, True))
+            if act_count and not same_as_overall:
+                slots.append((act_count, sub_rank, False))
+            if eta_seg:
+                slots.append((eta_seg, eta_rank, False))
+
+    fitted = _fit_progress_segments(
+        slots,
+        sep=style.separator,
+        max_width=max_width,
+        ellipsis=style.ellipsis,
+        min_trunc=6 if single_line else 10,
+    )
+    return style.separator.join(fitted) if fitted else _ascii_text(sanitize_text(_get(progress, "status")), style)
 
 
 def _details_section(
@@ -571,7 +713,9 @@ def _format_task_field(item: Any, field_name: str, style: StyleContext) -> Any:
     if key == "progress":
         prog = _get(item, "progress")
         if prog is not None:
-            return _progress_summary(prog, style)
+            # Table cells pass through format_placeholder() which escapes raw ANSI sequences.
+            plain_style = StyleContext(color=False, unicode=style.unicode, width=style.width, is_tty=style.is_tty)
+            return _progress_summary(prog, plain_style, max_width=36, single_line=True)
         return _unwrap_str(_get(item, "progress_summary"))
     if key == "activity":
         prog = _get(item, "progress")
@@ -583,16 +727,17 @@ def _format_task_field(item: Any, field_name: str, style: StyleContext) -> Any:
             msg = _unwrap_str(act.get("message"))
             has_counter = type(act.get("current")) is int or type(act.get("total")) is int
             if has_counter:
-                counter_text = format_scoped_counter(act, label=True)
-                parts = [p for p in (stage, counter_text, msg) if p]
+                counter_text = _ascii_text(format_scoped_counter(act, label=True), style)
+                parts = [p for p in (stage, counter_text, _ascii_text(msg, style) if msg else None) if p]
                 return style.separator.join(parts)
-            parts = [p for p in (stage, msg) if p]
+            parts = [p for p in (stage, _ascii_text(msg, style) if msg else None) if p]
             if parts:
                 return style.separator.join(parts)
-            return format_scoped_counter(act, label=True)
+            return _ascii_text(format_scoped_counter(act, label=True), style)
         if act is not None:
-            return sanitize_text(_unwrap(act))
-        return _progress_summary(prog, style)
+            return _ascii_text(sanitize_text(_unwrap(act)), style)
+        plain_style = StyleContext(color=False, unicode=style.unicode, width=style.width, is_tty=style.is_tty)
+        return _progress_summary(prog, plain_style, single_line=True)
     if key == "report-age":
         prog = _get(item, "progress")
         rep = _unwrap_str(_get(prog, "reported_at")) if prog is not None else None
@@ -604,7 +749,7 @@ def _format_task_field(item: Any, field_name: str, style: StyleContext) -> Any:
         prog = _get(item, "progress")
         ov = _get(prog, "overall") if prog is not None else None
         if isinstance(ov, Mapping):
-            return format_scoped_counter(ov, label=True)
+            return _ascii_text(format_scoped_counter(ov, label=True), style)
         if _get(item, "progress_policy_enabled") is False:
             return "Not enabled"
         if prog is not None and _unwrap_str(_get(prog, "status")) == "available":
@@ -757,12 +902,12 @@ def _summary_row_elapsed(item: Any, style: StyleContext) -> str:
     return format_duration(delta, empty="") if delta >= 0 else ""
 
 
-def _summary_row_note(item: Any, *, phase: str, style: StyleContext) -> tuple[str, bool]:
+def _summary_row_note(item: Any, *, phase: str, style: StyleContext, max_width: int | None = None) -> tuple[str, bool]:
     """Return ``(note_text, force_line2)`` for one borderless ``ps`` task row."""
     if phase in _ACTIVE_PHASES:
         progress = _get(item, "progress")
         if progress is not None and (not isinstance(progress, Mapping) or progress.get("status") != "unavailable"):
-            rendered_prog = _progress_summary(progress, style)
+            rendered_prog = _progress_summary(progress, style, max_width=max_width)
             if rendered_prog and rendered_prog not in (style.dash, "unavailable"):
                 return rendered_prog, True
         psumm = _unwrap_str(_get(item, "progress_summary"))
@@ -828,6 +973,7 @@ def _render_summary_rows(
     if not items:
         return []
     conn = "\u203a" if style.unicode else "->"
+    note_max_width = max(16, style.width - (4 + display_width(conn) + 1))
     group_cap = min(28, max(10, style.width // 4))
     prepared: list[dict[str, Any]] = []
     for item in items:
@@ -846,7 +992,7 @@ def _render_summary_rows(
         else:
             group_lbl = ""
         elapsed = _summary_row_elapsed(item, style)
-        note, is_rich = _summary_row_note(item, phase=raw_phase, style=style)
+        note, is_rich = _summary_row_note(item, phase=raw_phase, style=style, max_width=note_max_width)
         prepared.append(
             {
                 "item": item,
@@ -1455,7 +1601,7 @@ def _render_task_show_impl(payload: Any, ctx: RenderContext, *, kind: OutputKind
                 "Message",
             }:
                 continue
-            lines.append(rail_indent(f"{k_lbl}: {sanitize_text(v_val)}", style))
+            lines.append(rail_indent(f"{k_lbl}: {_ascii_text(sanitize_text(v_val), style)}", style))
     else:
         absence_label, obs_detail = _format_progress_absence(
             progress,
