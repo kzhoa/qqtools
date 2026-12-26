@@ -2659,6 +2659,7 @@ class SubmissionService:
         prepared_rev: ExpectedRevision,
         *,
         actor: VerifiedActor,
+        require_registered_actor: bool = False,
         updated_at: datetime | str | None = None,
         mutation_fence: MutationFence | None = None,
         failpoint: Callable[[SubmissionFailpoint], None] | None = None,
@@ -2666,6 +2667,7 @@ class SubmissionService:
         """Advance a ``PREPARED`` submission through Rank 65, Group pending, Tasks, deps, and commit."""
         checked_actor = _require_actor(actor)
         checked_actor.require(PrincipalCapabilities.SUBMIT_WORK, operation="continue_submission")
+        require_strict_bool(require_registered_actor, "require_registered_actor")
         _require_type("op_id", op_id, OperationId)
         _require_type("prepared_rev", prepared_rev, ExpectedRevision)
         _require_type("mutation_fence", mutation_fence, MutationFence, optional=True)
@@ -2896,6 +2898,10 @@ class SubmissionService:
             if isinstance(manifest.actor, Mapping) and manifest.actor.get("machine_name")
             else checked_actor.machine_name
         )
+        # A replay from another machine cannot change the original submitter’s self-target exception.
+        exempt_target = origin_machine_name
+        if require_registered_actor and checked_actor.machine_name == origin_machine_name:
+            exempt_target = None
         explicit_target_machines = tuple(
             sorted(
                 {m for item in items if item.placement.mode is PlacementMode.MACHINES for m in item.placement.machines},
@@ -2936,7 +2942,7 @@ class SubmissionService:
                             f"Failed to acquire commit locks for submission {op_id.value!r}.",
                             ProjectReasonCode.LOCK_CONTENDED,
                         )
-                    missing_remote_target: MachineName | None = None
+                    missing_target: MachineName | None = None
                     locked_targets: list[MachineName] = []
                     if explicit_target_machines:
                         for target_machine in explicit_target_machines:
@@ -2948,8 +2954,8 @@ class SubmissionService:
                             m_acq = m_acqs[0]
                             if not m_acq.acquired:
                                 if m_acq.is_missing:
-                                    if target_machine != origin_machine_name:
-                                        missing_remote_target = target_machine
+                                    if target_machine != exempt_target:
+                                        missing_target = target_machine
                                         break
                                     continue
                                 _fail(
@@ -2965,16 +2971,15 @@ class SubmissionService:
                         if ineligible_reason is not None:
                             abort_code = "worker_not_active"
                     if ineligible_reason is None and explicit_target_machines:
-                        if missing_remote_target is not None:
-                            ineligible_reason = f"Target machine {missing_remote_target.value!r} is not registered."
+                        if missing_target is not None:
+                            ineligible_reason = f"Target machine {missing_target.value!r} is not registered."
                             abort_code = "unregistered_target_machine"
                         else:
                             for target_machine in locked_targets:
                                 reg = self._registrations.read_machine_registration(target_machine, ensure_durable=True)
-                                is_remote = target_machine != origin_machine_name
-                                if (is_remote and (reg is None or reg.status != "eligible")) or (
-                                    not is_remote and reg is not None and reg.status != "eligible"
-                                ):
+                                if reg is None and target_machine == exempt_target:
+                                    continue
+                                if reg is None or reg.status != "eligible":
                                     status_label = "missing" if reg is None else reg.status
                                     ineligible_reason = (
                                         f"Target machine {target_machine.value!r} registration is {status_label}."

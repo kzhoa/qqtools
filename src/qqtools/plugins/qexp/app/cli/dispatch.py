@@ -319,6 +319,7 @@ def resolve_project_ctx(
         invocation_cwd=ctx.cwd,
         allow_project_id=not is_submission,
         require_local_binding=enforce_binding,
+        for_submission=is_submission,
     )
 
 

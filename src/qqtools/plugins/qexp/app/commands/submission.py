@@ -720,6 +720,7 @@ def submit_tasks(
     resolve_deferred_workers: Callable[[Any, SubmissionRequest], SubmissionRequest] | None = None,
 ) -> SubmissionCommandResult:
     """Execute the two-phase ``PREPARED`` submission protocol with lock-free disclosure."""
+    disabled = project is not None and project.binding_enabled is False
     dur_store = storage if storage is not None else DurableStore()
     root_path = lexical_absolute_path(shared_root)
     rt_path = None if runtime_root is None else lexical_absolute_path(runtime_root)
@@ -793,7 +794,7 @@ def submit_tasks(
                 request,
                 actor=actor,
                 existing_group=existing_group,
-                require_registered_actor=False,
+                require_registered_actor=disabled,
             )
             if not dry_run:
                 raw_wd = getattr(request, "raw_worker_delta", None)
@@ -866,6 +867,7 @@ def submit_tasks(
             prepared.operation_id,
             ExpectedRevision(prepared.prepared_rev),
             actor=actor,
+            require_registered_actor=disabled,
             fence=fence,
         )
     except ConflictError as exc:
@@ -970,7 +972,7 @@ def submit_tasks(
 
     activation_data: dict[str, Any] | None = None
     post_commit_error: dict[str, Any] | None = None
-    if activate and rt_path is not None and not interrupted_post_commit:
+    if activate and not disabled and rt_path is not None and not interrupted_post_commit:
         try:
             act_res = ensure_local_agent_active(
                 rt_path,

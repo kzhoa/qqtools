@@ -234,6 +234,12 @@ class ProjectResolution(_DictModel):
     project_id: ProjectId | None
     source: ProjectSource
     machine_name: MachineName | None = None
+    binding_enabled: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data = _DictModel.to_dict(self)
+        del data["binding_enabled"]
+        return data
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-25
+updated_at: 2026-12-26
 archived_at:
 ---
 
@@ -90,7 +90,7 @@ See [ADR-QEXP-0007](../../adr/qexp/0007-cpu-only-lane-isolation.md).
 
 | Field | Storage | Type & Allowed Values | Default | Effect | View / Modify / Remove |
 | --- | --- | --- | --- | --- | --- |
-| `ProjectBinding.enabled` | `<machine_runtime_root>/projects-registry.json` (`schema_version: 2`, serialized by `LocalRegistryLockRank.REGISTRY = 30`) | `bool` | `true` (on register) | Controls whether this machine agent claims new work for the registered Project (disabling halts new claims while active work drains). | View: `qexp project list [--details]`, `qexp admin binding [SELECTOR]`<br>Modify: `qexp project enable/disable [SELECTOR]`, `qexp up [PATH]`, `qexp down [PATH]`<br>Remove: `qexp project remove <SELECTOR>` |
+| `ProjectBinding.enabled` | `<machine_runtime_root>/projects-registry.json` (`schema_version: 2`, serialized by `LocalRegistryLockRank.REGISTRY = 30`) | `bool` | `true` (on register) | Controls new local claims and submission-triggered local activation. Disabling drains active work and preserves the binding for submission and preview. | View: `qexp project list [--details]`, `qexp admin binding [SELECTOR]`<br>Modify: `qexp project enable/disable [SELECTOR]`, `qexp up [PATH]`, `qexp down [PATH]`<br>Remove: `qexp project remove <SELECTOR>` |
 
 Registration and binding validation enforce strict remote registration admission when enabling a binding (registration itself creates missing shared registrations or supersedes existing ones via `--adopt-existing`): only active shared registrations whose `machine_name`, `runtime_id`, and `registration_generation` match the local binding pass admission; missing, mismatched, or superseded remote registrations fail closed.
 

@@ -6,13 +6,29 @@ import io
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from qqtools.plugins.qexp import kernel
 from qqtools.plugins.qexp.app.cli import dispatch
+from qqtools.plugins.qexp.app.commands import submission
+from qqtools.plugins.qexp.app.commands.activation import ActivationResult
+from qqtools.plugins.qexp.app.commands.context import resolve_project
 from qqtools.plugins.qexp.app.commands.group_ops import create_group, drain_group_worker
-from qqtools.plugins.qexp.app.commands.setup_lifecycle import init_agent_runtime, init_project, register_project
+from qqtools.plugins.qexp.app.commands.models import OperationalError
+from qqtools.plugins.qexp.app.commands.setup_lifecycle import (
+    disable_project,
+    enable_project,
+    init_agent_runtime,
+    init_project,
+    register_project,
+)
 from qqtools.plugins.qexp.app.commands.submission import clone_task, submit_tasks
+from qqtools.plugins.qexp.entry.worker import StorageBindingAuthorityGuard
+from qqtools.plugins.qexp.isolation import BindingKey, OperationKind
+from qqtools.plugins.qexp.isolation.worker import BindingAuthorityFenced
 from qqtools.plugins.qexp.kernel import (
     GroupName,
     Incarnation,
@@ -21,11 +37,14 @@ from qqtools.plugins.qexp.kernel import (
     PlacementMode,
     PrincipalCapabilities,
     PrincipalKind,
+    TaskId,
     TaskPlacement,
     VerifiedActor,
 )
 from qqtools.plugins.qexp.machine.paths import MachinePaths
+from qqtools.plugins.qexp.machine.registry import ProjectRegistry
 from qqtools.plugins.qexp.project import ProjectStore, SubmissionItemInput, SubmissionRequest
+from qqtools.plugins.qexp.project.execution_claim import CommitClaimRequest
 from qqtools.plugins.qexp.project.layout import ProjectLayout
 from qqtools.plugins.qexp.project.registration import RegistrationStore
 from qqtools.plugins.qexp.storage import DurableStore
@@ -490,3 +509,257 @@ def test_p03_submit_without_mount_report(tmp_path: Path) -> None:
     )
     submit_tasks(req, shared_root=proj / ".qexp", actor=_actor("host-a"), activate=False)
     assert _count_tasks(proj) == 1
+
+
+def _claim_request(rt: Path) -> SimpleNamespace:
+    snap = ProjectRegistry(MachinePaths.resolve(rt)).load_snapshot()
+    (binding,) = snap.bindings
+    return SimpleNamespace(
+        runtime_id=binding.runtime_id,
+        binding_key=BindingKey(binding.runtime_id, binding.project_id, binding.binding_generation),
+        canonical_shared_root=binding.shared_root,
+        registry_revision=snap.revision,
+        operation_kind=OperationKind.COMMIT_CLAIM,
+        payload=None,
+    )
+
+
+def _file_state(root: Path) -> dict[Path, tuple[int, int]]:
+    return {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("mode", ["command", "manifest", "clone", "default", "explicit", "group"])
+def test_disabled_submitter_preserves_placement_and_skips_wake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    rt, proj = _setup_proj(tmp_path)
+    peer = _register_peer(tmp_path, proj, machine="host-b")
+    store = ProjectStore(proj / ".qexp", storage=DurableStore())
+    wake = Mock(return_value=ActivationResult("started"))
+    monkeypatch.setattr(submission, "ensure_local_agent_active", wake)
+    local = mode in ("default", "explicit")
+    targets = [] if mode == "group" else ["host-a" if local else "host-b"]
+    if mode == "clone":
+        rc, out, err = _cli(["run", "--cpu", "--json", "--no-activate", "--", "true"], rt=rt, cwd=proj)
+        assert rc == 0, (out, err)
+        args = ["clone", json.loads(out)["task_ids"][0], "--worker", "host-b", "--json"]
+    elif mode == "manifest":
+        manifest = proj / "tasks.yml"
+        manifest.write_text(
+            "tasks:\n"
+            "  - key: one\n"
+            "    command: ['true']\n"
+            "    requested_gpus: 0\n"
+            "    requested_cpus: 1\n"
+            "    placement: {mode: machines, machines: ['host-b']}\n",
+            encoding="utf-8",
+        )
+        args = ["run", "-f", str(manifest), "--json"]
+    else:
+        args = ["run", "--cpu", "--json"]
+        if mode == "group":
+            create_group(proj / ".qexp", "pool", workers={"host-a": {}, "host-b": {}}, actor=_actor())
+            args.extend(["--group", "pool"])
+        elif mode != "default":
+            args.extend(["--worker", targets[0]])
+        args.extend(["--", "true"])
+    stale = _claim_request(rt)
+    disable_project(rt, proj)
+    before = _file_state(tmp_path)
+    rc, out, err = _cli([args[0], "--dry-run", *args[1:]], rt=rt, cwd=proj)
+    assert rc == 0, (out, err)
+    assert json.loads(out)["preview"]["tasks"][0]["placement"]["machines"] == targets
+    assert _file_state(tmp_path) == before
+    rc, out, err = _cli(args, rt=rt, cwd=proj)
+    assert rc == 0, (out, err)
+    data = json.loads(out)
+    assert data["outcome"] == "committed"
+    assert "binding_enabled" not in data["project"]
+    wake.assert_not_called()
+    task = store.reader.read_task(TaskId(data["task_ids"][0]))
+    assert task.phase == "queued" and task.active_claim is None
+    assert [m.value for m in task.placement.machines] == targets
+    if mode == "group":
+        assert task.placement.mode == PlacementMode.GROUP
+        assert set(store.reader.read_group(GroupName("pool")).worker_set) == {"host-a", "host-b"}
+    with pytest.raises(BindingAuthorityFenced, match="requires an enabled binding"):
+        StorageBindingAuthorityGuard(rt).verify_before_write(stale)
+    if local:
+        enable_project(rt, proj)
+    _claim_task(store, task.task_id, rt if local else peer)
+
+
+def _claim_task(store: ProjectStore, task_id: TaskId, rt: Path) -> None:
+    envelope = _claim_request(rt)
+    guard = StorageBindingAuthorityGuard(rt)
+    guard.verify_before_write(envelope)
+    resolved = guard.resolve_binding(envelope.binding_key)
+    actor = VerifiedActor.for_principal(
+        PrincipalKind.LIVE_AGENT,
+        machine_name=resolved.machine_name,
+        runtime_id=envelope.runtime_id,
+        executor_epoch=kernel.Epoch(1),
+        registration_generation=resolved.registration_generation,
+    )
+    task = store.reader.read_task(task_id)
+    outcome = store.commit_claim(
+        CommitClaimRequest(
+            task_id=task_id,
+            tx_id=kernel.TxId(f"claim-{task_id.value}"),
+            machine_name=resolved.machine_name,
+            acquisition_id=kernel.AcquisitionId(f"acq-{task_id.value}"),
+            assigned_cpus=task.spec_ref.requested_cpus,
+            authority_mode=kernel.AuthorityMode.HOLDER_BOUND,
+        ),
+        actor=actor,
+    )
+    assert outcome.status == "committed", outcome.reason
+    assert outcome.task.phase == "running"
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_missing_self_registration_requires_enabled_binding(tmp_path: Path, mixed: bool, enabled: bool) -> None:
+    rt, proj = _setup_proj(tmp_path)
+    _register_peer(tmp_path, proj, machine="host-b")
+    if not enabled:
+        disable_project(rt, proj)
+    cell = ProjectLayout(proj / ".qexp").machine_registration_dir(MachineName("host-a"))
+    cell.rename(tmp_path / "removed")
+    args = ["--worker", "host-a"]
+    if mixed:
+        args.extend(["--worker", "host-b"])
+    for extra in (["--dry-run"], []):
+        rc, out, err = _cli(["run", "--json", "--cpu", "--no-activate", *extra, *args, "--", "true"], rt=rt, cwd=proj)
+        if enabled:
+            assert rc == 0, (out, err)
+            assert json.loads(out)["outcome"] == ("preview" if extra else "committed")
+            continue
+        assert rc == 1, (out, err)
+        assert json.loads(out)["error"]["details"]["invalid_targets"] == [
+            {"machine_name": "host-a", "registration_status": "missing"}
+        ]
+    assert _count_tasks(proj) == int(enabled)
+
+
+@pytest.mark.parametrize("state", ["absent", "pending", "fenced"])
+def test_remote_submission_requires_confirmed_binding(tmp_path: Path, state: str) -> None:
+    rt, proj = _setup_proj(tmp_path)
+    _register_peer(tmp_path, proj, machine="host-b")
+    if state == "absent":
+        rt = tmp_path / "unbound"
+        init_agent_runtime(rt, machine_name="host-c", allow_volatile_for_test=True)
+    else:
+        binding = disable_project(rt, proj)
+        path = rt / "projects-registry.json"
+        registry = json.loads(path.read_text())
+        if state == "pending":
+            registry["bindings"][0]["recovery_operation_id"] = "op-pending"
+        else:
+            registry["active_recoveries"][binding.project_id.value] = {
+                "operation_id": "op-pending",
+                "phase": "awaiting_confirmation",
+            }
+        path.write_text(json.dumps(registry))
+    before = _file_state(tmp_path)
+    for extra in (["--dry-run"], []):
+        rc, out, err = _cli(
+            ["run", "--json", "--cpu", "--no-activate", *extra, "--worker", "host-b", "--", "true"], rt=rt, cwd=proj
+        )
+        assert rc == 1, (out, err)
+        assert json.loads(out)["error"]["code"] == ("project_not_bound" if state == "absent" else "recovery_active")
+    assert _file_state(tmp_path) == before
+
+
+def test_disable_during_submission_fences_claim_and_allows_remote_submission_while_draining(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt, proj = _setup_proj(tmp_path)
+    peer = _register_peer(tmp_path, proj, machine="host-b")
+    store = ProjectStore(proj / ".qexp", storage=DurableStore())
+    wake = Mock(return_value=ActivationResult("started"))
+    monkeypatch.setattr(submission, "ensure_local_agent_active", wake)
+    args = ["run", "--json", "--cpu", "--", "true"]
+    rc, out, err = _cli(args, rt=rt, cwd=proj)
+    assert rc == 0, (out, err)
+    wake.assert_called_once()
+    wake.reset_mock()
+    running = TaskId(json.loads(out)["task_ids"][0])
+    _claim_task(store, running, rt)
+    stale = _claim_request(rt)
+    original = ProjectStore.continue_submission
+
+    def disable_before_commit(self, *args, **kwargs):
+        disable_project(rt, proj)
+        return original(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ProjectStore, "continue_submission", disable_before_commit)
+        rc, out, err = _cli(["run", "--no-activate", *args[1:]], rt=rt, cwd=proj)
+    assert rc == 0, (out, err)
+    assert store.reader.read_task(TaskId(json.loads(out)["task_ids"][0])).phase == "queued"
+    with pytest.raises(BindingAuthorityFenced, match="requires an enabled binding"):
+        StorageBindingAuthorityGuard(rt).verify_before_write(stale)
+    for extra in (["--dry-run"], []):
+        rc, out, err = _cli(["run", "--worker", "host-b", *extra, *args[1:]], rt=rt, cwd=proj)
+        assert rc == 0, (out, err)
+    _claim_task(store, TaskId(json.loads(out)["task_ids"][0]), peer)
+    assert store.reader.read_task(running).phase == "running"
+    wake.assert_not_called()
+
+
+def test_disabled_binding_keeps_management_and_discovery_restrictions(tmp_path: Path) -> None:
+    rt, proj = _setup_proj(tmp_path)
+    disable_project(rt, proj)
+    with pytest.raises(OperationalError) as exc:
+        resolve_project(project_arg=proj, runtime_root=rt, require_local_binding=True, env={})
+    assert exc.value.code == "project_not_bound"
+    rc, out, err = _cli(["run", "--json", "--dry-run", "--", "true"], rt=rt, cwd=tmp_path)
+    assert rc == 1, (out, err)
+    assert json.loads(out)["error"]["code"] == "no_project_configured"
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("missing_lock", [False, True])
+def test_disabled_self_registration_loss_before_locked_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool, missing_lock: bool
+) -> None:
+    rt, proj = _setup_proj(tmp_path)
+    _register_peer(tmp_path, proj, machine="host-b")
+    disable_project(rt, proj)
+    layout = ProjectLayout(proj / ".qexp")
+    machine = MachineName("host-a")
+    original = ProjectStore.continue_submission
+
+    def lose_registration(self, *args, **kwargs):
+        layout.machine_registration_dir(machine).rename(tmp_path / "removed")
+        if missing_lock:
+            layout.machine_lock_file(machine).unlink()
+        if retry:
+            raise KeyboardInterrupt
+        return original(self, *args, **kwargs)
+
+    args = [
+        "run",
+        "--json",
+        "--cpu",
+        "--worker",
+        "host-a",
+        "--worker",
+        "host-b",
+        "--idempotency-key",
+        "retry-local",
+        "--no-activate",
+        "--",
+        "true",
+    ]
+    with monkeypatch.context() as patch:
+        patch.setattr(ProjectStore, "continue_submission", lose_registration)
+        rc, out, err = _cli(args, rt=rt, cwd=proj)
+    if retry:
+        assert rc != 0, (out, err)
+        rc, out, err = _cli(args, rt=rt, cwd=proj)
+    assert rc == 1, (out, err)
+    result = json.loads(out)
+    assert result["error"]["code"] == "unregistered_target_machine"
+    assert result["operation"]["state"] == "ABORTED"

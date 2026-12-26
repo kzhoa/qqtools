@@ -620,7 +620,10 @@ def test_c2_7_multi_machine_gpu_and_gpu_1_lock_order(tmp_path: Path) -> None:
     assert res.status == "committed"
 
 
-def test_c2_12_cross_machine_prepared_replay_preserves_o1_local_exemption(tmp_path: Path) -> None:
+@pytest.mark.parametrize("require_registered_actor", [False, True])
+def test_c2_12_cross_machine_prepared_replay_preserves_o1_local_exemption(
+    tmp_path: Path, require_registered_actor: bool
+) -> None:
     # Machine A prepares an explicit self-targeted submission while its registration is absent (O1).
     proj, cli_a, _ = _setup_store(tmp_path, machine_name="gpu-a", register=False)
     cli_b = kernel.VerifiedActor.for_principal(kernel.PrincipalKind.CLI, machine_name=kernel.MachineName("gpu-b"))
@@ -632,7 +635,12 @@ def test_c2_12_cross_machine_prepared_replay_preserves_o1_local_exemption(tmp_pa
     )
     prep = proj.prepare_submission(req, actor=cli_a)
     # Machine B replays the PREPARED submission; O1 exemption must still apply to original submitter gpu-a.
-    res = proj.continue_submission(prep.operation_id, kernel.ExpectedRevision(prep.prepared_rev), actor=cli_b)
+    res = proj.continue_submission(
+        prep.operation_id,
+        kernel.ExpectedRevision(prep.prepared_rev),
+        actor=cli_b,
+        require_registered_actor=require_registered_actor,
+    )
     assert res.status == "committed"
     assert res.task_ids == (task_id,)
 

@@ -472,6 +472,7 @@ def _verify_local_binding(
     runtime_root: Path | str | None,
     env: Mapping[str, str],
     allow_volatile_for_test: bool = False,
+    for_submission: bool = False,
 ) -> ProjectResolution:
     if runtime_root is None:
         raise machine_not_initialized_error(runtime_root=runtime_root, env=env)
@@ -481,49 +482,26 @@ def _verify_local_binding(
         raise machine_not_initialized_error(runtime_root=paths.root, env=env)
     canonical_root = validate_canonical_shared_root(res.shared_root)
     snap = _load_registry_snapshot(runtime_root, env=env, allow_volatile_for_test=allow_volatile_for_test)
-    mismatched = (
-        None
-        if snap is None
-        else next(
-            (
-                b
-                for b in snap.bindings
-                if b.project_id == res.project_id
-                and b.shared_root == canonical_root
-                and b.machine_name != cfg.machine_name
-            ),
-            None,
-        )
+    bindings = () if snap is None else snap.bindings
+    binding = next(
+        (b for b in bindings if b.project_id == res.project_id and b.shared_root == canonical_root),
+        None,
     )
-    if mismatched is not None:
+    if binding is not None and binding.machine_name != cfg.machine_name:
         raise OperationalError(
-            f"Project binding machine name {mismatched.machine_name.value!r} does not match "
+            f"Project binding machine name {binding.machine_name.value!r} does not match "
             f"configured local machine name {cfg.machine_name.value!r}.",
             code="name_mismatch",
             details={
-                "binding_machine_name": mismatched.machine_name.value,
+                "binding_machine_name": binding.machine_name.value,
                 "configured_machine_name": cfg.machine_name.value,
             },
         )
-    binding = (
-        None
-        if snap is None
-        else next(
-            (
-                b
-                for b in snap.bindings
-                if b.project_id == res.project_id
-                and b.machine_name == cfg.machine_name
-                and b.enabled
-                and b.shared_root == canonical_root
-            ),
-            None,
-        )
-    )
-    if binding is None:
+    if binding is None or (not for_submission and not binding.enabled):
+        requirement = "a local binding" if for_submission else "an enabled local binding"
         rt_flag = runtime_root_flag(paths.root, env=env)
         raise OperationalError(
-            f"Current machine {cfg.machine_name.value!r} does not have an enabled local binding for project {res.project_root}.",
+            f"Current machine {cfg.machine_name.value!r} does not have {requirement} for project {res.project_root}.",
             code="project_not_bound",
             remediation=(
                 RemediationStep(
@@ -532,7 +510,15 @@ def _verify_local_binding(
                 ),
             ),
         )
-    return replace(res, machine_name=cfg.machine_name) if res.machine_name is None else res
+    if for_submission and (
+        (snap is not None and binding.project_id in snap.active_recoveries)
+        or (binding.recovery_operation_id is not None and binding.recovery_confirmed_at is None)
+    ):
+        raise OperationalError(
+            f"Complete local binding recovery for project {res.project_root} before submitting tasks.",
+            code="recovery_active",
+        )
+    return replace(res, machine_name=cfg.machine_name, binding_enabled=binding.enabled)
 
 
 def resolve_project(
@@ -547,6 +533,7 @@ def resolve_project(
     allow_volatile_for_test: bool = False,
     allow_project_id: bool = True,
     require_local_binding: bool = False,
+    for_submission: bool = False,
 ) -> ProjectResolution:
     """Resolve one Format-7 project fail-closed: CLI > env > manifest ancestor > cwd ancestor > saved > sole registered."""
     store = storage if storage is not None else DurableStore()
@@ -576,6 +563,7 @@ def resolve_project(
                 res,
                 runtime_root=runtime_root,
                 env=env_map,
+                for_submission=for_submission,
                 allow_volatile_for_test=allow_volatile_for_test,
             )
         return res

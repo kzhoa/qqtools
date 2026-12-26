@@ -701,7 +701,7 @@ def test_r2_b2_submission_error_receipts_preserve_frozen_context_and_null_dispos
 
     # 3. Post-prepare locked ValidationError("prereq_not_found") during continue_submission():
     # must preserve durable operation.id and idempotency_key with disposition=None.
-    def _fail_continue(self, op_id, expected_rev, *, actor, fence=None):
+    def _fail_continue(self, op_id, expected_rev, *, actor, require_registered_actor=False, fence=None):
         raise ValidationError("prereq_not_found", "Locked prerequisite vanished after prepare.")
 
     monkeypatch.setattr(ProjectStore, "continue_submission", _fail_continue)

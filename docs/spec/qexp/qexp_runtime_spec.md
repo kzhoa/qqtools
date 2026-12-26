@@ -294,6 +294,18 @@ binding supplies the submitting machine and the `MachineRuntime` project-local r
 saved-context machine/runtime fields, `--runtime-root`, and identity assertions cannot replace
 those values. Read-only project commands may observe shared truth without a local binding.
 
+For CLI submission and preview, match the binding by Project ID, canonical root and configured
+machine name independently of `ProjectBinding.enabled`. Preserve runtime identity, generation,
+recovery and placement checks. While the existing rebind enable guard is pending, reject
+preview and submission even for exclusively remote targets. Enforce the enabled-binding
+requirement for missing shared self-registration at preview and commit.
+Keep the sole-enabled-Project discovery fallback unchanged.
+
+After commit, a disabled binding follows the existing `--no-activate` path. Skipping the wake
+leaves any running agent and its drain obligations untouched. Claim admission checks current
+enablement independently of the submitter's snapshot. A concurrent disable cannot grant a claim
+through a stale activation request.
+
 Project directory aliases are an L0 CLI input convenience. Resolve existing directory links
 before deriving the Project ID or looking up a binding. A missing suffix is allowed for
 initialization and saved context, but every link must resolve to an existing directory.

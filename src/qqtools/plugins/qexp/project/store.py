@@ -1274,6 +1274,7 @@ class ProjectStore:
         prepared_rev: ExpectedRevision,
         *,
         actor: VerifiedActor,
+        require_registered_actor: bool = False,
         updated_at: datetime | str | None = None,
         fence: MutationFence | None = None,
     ) -> SubmissionResult:
@@ -1281,6 +1282,7 @@ class ProjectStore:
             op_id,
             prepared_rev,
             actor=actor,
+            require_registered_actor=require_registered_actor,
             updated_at=updated_at,
             mutation_fence=fence,
         )

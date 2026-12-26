@@ -220,9 +220,9 @@ registered Project, suppressing idle exit until an enabled binding is first obse
 Project registry (without requiring successful processing of that binding). Machine-only daemon
 startup is independent of optional idle work.
 
-Unless `--no-activate` is supplied, `run` activates the local agent for an existing binding
-and submitted work eventually converges through its normal scheduling lifecycle. `--no-activate`
-is an explicit non-activation exception, not an additional prerequisite for the main workflow.
+After a successful commit, `run` and `clone` request local agent activation only when the
+Project binding is enabled and the caller omitted `--no-activate`. Skipping activation for a
+disabled binding is a successful submission. No extra flag is required.
 
 ## Machine setup, Project enrollment, and image reuse
 
@@ -1186,7 +1186,7 @@ limit below current usage does not emit an `over_limit` field; it updates the Gr
 blocks subsequent GPU admission exceeding the limit without terminating existing work. All writes
 and outputs use `gpu_limit_gpus`. A borrow Worker is persisted as `scheduling_role: borrow, state: active`; `draining` and `removing` remain non-claimable.
 
-An enabled local project binding is required on every target machine. `qexp project register`
+Each target machine needs an enabled local Project binding to claim new work. `qexp project register`
 creates or restores the binding. Submitting on one machine
 does not wake another machine's on-demand agent. A running target agent observes later Group
 truth changes without re-registration.
@@ -1460,6 +1460,14 @@ a Group or on Tasks added to that Group later.
 Rules:
 
 - exactly one input mode is required: a nonempty command (with or without `--`) or one `--file` manifest
+- `run` (command and manifest), `clone`, and their previews require a matching local Project
+  binding to identify the submitter. Both `draining` and `disabled` retain that identity.
+  Disabling intake alone never causes `project_not_bound`. Missing bindings still fail.
+  Project discovery, identity assertions, registration fences and recovery checks still apply.
+  An unconfirmed rebind successor cannot preview or submit, even to a remote worker.
+- Disabling intake preserves placement. An otherwise valid Task targeting only the disabled
+  submitter stays queued until local intake resumes or placement changes. Other eligible targets
+  may claim a multi-machine or Group Task. Submission never enables a binding or reroutes a Task.
 - single-Task command submission must not require YAML
 - mode-specific options are rejected before activation or publication
 - Group is optional for ad hoc Tasks
@@ -2105,8 +2113,7 @@ and never initializes or registers a Project.
 
 Default behavior:
 
-- local work submission automatically starts the current machine's agent when needed, unless the
-  run invocation uses `--no-activate`
+- submission requests a local wake only for an enabled binding without `--no-activate`
 - `on_demand` agents exit after true idleness; `daemon` agents remain active
 - one machine-global policy selects daemon or on-demand behavior for every binding; enabling or
   disabling a Project does not change it
