@@ -1,4 +1,4 @@
-"""Single-file byte-budgeted fault store and ``agent:*`` reason codes.
+"""Byte-budgeted fault section and ``agent:*`` reason codes.
 
 Pure L0 leaf: imports only stdlib + ``kernel`` + ``storage``.
 """
@@ -12,12 +12,11 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final, Literal
 
-from ...kernel import InstanceId, ReasonRef, RuntimeId, ValidationError, require_strict_int
+from ...kernel import ReasonRef, ValidationError, require_strict_int
 from ...storage.codec import canonical_json_bytes, canonical_json_digest
 from ...storage.errors import RecordSizeError
 
 AGENT_REASON_NAMESPACE: Final[str] = "agent"
-FAULTS_SCHEMA_VERSION: Final[int] = 2
 FAULTS_MAX_BYTES: Final[int] = 131_072
 ROSTER_CURSOR_MAX_BYTES: Final[int] = 256
 ACTIVE_FAULTS_LIMIT: Final[int] = 128
@@ -64,14 +63,6 @@ def _normalize_subject_key(subject_key: str) -> str:
 
 def _fault_identity_digest(code: str, subject_key: str) -> str:
     return canonical_json_digest({"code": code, "subject_key": subject_key})
-
-
-def _unwrap_id(value: RuntimeId | InstanceId | str, name: str) -> str:
-    if isinstance(value, (RuntimeId, InstanceId)):
-        return value.value
-    if type(value) is not str or not value:
-        raise ValidationError(f"invalid_{name}", f"{name} must be a non-empty str or kernel ID, got {value!r}")
-    return value
 
 
 def _copy_details(details: Mapping[str, Any] | None) -> Mapping[str, Any]:
@@ -221,7 +212,7 @@ class ResolvedFaultEntry:
 
 
 class FaultStore:
-    """Bounded in-memory store producing ``diagnostics/faults.json`` payloads ``<= 128 KiB``."""
+    """Bounded in-memory store producing fault sections ``<= 128 KiB``."""
 
     def __init__(self, *, roster_cursor: RosterCursor | None = None) -> None:
         self._active: dict[str, FaultRecord] = {}
@@ -422,15 +413,8 @@ class FaultStore:
             self._history_evicted_count += 1
         return True
 
-    def to_payload(
-        self,
-        *,
-        runtime_id: RuntimeId | str,
-        instance_id: InstanceId | str,
-        sample_seq: int,
-        persisted_at: str,
-    ) -> dict[str, Any]:
-        """Build a ``diagnostics/faults.json`` payload strictly ``<= FAULTS_MAX_BYTES``.
+    def to_payload(self) -> dict[str, Any]:
+        """Build the bounded fault section of one telemetry sample.
 
         Uses pre-encode byte measurement via ``storage.codec.canonical_json_bytes``
         and deterministically degrades in three steps when over budget:
@@ -439,14 +423,6 @@ class FaultStore:
         3. Evict lowest-priority active entries (``wait`` oldest-first, then ``fault``),
            incrementing ``overflow_count`` and setting ``coverage = 'full_rescan_required'``.
         """
-        runtime_val = _unwrap_id(runtime_id, "runtime_id")
-        instance_val = _unwrap_id(instance_id, "instance_id")
-        require_strict_int(sample_seq, "sample_seq", min_value=0)
-        if type(persisted_at) is not str:
-            raise ValidationError(
-                "invalid_persisted_at", f"persisted_at must be str, got {type(persisted_at).__name__}"
-            )
-
         active_items: list[dict[str, Any]] = [rec.to_dict() for rec in self._active.values()]
         history_items: list[dict[str, Any]] = [entry.to_dict() for entry in self._history_ring]
         overflow_count = self._overflow_count
@@ -456,18 +432,12 @@ class FaultStore:
 
         def _build() -> dict[str, Any]:
             return {
-                "schema_version": FAULTS_SCHEMA_VERSION,
-                "kind": "agent_faults",
-                "runtime_id": runtime_val,
-                "instance_id": instance_val,
-                "sample_seq": sample_seq,
                 "coverage": coverage,
                 "overflow_count": overflow_count,
                 "history_evicted_count": history_evicted_count,
                 "roster_cursor": cursor_dict,
                 "active": active_items,
                 "history_ring": history_items,
-                "persisted_at": persisted_at,
             }
 
         def _fits(candidate: dict[str, Any]) -> bool:
@@ -520,7 +490,6 @@ __all__ = (
     "ACTIVE_FAULTS_LIMIT",
     "AGENT_REASON_NAMESPACE",
     "FAULTS_MAX_BYTES",
-    "FAULTS_SCHEMA_VERSION",
     "HISTORY_RING_LIMIT",
     "ROSTER_CURSOR_MAX_BYTES",
     "AgentReasonCode",

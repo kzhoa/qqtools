@@ -761,7 +761,7 @@ def test_dispatch_port_submit_fault_details_and_resolution_lifecycle() -> None:
     assert isinstance(fault.details["budget_before_submit_ms"], int)
     assert isinstance(fault.details["budget_after_submit_ms"], int)
     # FaultStore.to_payload() must succeed with strict UTF-8 JSON even with lone surrogate in original message.
-    serialized = fs.to_payload(runtime_id=_RID, instance_id=_INST, sample_seq=1, persisted_at=_NOW_UTC)
+    serialized = fs.to_payload()
     assert len(serialized["active"]) == 1
     assert dp._arb._is_backed_off(bk, _iso.OperationKind.OBSERVE_SCOPE_STATE, now_mono[0]) is True
 

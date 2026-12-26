@@ -661,7 +661,7 @@ Local `MachineRuntime` (`machine/paths.py`, default `~/.qqtools/qexp-machine`, `
   isolation/epoch.json                # QXP2 worker executor epoch
   project-recovery/{ops/,receipts/}
   agent/lifecycle.json
-  diagnostics/{instance.json,control-plane-health.json,faults.json}
+  diagnostics/{instance.json,telemetry.json}
   notifications/{policy-global.json,policy-project-<id>.json,credentials/}
   cli/saved-context.json
   locks/                              # local lock ranks (10..80, plus projects-inventory.lock at rank 25)
@@ -1146,7 +1146,7 @@ Local agent lifecycle and telemetry authority live strictly under `<MachineRunti
 - `agent/lifecycle.json` (`LifecycleHandoffRecord`, `machine/lifecycle.py`) — lifecycle `state`,
   `runtime_id`, `startup_sequence`, `registry_revision`, `owner`, `owner_exited`, `handover`,
   `exiting_from_wake_turn`, `local_wake_turn`, and `updated_at` (no `mode` field)
-- `diagnostics/{instance.json,control-plane-health.json,faults.json}` — bounded telemetry
+- `diagnostics/{instance.json,telemetry.json}` — bounded telemetry
 
 On the shared Project root, `entry/worker.py` publishes the advisory snapshot at
 `machines/<machine-name>/state/summary.json` (containing instance identity, sequence, flat
@@ -1278,20 +1278,49 @@ and returns typed continuation results (`isolation/contracts.py`). Budget exhaus
 
 ### 9.6 MachineRuntime telemetry and fault store
 
-Local agent telemetry lives in three bounded files under `<MachineRuntime>/diagnostics/`
-(`machine/paths.py`, `agent/telemetry/faults.py`, `agent/telemetry/health.py`):
+MachineRuntime owns two bounded records under `diagnostics/` (`machine/paths.py`).
+The daemon independently publishes `instance.json` for startup, identity, readiness
+and final shutdown. Its sequence may advance independently of the control-plane sample.
 
-- `instance.json` — current agent instance identity, start metadata, and version
-- `control-plane-health.json` — bounded reactor lane health and snapshot progression
-- `faults.json` — bounded active fault list and history ring
+`telemetry.json` is one atomic `agent_telemetry` record with `schema_version=1`,
+`runtime_id`, `instance_id`, `sample_seq`, `persisted_at`, `health` and `faults`.
+Reactor phase 4 builds the sections independently and enqueues one record.
+The existing coalescing writer fences one replacement, with one pending slot and
+one monotonic sequence for the target. The file limit is 193 KiB. Health uses at
+most 64 KiB and faults at most 128 KiB including active records, bounded history,
+overflow counts and the roster cursor. A failed section is null. Never mix samples.
 
-Invariants:
+- Telemetry is advisory. Loss, corruption or slow local writes cannot grant or
+  revoke execution, claim or cleanup authority.
+- The read-only TelemetryReader checks runtime and instance against available
+  identity evidence. Verified live progress requires the matching process and
+  monotonic clock domain. A missing section yields partial coverage. Fault
+  overflow or stale progress can degrade the summary even with both sections.
+- Filter diagnostics before pagination. Offline reset requires the nonblocking
+  `SCHEDULER_AUTHORITY(10)` lock, rejects a live agent and removes the sample
+  by inode without decoding it. Absence is a no-op. Preserve lifecycle identity.
 
-- telemetry is strictly advisory and never grants or revokes execution, claim, or cleanup authority
-- filtered diagnostic queries apply filters *before* pagination limiting and cursor calculation
-  (`app/queries/agent_health.py`)
-- diagnostic reset (`app/commands/admin_ops.py`) requires the nonblocking `SCHEDULER_AUTHORITY(10)`
-  lock, rejects a live agent, and resets `faults.json` cleanly
+#### Local snapshot rollout
+
+L1 for the telemetry-only change from cleanup-compatible builds (including
+`4ff53086`). Released 1.5.1 also crosses the
+[cleanup upgrade](qexp_acceptance.md#format-7-cleanup-upgrade-from-151)
+and requires its L2 barrier. Check build provenance since both can identify
+as 1.5.1. For the telemetry-only change switch one machine at a time with
+`python -m pip install --force-reinstall --no-deps "$WHEEL"` in the existing
+environment followed by `qexp agent restart`. Repeat after interruption or use
+the previous cleanup-compatible wheel for rollback. No Project migration or workload drain.
+Other machines may remain on the cleanup-compatible build. During a local
+version mismatch diagnostics
+are untrusted. The new reader ignores the old pair. Older CLIs may list obsolete
+faults. Resume diagnosis after a fresh matching sample. Reset applies only to
+the installed layout. Resolved diagnostic history may expire across restart.
+
+Measure package switch to agent return separately. Require zero workload
+interruption, a matching sample within 30 seconds of return on a healthy daemon,
+and the separate terminal reconciliation budget in §17. Verify upgrade, rollback
+and re-upgrade with live Attempts, stale fault files, offline exit and unresolved
+findings. An empty new fault ring alone cannot establish recovery.
 
 ### 9.7 Project I/O isolation executor
 
@@ -1334,7 +1363,7 @@ length-prefixed `QXP2` `AF_UNIX SOCK_STREAM` frames (`isolation/codec.py`):
 Control-plane health is reported from reactor lanes (`agent/reactor.py`, `agent/dispatch.py`,
 `agent/telemetry/health.py`) rather than a separate legacy heartbeat thread or watchdog:
 
-- `diagnostics/control-plane-health.json` records lane progress, fault evidence, and bounded
+- `diagnostics/telemetry.json` records lane progress, fault evidence, and bounded
   snapshot progression (`RENEWAL_ROTATION_WINDOW = 64`, `SNAPSHOT_TOP_ITEMS_LIMIT = 8`)
 - a live agent PID alone does not prove control-plane health; readers distinguish process liveness
   from lane progress and freshness
@@ -1934,7 +1963,7 @@ Format-7 separates read-only diagnostics from mutating repair commands:
   when observed ranks exceed recorded bounds (`project/rank_authority.py:307–315`, never shrinking)
 - `qexp admin unstick` — explicit guarded convergence for stuck ownership/control states
 - `qexp agent diagnostics repair` — requires nonblocking `SCHEDULER_AUTHORITY(10)`, rejects a
-  live agent, and resets local `diagnostics/faults.json` (`app/commands/admin_ops.py`)
+  live agent, and removes local `diagnostics/telemetry.json` (`app/commands/admin_ops.py`)
 
 Manual confirmation is required when a post-authorization process may still be alive on an
 unreachable machine, when local process identity cannot be proven, or when retry could produce

@@ -125,7 +125,7 @@ def test_t3_p1_1_diag_repair_apply_no_changes() -> None:
 
 
 def test_t3_p1_1_diag_repair_preserves_legacy_repaired_shape() -> None:
-    payload = {"repaired": True, "removed_files": ["faults.json"]}
+    payload = {"repaired": True, "removed_files": ["telemetry.json"]}
     out = render_scheduler_diagnostics(payload, _render_ctx())
     assert "Repaired: yes (1 file(s) updated)" in out
 

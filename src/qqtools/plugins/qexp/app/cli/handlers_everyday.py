@@ -730,7 +730,7 @@ def _porcelain_doctor(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOu
             )
         if explicit is None:
             if not ask_yes_no(
-                "Apply safe repairs for local machine?",
+                "Clear local active faults, fault history and lane observations?",
                 yes=False,
                 no_input=ctx.no_input,
                 stdin=ctx.stdin,

@@ -434,12 +434,8 @@ class MachinePaths:
         return self.diagnostics_dir / "instance.json"
 
     @property
-    def diagnostics_health_file(self) -> Path:
-        return self.diagnostics_dir / "control-plane-health.json"
-
-    @property
-    def diagnostics_faults_file(self) -> Path:
-        return self.diagnostics_dir / "faults.json"
+    def diagnostics_telemetry_file(self) -> Path:
+        return self.diagnostics_dir / "telemetry.json"
 
     @property
     def notifications_dir(self) -> Path:

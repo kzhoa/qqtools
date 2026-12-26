@@ -89,17 +89,17 @@ from ..storage import (
     read_json_limited,
 )
 from .state import CommitKey, DegradedAdmissionState, IdleCommitKey, InFlightLocalCommit, LocalCommitKind
-from .telemetry import FAULTS_MAX_BYTES, HEALTH_MAX_BYTES, INSTANCE_MAX_BYTES, AgentReasonCode, agent_reason
+from .telemetry import INSTANCE_MAX_BYTES, TELEMETRY_MAX_BYTES, AgentReasonCode, agent_reason
 
-TelemetryChannel = Literal["faults", "health", "instance", "idle_status", "log"]
-SnapshotChannel = Literal["faults", "health", "instance", "idle_status"]
+TelemetryChannel = Literal["telemetry", "instance", "idle_status", "log"]
+SnapshotChannel = Literal["telemetry", "instance", "idle_status"]
 LocalCommitOutcome = Literal["committed", "conflict", "rejected", "busy_yield", "error"]
 PreemptibleRevokeResult = Literal["definitely_unsent", "potentially_sent"]
 
 IDLE_STATUS_MAX_BYTES: Final[int] = 65_536
 _STATUS_SEQ_STRIDE: Final[int] = 1_000_000_000
 _MAX_INT64: Final[int] = (1 << 63) - 1
-_SNAPSHOT_CHANNELS: Final[tuple[SnapshotChannel, ...]] = ("faults", "health", "instance", "idle_status")
+_SNAPSHOT_CHANNELS: Final[tuple[SnapshotChannel, ...]] = ("telemetry", "instance", "idle_status")
 _MAX_LOG_QUEUE_ITEMS: Final[int] = 1_024
 _MAX_LOG_QUEUE_BYTES: Final[int] = 1_048_576
 _LOG_OPEN_FLAGS: Final[int] = (
@@ -264,8 +264,7 @@ class TelemetryWriter:
         self._paths = paths
         self._diag_key = _lexical_path_key(paths.diagnostics_dir)
         self._targets: dict[SnapshotChannel, tuple[Path, int]] = {
-            "faults": (paths.diagnostics_faults_file, FAULTS_MAX_BYTES),
-            "health": (paths.diagnostics_health_file, HEALTH_MAX_BYTES),
+            "telemetry": (paths.diagnostics_telemetry_file, TELEMETRY_MAX_BYTES),
             "instance": (paths.diagnostics_instance_file, INSTANCE_MAX_BYTES),
             "idle_status": (paths.idle_job_status_file, IDLE_STATUS_MAX_BYTES),
         }

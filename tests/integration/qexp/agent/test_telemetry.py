@@ -16,12 +16,12 @@ from qqtools.plugins.qexp.agent.telemetry import (
     AGENT_REASON_NAMESPACE,
     CLOCK_DOMAIN_MONOTONIC,
     DIAGNOSTICS_DIR_NAME,
-    FAULTS_FILENAME,
     FAULTS_MAX_BYTES,
-    HEALTH_FILENAME,
     HISTORY_RING_LIMIT,
     INSTANCE_FILENAME,
     INSTANCE_MAX_BYTES,
+    TELEMETRY_FILENAME,
+    TELEMETRY_MAX_BYTES,
     AgentReasonCode,
     FaultStore,
     RosterCursor,
@@ -59,8 +59,6 @@ def _make_health_payload(
     last_completed_mono: float = 100.0,
 ) -> dict[str, Any]:
     return {
-        "schema_version": 2,
-        "kind": "control_plane_health",
         "runtime_id": _RUNTIME_ID.value,
         "instance_id": instance_id.value,
         "sample_seq": sample_seq,
@@ -122,9 +120,9 @@ def _write_telemetry_files(
     if instance is not None:
         atomic_replace_json(diag / INSTANCE_FILENAME, instance, max_bytes=INSTANCE_MAX_BYTES)
     if health is not None:
-        atomic_replace_json(diag / HEALTH_FILENAME, health, max_bytes=65_536)
-    if faults is not None:
-        atomic_replace_json(diag / FAULTS_FILENAME, faults, max_bytes=FAULTS_MAX_BYTES)
+        sample = {k: health.pop(k) for k in ("instance_id", "runtime_id", "sample_seq", "persisted_at")}
+        sample.update(schema_version=1, kind="agent_telemetry", health=health, faults=faults)
+        atomic_replace_json(diag / TELEMETRY_FILENAME, sample, max_bytes=TELEMETRY_MAX_BYTES)
     return diag
 
 
@@ -390,12 +388,7 @@ def test_fault_store_5000_binding_roster_cursor_and_byte_budget() -> None:
             is not None
         )
 
-    payload = store.to_payload(
-        runtime_id=_RUNTIME_ID,
-        instance_id=_INSTANCE_ID,
-        sample_seq=99,
-        persisted_at=_NOW_ISO,
-    )
+    payload = store.to_payload()
     encoded = canonical_json_bytes(payload)
     assert len(encoded) <= FAULTS_MAX_BYTES
     assert payload["roster_cursor"]["total_enabled"] == 5_000
@@ -417,12 +410,7 @@ def test_fault_store_5000_binding_roster_cursor_and_byte_budget() -> None:
             )
             is not None
         )
-    evicted_payload = evict_store.to_payload(
-        runtime_id=_RUNTIME_ID,
-        instance_id=_INSTANCE_ID,
-        sample_seq=100,
-        persisted_at=_NOW_ISO,
-    )
+    evicted_payload = evict_store.to_payload()
     evicted_encoded = canonical_json_bytes(evicted_payload)
     assert len(evicted_encoded) <= FAULTS_MAX_BYTES
     assert evicted_payload["overflow_count"] > 0
@@ -430,7 +418,7 @@ def test_fault_store_5000_binding_roster_cursor_and_byte_budget() -> None:
     assert len(evicted_payload["active"]) < ACTIVE_FAULTS_LIMIT
 
 
-def test_roster_cursor_utf8_byte_bound_and_empty_store_record_size_error() -> None:
+def test_roster_cursor_utf8_byte_bound_and_empty_store_record_size_error(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ROSTER_CURSOR_MAX_BYTES == 256
 
     # Exact UTF-8 256-byte multibyte cursor is accepted ("é" is 2 UTF-8 bytes).
@@ -450,13 +438,9 @@ def test_roster_cursor_utf8_byte_bound_and_empty_store_record_size_error() -> No
 
     # Irreducibly oversized fixed metadata on an empty store raises RecordSizeError.
     empty_store = FaultStore(roster_cursor=RosterCursor(1, exact_mb, 1, 1))
+    monkeypatch.setattr("qqtools.plugins.qexp.agent.telemetry.faults.FAULTS_MAX_BYTES", 64)
     with pytest.raises(RecordSizeError):
-        empty_store.to_payload(
-            runtime_id=_RUNTIME_ID,
-            instance_id=_INSTANCE_ID,
-            sample_seq=1,
-            persisted_at="x" * FAULTS_MAX_BYTES,
-        )
+        empty_store.to_payload()
 
 
 def test_instance_payload_and_private_log_dir(tmp_path: Path) -> None:
@@ -627,12 +611,7 @@ def test_telemetry_reader_readonly_complete_partial_overflow_and_stale(tmp_path:
         runtime_root,
         instance=_make_instance_payload(sample_seq=10),
         health=_make_health_payload(sample_seq=10, last_completed_mono=100.0),
-        faults=fault_store.to_payload(
-            runtime_id=_RUNTIME_ID,
-            instance_id=_INSTANCE_ID,
-            sample_seq=10,
-            persisted_at=_NOW_ISO,
-        ),
+        faults=fault_store.to_payload(),
     )
     with read_only_guard("telemetry_test"):
         complete = reader.read_snapshot(
@@ -666,17 +645,8 @@ def test_telemetry_reader_readonly_complete_partial_overflow_and_stale(tmp_path:
         )
     assert unmatched.progress_evidence_stale is False
 
-    # Cross-file sample_seq mismatch -> telemetry_coverage == "partial" and never "healthy".
-    _write_telemetry_files(
-        runtime_root,
-        health=_make_health_payload(sample_seq=12, last_completed_mono=100.0),
-        faults=fault_store.to_payload(
-            runtime_id=_RUNTIME_ID,
-            instance_id=_INSTANCE_ID,
-            sample_seq=11,
-            persisted_at=_NOW_ISO,
-        ),
-    )
+    # No faults section cannot certify health.
+    _write_telemetry_files(runtime_root, health=_make_health_payload(sample_seq=12))
     with read_only_guard("telemetry_test"):
         partial = reader.read_snapshot(
             verified_process=verified,
@@ -687,15 +657,10 @@ def test_telemetry_reader_readonly_complete_partial_overflow_and_stale(tmp_path:
     assert partial.summary_health_state != "healthy"
 
     # Overflow > 0 or coverage != complete -> NEVER "healthy".
-    overflow_faults = fault_store.to_payload(
-        runtime_id=_RUNTIME_ID,
-        instance_id=_INSTANCE_ID,
-        sample_seq=12,
-        persisted_at=_NOW_ISO,
-    )
+    overflow_faults = fault_store.to_payload()
     overflow_faults["overflow_count"] = 1
     overflow_faults["coverage"] = "full_rescan_required"
-    _write_telemetry_files(runtime_root, faults=overflow_faults)
+    _write_telemetry_files(runtime_root, health=_make_health_payload(sample_seq=12), faults=overflow_faults)
     with read_only_guard("telemetry_test"):
         overflowed = reader.read_snapshot(
             verified_process=verified,
@@ -707,22 +672,64 @@ def test_telemetry_reader_readonly_complete_partial_overflow_and_stale(tmp_path:
     assert overflowed.summary_health_state == "incomplete"
 
 
+def test_telemetry_sample_identity_and_damage(tmp_path: Path) -> None:
+    tmp_path = tmp_path / "runtime"
+    faults = FaultStore()
+    faults.record(code="dispatch_error", subject_key="proj:x", source_revision=1, observed_at=_NOW_ISO)
+    diag = _write_telemetry_files(
+        tmp_path,
+        instance=_make_instance_payload(sample_seq=30),
+        health=_make_health_payload(sample_seq=12),
+        faults=faults.to_payload(),
+    )
+    path = diag / TELEMETRY_FILENAME
+    reader = TelemetryReader(tmp_path)
+
+    def read():
+        return reader.read_snapshot(
+            verified_process=None, expected_instance_id=_INSTANCE_ID, expected_runtime_id=_RUNTIME_ID
+        )
+
+    assert read().sample_seq == 12
+    assert read().telemetry_coverage == "complete"
+    import json
+
+    valid = json.loads(path.read_bytes())
+    for change in (
+        {"schema_version": 2},
+        {"sample_seq": True},
+        {"runtime_id": "1" * 64},
+        {"instance_id": _OTHER_INSTANCE_ID.value},
+    ):
+        atomic_replace_json(path, dict(valid, **change))
+        invalid = read()
+        assert invalid.sample_seq is None and invalid.health is None and invalid.faults is None
+        assert invalid.telemetry_coverage == "partial"
+    for malformed in (
+        None,
+        {"coverage": "complete", "overflow_count": 0, "history_ring": []},
+        dict(valid["faults"], active=[None]),
+    ):
+        atomic_replace_json(path, dict(valid, faults=malformed))
+        damaged = read()
+        assert damaged.telemetry_coverage == "partial" and damaged.health and damaged.faults is None
+        assert damaged.summary_health_state != "healthy"
+    path.write_bytes(b"{")
+    assert read().sample_seq is None
+    assert read().telemetry_coverage == "partial"
+
+
 def test_telemetry_reader_rejects_symlinks(tmp_path: Path) -> None:
     runtime_root = tmp_path / "runtime"
     diag = _write_telemetry_files(
         runtime_root,
         health=_make_health_payload(sample_seq=1),
-        faults=FaultStore().to_payload(
-            runtime_id=_RUNTIME_ID,
-            instance_id=_INSTANCE_ID,
-            sample_seq=1,
-            persisted_at=_NOW_ISO,
-        ),
+        faults=FaultStore().to_payload(),
     )
     decoy = tmp_path / "decoy.json"
     decoy.write_text("{}", encoding="utf-8")
 
-    health_path = diag / HEALTH_FILENAME
+    health_path = diag / TELEMETRY_FILENAME
     health_path.unlink()
     health_path.symlink_to(decoy)
 
@@ -803,10 +810,5 @@ def test_fault_store_details_preserves_strenum_values() -> None:
     serialized = rec.to_dict()
     assert serialized["details"]["reason"] == AgentReasonCode.LOCAL_COMMIT_LANE_STALLED.value
     assert serialized["details"]["nested"] == [AgentReasonCode.PROGRESS_SEQ_OVERFLOW.value]
-    payload = store.to_payload(
-        runtime_id=_RUNTIME_ID,
-        instance_id=_INSTANCE_ID,
-        sample_seq=1,
-        persisted_at="2026-04-20T00:00:00Z",
-    )
+    payload = store.to_payload()
     assert payload["active"][0]["details"]["reason"] == AgentReasonCode.LOCAL_COMMIT_LANE_STALLED.value

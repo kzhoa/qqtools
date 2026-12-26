@@ -179,45 +179,31 @@ def _binding(pid: str, enabled: bool, shared_root: str = "/shared") -> SimpleNam
     return SimpleNamespace(project_id=ProjectId(pid), shared_root=shared_root, enabled=enabled)
 
 
-def _status(
-    *,
-    instance_id: str | None = "inst-1",
-    telemetry_coverage: str = "complete",
-    sample_seq: int | None = 5,
-    overflow_count: int = 0,
-    reasons: tuple[ReasonRef, ...] = (),
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        instance_id=instance_id,
-        telemetry_coverage=telemetry_coverage,
-        sample_seq=sample_seq,
-        overflow_count=overflow_count,
-        reasons=reasons,
-    )
-
-
-def _diag(
-    items: tuple[dict[str, object], ...] = (),
-    *,
-    telemetry_coverage: str = "complete",
-    next_cursor: str | None = None,
-    overflow_count: int = 0,
-    full_rescan_required: bool = False,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        items=items,
-        telemetry_coverage=telemetry_coverage,
-        next_cursor=next_cursor,
-        overflow_count=overflow_count,
-        full_rescan_required=full_rescan_required,
-    )
-
-
 def test_agent_start_readiness_states(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ctx = _make_ctx(tmp_path)
     monkeypatch.setattr(h, "resolve_runtime_root", lambda _ctx: tmp_path / "rt")
     monkeypatch.setattr(h, "resolve_machine_paths", lambda _ctx: SimpleNamespace(root=tmp_path / "rt"))
-    monkeypatch.setattr(h, "make_query_facade", lambda *_a, **_kw: MagicMock())
+    from qqtools.plugins.qexp.app.queries import agent_health
+
+    facade = MagicMock()
+    facade.run_read_only.side_effect = lambda fn: fn()
+    monkeypatch.setattr(h, "make_query_facade", lambda *_a, **_kw: facade)
+    owner = SimpleNamespace(value="inst-1")
+    sample = SimpleNamespace(
+        sample_seq=5,
+        telemetry_coverage="complete",
+        progress_evidence_stale=False,
+        instance=None,
+        health=None,
+        reasons=(),
+        faults={"active": [], "coverage": "complete", "overflow_count": 0},
+    )
+
+    def context(*args, **kwargs):
+        return None, True, None, SimpleNamespace(owner=SimpleNamespace(instance_id=owner)), sample, True, owner, [], []
+
+    observation = MagicMock(side_effect=context)
+    monkeypatch.setattr(agent_health, "_build_local_context", observation)
 
     bindings = [
         _binding("proj-disabled", False, "/d"),
@@ -242,19 +228,13 @@ def test_agent_start_readiness_states(tmp_path: Path, monkeypatch: pytest.Monkey
     )
 
     # 1. Telemetry matched & complete with project-specific active faults and conflicting project_id vs subject_key.
-    monkeypatch.setattr(h, "inspect_agent_status", lambda *_a, **_kw: _status())
-    monkeypatch.setattr(
-        h,
-        "inspect_diagnostics",
-        lambda *_a, **_kw: _diag(
-            (
-                {"project_id": "proj-direct-fault", "subject_key": "proj-healthy:worker-9", "code": "fault_direct"},
-                {"details": {"project_id": "proj-detail-fault"}, "code": "fault_detail"},
-                {"subject_key": "proj-subject-fault:worker-1", "code": "fault_subject"},
-            )
-        ),
-    )
+    sample.faults["active"] = [
+        {"project_id": "proj-direct-fault", "subject_key": "proj-healthy:worker-9", "code": "fault_direct"},
+        {"details": {"project_id": "proj-detail-fault"}, "code": "fault_detail"},
+        {"subject_key": "proj-subject-fault:worker-1", "code": "fault_subject"},
+    ]
     out = h._agent_start(argparse.Namespace(timeout=10.0), ctx)
+    observation.assert_called_once()
     by_pid = {p["project_id"]: p for p in out.payload["projects"]}
     assert by_pid["proj-disabled"] == {
         "project_id": "proj-disabled",
@@ -273,10 +253,7 @@ def test_agent_start_readiness_states(tmp_path: Path, monkeypatch: pytest.Monkey
     assert by_pid["proj-subject-fault"]["write_eligible"] is False
     assert by_pid["proj-subject-fault"]["reason"] == "fault_subject"
 
-    # 2. Telemetry unobserved (sample_seq is None).
-    monkeypatch.setattr(
-        h, "inspect_agent_status", lambda *_a, **_kw: _status(telemetry_coverage="unavailable", sample_seq=None)
-    )
+    sample.sample_seq = None
     out_unobs = h._agent_start(argparse.Namespace(timeout=10.0), ctx)
     by_pid_unobs = {p["project_id"]: p for p in out_unobs.payload["projects"]}
     assert by_pid_unobs["proj-healthy"]["write_eligible"] is None
@@ -286,11 +263,9 @@ def test_agent_start_readiness_states(tmp_path: Path, monkeypatch: pytest.Monkey
     )
     assert "proj-healthy" in rendered
 
-    # 3. Partial telemetry coverage: observed fault still False, clean project None/telemetry_partial.
-    monkeypatch.setattr(h, "inspect_agent_status", lambda *_a, **_kw: _status(telemetry_coverage="partial"))
-    monkeypatch.setattr(
-        h, "inspect_diagnostics", lambda *_a, **_kw: _diag(({"project_id": "proj-direct-fault", "code": "fault_p"},))
-    )
+    sample.sample_seq = 6
+    sample.telemetry_coverage = "partial"
+    sample.faults["active"] = [{"project_id": "proj-direct-fault", "code": "fault_p"}]
     out_partial = h._agent_start(argparse.Namespace(timeout=10.0), ctx)
     by_pid_partial = {p["project_id"]: p for p in out_partial.payload["projects"]}
     assert by_pid_partial["proj-direct-fault"]["write_eligible"] is False
@@ -298,16 +273,17 @@ def test_agent_start_readiness_states(tmp_path: Path, monkeypatch: pytest.Monkey
     assert by_pid_partial["proj-healthy"]["write_eligible"] is None
     assert by_pid_partial["proj-healthy"]["reason"] == "telemetry_partial"
 
-    # 4. Truncated (next_cursor) and overflowed diagnostics -> None/diagnostics_incomplete.
-    monkeypatch.setattr(h, "inspect_agent_status", lambda *_a, **_kw: _status())
-    monkeypatch.setattr(h, "inspect_diagnostics", lambda *_a, **_kw: _diag(next_cursor="128"))
+    # The bounded active set carries its own truncation signal.
+    sample.telemetry_coverage = "complete"
+    sample.faults["coverage"] = "full_rescan_required"
+    sample.faults["active"] = []
     out_trunc = h._agent_start(argparse.Namespace(timeout=10.0), ctx)
     assert {p["project_id"]: p for p in out_trunc.payload["projects"]}["proj-healthy"]["write_eligible"] is None
     assert {p["project_id"]: p for p in out_trunc.payload["projects"]}["proj-healthy"][
         "reason"
     ] == "diagnostics_incomplete"
 
-    monkeypatch.setattr(h, "inspect_diagnostics", lambda *_a, **_kw: _diag(overflow_count=1))
+    sample.faults.update(coverage="complete", overflow_count=1)
     out_ovf = h._agent_start(argparse.Namespace(timeout=10.0), ctx)
     assert {p["project_id"]: p for p in out_ovf.payload["projects"]}["proj-healthy"]["write_eligible"] is None
     assert {p["project_id"]: p for p in out_ovf.payload["projects"]}["proj-healthy"][
@@ -320,31 +296,32 @@ def test_agent_start_readiness_states(tmp_path: Path, monkeypatch: pytest.Monkey
         "start_local_agent",
         lambda *_a, **_kw: SimpleNamespace(outcome="started", instance_id=None, pid=123, detail="ok"),
     )
-    monkeypatch.setattr(h, "inspect_diagnostics", lambda *_a, **_kw: _diag())
+    sample.faults.update(overflow_count=0)
     out_noid = h._agent_start(argparse.Namespace(timeout=10.0), ctx)
     assert {p["project_id"]: p for p in out_noid.payload["projects"]}["proj-healthy"]["write_eligible"] is None
     assert {p["project_id"]: p for p in out_noid.payload["projects"]}["proj-healthy"][
         "reason"
     ] == "telemetry_unobserved"
 
-    # 6. Differing status.instance_id without explicit reason (and preserved even if inspect_diagnostics raises).
-    def boom(*_a: object, **_kw: object) -> None:
-        raise OperationalError("cannot read", code="io_error")
-
+    # The live owner changed after startup. Its faults cannot block the prior owner.
+    owner.value = "inst-new"
+    sample.faults["active"] = [{"project_id": "proj-healthy", "code": "foreign"}]
     monkeypatch.setattr(
         h,
         "start_local_agent",
         lambda *_a, **_kw: SimpleNamespace(outcome="started", instance_id="inst-1", pid=123, detail="ok"),
     )
-    monkeypatch.setattr(h, "inspect_agent_status", lambda *_a, **_kw: _status(instance_id="inst-old"))
-    monkeypatch.setattr(h, "inspect_diagnostics", boom)
     out_mismatch = h._agent_start(argparse.Namespace(timeout=10.0), ctx)
     by_pid_mismatch = {p["project_id"]: p for p in out_mismatch.payload["projects"]}
     assert by_pid_mismatch["proj-healthy"]["write_eligible"] is None
     assert by_pid_mismatch["proj-healthy"]["reason"] == "telemetry_instance_mismatch"
 
-    # 7. Diagnostics read raises on matched instance -> conservatively diagnostics_incomplete.
-    monkeypatch.setattr(h, "inspect_agent_status", lambda *_a, **_kw: _status())
+    owner.value = "inst-1"
+    sample.faults["active"] = []
+    sample.progress_evidence_stale = True
+    out_stale = h._agent_start(argparse.Namespace(timeout=10.0), ctx)
+    assert {p["project_id"]: p for p in out_stale.payload["projects"]}["proj-healthy"]["write_eligible"] is None
+    observation.side_effect = OperationalError("cannot read", code="io_error")
     out_err = h._agent_start(argparse.Namespace(timeout=10.0), ctx)
     by_pid_err = {p["project_id"]: p for p in out_err.payload["projects"]}
     assert by_pid_err["proj-healthy"]["write_eligible"] is None

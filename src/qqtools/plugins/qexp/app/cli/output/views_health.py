@@ -909,6 +909,7 @@ def render_scheduler_diagnostics(payload: Any, ctx: RenderContext) -> str:
         active = _seq(_get(active_raw, "items")) if isinstance(active_raw, Mapping) else _seq(active_raw)
         removed = _seq(_get(payload, "removed_files"))
         if is_dry:
+            lines.append(rail_indent("Reset clears active faults, fault history and lane observations.", style))
             lines.append(rail_indent(f"Active diagnostic entries: {len(active)}", style))
         elif _get(payload, "actions") is not None or changed is not None:
             is_changed = bool(changed) if changed is not None else bool(actions)

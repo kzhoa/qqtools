@@ -13,9 +13,9 @@ from typing import Any
 import pytest
 
 from qqtools.plugins.qexp.agent.telemetry import (
-    FAULTS_FILENAME,
-    HEALTH_FILENAME,
     INSTANCE_FILENAME,
+    TELEMETRY_FILENAME,
+    TELEMETRY_MAX_BYTES,
     FaultStore,
     build_instance_payload,
 )
@@ -181,8 +181,7 @@ def _write_telemetry_files(
     runtime_id: str,
     instance_id: str,
     health_seq: int = 5,
-    faults_seq: int = 5,
-    faults_instance_id: str | None = None,
+    include_faults: bool = True,
     health_state: str = "healthy",
     interval_seconds: float = 5.0,
     last_completed_mono: float = 100.0,
@@ -220,11 +219,6 @@ def _write_telemetry_files(
     atomic_replace_json(paths.diagnostics_dir / INSTANCE_FILENAME, inst_payload, max_bytes=32_768)
 
     health_payload: dict[str, Any] = {
-        "schema_version": 2,
-        "kind": "control_plane_health",
-        "runtime_id": runtime_id,
-        "instance_id": instance_id,
-        "sample_seq": health_seq,
         "state": health_state,
         "interval_seconds": interval_seconds,
         "effective_stale_after_seconds": 3.0 * interval_seconds,
@@ -238,25 +232,29 @@ def _write_telemetry_files(
         "authority": {"state": "healthy"},
         "reactor": {"state": health_state, "last_completed_mono": last_completed_mono},
         "gpu_probe": gpu_probe or {"status": "available", "per_gpu_external_mib": {"0": 0}},
-        "persisted_at": _NOW_UTC,
     }
-    atomic_replace_json(paths.diagnostics_dir / HEALTH_FILENAME, health_payload, max_bytes=65_536)
-
     faults_payload: dict[str, Any] = {
-        "schema_version": 2,
-        "kind": "agent_faults",
-        "runtime_id": runtime_id,
-        "instance_id": faults_instance_id if faults_instance_id is not None else instance_id,
-        "sample_seq": faults_seq,
         "coverage": faults_coverage,
         "overflow_count": overflow_count,
         "history_evicted_count": 0,
         "roster_cursor": None,
         "active": active_faults if active_faults is not None else [],
         "history_ring": history_ring if history_ring is not None else [],
-        "persisted_at": _NOW_UTC,
     }
-    atomic_replace_json(paths.diagnostics_dir / FAULTS_FILENAME, faults_payload, max_bytes=131_072)
+    atomic_replace_json(
+        paths.diagnostics_telemetry_file,
+        {
+            "schema_version": 1,
+            "kind": "agent_telemetry",
+            "runtime_id": inst_payload["runtime_id"],
+            "instance_id": inst_payload["instance_id"],
+            "sample_seq": health_seq,
+            "persisted_at": _NOW_UTC,
+            "health": health_payload,
+            "faults": faults_payload if include_faults else None,
+        },
+        max_bytes=TELEMETRY_MAX_BYTES,
+    )
 
 
 def _setup_machine_and_project(tmp_path: Path) -> dict[str, Any]:
@@ -566,13 +564,13 @@ def test_agent_status_partial_overflow_and_progress_stale(tmp_path: Path) -> Non
     paths: MachinePaths = env["paths"]
     facade = QueryFacade(env["runtime_root"], process_wide_guard=True)
 
-    # 1. Cross-generation (instance_id, sample_seq) mismatch -> partial coverage, never healthy.
+    # 1. Missing fault section -> partial coverage, never healthy.
     _write_telemetry_files(
         paths,
         runtime_id=env["ident"].runtime_id.value,
         instance_id=env["instance_id"].value,
         health_seq=10,
-        faults_seq=9,
+        include_faults=False,
         boot_id=env["boot_id"],
         pid=env["pid"],
         start_ticks=env["start_ticks"],
@@ -595,7 +593,6 @@ def test_agent_status_partial_overflow_and_progress_stale(tmp_path: Path) -> Non
         runtime_id=env["ident"].runtime_id.value,
         instance_id=env["instance_id"].value,
         health_seq=11,
-        faults_seq=11,
         overflow_count=3,
         faults_coverage="full_rescan_required",
         active_faults=[rec.to_dict()],
@@ -628,7 +625,6 @@ def test_agent_status_partial_overflow_and_progress_stale(tmp_path: Path) -> Non
         runtime_id=env["ident"].runtime_id.value,
         instance_id=env["instance_id"].value,
         health_seq=12,
-        faults_seq=12,
         interval_seconds=5.0,
         last_completed_mono=10.0,
         boot_id=env["boot_id"],
@@ -930,7 +926,6 @@ def test_r1_health_and_doctor_strictness(tmp_path: Path, monkeypatch: pytest.Mon
         runtime_id=env["ident"].runtime_id.value,
         instance_id=env["instance_id"].value,
         health_seq=20,
-        faults_seq=20,
         health_state="unknown",
         boot_id=env["boot_id"],
         pid=env["pid"],
@@ -945,7 +940,6 @@ def test_r1_health_and_doctor_strictness(tmp_path: Path, monkeypatch: pytest.Mon
         runtime_id=env["ident"].runtime_id.value,
         instance_id=env["instance_id"].value,
         health_seq=21,
-        faults_seq=21,
         health_state="healthy",
         boot_id=env["boot_id"],
         pid=env["pid"],
@@ -967,7 +961,6 @@ def test_r1_health_and_doctor_strictness(tmp_path: Path, monkeypatch: pytest.Mon
         runtime_id=env["ident"].runtime_id.value,
         instance_id=env["instance_id"].value,
         health_seq=22,
-        faults_seq=22,
         overflow_count=2,
         faults_coverage="full_rescan_required",
         boot_id=env["boot_id"],
@@ -983,7 +976,6 @@ def test_r1_health_and_doctor_strictness(tmp_path: Path, monkeypatch: pytest.Mon
         runtime_id=env["ident"].runtime_id.value,
         instance_id=env["instance_id"].value,
         health_seq=23,
-        faults_seq=23,
         health_state="healthy",
         boot_id=env["boot_id"],
         pid=env["pid"],

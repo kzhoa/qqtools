@@ -34,8 +34,8 @@ from qqtools.plugins.qexp.agent.local_lanes import (
 from qqtools.plugins.qexp.agent.state import IdleCommitKey, LocalCommitKind
 from qqtools.plugins.qexp.agent.telemetry import (
     FAULTS_MAX_BYTES,
-    HEALTH_MAX_BYTES,
     INSTANCE_MAX_BYTES,
+    TELEMETRY_MAX_BYTES,
     AgentReasonCode,
     agent_reason,
 )
@@ -1022,29 +1022,29 @@ def test_telemetry_writer_coalesces_monotonic_seq_and_drops_stale(
     monkeypatch.setattr(local_lanes_mod, "atomic_replace_json", _wrapped_replace)
     writer = TelemetryWriter(paths)
     try:
-        writer.publish_coalesced("health", 10, {"sample_seq": 10, "marker": "old"})
+        writer.publish_coalesced("telemetry", 10, {"sample_seq": 10, "marker": "old"})
         assert seq10_started.wait(timeout=2.0)
 
         # While seq=10 is blocked in flight, seq=11 is replaced by seq=12.
-        writer.publish_coalesced("health", 11, {"sample_seq": 11, "marker": "dropped"})
-        writer.publish_coalesced("health", 12, {"sample_seq": 12, "marker": "latest"})
+        writer.publish_coalesced("telemetry", 11, {"sample_seq": 11, "marker": "dropped"})
+        writer.publish_coalesced("telemetry", 12, {"sample_seq": 12, "marker": "latest"})
         loss_count, loss_channels = writer.coverage_loss_snapshot()
         assert loss_count >= 1
-        assert "health" in loss_channels
+        assert "telemetry" in loss_channels
 
         seq10_release.set()
         _wait_until(lambda: 12 in written_seqs)
         assert 11 not in written_seqs
 
         # Subsequent stale seq=9 and duplicate seq=12 must be dropped silently.
-        writer.publish_coalesced("health", 9, {"sample_seq": 9, "marker": "stale"})
-        writer.publish_coalesced("health", 12, {"sample_seq": 12, "marker": "dup"})
+        writer.publish_coalesced("telemetry", 9, {"sample_seq": 9, "marker": "stale"})
+        writer.publish_coalesced("telemetry", 12, {"sample_seq": 12, "marker": "dup"})
         time.sleep(0.05)
 
         on_disk = read_json_limited(
-            paths.diagnostics_health_file,
-            max_bytes=HEALTH_MAX_BYTES,
-            record_type="control_plane_health",
+            paths.diagnostics_telemetry_file,
+            max_bytes=TELEMETRY_MAX_BYTES,
+            record_type="agent_telemetry",
         )
         assert on_disk["sample_seq"] == 12
         assert on_disk["marker"] == "latest"
@@ -1075,11 +1075,11 @@ def test_telemetry_writer_error_tracking_log_rotation_and_bounded_close(
     monkeypatch.setattr(local_lanes_mod, "atomic_replace_json", _failing_then_blocking)
     writer = TelemetryWriter(paths, log_path=log_path, log_max_bytes=32, wake_callback=woke.set)
     try:
-        writer.publish_coalesced("faults", 1, {"sample_seq": 1, "mode": "fail"})
+        writer.publish_coalesced("telemetry", 1, {"sample_seq": 1, "mode": "fail"})
         assert woke.wait(timeout=2.0)
         loss_count, loss_channels = writer.coverage_loss_snapshot()
         assert loss_count >= 1
-        assert "faults" in loss_channels
+        assert "telemetry" in loss_channels
 
         writer.append_log("0123456789abcdef0123")
         writer.append_log("ABCDEFGHIJKLMNOPQRST")
@@ -1129,7 +1129,7 @@ def test_telemetry_writer_handoff_blocks_late_stale_replace_on_real_fsync(
     writer_1_thread = writer_1._thread
     writer_2: TelemetryWriter | None = None
     try:
-        writer_1.publish_coalesced("health", 10, {"sample_seq": 10, "marker": "stale-10"})
+        writer_1.publish_coalesced("telemetry", 10, {"sample_seq": 10, "marker": "stale-10"})
         assert fsync_entered.wait(timeout=2.0)
 
         t0 = time.monotonic()
@@ -1138,15 +1138,15 @@ def test_telemetry_writer_handoff_blocks_late_stale_replace_on_real_fsync(
         assert time.monotonic() - t0 < 0.5
 
         writer_2 = TelemetryWriter(paths)
-        writer_2.publish_coalesced("health", 12, {"marker": "fresh-12"})
+        writer_2.publish_coalesced("telemetry", 12, {"marker": "fresh-12"})
 
         def _has_seq_12() -> bool:
-            if not paths.diagnostics_health_file.is_file():
+            if not paths.diagnostics_telemetry_file.is_file():
                 return False
             data = read_json_limited(
-                paths.diagnostics_health_file,
-                max_bytes=HEALTH_MAX_BYTES,
-                record_type="control_plane_health",
+                paths.diagnostics_telemetry_file,
+                max_bytes=TELEMETRY_MAX_BYTES,
+                record_type="agent_telemetry",
             )
             return data.get("sample_seq") == 12
 
@@ -1157,13 +1157,13 @@ def test_telemetry_writer_handoff_blocks_late_stale_replace_on_real_fsync(
         assert not writer_1_thread.is_alive()
 
         on_disk = read_json_limited(
-            paths.diagnostics_health_file,
-            max_bytes=HEALTH_MAX_BYTES,
-            record_type="control_plane_health",
+            paths.diagnostics_telemetry_file,
+            max_bytes=TELEMETRY_MAX_BYTES,
+            record_type="agent_telemetry",
         )
         assert on_disk["sample_seq"] == 12
         assert on_disk["marker"] == "fresh-12"
-        assert sorted(p.name for p in paths.diagnostics_dir.iterdir()) == [paths.diagnostics_health_file.name]
+        assert sorted(p.name for p in paths.diagnostics_dir.iterdir()) == [paths.diagnostics_telemetry_file.name]
     finally:
         fsync_release.set()
         if writer_2 is not None:
@@ -1177,31 +1177,31 @@ def test_telemetry_writer_enforces_authoritative_sample_seq(tmp_path: Path) -> N
     writer = TelemetryWriter(paths)
     try:
         # Omitted sample_seq is stamped from the authoritative argument.
-        writer.publish_coalesced("health", 10, {"marker": "seq-10"})
-        _wait_until(lambda: paths.diagnostics_health_file.is_file())
+        writer.publish_coalesced("telemetry", 10, {"marker": "seq-10"})
+        _wait_until(lambda: paths.diagnostics_telemetry_file.is_file())
         first = read_json_limited(
-            paths.diagnostics_health_file,
-            max_bytes=HEALTH_MAX_BYTES,
-            record_type="control_plane_health",
+            paths.diagnostics_telemetry_file,
+            max_bytes=TELEMETRY_MAX_BYTES,
+            record_type="agent_telemetry",
         )
         assert first["sample_seq"] == 10
         assert first["marker"] == "seq-10"
 
         # Mismatched snapshot sample_seq raises ValueError and leaves disk untouched.
         with pytest.raises(ValueError, match="snapshot sample_seq disagrees with publish sample_seq"):
-            writer.publish_coalesced("health", 11, {"sample_seq": 9, "marker": "regress-9"})
+            writer.publish_coalesced("telemetry", 11, {"sample_seq": 9, "marker": "regress-9"})
 
         with pytest.raises(ValueError):
-            writer.publish_coalesced("health", 11, {"sample_seq": True, "marker": "bool"})
+            writer.publish_coalesced("telemetry", 11, {"sample_seq": True, "marker": "bool"})
 
         with pytest.raises(ValueError):
-            writer.publish_coalesced("health", 0, {"marker": "zero"})
+            writer.publish_coalesced("telemetry", 0, {"marker": "zero"})
 
         time.sleep(0.05)
         after = read_json_limited(
-            paths.diagnostics_health_file,
-            max_bytes=HEALTH_MAX_BYTES,
-            record_type="control_plane_health",
+            paths.diagnostics_telemetry_file,
+            max_bytes=TELEMETRY_MAX_BYTES,
+            record_type="agent_telemetry",
         )
         assert after["sample_seq"] == 10
         assert after["marker"] == "seq-10"
@@ -2085,21 +2085,18 @@ def test_telemetry_writer_idle_status_channel_and_cross_restart_seq(
         seq_1 = compose_monotonic_status_seq(startup_sequence=1, local_seq=42)
         inner = {"state": "waiting", "configured_gpus": [0]}
         writer_1.publish_coalesced("idle_status", seq_1, {"schema_version": 1, "idle_job_status": inner})
-        writer_1.publish_coalesced("faults", 1, {"marker": "f"})
-        writer_1.publish_coalesced("health", 1, {"marker": "h"})
+        writer_1.publish_coalesced("telemetry", 1, {"marker": "h"})
         writer_1.publish_coalesced("instance", 1, {"marker": "i"})
         _wait_until(
             lambda: (
                 paths.idle_job_status_file.is_file()
-                and paths.diagnostics_faults_file.is_file()
-                and paths.diagnostics_health_file.is_file()
+                and paths.diagnostics_telemetry_file.is_file()
                 and paths.diagnostics_instance_file.is_file()
             )
         )
         assert sorted(p.name for p in paths.diagnostics_dir.iterdir()) == [
-            "control-plane-health.json",
-            "faults.json",
             "instance.json",
+            "telemetry.json",
         ]
         on_disk = read_json_limited(
             paths.idle_job_status_file,
@@ -2147,14 +2144,14 @@ def test_telemetry_writer_idle_status_channel_and_cross_restart_seq(
         paused_release = threading.Event()
 
         def _pause_health(path: Path, value: Any, **kwargs: Any) -> Any:
-            if path == paths.diagnostics_health_file:
+            if path == paths.diagnostics_telemetry_file:
                 paused_entered.set()
                 paused_release.wait(timeout=5.0)
             return real_replace(path, value, **kwargs)
 
         monkeypatch.setattr(local_lanes_mod, "atomic_replace_json", _pause_health)
         writer_2 = TelemetryWriter(paths)
-        writer_2.publish_coalesced("health", 5, {"marker": "pause"})
+        writer_2.publish_coalesced("telemetry", 5, {"marker": "pause"})
         assert paused_entered.wait(timeout=2.0)
         seq_2 = compose_monotonic_status_seq(startup_sequence=2, local_seq=1)
         mutable_inner: dict[str, Any] = {"state": "running", "note": "clean"}
@@ -2209,16 +2206,14 @@ def test_telemetry_writer_sustained_snapshot_log_fairness_and_retired_mkdir_fenc
         if seq_counter <= 20:
             seq_counter += 1
             writer_1.publish_coalesced("idle_status", seq_counter, {"idle_job_status": {"i": seq_counter}})
-            writer_1.publish_coalesced("faults", seq_counter, {"i": seq_counter})
-            writer_1.publish_coalesced("health", seq_counter, {"i": seq_counter})
+            writer_1.publish_coalesced("telemetry", seq_counter, {"i": seq_counter})
             writer_1.publish_coalesced("instance", seq_counter, {"i": seq_counter})
         return res
 
     monkeypatch.setattr(local_lanes_mod, "atomic_replace_json", _replenish)
     try:
         writer_1.publish_coalesced("idle_status", 1, {"idle_job_status": {"i": 1}})
-        writer_1.publish_coalesced("faults", 1, {"i": 1})
-        writer_1.publish_coalesced("health", 1, {"i": 1})
+        writer_1.publish_coalesced("telemetry", 1, {"i": 1})
         writer_1.publish_coalesced("instance", 1, {"i": 1})
         writer_1.append_log("bounded-fairness-line")
         _wait_until(lambda: log_path.is_file() and "bounded-fairness-line" in log_path.read_text(encoding="utf-8"))

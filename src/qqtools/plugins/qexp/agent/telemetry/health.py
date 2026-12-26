@@ -12,19 +12,27 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
-from ...kernel import BootId, InstanceId, ReasonRef, ValidationError, require_finite_float, require_strict_int
+from ...kernel import (
+    BootId,
+    InstanceId,
+    ReasonRef,
+    RuntimeId,
+    ValidationError,
+    require_finite_float,
+    require_strict_int,
+)
 from ...storage.errors import InvalidFileTypeError, RecordSizeError, StrictJsonError
 from ...storage.store import open_directory_nofollow, read_json_limited_at
 from .faults import FAULTS_MAX_BYTES, AgentReasonCode, agent_reason
 from .instance import INSTANCE_MAX_BYTES
 
-HEALTH_SCHEMA_VERSION: Final[int] = 2
+TELEMETRY_SCHEMA_VERSION: Final[int] = 1
 HEALTH_MAX_BYTES: Final[int] = 65_536
 
 DIAGNOSTICS_DIR_NAME: Final[str] = "diagnostics"
 INSTANCE_FILENAME: Final[str] = "instance.json"
-HEALTH_FILENAME: Final[str] = "control-plane-health.json"
-FAULTS_FILENAME: Final[str] = "faults.json"
+TELEMETRY_FILENAME: Final[str] = "telemetry.json"
+TELEMETRY_MAX_BYTES: Final[int] = HEALTH_MAX_BYTES + FAULTS_MAX_BYTES + 1024
 CLOCK_DOMAIN_MONOTONIC: Final[str] = "CLOCK_MONOTONIC"
 
 LaneHealthState = Literal["healthy", "retrying", "degraded", "stalled", "stopped", "unknown"]
@@ -112,7 +120,7 @@ class VerifiedProcessIdentity:
 
 @dataclass(frozen=True, slots=True)
 class TelemetrySnapshotView:
-    """Read-only combined snapshot across the three atomic telemetry files."""
+    """Read-only combined snapshot across the lifecycle record and atomic sample."""
 
     instance: Mapping[str, Any] | None
     health: Mapping[str, Any] | None
@@ -121,6 +129,7 @@ class TelemetrySnapshotView:
     progress_evidence_stale: bool
     summary_health_state: SummaryHealthState
     reasons: tuple[ReasonRef, ...]
+    sample_seq: int | None = None
 
 
 def _is_finite_number(value: object) -> bool:
@@ -148,10 +157,7 @@ def _effective_stale_after(health: Mapping[str, Any]) -> float | None:
 def _matches_verified_process(
     health: Mapping[str, Any],
     verified_process: VerifiedProcessIdentity,
-    expected_instance_id: InstanceId | None,
 ) -> bool:
-    if expected_instance_id is not None and health.get("instance_id") != expected_instance_id.value:
-        return False
     process = health.get("process")
     if not isinstance(process, Mapping):
         return False
@@ -164,6 +170,32 @@ def _matches_verified_process(
     if type(start_ticks) is not int or start_ticks != verified_process.start_ticks:
         return False
     return process.get("clock_domain") == CLOCK_DOMAIN_MONOTONIC
+
+
+def _health_section(value: Any, process: VerifiedProcessIdentity | None) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or type(value.get("state")) is not str or value["state"] not in _LANE_STATES:
+        return None
+    for key in ("heartbeat", "authority", "reactor"):
+        lane = value.get(key)
+        if not isinstance(lane, dict) or type(lane.get("state")) is not str or lane["state"] not in _LANE_STATES:
+            return None
+    if not _is_finite_number(value["reactor"].get("last_completed_mono")) or _effective_stale_after(value) is None:
+        return None
+    if process is not None and not _matches_verified_process(value, process):
+        return None
+    return value
+
+
+def _fault_section(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or value.get("coverage") not in ("complete", "full_rescan_required"):
+        return None
+    if type(value.get("overflow_count")) is not int or value["overflow_count"] < 0:
+        return None
+    for key in ("active", "history_ring"):
+        entries = value.get(key)
+        if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+            return None
+    return value
 
 
 class TelemetryReader:
@@ -204,9 +236,10 @@ class TelemetryReader:
         *,
         verified_process: VerifiedProcessIdentity | None,
         expected_instance_id: InstanceId | None,
+        expected_runtime_id: RuntimeId | None = None,
         now_mono: float | None = None,
     ) -> TelemetrySnapshotView:
-        """Read and cross-check ``instance.json``, ``control-plane-health.json``, and ``faults.json``."""
+        """Read lifecycle identity separately from the last published sample."""
         if now_mono is not None:
             observed_now = require_finite_float(now_mono, "now_mono")
         else:
@@ -220,17 +253,8 @@ class TelemetryReader:
                     max_bytes=INSTANCE_MAX_BYTES,
                     record_type="agent_instance",
                 )
-                health, health_corrupt = self._read_file(
-                    dir_fd,
-                    HEALTH_FILENAME,
-                    max_bytes=HEALTH_MAX_BYTES,
-                    record_type="control_plane_health",
-                )
-                faults, faults_corrupt = self._read_file(
-                    dir_fd,
-                    FAULTS_FILENAME,
-                    max_bytes=FAULTS_MAX_BYTES,
-                    record_type="agent_faults",
+                sample, _ = self._read_file(
+                    dir_fd, TELEMETRY_FILENAME, max_bytes=TELEMETRY_MAX_BYTES, record_type="agent_telemetry"
                 )
         except FileNotFoundError:
             return TelemetrySnapshotView(
@@ -243,62 +267,58 @@ class TelemetryReader:
                 reasons=(),
             )
 
-        any_corrupt = instance_corrupt or health_corrupt or faults_corrupt
-        coverage = self._compute_coverage(
-            instance=instance,
-            health=health,
-            faults=faults,
-            expected_instance_id=expected_instance_id,
-            any_corrupt=any_corrupt,
-        )
-
         reasons: list[ReasonRef] = []
+        health = faults = seq = None
+        coverage: TelemetryCoverage = "partial" if instance is not None or sample is not None else "unavailable"
         progress_evidence_stale = False
-        if (
-            verified_process is not None
-            and health is not None
-            and _matches_verified_process(health, verified_process, expected_instance_id)
-        ):
-            stale_after = _effective_stale_after(health)
-            reactor = health.get("reactor")
-            last_completed_mono = reactor.get("last_completed_mono") if isinstance(reactor, Mapping) else None
-            if stale_after is not None and _is_finite_number(last_completed_mono):
-                if (observed_now - float(last_completed_mono)) > stale_after:  # type: ignore[arg-type]
+        if sample is not None:
+            iid, rid = sample.get("instance_id"), sample.get("runtime_id")
+            if (
+                sample.get("kind") != "agent_telemetry"
+                or type(sample.get("schema_version")) is not int
+                or sample["schema_version"] != TELEMETRY_SCHEMA_VERSION
+                or type(sample.get("sample_seq")) is not int
+                or sample["sample_seq"] < 1
+                or not isinstance(iid, str)
+                or not iid
+                or not isinstance(rid, str)
+                or not rid
+            ):
+                sample = None
+            elif (
+                (expected_instance_id is not None and iid != expected_instance_id.value)
+                or (expected_runtime_id is not None and rid != expected_runtime_id.value)
+                or (instance is not None and (instance.get("instance_id") != iid or instance.get("runtime_id") != rid))
+            ):
+                reasons.append(ReasonRef("agent", "telemetry_instance_mismatch"))
+                sample = None
+
+        if sample is not None:
+            seq = sample["sample_seq"]
+            health = _health_section(sample.get("health"), verified_process)
+            faults = _fault_section(sample.get("faults"))
+            if health is not None and faults is not None and not instance_corrupt:
+                coverage = "complete"
+            if health is not None and verified_process is not None:
+                deadline = _effective_stale_after(health)
+                if deadline is not None and observed_now - health["reactor"]["last_completed_mono"] > deadline:
                     progress_evidence_stale = True
                     reasons.append(agent_reason(AgentReasonCode.PROGRESS_EVIDENCE_STALE))
 
-        faults_overflow = False
-        faults_incomplete = False
-        has_active_faults = False
-        if faults is not None:
-            overflow_val = faults.get("overflow_count")
-            faults_overflow = type(overflow_val) is int and overflow_val > 0
-            faults_incomplete = faults.get("coverage") != "complete"
-            active_list = faults.get("active")
-            if isinstance(active_list, list) and active_list:
-                has_active_faults = True
-                seen_codes: set[str] = {r.code for r in reasons}
-                for entry in active_list:
-                    if not isinstance(entry, Mapping):
-                        continue
-                    raw_code = entry.get("code")
-                    if raw_code is None:
-                        identity = entry.get("identity")
-                        if isinstance(identity, Mapping):
-                            raw_code = identity.get("reason_code")
-                    if type(raw_code) is str and raw_code not in seen_codes:
-                        known = _REASON_BY_VALUE.get(raw_code)
-                        if known is not None:
-                            reasons.append(agent_reason(known))
-                            seen_codes.add(raw_code)
+        active = faults["active"] if faults else ()
+        seen_codes = {r.code for r in reasons}
+        for entry in active:
+            code = entry.get("code")
+            if isinstance(code, str) and code not in seen_codes and code in _REASON_BY_VALUE:
+                reasons.append(agent_reason(_REASON_BY_VALUE[code]))
+                seen_codes.add(code)
 
         summary_state = self._compute_summary_state(
             health=health,
             telemetry_coverage=coverage,
             progress_evidence_stale=progress_evidence_stale,
-            faults_overflow=faults_overflow,
-            faults_incomplete=faults_incomplete,
-            has_active_faults=has_active_faults,
+            faults_incomplete=bool(faults and (faults["overflow_count"] or faults["coverage"] != "complete")),
+            has_active_faults=bool(active),
         )
 
         return TelemetrySnapshotView(
@@ -309,39 +329,8 @@ class TelemetryReader:
             progress_evidence_stale=progress_evidence_stale,
             summary_health_state=summary_state,
             reasons=tuple(reasons),
+            sample_seq=seq,
         )
-
-    @staticmethod
-    def _compute_coverage(
-        *,
-        instance: Mapping[str, Any] | None,
-        health: Mapping[str, Any] | None,
-        faults: Mapping[str, Any] | None,
-        expected_instance_id: InstanceId | None,
-        any_corrupt: bool,
-    ) -> TelemetryCoverage:
-        if health is None and faults is None:
-            return "partial" if instance is not None else "unavailable"
-        if health is None or faults is None or any_corrupt:
-            return "partial"
-
-        health_seq = health.get("sample_seq")
-        faults_seq = faults.get("sample_seq")
-        if type(health_seq) is not int or type(faults_seq) is not int or health_seq != faults_seq:
-            return "partial"
-
-        health_inst = health.get("instance_id")
-        faults_inst = faults.get("instance_id")
-        if type(health_inst) is not str or type(faults_inst) is not str or health_inst != faults_inst:
-            return "partial"
-
-        if expected_instance_id is not None and health_inst != expected_instance_id.value:
-            return "partial"
-
-        if instance is not None and instance.get("instance_id") != health_inst:
-            return "partial"
-
-        return "complete"
 
     @staticmethod
     def _compute_summary_state(
@@ -349,7 +338,6 @@ class TelemetryReader:
         health: Mapping[str, Any] | None,
         telemetry_coverage: TelemetryCoverage,
         progress_evidence_stale: bool,
-        faults_overflow: bool,
         faults_incomplete: bool,
         has_active_faults: bool,
     ) -> SummaryHealthState:
@@ -363,7 +351,7 @@ class TelemetryReader:
             else "unknown"
         )
 
-        if faults_overflow or faults_incomplete:
+        if faults_incomplete:
             if base_state in ("healthy", "unknown"):
                 return "incomplete"
             return base_state
@@ -383,10 +371,10 @@ class TelemetryReader:
 __all__ = (
     "CLOCK_DOMAIN_MONOTONIC",
     "DIAGNOSTICS_DIR_NAME",
-    "FAULTS_FILENAME",
-    "HEALTH_FILENAME",
+    "TELEMETRY_FILENAME",
+    "TELEMETRY_MAX_BYTES",
     "HEALTH_MAX_BYTES",
-    "HEALTH_SCHEMA_VERSION",
+    "TELEMETRY_SCHEMA_VERSION",
     "INSTANCE_FILENAME",
     "LaneHealthState",
     "SummaryHealthState",

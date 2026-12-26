@@ -17,9 +17,9 @@ from typing import Any
 import pytest
 
 from qqtools.plugins.qexp.agent.telemetry import (
-    FAULTS_FILENAME,
-    HEALTH_FILENAME,
     INSTANCE_FILENAME,
+    TELEMETRY_FILENAME,
+    TELEMETRY_MAX_BYTES,
     build_instance_payload,
 )
 from qqtools.plugins.qexp.app.cli.dispatch import CliRuntimeContext, dispatch_cli
@@ -170,11 +170,6 @@ def _setup_healthy_runtime(tmp_path: Path, *, machine: str = "gpu-1") -> Machine
     atomic_replace_json(paths.diagnostics_dir / INSTANCE_FILENAME, inst_payload, max_bytes=32_768)
 
     health_payload: dict[str, Any] = {
-        "schema_version": 2,
-        "kind": "control_plane_health",
-        "runtime_id": ident.runtime_id.value,
-        "instance_id": instance_id.value,
-        "sample_seq": 5,
         "state": "healthy",
         "interval_seconds": 5.0,
         "effective_stale_after_seconds": 15.0,
@@ -188,25 +183,29 @@ def _setup_healthy_runtime(tmp_path: Path, *, machine: str = "gpu-1") -> Machine
         "authority": {"state": "healthy"},
         "reactor": {"state": "healthy", "last_completed_mono": time.monotonic()},
         "gpu_probe": {"status": "available", "per_gpu_external_mib": {"0": 0}},
-        "persisted_at": _NOW_UTC,
     }
-    atomic_replace_json(paths.diagnostics_dir / HEALTH_FILENAME, health_payload, max_bytes=65_536)
-
     faults_payload: dict[str, Any] = {
-        "schema_version": 2,
-        "kind": "agent_faults",
-        "runtime_id": ident.runtime_id.value,
-        "instance_id": instance_id.value,
-        "sample_seq": 5,
         "coverage": "complete",
         "overflow_count": 0,
         "history_evicted_count": 0,
         "roster_cursor": None,
         "active": [],
         "history_ring": [],
-        "persisted_at": _NOW_UTC,
     }
-    atomic_replace_json(paths.diagnostics_dir / FAULTS_FILENAME, faults_payload, max_bytes=131_072)
+    atomic_replace_json(
+        paths.diagnostics_telemetry_file,
+        {
+            "schema_version": 1,
+            "kind": "agent_telemetry",
+            "runtime_id": inst_payload["runtime_id"],
+            "instance_id": inst_payload["instance_id"],
+            "sample_seq": 5,
+            "persisted_at": _NOW_UTC,
+            "health": health_payload,
+            "faults": faults_payload,
+        },
+        max_bytes=TELEMETRY_MAX_BYTES,
+    )
     return paths
 
 

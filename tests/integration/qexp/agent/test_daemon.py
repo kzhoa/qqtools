@@ -341,6 +341,15 @@ def _setup_real_idle_guardian(
         visible_status="available",
         visible_reason=None,
     )
+    # The guardian fixture owns a synthetic GPU. Keep host discovery and NVML out of its shutdown budget.
+    from qqtools.plugins.qexp.machine.gpu_policy import GpuDiscovery
+
+    rt["gpu_store"] = GpuPolicyStore(paths, discover_fn=lambda: GpuDiscovery((0,), "available"))
+    from unittest.mock import Mock
+
+    rt["ext_vram"] = ExternalVramObserver(
+        paths, rt["config_store"], rt["capacity"], nvml_provider=Mock(sample_gpus=lambda _ids: {})
+    )
     gpu_probe = GpuProbeSnapshot(
         "available", time.monotonic(), _NOW_UTC, (0,), (), (), (), "skip_busy", Revision(1), gpu_view=view
     )
@@ -596,9 +605,9 @@ def test_rank10_exclusivity_monotonic_sequence_and_atomic_handshake_guards(tmp_p
     rt["paths"].diagnostics_dir.mkdir(parents=True, exist_ok=True)
     bad_link_target = tmp_path / "telemetry_symlink_target.json"
     bad_link_target.write_text('{"sample_seq": 999}', encoding="utf-8")
-    if rt["paths"].diagnostics_faults_file.exists() or rt["paths"].diagnostics_faults_file.is_symlink():
-        rt["paths"].diagnostics_faults_file.unlink()
-    rt["paths"].diagnostics_faults_file.symlink_to(bad_link_target)
+    if rt["paths"].diagnostics_telemetry_file.exists() or rt["paths"].diagnostics_telemetry_file.is_symlink():
+        rt["paths"].diagnostics_telemetry_file.unlink()
+    rt["paths"].diagnostics_telemetry_file.symlink_to(bad_link_target)
 
     d6, _ = _make_daemon(rt, instance_id=_INST_2)
     r6 = d6.run(max_ticks=1)
@@ -606,7 +615,7 @@ def test_rank10_exclusivity_monotonic_sequence_and_atomic_handshake_guards(tmp_p
     assert r6.primary_exception is None
     assert r6.ticks_executed == 1
     assert rt["lifecycle"].read_lifecycle_readonly().handover is None
-    rt["paths"].diagnostics_faults_file.unlink()
+    rt["paths"].diagnostics_telemetry_file.unlink()
 
     # Failed terminal instance publication must report publish_failed (not clean flush).
     orig_build = telemetry.build_instance_payload
@@ -1006,7 +1015,7 @@ def test_shutdown_holds_rank10_mid_idle_cleanup_and_honors_stop_timeout_allowanc
     assert probe_lock_held(paths.scheduler_lock) == "free"
     inst1 = read_json_limited(paths.diagnostics_instance_file, max_bytes=32_768, record_type="agent_instance")
     assert inst1["cleanup_steps"]["lifecycle_stopped"] == "ok"
-    assert inst1["cleanup_outcome"] == "ok"
+    assert inst1["cleanup_outcome"] == "ok", inst1["cleanup_steps"]
 
     # Part B: Real guardian trapping SIGTERM + stalled LocalCommitLane preventing lease release.
     rt2, lane2, ctrl2, guardian_pi2 = _setup_real_idle_guardian(

@@ -2048,24 +2048,23 @@ def repair_agent_diagnostics(
                 code="agent_running",
             )
         store = storage if storage is not None else DurableStore()
-        ident = MachineIdentity(paths).load_readonly()
-        runtime_id = ident.runtime_id if ident is not None else RuntimeId("0" * 64)
         actions: list[str] = []
-        store.ensure_directory(paths.diagnostics_dir, mode=0o755)
-        if reset_faults:
-            fresh_faults = FaultStore().to_payload(
-                runtime_id=runtime_id,
-                instance_id=InstanceId("0" * 32),
-                sample_seq=1,
-                persisted_at=format_utc_seconds(_utc_now()),
-            )
-            store.atomic_replace_json(paths.diagnostics_faults_file, fresh_faults, max_bytes=131_072, mode=0o644)
-            actions.append("reset_faults")
-        if clear_stale_instance and paths.diagnostics_instance_file.exists():
-            st = os.lstat(paths.diagnostics_instance_file)
-            if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
-                if store.unlink_if_same_inode(paths.diagnostics_instance_file, st.st_dev, st.st_ino, sync_parent=True):
-                    actions.append("cleared_stale_instance")
+        for enabled, path, action in (
+            (reset_faults, paths.diagnostics_telemetry_file, "reset_faults"),
+            (clear_stale_instance, paths.diagnostics_instance_file, "cleared_stale_instance"),
+        ):
+            if not enabled:
+                continue
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                raise OperationalError(
+                    f"Refusing to remove non-regular diagnostic file {path}", code="invalid_diagnostic_file"
+                )
+            if store.unlink_if_same_inode(path, st.st_dev, st.st_ino, sync_parent=True):
+                actions.append(action)
         return {"runtime_root": str(paths.root), "actions": actions, "changed": bool(actions)}
 
 

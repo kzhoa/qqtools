@@ -126,7 +126,7 @@ from ..queries import (
     show_task_attempt,
     verify_integrity,
 )
-from ..queries.agent_health import _diag_project_id
+from ..queries.agent_health import inspect_startup_faults
 from ..queries.groups import list_groups_page
 from ..queries.summary import _enrich_ps_rows
 from ..queries.tasks import enrich_task_list_records
@@ -1261,13 +1261,6 @@ def _agent_init(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     return CliOutput(OutputKind.MACHINE_INIT, res)
 
 
-def _active_fault_for_project(items: tuple[dict[str, Any], ...], pid: str) -> dict[str, Any] | None:
-    for item in items:
-        if _diag_project_id(item) == pid:
-            return item
-    return None
-
-
 def _agent_start(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     rt_root = resolve_runtime_root(ctx)
     res = start_local_agent(rt_root, timeout_seconds=args.timeout)
@@ -1275,61 +1268,25 @@ def _agent_start(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     projects: list[dict[str, Any]] = []
     try:
         snap = ProjectRegistry(resolve_machine_paths(ctx)).load_snapshot()
-        status: Any = None
-        diag: Any = None
-        if ok and any(b.enabled for b in snap.bindings):
-            facade = make_query_facade(ctx, process_wide=True)
+        blockers: dict[str, str] = {}
+        unknown = "telemetry_unobserved"
+        if ok and res.instance_id and any(b.enabled for b in snap.bindings):
             try:
-                status = inspect_agent_status(facade, runtime_root=rt_root)
+                blockers, unknown = inspect_startup_faults(
+                    make_query_facade(ctx, process_wide=True), rt_root, res.instance_id
+                )
             except (OperationalError, OSError):
-                status = None
-            if status is not None:
-                try:
-                    diag = inspect_diagnostics(facade, mode="active", runtime_root=rt_root, limit=128)
-                except (OperationalError, OSError):
-                    diag = None
-        has_mismatch = status is not None and (
-            (res.instance_id is not None and status.instance_id is not None and status.instance_id != res.instance_id)
-            or any(r.code == "telemetry_instance_mismatch" for r in status.reasons)
-        )
-        instance_matched = (
-            res.instance_id is not None
-            and status is not None
-            and status.instance_id == res.instance_id
-            and status.sample_seq is not None
-            and not has_mismatch
-        )
-        status_complete = status is not None and status.telemetry_coverage == "complete" and status.overflow_count == 0
-        diag_complete = (
-            diag is not None
-            and diag.telemetry_coverage == "complete"
-            and diag.next_cursor is None
-            and diag.overflow_count == 0
-            and not diag.full_rescan_required
-        )
-        diag_items: tuple[dict[str, Any], ...] = diag.items if diag is not None else ()
+                unknown = "diagnostics_incomplete"
         for b in snap.bindings:
             pid = b.project_id.value
             if not b.enabled:
                 state, write_eligible, reason = "disabled", False, None
             elif not ok:
                 state, write_eligible, reason = "enabled", False, res.outcome
-            elif not instance_matched:
-                state, write_eligible, reason = (
-                    "enabled",
-                    None,
-                    "telemetry_instance_mismatch" if has_mismatch else "telemetry_unobserved",
-                )
-            elif (fault := _active_fault_for_project(diag_items, pid)) is not None:
-                state, write_eligible, reason = "enabled", False, str(fault.get("code") or "active_fault")
-            elif status_complete and diag_complete:
-                state, write_eligible, reason = "enabled", True, None
-            elif status.telemetry_coverage == "partial":
-                state, write_eligible, reason = "enabled", None, "telemetry_partial"
-            elif status.telemetry_coverage != "complete":
-                state, write_eligible, reason = "enabled", None, "telemetry_unobserved"
+            elif pid in blockers:
+                state, write_eligible, reason = "enabled", False, blockers[pid]
             else:
-                state, write_eligible, reason = "enabled", None, "diagnostics_incomplete"
+                state, write_eligible, reason = "enabled", True if unknown is None else None, unknown
             projects.append(
                 {
                     "project_id": pid,
@@ -1436,7 +1393,14 @@ def _agent_diag_repair(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliO
     if args.dry_run:
         facade = make_query_facade(ctx, process_wide=True)
         diag = inspect_diagnostics(facade, mode="active", runtime_root=resolve_runtime_root(ctx))
-        return CliOutput(OutputKind.SCHEDULER_DIAGNOSTICS, {"dry_run": True, "active": diag.to_dict()})
+        return CliOutput(
+            OutputKind.SCHEDULER_DIAGNOSTICS,
+            {
+                "dry_run": True,
+                "active": diag.to_dict(),
+                "clears": ["active_faults", "fault_history", "lane_observations"],
+            },
+        )
     res = repair_agent_diagnostics(resolve_runtime_root(ctx), env=ctx.env)
     return CliOutput(OutputKind.SCHEDULER_DIAGNOSTICS, res)
 
@@ -1501,8 +1465,7 @@ def _read_live_effective_log_max_bytes(paths: Any) -> tuple[int | None, str | No
         inst_id = snap.instance.get("instance_id")
         if inst_id != owner.instance_id.value:
             return None, None
-        health = getattr(snap, "health", None)
-        if isinstance(health, Mapping) and health.get("instance_id") != owner.instance_id.value:
+        if any(reason.code == "telemetry_instance_mismatch" for reason in snap.reasons):
             return None, None
         log_section = snap.instance.get("log")
         eff = log_section.get("effective_log_max_bytes") if isinstance(log_section, Mapping) else None

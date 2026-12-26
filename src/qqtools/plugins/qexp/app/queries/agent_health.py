@@ -139,6 +139,7 @@ def _load_telemetry_snapshot(
     paths: MachinePaths,
     *,
     verified_process: Any,
+    expected_runtime_id: Any,
     expected_instance_id: InstanceId | None,
     now_mono: float | None,
     warnings: list[str],
@@ -146,7 +147,10 @@ def _load_telemetry_snapshot(
     """Single-point delegation to ``agent.telemetry.TelemetryReader.read_snapshot``."""
     try:
         return facade.telemetry_reader(paths.root).read_snapshot(
-            verified_process=verified_process, expected_instance_id=expected_instance_id, now_mono=now_mono
+            verified_process=verified_process,
+            expected_runtime_id=expected_runtime_id,
+            expected_instance_id=expected_instance_id,
+            now_mono=now_mono,
         )
     except _GUARD_ERRORS:
         raise
@@ -168,7 +172,7 @@ def _extract_fault_counters(snapshot: Any) -> tuple[int, int, bool]:
 
 
 def _extract_lanes(snapshot: Any) -> dict[str, str]:
-    """Extract persisted lane state strings from ``control-plane-health.json`` without recomputing."""
+    """Extract persisted lane state strings from the health section without recomputing."""
     health = snapshot.health if snapshot is not None else None
     if not isinstance(health, Mapping):
         return {}
@@ -216,6 +220,8 @@ def _snapshot_instance_mismatch(snapshot: Any, lifecycle: Any) -> bool:
     owner = getattr(lifecycle, "owner", None) if lifecycle is not None else None
     if owner is None or snapshot is None:
         return False
+    if any(r.code == "telemetry_instance_mismatch" for r in snapshot.reasons):
+        return True
     expected = owner.instance_id.value
     for section in (snapshot.instance, snapshot.health, snapshot.faults):
         if isinstance(section, Mapping):
@@ -227,7 +233,6 @@ def _snapshot_instance_mismatch(snapshot: Any, lifecycle: Any) -> bool:
 
 def _extract_instance_metadata(snapshot: Any, lifecycle: Any) -> tuple[str | None, int | None, str | None, int | None]:
     instance = snapshot.instance if snapshot is not None else None
-    health = snapshot.health if snapshot is not None else None
     owner = getattr(lifecycle, "owner", None) if lifecycle is not None else None
     instance_id = pid = boot_id = sample_seq = None
     if isinstance(instance, Mapping):
@@ -237,11 +242,7 @@ def _extract_instance_metadata(snapshot: Any, lifecycle: Any) -> tuple[str | Non
         if isinstance(proc, Mapping):
             pid = proc["pid"] if type(proc.get("pid")) is int and proc["pid"] >= 1 else None
             boot_id = proc["boot_id"] if type(proc.get("boot_id")) is str and proc["boot_id"] else None
-        raw_seq = instance.get("sample_seq")
-        sample_seq = raw_seq if type(raw_seq) is int and raw_seq >= 0 else None
-    if sample_seq is None and isinstance(health, Mapping):
-        hseq = health.get("sample_seq")
-        sample_seq = hseq if type(hseq) is int and hseq >= 0 else None
+    sample_seq = snapshot.sample_seq if snapshot is not None else None
     if owner is not None:
         instance_id, pid, boot_id = owner.instance_id.value, owner.pid, owner.boot_id.value
     return instance_id, pid, boot_id, sample_seq
@@ -408,6 +409,7 @@ def _build_local_context(
         facade,
         paths,
         verified_process=verified_proc,
+        expected_runtime_id=ident.runtime_id if ident else None,
         expected_instance_id=expected_instance_id,
         now_mono=now_mono,
         warnings=warnings,
@@ -969,6 +971,33 @@ def _matches_diag_filter(
     return True
 
 
+def inspect_startup_faults(
+    facade: QueryFacade, runtime_root: Path, instance_id: str
+) -> tuple[dict[str, str], str | None]:
+    """Return observed blockers and any reason why absence cannot establish eligibility."""
+
+    def _run() -> tuple[dict[str, str], str | None]:
+        _, ident, _, lifecycle, snapshot, live, owner, errors, _ = _build_local_context(
+            facade, runtime_root, allow_volatile_for_test=False, now_mono=None
+        )
+        if (owner and owner.value != instance_id) or _snapshot_instance_mismatch(snapshot, lifecycle):
+            return {}, "telemetry_instance_mismatch"
+        if not live or not owner or not ident or errors or snapshot is None or snapshot.sample_seq is None:
+            return {}, "telemetry_unobserved"
+        blockers: dict[str, str] = {}
+        for item in (snapshot.faults or {}).get("active", ()):
+            if pid := _diag_project_id(item):
+                blockers.setdefault(pid, str(item.get("code") or "active_fault"))
+        if snapshot.telemetry_coverage != "complete":
+            return blockers, "telemetry_partial"
+        _, overflow, rescan = _extract_fault_counters(snapshot)
+        if overflow or rescan or snapshot.progress_evidence_stale:
+            return blockers, "diagnostics_incomplete"
+        return blockers, None
+
+    return facade.run_read_only(_run)
+
+
 def inspect_diagnostics(
     facade: QueryFacade,
     *,
@@ -1110,6 +1139,7 @@ def inspect_reservations(
 __all__ = (
     "inspect_agent_status",
     "inspect_diagnostics",
+    "inspect_startup_faults",
     "inspect_machine_status",
     "inspect_reservations",
 )

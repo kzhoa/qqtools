@@ -2016,7 +2016,7 @@ class AgentReactor:
             errs.append(f"phase3_idle_tick:{type(exc).__name__}")
             return None
 
-    def _build_health(self, seq: int, now: float, at: str, cov_loss: int, errs: list[str]) -> dict[str, Any]:
+    def _build_health(self, now: float, cov_loss: int, errs: list[str]) -> dict[str, Any]:
         st = self._state
         stale_after_s = _STALE_MULT * st.loop_interval_s
         hb_state = self._hb.classify(now, stale_after_s)
@@ -2100,11 +2100,6 @@ class AgentReactor:
             "items": items,
         }
         payload: dict[str, Any] = {
-            "schema_version": _tm.HEALTH_SCHEMA_VERSION,
-            "kind": "control_plane_health",
-            "runtime_id": st.runtime_id.value,
-            "instance_id": st.instance_id.value,
-            "sample_seq": seq,
             "process": proc_dict,
             "state": top_state,
             "interval_seconds": st.loop_interval_s,
@@ -2115,11 +2110,10 @@ class AgentReactor:
             "snapshot_progression": snapshot_prog,
             "registration_renewals": {"total": binding_count, "omitted_count": binding_count, "items": []},
             "gpu_probe": _gpu_probe_dict(st.gpu_probe),
-            "persisted_at": at,
         }
-        while (
-            items and len(_s.canonical_json_bytes(payload, record_type="control_plane_health")) > _tm.HEALTH_MAX_BYTES
-        ):
+        while len(_s.canonical_json_bytes(payload, record_type="control_plane_health")) > _tm.HEALTH_MAX_BYTES:
+            if not items:
+                raise ValueError("health section exceeds its byte budget")
             items.pop()
             snapshot_prog["omitted_count"] = max(0, snap_total - len(items))
         return payload
@@ -2147,7 +2141,7 @@ class AgentReactor:
             and not errs
             and not is_exiting
             and callable(has_pending_fn)
-            and has_pending_fn(("health", "faults", "instance"))
+            and has_pending_fn(("telemetry", "instance"))
         ):
             self._deferred_telemetry_at = now + 0.05
             return st.sample_seq
@@ -2156,27 +2150,19 @@ class AgentReactor:
         seq = st.sample_seq
         cov_loss, _ = _guarded(errs, "phase4_cov_loss", writer.coverage_loss_snapshot, (0, frozenset()))
 
-        def _build_health_payload() -> dict[str, Any]:
-            return self._build_health(seq, now, at, cov_loss, errs)
-
-        health_payload = _guarded(errs, "phase4_publish_health", _build_health_payload, None)
-        if health_payload is not None:
-
-            def _publish_health() -> None:
-                writer.publish_coalesced("health", seq, health_payload)
-
-            _guarded(errs, "phase4_publish_health", _publish_health, None)
-
-        def _publish_faults() -> None:
-            faults_payload = self._fault_store.to_payload(
-                runtime_id=st.runtime_id,
-                instance_id=st.instance_id,
-                sample_seq=seq,
-                persisted_at=at,
-            )
-            writer.publish_coalesced("faults", seq, faults_payload)
-
-        _guarded(errs, "phase4_publish_faults", _publish_faults, None)
+        health_payload = _guarded(errs, "phase4_build_health", lambda: self._build_health(now, cov_loss, errs), None)
+        faults = _guarded(errs, "phase4_build_faults", lambda: self._fault_store.to_payload(), None)
+        sample = {
+            "schema_version": _tm.TELEMETRY_SCHEMA_VERSION,
+            "kind": "agent_telemetry",
+            "runtime_id": st.runtime_id.value,
+            "instance_id": st.instance_id.value,
+            "sample_seq": seq,
+            "persisted_at": at,
+            "health": health_payload,
+            "faults": faults,
+        }
+        _guarded(errs, "phase4_publish_telemetry", lambda: writer.publish_coalesced("telemetry", seq, sample), None)
 
         phase: _tm.InstancePhase = "exiting" if (self._idle_exit_committed or st.stop_requested_signal) else "active"
         terminal_summary: dict[str, Any] = {

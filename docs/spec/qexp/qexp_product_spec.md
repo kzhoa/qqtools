@@ -2543,10 +2543,10 @@ an untrusted legacy cursor or discards Task and Attempt truth.
 `agent run` is a foreground debugging stream with no `--format` or finite startup record.
 `agent start` reports the result of its bounded startup wait (`ready`, `outcome`,
 `instance_id`, `pid`, `detail`, `projects`) and derives per-Project `write_eligible`
-from matching-instance `TelemetryReader` evidence rather than local binding enablement
-alone: when the live Agent has not yet published a matching-instance snapshot (or an
-active fault blocks the Project), `write_eligible` is `null`/`false` with an explicit
-`reason` instead of falsely claiming `true`.
+from one matching-instance `TelemetryReader` sample for all enabled Projects.
+A matching blocking fault yields `false`. Otherwise missing, incomplete or stale
+evidence yields `null` with an explicit reason. Only complete and fresh observations
+support `true`.
 `agent restart` reports process replacement (`action`, `outcome`, `instance_id`, `pid`,
 `detail`) without waiting for Project convergence.
 
@@ -2557,7 +2557,10 @@ exposes the North Star `TelemetryReader` surface (`lifecycle_state`, `process_al
 `instance_id`, `pid`, `boot_id`, `telemetry_coverage`, `summary_health_state`,
 `progress_evidence_stale`, `sample_seq`, `lanes`, `gpu_probe`, `active_fault_count`,
 `overflow_count`, `idle_summary`, `projects`, `coverage`, and `reasons`). Existing
-lifecycle result fields retain their original meaning.
+lifecycle result fields retain their original meaning. Status `sample_seq` identifies
+the observed health and fault sample, or is null without a valid matching sample.
+An independent lifecycle flush never supplies this value. A matched blocking
+fault remains negative evidence even when other observations are partial.
 
 `qexp agent status --json` and `--format json` add three top-level fields:
 `cli_version` (the invoking CLI's `qqtools.__version__`), `agent_version` (the
@@ -2585,9 +2588,11 @@ an empty result with `coverage` and a stable reason.
 
 `qexp agent diagnostics repair --dry-run` previews local diagnostic reset
 without mutating state. Explicit `--apply` requires the nonblocking Rank 10
-`scheduler.lock` (failing when a live agent holds the lock) and resets the
-local fault file. Both modes support human and JSON output and touch only
-machine-local scheduling diagnostics.
+`scheduler.lock` (failing when a live agent holds the lock) and removes the
+local telemetry sample. This clears active faults, fault history and lane observations.
+The lifecycle record stays intact. Missing samples report no verified health until
+the agent publishes again. Machine `doctor --fix` uses the same reset. Both modes
+support human and JSON output and touch only machine-local scheduling diagnostics.
 
 Canonical Everyday, Management, and Admin commands—including `qexp doctor`,
 `qexp ps`, `qexp queue`, `qexp show`, `qexp retry`, and `qexp cancel`—follow

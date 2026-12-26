@@ -169,10 +169,11 @@ class TestB4StaleInstanceTelemetry:
     ) -> None:
         owner_b = _make_owner(_INST_B, pid=22222, boot_id="boot-b")
         snap_b = TelemetrySnapshotView(
+            sample_seq=7,
             instance={
                 "instance_id": _INST_B,
                 "process": {"pid": 22222, "boot_id": "boot-b"},
-                "sample_seq": 7,
+                "sample_seq": 9,
                 "agent_version": "0.0.1",
             },
             health={

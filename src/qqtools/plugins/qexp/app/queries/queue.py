@@ -171,36 +171,6 @@ def _build_idle_summary(
     )
 
 
-def _finite_pos(val: object) -> bool:
-    return type(val) in (int, float) and math.isfinite(float(val)) and float(val) > 0.0
-
-
-def _is_telemetry_fresh_for_owner(
-    health: object, verified_proc: Any, expected_instance_id: kernel.InstanceId | None
-) -> bool:
-    """Positively confirm ``health`` matches ``verified_proc`` and carries finite monotonic freshness fields."""
-    if not isinstance(health, Mapping) or verified_proc is None:
-        return False
-    if expected_instance_id is not None and health.get("instance_id") != expected_instance_id.value:
-        return False
-    proc = health.get("process")
-    if not isinstance(proc, Mapping) or proc.get("clock_domain") != "CLOCK_MONOTONIC":
-        return False
-    if (
-        proc.get("boot_id") != verified_proc.boot_id.value
-        or type(proc.get("pid")) is not int
-        or proc.get("pid") != verified_proc.pid
-        or type(proc.get("start_ticks")) is not int
-        or proc.get("start_ticks") != verified_proc.start_ticks
-    ):
-        return False
-    reactor = health.get("reactor")
-    last_mono = reactor.get("last_completed_mono") if isinstance(reactor, Mapping) else None
-    if type(last_mono) not in (int, float) or not math.isfinite(float(last_mono)):
-        return False
-    return _finite_pos(health.get("effective_stale_after_seconds")) or _finite_pos(health.get("interval_seconds"))
-
-
 def _verify_live_owner(
     ident: Any,
     lifecycle: Any,
@@ -275,7 +245,10 @@ def _read_local_context(
     verified_proc, agent_live, exp_inst = _verify_live_owner(ident, lifecycle, warnings)
     tel_snap = _safe_local(
         lambda: facade.telemetry_reader(eff_root).read_snapshot(
-            verified_process=verified_proc, expected_instance_id=exp_inst, now_mono=now_mono
+            verified_process=verified_proc,
+            expected_instance_id=exp_inst,
+            expected_runtime_id=ident.runtime_id if ident else None,
+            now_mono=now_mono,
         ),
         warnings,
         "telemetry_unreadable",
@@ -296,11 +269,8 @@ def _read_local_context(
             and tel_snap.telemetry_coverage == "complete"
             and not tel_snap.progress_evidence_stale
         ):
-            if _is_telemetry_fresh_for_owner(tel_snap.health, verified_proc, exp_inst):
-                raw_probe = tel_snap.health.get("gpu_probe") if isinstance(tel_snap.health, Mapping) else None
-                gpu_probe = raw_probe if isinstance(raw_probe, Mapping) else None
-            else:
-                warnings.append("telemetry_freshness_unverified")
+            raw_probe = tel_snap.health.get("gpu_probe")
+            gpu_probe = raw_probe if isinstance(raw_probe, Mapping) else None
     idle_config: IdleJobConfig | None = None
     config_error: str | None = None
     try:

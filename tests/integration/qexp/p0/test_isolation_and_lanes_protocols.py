@@ -59,7 +59,7 @@ from qqtools.plugins.qexp.agent.local_lanes import (
     TelemetryWriter,
 )
 from qqtools.plugins.qexp.agent.state import IdleCommitKey, LocalCommitKind
-from qqtools.plugins.qexp.agent.telemetry import HEALTH_MAX_BYTES, AgentReasonCode, agent_reason
+from qqtools.plugins.qexp.agent.telemetry import TELEMETRY_MAX_BYTES, AgentReasonCode, agent_reason
 from qqtools.plugins.qexp.execution.evidence import read_exit, read_registration
 from qqtools.plugins.qexp.execution.process_probe import ProbeVerdict, probe_process_group, probe_wrapper_process
 from qqtools.plugins.qexp.isolation import (
@@ -1037,7 +1037,7 @@ def test_redline3_real_20s_fsync_stall_isolation_epoch_flip_and_telemetry_monoto
 
     def _observing_replace(path: Path, value: Any, **kwargs: Any) -> Any:
         res = real_replace(path, value, **kwargs)
-        if path == paths_1.diagnostics_health_file and isinstance(value, Mapping) and "sample_seq" in value:
+        if path == paths_1.diagnostics_telemetry_file and isinstance(value, Mapping) and "sample_seq" in value:
             with written_lock:
                 written_seqs.append(int(value["sample_seq"]))
         return res
@@ -1098,7 +1098,7 @@ def test_redline3_real_20s_fsync_stall_isolation_epoch_flip_and_telemetry_monoto
                 request_id=_REQ_1,
             ),
         )
-        writer_1.publish_coalesced("health", 10, {"sample_seq": 10, "marker": "old-seq-10"})
+        writer_1.publish_coalesced("telemetry", 10, {"sample_seq": 10, "marker": "old-seq-10"})
 
         assert lane1_entered.wait(timeout=5.0), "LocalCommitLane did not enter real os.fsync"
         assert tel1_entered.wait(timeout=5.0), "TelemetryWriter did not enter real os.fsync"
@@ -1125,11 +1125,11 @@ def test_redline3_real_20s_fsync_stall_isolation_epoch_flip_and_telemetry_monoto
         assert busy_elapsed < 0.05
 
         # (4) Coalesce seq=11 -> seq=12 while seq=10 is blocked, and flip epoch E1 -> E2.
-        writer_1.publish_coalesced("health", 11, {"sample_seq": 11, "marker": "coalesced-11"})
-        writer_1.publish_coalesced("health", 12, {"sample_seq": 12, "marker": "latest-12"})
+        writer_1.publish_coalesced("telemetry", 11, {"sample_seq": 11, "marker": "coalesced-11"})
+        writer_1.publish_coalesced("telemetry", 12, {"sample_seq": 12, "marker": "latest-12"})
         loss_count, loss_channels = writer_1.coverage_loss_snapshot()
         assert loss_count >= 1
-        assert "health" in loss_channels
+        assert "telemetry" in loss_channels
 
         epoch_2 = pooled.begin_epoch()
         assert epoch_2.value > epoch_1.value
@@ -1284,7 +1284,7 @@ def test_redline3_real_20s_fsync_stall_isolation_epoch_flip_and_telemetry_monoto
                 capabilities=_CAPS,
             ),
         )
-        writer_2.publish_coalesced("health", 1, {"sample_seq": 1, "marker": "shut-block"})
+        writer_2.publish_coalesced("telemetry", 1, {"sample_seq": 1, "marker": "shut-block"})
         assert lane2_entered.wait(timeout=5.0)
         assert tel2_entered.wait(timeout=5.0)
 
@@ -1424,12 +1424,12 @@ def test_redline3_real_20s_fsync_stall_isolation_epoch_flip_and_telemetry_monoto
         # TelemetryWriter coalesced seq=11, wrote seq=12, and rejects stale seq=10 afterward.
         assert 11 not in written_seqs
         assert written_seqs == [10, 12]
-        writer_1.publish_coalesced("health", 10, {"sample_seq": 10, "marker": "stale-replay-10"})
+        writer_1.publish_coalesced("telemetry", 10, {"sample_seq": 10, "marker": "stale-replay-10"})
         time.sleep(0.05)
         on_disk = read_json_limited(
-            paths_1.diagnostics_health_file,
-            max_bytes=HEALTH_MAX_BYTES,
-            record_type="control_plane_health",
+            paths_1.diagnostics_telemetry_file,
+            max_bytes=TELEMETRY_MAX_BYTES,
+            record_type="agent_telemetry",
         )
         assert on_disk["sample_seq"] == 12
         assert on_disk["marker"] == "latest-12"

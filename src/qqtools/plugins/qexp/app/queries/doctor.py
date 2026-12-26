@@ -508,7 +508,7 @@ def inspect_machine_doctor(
                 reason=tel_cov.reason,
             )
         elif snapshot.telemetry_coverage == "partial":
-            log.add("telemetry", "warn", "Telemetry snapshot is partial across files.", reason=tel_cov.reason)
+            log.add("telemetry", "warn", "Telemetry sample is incomplete.", reason=tel_cov.reason)
         elif snapshot.summary_health_state != "healthy":
             log.add("telemetry", "fail", f"summary_health={snapshot.summary_health_state}", reason=tel_cov.reason)
         else:

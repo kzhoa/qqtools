@@ -596,21 +596,16 @@ def test_admin_ops_qualify_retire_rebind_repair_clean_unstick_and_upgrade_stub(
     # 7. repair_agent_diagnostics resets faults when idle and refuses when scheduler.lock is held.
     store = DurableStore()
     store.ensure_directory(paths.diagnostics_dir, mode=0o755)
-    dirty_faults = FaultStore()
-    dirty_faults.record(code="test_fault", subject_key="s", source_revision=1, observed_at=NOW_ISO)
-    store.atomic_replace_json(
-        paths.diagnostics_faults_file,
-        dirty_faults.to_payload(
-            runtime_id=ident.runtime_id, instance_id=InstanceId("2" * 32), sample_seq=1, persisted_at=NOW_ISO
-        ),
-        max_bytes=131_072,
-    )
+    paths.diagnostics_telemetry_file.write_bytes(b"corrupt")
     repaired_diag = admin_ops.repair_agent_diagnostics(runtime_root)
     assert repaired_diag["changed"] is True
     assert "reset_faults" in repaired_diag["actions"]
-    assert (
-        store.read_json_limited(paths.diagnostics_faults_file, max_bytes=131_072, record_type="faults")["active"] == []
-    )
+    assert not paths.diagnostics_telemetry_file.exists()
+    assert not admin_ops.repair_agent_diagnostics(runtime_root)["changed"]
+    paths.diagnostics_telemetry_file.symlink_to(paths.diagnostics_instance_file)
+    with pytest.raises(OperationalError, match="non-regular"):
+        admin_ops.repair_agent_diagnostics(runtime_root)
+    paths.diagnostics_telemetry_file.unlink()
 
     paths.scheduler_lock.parent.mkdir(parents=True, exist_ok=True)
     paths.scheduler_lock.touch()

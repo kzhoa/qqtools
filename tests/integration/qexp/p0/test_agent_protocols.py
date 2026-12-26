@@ -256,7 +256,7 @@ _LOCAL_CAPS = (
     | PrincipalCapabilities.RECONCILE_SETTLED_CLEANUP
 )
 _CLI_ACTOR = kernel.VerifiedActor.for_principal(PrincipalKind.CLI, machine_name=_MACH)
-_DIAGNOSTICS_ALLOWED_FILES = frozenset({"instance.json", "control-plane-health.json", "faults.json"})
+_DIAGNOSTICS_ALLOWED_FILES = frozenset({"instance.json", "telemetry.json"})
 _REPO_SRC = str(Path(os.path.abspath(__file__)).parents[4] / "src")
 
 

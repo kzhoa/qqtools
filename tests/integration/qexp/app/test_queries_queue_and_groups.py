@@ -270,40 +270,37 @@ class _FixtureEnv:
             {"schema_version": 2, "instance_id": self.inst_id, "runtime_id": self.runtime_id.value},
         )
         storage.atomic_replace_json(
-            self.paths.diagnostics_health_file,
+            self.paths.diagnostics_telemetry_file,
             {
-                "schema_version": 2,
+                "schema_version": 1,
+                "kind": "agent_telemetry",
+                "runtime_id": self.runtime_id.value,
                 "instance_id": self.inst_id,
                 "sample_seq": sample_seq,
-                "state": "healthy",
-                "effective_stale_after_seconds": 15.0,
-                "process": {
-                    "boot_id": self.boot_id,
-                    "pid": self.owner_pid,
-                    "start_ticks": self.owner_start_ticks,
-                    "clock_domain": "CLOCK_MONOTONIC",
+                "persisted_at": _UTC_STR,
+                "health": {
+                    "heartbeat": {"state": "healthy"},
+                    "authority": {"state": "healthy"},
+                    "state": "healthy",
+                    "effective_stale_after_seconds": 15.0,
+                    "process": {
+                        "boot_id": self.boot_id,
+                        "pid": self.owner_pid,
+                        "start_ticks": self.owner_start_ticks,
+                        "clock_domain": "CLOCK_MONOTONIC",
+                    },
+                    "reactor": {"state": "healthy", "last_completed_mono": last_completed_mono},
+                    "gpu_probe": {
+                        "status": gpu_status,
+                        "observed_at": _UTC_STR,
+                        "visible_gpu_ids": [0, 1],
+                        "external_busy_gpu_ids": external_busy_gpu_ids,
+                        "idle_excluded_gpu_ids": [],
+                        "accounting_mode": "nvml",
+                        "per_gpu_external_mib": per_gpu_external_mib,
+                    },
                 },
-                "reactor": {"last_completed_mono": last_completed_mono},
-                "gpu_probe": {
-                    "status": gpu_status,
-                    "observed_at": _UTC_STR,
-                    "visible_gpu_ids": [0, 1],
-                    "external_busy_gpu_ids": external_busy_gpu_ids,
-                    "idle_excluded_gpu_ids": [],
-                    "accounting_mode": "nvml",
-                    "per_gpu_external_mib": per_gpu_external_mib,
-                },
-            },
-        )
-        storage.atomic_replace_json(
-            self.paths.diagnostics_faults_file,
-            {
-                "schema_version": 2,
-                "instance_id": self.inst_id,
-                "sample_seq": sample_seq,
-                "coverage": "complete",
-                "overflow_count": 0,
-                "active": [],
+                "faults": {"coverage": "complete", "overflow_count": 0, "active": [], "history_ring": []},
             },
         )
 
@@ -716,18 +713,10 @@ def test_r1_local_identity_isolation_partial_telemetry_and_no_double_omitted(tmp
     assert m2_entry.visible_gpus == ()
     assert m2_entry.free_cpus == 0
 
-    # P1 #4: Partial telemetry (mismatched sample_seq) must reject gpu_probe for capacity_known.
-    storage.atomic_replace_json(
-        env.paths.diagnostics_faults_file,
-        {
-            "schema_version": 2,
-            "instance_id": env.inst_id,
-            "sample_seq": 999,
-            "coverage": "complete",
-            "overflow_count": 0,
-            "active": [],
-        },
-    )
+    # A missing fault section must reject GPU data.
+    path = env.paths.diagnostics_telemetry_file
+    sample = storage.read_json_limited(path, max_bytes=193 * 1024, record_type="agent_telemetry")
+    storage.atomic_replace_json(path, dict(sample, faults=None))
     partial_view = build_queue_view(facade, allow_volatile_for_test=True)
     m1_entry = next(m for m in partial_view.machines if m.machine_name == _M1.value)
     assert m1_entry.capacity_known is False
@@ -783,71 +772,24 @@ def test_r3_complete_telemetry_missing_freshness_or_pid_mismatch_rejected(tmp_pa
     env = _FixtureEnv(tmp_path)
     facade = env.facade()
 
-    # Complete telemetry with missing reactor.last_completed_mono must reject gpu_probe.
-    storage.atomic_replace_json(
-        env.paths.diagnostics_health_file,
-        {
-            "schema_version": 2,
-            "instance_id": env.inst_id,
-            "sample_seq": 7,
-            "state": "healthy",
-            "effective_stale_after_seconds": 15.0,
-            "process": {
-                "boot_id": env.boot_id,
-                "pid": env.owner_pid,
-                "start_ticks": env.owner_start_ticks,
-                "clock_domain": "CLOCK_MONOTONIC",
-            },
-            "reactor": {},
-            "gpu_probe": {
-                "status": "available",
-                "observed_at": _UTC_STR,
-                "visible_gpu_ids": [0, 1],
-                "external_busy_gpu_ids": [],
-                "idle_excluded_gpu_ids": [],
-                "accounting_mode": "nvml",
-                "per_gpu_external_mib": {"0": 0, "1": 0},
-            },
-        },
-    )
+    path = env.paths.diagnostics_telemetry_file
+    sample = storage.read_json_limited(path, max_bytes=193 * 1024, record_type="agent_telemetry")
+    completed = sample["health"]["reactor"].pop("last_completed_mono")
+    storage.atomic_replace_json(path, sample)
     missing_mono = build_queue_view(facade, allow_volatile_for_test=True, now_mono=105.0)
     m1_no_mono = next(m for m in missing_mono.machines if m.machine_name == _M1.value)
     assert m1_no_mono.capacity_known is False
     assert m1_no_mono.visible_gpus == ()
-    assert "telemetry_freshness_unverified" in missing_mono.warnings
+    assert "telemetry_partial" in missing_mono.warnings
 
-    # Complete telemetry with mismatched process.pid must also reject gpu_probe.
-    storage.atomic_replace_json(
-        env.paths.diagnostics_health_file,
-        {
-            "schema_version": 2,
-            "instance_id": env.inst_id,
-            "sample_seq": 7,
-            "state": "healthy",
-            "effective_stale_after_seconds": 15.0,
-            "process": {
-                "boot_id": env.boot_id,
-                "pid": env.owner_pid + 99999,
-                "start_ticks": env.owner_start_ticks,
-                "clock_domain": "CLOCK_MONOTONIC",
-            },
-            "reactor": {"last_completed_mono": 100.0},
-            "gpu_probe": {
-                "status": "available",
-                "observed_at": _UTC_STR,
-                "visible_gpu_ids": [0, 1],
-                "external_busy_gpu_ids": [],
-                "idle_excluded_gpu_ids": [],
-                "accounting_mode": "nvml",
-                "per_gpu_external_mib": {"0": 0, "1": 0},
-            },
-        },
-    )
+    sample["health"]["reactor"]["last_completed_mono"] = completed
+    sample["health"]["process"]["pid"] += 99999
+    storage.atomic_replace_json(path, sample)
     bad_pid = build_queue_view(facade, allow_volatile_for_test=True, now_mono=105.0)
     m1_bad_pid = next(m for m in bad_pid.machines if m.machine_name == _M1.value)
     assert m1_bad_pid.capacity_known is False
     assert m1_bad_pid.visible_gpus == ()
-    assert "telemetry_freshness_unverified" in bad_pid.warnings
+    assert "telemetry_partial" in bad_pid.warnings
 
 
 def test_r1_groups_missing_dir_unresolved_entry_missing_lock_and_bounded_total(tmp_path: Path) -> None:

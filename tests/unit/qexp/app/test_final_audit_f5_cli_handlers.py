@@ -279,6 +279,7 @@ class TestA8LiveEffectiveLogMaxBytes:
             lambda _root: SimpleNamespace(
                 read_snapshot=lambda **_kw: SimpleNamespace(
                     telemetry_coverage="complete",
+                    reasons=(),
                     instance={
                         "instance_id": "c" * 32,
                         "log": {"effective_log_max_bytes": 123},
@@ -298,7 +299,8 @@ class TestA8LiveEffectiveLogMaxBytes:
                         "instance_id": "b" * 32,
                         "log": {"effective_log_max_bytes": 123},
                     },
-                    health={"instance_id": "c" * 32},
+                    health=None,
+                    reasons=(ReasonRef("agent", "telemetry_instance_mismatch"),),
                 )
             ),
         )
@@ -315,6 +317,7 @@ class TestA8LiveEffectiveLogMaxBytes:
                         "log": {"effective_log_max_bytes": 123},
                     },
                     health=None,
+                    reasons=(),
                 )
             ),
         )
@@ -333,7 +336,8 @@ class TestA8LiveEffectiveLogMaxBytes:
                         "instance_id": "b" * 32,
                         "log": {"effective_log_max_bytes": 123},
                     },
-                    health={"instance_id": "b" * 32},
+                    health={},
+                    reasons=(),
                 )
             ),
         )
@@ -348,6 +352,7 @@ class TestA8LiveEffectiveLogMaxBytes:
             lambda _root: SimpleNamespace(
                 read_snapshot=lambda **_kw: SimpleNamespace(
                     telemetry_coverage="complete",
+                    reasons=(),
                     instance={
                         "instance_id": "b" * 32,
                         "log": {"effective_log_max_bytes": 123},

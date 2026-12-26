@@ -277,8 +277,7 @@ def test_machine_paths_resolve_env_and_layout_properties(tmp_path: Path, monkeyp
     assert paths.attempt_evidence_dir(pid, aid) == custom / "evidence" / pid.value / aid.value
     assert paths.agent_lifecycle_file == custom / "agent" / "lifecycle.json"
     assert paths.diagnostics_instance_file == custom / "diagnostics" / "instance.json"
-    assert paths.diagnostics_health_file == custom / "diagnostics" / "control-plane-health.json"
-    assert paths.diagnostics_faults_file == custom / "diagnostics" / "faults.json"
+    assert paths.diagnostics_telemetry_file == custom / "diagnostics" / "telemetry.json"
     assert paths.notifications_dir == custom / "notifications"
     assert paths.archives_dir == custom / "archives"
 

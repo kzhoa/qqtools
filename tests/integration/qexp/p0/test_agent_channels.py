@@ -75,12 +75,11 @@ from qqtools.plugins.qexp.agent.state import BindingRuntimeState, IdleCommitKey,
 from qqtools.plugins.qexp.agent.sync_adapter import AgentExecutionSyncSink, AgentResponsibilitySink, BindingContext
 from qqtools.plugins.qexp.agent.telemetry import (
     DIAGNOSTICS_DIR_NAME,
-    FAULTS_FILENAME,
     FAULTS_MAX_BYTES,
-    HEALTH_FILENAME,
-    HEALTH_MAX_BYTES,
     INSTANCE_FILENAME,
     INSTANCE_MAX_BYTES,
+    TELEMETRY_FILENAME,
+    TELEMETRY_MAX_BYTES,
     AgentReasonCode,
     FaultStore,
     RosterCursor,
@@ -687,24 +686,27 @@ def _make_health_doc(
     last_completed_mono: float = 100.0,
 ) -> dict[str, Any]:
     return {
-        "schema_version": 2,
-        "kind": "control_plane_health",
+        "schema_version": 1,
+        "kind": "agent_telemetry",
         "runtime_id": runtime_id.value,
         "instance_id": instance_id.value,
         "sample_seq": sample_seq,
-        "process": {
-            "boot_id": boot_id.value,
-            "pid": pid,
-            "start_ticks": start_ticks,
-            "clock_domain": "CLOCK_MONOTONIC",
-        },
-        "state": state,
-        "interval_seconds": interval_seconds,
-        "effective_stale_after_seconds": 3.0 * interval_seconds,
-        "heartbeat": {"state": "healthy", "cycle_sequence": 1, "consecutive_failures": 0},
-        "authority": {"state": "healthy", "cycle_sequence": 1, "consecutive_failures": 0},
-        "reactor": {"state": "healthy", "tick_sequence": 1, "last_completed_mono": last_completed_mono},
         "persisted_at": _NOW_UTC,
+        "faults": FaultStore().to_payload(),
+        "health": {
+            "process": {
+                "boot_id": boot_id.value,
+                "pid": pid,
+                "start_ticks": start_ticks,
+                "clock_domain": "CLOCK_MONOTONIC",
+            },
+            "state": state,
+            "interval_seconds": interval_seconds,
+            "effective_stale_after_seconds": 3.0 * interval_seconds,
+            "heartbeat": {"state": "healthy", "cycle_sequence": 1, "consecutive_failures": 0},
+            "authority": {"state": "healthy", "cycle_sequence": 1, "consecutive_failures": 0},
+            "reactor": {"state": "healthy", "tick_sequence": 1, "last_completed_mono": last_completed_mono},
+        },
     }
 
 
@@ -1316,7 +1318,7 @@ def test_p0_c1_slow_local_commit_and_telemetry_isolation_and_stale_completion(
     orig_replace_json = local_lanes_mod.atomic_replace_json
 
     def _flagged_replace_json(target_path: Path, payload: Any, *args: Any, **kwargs: Any) -> Any:
-        if target_path == paths.diagnostics_health_file and not telem_stalled_once[0]:
+        if target_path == paths.diagnostics_telemetry_file and not telem_stalled_once[0]:
             telem_stalled_once[0] = True
             stall_tl.telem_stall = True
             try:
@@ -1464,33 +1466,33 @@ def test_p0_c1_slow_local_commit_and_telemetry_isolation_and_stale_completion(
 
         # Block TelemetryWriter inside os.fsync on sample_seq=10, then coalesce 11 -> 12 and drop 11 and 9.
         writer.publish_coalesced(
-            "health",
+            "telemetry",
             10,
             _make_health_doc(rid, _INST_1, sample_seq=10, boot_id=st.boot_id, pid=st.pid, start_ticks=st.start_ticks),
         )
         assert telem_entered.wait(timeout=5.0)
         writer.publish_coalesced(
-            "health",
+            "telemetry",
             11,
             _make_health_doc(rid, _INST_1, sample_seq=11, boot_id=st.boot_id, pid=st.pid, start_ticks=st.start_ticks),
         )
         writer.publish_coalesced(
-            "health",
+            "telemetry",
             12,
             _make_health_doc(rid, _INST_1, sample_seq=12, boot_id=st.boot_id, pid=st.pid, start_ticks=st.start_ticks),
         )
         writer.publish_coalesced(
-            "health",
+            "telemetry",
             11,
             _make_health_doc(rid, _INST_1, sample_seq=11, boot_id=st.boot_id, pid=st.pid, start_ticks=st.start_ticks),
         )
         writer.publish_coalesced(
-            "health",
+            "telemetry",
             9,
             _make_health_doc(rid, _INST_1, sample_seq=9, boot_id=st.boot_id, pid=st.pid, start_ticks=st.start_ticks),
         )
         cov_count, cov_channels = writer.coverage_loss_snapshot()
-        assert cov_count >= 1 and "health" in cov_channels
+        assert cov_count >= 1 and "telemetry" in cov_channels
 
         # Submit real CommitSendGate for acq_stale_epoch so LocalCommitLane stalls 20s inside os.fsync holding Rank 40.
         claim_req_ep = dispatch._mk_req(
@@ -1668,9 +1670,9 @@ def test_p0_c1_slow_local_commit_and_telemetry_isolation_and_stale_completion(
         # Verify sample_seq=12 won and older 11/12/1 never overwrite 12.
         assert _wait_until(
             lambda: (
-                paths.diagnostics_health_file.is_file()
+                paths.diagnostics_telemetry_file.is_file()
                 and read_json_limited(
-                    paths.diagnostics_health_file, max_bytes=HEALTH_MAX_BYTES, record_type="control_plane_health"
+                    paths.diagnostics_telemetry_file, max_bytes=TELEMETRY_MAX_BYTES, record_type="agent_telemetry"
                 ).get("sample_seq")
                 == 12
             ),
@@ -1678,7 +1680,7 @@ def test_p0_c1_slow_local_commit_and_telemetry_isolation_and_stale_completion(
         )
         for stale_seq in (11, 12, 1):
             writer.publish_coalesced(
-                "health",
+                "telemetry",
                 stale_seq,
                 _make_health_doc(
                     rid, _INST_1, sample_seq=stale_seq, boot_id=st.boot_id, pid=st.pid, start_ticks=st.start_ticks
@@ -1686,7 +1688,7 @@ def test_p0_c1_slow_local_commit_and_telemetry_isolation_and_stale_completion(
             )
         time.sleep(0.1)
         disk_health = read_json_limited(
-            paths.diagnostics_health_file, max_bytes=HEALTH_MAX_BYTES, record_type="control_plane_health"
+            paths.diagnostics_telemetry_file, max_bytes=TELEMETRY_MAX_BYTES, record_type="agent_telemetry"
         )
         assert disk_health["sample_seq"] == 12
 
@@ -1877,7 +1879,7 @@ def test_p0_c1_daemon_sigterm_while_local_commit_and_telemetry_stalled_under_3s(
     orig_replace = local_lanes_mod.atomic_replace_json
 
     def _flagged_health(target_path: Path, payload: Any, *args: Any, **kwargs: Any) -> Any:
-        if target_path == paths.diagnostics_health_file and not telem_blocked_once[0]:
+        if target_path == paths.diagnostics_telemetry_file and not telem_blocked_once[0]:
             telem_blocked_once[0] = True
             stall_tl.telem_stall = True
             try:
@@ -3134,20 +3136,20 @@ def test_p0_c2_four_hang_surfaces_executor_hang_limit_exceeded(tmp_path: Path) -
             ep_id = active_eps[0].episode_id
             assert _wait_until(
                 lambda: (
-                    paths.diagnostics_faults_file.is_file()
+                    paths.diagnostics_telemetry_file.is_file()
                     and read_json_limited(
-                        paths.diagnostics_faults_file, max_bytes=FAULTS_MAX_BYTES, record_type="agent_faults"
+                        paths.diagnostics_telemetry_file, max_bytes=TELEMETRY_MAX_BYTES, record_type="agent_telemetry"
                     ).get("sample_seq")
                     == out1.sample_seq
                 ),
                 timeout_s=5.0,
             )
             persisted = read_json_limited(
-                paths.diagnostics_faults_file, max_bytes=FAULTS_MAX_BYTES, record_type="agent_faults"
+                paths.diagnostics_telemetry_file, max_bytes=TELEMETRY_MAX_BYTES, record_type="agent_telemetry"
             )
             assert any(
                 f["episode_id"] == ep_id and f["code"] == AgentReasonCode.EXECUTOR_HANG_LIMIT_EXCEEDED.value
-                for f in persisted["active"]
+                for f in persisted["faults"]["active"]
             )
             # Releasing the 4 slot holders resolves the exceeded envelope and closes the fault cleanly.
             for rf in release_files:
@@ -3480,20 +3482,18 @@ def test_p0_c4_single_project_snapshot_overdue_and_late_old_seq_rejection(tmp_pa
         out2 = reactor.run_once(now_mono=31.0, now_wall=1_766_365_231.0)
         assert _wait_until(
             lambda: (
-                paths.diagnostics_health_file.is_file()
+                paths.diagnostics_telemetry_file.is_file()
                 and read_json_limited(
-                    paths.diagnostics_health_file, max_bytes=HEALTH_MAX_BYTES, record_type="control_plane_health"
+                    paths.diagnostics_telemetry_file, max_bytes=TELEMETRY_MAX_BYTES, record_type="agent_telemetry"
                 ).get("sample_seq")
                 == out2.sample_seq
             ),
             timeout_s=5.0,
         )
-        health_doc = read_json_limited(
-            paths.diagnostics_health_file, max_bytes=HEALTH_MAX_BYTES, record_type="control_plane_health"
+        sample = read_json_limited(
+            paths.diagnostics_telemetry_file, max_bytes=TELEMETRY_MAX_BYTES, record_type="agent_telemetry"
         )
-        faults_doc = read_json_limited(
-            paths.diagnostics_faults_file, max_bytes=FAULTS_MAX_BYTES, record_type="agent_faults"
-        )
+        health_doc, faults_doc = sample["health"], sample["faults"]
         assert health_doc["heartbeat"]["state"] == "healthy"
         assert health_doc["state"] == "degraded"
         top_items = health_doc["snapshot_progression"]["items"]
@@ -3595,14 +3595,13 @@ def test_p0_c4_5000_bindings_129th_fault_overflow_byte_cap_and_cross_file_partia
             details=huge_details,
         )
 
-    payload_129 = store.to_payload(runtime_id=rid, instance_id=_INST_1, sample_seq=87, persisted_at=_NOW_UTC)
+    payload_129 = store.to_payload()
     encoded_129 = canonical_json_bytes(payload_129, record_type="agent_faults")
     assert len(encoded_129) <= FAULTS_MAX_BYTES == 131_072
     assert payload_129["overflow_count"] > 0
     assert payload_129["coverage"] != "complete"
     assert payload_129["roster_cursor"]["total_enabled"] == 5_000
-    atomic_replace_json(paths.diagnostics_faults_file, payload_129, max_bytes=FAULTS_MAX_BYTES)
-    assert paths.diagnostics_faults_file.stat().st_size <= FAULTS_MAX_BYTES
+    assert len(canonical_json_bytes(payload_129)) <= FAULTS_MAX_BYTES
 
     for i in range(129, 140):
         store.record(
@@ -3614,14 +3613,14 @@ def test_p0_c4_5000_bindings_129th_fault_overflow_byte_cap_and_cross_file_partia
             details=huge_details,
         )
 
-    payload = store.to_payload(runtime_id=rid, instance_id=_INST_1, sample_seq=88, persisted_at=_NOW_UTC)
+    payload = store.to_payload()
     encoded = canonical_json_bytes(payload, record_type="agent_faults")
     assert len(encoded) <= FAULTS_MAX_BYTES == 131_072
     assert payload["overflow_count"] > 0
     assert payload["coverage"] != "complete"
     assert payload["roster_cursor"]["total_enabled"] == 5_000
 
-    # Persist all 3 atomic telemetry files via TelemetryWriter and confirm diagnostics/ holds exactly 3 files.
+    # Publish an independent lifecycle record and a bounded combined sample.
     scope = os_env.current_process_scope()
     obs = os_env.observe_process_identity(os.getpid())
     ticks = obs.stat.start_time_ticks if obs.stat is not None else 1
@@ -3633,14 +3632,12 @@ def test_p0_c4_5000_bindings_129th_fault_overflow_byte_cap_and_cross_file_partia
 
     writer = TelemetryWriter(paths)
     try:
-        writer.publish_coalesced("faults", 88, payload)
-        writer.publish_coalesced("health", 88, health_doc)
+        health_doc["faults"] = payload
+        writer.publish_coalesced("telemetry", 88, health_doc)
         writer.publish_coalesced("instance", 88, inst_doc)
         assert _wait_until(
             lambda: (
-                (paths.diagnostics_dir / FAULTS_FILENAME).is_file()
-                and (paths.diagnostics_dir / HEALTH_FILENAME).is_file()
-                and (paths.diagnostics_dir / INSTANCE_FILENAME).is_file()
+                paths.diagnostics_telemetry_file.is_file() and (paths.diagnostics_dir / INSTANCE_FILENAME).is_file()
             ),
             timeout_s=5.0,
         )
@@ -3648,8 +3645,8 @@ def test_p0_c4_5000_bindings_129th_fault_overflow_byte_cap_and_cross_file_partia
         writer.close(timeout_s=2.0)
 
     diag_files = sorted(p.name for p in paths.diagnostics_dir.iterdir())
-    assert diag_files == sorted([FAULTS_FILENAME, HEALTH_FILENAME, INSTANCE_FILENAME])
-    assert (paths.diagnostics_dir / FAULTS_FILENAME).stat().st_size <= FAULTS_MAX_BYTES
+    assert diag_files == sorted([TELEMETRY_FILENAME, INSTANCE_FILENAME])
+    assert paths.diagnostics_telemetry_file.stat().st_size <= TELEMETRY_MAX_BYTES
 
     reader = TelemetryReader(paths.root)
     verified = VerifiedProcessIdentity(boot_id, os.getpid(), ticks)
@@ -3669,15 +3666,15 @@ def test_p0_c4_5000_bindings_129th_fault_overflow_byte_cap_and_cross_file_partia
         != "healthy"
     )
 
-    # Cross-file torn read: sample_seq mismatch (88 vs 87) -> partial.
-    faults_87 = dict(payload, sample_seq=87)
-    atomic_replace_json(paths.diagnostics_faults_file, faults_87, max_bytes=FAULTS_MAX_BYTES)
+    # A missing section must not certify the other half.
+    atomic_replace_json(paths.diagnostics_telemetry_file, dict(health_doc, faults=None), max_bytes=TELEMETRY_MAX_BYTES)
     snap_seq_mismatch = reader.read_snapshot(verified_process=verified, expected_instance_id=_INST_1, now_mono=105.0)
     assert snap_seq_mismatch.telemetry_coverage == "partial"
 
     # Cross-file torn read: instance_id mismatch -> partial.
-    faults_other_inst = dict(payload, sample_seq=88, instance_id=_INST_2.value)
-    atomic_replace_json(paths.diagnostics_faults_file, faults_other_inst, max_bytes=FAULTS_MAX_BYTES)
+    atomic_replace_json(
+        paths.diagnostics_telemetry_file, dict(health_doc, instance_id=_INST_2.value), max_bytes=TELEMETRY_MAX_BYTES
+    )
     snap_inst_mismatch = reader.read_snapshot(verified_process=verified, expected_instance_id=_INST_1, now_mono=105.0)
     assert snap_inst_mismatch.telemetry_coverage == "partial"
     assert_lock_stack_empty()
@@ -3716,7 +3713,7 @@ def test_p0_c4_sigstop_process_reports_progress_evidence_stale_readonly(tmp_path
             max_bytes=INSTANCE_MAX_BYTES,
         )
         atomic_replace_json(
-            diag / HEALTH_FILENAME,
+            diag / TELEMETRY_FILENAME,
             _make_health_doc(
                 rid,
                 _INST_1,
@@ -3728,14 +3725,8 @@ def test_p0_c4_sigstop_process_reports_progress_evidence_stale_readonly(tmp_path
                 interval_seconds=5.0,
                 last_completed_mono=stale_last_mono,
             ),
-            max_bytes=HEALTH_MAX_BYTES,
+            max_bytes=TELEMETRY_MAX_BYTES,
         )
-        atomic_replace_json(
-            diag / FAULTS_FILENAME,
-            FaultStore().to_payload(runtime_id=rid, instance_id=_INST_1, sample_seq=7, persisted_at=_NOW_UTC),
-            max_bytes=FAULTS_MAX_BYTES,
-        )
-
         reader = TelemetryReader(paths.root)
         verified = VerifiedProcessIdentity(boot_id, frozen.pid, frozen_ticks)
         with read_only_guard("p0_c4_readonly_probe"):
@@ -3887,7 +3878,7 @@ def test_p0_c6_forbid_root_io_guard_zero_lstat_four_threads_and_lock_hierarchy(
                     writer = daemon._handles.telemetry_writer  # noqa: SLF001
                     assert writer is not None
                     writer.publish_coalesced(
-                        "health",
+                        "telemetry",
                         9_999,
                         _make_health_doc(
                             rid,

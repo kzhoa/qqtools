@@ -370,7 +370,9 @@ def _wait_telemetry_seq(paths: MachinePaths, expected_seq: int, runtime_st: Reac
         if (
             snap.telemetry_coverage == "complete"
             and snap.health is not None
-            and snap.health.get("sample_seq") == expected_seq
+            and snap.sample_seq == expected_seq
+            and snap.instance is not None
+            and snap.instance.get("sample_seq") == expected_seq
         ):
             return snap
         time.sleep(0.01)
@@ -378,7 +380,7 @@ def _wait_telemetry_seq(paths: MachinePaths, expected_seq: int, runtime_st: Reac
     raise AssertionError(f"Telemetry did not converge to seq={expected_seq}: {snap}")
 
 
-def test_full_six_phase_routing_and_three_file_telemetry_merge(tmp_path: Path) -> None:
+def test_full_six_phase_routing_and_atomic_telemetry(tmp_path: Path) -> None:
     assert LOCAL_CLEANUP_DEFERRAL_SECONDS == 5.0
     assert set(reactor_mod.__all__) == {"LOCAL_CLEANUP_DEFERRAL_SECONDS", "AgentReactor", "ReactorTickOutcome"}
 
@@ -582,10 +584,86 @@ def test_full_six_phase_routing_and_three_file_telemetry_merge(tmp_path: Path) -
 
         snap = _wait_telemetry_seq(paths, tick2.sample_seq, st)
         assert snap.telemetry_coverage == "complete"
-        assert snap.health["sample_seq"] == snap.faults["sample_seq"] == snap.instance["sample_seq"] == tick2.sample_seq
+        assert snap.sample_seq == snap.instance["sample_seq"] == tick2.sample_seq
     finally:
         reactor.close()
         idle_ctrl.close()
+        writer.close()
+        lane.stop()
+        port.close()
+
+
+def test_telemetry_replacement_and_section_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from qqtools.plugins.qexp.agent import local_lanes, telemetry
+
+    paths, rid, ledger = _mk_runtime(tmp_path)
+    st = _state(rid, [])
+    port, lane = FakePort(), LocalCommitLane(ledger)
+    writer, faults = TelemetryWriter(paths), FaultStore()
+    dispatch = DispatchCoordinator(st, port, lane, ledger=ledger, fault_store=faults, machine_name=MACH_1)
+    reactor = AgentReactor(st, port, lane, dispatch, telemetry_writer=writer, fault_store=faults)
+    reader = TelemetryReader(paths.root)
+    verified = VerifiedProcessIdentity(st.boot_id, st.pid, st.start_ticks)
+
+    def read():
+        return reader.read_snapshot(
+            verified_process=verified, expected_runtime_id=rid, expected_instance_id=st.instance_id, now_mono=15.0
+        )
+
+    def publish(n):
+        return reactor.run_once(now_mono=10.0 + n, now_wall=1_766_365_200.0 + n)
+
+    def flush(n):
+        for channel in ("telemetry", "instance"):
+            assert writer.flush_channel(channel, n, budget_s=3.0)[1]
+
+    entered, release = threading.Event(), threading.Event()
+    replace = local_lanes.atomic_replace_json
+
+    def paused(path, value, **kwargs):
+        if path == paths.diagnostics_telemetry_file and value["sample_seq"] == 2:
+
+            def barrier(_):
+                entered.set()
+                assert release.wait(5)
+
+            kwargs["before_replace"] = barrier
+        return replace(path, value, **kwargs)
+
+    monkeypatch.setattr(local_lanes, "atomic_replace_json", paused)
+    try:
+        publish(1)
+        flush(1)
+        faults.record(code="test_fault", subject_key="project:x", source_revision=1, observed_at="2026-12-20T14:05:00Z")
+        publish(2)
+        assert entered.wait(3)
+        old = read()
+        assert old.telemetry_coverage == "complete" and old.sample_seq == 1
+        assert old.health["reactor"]["last_completed_mono"] == 11 and not old.faults["active"]
+        release.set()
+        flush(2)
+        new = read()
+        assert new.telemetry_coverage == "complete" and new.sample_seq == 2
+        assert new.health["reactor"]["last_completed_mono"] == 12 and new.faults["active"][0]["code"] == "test_fault"
+        assert new.summary_health_state != "healthy"
+        with monkeypatch.context() as patch:
+            patch.setattr(telemetry, "HEALTH_MAX_BYTES", 1)
+            assert "phase4_build_health:ValueError" in publish(3).errors
+            flush(3)
+            partial = read()
+            assert partial.telemetry_coverage == "partial" and partial.health is None and partial.faults["active"]
+            patch.setattr(faults, "to_payload", lambda: 1 / 0)
+            publish(4)
+            flush(4)
+            empty = read()
+            assert empty.sample_seq == 4 and empty.telemetry_coverage == "partial"
+            assert empty.faults is empty.health is None
+        publish(5)
+        flush(5)
+        assert read().telemetry_coverage == "complete"
+    finally:
+        release.set()
+        reactor.close()
         writer.close()
         lane.stop()
         port.close()
@@ -646,12 +724,11 @@ def test_per_source_exception_isolation(tmp_path: Path) -> None:
         # Healthy binding bk2 still received port dispatch despite bk1, registry, progress, and telemetry failures.
         assert any(r.binding_key == bk2 for r, _ in port.submitted)
         err_text = " ".join(out.errors)
-        for expected in ("phase1_registry", "phase2_live_attempts", "phase4_publish_health", "b1"):
+        for expected in ("phase1_registry", "phase2_live_attempts", "phase4_publish_telemetry", "b1"):
             assert expected in err_text or "port_submit" in err_text
         assert "phase1_registry:RuntimeError" in out.errors
         assert "phase2_live_attempts:RuntimeError" in out.errors
-        assert "phase4_publish_health:RuntimeError" in out.errors
-        assert "phase4_publish_faults:RuntimeError" in out.errors
+        assert "phase4_publish_telemetry:RuntimeError" in out.errors
         assert "phase4_publish_instance:RuntimeError" in out.errors
     finally:
         reactor.close()
