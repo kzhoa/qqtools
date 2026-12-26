@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- qEMA now supports an optional `model.clone_structure()` hook for models that need custom copying. Selecting `get_init_args()` emits a `FutureWarning` until qEMA drops support in 1.6.0. Models without hooks use deepcopy. Initialization now reports copying failures and rejects unsafe parameter or buffer ordering. See [the migration guide](docs/guides/qpipeline.md#how-qema-copies-a-model).
+
 - `qexp` Python API (L0 from v1.5.1) — Remove the `require_class_a_for_multiwriter` keyword from calls such as `submit`, `batch_submit`, `clean`, and `ProjectStore`, even when passing `False`. Omit `check_multiwriter_qualification` when calling `ProjectStore.validate_project_contract()`. For an explicit storage diagnostic, run `qexp admin qualify-mount` separately. CLI usage and stored data are unchanged.
 
 ## v1.5.1

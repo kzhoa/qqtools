@@ -1,6 +1,7 @@
 import copy
 import functools
-import traceback
+import warnings
+from itertools import zip_longest
 from typing import Optional, Union
 
 import torch
@@ -10,6 +11,14 @@ from torch.optim.swa_utils import AveragedModel
 def _avg_fn(avg_params, model_params, num_averaged, decay):
     """Efficient EMA update using linear interpolation."""
     return avg_params.lerp_(model_params.detach(), 1 - decay)
+
+
+def _validate_order(collection, source, shadow):
+    source_names = (name for name, _ in source)
+    shadow_names = (name for name, _ in shadow)
+    for expected, actual in zip_longest(source_names, shadow_names):
+        if expected != actual:
+            raise ValueError(f"qEMA {collection} order mismatch: source {expected!r}, shadow {actual!r}")
 
 
 class qEMA(AveragedModel):
@@ -33,6 +42,9 @@ class qEMA(AveragedModel):
 
         # Initialize core AveragedModel attributes manually to avoid redundant deepcopy
         self.module = self._create_safe_model_copy(model).to(self.device)
+        # AveragedModel updates tensors by position, even though state loading matches by name.
+        _validate_order("parameters", model.named_parameters(), self.module.named_parameters())
+        _validate_order("buffers", model.named_buffers(), self.module.named_buffers())
         self.register_buffer("n_averaged", torch.tensor(0, dtype=torch.long, device=self.device))
         self.avg_fn = functools.partial(_avg_fn, decay=decay)
         self.multi_avg_fn = None
@@ -41,19 +53,34 @@ class qEMA(AveragedModel):
         print(f"[qEMA] initialized with decay: {decay} on device: {self.device}")
 
     def _create_safe_model_copy(self, model):
-        try:
-            if hasattr(model, "get_init_args") and callable(getattr(model, "get_init_args")):
-                init_args = model.get_init_args()
-                model_class = type(model)
-                safe_model = model_class(**init_args)
-                safe_model.load_state_dict(model.state_dict())
-                print(f"Created EMA model using get_init_args method for {type(model).__name__}")
-                return safe_model
-            else:
-                return copy.deepcopy(model)
-        except Exception as e:
-            print(f"Failed to create model using get_init_args or deepcopy due to: {e}")
-            traceback.print_exc()
+        clone_structure = getattr(model, "clone_structure", None)
+        if callable(clone_structure):
+            path = "clone_structure()"
+            shadow = clone_structure()
+        elif callable(get_init_args := getattr(model, "get_init_args", None)):  # QQTOOLS-COMPAT-0042
+            path = "get_init_args()"
+            warnings.warn(
+                "qEMA support for get_init_args() will be removed in 1.6.0. Migrate to clone_structure().",
+                FutureWarning,
+                stacklevel=3,
+            )
+            shadow = type(model)(**get_init_args())
+        else:
+            path = "copy.deepcopy"
+            try:
+                shadow = copy.deepcopy(model)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"qEMA failed to deepcopy {type(model).__name__}. Please implement clone_structure()."
+                ) from exc
+
+        if not isinstance(shadow, torch.nn.Module):
+            raise TypeError(f"qEMA {path} must produce a torch.nn.Module, got {type(shadow).__name__}")
+        if shadow is model:
+            raise ValueError(f"qEMA {path} must produce a fresh module, got the source model")
+        if path != "copy.deepcopy":
+            shadow.load_state_dict(model.state_dict(), strict=True)
+        return shadow
 
     def forward(self, *args, **kwargs):
         """Forward pass."""

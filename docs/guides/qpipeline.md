@@ -113,6 +113,40 @@ python entry.py \
 
 Configuration follows a standard YAML structure. See [qConfig Reference](../spec/qconfig.md) for details.
 
+## How qEMA copies a model
+
+Models without a reconstruction hook use Python's `copy.deepcopy`. This preserves
+settings resolved during construction inside `qt.ctx`. A copy can retain compiled
+objects or temporarily duplicate GPU storage before moving to CPU.
+
+If copying fails or the EMA model needs an eager build, implement the optional
+zero-argument `clone_structure()` method. For example, if `self.config` contains
+all resolved settings and `from_config` accepts a `use_compile` option, add this
+method to your model.
+
+```python
+def clone_structure(self):
+    config = copy.deepcopy(self.config)
+    config["use_compile"] = False
+    return type(self).from_config(config)
+```
+
+Import `copy` in your model module. Return a fresh, uncompiled module with
+independent parameters and buffers. Preserve dtypes, internal weight tying,
+non-persistent buffers and other settings that affect the forward pass, even
+outside the original context. qEMA loads the source state with `strict=True`.
+It also checks parameter and buffer names in registration order because updates
+pair tensors by position. Keep this order stable. Test both models in evaluation
+mode on the same input before the first update. Matching names and shapes alone
+cannot establish equivalent behavior.
+
+qEMA prefers `clone_structure()` over `get_init_args()`. Until 1.6.0, selecting
+the legacy hook emits a `FutureWarning` and reconstructs via
+`type(model)(**model.get_init_args())`. This can lose context-only settings.
+Migrate to `clone_structure()` or remove the legacy method if deepcopy is safe
+and no other caller needs it. Starting in 1.6.0 qEMA will ignore `get_init_args()`.
+Errors on the selected path stop initialization.
+
 ## Enabling EMA from a non-EMA checkpoint
 
 ### Start a new EMA stage from model weights

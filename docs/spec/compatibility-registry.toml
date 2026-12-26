@@ -1,4 +1,4 @@
-next_id = 42
+next_id = 43
 
 [[items]]
 id = "QQTOOLS-COMPAT-0033"
@@ -40,4 +40,18 @@ transition_purged_in = "1.6.0"
 marker = "QQTOOLS-COMPAT-0040"
 owner = "torch"
 verification = ["tests/unit/torch/test_qscatter.py"]
+extensions = []
+
+[[items]]
+id = "QQTOOLS-COMPAT-0042"
+component = "qpipeline.qema"
+kind = "public_api"
+status = "compatibility_active"
+summary = "qEMA prefers model.clone_structure() and emits FutureWarning when using model.get_init_args() until its removal from qEMA in 1.6.0. Models without either hook use deepcopy."
+introduced_in = "1.5.2"
+legacy_removed_in = "1.6.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0042"
+owner = "qpipeline"
+verification = ["tests/unit/torch/test_qema.py", "tests/integration/functional/test_runner/test_ema.py"]
 extensions = []
