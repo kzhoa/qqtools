@@ -144,6 +144,7 @@ class IsolationReasonCode(StrEnum):
     CODEC_RESPONSE_REJECTED = "codec_response_rejected"
     RESPONSE_IDENTITY_MISMATCH = "response_identity_mismatch"
     WORKER_EXITED_WITHOUT_RESPONSE = "worker_exited_without_response"
+    REQUEST_EXPIRED = "request_expired"
     ONESHOT_TIMEOUT = "oneshot_timeout"
     COMMIT_SEND_GATE_STALE = "commit_send_gate_stale"
     ALLOW_DRAINING_VIOLATION = "allow_draining_violation"
@@ -714,6 +715,8 @@ OPERATION_CONTRACTS: Final[Mapping[OperationKind, OperationContract]] = MappingP
             response_payload_type=ObserveCandidatesResponsePayload,
             max_response_bytes=_LARGE_OBSERVE_MAX_RESPONSE_BYTES,
             soft_budget_seconds=_SLICE_SOFT_BUDGET_SECONDS,
+            budget_operations_limit=_OBSERVE_SCOPE_BUDGET_OPERATIONS_LIMIT,
+            budget_bytes_limit=_OBSERVE_SCOPE_BUDGET_BYTES_LIMIT,
         ),
         OperationKind.COMMIT_CLAIM: OperationContract(
             kind=OperationKind.COMMIT_CLAIM,
@@ -838,6 +841,7 @@ class PortRequest(Generic[TReq]):
     source_revisions: Mapping[str, Revision | Digest | None]
     payload: TReq
     deadline_mono: float | None = None
+    submit_deadline_mono: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -856,7 +860,7 @@ class RequestEnvelope(Generic[TReq]):
     delegator_principal: DelegatorPrincipal
     binding_enabled: bool
     source_revisions: Mapping[str, Revision | Digest | None]
-    deadline_remaining_ms: int | None
+    deadline_mono: float | None
     payload: TReq
 
 

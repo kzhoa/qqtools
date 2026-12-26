@@ -1487,11 +1487,14 @@ def test_wake_turn_invalidation_clears_stale_proof_inputs_until_reobserved(tmp_p
         assert any("port_submit:ObserveScopeState:" in err for err in o_fail.errors)
         assert fail_req.request_id not in reactor._req_turns
 
-        # Queue an EXTERNALLY created primary_demand request via DispatchCoordinator.queue_port_request under turn=1
+        # Queue a lane-bound primary demand observation under turn 1
         # and leave it in flight across the wake increment.
         ext_pd_req = dispatch._mk_req(
-            bk1, OperationKind.OBSERVE_SCOPE_STATE, ObserveScopeStateRequestPayload("primary_demand")
+            bk1,
+            OperationKind.OBSERVE_SCOPE_STATE,
+            ObserveScopeStateRequestPayload("primary_demand", scope_keys=("gpu",)),
         )
+        reactor._obs_req_lanes[ext_pd_req.request_id] = "gpu"
         dispatch.queue_port_request(ext_pd_req)
         reactor.run_once(now_mono=73.0, now_wall=1_766_365_273.0)
         assert ext_pd_req.request_id in reactor._req_turns
@@ -1650,8 +1653,11 @@ def test_active_scheduler_binding_reobserves_and_returns_dormant(tmp_path: Path)
         from qqtools.plugins.qexp.isolation import ObserveScopeStateRequestPayload
 
         pd_req = dispatch._mk_req(
-            bk1, OperationKind.OBSERVE_SCOPE_STATE, ObserveScopeStateRequestPayload("primary_demand")
+            bk1,
+            OperationKind.OBSERVE_SCOPE_STATE,
+            ObserveScopeStateRequestPayload("primary_demand", scope_keys=("gpu",)),
         )
+        reactor._obs_req_lanes[pd_req.request_id] = "gpu"
         dispatch.queue_port_request(pd_req)
         reactor.run_once(now_mono=12.4, now_wall=1_766_365_212.4)
         port.queue_event(
@@ -1781,8 +1787,11 @@ def test_training_signal_demand_and_unknown_gpu_propagation(tmp_path: Path) -> N
         # 2. Valid GPU probe + primary_demand(has_demand=True) -> initially_reconciled=True, busy.
         st.gpu_probe = GpuProbeSnapshot("available", 10.0, NOW_UTC, (0, 1), (), (), (), "soft", Revision(1))
         obs_req = dispatch._mk_req(
-            bk1, OperationKind.OBSERVE_SCOPE_STATE, ObserveScopeStateRequestPayload("primary_demand")
+            bk1,
+            OperationKind.OBSERVE_SCOPE_STATE,
+            ObserveScopeStateRequestPayload("primary_demand", scope_keys=("gpu",)),
         )
+        reactor._obs_req_lanes[obs_req.request_id] = "gpu"
         port.queue_event(
             obs_req,
             effect=EffectStatus.COMMITTED,
@@ -1803,8 +1812,11 @@ def test_training_signal_demand_and_unknown_gpu_propagation(tmp_path: Path) -> N
 
         # 3. primary_demand(has_demand=False, quiescent=True) -> idle mapped to "quiet".
         obs_req2 = dispatch._mk_req(
-            bk1, OperationKind.OBSERVE_SCOPE_STATE, ObserveScopeStateRequestPayload("primary_demand")
+            bk1,
+            OperationKind.OBSERVE_SCOPE_STATE,
+            ObserveScopeStateRequestPayload("primary_demand", scope_keys=("gpu",)),
         )
+        reactor._obs_req_lanes[obs_req2.request_id] = "gpu"
         port.queue_event(
             obs_req2,
             effect=EffectStatus.COMMITTED,

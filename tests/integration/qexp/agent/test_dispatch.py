@@ -1065,11 +1065,13 @@ def test_due_snapshot_uses_future_io_deadline_with_mixed_traffic(tmp_path: Path)
         assert s.submitted_port_requests == 4
         # R3 P1 #5: EVERY submitted PortRequest (not only snapshots) has a bounded <= 0.5s transport deadline!
         assert all(
-            r.deadline_mono is not None and before < r.deadline_mono <= after + MAX_PORT_SUBMIT_BUDGET_SECONDS
+            r.submit_deadline_mono is not None
+            and before < r.submit_deadline_mono <= after + MAX_PORT_SUBMIT_BUDGET_SECONDS
             for r, _ in port.submitted
         )
         snap_reqs = [r for r, _ in port.submitted if r.operation_kind is OperationKind.PUBLISH_MACHINE_SNAPSHOT]
         assert len(snap_reqs) >= 1 and s.snapshot_boosts == len(snap_reqs)
+        assert all(r.deadline_mono is None for r in snap_reqs)
         assert DEFAULT_PORT_IO_TIMEOUT_SECONDS == 0.25 and MAX_PORT_SUBMIT_BUDGET_SECONDS == 0.5
         with pytest.raises(ValidationError):
             DispatchCoordinator(st, port, lane, machine_name=MACH_1, port_io_timeout_seconds=10.0)
@@ -1094,8 +1096,10 @@ def test_due_snapshot_uses_future_io_deadline_with_mixed_traffic(tmp_path: Path)
         coord.run_tick(now_mono=11.0, enable_renewals=False, enable_snapshots=False)
         a2 = max(time.monotonic(), 11.0)
         tightened = port.submitted[-1][0]
+        assert tightened.deadline_mono == long_req.deadline_mono
         assert (
-            tightened.deadline_mono is not None and b2 < tightened.deadline_mono <= a2 + MAX_PORT_SUBMIT_BUDGET_SECONDS
+            tightened.submit_deadline_mono is not None
+            and b2 < tightened.submit_deadline_mono <= a2 + MAX_PORT_SUBMIT_BUDGET_SECONDS
         )
     finally:
         lane.stop()
@@ -2397,7 +2401,9 @@ def test_single_absolute_tick_dispatch_budget_stops_slow_submissions(tmp_path: P
         s1 = coord.run_tick(now_mono=start, enable_renewals=False, enable_snapshots=False)
         assert s1.submitted_port_requests == 3
         assert len(coord._port_q) == 1
-        assert all(r.deadline_mono == pytest.approx(start + 0.25) for r, _ in port.submitted)
+        assert all(
+            r.deadline_mono is None and r.submit_deadline_mono == pytest.approx(start + 0.25) for r, _ in port.submitted
+        )
         s2 = coord.run_tick(now_mono=clock[0], enable_renewals=False, enable_snapshots=False)
         assert s2.submitted_port_requests == 1 and not coord._port_q
     finally:

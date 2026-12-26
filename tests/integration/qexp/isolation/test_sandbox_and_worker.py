@@ -17,6 +17,7 @@ import sys
 import textwrap
 import time
 import zlib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -143,7 +144,7 @@ def _make_observe_envelope(
         delegator_principal=PrincipalKind.LIVE_AGENT,
         binding_enabled=True,
         source_revisions={},
-        deadline_remaining_ms=2000,
+        deadline_mono=time.monotonic() + 2.0,
         payload=ObserveScopeStateRequestPayload(scope_kind="quiescence"),
     )
 
@@ -168,7 +169,7 @@ def _make_claim_envelope(
         delegator_principal=PrincipalKind.LIVE_AGENT,
         binding_enabled=True,
         source_revisions={},
-        deadline_remaining_ms=2000,
+        deadline_mono=time.monotonic() + 2.0,
         payload=CommitClaimRequestPayload(
             task_id=TaskId(_TASK_ID_RAW),
             acquisition_id=AcquisitionId("acq-1"),
@@ -750,6 +751,31 @@ def test_two_axis_fence_semantics(
         _wait_for_free(sb)
 
 
+def test_expired_claim_never_starts_in_worker(tmp_path: Path) -> None:
+    runtime_root = tmp_path / "rt"
+    EpochFenceStore(runtime_root).publish(Epoch(1), active=True)
+    script = _write_worker_script(tmp_path, "worker_expired.py", _NORMAL_WORKER_BODY)
+    table = SlotLockTable(runtime_root)
+    sb = WorkerSandbox(
+        0,
+        runtime_root,
+        table,
+        worker_command_builder=_script_command_builder(script, "post_write_exception"),
+    )
+    try:
+        assert sb.spawn(executor_epoch=Epoch(1), owner_instance_id=_INSTANCE_ID, binding_key=_BINDING_KEY)
+        expired = replace(_make_claim_envelope(shared_root=str(tmp_path)), deadline_mono=time.monotonic() - 1)
+        sb.send_request(expired, contract=OPERATION_CONTRACTS[OperationKind.COMMIT_CLAIM])
+        event = _poll_until_event(sb)
+        assert event.effect_status is EffectStatus.PROVEN_NO_EFFECT
+        assert event.reason == IsolationReasonCode.REQUEST_EXPIRED.to_ref()
+        assert not (tmp_path / "claim-marker.json").exists()
+    finally:
+        sb.close()
+        _wait_for_free(sb)
+        table.close()
+
+
 def test_cross_restart_foreign_occupied_and_exact_termination(tmp_path: Path) -> None:
     """Fresh SlotLockTable detects inherited slot lock as FOREIGN_OCCUPIED until child exits."""
     runtime_root = tmp_path / "rt"
@@ -914,7 +940,7 @@ def test_serve_pool_updates_and_clears_slot_owner_binding_key(tmp_path: Path) ->
             delegator_principal=PrincipalKind.LIVE_AGENT,
             binding_enabled=True,
             source_revisions={},
-            deadline_remaining_ms=5000,
+            deadline_mono=time.monotonic() + 5.0,
             payload=ObserveScopeStateRequestPayload(scope_kind="quiescence"),
         )
         sb.send_request(env_b, contract=obs_contract)

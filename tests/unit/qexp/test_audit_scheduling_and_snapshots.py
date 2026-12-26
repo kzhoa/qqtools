@@ -642,12 +642,14 @@ def test_a1_8_group_gpu_usage_paginates_and_fails_closed(tmp_path: Path, monkeyp
                     has_more=True,
                     next_cursor="page-2",
                     coverage=SimpleNamespace(state=_cov.CoverageState.VERIFIED),
+                    proof_digest="same",
                 )
             return SimpleNamespace(
                 items=page2_rows,
                 has_more=False,
                 next_cursor=None,
                 coverage=SimpleNamespace(state=_cov.CoverageState.VERIFIED),
+                proof_digest="same",
             )
 
     monkeypatch.setattr(worker_entry._pj, "ObservationIndex", lambda *a, **kw: object())
@@ -655,6 +657,16 @@ def test_a1_8_group_gpu_usage_paginates_and_fails_closed(tmp_path: Path, monkeyp
     usage, known = worker_entry._compute_machine_group_gpu_usage(ctx)
     assert known is True
     assert usage == {kernel.GroupName("grp-a"): 512, kernel.GroupName("grp-b"): 2}
+
+    class ChangedPage(_FakeStore):
+        def list_tasks(self, **kwargs: Any) -> Any:
+            result = super().list_tasks(**kwargs)
+            if kwargs["cursor"]:
+                result.proof_digest = "changed"
+            return result
+
+    monkeypatch.setattr(worker_entry._pj, "ObservationQueryStore", ChangedPage)
+    assert worker_entry._compute_machine_group_gpu_usage(ctx) == ({}, False)
 
     # Partial coverage -> group_usage_known=False.
     class _PartialStore:

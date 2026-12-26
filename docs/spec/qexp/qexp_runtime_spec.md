@@ -1273,7 +1273,12 @@ Format-7 roots; see [qexp_upgrade_guide.md](qexp_upgrade_guide.md#format-7-clean
 Candidate observation (`projections/ready/selector.py`) runs in bounded slices governed by
 `WorkBudget` (`kernel/budget.py`; `agent/dispatch.py` applies tighter per-cycle selection limits)
 and returns typed continuation results (`isolation/contracts.py`). Budget exhaustion yields
-`incomplete` — never an emptiness proof. Borrow admission requires a verified
+`incomplete` — never an emptiness proof. Reusing a ranked prefix requires the same
+Ready vector, machine, lanes, admission role, scan purpose and effective scheduling
+inputs (lane capacity, GPU visibility and availability, provisional offer and Group
+usage as applicable). A mismatch restarts ranking, including any accumulated winner
+and page hints. Pending prerequisite work still requires independent revalidation
+against current Task and Observation evidence. Borrow admission requires a verified
 `PrimaryEmptinessProof` for the binding.
 
 ### 9.6 MachineRuntime telemetry and fault store
@@ -1327,6 +1332,20 @@ findings. An empty new fault ring alone cannot establish recovery.
 The machine agent isolates all blocking shared-Project I/O behind a persistent four-slot worker
 pool (`isolation/pool.py`, `isolation/sandbox.py`, `isolation/worker.py`, `entry/worker.py`) over
 length-prefixed `QXP2` `AF_UNIX SOCK_STREAM` frames (`isolation/codec.py`):
+
+- **Time and read admission.** The agent's default 250 ms submission window covers
+  slot acquisition and transport. Worker execution uses the operation soft limit
+  (2 s for observation, 5 s for registration). A real caller, stop or shutdown
+  deadline travels over the local socket as an absolute same-host monotonic cutoff.
+  Delivery consumes that allowance. Expiry before invocation produces
+  `request_expired` with no effect. Deadlines cannot interrupt blocked filesystem I/O.
+  Candidate reads share the scope limits of 640 operations and 8 MiB, with 64 items.
+  Running-task usage requires a consistent Observation proof across pages.
+  Full owner vector checks and running-task enumeration precede ranked slices
+  and still scale with their inputs. They cannot resume within a slice.
+  An incomplete demand refresh invalidates cached emptiness.
+- **Registration.** A verified direct renewal can retire obsolete versions under
+  the machine lock using [bounded retention](qexp_maintenance.md#registration-retention).
 
 - **Frame & payload limits:** `256 KiB` global frame cap (`MAX_FRAME_BYTES = 262_144`), with
   `64 KiB` / `128 KiB` per-operation payload caps.
@@ -1975,6 +1994,20 @@ Format-7 retires the pre-cutover `indexes/ready/group-members` projection, `grou
 schema upgrade, and `replaced-groups/` archive parking procedure. Ready candidate selection uses
 the CoW `projections/ready/` index backed by `ScopeFence` and two-phase `CoverageProof`, and
 history/status queries use the 16-shard CoW `projections/observation/` store (zero SQLite).
+
+Queue inspection discovers owners from queued active rows in Observation View 3
+while reading paused rows. Group names identify Group owners. For ungrouped work,
+probe the displayed machines’ Ready scopes and the shared standalone scope.
+Read Task details only during candidate inspection. For project-wide queries,
+incomplete accounting of ungrouped rows across these pools precludes verified
+coverage. Capture the Ready catalog before discovery,
+capture owners and existing Gather scopes before closing Observation and
+recheck Ready after inspection. An unreadable Gather slot yields `UNKNOWN`
+and suppresses candidate classification on that machine.
+Report incomplete coverage on any gap. Ready alone supplies candidate order.
+Worker selection retains independent owner discovery so an unrelated dirty
+Observation shard cannot block a clean scan. Verify catalog continuity across
+discovery. Exhaustive diagnostics continue to include inactive owners.
 
 End-to-end bounded Project inspection (`qexp admin check`) uses
 `ProjectAuditEngine.verify_shared_integrity` (read-only), while repair (`qexp admin repair`) runs

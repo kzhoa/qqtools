@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields
 from types import MappingProxyType
 from typing import Any, Final, Literal
@@ -94,10 +95,12 @@ class QueueInspectBudget:
     max_file_reads: int = 512
     max_task_hydrations: int = 256
     max_total_bytes: int = 8 * 1024 * 1024
-    wall_budget_ms: int = 2000
+    deadline_mono: float | None = None
 
     def __post_init__(self) -> None:
         for field in fields(self):
+            if field.name == "deadline_mono":
+                continue
             kernel.require_strict_int(getattr(self, field.name), field.name, min_value=1)
 
 
@@ -123,7 +126,7 @@ class QueueGatherStatus:
     """Per-machine Gather slot summary and policy recommendation."""
 
     machine_name: str
-    phase: Literal["IDLE", "ARMING", "ACTIVE"]
+    phase: Literal["IDLE", "ARMING", "ACTIVE", "UNKNOWN"]
     target_task_id: str | None = None
     target_group_name: str | None = None
     requested_gpus: int | None = None
@@ -189,6 +192,7 @@ class QueueSnapshot:
     file_reads: int
     task_hydrations: int
     bytes_read: int
+    project_id: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.coverage) is not coverage.CoverageEnvelope:
@@ -209,7 +213,7 @@ class _Meter:
         self.tasks = 0
         self.nbytes = 0
         self.exhausted = False
-        self.deadline = time.monotonic() + budget.wall_budget_ms / 1000.0
+        self.deadline = time.monotonic() + 2.0 if budget.deadline_mono is None else budget.deadline_mono
 
     def _trip(self, exceeded: bool) -> None:
         if exceeded or self.exhausted or time.monotonic() > self.deadline:
@@ -223,6 +227,7 @@ class _Meter:
             self.exhausted |= self.files > self.budget.max_file_reads or self.nbytes > self.budget.max_total_bytes
 
     def path_size(self, path: Any) -> int:
+        self._trip(False)
         try:
             is_dir = os.path.isdir(path)
             versions = (
@@ -244,6 +249,7 @@ class _Meter:
         extra_bytes: int = 0,
         **kwargs: Any,
     ) -> Any:
+        self._trip(False)
         if isinstance(path_or_paths, tuple):
             paths = path_or_paths
         elif path_or_paths is None:
@@ -320,7 +326,6 @@ def _parse_owner_scope_key(raw_owner: str) -> kernel.ScopeKey | None:
 def discover_owner_scopes(
     project_layout: project.ProjectLayout,
     *,
-    group_filter: str | None = None,
     machine: kernel.MachineName | None = None,
     reader: project.ProjectTruthReader | None = None,
 ) -> list[kernel.ScopeKey]:
@@ -345,8 +350,6 @@ def discover_owner_scopes(
             raw_owners.add(owner_key)
     out: list[kernel.ScopeKey] = []
     for owner in sorted(raw_owners):
-        if group_filter and owner != f"group.{group_filter}":
-            continue
         if machine and owner.startswith("machine.") and owner[8:] != machine.value:
             continue
         scope_key = _parse_owner_scope_key(owner)
@@ -664,9 +667,10 @@ class _InspectContext:
         try:
             try:
                 registration = meter.read(
-                    project_layout.machine_registration_dir(machine),
+                    None,
                     reader.read_machine_registration,
                     machine,
+                    extra_bytes=project.REGISTRATION_MAX_BYTES,
                     ensure_durable=False,
                 )
                 reg_status = registration.status if registration else None
@@ -729,7 +733,9 @@ class _InspectContext:
             machine_warnings.append(
                 reason if reason == "budget_exhausted" else f"gather_unreadable:{type(exc).__name__}"
             )
-            return reg_status, QueueGatherStatus(machine_name=machine.value, phase="IDLE", reason=reason), None
+            if not isinstance(exc, _BudgetExhausted):
+                self.envelopes.append(err_env(exc, (kernel.ScopeKey(f"ready:gather.{machine.value}"),)))
+            return reg_status, QueueGatherStatus(machine_name=machine.value, phase="UNKNOWN", reason=reason), None
 
     def scan_machine(
         self,
@@ -812,34 +818,17 @@ class _InspectContext:
         vector_before: coverage.CoverageVector | None = None,
     ) -> coverage.CoverageVector | None:
         finalize_only = vector_before is not None
-        if verifier is None or (finalize_only and not vector_before.is_clean()):
+        if verifier is None:
             return None
         fence_paths = tuple(self.ready_index.layout.scope_dir(s) for s in (*scopes, _CATALOG_SCOPE_KEY))
         try:
             if finalize_only:
                 self.envelopes.append(self.meter.read(fence_paths, verifier.finalize_proof, vector_before).envelope)
                 return None
-            status, vector, dirty = self.meter.read(
-                fence_paths,
-                verifier.capture_vector,
-                "ready",
-                tuple(scopes),
-                include_catalog=True,
-            )
-            if status is coverage.CoverageStatus.VERIFIED and vector is not None:
-                return vector
-            missing_lock = coverage.ProjectionReasonCode.FENCE_LOCK_MISSING.to_ref()
-            envelope = (
-                self.meter.read(fence_paths, verifier.finalize_proof, vector).envelope
-                if vector
-                else coverage.CoverageEnvelope(
-                    coverage.CoverageState.UNVERIFIED,
-                    kernel.ProofVerdict.UNVERIFIED,
-                    missing_lock,
-                    dirty or (_CATALOG_SCOPE_KEY,),
-                )
-            )
-            self.envelopes.append(envelope)
+            check, vector = self.meter.read(fence_paths, verifier.capture_vector_checked, "ready", tuple(scopes))
+            if check.verdict is not kernel.ProofVerdict.VERIFIED:
+                self.envelopes.append(check.envelope)
+                return None
             return vector
         except PASS_ERR:
             raise
@@ -878,7 +867,7 @@ def build_queue_snapshot(
         storage=durable,
         locks=locks,
     )
-    scopes = discover_owner_scopes(project_layout, group_filter=resolved_query.group)
+    scopes: list[kernel.ScopeKey] = []
     paused_ids: tuple[str, ...] = ()
     machine_outputs: list[QueueMachineView] = []
     gather_outputs: list[QueueGatherStatus] = []
@@ -913,10 +902,59 @@ def build_queue_snapshot(
             envelopes=envelopes,
             project_id=project_id,
         )
-        vector_before = ctx.capture_ready_coverage(resolved_verifier, scopes)
+        if resolved_query.worker:
+            machine_names = [kernel.MachineName(resolved_query.worker)]
+        else:
+            try:
+                entries = meter.read(None, _safe_listdir, project_layout.machines_dir)
+            except _BudgetExhausted:
+                entries = []
+            disk_machines = {parsed.value for entry in entries if (parsed := _opt_call(kernel.MachineName, entry))}
+            extra_machines = {resolved_query.local_machine_name} if resolved_query.local_machine_name else set()
+            machine_names = sorted(kernel.MachineName(n) for n in ({*machine_views} | extra_machines | disk_machines))
+            if len(machine_names) > resolved_budget.max_machines:
+                meter.exhausted = True
+                warnings.append("machine_list_truncated")
+            machine_names = machine_names[: resolved_budget.max_machines]
+
+        catalog = None if meter.exhausted else ctx.capture_ready_coverage(resolved_verifier, ())
+        vector_before = None
+        changed = coverage.CoverageEnvelope(
+            coverage.CoverageState.UNVERIFIED,
+            kernel.ProofVerdict.STALE,
+            coverage.ProjectionReasonCode.VECTOR_CHANGED.to_ref(),
+        )
+
+        ungrouped = 0
+
+        def capture_active(rows: Iterator[observation.ActiveIndexRow]) -> None:
+            nonlocal vector_before, ungrouped
+            owners: set[kernel.ScopeKey] = set()
+            for row in rows:
+                meter._trip(False)
+                if row.group_name is None:
+                    ungrouped += 1
+                else:
+                    owners.add(kernel.ScopeKey(f"ready:group.{row.group_name}"))
+            if ungrouped:
+                # Only these Ready owners can route ungrouped work to the displayed machines.
+                keys = [kernel.ScopeKey("ready:standalone")]
+                keys.extend(kernel.ScopeKey(f"ready:machine.{m.value}") for m in machine_names)
+                owners.update(key for key in keys if project_layout.scope_dir(key).is_dir())
+            scopes.extend(sorted(owners))
+            gather_keys = (kernel.ScopeKey(f"ready:gather.{m.value}") for m in machine_names)
+            gathers = [key for key in gather_keys if project_layout.scope_dir(key).is_dir()]
+            vector_before = ctx.capture_ready_coverage(resolved_verifier, (*scopes, *gathers))
+            if (
+                vector_before is not None
+                and catalog is not None
+                and vector_before.catalog_entry != catalog.catalog_entry
+            ):
+                envelopes.append(changed)
+
         remaining_files = resolved_budget.max_file_reads - meter.files
         remaining_bytes = resolved_budget.max_total_bytes - meter.nbytes
-        remaining_ms = int((meter.deadline - time.monotonic()) * 1000)
+        remaining_ms = int(min(meter.deadline - time.monotonic(), sys.maxsize) * 1000)
         if meter.exhausted or remaining_files <= 0 or remaining_bytes <= 0 or remaining_ms <= 0:
             meter.exhausted = True
             warnings.append("budget_exhausted_during_paused_query")
@@ -930,7 +968,7 @@ def build_queue_snapshot(
         else:
             obs_budget = kernel.WorkBudget(
                 kernel.WorkBudgetPolicy(
-                    items_limit=max(1, resolved_budget.max_candidates_per_route),
+                    items_limit=resolved_budget.max_candidates_per_route,
                     operations_limit=remaining_files,
                     bytes_limit=remaining_bytes,
                     soft_deadline_ms=remaining_ms,
@@ -939,32 +977,28 @@ def build_queue_snapshot(
                 ),
                 clock_ns=time.monotonic_ns,
             )
-            paused_ids, paused_env = resolved_obs_qs.query_paused_queued(
-                group=resolved_query.group,
-                limit=resolved_budget.max_candidates_per_route,
-                budget=obs_budget,
-            )
-            envelopes.append(paused_env)
-            if paused_env.reason == coverage.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref():
+            try:
+                paused_ids, paused_env = resolved_obs_qs.query_paused_queued(
+                    group=resolved_query.group,
+                    limit=resolved_budget.max_candidates_per_route,
+                    budget=obs_budget,
+                    inspect_active=capture_active,
+                )
+                envelopes.append(paused_env)
+                if paused_env.reason == coverage.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref():
+                    meter.exhausted = True
+            except _BudgetExhausted:
                 meter.exhausted = True
-                warnings.append("budget_exhausted_during_paused_query")
-
-        if resolved_query.worker:
-            machine_names = [kernel.MachineName(resolved_query.worker)]
-        else:
-            disk_machines = {
-                parsed.value
-                for entry in _safe_listdir(project_layout.machines_dir)
-                if (parsed := _opt_call(kernel.MachineName, entry))
-            }
-            extra_machines = {resolved_query.local_machine_name} if resolved_query.local_machine_name else set()
-            machine_names = sorted(kernel.MachineName(n) for n in ({*machine_views} | extra_machines | disk_machines))
-            if len(machine_names) > resolved_budget.max_machines:
-                meter.exhausted = True
-                warnings.append("machine_list_truncated")
-            machine_names = machine_names[: resolved_budget.max_machines]
+            if meter.exhausted:
+                warnings.append("budget_exhausted_during_queue_query")
 
         pools = ctx.load_manifests(scopes, warnings)
+        if ungrouped and not resolved_query.worker and not meter.exhausted:
+            # An unregistered target may be absent from the machine list.
+            if sum(p.entry_count for p in pools if not p.owner_key.startswith("group.")) != ungrouped:
+                envelopes.append(
+                    coverage.CoverageEnvelope(coverage.CoverageState.UNVERIFIED, kernel.ProofVerdict.UNVERIFIED)
+                )
         for machine in machine_names:
             machine_warnings: list[str] = []
             machine_view = machine_views.get(machine.value) or kernel.MachineView(
@@ -977,7 +1011,10 @@ def build_queue_snapshot(
             if gather_status.recommendation:
                 gather_recommendations.append(gather_status.recommendation)
             usable_gpus = kernel.compute_usable_gpus(machine_view)[2] if machine_view.capacity_known else 0
-            candidates = ctx.scan_machine(machine, machine_view, gather_decision, usable_gpus, machine_warnings)
+            if gather_status.phase == "UNKNOWN":
+                candidates = []
+            else:
+                candidates = ctx.scan_machine(machine, machine_view, gather_decision, usable_gpus, machine_warnings)
             for candidate in candidates:
                 lane_candidates[candidate.lane].append(candidate)
                 owner_candidates.setdefault(candidate.owner_key, []).append(candidate)
@@ -998,7 +1035,9 @@ def build_queue_snapshot(
                 )
             )
         if vector_before is not None:
-            ctx.capture_ready_coverage(resolved_verifier, scopes, vector_before)
+            ctx.capture_ready_coverage(
+                resolved_verifier, tuple(e.scope_key for e in vector_before.entries), vector_before
+            )
 
     lanes = {lane: tuple(items) for lane, items in lane_candidates.items()}
     owners = {owner: tuple(items) for owner, items in sorted(owner_candidates.items())}
@@ -1026,6 +1065,7 @@ def build_queue_snapshot(
         file_reads=meter.files,
         task_hydrations=meter.tasks,
         bytes_read=meter.nbytes,
+        project_id=project_id.value if project_id else None,
     )
 
 

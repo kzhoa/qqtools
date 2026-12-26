@@ -378,7 +378,7 @@ def test_r85_worker_handle_machine_snapshot_persists_identical_capacity_updates(
             delegator_principal="live_agent",
             binding_enabled=True,
             source_revisions={},
-            deadline_remaining_ms=5_000,
+            deadline_mono=time.monotonic() + 5.0,
             payload=payload,
         )
 

@@ -1028,6 +1028,11 @@ def test_parser_behaviors_prefix_blocking_and_machine_wide_project_rejection() -
     parser = build_parser()
     assert isinstance(parser, QexpArgumentParser)
 
+    assert parser.parse_args(["queue", "--watch", "--timeout", "10s"]).timeout == 10
+    for invalid in ("0", "-1", "inf", "nan"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["queue", "--timeout", invalid])
+
     parsed_run = parser.parse_args(["run", "--gpus", "1", "-n", "exp1", "python", "train.py", "--json"])
     assert parsed_run.gpus == 1
     assert parsed_run.name == "exp1"

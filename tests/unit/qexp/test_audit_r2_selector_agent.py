@@ -533,31 +533,37 @@ def test_rt2_borrow_proposal_retained_until_primary_proof_arrives(tmp_path: Path
     # Primary-only emptiness probe with quiescent=True MUST NOT mark scheduler quiescent.
     from qqtools.plugins.qexp.isolation import ObserveScopeStateRequestPayload
 
-    obs_req = dispatch._mk_req(bk, OperationKind.OBSERVE_SCOPE_STATE, ObserveScopeStateRequestPayload("primary_demand"))
-    reactor._observe_ws(
-        PortEvent(
-            request_id=obs_req.request_id,
-            binding_key=bk,
-            operation_kind=OperationKind.OBSERVE_SCOPE_STATE,
-            tx_id=obs_req.tx_id,
-            authority_status=kernel.AuthorityStatus.CURRENT,
-            effect_status=kernel.EffectStatus.COMMITTED,
-            executor_epoch=kernel.Epoch(1),
-            registry_revision=kernel.Revision(1),
-            reason=None,
-            worker_slot=0,
-            latency_ms=1.0,
-            payload=ObserveScopeStateResponsePayload(
-                scope_kind="primary_demand",
-                verdict=kernel.ProofVerdict.VERIFIED,
-                scope_vector_digest=entry.scope_vector_digest,
-                has_demand=False,
-                quiescent=True,
-            ),
-        ),
-        101.0,
+    obs_req = dispatch._mk_req(
+        bk, OperationKind.OBSERVE_SCOPE_STATE, ObserveScopeStateRequestPayload("primary_demand", scope_keys=("gpu",))
     )
+    event = PortEvent(
+        request_id=obs_req.request_id,
+        binding_key=bk,
+        operation_kind=OperationKind.OBSERVE_SCOPE_STATE,
+        tx_id=obs_req.tx_id,
+        authority_status=kernel.AuthorityStatus.CURRENT,
+        effect_status=kernel.EffectStatus.COMMITTED,
+        executor_epoch=kernel.Epoch(1),
+        registry_revision=kernel.Revision(1),
+        reason=None,
+        worker_slot=0,
+        latency_ms=1.0,
+        payload=ObserveScopeStateResponsePayload(
+            scope_kind="primary_demand",
+            verdict=kernel.ProofVerdict.VERIFIED,
+            scope_vector_digest=entry.scope_vector_digest,
+            has_demand=False,
+            quiescent=True,
+        ),
+    )
+    # Only an outstanding lane-specific response can authorize borrowing.
+    reactor._observe_ws(event, 101.0)
+    assert entry.primary_emptiness_proof is None
+    reactor._obs_req_lanes[obs_req.request_id] = "gpu"
+    reactor._obs_req_scopes[obs_req.request_id] = "primary_demand"
+    reactor._observe_ws(event, 101.0)
     assert entry.primary_emptiness_proof is not None
+    assert entry.primary_emptiness_proof.lane is kernel.Lane.GPU
     sched_lane = entry.lane_states.get(QuiescenceLane.SCHEDULER)
     assert sched_lane is None or sched_lane.state != "quiescent"
 

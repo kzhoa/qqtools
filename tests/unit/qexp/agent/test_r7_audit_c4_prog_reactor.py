@@ -83,7 +83,7 @@ def _make_progress_envelope(
         delegator_principal=_k.PrincipalKind.LIVE_AGENT,
         binding_enabled=True,
         source_revisions={},
-        deadline_remaining_ms=5000,
+        deadline_mono=time.monotonic() + 5.0,
         payload=req,
     )
 

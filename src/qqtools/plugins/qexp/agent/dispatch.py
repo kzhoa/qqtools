@@ -750,9 +750,6 @@ class DispatchCoordinator:
             deadline_mono=dl,
         )
 
-    def _io_deadline(self, now: float) -> float:
-        return max(self._mono(), now) + self._io_timeout_s
-
     def _rec_err(
         self,
         errs: list[str],
@@ -2782,7 +2779,7 @@ class DispatchCoordinator:
         return frozenset(self._port.in_flight_bindings() | {m.req.binding_key for m in self._inflight.values()})
 
     def _snap_intents(self, now: float, busy: frozenset[_iso.BindingKey]) -> list[tuple[Any, Any, int, bool]]:
-        out, st, io_dl = [], self._st, self._io_deadline(now)
+        out, st = [], self._st
         try:
             usable_gpus, free_gpus, usable_cpus, free_cpus, drain_active = self._local_capacity_snapshot()
         except Exception:
@@ -2847,7 +2844,7 @@ class DispatchCoordinator:
                     gpu_discovery_status=gpu_discovery_status,
                 )
                 w = _wi(bk, "background", _OP.PUBLISH_MACHINE_SNAPSHOT, "snapshot", "snapshot", t.due)
-                out.append((w, self._mk_req(bk, _OP.PUBLISH_MACHINE_SNAPSHOT, pl, io_dl), seq, t.due <= now))
+                out.append((w, self._mk_req(bk, _OP.PUBLISH_MACHINE_SNAPSHOT, pl), seq, t.due <= now))
         return out
 
     def _on_progress(self, ev: _iso.PortEvent[Any], meta: _PortMeta, now: float) -> None:
@@ -3293,13 +3290,11 @@ class DispatchCoordinator:
                     break
                 self._ready_gates.pop(m.gate_key, None)
                 gate_tok, pend_acq = dec, pend.spec.acquisition_id
-            dl = (
-                tick_deadline
-                if req.deadline_mono is None or req.deadline_mono <= cur
-                else min(req.deadline_mono, tick_deadline)
-            )
-            sub_req = req if req.deadline_mono == dl else replace(req, deadline_mono=dl)
+            dl = tick_deadline if req.deadline_mono is None else min(tick_deadline, req.deadline_mono)
+            sub_req = replace(req, submit_deadline_mono=dl)
             try:
+                if dl <= cur:
+                    raise TimeoutError("Project request expired before submission")
                 self._port.submit(sub_req, gate_token=gate_tok) if gate_tok is not None else self._port.submit(sub_req)
             except Exception as exc:
                 subject_key = f"{bk.project_id.value}:{bk.binding_gen.value}"

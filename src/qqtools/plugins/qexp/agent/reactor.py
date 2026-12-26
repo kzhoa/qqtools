@@ -878,6 +878,8 @@ class AgentReactor:
             and isinstance(payload, _iso.ObserveScopeStateResponsePayload)
             and payload.scope_kind != "attempt"
         ):
+            if payload.scope_kind == "primary_demand" and obs_lane is None:
+                return  # A late response cannot clear demand or mint an unscoped proof.
             raw_obs_maint = getattr(payload, "gather_maintenance_task_id", None)
             self._record_gather_maint(binding_key, pid, entry, raw_obs_maint, now)
             if raw_obs_maint is not None:
@@ -888,6 +890,7 @@ class AgentReactor:
                 and payload.more
                 and payload.continuation_cursor is not None
             ):
+                entry.primary_emptiness_proof = None
                 self._obs_continuations[(binding_key, payload.scope_kind, obs_lane)] = (
                     payload.continuation_cursor,
                     payload.scope_vector_digest,
@@ -962,6 +965,7 @@ class AgentReactor:
                 and payload.scope_kind == "primary_demand"
                 and self._state.registry_revision is not None
             ):
+                assert obs_lane is not None
                 entry.scope_vector_digest = digest
                 entry.primary_emptiness_proof = _st.PrimaryEmptinessProof(
                     binding_key=binding_key,
@@ -969,7 +973,7 @@ class AgentReactor:
                     local_wake_turn=self._state.local_wake_turn,
                     scope_vector_digest=digest,
                     observed_mono=now,
-                    lane=(_k.Lane(obs_lane) if obs_lane is not None else None),
+                    lane=_k.Lane(obs_lane),
                     min_aggregation_needed=payload.min_aggregation_needed,
                     free_gpu_count=payload.sampled_free_gpu_count,
                     free_cpu_count=payload.sampled_free_cpu_count,

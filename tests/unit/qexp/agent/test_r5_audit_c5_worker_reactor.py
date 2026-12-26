@@ -23,6 +23,7 @@ from qqtools.plugins.qexp.agent.state import (
     BindingRuntimeState,
     LocalCleanupKey,
     PendingLocalCleanup,
+    PrimaryEmptinessProof,
     QuiescenceLane,
     ReactorState,
 )
@@ -484,6 +485,7 @@ def test_t2_p1_02_reactor_forwards_and_clears_scope_fence_continuation(tmp_path:
 
 def test_t2_p1_02_reactor_forwards_and_invalidates_primary_demand_continuation(tmp_path: Path) -> None:
     reactor, _port, bk, _entry, clock = _make_reactor(tmp_path, now=100.0, loop_interval_s=10.0)
+    _entry.primary_emptiness_proof = PrimaryEmptinessProof(bk, _k.Revision(1), 1, _DIGEST_A, clock[0], lane=_k.Lane.GPU)
     reactor._obs_continuations[(bk, "primary_demand", "gpu")] = ('{"after_key":"pd-1"}', _DIGEST_A)
 
     req_pd = _make_req_stub(
@@ -513,6 +515,8 @@ def test_t2_p1_02_reactor_forwards_and_invalidates_primary_demand_continuation(t
         clock[0],
     )
     assert reactor._obs_continuations[(bk, "primary_demand", "gpu")] == ('{"after_key":"pd-2"}', _DIGEST_A)
+
+    assert _entry.primary_emptiness_proof is None
 
     # Stale authority clears continuation.
     req_pd2 = _make_req_stub(

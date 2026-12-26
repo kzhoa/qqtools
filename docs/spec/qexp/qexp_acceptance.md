@@ -85,6 +85,19 @@ only, retained as a historical reference point rather than a Format-7 benchmark)
   request/response payload limits, 128 KiB observation response cap, and 256 KiB global `QXP2`
   frame bound).
 
+### Queue and renewal regression gates
+
+- At fixed live load, queue inspection must avoid historical Group and Ready
+  owner directory walks. Check routed and standalone Tasks, concurrent catalog
+  changes, active and paused rows, and partial results on budget exhaustion.
+  Test each watch refresh with a fresh timeout.
+- Check that an expired claim cannot reach a mutating handler. Include delayed
+  slot acquisition, stop deadlines and a clean subsequent request.
+- Exercise 128 retained registrations, a deep backlog, limited spare work and
+  interruption. Require net progress while behind, durable readback and no
+  claim or renewal starvation. Qualify rolling restart with released writers
+  and concurrent projects before release. A single-host timing is insufficient.
+
 ### Current gate scope
 
 Integration tests isolate runtime roots and check for leaked resources ([ADR-QEXP-0006](../../adr/qexp/0006-main-first-test-architecture.md)).

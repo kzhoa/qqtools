@@ -9,6 +9,7 @@ and never raises ``CellDurabilityError`` from ``read_latest`` / ``read_version``
 from __future__ import annotations
 
 import errno
+import heapq
 import os
 import re
 import secrets
@@ -485,6 +486,15 @@ class VersionedCasCell:
 
         return None, prev_snapshot
 
+    def read_for_renewal(self) -> tuple[CellReadResult, Callable[[Callable[[], bool]], None] | None]:
+        """Prepare an inode-bound sweep for the caller holding the exclusive lock through publication."""
+        oldest: list[tuple[int, str, int, int]] = []
+        result = self.read_latest(ensure_durable=True, _oldest=oldest)
+        if not isinstance(result, CellReadPresent) or not oldest:
+            return result, None
+        batch = sorted((-rev, name, dev, ino) for rev, name, dev, ino in oldest)
+        return result, lambda admit: self._sweep(batch, admit)
+
     def read_latest(
         self,
         *,
@@ -492,6 +502,7 @@ class VersionedCasCell:
         max_estale_retries: int = 3,
         admit_attempt: Callable[[int], Callable[[int], None] | None] | None = None,
         admit_meta_batch: Callable[[], bool] | None = None,
+        _oldest: list[tuple[int, str, int, int]] | None = None,
     ) -> CellReadResult:
         """Read and validate the highest version file; never falls back or raises ``CellDurabilityError``."""
         retries = _validate_strict_int(max_estale_retries, "max_estale_retries", min_value=0)
@@ -513,7 +524,9 @@ class VersionedCasCell:
             try:
                 try:
                     with open_directory_nofollow(self._cell_dir) as dir_fd:
-                        versions: list[tuple[int, str]] = []
+                        max_rev = count = 0
+                        if _oldest is not None:
+                            _oldest.clear()
                         with os.scandir(dir_fd) as entries:
                             batch_idx = 0
                             for entry in entries:
@@ -539,17 +552,27 @@ class VersionedCasCell:
                                     return CellReadIndeterminate(f"version_stat_failed:{exc.errno}")
                                 if not stat.S_ISREG(st.st_mode):
                                     return CellReadIndeterminate("corrupt_version_entry")
-                                versions.append((rev, entry.name))
+                                if rev > max_rev:
+                                    max_rev, head_name = rev, entry.name
+                                if _oldest is not None:
+                                    count += 1
+                                    # Negative revisions keep the newest of the 64 oldest at the root.
+                                    item = (-rev, entry.name, st.st_dev, st.st_ino)
+                                    if len(_oldest) < 64:
+                                        heapq.heappush(_oldest, item)
+                                    else:
+                                        heapq.heappushpop(_oldest, item)
 
                         if retry:
                             continue
-                        if not versions:
+                        if head_name is None:
                             if highest_seen_rev > 0:
                                 last_reason = "head_regressed_or_vanished"
                                 continue
                             return CellReadEmpty()
 
-                        max_rev, head_name = max(versions, key=lambda item: item[0])
+                        if _oldest is not None and (count < 128 or max_rev < self._no_compact_depth):
+                            _oldest.clear()
                         if max_rev < highest_seen_rev:
                             last_reason = "head_regressed_or_vanished"
                             continue
@@ -1239,18 +1262,26 @@ class VersionedCasCell:
 
         eligible.sort(key=lambda item: item[0])
         batch = eligible[:budget]
-        swept: list[int] = []
-        for rev, name, dev, ino in batch:
-            if unlink_if_same_inode(self._cell_dir / name, dev, ino, sync_parent=False):
-                swept.append(rev)
-        if swept:
-            fsync_directory(self._cell_dir)
-
         return CompactionResult(
             head_rev=head.rev,
-            swept_revs=tuple(swept),
+            swept_revs=self._sweep(batch),
             remaining_eligible=len(eligible) - len(batch),
         )
+
+    def _sweep(
+        self, batch: list[tuple[int, str, int, int]], admit: Callable[[], bool] | None = None
+    ) -> tuple[int, ...]:
+        swept: list[int] = []
+        try:
+            for rev, name, dev, ino in batch:
+                if admit is not None and not admit():
+                    break
+                if unlink_if_same_inode(self._cell_dir / name, dev, ino, sync_parent=False):
+                    swept.append(rev)
+        finally:
+            if swept:
+                fsync_directory(self._cell_dir, before_fsync=lambda: check_mutation_fence(self._cell_dir))
+        return tuple(swept)
 
     def verify_hash_chain_membership(self, head_rev: int, target_rev: int, commit_nonce: str) -> bool:
         """Walk ``prev_digest`` backward from ``head_rev`` to ``target_rev`` checking ``commit_nonce``."""

@@ -382,7 +382,7 @@ def _make_envelope(
         delegator_principal=PrincipalKind.LIVE_AGENT,
         binding_enabled=binding_enabled,
         source_revisions={},
-        deadline_remaining_ms=5000,
+        deadline_mono=time.monotonic() + 5.0,
         payload=payload,
     )
 
@@ -1043,7 +1043,7 @@ def _call_handler(
         delegator_principal=delegator,  # type: ignore[arg-type]
         binding_enabled=True,
         source_revisions={},
-        deadline_remaining_ms=5000,
+        deadline_mono=time.monotonic() + 5.0,
         payload=payload,
     )
     fence = WorkerMutationFence(EpochFenceStore(rt), env, authority_guard=guard)

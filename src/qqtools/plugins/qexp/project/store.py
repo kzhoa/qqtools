@@ -1934,11 +1934,13 @@ class ProjectStore:
         *,
         actor: VerifiedActor,
         fence: MutationFence | None = None,
+        budget: WorkBudget | None = None,
     ) -> RegistrationOutcome:
         return self._registration_store.validate_and_renew_registration(
             req,
             actor=_require_actor(actor),
             mutation_fence=fence,
+            budget=budget,
         )
 
     def publish_machine_snapshot(

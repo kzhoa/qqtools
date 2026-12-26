@@ -381,8 +381,8 @@ def build_worker_actor(envelope: RequestEnvelope[Any], *, fallback_machine_name:
 
 def build_work_budget(envelope: RequestEnvelope[Any], contract: OperationContract) -> WorkBudget:
     soft_deadline_ms = max(1, int(contract.soft_budget_seconds * 1000))
-    if envelope.deadline_remaining_ms is not None:
-        soft_deadline_ms = max(1, min(soft_deadline_ms, envelope.deadline_remaining_ms))
+    if envelope.deadline_mono is not None:
+        soft_deadline_ms = max(1, min(soft_deadline_ms, int((envelope.deadline_mono - time.monotonic()) * 1000)))
     return WorkBudget(
         WorkBudgetPolicy(
             items_limit=contract.budget_items_limit,
@@ -417,6 +417,14 @@ def dispatch_handler_fenced(
     invoke: Callable[..., Any] | None = None,
 ) -> FencedDispatchOutcome:
     """Execute ``handler`` with unified authority, effect, fence, and lock-leak classification."""
+    if envelope.deadline_mono is not None and time.monotonic() >= envelope.deadline_mono:
+        return FencedDispatchOutcome(
+            AuthorityStatus.CURRENT,
+            EffectStatus.PROVEN_NO_EFFECT,
+            IsolationReasonCode.REQUEST_EXPIRED.to_ref(),
+            None,
+            retire_always,
+        )
     retiring = retire_always
     authority_status = AuthorityStatus.CURRENT
     effect_status = EffectStatus.UNKNOWN if mutating else EffectStatus.PROVEN_NO_EFFECT

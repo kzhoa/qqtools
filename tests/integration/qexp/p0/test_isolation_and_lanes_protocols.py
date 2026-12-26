@@ -297,7 +297,7 @@ def _make_claim_envelope(
         delegator_principal=PrincipalKind.LIVE_AGENT,
         binding_enabled=True,
         source_revisions={},
-        deadline_remaining_ms=2000,
+        deadline_mono=time.monotonic() + 2.0,
         payload=CommitClaimRequestPayload(
             task_id=_TASK_ID,
             acquisition_id=AcquisitionId("acq-iso-1"),

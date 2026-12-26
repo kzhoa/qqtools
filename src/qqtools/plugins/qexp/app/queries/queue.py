@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -28,7 +29,6 @@ from ...machine import (
     load_idle_job_config_readonly,
     read_idle_job_status_readonly,
 )
-from ...project import ProjectTruthReader
 from ...projections.coverage.vector import CoverageEnvelope, CoverageState
 from ...projections.ready.inspect import QueueInspectBudget, QueueInspectQuery, QueueSnapshot
 from .facade import QueryFacade
@@ -207,11 +207,12 @@ def _read_local_context(
     runtime_root: Path | None,
     *,
     allow_volatile_for_test: bool,
+    deadline: float,
     now_mono: float | None = None,
 ) -> _LocalQueueContext:
     """Gather read-only local occupancy, lease, idle-job, and ``gpu_probe`` telemetry context."""
     eff_root = runtime_root if runtime_root is not None else facade.runtime_root
-    if eff_root is None:
+    if eff_root is None or time.monotonic() >= deadline:
         return _LocalQueueContext()
     warnings: list[str] = []
     try:
@@ -227,30 +228,31 @@ def _read_local_context(
             QueueIdleSummary(capability_status="unknown", detail=msg, reason=ref),
             ("runtime_unavailable",),
         )
-    ident = _safe_local(MachineIdentity(paths).load_readonly, warnings, "identity_unreadable", None)
-    agent_cfg = _safe_local(MachineConfigStore(paths).load_readonly, warnings, "agent_config_unreadable", None)
+
+    def read(fn: Callable[[], _T], tag: str, default: _T) -> _T:
+        return default if time.monotonic() >= deadline else _safe_local(fn, warnings, tag, default)
+
+    ident = read(MachineIdentity(paths).load_readonly, "identity_unreadable", None)
+    agent_cfg = read(MachineConfigStore(paths).load_readonly, "agent_config_unreadable", None)
     # Local capacity belongs strictly to the configured local machine, never a caller filter.
     local_name = None if agent_cfg is None else agent_cfg.machine_name.value
     ledger = CapacityLedger(paths)
-    occupancy = _safe_local(ledger.observe_readonly, warnings, "occupancy_unreadable", None)
+    occupancy = read(ledger.observe_readonly, "occupancy_unreadable", None)
     bad_lease = PreemptibleLeaseObservation(
         present=True, valid=False, slot=None, reason=kernel.ReasonRef(_IDLE_NS, "preemptible_lease_corrupt")
     )
-    lease_obs = _safe_local(
-        ledger.observe_preemptible_lease_readonly, warnings, "preemptible_lease_unreadable", bad_lease
-    )
-    cpu_pol = _safe_local(ledger.load_cpu_lane_policy, warnings, "cpu_policy_unreadable", None)
-    gpu_policy = _safe_local(GpuPolicyStore(paths).load_readonly, warnings, "gpu_policy_unreadable", None)
-    lifecycle = _safe_local(AgentLifecycleStore(paths).read_lifecycle_readonly, warnings, "lifecycle_unreadable", None)
+    lease_obs = read(ledger.observe_preemptible_lease_readonly, "preemptible_lease_unreadable", bad_lease)
+    cpu_pol = read(ledger.load_cpu_lane_policy, "cpu_policy_unreadable", None)
+    gpu_policy = read(GpuPolicyStore(paths).load_readonly, "gpu_policy_unreadable", None)
+    lifecycle = read(AgentLifecycleStore(paths).read_lifecycle_readonly, "lifecycle_unreadable", None)
     verified_proc, agent_live, exp_inst = _verify_live_owner(ident, lifecycle, warnings)
-    tel_snap = _safe_local(
+    tel_snap = read(
         lambda: facade.telemetry_reader(eff_root).read_snapshot(
             verified_process=verified_proc,
             expected_instance_id=exp_inst,
             expected_runtime_id=ident.runtime_id if ident else None,
             now_mono=now_mono,
         ),
-        warnings,
         "telemetry_unreadable",
         None,
     )
@@ -274,19 +276,19 @@ def _read_local_context(
     idle_config: IdleJobConfig | None = None
     config_error: str | None = None
     try:
-        idle_config = load_idle_job_config_readonly(paths)
+        if time.monotonic() < deadline:
+            idle_config = load_idle_job_config_readonly(paths)
     except _PASS_ERR:
         raise
     except MachineConfigError as exc:
         config_error = exc.code
         warnings.append("idle_job_config_unreadable")
-    status_obs = _safe_local(
+    status_obs = read(
         lambda: read_idle_job_status_readonly(paths, agent_instance_id=exp_inst),
-        warnings,
         "idle_job_status_unreadable",
         IdleJobStatusObservation(present=True, valid=False, error_code="status_unreadable"),
     )
-    legacy = _safe_local(lambda: detect_legacy_idle_markers(paths), warnings, "legacy_markers_unreadable", ())
+    legacy = read(lambda: detect_legacy_idle_markers(paths), "legacy_markers_unreadable", ())
     idle_summary = _build_idle_summary(
         idle_config=idle_config,
         lease_obs=lease_obs,
@@ -313,55 +315,6 @@ def _read_local_context(
     return _LocalQueueContext(local_name, mv, idle_summary, tuple(warnings))
 
 
-def _enrich_local_gather(
-    reader: ProjectTruthReader, local_ctx: _LocalQueueContext, gathers: list[dict[str, Any]], warnings: list[str]
-) -> None:
-    """Evaluate local Gather slot policy via ``kernel.evaluate_gather_policy`` when missing policy state."""
-    if local_ctx.machine_name is None or local_ctx.machine_view is None:
-        return
-    name = local_ctx.machine_name
-    if any(g["machine_name"] == name and (g["phase"] == "IDLE" or g["policy_state"] is not None) for g in gathers):
-        return
-    slot = _safe_local(
-        lambda: reader.read_gather_slot(kernel.MachineName(name), ensure_durable=False),
-        warnings,
-        "local_gather_unreadable",
-        None,
-    )
-    ref = (
-        None
-        if slot is None or slot.phase == "IDLE"
-        else (slot.arming_new_target if slot.phase == "ARMING" else slot.active_target)
-    )
-    if slot is None or ref is None:
-        return
-    dec = kernel.evaluate_gather_policy(
-        local_ctx.machine_view,
-        requested_gpus=slot.requested_gpus or 1,
-        group_gpu_usage=local_ctx.machine_view.group_gpu_usage.get(ref.group_name, 0) if ref.group_name else 0,
-        group_gpu_limit=None,
-        target_task_id=ref.task_id,
-        target_group_name=ref.group_name,
-        target_structurally_infeasible=False,
-        authority_known=slot.phase == "ACTIVE",
-    )
-    entry: dict[str, Any] = {
-        "machine_name": name,
-        "phase": slot.phase,
-        "target_task_id": ref.task_id.value,
-        "target_group_name": None if ref.group_name is None else ref.group_name.value,
-        "requested_gpus": slot.requested_gpus or 1,
-        "policy_state": dec.state.value,
-        "reason": None if dec.reason is None else dec.reason.qualified,
-        "recommendation": None,
-    }
-    for idx, existing in enumerate(gathers):
-        if existing["machine_name"] == name:
-            gathers[idx] = entry
-            return
-    gathers.append(entry)
-
-
 def _build_hints(
     coverage: CoverageEnvelope, idle: QueueIdleSummary | None, gather_recs: Sequence[str]
 ) -> tuple[HintAction, ...]:
@@ -386,7 +339,6 @@ def _assemble_queue_view(
     paused_ids: tuple[str, ...],
     cov: CoverageEnvelope,
     local_ctx: _LocalQueueContext,
-    reader: ProjectTruthReader,
     shared_root: Path,
     runtime_root: Path | None,
     lane: str | None,
@@ -423,10 +375,8 @@ def _assemble_queue_view(
     }
     gathers = [asdict(g) for g in snap.gather_statuses]
     warnings = list(dict.fromkeys((*snap.warnings, *local_ctx.warnings)))
-    _enrich_local_gather(reader, local_ctx, gathers, warnings)
-    ident = _safe_local(reader.read_project_identity, [], "project_identity_unreadable", None)
     meta = ObservationMeta(
-        project_id=None if ident is None else ident.project_id.value,
+        project_id=snap.project_id,
         shared_root=os.fspath(shared_root),
         runtime_root=None if runtime_root is None else os.fspath(runtime_root),
         machine_name=local_ctx.machine_name,
@@ -464,11 +414,15 @@ def build_queue_view(
     group: str | None = None,
     lane: str | None = None,
     limit: int = 64,
+    timeout_seconds: float = 2.0,
     include_gather_hints: bool = True,
     allow_volatile_for_test: bool = False,
     now_mono: float | None = None,
 ) -> QueueView:
     """Build a strictly read-only ``QueueView`` with honest ``CoverageEnvelope`` propagation."""
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise kernel.ValidationError("invalid_timeout", "Queue timeout must be positive and finite.")
+    deadline = time.monotonic() + timeout_seconds
     if not isinstance(facade, QueryFacade):
         raise kernel.ValidationError("invalid_facade", "facade must be a QueryFacade.")
     if machine_name is not None:
@@ -487,7 +441,7 @@ def build_queue_view(
         if eff_shared is None:
             raise kernel.ValidationError("missing_shared_root", "shared_root is required for queue queries.")
         local_ctx = _read_local_context(
-            facade, eff_runtime, allow_volatile_for_test=allow_volatile_for_test, now_mono=now_mono
+            facade, eff_runtime, deadline=deadline, allow_volatile_for_test=allow_volatile_for_test, now_mono=now_mono
         )
         mviews = (
             {local_ctx.machine_name: local_ctx.machine_view}
@@ -501,14 +455,15 @@ def build_queue_view(
             include_gather_hints=include_gather_hints,
         )
         snap = facade.queue_engine(eff_shared).inspect_queue(
-            query, machine_views=mviews, budget=QueueInspectBudget(max_candidates_per_route=limit)
+            query,
+            machine_views=mviews,
+            budget=QueueInspectBudget(max_candidates_per_route=limit, deadline_mono=deadline),
         )
         return _assemble_queue_view(
             snap,
             paused_ids=snap.paused_queued_task_ids,
             cov=snap.coverage,
             local_ctx=local_ctx,
-            reader=facade.project_reader(eff_shared),
             shared_root=eff_shared,
             runtime_root=eff_runtime,
             lane=lane,

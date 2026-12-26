@@ -473,7 +473,7 @@ def test_worker_handler_returns_non_published_on_superseded_registration(tmp_pat
         delegator_principal=PrincipalKind.LIVE_AGENT,
         binding_enabled=True,
         source_revisions={},
-        deadline_remaining_ms=5000,
+        deadline_mono=time.monotonic() + 5.0,
         payload=_make_req(tid, aid, tok, seq=1, observed_at=_T0),
     )
     actor = VerifiedActor.for_principal(
@@ -556,7 +556,7 @@ def test_eligible_registration_publishes_while_machine_draining(tmp_path: Path) 
         delegator_principal=PrincipalKind.LIVE_AGENT,
         binding_enabled=False,
         source_revisions={},
-        deadline_remaining_ms=5000,
+        deadline_mono=time.monotonic() + 5.0,
         payload=_make_req(tid, aid, tok, seq=1, observed_at=_T0),
     )
     actor = VerifiedActor.for_principal(
@@ -615,7 +615,7 @@ def test_worker_handler_handles_corrupt_registration_record(tmp_path: Path, monk
         delegator_principal=PrincipalKind.LIVE_AGENT,
         binding_enabled=True,
         source_revisions={},
-        deadline_remaining_ms=5000,
+        deadline_mono=time.monotonic() + 5.0,
         payload=_make_req(tid, aid, tok, seq=1, observed_at=_T0),
     )
     actor = VerifiedActor.for_principal(

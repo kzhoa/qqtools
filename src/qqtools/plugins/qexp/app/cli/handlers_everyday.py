@@ -977,6 +977,7 @@ def _porcelain_queue(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOut
     def _sample() -> CliOutput:
         view = build_queue_view(
             facade,
+            timeout_seconds=args.timeout,
             shared_root=proj.shared_root,
             runtime_root=rt_root,
             machine_name=args.worker,

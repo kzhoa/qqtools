@@ -28,6 +28,8 @@ from qqtools.plugins.qexp.kernel import (
     TaskId,
     ValidationError,
     VerifiedActor,
+    WorkBudget,
+    WorkBudgetPolicy,
 )
 from qqtools.plugins.qexp.project.format import initialize_shared_root
 from qqtools.plugins.qexp.project.layout import (
@@ -1128,4 +1130,53 @@ def test_denying_mutation_fence_and_capability_checks(tmp_path: Path) -> None:
             reclaimer_clock=_clock(),
             actor=actor,
         )
+    locks.assert_stack_empty()
+
+
+def test_renewal_sweeps_only_after_durable_win_with_spare_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    layout, _, locks, reg = _init(tmp_path)
+    actor = _agent_actor()
+    reg.register_machine(
+        RegisterMachineRequest(
+            machine_name=_MACHINE,
+            runtime_id=_RT1,
+            shared_root=layout.shared_root,
+            registration_generation=_GEN1,
+            now_utc=_T0,
+        ),
+        actor=actor,
+    )
+    req = RegistrationRenewRequest(machine_name=_MACHINE, runtime_id=_RT1, registration_generation=_GEN1, now_utc=_T1)
+    root = layout.machine_registration_dir(_MACHINE)
+
+    def budget(ops: int = 256) -> WorkBudget:
+        return WorkBudget(WorkBudgetPolicy(operations_limit=ops), clock_ns=lambda: 0)
+
+    for _ in range(127):
+        reg.validate_and_renew_registration(req, actor=actor, budget=budget())
+    assert len(list(root.glob("v*.json"))) == 128
+    reg.validate_and_renew_registration(req, actor=actor)
+    reg.validate_and_renew_registration(req, actor=actor, budget=budget(1))
+    assert len(list(root.glob("v*.json"))) == 130
+    with monkeypatch.context() as patch:
+
+        def fail(*args: object, **kwargs: object) -> bool:
+            raise OSError("unlink failed")
+
+        patch.setattr("qqtools.plugins.qexp.storage.cas_cell.unlink_if_same_inode", fail)
+        assert reg.validate_and_renew_registration(req, actor=actor, budget=budget()).status == "renewed"
+    # Two slow renewals leave no sweep time. The next ordinary renewal catches up.
+    now_ns = 0
+    for _ in range(2):
+        slow = WorkBudget(WorkBudgetPolicy(soft_deadline_ms=5000), clock_ns=lambda: now_ns)
+        now_ns += 5_100_000_000
+        assert reg.validate_and_renew_registration(req, actor=actor, budget=slow).status == "renewed"
+    assert len(list(root.glob("v*.json"))) == 133
+    reg.validate_and_renew_registration(req, actor=actor, budget=budget(3))
+    assert sorted(root.glob("v*.json"))[0].name == "v0000000003.json"
+    reg.validate_and_renew_registration(req, actor=actor, budget=budget())
+    assert sorted(root.glob("v*.json")) == [root / f"v{i:010d}.json" for i in range(67, 136)]
+    assert reg.read_machine_registration(_MACHINE, ensure_durable=True).rev == Revision(135)
     locks.assert_stack_empty()

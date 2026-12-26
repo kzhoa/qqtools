@@ -451,13 +451,19 @@ class PooledWorkerPort(ProjectPort):
                 operation_kind=request.operation_kind,
             )
 
-        io_deadline_mono = self._active_io_deadline_mono()
-        if request.deadline_mono is not None:
-            io_deadline_mono = (
-                request.deadline_mono if io_deadline_mono is None else min(io_deadline_mono, request.deadline_mono)
-            )
+        execution_deadline = min(
+            (d for d in (request.deadline_mono, self._active_io_deadline_mono()) if d is not None), default=None
+        )
+        io_deadline_mono = min(
+            (d for d in (execution_deadline, request.submit_deadline_mono) if d is not None), default=None
+        )
         try:
+            if io_deadline_mono is not None and now >= io_deadline_mono:
+                raise TimeoutError("Project request expired before slot acquisition")
             slot = self._acquire_warm_or_free_slot(request.binding_key, deadline_mono=io_deadline_mono)
+            now = time.monotonic()
+            if io_deadline_mono is not None and now >= io_deadline_mono:
+                raise TimeoutError("Project request expired during slot acquisition")
         except TimeoutError as exc:
             if self._epoch_mode == "stop_epoch":
                 self._stop_failed_projects.add(request.binding_key.project_id)
@@ -481,15 +487,6 @@ class PooledWorkerPort(ProjectPort):
                 executor_epoch=self._current_epoch,
             )
 
-        deadline_remaining_ms: int | None = None
-        if request.deadline_mono is not None:
-            deadline_remaining_ms = max(1, int((request.deadline_mono - now) * 1000.0))
-        if self._epoch_mode == "stop_epoch" and self._stop_epoch_deadline_mono is not None:
-            stop_remaining_ms = max(1, int((self._stop_epoch_deadline_mono - now) * 1000.0))
-            deadline_remaining_ms = (
-                stop_remaining_ms if deadline_remaining_ms is None else min(deadline_remaining_ms, stop_remaining_ms)
-            )
-
         envelope = RequestEnvelope(
             protocol_version=PROTOCOL_VERSION,
             runtime_id=self._runtime_id,
@@ -503,7 +500,7 @@ class PooledWorkerPort(ProjectPort):
             delegator_principal=request.delegator_principal,
             binding_enabled=request.binding_enabled,
             source_revisions=dict(request.source_revisions),
-            deadline_remaining_ms=deadline_remaining_ms,
+            deadline_mono=execution_deadline,
             payload=request.payload,
         )
         try:

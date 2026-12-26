@@ -47,6 +47,24 @@ operation, byte, item, and cooperative soft-deadline limits across one invocatio
 - An invocation that hits a budget boundary or lock contention returns pending/partial work
   (`more=True`), never proving an empty or clean scope.
 
+## Registration retention
+
+A worker renewal holds SCHEMA shared and MACHINE exclusive. Its durable read
+selects the 64 oldest regular versions when at least 128 remain. After a direct
+CAS win and durable typed readback in the same incarnation, use the remaining
+worker budget to remove those obsolete versions by inode, reserving parent sync
+first. Preserve the predecessor and head. The same mutation fence governs each
+removal. A cleanup I/O failure leaves the renewal committed. The next renewal
+recomputes eligibility from disk.
+
+A full batch removes 63 net files per renewal. Under steady full batches, counts
+after cleanup cycle from 65 to 128. Partial batches can leave more.
+If publication consumes the deadline, that renewal adds one version and skips
+cleanup. Backlog shrinks only when subsequent sweeps outpace new versions. Validation,
+unbudgeted renewal, conflicts and advanced heads do no cleanup. Stopped machines
+accumulate no new renewals and retain their backlog until renewal resumes.
+ScopeFence compaction remains a maintenance operation.
+
 ## Runtime ownership boundaries
 
 Format-7 splits maintenance cleanly across L1 `project/` and L2 `projections/runner/`:

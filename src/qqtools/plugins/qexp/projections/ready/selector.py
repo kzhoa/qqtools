@@ -567,7 +567,14 @@ def _parse_page_hints(raw: object) -> dict[str, tuple[int, int, str]]:
     return hints
 
 
-def _vector_digest(vector: coverage.CoverageVector) -> str:
+def _scan_digest(
+    vector: coverage.CoverageVector,
+    machine: kernel.MachineView,
+    lanes: frozenset[str],
+    usage: Mapping[kernel.GroupName, int],
+    options: _ScanOptions,
+) -> str:
+    """A skipped prefix is valid only for the same Ready vector and admission inputs."""
     payload = [
         [
             e.scope_key.value,
@@ -578,7 +585,26 @@ def _vector_digest(vector: coverage.CoverageVector) -> str:
         ]
         for e in sorted(vector.all_entries(), key=lambda x: x.scope_key.value)
     ]
-    return _storage.canonical_json_digest(payload)
+    inputs: dict[str, Any] = {
+        "owners": payload,
+        "machine": machine.machine_name.value,
+        "lanes": sorted(lanes),
+        "borrow": options.allow_borrow,
+        "runnable": options.stop_on_runnable,
+        "primary": options.stop_on_primary_demand,
+    }
+    if "cpu" in lanes:
+        inputs["cpu"] = [machine.is_lane_capacity_known("cpu"), options.free_cpu_capacity]
+    if "gpu" in lanes:
+        inputs["gpu"] = [
+            machine.is_lane_capacity_known("gpu"),
+            options.free_gpu_capacity,
+            *kernel.compute_usable_gpus(machine),
+        ]
+        inputs["usage"] = {group.value: used for group, used in usage.items() if used}
+        if machine.provisional_offer_deducted and machine.provisional_offer_task_id is not None:
+            inputs["offer"] = [machine.provisional_offer_task_id.value, machine.provisional_offer_gpus]
+    return _storage.canonical_json_digest(inputs)
 
 
 def _parse_continuation(
@@ -1289,6 +1315,19 @@ class QueueEngine:
         options: _ScanOptions,
     ) -> _ScanOutcome | coverage.CoverageEnvelope:
         try:
+            machine = machine_view.machine_name
+            partial_envelope = coverage.CoverageEnvelope(
+                coverage.CoverageState.PARTIAL,
+                kernel.ProofVerdict.INCOMPLETE,
+                reason=_BUDGET_EXHAUSTED.to_ref(),
+            )
+            if (
+                machine_view.is_stale
+                or not any(machine_view.is_lane_capacity_known(ln) for ln in lanes)
+                or not machine_view.group_usage_known
+            ):
+                return _unverified_envelope(_INDEX_UNAVAILABLE)
+
             scan_state = _ScanState(
                 waiting_task_ids=set(),
                 pinned_prereq_entries={},
@@ -1304,33 +1343,13 @@ class QueueEngine:
                 carried_pinned_versions,
                 resume_owner_offset,
                 resume_owner_batch_end,
-                resume_owner_vector_digest,
+                resume_digest,
                 resume_best_candidate,
                 resume_min_agg,
                 resume_min_exc,
                 resume_limit_blocked,
                 resume_gather_blocked,
             ) = _parse_continuation(continuation)
-            scan_state.last_key = after_key
-            scan_state.waiting_task_ids.update(carried_waiting_ids)
-            scan_state.best_candidate = resume_best_candidate
-            scan_state.min_aggregation_needed = resume_min_agg
-            scan_state.min_exceeded_visible_needed = resume_min_exc
-            scan_state.limit_blocked_group_usage.update(resume_limit_blocked)
-            scan_state.gather_blocked = resume_gather_blocked
-            machine = machine_view.machine_name
-            partial_envelope = coverage.CoverageEnvelope(
-                coverage.CoverageState.PARTIAL,
-                kernel.ProofVerdict.INCOMPLETE,
-                reason=_BUDGET_EXHAUSTED.to_ref(),
-            )
-            if (
-                machine_view.is_stale
-                or not any(machine_view.is_lane_capacity_known(ln) for ln in lanes)
-                or not machine_view.group_usage_known
-            ):
-                return _unverified_envelope(_INDEX_UNAVAILABLE)
-
             if carried_pinned_versions:
                 carried_scopes = tuple(sorted(carried_pinned_versions))
                 if not self._capture_obs_prereq_scopes(carried_scopes, scan_state):
@@ -1346,18 +1365,36 @@ class QueueEngine:
                 )
                 if stale_carried:
                     return _unverified_envelope(_VECTOR_CHANGED, stale_carried, kernel.ProofVerdict.STALE)
-                for scope_key in carried_scopes:
-                    scan_state.pinned_prereq_entries[scope_key] = scan_state.observed_prereq_entries[scope_key]
 
+            catalog, failure = self._capture_ready_vector(())
+            if failure is not None or catalog is None:
+                return failure or _unverified_envelope(_INDEX_UNAVAILABLE)
             owner_scopes = _inspect.discover_owner_scopes(self._layout, machine=machine, reader=self._reader)
             gather_scope = kernel.ScopeKey(f"ready:gather.{machine.value}")
             extra_scopes = (gather_scope,) if self._layout.scope_dir(gather_scope).is_dir() else ()
             vector_before, capture_fail = self._capture_ready_vector(owner_scopes, extra_scopes)
             if capture_fail is not None or vector_before is None:
                 return capture_fail or _unverified_envelope(_INDEX_UNAVAILABLE)
-            current_vector_digest = _vector_digest(vector_before)
-            if resume_owner_vector_digest is not None and resume_owner_vector_digest != current_vector_digest:
-                return _unverified_envelope(_VECTOR_CHANGED, tuple(owner_scopes), kernel.ProofVerdict.STALE)
+            if vector_before.catalog_entry != catalog.catalog_entry:
+                return _unverified_envelope(_VECTOR_CHANGED, (_inspect._CATALOG_SCOPE_KEY,), kernel.ProofVerdict.STALE)
+            digest = _scan_digest(vector_before, machine_view, lanes, usage, options)
+            scan_state.owner_vector_digest = digest
+            if resume_digest != digest:
+                # Restart ranking. An unfinished prerequisite check is reusable only
+                # after matching its task key, revision, prerequisites and observation pins.
+                after_key = None
+                page_hints = {}
+                resume_owner_offset = 0
+                resume_owner_batch_end = None
+            else:
+                scan_state.pinned_prereq_entries.update(scan_state.observed_prereq_entries)
+                scan_state.last_key = after_key
+                scan_state.waiting_task_ids.update(carried_waiting_ids)
+                scan_state.best_candidate = resume_best_candidate
+                scan_state.min_aggregation_needed = resume_min_agg
+                scan_state.min_exceeded_visible_needed = resume_min_exc
+                scan_state.limit_blocked_group_usage.update(resume_limit_blocked)
+                scan_state.gather_blocked = resume_gather_blocked
 
             def _gather_dep_hook(target: project.TaskAggregate) -> tuple[bool, bool]:
                 gather_state = _ScanState(
@@ -1443,7 +1480,6 @@ class QueueEngine:
                     if resume_owner_offset > 0 or resume_owner_batch_end is not None:
                         scan_state.owner_offset = resume_owner_offset
                         scan_state.owner_batch_end = resume_owner_batch_end
-                        scan_state.owner_vector_digest = resume_owner_vector_digest or current_vector_digest
                     scan_state.budget_hit = True
                     scan_state.page_hints = dict(page_hints)
                     return _ScanOutcome(
@@ -1470,7 +1506,6 @@ class QueueEngine:
                 if resume_owner_offset > 0 or resume_owner_batch_end is not None:
                     scan_state.owner_offset = resume_owner_offset
                     scan_state.owner_batch_end = resume_owner_batch_end
-                    scan_state.owner_vector_digest = resume_owner_vector_digest or current_vector_digest
                 scan_state.page_hints = dict(page_hints)
                 return _ScanOutcome(
                     candidate=None,
@@ -1513,11 +1548,9 @@ class QueueEngine:
                     if batch_end_idx > resume_owner_offset:
                         scan_state.owner_offset = batch_end_idx
                         scan_state.owner_batch_end = None
-                        scan_state.owner_vector_digest = current_vector_digest
                     elif resume_owner_offset > 0:
                         scan_state.owner_offset = resume_owner_offset
                         scan_state.owner_batch_end = resume_owner_batch_end
-                        scan_state.owner_vector_digest = resume_owner_vector_digest or current_vector_digest
                     scan_state.budget_hit = True
                     scan_state.page_hints = dict(page_hints)
                     return _ScanOutcome(
@@ -1558,7 +1591,7 @@ class QueueEngine:
             selected_candidate: kernel.Candidate | None = None
             selected_candidate_scope: str | None = None
             demand_task_id: kernel.TaskId | None = None
-            gather_blocked_any = resume_gather_blocked
+            gather_blocked_any = scan_state.gather_blocked
 
             while heap:
                 if options.max_task_hydrations is not None and scan_state.hydrations >= options.max_task_hydrations:
@@ -1858,7 +1891,6 @@ class QueueEngine:
                     if resume_owner_offset > 0 or load_budget_exhausted or resuming_mid_batch:
                         scan_state.owner_offset = resume_owner_offset
                         scan_state.owner_batch_end = batch_end_idx
-                        scan_state.owner_vector_digest = current_vector_digest
                     scan_state.page_hints = self._collect_page_hints(
                         heap,
                         scan_state.last_key,
@@ -1880,7 +1912,6 @@ class QueueEngine:
             ):
                 scan_state.owner_offset = batch_end_idx
                 scan_state.owner_batch_end = None
-                scan_state.owner_vector_digest = current_vector_digest
                 scan_state.last_key = None
                 scan_state.pending_dep = None
                 scan_state.gather_pending_dep = None
@@ -1910,7 +1941,6 @@ class QueueEngine:
                     if not admitted_b:
                         scan_state.owner_offset = len(owner_scopes)
                         scan_state.owner_batch_end = None
-                        scan_state.owner_vector_digest = current_vector_digest
                         scan_state.budget_hit = True
                         return _ScanOutcome(
                             candidate=None,

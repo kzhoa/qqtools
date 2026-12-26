@@ -546,10 +546,12 @@ def _compute_machine_group_gpu_usage(ctx: _CallCtx) -> tuple[dict[_k.GroupName, 
         target_machine = ctx.machine_name.value
         cursor: str | None = None
         seen_cursors: set[str] = set()
+        proof = None
         while True:
             page = obs_store.list_tasks(phase="running", page_size=512, cursor=cursor)
-            if page.coverage.state is not _pj.CoverageState.VERIFIED:
+            if page.coverage.state is not _pj.CoverageState.VERIFIED or (cursor and proof != page.proof_digest):
                 return ({}, False)
+            proof = page.proof_digest
             for row in page.items:
                 if row.claim_machine != target_machine or not row.group_name:
                     continue
@@ -1174,6 +1176,7 @@ def _handle_registration(
     try:
         outcome = ctx.store.validate_and_renew_registration(
             renew_req,
+            budget=_budget,
             actor=ctx.actor,
             fence=ctx.mutation_fence,
         )

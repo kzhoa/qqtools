@@ -102,10 +102,10 @@ def test_a4_worker_handle_registration_passes_ttl_only_on_renew(tmp_path: Path) 
         reader = real_store.reader
 
         def validate_and_renew_registration(
-            self, req: RegistrationRenewRequest, *, actor: Any, fence: Any = None
+            self, req: RegistrationRenewRequest, *, actor: Any, fence: Any = None, budget: Any = None
         ) -> RegistrationOutcome:
             captured.append(req)
-            return real_store.validate_and_renew_registration(req, actor=actor, fence=fence)
+            return real_store.validate_and_renew_registration(req, actor=actor, fence=fence, budget=budget)
 
     ctx = SimpleNamespace(
         store=_SpyStore(),

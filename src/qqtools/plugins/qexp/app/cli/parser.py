@@ -1058,6 +1058,13 @@ def _add_queue_parser(commands: argparse._SubParsersAction[Any]) -> None:
         modes=(OutputMode.FINITE, OutputMode.CONTINUOUS),
         output_kinds="queue",
     )
+    q.add_argument(
+        "--timeout",
+        type=_positive_fractional_duration,
+        default=2.0,
+        metavar="DURATION",
+        help="Time budget per queue snapshot, including each watch refresh (default: 2s).",
+    )
     q.add_argument("--worker", metavar="NAME", default=None, help="Filter queue view to one registered worker.")
     q.add_argument("--group", type=_group_name, default=None, help="Filter waiting Tasks by Group name.")
     q.add_argument("-w", "--watch", action="store_true", help="Continuously refresh the terminal queue view.")

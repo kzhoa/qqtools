@@ -10,6 +10,27 @@ archived_at:
 Operational cutover runbook for the Format-7 L3 clean break, projection recovery (`admin check` /
 `admin repair`), and historical anchor pointers for pre-Format-7 releases archived in git history.
 
+## Queue and renewal update (Format 7)
+
+Check the installed build against the deployment record or wheel SHA-256.
+Released 1.5.1 and cleanup-compatible builds can report the same version.
+For released 1.5.1 or unknown provenance, follow the
+[L2 cleanup cutover](qexp_acceptance.md#format-7-cleanup-upgrade-from-151).
+Stop all agents before replacing any installation. Install the same wheel
+everywhere before restarting any agent. Apply the same barrier for rollback
+across the cleanup boundary.
+
+Between cleanup-compatible builds, the queue and renewal update targets L1.
+Keep each agent and its local QXP2 workers on the same build. With separate
+installations, run `qexp agent stop` on one machine, install with
+`python -m pip install --no-index --no-deps --force-reinstall "$WHEEL"`,
+verify the installed build against the selected artifact, then run
+`qexp agent start`. Repeat per machine. For a shared installation stop all
+agents using it before replacement. Roll back with the prior compatible wheel.
+Obsolete versions can accumulate again. No project migration or training drain
+is required. Qualify each interruption within one lease TTL with no lost
+supervision or terminal updates before rollout.
+
 ## Format-7 Clean-Break Cutover (Owner-Approved L3)
 
 The clean-break Format-7 architecture replaces the legacy nested `schema/version.json`

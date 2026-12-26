@@ -6,11 +6,12 @@ All registration generations use ``kernel.Incarnation`` (string, never ``Generat
 
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 import stat
 import time
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta, timezone
@@ -675,6 +676,10 @@ class RegistrationStore:
 
     def _read_cell(self, name: MachineName, *, durable: bool = False) -> RegistrationRecord | None:
         res = self._cell(name).read_latest(ensure_durable=durable)
+        return self._decode_registration(name, res)
+
+    @staticmethod
+    def _decode_registration(name: MachineName, res: storage.CellReadResult) -> RegistrationRecord | None:
         if isinstance(res, storage.CellReadEmpty):
             return None
         if isinstance(res, storage.CellReadIndeterminate):
@@ -720,7 +725,14 @@ class RegistrationStore:
         st = os.lstat(p)
         return self._storage.unlink_if_same_inode(p, st.st_dev, st.st_ino, sync_parent=True)
 
-    def _publish(self, name: MachineName, exp_rev: int, payload: Mapping[str, Any]) -> RegistrationRecord:
+    def _publish(
+        self,
+        name: MachineName,
+        exp_rev: int,
+        payload: Mapping[str, Any],
+        *,
+        after_win: Callable[[RegistrationRecord], None] | None = None,
+    ) -> RegistrationRecord:
         cell, target = self._cell(name), exp_rev + 1
         out = cell.cas_publish(
             exp_rev,
@@ -732,7 +744,10 @@ class RegistrationStore:
         if isinstance(out, storage.Won):
             rb = cell.read_version(out.proof.rev, ensure_durable=True)
             if isinstance(rb, storage.CellReadPresent):
-                return RegistrationRecord.from_snapshot(rb.snapshot)
+                record = RegistrationRecord.from_snapshot(rb.snapshot)
+                if after_win and not out.proof.head_advanced and rb.snapshot.commit_nonce == out.proof.commit_nonce:
+                    after_win(record)
+                return record
             raise _fail("registration_post_write_missing", f"Missing rev {out.proof.rev}.", RC.DURABILITY_UNKNOWN)
         if isinstance(out, storage.Lost):
             raise _conflict("registration_cas_lost", f"Lost CAS at rev {exp_rev} to {out.winner_rev}.")
@@ -1356,7 +1371,12 @@ class RegistrationStore:
             )
 
     def validate_and_renew_registration(
-        self, req: RegistrationRenewRequest, *, actor: _Actor = None, mutation_fence: _Fence = None
+        self,
+        req: RegistrationRenewRequest,
+        *,
+        actor: _Actor = None,
+        mutation_fence: _Fence = None,
+        budget: kernel.WorkBudget | None = None,
     ) -> RegistrationOutcome:
         if req.validate_only:
             rec = self._read_locked(req.machine_name, lambda: self._read_cell(req.machine_name))
@@ -1365,7 +1385,12 @@ class RegistrationStore:
         _check_cap(actor, "validate_and_renew_registration")
         with storage.fenced_mutations(mutation_fence), self._locked(req.machine_name, write=True, global_reg=False):
             _, ts, exp = _now_and_expiry(req.now_utc, req.lease_ttl_seconds)
-            rec = self._read_cell(req.machine_name, durable=True)
+            sweep = None
+            if budget is None:
+                rec = self._read_cell(req.machine_name, durable=True)
+            else:
+                result, sweep = self._cell(req.machine_name).read_for_renewal()
+                rec = self._decode_registration(req.machine_name, result)
             st, reason = _match(rec, req.runtime_id, req.registration_generation)
             if st is not None:
                 return RegistrationOutcome(st, rec, reason)
@@ -1398,7 +1423,39 @@ class RegistrationStore:
                 last_renewed_at=effective_renewed,
                 lease_expires_at=effective_exp,
             )
-            return RegistrationOutcome("renewed", self._publish(req.machine_name, rec.rev.value, payload))
+
+            def compact(winner: RegistrationRecord) -> None:
+                if (
+                    sweep is None
+                    or budget is None
+                    or winner.rev.value != rec.rev.value + 1
+                    or winner.cell_incarnation != rec.cell_incarnation
+                ):
+                    return
+                sync = budget.reserve()
+                if sync is None:
+                    return
+
+                def admit() -> bool:
+                    item = budget.reserve()
+                    if item is None:
+                        return False
+                    item.commit(actual_operations=1)
+                    budget.consume_item()
+                    return True
+
+                try:
+                    sweep(admit)
+                except OSError:
+                    logging.getLogger(__name__).warning(
+                        "Registration sweep failed for %s", req.machine_name.value, exc_info=True
+                    )
+                finally:
+                    sync.commit(actual_operations=1)
+
+            return RegistrationOutcome(
+                "renewed", self._publish(req.machine_name, rec.rev.value, payload, after_win=compact)
+            )
 
     def publish_machine_snapshot(
         self, req: MachineSnapshotRequest, *, actor: _Actor = None, mutation_fence: _Fence = None

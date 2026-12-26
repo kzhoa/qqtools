@@ -135,7 +135,7 @@ def _envelope(
         delegator_principal="live_agent",
         binding_enabled=True,
         source_revisions={},
-        deadline_remaining_ms=30_000,
+        deadline_mono=time.monotonic() + 30.0,
         payload=payload,
     )
 

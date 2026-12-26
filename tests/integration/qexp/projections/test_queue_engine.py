@@ -402,6 +402,42 @@ def test_first_fit_kway_merge_wide_never_blocks_narrow(tmp_path: Path) -> None:
     assert env.engine.compute_relative_position(t_narrow_same.task_id) == 0
 
 
+@pytest.mark.parametrize("change", ["capacity", "quota", "unchanged"])
+def test_first_fit_resumes_only_under_equivalent_local_conditions(tmp_path: Path, change: str) -> None:
+    env = _Env(tmp_path)
+    env.put_group(_G_PRIM, {_M1.value: project.GroupWorkerEntry("active", "primary", 2, 0)})
+    tasks = [env.put_task(_tid(i), rank=i, gpus=2 if i <= 16 else 1) for i in range(1, 18)]
+    env.publish_obs(tasks, "resume")
+    env.rebuild_owners([kernel.ScopeKey(f"ready:group.{_G_PRIM.value}")], "resume")
+    env.clean_all_obs_and_catalog("resume")
+
+    initial = _mv(visible=(0, 1), usage={_G_PRIM: 1}) if change == "quota" else _mv(visible=(0, 1), busy=(1,))
+    first = env.engine.select_next(_ctx(2), initial, max_task_hydrations=16)
+    assert isinstance(first.outcome, kernel.BudgetExhausted)
+    current = initial if change == "unchanged" else _mv(visible=(0, 1))
+    resumed = env.engine.select_next(
+        _ctx(2), current, continuation=first.outcome.next_continuation, max_task_hydrations=16
+    )
+    assert isinstance(resumed.outcome, kernel.Selected)
+    assert resumed.outcome.candidate.task_id == tasks[-1 if change == "unchanged" else 0].task_id
+    assert resumed.coverage_proof is not None
+
+
+def test_primary_demand_rechecks_skipped_cpu_prefix_after_capacity_increase(tmp_path: Path) -> None:
+    env = _Env(tmp_path)
+    env.put_group(_G_PRIM, {_M1.value: project.GroupWorkerEntry("active", "primary", None, 0)})
+    tasks = [env.put_task(_tid(i), rank=i, lane=kernel.Lane.CPU, gpus=0, cpus=i + 1) for i in (1, 2)]
+    env.publish_obs(tasks, "cpu")
+    env.rebuild_owners([kernel.ScopeKey(f"ready:group.{_G_PRIM.value}")], "cpu")
+    env.clean_all_obs_and_catalog("cpu")
+    first = env.engine.probe_primary_demand(_mv(cpus=1), 1, "cpu", max_task_hydrations=1)
+    assert first.next_continuation is not None
+    resumed = env.engine.probe_primary_demand(_mv(cpus=2), 2, "cpu", continuation=first.next_continuation)
+    assert resumed.state is kernel.PrimaryDemandState.PRIMARY_DEMAND
+    assert resumed.blocking_task_id == tasks[0].task_id
+    assert resumed.witness is None
+
+
 def test_primary_before_borrow_and_witness_mint_or_refuse(tmp_path: Path) -> None:
     env = _Env(tmp_path)
     env.put_group(_G_PRIM, {_M1.value: project.GroupWorkerEntry("active", "primary", None, 0)})
@@ -841,3 +877,70 @@ def test_inspect_queue_readonly_guard_budget_and_degradation(tmp_path: Path) -> 
         assert not scope_lock_key(env.layout, scopes[0]).path.exists()
     finally:
         os.chmod(locked_dir, orig_mode)
+
+
+def test_queue_uses_active_rows_and_rechecks_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _Env(tmp_path)
+    tasks = [env.put_task(_tid(1), group=None), env.put_task(_tid(2), group=None, machines=(_M1, _M2))]
+    scopes = [project.ready_owner_scope_key(t.placement) for t in tasks]
+    env.publish_obs(tasks, "routes")
+    env.rebuild_owners(scopes, "routes")
+    env.clean_all_obs_and_catalog("routes")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("queue enumerated historical owner directories")
+
+    monkeypatch.setattr("qqtools.plugins.qexp.projections.ready.inspect.discover_owner_scopes", forbidden)
+    snap = env.engine.inspect_queue(QueueInspectQuery(worker=_M1.value), machine_views={_M1.value: _mv()})
+    assert snap.coverage.state is CoverageState.VERIFIED
+    assert {p.scope_key for p in snap.shared_pools} == {sk.value for sk in scopes}
+    original = env.obs_qs.query_paused_queued
+
+    def changed(**kwargs):
+        env.mark_dirty(kernel.ScopeKey("ready:catalog"), "new-owner")
+        env.clean_scope(kernel.ScopeKey("ready:catalog"), "new-owner")
+        return original(**kwargs)
+
+    monkeypatch.setattr(env.obs_qs, "query_paused_queued", changed)
+    assert env.engine.inspect_queue().coverage.verdict is kernel.ProofVerdict.STALE
+
+
+def test_queue_hydrates_only_matching_ungrouped_candidates(tmp_path: Path) -> None:
+    env = _Env(tmp_path)
+    tasks = [env.put_task(_tid(i), group=None, machines=(m,)) for i, m in enumerate((_M1, _M2), 1)]
+    env.publish_obs(tasks, "pinned")
+    env.rebuild_owners([project.ready_owner_scope_key(t.placement) for t in tasks], "pinned")
+    env.clean_all_obs_and_catalog("pinned")
+    views = {_M1.value: _mv()}
+    snap = env.engine.inspect_queue(
+        QueueInspectQuery(worker=_M1.value), machine_views=views, budget=QueueInspectBudget(max_task_hydrations=1)
+    )
+    assert snap.coverage.state is CoverageState.VERIFIED
+    assert snap.task_hydrations == 1
+    assert [c.task_id for c in snap.lanes["gpu"]] == [tasks[0].task_id.value]
+    assert env.engine.inspect_queue(machine_views=views).coverage.state is CoverageState.UNVERIFIED
+
+
+def test_unreadable_gather_cannot_prove_idle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _Env(tmp_path)
+
+    def broken(*_args, **_kwargs):
+        raise OSError("gather read failed")
+
+    monkeypatch.setattr(env.proj.reader, "read_gather_slot", broken)
+    snap = env.engine.inspect_queue(QueueInspectQuery(worker=_M1.value))
+    assert snap.coverage.state is CoverageState.UNVERIFIED
+    assert snap.machines[0].gather.phase == "UNKNOWN"
+    assert not snap.machines[0].candidates
+
+
+def test_expired_queue_snapshot_starts_no_shared_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _Env(tmp_path)
+
+    def forbidden():
+        pytest.fail("identity read after deadline")
+
+    monkeypatch.setattr(env.proj.reader, "read_project_identity", forbidden)
+    snap = env.engine.inspect_queue(budget=QueueInspectBudget(deadline_mono=0))
+    assert snap.budget_exhausted and not snap.file_reads
+    assert snap.coverage.state is CoverageState.INCOMPLETE

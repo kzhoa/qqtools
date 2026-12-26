@@ -6,6 +6,7 @@ import ast
 import errno
 import math
 import struct
+import time
 import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
@@ -944,7 +945,7 @@ def test_contract_metadata_invariants_and_reason_codes() -> None:
     assert len(OPERATION_CONTRACTS) == 12
 
     assert ISOLATION_REASON_NAMESPACE == "isolation"
-    assert len(IsolationReasonCode) == 13
+    assert len(IsolationReasonCode) == 14
     for member in IsolationReasonCode:
         assert member.to_ref() == ReasonRef(namespace="isolation", code=member.value)
 
@@ -1055,7 +1056,7 @@ def test_all_12_request_response_dtos_and_envelopes_roundtrip(kind: OperationKin
         delegator_principal=PrincipalKind.LIVE_AGENT,
         binding_enabled=True,
         source_revisions=MappingProxyType({"rev": Revision(9), "dig": _DIGEST_1, "none": None}),
-        deadline_remaining_ms=4500,
+        deadline_mono=time.monotonic() + 4.5,
         payload=req_payload,
     )
     env_raw = codec.encode_bytes(req_env_type, req_env, max_bytes=MAX_FRAME_BYTES)
@@ -1461,7 +1462,7 @@ def test_observe_scope_state_typed_pagination_codec_and_budget_policy() -> None:
         delegator_principal=PrincipalKind.CLI,
         binding_enabled=True,
         source_revisions=MappingProxyType({}),
-        deadline_remaining_ms=None,
+        deadline_mono=None,
         payload=req_ok,
     )
     obs_budget = build_work_budget(req_env, contract)
@@ -1483,11 +1484,15 @@ def test_observe_scope_state_typed_pagination_codec_and_budget_policy() -> None:
         delegator_principal=PrincipalKind.CLI,
         binding_enabled=True,
         source_revisions=MappingProxyType({}),
-        deadline_remaining_ms=750,
+        deadline_mono=time.monotonic() + 0.75,
         payload=req_ok,
     )
     clamped_budget = build_work_budget(clamped_env, contract)
-    assert clamped_budget.policy.soft_deadline_ms == 750
+    assert 0 < clamped_budget.policy.soft_deadline_ms <= 750
+    candidate = build_work_budget(req_env, OPERATION_CONTRACTS[OperationKind.OBSERVE_CANDIDATES])
+    assert candidate.policy.items_limit == 64
+    assert candidate.policy.operations_limit == 640
+    assert candidate.policy.bytes_limit == 8 * 1024 * 1024
 
     # Other contracts preserve default (64, 256, 256 KiB) policy.
     claim_contract = OPERATION_CONTRACTS[OperationKind.COMMIT_CLAIM]

@@ -348,6 +348,8 @@ class OneShotIsolatedPort:
 
         started_mono = time.monotonic()
         deadline = started_mono + timeout
+        if request.deadline_mono is not None:
+            deadline = min(deadline, request.deadline_mono)
         mutating = is_operation_mutating(contract, request.payload)
         req_limit = max_request_frame_bytes(contract)
         res_limit = max_response_frame_bytes(contract)
@@ -365,7 +367,7 @@ class OneShotIsolatedPort:
             delegator_principal=request.delegator_principal,
             binding_enabled=request.binding_enabled,
             source_revisions=dict(request.source_revisions),
-            deadline_remaining_ms=max(1, int(timeout * 1000.0)),
+            deadline_mono=deadline,
             payload=request.payload,
         )
         encoded_req = self._codec.encode_bytes(

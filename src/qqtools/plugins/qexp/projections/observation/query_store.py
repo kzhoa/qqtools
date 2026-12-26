@@ -2522,7 +2522,7 @@ class ObservationQueryStore:
             session.release_hold()
 
     # ------------------------------------------------------------------
-    # Path Q1: Paused Queued Discovery (View "3" queued_paused only)
+    # Path Q1: Queued discovery from compact View 3 rows
     # ------------------------------------------------------------------
 
     def query_paused_queued(
@@ -2531,8 +2531,9 @@ class ObservationQueryStore:
         group: str | None = None,
         limit: int = 256,
         budget: kernel.WorkBudget | None = None,
+        inspect_active: Callable[[Iterator[ActiveIndexRow]], None] | None = None,
     ) -> tuple[tuple[str, ...], _cov.CoverageEnvelope]:
-        """Discover paused queued task IDs directly from View '3' (0 primary hydrations)."""
+        """Collect paused IDs and optionally inspect active rows before the same vector recheck."""
         if group is not None:
             kernel.GroupName(group)
         kernel.require_strict_int(limit, "limit", min_value=1)
@@ -2545,52 +2546,47 @@ class ObservationQueryStore:
         collected: list[str] = []
         truncated = False
 
-        try:
-            if total_paused > 0:
-                min_k = active_key("queued_paused", "")
-                max_k = active_key("queued_paused", "~")
+        def rows(bucket: str) -> Iterator[ActiveIndexRow]:
+            def decode(raw: Mapping[str, Any]) -> tuple[tuple[str, ...], ActiveIndexRow]:
+                row = ActiveIndexRow.from_dict(raw)
+                return active_key(row.active_bucket, row.task_id), row
 
-                def _decode_a(raw: Mapping[str, Any]) -> tuple[tuple[str, ...], ActiveIndexRow]:
-                    row = ActiveIndexRow.from_dict(raw)
-                    return active_key(row.active_bucket, row.task_id), row
-
-                streams: list[tuple[_LazyViewStream, Callable[[tuple[Any, ...], Any], tuple[Any, ...]]]] = []
-                for hx in _ALL_SHARDS:
-                    shard = session.shards.get(hx)
-                    if shard is None or shard.paused_queued_count == 0:
-                        continue
-                    streams.append(
-                        (
-                            _LazyViewStream(shard, session.io, min_key=min_k, max_key=max_k, decode_fn=_decode_a),
-                            lambda _k, row: (row.task_id,),
-                        )
+            streams = []
+            for shard in session.shards.values():
+                count = shard.paused_queued_count
+                if bucket == "queued_active":
+                    count = shard.phase_counts.get("queued", 0) - count
+                if count:
+                    stream = _LazyViewStream(
+                        shard,
+                        session.io,
+                        min_key=active_key(bucket, ""),
+                        max_key=active_key(bucket, "~"),
+                        decode_fn=decode,
                     )
-                merge = _LazyKWayMerge(streams)
-                merge.prime()
-                if group is None:
+                    streams.append((stream, lambda _k, row: (row.task_id,)))
+            merge = _LazyKWayMerge(streams)
+            merge.prime()
+            while (item := merge.next_item()) is not None:
+                row = item[1]
+                if group is None or row.group_name == group:
+                    yield row
+
+        try:
+            for row in rows("queued_paused"):
+                if len(collected) >= limit:
+                    truncated = True
+                    break
+                if not session.io.try_consume_item():
+                    raise _IoBudgetStopped
+                collected.append(row.task_id)
+                if group is None and len(collected) == limit:
                     truncated = total_paused > limit
-                    while len(collected) < limit:
-                        nxt = merge.next_item()
-                        if nxt is None:
-                            break
-                        _mkey, row = nxt
-                        if not session.io.try_consume_item():
-                            raise _IoBudgetStopped
-                        collected.append(row.task_id)
-                else:
-                    while True:
-                        nxt = merge.next_item()
-                        if nxt is None:
-                            break
-                        _mkey, row = nxt
-                        if row.group_name != group:
-                            continue
-                        if len(collected) >= limit:
-                            truncated = True
-                            break
-                        if not session.io.try_consume_item():
-                            raise _IoBudgetStopped
-                        collected.append(row.task_id)
+                    break
+
+            if inspect_active is not None:
+                # Capture Ready while the original Observation vector is still pinned.
+                inspect_active(rows("queued_active"))
 
             check2, fin_err = self._finalize_session(session, scopes=_ALL_SCOPES)
             if fin_err is not None or check2 is None:

@@ -251,9 +251,6 @@ class InProcessProjectPort(ProjectPort):
 
         req_limit = max_request_frame_bytes(contract)
         res_limit = max_response_frame_bytes(contract)
-        deadline_remaining_ms = (
-            None if request.deadline_mono is None else max(1, int((request.deadline_mono - now) * 1000.0))
-        )
         wire_req = RequestEnvelope(
             protocol_version=PROTOCOL_VERSION,
             runtime_id=self._runtime_id,
@@ -267,7 +264,7 @@ class InProcessProjectPort(ProjectPort):
             delegator_principal=request.delegator_principal,
             binding_enabled=request.binding_enabled,
             source_revisions=dict(request.source_revisions),
-            deadline_remaining_ms=deadline_remaining_ms,
+            deadline_mono=request.deadline_mono,
             payload=request.payload,
         )
         req_type = RequestEnvelope[contract.request_payload_type]  # type: ignore[valid-type]

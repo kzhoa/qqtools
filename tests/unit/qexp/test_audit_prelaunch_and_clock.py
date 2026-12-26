@@ -327,7 +327,7 @@ def test_a1_2_may_have_sent_recovers_fencing_token_from_reconcile_tx(tmp_path: P
         delegator_principal="live_agent",
         binding_enabled=True,
         source_revisions={"task": claim_out.task.rev},
-        deadline_remaining_ms=5000,
+        deadline_mono=time.monotonic() + 5.0,
         payload=_iso.ReconcileTxRequestPayload(
             mode="execution_reconcile",
             subject_kind=_k.TxSubjectKind.COMMIT_CLAIM,
@@ -1090,7 +1090,7 @@ def test_a1_15_frozen_handoff_timeout_propagates_end_to_end(tmp_path: Path) -> N
         delegator_principal="live_agent",
         binding_enabled=True,
         source_revisions={"task": claim_out.task.rev},
-        deadline_remaining_ms=5000,
+        deadline_mono=time.monotonic() + 5.0,
         payload=_iso.AuthorizeLaunchRequestPayload(
             task_id=tid,
             attempt_id=aid,
