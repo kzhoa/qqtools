@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-25
+updated_at: 2026-12-26
 archived_at:
 ---
 
@@ -47,6 +47,22 @@ Invariants:
   - `LI-08`: `test_li08_offline_cancellation_is_honored`
   - `LI-09`: *Unmapped* (no `LI-09` test label currently exists under `tests/`).
 - Additional lifecycle coverage (global idle exit in `tests/integration/qexp/test_agent_lifecycle_independence.py` and `tests/integration/qexp/agent/test_reactor.py`, storage/capacity outage isolation, and protocol contracts) remains enforced across `tests/integration/qexp/test_agent_lifecycle_independence.py`, `tests/integration/qexp/p0/`, and `tests/integration/qexp/`.
+
+## Format-7 cleanup upgrade from 1.5.1
+
+Use L2 coordinated upgrade. Old Agents can block on their own pending dependency writes
+and expect the previous ACK cursor digest. Pause submissions and administrative writes.
+Run `qexp agent stop` everywhere before replacing any installation. Install the identical
+wheel on all hosts with `python -m pip install --no-index --no-deps --force-reinstall "$WHEEL"`
+in each qexp environment. Only then run `qexp agent start` everywhere. On timeout or a
+premature restart, re-establish the all-stopped barrier and finish installation. No project
+migration or training drain. Mixed Agent versions are unsupported.
+
+Require zero interrupted or duplicate trainers, unchanged live Attempt and fencing identity,
+registration renewal, and the lifecycle budget above for offline exits. Test interrupted cleanup
+after tombstone publication and graph commit. Honor the stored retry deadline (up to 60 s)
+and verify retirement, retained tombstone, and observation, ready and reverse coverage
+without manual repair. Unrelated pending writes must survive.
 
 ## Active work and indexed history
 

@@ -214,13 +214,13 @@ def test_cli_04_cleanup_required_machines_waiver_validation_and_l1_acks(tmp_path
     tid = _submit_task(pstore, name="preclaim-cancel", placement_machines=("node-a",))
     pstore.cancel_task(tid, terminate_running=False, actor=_cli_actor("node-b"), updated_at=_T0)
 
-    # Prepared by node-b for a task placed on node-a: BOTH must be in required_machines.
+    # Prepared by node-b for a task placed only on node-a: non-participating CLI initiator node-b is NOT required.
     prep = pstore.prepare_task_cleanup(
         CleanupPrepareRequest(task_id=tid),
         actor=_cli_actor("node-b"),
         updated_at=_T0,
     )
-    assert prep.required_machines == (MachineName("node-a"), MachineName("node-b"))
+    assert prep.required_machines == (MachineName("node-a"),)
     assert prep.all_required_acknowledged is False
 
     # Waiver validation rejects local machine, eligible machine, reserved machine, and unresolved claim owner.
@@ -399,7 +399,7 @@ def test_rt_11_and_13_cleanup_wait_scope_and_retire_ownership_fence(
     assert exc_unexp.value.code == "registration_lease_not_expired"
 
     # RT #11: auto-waiving a retired peer while local machine still needs ack stays locally actionable.
-    tid2 = _submit_task(pstore, name="waive-peer", placement_machines=("node-b",))
+    tid2 = _submit_task(pstore, name="waive-peer", placement_machines=("node-a", "node-b"))
     pstore.cancel_task(tid2, terminate_running=False, actor=_cli_actor("node-a"), updated_at=_T0)
     prep2 = pstore.prepare_task_cleanup(
         CleanupPrepareRequest(task_id=tid2),
@@ -746,3 +746,1212 @@ def test_w3_waiver_validation_early_exits_and_fails_closed(monkeypatch: pytest.M
         )
     assert exc_fc.value.code == "task_cell_indeterminate"
     assert read_calls == [first_tid, mid_tid, last_tid]
+
+
+def test_cleanup_excludes_non_participating_initiator_and_finalizes_unclaimed_group_task(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.kernel import GroupName, LaunchId
+    from qqtools.plugins.qexp.project import AuthorizeLaunchRequest, CommitTerminalRequest
+
+    shared_root = tmp_path / "proj" / ".qexp"
+    pstore = ProjectStore(shared_root, storage=DurableStore())
+    pstore.initialize_project(actor=_cli_actor("node-b"), updated_at=_T0)
+    for idx, name in enumerate(("node-a", "node-b"), start=1):
+        pstore.register_machine(
+            RegisterMachineRequest(
+                machine_name=MachineName(name),
+                runtime_id=RuntimeId(f"{idx:064x}"),
+                shared_root=shared_root,
+                host_id=HostId("1" * 64),
+                now_utc=_T0,
+            ),
+            actor=_cli_actor(name),
+        )
+    pstore.create_group(GroupName("grp"), actor=_cli_actor("node-a"), updated_at=_T0)
+    # Build dependency index once so clean_project reverse-dependency coverage is verified.
+    admin_ops.repair_project(shared_root, machine_name="node-b", actor=_cli_actor("node-b"))
+
+    # 1. Never-claimed group-placed task cancelled before any claim: required_machines is empty and cleans immediately.
+    prep_sub = pstore.prepare_submission(
+        SubmissionRequest(
+            idempotency_key="idem-unclaimed-group",
+            target_group=GroupName("grp"),
+            items=(
+                SubmissionItemInput(
+                    name="unclaimed-group-task",
+                    command=("echo", "noop"),
+                    working_directory="/tmp",
+                    lane=Lane.CPU,
+                    requested_gpus=0,
+                    placement=TaskPlacement(PlacementMode.GROUP),
+                ),
+            ),
+        ),
+        actor=_cli_actor("node-a"),
+        updated_at=_T0,
+    )
+    unclaimed_tid = pstore.continue_submission(
+        prep_sub.operation_id,
+        ExpectedRevision(prep_sub.prepared_rev),
+        actor=_cli_actor("node-a"),
+        updated_at=_T0,
+    ).task_ids[0]
+    pstore.cancel_task(unclaimed_tid, terminate_running=False, actor=_cli_actor("node-b"), updated_at=_T0)
+    prep_unclaimed = pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(task_id=unclaimed_tid),
+        actor=_cli_actor("node-b"),
+        updated_at=_T0,
+    )
+    assert prep_unclaimed.required_machines == ()
+    assert prep_unclaimed.all_required_acknowledged is True
+
+    res_unclaimed = admin_ops.clean_project(
+        shared_root,
+        task_ids=(unclaimed_tid,),
+        machine_name="node-b",
+        prepare_only=False,
+        max_steps=16,
+        actor=_cli_actor("node-b"),
+    )
+    assert res_unclaimed["obligations_drained"] is True
+    assert res_unclaimed["completed_obligations"] == [prep_unclaimed.obligation_id.value]
+    assert pstore.reader.read_task_tombstone(unclaimed_tid, ensure_durable=True) is not None
+
+    # 2. Group-placed task executed only on node-a and cleaned by non-participating node-b: only node-a is required.
+    reg_a = pstore.reader.read_machine_registration(MachineName("node-a"))
+    assert reg_a is not None
+    prep_ran_sub = pstore.prepare_submission(
+        SubmissionRequest(
+            idempotency_key="idem-ran-on-a",
+            target_group=GroupName("grp"),
+            items=(
+                SubmissionItemInput(
+                    name="ran-on-a",
+                    command=("echo", "ran"),
+                    working_directory="/tmp",
+                    lane=Lane.CPU,
+                    requested_gpus=0,
+                    placement=TaskPlacement(PlacementMode.GROUP),
+                ),
+            ),
+        ),
+        actor=_cli_actor("node-a"),
+        updated_at=_T0,
+    )
+    ran_tid = pstore.continue_submission(
+        prep_ran_sub.operation_id,
+        ExpectedRevision(prep_ran_sub.prepared_rev),
+        actor=_cli_actor("node-a"),
+        updated_at=_T0,
+    ).task_ids[0]
+    exec_a = VerifiedActor.for_principal(
+        PrincipalKind.LIVE_AGENT,
+        machine_name=MachineName("node-a"),
+        runtime_id=RuntimeId(f"{1:064x}"),
+        instance_id=InstanceId("1" * 32),
+        executor_epoch=Epoch(1),
+        registration_generation=reg_a.registration_generation,
+    )
+    claim_out = pstore.commit_claim(
+        CommitClaimRequest(
+            task_id=ran_tid,
+            tx_id=TxId("tx-claim-ran-a"),
+            machine_name=MachineName("node-a"),
+            acquisition_id=AcquisitionId("acq-ran-a"),
+            assigned_cpus=1,
+            authority_mode=AuthorityMode.HOLDER_BOUND,
+            updated_at=_T0,
+        ),
+        actor=exec_a,
+    )
+    assert claim_out.status == "committed" and claim_out.task is not None and claim_out.task.active_claim is not None
+    token = claim_out.task.active_claim.fencing_token
+    attempt_id = claim_out.task.active_claim.attempt_id
+    auth_out = pstore.authorize_launch(
+        AuthorizeLaunchRequest(
+            task_id=ran_tid,
+            tx_id=TxId("tx-auth-ran-a"),
+            attempt_id=attempt_id,
+            fencing_token=token,
+            machine_name=MachineName("node-a"),
+            acquisition_id=AcquisitionId("acq-ran-a"),
+            launch_id=LaunchId("launch-ran-a"),
+            updated_at=_T0,
+        ),
+        actor=exec_a,
+    )
+    assert auth_out.status == "authorized"
+    term_out = pstore.commit_terminal(
+        CommitTerminalRequest(
+            task_id=ran_tid,
+            tx_id=TxId("tx-term-ran-a"),
+            attempt_id=attempt_id,
+            fencing_token=token,
+            terminal_phase="succeeded",
+            exit_code=0,
+            completed_at=_T1,
+        ),
+        actor=exec_a,
+    )
+    assert term_out.status == "committed"
+    prep_ran = pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(task_id=ran_tid),
+        actor=_cli_actor("node-b"),
+        updated_at=_T1,
+    )
+    assert prep_ran.required_machines == (MachineName("node-a"),)
+    assert prep_ran.all_required_acknowledged is False
+
+
+def test_cleanup_waive_offline_machine_guards_and_existing_obligation_unblock(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.kernel import ValidationError
+    from qqtools.plugins.qexp.project import ExpirePrelaunchRequest
+    from qqtools.plugins.qexp.project.obligations import CommitObligationStepRequest
+
+    shared_root = tmp_path / "proj" / ".qexp"
+    pstore = ProjectStore(shared_root, storage=DurableStore())
+    pstore.initialize_project(actor=_cli_actor("node-b"), updated_at=_T0)
+    for idx, name in enumerate(("node-a", "node-b"), start=1):
+        pstore.register_machine(
+            RegisterMachineRequest(
+                machine_name=MachineName(name),
+                runtime_id=RuntimeId(f"{idx:064x}"),
+                shared_root=shared_root,
+                host_id=HostId("1" * 64),
+                lease_ttl_seconds=600.0,
+                now_utc=_T0,
+            ),
+            actor=_cli_actor(name),
+        )
+    admin_ops.repair_project(shared_root, machine_name="node-b", actor=_cli_actor("node-b"))
+    reg_a = pstore.reader.read_machine_registration(MachineName("node-a"))
+    assert reg_a is not None and reg_a.lease_expires_at is not None
+    t_expired = _T1 + timedelta(hours=1)
+
+    # Guard 1: missing reclaimer_clock rejected at L1 for eligible machine.
+    with pytest.raises(ValidationError) as exc_clk:
+        pstore.validate_cleanup_waivers(
+            {},
+            offline_waivers={"node-a": "peer_offline"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=t_expired,
+        )
+    assert exc_clk.value.code == "missing_reclaimer_clock"
+
+    # Guard 2: live unexpired eligible peer rejected.
+    with pytest.raises(ConflictError) as exc_live:
+        pstore.validate_cleanup_waivers(
+            {},
+            offline_waivers={"node-a": "too_early"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=_T1,
+            reclaimer_clock=_clock(_T1),
+        )
+    assert exc_live.value.code == "cannot_waive_eligible_machine"
+
+    # Guard 3: unregistered peer rejected with specific code directing to --waive-unregistered-machine.
+    with pytest.raises(ConflictError) as exc_unreg:
+        pstore.validate_cleanup_waivers(
+            {},
+            offline_waivers={"ghost-node": "not_registered"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=t_expired,
+            reclaimer_clock=_clock(t_expired),
+        )
+    assert exc_unreg.value.code == "cannot_waive_unregistered_as_offline"
+
+    # Guard 4: local machine rejected.
+    with pytest.raises(ConflictError) as exc_local:
+        pstore.validate_cleanup_waivers(
+            {},
+            offline_waivers={"node-b": "self"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=t_expired,
+            reclaimer_clock=_clock(t_expired),
+        )
+    assert exc_local.value.code == "cannot_waive_local_machine"
+
+    # Guard 5: overlap with unregistered waiver rejected.
+    with pytest.raises(ConflictError) as exc_overlap:
+        pstore.validate_cleanup_waivers(
+            {"node-a": "u"},
+            offline_waivers={"node-a": "o"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=t_expired,
+            reclaimer_clock=_clock(t_expired),
+        )
+    assert exc_overlap.value.code == "conflicting_cleanup_waiver"
+
+    # Guard 6: active reservation blocks offline waiver.
+    pstore._registration_store.reserve_registration(
+        MachineName("node-a"),
+        reservation_id=OperationId("res-node-a"),
+        reserved_for_runtime_id=RuntimeId("9" * 64),
+        ttl_seconds=120.0,
+        now_utc=t_expired,
+        actor=_cli_actor("node-b"),
+    )
+    with pytest.raises(ConflictError) as exc_res:
+        pstore.validate_cleanup_waivers(
+            {},
+            offline_waivers={"node-a": "reserved"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=t_expired,
+            reclaimer_clock=_clock(t_expired),
+        )
+    assert exc_res.value.code == "cannot_waive_reserved_machine"
+
+    # Advance past reservation expiry for subsequent checks.
+    t_after_res = t_expired + timedelta(minutes=10)
+
+    # Guard 7: unresolved shared work (active claim) blocks offline waiver.
+    busy_tid = _submit_task(pstore, name="busy-on-a", placement_machines=("node-a",))
+    exec_a = VerifiedActor.for_principal(
+        PrincipalKind.LIVE_AGENT,
+        machine_name=MachineName("node-a"),
+        runtime_id=RuntimeId(f"{1:064x}"),
+        instance_id=InstanceId("1" * 32),
+        executor_epoch=Epoch(1),
+        registration_generation=reg_a.registration_generation,
+    )
+    claim_busy = pstore.commit_claim(
+        CommitClaimRequest(
+            task_id=busy_tid,
+            tx_id=TxId("tx-claim-busy-a"),
+            machine_name=MachineName("node-a"),
+            acquisition_id=AcquisitionId("acq-busy-a"),
+            assigned_cpus=1,
+            authority_mode=AuthorityMode.BOUNDED_LEASE,
+            lease_ttl_seconds=60.0,
+            clock_observation=_clock(_T0),
+            updated_at=_T0,
+        ),
+        actor=exec_a,
+    )
+    assert claim_busy.status == "committed" and claim_busy.task is not None and claim_busy.task.active_claim is not None
+    with pytest.raises(ConflictError) as exc_work:
+        pstore.validate_cleanup_waivers(
+            {},
+            offline_waivers={"node-a": "has_work"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=t_after_res,
+            reclaimer_clock=_clock(t_after_res),
+        )
+    assert exc_work.value.code == "cannot_waive_machine_with_unresolved_work"
+
+    reg_b = pstore.reader.read_machine_registration(MachineName("node-b"))
+    assert reg_b is not None
+    exec_b = VerifiedActor.for_principal(
+        PrincipalKind.LIVE_AGENT,
+        machine_name=MachineName("node-b"),
+        runtime_id=RuntimeId(f"{2:064x}"),
+        instance_id=InstanceId("2" * 32),
+        executor_epoch=Epoch(1),
+        registration_generation=reg_b.registration_generation,
+    )
+    # Clear unresolved work on busy_tid so node-a has zero unresolved shared work.
+    pstore.expire_prelaunch_claim(
+        ExpirePrelaunchRequest(
+            task_id=busy_tid,
+            tx_id=TxId("tx-expire-busy-a"),
+            attempt_id=claim_busy.task.active_claim.attempt_id,
+            fencing_token=claim_busy.task.active_claim.fencing_token,
+            expired_at=t_after_res,
+        ),
+        reclaimer_clock=_clock(t_after_res),
+        actor=exec_b,
+    )
+
+    # Flow A: Unblock an ALREADY-PREPARED awaiting_acks obligation by re-running prepare_task_cleanup with offline waiver.
+    stuck_tid = _submit_task(pstore, name="stuck-awaiting-acks", placement_machines=("node-a",))
+    pstore.cancel_task(stuck_tid, terminate_running=False, actor=_cli_actor("node-b"), updated_at=_T0)
+    prep_stuck = pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(task_id=stuck_tid, obligation_id=OperationId("custom-replay")),
+        actor=_cli_actor("node-b"),
+        updated_at=_T0,
+    )
+    assert prep_stuck.required_machines == (MachineName("node-a"),)
+    assert prep_stuck.all_required_acknowledged is False
+
+    obl_before = pstore.reader.read_obligation_item(prep_stuck.obligation_id, ensure_durable=True)
+    assert obl_before is not None and obl_before.state == "WAITING" and obl_before.phase == "awaiting_acks"
+
+    prep_unblocked = pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(
+            task_id=stuck_tid,
+            obligation_id=prep_stuck.obligation_id,
+            operator_waived_offline_machine={"node-a": "offline_confirmed"},
+        ),
+        actor=_cli_actor("node-b"),
+        updated_at=t_after_res,
+        reclaimer_clock=_clock(t_after_res),
+    )
+    assert prep_unblocked.created is False
+    assert prep_unblocked.all_required_acknowledged is True
+    ack_entry = prep_unblocked.acknowledgements["node-a"]
+    assert ack_entry["waived"] is True
+    assert ack_entry["waived_reason"] == "operator_waived_offline_machine"
+    assert ack_entry["operator_waiver_reason"] == "offline_confirmed"
+    assert ack_entry["registration_generation"] == reg_a.registration_generation.value
+    assert ack_entry["lease_expires_at"] == reg_a.lease_expires_at
+
+    obl_after = pstore.reader.read_obligation_item(prep_stuck.obligation_id, ensure_durable=True)
+    assert obl_after is not None and obl_after.state == "PENDING" and obl_after.phase == "ready_to_finalize"
+
+    from unittest.mock import patch
+
+    kwargs = dict(task_ids=(stuck_tid,), machine_name="node-b", waive_offline_machines={"node-a": "offline_confirmed"})
+    with patch.object(admin_ops, "observe_local_clock", side_effect=AssertionError("clock unavailable")):
+        assert admin_ops.validate_clean_waivers(shared_root, **kwargs) == kwargs["waive_offline_machines"]
+        replay = admin_ops.clean_project(shared_root, prepare_only=True, **kwargs)
+        assert replay["prepared_obligations"] == ["custom-replay"]
+
+    # Advance obligation to completion and verify tombstone + preserved peer registration status.
+    clean_res = admin_ops.clean_project(
+        shared_root,
+        task_ids=(stuck_tid,),
+        machine_name="node-b",
+        prepare_only=False,
+        max_steps=16,
+        actor=_cli_actor("node-b"),
+    )
+    assert clean_res["obligations_drained"] is True
+    assert clean_res["completed_obligations"] == [prep_stuck.obligation_id.value]
+    assert pstore.reader.read_task_tombstone(stuck_tid, ensure_durable=True) is not None
+    reg_a_after = pstore.reader.read_machine_registration(MachineName("node-a"), ensure_durable=True)
+    assert reg_a_after is not None and reg_a_after.status == "eligible"
+
+    # Flow B: Fresh prepare_task_cleanup with offline waiver starts directly in ready_to_finalize.
+    fresh_tid = _submit_task(pstore, name="fresh-waived-offline", placement_machines=("node-a",))
+    pstore.cancel_task(fresh_tid, terminate_running=False, actor=_cli_actor("node-b"), updated_at=_T0)
+    prep_fresh = pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(
+            task_id=fresh_tid,
+            operator_waived_offline_machine={"node-a": "offline_at_prepare"},
+        ),
+        actor=_cli_actor("node-b"),
+        updated_at=t_after_res,
+        reclaimer_clock=_clock(t_after_res),
+    )
+    assert prep_fresh.created is True
+    assert prep_fresh.all_required_acknowledged is True
+    assert prep_fresh.acknowledgements["node-a"]["waived_reason"] == "operator_waived_offline_machine"
+
+    # Flow C: INTERVENTION obligation refuses direct waiver mutation.
+    int_tid = _submit_task(pstore, name="intervention-task", placement_machines=("node-a",))
+    pstore.cancel_task(int_tid, terminate_running=False, actor=_cli_actor("node-b"), updated_at=_T0)
+    prep_int = pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(task_id=int_tid),
+        actor=_cli_actor("node-b"),
+        updated_at=_T0,
+    )
+    obl_int = pstore.reader.read_obligation_item(prep_int.obligation_id, ensure_durable=True)
+    assert obl_int is not None
+
+    pstore._obligation_store.commit_obligation_step(
+        CommitObligationStepRequest(
+            expected_key=obl_int.key,
+            tx_id=TxId("tx-mark-int"),
+            next_state="INTERVENTION",
+            next_phase=obl_int.phase,
+            next_cursor=dict(obl_int.cursor),
+            next_due_at=_T1,
+            retry_count=obl_int.retry_count + 1,
+            idle_blocking=False,
+            updated_at=_T1,
+        ),
+        actor=_cli_actor("node-b"),
+    )
+    with pytest.raises(ConflictError) as exc_int:
+        pstore.prepare_task_cleanup(
+            CleanupPrepareRequest(
+                task_id=int_tid,
+                operator_waived_offline_machine={"node-a": "offline_on_intervention"},
+            ),
+            actor=_cli_actor("node-b"),
+            updated_at=t_after_res,
+            reclaimer_clock=_clock(t_after_res),
+        )
+    assert exc_int.value.code == "cleanup_obligation_terminal"
+
+
+def test_cleanup_waiver_atomic_locks_clock_replay_budget_and_late_ack(tmp_path: Path) -> None:
+    """Regression suite for Astra Round 1 findings: H1, H2, H3, M3, M4, L1."""
+    from contextlib import contextmanager
+
+    from qqtools.plugins.qexp.kernel import AttemptId, Digest
+    from qqtools.plugins.qexp.project.cleanup import CleanupAckRequest
+    from qqtools.plugins.qexp.project.obligations import CommitObligationStepRequest
+
+    shared_root = tmp_path / "proj" / ".qexp"
+    pstore = ProjectStore(shared_root, storage=DurableStore())
+    pstore.initialize_project(actor=_cli_actor("node-b"), updated_at=_T0)
+    for idx, name in enumerate(("node-a", "node-b", "node-c"), start=1):
+        pstore.register_machine(
+            RegisterMachineRequest(
+                machine_name=MachineName(name),
+                runtime_id=RuntimeId(f"{idx:064x}"),
+                shared_root=shared_root,
+                host_id=HostId("1" * 64),
+                lease_ttl_seconds=600.0,
+                now_utc=_T0,
+            ),
+            actor=_cli_actor(name),
+        )
+    admin_ops.repair_project(shared_root, machine_name="node-b", actor=_cli_actor("node-b"))
+    reg_a = pstore.reader.read_machine_registration(MachineName("node-a"))
+    assert reg_a is not None and reg_a.lease_expires_at is not None
+    exp_a = datetime.fromisoformat(reg_a.lease_expires_at.replace("Z", "+00:00"))
+    t_expired = _T1 + timedelta(hours=1)
+
+    # L1: positional CleanupPrepareRequest preserves due_at as 7th argument.
+    pos_req = CleanupPrepareRequest(
+        TaskId("222222222222"),
+        None,
+        None,
+        (),
+        {},
+        {},
+        _T1,
+        None,
+    )
+    assert pos_req.due_at == _T1.isoformat().replace("+00:00", "Z")
+    assert pos_req.operator_waived_offline_machine == {}
+
+    # H3: clock_skew_allowance_seconds cannot weaken policy.max_clock_skew_seconds floor.
+    t_within_policy_skew = exp_a + timedelta(seconds=1.0)
+    with pytest.raises(ConflictError) as exc_floor:
+        pstore.validate_cleanup_waivers(
+            {},
+            offline_waivers={"node-a": "skew_floor_test"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=t_within_policy_skew,
+            reclaimer_clock=_clock(t_within_policy_skew),
+            clock_skew_allowance_seconds=0.0,
+        )
+    assert exc_floor.value.code == "cannot_waive_eligible_machine"
+
+    # H3: stale clock observation with explicit now_utc and now_monotonic=None is rejected.
+    stale_clk = _clock(t_expired - timedelta(seconds=60))
+    with pytest.raises(ConflictError) as exc_stale:
+        pstore.validate_cleanup_waivers(
+            {},
+            offline_waivers={"node-a": "stale_clock"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=t_expired,
+            reclaimer_clock=stale_clk,
+        )
+    assert exc_stale.value.code == "reclaimer_clock_unhealthy"
+
+    # H3: future clock observation ahead of now_utc beyond policy skew is rejected.
+    future_clk = _clock(t_expired + timedelta(seconds=10))
+    with pytest.raises(ConflictError) as exc_future:
+        pstore.validate_cleanup_waivers(
+            {},
+            offline_waivers={"node-a": "future_clock"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=t_expired,
+            reclaimer_clock=future_clk,
+        )
+    assert exc_future.value.code == "reclaimer_clock_unhealthy"
+
+    # H1: spy on acquire_specs to verify atomic single-stack lock acquisition:
+    # MACHINE(67, EX) + PROJECT_CONFIG(69, SH) + OBLIGATIONS(70, EX) on existing obligation,
+    # and MACHINE(67, EX) + PROJECT_CONFIG(69, SH) on fresh prepare.
+    recorded_stacks: list[list[tuple[str, str]]] = []
+    orig_acquire = pstore.locks.acquire_specs
+
+    @contextmanager
+    def _spy_acquire(specs):  # type: ignore[no-untyped-def]
+        recorded_stacks.append([(spec.key.canonical_path, spec.mode) for spec in specs])
+        with orig_acquire(specs) as acqs:
+            yield acqs
+
+    pstore.locks.acquire_specs = _spy_acquire  # type: ignore[method-assign]
+    try:
+        # Existing 2-machine obligation (node-a + node-c) stays awaiting_acks after waiving node-a.
+        two_tid = _submit_task(pstore, name="two-peer-task", placement_machines=("node-a", "node-c"))
+        pstore.cancel_task(two_tid, terminate_running=False, actor=_cli_actor("node-b"), updated_at=_T0)
+        prep_two = pstore.prepare_task_cleanup(
+            CleanupPrepareRequest(task_id=two_tid),
+            actor=_cli_actor("node-b"),
+            updated_at=_T0,
+        )
+        recorded_stacks.clear()
+        prep_waived_a = pstore.prepare_task_cleanup(
+            CleanupPrepareRequest(
+                task_id=two_tid,
+                operator_waived_offline_machine={"node-a": "offline_reason_A"},
+            ),
+            actor=_cli_actor("node-b"),
+            updated_at=t_expired,
+            reclaimer_clock=_clock(t_expired),
+        )
+        assert prep_waived_a.all_required_acknowledged is False
+        assert prep_waived_a.acknowledgements["node-a"]["waived_reason"] == "operator_waived_offline_machine"
+        mach_a_path = pstore.locks.machine_key(MachineName("node-a")).canonical_path
+        cfg_path = pstore.locks.project_config_key().canonical_path
+        obl_path = pstore.locks.obligations_key().canonical_path
+        assert any(
+            (mach_a_path, "exclusive") in stack and (cfg_path, "shared") in stack for stack in recorded_stacks
+        ), f"Expected Stage 1 67(EX)+69(SH) lock stack, got {recorded_stacks!r}"
+        assert any((obl_path, "exclusive") in stack for stack in recorded_stacks), (
+            f"Expected Stage 2 70(EX) lock acquisition, got {recorded_stacks!r}"
+        )
+
+        # Fresh prepare with offline waiver acquires 67(EX) + 69(SH).
+        fresh_tid = _submit_task(pstore, name="fresh-lock-check", placement_machines=("node-a",))
+        pstore.cancel_task(fresh_tid, terminate_running=False, actor=_cli_actor("node-b"), updated_at=_T0)
+        recorded_stacks.clear()
+        pstore.prepare_task_cleanup(
+            CleanupPrepareRequest(
+                task_id=fresh_tid,
+                operator_waived_offline_machine={"node-a": "fresh_reason"},
+            ),
+            actor=_cli_actor("node-b"),
+            updated_at=t_expired,
+            reclaimer_clock=_clock(t_expired),
+        )
+        assert any(
+            (mach_a_path, "exclusive") in stack and (cfg_path, "shared") in stack for stack in recorded_stacks
+        ), f"Expected 67(EX)+69(SH) on fresh prepare, got {recorded_stacks!r}"
+    finally:
+        pstore.locks.acquire_specs = orig_acquire  # type: ignore[method-assign]
+
+    # M3: replay identical waiver after peer reconnects/renews lease succeeds idempotently;
+    # conflicting reason or waiver kind fails closed with cleanup_plan_mismatch.
+    t_reconnected = t_expired + timedelta(minutes=5)
+    pstore.register_machine(
+        RegisterMachineRequest(
+            machine_name=MachineName("node-a"),
+            runtime_id=RuntimeId(f"{1:064x}"),
+            shared_root=shared_root,
+            host_id=HostId("1" * 64),
+            registration_generation=reg_a.registration_generation,
+            lease_ttl_seconds=600.0,
+            now_utc=t_reconnected,
+        ),
+        actor=_cli_actor("node-a"),
+    )
+    replay_ok = pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(
+            task_id=two_tid,
+            operator_waived_offline_machine={"node-a": "offline_reason_A"},
+        ),
+        actor=_cli_actor("node-b"),
+        updated_at=t_reconnected,
+        reclaimer_clock=_clock(t_reconnected),
+    )
+    assert replay_ok.acknowledgements["node-a"]["operator_waiver_reason"] == "offline_reason_A"
+
+    with pytest.raises(ConflictError) as exc_reason_diff:
+        pstore.prepare_task_cleanup(
+            CleanupPrepareRequest(
+                task_id=two_tid,
+                operator_waived_offline_machine={"node-a": "offline_reason_B"},
+            ),
+            actor=_cli_actor("node-b"),
+            updated_at=t_reconnected,
+            reclaimer_clock=_clock(t_reconnected),
+        )
+    assert exc_reason_diff.value.code == "cleanup_plan_mismatch"
+
+    with pytest.raises(ConflictError) as exc_kind_diff:
+        pstore.prepare_task_cleanup(
+            CleanupPrepareRequest(
+                task_id=two_tid,
+                operator_waived_unregistered_machine={"node-a": "offline_reason_A"},
+            ),
+            actor=_cli_actor("node-b"),
+            updated_at=t_reconnected,
+            reclaimer_clock=_clock(t_reconnected),
+        )
+    assert exc_kind_diff.value.code == "cleanup_plan_mismatch"
+
+    # H2: late real ACK from waived peer node-a succeeds idempotently across awaiting_acks,
+    # ready_to_finalize, COMPLETED, and GC'd tombstone (no KeyError, preserves waiver provenance).
+    late_ack_req = CleanupAckRequest(
+        obligation_id=prep_two.obligation_id,
+        task_id=two_tid,
+        machine_name=MachineName("node-a"),
+        proof_kind="verified_no_local_residue",
+        receipt_id="rcpt-late-node-a",
+        receipt_digest=Digest("a" * 64),
+        verified_attempt_ids=frozenset(),
+        acknowledged_at=t_reconnected.isoformat().replace("+00:00", "Z"),
+    )
+    ack_awaiting = pstore.record_cleanup_ack(late_ack_req, actor=_cli_actor("node-a"))
+    assert ack_awaiting.status == "already_recorded"
+    assert ack_awaiting.all_required_acknowledged is False
+    obl_check = pstore.reader.read_obligation_item(prep_two.obligation_id, ensure_durable=True)
+    assert obl_check is not None
+    assert obl_check.payload["acknowledgements"]["node-a"]["waived"] is True
+    assert obl_check.payload["acknowledgements"]["node-a"]["waived_reason"] == "operator_waived_offline_machine"
+
+    # Waive node-c so obligation moves to ready_to_finalize, then replay node-a's late real ACK.
+    pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(
+            task_id=two_tid,
+            operator_waived_offline_machine={"node-c": "offline_c"},
+        ),
+        actor=_cli_actor("node-b"),
+        updated_at=t_reconnected,
+        reclaimer_clock=_clock(t_reconnected),
+    )
+    ack_ready = pstore.record_cleanup_ack(late_ack_req, actor=_cli_actor("node-a"))
+    assert ack_ready.status == "already_recorded"
+    assert ack_ready.all_required_acknowledged is True
+
+    # Finalize to COMPLETED, then replay node-a's late real ACK.
+    drain_two = admin_ops.clean_project(
+        shared_root,
+        task_ids=(two_tid,),
+        machine_name="node-b",
+        prepare_only=False,
+        max_steps=16,
+        actor=_cli_actor("node-b"),
+    )
+    assert drain_two["obligations_drained"] is True
+    obl_done = pstore.reader.read_obligation_item(prep_two.obligation_id, ensure_durable=True)
+    assert obl_done is not None and obl_done.state == "COMPLETED"
+    ack_completed = pstore.record_cleanup_ack(late_ack_req, actor=_cli_actor("node-a"))
+    assert ack_completed.status == "already_recorded"
+    assert ack_completed.all_required_acknowledged is True
+
+    # Delete obligation cell (simulating post-completion GC) -> tombstone still settles late real ACK.
+    obl_dir = pstore.layout.obligation_item_dir(prep_two.obligation_id)
+    for child in list(obl_dir.iterdir()):
+        child.unlink()
+    assert pstore.reader.read_obligation_item(prep_two.obligation_id, ensure_durable=True) is None
+    ack_gcd = pstore.record_cleanup_ack(late_ack_req, actor=_cli_actor("node-a"))
+    assert ack_gcd.status == "already_recorded"
+    assert ack_gcd.all_required_acknowledged is True
+
+    # M3: crash-recovery (task.control.cleanup_pending=True with obligation missing) + offline waiver.
+    crash_tid = _submit_task(pstore, name="crash-recover-task", placement_machines=("node-c",))
+    pstore.cancel_task(crash_tid, terminate_running=False, actor=_cli_actor("node-b"), updated_at=_T0)
+    prep_crash = pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(task_id=crash_tid),
+        actor=_cli_actor("node-b"),
+        updated_at=_T0,
+    )
+    crash_obl_rec = pstore.reader.read_obligation_item(prep_crash.obligation_id, ensure_durable=True)
+    assert crash_obl_rec is not None
+    # Retire via a fresh clean obligation store simulation: delete obligation item & reset outbox isn't needed
+    # if we test via INTERVENTION vs missing; instead remove the obligation item files and outbox entry cleanly
+    # by testing fresh task with manual cleanup_pending? Better: use prepare_task_cleanup on an obligation that
+    # has been marked INTERVENTION concurrently during commit.
+    pstore._obligation_store.commit_obligation_step(
+        CommitObligationStepRequest(
+            expected_key=crash_obl_rec.key,
+            tx_id=TxId("tx-term-crash"),
+            next_state="INTERVENTION",
+            next_phase=crash_obl_rec.phase,
+            next_cursor=dict(crash_obl_rec.cursor),
+            next_due_at=t_reconnected,
+            retry_count=1,
+            idle_blocking=False,
+            updated_at=t_reconnected,
+        ),
+        actor=_cli_actor("node-b"),
+    )
+    with pytest.raises(ConflictError) as exc_term:
+        pstore.prepare_task_cleanup(
+            CleanupPrepareRequest(
+                task_id=crash_tid,
+                operator_waived_offline_machine={"node-c": "after_terminal"},
+            ),
+            actor=_cli_actor("node-b"),
+            updated_at=t_reconnected,
+            reclaimer_clock=_clock(t_reconnected),
+        )
+    assert exc_term.value.code == "cleanup_obligation_terminal"
+
+    # M4: projected tombstone exceeding TOMBSTONE_MAX_BYTES (8 KiB) fails closed BEFORE mutating task or obligation.
+    # 11 unacked peers fit comfortably within 8 KiB with reserved ACK space (~6.5 KiB), whereas 11 * 480-byte
+    # waiver reasons + provenance exceed 8 KiB (~8.5 KiB).
+    many_offline = tuple(MachineName(f"ghost-{i:02d}") for i in range(11))
+    for idx, m_name in enumerate(many_offline, start=10):
+        pstore.register_machine(
+            RegisterMachineRequest(
+                machine_name=m_name,
+                runtime_id=RuntimeId(f"{idx:064x}"),
+                shared_root=shared_root,
+                host_id=HostId("4" * 64),
+                lease_ttl_seconds=60.0,
+                now_utc=_T0,
+            ),
+            actor=_cli_actor(m_name.value),
+        )
+    big_reason = "r" * 480
+    big_waivers = {m.value: big_reason for m in many_offline}
+    big_tid = _submit_task(pstore, name="big-tombstone-fresh", placement_machines=tuple(m.value for m in many_offline))
+    pstore.cancel_task(big_tid, terminate_running=False, actor=_cli_actor("node-b"), updated_at=_T0)
+    with pytest.raises(ConflictError) as exc_big_fresh:
+        pstore.prepare_task_cleanup(
+            CleanupPrepareRequest(
+                task_id=big_tid,
+                operator_waived_offline_machine=big_waivers,
+            ),
+            actor=_cli_actor("node-b"),
+            updated_at=t_expired,
+            reclaimer_clock=_clock(t_expired),
+        )
+    assert exc_big_fresh.value.code == "cleanup_tombstone_too_large"
+    task_after_big = pstore.reader.read_task(big_tid, ensure_durable=True)
+    assert task_after_big is not None and task_after_big.control.cleanup_pending is False
+
+    # Existing obligation adding waivers that exceed 8 KiB fails closed leaving obligation unmutated.
+    prep_big_existing = pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(task_id=big_tid),
+        actor=_cli_actor("node-b"),
+        updated_at=_T0,
+    )
+    with pytest.raises(ConflictError) as exc_big_exist:
+        pstore.prepare_task_cleanup(
+            CleanupPrepareRequest(
+                task_id=big_tid,
+                operator_waived_offline_machine=big_waivers,
+            ),
+            actor=_cli_actor("node-b"),
+            updated_at=t_expired,
+            reclaimer_clock=_clock(t_expired),
+        )
+    assert exc_big_exist.value.code == "cleanup_tombstone_too_large"
+    obl_after_big = pstore.reader.read_obligation_item(prep_big_existing.obligation_id, ensure_durable=True)
+    assert obl_after_big is not None and obl_after_big.payload.get("acknowledgements") == {}
+
+
+def test_cleanup_waiver_r2_clock_jump_mixed_budget_locks_crash_and_forged_waiver(tmp_path: Path) -> None:
+    """Regression suite for Astra Round 2 findings: H1, M1, M3, M4, and true crash-recovery."""
+    from unittest.mock import patch
+
+    from qqtools.plugins.qexp.kernel import AttemptId, Digest
+    from qqtools.plugins.qexp.project.cleanup import CleanupAckRequest, is_valid_waiver_acknowledgement
+    from qqtools.plugins.qexp.project.obligations import CommitObligationStepRequest
+
+    shared_root = tmp_path / "proj" / ".qexp"
+    pstore = ProjectStore(shared_root, storage=DurableStore())
+    pstore.initialize_project(actor=_cli_actor("node-b"), updated_at=_T0)
+    for idx, name in enumerate(("node-a", "node-b", "node-c"), start=1):
+        pstore.register_machine(
+            RegisterMachineRequest(
+                machine_name=MachineName(name),
+                runtime_id=RuntimeId(f"{idx:064x}"),
+                shared_root=shared_root,
+                host_id=HostId("1" * 64),
+                lease_ttl_seconds=600.0,
+                now_utc=_T0,
+            ),
+            actor=_cli_actor(name),
+        )
+    admin_ops.repair_project(shared_root, machine_name="node-b", actor=_cli_actor("node-b"))
+    reg_a = pstore.reader.read_machine_registration(MachineName("node-a"))
+    assert reg_a is not None and reg_a.lease_expires_at is not None
+    exp_a = datetime.fromisoformat(reg_a.lease_expires_at.replace("Z", "+00:00"))
+
+    def _clk_at(at: datetime, mono: float) -> ClockObservation:
+        return ClockObservation(
+            observation_id="obs-r2-clock",
+            provider=ClockProviderKind.CHRONY,
+            observed_at=at,
+            monotonic_observed_at=mono,
+            boot_id=BootId("00000000-0000-4000-8000-000000000001"),
+            lower_error_seconds=0.0,
+            upper_error_seconds=0.01,
+            max_drift_rate=1e-4,
+            provider_margin_seconds=0.005,
+        )
+
+    # H1-a: Large forward wall-clock jump (wall_age=11s, mono_age=1s) rejected even if lease looks expired.
+    obs_before_exp = exp_a - timedelta(seconds=5)
+    with pytest.raises(ConflictError) as exc_fwd:
+        pstore.validate_cleanup_waivers(
+            {},
+            offline_waivers={"node-a": "fwd_jump"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=obs_before_exp + timedelta(seconds=11),
+            reclaimer_clock=_clk_at(obs_before_exp, 100.0),
+            now_monotonic=101.0,
+        )
+    assert exc_fwd.value.code == "reclaimer_clock_unhealthy"
+
+    # M4: Explicit now_utc WITHOUT now_monotonic STILL enforces monotonic forward-jump guard!
+    with pytest.raises(ConflictError) as exc_fwd_no_mono:
+        pstore.validate_cleanup_waivers(
+            {},
+            offline_waivers={"node-a": "fwd_jump_no_mono"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=obs_before_exp + timedelta(seconds=11),
+            reclaimer_clock=_clock(obs_before_exp),
+        )
+    assert exc_fwd_no_mono.value.code == "reclaimer_clock_unhealthy"
+
+    # H1-b: Sub-skew forward wall-clock step cannot advance reclaim time past observed_at + mono_age.
+    # Policy max_clock_skew_seconds default is 1.0s. Obs taken at exp_a + 0.6s.
+    # Real elapsed mono=0.2s (observed_at + mono = exp_a + 0.8s < exp_a + 1.0s).
+    # Wall jumped forward +0.8s to exp_a + 1.4s (divergence=0.6s < 1.0s skew, yet wall > exp_a + 1.0s).
+    obs_sub = exp_a + timedelta(seconds=0.6)
+    with pytest.raises(ConflictError) as exc_sub_fwd:
+        pstore.validate_cleanup_waivers(
+            {},
+            offline_waivers={"node-a": "sub_skew_fwd"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=obs_sub + timedelta(seconds=0.8),
+            reclaimer_clock=_clk_at(obs_sub, 100.0),
+            now_monotonic=100.2,
+        )
+    assert exc_sub_fwd.value.code == "cannot_waive_eligible_machine"
+
+    # H1-c: Wall-clock rollback > skew rejected.
+    obs_expired = exp_a + timedelta(seconds=20)
+    with pytest.raises(ConflictError) as exc_rb:
+        pstore.validate_cleanup_waivers(
+            {},
+            offline_waivers={"node-a": "rollback"},
+            local_machine_name=MachineName("node-b"),
+            now_utc=obs_expired - timedelta(seconds=5),
+            reclaimer_clock=_clk_at(obs_expired, 100.0),
+            now_monotonic=101.0,
+        )
+    assert exc_rb.value.code == "reclaimer_clock_unhealthy"
+
+    # H1-d: Normal small drift passes cleanly once expired beyond skew + bound.
+    ok_res = pstore.validate_cleanup_waivers(
+        {},
+        offline_waivers={"node-a": "normal_drift"},
+        local_machine_name=MachineName("node-b"),
+        now_utc=obs_expired + timedelta(seconds=1.002),
+        reclaimer_clock=_clk_at(obs_expired, 100.0),
+        now_monotonic=101.0,
+    )
+    assert ok_res == {"node-a": "normal_drift"}
+
+    # M4 + H1 commit-instant lock checks:
+    # - During find_first_owned_task: MACHINE(67, EX) & PROJECT_CONFIG(69, SH) held, OBLIGATIONS(70) NOT held!
+    # - During commit_obligation_step: MACHINE(67, EX) & PROJECT_CONFIG(69, SH) & OBLIGATIONS(70, EX) ALL held!
+    lock_tid = _submit_task(pstore, name="lock-instant-check", placement_machines=("node-a",))
+    pstore.cancel_task(lock_tid, terminate_running=False, actor=_cli_actor("node-b"), updated_at=_T0)
+    pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(task_id=lock_tid),
+        actor=_cli_actor("node-b"),
+        updated_at=_T0,
+    )
+    mach_a_path = pstore.locks.machine_key(MachineName("node-a")).canonical_path
+    cfg_path = pstore.locks.project_config_key().canonical_path
+    obl_path = pstore.locks.obligations_key().canonical_path
+    scan_held_snapshots: list[dict[str, str]] = []
+    commit_held_snapshots: list[dict[str, str]] = []
+
+    from qqtools.plugins.qexp.project import cleanup as cleanup_mod
+
+    orig_find = cleanup_mod.find_first_owned_task
+    orig_commit = pstore._obligation_store.commit_obligation_step
+
+    def _spy_find(*args, **kwargs):  # type: ignore[no-untyped-def]
+        scan_held_snapshots.append({k.canonical_path: m for k, m in pstore.locks.held_locks() if k.domain == "shared"})
+        return orig_find(*args, **kwargs)
+
+    def _spy_commit(*args, **kwargs):  # type: ignore[no-untyped-def]
+        commit_held_snapshots.append(
+            {k.canonical_path: m for k, m in pstore.locks.held_locks() if k.domain == "shared"}
+        )
+        return orig_commit(*args, **kwargs)
+
+    t_exp = _T1 + timedelta(hours=1)
+    with (
+        patch.object(cleanup_mod, "find_first_owned_task", side_effect=_spy_find),
+        patch.object(pstore._obligation_store, "commit_obligation_step", side_effect=_spy_commit),
+    ):
+        pstore.prepare_task_cleanup(
+            CleanupPrepareRequest(
+                task_id=lock_tid,
+                operator_waived_offline_machine={"node-a": "lock_timing_verified"},
+            ),
+            actor=_cli_actor("node-b"),
+            updated_at=t_exp,
+            reclaimer_clock=_clock(t_exp),
+        )
+    assert len(scan_held_snapshots) == 1
+    assert scan_held_snapshots[0].get(mach_a_path) == "exclusive"
+    assert scan_held_snapshots[0].get(cfg_path) == "shared"
+    assert obl_path not in scan_held_snapshots[0], "find_first_owned_task must NOT hold OBLIGATIONS(70)!"
+    assert len(commit_held_snapshots) == 1
+    assert commit_held_snapshots[0].get(mach_a_path) == "exclusive"
+    assert commit_held_snapshots[0].get(cfg_path) == "shared"
+    assert commit_held_snapshots[0].get(obl_path) == "exclusive"
+
+    # M1: Mixed waivers + remaining unacked required machines reserving space for future ACKs fails > 8 KiB.
+    # Use 12 peers: 9 waived peers with 450-byte reasons fit comfortably within 8 KiB by themselves
+    # (verified explicitly below!), while reserving worst-case ACK/lifecycle space for the 3 remaining
+    # unacked peers pushes projected tombstone past 8192 bytes!
+    from qqtools.plugins.qexp.project.cleanup import build_waiver_acknowledgement
+    from qqtools.plugins.qexp.project.layout import TOMBSTONE_MAX_BYTES
+    from qqtools.plugins.qexp.project.task_cell import TaskTombstone
+    from qqtools.plugins.qexp.storage import canonical_json_bytes
+
+    mixed_peers = tuple(MachineName(f"mix-{i:02d}") for i in range(12))
+    for idx, m_name in enumerate(mixed_peers, start=30):
+        pstore.register_machine(
+            RegisterMachineRequest(
+                machine_name=m_name,
+                runtime_id=RuntimeId(f"{idx:064x}"),
+                shared_root=shared_root,
+                host_id=HostId("5" * 64),
+                lease_ttl_seconds=60.0,
+                now_utc=_T0,
+            ),
+            actor=_cli_actor(m_name.value),
+        )
+    mixed_tid = _submit_task(pstore, name="mixed-budget-task", placement_machines=tuple(m.value for m in mixed_peers))
+    pstore.cancel_task(mixed_tid, terminate_running=False, actor=_cli_actor("node-b"), updated_at=_T0)
+    partial_waivers = {m.value: "w" * 450 for m in mixed_peers[:9]}
+
+    # Explicitly assert that the 9 waiver entries WITHOUT placeholders for the 3 unacked peers fit <= 8192 bytes!
+    waivers_only_acks = {}
+    for m in mixed_peers[:9]:
+        r_m = pstore.reader.read_machine_registration(m)
+        assert r_m is not None
+        waivers_only_acks[m.value] = build_waiver_acknowledgement(
+            acknowledged_at=t_exp.isoformat().replace("+00:00", "Z"),
+            waived_reason="operator_waived_offline_machine",
+            waived_by_machine=MachineName("node-b"),
+            operator_waiver_reason=partial_waivers[m.value],
+            registration_generation=r_m.registration_generation.value,
+            lease_expires_at=r_m.lease_expires_at,
+        )
+    unreserved_tomb = TaskTombstone(
+        task_id=mixed_tid,
+        cleanup_obligation_id=OperationId(f"cleanup-{mixed_tid.value}"),
+        cleaned_at=t_exp.isoformat().replace("+00:00", "Z"),
+        cleaned_by_machine=MachineName("m" * 64),
+        final_task_rev=Revision(3),
+        required_machines=mixed_peers,
+        last_attempt_number=0,
+        fencing_epoch=0,
+        acknowledgements=waivers_only_acks,
+    )
+    assert len(canonical_json_bytes(unreserved_tomb.to_dict())) <= TOMBSTONE_MAX_BYTES
+
+    with pytest.raises(ConflictError) as exc_mix_fresh:
+        pstore.prepare_task_cleanup(
+            CleanupPrepareRequest(
+                task_id=mixed_tid,
+                operator_waived_offline_machine=partial_waivers,
+            ),
+            actor=_cli_actor("node-b"),
+            updated_at=t_exp,
+            reclaimer_clock=_clock(t_exp),
+        )
+    assert exc_mix_fresh.value.code == "cleanup_tombstone_too_large"
+    assert pstore.reader.read_task(mixed_tid, ensure_durable=True).control.cleanup_pending is False
+
+    # Same mixed budget check when adding waivers to an existing awaiting_acks obligation.
+    prep_mix = pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(task_id=mixed_tid),
+        actor=_cli_actor("node-b"),
+        updated_at=_T0,
+    )
+    with pytest.raises(ConflictError) as exc_mix_exist:
+        pstore.prepare_task_cleanup(
+            CleanupPrepareRequest(
+                task_id=mixed_tid,
+                operator_waived_offline_machine=partial_waivers,
+            ),
+            actor=_cli_actor("node-b"),
+            updated_at=t_exp,
+            reclaimer_clock=_clock(t_exp),
+        )
+    assert exc_mix_exist.value.code == "cleanup_tombstone_too_large"
+    obl_mix = pstore.reader.read_obligation_item(prep_mix.obligation_id, ensure_durable=True)
+    assert obl_mix is not None and obl_mix.payload.get("acknowledgements") == {}
+
+    # M1-b: record_cleanup_ack also rejects a real ACK whose superset verified_attempt_ids pushes tombstone > 8 KiB.
+    huge_attempts = frozenset(AttemptId(task_id=mixed_tid, attempt_number=n) for n in range(1, 321))
+    huge_ack_res = pstore.record_cleanup_ack(
+        CleanupAckRequest(
+            obligation_id=prep_mix.obligation_id,
+            task_id=mixed_tid,
+            machine_name=mixed_peers[0],
+            proof_kind="cleanup_receipt",
+            receipt_id="rcpt-huge-superset",
+            receipt_digest=Digest("d" * 64),
+            verified_attempt_ids=huge_attempts,
+            acknowledged_at=t_exp.isoformat().replace("+00:00", "Z"),
+        ),
+        actor=_cli_actor(mixed_peers[0].value),
+    )
+    assert huge_ack_res.status == "rejected"
+
+    # True crash-recovery test: task.control.cleanup_pending=True while obligation was never enqueued.
+    crash_tid = _submit_task(pstore, name="true-crash-window", placement_machines=("node-c",))
+    pstore.cancel_task(crash_tid, terminate_running=False, actor=_cli_actor("node-b"), updated_at=_T0)
+    with patch.object(
+        pstore._obligation_store,
+        "enqueue_obligation",
+        side_effect=RuntimeError("simulated_crash_before_enqueue"),
+    ):
+        with pytest.raises(RuntimeError, match="simulated_crash_before_enqueue"):
+            pstore.prepare_task_cleanup(
+                CleanupPrepareRequest(task_id=crash_tid),
+                actor=_cli_actor("node-b"),
+                updated_at=_T0,
+            )
+    crashed_task = pstore.reader.read_task(crash_tid, ensure_durable=True)
+    assert crashed_task is not None and crashed_task.control.cleanup_pending is True
+    assert crashed_task.control.cleanup_op_id is not None
+    assert pstore.reader.read_obligation_item(crashed_task.control.cleanup_op_id, ensure_durable=True) is None
+
+    recovered = pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(
+            task_id=crash_tid,
+            operator_waived_offline_machine={"node-c": "recovered_after_crash"},
+        ),
+        actor=_cli_actor("node-b"),
+        updated_at=t_exp,
+        reclaimer_clock=_clock(t_exp),
+    )
+    assert recovered.created is False
+    assert recovered.all_required_acknowledged is True
+    assert recovered.acknowledgements["node-c"]["operator_waiver_reason"] == "recovered_after_crash"
+
+    # M3: Strict waiver validation rejects unknown reason & missing provenance; record_cleanup_ack rejects without KeyError.
+    assert not is_valid_waiver_acknowledgement({"waived": True, "waived_reason": "unknown"})
+    assert not is_valid_waiver_acknowledgement(
+        {
+            "waived": True,
+            "waived_reason": "operator_waived_offline_machine",
+            "acknowledged_at": _T1.isoformat().replace("+00:00", "Z"),
+            "waived_by_machine": "node-b",
+            "operator_waiver_reason": "missing_lease_and_gen",
+        }
+    )
+    forged_tid = _submit_task(pstore, name="forged-waiver-task", placement_machines=("node-a",))
+    pstore.cancel_task(forged_tid, terminate_running=False, actor=_cli_actor("node-b"), updated_at=_T0)
+    prep_forged = pstore.prepare_task_cleanup(
+        CleanupPrepareRequest(task_id=forged_tid),
+        actor=_cli_actor("node-b"),
+        updated_at=_T0,
+    )
+    obl_forged = pstore.reader.read_obligation_item(prep_forged.obligation_id, ensure_durable=True)
+    assert obl_forged is not None
+    from qqtools.plugins.qexp.kernel import WaitScope
+
+    pstore._obligation_store.commit_obligation_step(
+        CommitObligationStepRequest(
+            expected_key=obl_forged.key,
+            tx_id=TxId("tx-inject-forged"),
+            next_state="WAITING",
+            next_phase="awaiting_acks",
+            next_cursor=dict(obl_forged.cursor),
+            next_due_at=_T1,
+            retry_count=0,
+            idle_blocking=False,
+            wait_scope=WaitScope.PEER_LOCAL,
+            payload_updates={"acknowledgements": {"node-a": {"waived": True, "waived_reason": "unknown"}}},
+            updated_at=_T1,
+        ),
+        actor=_cli_actor("node-b"),
+    )
+    forged_ack = pstore.record_cleanup_ack(
+        CleanupAckRequest(
+            obligation_id=prep_forged.obligation_id,
+            task_id=forged_tid,
+            machine_name=MachineName("node-a"),
+            proof_kind="verified_no_local_residue",
+            receipt_id="rcpt-forged-check",
+            receipt_digest=Digest("f" * 64),
+            verified_attempt_ids=frozenset(),
+            acknowledged_at=_T1.isoformat().replace("+00:00", "Z"),
+        ),
+        actor=_cli_actor("node-a"),
+    )
+    assert forged_ack.status == "rejected"
+
+    # R3 H1: Malformed waiver MUST NOT trigger finalization/tombstone creation or task deletion!
+    from qqtools.plugins.qexp.kernel import WorkBudgetPolicy
+    from qqtools.plugins.qexp.project.cleanup import FinalizeTaskCleanupStepRequest
+    from qqtools.plugins.qexp.projections.runner import ObligationRunner, RunnerContext, WorkBudget
+
+    fin_forged = pstore.finalize_task_cleanup_step(
+        FinalizeTaskCleanupStepRequest(prep_forged.obligation_id, forged_tid, cleaned_at=_T1),
+        budget=WorkBudget(WorkBudgetPolicy(), clock_ns=time.monotonic_ns),
+        actor=_cli_actor("node-b"),
+    )
+    assert fin_forged.status == "intervention"
+    assert pstore.reader.read_task_tombstone(forged_tid, ensure_durable=True) is None
+    assert pstore.reader.read_task(forged_tid, ensure_durable=True) is not None
+
+    # Advancing via ObligationRunner transitions the malformed-waiver obligation to INTERVENTION without deleting Task.
+    obl_forged_cur = pstore.reader.read_obligation_item(prep_forged.obligation_id, ensure_durable=True)
+    assert obl_forged_cur is not None
+    runner_ctx = RunnerContext(
+        project_id=pstore.reader.read_project_identity().project_id,
+        layout=pstore.layout,
+        local_machine_name=MachineName("node-b"),
+        store=pstore,
+        reader=pstore.reader,
+        now_utc=lambda: _T1,
+        locks=pstore.locks.hierarchy,
+    )
+    ObligationRunner().advance_step(
+        runner_ctx,
+        WorkBudget(WorkBudgetPolicy(), clock_ns=time.monotonic_ns),
+        actor=_cli_actor("node-b"),
+        expected_key=obl_forged_cur.key,
+    )
+    obl_forged_after = pstore.reader.read_obligation_item(prep_forged.obligation_id, ensure_durable=True)
+    assert obl_forged_after is not None and obl_forged_after.state == "INTERVENTION"
+    assert pstore.reader.read_task_tombstone(forged_tid, ensure_durable=True) is None
+    assert pstore.reader.read_task(forged_tid, ensure_durable=True) is not None
+
+
+def test_frozen_large_cleanup_accepts_short_acks(tmp_path: Path) -> None:
+    import time
+    from unittest.mock import patch
+
+    from qqtools.plugins.qexp.kernel import AttemptId, Digest, WorkBudget, WorkBudgetPolicy
+    from qqtools.plugins.qexp.project import cleanup
+
+    store = ProjectStore(tmp_path / ".qexp", storage=DurableStore())
+    actor = _cli_actor("node-b")
+    store.initialize_project(actor=actor, updated_at=_T0)
+    peers = tuple(f"peer-{n:02d}" for n in range(20))
+    tid = _submit_task(store, name="many", placement_machines=peers)
+    store.cancel_task(tid, terminate_running=False, actor=actor, updated_at=_T0)
+    req = CleanupPrepareRequest(task_id=tid)
+    with pytest.raises(ConflictError, match="size limit"):
+        store.prepare_task_cleanup(req, actor=actor, updated_at=_T0)
+    # Model a plan frozen before waiver reservation was introduced.
+    with patch.object(cleanup, "_placeholder_pending_ack_entry", return_value={}):
+        prep = store.prepare_task_cleanup(req, actor=actor, updated_at=_T0)
+    for name in peers:
+        res = store.record_cleanup_ack(
+            cleanup.CleanupAckRequest(
+                obligation_id=prep.obligation_id,
+                task_id=tid,
+                machine_name=MachineName(name),
+                proof_kind="cleanup_receipt",
+                receipt_id="short",
+                receipt_digest=Digest("a" * 64),
+                verified_attempt_ids=frozenset(),
+                acknowledged_at=_T0.isoformat().replace("+00:00", "Z"),
+            ),
+            actor=_cli_actor(name),
+        )
+        assert res.status == "recorded"
+    record = store.reader.read_obligation_item(prep.obligation_id)
+    entry = record.payload["acknowledgements"][peers[0]]
+    assert cleanup.is_valid_cleanup_acknowledgement(entry, task_id=tid)
+    for change in (
+        {"proof_kind": "unknown"},
+        {"verified_attempt_ids": ["malformed"]},
+        {"verified_attempt_ids": [AttemptId(TaskId("222222222222"), 1).value]},
+    ):
+        assert not cleanup.is_valid_cleanup_acknowledgement({**entry, **change}, task_id=tid)
+    out = store.finalize_task_cleanup_step(
+        cleanup.FinalizeTaskCleanupStepRequest(prep.obligation_id, tid),
+        actor=actor,
+        budget=WorkBudget(WorkBudgetPolicy(soft_deadline_ms=5000), clock_ns=time.monotonic_ns),
+    )
+    assert out.status == "completed"
+    assert len(store.reader.read_task_tombstone(tid).acknowledgements) == 20

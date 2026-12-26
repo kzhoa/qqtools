@@ -974,6 +974,8 @@ def test_local_blocker_dedup_deferral_and_ack_before_retire(tmp_path: Path) -> N
         dispatch._rhealth[bk1] = RegistrationRenewalHealth(bk1, status="renewed", last_renewed_mono=2.0)
 
         # P1-3: generic ADVANCE_OBLIGATION_STEP(obligation_id=None) suppressed during 5s deferral.
+        # Isolate cleanup dispatch from periodic scope probes the fake port does not answer.
+        reactor._obs_backoff_until[bk1] = float("inf")
         reactor.run_once(now_mono=3.0, now_wall=1_766_365_203.0)
         assert not any(
             r.operation_kind is OperationKind.ADVANCE_OBLIGATION_STEP and r.payload.obligation_id is None
@@ -2571,6 +2573,7 @@ def test_no_free_capacity_and_overdue_scope_refresh_do_not_starve_gpu_lane(tmp_p
         dispatch._sync_roster()
         dispatch._snaps[bk1].due = 999.0
         st.bindings[bk1].snapshot_instance_id = st.instance_id
+        st.bindings[bk1].outbox_revision = 1
         st.bindings[bk1].outbox_tail_confirmed = True
         dispatch._rhealth[bk1] = RegistrationRenewalHealth(bk1, status="renewed", last_renewed_mono=10.0)
         reactor._working_set.mark_lane_state(
@@ -2648,6 +2651,7 @@ def test_no_free_capacity_and_overdue_scope_refresh_do_not_starve_gpu_lane(tmp_p
                 verdict=ProofVerdict.VERIFIED,
                 scope_vector_digest=DIG_1,
                 has_demand=True,
+                outbox_revision=1,
                 quiescent=False,
             ),
         )

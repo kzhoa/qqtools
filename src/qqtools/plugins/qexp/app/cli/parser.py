@@ -2095,6 +2095,14 @@ def _add_admin_parser(commands: argparse._SubParsersAction[Any]) -> None:
         metavar="MACHINE",
         help="Waive cleanup ack for legacy offline machine.",
     )
+    clean.add_argument(
+        "--waive-offline-machine",
+        action="append",
+        default=[],
+        dest="waive_offline_machines",
+        metavar="MACHINE",
+        help="Waive cleanup ack for a lease-expired registered peer without unresolved shared work.",
+    )
     _add_dry_run(clean, "Preview cleanup candidates without deleting metadata.")
 
     op = _leaf(

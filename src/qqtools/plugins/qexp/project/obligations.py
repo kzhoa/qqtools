@@ -1375,12 +1375,19 @@ class ObligationStore:
 
     @contextmanager
     def _with_write_locks(self, mutation_fence: MutationFence | None) -> Iterator[None]:
-        specs = (
-            LockSpec(self._locks.schema_key(), "shared", create=False),
-            LockSpec(self._locks.obligations_key(), "exclusive"),
-        )
+        held = {key.canonical_path: mode for key, mode in self._locks.held_locks() if key.domain == "shared"}
+        specs: list[LockSpec] = []
+        schema_key = self._locks.schema_key()
+        if schema_key.canonical_path not in held:
+            specs.append(LockSpec(schema_key, "shared", create=False))
+        obl_key = self._locks.obligations_key()
+        if held.get(obl_key.canonical_path) != "exclusive":
+            specs.append(LockSpec(obl_key, "exclusive"))
         with storage.fenced_mutations(mutation_fence):
             storage.check_mutation_fence(self._layout.obligations_dir)
+            if not specs:
+                yield
+                return
             with self._locks.acquire_specs(specs) as acquisitions:
                 if not acquisitions or any(not acq.acquired for acq in acquisitions):
                     _fail("obligations_lock_unavailable", "Failed to acquire obligations locks.")
@@ -2358,6 +2365,37 @@ class ObligationStore:
                 return ()
             resolved = self._read_outbox_unlocked(ensure_durable=ensure_durable) if outbox is None else outbox
             return self._read_outbox_page_refs_unlocked(resolved, ensure_durable=ensure_durable)
+
+    def read_retired_obligation(
+        self,
+        obligation_id: OperationId,
+        *,
+        generation: Generation | int = 1,
+    ) -> Mapping[str, Any] | None:
+        gen_val = (
+            generation.value
+            if isinstance(generation, Generation)
+            else kernel.require_strict_int(generation, "generation", min_value=1)
+        )
+        path = self._layout.obligation_retired_dir / f"{obligation_id.value}.{gen_val}.json"
+        try:
+            raw = self._storage.read_json_limited(
+                path,
+                max_bytes=OBLIGATION_RETIRED_MAX_BYTES,
+                record_type="obligation_retired",
+            )
+        except FileNotFoundError:
+            return None
+        if (
+            raw.get("obligation_id") != obligation_id.value
+            or type(raw.get("generation")) is not int
+            or raw.get("generation") != gen_val
+        ):
+            _fail(
+                "corrupt_obligation_retired",
+                f"Retired obligation record at {path} disagrees with ({obligation_id.value!r}, gen={gen_val}).",
+            )
+        return raw
 
     def read_obligation_item(
         self, obligation_id: OperationId, *, ensure_durable: bool = False

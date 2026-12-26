@@ -161,6 +161,7 @@ def build_pinned_cleanup_ack_payload(
     expected_cursor_digest: _k.Digest | None = None,
     expected_progress_rev: _k.Revision | None = None,
     draining_only: bool = False,
+    outbox_continuation: str | None = None,
 ) -> _iso.AdvanceObligationStepRequestPayload:
     """Build a pinned #11 ``task_cleanup`` payload with ``len(completed_local_cleanup_acks) == 1``."""
     wire_ack = to_wire_cleanup_ack_evidence(evidence, expected_intent=intent)
@@ -174,6 +175,7 @@ def build_pinned_cleanup_ack_payload(
         expected_progress_rev,
         draining_only,
         (wire_ack,),
+        outbox_continuation=outbox_continuation,
     )
 
 

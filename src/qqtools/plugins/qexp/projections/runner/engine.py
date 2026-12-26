@@ -481,7 +481,9 @@ def _expected_ack_payload_match(
     exempted = record.payload.get("exempted_machines", {})
     exp_phase = "ready_to_finalize" if all(m in new_acks or m in exempted for m in required) else "awaiting_acks"
     exp_state = "PENDING" if exp_phase == "ready_to_finalize" else "WAITING"
-    exp_cursor = {"stage": exp_phase, "fences_pushed": False, "remaining_dirs": []}
+    from ...project.cleanup import cleanup_cursor
+
+    exp_cursor = cleanup_cursor()
     return (
         latest.state == exp_state
         and latest.phase == exp_phase

@@ -19,6 +19,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 from ..kernel import (
@@ -715,6 +716,11 @@ class ProjectTruthReader:
         return self._rank_authority.read_bounds(ensure_durable=ensure_durable)
 
     # --- Obligations ---
+
+    def read_retired_obligation(
+        self, obligation_id: OperationId, *, generation: Generation | int = 1
+    ) -> Mapping[str, Any] | None:
+        return self._obligation_store.read_retired_obligation(obligation_id, generation=generation)
 
     def read_obligation_item(
         self,
@@ -1971,22 +1977,42 @@ class ProjectStore:
         self,
         waivers: Mapping[str, str],
         *,
+        offline_waivers: Mapping[str, str] = MappingProxyType({}),
         local_machine_name: MachineName | None = None,
         ensure_durable: bool = False,
+        now_utc: datetime | None = None,
+        reclaimer_clock: ClockObservation | None = None,
+        clock_skew_allowance_seconds: float | None = None,
+        now_monotonic: float | None = None,
     ) -> Mapping[str, str]:
         from .cleanup import validate_cleanup_waivers as _validate_waivers
 
         return _validate_waivers(
             self._registration_store,
             waivers,
+            offline_waivers=offline_waivers,
             local_machine_name=local_machine_name,
             tasks=self._task_store,
             layout=self._layout,
             ensure_durable=ensure_durable,
+            now_utc=now_utc,
+            reclaimer_clock=reclaimer_clock,
+            clock_skew_allowance_seconds=clock_skew_allowance_seconds,
+            now_monotonic=now_monotonic,
         )
 
-    def assess_cleanup_eligibility(self, task_ids: Sequence[TaskId]) -> dict[str, Any]:
-        return self._services().cleanup_service.assess_cleanup_eligibility(task_ids)
+    def assess_cleanup_eligibility(
+        self,
+        task_ids: Sequence[TaskId],
+        *,
+        waived_unregistered_machines: Sequence[str] = (),
+        waived_offline_machines: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        return self._services().cleanup_service.assess_cleanup_eligibility(
+            task_ids,
+            waived_unregistered_machines=waived_unregistered_machines,
+            waived_offline_machines=waived_offline_machines,
+        )
 
     def precheck_successor_registration(
         self,
@@ -2019,6 +2045,9 @@ class ProjectStore:
         updated_at: datetime | str | None = None,
         fence: MutationFence | None = None,
         verify_reverse_coverage: Callable[[TaskId], None] | None = None,
+        reclaimer_clock: ClockObservation | None = None,
+        clock_skew_allowance_seconds: float | None = None,
+        now_monotonic: float | None = None,
     ) -> CleanupPrepared:
         return self._services().cleanup_service.prepare_task_cleanup(
             req,
@@ -2026,6 +2055,9 @@ class ProjectStore:
             updated_at=updated_at,
             fence=fence,
             verify_reverse_coverage=verify_reverse_coverage,
+            reclaimer_clock=reclaimer_clock,
+            clock_skew_allowance_seconds=clock_skew_allowance_seconds,
+            now_monotonic=now_monotonic,
         )
 
     def record_cleanup_ack(
@@ -2043,11 +2075,13 @@ class ProjectStore:
         *,
         budget: WorkBudget,
         actor: VerifiedActor,
+        verify_reverse_coverage: Callable[[TaskId], ReasonRef | None] | None = None,
         fence: MutationFence | None = None,
     ) -> ObligationBusinessStepResult:
         return self._services().cleanup_service.finalize_task_cleanup_step(
             req,
             budget=budget,
+            verify_reverse_coverage=verify_reverse_coverage,
             actor=actor,
             fence=fence,
         )

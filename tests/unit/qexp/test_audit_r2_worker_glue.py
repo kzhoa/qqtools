@@ -939,7 +939,7 @@ def test_rt11_worker_supplies_durable_eligibility_and_avoids_peer_starvation(tmp
     if "box1" in peer_item.payload.get("required_machines", ()):
         acks = dict(peer_item.payload.get("acknowledgements", {}))
         acks["box1"] = {
-            "proof_kind": "empty_local_state",
+            "proof_kind": "verified_no_local_residue",
             "receipt_id": "rcpt-m1",
             "receipt_digest": "a" * 64,
             "verified_attempt_ids": [],
@@ -1690,3 +1690,397 @@ def test_b4_r4_active_structurally_infeasible_gather_recovers_from_empty_outbox(
     assert hit.payload.progress_scope is k.ProgressScope.OBLIGATION_COMPLETE
     assert hit.reason == k.ReasonRef("projections", "gather_recovery_released_to_idle")
     assert store.reader.read_gather_slot(_M1, ensure_durable=True).phase == "IDLE"
+
+
+def test_late_real_cleanup_ack_after_offline_waiver_retires_cleanly_in_worker(tmp_path: Path) -> None:
+    """H2 end-to-end: reconnecting peer submitting a real cleanup ACK after offline waiver settles cleanly."""
+    from qqtools.plugins.qexp.app.commands import admin_ops
+
+    res = setup_lifecycle.init_project(tmp_path / "shared", project_id="proj-r2-glue")
+    durable = s.DurableStore()
+    forwarder = worker_entry._ForwardingSink()
+    store = p.ProjectStore(res.shared_root, storage=durable, projection_sink=forwarder)
+    cli_m2 = k.VerifiedActor.for_principal(k.PrincipalKind.CLI, machine_name=_M2)
+    forwarder.attach(ProjectionSinkImpl(store, default_actor=cli_m2, storage=durable, locks=store.locks))
+    t_past = _T0 - timedelta(hours=2)
+    store.register_machine(
+        p.RegisterMachineRequest(
+            machine_name=_M1,
+            runtime_id=k.RuntimeId("1" * 64),
+            shared_root=res.shared_root,
+            host_id=k.HostId("host-1"),
+            registration_generation=k.Incarnation("gen-1"),
+            lease_ttl_seconds=60.0,
+            now_utc=t_past,
+        ),
+        actor=cli_m2,
+    )
+    store.register_machine(
+        p.RegisterMachineRequest(
+            machine_name=_M2,
+            runtime_id=k.RuntimeId("2" * 64),
+            shared_root=res.shared_root,
+            host_id=k.HostId("host-2"),
+            registration_generation=k.Incarnation("gen-2"),
+            lease_ttl_seconds=3600.0,
+            now_utc=_T0,
+        ),
+        actor=cli_m2,
+    )
+    _submit_task(store, cli_m2, "333333333333", lane=k.Lane.CPU, cpus=1)
+    store.cancel_task(k.TaskId("333333333333"), terminate_running=False, actor=cli_m2, updated_at=_T0)
+    admin_ops.repair_project(res.shared_root, machine_name=_M2.value, actor=cli_m2)
+
+    prep = store.prepare_task_cleanup(
+        p.CleanupPrepareRequest(task_id=k.TaskId("333333333333")),
+        actor=cli_m2,
+        updated_at=_T0,
+    )
+    clk = k.ClockObservation(
+        observation_id="clk-waive-m1",
+        provider=k.ClockProviderKind.CHRONY,
+        observed_at=_T0,
+        monotonic_observed_at=100.0,
+        boot_id=_BOOT,
+        lower_error_seconds=0.0,
+        upper_error_seconds=0.01,
+        max_drift_rate=1e-4,
+        provider_margin_seconds=0.005,
+    )
+    store.prepare_task_cleanup(
+        p.CleanupPrepareRequest(
+            task_id=k.TaskId("333333333333"),
+            operator_waived_offline_machine={_M1.value: "box1_offline"},
+        ),
+        actor=cli_m2,
+        updated_at=_T0,
+        reclaimer_clock=clk,
+        now_monotonic=100.0,
+    )
+    obl_ready = store.reader.read_obligation_item(prep.obligation_id, ensure_durable=True)
+    assert obl_ready is not None and obl_ready.phase == "ready_to_finalize"
+
+    ctx_m1 = _call_ctx(store, _M1, runtime_root=tmp_path / "rt-m1", reg_gen="gen-1", runtime_digit="1")
+    wire_ack = iso.LocalCleanupAckEvidence(
+        proof_kind="verified_no_local_residue",
+        receipt_id="rcpt-m1-late",
+        receipt_digest=k.Digest("b" * 64),
+        cleaned_acquisition_ids=(),
+        verified_attempt_ids=(),
+        completed_at=_T0.isoformat().replace("+00:00", "Z"),
+    )
+    ack_payload = iso.AdvanceObligationStepRequestPayload(
+        obligation_id=prep.obligation_id,
+        obligation_kind="task_cleanup",
+        generation=obl_ready.generation,
+        phase="awaiting_acks",
+        completed_local_cleanup_acks=(wire_ack,),
+    )
+
+    # Stage 1: obligation is ready_to_finalize with waiver -> worker returns COMMITTED so dispatch retires pending ack.
+    resp_ready = worker_entry._handle_advance_obligation(
+        ctx_m1,
+        _envelope(ctx_m1, iso.OperationKind.ADVANCE_OBLIGATION_STEP, ack_payload, "late-ack-ready"),
+        _budget(),
+    )
+    assert resp_ready.effect_status is k.EffectStatus.COMMITTED
+    obl_after_ready = store.reader.read_obligation_item(prep.obligation_id, ensure_durable=True)
+    assert obl_after_ready is not None
+    assert obl_after_ready.payload["acknowledgements"][_M1.value]["waived_reason"] == "operator_waived_offline_machine"
+
+    # Stage 2: obligation is COMPLETED -> worker still returns COMMITTED via durable waiver check.
+    drain = admin_ops.clean_project(
+        res.shared_root,
+        task_ids=(k.TaskId("333333333333"),),
+        machine_name=_M2.value,
+        prepare_only=False,
+        max_steps=16,
+        actor=cli_m2,
+    )
+    assert drain["obligations_drained"] is True
+    obl_done = store.reader.read_obligation_item(prep.obligation_id, ensure_durable=True)
+    assert obl_done is not None and obl_done.state == "COMPLETED"
+    resp_done = worker_entry._handle_advance_obligation(
+        ctx_m1,
+        _envelope(ctx_m1, iso.OperationKind.ADVANCE_OBLIGATION_STEP, ack_payload, "late-ack-done"),
+        _budget(),
+    )
+    assert resp_done.effect_status is k.EffectStatus.COMMITTED
+
+    # Stage 3: obligation item GC'd after completion -> worker verifies durable TaskTombstone and returns COMMITTED.
+    obl_dir = store.layout.obligation_item_dir(prep.obligation_id)
+    for child in list(obl_dir.iterdir()):
+        child.unlink()
+    assert store.reader.read_obligation_item(prep.obligation_id, ensure_durable=True) is None
+    resp_gcd = worker_entry._handle_advance_obligation(
+        ctx_m1,
+        _envelope(ctx_m1, iso.OperationKind.ADVANCE_OBLIGATION_STEP, ack_payload, "late-ack-gcd"),
+        _budget(),
+    )
+    assert resp_gcd.effect_status is k.EffectStatus.COMMITTED
+    assert resp_gcd.payload.progress_scope is k.ProgressScope.OBLIGATION_COMPLETE
+
+
+def test_worker_rejects_forged_or_non_completed_terminal_waivers_and_recovers_custom_op_id(tmp_path: Path) -> None:
+    """M3 + L1: worker rejects unknown/incomplete waivers and INTERVENTION/SUPERSEDED, and recovers custom op ID."""
+    from qqtools.plugins.qexp.app.commands import admin_ops
+    from qqtools.plugins.qexp.project.obligations import CommitObligationStepRequest
+
+    res = setup_lifecycle.init_project(tmp_path / "shared", project_id="proj-r2-glue")
+    durable = s.DurableStore()
+    forwarder = worker_entry._ForwardingSink()
+    store = p.ProjectStore(res.shared_root, storage=durable, projection_sink=forwarder)
+    cli_m2 = k.VerifiedActor.for_principal(k.PrincipalKind.CLI, machine_name=_M2)
+    forwarder.attach(ProjectionSinkImpl(store, default_actor=cli_m2, storage=durable, locks=store.locks))
+    t_past = _T0 - timedelta(hours=2)
+    store.register_machine(
+        p.RegisterMachineRequest(
+            machine_name=_M1,
+            runtime_id=k.RuntimeId("1" * 64),
+            shared_root=res.shared_root,
+            host_id=k.HostId("host-1"),
+            registration_generation=k.Incarnation("gen-1"),
+            lease_ttl_seconds=60.0,
+            now_utc=t_past,
+        ),
+        actor=cli_m2,
+    )
+    store.register_machine(
+        p.RegisterMachineRequest(
+            machine_name=_M2,
+            runtime_id=k.RuntimeId("2" * 64),
+            shared_root=res.shared_root,
+            host_id=k.HostId("host-2"),
+            registration_generation=k.Incarnation("gen-2"),
+            lease_ttl_seconds=3600.0,
+            now_utc=_T0,
+        ),
+        actor=cli_m2,
+    )
+    clk = k.ClockObservation(
+        observation_id="clk-m3-l1",
+        provider=k.ClockProviderKind.CHRONY,
+        observed_at=_T0,
+        monotonic_observed_at=100.0,
+        boot_id=_BOOT,
+        lower_error_seconds=0.0,
+        upper_error_seconds=0.01,
+        max_drift_rate=1e-4,
+        provider_margin_seconds=0.005,
+    )
+    ctx_m1 = _call_ctx(store, _M1, runtime_root=tmp_path / "rt-m1", reg_gen="gen-1", runtime_digit="1")
+    wire_ack = iso.LocalCleanupAckEvidence(
+        proof_kind="verified_no_local_residue",
+        receipt_id="rcpt-m1-neg",
+        receipt_digest=k.Digest("c" * 64),
+        cleaned_acquisition_ids=(),
+        verified_attempt_ids=(),
+        completed_at=_T0.isoformat().replace("+00:00", "Z"),
+    )
+
+    def _make_domain_ack(obl_id: k.OperationId, tid: k.TaskId, rev: k.Revision) -> pj.LocalCleanupAckEvidence:
+        return pj.LocalCleanupAckEvidence.from_wire_fields(
+            obligation_id=obl_id,
+            task_id=tid,
+            cleanup_revision=rev,
+            machine_name=_M1,
+            proof_kind=wire_ack.proof_kind,
+            receipt_id=wire_ack.receipt_id,
+            receipt_digest=wire_ack.receipt_digest,
+            cleaned_acquisition_ids=wire_ack.cleaned_acquisition_ids,
+            verified_attempt_ids=wire_ack.verified_attempt_ids,
+            completed_at=wire_ack.completed_at,
+            expected_attempt_ids=(),
+        )
+
+    # M3-a & M3-b: forged unknown waiver reason and incomplete provenance rejected by _acks_durably_persisted.
+    for idx, (tid_str, bad_entry) in enumerate(
+        (
+            ("444444444444", {"waived": True, "waived_reason": "unknown"}),
+            (
+                "555555555555",
+                {
+                    "waived": True,
+                    "waived_reason": "operator_waived_offline_machine",
+                    "acknowledged_at": _T0.isoformat().replace("+00:00", "Z"),
+                    "waived_by_machine": _M2.value,
+                },
+            ),
+        )
+    ):
+        _submit_task(store, cli_m2, tid_str, lane=k.Lane.CPU, cpus=1)
+        tid = k.TaskId(tid_str)
+        store.cancel_task(tid, terminate_running=False, actor=cli_m2, updated_at=_T0)
+        admin_ops.repair_project(res.shared_root, machine_name=_M2.value, actor=cli_m2)
+        prep = store.prepare_task_cleanup(p.CleanupPrepareRequest(task_id=tid), actor=cli_m2, updated_at=_T0)
+        obl = store.reader.read_obligation_item(prep.obligation_id, ensure_durable=True)
+        assert obl is not None
+        store._obligation_store.commit_obligation_step(
+            CommitObligationStepRequest(
+                expected_key=obl.key,
+                tx_id=k.TxId(f"tx-bad-waiver-{idx}"),
+                next_state="WAITING",
+                next_phase="awaiting_acks",
+                next_cursor=dict(obl.cursor),
+                next_due_at=_T0,
+                retry_count=0,
+                idle_blocking=False,
+                wait_scope=k.WaitScope.PEER_LOCAL,
+                payload_updates={"acknowledgements": {_M1.value: bad_entry}},
+                updated_at=_T0,
+            ),
+            actor=cli_m2,
+        )
+        assert (
+            worker_entry._acks_durably_persisted(
+                ctx_m1, prep.obligation_id, (_make_domain_ack(prep.obligation_id, tid, prep.final_task_rev),)
+            )
+            is False
+        )
+
+    # M3-c & M3-d: INTERVENTION and SUPERSEDED obligations with valid waiver rejected by _acks_durably_persisted.
+    for idx, (tid_str, term_state) in enumerate((("666666666666", "INTERVENTION"), ("777777777777", "SUPERSEDED"))):
+        _submit_task(store, cli_m2, tid_str, lane=k.Lane.CPU, cpus=1)
+        tid = k.TaskId(tid_str)
+        store.cancel_task(tid, terminate_running=False, actor=cli_m2, updated_at=_T0)
+        admin_ops.repair_project(res.shared_root, machine_name=_M2.value, actor=cli_m2)
+        prep = store.prepare_task_cleanup(
+            p.CleanupPrepareRequest(
+                task_id=tid,
+                operator_waived_offline_machine={_M1.value: f"waived_before_{term_state}"},
+            ),
+            actor=cli_m2,
+            updated_at=_T0,
+            reclaimer_clock=clk,
+            now_monotonic=100.0,
+        )
+        obl = store.reader.read_obligation_item(prep.obligation_id, ensure_durable=True)
+        assert obl is not None
+        store._obligation_store.commit_obligation_step(
+            CommitObligationStepRequest(
+                expected_key=obl.key,
+                tx_id=k.TxId(f"tx-term-state-{idx}"),
+                next_state=term_state,  # type: ignore[arg-type]
+                next_phase=obl.phase,
+                next_cursor=dict(obl.cursor),
+                next_due_at=_T0,
+                retry_count=1,
+                idle_blocking=False,
+                retirement_proof={"reason": term_state} if term_state == "SUPERSEDED" else None,
+                updated_at=_T0,
+            ),
+            actor=cli_m2,
+        )
+        assert (
+            worker_entry._acks_durably_persisted(
+                ctx_m1, prep.obligation_id, (_make_domain_ack(prep.obligation_id, tid, prep.final_task_rev),)
+            )
+            is False
+        )
+
+    # L1: Post-GC recovery for custom obligation_id with empty verified_attempt_ids=() via retirement archive.
+    custom_tid = k.TaskId("888888888888")
+    custom_obl_id = k.OperationId("custom-clean-op-99")
+    _submit_task(store, cli_m2, custom_tid.value, lane=k.Lane.CPU, cpus=1)
+    store.cancel_task(custom_tid, terminate_running=False, actor=cli_m2, updated_at=_T0)
+    admin_ops.repair_project(res.shared_root, machine_name=_M2.value, actor=cli_m2)
+    store.prepare_task_cleanup(
+        p.CleanupPrepareRequest(
+            task_id=custom_tid,
+            obligation_id=custom_obl_id,
+            operator_waived_offline_machine={_M1.value: "custom_op_offline"},
+        ),
+        actor=cli_m2,
+        updated_at=_T0,
+        reclaimer_clock=clk,
+        now_monotonic=100.0,
+    )
+    obl_custom = store.reader.read_obligation_item(custom_obl_id, ensure_durable=True)
+    assert obl_custom is not None
+    # Advance custom obligation to completion via runner so TaskTombstone records cleanup_obligation_id="custom-clean-op-99".
+    runner_ctx = pj.RunnerContext(
+        project_id=k.ProjectId("proj-r2-glue"),
+        layout=store.layout,
+        local_machine_name=_M2,
+        store=store,
+        reader=store.reader,
+        now_utc=lambda: _T0,
+        locks=store.locks.hierarchy,
+    )
+    # GC requires a completed retirement, which can follow the tombstone by several slices.
+    for _ in range(16):
+        obl_cur = store.reader.read_obligation_item(custom_obl_id, ensure_durable=True)
+        assert obl_cur is not None
+        if obl_cur.state == "COMPLETED":
+            break
+        setup_budget = k.WorkBudget(k.WorkBudgetPolicy(), clock_ns=lambda: 0)
+        pj.ObligationRunner().advance_step(runner_ctx, setup_budget, actor=cli_m2, expected_key=obl_cur.key)
+    archive = store.reader.read_retired_obligation(custom_obl_id, generation=obl_custom.generation)
+    assert archive is not None and archive["state"] == "COMPLETED"
+    assert archive["target_id"] == custom_tid.value
+    assert store.reader.read_task_tombstone(custom_tid, ensure_durable=True) is not None
+    # Simulate post-completion GC by removing obligation item files.
+    for child in list(store.layout.obligation_item_dir(custom_obl_id).iterdir()):
+        child.unlink()
+    assert store.reader.read_obligation_item(custom_obl_id, ensure_durable=True) is None
+
+    custom_ack_payload = iso.AdvanceObligationStepRequestPayload(
+        obligation_id=custom_obl_id,
+        obligation_kind="task_cleanup",
+        generation=obl_custom.generation,
+        phase="awaiting_acks",
+        completed_local_cleanup_acks=(wire_ack,),
+    )
+    resp_custom = worker_entry._handle_advance_obligation(
+        ctx_m1,
+        _envelope(ctx_m1, iso.OperationKind.ADVANCE_OBLIGATION_STEP, custom_ack_payload, "late-ack-custom-gc"),
+        _budget(),
+    )
+    assert resp_custom.effect_status is k.EffectStatus.COMMITTED
+    assert resp_custom.payload.progress_scope is k.ProgressScope.OBLIGATION_COMPLETE
+
+    # R3 M3-a: O(1) exact tombstone lookup via cleanup_task_id continuation (as emitted by DispatchCoordinator).
+    hint_payload = iso.AdvanceObligationStepRequestPayload(
+        obligation_id=custom_obl_id,
+        obligation_kind="task_cleanup",
+        generation=obl_custom.generation,
+        phase="awaiting_acks",
+        completed_local_cleanup_acks=(wire_ack,),
+        outbox_continuation=s.canonical_json_bytes({"cleanup_task_id": custom_tid.value}).decode("utf-8"),
+    )
+    resp_hint = worker_entry._handle_advance_obligation(
+        ctx_m1,
+        _envelope(ctx_m1, iso.OperationKind.ADVANCE_OBLIGATION_STEP, hint_payload, "late-ack-custom-hint"),
+        k.WorkBudget(
+            k.WorkBudgetPolicy(operations_limit=1, items_limit=1, initial_batch_size=1),
+            clock_ns=time.monotonic_ns,
+        ),
+    )
+    assert resp_hint.effect_status is k.EffectStatus.COMMITTED
+
+    # No hint and no attempts. Resolve through the real retirement archive, even with a tight budget.
+    import os
+    from unittest.mock import patch
+
+    with patch("os.scandir", wraps=os.scandir) as scan:
+        from dataclasses import replace
+
+        def one_read(payload, label):
+            return worker_entry._handle_advance_obligation(
+                ctx_m1,
+                _envelope(ctx_m1, iso.OperationKind.ADVANCE_OBLIGATION_STEP, payload, label),
+                k.WorkBudget(
+                    k.WorkBudgetPolicy(operations_limit=1, items_limit=1, initial_batch_size=1),
+                    clock_ns=time.monotonic_ns,
+                ),
+            )
+
+        first = one_read(custom_ack_payload, "late-archive")
+        assert first.payload.wait_scope is k.WaitScope.BUDGET_EXHAUSTED
+        assert first.payload.outbox_continuation == hint_payload.outbox_continuation
+        late = one_read(
+            replace(custom_ack_payload, outbox_continuation=first.payload.outbox_continuation), "late-tombstone"
+        )
+    assert all(call.args[0] != store.layout.tombstones_dir for call in scan.call_args_list)
+    assert late.effect_status is k.EffectStatus.COMMITTED
+    assert late.payload.progress_scope is k.ProgressScope.OBLIGATION_COMPLETE

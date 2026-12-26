@@ -157,58 +157,33 @@ def test_cleanup_remove_edges_retry_same_tx_id_bumps_dep_graph_fence_rev(tmp_pat
 
     shard_key = f"{dependency_shard_index(prereq):02x}"
 
-    class _FakeCursor:
-        ref = "page-1"
-        digest = kernel.Digest(storage.canonical_json_digest({"page": 1}))
-
-    class _FakeGraph:
-        graph_rev = 1
-        edge_shards = {shard_key: _FakeCursor()}
-
-    class _FakeEntry:
-        task_id = prereq
-        depends_on = ()
-
-    class _FakePage:
-        items = (_FakeEntry(),)
-        prev_page = None
-
-    cleanup_svc = store._services().cleanup_service
+    cleanup = store._services().cleanup_service
+    graph = cleanup._deps
     tx_id = kernel.TxId("tx-cleanup-retry")
+    revisions = []
+    # Run the real edge remover and interrupt the first page write, after the fence and before CAS.
     with (
-        patch.object(cleanup_svc._deps, "read_dependency_graph", return_value=_FakeGraph()),
-        patch.object(cleanup_svc._deps, "read_dependency_edge_page", return_value=_FakePage()),
-        patch.object(cleanup_svc._deps, "remove_task_edges_locked", return_value=(None, None)),
+        patch.object(graph, "_read_graph_unlocked") as read,
+        patch.object(graph, "_read_shard_entries", return_value={prereq.value: ()}),
+        patch.object(graph, "_write_shard_pages", side_effect=OSError("interrupted write")),
     ):
-        cleanup_svc._remove_edges_and_push_fences(
-            prereq,
-            previous_ready_owner=kernel.ScopeKey(f"ready:group.{gname.value}"),
-            final_task_rev=kernel.Revision(1),
-            tx_id=tx_id,
-            cleaned_at_str=_UTC_STR,
-            actor=actor,
-            fence=None,
-        )
-    first = fences.read_scope_fence(dep_graph_scope, ensure_durable=True)
-    assert first is not None
-
-    with (
-        patch.object(cleanup_svc._deps, "read_dependency_graph", return_value=_FakeGraph()),
-        patch.object(cleanup_svc._deps, "read_dependency_edge_page", return_value=_FakePage()),
-        patch.object(cleanup_svc._deps, "remove_task_edges_locked", return_value=(None, None)),
-    ):
-        cleanup_svc._remove_edges_and_push_fences(
-            prereq,
-            previous_ready_owner=kernel.ScopeKey(f"ready:group.{gname.value}"),
-            final_task_rev=kernel.Revision(1),
-            tx_id=tx_id,
-            cleaned_at_str=_UTC_STR,
-            actor=actor,
-            fence=None,
-        )
-    second = fences.read_scope_fence(dep_graph_scope, ensure_durable=True)
-    assert second is not None
-    assert second.rev.value > first.rev.value
+        read.return_value.graph_rev = 1
+        read.return_value.edge_shards = {shard_key: object()}
+        for _ in range(2):
+            with pytest.raises(OSError, match="interrupted write"):
+                cleanup._remove_edges_and_push_fences(
+                    prereq,
+                    previous_ready_owner=kernel.ScopeKey(f"ready:group.{gname.value}"),
+                    final_task_rev=kernel.Revision(1),
+                    tx_id=tx_id,
+                    cleaned_at_str=_UTC_STR,
+                    actor=actor,
+                    fence=None,
+                )
+            fence = fences.read_scope_fence(dep_graph_scope, ensure_durable=True)
+            assert fence is not None and tx_id.value in fence.pending
+            revisions.append(fence.rev.value)
+    assert revisions[1] > revisions[0]
 
 
 @pytest.mark.parametrize(

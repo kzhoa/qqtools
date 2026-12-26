@@ -132,7 +132,8 @@ def test_t3_p1_2_parse_gpu_spec_accepts_valid_specs() -> None:
     assert handlers_everyday._parse_gpu_spec("0, 2") == ((0, 2), "explicit")
 
 
-def test_t3_p1_2_admin_clean_invalid_waive_machine_exits_2(tmp_path: Path) -> None:
+@pytest.mark.parametrize("flag", ["--waive-unregistered-machine", "--waive-offline-machine"])
+def test_t3_p1_2_admin_clean_invalid_waive_machine_exits_2(tmp_path: Path, flag: str) -> None:
     rt = tmp_path / "rt"
     proj = _proj_res(tmp_path)
     with patch.object(handlers_mgmt_admin, "resolve_project_ctx", return_value=proj):
@@ -142,7 +143,7 @@ def test_t3_p1_2_admin_clean_invalid_waive_machine_exits_2(tmp_path: Path) -> No
                 str(proj.project_root),
                 "admin",
                 "clean",
-                "--waive-unregistered-machine",
+                flag,
                 "bad machine!",
                 "--dry-run",
                 "--json",

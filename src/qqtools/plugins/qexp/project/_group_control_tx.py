@@ -237,30 +237,7 @@ class _GroupControlRuntime:
         *,
         generation: Generation | int = 1,
     ) -> Mapping[str, Any] | None:
-        gen_val = (
-            generation.value
-            if isinstance(generation, Generation)
-            else require_strict_int(generation, "generation", min_value=1)
-        )
-        path = self.deps.layout.obligation_retired_dir / f"{obligation_id.value}.{gen_val}.json"
-        try:
-            raw = self.deps.storage.read_json_limited(
-                path,
-                max_bytes=OBLIGATION_ITEM_MAX_BYTES,
-                record_type="obligation_retired",
-            )
-        except FileNotFoundError:
-            return None
-        if (
-            raw.get("obligation_id") != obligation_id.value
-            or type(raw.get("generation")) is not int
-            or raw.get("generation") != gen_val
-        ):
-            _fail(
-                "corrupt_obligation_retired",
-                f"Retired obligation record at {path} disagrees with ({obligation_id.value!r}, gen={gen_val}).",
-            )
-        return raw
+        return self.deps.obligations.read_retired_obligation(obligation_id, generation=generation)
 
     def obligation_intent_path(self, obligation_id: OperationId) -> Path:
         return self.deps.layout.obligations_dir / "intents" / f"{obligation_id.value}.json"

@@ -197,26 +197,21 @@ def test_a2_4_clean_rejects_task_id_with_older_than(tmp_path: Path) -> None:
 
 
 def test_a2_4_clean_project_passes_cutoff_into_prepare_request(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    captured: list[Any] = []
-
-    class _FakePstore:
-        def __init__(self, *_a: Any, **_kw: Any) -> None:
-            self.layout = SimpleNamespace(shared_root=tmp_path / ".qexp")
-            self.reader = SimpleNamespace(read_obligation_item=lambda *_a, **_kw: None)
-
-        def prepare_task_cleanup(self, req: Any, **_kw: Any) -> Any:
-            captured.append(req)
-            return SimpleNamespace(obligation_id=OperationId("ob-1"))
-
-    monkeypatch.setattr(admin_ops, "ProjectStore", _FakePstore)
+    store = MagicMock()
+    store.layout.shared_root = tmp_path / ".qexp"
+    store.reader.read_task.return_value = None
+    store.reader.read_obligation_item.return_value = None
+    store.prepare_task_cleanup.return_value = SimpleNamespace(obligation_id=OperationId("ob-1"))
+    monkeypatch.setattr(admin_ops, "build_project_store", lambda *a, **kw: store)
+    monkeypatch.setattr(admin_ops, "_build_cleanup_reverse_coverage_verifier", lambda *a: lambda tid: None)
     admin_ops.clean_project(
         tmp_path / ".qexp",
         task_ids=[TaskId(_TID)],
         prepare_only=True,
         older_than_cutoff_utc="2026-01-01T00:00:00Z",
     )
-    assert len(captured) == 1
-    assert captured[0].older_than_cutoff_utc == "2026-01-01T00:00:00Z"
+    store.prepare_task_cleanup.assert_called_once()
+    assert store.prepare_task_cleanup.call_args.args[0].older_than_cutoff_utc == "2026-01-01T00:00:00Z"
 
 
 # ---------------------------------------------------------------------------

@@ -410,7 +410,7 @@ class ProjectionSinkImpl:
         for dep_sc, dep_tx in dep_clean:
             if (dep_sc, dep_tx) not in dep_owned:
                 with self._guard("TaskCleanedEvent.dependency", dep_tx, dep_sc):
-                    self._publisher.publish_deltas(dep_sc, dep_tx, (), applier=_NOOP_APPLIER, actor=actor)
+                    self._dependency_index.settle_covered_cleanup(dep_sc, dep_tx, actor=actor)
         for tid, tx, rev in wakeups:
             self._wake(tid, tx, rev, actor)
 

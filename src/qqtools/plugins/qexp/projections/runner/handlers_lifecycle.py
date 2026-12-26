@@ -16,7 +16,14 @@ from typing import Any, Final
 
 from ... import kernel, project
 from ... import storage as _storage
-from ...project.cleanup import build_waiver_acknowledgement
+from ...project.cleanup import (
+    build_waiver_acknowledgement,
+    check_cleanup_ack_size,
+    cleanup_cursor,
+    is_valid_cleanup_acknowledgement,
+    is_valid_waiver_acknowledgement,
+)
+from ...project.layout import DEPENDENCY_SHARD_COUNT, observation_shard_scope_key
 from ...project.layout import OBLIGATION_ITEM_MAX_BYTES as _OBLIGATION_ITEM_MAX_BYTES
 from ...project.layout import OBLIGATION_OUTBOX_MAX_BYTES as _OBLIGATION_OUTBOX_MAX_BYTES
 from ...project.obligations import OBLIGATION_RETIRED_MAX_BYTES as _OBLIGATION_RETIRED_MAX_BYTES
@@ -324,39 +331,97 @@ def _record_local_ack(
 def _prove_zero_dependents(
     ctx: RunnerContext,
     task_id: kernel.TaskId,
-    durable: _storage.DurableStore,
-) -> tuple[bool, kernel.ReasonRef | None]:
-    locks = ctx.store.locks
-    specs = (
-        project.LockSpec(locks.schema_key(), "shared", create=False),
-        project.LockSpec(locks.dependency_graph_key(), "exclusive"),
-    )
+) -> kernel.ReasonRef | None:
+    """Called under the graph lock protecting the first tombstone commit."""
     try:
-        with locks.acquire_specs(specs) as acquisitions:
-            if any(not acq.acquired for acq in acquisitions):
-                return False, _cov.ProjectionReasonCode.INDEX_UNAVAILABLE.to_ref()
-            dep_index = _deps.DependencyIndex(
-                ctx.layout,
-                project_id=ctx.project_id,
-                storage=durable,
-                locks=ctx.store.locks,
-                reader=ctx.reader,
-                project_store=ctx.store,
-            )
-            dependents = dep_index.prove_dependents_for_cleanup(task_id)
+        index = _deps.DependencyIndex(
+            ctx.layout,
+            project_id=ctx.project_id,
+            storage=_storage.DurableStore(),
+            locks=ctx.store.locks,
+            reader=ctx.reader,
+            project_store=ctx.store,
+        )
+        if index.prove_dependents_for_cleanup(task_id):
+            return kernel.ReasonRef(_cov.PROJECTIONS_REASON_NAMESPACE, "task_has_live_dependents")
     except _PASSTHROUGH_ERRORS:
         raise
     except _PROOF_ERRORS as exc:
         reason = getattr(exc, "reason", None)
+        return reason if type(reason) is kernel.ReasonRef else _cov.ProjectionReasonCode.INDEX_UNAVAILABLE.to_ref()
+    return None
+
+
+def _finish_cleanup_views(
+    ctx: RunnerContext,
+    record: project.ObligationRecord,
+    proof: Mapping[str, Any],
+    budget: WorkBudget,
+    actor: kernel.VerifiedActor,
+) -> dict[str, Any] | None:
+    """Finish missed publications before retirement. Removed edges no longer identify their old shards."""
+    tid = kernel.TaskId(record.target_id)
+    tx = kernel.TxId(proof["tx_id"])
+    owner = record.payload.get("previous_ready_owner")
+    scopes = [observation_shard_scope_key(tid)]
+    if owner:
+        scopes.append(kernel.ScopeKey(owner))
+    scopes.append(kernel.ScopeKey("dep:graph"))
+    scopes.extend(kernel.ScopeKey(f"dep:{i:02x}") for i in range(DEPENDENCY_SHARD_COUNT))
+    durable = _storage.DurableStore()
+    publisher = _cov.MonotonicProjectionPublisher(
+        ctx.store, project_id=ctx.project_id, storage=durable, locks=ctx.store.locks
+    )
+
+    def pending(scope: kernel.ScopeKey) -> bool:
+        fence = ctx.reader.read_scope_fence(scope, ensure_durable=True)
         return (
-            False,
-            reason if type(reason) is kernel.ReasonRef else _cov.ProjectionReasonCode.INDEX_UNAVAILABLE.to_ref(),
+            fence is not None
+            and not fence.pending_empty
+            and any(intent.tx_id == tx for intent in publisher.read_all_pending_intents(fence, ensure_durable=True))
         )
-    finally:
-        locks.assert_stack_empty()
-    if dependents:
-        return False, kernel.ReasonRef(_cov.PROJECTIONS_REASON_NAMESPACE, "task_has_live_dependents")
-    return True, None
+
+    start = kernel.require_strict_int(
+        record.cursor.get("scope_index", 0), "scope_index", min_value=0, max_value=len(scopes) - 1
+    )
+    for i in range(start, len(scopes)):
+        scope = scopes[i]
+        raw = record.cursor.get("rebuild_cursor") if i == start else None
+        admitted, dirty = _admit_budget_op(budget, lambda _, sc=scope: pending(sc))
+        if not admitted:
+            return cleanup_cursor(scope_index=i, rebuild_cursor=raw)
+        if not dirty:
+            continue
+        domain = project.scope_domain(scope)
+        if scope.value == "dep:graph":
+            graph = ctx.reader.read_dependency_graph(ensure_durable=True)
+            publisher.publish_deltas(
+                scope, tx, (), actor=actor, domain_meta_updates={"covered_graph_rev": graph.graph_rev}
+            )
+        elif domain == "dependency":
+            index = _deps.DependencyIndex(ctx.layout, project_store=ctx.store, storage=durable, publisher=publisher)
+            if raw is None and index.settle_covered_cleanup(scope, tx, actor=actor):
+                if pending(scope):
+                    return cleanup_cursor(scope_index=i)
+                continue
+            parsed, raw = _parse_rebuild_cursor(domain, scope, raw)
+            sub = _rebuild_budget(budget, domain)
+            if sub is None:
+                return cleanup_cursor(scope_index=i, rebuild_cursor=raw)
+            status, raw, _, _ = _run_resumable_rebuild_step(ctx, scope, domain, durable, sub, parsed, actor, only_tx=tx)
+            if status != "completed":
+                return cleanup_cursor(scope_index=i, rebuild_cursor=raw)
+        else:
+            rev = proof["final_task_rev"]
+            delta = _cov.MonotonicDelta(tx, tid.value, (rev, 1), "delete", tombstone_bit=1)
+            if domain == "observation":
+                apply = _obs.ObservationIndex(ctx.layout, project_store=ctx.store, storage=durable).apply_task_deltas
+            else:
+                apply = _ready.ReadyIndex(ctx.layout, project_store=ctx.store, storage=durable).apply_ready_deltas
+            apply(scope, tx, (delta,), actor=actor)
+        if pending(scope):
+            return cleanup_cursor(scope_index=i)
+    return None
 
 
 def handle_task_cleanup(
@@ -446,7 +511,7 @@ def handle_task_cleanup(
                 obligation,
                 "PENDING",
                 obligation.phase,
-                obligation.cursor,
+                cleanup_cursor(**obligation.cursor),
                 progress_scope=ProgressScope.SHARED if recorded_acks else ProgressScope.NONE,
                 wait_scope=WaitScope.BUDGET_EXHAUSTED,
                 items=items_processed,
@@ -471,8 +536,10 @@ def handle_task_cleanup(
     acks_by_machine = {str(m): dict(v) for m, v in current.payload.get("acknowledgements", {}).items()}
     verified_existing_ack = any(
         isinstance(entry := acks_by_machine.get(ack.machine_name.value), Mapping)
-        and entry.get("receipt_id") == ack.receipt_id
-        and entry.get("receipt_digest") == ack.receipt_digest.value
+        and (
+            (entry.get("receipt_id") == ack.receipt_id and entry.get("receipt_digest") == ack.receipt_digest.value)
+            or is_valid_waiver_acknowledgement(entry)
+        )
         for ack in replayed_acks
     )
     raw_waiver_after = current.cursor.get("waiver_after_machine")
@@ -496,7 +563,7 @@ def handle_task_cleanup(
             admitted, reg = _admit_budget_op(budget, _read_reg)
             if not admitted:
                 updates = {"acknowledgements": acks_by_machine} if newly_waived else None
-                yield_cur = dict(current.cursor)
+                yield_cur = cleanup_cursor(**current.cursor)
                 if waiver_after is not None:
                     yield_cur["waiver_after_machine"] = waiver_after
                 return _result(
@@ -523,15 +590,13 @@ def handle_task_cleanup(
                         None if reg.superseded_by_generation is None else reg.superseded_by_generation.value
                     ),
                 )
+                check_cleanup_ack_size(current, acks_by_machine, acks_by_machine[machine.value]["acknowledged_at"])
                 newly_waived += 1
             waiver_after = machine.value
 
     # Full waiver pass finished without exhausting budget; clear cursor so earlier machines are re-checked next turn.
-    cursor = (
-        {k: v for k, v in current.cursor.items() if k != "waiver_after_machine"}
-        if "waiver_after_machine" in current.cursor
-        else current.cursor
-    )
+    cursor = cleanup_cursor(**current.cursor)
+    cursor.pop("waiver_after_machine", None)
     if newly_waived:
         unacked_after = [
             m for m in required_machines if m.value not in acks_by_machine and m.value not in exempt_machines
@@ -571,6 +636,29 @@ def handle_task_cleanup(
             retry_after=PEER_LOCAL_RETRY_SECONDS,
             payload_updates=updates,
             idle_blocking=False,
+        )
+
+    def _has_malformed_ack(ack_map: Mapping[str, Mapping[str, Any]]) -> bool:
+        for req_m in required_machines:
+            if req_m.value in exempt_machines or req_m.value not in ack_map:
+                continue
+            if not is_valid_cleanup_acknowledgement(
+                ack_map[req_m.value], task_id=task_id, expected_attempt_ids=expected_attempts.get(req_m.value, ())
+            ):
+                return True
+        return False
+
+    if _has_malformed_ack(acks_by_machine):
+        return _result(
+            current,
+            "INTERVENTION",
+            current.phase,
+            cursor,
+            progress_scope=ProgressScope.NONE,
+            wait_scope=WaitScope.NONE,
+            items=items_processed,
+            idle_blocking=False,
+            reason=project.project_reason(project.ProjectReasonCode.INVARIANT_VIOLATION),
         )
 
     unacked = [m for m in required_machines if m.value not in acks_by_machine and m.value not in exempt_machines]
@@ -683,12 +771,21 @@ def handle_task_cleanup(
             return _already_terminal_result(refreshed or obligation)
         current = refreshed
         # Keep waiver_after_machine cleared after the full waiver pass above.
-        cursor = (
-            {k: v for k, v in current.cursor.items() if k != "waiver_after_machine"}
-            if "waiver_after_machine" in current.cursor
-            else current.cursor
-        )
+        cursor = cleanup_cursor(**current.cursor)
+        cursor.pop("waiver_after_machine", None)
         acks_by_machine = {str(m): dict(v) for m, v in current.payload.get("acknowledgements", {}).items()}
+        if _has_malformed_ack(acks_by_machine):
+            return _result(
+                current,
+                "INTERVENTION",
+                current.phase,
+                cursor,
+                progress_scope=ProgressScope.NONE,
+                wait_scope=WaitScope.NONE,
+                items=items_processed,
+                idle_blocking=False,
+                reason=project.project_reason(project.ProjectReasonCode.INVARIANT_VIOLATION),
+            )
         unacked = [m for m in required_machines if m.value not in acks_by_machine and m.value not in exempt_machines]
 
     progress_so_far = ProgressScope.SHARED if (recorded_acks or verified_existing_ack) else ProgressScope.NONE
@@ -705,25 +802,14 @@ def handle_task_cleanup(
             idle_blocking=False,
         )
 
-    if not (cursor.get("fences_pushed") and ctx.reader.read_task_tombstone(task_id, ensure_durable=True)):
-        zero_deps_ok, why = _prove_zero_dependents(ctx, task_id, _storage.DurableStore())
-        if not zero_deps_ok:
-            return _result(
-                current,
-                "WAITING",
-                "ready_to_finalize",
-                cursor,
-                progress_scope=progress_so_far,
-                wait_scope=WaitScope.SHARED,
-                items=items_processed,
-                retry_after=None,
-                reason=why,
-            )
-
     _assert_no_locks_held(ctx)
     finalize_req = project.FinalizeTaskCleanupStepRequest(current.obligation_id, task_id, cleaned_at=ctx.now_utc())
     finalize_res = ctx.store.finalize_task_cleanup_step(
-        finalize_req, budget=budget, actor=actor, fence=ctx.mutation_fence
+        finalize_req,
+        budget=budget,
+        actor=actor,
+        fence=ctx.mutation_fence,
+        verify_reverse_coverage=lambda tid: _prove_zero_dependents(ctx, tid),
     )
     next_cursor = cursor if finalize_res.next_cursor is None else finalize_res.next_cursor
     next_phase = current.phase if finalize_res.next_phase is None else finalize_res.next_phase
@@ -731,6 +817,18 @@ def handle_task_cleanup(
     reason = finalize_res.reason
 
     if finalize_res.status == "completed":
+        assert finalize_res.retirement_proof is not None
+        resume = _finish_cleanup_views(ctx, current, finalize_res.retirement_proof, budget, actor)
+        if resume is not None:
+            return _result(
+                current,
+                "PENDING",
+                "cleaning_artifacts",
+                resume,
+                progress_scope=ProgressScope.SHARED,
+                wait_scope=WaitScope.BUDGET_EXHAUSTED,
+                items=items_processed + 1,
+            )
         return _result(
             current,
             "COMPLETED",
@@ -937,6 +1035,48 @@ def _parse_rebuild_cursor(
         return None, None
 
 
+def _rebuild_budget(budget: WorkBudget, domain: str) -> WorkBudget | None:
+    snap = budget.snapshot()
+    rem_items = budget.policy.items_limit - snap.items_consumed
+    rem_ops = budget.policy.operations_limit - snap.operations_consumed - snap.operations_reserved
+    rem_bytes = budget.policy.bytes_limit - snap.bytes_consumed - snap.bytes_reserved
+    # Align with project/obligations.py atomic settlement cost model:
+    # pending intent + 2 * item max + 2 * outbox max + 2 * retired max (+ 16 KiB margin).
+    full_reserve_bytes = (
+        _SETTLEMENT_PENDING_INTENT_BYTES
+        + 2 * _OBLIGATION_ITEM_MAX_BYTES
+        + 2 * _OBLIGATION_OUTBOX_MAX_BYTES
+        + 2 * _OBLIGATION_RETIRED_MAX_BYTES
+        + 16 * 1024
+    )
+    settlement_reserve_bytes = (
+        full_reserve_bytes
+        if budget.policy.bytes_limit >= 192 * 1024
+        else max(_SETTLEMENT_HEADROOM_BYTES, budget.policy.bytes_limit // 2)
+    )
+    settlement_ops = min(16, max(_SETTLEMENT_HEADROOM_OPS, rem_ops - 16))
+    deadline_headroom_ms = min(_SETTLEMENT_DEADLINE_HEADROOM_MS, max(1, budget.policy.soft_deadline_ms // 10))
+    sub_deadline_ms = budget.remaining_ms() - deadline_headroom_ms
+    if sub_deadline_ms < 1:
+        return None
+    sub_ops = rem_ops - settlement_ops
+    sub_bytes = rem_bytes - settlement_reserve_bytes
+    min_ops = (
+        _DEP_MIN_REBUILD_STEP_OPS
+        if domain == "dependency"
+        else (_OBS_MIN_REBUILD_STEP_OPS if domain == "observation" else _READY_MIN_REBUILD_STEP_OPS)
+    )
+    if rem_items < 1 or sub_ops < min_ops or sub_bytes < _MIN_REBUILD_SUB_BYTES:
+        return None
+
+    return budget.sub_budget(
+        items_limit=rem_items,
+        operations_limit=sub_ops,
+        bytes_limit=sub_bytes,
+        soft_deadline_ms=sub_deadline_ms,
+    )
+
+
 def _run_resumable_rebuild_step(
     ctx: RunnerContext,
     scope_key: kernel.ScopeKey,
@@ -945,6 +1085,8 @@ def _run_resumable_rebuild_step(
     budget: WorkBudget,
     parsed_cursor: Any | None,
     actor: kernel.VerifiedActor,
+    *,
+    only_tx: kernel.TxId | None = None,
 ) -> tuple[str, dict[str, Any] | None, WaitScope, kernel.ReasonRef | None]:
     """Run one bounded rebuild step under a linked sub-budget reserving Phase-3/4 headroom."""
     if domain == "observation":
@@ -985,6 +1127,7 @@ def _run_resumable_rebuild_step(
         ).rebuild_shard_step(
             scope_key.value.removeprefix("dep:"),
             actor=actor,
+            only_tx=only_tx,
             budget=budget,
             cursor=parsed_cursor,
             updated_at=ctx.now_utc(),
@@ -1163,45 +1306,9 @@ def handle_projection_repair(
             )
 
     if is_leaf and needs_rebuild:
-        snap = budget.snapshot()
-        rem_items = budget.policy.items_limit - snap.items_consumed
-        rem_ops = budget.policy.operations_limit - snap.operations_consumed - snap.operations_reserved
-        rem_bytes = budget.policy.bytes_limit - snap.bytes_consumed - snap.bytes_reserved
-        # Align with project/obligations.py atomic settlement cost model:
-        # pending intent + 2 * item max + 2 * outbox max + 2 * retired max (+ 16 KiB margin).
-        full_reserve_bytes = (
-            _SETTLEMENT_PENDING_INTENT_BYTES
-            + 2 * _OBLIGATION_ITEM_MAX_BYTES
-            + 2 * _OBLIGATION_OUTBOX_MAX_BYTES
-            + 2 * _OBLIGATION_RETIRED_MAX_BYTES
-            + 16 * 1024
-        )
-        settlement_reserve_bytes = (
-            full_reserve_bytes
-            if budget.policy.bytes_limit >= 192 * 1024
-            else max(_SETTLEMENT_HEADROOM_BYTES, budget.policy.bytes_limit // 2)
-        )
-        settlement_ops = min(16, max(_SETTLEMENT_HEADROOM_OPS, rem_ops - 16))
-        deadline_headroom_ms = min(_SETTLEMENT_DEADLINE_HEADROOM_MS, max(1, budget.policy.soft_deadline_ms // 10))
-        sub_deadline_ms = budget.remaining_ms() - deadline_headroom_ms
-        if sub_deadline_ms < 1:
+        rebuild_budget = _rebuild_budget(budget, domain)
+        if rebuild_budget is None:
             return _yield_budget("rebuilding", rebuild_cursor=prev_rebuild_cursor_dict)
-        sub_ops = rem_ops - settlement_ops
-        sub_bytes = rem_bytes - settlement_reserve_bytes
-        min_ops = (
-            _DEP_MIN_REBUILD_STEP_OPS
-            if domain == "dependency"
-            else (_OBS_MIN_REBUILD_STEP_OPS if domain == "observation" else _READY_MIN_REBUILD_STEP_OPS)
-        )
-        if rem_items < 1 or sub_ops < min_ops or sub_bytes < _MIN_REBUILD_SUB_BYTES:
-            return _yield_budget("rebuilding", rebuild_cursor=prev_rebuild_cursor_dict)
-
-        rebuild_budget = budget.sub_budget(
-            items_limit=rem_items,
-            operations_limit=sub_ops,
-            bytes_limit=sub_bytes,
-            soft_deadline_ms=sub_deadline_ms,
-        )
         items_before_rebuild = budget.snapshot().items_consumed
         rebuild_status, next_rebuild_cursor_dict, conflict_wait_scope, conflict_reason = _run_resumable_rebuild_step(
             ctx,

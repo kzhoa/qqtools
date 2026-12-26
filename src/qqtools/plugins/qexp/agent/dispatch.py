@@ -13,7 +13,7 @@ import os
 import secrets
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,6 +61,38 @@ _OBS_ID_KEYS: Final[tuple[str, ...]] = (
 )
 _OBS_CONFLICT_KEYS: Final[frozenset[str]] = frozenset((*_OBS_ID_KEYS, "winner_claimant"))
 _WI, _PR = _iso.WorkIntent, _iso.PortRequest
+_RESPONSE_PAYLOAD_TYPES: Final[Mapping[_iso.OperationKind, type[Any]]] = MappingProxyType(
+    {
+        _OP.VALIDATE_AND_RENEW_REGISTRATION: _iso.ValidateAndRenewRegistrationResponsePayload,
+        _OP.PUBLISH_MACHINE_SNAPSHOT: _iso.PublishMachineSnapshotResponsePayload,
+        _OP.OBSERVE_SCOPE_STATE: _iso.ObserveScopeStateResponsePayload,
+        _OP.OBSERVE_CANDIDATES: _iso.ObserveCandidatesResponsePayload,
+        _OP.COMMIT_CLAIM: _iso.CommitClaimResponsePayload,
+        _OP.AUTHORIZE_LAUNCH: _iso.AuthorizeLaunchResponsePayload,
+        _OP.RECONCILE_TX: _iso.ReconcileTxResponsePayload,
+        _OP.SYNC_RUNNING_ATTEMPT: _iso.SyncRunningAttemptResponsePayload,
+        _OP.COMMIT_TERMINATION_SIGNAL: _iso.CommitTerminationSignalResponsePayload,
+        _OP.COMMIT_TERMINAL_ATTEMPT: _iso.CommitTerminalAttemptResponsePayload,
+        _OP.ADVANCE_OBLIGATION_STEP: _iso.AdvanceObligationStepResponsePayload,
+        _OP.PUBLISH_PROGRESS: _iso.PublishProgressResponsePayload,
+    }
+)
+
+
+def _has_valid_response_payload(ev: _iso.PortEvent[Any]) -> bool:
+    expected = _RESPONSE_PAYLOAD_TYPES.get(ev.operation_kind)
+    return expected is not None and isinstance(ev.payload, expected)
+
+
+def _safe_exception_detail(exc: BaseException, *, max_chars: int = 240) -> str:
+    try:
+        raw = str(exc)
+    except Exception:  # noqa: BLE001 — broken __str__ must never abort recovery.
+        return ""
+    if not raw:
+        return ""
+    cleaned = raw.encode("utf-8", errors="replace").decode("utf-8").replace("\x00", " ").strip()
+    return cleaned[:max_chars]
 
 
 def _same_root(a: os.PathLike[str] | str, b: os.PathLike[str] | str) -> bool:
@@ -455,6 +487,7 @@ class DispatchCoordinator:
         self._port_q: deque[tuple[_iso.WorkIntent, _iso.PortRequest[Any]]] = deque()
         self._renewed: list[_iso.BindingKey] = []
         self._counts, self._lane_deg, self._err_rev = _TickCounters(), False, 0
+        self._submit_faults: dict[tuple[_iso.BindingKey, _iso.OperationKind], tuple[str, int, str, str]] = {}
         self._hang_ep: tuple[str, int] | None = None
         self._hang_rev: int = 0
         self.idle_preemption_requests_total = 0
@@ -653,6 +686,18 @@ class DispatchCoordinator:
         """Return binding keys that already have a queued port request for ``op_kind``."""
         return frozenset(req.binding_key for _, req in self._port_q if req.operation_kind is op_kind)
 
+    def queued_observe_binding_keys(self, *, scope_kinds: frozenset[str] | None = None) -> frozenset[_iso.BindingKey]:
+        """Return binding keys with a queued ``ObserveScopeState`` matching ``scope_kinds``."""
+        out: set[_iso.BindingKey] = set()
+        for _, req in self._port_q:
+            if req.operation_kind is not _OP.OBSERVE_SCOPE_STATE:
+                continue
+            if scope_kinds is None or (
+                isinstance(req.payload, _iso.ObserveScopeStateRequestPayload) and req.payload.scope_kind in scope_kinds
+            ):
+                out.add(req.binding_key)
+        return frozenset(out)
+
     def deferred_cleanup_binding_keys(self, now_mono: float) -> frozenset[_iso.BindingKey]:
         """Return binding keys currently suppressed by shared cleanup deferral."""
         return frozenset(bk for (bk, _), deadline in self._shared_cleanup_defer.items() if now_mono < deadline)
@@ -708,14 +753,61 @@ class DispatchCoordinator:
     def _io_deadline(self, now: float) -> float:
         return max(self._mono(), now) + self._io_timeout_s
 
-    def _rec_err(self, errs: list[str], label: str, exc: Exception, subject_key: str = "dispatch") -> None:
+    def _rec_err(
+        self,
+        errs: list[str],
+        label: str,
+        exc: Exception,
+        subject_key: str = "dispatch",
+        *,
+        extra_details: Mapping[str, Any] | None = None,
+    ) -> _tm.FaultRecord | None:
         errs.append(f"{label}:{type(exc).__name__}")
-        if self._faults is not None:
-            self._err_rev += 1
-            code, det = f"dispatch_{label.replace(':', '_')}_error", {"error_type": type(exc).__name__}
-            self._faults.record(
-                code=code, subject_key=subject_key, source_revision=self._err_rev, observed_at=self._utc(), details=det
-            )
+        if self._faults is None:
+            return None
+        self._err_rev += 1
+        code = f"dispatch_{label.replace(':', '_')}_error"
+        det: dict[str, Any] = {"error_type": type(exc).__name__}
+        if extra_details:
+            det.update(extra_details)
+        return self._faults.record(
+            code=code, subject_key=subject_key, source_revision=self._err_rev, observed_at=self._utc(), details=det
+        )
+
+    def _resolve_submit_fault(
+        self,
+        bk: _iso.BindingKey,
+        op: _iso.OperationKind,
+        *,
+        resolution_reason: str = "later_success_observed",
+    ) -> bool:
+        submit_faults = getattr(self, "_submit_faults", None)
+        tracked = None if submit_faults is None else submit_faults.get((bk, op))
+        if tracked is None:
+            return False
+        if self._faults is None:
+            submit_faults.pop((bk, op), None)
+            return False
+        ep_id, obs_rev, code, subject_key = tracked
+        self._err_rev += 1
+        resolved = self._faults.resolve(
+            episode_id=ep_id,
+            code=code,
+            subject_key=subject_key,
+            expected_observation_rev=obs_rev,
+            source_revision=self._err_rev,
+            resolved_at=self._utc(),
+            resolution_reason=resolution_reason,
+        )
+        if resolved or not any(
+            f.episode_id == ep_id and f.code == code and f.subject_key == subject_key for f in self._faults.active
+        ):
+            submit_faults.pop((bk, op), None)
+        return resolved
+
+    def _record_op_success(self, bk: _iso.BindingKey, op: _iso.OperationKind) -> None:
+        self._arb.record_success(bk, op)
+        self._resolve_submit_fault(bk, op)
 
     def _enqueue_claim_reconcile_ref(self, ref: _ClaimRef) -> None:
         if ref.binding_key in self._st.bindings:
@@ -1427,9 +1519,15 @@ class DispatchCoordinator:
         op = event.operation_kind
         if getattr(meta, "external_owner", False):
             self._external_req_ids.discard(event.request_id)
-            if event.authority_status is _AU.CURRENT and event.effect_status in (_EF.COMMITTED, _EF.PROVEN_NO_EFFECT):
-                self._arb.record_success(event.binding_key, op)
-            elif event.effect_status is _EF.UNKNOWN:
+            if (
+                event.authority_status is _AU.CURRENT
+                and _has_valid_response_payload(event)
+                and event.effect_status in (_EF.COMMITTED, _EF.PROVEN_NO_EFFECT)
+            ):
+                self._record_op_success(event.binding_key, op)
+            elif event.effect_status is _EF.UNKNOWN or (
+                event.authority_status is _AU.CURRENT and not _has_valid_response_payload(event)
+            ):
                 self._arb.record_failure(event.binding_key, op, now_mono=now)
             return False
         if op is _OP.VALIDATE_AND_RENEW_REGISTRATION:
@@ -1450,9 +1548,15 @@ class DispatchCoordinator:
             self._on_authorize_launch(event, meta, now)
         elif op is _OP.PUBLISH_PROGRESS:
             self._on_progress(event, meta, now)
-        elif event.authority_status is _AU.CURRENT and event.effect_status is _EF.COMMITTED:
-            self._arb.record_success(event.binding_key, op)
-        elif event.effect_status is _EF.UNKNOWN:
+        elif (
+            event.authority_status is _AU.CURRENT
+            and _has_valid_response_payload(event)
+            and event.effect_status in (_EF.COMMITTED, _EF.PROVEN_NO_EFFECT)
+        ):
+            self._record_op_success(event.binding_key, op)
+        elif event.effect_status is _EF.UNKNOWN or (
+            event.authority_status is _AU.CURRENT and not _has_valid_response_payload(event)
+        ):
             self._arb.record_failure(event.binding_key, op, now_mono=now)
         return True
 
@@ -1463,7 +1567,7 @@ class DispatchCoordinator:
         if _ok_ev(ev, _iso.ValidateAndRenewRegistrationResponsePayload) and ev.payload.eligible is True:
             h.status, h.last_renewed_mono, h.consecutive_failures = "renewed", now, 0
             h.next_retry_mono, h.blocking_reason = 0.0, None
-            self._arb.record_success(ev.binding_key, ev.operation_kind)
+            self._record_op_success(ev.binding_key, ev.operation_kind)
             self._renewed.append(ev.binding_key)
             return
         h.status = "unknown" if ev.effect_status is _EF.UNKNOWN else "backed_off"
@@ -1486,7 +1590,7 @@ class DispatchCoordinator:
         tr.fails, tr.last_ok, tr.reason, tr.due, tr.dirty = 0, now, None, next_due, False
         if e is not None:
             e.snapshot_instance_id = self._st.instance_id
-        self._arb.record_success(bk, ev.operation_kind)
+        self._record_op_success(bk, ev.operation_kind)
         done = tr.ep_id is None
         if not done and self._faults is not None and tr.ep_id is not None:
             subject_key = f"{bk.project_id.value}:{bk.binding_gen.value}"
@@ -1513,6 +1617,7 @@ class DispatchCoordinator:
         ak = self._ack_keys.pop(ev.request_id, meta.ack_key)
         p = None if ak is None else self._st.pending_local_cleanups.get(ak)
         cur_ok = ev.authority_status is _AU.CURRENT
+        ack_verified = False
         if p is not None:
             ack_verified = cur_ok and (
                 ev.effect_status is _EF.COMMITTED
@@ -1540,7 +1645,15 @@ class DispatchCoordinator:
                 p.stage, p.retry_count, p.last_error = "receipt_committed", p.retry_count + 1, ev.reason
                 p.defer_until_mono = now + self._defer_s
         if not cur_ok or not isinstance(pl := ev.payload, _iso.AdvanceObligationStepResponsePayload):
+            if ev.effect_status is _EF.UNKNOWN or (
+                cur_ok and not isinstance(ev.payload, _iso.AdvanceObligationStepResponsePayload)
+            ):
+                self._arb.record_failure(ev.binding_key, ev.operation_kind, now_mono=now)
             return
+        if ev.effect_status in (_EF.COMMITTED, _EF.PROVEN_NO_EFFECT) and (p is None or ack_verified):
+            self._record_op_success(ev.binding_key, ev.operation_kind)
+        elif ev.effect_status is _EF.UNKNOWN:
+            self._arb.record_failure(ev.binding_key, ev.operation_kind, now_mono=now)
         cont = pl.outbox_continuation
         if type(cont) is str and cont:
             self._outbox_continuations[ev.binding_key] = cont
@@ -1578,21 +1691,21 @@ class DispatchCoordinator:
                 self._enqueue_claim_reconcile(ev.binding_key, meta.req, acq, claim_rev=rev)
                 return
             if ev.effect_status is _EF.COMMITTED and p.decision is _TD.COMMITTED and p.attempt_id and p.fencing_token:
-                self._arb.record_success(ev.binding_key, op)
+                self._record_op_success(ev.binding_key, op)
                 if p.task_rev is not None:
                     self._claimed_task_revs[acq] = p.task_rev
                 tr = _m.MarkClaimCommitted(p.attempt_id, p.attempt_id.attempt_number, p.fencing_token, ev.tx_id)
                 pre = _m.LocalResponsibilityState.MAY_HAVE_SENT
                 return self._submit_tr(acq, rev, tr, ev, now, expected_pre_state=pre)
             if ev.effect_status is _EF.PROVEN_NO_EFFECT and p.decision is _TD.SEALED_REJECTED and p.attempt_id is None:
-                self._arb.record_success(ev.binding_key, op)
+                self._record_op_success(ev.binding_key, op)
                 proof = {"decision": p.decision.value, "request_id": ev.request_id.value, "task_id": p.task_id.value}
                 pre = _m.LocalResponsibilityState.MAY_HAVE_SENT
                 return self._submit_tr(
                     acq, rev, _m.MarkClaimProvenNoEffect(ev.tx_id, proof), ev, now, expected_pre_state=pre
                 )
             if p.decision is _TD.TASK_CLEANED:
-                self._arb.record_success(ev.binding_key, op)
+                self._record_op_success(ev.binding_key, op)
                 self._record_tombstone_hold(acq, orig_pl.task_id, ev.tx_id, orig_pl.claim_digest)
                 self._enqueue_claim_reconcile(ev.binding_key, meta.req, acq, claim_rev=rev)
                 return
@@ -1690,7 +1803,7 @@ class DispatchCoordinator:
             return
         pending = self._pending_auths.get(acq)
         if _ok_ev(ev, _iso.AuthorizeLaunchResponsePayload) and ev.payload.decision is _TD.COMMITTED:
-            self._arb.record_success(ev.binding_key, ev.operation_kind)
+            self._record_op_success(ev.binding_key, ev.operation_kind)
             ev_dir = _ex.attempt_evidence_dir(self._runtime_root, ev.binding_key.project_id, ev.payload.attempt_id)
             try:
                 _s.ensure_directory(ev_dir)
@@ -1720,7 +1833,7 @@ class DispatchCoordinator:
         ):
             self._pending_auths.pop(acq, None)
             self._handoff_timeouts.pop(acq, None)
-            self._arb.record_success(ev.binding_key, ev.operation_kind)
+            self._record_op_success(ev.binding_key, ev.operation_kind)
             reason_str = (
                 ev.payload.reason.qualified
                 if ev.payload.reason is not None
@@ -1833,18 +1946,25 @@ class DispatchCoordinator:
         if ev.authority_status is not _AU.CURRENT or not isinstance(
             pl := ev.payload, _iso.ObserveCandidatesResponsePayload
         ):
-            if ev.effect_status is _EF.UNKNOWN:
+            if ev.effect_status is _EF.UNKNOWN or (
+                ev.authority_status is _AU.CURRENT and not isinstance(ev.payload, _iso.ObserveCandidatesResponsePayload)
+            ):
                 self._arb.record_failure(ev.binding_key, op, now_mono=now)
             return
         if pl.gather_maintenance_task_id is not None:
             if (maint_entry := self._st.bindings.get(ev.binding_key)) is not None:
                 maint_entry.outbox_tail_confirmed = False
+        if ev.effect_status not in (_EF.COMMITTED, _EF.PROVEN_NO_EFFECT):
+            if ev.effect_status is _EF.UNKNOWN:
+                self._arb.record_failure(ev.binding_key, op, now_mono=now)
+            return
         if pl.verdict is _k.ProofVerdict.INCOMPLETE:
-            self._arb.record_success(ev.binding_key, op)
+            self._record_op_success(ev.binding_key, op)
             return
         if pl.verdict is not _k.ProofVerdict.VERIFIED:
+            self._resolve_submit_fault(ev.binding_key, op)
             return
-        self._arb.record_success(ev.binding_key, op)
+        self._record_op_success(ev.binding_key, op)
         if not self.can_observe_candidates() or not pl.candidate_task_ids:
             return
         entry = self._st.bindings.get(ev.binding_key)
@@ -2100,7 +2220,7 @@ class DispatchCoordinator:
             self._runtime_root, rec.identity.project_id, rec.identity.task_id
         ):
             return
-        self._arb.record_success(ev.binding_key, op)
+        self._record_op_success(ev.binding_key, op)
         tr = _mr.SettleTombstonedMayHaveSent(
             acquisition_id=rec.acquisition_id,
             task_id=rec.identity.task_id,
@@ -2127,9 +2247,18 @@ class DispatchCoordinator:
             self._on_tombstone_observe(ev, ref, now)
             return
         if ref is None:
-            if ev.authority_status is _AU.CURRENT and ev.effect_status is _EF.COMMITTED:
-                self._arb.record_success(ev.binding_key, op)
-            elif ev.effect_status is _EF.UNKNOWN:
+            if (
+                ev.authority_status is _AU.CURRENT
+                and isinstance(ev.payload, _iso.ObserveScopeStateResponsePayload)
+                and ev.effect_status in (_EF.COMMITTED, _EF.PROVEN_NO_EFFECT)
+            ):
+                if ev.payload.verdict is _k.ProofVerdict.UNVERIFIED:
+                    self._resolve_submit_fault(ev.binding_key, op)
+                else:
+                    self._record_op_success(ev.binding_key, op)
+            elif ev.effect_status is _EF.UNKNOWN or (
+                ev.authority_status is _AU.CURRENT and not isinstance(ev.payload, _iso.ObserveScopeStateResponsePayload)
+            ):
                 self._arb.record_failure(ev.binding_key, op, now_mono=now)
             return
         pl = ev.payload
@@ -2199,7 +2328,7 @@ class DispatchCoordinator:
                     self._claim_refs.pop(ev.request_id, None)
                     self.pending_committed_claim_reconciles.pop(ref.acquisition_id, None)
                     self._awaiting_auth_rev.pop(ref.acquisition_id, None)
-                    self._arb.record_success(ev.binding_key, op)
+                    self._record_op_success(ev.binding_key, op)
                     return
         if extracted is None:
             self._claim_refs.pop(ev.request_id, None)
@@ -2245,7 +2374,7 @@ class DispatchCoordinator:
                     self._awaiting_auth_rev.pop(ref.acquisition_id, None)
                     self._claimed_task_revs.pop(ref.acquisition_id, None)
                     self._pending_auths.pop(ref.acquisition_id, None)
-                    self._arb.record_success(ev.binding_key, op)
+                    self._record_op_success(ev.binding_key, op)
                     return
                 if (
                     rec.state is _m.LocalResponsibilityState.AUTH_PENDING
@@ -2253,7 +2382,7 @@ class DispatchCoordinator:
                     and self.can_observe_candidates()
                 ):
                     self._awaiting_auth_rev.pop(ref.acquisition_id, None)
-                    self._arb.record_success(ev.binding_key, op)
+                    self._record_op_success(ev.binding_key, op)
                     if ref.acquisition_id in self._claimed_task_revs:
                         self._enqueue_authorize_launch(ref.acquisition_id, ref.binding_key)
                     else:
@@ -2265,7 +2394,7 @@ class DispatchCoordinator:
                     [], "observe_contradictory_claim_state", RuntimeError("mismatch"), ref.acquisition_id.value
                 )
             return
-        self._arb.record_success(ev.binding_key, op)
+        self._record_op_success(ev.binding_key, op)
         tr = _m.MarkClaimCommitted(att_id, att_id.attempt_number, tok, ref.tx_id)
         pre = _m.LocalResponsibilityState.MAY_HAVE_SENT
         self._submit_tr(
@@ -2282,9 +2411,15 @@ class DispatchCoordinator:
         ref = self._claim_refs.get(ev.request_id) or meta.claim_ref
         op = ev.operation_kind
         if ref is None:
-            if ev.authority_status is _AU.CURRENT and ev.effect_status is _EF.COMMITTED:
-                self._arb.record_success(ev.binding_key, op)
-            elif ev.effect_status is _EF.UNKNOWN:
+            if (
+                ev.authority_status is _AU.CURRENT
+                and isinstance(ev.payload, _iso.ReconcileTxResponsePayload)
+                and ev.effect_status in (_EF.COMMITTED, _EF.PROVEN_NO_EFFECT)
+            ):
+                self._record_op_success(ev.binding_key, op)
+            elif ev.effect_status is _EF.UNKNOWN or (
+                ev.authority_status is _AU.CURRENT and not isinstance(ev.payload, _iso.ReconcileTxResponsePayload)
+            ):
                 self._arb.record_failure(ev.binding_key, op, now_mono=now)
             return
         if ev.authority_status is not _AU.CURRENT or not isinstance(p := ev.payload, _iso.ReconcileTxResponsePayload):
@@ -2316,7 +2451,7 @@ class DispatchCoordinator:
         )
         if ev.effect_status is _EF.COMMITTED and p.decision is _TD.COMMITTED and p.attempt_id is not None:
             self._claim_refs.pop(ev.request_id, None)
-            self._arb.record_success(ev.binding_key, op)
+            self._record_op_success(ev.binding_key, op)
             self.pending_committed_claim_reconciles[ref.acquisition_id] = res
             self._enqueue_claim_observe(
                 replace(ref, expected_attempt_id=p.attempt_id, expected_fencing_token=p.fencing_token)
@@ -2332,7 +2467,7 @@ class DispatchCoordinator:
         self._claim_refs.pop(ev.request_id, None)
         routed = _m.route_resolution(rec, res)
         if isinstance(routed, _m.ReleaseClaimOfferAction) and rec is not None:
-            self._arb.record_success(ev.binding_key, op)
+            self._record_op_success(ev.binding_key, op)
             proof = {
                 "authority_status": ev.authority_status.value,
                 "effect_status": ev.effect_status.value,
@@ -2344,7 +2479,7 @@ class DispatchCoordinator:
             tr = _m.MarkClaimProvenNoEffect(routed.tx_id, proof)
             return self._submit_tr(ref.acquisition_id, exp_rev, tr, ev, now, expected_pre_state=pre)
         if isinstance(routed, _m.VerifyTombstoneAndSettleAction):
-            self._arb.record_success(ev.binding_key, op)
+            self._record_op_success(ev.binding_key, op)
             self.pending_tombstone_verifications[ref.acquisition_id] = routed
             return
         self._arb.record_failure(ev.binding_key, op, now_mono=now)
@@ -2448,8 +2583,12 @@ class DispatchCoordinator:
                 if p.stage == "receipt_committed" and dom is not None and key.binding_key in self._st.bindings:
                     bk = key.binding_key
                     draining_only = not self._st.bindings[bk].binding.enabled
+                    cleanup_cont = _s.canonical_json_bytes({"cleanup_task_id": p.intent.task_id.value}).decode("utf-8")
                     pl = _sa.build_pinned_cleanup_ack_payload(
-                        intent=p.intent, evidence=dom, draining_only=draining_only
+                        intent=p.intent,
+                        evidence=dom,
+                        draining_only=draining_only,
+                        outbox_continuation=cleanup_cont,
                     )
                     wi = _wi(bk, "background", _OP.ADVANCE_OBLIGATION_STEP, "cleanup_ack", key.obligation_id.value)
                     acks.append((wi, self._mk_req(bk, _OP.ADVANCE_OBLIGATION_STEP, pl), key))
@@ -2556,6 +2695,31 @@ class DispatchCoordinator:
                     resolved_at=self._utc(),
                     resolution_reason="binding_removed",
                 )
+        submit_faults = getattr(self, "_submit_faults", None)
+        if submit_faults is not None:
+            for old_bk, old_op in [key for key in submit_faults if key[0] not in ks]:
+                self._resolve_submit_fault(old_bk, old_op, resolution_reason="binding_removed")
+        port_q = getattr(self, "_port_q", None)
+        if port_q is not None:
+            kept: deque[tuple[_iso.WorkIntent, _iso.PortRequest[Any]]] = deque()
+            ext_ids = getattr(self, "_external_req_ids", None)
+            auth_metas = getattr(self, "_auth_metas", None)
+            claim_refs = getattr(self, "_claim_refs", None)
+            on_ext_fail = getattr(self, "_on_external_submit_failure", None)
+            for item in port_q:
+                req = item[1]
+                if req.binding_key in ks:
+                    kept.append(item)
+                else:
+                    if auth_metas is not None:
+                        auth_metas.pop(req.request_id, None)
+                    if claim_refs is not None:
+                        claim_refs.pop(req.request_id, None)
+                    if ext_ids is not None and req.request_id in ext_ids:
+                        ext_ids.discard(req.request_id)
+                        if on_ext_fail is not None:
+                            on_ext_fail(req, RuntimeError("binding_removed"))
+            self._port_q = kept
         for bk in self._st.bindings:
             self._roster.setdefault(bk, None)
             self._rhealth.setdefault(bk, RegistrationRenewalHealth(bk))
@@ -2701,7 +2865,7 @@ class DispatchCoordinator:
             )
         )
         if (ev.authority_status is _AU.CURRENT and ev.effect_status is _EF.COMMITTED) or superseded:
-            self._arb.record_success(ev.binding_key, ev.operation_kind)
+            self._record_op_success(ev.binding_key, ev.operation_kind)
             if pk is not None:
                 self._prog_retry_after.pop(pk, None)
             return
@@ -2995,8 +3159,8 @@ class DispatchCoordinator:
 
         src_fns = (
             ("ready_gates", _c_ready_gates),
-            ("port_q", _c_port_q),
             ("cleanup_acks", _c_acks),
+            ("port_q", _c_port_q),
             ("snapshots", _c_snaps),
             ("renewals", _c_renewals),
             ("progress", _c_prog),
@@ -3138,7 +3302,38 @@ class DispatchCoordinator:
             try:
                 self._port.submit(sub_req, gate_token=gate_tok) if gate_tok is not None else self._port.submit(sub_req)
             except Exception as exc:
-                self._rec_err(errs, f"port_submit:{op.value}", exc, bk.project_id.value)
+                subject_key = f"{bk.project_id.value}:{bk.binding_gen.value}"
+                rec: _tm.FaultRecord | None = None
+                try:
+                    reason_ref = getattr(exc, "reason", None)
+                    detail_msg = _safe_exception_detail(exc)
+                    submit_details: dict[str, Any] = {
+                        "binding_generation": bk.binding_gen.value,
+                        "operation_kind": op.value,
+                        "budget_before_submit_ms": max(0, int((dl - cur) * 1000.0)),
+                        "budget_after_submit_ms": max(0, int((dl - self._mono()) * 1000.0)),
+                    }
+                    if isinstance(reason_ref, _k.ReasonRef):
+                        submit_details["reason_code"] = reason_ref.qualified
+                    if exc.__cause__ is not None:
+                        submit_details["cause_type"] = type(exc.__cause__).__name__
+                    if detail_msg:
+                        submit_details["detail"] = detail_msg
+                    rec = self._rec_err(
+                        errs,
+                        f"port_submit:{op.value}",
+                        exc,
+                        subject_key,
+                        extra_details=submit_details,
+                    )
+                except Exception:  # noqa: BLE001 — telemetry formatting must never abort recovery.
+                    try:
+                        rec = self._rec_err(errs, f"port_submit:{op.value}", exc, subject_key)
+                    except Exception:  # noqa: BLE001 — fault store failure must never abort recovery.
+                        errs.append(f"port_submit:{op.value}:{type(exc).__name__}")
+                        rec = None
+                if rec is not None:
+                    self._submit_faults[(bk, op)] = (rec.episode_id, rec.observation_rev, rec.code, rec.subject_key)
                 self._arb.record_failure(bk, op, now_mono=now)
                 if pend_acq is not None:
                     self._enqueue_claim_reconcile(bk, req, pend_acq, claim_rev=m.claim_rev)

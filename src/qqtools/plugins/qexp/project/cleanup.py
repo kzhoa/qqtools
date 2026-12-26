@@ -8,14 +8,14 @@ Declares zero lock-rank ``IntEnum`` constants; never imports peer service module
 from __future__ import annotations
 
 import hashlib
-import logging
 import os
 import secrets
 import stat
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final, Literal, NoReturn
@@ -52,6 +52,7 @@ from .layout import (
     REGISTRATION_MAX_BYTES,
     SCOPE_FENCE_MAX_BYTES,
     TASK_MAX_BYTES,
+    TOMBSTONE_MAX_BYTES,
     ProjectLayout,
     dependency_shard_index,
     dependency_shard_scope_key,
@@ -64,9 +65,10 @@ from .obligations import (
     CommitObligationStepRequest,
     ObligationBusinessStepResult,
     ObligationRecord,
+    ObligationState,
     ObligationStore,
 )
-from .registration import RegistrationStore, find_first_owned_task
+from .registration import RegistrationRecord, RegistrationStore, find_first_owned_task
 from .scope_fence import ScopeFenceStore, ScopeTouch
 from .task_cell import PageChainRoot, TaskActor, TaskAggregate, TaskCellStore, TaskTombstone, TxDecisionRecord
 from .tx import ProjectTx
@@ -85,9 +87,17 @@ CompactCellKind = Literal[
     "scope",
 ]
 
-_LOGGER = logging.getLogger(__name__)
 _VALID_PROOF_KINDS: Final[frozenset[str]] = frozenset({"cleanup_receipt", "verified_no_local_residue"})
 _EXEMPT_REGISTRATION_STATUSES: Final[frozenset[str]] = frozenset({"retired", "superseded"})
+_EXEMPT_WAIVED_REASONS: Final[frozenset[str]] = frozenset({"machine_retired", "machine_superseded"})
+KNOWN_WAIVED_REASONS: Final[frozenset[str]] = frozenset(
+    {
+        "machine_retired",
+        "machine_superseded",
+        "operator_waived_unregistered_machine",
+        "operator_waived_offline_machine",
+    }
+)
 _ORPHAN_SUBDIRS: Final[frozenset[str]] = frozenset({"detached", "releases", "decisions"})
 _CLEANUP_DIR_LABELS: Final[frozenset[str]] = frozenset({"attempts", "claims_archive", "logs", "progress_v3", "task"})
 _CLEANUP_PLAN_KIND: Final[str] = "task_cleanup_plan"
@@ -199,11 +209,13 @@ def _freeze_attempt_map(
     return MappingProxyType(frozen)
 
 
-def _freeze_waivers(raw: Mapping[str, str]) -> Mapping[str, str]:
+def _freeze_waivers(
+    raw: Mapping[str, str], *, field_name: str = "operator_waived_unregistered_machine"
+) -> Mapping[str, str]:
     if not isinstance(raw, Mapping):
         raise kernel.ValidationError(
-            "invalid_operator_waived_unregistered_machine",
-            "operator_waived_unregistered_machine must be a Mapping.",
+            f"invalid_{field_name}",
+            f"{field_name} must be a Mapping.",
         )
     frozen: dict[str, str] = {}
     for machine_key, reason in sorted(raw.items()):
@@ -232,6 +244,7 @@ def build_waiver_acknowledgement(
     superseded_at: str | None = None,
     registration_generation: str | None = None,
     superseded_by_generation: str | None = None,
+    lease_expires_at: str | None = None,
     operator_waiver_reason: str | None = None,
 ) -> dict[str, Any]:
     """Build a persisted waiver acknowledgement entry shared by cleanup and lifecycle handlers."""
@@ -252,24 +265,432 @@ def build_waiver_acknowledgement(
             entry["superseded_by_generation"] = superseded_by_generation
     elif waived_reason == "operator_waived_unregistered_machine" and operator_waiver_reason is not None:
         entry["operator_waiver_reason"] = operator_waiver_reason
+    elif waived_reason == "operator_waived_offline_machine":
+        if operator_waiver_reason is not None:
+            entry["operator_waiver_reason"] = operator_waiver_reason
+        if registration_generation is not None:
+            entry["registration_generation"] = registration_generation
+        if lease_expires_at is not None:
+            entry["lease_expires_at"] = lease_expires_at
     return entry
+
+
+def is_valid_waiver_acknowledgement(entry: object) -> bool:
+    """Validate that a persisted acknowledgement entry is a known waiver with required provenance."""
+    if not isinstance(entry, Mapping):
+        return False
+    if entry.get("waived") is not True:
+        return False
+    reason = entry.get("waived_reason")
+    if type(reason) is not str or reason not in KNOWN_WAIVED_REASONS:
+        return False
+    acked_at = entry.get("acknowledged_at")
+    if type(acked_at) is not str or not kernel.is_valid_utc_timestamp(acked_at):
+        return False
+    waived_by = entry.get("waived_by_machine")
+    if type(waived_by) is not str or not waived_by.strip():
+        return False
+    if reason == "machine_retired":
+        retired_at = entry.get("retired_at")
+        retired_gen = entry.get("retired_generation")
+        return (
+            type(retired_at) is str
+            and kernel.is_valid_utc_timestamp(retired_at)
+            and type(retired_gen) is str
+            and bool(retired_gen.strip())
+        )
+    if reason == "machine_superseded":
+        sup_at = entry.get("superseded_at")
+        sup_gen = entry.get("superseded_generation")
+        return (
+            type(sup_at) is str
+            and kernel.is_valid_utc_timestamp(sup_at)
+            and type(sup_gen) is str
+            and bool(sup_gen.strip())
+        )
+    if reason == "operator_waived_unregistered_machine":
+        op_reason = entry.get("operator_waiver_reason")
+        return type(op_reason) is str and bool(op_reason.strip())
+    if reason == "operator_waived_offline_machine":
+        op_reason = entry.get("operator_waiver_reason")
+        reg_gen = entry.get("registration_generation")
+        lease_exp = entry.get("lease_expires_at")
+        return (
+            type(op_reason) is str
+            and bool(op_reason.strip())
+            and type(reg_gen) is str
+            and bool(reg_gen.strip())
+            and type(lease_exp) is str
+            and kernel.is_valid_utc_timestamp(lease_exp)
+        )
+    return False
+
+
+def is_valid_cleanup_acknowledgement(
+    entry: object,
+    *,
+    task_id: kernel.TaskId,
+    expected_attempt_ids: Sequence[str] | frozenset[kernel.AttemptId] = (),
+) -> bool:
+    """Validate that a persisted per-machine cleanup acknowledgement is a valid waiver or valid real ACK."""
+    if not isinstance(entry, Mapping):
+        return False
+    if entry.get("waived") is True:
+        return is_valid_waiver_acknowledgement(entry)
+    proof_kind = entry.get("proof_kind")
+    if type(proof_kind) is not str or proof_kind not in _VALID_PROOF_KINDS:
+        return False
+    receipt_id = entry.get("receipt_id")
+    if type(receipt_id) is not str or not receipt_id.strip() or len(receipt_id.encode("utf-8")) > _MAX_RECEIPT_ID_BYTES:
+        return False
+    raw_digest = entry.get("receipt_digest")
+    if type(raw_digest) is not str:
+        return False
+    try:
+        kernel.Digest(raw_digest)
+    except kernel.ValidationError:
+        return False
+    acked_at = entry.get("acknowledged_at")
+    if type(acked_at) is not str or not kernel.is_valid_utc_timestamp(acked_at):
+        return False
+    raw_attempts = entry.get("verified_attempt_ids")
+    if not isinstance(raw_attempts, (list, tuple)):
+        return False
+    try:
+        verified = {kernel.AttemptId.parse(item) for item in raw_attempts}
+    except kernel.ValidationError:
+        return False
+    if any(aid.task_id != task_id for aid in verified):
+        return False
+    verified_strs = {aid.value for aid in verified}
+    expected_strs = {aid.value if isinstance(aid, kernel.AttemptId) else str(aid) for aid in expected_attempt_ids}
+    return verified_strs >= expected_strs
+
+
+def _matches_ack_proof_signature(entry: Mapping[str, Any], incoming_sig: tuple[str, str, str, tuple[str, ...]]) -> bool:
+    if entry.get("waived") is True:
+        return False
+    if not all(key in entry for key in ("proof_kind", "receipt_id", "receipt_digest", "verified_attempt_ids")):
+        return False
+    if not isinstance(entry.get("verified_attempt_ids"), (list, tuple)):
+        return False
+    return _ack_proof_signature(entry) == incoming_sig
+
+
+@dataclass(frozen=True, slots=True)
+class WaiverPartition:
+    """Classification of requested operator waivers against an existing obligation payload."""
+
+    new_unregistered: Mapping[str, str]
+    new_offline: Mapping[str, str]
+    satisfied_unregistered: Mapping[str, str]
+    satisfied_offline: Mapping[str, str]
+    unrelated_unregistered: Mapping[str, str]
+    unrelated_offline: Mapping[str, str]
+
+
+def _placeholder_pending_ack_entry(expected_attempts: Sequence[str]) -> dict[str, Any]:
+    """Return the larger worst-case acknowledgement entry (real ACK vs lifecycle waiver) for budget checks."""
+    max_id_len = kernel.ProtocolBounds.MAX_IDENTIFIER_LENGTH
+    # Backslashes double under JSON escaping, giving a conservative upper bound on _MAX_RECEIPT_ID_BYTES UTF-8.
+    real_ack: dict[str, Any] = {
+        "proof_kind": "verified_no_local_residue",
+        "receipt_id": "\\" * _MAX_RECEIPT_ID_BYTES,
+        "receipt_digest": "0" * 64,
+        "verified_attempt_ids": sorted(expected_attempts),
+        "acknowledged_at": "9999-12-31T23:59:59.999999Z",
+    }
+    lifecycle_waiver: dict[str, Any] = {
+        "acknowledged_at": "9999-12-31T23:59:59.999999Z",
+        "removed": [],
+        "waived": True,
+        "waived_reason": "machine_superseded",
+        "waived_by_machine": "m" * kernel.ProtocolBounds.MAX_MACHINE_NAME_LENGTH,
+        "superseded_at": "9999-12-31T23:59:59.999999Z",
+        "superseded_generation": "g" * max_id_len,
+        "superseded_by_generation": "g" * max_id_len,
+    }
+    if len(storage.canonical_json_bytes(real_ack)) >= len(storage.canonical_json_bytes(lifecycle_waiver)):
+        return real_ack
+    return lifecycle_waiver
+
+
+def check_cleanup_ack_size(
+    record: ObligationRecord, acks: Mapping[str, Any], now: str, *, reserve_pending: bool = False
+) -> None:
+    """Reserve future evidence at admission only. A frozen plan pays for actual ACKs."""
+    payload = record.payload
+    _check_tombstone_size_budget(
+        task_id=kernel.TaskId(record.target_id),
+        obligation_id=record.obligation_id,
+        cleaned_at=now,
+        final_task_rev=kernel.Revision(max(1, int(payload.get("final_task_rev", 1)))),
+        required_machines=tuple(kernel.MachineName(m) for m in payload["required_machines"]),
+        last_attempt_number=int(payload.get("last_attempt_number", 0)),
+        fencing_epoch=int(payload.get("fencing_epoch", 0)),
+        group_name=kernel.GroupName(payload["group_name"]) if payload.get("group_name") else None,
+        submission_op_id=kernel.OperationId(payload["submission_op_id"]) if payload.get("submission_op_id") else None,
+        acknowledgements=acks,
+        expected_attempt_ids_by_machine=payload.get("expected_attempt_ids_by_machine", {}) if reserve_pending else None,
+        exempted_machines=payload.get("exempted_machines", {}),
+    )
+
+
+def cleanup_cursor(**hints: Any) -> dict[str, Any]:
+    return {
+        k: v
+        for k, v in hints.items()
+        if k in ("active_dir", "active_subpath", "waiver_after_machine", "rebuild_cursor", "scope_index") and v
+    }
+
+
+def _check_tombstone_size_budget(
+    *,
+    task_id: kernel.TaskId,
+    obligation_id: kernel.OperationId,
+    cleaned_at: str,
+    final_task_rev: kernel.Revision,
+    required_machines: Sequence[kernel.MachineName],
+    last_attempt_number: int,
+    fencing_epoch: int,
+    group_name: kernel.GroupName | None,
+    submission_op_id: kernel.OperationId | None,
+    acknowledgements: Mapping[str, Any],
+    expected_attempt_ids_by_machine: Mapping[str, Any] | None = None,
+    exempted_machines: Mapping[str, Any] = MappingProxyType({}),
+) -> None:
+    """Fail closed before freezing a plan or committing waivers if projected tombstone exceeds ``TOMBSTONE_MAX_BYTES``.
+
+    When given a plan, reserve space for each still-unacknowledged required machine
+    (largest of bounded real ACK with expected attempts vs automatic lifecycle waiver).
+    """
+    placeholder_cleaner = kernel.MachineName("m" * kernel.ProtocolBounds.MAX_MACHINE_NAME_LENGTH)
+    projected_acks: dict[str, Any] = {str(k): v for k, v in acknowledgements.items()}
+    for machine in required_machines:
+        m_val = machine.value
+        if expected_attempt_ids_by_machine is None or m_val in projected_acks or m_val in exempted_machines:
+            continue
+        raw_expected = expected_attempt_ids_by_machine.get(m_val, ())
+        expected_strs = [aid.value if isinstance(aid, kernel.AttemptId) else str(aid) for aid in raw_expected]
+        projected_acks[m_val] = _placeholder_pending_ack_entry(expected_strs)
+    try:
+        TaskTombstone(
+            task_id=task_id,
+            cleanup_obligation_id=obligation_id,
+            cleaned_at=cleaned_at,
+            cleaned_by_machine=placeholder_cleaner,
+            final_task_rev=final_task_rev,
+            required_machines=tuple(required_machines),
+            last_attempt_number=last_attempt_number,
+            fencing_epoch=fencing_epoch,
+            group_name=group_name,
+            submission_op_id=submission_op_id,
+            acknowledgements=projected_acks,
+        )
+    except (storage.RecordSizeError, kernel.ValidationError) as exc:
+        _conflict(
+            "cleanup_tombstone_too_large",
+            f"Projected cleanup tombstone for {task_id.value!r} exceeds tombstone size limit "
+            f"({TOMBSTONE_MAX_BYTES} bytes): {exc}",
+        )
+
+
+def partition_cleanup_waivers_against_payload(
+    payload: Mapping[str, Any],
+    unreg: Mapping[str, str],
+    offline: Mapping[str, str],
+    *,
+    plan_label: str,
+) -> WaiverPartition:
+    """Partition requested waivers against an existing obligation payload.
+
+    Distinguishes new waivers, already-satisfied waivers (identical replay, lifecycle
+    exemptions, or recorded real ACKs), and unrelated machines; conflicting waiver kinds
+    or reasons fail closed with ``cleanup_plan_mismatch``.
+    """
+    required_set = {str(m) for m in payload.get("required_machines", ())}
+    exempted_set = {str(m) for m in payload.get("exempted_machines", ())}
+    raw_acks = payload.get("acknowledgements")
+    acks = raw_acks if isinstance(raw_acks, Mapping) else {}
+    new_unreg: dict[str, str] = {}
+    new_offline: dict[str, str] = {}
+    sat_unreg: dict[str, str] = {}
+    sat_offline: dict[str, str] = {}
+    unrel_unreg: dict[str, str] = {}
+    unrel_offline: dict[str, str] = {}
+    for requested_map, expected_kind, new_out, sat_out, unrel_out in (
+        (unreg, "operator_waived_unregistered_machine", new_unreg, sat_unreg, unrel_unreg),
+        (offline, "operator_waived_offline_machine", new_offline, sat_offline, unrel_offline),
+    ):
+        for m_name, requested_reason in requested_map.items():
+            if m_name in exempted_set:
+                sat_out[m_name] = requested_reason
+                continue
+            existing = acks.get(m_name)
+            if isinstance(existing, Mapping):
+                if is_valid_waiver_acknowledgement(existing):
+                    recorded_kind = existing.get("waived_reason")
+                    if recorded_kind in _EXEMPT_WAIVED_REASONS:
+                        sat_out[m_name] = requested_reason
+                        continue
+                    if recorded_kind == expected_kind and existing.get("operator_waiver_reason") == requested_reason:
+                        sat_out[m_name] = requested_reason
+                        continue
+                    _conflict(
+                        "cleanup_plan_mismatch",
+                        f"Conflicting cleanup waiver for machine {m_name!r} in {plan_label}: "
+                        f"recorded {recorded_kind!r} ({existing.get('operator_waiver_reason')!r}) "
+                        f"vs requested {expected_kind!r} ({requested_reason!r}).",
+                    )
+                if existing.get("waived") is True:
+                    _conflict(
+                        "cleanup_plan_mismatch",
+                        f"Existing waiver entry for machine {m_name!r} in {plan_label} is malformed.",
+                    )
+                sat_out[m_name] = requested_reason
+                continue
+            if m_name in required_set:
+                new_out[m_name] = requested_reason
+            else:
+                unrel_out[m_name] = requested_reason
+    return WaiverPartition(
+        new_unregistered=MappingProxyType(new_unreg),
+        new_offline=MappingProxyType(new_offline),
+        satisfied_unregistered=MappingProxyType(sat_unreg),
+        satisfied_offline=MappingProxyType(sat_offline),
+        unrelated_unregistered=MappingProxyType(unrel_unreg),
+        unrelated_offline=MappingProxyType(unrel_offline),
+    )
+
+
+def _is_registration_lease_expired(
+    registrations: RegistrationStore,
+    reg: RegistrationRecord,
+    *,
+    now_dt: datetime,
+    explicit_now_utc: bool,
+    reclaimer_clock: kernel.ClockObservation | None,
+    clock_skew_allowance_seconds: float | None,
+    now_monotonic: float | None,
+    lease_policy: kernel.LeasePolicy | None = None,
+) -> bool:
+    if reg.lease_expires_at is None:
+        return False
+    if reclaimer_clock is None:
+        raise kernel.ValidationError(
+            "missing_reclaimer_clock",
+            "Offline-machine lease expiry verification requires reclaimer_clock.",
+        )
+    if type(reclaimer_clock) is not kernel.ClockObservation:
+        raise kernel.ValidationError(
+            "invalid_reclaimer_clock",
+            f"Expected ClockObservation, got {type(reclaimer_clock).__name__}.",
+        )
+    exp_dt = kernel.parse_utc_strict(reg.lease_expires_at)
+    policy = lease_policy if lease_policy is not None else registrations._read_lease_policy()
+    if clock_skew_allowance_seconds is None:
+        skew = policy.max_clock_skew_seconds
+    else:
+        checked_skew = kernel.require_finite_float(
+            clock_skew_allowance_seconds, "clock_skew_allowance_seconds", min_value=0.0
+        )
+        skew = max(policy.max_clock_skew_seconds, checked_skew)
+    if reclaimer_clock.provider not in policy.clock_provider_priority:
+        _conflict(
+            "reclaimer_clock_provider_disallowed",
+            f"Reclaimer clock provider {reclaimer_clock.provider.value!r} is not permitted by lease policy.",
+        )
+    wall_age = (now_dt - reclaimer_clock.observed_at).total_seconds()
+    if -wall_age > policy.max_clock_skew_seconds:
+        _conflict(
+            "reclaimer_clock_unhealthy",
+            "Reclaimer clock observation timestamp is ahead of current UTC beyond policy skew limit.",
+        )
+    if wall_age > policy.clock_observation_max_age_seconds:
+        _conflict(
+            "reclaimer_clock_unhealthy",
+            "Reclaimer clock observation wall-clock age exceeds maximum age allowed by lease policy.",
+        )
+    effective_margin = max(
+        reclaimer_clock.provider_margin_seconds,
+        policy.clock_provider_margin_seconds,
+    )
+    wall_bound = (
+        reclaimer_clock.observed_bound_seconds + max(0.0, wall_age) * reclaimer_clock.max_drift_rate + effective_margin
+    )
+    # Always enforce monotonic forward-jump, rollback, and conservative effective_now_dt checks
+    # (even when callers supply explicit now_utc/updated_at).
+    del explicit_now_utc
+    mono = (
+        time.monotonic()
+        if now_monotonic is None
+        else kernel.require_finite_float(now_monotonic, "now_monotonic", min_value=0.0)
+    )
+    if mono < reclaimer_clock.monotonic_observed_at:
+        _conflict(
+            "clock_monotonic_regression",
+            "now_monotonic precedes reclaimer clock observation.",
+        )
+    mono_age = mono - reclaimer_clock.monotonic_observed_at
+    if wall_age + policy.max_clock_skew_seconds < mono_age:
+        _conflict(
+            "reclaimer_clock_unhealthy",
+            "Wall clock rolled back relative to monotonic clock beyond policy skew limit.",
+        )
+    if wall_age - mono_age > policy.max_clock_skew_seconds:
+        _conflict(
+            "reclaimer_clock_unhealthy",
+            "Wall clock jumped forward relative to monotonic clock beyond policy skew limit.",
+        )
+    if mono_age > policy.clock_observation_max_age_seconds:
+        _conflict(
+            "reclaimer_clock_unhealthy",
+            "Reclaimer clock observation exceeds maximum age allowed by lease policy.",
+        )
+    divergence_delta = abs(mono_age - wall_age)
+    mono_bound = reclaimer_clock.observed_bound_seconds + mono_age * reclaimer_clock.max_drift_rate + effective_margin
+    reclaimer_bound = max(mono_bound + divergence_delta, wall_bound)
+    # Never allow a forward wall-clock step (even within skew) to advance reclaim time beyond observed_at + mono_age.
+    mono_utc = reclaimer_clock.observed_at + timedelta(seconds=mono_age)
+    effective_now_dt = min(now_dt, mono_utc)
+    if reclaimer_bound > policy.max_clock_skew_seconds:
+        _conflict(
+            "reclaimer_clock_unhealthy",
+            "Reclaimer clock error bound exceeds lease policy limit.",
+        )
+    return kernel.can_reclaim_prelaunch_lease(exp_dt, skew, reclaimer_bound, now_utc=effective_now_dt)
 
 
 def validate_cleanup_waivers(
     registrations: RegistrationStore,
     waivers: Mapping[str, str],
     *,
+    offline_waivers: Mapping[str, str] = MappingProxyType({}),
     local_machine_name: kernel.MachineName | None = None,
     tasks: Any | None = None,
     layout: Any | None = None,
     ensure_durable: bool = False,
+    now_utc: datetime | None = None,
+    reclaimer_clock: kernel.ClockObservation | None = None,
+    clock_skew_allowance_seconds: float | None = None,
+    now_monotonic: float | None = None,
+    lease_policy: kernel.LeasePolicy | None = None,
 ) -> Mapping[str, str]:
-    """Validate unregistered-machine cleanup waivers without mutating state."""
-    frozen = _freeze_waivers(waivers)
-    if not frozen:
+    """Validate unregistered- and offline-machine cleanup waivers without mutating state."""
+    frozen = _freeze_waivers(waivers, field_name="operator_waived_unregistered_machine")
+    frozen_offline = _freeze_waivers(offline_waivers, field_name="operator_waived_offline_machine")
+    overlap = sorted(set(frozen) & set(frozen_offline))
+    if overlap:
+        _conflict(
+            "conflicting_cleanup_waiver",
+            f"Machine(s) cannot be waived as both unregistered and offline: {', '.join(overlap)}.",
+        )
+    if not frozen and not frozen_offline:
         return frozen
-    now_dt = datetime.now(timezone.utc)
+    explicit_now_utc = now_utc is not None
+    now_dt = datetime.now(timezone.utc) if now_utc is None else now_utc
     waived_machines: list[kernel.MachineName] = []
+    offline_eligible_regs: list[tuple[str, RegistrationRecord]] = []
     for waived_name in sorted(frozen):
         m_name = kernel.MachineName(waived_name)
         reg = registrations.read_machine_registration(m_name, ensure_durable=ensure_durable)
@@ -277,7 +698,7 @@ def validate_cleanup_waivers(
             if reg.status == "eligible":
                 _conflict(
                     "cannot_waive_eligible_machine",
-                    f"Cannot waive live eligible registered machine {waived_name!r}.",
+                    f"Cannot waive live eligible registered machine {waived_name!r}, even under a frozen cleanup plan.",
                 )
             _conflict(
                 "cannot_waive_registered_machine",
@@ -288,6 +709,42 @@ def validate_cleanup_waivers(
                 "cannot_waive_local_machine",
                 f"Cannot waive local machine {waived_name!r}.",
             )
+        res = registrations.read_reservation(m_name)
+        if res is not None and res.is_active_at(now_dt):
+            _conflict(
+                "cannot_waive_reserved_machine",
+                f"Cannot waive machine {waived_name!r} with active registration reservation {res.reservation_id.value!r}.",
+            )
+        waived_machines.append(m_name)
+    for waived_name in sorted(frozen_offline):
+        m_name = kernel.MachineName(waived_name)
+        if local_machine_name is not None and m_name == local_machine_name:
+            _conflict(
+                "cannot_waive_local_machine",
+                f"Cannot waive local machine {waived_name!r}.",
+            )
+        reg = registrations.read_machine_registration(m_name, ensure_durable=ensure_durable)
+        if reg is None:
+            _conflict(
+                "cannot_waive_unregistered_as_offline",
+                f"Machine {waived_name!r} has no registration; use --waive-unregistered-machine.",
+            )
+        if reg.status == "eligible":
+            if not _is_registration_lease_expired(
+                registrations,
+                reg,
+                now_dt=now_dt,
+                explicit_now_utc=explicit_now_utc,
+                reclaimer_clock=reclaimer_clock,
+                clock_skew_allowance_seconds=clock_skew_allowance_seconds,
+                now_monotonic=now_monotonic,
+                lease_policy=lease_policy,
+            ):
+                _conflict(
+                    "cannot_waive_eligible_machine",
+                    f"Cannot waive live eligible machine {waived_name!r}; lease {reg.lease_expires_at!r} has not expired beyond clock allowance.",
+                )
+            offline_eligible_regs.append((waived_name, reg))
         res = registrations.read_reservation(m_name)
         if res is not None and res.is_active_at(now_dt):
             _conflict(
@@ -314,7 +771,27 @@ def validate_cleanup_waivers(
                 "cannot_waive_machine_with_unresolved_work",
                 f"Cannot waive machine {m_name.value!r} with unresolved shared work on {tid.value!r}.",
             )
-    return frozen
+        if offline_eligible_regs and not explicit_now_utc and now_monotonic is None:
+            post_now_dt = datetime.now(timezone.utc)
+            post_mono = time.monotonic()
+            for waived_name, reg in offline_eligible_regs:
+                if not _is_registration_lease_expired(
+                    registrations,
+                    reg,
+                    now_dt=post_now_dt,
+                    explicit_now_utc=False,
+                    reclaimer_clock=reclaimer_clock,
+                    clock_skew_allowance_seconds=clock_skew_allowance_seconds,
+                    now_monotonic=post_mono,
+                    lease_policy=lease_policy,
+                ):
+                    _conflict(
+                        "cannot_waive_eligible_machine",
+                        f"Cannot waive live eligible machine {waived_name!r}; lease {reg.lease_expires_at!r} has not expired beyond clock allowance.",
+                    )
+    if not frozen_offline:
+        return frozen
+    return MappingProxyType({**frozen, **frozen_offline})
 
 
 def _freeze_value(value: Any) -> Any:
@@ -353,6 +830,7 @@ class CleanupPrepareRequest:
     operator_waived_unregistered_machine: Mapping[str, str] = field(default_factory=_empty_mapping)
     due_at: datetime | str | None = None
     older_than_cutoff_utc: str | None = None
+    operator_waived_offline_machine: Mapping[str, str] = field(default_factory=_empty_mapping)
 
     def __post_init__(self) -> None:
         _require_type("task_id", self.task_id, kernel.TaskId)
@@ -373,11 +851,20 @@ class CleanupPrepareRequest:
             "expected_attempt_ids_by_machine",
             _freeze_attempt_map(self.expected_attempt_ids_by_machine, self.task_id),
         )
-        object.__setattr__(
-            self,
-            "operator_waived_unregistered_machine",
-            _freeze_waivers(self.operator_waived_unregistered_machine),
+        frozen_unreg = _freeze_waivers(
+            self.operator_waived_unregistered_machine, field_name="operator_waived_unregistered_machine"
         )
+        frozen_offline = _freeze_waivers(
+            self.operator_waived_offline_machine, field_name="operator_waived_offline_machine"
+        )
+        overlap = sorted(set(frozen_unreg) & set(frozen_offline))
+        if overlap:
+            raise kernel.ValidationError(
+                "conflicting_cleanup_waiver",
+                f"Machine(s) cannot be waived as both unregistered and offline: {', '.join(overlap)}.",
+            )
+        object.__setattr__(self, "operator_waived_unregistered_machine", frozen_unreg)
+        object.__setattr__(self, "operator_waived_offline_machine", frozen_offline)
         if self.due_at is not None:
             object.__setattr__(self, "due_at", _normalize_utc(self.due_at, "due_at"))
         if self.older_than_cutoff_utc is not None and not kernel.is_valid_utc_timestamp(self.older_than_cutoff_utc):
@@ -637,6 +1124,21 @@ def _validate_plan_compatibility(
                 isinstance(entry, Mapping)
                 and entry.get("waived") is True
                 and entry.get("waived_reason") == "operator_waived_unregistered_machine"
+                and entry.get("operator_waiver_reason") == requested_reason
+            ):
+                continue
+            _conflict(
+                "cleanup_plan_mismatch",
+                f"Cannot waive required machine {waived_name!r} in frozen cleanup plan {plan_label}.",
+            )
+    for waived_name, requested_reason in req.operator_waived_offline_machine.items():
+        if waived_name in frozen_required:
+            recorded_acks = plan.get("acknowledgements")
+            entry = recorded_acks.get(waived_name) if isinstance(recorded_acks, Mapping) else None
+            if (
+                isinstance(entry, Mapping)
+                and entry.get("waived") is True
+                and entry.get("waived_reason") == "operator_waived_offline_machine"
                 and entry.get("operator_waiver_reason") == requested_reason
             ):
                 continue
@@ -913,26 +1415,6 @@ class CleanupService:
             )
         )
 
-    def _emit_post_lock(self, events: Sequence[DomainEvent], *, tx_id: kernel.TxId, updated_at: str) -> None:
-        self._locks.assert_stack_empty()
-        if not events:
-            return
-        event_tuple = tuple(events)
-        try:
-            self._tx.projection_sink.on_committed_events(event_tuple)
-        except Exception:
-            _LOGGER.exception("ProjectionSink failed after cleanup tx_id=%s; durable state preserved.", tx_id.value)
-        try:
-            write_activity_hint_monotonic(
-                self._layout.shared_root,
-                storage=self._storage,
-                tx_id=tx_id,
-                updated_at=updated_at,
-                domain_events=event_tuple,
-            )
-        except Exception:
-            _LOGGER.exception("Activity hint update failed after cleanup tx_id=%s.", tx_id.value)
-
     def _scan_archive_dir(
         self,
         directory: Path,
@@ -972,10 +1454,9 @@ class CleanupService:
         *,
         actor: kernel.VerifiedActor | None = None,
     ) -> tuple[tuple[kernel.MachineName, ...], dict[str, set[kernel.AttemptId]]]:
+        del actor  # Non-participating CLI initiators are not added to required_machines.
         machines: set[kernel.MachineName] = set(req.participating_machines)
         machines.update(task.placement.machines)
-        if actor is not None:
-            machines.add(actor.machine_name)
         attempts_by_machine: dict[str, set[kernel.AttemptId]] = {}
         for m_str, aids in req.expected_attempt_ids_by_machine.items():
             m_name = kernel.MachineName(m_str)
@@ -1121,18 +1602,30 @@ class CleanupService:
         participating: Sequence[kernel.MachineName],
         waivers: Mapping[str, str],
         *,
+        offline_waivers: Mapping[str, str] = MappingProxyType({}),
         actor: kernel.VerifiedActor,
         acknowledged_at: str,
         ensure_durable: bool = False,
+        now_utc: datetime | None = None,
+        reclaimer_clock: kernel.ClockObservation | None = None,
+        clock_skew_allowance_seconds: float | None = None,
+        now_monotonic: float | None = None,
+        lease_policy: kernel.LeasePolicy | None = None,
     ) -> tuple[tuple[kernel.MachineName, ...], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
         """Classify participating machines (call under ``MACHINE(67, SH)`` for authoritative checks)."""
         validate_cleanup_waivers(
             self._registrations,
             waivers,
+            offline_waivers=offline_waivers,
             local_machine_name=actor.machine_name,
             tasks=self._tasks,
             layout=self._layout,
             ensure_durable=ensure_durable,
+            now_utc=now_utc,
+            reclaimer_clock=reclaimer_clock,
+            clock_skew_allowance_seconds=clock_skew_allowance_seconds,
+            now_monotonic=now_monotonic,
+            lease_policy=lease_policy,
         )
         required = tuple(sorted(set(participating)))
         acknowledgements: dict[str, dict[str, Any]] = {}
@@ -1162,6 +1655,15 @@ class CleanupService:
                     waived_reason="operator_waived_unregistered_machine",
                     waived_by_machine=actor.machine_name,
                     operator_waiver_reason=waivers[machine.value],
+                )
+            elif status == "eligible" and reg is not None and machine.value in offline_waivers:
+                acknowledgements[machine.value] = build_waiver_acknowledgement(
+                    acknowledged_at=acknowledged_at,
+                    waived_reason="operator_waived_offline_machine",
+                    waived_by_machine=actor.machine_name,
+                    operator_waiver_reason=offline_waivers[machine.value],
+                    registration_generation=reg.registration_generation.value,
+                    lease_expires_at=reg.lease_expires_at,
                 )
         return required, acknowledgements, {}
 
@@ -1196,8 +1698,15 @@ class CleanupService:
                 f"Task {task.task_id.value!r} still has direct dependents in the dependency graph.",
             )
 
-    def assess_cleanup_eligibility(self, task_ids: Sequence[kernel.TaskId]) -> dict[str, Any]:
+    def assess_cleanup_eligibility(
+        self,
+        task_ids: Sequence[kernel.TaskId],
+        *,
+        waived_unregistered_machines: Sequence[str] = (),
+        waived_offline_machines: Sequence[str] = (),
+    ) -> dict[str, Any]:
         """Assess cleanup eligibility read-only, including terminal state, live claims/attempts, and dependents."""
+        waived_names = {str(m) for m in (*waived_unregistered_machines, *waived_offline_machines)}
         eligible: list[str] = []
         blocked: dict[str, list[dict[str, str]]] = {}
         for raw_tid in task_ids:
@@ -1210,6 +1719,27 @@ class CleanupService:
                 blocked[tid.value] = [{"code": "task_not_found", "message": f"Task {tid.value!r} not found."}]
                 continue
             if task.control.cleanup_pending:
+                if waived_names:
+                    obl_id = (
+                        task.control.cleanup_op_id
+                        if task.control.cleanup_op_id is not None
+                        else kernel.OperationId(_derive_bounded_id("cleanup", task.task_id.value))
+                    )
+                    obl = self._obligations.read_obligation_item(obl_id, ensure_durable=False)
+                    if (
+                        obl is not None
+                        and obl.obligation_kind == "task_cleanup"
+                        and obl.target_id == tid.value
+                        and obl.state not in TERMINAL_OBLIGATION_STATES
+                        and obl.phase == "awaiting_acks"
+                    ):
+                        required = {str(m) for m in obl.payload.get("required_machines", ())}
+                        exempted = {str(m) for m in obl.payload.get("exempted_machines", ())}
+                        acks = obl.payload.get("acknowledgements", {})
+                        unacked = required - exempted - {str(m) for m in acks}
+                        if unacked & waived_names:
+                            eligible.append(tid.value)
+                            continue
                 blocked[tid.value] = [
                     {"code": "task_cleanup_already_prepared", "message": f"Task {tid.value!r} is pending cleanup."}
                 ]
@@ -1370,6 +1900,215 @@ class CleanupService:
             tx_id=tx_id,
         )
 
+    def _apply_waivers_to_existing_obligation(
+        self,
+        existing_obl: ObligationRecord,
+        req: CleanupPrepareRequest,
+        base_req: CleanupPrepareRequest,
+        *,
+        actor: kernel.VerifiedActor,
+        now_str: str,
+        now_dt: datetime,
+        explicit_now_utc: bool,
+        fence: storage.MutationFence | None,
+        reclaimer_clock: kernel.ClockObservation | None,
+        clock_skew_allowance_seconds: float | None,
+        now_monotonic: float | None,
+    ) -> ObligationRecord:
+        """Atomically validate and apply operator waivers to an active cleanup obligation."""
+        unreg = req.operator_waived_unregistered_machine
+        offline = req.operator_waived_offline_machine
+        if not unreg and not offline:
+            return existing_obl
+        machines_to_lock = tuple(sorted({kernel.MachineName(m) for m in (*unreg, *offline)}))
+        # Stage 1 lock stack: SCHEMA(10, SH) -> MACHINE(67, EX)* -> [PROJECT_CONFIG(69, SH)].
+        # Holding MACHINE(67, EX) continuously prevents registration, lease renewal, or claim commit
+        # (67 SH) on target machines, while allowing the potentially slow whole-project ownership scan
+        # to complete BEFORE acquiring global OBLIGATIONS(70, EX) for the brief atomic commit.
+        stage1_specs: list[LockSpec] = [
+            LockSpec(self._locks.schema_key(), mode="shared", create=False),
+            *(LockSpec(self._locks.machine_key(m), mode="exclusive", create=True) for m in machines_to_lock),
+        ]
+        if offline:
+            stage1_specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=True))
+
+        with storage.fenced_mutations(fence), ExitStack() as stack:
+            acqs = stack.enter_context(self._locks.acquire_specs(stage1_specs))
+            failed = next((item for item in acqs if not item.acquired), None)
+            if failed is not None:
+                _fail(
+                    "lock_unavailable",
+                    f"Failed acquiring {failed.key.canonical_path}: {failed.reason}",
+                    ProjectReasonCode.LOCK_CONTENDED,
+                )
+            record = self._obligations.read_obligation_item(existing_obl.obligation_id, ensure_durable=True)
+            if record is None:
+                _conflict(
+                    "cleanup_obligation_missing",
+                    f"Cleanup obligation {existing_obl.obligation_id.value!r} no longer exists.",
+                )
+            if record.obligation_kind != "task_cleanup" or record.target_id != req.task_id.value:
+                _conflict(
+                    "obligation_id_conflict",
+                    f"Obligation {existing_obl.obligation_id.value!r} already exists for another kind/target.",
+                )
+            if record.state in TERMINAL_OBLIGATION_STATES:
+                _conflict(
+                    "cleanup_obligation_terminal",
+                    f"Cleanup obligation {existing_obl.obligation_id.value!r} is already {record.state}.",
+                )
+            plan_label = str(record.payload.get("plan_blob_ref", record.obligation_id.value))
+            _validate_plan_compatibility(record.payload, base_req, plan_label=plan_label)
+            part = partition_cleanup_waivers_against_payload(
+                record.payload,
+                unreg,
+                offline,
+                plan_label=plan_label,
+            )
+            # Validate both newly applied waivers AND unrelated machines (so live/local machines
+            # cannot be silently accepted), while skipping already-satisfied idempotent replays.
+            val_unreg = {**part.new_unregistered, **part.unrelated_unregistered}
+            val_offline = {**part.new_offline, **part.unrelated_offline}
+            if not val_unreg and not val_offline:
+                return record
+            lease_policy = self._registrations._read_lease_policy() if val_offline else None
+            val_machines = tuple(sorted({kernel.MachineName(m) for m in (*val_unreg, *val_offline)}))
+            _, validated_waiver_acks, _ = self._classify_machines(
+                val_machines,
+                val_unreg,
+                offline_waivers=val_offline,
+                actor=actor,
+                acknowledged_at=now_str,
+                ensure_durable=True,
+                now_utc=now_dt if explicit_now_utc else None,
+                reclaimer_clock=reclaimer_clock,
+                clock_skew_allowance_seconds=clock_skew_allowance_seconds,
+                now_monotonic=now_monotonic,
+                lease_policy=lease_policy,
+            )
+            if not part.new_unregistered and not part.new_offline:
+                return record
+            if record.phase != "awaiting_acks":
+                return record
+
+            # Stage 2: Acquire OBLIGATIONS(70, EX) while STILL holding 10(SH) -> 67(EX)* -> [69(SH)],
+            # durably re-read obligation, re-check live clock, check projected tombstone budget, and commit.
+            obl_acqs = stack.enter_context(
+                self._locks.acquire_specs((LockSpec(self._locks.obligations_key(), mode="exclusive", create=True),))
+            )
+            failed_obl = next((item for item in obl_acqs if not item.acquired), None)
+            if failed_obl is not None:
+                _fail(
+                    "lock_unavailable",
+                    f"Failed acquiring {failed_obl.key.canonical_path}: {failed_obl.reason}",
+                    ProjectReasonCode.LOCK_CONTENDED,
+                )
+            record = self._obligations.read_obligation_item(existing_obl.obligation_id, ensure_durable=True)
+            if record is None:
+                _conflict(
+                    "cleanup_obligation_missing",
+                    f"Cleanup obligation {existing_obl.obligation_id.value!r} no longer exists.",
+                )
+            if record.obligation_kind != "task_cleanup" or record.target_id != req.task_id.value:
+                _conflict(
+                    "obligation_id_conflict",
+                    f"Obligation {existing_obl.obligation_id.value!r} already exists for another kind/target.",
+                )
+            if record.state in TERMINAL_OBLIGATION_STATES:
+                _conflict(
+                    "cleanup_obligation_terminal",
+                    f"Cleanup obligation {existing_obl.obligation_id.value!r} is already {record.state}.",
+                )
+            plan_label = str(record.payload.get("plan_blob_ref", record.obligation_id.value))
+            _validate_plan_compatibility(record.payload, base_req, plan_label=plan_label)
+            part2 = partition_cleanup_waivers_against_payload(
+                record.payload,
+                unreg,
+                offline,
+                plan_label=plan_label,
+            )
+            if not part2.new_unregistered and not part2.new_offline:
+                return record
+            if record.phase != "awaiting_acks":
+                return record
+            if part2.new_offline and not explicit_now_utc and now_monotonic is None:
+                commit_now_dt = datetime.now(timezone.utc)
+                commit_mono = time.monotonic()
+                for m_str in sorted(part2.new_offline):
+                    reg = self._registrations.read_machine_registration(kernel.MachineName(m_str), ensure_durable=True)
+                    if reg is not None and reg.status == "eligible":
+                        if not _is_registration_lease_expired(
+                            self._registrations,
+                            reg,
+                            now_dt=commit_now_dt,
+                            explicit_now_utc=False,
+                            reclaimer_clock=reclaimer_clock,
+                            clock_skew_allowance_seconds=clock_skew_allowance_seconds,
+                            now_monotonic=commit_mono,
+                            lease_policy=lease_policy,
+                        ):
+                            _conflict(
+                                "cannot_waive_eligible_machine",
+                                f"Cannot waive live eligible machine {m_str!r}; lease {reg.lease_expires_at!r} has not expired beyond clock allowance.",
+                            )
+
+            payload = record.payload
+            required_list = [str(m) for m in payload.get("required_machines", ())]
+            exempted_map = payload.get("exempted_machines", {})
+            acks = {str(m): dict(entry) for m, entry in payload.get("acknowledgements", {}).items()}
+            added = False
+            for m_name in (*part2.new_unregistered, *part2.new_offline):
+                entry = validated_waiver_acks.get(m_name)
+                if entry is not None and m_name in required_list and m_name not in acks and m_name not in exempted_map:
+                    acks[m_name] = dict(entry)
+                    added = True
+            if not added:
+                return record
+
+            check_cleanup_ack_size(record, acks, now_str, reserve_pending=True)
+
+            unacked_after = [m for m in required_list if m not in acks and m not in exempted_map]
+            all_acked_after = not unacked_after
+            local_needs_ack = actor.machine_name.value in unacked_after
+            next_phase = "ready_to_finalize" if all_acked_after else "awaiting_acks"
+            next_state: ObligationState = "PENDING" if (all_acked_after or local_needs_ack) else "WAITING"
+            next_wait_scope = None if (all_acked_after or local_needs_ack) else kernel.WaitScope.PEER_LOCAL
+            next_cursor = cleanup_cursor()
+            outcome = self._obligations.commit_obligation_step(
+                CommitObligationStepRequest(
+                    expected_key=record.key,
+                    tx_id=_new_tx_id("obl-waive"),
+                    next_state=next_state,
+                    next_phase=next_phase,
+                    next_cursor=next_cursor,
+                    next_due_at=now_dt,
+                    retry_count=0 if all_acked_after else record.retry_count,
+                    idle_blocking=all_acked_after or local_needs_ack,
+                    wait_scope=next_wait_scope,
+                    payload_updates={"acknowledgements": acks},
+                    updated_at=now_dt,
+                ),
+                actor=actor,
+                mutation_fence=fence,
+            )
+            if outcome.status == "committed" and outcome.record is not None:
+                return outcome.record
+            if outcome.status == "already_terminal":
+                _conflict(
+                    "cleanup_obligation_terminal",
+                    f"Cleanup obligation {existing_obl.obligation_id.value!r} reached terminal state concurrently.",
+                )
+            if outcome.status == "not_found":
+                _conflict(
+                    "cleanup_obligation_missing",
+                    f"Cleanup obligation {existing_obl.obligation_id.value!r} disappeared concurrently.",
+                )
+            _conflict(
+                "cleanup_waiver_conflict",
+                f"Failed committing cleanup waivers to obligation {existing_obl.obligation_id.value!r}: "
+                f"{outcome.status}.",
+            )
+
     def prepare_task_cleanup(
         self,
         req: CleanupPrepareRequest,
@@ -1378,6 +2117,9 @@ class CleanupService:
         updated_at: datetime | str | None = None,
         fence: storage.MutationFence | None = None,
         verify_reverse_coverage: Callable[[kernel.TaskId], None] | None = None,
+        reclaimer_clock: kernel.ClockObservation | None = None,
+        clock_skew_allowance_seconds: float | None = None,
+        now_monotonic: float | None = None,
     ) -> CleanupPrepared:
         """Validate cleanability, freeze participating machines, set ``cleanup_pending``, and enqueue obligation."""
         _require_type("req", req, CleanupPrepareRequest)
@@ -1392,8 +2134,24 @@ class CleanupService:
             else kernel.OperationId(_derive_bounded_id("cleanup", req.task_id.value))
         )
         tx_id = req.tx_id if req.tx_id is not None else _new_tx_id("prep-clean")
+        explicit_now_utc = updated_at is not None
         now_str = _normalize_utc(updated_at)
+        now_dt = kernel.parse_utc_strict(now_str)
         due_str = now_str if req.due_at is None else str(req.due_at)
+        has_waivers = bool(req.operator_waived_unregistered_machine or req.operator_waived_offline_machine)
+        base_req = (
+            CleanupPrepareRequest(
+                task_id=req.task_id,
+                obligation_id=req.obligation_id,
+                tx_id=req.tx_id,
+                participating_machines=req.participating_machines,
+                expected_attempt_ids_by_machine=req.expected_attempt_ids_by_machine,
+                due_at=req.due_at,
+                older_than_cutoff_utc=req.older_than_cutoff_utc,
+            )
+            if has_waivers
+            else req
+        )
 
         existing_obl = self._obligations.read_obligation_item(resolved_obl_id, ensure_durable=False)
         if existing_obl is not None:
@@ -1407,6 +2165,22 @@ class CleanupService:
                     "cleanup_obligation_terminal",
                     f"Cleanup obligation {resolved_obl_id.value!r} is already {existing_obl.state}.",
                 )
+            if has_waivers:
+                updated_obl = self._apply_waivers_to_existing_obligation(
+                    existing_obl,
+                    req,
+                    base_req,
+                    actor=checked_actor,
+                    now_str=now_str,
+                    now_dt=now_dt,
+                    explicit_now_utc=explicit_now_utc,
+                    fence=fence,
+                    reclaimer_clock=reclaimer_clock,
+                    clock_skew_allowance_seconds=clock_skew_allowance_seconds,
+                    now_monotonic=now_monotonic,
+                )
+                self._locks.assert_stack_empty()
+                return self._prepared_from_obligation(updated_obl, created=False, tx_id=None)
             _validate_plan_compatibility(
                 existing_obl.payload,
                 req,
@@ -1418,6 +2192,10 @@ class CleanupService:
         final_task_rev: kernel.Revision | None = None
         committed_task: TaskAggregate | None = None
         marked_task = False
+        recovered_pending = False
+        waived_machine_set = {kernel.MachineName(m) for m in req.operator_waived_unregistered_machine} | {
+            kernel.MachineName(m) for m in req.operator_waived_offline_machine
+        }
 
         for _attempt in range(_MAX_PLAN_RETRIES):
             if self._tasks.has_tombstone(req.task_id):
@@ -1439,11 +2217,7 @@ class CleanupService:
                 machines_to_lock: tuple[kernel.MachineName, ...] = ()
             else:
                 pre_machines, _ = self._collect_participation(pre_task, req, actor=checked_actor)
-                machines_to_lock = tuple(
-                    sorted(
-                        set(pre_machines) | {kernel.MachineName(m) for m in req.operator_waived_unregistered_machine}
-                    )
-                )
+                machines_to_lock = tuple(sorted(set(pre_machines) | waived_machine_set))
             pre_owner = _task_ready_owner(pre_task)
             obs_scope = observation_shard_scope_key(req.task_id)
             core_lock_specs: list[LockSpec] = [
@@ -1453,9 +2227,13 @@ class CleanupService:
             if pre_task.group_name is not None:
                 core_lock_specs.append(LockSpec(self._locks.group_key(pre_task.group_name), mode="exclusive"))
             core_lock_specs.append(LockSpec(self._locks.task_key(req.task_id), mode="exclusive"))
-            # Serialize machine registrations against concurrent register_machine (66 -> 67 EX).
+            # Waived machines take MACHINE(67, EX) to serialize against concurrent register/renew/claim_commit;
+            # non-waived machines take MACHINE(67, SH).
             for machine in machines_to_lock:
-                core_lock_specs.append(LockSpec(self._locks.machine_key(machine), mode="shared", create=True))
+                mode: Literal["shared", "exclusive"] = "exclusive" if machine in waived_machine_set else "shared"
+                core_lock_specs.append(LockSpec(self._locks.machine_key(machine), mode=mode, create=True))
+            if req.operator_waived_offline_machine and not pre_task.control.cleanup_pending:
+                core_lock_specs.append(LockSpec(self._locks.project_config_key(), mode="shared", create=True))
             scope_lock_specs: list[LockSpec] = [LockSpec(self._locks.scope_key(pre_owner), mode="exclusive")]
             if obs_scope != pre_owner:
                 scope_lock_specs.append(LockSpec(self._locks.scope_key(obs_scope), mode="exclusive"))
@@ -1492,12 +2270,13 @@ class CleanupService:
                             "task_cleanup_already_prepared",
                             f"Task {req.task_id.value!r} is pending cleanup under {task.control.cleanup_op_id!r}.",
                         )
-                    recovered = self._recover_frozen_cleanup_plan(task, resolved_obl_id, req)
+                    recovered = self._recover_frozen_cleanup_plan(task, resolved_obl_id, base_req)
                     final_task_rev = task.rev
                     obl_payload = {
                         **recovered,
                         "final_task_rev": final_task_rev.value,
                     }
+                    recovered_pending = True
                 else:
                     if pre_task.control.cleanup_pending:
                         replan = True
@@ -1529,15 +2308,41 @@ class CleanupService:
                         if not set(locked_machines).issubset(set(machines_to_lock)):
                             replan = True
                         else:
-                            # Authoritative revalidation under held MACHINE(67, SH) locks.
+                            # Authoritative revalidation under held MACHINE(67) + PROJECT_CONFIG(69, SH) locks.
+                            lease_policy = (
+                                self._registrations._read_lease_policy()
+                                if req.operator_waived_offline_machine
+                                else None
+                            )
                             locked_required, locked_acks, locked_exempted = self._classify_machines(
                                 locked_machines,
                                 req.operator_waived_unregistered_machine,
+                                offline_waivers=req.operator_waived_offline_machine,
                                 actor=checked_actor,
                                 acknowledged_at=now_str,
                                 ensure_durable=True,
+                                now_utc=now_dt if explicit_now_utc else None,
+                                reclaimer_clock=reclaimer_clock,
+                                clock_skew_allowance_seconds=clock_skew_allowance_seconds,
+                                now_monotonic=now_monotonic,
+                                lease_policy=lease_policy,
                             )
+                            target_rev = task.rev.value + 1
                             expected_frozen = {m: frozenset(aids) for m, aids in sorted(expected_by_machine.items())}
+                            _check_tombstone_size_budget(
+                                task_id=req.task_id,
+                                obligation_id=resolved_obl_id,
+                                cleaned_at=now_str,
+                                final_task_rev=kernel.Revision(target_rev),
+                                required_machines=locked_required,
+                                last_attempt_number=task.next_attempt_number - 1,
+                                fencing_epoch=task.fencing_epoch,
+                                group_name=task.group_name,
+                                submission_op_id=task.submission_op_id,
+                                acknowledgements=locked_acks,
+                                expected_attempt_ids_by_machine=expected_frozen,
+                                exempted_machines=locked_exempted,
+                            )
                             plan_body: dict[str, Any] = {
                                 "schema_format": FORMAT_VERSION,
                                 "kind": _CLEANUP_PLAN_KIND,
@@ -1560,7 +2365,6 @@ class CleanupService:
                             plan_blob = self._blobs.put_json(plan_body, mutation_fence=fence)
                             plan_blob_ref = format_blob_ref(plan_blob.sha256)
                             plan_digest = kernel.Digest(plan_blob.sha256)
-                            target_rev = task.rev.value + 1
                             nonce = secrets.token_hex(16)
                             input_digest = kernel.Digest(
                                 storage.canonical_json_digest(
@@ -1660,7 +2464,7 @@ class CleanupService:
 
         if marked_task and committed_task is not None and final_task_rev is not None:
             committed_owner = _task_ready_owner(committed_task)
-            self._emit_post_lock(
+            self._tx.dispatch_committed_events(
                 (
                     TaskUpsertedEvent(
                         task_id=req.task_id,
@@ -1692,7 +2496,7 @@ class CleanupService:
             tx_id=_new_tx_id("obl-clean"),
             actor=checked_actor,
             phase=initial_phase,
-            cursor={"stage": initial_phase, "fences_pushed": False, "remaining_dirs": []},
+            cursor=cleanup_cursor(),
             payload=obl_payload,
             state=initial_state,
             due_at=due_str,
@@ -1712,6 +2516,22 @@ class CleanupService:
                 and enqueue_outcome.record.target_id == req.task_id.value
                 and enqueue_outcome.record.state not in TERMINAL_OBLIGATION_STATES
             ):
+                if has_waivers:
+                    updated_obl = self._apply_waivers_to_existing_obligation(
+                        enqueue_outcome.record,
+                        req,
+                        base_req,
+                        actor=checked_actor,
+                        now_str=now_str,
+                        now_dt=now_dt,
+                        explicit_now_utc=explicit_now_utc,
+                        fence=fence,
+                        reclaimer_clock=reclaimer_clock,
+                        clock_skew_allowance_seconds=clock_skew_allowance_seconds,
+                        now_monotonic=now_monotonic,
+                    )
+                    self._locks.assert_stack_empty()
+                    return self._prepared_from_obligation(updated_obl, created=False, tx_id=None)
                 _validate_plan_compatibility(
                     enqueue_outcome.record.payload,
                     req,
@@ -1725,8 +2545,24 @@ class CleanupService:
                 f"Failed to enqueue task_cleanup obligation {resolved_obl_id.value!r}: {enqueue_outcome.status}",
                 ProjectReasonCode.OBLIGATION_CONFLICT,
             )
+        final_record = enqueue_outcome.record
+        if recovered_pending and has_waivers:
+            final_record = self._apply_waivers_to_existing_obligation(
+                final_record,
+                req,
+                base_req,
+                actor=checked_actor,
+                now_str=now_str,
+                now_dt=now_dt,
+                explicit_now_utc=explicit_now_utc,
+                fence=fence,
+                reclaimer_clock=reclaimer_clock,
+                clock_skew_allowance_seconds=clock_skew_allowance_seconds,
+                now_monotonic=now_monotonic,
+            )
+            self._locks.assert_stack_empty()
         return self._prepared_from_obligation(
-            enqueue_outcome.record,
+            final_record,
             created=marked_task,
             tx_id=tx_id if marked_task else None,
         )
@@ -1796,7 +2632,20 @@ class CleanupService:
 
         for _attempt in range(_MAX_ACK_RETRIES):
             record = self._obligations.read_obligation_item(req.obligation_id, ensure_durable=True)
-            if record is None or record.state in TERMINAL_OBLIGATION_STATES:
+            if record is None:
+                tombstone = self._tasks.read_tombstone(req.task_id, ensure_durable=True)
+                if tombstone is not None and tombstone.cleanup_obligation_id == req.obligation_id:
+                    tomb_existing = tombstone.acknowledgements.get(req.machine_name.value)
+                    if isinstance(tomb_existing, Mapping) and (
+                        is_valid_waiver_acknowledgement(tomb_existing)
+                        or _matches_ack_proof_signature(tomb_existing, incoming_sig)
+                    ):
+                        return CleanupAckOutcome(
+                            status="already_recorded",
+                            obligation_id=req.obligation_id,
+                            machine_name=req.machine_name,
+                            all_required_acknowledged=True,
+                        )
                 return CleanupAckOutcome(
                     status="rejected",
                     obligation_id=req.obligation_id,
@@ -1842,13 +2691,16 @@ class CleanupService:
 
             existing = acks.get(req.machine_name.value)
             if existing is not None:
-                if _ack_proof_signature(existing) == incoming_sig:
-                    return CleanupAckOutcome(
-                        status="already_recorded",
-                        obligation_id=req.obligation_id,
-                        machine_name=req.machine_name,
-                        all_required_acknowledged=all_acked_before,
-                    )
+                if record.state == "COMPLETED" or record.state not in TERMINAL_OBLIGATION_STATES:
+                    if is_valid_waiver_acknowledgement(existing) or _matches_ack_proof_signature(
+                        existing, incoming_sig
+                    ):
+                        return CleanupAckOutcome(
+                            status="already_recorded",
+                            obligation_id=req.obligation_id,
+                            machine_name=req.machine_name,
+                            all_required_acknowledged=all_acked_before,
+                        )
                 return CleanupAckOutcome(
                     status="rejected",
                     obligation_id=req.obligation_id,
@@ -1857,7 +2709,26 @@ class CleanupService:
                     reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
                 )
 
+            if record.state in TERMINAL_OBLIGATION_STATES:
+                return CleanupAckOutcome(
+                    status="rejected",
+                    obligation_id=req.obligation_id,
+                    machine_name=req.machine_name,
+                    all_required_acknowledged=False,
+                    reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+                )
+
             acks[req.machine_name.value] = incoming_entry
+            try:
+                check_cleanup_ack_size(record, acks, req.acknowledged_at)
+            except kernel.ConflictError:
+                return CleanupAckOutcome(
+                    status="rejected",
+                    obligation_id=req.obligation_id,
+                    machine_name=req.machine_name,
+                    all_required_acknowledged=all_acked_before,
+                    reason=project_reason(ProjectReasonCode.VALIDATION_FAILED),
+                )
             all_acked_after = all(m in acks or m in exempted_map for m in required_list)
             next_phase = "ready_to_finalize" if all_acked_after else "awaiting_acks"
             commit_req = CommitObligationStepRequest(
@@ -1865,7 +2736,7 @@ class CleanupService:
                 tx_id=_new_tx_id("ack-clean"),
                 next_state="PENDING" if all_acked_after else "WAITING",
                 next_phase=next_phase,
-                next_cursor={"stage": next_phase, "fences_pushed": False, "remaining_dirs": []},
+                next_cursor=cleanup_cursor(),
                 next_due_at=req.acknowledged_at,
                 idle_blocking=all_acked_after,
                 wait_scope=None if all_acked_after else kernel.WaitScope.PEER_LOCAL,
@@ -1909,7 +2780,8 @@ class CleanupService:
         actor: kernel.VerifiedActor,
         cleaned_at_str: str,
         fence: storage.MutationFence | None,
-    ) -> TaskTombstone:
+        verify_reverse_coverage: Callable[[kernel.TaskId], kernel.ReasonRef | None] | None,
+    ) -> TaskTombstone | ObligationBusinessStepResult:
         payload = obligation.payload
         required = tuple(kernel.MachineName(str(m)) for m in payload.get("required_machines", ()))
         acks = {str(m): dict(entry) for m, entry in payload.get("acknowledgements", {}).items()}
@@ -1937,6 +2809,16 @@ class CleanupService:
                         f"{existing.cleanup_obligation_id.value!r}.",
                     )
                 return existing
+            if verify_reverse_coverage is not None:
+                reason = verify_reverse_coverage(req.task_id)
+                if reason is not None:
+                    return ObligationBusinessStepResult(
+                        status="waiting",
+                        next_phase="ready_to_finalize",
+                        next_cursor=cleanup_cursor(),
+                        wait_scope=kernel.WaitScope.SHARED,
+                        reason=reason,
+                    )
             if self._deps.has_live_dependents(req.task_id, ensure_durable=True):
                 _conflict(
                     "task_has_dependents",
@@ -1992,104 +2874,72 @@ class CleanupService:
         actor: kernel.VerifiedActor,
         fence: storage.MutationFence | None,
     ) -> DomainEvent | None:
-        dep_graph_pre = self._deps.read_dependency_graph(ensure_durable=False)
-        target_shard_idx = dependency_shard_index(task_id)
-        dep_shards: set[kernel.ScopeKey] = {dependency_shard_scope_key(task_id)}
-        shard_key = f"{target_shard_idx:02x}"
-        if shard_key in dep_graph_pre.edge_shards:
-            # Read outgoing prereqs without mutating so we fence every affected dep shard.
-            cursor = dep_graph_pre.edge_shards[shard_key]
-            seen_refs: set[str] = set()
-            while cursor is not None and cursor.ref not in seen_refs:
-                seen_refs.add(cursor.ref)
-                page = self._deps.read_dependency_edge_page(
-                    cursor.ref, expected_digest=cursor.digest, ensure_durable=False
-                )
-                for entry in page.items:
-                    if entry.task_id == task_id:
-                        for prereq in entry.depends_on:
-                            dep_shards.add(dependency_shard_scope_key(prereq))
-                cursor = page.prev_page
-
-        obs_scope = observation_shard_scope_key(task_id)
-        dep_graph_scope = kernel.ScopeKey("dep:graph")
-        permanent_scopes = [
-            *([] if previous_ready_owner is None else [previous_ready_owner]),
-            obs_scope,
-            *sorted(dep_shards, key=lambda sk: sk.value),
-        ]
-        lock_specs: list[LockSpec] = [
+        graph_scope = kernel.ScopeKey("dep:graph")
+        specs = (
             LockSpec(self._locks.schema_key(), mode="shared", create=False),
             LockSpec(self._locks.dependency_graph_key(), mode="exclusive"),
-            LockSpec(self._locks.scope_key(dep_graph_scope), mode="exclusive"),
-        ]
-        for sk in dict.fromkeys(permanent_scopes):
-            lock_specs.append(LockSpec(self._locks.scope_key(sk), mode="exclusive"))
+        )
+        with storage.fenced_mutations(fence), ExitStack() as stack:
 
-        dep_event: DomainEvent | None = None
-        with storage.fenced_mutations(fence), self._locks.acquire_specs(lock_specs) as acqs:
-            failed = next((item for item in acqs if not item.acquired), None)
-            if failed is not None:
-                _fail(
-                    "lock_unavailable",
-                    f"Failed acquiring {failed.key.canonical_path}: {failed.reason}",
-                    ProjectReasonCode.LOCK_CONTENDED,
-                )
-            has_outgoing_edges = False
-            graph_now = self._deps.read_dependency_graph(ensure_durable=True)
-            if shard_key in graph_now.edge_shards:
-                cursor = graph_now.edge_shards[shard_key]
-                seen_refs_now: set[str] = set()
-                while cursor is not None and cursor.ref not in seen_refs_now and not has_outgoing_edges:
-                    seen_refs_now.add(cursor.ref)
-                    page = self._deps.read_dependency_edge_page(
-                        cursor.ref, expected_digest=cursor.digest, ensure_durable=True
+            def acquire(specs: Sequence[LockSpec]) -> None:
+                for held in stack.enter_context(self._locks.acquire_specs(specs)):
+                    if not held.acquired:
+                        _fail(
+                            "lock_unavailable",
+                            f"Failed acquiring {held.key.canonical_path}: {held.reason}",
+                            ProjectReasonCode.LOCK_CONTENDED,
+                        )
+
+            def mark(graph_rev: int | None, shards: tuple[str, ...]) -> None:
+                # Keep the exact scope locks through the graph CAS. Only a real write invalidates a prior read.
+                scopes = [observation_shard_scope_key(task_id), *(kernel.ScopeKey(f"dep:{shard}") for shard in shards)]
+                if previous_ready_owner is not None:
+                    scopes.append(previous_ready_owner)
+                keys = [graph_scope, *scopes] if graph_rev is not None else scopes
+                acquire([LockSpec(self._locks.scope_key(sk), mode="exclusive") for sk in keys])
+                for sk in scopes:
+                    self._scope_fences.mark_pending_pre_write(
+                        ScopeTouch(
+                            scope_key=sk,
+                            entity_kind="task",
+                            subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
+                            subject_id=task_id.value,
+                            min_source_rev=final_task_rev.value,
+                            op_kind="task_cleanup",
+                            permanent_delete=True,
+                        ),
+                        tx_id=tx_id,
+                        updated_at=cleaned_at_str,
+                        actor=actor,
+                        bump_on_existing=graph_rev is not None,
                     )
-                    if any(entry.task_id == task_id for entry in page.items):
-                        has_outgoing_edges = True
-                        break
-                    cursor = page.prev_page
+                if graph_rev is not None:
+                    self._scope_fences.mark_pending_pre_write(
+                        ScopeTouch(
+                            scope_key=graph_scope,
+                            entity_kind="dependency",
+                            subject_id="dependency-graph",
+                            min_source_rev=graph_rev,
+                            expected_graph_rev=graph_rev,
+                            op_kind="task_cleanup",
+                        ),
+                        tx_id=tx_id,
+                        updated_at=cleaned_at_str,
+                        actor=actor,
+                        bump_on_existing=True,
+                    )
 
-            for sk in dict.fromkeys(permanent_scopes):
-                self._scope_fences.mark_pending_pre_write(
-                    ScopeTouch(
-                        scope_key=sk,
-                        entity_kind="task",
-                        subject_kind=kernel.TxSubjectKind.TASK_WORKLOAD_MUTATION,
-                        subject_id=task_id.value,
-                        min_source_rev=final_task_rev.value,
-                        op_kind="task_cleanup",
-                        permanent_delete=True,
-                    ),
-                    tx_id=tx_id,
-                    updated_at=cleaned_at_str,
-                    actor=actor,
-                    bump_on_existing=True,
-                )
-            if has_outgoing_edges:
-                target_graph_rev = graph_now.graph_rev + 1
-                self._scope_fences.mark_pending_pre_write(
-                    ScopeTouch(
-                        scope_key=dep_graph_scope,
-                        entity_kind="dependency",
-                        subject_id="dependency-graph",
-                        min_source_rev=target_graph_rev,
-                        expected_graph_rev=target_graph_rev,
-                        op_kind="task_cleanup",
-                    ),
-                    tx_id=tx_id,
-                    updated_at=cleaned_at_str,
-                    actor=actor,
-                    bump_on_existing=True,
-                )
-            _next_graph_snap, dep_event = self._deps.remove_task_edges_locked(
+            acquire(specs)
+            _, dep_event = self._deps.remove_task_edges_locked(
                 task_id,
                 tx_id=tx_id,
                 op_kind="task_cleanup",
                 updated_at=cleaned_at_str,
                 mutation_fence=fence,
+                _before_write=mark,
             )
-        self._locks.assert_stack_empty()
+            if dep_event is None and self._layout.task_dir(task_id).exists():
+                mark(None, (f"{dependency_shard_index(task_id):02x}",))
         return dep_event
 
     def _clean_task_directories(
@@ -2100,7 +2950,7 @@ class CleanupService:
         fence: storage.MutationFence | None,
         active_dir: str | None = None,
         active_subpath: tuple[str, ...] = (),
-    ) -> tuple[list[str], bool, str | None, tuple[str, ...]]:
+    ) -> tuple[str | None, tuple[str, ...]]:
         """Clean task artifact dirs in exact B6 order; ``tasks/<id>/`` strictly last."""
         targets: tuple[tuple[str, Path, Path, bool], ...] = (
             ("attempts", self._layout.attempt_archive_dir(task_id), self._layout.attempts_dir, False),
@@ -2109,15 +2959,7 @@ class CleanupService:
             ("progress_v3", self._layout.task_progress_dir(task_id), self._layout.progress_dir, True),
             ("task", self._layout.task_dir(task_id), self._layout.tasks_dir, False),
         )
-        remaining: list[str] = []
-        exhausted = False
-        next_active_dir: str | None = None
-        next_active_subpath: tuple[str, ...] = ()
         for label, target_dir, parent_dir, needs_progress_lock in targets:
-            if exhausted:
-                if _check_ancestor_dirs_no_symlink((parent_dir, target_dir)):
-                    remaining.append(label)
-                continue
             if not _check_ancestor_dirs_no_symlink((parent_dir, target_dir)):
                 continue
             start_rel = active_subpath if active_dir == label else ()
@@ -2136,7 +2978,7 @@ class CleanupService:
                         f"Failed acquiring {failed.key.canonical_path}: {failed.reason}",
                         ProjectReasonCode.LOCK_CONTENDED,
                     )
-                done, dir_exhausted, next_rel = _unlink_tree_within_budget(
+                done, _, next_rel = _unlink_tree_within_budget(
                     target_dir,
                     budget=budget,
                     parent_to_sync=parent_dir,
@@ -2145,12 +2987,8 @@ class CleanupService:
                 )
             self._locks.assert_stack_empty()
             if not done:
-                remaining.append(label)
-                exhausted = dir_exhausted
-                if next_active_dir is None:
-                    next_active_dir = label
-                    next_active_subpath = next_rel
-        return remaining, exhausted, next_active_dir, next_active_subpath
+                return label, next_rel
+        return None, ()
 
     def finalize_task_cleanup_step(
         self,
@@ -2159,6 +2997,7 @@ class CleanupService:
         budget: kernel.WorkBudget,
         actor: kernel.VerifiedActor,
         fence: storage.MutationFence | None = None,
+        verify_reverse_coverage: Callable[[kernel.TaskId], kernel.ReasonRef | None] | None = None,
         failpoint: Callable[[str], None] | None = None,
     ) -> ObligationBusinessStepResult:
         """Finalize a fully acknowledged ``task_cleanup`` obligation tombstone-first within ``budget``."""
@@ -2191,15 +3030,27 @@ class CleanupService:
         required = tuple(kernel.MachineName(str(m)) for m in payload.get("required_machines", ()))
         exempted = payload.get("exempted_machines", {})
         acks = payload.get("acknowledgements", {})
-        if any(m.value not in acks and m.value not in exempted for m in required):
-            return ObligationBusinessStepResult(
-                status="waiting",
-                next_phase="awaiting_acks",
-                next_cursor=obligation.cursor,
-                wait_scope=kernel.WaitScope.PEER_LOCAL,
-                idle_blocking=False,
-                reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
-            )
+        expected_map = payload.get("expected_attempt_ids_by_machine", {})
+        for m in required:
+            if m.value in exempted:
+                continue
+            if m.value not in acks:
+                return ObligationBusinessStepResult(
+                    status="waiting",
+                    next_phase="awaiting_acks",
+                    next_cursor=cleanup_cursor(**obligation.cursor),
+                    wait_scope=kernel.WaitScope.PEER_LOCAL,
+                    idle_blocking=False,
+                    reason=project_reason(ProjectReasonCode.OBLIGATION_CONFLICT),
+                )
+            expected_for_m = expected_map.get(m.value, ()) if isinstance(expected_map, Mapping) else ()
+            if not is_valid_cleanup_acknowledgement(
+                acks[m.value], task_id=req.task_id, expected_attempt_ids=expected_for_m
+            ):
+                return ObligationBusinessStepResult(
+                    status="intervention",
+                    reason=project_reason(ProjectReasonCode.INVARIANT_VIOLATION),
+                )
 
         tx_id = (
             req.tx_id if req.tx_id is not None else kernel.TxId(_derive_bounded_id("cleanup-fin", req.task_id.value))
@@ -2212,16 +3063,19 @@ class CleanupService:
         tombstone = self._ensure_tombstone_first(
             req,
             obligation=obligation,
+            verify_reverse_coverage=verify_reverse_coverage,
             actor=checked_actor,
             cleaned_at_str=cleaned_at_str,
             fence=fence,
         )
+        if isinstance(tombstone, ObligationBusinessStepResult):
+            return tombstone
         if failpoint is not None:
             failpoint("after_tombstone")
 
         # Step 2: push permanent_delete=True ScopeFence intents and remove outgoing dep edges.
         dep_event: DomainEvent | None = None
-        if not obligation.cursor.get("fences_pushed"):
+        if obligation.phase != "cleaning_artifacts":
             dep_event = self._remove_edges_and_push_fences(
                 req.task_id,
                 final_task_rev=tombstone.final_task_rev,
@@ -2239,26 +3093,20 @@ class CleanupService:
         ):
             _fail("corrupt_cleanup_cursor", f"Invalid active_dir cursor value: {raw_active_dir!r}.")
         active_subpath = _validate_subpath_components(obligation.cursor.get("active_subpath"))
-        remaining, _exhausted, next_active_dir, next_active_subpath = self._clean_task_directories(
+        next_active_dir, next_active_subpath = self._clean_task_directories(
             req.task_id,
             budget=budget,
             fence=fence,
             active_dir=raw_active_dir,
             active_subpath=active_subpath,
         )
-        if remaining:
+        if next_active_dir is not None:
             if dep_event is not None:
-                self._emit_post_lock((dep_event,), tx_id=tx_id, updated_at=tombstone.cleaned_at)
+                self._tx.dispatch_committed_events((dep_event,), tx_id=tx_id, updated_at=tombstone.cleaned_at)
             return ObligationBusinessStepResult(
                 status="progressed",
                 next_phase="cleaning_artifacts",
-                next_cursor={
-                    "stage": "cleaning_artifacts",
-                    "fences_pushed": True,
-                    "remaining_dirs": remaining,
-                    "active_dir": next_active_dir,
-                    "active_subpath": list(next_active_subpath),
-                },
+                next_cursor=cleanup_cursor(active_dir=next_active_dir, active_subpath=list(next_active_subpath)),
                 next_due_at=cleaned_at_str,
                 wait_scope=kernel.WaitScope.BUDGET_EXHAUSTED,
                 idle_blocking=True,
@@ -2276,17 +3124,11 @@ class CleanupService:
                 previous_ready_owner=previous_ready_owner,
             )
         )
-        self._emit_post_lock(events, tx_id=tx_id, updated_at=tombstone.cleaned_at)
+        self._tx.dispatch_committed_events(events, tx_id=tx_id, updated_at=tombstone.cleaned_at)
         return ObligationBusinessStepResult(
             status="completed",
             next_phase="cleaned",
-            next_cursor={
-                "stage": "cleaned",
-                "fences_pushed": True,
-                "remaining_dirs": [],
-                "active_dir": None,
-                "active_subpath": [],
-            },
+            next_cursor=cleanup_cursor(),
             retirement_proof={
                 "tombstone_ref": f"tombstones/{req.task_id.value}.json",
                 "final_task_rev": tombstone.final_task_rev.value,

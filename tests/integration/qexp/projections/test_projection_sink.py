@@ -966,8 +966,7 @@ def test_mixed_fallback_and_precise_wakeup_failure_retries_catalog_only(
         )
 
 
-def test_task_cleaned_with_outgoing_same_shard_dep_updates_graph_without_rebuild(tmp_path: Path) -> None:
-    """P1 #8: DependencyGraphUpdatedEvent takes precedence over TaskCleanedEvent on overlapping (dep_shard, tx)."""
+def _prepare_same_shard_cleanup(tmp_path: Path):
     from qqtools.plugins.qexp.projections import dependencies as _dep
 
     proj_store, sink, _, agent, op = _setup_project(tmp_path)
@@ -1013,6 +1012,96 @@ def test_task_cleaned_with_outgoing_same_shard_dep_updates_graph_without_rebuild
         ),
         actor=agent,
     )
+    return proj_store, sink, agent, t_pre, t_dep, prep, pre_shard
+
+
+@pytest.mark.parametrize("stop", ["after_tombstone", "after_graph", "other_pending"])
+def test_cleanup_resume_after_lost_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str) -> None:
+    from qqtools.plugins.qexp.projections import ObligationRunner, RunnerContext
+
+    store, sink, actor, pre, tid, prep, shard = _prepare_same_shard_cleanup(tmp_path)
+    service = store._services().cleanup_service
+
+    def budget():
+        return kernel.WorkBudget(
+            kernel.WorkBudgetPolicy(soft_deadline_ms=5000, bytes_limit=2**22), clock_ns=time.monotonic_ns
+        )
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("power loss")
+
+    req = project.FinalizeTaskCleanupStepRequest(prep.obligation_id, tid, cleaned_at=_UTC)
+    # A failed final proof must not publish a tombstone.
+    denied = service.finalize_task_cleanup_step(
+        req,
+        budget=budget(),
+        actor=actor,
+        verify_reverse_coverage=lambda _: project.project_reason(project.ProjectReasonCode.OBLIGATION_CONFLICT),
+    )
+    assert denied.status == "waiting" and store.reader.read_task_tombstone(tid) is None
+    with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="power loss"):
+        patch.setattr(
+            service, "_remove_edges_and_push_fences" if stop == "after_tombstone" else "_clean_task_directories", crash
+        )
+        service.finalize_task_cleanup_step(req, budget=budget(), actor=actor)
+    tomb = store.reader.read_task_tombstone(tid)
+    assert tomb is not None
+    if stop == "other_pending":
+        locks = store.locks
+        with locks.acquire_specs(
+            (
+                project.LockSpec(locks.schema_key(), "shared", create=False),
+                project.LockSpec(locks.scope_key(shard), "exclusive"),
+            )
+        ):
+            store._services().scope_fences.mark_pending_pre_write(
+                project.ScopeTouch(
+                    scope_key=shard,
+                    entity_kind="dependency",
+                    subject_id=shard.value,
+                    min_source_rev=1,
+                    op_kind="edit_dependencies",
+                ),
+                tx_id=kernel.TxId("other-write"),
+                actor=actor,
+                updated_at=_UTC,
+            )
+    monkeypatch.setattr(DependencyIndex, "prove_dependents_for_cleanup", lambda *_: pytest.fail("authorized twice"))
+    ctx = RunnerContext(
+        project_id=_PROJECT_ID,
+        layout=store.layout,
+        local_machine_name=_MACHINE_A,
+        store=store,
+        reader=store.reader,
+        now_utc=lambda: _UTC,
+        locks=store.locks.hierarchy,
+    )
+    for _ in range(10):
+        record = store.reader.read_obligation_item(prep.obligation_id)
+        if record.state == "COMPLETED":
+            break
+        ObligationRunner().advance_step(ctx, budget(), actor=actor, expected_key=record.key)
+    assert record.state == "COMPLETED" and dict(record.cursor) == {}
+    assert store.reader.read_task_tombstone(tid) == tomb
+    assert not store.layout.task_dir(tid).exists()
+    assert tid.value not in _obs_rows_by_id(sink.observation_index, tid)
+    for scope in (
+        observation_shard_scope_key(tid),
+        kernel.ScopeKey("ready:group.grp-one"),
+        kernel.ScopeKey("dep:graph"),
+    ):
+        assert store.reader.read_scope_fence(scope).pending_empty
+    fence = store.reader.read_scope_fence(shard)
+    if stop == "other_pending":
+        assert set(fence.pending) == {"other-write"} and fence.covered_rev < fence.rev.value
+    else:
+        assert fence.pending_empty
+        assert tid not in sink.dependency_index.resolve_wakeup_targets(pre).dependent_task_ids
+
+
+def test_task_cleaned_with_outgoing_same_shard_dep_updates_graph_without_rebuild(tmp_path: Path) -> None:
+    """P1 #8: DependencyGraphUpdatedEvent takes precedence over TaskCleanedEvent on overlapping (dep_shard, tx)."""
+    proj_store, sink, agent, t_pre, t_dep, prep, pre_shard = _prepare_same_shard_cleanup(tmp_path)
     step = proj_store.finalize_task_cleanup_step(
         project.FinalizeTaskCleanupStepRequest(
             obligation_id=prep.obligation_id,
@@ -1219,3 +1308,52 @@ def test_group_updated_event_catalog_precedence_and_zero_write_noop(tmp_path: Pa
     after_cat = proj_store.reader.read_scope_fence(cat_scope, ensure_durable=True)
     assert after_cat is not None and after_cat.pending_empty
     assert after_cat.domain_meta.get("owner_keys_digest") == new_digest.value
+
+
+@pytest.mark.parametrize("drop_prepare", [False, True])
+def test_admin_clean_publishes_prepare_and_recovers_lost_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_prepare: bool
+) -> None:
+    from qqtools.plugins.qexp.app.commands import admin_ops
+
+    store, sink, _, agent, cli = _setup_project(tmp_path)
+    (tid,) = _submit_tasks(store, cli, group=_GROUP_1, count=1, names=("failed-clean",))
+    attempt = _run_task_to_terminal(store, agent, tid, terminal_phase="failed")
+    scopes = (observation_shard_scope_key(tid), kernel.ScopeKey(f"ready:group.{_GROUP_1.value}"))
+    with monkeypatch.context() as patch:
+        if drop_prepare:
+            patch.setattr(ProjectionSinkImpl, "on_committed_events", lambda *_: None)
+        prepared = admin_ops.clean_project(
+            store.layout.shared_root, task_ids=(tid,), machine_name=_MACHINE_A, actor=cli, prepare_only=True
+        )
+    oid = kernel.OperationId(prepared["prepared_obligations"][0])
+    for scope in scopes:
+        fence = store.reader.read_scope_fence(scope)
+        assert fence.pending_empty is not drop_prepare
+        if drop_prepare:
+            assert [item.op_kind for item in fence.pending.values()] == ["prepare_task_cleanup"]
+    ack = store.record_cleanup_ack(
+        project.CleanupAckRequest(
+            obligation_id=oid,
+            task_id=tid,
+            machine_name=_MACHINE_A,
+            proof_kind="cleanup_receipt",
+            receipt_id="ack-failed",
+            receipt_digest=_digest("ack-failed"),
+            verified_attempt_ids=frozenset({attempt}),
+            acknowledged_at=_UTC_STR,
+        ),
+        actor=agent,
+    )
+    assert ack.all_required_acknowledged
+    step = store.finalize_task_cleanup_step(
+        project.FinalizeTaskCleanupStepRequest(oid, tid, cleaned_at=_UTC),
+        budget=kernel.WorkBudget(kernel.WorkBudgetPolicy(soft_deadline_ms=5000), clock_ns=time.monotonic_ns),
+        actor=agent,
+    )
+    assert step.status == "completed"
+    for scope in scopes:
+        fence = store.reader.read_scope_fence(scope)
+        assert fence.pending_empty and fence.covered_rev == fence.rev.value
+    assert tid.value not in _obs_rows_by_id(sink.observation_index, tid)
+    assert tid not in _ready_task_ids(sink.ready_index, scopes[1])

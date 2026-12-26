@@ -100,7 +100,7 @@ from ...storage.mount_qual import (
 )
 from ..notifications.delivery import CompositeProjectionSink, NotificationEventSink
 from .models import MountQualificationCommandResult, OperationalError, UsageError
-from .task_ops import LateBoundProjectionSink
+from .task_ops import LateBoundProjectionSink, build_project_store
 
 _SCHEDULER_LOCK_RANK: Final[int] = 10
 _MIN_AUDIT_STEP_OPS: Final[int] = 32
@@ -1675,35 +1675,125 @@ def audit_repair_project(
 
 
 def _normalize_clean_waivers(
-    waive_unregistered_machines: Sequence[MachineName | str] | Mapping[str, str],
+    waive_machines: Sequence[MachineName | str] | Mapping[str, str],
     actor: VerifiedActor,
+    *,
+    reason_prefix: str = "cli_admin_clean_waiver",
 ) -> dict[str, str]:
-    if isinstance(waive_unregistered_machines, Mapping):
-        return {(k.value if type(k) is MachineName else str(k)): str(v) for k, v in waive_unregistered_machines.items()}
-    reason = f"cli_admin_clean_waiver:actor={actor.machine_name.value}"
-    return {(m.value if type(m) is MachineName else str(m)): reason for m in waive_unregistered_machines}
+    if isinstance(waive_machines, Mapping):
+        return {(k.value if type(k) is MachineName else str(k)): str(v) for k, v in waive_machines.items()}
+    reason = f"{reason_prefix}:actor={actor.machine_name.value}"
+    return {(m.value if type(m) is MachineName else str(m)): reason for m in waive_machines}
+
+
+def _plan_cleanup_batch(
+    pstore: ProjectStore,
+    task_ids: Sequence[TaskId | str],
+    waiver_map: Mapping[str, str],
+    offline_waiver_map: Mapping[str, str],
+) -> tuple[dict[str, str], dict[str, str], dict[TaskId, OperationId], set[TaskId]]:
+    """Shared batch waiver partition for dry-run preview and clean_project execution.
+
+    Skips re-validating a machine ONLY when it is already identically satisfied across
+    candidate obligations and is neither newly needed nor unrelated on any candidate.
+    Conflicting waiver kinds/reasons fail closed immediately.
+    """
+    from ...project.cleanup import partition_cleanup_waivers_against_payload
+    from ...project.obligations import TERMINAL_OBLIGATION_STATES
+
+    targets: dict[TaskId, OperationId] = {}
+    needs_clock: set[TaskId] = set()
+    # Only waivers satisfied on every selected task can bypass validation.
+    satisfied_unreg = set(waiver_map) if task_ids else set()
+    satisfied_offline = set(offline_waiver_map) if task_ids else set()
+    for raw_tid in task_ids:
+        tid = raw_tid if type(raw_tid) is TaskId else TaskId(raw_tid)
+        task = pstore.reader.read_task(tid, ensure_durable=False)
+        if task is not None and task.control.cleanup_pending:
+            obl_id = (
+                task.control.cleanup_op_id
+                if task.control.cleanup_op_id is not None
+                else OperationId(f"cleanup-{tid.value}")
+            )
+            targets[tid] = obl_id
+            if not waiver_map and not offline_waiver_map:
+                continue
+            obl = pstore.reader.read_obligation_item(obl_id, ensure_durable=False)
+            if (
+                obl is not None
+                and obl.obligation_kind == "task_cleanup"
+                and obl.target_id == tid.value
+                and obl.state not in TERMINAL_OBLIGATION_STATES
+            ):
+                part = partition_cleanup_waivers_against_payload(
+                    obl.payload,
+                    waiver_map,
+                    offline_waiver_map,
+                    plan_label=obl_id.value,
+                )
+                if part.new_offline or part.unrelated_offline:
+                    needs_clock.add(tid)
+                satisfied_unreg.intersection_update(part.satisfied_unregistered)
+                satisfied_offline.intersection_update(part.satisfied_offline)
+                continue
+        if offline_waiver_map:
+            needs_clock.add(tid)
+        satisfied_unreg.clear()
+        satisfied_offline.clear()
+    return (
+        {m: r for m, r in waiver_map.items() if m not in satisfied_unreg},
+        {m: r for m, r in offline_waiver_map.items() if m not in satisfied_offline},
+        targets,
+        needs_clock,
+    )
 
 
 def validate_clean_waivers(
     shared_root: Path | str,
     *,
+    task_ids: Sequence[TaskId | str] = (),
     waive_unregistered_machines: Sequence[MachineName | str] | Mapping[str, str] = (),
+    waive_offline_machines: Sequence[MachineName | str] | Mapping[str, str] = (),
     machine_name: MachineName | str | None = None,
+    reclaimer_clock: ClockObservation | None = None,
+    clock_skew_allowance_seconds: float | None = None,
+    now_monotonic: float | None = None,
     actor: VerifiedActor | None = None,
     storage: DurableStore | None = None,
 ) -> Mapping[str, str]:
-    """Validate unregistered-machine cleanup waivers in read-only preview mode."""
-    if not waive_unregistered_machines:
+    """Validate unregistered- and offline-machine cleanup waivers in read-only preview mode."""
+    if not waive_unregistered_machines and not waive_offline_machines:
         return {}
     store = storage if storage is not None else DurableStore()
     mname = machine_name if type(machine_name) is MachineName else MachineName(machine_name or "local")
     resolved_actor = actor if actor is not None else _cli_actor(mname)
     waiver_map = _normalize_clean_waivers(waive_unregistered_machines, resolved_actor)
+    offline_waiver_map = _normalize_clean_waivers(
+        waive_offline_machines,
+        resolved_actor,
+        reason_prefix="cli_admin_clean_offline_waiver",
+    )
     pstore = ProjectStore(shared_root, storage=store)
+    effective_unreg, effective_offline, _, _ = _plan_cleanup_batch(pstore, task_ids, waiver_map, offline_waiver_map)
+    if not effective_unreg and not effective_offline:
+        return {**waiver_map, **offline_waiver_map}
+
+    clock = reclaimer_clock
+    skew_allowance = clock_skew_allowance_seconds
+    if effective_offline:
+        lease_policy = pstore.reader.read_lease_policy()
+        if clock is None:
+            clock = observe_local_clock(policy=lease_policy)
+        if skew_allowance is None:
+            skew_allowance = lease_policy.max_clock_skew_seconds
     return pstore.validate_cleanup_waivers(
-        waiver_map,
+        effective_unreg,
+        offline_waivers=effective_offline,
         local_machine_name=resolved_actor.machine_name,
         ensure_durable=False,
+        reclaimer_clock=clock,
+        clock_skew_allowance_seconds=skew_allowance,
+        now_monotonic=now_monotonic,
     )
 
 
@@ -1711,12 +1801,22 @@ def assess_cleanup_eligibility(
     shared_root: Path | str,
     *,
     task_ids: Sequence[TaskId | str] = (),
+    waive_unregistered_machines: Sequence[MachineName | str] = (),
+    waive_offline_machines: Sequence[MachineName | str] = (),
     storage: DurableStore | None = None,
 ) -> dict[str, Any]:
     """Assess read-only cleanup eligibility for candidate tasks including retained dependents."""
     store = storage if storage is not None else DurableStore()
     pstore = ProjectStore(shared_root, storage=store)
     coerced = tuple(t if type(t) is TaskId else TaskId(t) for t in task_ids)
+    unreg = tuple(m.value if type(m) is MachineName else str(m) for m in waive_unregistered_machines)
+    offline = tuple(m.value if type(m) is MachineName else str(m) for m in waive_offline_machines)
+    if unreg or offline:
+        return pstore.assess_cleanup_eligibility(
+            coerced,
+            waived_unregistered_machines=unreg,
+            waived_offline_machines=offline,
+        )
     return pstore.assess_cleanup_eligibility(coerced)
 
 
@@ -1742,9 +1842,6 @@ def _resolve_superseded_cleanup_status(pstore: ProjectStore, rec: Any) -> str:
     if rep.state == "INTERVENTION":
         return "blocked"
     return "waiting"
-
-
-_REAL_PROJECT_STORE: Final = ProjectStore
 
 
 def _build_cleanup_reverse_coverage_verifier(
@@ -1790,7 +1887,11 @@ def clean_project(
     prepare_only: bool = False,
     max_steps: int = 16,
     waive_unregistered_machines: Sequence[MachineName | str] | Mapping[str, str] = (),
+    waive_offline_machines: Sequence[MachineName | str] | Mapping[str, str] = (),
     older_than_cutoff_utc: str | None = None,
+    reclaimer_clock: ClockObservation | None = None,
+    clock_skew_allowance_seconds: float | None = None,
+    now_monotonic: float | None = None,
     budget: WorkBudget | None = None,
     local_cleanup_port: LocalCleanupPort | None = None,
     actor: VerifiedActor | None = None,
@@ -1803,29 +1904,81 @@ def clean_project(
     mname = machine_name if type(machine_name) is MachineName else MachineName(machine_name or "local")
     resolved_actor = actor if actor is not None else _cli_actor(mname)
     waiver_map = _normalize_clean_waivers(waive_unregistered_machines, resolved_actor)
-    pstore = ProjectStore(shared_root, storage=store)
-    normalized_task_ids = tuple(t if type(t) is TaskId else TaskId(t) for t in task_ids)
-    verify_cb = (
-        _build_cleanup_reverse_coverage_verifier(pstore, store)
-        if normalized_task_ids and isinstance(pstore, _REAL_PROJECT_STORE)
-        else None
+    offline_waiver_map = _normalize_clean_waivers(
+        waive_offline_machines,
+        resolved_actor,
+        reason_prefix="cli_admin_clean_offline_waiver",
     )
+    pstore = build_project_store(shared_root, actor=resolved_actor, storage=store)
+    clock = reclaimer_clock
+    skew_allowance = clock_skew_allowance_seconds
+    lease_policy: LeasePolicy | None = None
+    normalized_task_ids = tuple(t if type(t) is TaskId else TaskId(t) for t in task_ids)
+    # Pre-validate batch waivers with the exact same partition logic as dry-run so a mixed-batch
+    # failure (e.g., machine X satisfied on task A but unrelated & live on task B) fails atomically
+    # BEFORE committing waivers to task A.
+    targets = {}
+    needs_clock = set()
+    pre_unreg, pre_offline = {}, {}
+    if normalized_task_ids:
+        pre_unreg, pre_offline, targets, needs_clock = _plan_cleanup_batch(
+            pstore, normalized_task_ids, waiver_map, offline_waiver_map
+        )
+    if pre_offline:
+        lease_policy = pstore.reader.read_lease_policy()
+        if clock is None:
+            clock = observe_local_clock(policy=lease_policy)
+        if skew_allowance is None:
+            skew_allowance = lease_policy.max_clock_skew_seconds
+    if pre_unreg or pre_offline:
+        pstore.validate_cleanup_waivers(
+            pre_unreg,
+            offline_waivers=pre_offline,
+            local_machine_name=resolved_actor.machine_name,
+            ensure_durable=False,
+            reclaimer_clock=clock if pre_offline else None,
+            clock_skew_allowance_seconds=skew_allowance if pre_offline else None,
+            now_monotonic=now_monotonic,
+        )
+    verify_cb = _build_cleanup_reverse_coverage_verifier(pstore, store) if normalized_task_ids else None
     prepared: list[str] = []
+    applied_unreg: set[str] = set()
+    applied_offline: set[str] = set()
     for tid in normalized_task_ids:
         prep_req = CleanupPrepareRequest(
             task_id=tid,
+            obligation_id=targets.get(tid),
             operator_waived_unregistered_machine=waiver_map,
+            operator_waived_offline_machine=offline_waiver_map,
             older_than_cutoff_utc=older_than_cutoff_utc,
         )
+        prep_kwargs: dict[str, Any] = {"actor": resolved_actor}
         if verify_cb is not None:
-            prepared_res = pstore.prepare_task_cleanup(
-                prep_req,
-                actor=resolved_actor,
-                verify_reverse_coverage=verify_cb,
-            )
-        else:
-            prepared_res = pstore.prepare_task_cleanup(prep_req, actor=resolved_actor)
+            prep_kwargs["verify_reverse_coverage"] = verify_cb
+        if tid in needs_clock:
+            if reclaimer_clock is None:
+                assert lease_policy is not None
+                refresh_age = max(1.0, lease_policy.clock_observation_max_age_seconds * 0.5)
+                if clock is None or (time.monotonic() - clock.monotonic_observed_at) >= refresh_age:
+                    lease_policy = pstore.reader.read_lease_policy()
+                    clock = observe_local_clock(policy=lease_policy)
+                    if clock_skew_allowance_seconds is None:
+                        skew_allowance = lease_policy.max_clock_skew_seconds
+            prep_kwargs["reclaimer_clock"] = clock
+            prep_kwargs["clock_skew_allowance_seconds"] = skew_allowance
+            prep_kwargs["now_monotonic"] = now_monotonic
+        prepared_res = pstore.prepare_task_cleanup(prep_req, **prep_kwargs)
         prepared.append(prepared_res.obligation_id.value)
+        prep_acks = getattr(prepared_res, "acknowledgements", None)
+        if isinstance(prep_acks, Mapping):
+            for m_name, ack_entry in prep_acks.items():
+                if not isinstance(ack_entry, Mapping) or ack_entry.get("waived") is not True:
+                    continue
+                w_reason = ack_entry.get("waived_reason")
+                if w_reason == "operator_waived_unregistered_machine" and m_name in waiver_map:
+                    applied_unreg.add(m_name)
+                elif w_reason == "operator_waived_offline_machine" and m_name in offline_waiver_map:
+                    applied_offline.add(m_name)
     steps = (
         0
         if prepare_only
@@ -1864,6 +2017,9 @@ def clean_project(
         "shared_root": str(pstore.layout.shared_root),
         "prepared_obligations": prepared,
         "waived_unregistered_machines": sorted(waiver_map),
+        "waived_offline_machines": sorted(offline_waiver_map),
+        "applied_waived_unregistered_machines": sorted(applied_unreg),
+        "applied_waived_offline_machines": sorted(applied_offline),
         "obligation_steps": steps,
         "obligations_drained": False if (prepare_only and prepared) else all_terminal,
         "obligation_states": obligation_states,

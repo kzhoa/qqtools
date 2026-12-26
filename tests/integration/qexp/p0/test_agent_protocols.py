@@ -2868,6 +2868,8 @@ def test_p0_c7_c1_c4_full_closed_loop_real_project_store_ack_and_dedup(tmp_path:
                 b1.project_id, QuiescenceLane.SCHEDULER, "quiescent", scope_vector_digest=_DIG_1, now_mono=2.0
             )
             dispatch._rhealth[bk1] = RegistrationRenewalHealth(bk1, status="renewed", last_renewed_mono=2.0)  # noqa: SLF001
+            # Isolate cleanup dispatch from periodic scope probes the fake port does not answer.
+            reactor._obs_backoff_until[bk1] = float("inf")
             reactor.run_once(now_mono=3.0, now_wall=1_766_365_203.0)
             assert not any(
                 r.operation_kind is OperationKind.ADVANCE_OBLIGATION_STEP and r.payload.obligation_id is None
@@ -3269,22 +3271,8 @@ def test_p0_c7_c2_post_receipt_crash_replay_recovers_digest_and_retires(tmp_path
         st, port, lane, dispatch, supervisor=sup, execution_sync_sink=sync_sink, responsibility_sink=resp_sink
     )
     try:
-        ob_req = dispatch._mk_req(  # noqa: SLF001
-            bk1,
-            OperationKind.ADVANCE_OBLIGATION_STEP,
-            AdvanceObligationStepRequestPayload(prepared.obligation_id, "task_cleanup", None, None),
-        )
-        dispatch.queue_port_request(ob_req)
-        reactor.run_once(now_mono=1.0, now_wall=1_766_365_201.0)
-        sent = next(r for r, _ in port.submitted if r.operation_kind is OperationKind.ADVANCE_OBLIGATION_STEP)
-        port.queue_event(
-            sent,
-            effect=EffectStatus.COMMITTED,
-            payload=AdvanceObligationStepResponsePayload(
-                prepared.obligation_id, ProgressScope.LOCAL, WaitScope.LOCAL_BLOCKER, None, True, True, iso_intent
-            ),
-        )
-        now_t = 2.0
+        # Cold-start replay sends the recovered receipt directly. Keep its ACK unanswered.
+        now_t = 1.0
         deadline = time.monotonic() + 20.0
         ack_reqs: list[PortRequest[Any]] = []
         while time.monotonic() < deadline and not ack_reqs:

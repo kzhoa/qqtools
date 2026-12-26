@@ -64,6 +64,8 @@ _UNVERIFIED_LEASE: Final = _m.PreemptibleLeaseObservation(
 _OB_ADV: Final = _iso.OperationKind.ADVANCE_OBLIGATION_STEP
 _OB_OBS: Final = _iso.OperationKind.OBSERVE_SCOPE_STATE
 _OB_CAND: Final = _iso.OperationKind.OBSERVE_CANDIDATES
+_MAX_CONSECUTIVE_YIELD_ADV: Final[int] = 4
+_ADV_WAIT_BACKOFF_SECONDS: Final[float] = 1.0
 
 
 def _format_utc(wall_s: float) -> str:
@@ -363,6 +365,10 @@ class AgentReactor:
         ] = {}
         self._cand_unverified_backoff: dict[tuple[_iso.BindingKey, Literal["gpu", "cpu"]], float] = {}
         self._cand_yield_for_adv: set[_iso.BindingKey] = set()
+        self._adv_priority_pending: set[_iso.BindingKey] = set()
+        self._adv_consecutive_yields: dict[_iso.BindingKey, int] = {}
+        self._cand_consecutive_when_adv_needed: dict[_iso.BindingKey, int] = {}
+        self._adv_wait_backoff_until: dict[_iso.BindingKey, float] = {}
         self._last_cand_lane: dict[_iso.BindingKey, Literal["gpu", "cpu"]] = {}
         self._cand_continuations: dict[
             tuple[_iso.BindingKey, Literal["gpu", "cpu"]], tuple[_k.OperationId, str, _k.Digest | None]
@@ -495,6 +501,9 @@ class AgentReactor:
         for backoff_until in self._obs_backoff_until.values():
             if backoff_until > now:
                 due = min(due, backoff_until)
+        for adv_until in self._adv_wait_backoff_until.values():
+            if adv_until > now:
+                due = min(due, adv_until)
         if self._deferred_telemetry_at is not None and self._deferred_telemetry_at > now:
             due = min(due, self._deferred_telemetry_at)
         if self._has_live_attempts:
@@ -657,6 +666,12 @@ class AgentReactor:
         if type(obs_outbox_rev) is not int or entry.outbox_revision is None or obs_outbox_rev != entry.outbox_revision:
             entry.outbox_tail_confirmed = False
             entry.outbox_revision = None
+            self._adv_wait_backoff_until.pop(entry.binding_key, None)
+            if (
+                isinstance(payload, _iso.ObserveScopeStateResponsePayload)
+                and payload.verdict is not _k.ProofVerdict.UNVERIFIED
+            ):
+                self._adv_priority_pending.add(entry.binding_key)
             self._working_set.mark_lane_state(
                 pid,
                 _st.QuiescenceLane.OBLIGATIONS,
@@ -745,8 +760,25 @@ class AgentReactor:
             )
             if adv_settled:
                 self._cand_yield_for_adv.discard(binding_key)
+                self._adv_priority_pending.discard(binding_key)
+                self._adv_consecutive_yields.pop(binding_key, None)
+                self._cand_consecutive_when_adv_needed.pop(binding_key, None)
+                self._adv_wait_backoff_until.pop(binding_key, None)
                 self._cand_unverified_backoff.pop((binding_key, "gpu"), None)
                 self._cand_unverified_backoff.pop((binding_key, "cpu"), None)
+            elif (
+                payload.wait_scope in (_k.WaitScope.RETRY_BACKOFF, _k.WaitScope.LOCK_CONTENDED)
+                and payload.progress_scope is _k.ProgressScope.NONE
+                and payload.local_cleanup_intent is None
+            ):
+                self._cand_yield_for_adv.discard(binding_key)
+                self._adv_priority_pending.discard(binding_key)
+                self._adv_consecutive_yields.pop(binding_key, None)
+                self._adv_wait_backoff_until[binding_key] = now + min(
+                    _ADV_WAIT_BACKOFF_SECONDS, self._state.loop_interval_s
+                )
+            else:
+                self._adv_wait_backoff_until.pop(binding_key, None)
             if (
                 req_maint_id is not None
                 and self._pending_gather_maint.get(binding_key) == req_maint_id
@@ -1183,6 +1215,10 @@ class AgentReactor:
         self._last_res_obs_mono.pop(binding_key, None)
         self._obs_backoff_until.pop(binding_key, None)
         self._obs_fail_count.pop(binding_key, None)
+        self._adv_priority_pending.discard(binding_key)
+        self._adv_consecutive_yields.pop(binding_key, None)
+        self._cand_consecutive_when_adv_needed.pop(binding_key, None)
+        self._adv_wait_backoff_until.pop(binding_key, None)
         self._clear_binding_scan_state(binding_key)
         self._pending_cold_probes.pop(binding_key, None)
         ws = self._working_set
@@ -1257,6 +1293,14 @@ class AgentReactor:
                     self._pending_gather_maint.pop(stale_key, None)
                 for stale_key in set(self._last_res_obs_mono) - set(st.bindings):
                     self._last_res_obs_mono.pop(stale_key, None)
+                for stale_key in set(self._adv_priority_pending) - set(st.bindings):
+                    self._adv_priority_pending.discard(stale_key)
+                for stale_key in set(self._adv_consecutive_yields) - set(st.bindings):
+                    self._adv_consecutive_yields.pop(stale_key, None)
+                for stale_key in set(self._cand_consecutive_when_adv_needed) - set(st.bindings):
+                    self._cand_consecutive_when_adv_needed.pop(stale_key, None)
+                for stale_key in set(self._adv_wait_backoff_until) - set(st.bindings):
+                    self._adv_wait_backoff_until.pop(stale_key, None)
             except Exception as exc:  # noqa: BLE001 — registry failure isolated.
                 hb_ok = False
                 errs.append(f"phase1_registry:{type(exc).__name__}")
@@ -1393,6 +1437,11 @@ class AgentReactor:
         dispatch = self._dispatch
         busy = _guarded(errs, "cold_probe_busy", self._port.in_flight_bindings, frozenset())
         queued_obs = dispatch.queued_binding_keys_for_op(_OB_OBS)
+        queued_scheduler_obs = (
+            dispatch.queued_observe_binding_keys(scope_kinds=frozenset({"scope_fence", "primary_demand"})) & queued_obs
+            if hasattr(dispatch, "queued_observe_binding_keys")
+            else queued_obs
+        )
         queued_adv = dispatch.queued_binding_keys_for_op(_OB_ADV)
         queued_cand = dispatch.queued_binding_keys_for_op(_OB_CAND)
         active_claims = dispatch.active_claim_binding_keys()
@@ -1454,7 +1503,12 @@ class AgentReactor:
                 r.binding_key for r in dispatch.pending_and_inflight_port_requests() if r.operation_kind is _OB_CAND
             }
             for b_key, b_entry in st.bindings.items():
-                if not b_entry.binding.enabled or b_key in busy or b_key in queued_obs or b_key in queued_cand:
+                if (
+                    not b_entry.binding.enabled
+                    or b_key in busy
+                    or b_key in queued_scheduler_obs
+                    or b_key in queued_cand
+                ):
                     continue
                 if b_key in cand_pending_bindings or now < self._obs_backoff_until.get(b_key, 0.0):
                     continue
@@ -1472,7 +1526,7 @@ class AgentReactor:
             now,
             mode=st.agent_mode,
             limit=_ws.DORMANT_COLD_PROBES_PER_CYCLE,
-            exclude=busy | queued_obs | primary_demand_targets,
+            exclude=busy | queued_scheduler_obs | primary_demand_targets,
         )
         for binding_key in dormant_targets:
             if (entry := st.bindings.get(binding_key)) is not None:
@@ -1486,10 +1540,17 @@ class AgentReactor:
                 )
                 req = _enqueue("cold_probe_enqueue", binding_key, _OB_OBS, obs_payload)
                 if req is not None:
+                    self._last_res_obs_mono[binding_key] = now
                     self._obs_req_scopes[req.request_id] = "scope_fence"
                     self._pending_cold_probes[binding_key] = req.request_id
+                    queued_scheduler_obs = set(queued_scheduler_obs) | {binding_key}
 
         cleanup_bindings = {key.binding_key for key in st.pending_local_cleanups}
+        ready_ack_bindings = {
+            key.binding_key
+            for key, pending in st.pending_local_cleanups.items()
+            if pending.stage == "receipt_committed" and now >= pending.defer_until_mono
+        }
         deferred_bindings = cleanup_bindings | dispatch.deferred_cleanup_binding_keys(now)
         for binding_key, entry in st.bindings.items():
             if not entry.binding.enabled or entry.residency != "resident" or binding_key in busy:
@@ -1541,16 +1602,23 @@ class AgentReactor:
             ]
             eligible_lanes = eligible_primary_lanes or eligible_borrow_lanes
             cand_role: Literal["primary", "borrow"] = "primary" if eligible_primary_lanes else "borrow"
+            adv_backed_off = now < self._adv_wait_backoff_until.get(binding_key, 0.0)
             need_adv = (
                 not entry.outbox_tail_confirmed
+                and not adv_backed_off
                 and binding_key not in deferred_bindings
                 and binding_key not in queued_adv
             )
-            yield_to_adv = need_adv and binding_key in self._cand_yield_for_adv
             has_scope_cont = (binding_key, "scope_fence", None) in self._obs_continuations
+            yield_to_adv = (
+                need_adv
+                and not has_scope_cont
+                and (binding_key in self._cand_yield_for_adv or binding_key in self._adv_priority_pending)
+            )
             want_candidates = (
                 can_select
                 and not yield_to_adv
+                and not has_scope_cont
                 and entry.scope_vector_digest is not None
                 and sched_lane is not None
                 and sched_lane.state == "active"
@@ -1568,7 +1636,14 @@ class AgentReactor:
             need_refresh_obs = (
                 not obs_backed_off
                 and sched_lane is not None
-                and sched_lane.state == "active"
+                and (
+                    sched_lane.state == "active"
+                    or (
+                        sched_lane.state == "quiescent"
+                        and binding_key not in primary_demand_targets
+                        and binding_key not in ready_ack_bindings
+                    )
+                )
                 and (age >= st.loop_interval_s or has_scope_cont)
             )
 
@@ -1587,12 +1662,26 @@ class AgentReactor:
                         outbox_continuation=dispatch.get_outbox_continuation(binding_key),
                     ),
                 )
-                if req is not None and maint_task_id is not None:
-                    self._adv_req_gather_maint[req.request_id] = maint_task_id
+                if req is not None:
+                    self._adv_priority_pending.discard(binding_key)
+                    self._cand_consecutive_when_adv_needed.pop(binding_key, None)
+                    if maint_task_id is not None:
+                        self._adv_req_gather_maint[req.request_id] = maint_task_id
 
             if yield_to_adv:
+                was_cand_yield = binding_key in self._cand_yield_for_adv
                 _enqueue_adv()
-            elif (need_initial_obs or overdue_exhausted_refresh or has_scope_cont) and binding_key not in queued_obs:
+                if was_cand_yield:
+                    streak = self._adv_consecutive_yields.get(binding_key, 0) + 1
+                    if streak >= _MAX_CONSECUTIVE_YIELD_ADV:
+                        self._adv_consecutive_yields.pop(binding_key, None)
+                        self._cand_yield_for_adv.discard(binding_key)
+                    else:
+                        self._adv_consecutive_yields[binding_key] = streak
+            elif (
+                need_initial_obs or overdue_exhausted_refresh or has_scope_cont
+            ) and binding_key not in queued_scheduler_obs:
+                self._adv_consecutive_yields.pop(binding_key, None)
                 self._last_res_obs_mono[binding_key] = now
                 if overdue_exhausted_refresh:
                     self._exhausted_lanes.pop(binding_key, None)
@@ -1612,9 +1701,11 @@ class AgentReactor:
                 req = _enqueue("res_obs_enqueue", binding_key, _OB_OBS, obs_payload)
                 if req is not None:
                     self._obs_req_scopes[req.request_id] = "scope_fence"
+                    queued_scheduler_obs = set(queued_scheduler_obs) | {binding_key}
                     if need_adv:
                         self._cand_yield_for_adv.add(binding_key)
             elif want_candidates:
+                self._adv_consecutive_yields.pop(binding_key, None)
                 last_lane = self._last_cand_lane.get(binding_key)
                 if len(eligible_lanes) > 1 and last_lane in eligible_lanes:
                     lane_choice = eligible_lanes[(eligible_lanes.index(last_lane) + 1) % len(eligible_lanes)]
@@ -1640,7 +1731,17 @@ class AgentReactor:
                     self._cand_req_roles[req.request_id] = cand_role
                     self._cand_req_caps[req.request_id] = (free_gpus, free_cpus)
                     self._last_cand_lane[binding_key] = lane_choice
-            elif need_refresh_obs and binding_key not in queued_obs:
+                    if need_adv:
+                        c_streak = self._cand_consecutive_when_adv_needed.get(binding_key, 0) + 1
+                        if c_streak >= _MAX_CONSECUTIVE_YIELD_ADV:
+                            self._cand_consecutive_when_adv_needed.pop(binding_key, None)
+                            self._cand_yield_for_adv.add(binding_key)
+                        else:
+                            self._cand_consecutive_when_adv_needed[binding_key] = c_streak
+                    else:
+                        self._cand_consecutive_when_adv_needed.pop(binding_key, None)
+            elif need_refresh_obs and binding_key not in queued_scheduler_obs:
+                self._adv_consecutive_yields.pop(binding_key, None)
                 self._last_res_obs_mono[binding_key] = now
                 self._exhausted_lanes.pop(binding_key, None)
                 self._borrow_exhausted_lanes.pop(binding_key, None)
@@ -1655,14 +1756,20 @@ class AgentReactor:
                 req = _enqueue("res_obs_enqueue", binding_key, _OB_OBS, obs_payload)
                 if req is not None:
                     self._obs_req_scopes[req.request_id] = "scope_fence"
+                    queued_scheduler_obs = set(queued_scheduler_obs) | {binding_key}
                     if need_adv:
                         self._cand_yield_for_adv.add(binding_key)
-            elif need_adv:
+            elif need_adv and not has_scope_cont:
                 _enqueue_adv()
         if primary_demand_lane is not None and st.registry_revision is not None:
             target_lane_enum = _k.Lane(primary_demand_lane)
             for b_key, b_entry in st.bindings.items():
-                if not b_entry.binding.enabled or b_key in busy or b_key in queued_obs or b_key in queued_cand:
+                if (
+                    not b_entry.binding.enabled
+                    or b_key in busy
+                    or b_key in queued_scheduler_obs
+                    or b_key in queued_cand
+                ):
                     continue
                 if now < self._obs_backoff_until.get(b_key, 0.0):
                     continue
@@ -1689,7 +1796,7 @@ class AgentReactor:
                     if req is not None:
                         self._obs_req_lanes[req.request_id] = primary_demand_lane
                         self._obs_req_scopes[req.request_id] = "primary_demand"
-                        queued_obs = set(queued_obs) | {b_key}
+                        queued_scheduler_obs = set(queued_scheduler_obs) | {b_key}
 
     def _phase2(
         self, now: float, wall_s: float, errs: list[str]

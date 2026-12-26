@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-25
+updated_at: 2026-12-26
 archived_at:
 ---
 
@@ -1688,8 +1688,8 @@ contract and must not silently become an alias for retry.
 Format-7 cleanup commands are:
 
 ```bash
-qexp admin clean --project PATH --task-id <task-id> [--waive-unregistered-machine <name> ...] [--dry-run]
-qexp admin clean --project PATH --older-than DURATION --limit <count> [--waive-unregistered-machine <name> ...] [--dry-run]
+qexp admin clean --project PATH --task-id <task-id> [--waive-unregistered-machine <name> ...] [--waive-offline-machine <name> ...] [--dry-run]
+qexp admin clean --project PATH --older-than DURATION --limit <count> [--waive-unregistered-machine <name> ...] [--waive-offline-machine <name> ...] [--dry-run]
 ```
 
 Bulk cleanup defaults to a 30-day retention window and a candidate limit of 100 Tasks (there is
@@ -1701,16 +1701,19 @@ removed with its complete Attempt directory; partial Attempt-history pruning rem
 Cleanup is a durable cross-machine obligation (`obligations/items/<operation-id>/`). It freezes
 the required machine set, waits for every required machine agent to remove Task-local reservations,
 process manifests, and logs (or obtain an L1-compatible peer waiver), and only then removes shared
-Task and Attempt truth. Required machines are the Task placement machines, all historical Attempt
-machines, and the machine that prepared cleanup; unrelated registered machines do not block
-completion. While acknowledgements remain missing, the obligation phase stays `awaiting_acks`
-(advancing to `ready_to_finalize` once all required acknowledgements/waivers are recorded); an
-offline `eligible` or lease-`expired` required peer therefore delays cleanup rather than allowing
-shared truth to be deleted underneath machine-local resources.
+Task and Attempt truth. Required machines are strictly the Task placement machines, all
+historical Attempt/Claim machines, and any caller-supplied participating machines; unrelated
+registered machines and a non-participating CLI
+machine that merely prepares cleanup do not block completion (a never-claimed group-placed terminal
+Task therefore has an empty required set and finalizes directly without awaiting agent ACKs). While
+acknowledgements remain missing, the obligation phase stays `awaiting_acks` (advancing to
+`ready_to_finalize` once all required acknowledgements/waivers are recorded); an offline `eligible`
+or lease-`expired` required peer delays cleanup by default unless waived explicitly rather than
+silently deleting shared truth underneath machine-local resources.
 
 Cleanup waivers are L1-compatible additive entries stored inside `acknowledgements[<machine>]`
 while preserving `required_machines` unchanged (`acknowledged_at`, `removed: []`, `waived: true`,
-`waived_reason`, `waived_by_machine`, and retirement/supersession provenance when present):
+`waived_reason`, `waived_by_machine`, and retirement/supersession/lease provenance when present):
 
 - **Automatic peer waiver (`machine_retired` / `machine_superseded`):** during cleanup
   preparation, `awaiting_acks` reconciliation, and finalization, any required peer whose validated
@@ -1721,10 +1724,22 @@ while preserving `required_machines` unchanged (`acknowledged_at`, `removed: []`
   `--waive-unregistered-machine <name>` (previewable with `--dry-run`) lets operators waive
   declared or historical offline machines that have no registration cell (with or without
   `machines/<name>/`) without mutating registration state. Cleanup rejects the flag
-  if `<name>` is the local machine, has any registration cell (directing `eligible`/`expired`
-  peers to `qexp admin retire`), has an active reservation under `project/registration-reservations/`,
-  or owns any unresolved shared claims or non-terminal Attempts, and re-verifies absence under
-  `task_lock` before writing the waiver.
+  if `<name>` is the local machine, has any registration cell (directing live `eligible` peers to
+  wait, lease-expired peers to `--waive-offline-machine` or `qexp admin retire`, and
+  `retired`/`superseded` peers to automatic waivers), has an active reservation under
+  `project/registration-reservations/`, or owns any unresolved shared claims or non-terminal
+  Attempts, and re-verifies absence under `machine_lock` before writing the waiver.
+- **Guarded offline-machine waiver (`operator_waived_offline_machine`):** repeatable
+  `--waive-offline-machine <name>` (previewable with `--dry-run`, and applicable both when
+  preparing cleanup and when re-running `qexp admin clean` on an existing `awaiting_acks` cleanup
+  obligation) lets operators explicitly waive a registered peer whose registration lease has
+  expired beyond the configured clock-skew allowance without retiring the machine. Cleanup rejects
+  the flag if `<name>` is the local machine, has no registration cell (directing to
+  `--waive-unregistered-machine`), has a live unexpired `eligible` lease, has an active
+  registration reservation, or owns any unresolved shared claims or non-terminal Attempts, and
+  re-verifies lease expiry under `machine_lock` before writing the waiver. If an offline waived
+  machine later reconnects with stale local evidence, it settles via the shared permanent tombstone
+  (`task_cleaned_tombstone`).
 
 While cleanup is pending, the Task carries cleanup intent and cannot be retried, claimed, or
 cancelled. After cleanup completes, `tombstones/<task-id>.json` remains as the permanent tombstone:
@@ -2420,7 +2435,9 @@ Project.
 
 Format-7 Projects always enable Project-wide Task dependencies with an active reverse dependency
 projection. Missing or damaged coverage blocks cleanup and is repaired from Task truth; it does not
-change dependency-gate or claim behavior.
+change dependency-gate or claim behavior. Cleanup checks coverage at preparation and again
+before committing logical deletion. An interrupted cleanup with a matching permanent tombstone
+resumes automatically, including repair of its own pending projections.
 
 `task list --name NAME` uses case-sensitive exact matching inside one bounded indexed candidate
 page. Names do not become mutation identifiers. An empty result with a continuation cursor means

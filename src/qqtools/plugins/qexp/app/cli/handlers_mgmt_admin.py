@@ -1974,19 +1974,32 @@ def _admin_clean(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     waived = [
         _validate_cli_id(MachineName, name).value for name in (getattr(args, "waive_unregistered_machines", ()) or ())
     ]
+    waived_offline = [
+        _validate_cli_id(MachineName, name).value for name in (getattr(args, "waive_offline_machines", ()) or ())
+    ]
     proj = resolve_project_ctx(ctx, require_explicit=True, require_local_binding=not bool(args.dry_run))
     actor_machine = proj.machine_name.value if proj.machine_name is not None else local_machine_name(ctx)
     candidates, cov_state, cutoff_utc = _collect_clean_candidates(proj, args, ctx)
     if args.dry_run:
-        if waived:
+        if waived or waived_offline:
             validate_clean_waivers(
                 proj.shared_root,
+                task_ids=candidates if cov_state == "verified" else (),
                 waive_unregistered_machines=waived,
+                waive_offline_machines=waived_offline,
                 machine_name=actor_machine,
                 actor=_bound_actor(ctx, proj),
             )
         if cov_state == "verified" and candidates:
-            eligibility = assess_cleanup_eligibility(proj.shared_root, task_ids=candidates)
+            if waived or waived_offline:
+                eligibility = assess_cleanup_eligibility(
+                    proj.shared_root,
+                    task_ids=candidates,
+                    waive_unregistered_machines=waived,
+                    waive_offline_machines=waived_offline,
+                )
+            else:
+                eligibility = assess_cleanup_eligibility(proj.shared_root, task_ids=candidates)
             eligible = list(eligibility.get("eligible_task_ids") or ())
             blocked_ids = list(eligibility.get("blocked_task_ids") or ())
             blocked_map = dict(eligibility.get("blocked") or {})
@@ -2011,6 +2024,7 @@ def _admin_clean(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
                     else _parse_older_than_seconds("30d" if args.older_than is None else args.older_than)
                 ),
                 "waived_unregistered_machines": waived,
+                "waived_offline_machines": waived_offline,
                 "prepared_obligations": [],
                 "obligation_steps": 0,
                 "obligations_drained": False,
@@ -2029,6 +2043,7 @@ def _admin_clean(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
                 "count": 0,
                 "coverage_state": cov_state,
                 "waived_unregistered_machines": waived,
+                "waived_offline_machines": waived_offline,
                 "prepared_obligations": [],
                 "obligation_steps": 0,
                 "obligations_drained": False,
@@ -2044,6 +2059,7 @@ def _admin_clean(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
         prepare_only=False,
         max_steps=max_work_items,
         waive_unregistered_machines=waived,
+        waive_offline_machines=waived_offline,
         older_than_cutoff_utc=cutoff_utc,
         actor=_bound_actor(ctx, proj),
     )

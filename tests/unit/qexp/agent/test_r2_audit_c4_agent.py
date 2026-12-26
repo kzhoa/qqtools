@@ -699,3 +699,314 @@ def test_r2_13_malformed_and_oversized_progress_do_not_poison_local_seq_and_over
     mb.write_text(json.dumps({"local_seq": _pm.PROGRESS_SEQ_STRIDE}), encoding="utf-8")
     assert reader.poll_batch([ref]) == ()
     assert reader.is_halted_overflow(ref.attempt_key) is True
+
+
+def test_dispatch_port_submit_fault_details_and_resolution_lifecycle() -> None:
+    bk = _bk("proj-a")
+    bk_other_gen = _bk("proj-a", gen=_k.Incarnation("0195f1e2d3c4b5a69788796a5b4c3d02"))
+    st = _reactor_state([_binding(bk)])
+    fs = _tm.FaultStore()
+    now_mono = [10.0]
+    port = MagicMock()
+    port.in_flight_bindings.return_value = frozenset()
+    port.health_snapshot.return_value = SimpleNamespace(
+        free_slot_count=4,
+        envelope="healthy",
+        hang_limit_exceeded=False,
+    )
+    lane = MagicMock(spec=_ll.LocalCommitLane)
+    lane.ledger = _make_fake_ledger()
+    lane.evaluate_degraded_state.return_value = _st.DegradedAdmissionState()
+    dp = _dp.DispatchCoordinator(
+        st,
+        port,
+        lane,
+        ledger=lane.ledger,
+        fault_store=fs,
+        machine_name=_k.MachineName("m0"),
+        runtime_root=Path("/tmp/r2c4-rt"),
+        available_gpus=(0, 1),
+        runner_argv_builder=lambda *a, **kw: ("true",),
+        clock_mono=lambda: now_mono[0],
+        clock_utc_fn=lambda: _NOW_UTC,
+    )
+    dp._sync_roster()
+
+    # 1. Inject ContractViolationError with lone surrogate caused by TimeoutError during ObserveScopeState submit.
+    timeout_err = _iso.ContractViolationError(
+        "Slot assignment persistence failed\udcff\x00before deadline",
+        reason=_iso.IsolationReasonCode.EXECUTOR_EPOCH_FENCED.to_ref(),
+        operation_kind=_iso.OperationKind.OBSERVE_SCOPE_STATE,
+    )
+    timeout_err.__cause__ = TimeoutError("assign timeout")
+    port.submit.side_effect = timeout_err
+    obs_req = dp.build_port_request(
+        bk, _iso.OperationKind.OBSERVE_SCOPE_STATE, _iso.ObserveScopeStateRequestPayload("scope_fence")
+    )
+    dp.queue_port_request(obs_req)
+    errs: list[str] = []
+    dp._dispatch(now_mono[0], [], False, False, None, errs)
+
+    assert len(fs.active) == 1
+    fault = fs.active[0]
+    assert fault.code == "dispatch_port_submit_ObserveScopeState_error"
+    assert fault.subject_key == f"{bk.project_id.value}:{bk.binding_gen.value}"
+    assert fault.details["error_type"] == "ContractViolationError"
+    assert fault.details["reason_code"] == "isolation:executor_epoch_fenced"
+    assert fault.details["cause_type"] == "TimeoutError"
+    assert "Slot assignment persistence" in fault.details["detail"]
+    assert "\x00" not in fault.details["detail"]
+    assert fault.details["binding_generation"] == bk.binding_gen.value
+    assert fault.details["operation_kind"] == "ObserveScopeState"
+    assert isinstance(fault.details["budget_before_submit_ms"], int)
+    assert isinstance(fault.details["budget_after_submit_ms"], int)
+    # FaultStore.to_payload() must succeed with strict UTF-8 JSON even with lone surrogate in original message.
+    serialized = fs.to_payload(runtime_id=_RID, instance_id=_INST, sample_seq=1, persisted_at=_NOW_UTC)
+    assert len(serialized["active"]) == 1
+    assert dp._arb._is_backed_off(bk, _iso.OperationKind.OBSERVE_SCOPE_STATE, now_mono[0]) is True
+
+    # 2. Worker failure event (CURRENT + PROVEN_NO_EFFECT + payload=None) MUST NOT resolve fault or clear backoff.
+    worker_crash_ev = _port_event(
+        bk,
+        _iso.OperationKind.OBSERVE_SCOPE_STATE,
+        None,
+        effect=_k.EffectStatus.PROVEN_NO_EFFECT,
+    )
+    dp._inflight[worker_crash_ev.request_id] = _meta(bk, _iso.OperationKind.OBSERVE_SCOPE_STATE, None)
+    dp.ingest_port_event(worker_crash_ev, now_mono=now_mono[0] + 1.0)
+    assert len(fs.active) == 1
+    assert dp._arb._is_backed_off(bk, _iso.OperationKind.OBSERVE_SCOPE_STATE, now_mono[0] + 1.0) is True
+
+    # Same for external-owner worker failure with payload=None.
+    ext_crash_ev = _port_event(
+        bk,
+        _iso.OperationKind.OBSERVE_SCOPE_STATE,
+        None,
+        effect=_k.EffectStatus.PROVEN_NO_EFFECT,
+    )
+    ext_meta = _dp._PortMeta(
+        dp.build_port_request(
+            bk, _iso.OperationKind.OBSERVE_SCOPE_STATE, _iso.ObserveScopeStateRequestPayload("attempt")
+        ),
+        external_owner=True,
+    )
+    dp._inflight[ext_crash_ev.request_id] = ext_meta
+    dp._external_req_ids.add(ext_crash_ev.request_id)
+    dp.ingest_port_event(ext_crash_ev, now_mono=now_mono[0] + 2.0)
+    assert len(fs.active) == 1
+
+    # 3. A success on a different binding generation does NOT resolve bk's fault.
+    other_ev = _port_event(
+        bk_other_gen,
+        _iso.OperationKind.OBSERVE_SCOPE_STATE,
+        _iso.ObserveScopeStateResponsePayload(scope_kind="scope_fence", verdict=_k.ProofVerdict.VERIFIED),
+        effect=_k.EffectStatus.PROVEN_NO_EFFECT,
+    )
+    dp._inflight[other_ev.request_id] = _meta(bk_other_gen, _iso.OperationKind.OBSERVE_SCOPE_STATE, None)
+    dp.ingest_port_event(other_ev, now_mono=now_mono[0] + 5.0)
+    assert len(fs.active) == 1
+
+    # 4. Subsequent valid read-only ObserveScopeState (PROVEN_NO_EFFECT + VERIFIED) resolves fault AND clears backoff.
+    ok_obs_ev = _port_event(
+        bk,
+        _iso.OperationKind.OBSERVE_SCOPE_STATE,
+        _iso.ObserveScopeStateResponsePayload(scope_kind="scope_fence", verdict=_k.ProofVerdict.VERIFIED),
+        effect=_k.EffectStatus.PROVEN_NO_EFFECT,
+    )
+    dp._inflight[ok_obs_ev.request_id] = _meta(bk, _iso.OperationKind.OBSERVE_SCOPE_STATE, None)
+    dp.ingest_port_event(ok_obs_ev, now_mono=now_mono[0] + 6.0)
+    assert len(fs.active) == 0
+    assert len(fs.history_ring) == 1
+    assert fs.history_ring[-1].resolution_reason == "later_success_observed"
+    assert dp._arb._is_backed_off(bk, _iso.OperationKind.OBSERVE_SCOPE_STATE, now_mono[0]) is False
+
+    # 5. Broken __str__() on submit exception must never abort fault recording, backoff, or queue drop.
+    class _BrokenStrError(RuntimeError):
+        def __str__(self) -> str:
+            raise ValueError("broken str")
+
+    port.submit.side_effect = _BrokenStrError()
+    now_mono[0] += 10.0
+    dp.queue_port_request(
+        dp.build_port_request(
+            bk, _iso.OperationKind.OBSERVE_SCOPE_STATE, _iso.ObserveScopeStateRequestPayload("scope_fence")
+        )
+    )
+    dp._dispatch(now_mono[0], [], False, False, None, [])
+    assert len(fs.active) == 1
+    assert fs.active[0].details["error_type"] == "_BrokenStrError"
+    assert len(dp._port_q) == 0
+    assert dp._arb._is_backed_off(bk, _iso.OperationKind.OBSERVE_SCOPE_STATE, now_mono[0]) is True
+
+    # 6. Cross-generation rebind: stale-gen fault and queued request must NOT clobber new-gen fault.
+    st.bindings[bk_other_gen] = _st.BindingRuntimeState(
+        binding=_binding(bk_other_gen), validated_registry_rev=_k.Revision(2)
+    )
+    dp._sync_roster()
+    port.submit.side_effect = _iso.ContractViolationError(
+        "Worker pool saturated",
+        reason=_iso.IsolationReasonCode.POOL_SATURATED.to_ref(),
+        operation_kind=_iso.OperationKind.OBSERVE_SCOPE_STATE,
+    )
+    now_mono[0] += 10.0
+    dp.queue_port_request(
+        dp.build_port_request(
+            bk_other_gen, _iso.OperationKind.OBSERVE_SCOPE_STATE, _iso.ObserveScopeStateRequestPayload("scope_fence")
+        )
+    )
+    dp._dispatch(now_mono[0], [], False, False, None, [])
+    assert {f.subject_key for f in fs.active} == {
+        f"{bk.project_id.value}:{bk.binding_gen.value}",
+        f"{bk_other_gen.project_id.value}:{bk_other_gen.binding_gen.value}",
+    }
+    # Rebind removes old generation and prunes its stale queued request without resolving new generation's fault.
+    dp.queue_port_request(
+        dp.build_port_request(
+            bk, _iso.OperationKind.OBSERVE_SCOPE_STATE, _iso.ObserveScopeStateRequestPayload("scope_fence")
+        )
+    )
+    st.bindings.pop(bk)
+    dp._sync_roster()
+    assert [f.subject_key for f in fs.active] == [f"{bk_other_gen.project_id.value}:{bk_other_gen.binding_gen.value}"]
+    assert all(req.binding_key != bk for _, req in dp._port_q)
+
+    # Clean up remaining fault via binding removal.
+    st.bindings.pop(bk_other_gen)
+    dp._sync_roster()
+    assert len(fs.active) == 0
+    assert fs.history_ring[-1].resolution_reason == "binding_removed"
+
+
+def test_dispatch_port_submit_multi_op_and_reconcile_fault_resolution() -> None:
+    bk = _bk("proj-a")
+    st = _reactor_state([_binding(bk)])
+    fs = _tm.FaultStore()
+    now_mono = [10.0]
+    port = MagicMock()
+    port.in_flight_bindings.return_value = frozenset()
+    port.health_snapshot.return_value = SimpleNamespace(
+        free_slot_count=4, envelope="healthy", hang_limit_exceeded=False
+    )
+    lane = MagicMock(spec=_ll.LocalCommitLane)
+    lane.ledger = _make_fake_ledger()
+    lane.evaluate_degraded_state.return_value = _st.DegradedAdmissionState()
+    dp = _dp.DispatchCoordinator(
+        st,
+        port,
+        lane,
+        ledger=lane.ledger,
+        fault_store=fs,
+        machine_name=_k.MachineName("m0"),
+        runtime_root=Path("/tmp/r2c4-rt"),
+        available_gpus=(0, 1),
+        runner_argv_builder=lambda *a, **kw: ("true",),
+        clock_mono=lambda: now_mono[0],
+        clock_utc_fn=lambda: _NOW_UTC,
+    )
+    dp._sync_roster()
+
+    for op, pl, exc in (
+        (
+            _iso.OperationKind.VALIDATE_AND_RENEW_REGISTRATION,
+            _iso.ValidateAndRenewRegistrationRequestPayload("renew", _k.MachineName("m0"), bk.binding_gen),
+            _iso.ContractViolationError(
+                "Worker pool saturated (4/4 slots occupied)",
+                reason=_iso.IsolationReasonCode.POOL_SATURATED.to_ref(),
+                operation_kind=_iso.OperationKind.VALIDATE_AND_RENEW_REGISTRATION,
+            ),
+        ),
+        (
+            _iso.OperationKind.ADVANCE_OBLIGATION_STEP,
+            _iso.AdvanceObligationStepRequestPayload(None, None, None, None),
+            _iso.ContractViolationError(
+                "request payload rejected",
+                reason=_iso.IsolationReasonCode.CODEC_REQUEST_REJECTED.to_ref(),
+                operation_kind=_iso.OperationKind.ADVANCE_OBLIGATION_STEP,
+            ),
+        ),
+        (
+            _iso.OperationKind.RECONCILE_TX,
+            _iso.ReconcileTxRequestPayload(
+                mode="execution_reconcile",
+                subject_kind=_k.TxSubjectKind.COMMIT_CLAIM,
+                task_id=_k.TaskId("0123456789ab"),
+                original_tx_id=_TX_1,
+                input_digest=_k.Digest("a" * 64),
+            ),
+            _iso.ContractViolationError(
+                "Worker pool saturated",
+                reason=_iso.IsolationReasonCode.POOL_SATURATED.to_ref(),
+                operation_kind=_iso.OperationKind.RECONCILE_TX,
+            ),
+        ),
+    ):
+        port.submit.side_effect = exc
+        now_mono[0] += 10.0
+        dp.queue_port_request(dp.build_port_request(bk, op, pl))
+        dp._dispatch(now_mono[0], [], False, False, None, [])
+
+    assert {f.code for f in fs.active} == {
+        "dispatch_port_submit_ValidateAndRenewRegistration_error",
+        "dispatch_port_submit_AdvanceObligationStep_error",
+        "dispatch_port_submit_ReconcileTx_error",
+    }
+
+    # ReconcileTx failure with payload=None must NOT resolve fault.
+    bad_rec_ev = _port_event(bk, _iso.OperationKind.RECONCILE_TX, None, effect=_k.EffectStatus.PROVEN_NO_EFFECT)
+    dp._inflight[bad_rec_ev.request_id] = _meta(bk, _iso.OperationKind.RECONCILE_TX, None)
+    dp.ingest_port_event(bad_rec_ev, now_mono=now_mono[0] + 1.0)
+    assert len(fs.active) == 3
+
+    # Valid renewal resolves only renewal fault.
+    ren_ev = _port_event(
+        bk,
+        _iso.OperationKind.VALIDATE_AND_RENEW_REGISTRATION,
+        _iso.ValidateAndRenewRegistrationResponsePayload(
+            action="renew",
+            machine_name=_k.MachineName("m0"),
+            registration_gen=bk.binding_gen,
+            registration_revision=_k.Revision(2),
+            eligible=True,
+        ),
+        effect=_k.EffectStatus.COMMITTED,
+    )
+    dp._inflight[ren_ev.request_id] = _meta(bk, _iso.OperationKind.VALIDATE_AND_RENEW_REGISTRATION, None)
+    dp.ingest_port_event(ren_ev, now_mono=now_mono[0] + 2.0)
+
+    # Valid ADV (PROVEN_NO_EFFECT) resolves ADV fault.
+    adv_ev = _port_event(
+        bk,
+        _iso.OperationKind.ADVANCE_OBLIGATION_STEP,
+        _iso.AdvanceObligationStepResponsePayload(
+            obligation_id=None,
+            progress_scope=_k.ProgressScope.OUTBOX_DRAINED,
+            wait_scope=_k.WaitScope.NONE,
+            next_cursor=None,
+            more=False,
+            idle_blocking=False,
+            outbox_revision=1,
+        ),
+        effect=_k.EffectStatus.PROVEN_NO_EFFECT,
+    )
+    dp._inflight[adv_ev.request_id] = _meta(bk, _iso.OperationKind.ADVANCE_OBLIGATION_STEP, None)
+    dp.ingest_port_event(adv_ev, now_mono=now_mono[0] + 3.0)
+
+    # Valid ReconcileTx (PROVEN_NO_EFFECT + typed payload) resolves ReconcileTx fault.
+    rec_ev = _port_event(
+        bk,
+        _iso.OperationKind.RECONCILE_TX,
+        _iso.ReconcileTxResponsePayload(
+            subject_kind=_k.TxSubjectKind.COMMIT_CLAIM,
+            decision=_k.TxDecisionStatus.SEALED_REJECTED,
+            task_id=_k.TaskId("0123456789ab"),
+            attempt_id=None,
+            acquisition_id=None,
+            tx_id=_TX_1,
+            input_digest=_k.Digest("a" * 64),
+            current_disposition="sealed_rejected",
+        ),
+        effect=_k.EffectStatus.PROVEN_NO_EFFECT,
+    )
+    dp._inflight[rec_ev.request_id] = _meta(bk, _iso.OperationKind.RECONCILE_TX, None)
+    dp.ingest_port_event(rec_ev, now_mono=now_mono[0] + 4.0)
+    assert len(fs.active) == 0

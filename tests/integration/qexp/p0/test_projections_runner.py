@@ -1320,6 +1320,18 @@ def test_p0_ad02_worker_local_cleanup_intent_ack_roundtrip_and_live_dependent(
         local_cleanup_port=None,
         completed_local_acks=(dep_ack,),
     )
+    # The bare store leaves the removed edge for bounded dependency shard rebuilding.
+    for _ in range(16):
+        if dep_rep.progress_scope is runner.ProgressScope.OBLIGATION_COMPLETE:
+            break
+        assert dep_rep.progress_scope is runner.ProgressScope.SHARED
+        assert dep_rep.wait_scope is runner.WaitScope.BUDGET_EXHAUSTED
+        assert store.reader.read_task_tombstone(dependent, ensure_durable=True) is not None
+        assert store.reader.read_task_tombstone(prereq, ensure_durable=True) is None
+        pending = store.reader.read_obligation_item(dep_prep.obligation_id, ensure_durable=True)
+        assert pending is not None and pending.progress_rev.value > dep_obl.progress_rev.value
+        dep_obl = pending
+        dep_rep = eng.advance_step(ctx_t15, _budget(), actor=_AGENT, expected_key=dep_obl.key, local_cleanup_port=None)
     assert dep_rep.progress_scope is runner.ProgressScope.OBLIGATION_COMPLETE
     assert store.reader.read_task_tombstone(dependent, ensure_durable=True) is not None
 

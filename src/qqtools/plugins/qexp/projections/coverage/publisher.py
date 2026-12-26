@@ -617,29 +617,28 @@ class MonotonicProjectionPublisher(Generic[DeltaT]):
             if exp_rev is not None and fence.rev.value != exp_rev:
                 return "fence_rev_changed"
 
-            # Runner's consume_launch runs without importing projections; any subsequent monotonic
-            # observation delta for the same task at rev >= consume_launch's min_source_rev subsumes it.
-            max_rev_by_entity: dict[str, int] = {}
-            for delta in delta_tuple:
-                rev_num = delta.monotonic_key[0]
-                prev_rev = max_rev_by_entity.get(delta.entity_id)
-                if prev_rev is None or rev_num > prev_rev:
-                    max_rev_by_entity[delta.entity_id] = rev_num
-            subsumed_tx_ids: list[kernel.TxId] = [tx_id]
-            subsumed_id_strs: set[str] = {tx_id.value}
-            if is_leaf and scope_key.value.startswith("obs:") and max_rev_by_entity:
-                for intent in pending_intents:
-                    if (
-                        intent.tx_id.value not in subsumed_id_strs
-                        and intent.entity_kind == "task"
-                        and intent.op_kind == "consume_launch"
-                        and (covered := max_rev_by_entity.get(intent.subject_id)) is not None
-                        and covered >= intent.min_source_rev
-                    ):
-                        subsumed_tx_ids.append(intent.tx_id)
-                        subsumed_id_strs.add(intent.tx_id.value)
-
-            clear_all_floors = len(pending_ids - subsumed_id_strs) == 0
+            # A terminal delete also covers a lost prepare publication at the same Task revision.
+            # Ordinary ready removals (tombstone bit 0) cannot settle a cleanup.
+            covered: dict[tuple[str, str], int] = {}
+            if is_leaf and scope_key.value.startswith(("obs:", "ready:")):
+                for delta in delta_tuple:
+                    rev, bit = delta.monotonic_key
+                    if scope_key.value.startswith("obs:"):
+                        key = (delta.entity_id, "consume_launch")
+                        covered[key] = max(rev, covered.get(key, 0))
+                    if bit == 1:
+                        key = (delta.entity_id, "prepare_task_cleanup")
+                        covered[key] = max(rev, covered.get(key, 0))
+            subsumed_tx_ids = [
+                intent.tx_id
+                for intent in pending_intents
+                if intent.tx_id == tx_id
+                or (
+                    intent.entity_kind == "task"
+                    and covered.get((intent.subject_id, intent.op_kind), -1) >= intent.min_source_rev
+                )
+            ]
+            clear_all_floors = len(subsumed_tx_ids) == len(pending_intents)
             leaf_result: LeafApplyResult | None = None
             if is_leaf:
                 assert resolved_applier is not None

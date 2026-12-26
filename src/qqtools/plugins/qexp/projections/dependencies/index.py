@@ -1266,6 +1266,25 @@ class DependencyIndex:
             return (), check.envelope
         return ((), _stale_env(probe.scope_key)) if not probe.is_current else (deps, None)
 
+    def settle_covered_cleanup(self, scope: kernel.ScopeKey, tx: kernel.TxId, *, actor: kernel.VerifiedActor) -> bool:
+        """An empty delta is sufficient only if no graph update was missed, including on a colliding shard."""
+        fence = self._reader.read_scope_fence(scope, ensure_durable=True)
+        if fence is None or fence.pending_empty:
+            return True
+        rev = self._reader.read_dependency_graph(ensure_durable=True).graph_rev
+        if fence.domain_meta.get("covered_graph_rev", 0) < rev:
+            return False
+        self.apply_graph_delta(
+            scope,
+            tx,
+            (),
+            covered_graph_rev=rev,
+            actor=actor,
+            expected_fence_rev=fence.rev,
+            expected_incarnation=fence.scope_incarnation,
+        )
+        return True
+
     def apply_graph_delta(
         self,
         shard_scope_key: kernel.ScopeKey,
@@ -1505,6 +1524,7 @@ class DependencyIndex:
         budget: kernel.WorkBudget | None = None,
         graph_snapshot: project.DependencyGraphSnapshot | None = None,
         allow_unborn_clear: bool = False,
+        only_tx: kernel.TxId | None = None,
         precomputed_cleanup_clear_ids: frozenset[kernel.TxId] | None = None,
         precomputed_fence_rev: int | None = None,
     ) -> tuple[tuple[kernel.TxId, ...] | None, int, kernel.ExhaustionReason | None]:
@@ -1535,6 +1555,8 @@ class DependencyIndex:
         use_precomputed = precomputed_cleanup_clear_ids is not None and precomputed_fence_rev == fence.rev.value
         clear_ids: list[kernel.TxId] = []
         for intent in pending:
+            if only_tx is not None and intent.tx_id != only_tx:
+                continue
             if (
                 use_precomputed
                 and precomputed_cleanup_clear_ids is not None
@@ -1660,6 +1682,7 @@ class DependencyIndex:
         actor: kernel.VerifiedActor,
         budget: kernel.WorkBudget | None = None,
         cursor: DependencyRebuildCursor | None = None,
+        only_tx: kernel.TxId | None = None,
         new_incarnation: kernel.Incarnation | str | None = None,
         checkpoint_refs: int | None = None,
         updated_at: datetime | str | None = None,
@@ -2643,7 +2666,7 @@ class DependencyIndex:
                 if pre_fence is not None and not pre_fence.pending_empty:
                     pending_pre = self._scope_fences().iter_pending_intents(pre_fence, ensure_durable=True)
                     has_cleanup = any(it.entity_kind == "task" and it.op_kind == "task_cleanup" for it in pending_pre)
-                    if has_cleanup and (len(pending_pre) > 4 or cur.clear_plan_idx > 0):
+                    if only_tx is None and has_cleanup and (len(pending_pre) > 4 or cur.clear_plan_idx > 0):
                         plan_rel = _clear_plan_rel(cur.candidate.candidate_gen)
                         start_idx = 0
                         clear_bits = 0
@@ -2757,6 +2780,7 @@ class DependencyIndex:
                         budget=budget,
                         graph_snapshot=moved_graph,
                         allow_unborn_clear=True,
+                        only_tx=only_tx,
                         precomputed_cleanup_clear_ids=precomputed_cleanup_clear_ids,
                         precomputed_fence_rev=precomputed_fence_rev,
                     )

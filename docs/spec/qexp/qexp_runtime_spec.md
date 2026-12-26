@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-25
+updated_at: 2026-12-26
 archived_at:
 ---
 
@@ -706,7 +706,7 @@ Format-7 authority boundaries:
 | Group | Group CAS cell + immutable interval pages (`groups/<group-name>/`) |
 | Submission | Submission manifest CAS cell + immutable plan pages (`operations/submissions/<op-id>/`) |
 | Control work | Durable obligation (`obligations/`) + Group barrier or Task intent |
-| Cleanup completion | Permanent Task tombstone (`tombstones/<task-id>.json`) |
+| Logical Task deletion | Permanent Task tombstone (`tombstones/<task-id>.json`) |
 | Ready, Dependency, Observation | Derived CoW indexes (`indexes/{ready,dependency,observation}/`) with coverage proofs |
 
 ## 8. Authoritative Object Contracts
@@ -943,7 +943,11 @@ shared-FS CoW reverse projection used for wake-up and cleanup-conflict coverage:
   until repaired by `ObligationRunner` / `FullAuditCoordinator`, without affecting claim or
   scheduling safety
 - cleanup requires verified active coverage confirming no direct downstream dependents before
-  deleting a Task
+  deleting a Task. Under the dependency graph and Task locks, read the durable tombstone
+  first. Only absence permits authorization and creation, with the graph lock held through
+  commit. A matching tombstone authorizes reclamation without another coverage proof.
+  Conflicting or unreadable tombstones block reclamation. Retire only after shared removal
+  and convergence of this cleanup's pending projections.
 
 ### 8.3.2 Gather Overlay, Slot Lifecycle, Claim Evidence, and Fenced Recovery
 
@@ -1205,13 +1209,17 @@ Terminal Task cleanup (`project/cleanup.py`) is driven by durable obligations
 (`obligations/items/<op-id>/`), Task control state, and per-machine acknowledgements, culminating
 in a permanent tombstone at `tombstones/<task-id>.json`.
 
-Cleanup preserves two waiver rules:
+Cleanup preserves three waiver rules:
 
 - **Automatic retirement waiver:** peers whose registration cell (`machines/<name>/registration/`)
   is `retired` or `superseded` with verified zero ownership are automatically waived inside the
   `REGISTRATIONS(66) -> MACHINE(67)` fence.
 - **Guarded unregistered-machine waiver:** explicit waivers for unregistered peers require verified
   absence of active claims and detached live attempts.
+- **Guarded offline-machine waiver:** explicit waivers (`operator_waived_offline_machine`) for
+  registered peers require verified lease expiry beyond the policy clock-skew/reclaimer-clock
+  bound, no active reservation, and verified absence of active claims and detached live attempts
+  under `MACHINE(67, EX)` and `PROJECT_CONFIG(69, SH)` without mutating peer registration status.
 
 ### 9.3 Local Execution Evidence
 

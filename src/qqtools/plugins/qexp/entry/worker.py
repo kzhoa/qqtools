@@ -957,6 +957,95 @@ def _convert_cleanup_acks(
     return tuple(converted)
 
 
+def _tombstone_ack_settled(
+    entry: object,
+    *,
+    proof_kind: str,
+    receipt_id: str,
+    receipt_digest: str,
+    verified_attempt_ids: tuple[str, ...],
+) -> bool:
+    from ..project.cleanup import is_valid_waiver_acknowledgement
+
+    if not isinstance(entry, Mapping):
+        return False
+    if is_valid_waiver_acknowledgement(entry):
+        return True
+    if entry.get("waived") is True:
+        return False
+    got_attempts = entry.get("verified_attempt_ids")
+    if not isinstance(got_attempts, (list, tuple)):
+        return False
+    return (
+        entry.get("proof_kind"),
+        entry.get("receipt_id"),
+        entry.get("receipt_digest"),
+        tuple(sorted(str(item) for item in got_attempts)),
+    ) == (proof_kind, receipt_id, receipt_digest, verified_attempt_ids)
+
+
+def _cleanup_task_hint(raw: str | None) -> _k.TaskId | None:
+    if not raw:
+        return None
+    try:
+        doc = _s.decode_strict_json(raw.encode("utf-8"), max_bytes=4096, record_type="cleanup_continuation")
+        if isinstance(doc, Mapping) and doc.get("cleanup_task_id"):
+            return _k.TaskId(doc["cleanup_task_id"])
+    except (_s.StrictJsonError, UnicodeError, ValueError, _k.ValidationError):
+        pass
+    return None
+
+
+def _wire_acks_settled_by_tombstone(
+    ctx: _CallCtx,
+    obligation_id: _k.OperationId,
+    wire_acks: tuple[_iso.LocalCleanupAckEvidence, ...],
+    *,
+    budget: _k.WorkBudget,
+    generation: _k.Generation | None,
+    outbox_continuation: str | None = None,
+) -> tuple[Literal["settled", "budget_exhausted", "not_found"], str | None]:
+    ids = {aid.task_id for ack in wire_acks for aid in ack.verified_attempt_ids}
+    if not wire_acks or len(ids) > 1:
+        return "not_found", None
+    task_id = next(iter(ids), None) or _cleanup_task_hint(outbox_continuation)
+    if task_id is None:
+        # Retirement is durable before item GC. The archive locates the task, never proves settlement.
+        res = budget.reserve(max_operations=1)
+        if res is None:
+            return "budget_exhausted", outbox_continuation
+        with res:
+            archive = ctx.store.reader.read_retired_obligation(obligation_id, generation=generation or 1)
+            res.commit(actual_operations=1)
+        budget.consume_item()
+        if archive is None or archive.get("obligation_kind") != "task_cleanup" or archive.get("state") != "COMPLETED":
+            return "not_found", None
+        task_id = _k.TaskId(archive["target_id"])
+    res = budget.reserve(max_operations=1)
+    if res is None:
+        return "budget_exhausted", _s.canonical_json_bytes({"cleanup_task_id": task_id.value}).decode("utf-8")
+    try:
+        tombstone = ctx.store.reader.read_task_tombstone(task_id, ensure_durable=True)
+    finally:
+        budget.commit(res, actual_operations=1)
+    budget.consume_item()
+    if tombstone is None or tombstone.cleanup_obligation_id != obligation_id:
+        return "not_found", None
+    entry = tombstone.acknowledgements.get(ctx.machine_name.value)
+    if all(
+        _tombstone_ack_settled(
+            entry,
+            proof_kind=wire_ack.proof_kind,
+            receipt_id=wire_ack.receipt_id,
+            receipt_digest=wire_ack.receipt_digest.value,
+            verified_attempt_ids=tuple(sorted(item.value for item in wire_ack.verified_attempt_ids)),
+        )
+        for wire_ack in wire_acks
+    ):
+        return "settled", None
+    return "not_found", None
+
+
 def _acks_durably_persisted(
     ctx: _CallCtx,
     obligation_id: _k.OperationId,
@@ -964,20 +1053,50 @@ def _acks_durably_persisted(
     *,
     expected_generation: _k.Generation | None = None,
 ) -> bool:
+    from ..project.cleanup import is_valid_waiver_acknowledgement
+    from ..project.obligations import TERMINAL_OBLIGATION_STATES
+
     latest = ctx.store.reader.read_obligation_item(obligation_id, ensure_durable=True)
     if latest is None:
-        return False
+        # If the cleanup obligation was already GC'd after completion, verify matching tombstone settlement.
+        for ack in acks:
+            tombstone = ctx.store.reader.read_task_tombstone(ack.task_id, ensure_durable=True)
+            if (
+                tombstone is None
+                or tombstone.cleanup_obligation_id != obligation_id
+                or tombstone.final_task_rev != ack.cleanup_revision
+                or not _tombstone_ack_settled(
+                    tombstone.acknowledgements.get(ack.machine_name.value),
+                    proof_kind=ack.proof_kind,
+                    receipt_id=ack.receipt_id,
+                    receipt_digest=ack.receipt_digest.value,
+                    verified_attempt_ids=tuple(sorted(item.value for item in ack.verified_attempt_ids)),
+                )
+            ):
+                return False
+        return True
     if expected_generation is not None and latest.generation != expected_generation:
+        return False
+    if latest.obligation_kind != "task_cleanup":
+        return False
+    # Align with CleanupService.record_cleanup_ack: reject INTERVENTION/SUPERSEDED/CANCELLED terminal states.
+    if latest.state in TERMINAL_OBLIGATION_STATES and latest.state != "COMPLETED":
         return False
     stored_rev = latest.payload.get("cleanup_revision", latest.payload.get("final_task_rev", 0))
     stored_acks = latest.payload.get("acknowledgements", {})
     if not isinstance(stored_acks, Mapping):
         return False
     for ack in acks:
+        if latest.target_id != ack.task_id.value:
+            return False
         if type(stored_rev) is not int or stored_rev != ack.cleanup_revision.value:
             return False
         entry = stored_acks.get(ack.machine_name.value)
         if not isinstance(entry, Mapping):
+            return False
+        if is_valid_waiver_acknowledgement(entry):
+            continue
+        if entry.get("waived") is True:
             return False
         got_attempts = entry.get("verified_attempt_ids")
         if not isinstance(got_attempts, (list, tuple)):
@@ -2592,6 +2711,51 @@ def _handle_advance_obligation(
     record: _p.ObligationRecord | None = None
     if payload.obligation_id is not None:
         record = ctx.store.reader.read_obligation_item(payload.obligation_id, ensure_durable=True)
+    if record is None and payload.obligation_id is not None and payload.completed_local_cleanup_acks:
+        tomb_status, tomb_cont = _wire_acks_settled_by_tombstone(
+            ctx,
+            payload.obligation_id,
+            payload.completed_local_cleanup_acks,
+            budget=budget,
+            generation=payload.generation,
+            outbox_continuation=payload.outbox_continuation,
+        )
+        if tomb_status == "settled":
+            tail = ctx.store.confirm_outbox_tail(
+                now_utc=_utc_now(),
+                checked_slot=None,
+                budget=budget,
+                local_machine_name=ctx.machine_name,
+            )
+            return _iso.HandlerResult(
+                effect_status=_k.EffectStatus.COMMITTED,
+                reason=None,
+                payload=_iso.AdvanceObligationStepResponsePayload(
+                    obligation_id=payload.obligation_id,
+                    progress_scope=_k.ProgressScope.OBLIGATION_COMPLETE,
+                    wait_scope=_k.WaitScope.NONE,
+                    next_cursor=None,
+                    more=tail.more,
+                    idle_blocking=tail.idle_blocking,
+                    local_cleanup_intent=None,
+                    outbox_revision=tail.outbox_rev.value,
+                ),
+            )
+        if tomb_status == "budget_exhausted":
+            return _iso.HandlerResult(
+                effect_status=_k.EffectStatus.PROVEN_NO_EFFECT,
+                reason=None,
+                payload=_iso.AdvanceObligationStepResponsePayload(
+                    obligation_id=payload.obligation_id,
+                    progress_scope=_k.ProgressScope.NONE,
+                    wait_scope=_k.WaitScope.BUDGET_EXHAUSTED,
+                    next_cursor=None,
+                    more=True,
+                    idle_blocking=True,
+                    local_cleanup_intent=None,
+                    outbox_continuation=tomb_cont,
+                ),
+            )
     acks = _convert_cleanup_acks(ctx, payload, record)
 
     expected_key: _k.ObligationKey | None = None
@@ -2600,6 +2764,7 @@ def _handle_advance_obligation(
             tail = ctx.store.confirm_outbox_tail(
                 now_utc=_utc_now(),
                 checked_slot=None,
+                budget=budget,
                 local_machine_name=ctx.machine_name,
             )
             return _iso.HandlerResult(

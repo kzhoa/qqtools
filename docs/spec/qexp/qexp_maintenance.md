@@ -1,7 +1,7 @@
 ---
 doc_type: spec
 status: active
-updated_at: 2026-12-24
+updated_at: 2026-12-26
 archived_at:
 ---
 
@@ -88,15 +88,33 @@ Every obligation step executes through four explicit phases:
 
 ### `task_cleanup` ack-before-retire and tombstone-first invariant
 
-- Shared `task_cleanup` (`project/cleanup.py`) waits until every required machine acknowledges
-  removal of matching local responsibilities, process/exit evidence, progress mailboxes, and
-  GPU/CPU reservations. Peers with durable `retired` or `superseded` shared registrations receive
-  automatic proven waivers without manual intervention; only unregistered/missing registrations
-  require explicit guarded operator waivers (`--waive-unregistered-machine`).
+- Shared `task_cleanup` (`project/cleanup.py`) waits until every participating required machine
+  (explicit placement and historical claim/attempt machines; non-participating CLI initiators are
+  excluded) acknowledges removal of matching local responsibilities, process/exit evidence,
+  progress mailboxes, and GPU/CPU reservations. Peers with durable `retired` or `superseded` shared
+  registrations receive automatic proven waivers without manual intervention; unregistered machines
+  and lease-expired offline peers require explicit guarded operator waivers
+  (`--waive-unregistered-machine` or `--waive-offline-machine`).
 - `LocalCleanupPort` deletes local evidence only after verifying terminal Task/Attempt identity
   and writer quiescence, returning durable `LocalCleanupAckEvidence`. Shared finalization writes
   and verifies the permanent tombstone at `tombstones/<task_id>.json` **before** deleting shared
   Task/Attempt records so interrupted deletion remains deterministically recoverable.
+- Publish preparation to Observation and Ready immediately, including while waiting for ACKs.
+  If that publication was lost, a permanent delete covers pending `prepare_task_cleanup` intents
+  for the same Task through its final revision. An ordinary Ready removal cannot do so.
+- Only `cleanup_receipt` and `verified_no_local_residue` are real ACK proofs. All verified
+  Attempt IDs must parse, belong to this Task and cover the frozen machine requirements.
+  Reserve future ACK space on new plans and operator waiver additions. For ordinary ACKs and
+  automatic waivers check the accumulated evidence against the 8 KiB tombstone limit.
+- After the matching tombstone, the same obligation removes outgoing edges and shared files
+  (Task directory last), publishes the cleanup event and finishes its own pending projections.
+  If graph publication was interrupted, check the graph catalog and fixed dependency shards,
+  including overflow intents. Rebuild stale shards from truth, clearing only this transaction.
+  Other pending transactions keep coverage incomplete.
+- The cursor carries optional traversal hints only. Verify the original cursor digest for CAS,
+  then write only active hints on progress. Late ACKs without a Task or Attempt hint use the
+  retired operation and generation to locate the Task. Settlement requires matching tombstone
+  evidence. Lookup and outbox confirmation share one budget.
 
 ## Retry and service rules
 

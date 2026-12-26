@@ -1167,3 +1167,30 @@ def test_apply_monotonic_map_deltas_rejects_inconsistent_upsert_payload_rev() ->
     assert exc_info.value.code == "payload_monotonic_key_mismatch"
     assert entries == {"task-1": {"source_task_rev": 6, "tombstone_bit": 0}}
     assert floors == {"task-2": DeletionFloor(rev=(4,), tombstone_bit=1)}
+
+
+def test_only_permanent_delete_covers_matching_cleanup_prepare(tmp_path: Path) -> None:
+    layout, store, proj_store, fences = _setup_project(tmp_path, "cleanup-coverage")
+    scope = kernel.ScopeKey("ready:group.jobs")
+    tid = "0123456789ab"
+    for tx, subject, rev in (("prepare", tid, 6), ("newer", tid, 7), ("other", "0123456789ac", 6)):
+        _bump_scope(proj_store, scope, tx, subject_id=subject, min_source_rev=rev, op_kind="prepare_task_cleanup")
+    bumped = _bump_scope(proj_store, scope, "ordinary", min_source_rev=6, op_kind="delete")
+    applier = _MapLeafApplier(
+        layout, scope, storage=store, locks=proj_store.locks, incarnation=bumped.scope_incarnation.value
+    )
+    pub = MonotonicProjectionPublisher(
+        proj_store, project_id=_PROJECT_ID, storage=store, locks=proj_store.locks, scope_fences=fences
+    )
+
+    def publish(name, bit):
+        tx = kernel.TxId(name)
+        delta = MonotonicDelta(tx, tid, (6, bit), "delete", tombstone_bit=bit)
+        pub.publish_deltas(scope, tx, (delta,), applier=applier, actor=_actor())
+        return fences.read_scope_fence(scope, ensure_durable=True)
+
+    assert set(publish("ordinary", 0).pending) == {"prepare", "newer", "other"}
+    _bump_scope(proj_store, scope, "final", min_source_rev=6, op_kind="task_cleanup", permanent_delete=True)
+    final = publish("final", 1)
+    assert set(final.pending) == {"newer", "other"}
+    assert final.covered_rev < final.rev.value
