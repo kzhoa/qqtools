@@ -1,10 +1,12 @@
 # History
 
-## Unreleased
+## v1.5.2
+
+- **qexp upgrade from v1.5.1 requires a coordinated Agent stop (L2).** Pause submissions and administrative writes. Run `qexp agent stop` on every host before replacing any installation. Install the same 1.5.2 wheel everywhere, then run `qexp agent start` on all hosts. Keep training processes running. Mixed Agent versions are unsupported. Use the same coordination for rollback. See the [upgrade guide](docs/spec/qexp/qexp_upgrade_guide.md#queue-and-renewal-update-format-7).
+- qexp now accepts submissions with local intake disabled while preserving registration checks. Enabled machines can claim the work. Queue scans refresh available work, registration history is bounded, and health and fault data are published together. Progress percentages and terminal-width-aware layouts improve `ps`, `show` and task listings.
 
 - qEMA now supports an optional `model.clone_structure()` hook for models that need custom copying. Selecting `get_init_args()` emits a `FutureWarning` until qEMA drops support in 1.6.0. Models without hooks use deepcopy. Initialization now reports copying failures and rejects unsafe parameter or buffer ordering. See [the migration guide](docs/guides/qpipeline.md#how-qema-copies-a-model).
-
-- `qexp` Python API (L0 from v1.5.1) — Remove the `require_class_a_for_multiwriter` keyword from calls such as `submit`, `batch_submit`, `clean`, and `ProjectStore`, even when passing `False`. Omit `check_multiwriter_qualification` when calling `ProjectStore.validate_project_contract()`. For an explicit storage diagnostic, run `qexp admin qualify-mount` separately. CLI usage and stored data are unchanged.
+- When updating Python callers of qexp, remove the `require_class_a_for_multiwriter` keyword from calls such as `submit`, `batch_submit`, `clean`, and `ProjectStore`, even when passing `False`. Omit `check_multiwriter_qualification` when calling `ProjectStore.validate_project_contract()`. For an explicit storage diagnostic, run `qexp admin qualify-mount` separately. CLI usage and stored data are unchanged.
 
 ## v1.5.1
 
