@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import io
+import json
 import os
 import secrets
 import stat
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +34,11 @@ from qqtools.plugins.qexp.machine import (
     MachineIdentity,
     MachinePaths,
 )
-from qqtools.plugins.qexp.project.registration import MachineSnapshotRequest, RegisterMachineRequest
+from qqtools.plugins.qexp.project.registration import (
+    MachineSnapshotRequest,
+    RegisterMachineRequest,
+    RegistrationRenewRequest,
+)
 from qqtools.plugins.qexp.project.task_cell import (
     TaskActor,
     TaskAggregate,
@@ -837,3 +843,255 @@ def test_r1_groups_missing_dir_unresolved_entry_missing_lock_and_bounded_total(t
         assert not schema_lock.exists()
     finally:
         backup_lock.rename(schema_lock)
+
+
+def _setup_live_remote_summary_env(tmp_path: Path) -> tuple[_FixtureEnv, datetime]:
+    env = _FixtureEnv(tmp_path)
+    now_utc = datetime.now(timezone.utc)
+    obs_str = kernel.format_utc_seconds(now_utc - timedelta(seconds=5))
+
+    # Renew m1 and m2 registrations with active leases and publish full worker-shaped summary.json snapshots.
+    out1 = env.proj.validate_and_renew_registration(
+        RegistrationRenewRequest(
+            machine_name=_M1,
+            runtime_id=_RT1,
+            registration_generation=kernel.Incarnation("reg-gen-1"),
+            lease_ttl_seconds=600.0,
+            now_utc=now_utc,
+        ),
+        actor=_actor(machine=_M1, runtime_id=_RT1, reg_gen="reg-gen-1"),
+    )
+    out2 = env.proj.validate_and_renew_registration(
+        RegistrationRenewRequest(
+            machine_name=_M2,
+            runtime_id=_RT2,
+            registration_generation=kernel.Incarnation("reg-gen-2"),
+            lease_ttl_seconds=600.0,
+            now_utc=now_utc,
+        ),
+        actor=_actor(machine=_M2, runtime_id=_RT2, reg_gen="reg-gen-2"),
+    )
+    assert out1.record is not None and out2.record is not None
+    rec1, rec2 = out1.record, out2.record
+    for rec, payload in (
+        (
+            rec1,
+            {
+                "stop_snapshot": False,
+                "observed_at": obs_str,
+                "usable_gpu_count": 2,
+                "free_gpu_count": 1,
+                "free_cpu_count": 8,
+                "drain_active": False,
+                "visible_gpu_ids": [0, 1],
+                "reserved_gpu_ids": [],
+                "draining_gpu_ids": [],
+                "external_busy_gpu_ids": [1],
+                "external_vram_policy": "skip-busy",
+                "gpu_discovery_status": "available",
+            },
+        ),
+        (
+            rec2,
+            {
+                "stop_snapshot": False,
+                "observed_at": obs_str,
+                "usable_gpu_count": 4,
+                "free_gpu_count": 3,
+                "free_cpu_count": 12,
+                "drain_active": False,
+                "visible_gpu_ids": [0, 1, 2, 3],
+                "reserved_gpu_ids": [],
+                "draining_gpu_ids": [],
+                "external_busy_gpu_ids": [3],
+                "external_vram_policy": "skip-busy",
+                "gpu_discovery_status": "available",
+            },
+        ),
+    ):
+        m_actor = _actor(machine=rec.machine_name, runtime_id=rec.runtime_id, reg_gen=rec.registration_generation.value)
+        env.proj.publish_machine_snapshot(
+            MachineSnapshotRequest(
+                machine_name=rec.machine_name,
+                runtime_id=rec.runtime_id,
+                registration_generation=rec.registration_generation,
+                section="summary",
+                payload=payload,
+                updated_at=now_utc,
+            ),
+            actor=m_actor,
+        )
+
+    # Make m2 active in _G1 so m2 receives candidate classification too.
+    env.put_group(
+        _G1,
+        {
+            _M1.value: project.GroupWorkerEntry("active", "primary", 4, 2),
+            _M2.value: project.GroupWorkerEntry("active", "borrow", None, 1),
+        },
+    )
+    env.ready.rebuild_owner(kernel.ScopeKey(f"ready:group.{_G1.value}"), actor=_actor(), updated_at=_UTC)
+    env.clean_scope(kernel.ScopeKey(f"ready:group.{_G1.value}"), "grp1-live-cln")
+    return env, now_utc
+
+
+def test_queue_remote_capacity_local_parity_and_readonly_remote_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env, _now_utc = _setup_live_remote_summary_env(tmp_path)
+
+    # Configure local m1 with skip-busy to match published m1 summary (external_busy=[1] -> usable=1).
+    cfg_store = MachineConfigStore(env.paths)
+    cfg_store.save_config(
+        AgentConfig(
+            schema_version=2,
+            revision=kernel.Revision(2),
+            machine_name=_M1,
+            agent_mode="daemon",
+            loop_interval_s=5.0,
+            updated_at=_UTC_STR,
+            external_vram_policy="skip-busy",
+        )
+    )
+
+    facade = env.facade()
+    shared_before = _snapshot_tree(env.shared_root)
+    runtime_before = _snapshot_tree(env.runtime_root)
+    _chmod_tree(env.shared_root, writable=False)
+    _chmod_tree(env.runtime_root, writable=False)
+    try:
+        view = build_queue_view(facade, allow_volatile_for_test=True, now_mono=105.0)
+        assert list_groups(facade).coverage.state is CoverageState.VERIFIED
+        assert show_group(facade, _G1.value).coverage.state is CoverageState.VERIFIED
+        assert list_group_workers(facade, _G1.value).coverage.state is CoverageState.VERIFIED
+        assert list_machines(facade).coverage.state is CoverageState.VERIFIED
+        assert machine_detail(facade, _M2.value).coverage.state is CoverageState.VERIFIED
+    finally:
+        _chmod_tree(env.shared_root, writable=True)
+        _chmod_tree(env.runtime_root, writable=True)
+
+    assert _snapshot_tree(env.shared_root) == shared_before
+    assert _snapshot_tree(env.runtime_root) == runtime_before
+    assert view.coverage.state is CoverageState.VERIFIED
+    by_m = {m.machine_name: m for m in view.machines}
+    # Local m1 (skip-busy, visible=[0,1], ext_busy=[1]) matches published m1 summary: usable=1, free_cpus=8.
+    assert by_m[_M1.value].capacity_known is True
+    assert by_m[_M1.value].visible_gpus == (0, 1)
+    assert by_m[_M1.value].usable_gpus == 1
+    assert by_m[_M1.value].free_cpus == 8
+    # Remote m2 (skip-busy, visible=[0,1,2,3], ext_busy=[3]) resolves from live summary: usable=3, free_cpus=12.
+    assert by_m[_M2.value].capacity_known is True
+    assert by_m[_M2.value].gpu_capacity_known is True
+    assert by_m[_M2.value].visible_gpus == (0, 1, 2, 3)
+    assert by_m[_M2.value].usable_gpus == 3
+    assert by_m[_M2.value].free_cpus == 12
+    m2_gpu_cand = next(c for c in by_m[_M2.value].candidates if c["task_id"] == env.t_gpu.task_id.value)
+    assert m2_gpu_cand["status"] == "runnable"
+
+    # Local backpressure_active=True zeroes both usable_gpus and free_cpus even when reserved GPUs are held.
+    orig_observe = CapacityLedger.observe_readonly
+
+    def _bp_observe(self: CapacityLedger) -> Any:
+        occ = orig_observe(self)
+        return type(occ)(
+            held_gpu_ids=frozenset({0}),
+            held_cpu_slots=occ.held_cpu_slots,
+            held_record_count=1,
+            drain_shared_count=occ.drain_shared_count,
+            cleanup_count=occ.cleanup_count,
+            total_record_count=1,
+            backpressure_active=True,
+            capacity_uncertain=False,
+            census_complete=True,
+            per_project_held_gpu_ids=occ.per_project_held_gpu_ids,
+            per_project_held_cpu_slots=occ.per_project_held_cpu_slots,
+        )
+
+    monkeypatch.setattr(CapacityLedger, "observe_readonly", _bp_observe)
+    bp_view = build_queue_view(facade, allow_volatile_for_test=True, now_mono=105.0)
+    bp_by_m = {m.machine_name: m for m in bp_view.machines}
+    assert bp_by_m[_M1.value].capacity_known is True
+    assert bp_by_m[_M1.value].usable_gpus == 0
+    assert bp_by_m[_M1.value].free_cpus == 0
+    assert bp_by_m[_M2.value].capacity_known is True
+    assert bp_by_m[_M2.value].usable_gpus == 3
+
+
+def test_queue_local_runtime_three_states_and_cli_porcelain_uninitialized(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.app.cli import dispatch
+
+    env, _now_utc = _setup_live_remote_summary_env(tmp_path)
+
+    # State 1 (local failure isolation): stale local telemetry keeps m1 capacity_known=False (never falls back to m1's
+    # live shared summary), while remote m2 still resolves capacity_known=True.
+    stale_view = build_queue_view(env.facade(), allow_volatile_for_test=True, now_mono=200.0)
+    stale_by_m = {m.machine_name: m for m in stale_view.machines}
+    assert stale_by_m[_M1.value].capacity_known is False
+    assert stale_by_m[_M2.value].capacity_known is True
+    assert stale_by_m[_M2.value].usable_gpus == 3
+
+    # State 2a (facade without runtime_root): both live machines resolve from shared summaries.
+    no_rt_view = build_queue_view(env.facade(with_runtime=False))
+    no_rt_by_m = {m.machine_name: m for m in no_rt_view.machines}
+    assert no_rt_by_m[_M1.value].capacity_known is True
+    assert no_rt_by_m[_M1.value].usable_gpus == 1
+    assert no_rt_by_m[_M2.value].capacity_known is True
+    assert no_rt_by_m[_M2.value].usable_gpus == 3
+
+    # State 2b (real CLI dispatch_cli -> _porcelain_queue on uninitialized default HOME & nonexistent runtime_root).
+    fresh_home = tmp_path / "fresh-home"
+    fresh_home.mkdir()
+    for rt_arg, cli_env in (
+        (None, {"HOME": os.fspath(fresh_home)}),
+        (tmp_path / "never-initialized-rt", {}),
+    ):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        rc = dispatch.dispatch_cli(
+            ["queue", "-p", os.fspath(env.shared_root.parent), "--json"],
+            runtime_root=rt_arg,
+            stdout=stdout,
+            stderr=stderr,
+            cwd=env.shared_root.parent,
+            env=cli_env,
+        )
+        assert rc == 0, f"stderr={stderr.getvalue()}"
+        parsed = json.loads(stdout.getvalue())
+        cli_by_m = {m["machine_name"]: m for m in parsed["machines"]}
+        assert cli_by_m[_M1.value]["capacity_known"] is True
+        assert cli_by_m[_M2.value]["capacity_known"] is True
+        assert cli_by_m[_M2.value]["usable_gpus"] == 3
+
+    # Also verify empty existing runtime dir lacking both identity.json and config.json resolves remote capacity.
+    empty_rt = tmp_path / "empty-uninit-rt"
+    empty_rt.mkdir()
+    empty_view = build_queue_view(
+        QueryFacade(runtime_root=empty_rt, shared_root=env.shared_root, process_wide_guard=True),
+        allow_volatile_for_test=True,
+    )
+    empty_by_m = {m.machine_name: m for m in empty_view.machines}
+    assert empty_by_m[_M1.value].capacity_known is True
+    assert empty_by_m[_M2.value].capacity_known is True
+    assert empty_by_m[_M2.value].usable_gpus == 3
+
+    # State 3a (runtime_unavailable: runtime_root is a regular file): fallback disabled for all machines.
+    bad_file_rt = tmp_path / "not-a-dir-rt"
+    bad_file_rt.write_text("oops", encoding="utf-8")
+    unavail_view = build_queue_view(
+        QueryFacade(runtime_root=bad_file_rt, shared_root=env.shared_root, process_wide_guard=True),
+        allow_volatile_for_test=True,
+    )
+    assert "runtime_unavailable" in unavail_view.warnings
+    assert all(m.capacity_known is False for m in unavail_view.machines)
+
+    # State 3b (corrupt config.json -> agent_config_unreadable): fallback disabled for all machines.
+    orig_cfg = env.paths.config_file.read_bytes()
+    env.paths.config_file.write_text("{corrupt", encoding="utf-8")
+    corrupt_cfg_view = build_queue_view(env.facade(), allow_volatile_for_test=True, now_mono=105.0)
+    assert "agent_config_unreadable" in corrupt_cfg_view.warnings
+    assert all(m.capacity_known is False for m in corrupt_cfg_view.machines)
+
+    # State 3c (identity.json exists while config.json is missing): fallback disabled for all machines.
+    env.paths.config_file.unlink()
+    missing_cfg_view = build_queue_view(env.facade(), allow_volatile_for_test=True, now_mono=105.0)
+    assert all(m.capacity_known is False for m in missing_cfg_view.machines)
+    env.paths.config_file.write_bytes(orig_cfg)

@@ -343,6 +343,7 @@ LANDED_FILES: frozenset[str] = frozenset(
         "project/layout.py",
         "project/lease.py",
         "project/locks.py",
+        "project/machine_snapshot.py",
         "project/obligations.py",
         "project/queue_controls.py",
         "project/rank_authority.py",

@@ -64,6 +64,7 @@ class _LocalQueueContext:
     machine_view: kernel.MachineView | None = None
     idle_summary: QueueIdleSummary | None = None
     warnings: tuple[str, ...] = ()
+    allow_shared_summary_fallback: bool = True
 
 
 def _safe_local(fn: Callable[[], _T], warnings: list[str], tag: str, default: _T) -> _T:
@@ -89,6 +90,7 @@ def _build_local_machine_view(
     cpu_capacity: int | None,
     gpu_policy: GpuPolicyRecord | None,
     gpu_probe: Mapping[str, Any] | None,
+    external_vram_policy: kernel.ExternalVramPolicy,
     warnings: list[str],
 ) -> kernel.MachineView:
     """Construct ``kernel.MachineView`` strictly from read-only local state and ``gpu_probe``."""
@@ -96,7 +98,11 @@ def _build_local_machine_view(
     if occupancy is None or not occupancy.census_complete or occupancy.capacity_uncertain:
         warnings.append("local_capacity_uncertain")
         return kernel.MachineView(machine_name=m, capacity_known=False)
-    free_cpus = max(0, cpu_capacity - occupancy.held_cpu_slots) if cpu_capacity is not None else 0
+    free_cpus = (
+        0
+        if occupancy.backpressure_active
+        else (max(0, cpu_capacity - occupancy.held_cpu_slots) if cpu_capacity is not None else 0)
+    )
     vis_raw = None if gpu_probe is None else _int_tuple(gpu_probe.get("visible_gpu_ids"))
     status = None if gpu_probe is None else gpu_probe.get("status")
     if gpu_probe is None or type(status) is not str or status not in _KNOWN_PROBE_STATUSES or vis_raw is None:
@@ -111,13 +117,15 @@ def _build_local_machine_view(
     vset = set(visible)
     ext_busy = tuple(g for g in (_int_tuple(gpu_probe.get("external_busy_gpu_ids")) or ()) if g in vset)
     reserved = tuple(sorted(g for g in occupancy.held_gpu_ids if g in vset))
+    unreserved_gpus = 0 if occupancy.backpressure_active else len(vset - set(reserved))
     warnings.append("group_usage_unknown")
     return kernel.MachineView(
         machine_name=m,
         visible_gpus=visible,
         reserved_gpus=reserved,
         external_busy_gpus=ext_busy,
-        unreserved_gpu_capacity=len(vset - set(reserved)),
+        external_vram_policy=external_vram_policy,
+        unreserved_gpu_capacity=unreserved_gpus,
         unreserved_cpu_capacity=free_cpus,
         group_gpu_usage={},
         capacity_known=True,
@@ -212,8 +220,17 @@ def _read_local_context(
 ) -> _LocalQueueContext:
     """Gather read-only local occupancy, lease, idle-job, and ``gpu_probe`` telemetry context."""
     eff_root = runtime_root if runtime_root is not None else facade.runtime_root
-    if eff_root is None or time.monotonic() >= deadline:
-        return _LocalQueueContext()
+    if eff_root is None:
+        return _LocalQueueContext(allow_shared_summary_fallback=True)
+    if time.monotonic() >= deadline:
+        return _LocalQueueContext(allow_shared_summary_fallback=False)
+    if not os.fspath(eff_root).startswith("~"):
+        try:
+            os.lstat(eff_root)
+        except FileNotFoundError:
+            return _LocalQueueContext(allow_shared_summary_fallback=True)
+        except OSError:
+            pass
     warnings: list[str] = []
     try:
         paths = facade.machine_paths(eff_root, allow_volatile_for_test=allow_volatile_for_test)
@@ -227,13 +244,22 @@ def _read_local_context(
             None,
             QueueIdleSummary(capability_status="unknown", detail=msg, reason=ref),
             ("runtime_unavailable",),
+            allow_shared_summary_fallback=False,
         )
 
     def read(fn: Callable[[], _T], tag: str, default: _T) -> _T:
         return default if time.monotonic() >= deadline else _safe_local(fn, warnings, tag, default)
 
-    ident = read(MachineIdentity(paths).load_readonly, "identity_unreadable", None)
-    agent_cfg = read(MachineConfigStore(paths).load_readonly, "agent_config_unreadable", None)
+    id_checked = time.monotonic() < deadline
+    ident = (
+        _safe_local(MachineIdentity(paths).load_readonly, warnings, "identity_unreadable", None) if id_checked else None
+    )
+    cfg_checked = time.monotonic() < deadline
+    agent_cfg = (
+        _safe_local(MachineConfigStore(paths).load_readonly, warnings, "agent_config_unreadable", None)
+        if cfg_checked
+        else None
+    )
     # Local capacity belongs strictly to the configured local machine, never a caller filter.
     local_name = None if agent_cfg is None else agent_cfg.machine_name.value
     ledger = CapacityLedger(paths)
@@ -307,12 +333,26 @@ def _read_local_context(
             cpu_capacity=None if cpu_pol is None else cpu_pol.capacity,
             gpu_policy=gpu_policy,
             gpu_probe=gpu_probe,
+            external_vram_policy=kernel.ExternalVramPolicy(agent_cfg.external_vram_policy),
             warnings=warnings,
         )
-        if local_name is not None
+        if local_name is not None and agent_cfg is not None
         else None
     )
-    return _LocalQueueContext(local_name, mv, idle_summary, tuple(warnings))
+    allow_fallback = (
+        True
+        if local_name is not None
+        else (
+            id_checked
+            and cfg_checked
+            and ident is None
+            and "identity_unreadable" not in warnings
+            and "agent_config_unreadable" not in warnings
+        )
+    )
+    return _LocalQueueContext(
+        local_name, mv, idle_summary, tuple(warnings), allow_shared_summary_fallback=allow_fallback
+    )
 
 
 def _build_hints(
@@ -355,6 +395,7 @@ def _assemble_queue_view(
             asdict(m.gather),
             tuple(asdict(c) for c in m.candidates if lane is None or c.lane == lane),
             m.warnings,
+            m.gpu_capacity_known,
         )
         for m in snap.machines
     )
@@ -453,6 +494,7 @@ def build_queue_view(
             group=group,
             local_machine_name=local_ctx.machine_name,
             include_gather_hints=include_gather_hints,
+            allow_shared_summary_fallback=local_ctx.allow_shared_summary_fallback,
         )
         snap = facade.queue_engine(eff_shared).inspect_queue(
             query,

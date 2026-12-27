@@ -1,4 +1,4 @@
-"""Public facade for ``qexp.project`` (all 27 implementation modules)."""
+"""Public facade for ``qexp.project`` (all 28 implementation modules)."""
 
 from __future__ import annotations
 
@@ -215,6 +215,7 @@ from .layout import (
 )
 from .lease import LeasePolicyStore, TaskLeaseRecord, archive_clock_observation, read_task_lease, write_task_lease
 from .locks import SHARED_LOCK_RANKS, LockSpec, ProjectLockManager, sort_lock_specs
+from .machine_snapshot import DecodedMachineSummary, decode_machine_summary_details
 from .obligations import (
     ACTIVE_OBLIGATION_STATES,
     MAX_ACTIVE_OBLIGATIONS,
@@ -431,6 +432,7 @@ __all__ = (
     "DEPENDENCY_TX_MAX_BYTES",
     "DEPENDENCY_TX_MAX_ITEMS",
     "DETACHED_PAGE_MAX_BYTES",
+    "DecodedMachineSummary",
     "DependencyCycleError",
     "DependencyEdgeEntry",
     "DependencyEdgePage",
@@ -709,6 +711,7 @@ __all__ = (
     "compute_idempotency_key_digest",
     "compute_plan_root_digest",
     "compute_submission_semantic_digest",
+    "decode_machine_summary_details",
     "decode_task_env_record",
     "dependency_shard_index",
     "dependency_shard_scope_key",

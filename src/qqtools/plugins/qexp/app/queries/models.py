@@ -428,6 +428,7 @@ class QueueMachineSummary(_ViewModelBase):
     gather: Mapping[str, Any] | None = None
     candidates: tuple[Mapping[str, Any], ...] = ()
     warnings: tuple[str, ...] = ()
+    gpu_capacity_known: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -7,6 +7,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Final, Literal
 
@@ -75,6 +76,7 @@ class QueueInspectQuery:
     group: str | None = None
     local_machine_name: str | None = None
     include_gather_hints: bool = True
+    allow_shared_summary_fallback: bool = True
 
     def __post_init__(self) -> None:
         if self.worker is not None:
@@ -84,6 +86,7 @@ class QueueInspectQuery:
         if self.local_machine_name is not None:
             kernel.MachineName(self.local_machine_name)
         kernel.require_strict_bool(self.include_gather_hints, "include_gather_hints")
+        kernel.require_strict_bool(self.allow_shared_summary_fallback, "allow_shared_summary_fallback")
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +151,7 @@ class QueueMachineView:
     gather: QueueGatherStatus
     candidates: tuple[QueueCandidateView, ...] = ()
     warnings: tuple[str, ...] = ()
+    gpu_capacity_known: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,6 +314,15 @@ def bucket_matches(elig: str, machine_name: str, subsets: Mapping[str, tuple[str
 def _opt_call(fn: Callable[[str], Any], raw: str) -> Any:
     try:
         return fn(raw)
+    except kernel.ValidationError:
+        return None
+
+
+def _parse_optional_utc(raw: object) -> datetime | None:
+    if type(raw) is not str:
+        return None
+    try:
+        return kernel.parse_utc_strict(raw)
     except kernel.ValidationError:
         return None
 
@@ -547,6 +560,8 @@ def _classify(
     if dep_state in {kernel.DependencyGateState.BLOCKED, kernel.DependencyGateState.INVALID}:
         return _view("dependencies_blocked", (f"dependencies_{dep_state.value}",), blocking)
     if lane == "cpu":
+        if not machine_view.is_lane_capacity_known("cpu"):
+            return _view("unknown_capacity", ("capacity_unknown",), blocking)
         over = width > machine_view.unreserved_cpu_capacity
         return _view("waiting_cpus" if over else "runnable", ("waiting_cpus",) if over else (), blocking)
     used_gpus = machine_view.group_gpu_usage.get(task.group_name, 0) if task.group_name else 0
@@ -559,6 +574,8 @@ def _classify(
             (gather_decision.state.value,),
             blocking,
         )
+    if not machine_view.is_lane_capacity_known("gpu"):
+        return _view("unknown_capacity", ("capacity_unknown",), blocking)
     if width > usable_gpus:
         return _view("waiting_capacity", ("waiting_gpus",), blocking)
     if gpu_limit is not None and not machine_view.group_usage_known:
@@ -653,18 +670,63 @@ class _InspectContext:
         self.groups = groups
         return pools
 
+    def _resolve_remote_machine_view(
+        self,
+        machine: kernel.MachineName,
+        registration: project.RegistrationRecord,
+        now_utc: datetime,
+    ) -> kernel.MachineView | None:
+        if registration.status != "eligible":
+            return None
+        lease_dt = _parse_optional_utc(registration.lease_expires_at)
+        reg_dt = _parse_optional_utc(registration.registered_at)
+        if lease_dt is None or lease_dt <= now_utc or reg_dt is None:
+            return None
+        try:
+            summary = self.meter.read(
+                self.reader.layout.machine_state_file(machine, "summary"),
+                self.reader.read_machine_state,
+                machine,
+                "summary",
+            )
+            if not isinstance(summary, Mapping):
+                return None
+            if "stop_snapshot" in summary and summary["stop_snapshot"] is not False:
+                return None
+            raw_obs = summary["observed_at"] if "observed_at" in summary else summary.get("updated_at")
+            obs_dt = _parse_optional_utc(raw_obs)
+            if obs_dt is None or obs_dt < reg_dt:
+                return None
+            decoded = project.decode_machine_summary_details(
+                machine,
+                summary,
+                max_gpu_count=kernel.MAX_GPU_INDEX + 1,
+            )
+            return None if decoded is None else decoded.machine_view
+        except (*PASS_ERR, _BudgetExhausted):
+            raise
+        except (*RERR, kernel.ValidationError, TypeError):
+            return None
+
     def read_machine_head(
         self,
         machine: kernel.MachineName,
-        machine_view: kernel.MachineView,
+        machine_view: kernel.MachineView | None,
         include_hints: bool,
         machine_warnings: list[str],
-    ) -> tuple[str | None, QueueGatherStatus, kernel.GatherPolicyDecision | None]:
+        *,
+        allow_shared_summary_fallback: bool = True,
+        now_utc: datetime | None = None,
+    ) -> tuple[str | None, QueueGatherStatus, kernel.GatherPolicyDecision | None, kernel.MachineView]:
         reader = self.reader
         meter = self.meter
         reg_status: str | None = None
         project_layout = reader.layout
+        resolved_view = (
+            machine_view if machine_view is not None else kernel.MachineView(machine_name=machine, capacity_known=False)
+        )
         try:
+            registration: project.RegistrationRecord | None = None
             try:
                 registration = meter.read(
                     None,
@@ -676,6 +738,14 @@ class _InspectContext:
                 reg_status = registration.status if registration else None
             except RERR:
                 machine_warnings.append("registration_unreadable")
+            if machine_view is None and allow_shared_summary_fallback and registration is not None:
+                remote_view = self._resolve_remote_machine_view(
+                    machine,
+                    registration,
+                    datetime.now(timezone.utc) if now_utc is None else now_utc,
+                )
+                if remote_view is not None:
+                    resolved_view = remote_view
             slot = meter.read(
                 project_layout.gather_dir(machine),
                 reader.read_gather_slot,
@@ -697,14 +767,14 @@ class _InspectContext:
                 eval_gather_slot,
                 slot,
                 machine,
-                machine_view,
-                machine_view.group_gpu_usage,
+                resolved_view,
+                resolved_view.group_gpu_usage,
                 reader,
                 min_files=len(target_paths),
                 extra_bytes=extra_bytes,
             )
             if slot.phase == "IDLE" or gather_decision is None:
-                return reg_status, QueueGatherStatus(machine_name=machine.value, phase="IDLE"), None
+                return reg_status, QueueGatherStatus(machine_name=machine.value, phase="IDLE"), None, resolved_view
             target_ref = slot.arming_new_target if slot.phase == "ARMING" else slot.active_target
             assert target_ref is not None
             msg = (
@@ -725,7 +795,7 @@ class _InspectContext:
                 reason=reason_text,
                 recommendation=recommendation,
             )
-            return reg_status, status, gather_decision
+            return reg_status, status, gather_decision, resolved_view
         except PASS_ERR:
             raise
         except (_BudgetExhausted, *RERR) as exc:
@@ -735,7 +805,12 @@ class _InspectContext:
             )
             if not isinstance(exc, _BudgetExhausted):
                 self.envelopes.append(err_env(exc, (kernel.ScopeKey(f"ready:gather.{machine.value}"),)))
-            return reg_status, QueueGatherStatus(machine_name=machine.value, phase="UNKNOWN", reason=reason), None
+            return (
+                reg_status,
+                QueueGatherStatus(machine_name=machine.value, phase="UNKNOWN", reason=reason),
+                None,
+                resolved_view,
+            )
 
     def scan_machine(
         self,
@@ -999,22 +1074,29 @@ def build_queue_snapshot(
                 envelopes.append(
                     coverage.CoverageEnvelope(coverage.CoverageState.UNVERIFIED, kernel.ProofVerdict.UNVERIFIED)
                 )
+        now_utc = datetime.now(timezone.utc)
         for machine in machine_names:
             machine_warnings: list[str] = []
-            machine_view = machine_views.get(machine.value) or kernel.MachineView(
-                machine_name=machine, capacity_known=False
-            )
-            reg_status, gather_status, gather_decision = ctx.read_machine_head(
-                machine, machine_view, resolved_query.include_gather_hints, machine_warnings
+            reg_status, gather_status, gather_decision, resolved_view = ctx.read_machine_head(
+                machine,
+                machine_views.get(machine.value),
+                resolved_query.include_gather_hints,
+                machine_warnings,
+                allow_shared_summary_fallback=resolved_query.allow_shared_summary_fallback,
+                now_utc=now_utc,
             )
             gather_outputs.append(gather_status)
             if gather_status.recommendation:
                 gather_recommendations.append(gather_status.recommendation)
-            usable_gpus = kernel.compute_usable_gpus(machine_view)[2] if machine_view.capacity_known else 0
+            usable_gpus = (
+                min(kernel.compute_usable_gpus(resolved_view)[2], resolved_view.unreserved_gpu_capacity)
+                if resolved_view.is_lane_capacity_known("gpu")
+                else 0
+            )
             if gather_status.phase == "UNKNOWN":
                 candidates = []
             else:
-                candidates = ctx.scan_machine(machine, machine_view, gather_decision, usable_gpus, machine_warnings)
+                candidates = ctx.scan_machine(machine, resolved_view, gather_decision, usable_gpus, machine_warnings)
             for candidate in candidates:
                 lane_candidates[candidate.lane].append(candidate)
                 owner_candidates.setdefault(candidate.owner_key, []).append(candidate)
@@ -1025,13 +1107,14 @@ def build_queue_snapshot(
                 QueueMachineView(
                     machine_name=machine.value,
                     registration_status=reg_status,
-                    capacity_known=machine_view.capacity_known,
-                    visible_gpus=machine_view.visible_gpus,
+                    capacity_known=resolved_view.capacity_known,
+                    visible_gpus=resolved_view.visible_gpus,
                     usable_gpus=usable_gpus,
-                    free_cpus=machine_view.unreserved_cpu_capacity,
+                    free_cpus=resolved_view.unreserved_cpu_capacity,
                     gather=gather_status,
                     candidates=tuple(candidates),
                     warnings=tuple(machine_warnings),
+                    gpu_capacity_known=resolved_view.gpu_capacity_known,
                 )
             )
         if vector_before is not None:

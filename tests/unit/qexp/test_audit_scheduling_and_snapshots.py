@@ -1106,3 +1106,38 @@ def test_r1_7_unknown_external_vram_policy_falls_back_to_ignore(tmp_path: Path) 
     mv = worker_entry._build_machine_view(ctx)
     assert mv is not None
     assert mv.external_vram_policy is kernel.ExternalVramPolicy.IGNORE
+
+
+def test_decode_machine_summary_details_worker_parity_and_bounds(tmp_path: Path) -> None:
+    store, mach, _ = _init_project(tmp_path / "shared")
+    ctx = _call_ctx(store, mach, proj_id="proj-decode")
+
+    # Count-only GPU fallback sets has_reserved and respects max_gpu_count bound.
+    count_only = {
+        "usable_gpu_count": 3,
+        "free_gpu_count": 1,
+        "free_cpu_count": 6,
+        "drain_active": False,
+    }
+    decoded = project.decode_machine_summary_details(mach, count_only, max_gpu_count=kernel.MAX_GPU_INDEX + 1)
+    assert decoded is not None
+    assert decoded.usable_gpu_count == 3
+    assert decoded.free_gpu_count == 1
+    assert decoded.has_reserved is True
+    assert decoded.machine_view.visible_gpus == (0, 1, 2)
+    assert decoded.machine_view.reserved_gpus == (0, 1)
+    assert decoded.machine_view.group_usage_known is False
+
+    # Oversized count-only payload rejected when max_gpu_count is set.
+    oversized = dict(count_only, usable_gpu_count=kernel.MAX_GPU_INDEX + 2)
+    assert project.decode_machine_summary_details(mach, oversized, max_gpu_count=kernel.MAX_GPU_INDEX + 1) is None
+
+    # Non-sequence visible_gpu_ids returns None instead of TypeError.
+    non_seq = dict(count_only, visible_gpu_ids=42)
+    assert project.decode_machine_summary_details(mach, non_seq) is None
+
+    # Invalid GPU IDs still propagate ValidationError to preserve worker semantics.
+    bad_gpu_ids = dict(count_only, visible_gpu_ids=[0, -1])
+    DurableStore().atomic_replace_json(store.layout.machine_state_file(mach, "summary"), bad_gpu_ids)
+    with pytest.raises(kernel.ValidationError):
+        worker_entry._build_machine_view(ctx)

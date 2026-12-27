@@ -595,47 +595,13 @@ def _build_machine_view_for_machine(
     registration_generation: _k.Generation | None = None,
 ) -> _k.MachineView | None:
     snap = ctx.store.reader.read_machine_state(machine_name, "summary")
-    if not isinstance(snap, Mapping):
+    decoded = _p.decode_machine_summary_details(machine_name, snap) if isinstance(snap, Mapping) else None
+    if decoded is None:
         return None
-    try:
-        usable_gpus = _k.require_strict_int(snap["usable_gpu_count"], "usable_gpu_count", min_value=0)
-        free_gpus = _k.require_strict_int(snap["free_gpu_count"], "free_gpu_count", min_value=0)
-        free_cpus = _k.require_strict_int(snap["free_cpu_count"], "free_cpu_count", min_value=0)
-        drain_active = _k.require_strict_bool(snap["drain_active"], "drain_active")
-    except (KeyError, _k.ValidationError):
-        return None
-    raw_vis = snap.get("visible_gpu_ids") if "visible_gpu_ids" in snap else snap.get("visible_gpus")
-    if raw_vis is not None and (len(raw_vis) > 0 or usable_gpus == 0):
-        visible = _k.canonical_gpu_ids(raw_vis, allow_empty=True)
-        reserved = (
-            _k.canonical_gpu_ids(snap["reserved_gpu_ids"], allow_empty=True)
-            if "reserved_gpu_ids" in snap
-            else visible[: max(0, usable_gpus - free_gpus)]
-        )
-        draining = (
-            _k.canonical_gpu_ids(snap["draining_gpu_ids"], allow_empty=True)
-            if "draining_gpu_ids" in snap
-            else (visible if drain_active else ())
-        )
-        external_busy = _k.canonical_gpu_ids(snap.get("external_busy_gpu_ids", ()), allow_empty=True)
-    else:
-        visible = tuple(range(usable_gpus))
-        reserved_count = max(0, usable_gpus - free_gpus)
-        reserved = visible[:reserved_count] if reserved_count else ()
-        draining = visible if drain_active else ()
-        external_busy = ()
-    raw_vram_policy = snap.get("external_vram_policy")
-    vram_policy = _k.ExternalVramPolicy.IGNORE
-    if isinstance(raw_vram_policy, str):
-        try:
-            vram_policy = _k.ExternalVramPolicy(raw_vram_policy)
-        except (ValueError, _k.ValidationError):
-            vram_policy = _k.ExternalVramPolicy.IGNORE
-    capacity_known = True
-    gpu_capacity_known = snap.get("gpu_discovery_status") != "unavailable"
-    has_reserved = bool(reserved) or max(0, usable_gpus - free_gpus) > 0
     if machine_name == ctx.machine_name:
-        group_gpu_usage, group_usage_known = _compute_machine_group_gpu_usage(ctx) if has_reserved else ({}, True)
+        group_gpu_usage, group_usage_known = (
+            _compute_machine_group_gpu_usage(ctx) if decoded.has_reserved else ({}, True)
+        )
         snap_gen = registration_generation if registration_generation is not None else ctx.registration_generation
     else:
         group_gpu_usage, group_usage_known = {}, True
@@ -646,24 +612,11 @@ def _build_machine_view_for_machine(
                 snap_gen = None if reg is None else reg.registration_generation
             except (_k.FailClosedError, _s.StorageError, OSError):
                 snap_gen = None
-    return _k.MachineView(
-        machine_name=machine_name,
-        visible_gpus=visible,
-        draining_gpus=draining,
-        reserved_gpus=reserved,
-        external_busy_gpus=external_busy,
-        external_vram_policy=vram_policy,
-        unreserved_gpu_capacity=free_gpus,
-        unreserved_cpu_capacity=free_cpus,
+    return replace(
+        decoded.machine_view,
         group_gpu_usage=group_gpu_usage,
-        provisional_offer_deducted=False,
-        provisional_offer_task_id=None,
-        provisional_offer_gpus=0,
-        capacity_known=capacity_known,
         group_usage_known=group_usage_known,
-        is_stale=False,
         snapshot_generation=snap_gen,
-        gpu_capacity_known=gpu_capacity_known,
     )
 
 

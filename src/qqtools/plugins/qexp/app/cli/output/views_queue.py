@@ -116,6 +116,13 @@ def _format_carriage(cand: Any, style: StyleContext, *, max_name_cells: int = 22
     return f"{style.dim('[')} {inner} {style.dim(']')}"
 
 
+def _gpu_cap_known(m: Any, *, verified: bool) -> bool:
+    if not verified or not bool(_get(m, "capacity_known")):
+        return False
+    raw_gpu_known = _get(m, "gpu_capacity_known")
+    return True if raw_gpu_known is None else bool(raw_gpu_known)
+
+
 def _render_gpu_availability_bar(
     visible_gpus: Sequence[Any],
     usable_gpus: int,
@@ -134,7 +141,7 @@ def _render_gpu_availability_bar(
     total = len(visible_gpus)
     free_n = max(0, min(total, usable_gpus))
     unavail_n = total - free_n
-    ratio = f"{free_n}/{total} free"
+    ratio = f"{free_n}/{total} unreserved"
     if compact or total > 8:
         plain = f"[ {ratio} ]"
         colored = style.fg("green", ratio) if free_n > 0 else style.fg("yellow", ratio)
@@ -181,7 +188,7 @@ def _render_machine_lane_wide(
     sep = style.separator
     arrow = "◀═" if style.unicode else "<=="
     name = sanitize_text(_unwrap(_get(m, "machine_name")), empty="?")
-    cap_known = bool(_get(m, "capacity_known")) and verified
+    cap_known = _gpu_cap_known(m, verified=verified)
     visible = _seq(_get(m, "visible_gpus"))
     usable = int(_unwrap(_get(m, "usable_gpus", 0)) or 0)
     bar, bar_w = _render_gpu_availability_bar(visible, usable, cap_known=cap_known, compact=False, style=style)
@@ -225,7 +232,7 @@ def _render_machine_lane_compact(
     sep = style.separator
     arrow = "◀═" if style.unicode else "<=="
     name = sanitize_text(_unwrap(_get(m, "machine_name")), empty="?")
-    cap_known = bool(_get(m, "capacity_known")) and verified
+    cap_known = _gpu_cap_known(m, verified=verified)
     visible = _seq(_get(m, "visible_gpus"))
     usable = int(_unwrap(_get(m, "usable_gpus", 0)) or 0)
     bar, _ = _render_gpu_availability_bar(visible, usable, cap_known=cap_known, compact=True, style=style)
@@ -333,7 +340,7 @@ def render_queue(payload: Any, ctx: RenderContext) -> str:
 
     m_count = len(machines)
     unit = "machine" if m_count == 1 else "machines"
-    cap_machines = [m for m in machines if bool(_get(m, "capacity_known")) and verified]
+    cap_machines = [m for m in machines if _gpu_cap_known(m, verified=verified)]
     vis_total = sum(len(_seq(_get(m, "visible_gpus"))) for m in cap_machines)
     free_total = sum(
         max(0, min(len(_seq(_get(m, "visible_gpus"))), int(_unwrap(_get(m, "usable_gpus", 0)) or 0)))
@@ -349,7 +356,12 @@ def render_queue(payload: Any, ctx: RenderContext) -> str:
             "degraded" if budget_exhausted else ("queued" if queued_n > 0 else ("ready" if machines else "idle"))
         )
         machine_lbl = f"{m_count} {unit}"
-        gpu_lbl = f"{free_total}/{vis_total} GPUs free" if cap_machines else "GPUs unknown"
+        if not cap_machines:
+            gpu_lbl = "GPUs unknown"
+        elif len(cap_machines) < m_count:
+            gpu_lbl = f"{free_total}/{vis_total} GPUs unreserved ({len(cap_machines)}/{m_count} machines)"
+        else:
+            gpu_lbl = f"{free_total}/{vis_total} GPUs unreserved"
         queued_lbl = f"{queued_n} queued"
         hero_meta: tuple[str, ...] = (gpu_lbl, queued_lbl)
     else:
@@ -392,7 +404,7 @@ def render_queue(payload: Any, ctx: RenderContext) -> str:
                 _render_gpu_availability_bar(
                     _seq(_get(m, "visible_gpus")),
                     int(_unwrap(_get(m, "usable_gpus", 0)) or 0),
-                    cap_known=bool(_get(m, "capacity_known")) and verified,
+                    cap_known=_gpu_cap_known(m, verified=verified),
                     compact=False,
                     style=style,
                 )[1]

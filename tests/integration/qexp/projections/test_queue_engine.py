@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -944,3 +944,457 @@ def test_expired_queue_snapshot_starts_no_shared_reads(tmp_path: Path, monkeypat
     snap = env.engine.inspect_queue(budget=QueueInspectBudget(deadline_mono=0))
     assert snap.budget_exhausted and not snap.file_reads
     assert snap.coverage.state is CoverageState.INCOMPLETE
+
+
+def _register_live_machine(
+    env: _Env,
+    machine: kernel.MachineName,
+    *,
+    runtime_id: kernel.RuntimeId,
+    reg_gen: str,
+    now_utc: datetime,
+    lease_ttl_seconds: float | None = 600.0,
+) -> project.RegistrationRecord:
+    return env.proj.register_machine(
+        project.RegisterMachineRequest(
+            machine_name=machine,
+            runtime_id=runtime_id,
+            shared_root=env.root,
+            host_id=kernel.HostId("h" * 32),
+            registration_generation=kernel.Incarnation(reg_gen),
+            lease_ttl_seconds=lease_ttl_seconds,
+            now_utc=now_utc,
+        ),
+        actor=_actor(kernel.PrincipalKind.CLI),
+    )
+
+
+def _publish_summary(
+    env: _Env,
+    rec: project.RegistrationRecord,
+    payload: dict[str, Any],
+    *,
+    updated_at: datetime,
+) -> None:
+    m_actor = kernel.VerifiedActor(
+        principal=kernel.PrincipalKind.LIVE_AGENT,
+        machine_name=rec.machine_name,
+        capabilities=kernel.effective_capabilities(kernel.PrincipalKind.LIVE_AGENT),
+        runtime_id=rec.runtime_id,
+        executor_epoch=kernel.Epoch(1),
+        registration_generation=rec.registration_generation,
+    )
+    env.proj.publish_machine_snapshot(
+        project.MachineSnapshotRequest(
+            machine_name=rec.machine_name,
+            runtime_id=rec.runtime_id,
+            registration_generation=rec.registration_generation,
+            section="summary",
+            payload=payload,
+            updated_at=updated_at,
+        ),
+        actor=m_actor,
+    )
+
+
+def test_inspect_queue_remote_summary_advisory_gate_caps_and_boundaries(tmp_path: Path) -> None:
+    env = _Env(tmp_path)
+    now_utc = datetime.now(timezone.utc)
+    reg_at = now_utc - timedelta(seconds=60)
+    obs_str = kernel.format_utc_seconds(now_utc - timedelta(seconds=5))
+
+    m3 = kernel.MachineName("gpu-03")
+    m_zero = kernel.MachineName("cpu-only")
+    m_nodisc = kernel.MachineName("gpu-nodisc")
+    m_retired = kernel.MachineName("gpu-retired")
+    m_nolease = kernel.MachineName("gpu-nolease")
+    m_expired = kernel.MachineName("gpu-expired")
+
+    env.put_group(
+        _G_PRIM,
+        {
+            _M1.value: project.GroupWorkerEntry("active", "primary", 2, 0),
+            _M2.value: project.GroupWorkerEntry("active", "primary", 2, 0),
+            m3.value: project.GroupWorkerEntry("active", "primary", None, 0),
+            m_nodisc.value: project.GroupWorkerEntry("active", "primary", None, 0),
+        },
+    )
+    t_gpu1 = env.put_task(_tid(101), group=_G_PRIM, rank=1, gpus=1)
+    t_gpu3 = env.put_task(_tid(102), group=_G_PRIM, rank=2, gpus=3)
+    t_cpu2 = env.put_task(_tid(103), group=_G_PRIM, rank=3, lane=kernel.Lane.CPU, gpus=0, cpus=2)
+    env.publish_obs([t_gpu1, t_gpu3, t_cpu2], "rem1")
+    env.rebuild_owners([kernel.ScopeKey(f"ready:group.{_G_PRIM.value}")], "rem1")
+    env.clean_all_obs_and_catalog("rem1")
+
+    rec1 = _register_live_machine(env, _M1, runtime_id=_RT, reg_gen="gen-m1", now_utc=reg_at)
+    rec2 = _register_live_machine(env, _M2, runtime_id=kernel.RuntimeId("2" * 64), reg_gen="gen-m2", now_utc=reg_at)
+    rec3 = _register_live_machine(env, m3, runtime_id=kernel.RuntimeId("3" * 64), reg_gen="gen-m3", now_utc=reg_at)
+    rec_zero = _register_live_machine(
+        env, m_zero, runtime_id=kernel.RuntimeId("4" * 64), reg_gen="gen-z", now_utc=reg_at
+    )
+    rec_nodisc = _register_live_machine(
+        env, m_nodisc, runtime_id=kernel.RuntimeId("5" * 64), reg_gen="gen-nd", now_utc=reg_at
+    )
+    rec_ret = _register_live_machine(
+        env,
+        m_retired,
+        runtime_id=kernel.RuntimeId("6" * 64),
+        reg_gen="gen-ret",
+        now_utc=now_utc - timedelta(seconds=120),
+        lease_ttl_seconds=30.0,
+    )
+    rec_nl = _register_live_machine(
+        env, m_nolease, runtime_id=kernel.RuntimeId("7" * 64), reg_gen="gen-nl", now_utc=reg_at, lease_ttl_seconds=None
+    )
+    rec_exp = _register_live_machine(
+        env,
+        m_expired,
+        runtime_id=kernel.RuntimeId("8" * 64),
+        reg_gen="gen-exp",
+        now_utc=now_utc - timedelta(seconds=120),
+        lease_ttl_seconds=30.0,
+    )
+    env.proj.retire_machine(
+        project.RetireMachineRequest(
+            machine_name=m_retired,
+            expected_generation=rec_ret.registration_generation,
+            reason="retired_for_test",
+            now_utc=now_utc,
+        ),
+        reclaimer_clock=kernel.ClockObservation(
+            observation_id="obs-retire-1",
+            provider=kernel.ClockProviderKind.CHRONY,
+            observed_at=now_utc,
+            monotonic_observed_at=100.0,
+            boot_id=kernel.BootId("11111111-2222-3333-4444-555555555555"),
+            lower_error_seconds=-0.002,
+            upper_error_seconds=0.002,
+            max_drift_rate=1e-6,
+            provider_margin_seconds=0.001,
+        ),
+        actor=_actor(kernel.PrincipalKind.CLI),
+    )
+
+    # m2: live remote with partial draining + skip-busy; m3: backpressure cap (reserved=[0], free_gpu_count=0).
+    base_valid = {
+        "stop_snapshot": False,
+        "observed_at": obs_str,
+        "usable_gpu_count": 2,
+        "free_gpu_count": 1,
+        "free_cpu_count": 4,
+        "drain_active": True,
+        "visible_gpu_ids": [5, 2],
+        "reserved_gpu_ids": [],
+        "draining_gpu_ids": [2],
+        "external_busy_gpu_ids": [],
+        "external_vram_policy": "skip-busy",
+        "gpu_discovery_status": "available",
+    }
+    _publish_summary(
+        env, rec1, dict(base_valid, visible_gpu_ids=[0, 1], draining_gpu_ids=[], drain_active=False), updated_at=now_utc
+    )
+    _publish_summary(env, rec2, base_valid, updated_at=now_utc)
+    _publish_summary(
+        env,
+        rec3,
+        {
+            "stop_snapshot": False,
+            "observed_at": obs_str,
+            "usable_gpu_count": 4,
+            "free_gpu_count": 0,
+            "free_cpu_count": 0,
+            "drain_active": False,
+            "visible_gpu_ids": [0, 1, 2, 3],
+            "reserved_gpu_ids": [0],
+            "draining_gpu_ids": [],
+            "external_busy_gpu_ids": [],
+            "external_vram_policy": "prefer-clean",
+            "gpu_discovery_status": "available",
+        },
+        updated_at=now_utc,
+    )
+    _publish_summary(
+        env,
+        rec_zero,
+        {
+            "stop_snapshot": False,
+            "observed_at": obs_str,
+            "usable_gpu_count": 0,
+            "free_gpu_count": 0,
+            "free_cpu_count": 12,
+            "drain_active": False,
+            "visible_gpu_ids": [],
+            "reserved_gpu_ids": [],
+            "draining_gpu_ids": [],
+            "external_busy_gpu_ids": [],
+            "gpu_discovery_status": "available",
+        },
+        updated_at=now_utc,
+    )
+    _publish_summary(
+        env,
+        rec_nodisc,
+        {
+            "stop_snapshot": False,
+            "observed_at": obs_str,
+            "usable_gpu_count": 0,
+            "free_gpu_count": 0,
+            "free_cpu_count": 4,
+            "drain_active": False,
+            "visible_gpu_ids": [],
+            "gpu_discovery_status": "unavailable",
+        },
+        updated_at=now_utc,
+    )
+    for rec in (rec_nl, rec_exp):
+        _publish_summary(env, rec, dict(base_valid), updated_at=now_utc)
+    env.store.atomic_replace_json(env.layout.machine_state_file(m_retired, "summary"), dict(base_valid))
+
+    with storage.read_only_guard():
+        snap = env.engine.inspect_queue(QueueInspectQuery())
+    assert snap.coverage.state is CoverageState.VERIFIED
+    by_m = {m.machine_name: m for m in snap.machines}
+
+    # m2: partial draining keeps capacity_known=True, deducts only draining GPU 2 -> usable_gpus=1;
+    # quota-limited 1G task stays unknown_capacity (group_usage_unknown), 3G waits for GPUs, 2C is runnable.
+    assert by_m[_M2.value].capacity_known is True
+    assert by_m[_M2.value].gpu_capacity_known is True
+    assert by_m[_M2.value].visible_gpus == (2, 5)
+    assert by_m[_M2.value].usable_gpus == 1
+    assert by_m[_M2.value].free_cpus == 4
+    m2_cands = {c.task_id: c for c in by_m[_M2.value].candidates}
+    assert m2_cands[t_gpu1.task_id.value].status == "unknown_capacity"
+    assert m2_cands[t_gpu1.task_id.value].reasons == ("group_usage_unknown",)
+    assert m2_cands[t_gpu3.task_id.value].status == "waiting_capacity"
+    assert m2_cands[t_cpu2.task_id.value].status == "runnable"
+
+    # m3: backpressure cap -> usable_gpus=0 (never 3), 1G task waiting_capacity, CPU task waiting_cpus.
+    assert by_m[m3.value].capacity_known is True
+    assert by_m[m3.value].usable_gpus == 0
+    assert by_m[m3.value].free_cpus == 0
+    m3_cands = {c.task_id: c for c in by_m[m3.value].candidates}
+    assert m3_cands[t_gpu1.task_id.value].status == "waiting_capacity"
+    assert m3_cands[t_gpu1.task_id.value].reasons == ("waiting_gpus",)
+    assert m3_cands[t_cpu2.task_id.value].status == "waiting_cpus"
+
+    # Zero-GPU machine: capacity_known=True, gpu_capacity_known=True, visible_gpus=(), free_cpus=12.
+    assert by_m[m_zero.value].capacity_known is True
+    assert by_m[m_zero.value].gpu_capacity_known is True
+    assert by_m[m_zero.value].visible_gpus == ()
+    assert by_m[m_zero.value].usable_gpus == 0
+    assert by_m[m_zero.value].free_cpus == 12
+
+    # gpu_discovery_status == unavailable: CPU known, GPU unknown -> GPU tasks unknown_capacity, CPU task runnable.
+    assert by_m[m_nodisc.value].capacity_known is True
+    assert by_m[m_nodisc.value].gpu_capacity_known is False
+    assert by_m[m_nodisc.value].usable_gpus == 0
+    assert by_m[m_nodisc.value].free_cpus == 4
+    nd_cands = {c.task_id: c for c in by_m[m_nodisc.value].candidates}
+    assert nd_cands[t_gpu1.task_id.value].status == "unknown_capacity"
+    assert nd_cands[t_gpu1.task_id.value].reasons == ("capacity_unknown",)
+    assert nd_cands[t_cpu2.task_id.value].status == "runnable"
+
+    # Retired, lease-less, and expired registrations fail closed without degrading coverage or Gather.
+    for rejected in (m_retired, m_nolease, m_expired):
+        assert by_m[rejected.value].capacity_known is False
+        assert by_m[rejected.value].gather.phase == "IDLE"
+        assert not any("gather_unreadable" in w for w in by_m[rejected.value].warnings)
+
+    # Advisory gate rejections on live eligible m2: malformed/stopped/stale-gen/corrupt/missing-lock.
+    summary_path = env.layout.machine_state_file(_M2, "summary")
+    invalid_payloads: list[dict[str, Any] | str] = [
+        dict(base_valid, stop_snapshot=True),
+        dict(base_valid, stop_snapshot=0),
+        dict(base_valid, stop_snapshot="false"),
+        dict(base_valid, observed_at=kernel.format_utc_seconds(reg_at - timedelta(seconds=1))),
+        dict(base_valid, observed_at="not-a-timestamp"),
+        dict(base_valid, visible_gpu_ids=7),
+        {
+            "stop_snapshot": False,
+            "observed_at": obs_str,
+            "usable_gpu_count": kernel.MAX_GPU_INDEX + 2,
+            "free_gpu_count": 0,
+            "free_cpu_count": 4,
+            "drain_active": False,
+        },
+        dict(base_valid, visible_gpu_ids=[0, 0]),
+        dict(base_valid, visible_gpu_ids=[-1]),
+        {"updated_at": obs_str, "visible_gpus": [0, 1], "usable_gpus": 2, "free_cpus": 4},
+        "{corrupt json",
+    ]
+    for bad in invalid_payloads:
+        if isinstance(bad, str):
+            summary_path.write_text(bad, encoding="utf-8")
+        else:
+            env.store.atomic_replace_json(summary_path, bad)
+        with storage.read_only_guard():
+            bad_snap = env.engine.inspect_queue(QueueInspectQuery(worker=_M2.value))
+        assert bad_snap.coverage.state is CoverageState.VERIFIED
+        assert bad_snap.machines[0].capacity_known is False
+        assert bad_snap.machines[0].gather.phase == "IDLE"
+        assert not any("gather_unreadable" in w for w in bad_snap.machines[0].warnings)
+
+    # Missing summary.json and missing machine lock fail closed without degrading coverage.
+    summary_path.unlink()
+    assert env.engine.inspect_queue(QueueInspectQuery(worker=_M2.value)).machines[0].capacity_known is False
+
+    env.store.atomic_replace_json(summary_path, dict(base_valid))
+    mlock = env.layout.machine_lock_file(_M2)
+    mlock.unlink()
+    no_lock_snap = env.engine.inspect_queue(QueueInspectQuery(worker=_M2.value))
+    assert no_lock_snap.coverage.state is CoverageState.VERIFIED
+    assert no_lock_snap.machines[0].capacity_known is False
+    assert not mlock.exists()
+    mlock.write_text("", encoding="utf-8")
+
+    # Documented advisory boundaries: same-second observed_at == registered_at, future skew, active lease old snapshot,
+    # and remote active Gather staying unresolved under group_usage_known=False.
+    for boundary_ts in (
+        rec2.registered_at,
+        kernel.format_utc_seconds(now_utc + timedelta(hours=1)),
+        kernel.format_utc_seconds(reg_at + timedelta(seconds=1)),
+    ):
+        env.store.atomic_replace_json(summary_path, dict(base_valid, observed_at=boundary_ts))
+        b_snap = env.engine.inspect_queue(QueueInspectQuery(worker=_M2.value))
+        assert b_snap.machines[0].capacity_known is True
+
+    g_id = kernel.GatherId("gth-rem-1")
+    t_g = env.put_task(
+        _tid(104),
+        group=_G_PRIM,
+        rank=0,
+        gpus=2,
+        gather=kernel.GatherBinding(g_id, _M2, kernel.Generation(1)),
+    )
+    env.publish_obs([t_g], "rem-g")
+    env.rebuild_owners([kernel.ScopeKey(f"ready:group.{_G_PRIM.value}")], "rem-g")
+    env.clean_all_obs_and_catalog("rem-g")
+    env.put_gather_slot(
+        project.GatherSlotSnapshot(
+            machine_name=_M2,
+            phase="ACTIVE",
+            generation=1,
+            op_id=kernel.OperationId("gthop-rem-1"),
+            gather_id=g_id,
+            active_target=project.GatherTargetRef(t_g.task_id, _G_PRIM, g_id, kernel.Generation(1)),
+            requested_gpus=2,
+            updated_at=obs_str,
+        )
+    )
+    g_snap = env.engine.inspect_queue(QueueInspectQuery(worker=_M2.value))
+    assert g_snap.machines[0].capacity_known is True
+    assert g_snap.machines[0].gather.phase == "ACTIVE"
+    assert g_snap.machines[0].gather.policy_state == "unresolved"
+
+
+def test_inspect_queue_unknown_capacity_classification_and_summary_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qqtools.plugins.qexp.projections.ready import inspect as inspect_mod
+
+    env = _Env(tmp_path)
+    now_utc = datetime.now(timezone.utc)
+    rec1 = _register_live_machine(
+        env, _M1, runtime_id=_RT, reg_gen="gen-unk-1", now_utc=now_utc - timedelta(seconds=30)
+    )
+    _publish_summary(
+        env,
+        rec1,
+        {
+            "stop_snapshot": False,
+            "observed_at": kernel.format_utc_seconds(now_utc),
+            "usable_gpu_count": 2,
+            "free_gpu_count": 2,
+            "free_cpu_count": 4,
+            "drain_active": False,
+            "visible_gpu_ids": [0, 1],
+            "reserved_gpu_ids": [],
+            "draining_gpu_ids": [],
+            "external_busy_gpu_ids": [],
+            "gpu_discovery_status": "available",
+        },
+        updated_at=now_utc,
+    )
+    g_paused = kernel.GroupName("paused-grp")
+    env.put_group(_G_PRIM, {_M1.value: project.GroupWorkerEntry("active", "primary", None, 0)})
+    env.put_group(
+        g_paused, {_M1.value: project.GroupWorkerEntry("active", "primary", None, 0)}, dispatch_state="paused"
+    )
+
+    g_id = kernel.GatherId("gth-unk-1")
+    t_gpu = env.put_task(_tid(201), group=_G_PRIM, rank=1, gpus=1)
+    t_cpu = env.put_task(_tid(202), group=_G_PRIM, rank=2, lane=kernel.Lane.CPU, gpus=0, cpus=2)
+    t_paused = env.put_task(_tid(203), group=_G_PRIM, rank=3, gpus=1, paused=True)
+    t_pre = env.put_task(_tid(204), group=_G_PRIM, rank=4, phase="running", gpus=1)
+    t_dep = env.put_task(_tid(205), group=_G_PRIM, rank=5, gpus=1, deps=(t_pre.task_id,))
+    t_gp = env.put_task(_tid(206), group=g_paused, rank=6, gpus=1)
+    t_gt = env.put_task(
+        _tid(207), group=_G_PRIM, rank=0, gpus=2, gather=kernel.GatherBinding(g_id, _M1, kernel.Generation(1))
+    )
+    scopes = [kernel.ScopeKey(f"ready:group.{_G_PRIM.value}"), kernel.ScopeKey(f"ready:group.{g_paused.value}")]
+    env.publish_obs([t_gpu, t_cpu, t_paused, t_pre, t_dep, t_gp, t_gt], "unk1")
+    env.rebuild_owners(scopes, "unk1")
+    env.clean_all_obs_and_catalog("unk1")
+    env.put_gather_slot(
+        project.GatherSlotSnapshot(
+            machine_name=_M1,
+            phase="ACTIVE",
+            generation=1,
+            op_id=kernel.OperationId("gthop-unk-1"),
+            gather_id=g_id,
+            active_target=project.GatherTargetRef(t_gt.task_id, _G_PRIM, g_id, kernel.Generation(1)),
+            requested_gpus=2,
+            updated_at=kernel.format_utc_seconds(now_utc),
+        )
+    )
+
+    # Disabling fallback forces capacity_known=False: precedence holds, ordinary GPU/CPU tasks -> unknown_capacity.
+    unk_snap = env.engine.inspect_queue(QueueInspectQuery(worker=_M1.value, allow_shared_summary_fallback=False))
+    assert unk_snap.coverage.state is CoverageState.VERIFIED
+    assert unk_snap.machines[0].capacity_known is False
+    cands = {c.task_id: c for c in unk_snap.machines[0].candidates}
+    assert cands[t_gpu.task_id.value].status == "unknown_capacity"
+    assert cands[t_gpu.task_id.value].reasons == ("capacity_unknown",)
+    assert cands[t_cpu.task_id.value].status == "unknown_capacity"
+    assert cands[t_cpu.task_id.value].reasons == ("capacity_unknown",)
+    assert cands[t_dep.task_id.value].status == "dependencies_waiting"
+    assert cands[t_gp.task_id.value].status == "ineligible"
+    assert cands[t_gp.task_id.value].reasons == ("group_paused",)
+    assert cands[t_gt.task_id.value].status == "gather_target"
+    assert t_paused.task_id.value in unk_snap.paused_queued_task_ids
+    assert unk_snap.waiting_breakdown.gpu_waiting == ()
+    assert unk_snap.waiting_breakdown.cpu_waiting == ()
+
+    # Exhausting deadline specifically between registration and remote summary.json returns partial coverage honestly.
+    baseline = env.engine.inspect_queue(QueueInspectQuery(worker=_M1.value, allow_shared_summary_fallback=False))
+    summary_reads = env.engine.inspect_queue(QueueInspectQuery(worker=_M1.value, allow_shared_summary_fallback=True))
+    assert summary_reads.file_reads == baseline.file_reads + 1
+
+    clock_now = [100.0]
+    seen_summary_read = False
+    orig_read_state = env.proj.reader.read_machine_state
+
+    def _expire_on_summary(machine_name: kernel.MachineName, section: Any) -> Any:
+        nonlocal seen_summary_read
+        res = orig_read_state(machine_name, section)
+        if section == "summary":
+            seen_summary_read = True
+            clock_now[0] = 200.0
+        return res
+
+    monkeypatch.setattr(inspect_mod.time, "monotonic", lambda: clock_now[0])
+    monkeypatch.setattr(env.proj.reader, "read_machine_state", _expire_on_summary)
+    capped = build_queue_snapshot(
+        env.ready,
+        QueueInspectQuery(worker=_M1.value, allow_shared_summary_fallback=True),
+        obs_query_store=env.obs_qs,
+        budget=QueueInspectBudget(deadline_mono=150.0),
+        verifier=env.verifier,
+        reader=env.proj.reader,
+    )
+    assert seen_summary_read is True
+    assert capped.budget_exhausted is True
+    assert capped.coverage.state is CoverageState.PARTIAL
+    assert capped.machines[0].registration_status == "eligible"
+    assert capped.machines[0].capacity_known is False
+    assert "budget_exhausted" in capped.machines[0].warnings

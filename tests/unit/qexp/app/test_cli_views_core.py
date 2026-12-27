@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 from typing import Any
 
@@ -10,8 +11,10 @@ import pytest
 
 from qqtools.plugins.qexp.app.cli.output import (
     OUTPUT_CONTRACTS,
+    CliOutput,
     OutputKind,
     RenderContext,
+    render,
     views_health,
     views_queue,
     views_task,
@@ -1413,9 +1416,9 @@ def test_visual_polish_queue_lanes_ps_hero_submission_and_why() -> None:
 
     # Wide Unicode lane diagram: sorted by rank (#0 before #2), honest aggregate GPU bar, aligned arrows
     wide = strip_ansi(views_queue.render_queue(q_view, _TTY_120))
-    assert "● Queue · queued · 1 machine · 1/2 GPUs free · 4 queued" in wide
+    assert "● Queue · queued · 1 machine · 1/2 GPUs unreserved · 4 queued" in wide
     assert "GPU 0" not in wide and "GPU 1" not in wide  # never fabricate per-device occupancy
-    assert "[ ■□ 1/2 free ]" in wide
+    assert "[ ■□ 1/2 unreserved ]" in wide
     assert "◀═" in wide
     arrow_cols = {line.index("◀═") for line in wide.splitlines() if "◀═" in line}
     assert len(arrow_cols) == 1  # all ◀═ arrows aligned to exact same column
@@ -2488,3 +2491,154 @@ def test_render_summary_reconciles_dependency_blocked_counts() -> None:
     assert "running 0 · queued 1 · blocked 1 · failed 1" in mixed
     assert "◌ Queued (1)" in mixed
     assert "◇ Blocked (1)" in mixed
+
+
+def test_queue_rendering_partial_gpu_coverage_unreserved_and_gpu_capacity_known() -> None:
+    # 0/N GPU-known (including gpu_capacity_known=False with CPU known, and capacity_known=False with gpu_capacity_known=True)
+    none_known = QueueView(
+        coverage=_cov(),
+        meta=_meta(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="m-nogpu-disc",
+                registration_status="eligible",
+                capacity_known=True,
+                gpu_capacity_known=False,
+                visible_gpus=(0, 1),
+                usable_gpus=0,
+                free_cpus=6,
+            ),
+            QueueMachineSummary(
+                machine_name="m-unknown",
+                registration_status="eligible",
+                capacity_known=False,
+                gpu_capacity_known=True,
+                visible_gpus=(),
+                usable_gpus=0,
+                free_cpus=0,
+            ),
+        ),
+    )
+    none_wide = strip_ansi(views_queue.render_queue(none_known, _DETAILS))
+    assert "2 machines · GPUs unknown · 0 queued" in none_wide
+    assert none_wide.count("[ ? GPUs ]") == 2
+    assert "m-nogpu-disc  6 free slots" in none_wide
+    assert "m-unknown     —" in none_wide
+
+    # k/N (0 < k < N) partial GPU coverage across wide, compact, narrow, ASCII, and non-VERIFIED
+    partial_known = QueueView(
+        coverage=_cov(),
+        meta=_meta(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                gpu_capacity_known=True,
+                visible_gpus=(0, 1, 2, 3),
+                usable_gpus=0,
+                free_cpus=8,
+            ),
+            QueueMachineSummary(
+                machine_name="g2",
+                registration_status="eligible",
+                capacity_known=True,
+                gpu_capacity_known=False,
+                visible_gpus=(),
+                usable_gpus=0,
+                free_cpus=4,
+            ),
+            QueueMachineSummary(
+                machine_name="g3",
+                registration_status="eligible",
+                capacity_known=False,
+                visible_gpus=(),
+                usable_gpus=0,
+                free_cpus=0,
+            ),
+        ),
+    )
+    partial_wide = strip_ansi(views_queue.render_queue(partial_known, _TTY_120))
+    assert "3 machines · 0/4 GPUs unreserved (1/3 machines) · 0 queued" in partial_wide
+    assert "[ ■■■■ 0/4 unreserved ]" in partial_wide
+    assert partial_wide.count("[ ? GPUs ]") == 2
+    assert "free" not in partial_wide
+
+    compact_ctx = RenderContext(format="human", details=False, color=False, unicode=True, terminal_width=80)
+    partial_compact = strip_ansi(views_queue.render_queue(partial_known, compact_ctx))
+    assert "3 machines · 0/4 GPUs unreserved (1/3 machines)" in partial_compact
+    assert "[ 0/4 unreserved ]" in partial_compact
+    assert partial_compact.count("[ ? ]") == 2
+
+    narrow_ctx = RenderContext(format="human", details=False, color=False, unicode=True, terminal_width=60)
+    partial_narrow = strip_ansi(views_queue.render_queue(partial_known, narrow_ctx))
+    assert "0/4 GPUs unreserved (1/3 machines)" in partial_narrow
+    assert "[ 0/4 unreserved ]" in partial_narrow
+
+    ascii_ctx = RenderContext(format="human", details=False, color=False, unicode=False, terminal_width=120)
+    partial_ascii = views_queue.render_queue(partial_known, ascii_ctx)
+    assert "3 machines | 0/4 GPUs unreserved (1/3 machines) | 0 queued" in partial_ascii
+    assert "[ #### 0/4 unreserved ]" in partial_ascii
+    assert all(ord(c) < 128 for c in partial_ascii)
+
+    unver_out = strip_ansi(
+        views_queue.render_queue(
+            QueueView(
+                coverage=_cov(CoverageState.INCOMPLETE, ReasonRef("projections", "pending_writes")),
+                machines=partial_known.machines,
+            ),
+            _TTY_120,
+        )
+    )
+    assert "GPUs unreserved" not in unver_out
+    assert unver_out.count("[ ? GPUs ]") == 3
+
+    # N/N GPU-known (including valid zero-GPU machine) + JSON roundtrip + legacy dict without gpu_capacity_known
+    all_known = QueueView(
+        coverage=_cov(),
+        meta=_meta(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                gpu_capacity_known=True,
+                visible_gpus=(0, 1, 2, 3),
+                usable_gpus=2,
+                free_cpus=8,
+            ),
+            QueueMachineSummary(
+                machine_name="cpu-node",
+                registration_status="eligible",
+                capacity_known=True,
+                gpu_capacity_known=True,
+                visible_gpus=(),
+                usable_gpus=0,
+                free_cpus=16,
+            ),
+        ),
+    )
+    all_wide = strip_ansi(views_queue.render_queue(all_known, _TTY_120))
+    assert "2 machines · 2/4 GPUs unreserved · 0 queued" in all_wide
+    assert "(2/2 machines)" not in all_wide
+    assert "[ no GPUs ]" in all_wide
+
+    serialized = json.loads(render(CliOutput(OutputKind.QUEUE, all_known), RenderContext(format="json")))
+    assert [m["gpu_capacity_known"] for m in serialized["machines"]] == [True, True]
+
+    legacy_dict_payload = {
+        "coverage": {"state": "verified", "verdict": "verified"},
+        "machines": [
+            {
+                "machine_name": "legacy-m1",
+                "registration_status": "eligible",
+                "capacity_known": True,
+                "visible_gpus": [0, 1],
+                "usable_gpus": 1,
+                "free_cpus": 4,
+            }
+        ],
+    }
+    legacy_out = strip_ansi(views_queue.render_queue(legacy_dict_payload, _TTY_120))
+    assert "1 machine · 1/2 GPUs unreserved · 0 queued" in legacy_out
+    assert "[ ■□ 1/2 unreserved ]" in legacy_out

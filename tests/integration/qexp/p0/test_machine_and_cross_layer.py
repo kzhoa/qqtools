@@ -3248,7 +3248,7 @@ def test_gate_g1_manifest_and_lock_rank_completeness() -> None:
     disk_machine = {f"machine/{p.name}" for p in (QEXP_V2_ROOT / "machine").glob("*.py")}
     manifest_project = {p for p in manifests.LANDED_FILES if p.startswith("project/")}
     manifest_machine = {p for p in manifests.LANDED_FILES if p.startswith("machine/")}
-    assert len(disk_project) == 34
+    assert len(disk_project) == 35
     assert len(disk_machine) == 14
     assert disk_project == manifest_project
     assert disk_machine == manifest_machine
