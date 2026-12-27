@@ -410,6 +410,8 @@ def _run_normal_mode(raw_args: Sequence[str]) -> int:
     from .. import kernel
     from ..execution.runner import run_attempt
     from ..execution.runner_port import RunnerClaimantSeed
+    from ..storage.errors import OsProbeError
+    from ..storage.os_env import set_child_subreaper
 
     parser = argparse.ArgumentParser(prog="qexp-runner")
     for flag in _REQUIRED_RUNNER_FLAGS:
@@ -419,6 +421,13 @@ def _run_normal_mode(raw_args: Sequence[str]) -> int:
     parser.add_argument("--machine-name", default=None)
     parser.add_argument("--working-directory", default=None)
     args = parser.parse_args(list(raw_args))
+
+    try:
+        set_child_subreaper()
+    except (OsProbeError, OSError) as exc:
+        # Keep guardian as the fail-closed subreaper gate so durable EX_CONFIG evidence is still written.
+        sys.stderr.write(f"qexp-runner: subreaper setup skipped: {exc}\n")
+        sys.stderr.flush()
 
     runtime_root = _lexical_abs(args.runtime_root)
     seed = RunnerClaimantSeed(

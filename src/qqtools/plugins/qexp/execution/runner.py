@@ -14,6 +14,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -65,6 +66,8 @@ RunnerOutcomeStatus: TypeAlias = Literal[
 GuardianCommandBuilder: TypeAlias = Callable[[Sequence[str], int, str | None], Sequence[str]]
 
 _MAX_REASON_CHARS: Final[int] = 512
+_ORPHAN_REAP_TIMEOUT_SECONDS: Final[float] = 5.0
+_ORPHAN_REAP_POLL_SECONDS: Final[float] = 0.01
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _LOG_OPEN_FLAGS: Final[int] = (
     os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -81,6 +84,35 @@ class RunnerRunOutcome:
     registration_written: bool = False
     exit_written: bool = False
     reason: ReasonRef | None = None
+
+
+def _reap_process_group_orphans(pgid: int, *, timeout_s: float = _ORPHAN_REAP_TIMEOUT_SECONDS) -> None:
+    """Reap adopted descendants left in ``pgid`` after ``guardian`` exits (e.g. ``SIGKILL``)."""
+    if pgid <= 0:
+        return
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        try:
+            pid, _status = os.waitpid(-pgid, os.WNOHANG)
+        except InterruptedError:
+            if time.monotonic() >= deadline:
+                return
+            continue
+        except ChildProcessError:
+            return
+        except OSError:
+            return
+        now = time.monotonic()
+        if now >= deadline:
+            return
+        if pid > 0:
+            continue
+        remaining = deadline - now
+        try:
+            time.sleep(min(_ORPHAN_REAP_POLL_SECONDS, remaining))
+        except InterruptedError:
+            if time.monotonic() >= deadline:
+                return
 
 
 def _write_spawn_failed_evidence(
@@ -664,36 +696,44 @@ def run_attempt(
         if log_fd is not None:
             os.close(log_fd)
 
-    process_identity = _observe_spawned_guardian_identity(
-        guardian_pid=guardian_proc.pid,
-        host_id=host_id,
-        boot_id=boot_id,
-        pid_ns=pid_ns,
-        wrapper_pid=wrapper_pid,
-        wrapper_start_ticks=wrapper_start_ticks,
-    )
-    registration_record = RegistrationRecord(
-        project_id=payload.project_id,
-        task_id=payload.task_id,
-        attempt_id=payload.attempt_id,
-        attempt_number=payload.attempt_number,
-        acquisition_id=payload.acquisition_id,
-        fencing_token=payload.fencing_token,
-        launch_id=payload.launch_id,
-        runner_nonce=effective_nonce,
-        machine_name=payload.machine_name,
-        process_identity=process_identity,
-        assigned_gpus=payload.assigned_gpus,
-        is_cpu_only=payload.is_cpu_only,
-        command=payload.command,
-        working_directory=payload.working_directory,
-        process_created_at=process_created_at,
-        created_at=now_fn(),
-    )
-    write_registration(machine_root, registration_record)
+    try:
+        process_identity = _observe_spawned_guardian_identity(
+            guardian_pid=guardian_proc.pid,
+            host_id=host_id,
+            boot_id=boot_id,
+            pid_ns=pid_ns,
+            wrapper_pid=wrapper_pid,
+            wrapper_start_ticks=wrapper_start_ticks,
+        )
+        registration_record = RegistrationRecord(
+            project_id=payload.project_id,
+            task_id=payload.task_id,
+            attempt_id=payload.attempt_id,
+            attempt_number=payload.attempt_number,
+            acquisition_id=payload.acquisition_id,
+            fencing_token=payload.fencing_token,
+            launch_id=payload.launch_id,
+            runner_nonce=effective_nonce,
+            machine_name=payload.machine_name,
+            process_identity=process_identity,
+            assigned_gpus=payload.assigned_gpus,
+            is_cpu_only=payload.is_cpu_only,
+            command=payload.command,
+            working_directory=payload.working_directory,
+            process_created_at=process_created_at,
+            created_at=now_fn(),
+        )
+        write_registration(machine_root, registration_record)
+    except BaseException:
+        # If guardian already exited before registration finished, reap it and any pgid orphans;
+        # if guardian is still alive, exit promptly so PR_SET_PDEATHSIG(SIGUSR1) terminates pgid.
+        if guardian_proc.poll() is not None:
+            _reap_process_group_orphans(guardian_proc.pid)
+        raise
 
-    # 8. Wait for guardian exit and persist immutable exit.json.
+    # 8. Wait for guardian exit, reap any adopted pgid orphans, and persist immutable exit.json.
     raw_rc = guardian_proc.wait()
+    _reap_process_group_orphans(guardian_proc.pid)
     if raw_rc < 0:
         sig: int | None = abs(raw_rc)
         observed_exit_code = 128 + sig

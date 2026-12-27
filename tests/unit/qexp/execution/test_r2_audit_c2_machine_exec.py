@@ -664,3 +664,81 @@ def test_s2_21_resolve_task_env_strips_all_inherited_qexp_vars() -> None:
     assert resolved["QEXP_GROUP_NAME"] == "grp-a"
     assert resolved["QEXP_ATTEMPT_NUMBER"] == "2"
     assert resolved["QEXP_PROGRESS_PATH"] == "/tmp/progress.json"
+
+
+def test_runner_reap_process_group_orphans_targets_pgid_and_bounds_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    from qqtools.plugins.qexp.execution import runner
+
+    seen_calls: list[tuple[int, int]] = []
+    sleeps: list[float] = []
+    now_box = [100.0]
+
+    def _fake_sleep(dt: float) -> None:
+        sleeps.append(dt)
+        now_box[0] += dt
+
+    monkeypatch.setattr(runner.time, "monotonic", lambda: now_box[0])
+    monkeypatch.setattr(runner.time, "sleep", _fake_sleep)
+
+    # Case 1: immediate ECHILD -> zero sleeps, targets -pgid exclusively.
+    def _immediate_echild(pid: int, opts: int) -> tuple[int, int]:
+        seen_calls.append((pid, opts))
+        raise ChildProcessError
+
+    monkeypatch.setattr(runner.os, "waitpid", _immediate_echild)
+    runner._reap_process_group_orphans(4321)
+    assert seen_calls == [(-4321, os.WNOHANG)]
+    assert sleeps == []
+
+    # Case 2: reaps zombie, retries EINTR on waitpid and sleep, waits through teardown, stops on ECHILD.
+    outcomes: list[tuple[int, int] | BaseException] = [
+        InterruptedError(),
+        (5001, 9),
+        (0, 0),
+        (0, 0),
+        (5002, 9),
+        ChildProcessError(),
+    ]
+    seen_calls.clear()
+    sleep_raises = [True, False]
+
+    def _flaky_sleep(dt: float) -> None:
+        sleeps.append(dt)
+        now_box[0] += dt
+        if sleep_raises and sleep_raises.pop(0):
+            raise InterruptedError
+
+    def _step_waitpid(pid: int, opts: int) -> tuple[int, int]:
+        seen_calls.append((pid, opts))
+        nxt = outcomes.pop(0)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt
+
+    monkeypatch.setattr(runner.time, "sleep", _flaky_sleep)
+    monkeypatch.setattr(runner.os, "waitpid", _step_waitpid)
+    runner._reap_process_group_orphans(4321, timeout_s=0.5)
+    assert len(seen_calls) == 6
+    assert all(call == (-4321, os.WNOHANG) for call in seen_calls)
+    assert len(sleeps) == 2
+
+    # Case 3: surviving member never exits -> bounded return at timeout_s without hanging.
+    sleeps.clear()
+    monkeypatch.setattr(runner.time, "sleep", _fake_sleep)
+    monkeypatch.setattr(runner.os, "waitpid", lambda _pid, _opts: (0, 0))
+    runner._reap_process_group_orphans(4321, timeout_s=0.025)
+    assert sleeps and sum(sleeps) == pytest.approx(0.025)
+
+    # Case 4: continuous pid > 0 still respects deadline without looping forever.
+    reap_ticks = [0]
+
+    def _always_reaping(_pid: int, _opts: int) -> tuple[int, int]:
+        reap_ticks[0] += 1
+        now_box[0] += 0.01
+        return (6000 + reap_ticks[0], 9)
+
+    monkeypatch.setattr(runner.os, "waitpid", _always_reaping)
+    runner._reap_process_group_orphans(4321, timeout_s=0.03)
+    assert 1 <= reap_ticks[0] <= 4

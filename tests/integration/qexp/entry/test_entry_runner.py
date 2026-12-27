@@ -1197,3 +1197,124 @@ def test_runner_load_task_env_rejects_tampered_persisted_env_digest_fail_closed(
     with pytest.raises(TaskEnvResolutionError) as exc_direct:
         port.load_task_env(task_id, submission_op_id)
     assert exc_direct.value.code == ExecutionReasonCode.TASK_ENV_INVALID.value
+
+
+def test_entry_runner_reaps_sigkilled_pgid_orphans_under_external_subreaper(tmp_path: Path) -> None:
+    """Real SIGKILL on guardian+child under an outer non-reaping subreaper must leave zero pgid zombies."""
+    import signal
+
+    from qqtools.plugins.qexp.execution.process_probe import ProbeVerdict, probe_process_group
+
+    ready_flag = tmp_path / "child_ready.flag"
+    grandchild_flag = tmp_path / "grandchild_ready.flag"
+    grandchild_code = (
+        "import signal, sys, time\n"
+        "from pathlib import Path\n"
+        "signal.signal(signal.SIGTERM, lambda _s, _f: None)\n"
+        "Path(sys.argv[1]).write_text('ready', encoding='utf-8')\n"
+        "while True:\n"
+        "    time.sleep(0.1)\n"
+    )
+    child_code = (
+        "import signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "signal.signal(signal.SIGTERM, lambda _s, _f: None)\n"
+        "subprocess.Popen([sys.executable, '-c', sys.argv[3], sys.argv[2]])\n"
+        "Path(sys.argv[1]).write_text('ready', encoding='utf-8')\n"
+        "while True:\n"
+        "    time.sleep(0.1)\n"
+    )
+    setup = _setup_authorized_task(
+        tmp_path,
+        command=(sys.executable, "-c", child_code, str(ready_flag), str(grandchild_flag), grandchild_code),
+        idempotency_key="entry-runner-sigkill-orphan-reap",
+        acq_id=AcquisitionId("acq-entry-sigkill-reap"),
+        launch_id=LaunchId("lnch-entry-sigkill-reap"),
+    )
+    runner_argv = build_runner_argv(
+        shared_root=setup["shared_root"],
+        runtime_root=setup["runtime_root"],
+        runtime_id=_RUNTIME_ID.value,
+        project_id=_PROJECT_ID.value,
+        binding_gen=_BINDING_GEN.value,
+        acquisition_id=setup["acquisition_id"].value,
+        task_id=setup["task_id"].value,
+        attempt_id=setup["attempt_id"].value,
+        attempt_number=setup["attempt_number"],
+        fencing_token=setup["fencing_token"].value,
+        launch_id=setup["launch_id"].value,
+        machine_name=_MACHINE.value,
+        working_directory=setup["workdir"],
+        src_root=SRC_ROOT,
+    )
+
+    # Spawn a real outer child-subreaper parent that ONLY waits on runner_proc (never waitpid(-1))
+    # and stays alive until stdin closes. If runner failed to reap SIGKILLed guardian descendants,
+    # the grandchild would reparent to this outer subreaper as a permanent zombie in pgid.
+    outer_script = (
+        "import json, subprocess, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from qqtools.plugins.qexp.storage.os_env import set_child_subreaper\n"
+        "set_child_subreaper()\n"
+        "runner_argv = json.loads(sys.argv[2])\n"
+        "proc = subprocess.Popen(runner_argv, stdin=subprocess.DEVNULL)\n"
+        "print(f'STARTED {proc.pid}', flush=True)\n"
+        "rc = proc.wait()\n"
+        "print(f'EXITED {rc}', flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    outer = subprocess.Popen(
+        [sys.executable, "-I", "-c", outer_script, str(SRC_ROOT), json.dumps(list(runner_argv))],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    pgid: int | None = None
+    try:
+        assert outer.stdout is not None and outer.stdin is not None
+        started_line = outer.stdout.readline().strip()
+        assert started_line.startswith("STARTED "), f"unexpected outer start output: {started_line!r}"
+
+        deadline = time.monotonic() + 15.0
+        reg = None
+        while time.monotonic() < deadline:
+            if ready_flag.is_file() and grandchild_flag.is_file():
+                reg = read_registration(setup["runtime_root"], _PROJECT_ID, setup["attempt_id"])
+                if reg is not None:
+                    break
+            time.sleep(0.02)
+        assert ready_flag.is_file(), "child never signaled ready"
+        assert grandchild_flag.is_file(), "grandchild never signaled ready"
+        assert reg is not None, "registration.json was not written"
+        pgid = reg.process_identity.process_group_id
+
+        # Kill guardian and child simultaneously with SIGKILL (guardian cannot run _drain_process_group).
+        os.killpg(pgid, signal.SIGKILL)
+
+        exited_line = outer.stdout.readline().strip()
+        assert exited_line == f"EXITED {128 + int(signal.SIGKILL)}", f"unexpected runner exit: {exited_line!r}"
+
+        # While the outer non-reaping subreaper is STILL alive, pgid must already be ABSENT (zero zombies).
+        assert outer.poll() is None
+        probe = probe_process_group(reg.process_identity)
+        assert probe.verdict is ProbeVerdict.ABSENT, f"expected ABSENT after runner exit, got {probe!r}"
+
+        ex = read_exit(setup["runtime_root"], _PROJECT_ID, setup["attempt_id"])
+        assert ex is not None
+        assert ex.signal == int(signal.SIGKILL)
+        assert ex.observed_exit_code == 128 + int(signal.SIGKILL)
+    finally:
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if outer.stdin is not None and not outer.stdin.closed:
+            outer.stdin.close()
+        try:
+            outer.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            outer.kill()
+            outer.wait(timeout=5.0)
