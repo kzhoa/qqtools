@@ -53,7 +53,7 @@ def test_periodic_matches_independent_images(dtype, cap, axes):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_obc_ties_and_interleaved_batches(dtype):
-    from qqtools.plugins.qneighbor.cuda.triton.obc import open_radius_graph
+    from qqtools.plugins.qneighbor.cuda.triton.obc import neighbor_list_obc
 
     pos = torch.tensor([[0, 0, 0], [0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]], device="cuda", dtype=dtype)
     batch = torch.tensor([0, 2, 0, 0, 2, 2], device="cuda")
@@ -65,7 +65,7 @@ def test_obc_ties_and_interleaved_batches(dtype):
         target, rank = (squared.gather(1, order) < 1.5**2).nonzero(as_tuple=True)
         expected = torch.stack((order[target, rank], target))
         torch.testing.assert_close(
-            open_radius_graph(positions=pos, cutoff=1.5, batch=batch, max_neighbors=cap), expected
+            neighbor_list_obc(positions=pos, cutoff=1.5, batch=batch, max_neighbors=cap), expected
         )
 
 

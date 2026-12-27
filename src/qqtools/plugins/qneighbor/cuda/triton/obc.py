@@ -52,7 +52,7 @@ def _open(pos, order, starts, ends, r2, out, K: tl.constexpr, B: tl.constexpr, L
 
 
 @torch.no_grad()
-def open_radius_graph(
+def neighbor_list_obc(
     positions: torch.Tensor,
     cutoff: float,
     batch: torch.Tensor | None = None,

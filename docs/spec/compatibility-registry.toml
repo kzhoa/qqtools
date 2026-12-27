@@ -39,7 +39,7 @@ legacy_removed_in = "1.6.0"
 transition_purged_in = "1.6.0"
 marker = "QQTOOLS-COMPAT-0040"
 owner = "torch"
-verification = ["tests/unit/torch/test_qscatter.py"]
+verification = ["tests/unit/torch/test_qscatter_exports.py"]
 extensions = []
 
 [[items]]

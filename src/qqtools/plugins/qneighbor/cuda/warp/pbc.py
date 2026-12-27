@@ -8,7 +8,7 @@ from torch import Tensor
 
 from ._dependency import require_warp
 from ._pbc_grid import grid_matrix, grid_neighbors
-from .obc import neighbor_matrix_obc, open_radius_graph
+from .obc import neighbor_list_obc, neighbor_matrix_obc
 
 
 def neighbor_list_pbc(
@@ -63,7 +63,7 @@ def neighbor_list_pbc(
                 raise ValueError("Expected nonnegative batch IDs")
             if pbc.ndim == 2 and len(pbc) > 1 and last >= len(pbc):
                 raise ValueError("Missing PBC metadata for a batch graph")
-        edges = open_radius_graph(positions, cutoff, batch, max_neighbors)
+        edges = neighbor_list_obc(positions, cutoff, batch, max_neighbors)
         return edges, edges.new_zeros((edges.shape[1], 3))
     return grid_neighbors(
         positions,

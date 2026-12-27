@@ -9,7 +9,7 @@ from torch import Tensor
 from ._periodic_bounded import search_bounded
 from ._periodic_geometry import prepare_geometry
 from ._periodic_whole import search_whole
-from .obc import neighbor_matrix_obc, open_radius_graph
+from .obc import neighbor_list_obc, neighbor_matrix_obc
 
 
 @torch.no_grad()
@@ -83,7 +83,7 @@ def neighbor_list_pbc(
             raise ValueError("Missing PBC metadata")
         has_images = bool(mask.any())
     if not has_images:
-        edges = open_radius_graph(pos, cutoff, batch, cap)
+        edges = neighbor_list_obc(pos, cutoff, batch, cap)
         return edges, edges.new_zeros((edges.shape[1], 3))
     if cell is None:
         raise ValueError("Expected periodic cells")
@@ -94,7 +94,7 @@ def neighbor_list_pbc(
     if mask is not None:
         cell = torch.where(mask.any(1)[:, None, None], cell, torch.eye(3, device=pos.device, dtype=pos.dtype))
     pos, cell, batch = pos.contiguous(), cell.contiguous(), batch.contiguous()
-    geometry = prepare_geometry(pos, cell, batch, cutoff)
+    geometry = prepare_geometry(pos, cell, batch, cutoff, masks=mask)
     search = search_whole if cap > 256 else search_bounded
     return search(pos, cell, mask, batch, cutoff, cap, geometry)
 

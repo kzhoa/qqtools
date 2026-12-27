@@ -22,8 +22,7 @@ def make_neighbor_list(obc: Callable, periodic: Callable) -> Callable:
         and does not automatically switch to CPU. For CPU inputs, explicitly use
         ``from qqtools.plugins.qneighbor.cpu import neighbor_list``.
 
-        For known non-periodic systems, use ``neighbor_list_obc`` or its alias
-        ``radius_graph`` to return only edges and avoid allocating zero offsets
+        For known non-periodic systems, use ``neighbor_list_obc`` to return only edges and avoid allocating zero offsets
         on the GPU. Tensor PBC flags require a reduction, potentially
         synchronizing CUDA; dedicated
         ``neighbor_list_obc/pbc`` entries bypass this boundary dispatch.
@@ -144,3 +143,41 @@ def make_neighbor_matrix(obc: Callable, periodic: Callable) -> Callable:
         )
 
     return neighbor_matrix
+
+
+def make_knn(open_list: Callable, open_matrix: Callable, periodic_list: Callable, periodic_matrix: Callable):
+    """Bind generic kNN calls without selecting a backend at call time."""
+
+    def knn_list(
+        positions: Tensor,
+        k: int,
+        batch: Tensor | None = None,
+        *,
+        cell: Tensor | None = None,
+        pbc: Tensor | bool = False,
+    ) -> tuple[Tensor, Tensor]:
+        """Return exact kNN edges and offsets, with zero offsets for open graphs."""
+        if pbc is False:
+            edges = open_list(positions, k, batch)
+            return edges, edges.new_zeros((edges.shape[1], 3))
+        return periodic_list(positions, k, batch, cell=cell, pbc=pbc)
+
+    def knn_matrix(
+        positions: Tensor,
+        k: int,
+        batch: Tensor | None = None,
+        *,
+        cell: Tensor | None = None,
+        pbc: Tensor | bool = False,
+        fill_value: int = -1,
+        num_graphs: int | None = None,
+        validate: bool = True,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Return ranked kNN indices, lattice shifts and counts."""
+        options = dict(fill_value=fill_value, num_graphs=num_graphs, validate=validate)
+        if pbc is False:
+            indices, counts = open_matrix(positions, k, batch, **options)
+            return indices, indices.new_zeros((*indices.shape, 3)), counts
+        return periodic_matrix(positions, k, batch, cell=cell, pbc=pbc, **options)
+
+    return knn_list, knn_matrix

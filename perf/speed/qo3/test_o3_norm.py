@@ -1,4 +1,4 @@
-"""Unit tests for ``qqtools.o3.nn.norm`` (``JointNorm``, ``SeparableNorm``, ``DegreeNorm``, ``DegreeMagnitude``)."""
+"""Operator tests for ``qqtools.o3.nn.norm`` (``JointNorm``, ``SeparableNorm``, ``DegreeNorm``, ``DegreeMagnitude``)."""
 
 from __future__ import annotations
 

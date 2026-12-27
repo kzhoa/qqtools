@@ -11,10 +11,12 @@ Rules for test placement, selection, execution, and reporting. Sources of truth:
 | `tests/helpers/` | Shared fixtures, mocks, assertion helpers (no test cases) |
 | `tests/fixtures/` | Static or executable test fixtures |
 | `tests/demo/` | Manual demos, not regression protection |
+| `perf/speed/<component>/` | On-demand operator numerical, cross-backend, GPU/kernel, and performance suites excluded from routine unit and preflight runs |
 | `scripts/checks/` | Repository, config, and governance checks |
 
 Rules:
 - Name test modules `test_*.py`; place by behavior boundary, never directly under `tests/` or `tests/helpers/`.
+- Place low-churn operator verification suites (exhaustive reference checks, cross-backend parity, GPU/precision/scale matrices, and benchmarks) under `perf/speed/<component>/` rather than `tests/unit/`. Keep only lightweight public-contract, import-boundary, and minimal CPU smoke checks in `tests/unit/` or `tests/integration/` so routine unit and preflight runs stay fast. Run the affected `perf/speed/<component>/` suite explicitly whenever that operator's implementation, numerical bounds, or backend kernels change.
 - Register all markers in `pytest.ini`. Never use markers to hide flaky tests or misclassify layers.
 - Do not add permanent regression tests asserting only that deleted legacy files/imports/names remain absent after a refactor; retire migration-only checks once their migration purpose ends.
 

@@ -12,7 +12,13 @@ changes only the import path.
 
 ## Choose the function by output format and boundary condition
 
-`qneighbor` provides two parallel families of functions:
+For exact kNN use `knn_list`, `knn_list_obc`, `knn_list_pbc`, `knn_matrix`,
+`knn_matrix_obc` or `knn_matrix_pbc`. They follow the table below with
+`k` replacing both `cutoff` and `max_neighbors`. Open rows can have fewer
+than k neighbors. Periodic rows count distinct images including nonzero
+self images. See the [kNN contract and limits](../../../../docs/guides/qneighbor.md#exact-knn-without-a-cutoff).
+
+Radius searches provide two output layouts:
 
 - **`neighbor_list*`** returns variable-length sparse edge lists `(2, E)` (`int64`).
 - **`neighbor_matrix*`** returns fixed-shape padded neighbor matrices `(N, K)` (`int32`) plus per-atom `counts` `(N,)` (`int32`). Valid neighbors are compacted into slots `0 .. counts[i] - 1`; padded slots hold `fill_value` (default `-1`) and zero shifts.

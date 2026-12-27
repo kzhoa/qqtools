@@ -52,7 +52,3 @@ def neighbor_matrix_obc(
         ranks = torch.arange(len(dst), dtype=torch.long) - starts[dst]
         nbr_idx[dst, ranks] = src.to(torch.int32)
     return nbr_idx, counts
-
-
-open_radius_graph = neighbor_list_obc
-radius_graph = neighbor_list_obc

@@ -1,5 +1,9 @@
 # History
 
+## Unreleased
+
+- qneighbor adds exact `knn_list` and `knn_matrix` searches, including dedicated `_obc` and `_pbc` variants. **Breaking change** — replace imports and calls of `radius_graph` or `open_radius_graph` with `neighbor_list_obc` using the same arguments. See the [qneighbor guide](docs/guides/qneighbor.md#exact-knn-without-a-cutoff).
+
 ## v1.5.2
 
 - **qexp upgrade from v1.5.1 requires a coordinated Agent stop (L2).** Pause submissions and administrative writes. Run `qexp agent stop` on every host before replacing any installation. Install the same 1.5.2 wheel everywhere, then run `qexp agent start` on all hosts. Keep training processes running. Mixed Agent versions are unsupported. Use the same coordination for rollback. See the [upgrade guide](docs/spec/qexp/qexp_upgrade_guide.md#queue-and-renewal-update-format-7).

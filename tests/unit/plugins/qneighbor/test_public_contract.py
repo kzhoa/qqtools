@@ -42,7 +42,6 @@ def test_default_periodic_cap_is_32(namespace, device):
     torch.testing.assert_close(offsets, explicit_offsets)
     capped_edges, _ = backend.neighbor_list_pbc(positions, 1.0, batch, max_neighbors=1, cell=cell)
     assert torch.equal(torch.bincount(capped_edges[1], minlength=40), batch.new_ones(40))
-    assert backend.radius_graph is backend.neighbor_list_obc
 
 
 @pytest.mark.parametrize("namespace,device", _BACKENDS)
@@ -123,3 +122,16 @@ def test_public_warp_pbc_forwards_grid_width():
     torch.testing.assert_close(neighbor_list_pbc(positions, 1.1, cell=cell, bin_width=2.0), expected)
     with pytest.raises(ValueError, match="bin_width"):
         neighbor_list_pbc(positions, 1.1, cell=cell, bin_width=0)
+
+
+@pytest.mark.parametrize("namespace", ["", "cuda", "cpu", "cuda.warp", "cuda.triton"])
+def test_exact_exports(namespace):
+    if namespace == "cuda.triton" and importlib.util.find_spec("triton") is None:
+        pytest.skip("Triton unavailable")
+    api = importlib.import_module("qqtools.plugins.qneighbor" + ("." + namespace if namespace else ""))
+    assert sorted(api.__all__) == [
+        f"{family}_{layout}{boundary}"
+        for family in ("knn", "neighbor")
+        for layout in ("list", "matrix")
+        for boundary in ("", "_obc", "_pbc")
+    ]

@@ -1,4 +1,4 @@
-"""Unit tests for ``qqtools.o3`` core math primitives and neural operators."""
+"""Operator tests for ``qqtools.o3`` core math primitives and neural operators."""
 
 from __future__ import annotations
 

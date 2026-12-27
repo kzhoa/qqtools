@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from qqtools.plugins.qneighbor.cuda.warp import neighbor_list_pbc
-from qqtools.plugins.qneighbor.cuda.warp.obc import open_radius_graph
+from qqtools.plugins.qneighbor.cuda.warp.obc import neighbor_list_obc
 
 requires_warp = pytest.mark.skipif(importlib.util.find_spec("warp") is None, reason="qneighbor extra required")
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -36,9 +36,9 @@ def test_open_neighbors_match_pairwise_search(device, dtype, cap):
     positions[:, 0] = torch.arange(len(positions)) % 7 - 3
     batch = (torch.arange(len(positions)) % 2).mul(3)
     expected = _open_reference(positions, batch, 2.0, cap)
-    from qqtools.plugins.qneighbor.cpu.obc import open_radius_graph as cpu_reference
+    from qqtools.plugins.qneighbor.cpu.obc import neighbor_list_obc as cpu_reference
 
-    search = cpu_reference if device == "cpu" else open_radius_graph
+    search = cpu_reference if device == "cpu" else neighbor_list_obc
     actual = search(positions.to(device), 2.0, batch.to(device), cap)
     torch.testing.assert_close(actual.cpu(), expected)
 
@@ -58,7 +58,7 @@ def test_all_open_periodic_entry_point_returns_zero_offsets():
     )
     torch.testing.assert_close(edges.cpu(), torch.tensor([[1, 0], [0, 1]]))
     torch.testing.assert_close(offsets.cpu(), torch.zeros((2, 3), dtype=torch.long))
-    assert open_radius_graph(positions[:0], 2.0).shape == (2, 0)
+    assert neighbor_list_obc(positions[:0], 2.0).shape == (2, 0)
 
 
 def _periodic_reference(positions, cell, periodic, batch, cutoff, cap):

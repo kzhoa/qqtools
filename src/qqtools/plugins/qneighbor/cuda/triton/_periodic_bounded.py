@@ -4,13 +4,17 @@ import torch
 import triton
 import triton.language as tl
 
-from ._periodic_geometry import PeriodicGeometry
-from ._periodic_whole import _images, _nearest
+from ..._knn_pbc import _U64
+from ._periodic_geometry import PeriodicGeometry, prepare_image_bounds
+from ._periodic_whole import _image_translation, _images, _nearest, _ranked_images, _search_radius_chunked
 
 
 @triton.jit
 def _visit(
     pos,
+    winding,
+    cell,
+    graph,
     target,
     tx,
     ty,
@@ -38,9 +42,10 @@ def _visit(
         else:
             ghost = tl.where(active, j, 0)
         src = tl.load(owners + ghost, active, 0)
-        dx = tx - tl.load(pos + src * 3) + tl.load(trans + 3 * ghost, active, 0.0)
-        dy = ty - tl.load(pos + src * 3 + 1) + tl.load(trans + 3 * ghost + 1, active, 0.0)
-        dz = tz - tl.load(pos + src * 3 + 2) + tl.load(trans + 3 * ghost + 2, active, 0.0)
+        sx, sy, sz = _image_translation(trans, shifts, winding, cell, graph, target, src, ghost, active)
+        dx = tx - tl.load(pos + src * 3) + sx
+        dy = ty - tl.load(pos + src * 3 + 1) + sy
+        dz = tz - tl.load(pos + src * 3 + 2) + sz
         identity = src == target
         check_shift = active & identity
         for a in tl.static_range(3):
@@ -77,6 +82,8 @@ def _visit(
 @triton.jit
 def _query(
     pos,
+    winding,
+    cell,
     batch,
     ends,
     owners,
@@ -121,6 +128,9 @@ def _query(
                 stop = tl.load(cell_ends + last)
                 best, best_id, threshold = _visit(
                     pos,
+                    winding,
+                    cell,
+                    g,
                     target,
                     tx,
                     ty,
@@ -144,6 +154,9 @@ def _query(
         stop = tl.load(ends + g).to(tl.int32)
         best, best_id, threshold = _visit(
             pos,
+            winding,
+            cell,
+            g,
             target,
             tx,
             ty,
@@ -214,14 +227,14 @@ def _bins(
     key = tl.load(base + g)
     rel = tl.full((B,), 0, tl.int32)
     for a in tl.static_range(3):
-        p = tl.load(pos + src * 3 + a, valid, 0.0).to(tl.float64)
+        origin_a = tl.load(origin + g * 3 + a)
+        # Subtract the per-graph bin origin before ghost translation so large
+        # rigid translations cancel cleanly in FP64 instead of truncating `trans`.
+        p = tl.load(pos + src * 3 + a, valid, 0.0).to(tl.float64) - origin_a
         if GHOST:
             p -= tl.load(trans + i * 3 + a, valid, 0.0).to(tl.float64)
         dim = tl.load(dims + g * 3 + a)
-        origin_a = tl.load(origin + g * 3 + a)
-        b = tl.minimum(tl.maximum(tl.floor((p - origin_a) / tl.load(width + g)), 0.0), (dim - 1).to(tl.float64)).to(
-            tl.int32
-        )
+        b = tl.minimum(tl.maximum(tl.floor(p / tl.load(width + g * 3 + a)), 0.0), (dim - 1).to(tl.float64)).to(tl.int32)
         rel = rel * dim + b
         if not GHOST:
             tl.store(target_bins + i * 3 + a, b, valid)
@@ -230,63 +243,14 @@ def _bins(
         tl.atomic_add(counts + key + rel, 1, valid, sem="relaxed")
 
 
-@triton.jit
-def _halo_bounds(
-    frac, graph, order, lo, hi, span, axes, low, shape, sizes, counts, n, MASKED: tl.constexpr, B: tl.constexpr
-):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    valid = i < n
-    src = tl.load(order + i, valid, 0)
-    g = tl.load(graph + i, valid, 0)
-    size = tl.full((B,), 1, tl.int64)
-    for a in tl.static_range(3):
-        f = tl.load(frac + 3 * src + a)
-        pad = tl.load(span + 3 * g + a)
-        first = tl.ceil(f - (tl.load(hi + 3 * g + a) + pad))
-        last = tl.floor(f - (tl.load(lo + 3 * g + a) - pad))
-        if MASKED:
-            active = tl.load(axes + 3 * g + a)
-            first = tl.where(active, first, 0.0)
-            last = tl.where(active, last, 0.0)
-        width = last - first + 1
-        ok = (first >= -2147483648.0) & (last <= 2147483647.0) & (width >= 1.0) & (width <= 65536.0)
-        # Flag unsupported geometry in the existing atom_max host check.
-        dim = tl.where(ok, width, 65537.0).to(tl.int32)
-        size = tl.minimum(65537, size * dim.to(tl.int64))
-        tl.store(low + 3 * i + a, tl.where(ok, first, 0.0).to(tl.int32), valid)
-        tl.store(shape + 3 * i + a, dim, valid)
-    tl.store(sizes + i, size, valid)
-    tl.atomic_add(counts + g, size, valid, sem="relaxed")
-
-
-def search_bounded(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeometry):
-    low = torch.empty((len(pos), 3), device=pos.device, dtype=torch.int32)
-    shape = torch.empty_like(low)
-    sizes = torch.empty_like(batch)
-    per_graph = batch.new_zeros(len(cell))
-    with torch.cuda.device(pos.device):
-        _halo_bounds[(triton.cdiv(len(pos), 128),)](
-            geometry.fractional,
-            geometry.sorted_graphs,
-            geometry.order,
-            geometry.lower,
-            geometry.upper,
-            geometry.span,
-            mask.contiguous() if mask is not None else low,
-            low,
-            shape,
-            sizes,
-            per_graph,
-            len(pos),
-            mask is not None,
-            128,
-            enable_fp_fusion=False,
-        )
-    starts = sizes.cumsum(0) - sizes
-    ends = per_graph.cumsum(0)
-    total, atom_max, graph_max = torch.stack((ends[-1], sizes.max(), per_graph.max())).tolist()
+def search_bounded(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeometry, *, ranking=None, image_bounds=None):
+    low, shape, starts, ends, total, atom_max, graph_max = (
+        prepare_image_bounds(geometry, mask, allow_chunked=(ranking is None)) if image_bounds is None else image_bounds
+    )
     K = triton.next_power_of_2(cap)
-    if total >= 2**31 // 3 or atom_max > 65536 or len(pos) * K >= 2**31:
+    if ranking is None and (total >= 2**31 // 3 or atom_max > 1048576 or len(pos) * K >= 2**31):
+        return _search_radius_chunked(pos, cell, batch, cutoff, cap, geometry, low, shape)
+    if len(pos) * K >= 2**31:
         raise ValueError("Expansion exceeds the supported index or image tile budget")
     owners = low.new_empty(total)
     shifts = low.new_empty(total, 3)
@@ -294,13 +258,35 @@ def search_bounded(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeomet
     selected = low.new_empty(len(pos), K)
     with torch.cuda.device(pos.device):
         _images[(len(pos),)](
-            cell, batch, geometry.order, starts, low, shape, owners, shifts, trans, triton.next_power_of_2(atom_max)
+            cell,
+            batch,
+            geometry.order,
+            starts,
+            low,
+            shape,
+            owners,
+            shifts,
+            trans,
+            min(1024, triton.next_power_of_2(atom_max)),
         )
+        coordinates, winding = (pos, None) if ranking is None else ranking
         has_spatial_bins = graph_max > 2048
         if graph_max <= 1024:
             B = triton.next_power_of_2(max(graph_max, K))
             _nearest[(len(pos),)](
-                pos, batch, ends, owners, shifts, trans, pos.new_tensor(cutoff**2), selected, K, B, B.bit_length() - 1
+                coordinates,
+                batch,
+                ends,
+                owners,
+                shifts,
+                trans,
+                winding,
+                cell,
+                pos.new_tensor(cutoff**2),
+                selected,
+                K,
+                B,
+                B.bit_length() - 1,
             )
         else:
             perm = cell_ends = base = dims = target_bins = owners
@@ -316,11 +302,11 @@ def search_bounded(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeomet
                     hi.scatter_reduce_(0, idx, pos, reduce="amax")
                     origins = torch.where(origins.isfinite(), origins, 0).double()
                     hi = torch.where(hi.isfinite(), hi, 0).double()
-                # For a true edge, rounding in (target-source)+translation
-                # can move an axis by O(eps * |target-source|). Use one padded
-                # cutoff-width bin and compute actual bin coordinates in FP64.
+                # Pad each Cartesian bin width by the unified coordinate-rounding bound so
+                # every ghost within cutoff in original-frame arithmetic stays within +/-1 bin.
                 extent = (hi - origins).clamp_min(0)
-                width = cutoff + (extent.amax(1) + cutoff) * 1e-5 + 1e-12
+                pad = (extent + cutoff) * (16.0 * _U64)
+                width = cutoff + geometry.wrap_abs + geometry.cart_rel * cutoff + pad
                 # A larger width on elongated/sparse graphs bounds metadata.
                 axis_cap = (
                     (batch.new_zeros(len(cell)).scatter_add_(0, batch, torch.ones_like(batch)) * 8 + 64)
@@ -328,8 +314,8 @@ def search_bounded(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeomet
                     .pow(1 / 3)
                     .ceil()
                 )
-                width = torch.maximum(width, extent.amax(1) / axis_cap)
-                dims = (extent / width[:, None]).floor().int() + 1
+                width = torch.maximum(width, extent / axis_cap[:, None]).contiguous()
+                dims = (extent / width).floor().int() + 1
                 volumes = dims.prod(1)
                 base = (volumes.cumsum(0) - volumes).int()
                 count = int(volumes.sum())
@@ -347,7 +333,9 @@ def search_bounded(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeomet
             B = max(256, 2 * K)
             degrees = low.new_empty(len(pos))
             _query[(len(pos),)](
-                pos,
+                coordinates,
+                winding,
+                cell,
                 batch,
                 ends,
                 owners,
@@ -366,6 +354,8 @@ def search_bounded(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeomet
                 B,
                 has_spatial_bins,
             )
+            if ranking is not None:
+                return _ranked_images(selected, owners, shifts, cap)
             edge_ends = degrees.cumsum(0)
             edge_count = int(edge_ends[-1])
             edge = batch.new_empty((2, edge_count))
@@ -373,6 +363,8 @@ def search_bounded(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeomet
             if edge_count:
                 _pack[(len(pos),)](selected, owners, shifts, edge_ends, edge, offsets, edge_count, cap, K)
             return edge, offsets
+    if ranking is not None:
+        return _ranked_images(selected, owners, shifts, cap)
     selected = selected[:, :cap]
     target, slot = (selected >= 0).nonzero(as_tuple=True)
     chosen = selected[target, slot].long()

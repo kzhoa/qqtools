@@ -34,7 +34,12 @@ def backend(obc=None, pbc=None, mat_obc=None, mat_pbc=None):
     return SimpleNamespace(
         neighbor_list=make_neighbor_list(obc, pbc),
         neighbor_list_obc=obc,
-        radius_graph=obc,
+        knn_list=Mock(),
+        knn_list_obc=Mock(),
+        knn_list_pbc=Mock(),
+        knn_matrix=Mock(),
+        knn_matrix_obc=Mock(),
+        knn_matrix_pbc=Mock(),
         neighbor_list_pbc=pbc,
         neighbor_matrix=make_neighbor_matrix(mat_obc, mat_pbc),
         neighbor_matrix_obc=mat_obc,
@@ -50,8 +55,8 @@ def test_first_access_binds_real_functions_without_dispatch(binding, monkeypatch
     selected = backend()
     loader = Mock(return_value=selected)
     monkeypatch.setattr(binding, "_load_backend", loader)
-    fn = binding.radius_graph
-    assert fn is selected.radius_graph
+    fn = binding.neighbor_list_obc
+    assert fn is selected.neighbor_list_obc
     assert binding._ensure_backend() is selected
     loader.assert_called_once_with("warp")
     monkeypatch.setattr(binding, "_ensure_backend", Mock(side_effect=AssertionError("No repeated init")))
@@ -104,7 +109,7 @@ def test_named_routes_are_direct_aliases(binding, monkeypatch):
     selected = backend()
     monkeypatch.setattr(binding, "_load_backend", Mock(return_value=selected))
     binding._ensure_backend()
-    assert binding.neighbor_list_obc is binding.radius_graph is selected.radius_graph
+    assert binding.neighbor_list_obc is selected.neighbor_list_obc
     assert binding.neighbor_list_pbc is selected.neighbor_list_pbc
 
 

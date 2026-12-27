@@ -1,13 +1,18 @@
 """CUDA neighbor search with one-time lazy Warp/Triton backend binding."""
 
 __all__ = [
+    "knn_list",
+    "knn_list_obc",
+    "knn_list_pbc",
+    "knn_matrix",
+    "knn_matrix_obc",
+    "knn_matrix_pbc",
     "neighbor_list",
     "neighbor_list_obc",
     "neighbor_list_pbc",
     "neighbor_matrix",
     "neighbor_matrix_obc",
     "neighbor_matrix_pbc",
-    "radius_graph",
 ]
 
 

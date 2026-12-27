@@ -29,7 +29,7 @@ def _torch_edges(pos, batch, cutoff, k):
 
 
 @torch.no_grad()
-def open_radius_graph(
+def neighbor_list_obc(
     positions: Tensor,
     cutoff: float,
     batch: Tensor | None = None,

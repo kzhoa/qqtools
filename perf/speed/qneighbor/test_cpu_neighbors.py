@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from qqtools.plugins.qneighbor.cpu import neighbor_list, neighbor_list_obc, neighbor_list_pbc, radius_graph
+from qqtools.plugins.qneighbor.cpu import neighbor_list, neighbor_list_obc, neighbor_list_pbc
 
 
 def reference(pos, cell, flags, batch, cutoff, cap):
@@ -50,7 +50,6 @@ def test_open_and_unified_agree(cap):
     pos = torch.tensor([[0.0, 0, 0], [1, 0, 0], [0, 0, 0], [0, 0, 0], [-1, 0, 0], [2, 0, 0]])
     batch = torch.tensor([3, 3, 0, 3, 3, 0])
     expected = reference(pos.numpy(), np.zeros((4, 3, 3)), np.zeros((4, 3), bool), batch.numpy(), 2.0, cap)[0]
-    assert radius_graph is neighbor_list_obc
     torch.testing.assert_close(neighbor_list_obc(pos, 2.0, batch, cap), expected)
     edge, shifts = neighbor_list(pos, 2.0, batch, cap)
     torch.testing.assert_close(edge, expected)

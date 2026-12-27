@@ -36,7 +36,12 @@ def test_cuda_and_top_level_share_one_concurrent_binding(exports, monkeypatch):
     backend = SimpleNamespace(
         neighbor_list=Mock(),
         neighbor_list_obc=obc,
-        radius_graph=obc,
+        knn_list=Mock(),
+        knn_list_obc=Mock(),
+        knn_list_pbc=Mock(),
+        knn_matrix=Mock(),
+        knn_matrix_obc=Mock(),
+        knn_matrix_pbc=Mock(),
         neighbor_list_pbc=pbc,
         neighbor_matrix=Mock(),
         neighbor_matrix_obc=mat_obc,
@@ -50,7 +55,7 @@ def test_cuda_and_top_level_share_one_concurrent_binding(exports, monkeypatch):
     loader.assert_called_once_with("warp")
     for name in qneighbor.__all__:
         assert getattr(cuda, name) is getattr(qneighbor, name)
-    assert cuda.radius_graph is cuda.neighbor_list_obc is obc
+    assert cuda.neighbor_list_obc is obc
     monkeypatch.setattr(cuda, "_ensure_backend", Mock(side_effect=AssertionError("Repeated selection")))
     monkeypatch.setattr(cuda, "import_module", Mock(side_effect=AssertionError("Repeated import")))
     assert cuda.neighbor_list_obc() == "obc"

@@ -81,7 +81,11 @@ Key capabilities:
 Compute open-boundary (OBC) or periodic-boundary (PBC) neighbor lists on CUDA (Warp or Triton) or CPU (SciPy) with a unified tensor contract:
 
 ```python
-from qqtools.plugins.qneighbor import neighbor_list
+from qqtools.plugins.qneighbor import knn_list_obc, knn_matrix, neighbor_list
+
+# Exact nearest neighbors without a cutoff
+edges = knn_list_obc(positions, k=16, batch=batch)
+indices, shifts, counts = knn_matrix(positions, k=16, batch=batch, cell=cell, pbc=pbc)
 
 # Open boundary conditions (pbc=False by default)
 edge_index, cell_offsets = neighbor_list(positions, cutoff=5.0, batch=batch)
@@ -94,7 +98,7 @@ edge_index, cell_offsets = neighbor_list(
 
 Key capabilities:
 - **Explicit backend selection by import path**: `qqtools.plugins.qneighbor` (default CUDA: Warp with Triton fallback), `.cuda.warp`, `.cuda.triton`, and `.cpu` (SciPy) all export the same search API.
-- **Dedicated boundary entry points**: `neighbor_list_obc` (`radius_graph`) and `neighbor_list_pbc` skip generic boundary checks to avoid CUDA synchronization.
+- **Dedicated boundary entry points**: `neighbor_list_obc` and `neighbor_list_pbc` skip generic boundary checks to avoid CUDA synchronization.
 - **Pure-pip workflow**: No custom PyG CUDA extension compilation required.
 
 See the [qneighbor User Guide](docs/guides/qneighbor.md) for backend contracts, CPU/GPU behavior, and limits.
