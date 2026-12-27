@@ -92,6 +92,13 @@ class PeriodicHook(Protocol):
     def __call__(self, now_mono: float) -> None: ...
 
 
+def _port_submit_failure_reason(exc: BaseException) -> kernel.ReasonRef:
+    raw = "".join(ch if (ch.isascii() and ch.isalnum()) or ch == "_" else "_" for ch in type(exc).__name__.lower())
+    normalized = "_".join(part for part in raw.split("_") if part)
+    code = f"port_submit_{normalized}"[:64] if normalized else "deferred_port_submit_failed"
+    return kernel.ReasonRef("agent", code)
+
+
 def _run_step(steps: dict[str, Any], name: str, fn: Callable[[], Any]) -> None:
     try:
         fn()
@@ -774,9 +781,7 @@ class AgentDaemon:
         if isinstance(exec_sync_sink, AgentExecutionSyncSink):
             exec_sync_sink.set_submitter(coordinator.queue_external_port_request)
             coordinator.set_external_submit_failure_callback(
-                lambda req, exc, sink=exec_sync_sink: sink.fail_submission(
-                    req, kernel.ReasonRef("agent", f"port_submit_{type(exc).__name__}")
-                )
+                lambda req, exc, sink=exec_sync_sink: sink.fail_submission(req, _port_submit_failure_reason(exc))
             )
         if self._supervisor is not None:
             self._supervisor.set_active_claim_checker(coordinator.is_claim_in_flight)

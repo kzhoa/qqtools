@@ -1150,6 +1150,7 @@ class AgentReactor:
                 return dispatch.ingest_port_event(event, now_mono=now)
 
             consumed = _guarded(errs, "phase0_dispatch_event", _ingest_dispatch_event, False)
+            sync_consumed = False
             if not consumed and (sync_sink := self._exec_sync_sink) is not None:
 
                 def _ingest_sync_event(
@@ -1158,10 +1159,10 @@ class AgentReactor:
                 ) -> bool:
                     return sink.ingest_event(event)
 
-                _guarded(errs, "phase0_sync_event", _ingest_sync_event, False)
+                sync_consumed = _guarded(errs, "phase0_sync_event", _ingest_sync_event, False)
             if saved_outbox is not None and binding_entry is not None:
                 binding_entry.outbox_tail_confirmed, binding_entry.pending_obligations_blocking_idle = saved_outbox
-            if not stale:
+            if not stale and not (sync_consumed and ev.operation_kind is _OB_OBS):
 
                 def _observe_event(event: _iso.PortEvent[Any] = ev) -> None:
                     self._observe_ws(event, now)

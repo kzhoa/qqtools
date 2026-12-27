@@ -313,23 +313,39 @@ def test_runner_guardian_child_end_to_end_and_env_delivery(tmp_path: Path) -> No
 
 def test_guardian_direct_dead_parent_fail_closed_redaction_and_sigterm_forward(
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Run direct guardian entrypoints in isolated child processes so setsid /
+    # PR_SET_PDEATHSIG / PR_SET_CHILD_SUBREAPER never mutate the pytest worker.
+    def _run_guardian_child(code: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", "-c", code, str(SRC_ROOT)],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+            start_new_session=True,
+        )
+
     # Already-mismatched parent PID must not spawn child.
-    rc_dead_parent = run_guardian(
-        (sys.executable, "-c", "raise RuntimeError('must not run')"),
-        expected_runner_pid=os.getpid() + 999_999,
-        target_env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    dead_parent_proc = _run_guardian_child(
+        "import os, sys; sys.path.insert(0, sys.argv[1]); "
+        "from qqtools.plugins.qexp.execution.guardian import run_guardian; "
+        "raise SystemExit(run_guardian((sys.executable, '-c', \"raise RuntimeError('must not run')\"), "
+        "expected_runner_pid=os.getpid() + 999_999, "
+        "target_env={'PATH': os.environ.get('PATH', '/usr/bin:/bin')}))"
     )
-    assert rc_dead_parent == 128 + int(signal.SIGUSR1)
+    assert dead_parent_proc.returncode == 128 + int(signal.SIGUSR1)
 
     # run_guardian_fail_closed returns EX_CONFIG(78) and redacts KEY=VALUE secrets.
-    rc_fail_closed = run_guardian_fail_closed(
-        "task_env invalid API_KEY=supersecretvalue TOKEN=abc123\nnewline",
-        expected_runner_pid=os.getppid(),
+    fail_closed_proc = _run_guardian_child(
+        "import os, sys; sys.path.insert(0, sys.argv[1]); "
+        "from qqtools.plugins.qexp.execution.guardian import run_guardian_fail_closed; "
+        "raise SystemExit(run_guardian_fail_closed("
+        "'task_env invalid API_KEY=supersecretvalue TOKEN=abc123\\nnewline', "
+        "expected_runner_pid=os.getppid()))"
     )
-    assert rc_fail_closed == EX_CONFIG
-    stderr = capsys.readouterr().err
+    assert fail_closed_proc.returncode == EX_CONFIG
+    stderr = fail_closed_proc.stderr
     assert "fail-closed:" in stderr
     assert "supersecretvalue" not in stderr
     assert "abc123" not in stderr
@@ -337,12 +353,14 @@ def test_guardian_direct_dead_parent_fail_closed_redaction_and_sigterm_forward(
     assert "TOKEN=<redacted>" in stderr
 
     # Non-zero child exit code propagates verbatim.
-    rc_nonzero = run_guardian(
-        (sys.executable, "-c", "raise SystemExit(42)"),
-        expected_runner_pid=os.getppid(),
-        target_env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    nonzero_proc = _run_guardian_child(
+        "import os, sys; sys.path.insert(0, sys.argv[1]); "
+        "from qqtools.plugins.qexp.execution.guardian import run_guardian; "
+        "raise SystemExit(run_guardian((sys.executable, '-c', 'raise SystemExit(42)'), "
+        "expected_runner_pid=os.getppid(), "
+        "target_env={'PATH': os.environ.get('PATH', '/usr/bin:/bin')}))"
     )
-    assert rc_nonzero == 42
+    assert nonzero_proc.returncode == 42
 
     # SIGTERM received by guardian forwards to child and returns 128 + SIGTERM.
     ready_file = tmp_path / "guardian_sigterm_ready"

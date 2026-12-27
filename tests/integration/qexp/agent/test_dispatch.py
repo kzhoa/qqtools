@@ -292,7 +292,13 @@ class FakeProjectPort:
         )
 
     def complete(
-        self, req: PortRequest[Any], *, effect: EffectStatus, payload: Any, reason: Any = None
+        self,
+        req: PortRequest[Any],
+        *,
+        effect: EffectStatus,
+        payload: Any,
+        reason: Any = None,
+        authority: AuthorityStatus = AuthorityStatus.CURRENT,
     ) -> PortEvent[Any]:
         self.in_flight.pop(req.binding_key, None)
         return PortEvent(
@@ -302,7 +308,7 @@ class FakeProjectPort:
             req.binding_key,
             self._epoch,
             req.registry_revision,
-            AuthorityStatus.CURRENT,
+            authority,
             effect,
             reason,
             payload,
@@ -437,7 +443,7 @@ def test_primary_before_borrow_and_finally_clear(tmp_path: Path) -> None:
         # Even if an uncaught exception escapes run_tick(), active_borrow_grants is cleared in finally.
         st.active_borrow_grants["gpu"] = object()  # type: ignore[assignment]
         orig = coord._sync_roster
-        coord._sync_roster = lambda: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
+        coord._sync_roster = lambda _errs=None: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
         with pytest.raises(RuntimeError, match="boom"):
             coord.run_tick(now_mono=3.0)
         coord._sync_roster = orig  # type: ignore[method-assign]
@@ -1136,6 +1142,420 @@ def test_single_port_submit_failure_isolates_and_retires_healthy_items(tmp_path:
         assert not coord._port_q
         s2 = coord.run_tick(now_mono=2.0, enable_renewals=False, enable_snapshots=False)
         assert s2.submitted_port_requests == 0
+    finally:
+        lane.stop()
+
+
+def test_external_submit_failure_callback_exception_isolated(tmp_path: Path) -> None:
+    paths, ledger = _mk_ledger(tmp_path)
+    lane = LocalCommitLane(ledger)
+    try:
+        b1, b2 = _binding(1, tmp_path), _binding(2, tmp_path)
+        st = _state([b1, b2])
+        bk1, bk2 = list(st.bindings)
+        port = FakeProjectPort(free_slots=4)
+        port.fail_on = lambda r: RuntimeError("submit_boom") if r.binding_key == bk1 else None
+        coord = DispatchCoordinator(st, port, lane, machine_name=MACH_1)
+
+        def _broken_cb(_req: Any, _exc: Exception) -> None:
+            raise ValueError("callback_boom")
+
+        coord.set_external_submit_failure_callback(_broken_cb)
+        coord.queue_external_port_request(
+            coord._mk_req(
+                bk1,
+                OperationKind.OBSERVE_SCOPE_STATE,
+                ObserveScopeStateRequestPayload("attempt", task_id=TaskId("000000000001")),
+            )
+        )
+        coord.queue_port_request(
+            coord._mk_req(
+                bk2,
+                OperationKind.RECONCILE_TX,
+                ReconcileTxRequestPayload(
+                    "execution_reconcile",
+                    TxSubjectKind.COMMIT_CLAIM,
+                    TaskId("000000000002"),
+                    TxId("2" * 32),
+                    DIG_1,
+                ),
+            )
+        )
+        summary = coord.run_tick(now_mono=1.0, enable_renewals=False, enable_snapshots=False)
+        assert summary.submitted_port_requests == 1
+        assert [r.binding_key for r, _ in port.submitted] == [bk2]
+        assert any("external_submit_failure_cb:ObserveScopeState:ValueError" in e for e in summary.errors)
+        assert not coord._port_q
+    finally:
+        lane.stop()
+
+
+def test_supervision_intent_and_bidirectional_fault_isolation(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.isolation import ObserveScopeStateResponsePayload, WorkIntent
+    from qqtools.plugins.qexp.kernel import ProofVerdict
+
+    paths, ledger = _mk_ledger(tmp_path)
+    lane = LocalCommitLane(ledger)
+    try:
+        b1 = _binding(1, tmp_path)
+        st = _state([b1])
+        bk1 = next(iter(st.bindings))
+        port = FakeProjectPort(free_slots=4)
+        faults = FaultStore()
+        coord = DispatchCoordinator(st, port, lane, fault_store=faults, machine_name=MACH_1)
+
+        # B1: internal explicit intent cannot inject a custom backoff_scope.
+        internal_req = coord._mk_req(
+            bk1, OperationKind.OBSERVE_SCOPE_STATE, ObserveScopeStateRequestPayload("scope_fence")
+        )
+        internal_custom = WorkIntent(
+            bk1,
+            "background",
+            OperationKind.OBSERVE_SCOPE_STATE,
+            "scope_fence",
+            ("k",),
+            backoff_scope="custom_internal_scope",
+        )
+        coord.queue_port_request(internal_req, intent=internal_custom)
+        assert coord._port_q[-1][0].backoff_scope is None
+        coord._port_q.clear()
+        acq_g = AcquisitionId("acq-gate-scope-norm")
+        g_prop = _make_claim_proposal(bk1, tmp_path, acq_id=acq_g, task_idx=9, gpu_ids=(0,))
+        rv_g = ledger.reserve_provisional(g_prop.reserve_request, capabilities=LOCAL_CAPS)
+        assert isinstance(rv_g, ReservedProvisional)
+        g_req = coord._mk_req(
+            bk1,
+            OperationKind.COMMIT_CLAIM,
+            CommitClaimRequestPayload(
+                g_prop.reserve_request.task_id, acq_g, MACH_1, "gpu", g_prop.expected_task_rev, DIG_1, (0,), 0
+            ),
+        )
+        g_wi = WorkIntent(
+            bk1, "primary", OperationKind.COMMIT_CLAIM, "claim", ("k",), backoff_scope="custom_gate_scope"
+        )
+        g_oid = coord.prepare_and_submit_send_gate(
+            g_req, acquisition_id=acq_g, expected_rev=ExpectedRevision(Revision(rv_g.record.rev)), work_intent=g_wi
+        )
+        assert g_oid is not None
+        assert coord._gates[(g_oid, acq_g)].work_intent is not None
+        assert coord._gates[(g_oid, acq_g)].work_intent.backoff_scope is None
+        coord._gates.clear()
+
+        # Fail scope_fence repeatedly (60s cap).
+        port.fail_on = lambda _r: RuntimeError("transient_submit_err")
+        for i in range(8):
+            coord.queue_port_request(
+                coord._mk_req(bk1, OperationKind.OBSERVE_SCOPE_STATE, ObserveScopeStateRequestPayload("scope_fence"))
+            )
+            coord.run_tick(now_mono=10.0 + i * 70.0, enable_renewals=False, enable_snapshots=False)
+        assert coord._arb._is_backed_off(bk1, OperationKind.OBSERVE_SCOPE_STATE, 500.0 + 59.0) is True
+
+        # Explicit intent passed to queue_external_port_request keeps caller fields while enforcing scoped backoff.
+        ext_req = coord._mk_req(
+            bk1,
+            OperationKind.OBSERVE_SCOPE_STATE,
+            ObserveScopeStateRequestPayload("attempt", task_id=TaskId("000000000001")),
+        )
+        custom_intent = WorkIntent(
+            bk1,
+            "authority",
+            OperationKind.OBSERVE_SCOPE_STATE,
+            "custom_fam",
+            ("custom_key",),
+            deadline_mono=999.0,
+            backoff_scope="wrong_scope",
+        )
+        coord.queue_external_port_request(ext_req, intent=custom_intent)
+        queued_intent, _ = coord._port_q[-1]
+        assert queued_intent.service_class == "authority"
+        assert queued_intent.work_family == "custom_fam"
+        assert queued_intent.deadline_mono == 999.0
+        assert queued_intent.backoff_scope == "supervisor_attempt_observe"
+
+        # Even while scope_fence is backed off for 60s, external attempt observe is still selected.
+        coord.run_tick(now_mono=510.0, enable_renewals=False, enable_snapshots=False)
+        active_faults = {f.subject_key: f for f in faults.active}
+        base_sk = f"{bk1.project_id.value}:{bk1.binding_gen.value}"
+        sup_sk = f"{base_sk}:supervisor_attempt_observe"
+        assert base_sk in active_faults and sup_sk in active_faults
+        assert active_faults[base_sk].details["scope_kind"] == "scope_fence"
+        assert active_faults[base_sk].details["external_owner"] is False
+        assert active_faults[sup_sk].details["scope_kind"] == "attempt"
+        assert active_faults[sup_sk].details["external_owner"] is True
+
+        # Direction 1: succeeding supervisor attempt observe resolves ONLY supervisor fault/backoff.
+        port.fail_on = None
+        ext_req2 = coord._mk_req(
+            bk1,
+            OperationKind.OBSERVE_SCOPE_STATE,
+            ObserveScopeStateRequestPayload("attempt", task_id=TaskId("000000000001")),
+        )
+        coord.queue_external_port_request(ext_req2)
+        assert (
+            coord.run_tick(now_mono=511.0, enable_renewals=False, enable_snapshots=False).submitted_port_requests == 1
+        )
+        ev_unverified = port.complete(
+            ext_req2,
+            effect=EffectStatus.PROVEN_NO_EFFECT,
+            payload=ObserveScopeStateResponsePayload(scope_kind="attempt", verdict=ProofVerdict.UNVERIFIED),
+        )
+        assert coord.ingest_port_event(ev_unverified, now_mono=511.1) is False
+        assert sup_sk not in {f.subject_key for f in faults.active}
+        assert base_sk in {f.subject_key for f in faults.active}
+        assert coord._arb._is_backed_off(bk1, OperationKind.OBSERVE_SCOPE_STATE, 511.2) is True
+
+        # Direction 2: re-fail supervisor, then succeed default scope_fence; supervisor fault must remain active.
+        port.fail_on = lambda _r: TimeoutError("sup_again")
+        coord.queue_external_port_request(
+            coord._mk_req(
+                bk1,
+                OperationKind.OBSERVE_SCOPE_STATE,
+                ObserveScopeStateRequestPayload("attempt", task_id=TaskId("000000000001")),
+            )
+        )
+        coord.run_tick(now_mono=570.0, enable_renewals=False, enable_snapshots=False)
+        assert sup_sk in {f.subject_key for f in faults.active}
+
+        port.fail_on = None
+        int_ok_req = coord._mk_req(
+            bk1, OperationKind.OBSERVE_SCOPE_STATE, ObserveScopeStateRequestPayload("scope_fence")
+        )
+        coord.queue_port_request(int_ok_req)
+        assert (
+            coord.run_tick(now_mono=571.0, enable_renewals=False, enable_snapshots=False).submitted_port_requests == 1
+        )
+        ev_int_ok = port.complete(
+            int_ok_req,
+            effect=EffectStatus.PROVEN_NO_EFFECT,
+            payload=ObserveScopeStateResponsePayload(
+                scope_kind="scope_fence", verdict=ProofVerdict.VERIFIED, scope_vector_digest=DIG_1
+            ),
+        )
+        assert coord.ingest_port_event(ev_int_ok, now_mono=571.1) is True
+        assert base_sk not in {f.subject_key for f in faults.active}
+        assert sup_sk in {f.subject_key for f in faults.active}
+    finally:
+        lane.stop()
+
+
+def test_supervision_event_backoff_semantics_and_stale_authority(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.isolation import ObserveScopeStateResponsePayload
+    from qqtools.plugins.qexp.kernel import ProofVerdict
+
+    paths, ledger = _mk_ledger(tmp_path)
+    lane = LocalCommitLane(ledger)
+    try:
+        b1 = _binding(1, tmp_path)
+        st = _state([b1])
+        bk1 = next(iter(st.bindings))
+        port = FakeProjectPort(free_slots=4)
+        coord = DispatchCoordinator(st, port, lane, machine_name=MACH_1)
+
+        # CURRENT + PROVEN_NO_EFFECT + payload=None (sandbox read-only failure) and CURRENT + UNKNOWN both back off at 5s cap.
+        for idx in range(6):
+            req = coord._mk_req(
+                bk1,
+                OperationKind.OBSERVE_SCOPE_STATE,
+                ObserveScopeStateRequestPayload("attempt", task_id=TaskId("000000000001")),
+            )
+            coord.queue_external_port_request(req)
+            t = 10.0 + idx * 10.0
+            assert (
+                coord.run_tick(now_mono=t, enable_renewals=False, enable_snapshots=False).submitted_port_requests == 1
+            )
+            eff = EffectStatus.PROVEN_NO_EFFECT if idx % 2 == 0 else EffectStatus.UNKNOWN
+            ev = port.complete(req, effect=eff, payload=None)
+            assert coord.ingest_port_event(ev, now_mono=t + 0.1) is False
+        assert coord._arb._is_backed_off(
+            bk1, OperationKind.OBSERVE_SCOPE_STATE, 60.1 + 4.9, "supervisor_attempt_observe"
+        )
+        assert not coord._arb._is_backed_off(
+            bk1, OperationKind.OBSERVE_SCOPE_STATE, 60.1 + 5.0, "supervisor_attempt_observe"
+        )
+
+        # B2a: STALE_FENCED + PROVEN_NO_EFFECT neither clears nor extends backoff.
+        req_stale_clean = coord._mk_req(
+            bk1,
+            OperationKind.OBSERVE_SCOPE_STATE,
+            ObserveScopeStateRequestPayload("attempt", task_id=TaskId("000000000001")),
+        )
+        coord.queue_external_port_request(req_stale_clean)
+        assert coord.run_tick(now_mono=70.0, enable_renewals=False, enable_snapshots=False).submitted_port_requests == 1
+        ev_stale_clean = port.complete(
+            req_stale_clean,
+            authority=AuthorityStatus.STALE_FENCED,
+            effect=EffectStatus.PROVEN_NO_EFFECT,
+            payload=ObserveScopeStateResponsePayload(scope_kind="attempt", verdict=ProofVerdict.VERIFIED),
+        )
+        assert coord.ingest_port_event(ev_stale_clean, now_mono=70.1) is False
+        assert not coord._arb._is_backed_off(bk1, OperationKind.OBSERVE_SCOPE_STATE, 70.1, "supervisor_attempt_observe")
+
+        # B2b: STALE_FENCED + UNKNOWN still records scoped failure (capped at 5s) since effect is ambiguous.
+        req_stale_unk = coord._mk_req(
+            bk1,
+            OperationKind.OBSERVE_SCOPE_STATE,
+            ObserveScopeStateRequestPayload("attempt", task_id=TaskId("000000000001")),
+        )
+        coord.queue_external_port_request(req_stale_unk)
+        assert coord.run_tick(now_mono=80.0, enable_renewals=False, enable_snapshots=False).submitted_port_requests == 1
+        ev_stale_unk = port.complete(
+            req_stale_unk, authority=AuthorityStatus.STALE_FENCED, effect=EffectStatus.UNKNOWN, payload=None
+        )
+        assert coord.ingest_port_event(ev_stale_unk, now_mono=80.1) is False
+        assert coord._arb._is_backed_off(
+            bk1, OperationKind.OBSERVE_SCOPE_STATE, 80.1 + 4.9, "supervisor_attempt_observe"
+        )
+        assert not coord._arb._is_backed_off(
+            bk1, OperationKind.OBSERVE_SCOPE_STATE, 80.1 + 5.0, "supervisor_attempt_observe"
+        )
+
+        # Valid CURRENT response clears backoff and resets next failure to 0.5s.
+        req_ok = coord._mk_req(
+            bk1,
+            OperationKind.OBSERVE_SCOPE_STATE,
+            ObserveScopeStateRequestPayload("attempt", task_id=TaskId("000000000001")),
+        )
+        coord.queue_external_port_request(req_ok)
+        assert coord.run_tick(now_mono=90.0, enable_renewals=False, enable_snapshots=False).submitted_port_requests == 1
+        ev_ok = port.complete(
+            req_ok,
+            effect=EffectStatus.PROVEN_NO_EFFECT,
+            payload=ObserveScopeStateResponsePayload(scope_kind="attempt", verdict=ProofVerdict.VERIFIED),
+        )
+        assert coord.ingest_port_event(ev_ok, now_mono=90.1) is False
+        port.fail_on = lambda _r: TimeoutError("after_reset")
+        coord.queue_external_port_request(
+            coord._mk_req(
+                bk1,
+                OperationKind.OBSERVE_SCOPE_STATE,
+                ObserveScopeStateRequestPayload("attempt", task_id=TaskId("000000000001")),
+            )
+        )
+        coord.run_tick(now_mono=100.0, enable_renewals=False, enable_snapshots=False)
+        assert coord._arb._is_backed_off(bk1, OperationKind.OBSERVE_SCOPE_STATE, 100.4, "supervisor_attempt_observe")
+        assert not coord._arb._is_backed_off(
+            bk1, OperationKind.OBSERVE_SCOPE_STATE, 100.5, "supervisor_attempt_observe"
+        )
+    finally:
+        lane.stop()
+
+
+def test_termination_signal_external_vs_internal_backoff_caps(tmp_path: Path) -> None:
+    from qqtools.plugins.qexp.isolation import (
+        CommitTerminationSignalRequestPayload,
+        CommitTerminationSignalResponsePayload,
+    )
+    from qqtools.plugins.qexp.kernel import AttemptId, FencingToken, OperationId, TxDecisionStatus
+
+    paths, ledger = _mk_ledger(tmp_path)
+    lane = LocalCommitLane(ledger)
+    try:
+        b1 = _binding(1, tmp_path)
+        st = _state([b1])
+        bk1 = next(iter(st.bindings))
+        port = FakeProjectPort(free_slots=4)
+        coord = DispatchCoordinator(st, port, lane, machine_name=MACH_1)
+
+        tid = TaskId("000000000009")
+        att = AttemptId(tid, 1)
+        term_pl = CommitTerminationSignalRequestPayload(
+            tid, att, FencingToken(1), "cancel_request", OperationId("term-" + "b" * 48), "2026-12-22T00:00:00Z"
+        )
+        port.fail_on = lambda _r: TimeoutError("busy")
+        for idx in range(6):
+            coord.queue_external_port_request(coord._mk_req(bk1, OperationKind.COMMIT_TERMINATION_SIGNAL, term_pl))
+            coord.run_tick(now_mono=10.0 + idx * 10.0, enable_renewals=False, enable_snapshots=False)
+        assert coord._arb._is_backed_off(
+            bk1, OperationKind.COMMIT_TERMINATION_SIGNAL, 64.9, "supervisor_termination_signal"
+        )
+        assert not coord._arb._is_backed_off(
+            bk1, OperationKind.COMMIT_TERMINATION_SIGNAL, 65.0, "supervisor_termination_signal"
+        )
+
+        # Internal COMMIT_TERMINATION_SIGNAL uses default None scope and 60s cap independently.
+        for idx in range(8):
+            coord.queue_port_request(coord._mk_req(bk1, OperationKind.COMMIT_TERMINATION_SIGNAL, term_pl))
+            coord.run_tick(now_mono=100.0 + idx * 70.0, enable_renewals=False, enable_snapshots=False)
+        assert coord._arb._is_backed_off(bk1, OperationKind.COMMIT_TERMINATION_SIGNAL, 590.0 + 59.0, None)
+        assert not coord._arb._is_backed_off(
+            bk1, OperationKind.COMMIT_TERMINATION_SIGNAL, 590.0 + 1.0, "supervisor_termination_signal"
+        )
+
+        # Valid response clears external termination backoff and resets to 0.5s.
+        port.fail_on = None
+        r_term = coord._mk_req(bk1, OperationKind.COMMIT_TERMINATION_SIGNAL, term_pl)
+        coord.queue_external_port_request(r_term)
+        assert (
+            coord.run_tick(now_mono=600.0, enable_renewals=False, enable_snapshots=False).submitted_port_requests == 1
+        )
+        ev_ok = port.complete(
+            r_term,
+            effect=EffectStatus.COMMITTED,
+            payload=CommitTerminationSignalResponsePayload(
+                tid, att, OperationId("term-" + "b" * 48), TxDecisionStatus.COMMITTED
+            ),
+        )
+        assert coord.ingest_port_event(ev_ok, now_mono=600.1) is False
+        port.fail_on = lambda _r: TimeoutError("again")
+        coord.queue_external_port_request(coord._mk_req(bk1, OperationKind.COMMIT_TERMINATION_SIGNAL, term_pl))
+        coord.run_tick(now_mono=610.0, enable_renewals=False, enable_snapshots=False)
+        assert coord._arb._is_backed_off(
+            bk1, OperationKind.COMMIT_TERMINATION_SIGNAL, 610.4, "supervisor_termination_signal"
+        )
+        assert not coord._arb._is_backed_off(
+            bk1, OperationKind.COMMIT_TERMINATION_SIGNAL, 610.5, "supervisor_termination_signal"
+        )
+    finally:
+        lane.stop()
+
+
+def test_binding_removal_isolates_external_callback_and_fault_store_exceptions(tmp_path: Path) -> None:
+    paths, ledger = _mk_ledger(tmp_path)
+    lane = LocalCommitLane(ledger)
+    try:
+        b1, b2, b3 = _binding(1, tmp_path), _binding(2, tmp_path), _binding(3, tmp_path)
+        st = _state([b1, b2, b3])
+        bk1, bk2, bk3 = list(st.bindings)
+        port = FakeProjectPort(free_slots=4)
+
+        class _ExplodingFaultStore(FaultStore):
+            def record(self, *args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("fault_store_boom")
+
+        coord = DispatchCoordinator(st, port, lane, fault_store=_ExplodingFaultStore(), machine_name=MACH_1)
+
+        seen_callbacks: list[BindingKey] = []
+
+        def _flaky_reentrant_cb(req: Any, _exc: Exception) -> None:
+            seen_callbacks.append(req.binding_key)
+            if req.binding_key == bk1:
+                # Re-enqueueing onto _port_q during binding-removal callback must not mutate iterating deque.
+                coord.queue_external_port_request(
+                    coord._mk_req(
+                        bk3,
+                        OperationKind.OBSERVE_SCOPE_STATE,
+                        ObserveScopeStateRequestPayload("attempt", task_id=TaskId("000000000004")),
+                    )
+                )
+                raise RuntimeError("cb1_boom")
+
+        coord.set_external_submit_failure_callback(_flaky_reentrant_cb)
+        for bk, tid in ((bk1, "000000000001"), (bk2, "000000000002"), (bk3, "000000000003")):
+            coord.queue_external_port_request(
+                coord._mk_req(
+                    bk,
+                    OperationKind.OBSERVE_SCOPE_STATE,
+                    ObserveScopeStateRequestPayload("attempt", task_id=TaskId(tid)),
+                )
+            )
+        # Remove bk1 and bk2; keep bk3 healthy.
+        st.bindings.pop(bk1)
+        st.bindings.pop(bk2)
+        summary = coord.run_tick(now_mono=1.0, enable_renewals=False, enable_snapshots=False)
+        assert seen_callbacks == [bk1, bk2]
+        # Callback error recorded exactly once even when FaultStore.record also raises.
+        assert summary.errors.count("external_submit_failure_cb:ObserveScopeState:RuntimeError") == 1
+        assert [r.binding_key for r, _ in port.submitted] == [bk3]
     finally:
         lane.stop()
 

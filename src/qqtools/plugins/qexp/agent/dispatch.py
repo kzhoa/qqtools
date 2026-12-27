@@ -42,6 +42,9 @@ DEFAULT_CLEANUP_DEFERRAL_SECONDS: Final[float] = 5.0
 DEFAULT_PORT_IO_TIMEOUT_SECONDS: Final[float] = 0.25
 MAX_PORT_SUBMIT_BUDGET_SECONDS: Final[float] = 0.5
 SNAPSHOT_TOP_ITEMS_LIMIT: Final[int] = 8
+_SUPERVISOR_BACKOFF_CAP_SECONDS: Final[float] = 5.0
+_SUPERVISOR_ATTEMPT_OBSERVE_SCOPE: Final[str] = "supervisor_attempt_observe"
+_SUPERVISOR_TERMINATION_SIGNAL_SCOPE: Final[str] = "supervisor_termination_signal"
 _STALE_MULT: Final[float] = 3.0
 _OP, _LCK, _AR = _iso.OperationKind, _st.LocalCommitKind, _tm.AgentReasonCode
 _AU, _EF, _TD, _PC = _k.AuthorityStatus, _k.EffectStatus, _k.TxDecisionStatus, _k.PrincipalCapabilities
@@ -158,9 +161,33 @@ def _req_type(val: object, typ: type[Any], name: str) -> None:
 
 
 def _wi(
-    bk: _iso.BindingKey, svc: _iso.ServiceClass, op: _iso.OperationKind, fam: str, k: str, dl: float | None = None
+    bk: _iso.BindingKey,
+    svc: _iso.ServiceClass,
+    op: _iso.OperationKind,
+    fam: str,
+    k: str,
+    dl: float | None = None,
+    *,
+    backoff_scope: str | None = None,
 ) -> _iso.WorkIntent:
-    return _WI(bk, svc, op, fam, (bk.project_id.value, k), dl)
+    return _WI(bk, svc, op, fam, (bk.project_id.value, k), dl, backoff_scope)
+
+
+def _supervision_backoff_policy(
+    op: _iso.OperationKind, payload: Any, *, external_owner: bool
+) -> tuple[str | None, float | None]:
+    if not external_owner:
+        return (None, None)
+    if op is _OP.OBSERVE_SCOPE_STATE and getattr(payload, "scope_kind", None) == "attempt":
+        return (_SUPERVISOR_ATTEMPT_OBSERVE_SCOPE, _SUPERVISOR_BACKOFF_CAP_SECONDS)
+    if op is _OP.COMMIT_TERMINATION_SIGNAL:
+        return (_SUPERVISOR_TERMINATION_SIGNAL_SCOPE, _SUPERVISOR_BACKOFF_CAP_SECONDS)
+    return (None, None)
+
+
+def _submit_fault_subject_key(bk: _iso.BindingKey, backoff_scope: str | None) -> str:
+    base = f"{bk.project_id.value}:{bk.binding_gen.value}"
+    return base if backoff_scope is None else f"{base}:{backoff_scope}"
 
 
 def _ok_ev(ev: _iso.PortEvent[Any], cls: type[Any]) -> bool:
@@ -487,7 +514,9 @@ class DispatchCoordinator:
         self._port_q: deque[tuple[_iso.WorkIntent, _iso.PortRequest[Any]]] = deque()
         self._renewed: list[_iso.BindingKey] = []
         self._counts, self._lane_deg, self._err_rev = _TickCounters(), False, 0
-        self._submit_faults: dict[tuple[_iso.BindingKey, _iso.OperationKind], tuple[str, int, str, str]] = {}
+        self._submit_faults: dict[
+            tuple[_iso.BindingKey, _iso.OperationKind, str | None], tuple[str, int, str, str]
+        ] = {}
         self._hang_ep: tuple[str, int] | None = None
         self._hang_rev: int = 0
         self.idle_preemption_requests_total = 0
@@ -776,14 +805,16 @@ class DispatchCoordinator:
         bk: _iso.BindingKey,
         op: _iso.OperationKind,
         *,
+        backoff_scope: str | None = None,
         resolution_reason: str = "later_success_observed",
     ) -> bool:
         submit_faults = getattr(self, "_submit_faults", None)
-        tracked = None if submit_faults is None else submit_faults.get((bk, op))
+        fault_key = (bk, op, backoff_scope)
+        tracked = None if submit_faults is None else submit_faults.get(fault_key)
         if tracked is None:
             return False
         if self._faults is None:
-            submit_faults.pop((bk, op), None)
+            submit_faults.pop(fault_key, None)
             return False
         ep_id, obs_rev, code, subject_key = tracked
         self._err_rev += 1
@@ -799,12 +830,34 @@ class DispatchCoordinator:
         if resolved or not any(
             f.episode_id == ep_id and f.code == code and f.subject_key == subject_key for f in self._faults.active
         ):
-            submit_faults.pop((bk, op), None)
+            submit_faults.pop(fault_key, None)
         return resolved
 
-    def _record_op_success(self, bk: _iso.BindingKey, op: _iso.OperationKind) -> None:
-        self._arb.record_success(bk, op)
-        self._resolve_submit_fault(bk, op)
+    def _record_op_success(
+        self, bk: _iso.BindingKey, op: _iso.OperationKind, *, backoff_scope: str | None = None
+    ) -> None:
+        self._arb.record_success(bk, op, backoff_scope=backoff_scope)
+        self._resolve_submit_fault(bk, op, backoff_scope=backoff_scope)
+
+    def _notify_external_submit_failure(self, req: _iso.PortRequest[Any], exc: Exception, errs: list[str]) -> None:
+        ext_ids = getattr(self, "_external_req_ids", None)
+        if ext_ids is not None:
+            ext_ids.discard(req.request_id)
+        on_ext_fail = getattr(self, "_on_external_submit_failure", None)
+        if on_ext_fail is None:
+            return
+        try:
+            on_ext_fail(req, exc)
+        except Exception as cb_exc:  # noqa: BLE001 — callback failure must not abort dispatch or roster sync.
+            label = f"external_submit_failure_cb:{req.operation_kind.value}"
+            scope, _ = _supervision_backoff_policy(req.operation_kind, req.payload, external_owner=True)
+            subject_key = _submit_fault_subject_key(req.binding_key, scope)
+            before_len = len(errs)
+            try:
+                self._rec_err(errs, label, cb_exc, subject_key)
+            except Exception:  # noqa: BLE001 — fault recording failure must never abort recovery.
+                if len(errs) == before_len:
+                    errs.append(f"{label}:{type(cb_exc).__name__}")
 
     def _enqueue_claim_reconcile_ref(self, ref: _ClaimRef) -> None:
         if ref.binding_key in self._st.bindings:
@@ -915,21 +968,32 @@ class DispatchCoordinator:
         _req_type(ticket, _ex.LaunchTicket, "launch_ticket")
         self._launches.append(ticket)
 
-    def queue_port_request(self, request: _iso.PortRequest[Any], *, intent: _iso.WorkIntent | None = None) -> None:
+    def _enqueue_port_request(
+        self, request: _iso.PortRequest[Any], *, intent: _iso.WorkIntent | None, external_owner: bool
+    ) -> None:
         if not isinstance(request, _PR):
             raise _k.ValidationError("invalid_port_request", "Expected PortRequest.")
         c, op, bk = _iso.OPERATION_CONTRACTS[request.operation_kind], request.operation_kind, request.binding_key
         if c.requires_send_gate:
             raise _k.ValidationError("commit_claim_requires_send_gate", "Use queue_claim_proposal() for gated ops.")
-        wi = intent or _wi(bk, c.default_service_class, op, op.value, op.value, request.deadline_mono)
+        scope, _ = _supervision_backoff_policy(op, request.payload, external_owner=external_owner)
+        wi = (
+            replace(intent, backoff_scope=scope)
+            if intent is not None
+            else _wi(bk, c.default_service_class, op, op.value, op.value, request.deadline_mono, backoff_scope=scope)
+        )
         self._port_q.append((wi, request))
+        if external_owner:
+            self._external_req_ids.add(request.request_id)
+
+    def queue_port_request(self, request: _iso.PortRequest[Any], *, intent: _iso.WorkIntent | None = None) -> None:
+        self._enqueue_port_request(request, intent=intent, external_owner=False)
 
     def queue_external_port_request(
         self, request: _iso.PortRequest[Any], *, intent: _iso.WorkIntent | None = None
     ) -> None:
         """Queue an externally owned ``PortRequest`` (e.g. ``AgentExecutionSyncSink``) through the arbiter."""
-        self.queue_port_request(request, intent=intent)
-        self._external_req_ids.add(request.request_id)
+        self._enqueue_port_request(request, intent=intent, external_owner=True)
 
     def is_obligation_deferred(
         self, obligation_id: _k.OperationId, *, binding_key: _iso.BindingKey | None = None, now_mono: float
@@ -1201,7 +1265,8 @@ class DispatchCoordinator:
             executor_epoch=st.executor_epoch,
             owner_instance_id=st.instance_id,
         )
-        pend = PendingSendGate(self._oid(), spec, request, work_intent)
+        norm_intent = None if work_intent is None else replace(work_intent, backoff_scope=None)
+        pend = PendingSendGate(self._oid(), spec, request, norm_intent)
         if self._is_deg():
             self._gate_retry_q.append(pend)
             return None
@@ -1516,16 +1581,17 @@ class DispatchCoordinator:
         op = event.operation_kind
         if getattr(meta, "external_owner", False):
             self._external_req_ids.discard(event.request_id)
+            b_scope, b_cap = _supervision_backoff_policy(op, meta.req.payload, external_owner=True)
             if (
                 event.authority_status is _AU.CURRENT
                 and _has_valid_response_payload(event)
                 and event.effect_status in (_EF.COMMITTED, _EF.PROVEN_NO_EFFECT)
             ):
-                self._record_op_success(event.binding_key, op)
+                self._record_op_success(event.binding_key, op, backoff_scope=b_scope)
             elif event.effect_status is _EF.UNKNOWN or (
                 event.authority_status is _AU.CURRENT and not _has_valid_response_payload(event)
             ):
-                self._arb.record_failure(event.binding_key, op, now_mono=now)
+                self._arb.record_failure(event.binding_key, op, now_mono=now, backoff_scope=b_scope, cap_seconds=b_cap)
             return False
         if op is _OP.VALIDATE_AND_RENEW_REGISTRATION:
             self._on_renewal(event, now)
@@ -2671,7 +2737,7 @@ class DispatchCoordinator:
         if self._degraded_observer is not None:
             self._degraded_observer(deg)
 
-    def _sync_roster(self) -> None:
+    def _sync_roster(self, errs: list[str] | None = None) -> None:
         ks = set(self._st.bindings)
         conts = getattr(self, "_outbox_continuations", None)
         stores = (self._roster, self._rhealth) if conts is None else (self._roster, self._rhealth, conts)
@@ -2694,15 +2760,16 @@ class DispatchCoordinator:
                 )
         submit_faults = getattr(self, "_submit_faults", None)
         if submit_faults is not None:
-            for old_bk, old_op in [key for key in submit_faults if key[0] not in ks]:
-                self._resolve_submit_fault(old_bk, old_op, resolution_reason="binding_removed")
+            for old_bk, old_op, old_scope in [key for key in submit_faults if key[0] not in ks]:
+                self._resolve_submit_fault(old_bk, old_op, backoff_scope=old_scope, resolution_reason="binding_removed")
         port_q = getattr(self, "_port_q", None)
         if port_q is not None:
+            target_errs = errs if errs is not None else []
             kept: deque[tuple[_iso.WorkIntent, _iso.PortRequest[Any]]] = deque()
+            removed_external: list[_iso.PortRequest[Any]] = []
             ext_ids = getattr(self, "_external_req_ids", None)
             auth_metas = getattr(self, "_auth_metas", None)
             claim_refs = getattr(self, "_claim_refs", None)
-            on_ext_fail = getattr(self, "_on_external_submit_failure", None)
             for item in port_q:
                 req = item[1]
                 if req.binding_key in ks:
@@ -2713,10 +2780,10 @@ class DispatchCoordinator:
                     if claim_refs is not None:
                         claim_refs.pop(req.request_id, None)
                     if ext_ids is not None and req.request_id in ext_ids:
-                        ext_ids.discard(req.request_id)
-                        if on_ext_fail is not None:
-                            on_ext_fail(req, RuntimeError("binding_removed"))
+                        removed_external.append(req)
             self._port_q = kept
+            for req in removed_external:
+                self._notify_external_submit_failure(req, RuntimeError("binding_removed"), target_errs)
         for bk in self._st.bindings:
             self._roster.setdefault(bk, None)
             self._rhealth.setdefault(bk, RegistrationRenewalHealth(bk))
@@ -3041,7 +3108,7 @@ class DispatchCoordinator:
         errs: list[str] = []
         deg, acks = False, []
         try:
-            self._sync_roster()
+            self._sync_roster(errs)
             self._latch_deg(self._lane.evaluate_degraded_state())
             deg = self._st.admission_degraded.active
             for label, fn in (
@@ -3130,7 +3197,7 @@ class DispatchCoordinator:
                             claim_ref=self._claim_refs.get(r.request_id),
                             auth_acq_id=None if auth_info is None else auth_info[0],
                             auth_expected_rev=None if auth_info is None else auth_info[1],
-                            external_owner=(r.request_id in self._external_req_ids),
+                            external_owner=r.request_id in self._external_req_ids,
                         ),
                         r,
                     )
@@ -3297,17 +3364,25 @@ class DispatchCoordinator:
                     raise TimeoutError("Project request expired before submission")
                 self._port.submit(sub_req, gate_token=gate_tok) if gate_tok is not None else self._port.submit(sub_req)
             except Exception as exc:
-                subject_key = f"{bk.project_id.value}:{bk.binding_gen.value}"
+                ext_owner = bool(getattr(m, "external_owner", False))
+                b_scope, b_cap = _supervision_backoff_policy(op, req.payload, external_owner=ext_owner)
+                subject_key = _submit_fault_subject_key(bk, b_scope)
                 rec: _tm.FaultRecord | None = None
+                before_err_len = len(errs)
                 try:
                     reason_ref = getattr(exc, "reason", None)
                     detail_msg = _safe_exception_detail(exc)
                     submit_details: dict[str, Any] = {
                         "binding_generation": bk.binding_gen.value,
                         "operation_kind": op.value,
+                        "external_owner": ext_owner,
                         "budget_before_submit_ms": max(0, int((dl - cur) * 1000.0)),
                         "budget_after_submit_ms": max(0, int((dl - self._mono()) * 1000.0)),
                     }
+                    if op is _OP.OBSERVE_SCOPE_STATE and isinstance(
+                        raw_scope_kind := getattr(req.payload, "scope_kind", None), str
+                    ):
+                        submit_details["scope_kind"] = raw_scope_kind
                     if isinstance(reason_ref, _k.ReasonRef):
                         submit_details["reason_code"] = reason_ref.qualified
                     if exc.__cause__ is not None:
@@ -3323,21 +3398,28 @@ class DispatchCoordinator:
                     )
                 except Exception:  # noqa: BLE001 — telemetry formatting must never abort recovery.
                     try:
-                        rec = self._rec_err(errs, f"port_submit:{op.value}", exc, subject_key)
+                        if len(errs) == before_err_len:
+                            rec = self._rec_err(errs, f"port_submit:{op.value}", exc, subject_key)
+                        else:
+                            rec = None
                     except Exception:  # noqa: BLE001 — fault store failure must never abort recovery.
-                        errs.append(f"port_submit:{op.value}:{type(exc).__name__}")
+                        if len(errs) == before_err_len:
+                            errs.append(f"port_submit:{op.value}:{type(exc).__name__}")
                         rec = None
                 if rec is not None:
-                    self._submit_faults[(bk, op)] = (rec.episode_id, rec.observation_rev, rec.code, rec.subject_key)
-                self._arb.record_failure(bk, op, now_mono=now)
+                    self._submit_faults[(bk, op, b_scope)] = (
+                        rec.episode_id,
+                        rec.observation_rev,
+                        rec.code,
+                        rec.subject_key,
+                    )
+                self._arb.record_failure(bk, op, now_mono=now, backoff_scope=b_scope, cap_seconds=b_cap)
                 if pend_acq is not None:
                     self._enqueue_claim_reconcile(bk, req, pend_acq, claim_rev=m.claim_rev)
-                elif getattr(m, "external_owner", False):
+                elif ext_owner:
                     if q_req is not None:
                         self._drop_queued_req(q_req)
-                    self._external_req_ids.discard(req.request_id)
-                    if self._on_external_submit_failure is not None:
-                        self._on_external_submit_failure(req, exc)
+                    self._notify_external_submit_failure(req, exc, errs)
                 elif m.auth_acq_id is not None and m.auth_acq_id in self._pending_auths:
                     if q_req is not None:
                         self._drop_queued_req(q_req)

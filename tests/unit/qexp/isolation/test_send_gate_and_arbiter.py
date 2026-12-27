@@ -1005,6 +1005,90 @@ def test_backoff_exponential_cap_success_and_unknown_envelope_no_op() -> None:
     assert arbiter.select([claim_b1], in_flight=(), free_slots=1, now_mono=100.1) == (claim_b1,)
 
 
+def test_arbiter_scoped_backoff_isolation_cap_and_prune() -> None:
+    arbiter = ProjectArbiter()
+    b0, b1 = _binding(0), _binding(1)
+    arbiter.reconcile_bindings([b0, b1])
+
+    default_obs = WorkIntent(b0, "background", OperationKind.OBSERVE_SCOPE_STATE, "obs", ("obs0",))
+    sup_obs = WorkIntent(
+        b0,
+        "background",
+        OperationKind.OBSERVE_SCOPE_STATE,
+        "obs",
+        ("sup0",),
+        backoff_scope="supervisor_attempt_observe",
+    )
+
+    # Back off default scope to 60s; scoped supervisor intent remains immediately selectable.
+    for _ in range(10):
+        arbiter.record_failure(b0, OperationKind.OBSERVE_SCOPE_STATE, now_mono=100.0)
+    assert arbiter._is_backed_off(b0, OperationKind.OBSERVE_SCOPE_STATE, 159.9) is True
+    assert arbiter._is_backed_off(b0, OperationKind.OBSERVE_SCOPE_STATE, 159.9, "supervisor_attempt_observe") is False
+    assert arbiter.select([default_obs, sup_obs], in_flight=(), free_slots=1, now_mono=159.9) == (sup_obs,)
+
+    # Scoped backoff progresses 0.5 -> 1 -> 2 -> 4 -> 5 -> 5 (even across 100 failures).
+    for expected in (0.5, 1.0, 2.0, 4.0, 5.0, 5.0):
+        retry_at = arbiter.record_failure(
+            b0,
+            OperationKind.OBSERVE_SCOPE_STATE,
+            now_mono=200.0,
+            backoff_scope="supervisor_attempt_observe",
+            cap_seconds=5.0,
+        )
+        assert retry_at == pytest.approx(200.0 + expected)
+    for _ in range(100):
+        retry_at = arbiter.record_failure(
+            b0,
+            OperationKind.OBSERVE_SCOPE_STATE,
+            now_mono=200.0,
+            backoff_scope="supervisor_attempt_observe",
+            cap_seconds=5.0,
+        )
+        assert retry_at == pytest.approx(205.0)
+
+    # Exact retry_after boundary is eligible; success resets only that scope to 0.5s.
+    assert arbiter.select([sup_obs], in_flight=(), free_slots=1, now_mono=204.999) == ()
+    assert arbiter.select([sup_obs], in_flight=(), free_slots=1, now_mono=205.0) == (sup_obs,)
+    arbiter.record_success(b0, OperationKind.OBSERVE_SCOPE_STATE, backoff_scope="supervisor_attempt_observe")
+    assert arbiter._is_backed_off(b0, OperationKind.OBSERVE_SCOPE_STATE, 159.9) is True
+    assert arbiter.record_failure(
+        b0,
+        OperationKind.OBSERVE_SCOPE_STATE,
+        now_mono=210.0,
+        backoff_scope="supervisor_attempt_observe",
+        cap_seconds=5.0,
+    ) == pytest.approx(210.5)
+
+    # cap_seconds < BACKOFF_BASE_SECONDS caps even the first failure cleanly.
+    tiny_retry = arbiter.record_failure(
+        b1, OperationKind.COMMIT_TERMINATION_SIGNAL, now_mono=300.0, backoff_scope="tiny", cap_seconds=0.1
+    )
+    assert tiny_retry == pytest.approx(300.1)
+    tiny_intent = WorkIntent(
+        b1, "authority", OperationKind.COMMIT_TERMINATION_SIGNAL, "term", ("t1",), backoff_scope="tiny"
+    )
+    assert arbiter.select([tiny_intent], in_flight=(), free_slots=1, now_mono=300.09) == ()
+    assert arbiter.select([tiny_intent], in_flight=(), free_slots=1, now_mono=300.1) == (tiny_intent,)
+
+    # prune_backoffs preserves scoped keys on "unknown" and prunes removed binding's scoped keys on "healthy".
+    arbiter.reconcile_bindings([b1])
+    arbiter.prune_backoffs(registry_revision=Revision(10), executor_epoch=Epoch(4), envelope="unknown")
+    assert arbiter._is_backed_off(b0, OperationKind.OBSERVE_SCOPE_STATE, 210.4, "supervisor_attempt_observe") is True
+    arbiter.prune_backoffs(registry_revision=Revision(10), executor_epoch=Epoch(4), envelope="healthy")
+    assert arbiter._is_backed_off(b0, OperationKind.OBSERVE_SCOPE_STATE, 210.4, "supervisor_attempt_observe") is False
+    assert arbiter._is_backed_off(b1, OperationKind.COMMIT_TERMINATION_SIGNAL, 300.05, "tiny") is True
+
+    # Validation fails closed on invalid backoff_scope / cap_seconds.
+    with pytest.raises(ValueError, match="backoff_scope"):
+        WorkIntent(b1, "background", OperationKind.OBSERVE_SCOPE_STATE, "obs", ("x",), backoff_scope="")
+    with pytest.raises(ValueError, match="backoff_scope"):
+        arbiter.record_failure(b1, OperationKind.OBSERVE_SCOPE_STATE, now_mono=1.0, backoff_scope=123)  # type: ignore[arg-type]
+    for bad_cap in (0.0, -1.0, float("nan"), BACKOFF_CAP_SECONDS + 1.0, True):
+        with pytest.raises(ValueError, match="cap_seconds"):
+            arbiter.record_failure(b1, OperationKind.OBSERVE_SCOPE_STATE, now_mono=1.0, cap_seconds=bad_cap)  # type: ignore[arg-type]
+
+
 # ---------------------------------------------------------------------------
 # Static Import & Zero-I/O Purity Check
 # ---------------------------------------------------------------------------

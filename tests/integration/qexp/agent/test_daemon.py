@@ -254,6 +254,7 @@ def _make_daemon(
     idle_controller_factory: Any = None,
     log_path: str | Path | None = None,
     periodic_hooks: tuple[Any, ...] = (),
+    clock_mono: Callable[[], float] | None = None,
 ) -> tuple[AgentDaemon, _RecordingPort]:
     actual_port = port or _RecordingPort(record_lock_path=rt["paths"].scheduler_lock)
     cfg = AgentDaemonConfig(
@@ -285,6 +286,7 @@ def _make_daemon(
         commit_lane=commit_lane,
         idle_controller=idle_controller,
         idle_controller_factory=idle_controller_factory,
+        clock_mono=time.monotonic if clock_mono is None else clock_mono,
     )
     return daemon, actual_port
 
@@ -1332,3 +1334,377 @@ def test_agent_init_pep562_lazy_isolation_probe() -> None:
     ) % (repo_src,)
     proc2 = subprocess.run([sys.executable, "-I", "-c", code_daemon], env=env, capture_output=True, text=True)
     assert proc2.returncode == 0, proc2.stderr or proc2.stdout
+
+
+def test_port_submit_failure_reason_always_valid_reason_ref() -> None:
+    from qqtools.plugins.qexp.agent.daemon import _port_submit_failure_reason
+    from qqtools.plugins.qexp.isolation import ContractViolationError
+
+    _VeryLong = type("VeryLong" + "CamelCaseException" * 5, (Exception,), {})
+    _Underscored = type("__Leading__Trailing__", (Exception,), {})
+    _SymbolsOnly = type("___", (Exception,), {})
+
+    assert _port_submit_failure_reason(ContractViolationError("slot_busy")).qualified == (
+        "agent:port_submit_contractviolationerror"
+    )
+    assert _port_submit_failure_reason(TimeoutError("expired")).qualified == "agent:port_submit_timeouterror"
+    long_ref = _port_submit_failure_reason(_VeryLong("boom"))
+    assert long_ref.namespace == "agent" and len(long_ref.code) == 64
+    assert _port_submit_failure_reason(_Underscored("boom")).qualified == "agent:port_submit_leading_trailing"
+    assert _port_submit_failure_reason(_SymbolsOnly("boom")).qualified == "agent:deferred_port_submit_failed"
+
+
+def test_daemon_supervisor_live_cancel_auto_retries_after_repeated_submit_failures(tmp_path: Path) -> None:
+    """End-to-end: real AttemptSupervisor auto-retries ObserveAttempt & CommitTerminationSignal after submit errors."""
+    from qqtools.plugins.qexp.execution import (
+        LaunchIntentRecord,
+        RegistrationRecord,
+        SharedCommitmentState,
+        current_process_identity_parts,
+        list_termination_decisions,
+        write_launch_intent,
+        write_registration,
+    )
+    from qqtools.plugins.qexp.isolation import (
+        CommitTerminationSignalResponsePayload,
+        ContractViolationError,
+        ObserveScopeStateResponsePayload,
+        PublishMachineSnapshotResponsePayload,
+        ValidateAndRenewRegistrationResponsePayload,
+    )
+    from qqtools.plugins.qexp.kernel import (
+        AttemptId,
+        FencingToken,
+        LaunchClaimant,
+        LaunchId,
+        Nonce,
+        PrincipalKind,
+        ProcessIdentity,
+        ProofVerdict,
+        TaskId,
+        TxDecisionStatus,
+        effective_capabilities,
+    )
+    from qqtools.plugins.qexp.machine import (
+        MarkClaimCommitted,
+        MarkLaunchAuthorized,
+        MarkLive,
+        ProvisionalReserveRequest,
+        ReservedProvisional,
+        SendGateCommitted,
+        TransitionApplied,
+    )
+
+    rt = _make_runtime(tmp_path, agent_mode="daemon", loop_interval_s=5.0)
+    proj_id = ProjectId("proj-live-cancel-retry")
+    shared_dir = tmp_path / "shared" / proj_id.value / ".qexp"
+    shared_dir.mkdir(parents=True)
+    binding = ProjectBinding(
+        proj_id, str(shared_dir), _MACH, True, Incarnation("gen-1"), rt["runtime_id"], str(rt["paths"].root)
+    )
+    reg_snap = rt["registry"].upsert_binding(binding)
+    binding_key = BindingKey(rt["runtime_id"], proj_id, binding.binding_generation)
+
+    # Seed a real LIVE responsibility + local launch_intent/registration evidence using a live OS identity.
+    caps = effective_capabilities(PrincipalKind.LIVE_AGENT)
+    host_id, boot_id, pid_ns, cur_pid, cur_ticks = current_process_identity_parts()
+    pgid = os.getpgrp()
+    pgid_obs = os_env.observe_process_identity(pgid)
+    assert pgid_obs.stat is not None
+    proc_id = ProcessIdentity(
+        host_id=host_id,
+        boot_id=boot_id,
+        pid_ns=pid_ns,
+        wrapper_pid=cur_pid,
+        wrapper_start_ticks=cur_ticks,
+        process_group_id=pgid,
+        process_group_start_ticks=pgid_obs.stat.start_time_ticks,
+    )
+    acq_id = AcquisitionId("acq-live-cancel-1")
+    task_id = TaskId("000000000099")
+    attempt_id = AttemptId(task_id, 1)
+    launch_id = LaunchId("launch-live-cancel-1")
+    nonce = Nonce("a" * 32)
+    claimant = LaunchClaimant(
+        runtime_id=rt["runtime_id"],
+        project_id=proj_id,
+        binding_gen=binding.binding_generation,
+        acquisition_id=acq_id,
+        attempt_id=attempt_id,
+        fencing_token=FencingToken(1),
+        launch_id=launch_id,
+        runner_nonce=nonce,
+        host_id=host_id,
+        boot_id=boot_id,
+        pid_ns=pid_ns,
+        wrapper_pid=cur_pid,
+        wrapper_start_ticks=cur_ticks,
+    )
+    write_launch_intent(
+        rt["paths"].root,
+        LaunchIntentRecord(
+            task_id=task_id,
+            attempt_number=1,
+            claimant=claimant,
+            command=("true",),
+            working_directory=str(tmp_path),
+            assigned_gpus=(0,),
+            is_cpu_only=False,
+            consume_winner_proof={
+                "cell_incarnation": "inc-live-cancel-1",
+                "commit_nonce": "b" * 32,
+                "rev": 1,
+                "tx_id": "1" * 32,
+            },
+            created_at=_NOW_UTC,
+        ),
+    )
+    write_registration(
+        rt["paths"].root,
+        RegistrationRecord(
+            project_id=proj_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            attempt_number=1,
+            acquisition_id=acq_id,
+            fencing_token=FencingToken(1),
+            launch_id=launch_id,
+            runner_nonce=nonce,
+            machine_name=_MACH,
+            process_identity=proc_id,
+            assigned_gpus=(0,),
+            is_cpu_only=False,
+            command=("true",),
+            working_directory=str(tmp_path),
+            process_created_at=_NOW_UTC,
+            created_at=_NOW_UTC,
+        ),
+    )
+
+    cap = rt["capacity"]
+    cap.run_cold_start_census(blocking=True)
+    cap.initialize_preemptible_lease_slot(runtime_generation=1, capabilities=caps, blocking=True)
+    r0 = cap.reserve_provisional(
+        ProvisionalReserveRequest(
+            project_id=proj_id,
+            shared_root=shared_dir,
+            machine_name=_MACH,
+            binding_generation=binding.binding_generation,
+            task_id=task_id,
+            group_name=None,
+            lane="gpu",
+            gpu_ids=(0,),
+            cpu_slots=None,
+            admission_role="primary",
+            admitted_as_borrow=False,
+            gpu_limit_gpus=None,
+            group_worker_set_epoch=None,
+            worker_state_epoch=None,
+            expected_registry_revision=reg_snap.revision,
+            acquisition_id=acq_id,
+        ),
+        capabilities=caps,
+        blocking=True,
+    )
+    assert isinstance(r0, ReservedProvisional)
+    r1 = cap.commit_send_gate(
+        acq_id,
+        ExpectedRevision(Revision(r0.record.rev)),
+        capabilities=caps,
+        tx_id=TxId("1" * 32),
+        epoch=Epoch(1),
+        request_id=RequestId("2" * 32),
+        blocking=True,
+    )
+    assert isinstance(r1, SendGateCommitted)
+    r2 = cap.apply_transition(
+        acq_id,
+        ExpectedRevision(Revision(r1.record.rev)),
+        MarkClaimCommitted(attempt_id, 1, FencingToken(1), TxId("1" * 32)),
+        capabilities=caps,
+        blocking=True,
+    )
+    assert isinstance(r2, TransitionApplied)
+    r3 = cap.apply_transition(
+        acq_id,
+        ExpectedRevision(Revision(r2.record.rev)),
+        MarkLaunchAuthorized(launch_id, True),
+        capabilities=caps,
+        blocking=True,
+    )
+    assert isinstance(r3, TransitionApplied)
+    r4 = cap.apply_transition(
+        acq_id,
+        ExpectedRevision(Revision(r3.record.rev)),
+        MarkLive(proc_id, _NOW_UTC),
+        capabilities=caps,
+        blocking=True,
+    )
+    assert isinstance(r4, TransitionApplied)
+
+    # Fail twice on attempt ObserveScopeState and twice on CommitTerminationSignal before succeeding.
+    failures_remaining: dict[OperationKind, list[Exception]] = {
+        OperationKind.OBSERVE_SCOPE_STATE: [
+            ContractViolationError("slot_wait_timeout_1"),
+            TimeoutError("slot_wait_timeout_2"),
+        ],
+        OperationKind.COMMIT_TERMINATION_SIGNAL: [
+            TimeoutError("term_submit_timeout_1"),
+            OSError("term_submit_oserr_2"),
+        ],
+    }
+
+    def _ok_payload(request: PortRequest[Any]) -> Any:
+        op = request.operation_kind
+        if op is OperationKind.VALIDATE_AND_RENEW_REGISTRATION:
+            return ValidateAndRenewRegistrationResponsePayload(
+                "renew", _MACH, binding.binding_generation, Revision(1), True, None
+            )
+        if op is OperationKind.PUBLISH_MACHINE_SNAPSHOT:
+            return PublishMachineSnapshotResponsePayload(_MACH, Revision(1))
+        if op is OperationKind.OBSERVE_SCOPE_STATE:
+            sk = getattr(request.payload, "scope_kind", "attempt")
+            if sk == "attempt":
+                return ObserveScopeStateResponsePayload(
+                    scope_kind="attempt",
+                    verdict=ProofVerdict.VERIFIED,
+                    summary_entries={
+                        "attempt_status": "running",
+                        "terminate_running": "true",
+                        "shared_settled": "false",
+                        "observed_at": _NOW_UTC,
+                    },
+                )
+            return ObserveScopeStateResponsePayload(
+                scope_kind=sk, verdict=ProofVerdict.VERIFIED, scope_vector_digest=Digest("c" * 64)
+            )
+        if op is OperationKind.COMMIT_TERMINATION_SIGNAL:
+            pl = request.payload
+            return CommitTerminationSignalResponsePayload(
+                pl.task_id, pl.attempt_id, pl.decision_id, TxDecisionStatus.COMMITTED
+            )
+        return None
+
+    class _FlakyCancelPort(_RecordingPort):
+        def submit(self, request: PortRequest[Any], *, gate_token: Any = None) -> SubmitReceipt:
+            op = request.operation_kind
+            is_attempt_obs = (
+                op is OperationKind.OBSERVE_SCOPE_STATE and getattr(request.payload, "scope_kind", None) == "attempt"
+            )
+            if (is_attempt_obs or op is OperationKind.COMMIT_TERMINATION_SIGNAL) and failures_remaining.get(op):
+                raise failures_remaining[op].pop(0)
+            receipt = super().submit(request, gate_token=gate_token)
+            self._events_to_emit.append(
+                PortEvent(
+                    request_id=request.request_id,
+                    tx_id=request.tx_id,
+                    operation_kind=request.operation_kind,
+                    binding_key=request.binding_key,
+                    executor_epoch=self._epoch,
+                    registry_revision=request.registry_revision,
+                    authority_status=AuthorityStatus.CURRENT,
+                    effect_status=EffectStatus.COMMITTED,
+                    reason=None,
+                    payload=_ok_payload(request),
+                    worker_slot=0,
+                    latency_ms=1.0,
+                )
+            )
+            return receipt
+
+    port = _FlakyCancelPort(record_lock_path=rt["paths"].scheduler_lock)
+    lane = LocalCommitLane(rt["capacity"], slow_threshold_s=1.0)
+    sync_sink = AgentExecutionSyncSink(
+        port,
+        binding_resolver=lambda _pid: BindingContext(binding_key, str(shared_dir), reg_snap.revision, True),
+    )
+    resp_sink = AgentResponsibilitySink(
+        rt["capacity"],
+        lane,
+        owner_instance_id=_INST_1,
+        executor_epoch=Epoch(1),
+        registry_revision=reg_snap.revision,
+    )
+    consumed_sync: list[Any] = []
+    orig_poll = sync_sink.poll_results
+
+    def _spy_poll(*, max_items: int = 64) -> Any:
+        batch = orig_poll(max_items=max_items)
+        consumed_sync.extend(batch)
+        return batch
+
+    sync_sink.poll_results = _spy_poll  # type: ignore[method-assign]
+
+    now_box = [100.0]
+
+    supervisor = AttemptSupervisor(
+        machine_root=rt["paths"].root,
+        instance_id=_INST_1,
+        capabilities=caps,
+        responsibilities=resp_sink,
+        sync_sink=sync_sink,
+        locks=LockHierarchy(),
+        storage=DurableStore(),
+        monotonic_fn=lambda: now_box[0],
+    )
+
+    def _advance_clock(_now: float) -> None:
+        # Advance >1.0s (past 0.5s/1.0s arbiter backoffs) while staying under supervisor's 5.0s observation TTL.
+        now_box[0] += 1.2
+
+    # Stub OS signaling and guard os.killpg so pytest's process group can never receive a real signal.
+    from qqtools.plugins.qexp.execution import termination as _term
+
+    real_step_signal = _term.step_termination_signal
+    signaled: list[tuple[int, int]] = []
+
+    def _safe_step_signal(*args: Any, **kwargs: Any) -> Any:
+        kwargs["signal_fn"] = lambda pg, s: (signaled.append((pg, s)), "delivered")[1]
+        return real_step_signal(*args, **kwargs)
+
+    real_killpg = os.killpg
+
+    def _guard_killpg(pg: int, sig: int) -> None:
+        if sig == 0:
+            real_killpg(pg, 0)
+            return
+        raise AssertionError(f"unexpected real os.killpg({pg}, {sig})")
+
+    with (
+        patch("os.killpg", side_effect=_guard_killpg),
+        patch("qqtools.plugins.qexp.execution.termination.step_termination_signal", side_effect=_safe_step_signal),
+        patch(
+            "qqtools.plugins.qexp.agent.reactor.AgentReactor._poll_wait",
+            lambda _self, _timeout_s: (time.sleep(0.005), [])[1],
+        ),
+    ):
+        daemon, _ = _make_daemon(
+            rt,
+            instance_id=_INST_1,
+            port=port,
+            commit_lane=lane,
+            supervisor=supervisor,
+            periodic_hooks=(_advance_clock,),
+            clock_mono=lambda: now_box[0],
+        )
+        res = daemon.run(max_ticks=30)
+
+    assert res.admitted is True
+    assert failures_remaining[OperationKind.OBSERVE_SCOPE_STATE] == []
+    assert failures_remaining[OperationKind.COMMIT_TERMINATION_SIGNAL] == []
+    unknown_reasons = {
+        r.reason.qualified for r in consumed_sync if r.effect_status is EffectStatus.UNKNOWN and r.reason
+    }
+    assert {
+        "agent:port_submit_contractviolationerror",
+        "agent:port_submit_timeouterror",
+        "agent:port_submit_oserror",
+    } <= unknown_reasons
+    assert not sync_sink.inflight_keys()
+    assert not supervisor._pending_sync
+    rec_after = cap.get_responsibility(acq_id)
+    assert rec_after is not None and rec_after.state.value == "TERMINATING"
+    decisions = list_termination_decisions(rt["paths"].root, proj_id, attempt_id, storage=DurableStore())
+    assert len(decisions) == 1
+    assert decisions[0].shared_commitment is SharedCommitmentState.COMMITTED
+    assert any(sig == int(signal.SIGTERM) for _, sig in signaled)

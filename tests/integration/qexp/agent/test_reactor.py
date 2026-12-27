@@ -2903,3 +2903,70 @@ def test_capacity_blocked_gpu_unblocks_on_snapshot_commit_and_bounded_expiry(tmp
         launcher.close()
         lane.stop()
         port.close()
+
+
+def test_external_attempt_observe_none_payload_does_not_poison_scheduler_proof_or_backoff(tmp_path: Path) -> None:
+    """External attempt observe failures with payload=None consumed by sync_sink must not poison scheduler state."""
+    from qqtools.plugins.qexp.agent.dispatch import RegistrationRenewalHealth
+    from qqtools.plugins.qexp.agent.state import PrimaryEmptinessProof
+    from qqtools.plugins.qexp.agent.sync_adapter import AgentExecutionSyncSink, BindingContext
+    from qqtools.plugins.qexp.execution import ObserveAttemptRequest
+    from qqtools.plugins.qexp.kernel import AttemptId, FencingToken, Revision, TaskId
+
+    paths, rid, ledger = _mk_runtime(tmp_path)
+    b1 = _binding(rid, 1, tmp_path)
+    st = _state(rid, [b1], agent_mode="daemon", loop_interval_s=5.0, census=True)
+    bk1 = next(iter(st.bindings))
+    port = FakePort()
+    lane = LocalCommitLane(ledger)
+    launcher = DetachedRunnerLauncher()
+    sync_sink = AgentExecutionSyncSink(
+        port,
+        binding_resolver=lambda _pid: BindingContext(bk1, b1.shared_root, Revision(1), True),
+    )
+    dispatch = DispatchCoordinator(
+        st,
+        port,
+        lane,
+        ledger=ledger,
+        launcher=launcher,
+        machine_name=MACH_1,
+        runtime_root=paths.root,
+        available_gpus=(0,),
+        runner_argv_builder=lambda **_kw: ("/usr/bin/python3",),
+    )
+    sync_sink.set_submitter(dispatch.queue_external_port_request)
+    reactor = AgentReactor(st, port, lane, dispatch, launcher=launcher, execution_sync_sink=sync_sink)
+    try:
+        dispatch._sync_roster()
+        dispatch._snaps[bk1].due = 999.0
+        entry = st.bindings[bk1]
+        entry.snapshot_instance_id = st.instance_id
+        dispatch._rhealth[bk1] = dispatch._rhealth.get(bk1) or RegistrationRenewalHealth(bk1)
+        dispatch._rhealth[bk1].status = "renewed"
+        dispatch._rhealth[bk1].last_renewed_mono = 10.0
+        entry.scope_vector_digest = DIG_1
+        proof = PrimaryEmptinessProof(bk1, Revision(1), 0, DIG_1, 10.0)
+        entry.primary_emptiness_proof = proof
+        reactor._last_res_obs_mono[bk1] = 10.0
+
+        tid = TaskId("000000000011")
+        ticket = sync_sink.submit_observe_attempt(
+            ObserveAttemptRequest(bk1.project_id, tid, AttemptId(tid, 1), AcquisitionId("acq-ext-1"), FencingToken(1))
+        )
+        # Submit via dispatch tick, then return UNKNOWN event with payload=None (worker exit/timeout shape).
+        reactor.run_once(now_mono=10.1, now_wall=1_766_365_210.0)
+        sent = next(r for r, _ in port.submitted if r.request_id == ticket.request_id)
+        port.queue_event(sent, effect=EffectStatus.UNKNOWN, payload=None)
+        reactor.run_once(now_mono=10.2, now_wall=1_766_365_210.0)
+
+        results = sync_sink.poll_results()
+        assert len(results) == 1 and results[0].request_id == ticket.request_id
+        assert entry.primary_emptiness_proof == proof
+        assert entry.scope_vector_digest == DIG_1
+        assert bk1 not in reactor._obs_backoff_until
+    finally:
+        reactor.close()
+        launcher.close()
+        lane.stop()
+        port.close()

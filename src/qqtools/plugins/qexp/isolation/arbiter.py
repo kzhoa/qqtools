@@ -40,6 +40,23 @@ def _require_finite_mono(value: float, name: str) -> float:
     return result
 
 
+def _validate_backoff_scope(backoff_scope: str | None) -> str | None:
+    if backoff_scope is None:
+        return None
+    if type(backoff_scope) is not str or not backoff_scope:
+        raise ValueError(f"backoff_scope must be a non-empty str or None, got {backoff_scope!r}.")
+    return backoff_scope
+
+
+def _validate_cap_seconds(cap_seconds: float | None) -> float:
+    if cap_seconds is None:
+        return BACKOFF_CAP_SECONDS
+    cap = _require_finite_mono(cap_seconds, "cap_seconds")
+    if cap <= 0.0 or cap > BACKOFF_CAP_SECONDS:
+        raise ValueError(f"cap_seconds must be in (0, {BACKOFF_CAP_SECONDS}], got {cap!r}.")
+    return cap
+
+
 @dataclass(frozen=True, slots=True)
 class WorkIntent:
     """Pure scheduling intent submitted to ``ProjectArbiter.select()``."""
@@ -50,6 +67,7 @@ class WorkIntent:
     work_family: str
     work_key: tuple[str, ...]
     deadline_mono: float | None = None
+    backoff_scope: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.binding_key) is not BindingKey:
@@ -68,6 +86,7 @@ class WorkIntent:
             raise ValueError(f"WorkIntent.work_key must be tuple, got {type(self.work_key).__name__}.")
         if self.deadline_mono is not None:
             _require_finite_mono(self.deadline_mono, "WorkIntent.deadline_mono")
+        _validate_backoff_scope(self.backoff_scope)
 
 
 def _is_urgent_authority(intent: WorkIntent, now_mono: float) -> bool:
@@ -156,7 +175,7 @@ class ProjectArbiter:
             class_cursors={cls: None for cls in _SERVICE_CLASSES},
             snapshot_boost_cursor=None,
         )
-        self._backoffs: dict[tuple[BindingKey, OperationKind], tuple[int, float]] = {}
+        self._backoffs: dict[tuple[BindingKey, OperationKind, str | None], tuple[int, float]] = {}
         self._last_pruned_registry_revision: Revision | None = None
         self._last_pruned_executor_epoch: Epoch | None = None
 
@@ -235,7 +254,7 @@ class ProjectArbiter:
             for idx, intent in enumerate(intents):
                 if intent.binding_key in blocked:
                     continue
-                if self._is_backed_off(intent.binding_key, intent.operation_kind, now):
+                if self._is_backed_off(intent.binding_key, intent.operation_kind, now, intent.backoff_scope):
                     continue
                 eligible.append((idx, intent))
             if not eligible:
@@ -269,29 +288,40 @@ class ProjectArbiter:
         operation_kind: OperationKind,
         *,
         now_mono: float,
+        backoff_scope: str | None = None,
+        cap_seconds: float | None = None,
     ) -> float:
-        """Record a failure and apply capped exponential backoff (0.5s * 2^n, cap 60s)."""
+        """Record a failure and apply capped exponential backoff (0.5s * 2^n, default cap 60s)."""
         if type(binding_key) is not BindingKey:
             raise ValueError(f"Expected BindingKey, got {type(binding_key).__name__}.")
         if type(operation_kind) is not OperationKind:
             raise ValueError(f"Expected OperationKind, got {type(operation_kind).__name__}.")
+        scope = _validate_backoff_scope(backoff_scope)
+        effective_cap = _validate_cap_seconds(cap_seconds)
         now = _require_finite_mono(now_mono, "now_mono")
-        key = (binding_key, operation_kind)
+        key = (binding_key, operation_kind, scope)
         prior_failures, _ = self._backoffs.get(key, (0, 0.0))
         failures = prior_failures + 1
         exponent = min(failures - 1, _MAX_BACKOFF_EXPONENT)
-        delay = min(BACKOFF_CAP_SECONDS, BACKOFF_BASE_SECONDS * (BACKOFF_FACTOR**exponent))
+        delay = min(effective_cap, BACKOFF_BASE_SECONDS * (BACKOFF_FACTOR**exponent))
         retry_after = now + delay
         self._backoffs[key] = (failures, retry_after)
         return retry_after
 
-    def record_success(self, binding_key: BindingKey, operation_kind: OperationKind) -> None:
-        """Clear backoff state for ``(binding_key, operation_kind)`` after success."""
+    def record_success(
+        self,
+        binding_key: BindingKey,
+        operation_kind: OperationKind,
+        *,
+        backoff_scope: str | None = None,
+    ) -> None:
+        """Clear backoff state for ``(binding_key, operation_kind, backoff_scope)`` after success."""
         if type(binding_key) is not BindingKey:
             raise ValueError(f"Expected BindingKey, got {type(binding_key).__name__}.")
         if type(operation_kind) is not OperationKind:
             raise ValueError(f"Expected OperationKind, got {type(operation_kind).__name__}.")
-        self._backoffs.pop((binding_key, operation_kind), None)
+        scope = _validate_backoff_scope(backoff_scope)
+        self._backoffs.pop((binding_key, operation_kind, scope), None)
 
     def prune_backoffs(
         self,
@@ -318,8 +348,14 @@ class ProjectArbiter:
         self._last_pruned_registry_revision = registry_revision
         self._last_pruned_executor_epoch = executor_epoch
 
-    def _is_backed_off(self, binding_key: BindingKey, operation_kind: OperationKind, now_mono: float) -> bool:
-        entry = self._backoffs.get((binding_key, operation_kind))
+    def _is_backed_off(
+        self,
+        binding_key: BindingKey,
+        operation_kind: OperationKind,
+        now_mono: float,
+        backoff_scope: str | None = None,
+    ) -> bool:
+        entry = self._backoffs.get((binding_key, operation_kind, backoff_scope))
         if entry is None:
             return False
         _, retry_after = entry
