@@ -37,6 +37,15 @@ def test_irreps_from_lmax_parities():
         qo3.Irreps.from_degrees([-1, 0])
 
 
+def test_irreps_sort_odd_before_even_within_each_degree():
+    assert qo3.Irrep("1o") < qo3.Irrep("1e")
+    assert qo3.Irrep("1e") > qo3.Irrep("1o")
+    result = qo3.Irreps("2e+1o+2o+1e").sort()
+    assert result.irreps == qo3.Irreps("1o+1e+2o+2e")
+    assert result.indices == (1, 3, 2, 0)
+    assert result.inverse == (3, 0, 2, 1)
+
+
 def test_irrep_product_and_o3_representation():
     torch.manual_seed(0)
     assert qo3.Irrep("1o") * qo3.Irrep("1o") == (qo3.Irrep("0e"), qo3.Irrep("1e"), qo3.Irrep("2e"))

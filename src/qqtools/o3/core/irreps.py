@@ -85,11 +85,11 @@ class Irrep(tuple):
 
     def __lt__(self, other) -> bool:
         other = Irrep(other)
-        return (self[0], -self[1]) < (other[0], -other[1])
+        return tuple.__lt__(self, other)
 
     def __gt__(self, other) -> bool:
         other = Irrep(other)
-        return (self[0], -self[1]) > (other[0], -other[1])
+        return tuple.__gt__(self, other)
 
     def __mul__(self, other) -> tuple[Irrep, ...]:
         other = Irrep(other)
