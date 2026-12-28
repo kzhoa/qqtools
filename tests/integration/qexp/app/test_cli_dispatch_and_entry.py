@@ -1698,7 +1698,7 @@ def test_init_obs_bootstrap_catalog_clear_stdout_tty_color_and_cwd_paths() -> No
         assert "\x1b[" in out_q
         plain_q = strip_ansi(out_q)
         assert "Observation incomplete" not in plain_q
-        assert "● Queue · queued · 1 machine" in plain_q and "◀═" in plain_q
+        assert "● Queue · queued · 1 machine" in plain_q and "GPU queue (1)" in plain_q
         assert "Waiting on dependencies" in plain_q
         assert f"after {tid1}" in plain_q
 

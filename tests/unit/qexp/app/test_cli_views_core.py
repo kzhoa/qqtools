@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from qqtools.plugins.qexp.app.cli.output import (
     views_queue,
     views_task,
 )
-from qqtools.plugins.qexp.app.cli.output.components import strip_ansi
+from qqtools.plugins.qexp.app.cli.output.components import display_width, strip_ansi
 from qqtools.plugins.qexp.app.commands.models import (
     BatchMutationItem,
     BatchMutationResult,
@@ -1092,10 +1093,11 @@ def test_r1_fixes_real_producer_dtos_and_edge_cases() -> None:
         ),
         _PLAIN,
     )
-    assert "◀═" in q_real
-    assert "[ t-q-1 train-a 1G ]" in q_real
-    assert "waiting for capacity · GPU busy" in q_real
-    assert "Gather: g3: ARMING" in q_real
+    assert "Machines" in q_real
+    assert "g3  [ □ 1/1 unreserved ]  1 waiting" in q_real
+    assert "GPU queue (1)  rank order (first-fit)" in q_real
+    assert "#1  t-q-1  train-a  1G" in q_real
+    assert "group sweep · waiting for capacity · GPU busy" in q_real
     assert "Gather: g3: ARMING" in q_real
 
     diag_real = views_health.render_scheduler_diagnostics(
@@ -1414,18 +1416,17 @@ def test_visual_polish_queue_lanes_ps_hero_submission_and_why() -> None:
         ),
     )
 
-    # Wide Unicode lane diagram: sorted by rank (#0 before #2), honest aggregate GPU bar, aligned arrows
+    # Wide Unicode compact queue view: top Machines strip + deduplicated rank-ordered GPU queue
     wide = strip_ansi(views_queue.render_queue(q_view, _TTY_120))
     assert "● Queue · queued · 1 machine · 1/2 GPUs unreserved · 4 queued" in wide
     assert "GPU 0" not in wide and "GPU 1" not in wide  # never fabricate per-device occupancy
-    assert "[ ■□ 1/2 unreserved ]" in wide
-    assert "◀═" in wide
-    arrow_cols = {line.index("◀═") for line in wide.splitlines() if "◀═" in line}
-    assert len(arrow_cols) == 1  # all ◀═ arrows aligned to exact same column
+    assert "Machines" in wide
+    assert "gpu-01  [ ■□ 1/2 unreserved ]  2 waiting" in wide
+    assert "GPU queue (2)  rank order (first-fit)" in wide
     assert wide.index("t-front-0001") < wide.index("t-second-002")
     assert "waiting for GPUs" in wide
     assert "Waiting on dependencies" in wide
-    assert "t-dep-000003  eval-ckpt (1G)" in wide and "after t-second-002" in wide
+    assert "#3  t-dep-000003  eval-ckpt  1G" in wide and "after t-second-002" in wide
     assert "CPU" in wide and "t-cpu-000004" in wide
     assert "Next: qexp why t-front-0001" in wide
 
@@ -1494,13 +1495,14 @@ def test_visual_polish_queue_lanes_ps_hero_submission_and_why() -> None:
     # 8-GPU host at 40 cols stays narrow-safe without overflowing the bar line
     narrow40 = RenderContext(format="human", details=False, color=False, unicode=True, terminal_width=40, is_tty=False)
     out40 = views_queue.render_queue(multi_q, narrow40)
-    worker_a_line = next(ln for ln in out40.splitlines() if ln.startswith("worker-a"))
+    worker_a_line = next(ln for ln in out40.splitlines() if ln.strip().startswith("worker-a"))
     assert len(worker_a_line) <= 40
 
     # Strict ASCII mode emits ZERO non-ASCII characters across core views
     ascii_ctx = RenderContext(format="human", details=False, color=True, unicode=False, terminal_width=100, is_tty=True)
     ascii_q = strip_ansi(views_queue.render_queue(q_view, ascii_ctx))
-    assert "<==" in ascii_q and "◀═" not in ascii_q
+    assert "GPU queue (2)  rank order (first-fit)" in ascii_q and "◀═" not in ascii_q
+    assert "[ #. 1/2 unreserved ]" in ascii_q
     assert all(ord(c) < 128 for c in ascii_q)
     assert all(
         ord(c) < 128 for c in strip_ansi(views_queue.render_queue(QueueView(coverage=inc_cov, machines=()), ascii_ctx))
@@ -1802,7 +1804,7 @@ def test_all_output_kinds_ascii_fallback_and_queue_narrow_pool_dep_honesty() -> 
             local_agent_running=True,
         )
         narrow_out = views_queue.render_queue(dep_payload, ctx40)
-        assert "(4C)" in narrow_out and "(1C)" in narrow_out
+        assert "  4C" in narrow_out and "  1C" in narrow_out
         for line in narrow_out.splitlines():
             if line.startswith("Next: "):
                 continue
@@ -2642,3 +2644,1145 @@ def test_queue_rendering_partial_gpu_coverage_unreserved_and_gpu_capacity_known(
     legacy_out = strip_ansi(views_queue.render_queue(legacy_dict_payload, _TTY_120))
     assert "1 machine · 1/2 GPUs unreserved · 0 queued" in legacy_out
     assert "[ ■□ 1/2 unreserved ]" in legacy_out
+
+
+def test_queue_compact_dedup_rank_hint_roles_gather_and_json_parity() -> None:
+    from qqtools.plugins.qexp.app.cli.output import CliOutput, render
+
+    # 1. 5-machine shared-pool Project (g1..g5) with 5 queued GPU tasks: deduplicated, compact, exact pools.
+    t1 = {
+        "task_id": "kj1xf8tbg4vq",
+        "name": "ZF-ARCH-01-W1B-mu-M_Q-600ep-L1-s233",
+        "group_name": "zf-arch-01-w1b",
+        "owner_key": "group.zf-arch-01-w1b",
+        "lane": "gpu",
+        "width": 1,
+        "queue_rank": 74,
+        "status": "waiting_capacity",
+        "reasons": ("waiting_gpus",),
+    }
+    t2 = {
+        "task_id": "0k6nede4mq65",
+        "name": "ZF-ARCH-01-W1B-r2-R_S-COM-600ep-L1-s233",
+        "group_name": "zf-arch-01-w1b",
+        "owner_key": "group.zf-arch-01-w1b",
+        "lane": "gpu",
+        "width": 1,
+        "queue_rank": 75,
+        "status": "waiting_capacity",
+        "reasons": ("waiting_gpus",),
+    }
+    t3 = {
+        "task_id": "ybsp6ay22xwg",
+        "name": "ZF-3D-01-Official-Baseline-ScoreDenoise-12-set",
+        "group_name": "zf-3d-01-official-eval",
+        "owner_key": "group.zf-3d-01-official-eval",
+        "lane": "gpu",
+        "width": 1,
+        "queue_rank": 88,
+        "status": "waiting_capacity",
+        "reasons": ("waiting_gpus",),
+    }
+    t4 = {
+        "task_id": "asdn12345678",
+        "name": "ZF-3D-01-Official-Baseline-ASDN-12-set",
+        "group_name": "zf-3d-01-official-eval",
+        "owner_key": "group.zf-3d-01-official-eval",
+        "lane": "gpu",
+        "width": 1,
+        "queue_rank": 89,
+        "status": "waiting_capacity",
+        "reasons": ("waiting_gpus",),
+    }
+    t5 = {
+        "task_id": "spcf12345678",
+        "name": "ZF-3D-01-Official-Baseline-StraightPCF-12-set",
+        "group_name": "zf-3d-01-official-eval",
+        "owner_key": "group.zf-3d-01-official-eval",
+        "lane": "gpu",
+        "width": 1,
+        "queue_rank": 90,
+        "status": "waiting_capacity",
+        "reasons": ("waiting_gpus",),
+    }
+    five_machine_view = QueueView(
+        coverage=_cov(),
+        meta=_meta(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1, 2, 3),
+                usable_gpus=0,
+                free_cpus=8,
+                candidates=(t3, t4, t5),
+            ),
+            QueueMachineSummary(
+                machine_name="g2",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1, 2, 3),
+                usable_gpus=0,
+                free_cpus=8,
+                candidates=(t3, t4, t5),
+            ),
+            QueueMachineSummary(
+                machine_name="g3",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1),
+                usable_gpus=0,
+                free_cpus=8,
+                candidates=(t3, t4, t5),
+            ),
+            QueueMachineSummary(
+                machine_name="g4",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1),
+                usable_gpus=0,
+                free_cpus=8,
+                candidates=(t1, t2, t3, t4, t5),
+            ),
+            QueueMachineSummary(
+                machine_name="g5",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1, 2, 3),
+                usable_gpus=0,
+                free_cpus=8,
+                candidates=(t1, t2, t3, t4, t5),
+            ),
+        ),
+    )
+
+    out_120 = strip_ansi(views_queue.render_queue(five_machine_view, _TTY_120))
+    assert out_120.count("kj1xf8tbg4vq") == 2  # once in GPU queue, once in Next: qexp why
+    assert out_120.count("ybsp6ay22xwg") == 1
+    assert out_120.count("asdn12345678") == 1
+    assert out_120.count("spcf12345678") == 1
+    assert "[g4,g5]" in out_120
+    assert "[g1\u2013g5]" in out_120
+    assert "3 waiting" in out_120 and "5 waiting" in out_120
+    assert "more GPU tasks" not in out_120
+    assert len(out_120.splitlines()) <= 28
+    assert out_120.index("kj1xf8tbg4vq") < out_120.index("0k6nede4mq65") < out_120.index("ybsp6ay22xwg")
+    assert "ScoreDenoise-12-set" in out_120 and "ASDN-12-set" in out_120 and "StraightPCF-12-set" in out_120
+
+    ctx_80_tty = RenderContext(format="human", color=True, unicode=True, terminal_width=80, is_tty=True)
+    out_80 = strip_ansi(views_queue.render_queue(five_machine_view, ctx_80_tty))
+    assert "ScoreDenoise-12-set" in out_80 and "ASDN-12-set" in out_80 and "StraightPCF-12-set" in out_80
+    assert "[ 0/4 unreserved ]" in out_80 and "[ 0/2 unreserved ]" in out_80
+    for line in out_80.splitlines():
+        if not line.startswith("Next: "):
+            assert display_width(line) <= 79, f"80-col line exceeded eff_width 79: {line!r}"
+
+    # JSON output remains byte-for-byte identical between brief and --details.
+    json_brief = render(CliOutput(OutputKind.QUEUE, five_machine_view), RenderContext(format="json", details=False))
+    json_det = render(CliOutput(OutputKind.QUEUE, five_machine_view), RenderContext(format="json", details=True))
+    assert json_brief == json_det
+
+    # 2. Global rank-first Next: qexp why across GPU/CPU/Dependencies, tie-breaking, and unranked/paused fallback.
+    rank_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=(
+                    {"task_id": "t-gpu-88", "lane": "gpu", "width": 1, "queue_rank": 88, "status": "waiting_gpus"},
+                    {
+                        "task_id": "t-dep-05",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 5,
+                        "status": "dependencies_waiting",
+                        "blocking_dependencies": ("t-up-01",),
+                    },
+                ),
+            ),
+            QueueMachineSummary(
+                machine_name="g2",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=(
+                    {"task_id": "t-cpu-02b", "lane": "cpu", "width": 1, "queue_rank": 2, "status": "waiting_cpus"},
+                    {"task_id": "t-cpu-02a", "lane": "cpu", "width": 1, "queue_rank": 2, "status": "waiting_cpus"},
+                ),
+            ),
+        ),
+    )
+    rank_out = views_queue.render_queue(rank_view, _PLAIN)
+    assert "Next: qexp why t-cpu-02a" in rank_out
+
+    dep_wins_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=(
+                    {"task_id": "t-gpu-88", "lane": "gpu", "width": 1, "queue_rank": 88, "status": "waiting_gpus"},
+                    {
+                        "task_id": "t-dep-05",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 5,
+                        "status": "dependencies_waiting",
+                        "blocking_dependencies": ("t-up-01",),
+                    },
+                ),
+            ),
+        ),
+    )
+    assert "Next: qexp why t-dep-05" in views_queue.render_queue(dep_wins_view, _PLAIN)
+
+    paused_only_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1, 2, 3),
+                usable_gpus=0,
+                candidates=(),
+            ),
+        ),
+        paused_queued_task_ids=("t-paused-only",),
+    )
+    paused_only_out = views_queue.render_queue(paused_only_view, _PLAIN)
+    assert "Next: qexp why t-paused-only" in paused_only_out
+    assert "idle" not in paused_only_out  # saturated 0/4 unreserved machine must never be labeled idle
+
+    # Unranked fallback selects the first observed ID (original order, not lexicographically smallest).
+    unranked_order_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=(
+                    {"task_id": "zzzzzzzzzzzz", "lane": "gpu", "width": 1, "status": "waiting_gpus"},
+                    {"task_id": "aaaaaaaaaaaa", "lane": "gpu", "width": 1, "status": "waiting_gpus"},
+                ),
+            ),
+        ),
+    )
+    assert "Next: qexp why zzzzzzzzzzzz" in views_queue.render_queue(unranked_order_view, _PLAIN)
+
+    # Conflicting ranks across machines under UNVERIFIED coverage retain the lowest rank consistently with Next:.
+    conflict_rank_view = QueueView(
+        coverage=_cov(CoverageState.UNVERIFIED, ReasonRef("projections", "coverage_vector_changed")),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=(
+                    {
+                        "task_id": "ta0000000001",
+                        "name": "task-a",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 88,
+                        "status": "waiting_gpus",
+                    },
+                    {
+                        "task_id": "tb0000000002",
+                        "name": "task-b",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 4,
+                        "status": "waiting_gpus",
+                    },
+                ),
+            ),
+            QueueMachineSummary(
+                machine_name="g2",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=(
+                    {
+                        "task_id": "ta0000000001",
+                        "name": "task-a",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 1,
+                        "status": "waiting_gpus",
+                    },
+                ),
+            ),
+        ),
+    )
+    conflict_out = views_queue.render_queue(conflict_rank_view, _PLAIN)
+    assert "#1  ta0000000001" in conflict_out
+    assert "#88" not in conflict_out
+    assert conflict_out.index("ta0000000001") < conflict_out.index("tb0000000002")
+    assert "Next: qexp why ta0000000001" in conflict_out
+
+    # Cross-section mixed observations (dependencies_waiting on g1 + waiting_gpus on g2 under UNVERIFIED)
+    # consolidate into one row with the lowest rank and diverging reasons rather than duplicating across sections.
+    mixed_sec_view = QueueView(
+        coverage=_cov(CoverageState.UNVERIFIED, ReasonRef("projections", "coverage_vector_changed")),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=(
+                    {
+                        "task_id": "tmix00000001",
+                        "name": "mixed-dep-gpu",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 88,
+                        "status": "dependencies_waiting",
+                        "blocking_dependencies": ("t-up-01",),
+                    },
+                ),
+            ),
+            QueueMachineSummary(
+                machine_name="g2",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=(
+                    {
+                        "task_id": "tmix00000001",
+                        "name": "mixed-dep-gpu",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 1,
+                        "status": "waiting_gpus",
+                    },
+                ),
+            ),
+        ),
+    )
+    mixed_sec_out = views_queue.render_queue(mixed_sec_view, _PLAIN)
+    assert mixed_sec_out.count("mixed-dep-gpu") == 1
+    assert "#1  tmix00000001" in mixed_sec_out and "#88" not in mixed_sec_out
+    assert "Waiting on dependencies" not in mixed_sec_out
+    assert "g1: after t-up-01; g2: waiting for GPUs" in mixed_sec_out
+
+    # 3. Single-machine Project omits [g4] pool suffix while preserving borrow & pinned on line 2.
+    single_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g4",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1),
+                usable_gpus=0,
+                candidates=(
+                    {
+                        "task_id": "t-pin-000001",
+                        "name": "pinned-job",
+                        "owner_key": "machine.g4",
+                        "role": "borrow",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 1,
+                        "status": "waiting_gpus",
+                    },
+                ),
+            ),
+        ),
+    )
+    single_out = views_queue.render_queue(single_view, _PLAIN)
+    assert "[g4]" not in single_out
+    assert "pinned · borrow · waiting for GPUs" in single_out
+
+    # 4. Mixed primary + borrow roles and diverging per-machine reasons across GPU, CPU, and Dependencies.
+    mixed_roles_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1),
+                usable_gpus=0,
+                free_cpus=4,
+                candidates=(
+                    {
+                        "task_id": "t-gpu-mix001",
+                        "name": "gpu-mixed",
+                        "group_name": "grp",
+                        "owner_key": "group.grp",
+                        "role": "primary",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 1,
+                        "status": "group_limit_blocked",
+                    },
+                    {
+                        "task_id": "t-cpu-mix002",
+                        "name": "cpu-mixed",
+                        "role": "primary",
+                        "lane": "cpu",
+                        "width": 2,
+                        "queue_rank": 2,
+                        "status": "runnable",
+                    },
+                    {
+                        "task_id": "t-dep-mix003",
+                        "name": "dep-mixed",
+                        "role": "primary",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 3,
+                        "status": "dependencies_waiting",
+                        "blocking_dependencies": ("t-up-1",),
+                    },
+                ),
+            ),
+            QueueMachineSummary(
+                machine_name="g4",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1),
+                usable_gpus=0,
+                free_cpus=0,
+                candidates=(
+                    {
+                        "task_id": "t-gpu-mix001",
+                        "name": "gpu-mixed",
+                        "group_name": "grp",
+                        "owner_key": "group.grp",
+                        "role": "borrow",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 1,
+                        "status": "waiting_gpus",
+                    },
+                    {
+                        "task_id": "t-cpu-mix002",
+                        "name": "cpu-mixed",
+                        "role": "borrow",
+                        "lane": "cpu",
+                        "width": 2,
+                        "queue_rank": 2,
+                        "status": "waiting_cpus",
+                    },
+                    {
+                        "task_id": "t-dep-mix003",
+                        "name": "dep-mixed",
+                        "role": "borrow",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 3,
+                        "status": "dependencies_blocked",
+                        "reasons": ("dependency_cancelled",),
+                        "blocking_dependencies": ("t-up-1",),
+                    },
+                ),
+            ),
+            QueueMachineSummary(
+                machine_name="g5",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1),
+                usable_gpus=0,
+                free_cpus=0,
+                candidates=(
+                    {
+                        "task_id": "t-gpu-mix001",
+                        "name": "gpu-mixed",
+                        "group_name": "grp",
+                        "owner_key": "group.grp",
+                        "role": "borrow",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 1,
+                        "status": "waiting_gpus",
+                    },
+                ),
+            ),
+        ),
+    )
+    mixed_out = views_queue.render_queue(mixed_roles_view, _PLAIN)
+    assert "borrow on g4,g5" in mixed_out
+    assert "g1: group GPU limit reached; g4,g5: waiting for GPUs" in mixed_out
+    assert "borrow on g4 · g1: ready; g4: waiting for CPUs" in mixed_out
+    assert "borrow on g4 · g1: after t-up-1; g4: blocked (dependency cancelled): t-up-1" in mixed_out
+
+    # 5. Gather ACTIVE+runnable target, ARMING, UNKNOWN, single-owner recommendation dedup, unmatched top-level rec, fallback status.
+    shared_rec = "Wait for 2 running tasks on g1 to finish so Gather can launch t-gath-run1."
+    unmatched_rec = "Consider draining g9 if multi-GPU starvation persists."
+    gather_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1, 2, 3),
+                usable_gpus=2,
+                gather={
+                    "phase": "ACTIVE",
+                    "target_task_id": "t-gath-run1",
+                    "requested_gpus": 4,
+                    "recommendation": shared_rec,
+                },
+                candidates=(
+                    {
+                        "task_id": "t-gath-run1",
+                        "name": "multi-gpu-runnable",
+                        "lane": "gpu",
+                        "width": 4,
+                        "queue_rank": 1,
+                        "status": "runnable",
+                    },
+                ),
+            ),
+            QueueMachineSummary(
+                machine_name="g2",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1),
+                usable_gpus=0,
+                gather={
+                    "phase": "ARMING",
+                    "target_task_id": "t-gath-arm2",
+                    "requested_gpus": 2,
+                    "recommendation": shared_rec,
+                },
+                candidates=(
+                    {
+                        "task_id": "t-gath-arm2",
+                        "name": "arming-target",
+                        "lane": "gpu",
+                        "width": 2,
+                        "queue_rank": 2,
+                        "status": "gather_target",
+                    },
+                ),
+            ),
+            QueueMachineSummary(
+                machine_name="g3",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1),
+                usable_gpus=1,
+                gather={"phase": "UNKNOWN", "reason": "telemetry_unavailable"},
+                candidates=(),
+            ),
+        ),
+        gather_recommendations=(shared_rec, unmatched_rec, unmatched_rec),
+        gather_statuses=(
+            {"machine_name": "g1", "phase": "ACTIVE"},
+            {"machine_name": "g4", "phase": "ARMING"},
+        ),
+    )
+    gather_out = strip_ansi(views_queue.render_queue(gather_view, _TTY_120))
+    assert gather_out.count(shared_rec) == 1
+    assert gather_out.count(unmatched_rec) == 1
+    assert "◆ Gather ACTIVE t-gath-run1 (4G)" in gather_out
+    assert "◆ Gather ARMING t-gath-arm2 (2G)" in gather_out
+    assert "Gather UNKNOWN · telemetry unavailable" in gather_out
+    assert "◆ t-gath-run1" in gather_out
+    assert "gather target on g1" in gather_out
+    assert "◆ t-gath-arm2" in gather_out
+    assert "Gather: g4: ARMING" in gather_out
+    assert "g1: ACTIVE" not in gather_out  # already rendered on g1 machine row
+
+
+def test_queue_boundaries_caps_collisions_machine_names_widths_watch_and_degraded() -> None:
+    from qqtools.plugins.qexp.app.cli.watch import WatchFrame, WatchLoop
+
+    # 1. Machine-representative GPU display cap: 22 unique tasks (g1: #1..#20, g2: #21,#22) -> #21 stays visible, 1 omitted.
+    g1_cands = tuple(
+        {
+            "task_id": f"tg1-{i:08d}",
+            "name": f"job-g1-{i:02d}",
+            "lane": "gpu",
+            "width": 1,
+            "queue_rank": i,
+            "status": "waiting_gpus",
+        }
+        for i in range(1, 21)
+    )
+    g2_cands = (
+        {
+            "task_id": "tg2-00000021",
+            "name": "job-g2-head",
+            "lane": "gpu",
+            "width": 1,
+            "queue_rank": 21,
+            "status": "group_limit_blocked",
+        },
+        {
+            "task_id": "tg2-00000022",
+            "name": "job-g2-second",
+            "lane": "gpu",
+            "width": 1,
+            "queue_rank": 22,
+            "status": "waiting_gpus",
+        },
+    )
+    cap_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=g1_cands,
+            ),
+            QueueMachineSummary(
+                machine_name="g2",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=g2_cands,
+            ),
+        ),
+    )
+    cap_out = views_queue.render_queue(cap_view, _PLAIN)
+    assert "tg2-00000021" in cap_out and "group GPU limit reached" in cap_out
+    assert "tg2-00000022" not in cap_out
+    assert "... 1 more GPU tasks" in cap_out
+    cap_det = views_queue.render_queue(cap_view, _DETAILS)
+    assert "tg2-00000022" in cap_det and "more GPU tasks" not in cap_det
+
+    # Ranked candidate with queue_rank > 10**9 must still beat an unranked candidate for machine head-of-line visibility.
+    large_rank_cap = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=g1_cands,
+            ),
+            QueueMachineSummary(
+                machine_name="g2",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=(
+                    {"task_id": "tg2-unranked", "lane": "gpu", "width": 1, "status": "waiting_gpus"},
+                    {
+                        "task_id": "tg2-bigrank1",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 1_000_000_001,
+                        "status": "waiting_gpus",
+                    },
+                ),
+            ),
+        ),
+    )
+    large_rank_out = views_queue.render_queue(large_rank_cap, _PLAIN)
+    assert "tg2-bigrank1" in large_rank_out
+    assert "tg2-unranked" not in large_rank_out
+
+    # 2. Collisions: 2-way prefix+suffix collision, 3-way nested, asymmetric inline-vs-wrapped, empty name, name==task_id.
+    # Choose terminal width so name_budget == 22 for `  #1  tid000000001` (18) + 2 + `  1G` (4) => eff_width = 46 => width = 47.
+    coll_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=(
+                    {
+                        "task_id": "tid000000001",
+                        "name": "ZF-ARCH-01-W1B-mu-M_Q-600ep-L1-s233",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 1,
+                        "status": "waiting_gpus",
+                    },
+                    {
+                        "task_id": "tid000000002",
+                        "name": "ZF-ARCH-01-W1B-r2-R_S-COM-600ep-L1-s233",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 2,
+                        "status": "waiting_gpus",
+                    },
+                    {
+                        "task_id": "tid000000003",
+                        "name": "ZF-ARCH-01-W1B-v3-X_Y-600ep-L1-s233",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 3,
+                        "status": "waiting_gpus",
+                    },
+                    {
+                        "task_id": "tid000000004",
+                        "name": "",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 4,
+                        "status": "waiting_gpus",
+                    },
+                    {
+                        "task_id": "tid000000005",
+                        "name": "tid000000005",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 5,
+                        "status": "waiting_gpus",
+                    },
+                ),
+            ),
+        ),
+    )
+    ctx_47 = RenderContext(format="human", color=False, unicode=True, terminal_width=47, is_tty=False)
+    coll_out = views_queue.render_queue(coll_view, ctx_47)
+    assert "ZF-ARCH\u2026-600ep-L1-s233" not in coll_out
+    assert "ZF-ARCH-01-W1B-mu-M_Q-600ep-L1-s233" in coll_out
+    assert "ZF-ARCH-01-W1B-r2-R_S-COM-600ep-L1-s233" in coll_out
+    assert "ZF-ARCH-01-W1B-v3-X_Y-600ep-L1-s233" in coll_out
+    assert coll_out.count("tid000000005") == 1  # name == task_id is not repeated
+
+    # Asymmetric collision: one row's literal name matches another row's truncated form (while row 1 is wrapped).
+    asym_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=(
+                    {
+                        "task_id": "very-long-wrapped-task-id-0001",
+                        "name": "ZF-ARCH\u2026-600ep-L1-s233",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 1,
+                        "status": "waiting_gpus",
+                    },
+                    {
+                        "task_id": "tid000000002",
+                        "name": "ZF-ARCH-01-W1B-mu-M_Q-600ep-L1-s233",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 2,
+                        "status": "waiting_gpus",
+                    },
+                ),
+            ),
+        ),
+    )
+    asym_out = views_queue.render_queue(asym_view, ctx_47)
+    assert "ZF-ARCH-01-W1B-mu-M_Q-600ep-L1-s233" in asym_out
+    assert "ZF-ARCH\u2026-600ep-L1-s233" in asym_out
+
+    # 3. Machine list formatting edge cases: non-contiguous, 2-item, non-numeric, zero-padded, lexical, duplicates,
+    # literal range-like machine name (`g1-g3`), and 64-character machine names.
+    assert (
+        views_queue._format_machine_list(["g1", "g3", "g5"], all_machine_names={"g1", "g3", "g5"}, dash="\u2013")
+        == "g1,g3,g5"
+    )
+    assert views_queue._format_machine_list(["g4", "g5"], all_machine_names={"g4", "g5"}, dash="\u2013") == "g4,g5"
+    assert (
+        views_queue._format_machine_list(["worker-a", "worker-b"], all_machine_names={"worker-a", "worker-b"}, dash="-")
+        == "worker-a,worker-b"
+    )
+    assert (
+        views_queue._format_machine_list(["g01", "g02", "g03"], all_machine_names={"g01", "g02", "g03"}, dash="\u2013")
+        == "g01,g02,g03"
+    )
+    assert views_queue._format_machine_list(["g9", "g10"], all_machine_names={"g9", "g10"}, dash="\u2013") == "g9,g10"
+    assert (
+        views_queue._format_machine_list(["g1", "g2", "g1", "g3"], all_machine_names={"g1", "g2", "g3"}, dash="\u2013")
+        == "g1\u2013g3"
+    )
+    assert (
+        views_queue._format_machine_list(["g1", "g2", "g3"], all_machine_names={"g1", "g2", "g3", "g1-g3"}, dash="-")
+        == "g1,g2,g3"
+    )
+    assert (
+        views_queue._format_machine_list(
+            ["g1", "g2", "g3"], all_machine_names={"g1", "g2", "g3", "g1-g3"}, dash="\u2013"
+        )
+        == "g1,g2,g3"
+    )
+
+    long_machine = "m-" + ("a" * 62)
+    long_m_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name=long_machine,
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=tuple(range(10)),  # >8 GPUs compact bar
+                usable_gpus=3,
+                free_cpus=16,
+                candidates=(
+                    {
+                        "task_id": "t-longm-0001",
+                        "name": "eval-task",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 1,
+                        "status": "waiting_gpus",
+                    },
+                ),
+            ),
+            QueueMachineSummary(
+                machine_name="cpu-only",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(),
+                usable_gpus=0,
+                free_cpus=8,
+                candidates=(),
+            ),
+        ),
+        paused_queued_task_ids=tuple(f"tpause{i:06d}" for i in range(1, 8)),
+    )
+    for width in (40, 69, 70, 80, 100, 120):
+        ctx_w = RenderContext(format="human", details=True, color=False, unicode=True, terminal_width=width)
+        rendered_w = views_queue.render_queue(long_m_view, ctx_w)
+        assert "[ 3/10 unreserved ]" in rendered_w
+        assert ("[ no GPUs ]" if width >= 100 else "[ 0 GPUs ]") in rendered_w
+        for idx in range(1, 8):
+            assert f"tpause{idx:06d}" in rendered_w  # every paused ID stays intact
+        in_queue_body = False
+        for line in rendered_w.splitlines():
+            if line == "Machines":
+                in_queue_body = True
+            if line.startswith("Next: ") or line == "Details":
+                in_queue_body = False
+            if in_queue_body:
+                assert display_width(line) <= width - 1, f"width={width} line exceeded eff_width {width - 1}: {line!r}"
+            elif not line.startswith("Next: "):
+                assert display_width(line) <= width, f"width={width} line overflowed: {line!r}"
+
+    # Capped GPU and CPU omission footers wrap strictly within eff_width (width - 1) at 40 and 80 cols
+    # under both verified and non-verified coverage.
+    cpu_22_cands = tuple(
+        {
+            "task_id": f"tcpu{i:08d}",
+            "name": f"cpu-job-{i:02d}",
+            "lane": "cpu",
+            "width": 1,
+            "queue_rank": 100 + i,
+            "status": "waiting_cpus",
+        }
+        for i in range(1, 23)
+    )
+    for is_ver, cov_obj in (
+        (True, _cov()),
+        (False, _cov(CoverageState.PARTIAL, ReasonRef("projections", "budget_exhausted"))),
+    ):
+        capped_both = QueueView(
+            coverage=cov_obj,
+            machines=(
+                QueueMachineSummary(
+                    machine_name="g1",
+                    registration_status="eligible",
+                    capacity_known=True,
+                    visible_gpus=(0,),
+                    usable_gpus=0,
+                    free_cpus=0,
+                    candidates=(*g1_cands, *g2_cands, *cpu_22_cands),
+                ),
+            ),
+        )
+        for width in (40, 80):
+            out_cap = views_queue.render_queue(
+                capped_both,
+                RenderContext(format="human", details=False, color=False, unicode=True, terminal_width=width),
+            )
+            obs_word = "" if is_ver else "observed "
+            assert f"more {obs_word}GPU" in out_cap
+            assert f"more {obs_word}CPU" in out_cap
+            in_body = False
+            for line in out_cap.splitlines():
+                if line == "Machines":
+                    in_body = True
+                if line.startswith("Next: "):
+                    in_body = False
+                if in_body:
+                    assert display_width(line) <= width - 1, (
+                        f"capped (verified={is_ver}, width={width}) exceeded {width - 1}: {line!r}"
+                    )
+
+    # 4. Separate NO_COLOR vs ASCII checks (ASCII preserves printable Unicode user text while keeping chrome ASCII).
+    uni_task_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1),
+                usable_gpus=1,
+                candidates=(
+                    {
+                        "task_id": "t-uni-000001",
+                        "name": "实验-模型-α",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 1,
+                        "status": "waiting_gpus",
+                    },
+                ),
+            ),
+        ),
+    )
+    no_color_out = views_queue.render_queue(
+        uni_task_view, RenderContext(format="human", color=False, unicode=True, terminal_width=100, is_tty=True)
+    )
+    assert "\x1b[" not in no_color_out
+    assert "[ ■□ 1/2 unreserved ]" in no_color_out
+
+    ascii_uni_text = views_queue.render_queue(
+        uni_task_view, RenderContext(format="human", color=False, unicode=False, terminal_width=100, is_tty=False)
+    )
+    assert "实验-模型-α" in ascii_uni_text
+    assert "[ #. 1/2 unreserved ]" in ascii_uni_text
+    assert "·" not in ascii_uni_text and "■" not in ascii_uni_text
+
+    # 5. ANSI --watch frame test at 80x24: exact 79-cell ASCII and CJK lines do not double-wrap; IDs stay intact.
+    # For `  #1  wtch00000001  ` (20) + name (55) + `  1G` (4) == exact 79 cells.
+    watch_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1, 2, 3),
+                usable_gpus=0,
+                candidates=(
+                    {
+                        "task_id": "wtch00000001",
+                        "name": "a" * 55,
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 1,
+                        "status": "waiting_gpus",
+                    },
+                    {
+                        "task_id": "wtch00000002",
+                        "name": "实" * 10 + "-模型配置参数-" + "验" * 10 + "x",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 2,
+                        "status": "waiting_gpus",
+                    },
+                ),
+            ),
+        ),
+        paused_queued_task_ids=tuple(f"wpause{i:06d}" for i in range(1, 7)),
+    )
+    watch_ctx = RenderContext(format="human", color=True, unicode=True, terminal_width=80, is_tty=True)
+    rendered_watch = views_queue.render_queue(watch_view, watch_ctx)
+    rendered_watch_plain = strip_ansi(rendered_watch)
+    ascii_watch_row = next(
+        ln for ln in rendered_watch_plain.splitlines() if "wtch00000001" in ln and not ln.startswith("Next:")
+    )
+    cjk_watch_row = next(
+        ln for ln in rendered_watch_plain.splitlines() if "wtch00000002" in ln and not ln.startswith("Next:")
+    )
+    assert display_width(ascii_watch_row) == 79, (
+        f"expected exact 79-cell ASCII row, got {display_width(ascii_watch_row)}: {ascii_watch_row!r}"
+    )
+    assert display_width(cjk_watch_row) == 79, (
+        f"expected exact 79-cell CJK row, got {display_width(cjk_watch_row)}: {cjk_watch_row!r}"
+    )
+    buf = io.StringIO()
+    WatchLoop(
+        lambda: WatchFrame(payload=watch_view, rendered_human=rendered_watch, terminal=True),
+        stdout=buf,
+        use_ansi=True,
+        width=80,
+        height=24,
+        interval_seconds=0.0,
+        sleep=lambda _: None,
+    ).run()
+    watch_plain = strip_ansi(buf.getvalue())
+    assert ascii_watch_row in watch_plain
+    assert cjk_watch_row in watch_plain
+    for idx in range(1, 7):
+        assert f"wpause{idx:06d}" in watch_plain
+    # Every non-Next line rendered by render_queue appears intact (not double-wrapped) inside watch output.
+    for line in rendered_watch_plain.splitlines():
+        if not line.startswith("Next: "):
+            assert display_width(line) <= 79, f"watch 80x24 line exceeded 79 cells: {line!r}"
+            if line.strip():
+                assert line in watch_plain, f"watch 80x24 unexpectedly wrapped line: {line!r}"
+
+    # Oversized queue_rank (10**19) + ASCII Gather tag at 40 cols must never split copyable 12-char Task ID in watch mode.
+    huge_rank_view = QueueView(
+        coverage=_cov(),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0,),
+                usable_gpus=0,
+                candidates=(
+                    {
+                        "task_id": "kj1xf8tbg4vq",
+                        "name": "huge-rank-gather",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 10**19,
+                        "status": "gather_target",
+                    },
+                    {
+                        "task_id": "norm00000001",
+                        "name": "normal-rank-peer",
+                        "lane": "gpu",
+                        "width": 1,
+                        "queue_rank": 1,
+                        "status": "waiting_gpus",
+                    },
+                ),
+            ),
+        ),
+    )
+    huge_rank_ctx = RenderContext(format="human", color=False, unicode=False, terminal_width=40, is_tty=True)
+    rendered_huge_rank = views_queue.render_queue(huge_rank_view, huge_rank_ctx)
+    buf_huge = io.StringIO()
+    WatchLoop(
+        lambda: WatchFrame(payload=huge_rank_view, rendered_human=rendered_huge_rank, terminal=True),
+        stdout=buf_huge,
+        use_ansi=True,
+        width=40,
+        height=24,
+        interval_seconds=0.0,
+        sleep=lambda _: None,
+    ).run()
+    huge_watch_plain = strip_ansi(buf_huge.getvalue())
+    huge_row = next(ln for ln in rendered_huge_rank.splitlines() if "kj1xf8tbg4vq" in ln and not ln.startswith("Next:"))
+    norm_row = next(ln for ln in rendered_huge_rank.splitlines() if "norm00000001" in ln and not ln.startswith("Next:"))
+    assert display_width(huge_row) <= 39
+    assert display_width(norm_row) <= 39
+    assert huge_row in huge_watch_plain
+    assert norm_row in huge_watch_plain
+    assert "#10000000000000000000" in rendered_huge_rank
+
+    # 6. Nonempty PARTIAL (budget_exhausted) and UNVERIFIED (coverage-vector invalidation) use observational wording
+    # and preserve unverified precedence over budget_exhausted.
+    degraded_cands = tuple(
+        {
+            "task_id": f"tdeg{i:08d}",
+            "name": f"deg-job-{i:02d}",
+            "lane": "gpu",
+            "width": 1,
+            "queue_rank": i,
+            "status": "waiting_gpus",
+        }
+        for i in range(1, 23)
+    )
+    unv_budget_view = QueueView(
+        coverage=_cov(CoverageState.UNVERIFIED, ReasonRef("projections", "coverage_vector_changed")),
+        budget_exhausted=True,
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1),
+                usable_gpus=1,
+                candidates=degraded_cands,
+            ),
+        ),
+    )
+    unv_out = strip_ansi(views_queue.render_queue(unv_budget_view, _TTY_120))
+    assert "● Queue · unverified" in unv_out
+    assert "  g1  [ ? GPUs ]  22 observed" in unv_out
+    assert "22 waiting" not in unv_out
+    assert "GPU queue (22 observed)" in unv_out
+    assert "... 2 more observed GPU tasks" in unv_out
+    assert "Observation budget exhausted" in unv_out
+
+    for cov_state, reason_code, hero_lbl in (
+        (CoverageState.PARTIAL, "budget_exhausted", "● Queue · degraded"),
+        (CoverageState.INCOMPLETE, "pending_writes", "● Queue · degraded"),
+    ):
+        deg_view = QueueView(
+            coverage=_cov(cov_state, ReasonRef("projections", reason_code)),
+            budget_exhausted=(cov_state == CoverageState.PARTIAL),
+            machines=unv_budget_view.machines,
+        )
+        deg_out = strip_ansi(views_queue.render_queue(deg_view, _TTY_120))
+        assert hero_lbl in deg_out
+        assert "  g1  [ ? GPUs ]  22 observed" in deg_out
+        assert "GPU queue (22 observed)" in deg_out
+        assert "... 2 more observed GPU tasks" in deg_out
+
+    # 7. Huge rank + long ID fallback at 40 cols never splits task_id; Gather target omitted from candidates;
+    # stopped local agent and blocked idle_summary cues stay intact.
+    edge_view = QueueView(
+        coverage=_cov(),
+        idle_summary=QueueIdleSummary(capability_status="blocked"),
+        machines=(
+            QueueMachineSummary(
+                machine_name="g1",
+                registration_status="eligible",
+                capacity_known=True,
+                visible_gpus=(0, 1),
+                usable_gpus=0,
+                gather={"phase": "ACTIVE", "target_task_id": "t-omitted-01", "requested_gpus": 2},
+                candidates=(
+                    {
+                        "task_id": "synthetic-very-long-task-id-0123456789",
+                        "name": "huge-rank-job",
+                        "lane": "gpu",
+                        "width": 2,
+                        "queue_rank": 999999,
+                        "status": "waiting_gpus",
+                    },
+                ),
+            ),
+        ),
+    )
+    edge_40 = views_queue.render_queue(
+        edge_view,
+        RenderContext(
+            format="human",
+            color=False,
+            unicode=True,
+            terminal_width=40,
+            is_tty=False,
+            local_agent_running=False,
+        ),
+    )
+    assert "synthetic-very-long-task-id-0123456789" in edge_40
+    assert "Gather ACTIVE t-omitted-01 (2G)" in edge_40
+    assert "Local agent is stopped" in edge_40
+    assert "Idle job blocked" in edge_40

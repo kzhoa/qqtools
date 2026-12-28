@@ -244,6 +244,57 @@ def left_truncate_text(text: str, limit: int, *, ellipsis: str = _ELLIPSIS) -> s
     return ellipsis + "".join(kept)
 
 
+def truncate_middle_text(text: str, limit: int, *, ellipsis: str = _ELLIPSIS) -> str:
+    """Truncate the middle of ``text`` on grapheme boundaries to at most ``limit`` columns.
+
+    Args:
+        text: Input string to truncate.
+        limit: Maximum visible display columns allowed.
+        ellipsis: Separator inserted between the kept head and tail.
+
+    Returns:
+        Original ``text`` when it fits within ``limit``, otherwise a middle-elided
+        string whose visible ``display_width`` is at most ``max(0, limit)``.
+    """
+    if limit <= 0:
+        return ""
+    if display_width(text) <= limit:
+        return text
+    ellipsis_width = display_width(ellipsis)
+    if limit <= ellipsis_width:
+        kept_ellipsis: list[str] = []
+        used_ellipsis = 0
+        for cluster in graphemes(ellipsis):
+            cw = cluster_width(cluster)
+            if used_ellipsis + cw > limit:
+                break
+            kept_ellipsis.append(cluster)
+            used_ellipsis += cw
+        return "".join(kept_ellipsis)
+    budget = limit - ellipsis_width
+    head_budget = 0 if budget <= 1 else max(1, budget // 3)
+    clusters = graphemes(text)
+    head: list[str] = []
+    head_used = 0
+    for cluster in clusters:
+        cw = cluster_width(cluster)
+        if head_used + cw > head_budget:
+            break
+        head.append(cluster)
+        head_used += cw
+    tail_budget = budget - head_used
+    tail: list[str] = []
+    tail_used = 0
+    for cluster in reversed(clusters[len(head) :]):
+        cw = cluster_width(cluster)
+        if tail_used + cw > tail_budget:
+            break
+        tail.append(cluster)
+        tail_used += cw
+    tail.reverse()
+    return "".join(head) + ellipsis + "".join(tail)
+
+
 def wrap_text(text: str, width: int) -> list[str]:
     """Wrap plain ``text`` onto lines fitting within ``width`` display columns."""
     if width <= 0 or display_width(text) <= width:
@@ -962,6 +1013,7 @@ __all__ = (
     "status_led",
     "status_marker_glyph",
     "strip_ansi",
+    "truncate_middle_text",
     "truncate_text",
     "wrap_text",
 )

@@ -60,6 +60,7 @@ from qqtools.plugins.qexp.app.cli.output.components import (
     spinner_glyph,
     status_led,
     strip_ansi,
+    truncate_middle_text,
 )
 from qqtools.plugins.qexp.app.cli.output.hints import HintSpec, build_next_hints, format_command_hint, render_next_hints
 from qqtools.plugins.qexp.kernel.algebra import ProofVerdict
@@ -642,3 +643,47 @@ def test_hints_quoting_project_omission_max2_and_equivalence_filter() -> None:
         max_hints=5,
     )
     assert rendered_hints == ["Next: qexp ps", "Next: qexp queue"]
+
+
+def test_truncate_middle_text_boundaries_graphemes_and_wide_ellipsis() -> None:
+    # No-op when input fits.
+    assert truncate_middle_text("short-name", 10) == "short-name"
+    assert truncate_middle_text("short-name", 20) == "short-name"
+
+    # Non-positive limit returns empty string.
+    assert truncate_middle_text("abcdef", 0) == ""
+    assert truncate_middle_text("abcdef", -3) == ""
+    assert truncate_middle_text("\u0301", 0) == ""
+
+    # Exact integer split preserves ~1/3 head and ~2/3 tail.
+    sample = "ZF-ARCH-01-W1B-mu-M_Q-600ep-L1-s233"
+    elided_22 = truncate_middle_text(sample, 22)
+    assert elided_22 == "ZF-ARCH\u2026-600ep-L1-s233"
+    assert display_width(elided_22) == 22
+
+    # ASCII multi-character ellipsis and limit <= display_width(ellipsis).
+    elided_ascii = truncate_middle_text(sample, 22, ellipsis="...")
+    assert elided_ascii.startswith("ZF-ARC...") and elided_ascii.endswith("600ep-L1-s233")
+    assert display_width(elided_ascii) <= 22
+    assert truncate_middle_text("abcdef", 2, ellipsis="...") == ".."
+    assert truncate_middle_text("abcdef", 3, ellipsis="...") == "..."
+    assert truncate_middle_text("abcdef", 1) == "\u2026"
+    assert truncate_middle_text("abcdef", 2) == "\u2026f"
+
+    # Wide CJK / multi-codepoint ellipsis never exceeds limit.
+    assert truncate_middle_text("abcdef", 1, ellipsis="中文") == ""
+    assert truncate_middle_text("abcdef", 2, ellipsis="中文") == "中"
+    assert truncate_middle_text("abcdef", 3, ellipsis="中文") == "中"
+    assert truncate_middle_text("abcdef", 1, ellipsis="e\u0301x") == "e\u0301"
+
+    # CJK double-width chars, combining marks, and ZWJ emoji clusters stay intact within limit.
+    cjk = "实验名称前缀-模型参数-后缀结果"
+    for lim in range(0, display_width(cjk) + 2):
+        out = truncate_middle_text(cjk, lim)
+        assert display_width(out) <= lim
+    zwj = "prefix-\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466-suffix"
+    for lim in range(0, display_width(zwj) + 2):
+        out = truncate_middle_text(zwj, lim)
+        assert display_width(out) <= lim
+        # Never leaves a dangling ZWJ scalar at the start or end.
+        assert not out.startswith("\u200d") and not out.endswith("\u200d")
