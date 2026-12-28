@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from ..._boundary import cutoff_squared_scalar
 from ._periodic_geometry import PeriodicGeometry, prepare_image_bounds
 from .obc import _select
 
@@ -206,7 +207,7 @@ def _collect_radius_chunked_per_target(
     """Collect exact per-target nearest neighbors and offsets via chunked GPU distances."""
     device = pos.device
     n = len(pos)
-    r2 = pos.new_tensor(cutoff * cutoff)
+    r2 = pos.new_tensor(cutoff_squared_scalar(cutoff, pos.dtype))
     inv_order = torch.empty_like(geometry.order)
     inv_order[geometry.order] = torch.arange(n, device=device, dtype=torch.long)
 
@@ -398,7 +399,7 @@ def search_whole_csr(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeom
             translation,
             None,
             cell,
-            pos.new_tensor(cutoff * cutoff),
+            pos.new_tensor(cutoff_squared_scalar(cutoff, pos.dtype)),
             selected,
             degrees,
             cap,
@@ -481,7 +482,7 @@ def search_whole(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeometry
             translation,
             winding,
             cell,
-            pos.new_tensor(cutoff * cutoff),
+            pos.new_tensor(cutoff_squared_scalar(cutoff, pos.dtype)),
             selected,
             K,
             B,

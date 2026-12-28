@@ -5,6 +5,8 @@ import math
 import torch
 import warp as wp
 
+from ..._boundary import cutoff_squared_scalar
+
 
 @wp.func_native("return __float_as_uint(distance2);")
 def _float_bits(distance2: float) -> wp.uint32: ...
@@ -134,7 +136,7 @@ def open_edges(positions, batch, cutoff, k, block_size=64):
             inputs=[
                 wp.from_torch(positions.contiguous(), dtype=wp.vec3, return_ctype=True),
                 wp.from_torch(batch.contiguous(), return_ctype=True),
-                cutoff**2,
+                cutoff_squared_scalar(cutoff, torch.float32),
                 k,
                 -1,
                 slot_array,
@@ -194,7 +196,7 @@ def open_csr(positions, batch, cutoff, k, block_size=64, *, order=None):
             inputs=[
                 wp.from_torch(positions.contiguous(), dtype=wp.vec3, return_ctype=True),
                 wp.from_torch(batch.contiguous(), return_ctype=True),
-                cutoff**2,
+                cutoff_squared_scalar(cutoff, torch.float32),
                 k,
                 -1,
                 slot_array,
@@ -269,7 +271,7 @@ def open_matrix(positions, batch, cutoff, k, block_size=64, fill_value=-1):
             inputs=[
                 wp.from_torch(positions.contiguous(), dtype=wp.vec3, return_ctype=True),
                 wp.from_torch(batch.contiguous(), return_ctype=True),
-                cutoff**2,
+                cutoff_squared_scalar(cutoff, torch.float32),
                 k,
                 int(fill_value),
                 wp.from_torch(slots, return_ctype=True),

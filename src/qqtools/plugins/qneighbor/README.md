@@ -100,7 +100,7 @@ changes.
 The top-level path and `qqtools.plugins.qneighbor.cuda` select Warp on first
 function access and fall back to Triton if Warp is absent.
 
-## Batch ID contract
+## Batch ID and numerical boundary contract
 
 Callers are responsible for passing valid, nonnegative, contiguous `int64` graph
 IDs (`0 .. B - 1`), preferably ordered/grouped by graph. `qneighbor` does **not**
@@ -108,3 +108,10 @@ compact or remap sparse, out-of-range, or pathological `batch` indices: GPU
 workspaces scale with `max(batch) + 1`, so passing sparse gaps (e.g. `[0, 10**6]`)
 or otherwise malformed batch indices is unsupported and may cause excessive memory
 allocation, OOM, or severe performance degradation.
+
+Radius searches compare squared distances strictly (`<`) against
+`cutoff_working * cutoff_working` evaluated in the search working precision
+(`float64` on CPU/FP64 CUDA, `float32` on FP32/FP16/BF16 CUDA), excluding points
+at the representable cutoff boundary. Membership within a few ULPs of `cutoff`
+and near distance ties may vary across backends, layouts, and OBC/PBC routes; see
+[qneighbor User Guide](../../../../docs/guides/qneighbor.md#radius-search-inputoutput-contract).

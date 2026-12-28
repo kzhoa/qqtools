@@ -330,3 +330,54 @@ def test_exact_exports(namespace):
         + [f"neighbor_csr{boundary}" for boundary in ("", "_obc", "_pbc")]
     )
     assert sorted(api.__all__) == expected
+
+
+def test_cutoff_squared_scalar_matches_working_precision():
+    from qqtools.plugins.qneighbor._boundary import cutoff_squared_scalar
+
+    # FP32 0.7: fp32(0.7) * fp32(0.7) is 1 ULP below fp32(0.7 ** 2).
+    fp32_c = torch.tensor(0.7, dtype=torch.float32)
+    assert cutoff_squared_scalar(0.7, torch.float32) == float((fp32_c * fp32_c).item())
+    assert cutoff_squared_scalar(0.7, torch.float16) == float((fp32_c * fp32_c).item())
+    assert cutoff_squared_scalar(0.7, torch.bfloat16) == float((fp32_c * fp32_c).item())
+    assert cutoff_squared_scalar(0.7, torch.float32) < float(torch.tensor(0.7**2, dtype=torch.float32).item())
+
+    # FP64 12.457: matches IEEE-754 float64 multiplication without C pow() rounding variance.
+    assert cutoff_squared_scalar(12.457, torch.float64) == 12.457 * 12.457
+
+    # Large cutoffs that overflow float32 square cleanly return +inf without OverflowError.
+    assert cutoff_squared_scalar(1e30, torch.float32) == float("inf")
+    assert cutoff_squared_scalar(1e40, torch.float32) == float("inf")
+
+    with torch.device("meta"):
+        assert cutoff_squared_scalar(0.7, torch.float32) == float((fp32_c * fp32_c).item())
+
+
+@pytest.mark.parametrize("namespace,device", _BACKENDS)
+@pytest.mark.parametrize("dtype,cutoff", [(torch.float32, 0.7), (torch.float64, 0.7), (torch.float64, 12.457)])
+def test_radius_exact_cutoff_boundary_excluded(namespace, device, dtype, cutoff):
+    backend = importlib.import_module(f"qqtools.plugins.qneighbor.{namespace}")
+    pos = torch.tensor([[0.0, 0.0, 0.0], [cutoff, 0.0, 0.0]], device=device, dtype=dtype)
+    cell = torch.eye(3, device=device, dtype=dtype) * 100.0
+
+    # CPU always computes distances in float64 working precision, where float32(0.7) < 0.7 is strictly inside.
+    if namespace == "cpu" and dtype == torch.float32:
+        assert backend.neighbor_list_obc(pos, cutoff).shape == (2, 2)
+        ptr_o, src_o = backend.neighbor_csr_obc(pos, cutoff)
+        assert ptr_o.tolist() == [0, 1, 2] and src_o.shape == (2,)
+        return
+
+    # OBC: list, csr, matrix all strictly exclude exact d == cutoff in working precision.
+    assert backend.neighbor_list_obc(pos, cutoff).shape == (2, 0)
+    ptr_o, src_o = backend.neighbor_csr_obc(pos, cutoff)
+    assert ptr_o.tolist() == [0, 0, 0] and src_o.shape == (0,)
+    _, cnt_o = backend.neighbor_matrix_obc(pos, cutoff, max_neighbors=4)
+    assert cnt_o.tolist() == [0, 0]
+
+    # PBC: list, csr, matrix all strictly exclude exact d == cutoff in working precision.
+    edges_p, off_p = backend.neighbor_list_pbc(pos, cutoff, cell=cell, pbc=True)
+    assert edges_p.shape == (2, 0) and off_p.shape == (0, 3)
+    ptr_p, src_p, off_cp = backend.neighbor_csr_pbc(pos, cutoff, cell=cell, pbc=True)
+    assert ptr_p.tolist() == [0, 0, 0] and src_p.shape == (0,) and off_cp.shape == (0, 3)
+    _, _, cnt_p = backend.neighbor_matrix_pbc(pos, cutoff, max_neighbors=4, cell=cell, pbc=True)
+    assert cnt_p.tolist() == [0, 0]

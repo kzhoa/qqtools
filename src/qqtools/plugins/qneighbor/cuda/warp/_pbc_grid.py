@@ -310,9 +310,17 @@ def _query_kernel(
                 for component in range(3):
                     half_extent[component] += wp.abs(step[axis] * c[axis, component]) * scalar(0.5)
 
-        max_dx = int(wp.ceil((cutoff + margin) / wp.max(step[0] * height[0], scalar(1.0e-12)))) + 1
-        max_dy = int(wp.ceil((cutoff + margin) / wp.max(step[1] * height[1], scalar(1.0e-12)))) + 1
-        max_dz = int(wp.ceil((cutoff + margin) / wp.max(step[2] * height[2], scalar(1.0e-12)))) + 1
+        # Clamp float search extents before int32 conversion (2147483520.0 is exact in FP32 and < 2^31 - 1).
+        max_int = scalar(2147483520.0)
+        dx_cap = wp.min(scalar(shape[0]), max_int) if pbc[0] == 0 else max_int
+        dy_cap = wp.min(scalar(shape[1]), max_int) if pbc[1] == 0 else max_int
+        dz_cap = wp.min(scalar(shape[2]), max_int) if pbc[2] == 0 else max_int
+        dx_f = wp.ceil((cutoff + margin) / wp.max(step[0] * height[0], scalar(1.0e-12)))
+        dy_f = wp.ceil((cutoff + margin) / wp.max(step[1] * height[1], scalar(1.0e-12)))
+        dz_f = wp.ceil((cutoff + margin) / wp.max(step[2] * height[2], scalar(1.0e-12)))
+        max_dx = int(wp.min(dx_f, dx_cap)) + 1
+        max_dy = int(wp.min(dy_f, dy_cap)) + 1
+        max_dz = int(wp.min(dz_f, dz_cap)) + 1
 
         while True:
             if ring == 0:
@@ -476,16 +484,21 @@ def _query_kernel(
                                     distances,
                                 )
 
-            remaining = scalar(1.0e30)
+            has_more = int(0)
+            remaining = scalar(0)
             for axis in range(3):
                 lower_bin = center[axis] - ring
                 upper_bin = center[axis] + ring + 1
                 if pbc[axis] != 0 or lower_bin > 0:
                     gap = (f[axis] - (org[axis] + scalar(lower_bin) * step[axis])) * height[axis]
-                    remaining = wp.min(remaining, gap)
+                    remaining = gap if has_more == 0 else wp.min(remaining, gap)
+                    has_more = int(1)
                 if pbc[axis] != 0 or upper_bin < shape[axis]:
                     gap = (org[axis] + scalar(upper_bin) * step[axis] - f[axis]) * height[axis]
-                    remaining = wp.min(remaining, gap)
+                    remaining = gap if has_more == 0 else wp.min(remaining, gap)
+                    has_more = int(1)
+            if has_more == 0:
+                break
             relaxed_remaining = wp.max(scalar(0), remaining - margin)
             if relaxed_remaining * relaxed_remaining > limit2:
                 break
@@ -703,8 +716,8 @@ def _run_grid_query(
 
     phys_extent = extent * height
     if bin_width is None:
-        vol = phys_extent.prod(dim=1).clamp_min(1e-12)
-        rho = occupied.to(dtype) / vol
+        vol = phys_extent.double().prod(dim=1).clamp_min(1e-12)
+        rho = occupied.double() / vol
         ideal_w = (16.0 / rho.clamp_min(1e-12)).pow(1.0 / 3.0)
         bw = ideal_w.clamp(min=cutoff / 3.0, max=cutoff)[:, None]
     else:
@@ -712,9 +725,8 @@ def _run_grid_query(
         if not math.isfinite(bw) or bw <= 0:
             raise ValueError("bin_width must be positive")
 
-    dims = (phys_extent / bw).floor().clamp_min(1).long()
-    axis_cap = (occupied * 8 + 64).double().pow(1 / 3).ceil().long()
-    dims = torch.minimum(dims, axis_cap[:, None])
+    axis_cap = (occupied * 8 + 64).double().pow(1 / 3).ceil()
+    dims = torch.minimum((phys_extent.double() / bw).floor().clamp_min(1.0), axis_cap[:, None]).long()
     width = extent / dims
 
     dims32 = dims.int().contiguous()

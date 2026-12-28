@@ -6,9 +6,13 @@ import operator
 import torch
 from torch import Tensor
 
+from ..._boundary import cutoff_squared_scalar
+
 
 def _torch_edges(pos, batch, cutoff, k):
     # CUDA fallback for dtypes/caps outside the Warp kernel's supported range.
+    work_dtype = torch.float32 if pos.dtype in (torch.float16, torch.bfloat16) else pos.dtype
+    cutoff2 = cutoff_squared_scalar(cutoff, work_dtype)
     sizes = torch.unique_consecutive(batch, return_counts=True)[1].tolist()
     edges = []
     start = 0
@@ -22,7 +26,7 @@ def _torch_edges(pos, batch, cutoff, k):
             squared = (targets[:, None] - points).square().sum(-1)
             squared[:, first : first + len(targets)].fill_diagonal_(torch.inf)
             indices = squared.argsort(dim=1, stable=True)[:, :k]
-            row, slot = (squared.gather(1, indices) < cutoff**2).nonzero(as_tuple=True)
+            row, slot = (squared.gather(1, indices) < cutoff2).nonzero(as_tuple=True)
             edges.append(torch.stack((start + indices[row, slot], start + first + row)))
         start += size
     return torch.cat(edges, dim=1)
@@ -63,56 +67,102 @@ def neighbor_list_obc(
     if positions.ndim != 2 or positions.shape[1] != 3 or not positions.is_floating_point():
         raise ValueError("Expected floating-point Cartesian positions of shape (N, 3)")
     n = len(positions)
-    if batch is None:
-        batch = torch.zeros(n, device=positions.device, dtype=torch.long)
-    if batch.shape != (n,) or batch.dtype != torch.long or batch.device != positions.device:
+    device = positions.device
+    is_implicit_single = batch is None
+    if is_implicit_single:
+        batch = torch.zeros(n, device=device, dtype=torch.long)
+    if batch.shape != (n,) or batch.dtype != torch.long or batch.device != device:
         raise ValueError("Expected one int64 batch ID per node on the positions device")
     if n < 2:
         if n and not bool(torch.isfinite(positions).all()):
             raise ValueError("Expected finite positions")
         return batch.new_empty((2, 0))
 
-    all_finite, needs_sort = torch.stack(
-        (torch.isfinite(positions).all().long(), (batch[1:] < batch[:-1]).any().long())
-    ).tolist()
-    if not all_finite:
-        raise ValueError("Expected finite positions")
+    if is_implicit_single:
+        if not bool(torch.isfinite(positions).all()):
+            raise ValueError("Expected finite positions")
+        needs_sort, first_id, last_id = 0, 0, 0
+    else:
+        bmin, bmax = torch.aminmax(batch)
+        all_finite, needs_sort, first_id, last_id = torch.stack(
+            (torch.isfinite(positions).all().long(), (batch[1:] < batch[:-1]).any().long(), bmin, bmax)
+        ).tolist()
+        if not all_finite:
+            raise ValueError("Expected finite positions")
+
     k = min(k, n - 1)
+    can_use_grid = positions.dtype in (torch.float32, torch.float64) and first_id >= 0 and last_id < max(n, 65536)
     order = None
-    if needs_sort:
-        order = batch.argsort(stable=True)
-        positions, batch = positions[order], batch[order]
+    sorted_pos, sorted_batch = positions, batch
+
+    def _ensure_sorted():
+        nonlocal order, sorted_pos, sorted_batch
+        if needs_sort and order is None:
+            order = batch.argsort(stable=True)
+            sorted_pos, sorted_batch = positions[order], batch[order]
+
+    def _graph_counts():
+        if first_id >= 0 and last_id < n:
+            g_counts = torch.zeros(last_id + 1, dtype=torch.long, device=device)
+            g_counts.scatter_add_(0, batch, torch.ones(1, dtype=torch.long, device=device).expand_as(batch))
+            return g_counts
+        _ensure_sorted()
+        return torch.unique_consecutive(sorted_batch, return_counts=True)[1]
+
+    computed_pw = None
+    if k >= 256 and first_id != last_id:
+        g_counts = _graph_counts()
+        max_g, computed_pw = torch.stack((g_counts.max(), (g_counts * g_counts).sum())).tolist()
+        k = min(k, max_g - 1)
+        if k == 0:
+            return batch.new_empty((2, 0))
+
+    if can_use_grid and (positions.dtype == torch.float64 or k >= 256 or n * k > 2**31 - 1):
+        from ._pbc_grid import grid_neighbors
+
+        return grid_neighbors(
+            positions,
+            None,
+            torch.zeros(3, dtype=torch.bool, device=device),
+            batch,
+            cutoff,
+            k,
+            sort_output=True,
+            return_offsets=False,
+        )
 
     # Exact pairwise-work cost model: Direct O(sum N_g^2) beats Spatial Grid O(N)
     # whenever sum(N_g^2) <= 25M (guaranteed when n <= 4096).
-    if n > 4096 and positions.dtype in (torch.float32, torch.float64):
-        counts = torch.unique_consecutive(batch, return_counts=True)[1]
-        pairwise_work, first_id = torch.stack(((counts * counts).sum(), batch[0])).tolist()
-        if pairwise_work > 25_000_000 and first_id >= 0:
+    if n > 4096 and can_use_grid:
+        if computed_pw is not None:
+            pairwise_work = computed_pw
+        elif first_id == last_id:
+            pairwise_work = n * n
+        else:
+            g_counts = _graph_counts()
+            pairwise_work = int((g_counts * g_counts).sum())
+        if pairwise_work > 25_000_000:
             from ._pbc_grid import grid_neighbors
 
-            edges = grid_neighbors(
+            return grid_neighbors(
                 positions,
                 None,
-                torch.zeros(3, dtype=torch.bool, device=positions.device),
+                torch.zeros(3, dtype=torch.bool, device=device),
                 batch,
                 cutoff,
                 k,
                 sort_output=True,
                 return_offsets=False,
             )
-            if order is not None:
-                edges = order[edges]
-                edges = edges[:, edges[1].argsort(stable=True)]
-            return edges
 
+    _ensure_sorted()
     if positions.dtype == torch.float32 and k < 256 and n * k <= 2**31 - 1:
         from ._obc_kernels import open_edges
 
         block_size = max(64, 1 << k.bit_length())
-        edges = open_edges(positions, batch, cutoff, k, block_size)
+        edges = open_edges(sorted_pos, sorted_batch, cutoff, k, block_size)
     else:
-        edges = _torch_edges(positions, batch, cutoff, k)
+        edges = _torch_edges(sorted_pos, sorted_batch, cutoff, k)
     if order is not None:
         edges = order[edges]
         edges = edges[:, edges[1].argsort(stable=True)]
@@ -123,6 +173,8 @@ def _torch_csr(pos, batch, cutoff, k, *, order=None):
     # CUDA CSR fallback for dtypes/caps outside the Warp kernel's supported range.
     device = pos.device
     n = len(pos)
+    work_dtype = torch.float32 if pos.dtype in (torch.float16, torch.bfloat16) else pos.dtype
+    cutoff2 = cutoff_squared_scalar(cutoff, work_dtype)
     sizes = torch.unique_consecutive(batch, return_counts=True)[1].tolist()
     counts = torch.empty(n, dtype=torch.long, device=device)
     src_parts = []
@@ -137,7 +189,7 @@ def _torch_csr(pos, batch, cutoff, k, *, order=None):
             squared = (targets[:, None] - points).square().sum(-1)
             squared[:, first : first + len(targets)].fill_diagonal_(torch.inf)
             indices = squared.argsort(dim=1, stable=True)[:, :k]
-            valid = squared.gather(1, indices) < cutoff**2
+            valid = squared.gather(1, indices) < cutoff2
             counts[start + first : start + first + len(targets)] = valid.sum(dim=1)
             src_parts.append(start + indices[valid])
         start += size
@@ -234,11 +286,39 @@ def neighbor_csr_obc(
 
     k = min(k, n - 1)
     can_use_grid = positions.dtype in (torch.float32, torch.float64) and last_id < max(n, 65536)
+    order = None
+    sorted_pos, sorted_batch = positions, batch
 
-    # Native Warp FP64 spatial hash/grid beats the Python-looped _torch_csr fallback by 10x-200x
-    # and compares squared distance against cutoff * cutoff in FP64. For FP32, keep the same
-    # routing threshold as neighbor_list_obc so k >= 256 small graphs match _torch_edges rounding.
-    if can_use_grid and (positions.dtype == torch.float64 or n * k > 2**31 - 1):
+    def _ensure_sorted():
+        nonlocal order, sorted_pos, sorted_batch
+        if needs_sort and order is None:
+            order = batch.argsort(stable=True)
+            sorted_pos, sorted_batch = positions[order], batch[order]
+
+    def _graph_counts():
+        if last_id < n:
+            g_counts = torch.zeros(last_id + 1, dtype=torch.long, device=device)
+            g_counts.scatter_add_(0, batch, torch.ones(1, dtype=torch.long, device=device).expand_as(batch))
+            return g_counts
+        _ensure_sorted()
+        return torch.unique_consecutive(sorted_batch, return_counts=True)[1]
+
+    # For batched graphs with large max_neighbors >= 256, clamp internal k to
+    # max_graph_size - 1 so FP32 small-graph batches hit open_csr and FP64
+    # batches avoid oversized heap allocations in grid_csr.
+    computed_pw = None
+    if k >= 256 and first_id != last_id:
+        g_counts = _graph_counts()
+        max_g, computed_pw = torch.stack((g_counts.max(), (g_counts * g_counts).sum())).tolist()
+        k = min(k, max_g - 1)
+        if k == 0:
+            return (
+                torch.zeros(n + 1, dtype=torch.long, device=device),
+                torch.empty(0, dtype=torch.long, device=device),
+            )
+
+    # Native Warp spatial hash/grid beats the Python-looped _torch_csr fallback by 10x-200x.
+    if can_use_grid and (positions.dtype == torch.float64 or k >= 256 or n * k > 2**31 - 1):
         from ._pbc_grid import grid_csr
 
         return grid_csr(
@@ -254,26 +334,16 @@ def neighbor_csr_obc(
             return_offsets=False,
         )
 
-    order = None
-    sorted_pos, sorted_batch = positions, batch
-    if needs_sort:
-        order = batch.argsort(stable=True)
-        sorted_pos, sorted_batch = positions[order], batch[order]
-
     # Exact pairwise-work cost model for FP32: Direct O(sum N_g^2) beats Spatial Hash/Grid O(N)
     # whenever sum(N_g^2) <= 25M (guaranteed when n <= 4096).
     if n > 4096 and can_use_grid:
-        if first_id == last_id:
+        if computed_pw is not None:
+            pairwise_work = computed_pw
+        elif first_id == last_id:
             pairwise_work = n * n
-        elif last_id < n:
-            g_counts = torch.zeros(last_id + 1, dtype=torch.long, device=device)
-            g_counts.scatter_add_(
-                0, sorted_batch, torch.ones(1, dtype=torch.long, device=device).expand_as(sorted_batch)
-            )
-            pairwise_work = int((g_counts * g_counts).sum())
         else:
-            counts = torch.unique_consecutive(sorted_batch, return_counts=True)[1]
-            pairwise_work = int((counts * counts).sum())
+            g_counts = _graph_counts()
+            pairwise_work = int((g_counts * g_counts).sum())
         if pairwise_work > 25_000_000:
             from ._pbc_grid import grid_csr
 
@@ -291,6 +361,7 @@ def neighbor_csr_obc(
                 return_offsets=False,
             )
 
+    _ensure_sorted()
     if positions.dtype == torch.float32 and k < 256 and n * k <= 2**31 - 1:
         from ._obc_kernels import open_csr
 
@@ -382,11 +453,16 @@ def neighbor_matrix_obc(
         positions, batch = positions[order], batch[order]
 
     use_grid = False
-    if n > 4096 and positions.dtype in (torch.float32, torch.float64):
-        counts_g = torch.unique_consecutive(batch, return_counts=True)[1]
-        pairwise_work, first_id = torch.stack(((counts_g * counts_g).sum(), batch[0])).tolist()
-        if pairwise_work > 25_000_000 and first_id >= 0:
-            use_grid = True
+    if positions.dtype in (torch.float32, torch.float64):
+        if k >= 256 or positions.dtype == torch.float64 or n * k > 2**31 - 1:
+            first_id, last_id = torch.stack((batch[0], batch[-1])).tolist()
+            if first_id >= 0 and last_id < max(n, 65536):
+                use_grid = True
+        elif n > 4096:
+            counts_g = torch.unique_consecutive(batch, return_counts=True)[1]
+            pairwise_work, first_id, last_id = torch.stack(((counts_g * counts_g).sum(), batch[0], batch[-1])).tolist()
+            if pairwise_work > 25_000_000 and first_id >= 0 and last_id < max(n, 65536):
+                use_grid = True
 
     if use_grid:
         from ._pbc_grid import grid_matrix

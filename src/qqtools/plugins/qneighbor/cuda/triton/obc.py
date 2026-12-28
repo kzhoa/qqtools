@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ..._boundary import cutoff_squared_scalar
+
 
 @triton.jit
 def _select(d2, source, valid, K: tl.constexpr, B: tl.constexpr, LOG: tl.constexpr):
@@ -137,7 +139,15 @@ def neighbor_list_obc(
     selected = torch.empty((len(pos), K), device=pos.device, dtype=torch.int32)
     with torch.cuda.device(pos.device):
         _open[(len(pos),)](
-            pos.contiguous(), order, starts, ends, pos.new_tensor(cutoff**2), selected, K, B, B.bit_length() - 1
+            pos.contiguous(),
+            order,
+            starts,
+            ends,
+            pos.new_tensor(cutoff_squared_scalar(cutoff, pos.dtype)),
+            selected,
+            K,
+            B,
+            B.bit_length() - 1,
         )
     selected = selected[:, :cap]
     row, slot = (selected >= 0).nonzero(as_tuple=True)
@@ -237,7 +247,7 @@ def neighbor_csr_obc(
             order,
             starts,
             ends,
-            pos.new_tensor(cutoff**2),
+            pos.new_tensor(cutoff_squared_scalar(cutoff, pos.dtype)),
             selected,
             counts,
             cap,
@@ -324,7 +334,15 @@ def neighbor_matrix_obc(
     selected = torch.empty((n, K), device=pos.device, dtype=torch.int32)
     with torch.cuda.device(pos.device):
         _open[(n,)](
-            pos.contiguous(), order, starts, ends, pos.new_tensor(cutoff**2), selected, K, B, B.bit_length() - 1
+            pos.contiguous(),
+            order,
+            starts,
+            ends,
+            pos.new_tensor(cutoff_squared_scalar(cutoff, pos.dtype)),
+            selected,
+            K,
+            B,
+            B.bit_length() - 1,
         )
     sliced = selected[:, :cap]
     valid = sliced >= 0

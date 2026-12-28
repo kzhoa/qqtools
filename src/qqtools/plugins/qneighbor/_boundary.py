@@ -1,5 +1,6 @@
 """Open and periodic boundary selection shared by the neighbor backends."""
 
+import struct
 from typing import Callable
 
 import torch
@@ -122,6 +123,27 @@ def make_neighbor_csr(obc: Callable, periodic: Callable) -> Callable:
 
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
+_FLOAT32_MAX = 3.4028234663852886e38
+
+
+def cutoff_squared_scalar(cutoff: float, dtype: torch.dtype) -> float:
+    """Compute ``cutoff * cutoff`` in the search's working floating-point dtype.
+
+    All qneighbor radius paths convert ``cutoff`` to the distance working dtype
+    (``float64`` for CPU and FP64 CUDA, ``float32`` for FP32/FP16/BF16 CUDA)
+    and multiply ``cutoff_working * cutoff_working`` in that dtype, avoiding
+    Python ``pow`` and mixed-precision 1-ULP discrepancies at ``d == cutoff``.
+    """
+    c = float(cutoff)
+    if dtype == torch.float64:
+        return c * c
+    if c > _FLOAT32_MAX:
+        return float("inf")
+    c32 = struct.unpack("f", struct.pack("f", c))[0]
+    sq = c32 * c32
+    if sq > _FLOAT32_MAX:
+        return float("inf")
+    return struct.unpack("f", struct.pack("f", sq))[0]
 
 
 def validate_fill_value(fill_value: int) -> int:

@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from ..._boundary import cutoff_squared_scalar
 from ..._knn_pbc import _U64
 from ._periodic_geometry import PeriodicGeometry, prepare_image_bounds
 from ._periodic_whole import (
@@ -291,7 +292,7 @@ def search_bounded(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeomet
                 trans,
                 winding,
                 cell,
-                pos.new_tensor(cutoff**2),
+                pos.new_tensor(cutoff_squared_scalar(cutoff, pos.dtype)),
                 selected,
                 K,
                 B,
@@ -355,7 +356,7 @@ def search_bounded(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeomet
                 base,
                 dims,
                 target_bins,
-                pos.new_tensor(cutoff**2),
+                pos.new_tensor(cutoff_squared_scalar(cutoff, pos.dtype)),
                 selected,
                 degrees,
                 cap,
@@ -418,7 +419,7 @@ def search_bounded_csr(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGe
                 trans,
                 None,
                 cell,
-                pos.new_tensor(cutoff**2),
+                pos.new_tensor(cutoff_squared_scalar(cutoff, pos.dtype)),
                 selected,
                 degrees,
                 cap,
@@ -480,7 +481,7 @@ def search_bounded_csr(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGe
                 base,
                 dims,
                 target_bins,
-                pos.new_tensor(cutoff**2),
+                pos.new_tensor(cutoff_squared_scalar(cutoff, pos.dtype)),
                 selected,
                 degrees,
                 cap,

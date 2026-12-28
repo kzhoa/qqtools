@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ..._boundary import cutoff_squared_scalar
+
 
 @triton.jit
 def _assign_obc(pos, batch, origin, width, dims, offsets, atom_bin, keys, bin_counts, n, B: tl.constexpr):
@@ -307,7 +309,7 @@ def open_grid_graph(pos: torch.Tensor, cutoff: float, batch: torch.Tensor, cap: 
             starts,
             ends,
             pos.new_tensor(cutoff),
-            pos.new_tensor(cutoff * cutoff),
+            pos.new_tensor(cutoff_squared_scalar(cutoff, pos.dtype)),
             cap,
             n,
             out_src,
@@ -412,7 +414,7 @@ def open_grid_matrix(
             starts,
             ends,
             pos.new_tensor(cutoff),
-            pos.new_tensor(cutoff * cutoff),
+            pos.new_tensor(cutoff_squared_scalar(cutoff, pos.dtype)),
             cap,
             n,
             out_src,
@@ -524,7 +526,7 @@ def open_grid_csr(
             starts,
             ends,
             pos.new_tensor(cutoff),
-            pos.new_tensor(cutoff * cutoff),
+            pos.new_tensor(cutoff_squared_scalar(cutoff, pos.dtype)),
             cap,
             n,
             out_src,
