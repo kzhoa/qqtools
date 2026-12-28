@@ -1,8 +1,11 @@
 # History
 
-## Unreleased
+## v1.5.3
 
 - qneighbor adds exact `knn_list` and `knn_matrix` searches, including dedicated `_obc` and `_pbc` variants. **Breaking change** — replace imports and calls of `radius_graph` or `open_radius_graph` with `neighbor_list_obc` using the same arguments. See the [qneighbor guide](docs/guides/qneighbor.md#exact-knn-without-a-cutoff).
+- qneighbor adds direct target-major CSR radius neighbor APIs (`neighbor_csr`, `neighbor_csr_obc`, and `neighbor_csr_pbc`) across CPU, Warp, and Triton backends, standardizes working-precision squared-cutoff comparisons (`< cutoff_working^2`), and improves Warp large-`k` OBC routing. See the [qneighbor guide](docs/guides/qneighbor.md#dedicated-boundary-calls).
+- qexp (compatibility level L0 from v1.5.2) hardens cancel supervision against external submit failures and shared backoff, reaps `SIGKILL`-orphaned guardian process-group children in the detached runner, and unifies remote machine summary decoding for `qexp queue`.
+- `qqtools.o3` aligns `Irrep` parity comparison ordering (`__lt__`/`__gt__`) with `e3nn`.
 
 ## v1.5.2
 
