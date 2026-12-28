@@ -581,6 +581,8 @@ def _uncapped_csr_kernel(
         grid_offset: wp.array(dtype=wp.int32),
         starts: wp.array(dtype=wp.int32),
         ends: wp.array(dtype=wp.int32),
+        axis_margins: wp.array(dtype=wp.vec3d),
+        cart_margins: wp.array(dtype=wp.vec3d),
         cutoff: scalar,
         cutoff2: scalar,
         counts: wp.array(dtype=wp.int64),
@@ -608,24 +610,8 @@ def _uncapped_csr_kernel(
         g_offset = grid_offset[graph]
         pbc = wp.vec3i(1) if wp.static(full_pbc) else (periodic[graph] if wp.static(periodic_images) else wp.vec3i(0))
 
-        geom_scale = wp.float64(cutoff)
-        if wp.static(periodic_images):
-            for a in range(3):
-                for b in range(3):
-                    geom_scale = wp.max(geom_scale, wp.abs(wp.float64(c[a, b])))
-        else:
-            for axis in range(3):
-                geom_scale = wp.max(geom_scale, wp.abs(f[axis]) + wp.abs(org[axis]))
-        margin = wp.float64(1.0e-5) * geom_scale
-        axis_margin = wp.vec3d(margin, margin, margin)
-        cart_margin = wp.vec3d(margin, margin, margin)
-        if wp.static(periodic_images and not full_pbc):
-            for a in range(3):
-                if pbc[a] == 0:
-                    fe = wp.float64(1.0e-6) * (wp.abs(f[a]) + wp.abs(org[a]))
-                    axis_margin[a] += fe * height[a]
-                    for b in range(3):
-                        cart_margin[b] += fe * wp.abs(wp.float64(c[a, b]))
+        axis_margin = axis_margins[graph]
+        cart_margin = cart_margins[graph]
         half_extent = step * wp.float64(0.5)
         if wp.static(periodic_images):
             half_extent = wp.vec3d()
@@ -700,7 +686,8 @@ def _uncapped_csr_kernel(
                                 wp.int64(ws[2]) - wp.int64(w_target[2]) - wp.int64(image[2]),
                             )
                             delta += vec(scalar(shift[0]), scalar(shift[1]), scalar(shift[2])) * c
-                        if wp.dot(delta, delta) >= cutoff2:
+                        d2 = wp.dot(delta, delta)
+                        if not wp.isfinite(d2) or not (d2 < cutoff2):
                             continue
                         if wp.static(is_fill):
                             if write_cursor < row_end:
@@ -722,6 +709,126 @@ def _uncapped_csr_kernel(
             counts[target] = count
 
     return uncapped_query
+
+
+def _uncapped_pruning_margins(
+    *,
+    positions: Tensor,
+    frac: Tensor,
+    wraps: Tensor | None,
+    batch: Tensor,
+    occupied: Tensor,
+    cell: Tensor | None,
+    inv_t_f64: Tensor | None,
+    periodic: Tensor | None,
+    open_axes: bool,
+    origin: Tensor,
+    width: Tensor,
+    cutoff: float,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Compute per-graph, per-axis pruning margins for uncapped Warp queries via shared Bauer-Skeel bounds."""
+    from ..._knn_pbc import periodic_error_bounds
+
+    device = positions.device
+    graphs = len(occupied)
+    u = 0.5 * torch.finfo(positions.dtype).eps
+    fmax = float(torch.finfo(positions.dtype).max)
+    cutoff_d = float(cutoff)
+    occ_g = occupied > 0
+    occ_mask = occ_g[:, None]
+
+    pos_d = positions.double()
+    pos_abs = pos_d.abs()
+    if graphs == 1:
+        pos_abs_max = pos_abs.amax(dim=0, keepdim=True)
+        pos_lo, pos_hi = torch.aminmax(pos_d, dim=0)
+        pos_span = (pos_hi - pos_lo).clamp_min(0.0).unsqueeze(0)
+    else:
+        eb = batch[:, None].expand(-1, 3)
+        pos_abs_max = torch.zeros((graphs, 3), device=device, dtype=torch.float64)
+        pos_abs_max.scatter_reduce_(0, eb, pos_abs, reduce="amax", include_self=True)
+        pos_lo = torch.full((graphs, 3), float("inf"), device=device, dtype=torch.float64)
+        pos_hi = -pos_lo
+        pos_lo.scatter_reduce_(0, eb, pos_d, reduce="amin", include_self=True)
+        pos_hi.scatter_reduce_(0, eb, pos_d, reduce="amax", include_self=True)
+        pos_span = torch.where(occ_mask, (pos_hi - pos_lo).clamp_min(0.0), 0.0)
+
+    if cell is None:
+        margin = 8.0 * u * (pos_abs_max + origin.double().abs() + width.double().abs()) + (6.0 * u + 1.0e-12) * cutoff_d
+        axis_margin = torch.where(occ_mask, margin, 0.0).contiguous()
+        prec_ovf_t = ((~torch.isfinite(axis_margin)).any(dim=1) & occ_g).any().long()
+        return axis_margin, axis_margin, prec_ovf_t
+
+    cells_f64 = cell.double()
+    inv = inv_t_f64.transpose(-1, -2)
+    inv_norms = inv.norm(dim=1)
+    heights_f64 = 1.0 / inv_norms.clamp_min(1e-300)
+    mask_g = periodic if open_axes else torch.ones((graphs, 3), dtype=torch.bool, device=device)
+    mask_f = mask_g.double()
+
+    if graphs == 1:
+        w_lo, w_hi = torch.aminmax(wraps, dim=0)
+        w_span = (w_hi.double() - w_lo.double()).clamp_min(0.0).unsqueeze(0)
+        frac_abs_max = frac.double().abs().amax(dim=0, keepdim=True)
+    else:
+        eb = batch[:, None].expand(-1, 3)
+        w_d = wraps.double()
+        w_lo = torch.full((graphs, 3), float("inf"), device=device, dtype=torch.float64)
+        w_hi = -w_lo
+        w_lo.scatter_reduce_(0, eb, w_d, reduce="amin", include_self=True)
+        w_hi.scatter_reduce_(0, eb, w_d, reduce="amax", include_self=True)
+        w_span = torch.where(occ_mask, (w_hi - w_lo).clamp_min(0.0), 0.0)
+        frac_abs_max = torch.zeros((graphs, 3), device=device, dtype=torch.float64)
+        frac_abs_max.scatter_reduce_(0, eb, frac.double().abs(), reduce="amax", include_self=True)
+
+    c_abs = cells_f64.abs()
+    eye = torch.eye(3, dtype=torch.float64, device=device)
+    inv_res = (torch.bmm(cells_f64, inv) - eye).abs()
+    p_inv_abs = torch.einsum("ga,gab->gb", pos_abs_max, inv.abs())
+    w_bound = torch.where(mask_g, torch.ones_like(width, dtype=torch.float64), width.double().abs())
+    frac_overshoot = (2.0 * u) * (origin.double().abs() + w_bound) + torch.einsum("gc,gca->ga", p_inv_abs, inv_res)
+    zeros = torch.zeros((graphs, 3), device=device, dtype=torch.float64)
+    bounds = periodic_error_bounds(
+        cells_f64=cells_f64,
+        inv=inv,
+        inv_norms=inv_norms,
+        heights_f64=heights_f64,
+        masks=mask_g,
+        base_shift_bound=2.0 * (w_span + 1.0),
+        max_winding=zeros,
+        max_wrapped=pos_abs_max,
+        frac_abs_max=frac_abs_max,
+        anchor_span=zeros,
+        is_wrapped_modified=torch.zeros((graphs, 3), device=device, dtype=torch.bool),
+        frac_overshoot=frac_overshoot,
+        unit_roundoff=u,
+        index_roundoff=u,
+    )
+
+    cart_skew = torch.einsum("gc,gca->ga", mask_f * inv_norms, c_abs)
+    # Bound candidate shift magnitudes using original-frame separation so a tiny
+    # pair straddling zero in a huge cell is not rejected by the +1 winding slack.
+    orig_shift_bound = torch.ceil(torch.einsum("ga,gab->gb", pos_span, inv.abs()) + cutoff_d * inv_norms)
+    tight_shift_bound = torch.minimum(w_span + 1.0 + cutoff_d * inv_norms, orig_shift_bound)
+    shift_cart_max = torch.einsum("gc,gca->ga", mask_f * tight_shift_bound, c_abs)
+    disp_ovf = (pos_span > fmax).any(dim=1) | (shift_cart_max > fmax).any(dim=1)
+    prec_bad = (
+        ((8.0 * u) * (1.0 + cart_skew.norm(dim=1)) >= 0.5) | (inv_res.amax(dim=(1, 2)) >= 1.0e-3) | disp_ovf
+    ) & mask_g.any(dim=1)
+
+    axis_margin_raw = bounds.plane_abs + (2.0 * bounds.plane_rel + 1.0e-12) * cutoff_d
+    cart_margin_raw = bounds.box_abs + (2.0 * bounds.cart_rel + 1.0e-12) * cutoff_d
+    prec_ovf_t = (
+        (
+            (prec_bad | (~torch.isfinite(axis_margin_raw)).any(dim=1) | (~torch.isfinite(cart_margin_raw)).any(dim=1))
+            & occ_g
+        )
+        .any()
+        .long()
+    )
+    axis_margin = torch.where(occ_mask, axis_margin_raw, 0.0).contiguous()
+    cart_margin = torch.where(occ_mask, cart_margin_raw, 0.0).contiguous()
+    return axis_margin, cart_margin, prec_ovf_t
 
 
 def _prepare_grid_state(
@@ -806,6 +913,7 @@ def _prepare_grid_state(
     invalid = torch.zeros(1, device=device, dtype=torch.int32)
     overflow = torch.zeros(1, device=device, dtype=torch.int32) if (uncapped and periodic_images) else None
     wraps = None
+    inv_t_f64 = None
 
     if periodic_images:
         if cell is None:
@@ -925,6 +1033,8 @@ def _prepare_grid_state(
     atom_bin = torch.empty((n, 3), device=device, dtype=torch.int32)
     keys = torch.empty(n, device=device, dtype=torch.int32)
 
+    axis_margins = None
+    cart_margins = None
     if zero_sync:
         table_size = 1 << max(8, (4 * n).bit_length())
         table_mask = table_size - 1
@@ -954,29 +1064,76 @@ def _prepare_grid_state(
         if periodic_images:
             h_check = torch.where(periodic, height, torch.full_like(height, float("inf"))) if open_axes else height
             packed_ok_t = (h_check * 500.0 > cutoff).all().long()
-            if uncapped:
-                dx_bound = torch.ceil(float(cutoff) / h_check.double().clamp_min(1e-300))
-                p_mask = periodic if open_axes else torch.ones_like(dims, dtype=torch.bool)
-                ext_ovf_t = (
-                    (
-                        p_mask
-                        & (
-                            (~torch.isfinite(dx_bound))
-                            | (dx_bound > (1 << 29))
-                            | (dx_bound * dims.double() > (1 << 30) - 2)
-                        )
-                    )
-                    .any()
-                    .long()
-                )
-            else:
-                ext_ovf_t = torch.zeros((), device=device, dtype=torch.long)
         else:
             packed_ok_t = torch.ones((), device=device, dtype=torch.long)
+        if uncapped:
+            axis_margins, cart_margins, prec_ovf_t = _uncapped_pruning_margins(
+                positions=positions,
+                frac=frac,
+                wraps=wraps,
+                batch=batch,
+                occupied=occupied,
+                cell=cell,
+                inv_t_f64=inv_t_f64,
+                periodic=periodic,
+                open_axes=open_axes,
+                origin=origin,
+                width=width,
+                cutoff=cutoff,
+            )
+            p_mask = (
+                periodic
+                if (periodic_images and open_axes)
+                else (
+                    torch.ones_like(dims, dtype=torch.bool)
+                    if periodic_images
+                    else torch.zeros_like(dims, dtype=torch.bool)
+                )
+            )
+            occ_g = occupied > 0
+            bin_phys = (width.double() * height.double()).clamp_min(1e-300)
+            padded_span = torch.ceil((float(cutoff) + axis_margins) / bin_phys) + 1.0
+            visited_axis = torch.where(
+                p_mask,
+                2.0 * padded_span + 1.0,
+                torch.minimum(2.0 * padded_span + 1.0, dims.double()),
+            )
+            visited_total = visited_axis.prod(dim=1)
+            if bin_width is None and periodic_images:
+                # Fall back to single-bin periodic axes when large pruning margins blow up auto-grid visits.
+                over_budget = occ_g & (visited_total > 16_777_216.0)
+                dims = torch.where(over_budget[:, None] & p_mask, 1, dims)
+                width = (extent / dims).contiguous()
+                dims32 = dims.int().contiguous()
+                grid_sizes = dims.prod(dim=1)
+                offsets = grid_sizes.cumsum(0) - grid_sizes
+                bin_phys = (width.double() * height.double()).clamp_min(1e-300)
+                padded_span = torch.ceil((float(cutoff) + axis_margins) / bin_phys) + 1.0
+                visited_axis = torch.where(
+                    p_mask,
+                    2.0 * padded_span + 1.0,
+                    torch.minimum(2.0 * padded_span + 1.0, dims.double()),
+                )
+                visited_total = visited_axis.prod(dim=1)
+            axis_ext_ovf = (
+                p_mask
+                & (
+                    (~torch.isfinite(padded_span))
+                    | (padded_span > (1 << 29))
+                    | (padded_span / dims.double() > (1 << 29))
+                )
+            ).any(dim=1)
+            ext_ovf_t = (
+                ((axis_ext_ovf | (~torch.isfinite(visited_total)) | (visited_total > 16_777_216.0)) & occ_g)
+                .any()
+                .long()
+            )
+        else:
+            prec_ovf_t = torch.zeros((), device=device, dtype=torch.long)
             ext_ovf_t = torch.zeros((), device=device, dtype=torch.long)
         ovf_t = overflow[0].long() if overflow is not None else torch.zeros((), device=device, dtype=torch.long)
-        is_invalid, is_overflow, is_ext_ovf, total_cells, packed_ok = torch.stack(
-            (invalid[0].long(), ovf_t, ext_ovf_t, grid_sizes.sum(), packed_ok_t)
+        is_invalid, is_overflow, is_prec_ovf, is_ext_ovf, total_cells, packed_ok = torch.stack(
+            (invalid[0].long(), ovf_t, prec_ovf_t, ext_ovf_t, grid_sizes.sum(), packed_ok_t)
         ).tolist()
         if validate and is_invalid:
             if periodic_images:
@@ -984,8 +1141,10 @@ def _prepare_grid_state(
             raise ValueError("Warp top-k requires finite positions")
         if is_overflow:
             raise OverflowError("Periodic coordinates exceed supported int32 winding range")
+        if is_prec_ovf:
+            raise OverflowError("Periodic geometry exceeds supported floating-point precision envelope")
         if is_ext_ovf:
-            raise OverflowError("Periodic cutoff search extent exceeds supported int32 range")
+            raise OverflowError("Periodic cutoff search extent exceeds supported traversal range")
         if total_cells > torch.iinfo(torch.int32).max:
             raise ValueError("Periodic grid exceeds the supported int32 bin index range")
         use_packed = bool(packed_ok) or not periodic_images
@@ -1056,6 +1215,8 @@ def _prepare_grid_state(
         (starts, wp.int32),
         (ends, wp.int32),
     ]
+    if uncapped:
+        arrays.extend([(axis_margins, wp.vec3d), (cart_margins, wp.vec3d)])
     return stream, periodic_images, open_axes, use_packed, use_hash, table_mask, inv_order, wraps, arrays
 
 

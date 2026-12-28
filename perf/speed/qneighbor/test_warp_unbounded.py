@@ -366,8 +366,8 @@ def test_warp_uncapped_coo_1d_slice_descriptors_and_edge_limit_overflow(monkeypa
         return real_kernel_fn(dtype, periodic_images, full_pbc, is_fill=is_fill, write_coo=write_coo)
 
     def _fake_launch(kernel, dim, inputs, **kw):
-        if len(inputs) == 23 and inputs[17] is not None and inputs[18] is None:
-            return real_launch(_inject_overflow_counts, dim=dim, inputs=[inputs[17]], stream=kw.get("stream"))
+        if len(inputs) == 25 and inputs[19] is not None and inputs[20] is None:
+            return real_launch(_inject_overflow_counts, dim=dim, inputs=[inputs[19]], stream=kw.get("stream"))
         return real_launch(kernel, dim=dim, inputs=inputs, **kw)
 
     monkeypatch.setattr(_pbc_grid, "_uncapped_csr_kernel", _spy_kernel)
@@ -415,3 +415,132 @@ def test_warp_uncapped_partial_pbc_large_open_axis_fp32(axis, sign, cell_rows, p
     ptr, src, _ = warp.neighbor_csr_pbc(pos, 2.01, max_neighbors=None, cell=cell, pbc=pbc, bin_width=0.1)
     assert 1 in src[ptr[0] : ptr[1]].tolist()
     assert 0 in src[ptr[1] : ptr[2]].tolist()
+
+
+@pytest.mark.parametrize(
+    "coords,expected_shifts",
+    [
+        ([[4.0, 0.0, 0.0], [1e8, 0.0, 0.0]], [[10000000, 0, 0], [-10000000, 0, 0]]),
+        ([[0.0, 0.0, 0.0], [100000008.0, 0.0, 0.0]], [[10000001, 0, 0], [-10000001, 0, 0]]),
+    ],
+)
+def test_warp_uncapped_pbc_fp32_large_winding_diff_multi_bin_width(coords, expected_shifts):
+    """Large FP32 winding differences must match direct working-precision evaluation across bin widths."""
+    pos = torch.tensor(coords, dtype=torch.float32, device="cuda")
+    cell = torch.eye(3, dtype=torch.float32, device="cuda") * 10.0
+    cutoff = 0.5
+    cutoff2 = cutoff_squared_scalar(cutoff, torch.float32)
+
+    # Independent direct FP32 working-precision enumeration over surrounding shifts.
+    p_cpu = pos.cpu()
+    c_cpu = cell.cpu()
+    expected = {}
+    for t in range(2):
+        rows = []
+        for s in range(2):
+            base_shift = int(round(float((p_cpu[s, 0] - p_cpu[t, 0]).double() / 10.0)))
+            for dsh in range(-6, 7):
+                sh = base_shift + dsh
+                if s == t and sh == 0:
+                    continue
+                shift_vec = torch.tensor([float(sh), 0.0, 0.0], dtype=torch.float32)
+                delta = (p_cpu[t] - p_cpu[s]) + shift_vec @ c_cpu
+                if float((delta * delta).sum()) < cutoff2:
+                    rows.append((s, sh, 0, 0))
+        expected[t] = sorted(rows)
+    assert expected == {0: [(1, *expected_shifts[0])], 1: [(0, *expected_shifts[1])]}
+
+    for bw in (None, 0.5, 1.0, 5.0, 10.0):
+        ptr, src, off = warp.neighbor_csr_pbc(pos, cutoff, max_neighbors=None, cell=cell, pbc=True, bin_width=bw)
+        edges, edge_off = warp.neighbor_list_pbc(pos, cutoff, max_neighbors=None, cell=cell, pbc=True, bin_width=bw)
+        assert torch.equal(_csr_to_coo(ptr, src), edges)
+        assert torch.equal(off, edge_off)
+        assert ptr.tolist() == [0, 1, 2]
+        assert src.tolist() == [1, 0]
+        assert off.tolist() == expected_shifts
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_warp_uncapped_pbc_strongly_anisotropic_cell_and_host_extent_guard(dtype):
+    """Anisotropic diagonal cells must not blow up orthogonal-axis margins or traversal extents."""
+    cell = torch.diag(torch.tensor([1.0, 1.0, 1e10], dtype=dtype, device="cuda"))
+    pos = torch.tensor([[0.0, 0.0, 0.0], [0.05, 0.0, 0.0]], dtype=dtype, device="cuda")
+    ptr, src, off = warp.neighbor_csr_pbc(pos, 0.1, max_neighbors=None, cell=cell, pbc=True)
+    edges, edge_off = warp.neighbor_list_pbc(pos, 0.1, max_neighbors=None, cell=cell, pbc=True)
+    assert torch.equal(_csr_to_coo(ptr, src), edges)
+    assert torch.equal(off, edge_off)
+    assert ptr.tolist() == [0, 1, 2]
+    assert src.tolist() == [1, 0]
+    assert off.tolist() == [[0, 0, 0], [0, 0, 0]]
+
+    # Extreme traversal budget must be rejected on host instead of launching a runaway kernel.
+    tiny = torch.eye(3, dtype=dtype, device="cuda") * 1e-3
+    with pytest.raises(OverflowError, match="extent"):
+        warp.neighbor_csr_pbc(pos, 1.0, max_neighbors=None, cell=tiny, pbc=True)
+
+    # Extreme skew outside the FP32 precision envelope must raise OverflowError loudly.
+    if dtype == torch.float32:
+        ill_skew = torch.tensor([[1.0, 0.0, 0.0], [1.0, 1e-7, 0.0], [0.0, 0.0, 1.0]], dtype=dtype, device="cuda")
+        with pytest.raises(OverflowError, match="precision envelope"):
+            warp.neighbor_csr_pbc(pos, 0.1, max_neighbors=None, cell=ill_skew, pbc=True)
+
+
+def test_warp_uncapped_pbc_fp32_displacement_overflow_empty_graphs_and_auto_coarsen():
+    """Cover FP32 displacement overflow, unoccupied-graph isolation, and auto-coarsening."""
+    # P1-1: FP32 displacement/translation overflow (inf - inf = NaN) must never accept invalid edges.
+    pos_ovf = torch.tensor([[-2e38, 0.0, 0.0], [2e38, 1.0, 0.0]], dtype=torch.float32, device="cuda")
+    cell_ovf = torch.eye(3, dtype=torch.float32, device="cuda") * 2e38
+    with pytest.raises(OverflowError, match="precision envelope"):
+        warp.neighbor_csr_pbc(pos_ovf, 0.1, max_neighbors=None, cell=cell_ovf, pbc=True)
+
+    # Tight shift-overflow check must not reject small pairs straddling zero in a huge cell.
+    pos_straddle = torch.tensor([[-0.01, 0.0, 0.0], [0.01, 0.0, 0.0]], dtype=torch.float32, device="cuda")
+    cell_huge_x = torch.diag(torch.tensor([2e38, 1.0, 1.0], dtype=torch.float32, device="cuda"))
+    ptr_s, src_s, off_s = warp.neighbor_csr_pbc(pos_straddle, 0.1, max_neighbors=None, cell=cell_huge_x, pbc=True)
+    assert ptr_s.tolist() == [0, 1, 2] and src_s.tolist() == [1, 0] and off_s.tolist() == [[0, 0, 0], [0, 0, 0]]
+
+    # P2-1: Unoccupied graph 1 must not trigger precision or traversal OverflowError.
+    pos_gap = torch.zeros((2, 3), dtype=torch.float32, device="cuda")
+    batch_gap = torch.tensor([0, 2], dtype=torch.long, device="cuda")
+    for unused_cell in (
+        torch.eye(3, dtype=torch.float32, device="cuda") * 1e-4,
+        torch.tensor([[1.0, 0.0, 0.0], [1.0, 1e-7, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32, device="cuda"),
+    ):
+        cells = torch.stack(
+            (
+                torch.eye(3, dtype=torch.float32, device="cuda"),
+                unused_cell,
+                torch.eye(3, dtype=torch.float32, device="cuda"),
+            )
+        )
+        ptr, src, off = warp.neighbor_csr_pbc(pos_gap, 0.1, batch_gap, max_neighbors=None, cell=cells, pbc=True)
+        assert ptr.tolist() == [0, 0, 0] and src.shape == (0,) and off.shape == (0, 3)
+
+    # Metadata validation for singular unoccupied cells must still raise ValueError.
+    cells_sing = torch.eye(3, dtype=torch.float32, device="cuda").repeat(3, 1, 1)
+    cells_sing[1].zero_()
+    with pytest.raises(ValueError, match="finite periodic cells"):
+        warp.neighbor_csr_pbc(pos_gap, 0.1, batch_gap, max_neighbors=None, cell=cells_sing, pbc=True)
+
+    # P2-2: Recoverable large-winding input must auto-coarsen periodic dims instead of raising OverflowError.
+    pos_wind = torch.tensor([[0.0, 0.0, 0.0], [1e9, 1e9, 1e9]], dtype=torch.float32, device="cuda")
+    cell10 = torch.eye(3, dtype=torch.float32, device="cuda") * 10.0
+    ptr_auto, src_auto, off_auto = warp.neighbor_csr_pbc(pos_wind, 0.5, max_neighbors=None, cell=cell10, pbc=True)
+    ptr_ref, src_ref, off_ref = warp.neighbor_csr_pbc(
+        pos_wind, 0.5, max_neighbors=None, cell=cell10, pbc=True, bin_width=10.0
+    )
+    assert _row_multisets_from_csr(ptr_auto, src_auto, off_auto) == _row_multisets_from_csr(ptr_ref, src_ref, off_ref)
+
+
+@pytest.mark.parametrize("cap", [None, 32])
+def test_warp_obc_rejects_negative_batch_ids_consistently(cap):
+    """Both COO and CSR OBC must reject negative batch IDs for singleton and multi-atom inputs."""
+    for pos, batch in (
+        (torch.zeros((1, 3), dtype=torch.float32, device="cuda"), torch.tensor([-1], device="cuda")),
+        (torch.zeros((2, 3), dtype=torch.float32, device="cuda"), torch.tensor([-1, -1], device="cuda")),
+        (torch.zeros((2, 3), dtype=torch.float16, device="cuda"), torch.tensor([-1, 0], device="cuda")),
+    ):
+        with pytest.raises(ValueError, match="nonnegative"):
+            warp.neighbor_list_obc(pos, 1.0, batch, max_neighbors=cap)
+        with pytest.raises(ValueError, match="nonnegative"):
+            warp.neighbor_csr_obc(pos, 1.0, batch, max_neighbors=cap)

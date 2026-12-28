@@ -98,7 +98,8 @@ def _oracle_obc(pos: torch.Tensor, batch: torch.Tensor | None, cutoff: float) ->
             if source == target or ids[source] != g:
                 continue
             delta = pts[target] - pts[source]
-            if float(delta @ delta) < cutoff2:
+            d2 = float(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+            if d2 < cutoff2:
                 rows[target][(source,)] += 1
     return rows
 
@@ -133,19 +134,33 @@ def _oracle_pbc(
                     if s_local == t_local:
                         continue
                     delta = pts[t_local] - pts[s_local]
-                    if float(delta @ delta) < cutoff2:
+                    d2 = float(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+                    if d2 < cutoff2:
                         rows[int(t_local)][(int(s_local), 0, 0, 0)] += 1
             continue
         lattice = cells[0 if len(cells) == 1 else g]
         inv = np.linalg.inv(lattice)
         g_pts = pts[idx]
-        winding = np.where(flags, np.floor(g_pts @ inv), 0).astype(np.int64)
-        wrapped = g_pts - winding @ lattice
-        extent = np.where(flags, np.ceil(cutoff * np.linalg.norm(inv, axis=0)), 0).astype(np.int64)
+        pos_lo = g_pts.min(axis=0)
+        pos_hi = g_pts.max(axis=0)
+        anchor = np.maximum(pos_lo, 0.0) + np.minimum(pos_hi, 0.0)
+        anchored = g_pts - anchor
+        winding = np.where(flags, np.floor(anchored @ inv), 0).astype(np.int64)
+        eps = np.finfo(float).eps
+        c_abs = np.abs(lattice)
+        b_abs = np.abs(inv)
+        inv_norms = np.linalg.norm(inv, axis=0)
+        max_w = np.where(flags, np.abs(winding).max(axis=0), 0.0)
+        anchor_err = np.where(anchor != 0.0, 2.0 * eps * np.maximum(pos_hi - pos_lo, 0.0), 0.0)
+        plane_pad_frac = 8.0 * eps * (max_w @ (c_abs @ b_abs)) + (anchor_err @ b_abs) + 16.0 * eps * cutoff * inv_norms
+        extent = np.where(flags, np.ceil(cutoff * inv_norms + plane_pad_frac) + 1, 0).astype(np.int64)
+        axis_lens = [2 * int(e) + 1 if flag else 1 for e, flag in zip(extent, flags)]
+        if max(axis_lens) > 16_777_216 or int(np.prod(axis_lens, dtype=object)) > 16_777_216:
+            raise ValueError("Oracle periodic image range exceeds supported image budget")
         ranges = [range(-int(e), int(e) + 1) if flag else (0,) for e, flag in zip(extent, flags)]
         for t_i, t_global in enumerate(idx):
             for s_i, s_global in enumerate(idx):
-                base = wrapped[t_i] - wrapped[s_i]
+                base_orig = g_pts[t_i] - g_pts[s_i]
                 for img in product(*ranges):
                     shift = (
                         int(img[0] + winding[s_i, 0] - winding[t_i, 0]),
@@ -154,8 +169,9 @@ def _oracle_pbc(
                     )
                     if s_global == t_global and shift == (0, 0, 0):
                         continue
-                    delta = base + np.asarray(img, dtype=np.float64) @ lattice
-                    if float(delta @ delta) < cutoff2:
+                    delta = base_orig + np.asarray(shift, dtype=np.float64) @ lattice
+                    d2 = float(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+                    if d2 < cutoff2:
                         rows[int(t_global)][(int(s_global), shift[0], shift[1], shift[2])] += 1
     return rows
 
@@ -417,3 +433,51 @@ def test_cross_backend_parity_obc_and_pbc():
                 ref_rows = rows
             else:
                 assert rows == ref_rows, f"{ns} PBC != ref on {label}"
+
+
+def test_pbc_rigid_translation_oracle_and_cpu_parity():
+    """Both _oracle_pbc and CPU PBC must remain invariant under 2**54 rigid translations."""
+    cpu_mod = importlib.import_module("qqtools.plugins.qneighbor.cpu")
+    cell = torch.eye(3, dtype=torch.float64) * 10.0
+
+    for x0, x1, expected_rows, expected_ptr in (
+        (0.0, 4.0, [Counter(), Counter()], [0, 0, 0]),
+        (float(2**54), float(2**54 + 4), [Counter(), Counter()], [0, 0, 0]),
+        (-float(2**54 + 4), -float(2**54), [Counter(), Counter()], [0, 0, 0]),
+        (0.0, 2.0, [Counter({(1, 0, 0, 0): 1}), Counter({(0, 0, 0, 0): 1})], [0, 1, 2]),
+        (float(2**53), float(2**53 + 2), [Counter({(1, 0, 0, 0): 1}), Counter({(0, 0, 0, 0): 1})], [0, 1, 2]),
+    ):
+        pos = torch.tensor([[x0, 0.0, 0.0], [x1, 0.0, 0.0]], dtype=torch.float64)
+        assert _oracle_pbc(pos, None, cell, True, 3.0) == expected_rows
+        _assert_pbc_matches_oracle(cpu_mod, pos, None, cell, True, 3.0)
+        ptr_c, src_c, off_c = cpu_mod.neighbor_csr_pbc(pos, 3.0, max_neighbors=32, cell=cell, pbc=True)
+        edges_c, edge_off_c = cpu_mod.neighbor_list_pbc(pos, 3.0, max_neighbors=32, cell=cell, pbc=True)
+        assert ptr_c.tolist() == expected_ptr
+        assert torch.equal(_csr_to_coo(ptr_c, src_c), edges_c)
+        assert torch.equal(off_c, edge_off_c)
+
+    # P1-3: Large open-axis coordinates must not blow up periodic image enumeration.
+    eye = torch.eye(3, dtype=torch.float64)
+    pbc_xy = torch.tensor([True, True, False], dtype=torch.bool)
+    for z_mag in (1e20, 1e25):
+        pos_open = torch.tensor([[0.0, 0.0, -z_mag], [0.0, 0.0, z_mag]], dtype=torch.float64)
+        assert _oracle_pbc(pos_open, None, eye, pbc_xy, 0.1) == [Counter(), Counter()]
+        _assert_pbc_matches_oracle(cpu_mod, pos_open, None, eye, pbc_xy, 0.1)
+
+    # Skewed partial-PBC ghost construction at 2**53 must retain periodic self-images.
+    a = float(2**53)
+    pos_skew_large = torch.tensor([[a, -a, 0.0], [-a, a, 0.0]], dtype=torch.float64)
+    cell_skew_large = torch.tensor([[1.25, 1.25, 0.0], [1.0, -1.0, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float64)
+    pbc_x = torch.tensor([True, False, False], dtype=torch.bool)
+    _assert_pbc_matches_oracle(cpu_mod, pos_skew_large, None, cell_skew_large, pbc_x, 2.0)
+    ptr_sl, _, _ = cpu_mod.neighbor_csr_pbc(pos_skew_large, 2.0, max_neighbors=32, cell=cell_skew_large, pbc=pbc_x)
+    assert ptr_sl.tolist() == [0, 2, 4]
+
+    # P3-1: Exact 3D cutoff boundaries (0.48^2+0.60^2+0.64^2 == 1.0 and (11^2+12^2+24^2)/29^2 == 1.0)
+    # must agree between CPU and oracle.
+    for vec in ([0.48, 0.60, 0.64], [11.0 / 29.0, 12.0 / 29.0, 24.0 / 29.0]):
+        boundary_pos = torch.tensor([[0.0, 0.0, 0.0], vec], dtype=torch.float64)
+        assert _oracle_pbc(boundary_pos, None, cell, True, 1.0) == [Counter(), Counter()]
+        _assert_pbc_matches_oracle(cpu_mod, boundary_pos, None, cell, True, 1.0)
+        ptr_b, _, _ = cpu_mod.neighbor_csr_pbc(boundary_pos, 1.0, max_neighbors=32, cell=cell, pbc=True)
+        assert ptr_b.tolist() == [0, 0, 0]

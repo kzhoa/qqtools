@@ -11,9 +11,9 @@ from ..._boundary import checked_uncapped_row_ptr, cutoff_squared_scalar
 
 @triton.jit
 def _assign_obc(pos, batch, origin, width, dims, offsets, atom_bin, keys, bin_counts, n, B: tl.constexpr):
-    i = tl.program_id(0) * B + tl.arange(0, B)
+    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     valid = i < n
-    g = tl.load(batch + i, valid, 0)
+    g = tl.load(batch + i, valid, 0).to(tl.int64)
     d1 = tl.load(dims + g * 3 + 1, valid, 1)
     d2 = tl.load(dims + g * 3 + 2, valid, 1)
     for a in tl.static_range(3):
@@ -27,14 +27,14 @@ def _assign_obc(pos, batch, origin, width, dims, offsets, atom_bin, keys, bin_co
     b2 = tl.load(atom_bin + i * 3 + 2, valid, 0)
     key = tl.load(offsets + g, valid, 0) + (b0 * d1 + b1) * d2 + b2
     tl.store(keys + i, key, valid)
-    tl.atomic_add(bin_counts + key, 1, valid, sem="relaxed")
+    tl.atomic_add(bin_counts + key.to(tl.int64), 1, valid, sem="relaxed")
 
 
 @triton.jit
 def _gather_obc(order, pos, batch, atom_bin, s_pos, s_batch, s_bin, n, B: tl.constexpr):
-    tid = tl.program_id(0) * B + tl.arange(0, B)
+    tid = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     valid = tid < n
-    orig = tl.load(order + tid, valid, 0)
+    orig = tl.load(order + tid, valid, 0).to(tl.int64)
     tl.store(s_batch + tid, tl.load(batch + orig, valid, 0), valid)
     for a in tl.static_range(3):
         tl.store(s_pos + tid * 3 + a, tl.load(pos + orig * 3 + a, valid, 0.0), valid)
@@ -98,7 +98,7 @@ def _query_obc_2d(
     K: tl.constexpr,
     B: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     m_lane = tl.arange(0, M)
     tids = pid * M + m_lane
     t_valid = tids < n
@@ -121,7 +121,7 @@ def _query_obc_2d(
     threshold = tl.full((M,), 0, tl.uint64)
 
     if same_g:
-        g = g0
+        g = g0.to(tl.int64)
         sx = tl.load(dims + g * 3 + 0)
         sy = tl.load(dims + g * 3 + 1)
         sz = tl.load(dims + g * 3 + 2)
@@ -137,9 +137,9 @@ def _query_obc_2d(
         nz_hi = tl.minimum(sz - 1, tl.max(tl.where(t_valid, bz, 0), 0) + rz)
         for nx in range(nx_lo, nx_hi + 1):
             for ny in range(ny_lo, ny_hi + 1):
-                col = goff + (nx * sy + ny) * sz
-                first = tl.load(starts + col + nz_lo)
-                stop = tl.load(ends + col + nz_hi)
+                col = goff.to(tl.int64) + (nx.to(tl.int64) * sy.to(tl.int64) + ny.to(tl.int64)) * sz.to(tl.int64)
+                first = tl.load(starts + col + nz_lo).to(tl.int64)
+                stop = tl.load(ends + col + nz_hi).to(tl.int64)
                 if stop > first:
                     best, threshold = _scan_obc_2d(
                         s_pos, order, t_orig, t_valid, tx, ty, tz, first, stop, r2, best, threshold, M, K, B
@@ -147,9 +147,10 @@ def _query_obc_2d(
     else:
         g_min = tl.min(tl.where(t_valid, t_g, 2147483647), 0)
         g_max = tl.max(tl.where(t_valid, t_g, -1), 0)
-        for g in range(g_min, g_max + 1):
-            m_mask = t_valid & (t_g == g)
+        for g_idx in range(g_min, g_max + 1):
+            m_mask = t_valid & (t_g == g_idx)
             if tl.max(m_mask.to(tl.int32), 0) != 0:
+                g = g_idx.to(tl.int64)
                 sx = tl.load(dims + g * 3 + 0)
                 sy = tl.load(dims + g * 3 + 1)
                 sz = tl.load(dims + g * 3 + 2)
@@ -165,9 +166,11 @@ def _query_obc_2d(
                 nz_hi = tl.minimum(sz - 1, tl.max(tl.where(m_mask, bz, 0), 0) + rz)
                 for nx in range(nx_lo, nx_hi + 1):
                     for ny in range(ny_lo, ny_hi + 1):
-                        col = goff + (nx * sy + ny) * sz
-                        first = tl.load(starts + col + nz_lo)
-                        stop = tl.load(ends + col + nz_hi)
+                        col = goff.to(tl.int64) + (nx.to(tl.int64) * sy.to(tl.int64) + ny.to(tl.int64)) * sz.to(
+                            tl.int64
+                        )
+                        first = tl.load(starts + col + nz_lo).to(tl.int64)
+                        stop = tl.load(ends + col + nz_hi).to(tl.int64)
                         if stop > first:
                             best, threshold = _scan_obc_2d(
                                 s_pos, order, t_orig, m_mask, tx, ty, tz, first, stop, r2, best, threshold, M, K, B
@@ -178,20 +181,21 @@ def _query_obc_2d(
     winners = tl.gather(best, idx_2d, 1)
     valid_w = t_valid[:, None] & (winners != 0) & (k_lane[None, :] < cap)
     src_out = tl.where(valid_w, (~winners).to(tl.uint32).to(tl.int32), -1)
-    tl.store(out_src + t_orig[:, None] * K + k_lane[None, :], src_out, t_valid[:, None])
-    tl.store(counts + t_orig, tl.sum(valid_w.to(tl.int32), 1), t_valid)
+    t_orig64 = t_orig.to(tl.int64)
+    tl.store(out_src + t_orig64[:, None] * K + k_lane[None, :], src_out, t_valid[:, None])
+    tl.store(counts + t_orig64, tl.sum(valid_w.to(tl.int32), 1), t_valid)
 
 
 @triton.jit
 def _pack_obc_edges(out_src, edge_ends, edge, nedges, cap, K: tl.constexpr):
-    target = tl.program_id(0)
-    lane = tl.arange(0, K)
+    target = tl.program_id(0).to(tl.int64)
+    lane = tl.arange(0, K).to(tl.int64)
     src = tl.load(out_src + target * K + lane)
     valid = (lane < cap) & (src >= 0)
-    start = tl.load(edge_ends + target - 1, target > 0, 0)
+    start = tl.load(edge_ends + target - 1, target > 0, 0).to(tl.int64)
     j = start + lane
     tl.store(edge + j, src.to(tl.int64), valid)
-    tl.store(edge + nedges + j, target.to(tl.int64), valid)
+    tl.store(edge + nedges + j, target, valid)
 
 
 @triton.jit
@@ -206,6 +210,12 @@ def _pack_obc_csr(out_src, row_ptr, edge_src, n, cap, M: tl.constexpr, K: tl.con
     tl.store(edge_src + start[:, None] + lane[None, :].to(tl.int64), src.to(tl.int64), valid)
 
 
+def _check_obc_grid_index_bounds(n: int, graphs: int) -> None:
+    int32_max = torch.iinfo(torch.int32).max
+    if n > int32_max or graphs > int32_max:
+        raise ValueError("Spatial grid exceeds int32 atom or graph index range")
+
+
 @torch.no_grad()
 def open_grid_graph(pos: torch.Tensor, cutoff: float, batch: torch.Tensor, cap: int) -> torch.Tensor:
     """O(N) CUDA FP32 spatial-grid radius graph for large open-boundary graphs."""
@@ -216,6 +226,7 @@ def open_grid_graph(pos: torch.Tensor, cutoff: float, batch: torch.Tensor, cap: 
     if first < 0:
         raise ValueError("Expected nonnegative batch IDs")
     graphs = last + 1
+    _check_obc_grid_index_bounds(n, graphs)
 
     pos = pos.contiguous()
     batch32 = batch.int().contiguous()
@@ -321,6 +332,7 @@ def open_grid_matrix(
     if first < 0:
         raise ValueError("Expected nonnegative batch IDs")
     graphs = last + 1
+    _check_obc_grid_index_bounds(n, graphs)
 
     pos = pos.contiguous()
     batch32 = batch.int().contiguous()
@@ -431,6 +443,7 @@ def open_grid_csr(
     if first < 0:
         raise ValueError("Expected nonnegative batch IDs")
     graphs = last + 1
+    _check_obc_grid_index_bounds(n, graphs)
 
     pos = pos.contiguous()
     batch32 = batch.int().contiguous()
@@ -556,9 +569,10 @@ def _query_obc_uncapped(
     IS_FILL: tl.constexpr,
     WRITE_COO: tl.constexpr,
 ):
-    tid = tl.program_id(0)
+    tid = tl.program_id(0).to(tl.int64)
     t_orig = tl.load(order + tid)
-    g = tl.load(s_batch + tid)
+    t_orig64 = t_orig.to(tl.int64)
+    g = tl.load(s_batch + tid).to(tl.int64)
     tx = tl.load(s_pos + tid * 3 + 0)
     ty = tl.load(s_pos + tid * 3 + 1)
     tz = tl.load(s_pos + tid * 3 + 2)
@@ -585,15 +599,15 @@ def _query_obc_uncapped(
     nz_lo = tl.maximum(0, bz - rz)
     nz_hi = tl.minimum(sz - 1, bz + rz)
 
-    cursor = tl.load(row_ptr + t_orig) if IS_FILL else tl.zeros((), tl.int64)
-    row_end = tl.load(row_ptr + t_orig + 1) if IS_FILL else tl.zeros((), tl.int64)
+    cursor = tl.load(row_ptr + t_orig64) if IS_FILL else tl.zeros((), tl.int64)
+    row_end = tl.load(row_ptr + t_orig64 + 1) if IS_FILL else tl.zeros((), tl.int64)
     count = tl.zeros((), tl.int64)
 
     for nx in range(nx_lo, nx_hi + 1):
         for ny in range(ny_lo, ny_hi + 1):
-            col = goff + (nx * sy + ny) * sz
-            first = tl.load(starts + col + nz_lo)
-            stop = tl.load(ends + col + nz_hi)
+            col = goff.to(tl.int64) + (nx.to(tl.int64) * sy.to(tl.int64) + ny.to(tl.int64)) * sz.to(tl.int64)
+            first = tl.load(starts + col + nz_lo).to(tl.int64)
+            stop = tl.load(ends + col + nz_hi).to(tl.int64)
             for base in range(first, stop, TILE_S):
                 j = base + tl.arange(0, TILE_S)
                 active = j < stop
@@ -614,7 +628,7 @@ def _query_obc_uncapped(
                         write_mask = valid & (slot < row_end)
                         tl.store(out_src + slot, src.to(tl.int64), write_mask)
                         if WRITE_COO:
-                            tl.store(out_dst + slot, t_orig.to(tl.int64), write_mask)
+                            tl.store(out_dst + slot, t_orig64, write_mask)
                         cursor += tile_count
                 else:
                     count += tl.sum(valid.to(tl.int64), 0)
@@ -623,7 +637,7 @@ def _query_obc_uncapped(
         if cursor < row_end:
             tl.atomic_max(mismatch, 2)
     else:
-        tl.store(counts + t_orig, count)
+        tl.store(counts + t_orig64, count)
 
 
 class _ObcUncappedState(NamedTuple):
@@ -659,6 +673,7 @@ def _prepare_obc_uncapped(
     if first < 0:
         raise ValueError("Expected nonnegative batch IDs")
     graphs = last + 1
+    _check_obc_grid_index_bounds(n, graphs)
 
     pos = pos.contiguous()
     batch32 = batch.int().contiguous()

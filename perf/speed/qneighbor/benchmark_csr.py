@@ -280,10 +280,11 @@ def _run_qgraph_breakdown(
     }
     for key, fn in calls.items():
         stats, _ = timer(fn, warmup, iters)
+        mem_key = "peak_mem_bytes" if device == "cuda" else "proc_maxrss_bytes"
         res[key] = {
             "median_ms": round(stats.median_ms, 4),
             "iqr_ms": round(stats.iqr_ms, 4),
-            "peak_mem_bytes": stats.peak_mem_bytes,
+            mem_key: stats.peak_mem_bytes,
         }
     return res
 
@@ -383,19 +384,22 @@ def main() -> None:
             for cutoff in args.cutoffs:
                 for cap in args.caps:
                     cap_label = "None" if cap is None else str(cap)
+                    mem_col = "CSR(MB)" if device == "cuda" else ("dRSS(MB)" if args.cpu_rss_subproc else "ProcRSS(MB)")
+                    mem_w = max(7, len(mem_col))
                     print(f"\n=== backend={backend_name} dtype={dtype_name} cutoff={cutoff:.1f} k={cap_label} ===")
                     print(
-                        f"{'Case':<28} | {'N':>6} | {'E':>8} | {'Occ':>5} | "
-                        f"{'CSR(ms)':>9} | {'CSR(MB)':>7} | {'COO+s(ms)':>9} | {'COO(ms)':>9} | {'Mat(ms)':>9} | "
+                        f"{'Case':<28} | {'k':>4} | {'N':>6} | {'E':>8} | {'Occ':>5} | "
+                        f"{'CSR(ms)':>9} | {mem_col:>{mem_w}} | {'COO+s(ms)':>9} | {'COO(ms)':>9} | {'Mat(ms)':>9} | "
                         f"{'COOs/CSR':>8} | {'COO/CSR':>7} | {'Mat/CSR':>7}"
                     )
-                    print("-" * 134)
+                    print("-" * (137 + mem_w))
                     for base_case in all_cases_cpu:
                         if device == "cpu" and args.cases is None and len(base_case.pos) > 5000:
                             continue
                         if base_case.name == "hard_pbc_bulk_4k_fp64" and dtype_name == "fp32":
                             continue
                         eff_cap = base_case.k_override if base_case.k_override is not None and cap == 32 else cap
+                        eff_cap_label = "None" if eff_cap is None else str(eff_cap)
                         case = _cast_case(base_case, dtype, device)
                         callables = _build_callables(mod, case, cutoff, eff_cap)
 
@@ -403,6 +407,7 @@ def main() -> None:
                             "backend": backend_name,
                             "dtype": dtype_name,
                             "cutoff": cutoff,
+                            "requested_k": cap,
                             "k": eff_cap,
                             "case": case.name,
                             "kind": case.kind,
@@ -414,7 +419,7 @@ def main() -> None:
                         except Exception as exc:
                             rec["error"] = f"direct_csr:{type(exc).__name__}:{exc}"
                             records.append(rec)
-                            print(f"{case.name:<28} | {len(case.pos):>6} | ERR: {rec['error']}")
+                            print(f"{case.name:<28} | {eff_cap_label:>4} | {len(case.pos):>6} | ERR: {rec['error']}")
                             continue
 
                         e = int(csr_out[1].shape[0])
@@ -423,11 +428,12 @@ def main() -> None:
                         rec["e"] = e
                         rec["occupancy"] = None if occ is None else round(occ, 4)
                         rec["csr_output_bytes"] = _output_bytes(csr_out)
+                        mem_field = "peak_mem_bytes" if device == "cuda" else "proc_maxrss_bytes"
                         rec["methods"]["direct_csr"] = {
                             "median_ms": round(csr_stats.median_ms, 4),
                             "iqr_ms": round(csr_stats.iqr_ms, 4),
                             "min_ms": round(csr_stats.min_ms, 4),
-                            "peak_mem_bytes": csr_stats.peak_mem_bytes,
+                            mem_field: csr_stats.peak_mem_bytes,
                         }
 
                         coo_out_for_qg = None
@@ -443,7 +449,7 @@ def main() -> None:
                                     "median_ms": round(st.median_ms, 4),
                                     "iqr_ms": round(st.iqr_ms, 4),
                                     "min_ms": round(st.min_ms, 4),
-                                    "peak_mem_bytes": st.peak_mem_bytes,
+                                    mem_field: st.peak_mem_bytes,
                                 }
                                 if mname == "raw_list":
                                     coo_out_for_qg = out_m[0] if case.kind == "pbc" else out_m
@@ -476,10 +482,16 @@ def main() -> None:
                             rec["qgraph"] = qg
                             fc = qg["from_csr"]
                             ss = qg["segment_sum_csr"]
+                            if device == "cuda":
+                                fc_mem = f"{fc['peak_mem_bytes'] / 1e6:.2f}MB"
+                                ss_mem = f"{ss['peak_mem_bytes'] / 1e6:.2f}MB"
+                            else:
+                                fc_mem = f"proc_maxrss={fc['proc_maxrss_bytes'] / 1e6:.2f}MB"
+                                ss_mem = f"proc_maxrss={ss['proc_maxrss_bytes'] / 1e6:.2f}MB"
                             print(
-                                f"  qgraph({case.name}, k={cap_label}): "
-                                f"from_csr={fc['median_ms']:.3f}ms/{fc['peak_mem_bytes'] / 1e6:.2f}MB "
-                                f"segment_sum_csr={ss['median_ms']:.3f}ms/{ss['peak_mem_bytes'] / 1e6:.2f}MB"
+                                f"  qgraph({case.name}, k={eff_cap_label}): "
+                                f"from_csr={fc['median_ms']:.3f}ms/{fc_mem} "
+                                f"segment_sum_csr={ss['median_ms']:.3f}ms/{ss_mem}"
                             )
 
                         def _ms(key: str) -> str:
@@ -496,10 +508,15 @@ def main() -> None:
                                 return f"{entry['median_ms'] / csr_stats.median_ms:6.2f}x"
                             return f"{'-':>7}"
 
-                        csr_mb = csr_stats.peak_mem_bytes / 1e6
+                        csr_mem_bytes = (
+                            rec["methods"]["direct_csr"]["subproc_rss_delta_bytes"]
+                            if (device == "cpu" and args.cpu_rss_subproc)
+                            else csr_stats.peak_mem_bytes
+                        )
+                        csr_mb = csr_mem_bytes / 1e6
                         print(
-                            f"{case.name:<28} | {len(case.pos):>6} | {e:>8} | {occ_str} | "
-                            f"{_ms('direct_csr')} | {csr_mb:7.2f} | {_ms('coo_to_csr_sort')} | {_ms('coo_to_csr_nosort')} | {_ms('matrix_to_csr')} | "
+                            f"{case.name:<28} | {eff_cap_label:>4} | {len(case.pos):>6} | {e:>8} | {occ_str} | "
+                            f"{_ms('direct_csr')} | {csr_mb:{mem_w}.2f} | {_ms('coo_to_csr_sort')} | {_ms('coo_to_csr_nosort')} | {_ms('matrix_to_csr')} | "
                             f"{_ratio('coo_to_csr_sort'):>8} | {_ratio('coo_to_csr_nosort'):>7} | {_ratio('matrix_to_csr'):>7}"
                         )
                         records.append(rec)

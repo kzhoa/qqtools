@@ -276,3 +276,53 @@ def test_obc_and_pbc_fill_overfill_and_underfill_detection():
         _fill_pbc_uncapped(state_pbc, over_ptr, 5, write_coo=True)
     with pytest.raises(RuntimeError, match="code=2"):
         _fill_pbc_uncapped(state_pbc, under_ptr, 7, write_coo=False)
+
+
+def test_obc_grid_int64_coordinate_indexing_and_host_bounds():
+    """OBC grid kernels must widen coordinate/pack/scan indexing to int64 and enforce int32 host bounds."""
+    from qqtools.plugins.qneighbor.cuda.triton import neighbor_csr_obc
+    from qqtools.plugins.qneighbor.cuda.triton._obc_grid import (
+        _assign_obc,
+        _check_obc_grid_index_bounds,
+        _gather_obc,
+        _pack_obc_edges,
+        _query_obc_2d,
+        _query_obc_uncapped,
+        open_grid_graph,
+    )
+
+    int32_max = torch.iinfo(torch.int32).max
+    _check_obc_grid_index_bounds(int32_max, 1)
+    _check_obc_grid_index_bounds(1, int32_max)
+    with pytest.raises(ValueError, match="int32 atom or graph index range"):
+        _check_obc_grid_index_bounds(int32_max + 1, 1)
+    with pytest.raises(ValueError, match="int32 atom or graph index range"):
+        _check_obc_grid_index_bounds(1, int32_max + 1)
+
+    pos = torch.randn((64, 3), device="cuda", dtype=torch.float32)
+    batch = torch.zeros(64, device="cuda", dtype=torch.long)
+    neighbor_csr_obc(pos, 1.5, max_neighbors=None)
+    open_grid_graph(pos, 1.5, batch, 32)
+    for fn in (_assign_obc, _gather_obc, _query_obc_uncapped, _query_obc_2d):
+        kernels = [k for cache_entry in fn.device_caches.values() for k in cache_entry[0].values()]
+        assert kernels, f"Expected compiled kernels for {fn.__name__}"
+        for compiled in kernels:
+            ptx = compiled.asm.get("ptx", "")
+            assert ptx, f"Expected non-empty PTX for {fn.__name__}"
+            bad = [line.strip() for line in ptx.splitlines() if "mul.lo.s32" in line and ", 3;" in line]
+            assert not bad, f"{fn.__name__} emitted 32-bit multiply by 3 before widening: {bad}"
+
+    # P1-2: _pack_obc_edges must widen target before shifting/multiplying by K (no shl.b32 -> mul.wide.s32).
+    pack_kernels = [k for cache_entry in _pack_obc_edges.device_caches.values() for k in cache_entry[0].values()]
+    assert pack_kernels, "Expected compiled _pack_obc_edges kernel"
+    for compiled in pack_kernels:
+        ptx = compiled.asm.get("ptx", "")
+        assert "shl.b32" not in ptx, f"_pack_obc_edges emitted 32-bit shift before widening:\n{ptx}"
+
+    # P2-3: _query_obc_2d scan loop induction must use i64 (no overflowing i32 add by B-K=32).
+    q2d_kernels = [k for cache_entry in _query_obc_2d.device_caches.values() for k in cache_entry[0].values()]
+    for compiled in q2d_kernels:
+        llir = compiled.asm.get("llir", "")
+        assert llir, "Expected non-empty LLVM IR for _query_obc_2d"
+        bad_step = [line.strip() for line in llir.splitlines() if "add i32 " in line and ", 32" in line]
+        assert not bad_step, f"_query_obc_2d emitted int32 scan induction step: {bad_step}"

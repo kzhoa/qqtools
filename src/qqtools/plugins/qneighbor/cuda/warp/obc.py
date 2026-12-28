@@ -74,8 +74,16 @@ def neighbor_list_obc(
     if batch.shape != (n,) or batch.dtype != torch.long or batch.device != device:
         raise ValueError("Expected one int64 batch ID per node on the positions device")
     if n < 2:
-        if n and not bool(torch.isfinite(positions).all()):
-            raise ValueError("Expected finite positions")
+        if n:
+            if is_implicit_single:
+                if not bool(torch.isfinite(positions).all()):
+                    raise ValueError("Expected finite positions")
+            else:
+                all_finite, first_id = torch.stack((torch.isfinite(positions).all().long(), batch[0])).tolist()
+                if not all_finite:
+                    raise ValueError("Expected finite positions")
+                if first_id < 0:
+                    raise ValueError("Expected nonnegative batch IDs")
         return batch.new_empty((2, 0))
 
     if is_implicit_single:
@@ -89,8 +97,10 @@ def neighbor_list_obc(
         ).tolist()
         if not all_finite:
             raise ValueError("Expected finite positions")
+        if first_id < 0:
+            raise ValueError("Expected nonnegative batch IDs")
 
-    can_use_grid = positions.dtype in (torch.float32, torch.float64) and first_id >= 0 and last_id < max(n, 65536)
+    can_use_grid = positions.dtype in (torch.float32, torch.float64) and last_id < max(n, 65536)
     order = None
     sorted_pos, sorted_batch = positions, batch
 
@@ -116,7 +126,7 @@ def neighbor_list_obc(
     k = min(k, n - 1)
 
     def _graph_counts():
-        if first_id >= 0 and last_id < n:
+        if last_id < n:
             g_counts = torch.zeros(last_id + 1, dtype=torch.long, device=device)
             g_counts.scatter_add_(0, batch, torch.ones(1, dtype=torch.long, device=device).expand_as(batch))
             return g_counts
