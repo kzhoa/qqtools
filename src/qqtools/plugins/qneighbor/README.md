@@ -20,9 +20,9 @@ self images. See the [kNN contract and limits](../../../../docs/guides/qneighbor
 
 Radius searches provide three output layouts:
 
-- **`neighbor_list*`** returns variable-length sparse COO edge lists `(2, E)` (`int64`).
-- **`neighbor_csr*`** returns variable-length target-major CSR arrays `row_ptr` `(N + 1,)` and `edge_src` `(E,)` (`int64`), avoiding `edge_dst` materialization and downstream target sorting.
-- **`neighbor_matrix*`** returns fixed-shape padded neighbor matrices `(N, K)` (`int32`) plus per-atom `counts` `(N,)` (`int32`). Valid neighbors are compacted into slots `0 .. counts[i] - 1`; padded slots hold `fill_value` (default `-1`) and zero shifts.
+- **`neighbor_list*`** (`max_neighbors: int | None = 32`) returns variable-length sparse COO edge lists `(2, E)` (`int64`).
+- **`neighbor_csr*`** (`max_neighbors: int | None = 32`) returns variable-length target-major CSR arrays `row_ptr` `(N + 1,)` and `edge_src` `(E,)` (`int64`), avoiding `edge_dst` materialization and downstream target sorting.
+- **`neighbor_matrix*`** (`max_neighbors: int = 32`) returns fixed-shape padded neighbor matrices `(N, K)` (`int32`) plus per-atom `counts` `(N,)` (`int32`). Passing `max_neighbors=None` raises `TypeError`. Valid neighbors are compacted into slots `0 .. counts[i] - 1`; padded slots hold `fill_value` (default `-1`) and zero shifts.
 
 | Function | When to use it | Returns |
 | --- | --- | --- |
@@ -113,5 +113,14 @@ Radius searches compare squared distances strictly (`<`) against
 `cutoff_working * cutoff_working` evaluated in the search working precision
 (`float64` on CPU/FP64 CUDA, `float32` on FP32/FP16/BF16 CUDA), excluding points
 at the representable cutoff boundary. Membership within a few ULPs of `cutoff`
-and near distance ties may vary across backends, layouts, and OBC/PBC routes; see
-[qneighbor User Guide](../../../../docs/guides/qneighbor.md#radius-search-inputoutput-contract).
+and near distance ties may vary across backends, layouts, and OBC/PBC routes.
+
+With `max_neighbors=None`, `neighbor_list*` and `neighbor_csr*` enumerate all
+strict-cutoff neighbors subject to backend limits: target grouping is guaranteed
+and same-backend COO matches expanded CSR, within-row order is unspecified, and
+repeated identical calls are reproducible. Variable-length uncapped calls
+synchronize with the host (not CUDA Graph captureable) and eliminate the
+`O(N * k)` heap using two-pass GPU work, though outputs still scale with `E`
+(e.g., 40 B/edge for periodic `int64` COO). See
+[qneighbor User Guide](../../../../docs/guides/qneighbor.md#uncapped-radius-search-max_neighborsnone)
+for full contract, memory model, and backend limits.

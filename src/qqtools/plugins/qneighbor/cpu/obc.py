@@ -1,27 +1,33 @@
 """CPU open-boundary neighbor search using SciPy."""
 
-import operator
-
 import torch
 from torch import Tensor
 
-from ._search import _assemble, _assemble_csr, _inputs
+from .._boundary import normalize_max_neighbors, validate_fill_value
+from ._search import _assemble, _assemble_csr, _csr_to_coo, _inputs
 
 
-def neighbor_list_obc(positions: Tensor, cutoff: float, batch: Tensor | None = None, max_neighbors: int = 32) -> Tensor:
+def neighbor_list_obc(
+    positions: Tensor, cutoff: float, batch: Tensor | None = None, max_neighbors: int | None = 32
+) -> Tensor:
     """Build nearest incoming CPU edges, excluding self edges.
 
     Args:
         positions: Finite floating-point CPU coordinates (N, 3).
         cutoff: Strict positive distance cutoff.
         batch: Optional nonnegative int64 CPU graph IDs; may be interleaved.
-        max_neighbors: Positive incoming neighbor cap per target.
+        max_neighbors: Positive incoming neighbor cap per target, or ``None``
+            for uncapped radius search.
 
     Returns:
-        CPU int64 edge_index (2, E), ordered by target, distance, source.
-        Search arithmetic uses float64. Distinct coincident atoms are neighbors.
+        CPU int64 edge_index (2, E). When ``max_neighbors`` is an integer,
+        edges are ordered by target, distance, source. Search arithmetic uses
+        float64. Distinct coincident atoms are neighbors.
     """
     points, ids, cap = _inputs(positions, batch, cutoff, max_neighbors)
+    if cap is None:
+        row_ptr, edge_src, _ = _assemble_csr(points, ids, cutoff, None)
+        return _csr_to_coo(row_ptr, edge_src)
     return _assemble(points, ids, cutoff, cap)[0]
 
 
@@ -29,7 +35,7 @@ def neighbor_csr_obc(
     positions: Tensor,
     cutoff: float,
     batch: Tensor | None = None,
-    max_neighbors: int = 32,
+    max_neighbors: int | None = 32,
 ) -> tuple[Tensor, Tensor]:
     """Build nearest incoming CPU neighbors in direct target-major CSR format.
 
@@ -37,12 +43,14 @@ def neighbor_csr_obc(
         positions: Finite floating-point CPU coordinates (N, 3).
         cutoff: Strict positive distance cutoff.
         batch: Optional nonnegative int64 CPU graph IDs; may be interleaved.
-        max_neighbors: Positive incoming neighbor cap per target.
+        max_neighbors: Positive incoming neighbor cap per target, or ``None``
+            for uncapped radius search.
 
     Returns:
         Tuple of CPU int64 ``(row_ptr, edge_src)`` with shapes ``(N + 1,)`` and
-        ``(E,)``. Each target's incoming neighbors ``edge_src[row_ptr[i]:row_ptr[i + 1]]``
-        are ordered by distance, then source.
+        ``(E,)``. When ``max_neighbors`` is an integer, each target's incoming
+        neighbors ``edge_src[row_ptr[i]:row_ptr[i + 1]]`` are ordered by
+        distance, then source.
     """
     points, ids, cap = _inputs(positions, batch, cutoff, max_neighbors)
     row_ptr, edge_src, _ = _assemble_csr(points, ids, cutoff, cap)
@@ -60,10 +68,8 @@ def neighbor_matrix_obc(
     validate: bool = True,
 ) -> tuple[Tensor, Tensor]:
     """Build fixed-shape padded (N, max_neighbors) CPU OBC neighbor matrix."""
-    from .._boundary import validate_fill_value
-
     del num_graphs, validate
-    k = operator.index(max_neighbors)
+    k = normalize_max_neighbors(max_neighbors, allow_none=False)
     fill_val = validate_fill_value(fill_value)
     edges = neighbor_list_obc(positions, cutoff, batch, k)
     n = len(positions)

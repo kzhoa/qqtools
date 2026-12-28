@@ -97,7 +97,7 @@ def _measure_cpu_rss_subprocess(
     case_name: str,
     kind: str,
     cutoff: float,
-    cap: int,
+    cap: int | None,
     dtype_name: str,
     method: str,
     data_dir: Path,
@@ -182,10 +182,32 @@ def _load_backend(name: str):
     raise ValueError(f"Unknown backend: {name}")
 
 
-def _build_callables(mod, case: EvalCase, cutoff: float, cap: int) -> dict[str, Callable[[], Any]]:
+def _parse_cap(raw: str) -> int | None:
+    if raw.strip().lower() == "none":
+        return None
+    val = int(raw)
+    if val <= 0:
+        raise argparse.ArgumentTypeError(f"cap must be a positive int or 'none', got {raw!r}")
+    return val
+
+
+def _build_uncapped_suite_cases(data_dir: Path) -> list[EvalCase]:
+    """Build representative sparse/dense/batch/bulk cases for uncapped vs capped comparison."""
+    loaded = {c.name: c for c in load_eval_cases(data_dir, device="cpu", include_hard=True)}
+    suite: list[EvalCase] = []
+    for name in ("hard_obc_single_10k", "obc_all_512", "hard_pbc_bulk_32k", "hard_pbc_bulk_4k_k128"):
+        if name in loaded:
+            suite.append(loaded[name])
+    rng = np.random.default_rng(20261228)
+    dense_pos = torch.from_numpy(rng.standard_normal((256, 3)).astype(np.float32) * 0.5)
+    suite.append(EvalCase("uncapped", "dense_obc_256", "obc", dense_pos, torch.zeros(256, dtype=torch.long)))
+    return suite
+
+
+def _build_callables(mod, case: EvalCase, cutoff: float, cap: int | None) -> dict[str, Callable[[], Any]]:
     n = len(case.pos)
     if case.kind == "obc":
-        return {
+        calls: dict[str, Callable[[], Any]] = {
             "direct_csr": lambda: mod.neighbor_csr_obc(case.pos, cutoff, case.batch, cap),
             "raw_list": lambda: mod.neighbor_list_obc(case.pos, cutoff, case.batch, cap),
             "coo_to_csr_sort": lambda: _coo_to_csr(
@@ -194,9 +216,11 @@ def _build_callables(mod, case: EvalCase, cutoff: float, cap: int) -> dict[str, 
             "coo_to_csr_nosort": lambda: _coo_to_csr(
                 mod.neighbor_list_obc(case.pos, cutoff, case.batch, cap), n, assume_sorted=True
             ),
-            "matrix_to_csr": lambda: _matrix_to_csr(*mod.neighbor_matrix_obc(case.pos, cutoff, case.batch, cap)),
         }
-    return {
+        if cap is not None:
+            calls["matrix_to_csr"] = lambda: _matrix_to_csr(*mod.neighbor_matrix_obc(case.pos, cutoff, case.batch, cap))
+        return calls
+    calls = {
         "direct_csr": lambda: mod.neighbor_csr_pbc(case.pos, cutoff, case.batch, cap, cell=case.cell, pbc=case.pbc),
         "raw_list": lambda: mod.neighbor_list_pbc(case.pos, cutoff, case.batch, cap, cell=case.cell, pbc=case.pbc),
         "coo_to_csr_sort": lambda: (lambda eo: _coo_to_csr(eo[0], n, offsets=eo[1], assume_sorted=False))(
@@ -205,10 +229,12 @@ def _build_callables(mod, case: EvalCase, cutoff: float, cap: int) -> dict[str, 
         "coo_to_csr_nosort": lambda: (lambda eo: _coo_to_csr(eo[0], n, offsets=eo[1], assume_sorted=True))(
             mod.neighbor_list_pbc(case.pos, cutoff, case.batch, cap, cell=case.cell, pbc=case.pbc)
         ),
-        "matrix_to_csr": lambda: (lambda m: _matrix_to_csr(m[0], m[2], nbr_shifts=m[1]))(
-            mod.neighbor_matrix_pbc(case.pos, cutoff, case.batch, cap, cell=case.cell, pbc=case.pbc)
-        ),
     }
+    if cap is not None:
+        calls["matrix_to_csr"] = lambda: (lambda m: _matrix_to_csr(m[0], m[2], nbr_shifts=m[1]))(
+            mod.neighbor_matrix_pbc(case.pos, cutoff, case.batch, cap, cell=case.cell, pbc=case.pbc)
+        )
+    return calls
 
 
 def _check_matrix_int32_eligible(csr_out: tuple[torch.Tensor, ...], kind: str) -> bool:
@@ -265,8 +291,11 @@ def _run_qgraph_breakdown(
 def _run_cpu_rss_worker(spec: dict[str, Any]) -> None:
     torch.set_num_threads(1)
     dtype = torch.float32 if spec["dtype"] == "fp32" else torch.float64
-    cases = load_eval_cases(Path(spec["data_dir"]), device="cpu", include_hard=True)
-    case = next(c for c in cases if c.name == spec["case_name"])
+    data_dir = Path(spec["data_dir"])
+    cases = load_eval_cases(data_dir, device="cpu", include_hard=True)
+    case = next((c for c in cases if c.name == spec["case_name"]), None)
+    if case is None:
+        case = next(c for c in _build_uncapped_suite_cases(data_dir) if c.name == spec["case_name"])
     case = _cast_case(case, dtype, "cpu")
     mod = _load_backend(spec["backend"])
     fn = _build_callables(mod, case, spec["cutoff"], spec["cap"])[spec["method"]]
@@ -299,7 +328,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark qneighbor direct CSR vs COO/Matrix baselines.")
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
     parser.add_argument("--cutoffs", type=float, nargs="+", default=[6.0, 12.0])
-    parser.add_argument("--caps", type=int, nargs="+", default=[16, 32, 128])
+    parser.add_argument("--caps", type=_parse_cap, nargs="+", default=[16, 32, 128])
+    parser.add_argument("--uncapped-suite", action="store_true", help="Run uncapped (None) vs k=32 comparison suite.")
     parser.add_argument("--dtypes", type=str, nargs="+", default=["fp32", "fp64"], choices=["fp32", "fp64"])
     parser.add_argument("--backends", type=str, nargs="+", default=["warp", "triton", "cpu"])
     parser.add_argument("--cases", type=str, nargs="+", default=None)
@@ -319,10 +349,22 @@ def main() -> None:
     meta = _env_metadata()
     print(f"Environment: {json.dumps(meta)}")
 
-    selected_names = set(args.cases) if args.cases else set(REPRESENTATIVE_STRAT_CASES) | set(REPRESENTATIVE_HARD_CASES)
-    all_cases_cpu = [
-        c for c in load_eval_cases(args.data_dir, device="cpu", include_hard=True) if c.name in selected_names
-    ]
+    if args.uncapped_suite:
+        all_cases_cpu = _build_uncapped_suite_cases(args.data_dir)
+        if args.caps == [16, 32, 128]:
+            args.caps = [32, None]
+        if args.cutoffs == [6.0, 12.0]:
+            args.cutoffs = [6.0]
+        if args.dtypes == ["fp32", "fp64"]:
+            args.dtypes = ["fp32"]
+        args.with_qgraph = True
+    else:
+        selected_names = (
+            set(args.cases) if args.cases else set(REPRESENTATIVE_STRAT_CASES) | set(REPRESENTATIVE_HARD_CASES)
+        )
+        all_cases_cpu = [
+            c for c in load_eval_cases(args.data_dir, device="cpu", include_hard=True) if c.name in selected_names
+        ]
     records: list[dict[str, Any]] = []
 
     for backend_name in args.backends:
@@ -340,13 +382,14 @@ def main() -> None:
             dtype = torch.float32 if dtype_name == "fp32" else torch.float64
             for cutoff in args.cutoffs:
                 for cap in args.caps:
-                    print(f"\n=== backend={backend_name} dtype={dtype_name} cutoff={cutoff:.1f} k={cap} ===")
+                    cap_label = "None" if cap is None else str(cap)
+                    print(f"\n=== backend={backend_name} dtype={dtype_name} cutoff={cutoff:.1f} k={cap_label} ===")
                     print(
                         f"{'Case':<28} | {'N':>6} | {'E':>8} | {'Occ':>5} | "
-                        f"{'CSR(ms)':>9} | {'COO+s(ms)':>9} | {'COO(ms)':>9} | {'Mat(ms)':>9} | "
+                        f"{'CSR(ms)':>9} | {'CSR(MB)':>7} | {'COO+s(ms)':>9} | {'COO(ms)':>9} | {'Mat(ms)':>9} | "
                         f"{'COOs/CSR':>8} | {'COO/CSR':>7} | {'Mat/CSR':>7}"
                     )
-                    print("-" * 124)
+                    print("-" * 134)
                     for base_case in all_cases_cpu:
                         if device == "cpu" and args.cases is None and len(base_case.pos) > 5000:
                             continue
@@ -375,9 +418,10 @@ def main() -> None:
                             continue
 
                         e = int(csr_out[1].shape[0])
-                        occ = e / max(1, len(case.pos) * eff_cap)
+                        occ = None if eff_cap is None else e / max(1, len(case.pos) * eff_cap)
+                        occ_str = f"{'-':>5}" if occ is None else f"{occ:5.2f}"
                         rec["e"] = e
-                        rec["occupancy"] = round(occ, 4)
+                        rec["occupancy"] = None if occ is None else round(occ, 4)
                         rec["csr_output_bytes"] = _output_bytes(csr_out)
                         rec["methods"]["direct_csr"] = {
                             "median_ms": round(csr_stats.median_ms, 4),
@@ -387,10 +431,11 @@ def main() -> None:
                         }
 
                         coo_out_for_qg = None
-                        matrix_eligible = _check_matrix_int32_eligible(csr_out, case.kind)
+                        matrix_eligible = eff_cap is not None and _check_matrix_int32_eligible(csr_out, case.kind)
                         for mname in ("raw_list", "coo_to_csr_sort", "coo_to_csr_nosort", "matrix_to_csr"):
                             if mname == "matrix_to_csr" and not matrix_eligible:
-                                rec["methods"][mname] = {"skipped": "int32_shift_overflow"}
+                                reason = "uncapped_matrix_unsupported" if eff_cap is None else "int32_shift_overflow"
+                                rec["methods"][mname] = {"skipped": reason}
                                 continue
                             try:
                                 st, out_m = timer(callables[mname], args.warmup, iters)
@@ -419,9 +464,22 @@ def main() -> None:
                                         args.data_dir,
                                     )
 
-                        if args.with_qgraph and coo_out_for_qg is not None and dtype_name == "fp32" and cap == 32:
-                            rec["qgraph"] = _run_qgraph_breakdown(
+                        if (
+                            args.with_qgraph
+                            and coo_out_for_qg is not None
+                            and dtype_name == "fp32"
+                            and (cap == 32 or cap is None)
+                        ):
+                            qg = _run_qgraph_breakdown(
                                 case, csr_out[0], csr_out[1], coo_out_for_qg, device, args.warmup, iters
+                            )
+                            rec["qgraph"] = qg
+                            fc = qg["from_csr"]
+                            ss = qg["segment_sum_csr"]
+                            print(
+                                f"  qgraph({case.name}, k={cap_label}): "
+                                f"from_csr={fc['median_ms']:.3f}ms/{fc['peak_mem_bytes'] / 1e6:.2f}MB "
+                                f"segment_sum_csr={ss['median_ms']:.3f}ms/{ss['peak_mem_bytes'] / 1e6:.2f}MB"
                             )
 
                         def _ms(key: str) -> str:
@@ -438,9 +496,10 @@ def main() -> None:
                                 return f"{entry['median_ms'] / csr_stats.median_ms:6.2f}x"
                             return f"{'-':>7}"
 
+                        csr_mb = csr_stats.peak_mem_bytes / 1e6
                         print(
-                            f"{case.name:<28} | {len(case.pos):>6} | {e:>8} | {occ:5.2f} | "
-                            f"{_ms('direct_csr')} | {_ms('coo_to_csr_sort')} | {_ms('coo_to_csr_nosort')} | {_ms('matrix_to_csr')} | "
+                            f"{case.name:<28} | {len(case.pos):>6} | {e:>8} | {occ_str} | "
+                            f"{_ms('direct_csr')} | {csr_mb:7.2f} | {_ms('coo_to_csr_sort')} | {_ms('coo_to_csr_nosort')} | {_ms('matrix_to_csr')} | "
                             f"{_ratio('coo_to_csr_sort'):>8} | {_ratio('coo_to_csr_nosort'):>7} | {_ratio('matrix_to_csr'):>7}"
                         )
                         records.append(rec)

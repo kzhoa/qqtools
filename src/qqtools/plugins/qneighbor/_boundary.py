@@ -1,5 +1,6 @@
 """Open and periodic boundary selection shared by the neighbor backends."""
 
+import operator
 import struct
 from typing import Callable
 
@@ -12,7 +13,7 @@ def make_neighbor_list(obc: Callable, periodic: Callable) -> Callable:
         positions: Tensor,
         cutoff: float,
         batch: Tensor | None = None,
-        max_neighbors: int = 32,
+        max_neighbors: int | None = 32,
         *,
         cell: Tensor | None = None,
         pbc: Tensor | bool = False,
@@ -36,7 +37,8 @@ def make_neighbor_list(obc: Callable, periodic: Callable) -> Callable:
                 grouped by graph (and use them to index per-graph cell and pbc
                 rows for periodic searches). CUDA workspaces scale with
                 ``max(batch) + 1`` and do not remap sparse or arbitrary IDs.
-            max_neighbors: Incoming nearest-neighbor cap.
+            max_neighbors: Incoming nearest-neighbor cap, or ``None`` for
+                uncapped radius search returning all neighbors within ``cutoff``.
             cell: Row-vector lattice required for periodic axes.
             pbc: False for OBC, True for full PBC, or axis flags (3,)/(B,3).
 
@@ -68,7 +70,7 @@ def make_neighbor_csr(obc: Callable, periodic: Callable) -> Callable:
         positions: Tensor,
         cutoff: float,
         batch: Tensor | None = None,
-        max_neighbors: int = 32,
+        max_neighbors: int | None = 32,
         *,
         cell: Tensor | None = None,
         pbc: Tensor | bool = False,
@@ -93,7 +95,8 @@ def make_neighbor_csr(obc: Callable, periodic: Callable) -> Callable:
                 grouped by graph (and use them to index per-graph cell and pbc
                 rows for periodic searches). CUDA workspaces scale with
                 ``max(batch) + 1`` and do not remap sparse or arbitrary IDs.
-            max_neighbors: Incoming nearest-neighbor cap.
+            max_neighbors: Incoming nearest-neighbor cap, or ``None`` for
+                uncapped radius search returning all neighbors within ``cutoff``.
             cell: Row-vector lattice required for periodic axes.
             pbc: False for OBC, True for full PBC, or axis flags (3,)/(B,3).
 
@@ -123,7 +126,90 @@ def make_neighbor_csr(obc: Callable, periodic: Callable) -> Callable:
 
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
+_INT64_MAX = (1 << 63) - 1
 _FLOAT32_MAX = 3.4028234663852886e38
+
+
+def normalize_max_neighbors(max_neighbors: int | None, *, allow_none: bool) -> int | None:
+    """Validate and normalize ``max_neighbors`` for neighbor search entry points.
+
+    ``None`` selects uncapped radius search when ``allow_none=True`` and raises
+    ``TypeError`` when ``allow_none=False`` (e.g. ``neighbor_matrix*``).
+    Non-``None`` values are normalized via ``operator.index`` and must be ``>= 1``.
+    """
+    if max_neighbors is None:
+        if allow_none:
+            return None
+        raise TypeError(
+            "neighbor_matrix requires a positive integer max_neighbors. "
+            "Use neighbor_csr or neighbor_list for uncapped radius search."
+        )
+    k = operator.index(max_neighbors)
+    if k < 1:
+        raise ValueError("Expected positive neighbor cap")
+    return k
+
+
+def checked_uncapped_row_ptr(
+    counts: Tensor,
+    *,
+    has_offsets: bool,
+    max_edges: int | None = None,
+) -> tuple[Tensor, int]:
+    """Compute an overflow-safe ``int64`` CSR ``row_ptr`` from nonnegative counts.
+
+    Independently bounds the total edge count ``E`` so ``E``, COO
+    ``edge_index`` byte size (``2 * E * 8``), and optional ``offsets`` byte size
+    (``3 * E * 8``) all fit in signed ``int64``, further clamped by ``max_edges``
+    when provided. Raises ``OverflowError`` if the exact sum exceeds the limit
+    and ``ValueError`` if any count is negative.
+    """
+    if counts.ndim != 1 or counts.dtype not in (
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.uint8,
+    ):
+        raise ValueError("Expected a 1D integer counts tensor")
+    effective_limit = min(_INT64_MAX, _INT64_MAX // 16)
+    if has_offsets:
+        effective_limit = min(effective_limit, _INT64_MAX // 24)
+    if max_edges is not None:
+        limit_arg = operator.index(max_edges)
+        if limit_arg < 0:
+            raise ValueError("Expected nonnegative max_edges")
+        effective_limit = min(effective_limit, limit_arg)
+    n = counts.numel()
+    if n == 0:
+        return counts.new_zeros((1,), dtype=torch.long), 0
+
+    counts_i64 = counts.to(dtype=torch.long)
+
+    row_ptr = counts.new_empty((n + 1,), dtype=torch.long)
+    row_ptr[0] = 0
+    torch.cumsum(counts_i64, dim=0, out=row_ptr[1:])
+
+    min_c, max_c, row_ptr_last = torch.stack((counts_i64.min(), counts_i64.max(), row_ptr[-1])).tolist()
+    if min_c < 0:
+        raise ValueError("Neighbor counts must be nonnegative")
+    if max_c == 0:
+        return row_ptr, 0
+    if max_c > effective_limit:
+        raise OverflowError(f"Uncapped neighbor count {max_c} exceeds supported edge limit {effective_limit}")
+    if n * max_c <= effective_limit:
+        total = int(row_ptr_last)
+        if total > effective_limit:
+            raise OverflowError(f"Uncapped neighbor edge count {total} exceeds supported limit {effective_limit}")
+        return row_ptr, total
+
+    chunk = max(1, _INT64_MAX // max_c)
+    exact_total = 0
+    for start in range(0, n, chunk):
+        exact_total += int(counts_i64[start : start + chunk].sum().item())
+        if exact_total > effective_limit:
+            raise OverflowError(f"Uncapped neighbor edge count exceeds supported limit {effective_limit}")
+    return row_ptr, exact_total
 
 
 def cutoff_squared_scalar(cutoff: float, dtype: torch.dtype) -> float:

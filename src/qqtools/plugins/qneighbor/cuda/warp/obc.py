@@ -1,12 +1,11 @@
 """Exact incoming neighbors in an open (nonperiodic) Cartesian graph."""
 
 import math
-import operator
 
 import torch
 from torch import Tensor
 
-from ..._boundary import cutoff_squared_scalar
+from ..._boundary import checked_uncapped_row_ptr, cutoff_squared_scalar, normalize_max_neighbors
 
 
 def _torch_edges(pos, batch, cutoff, k):
@@ -37,7 +36,7 @@ def neighbor_list_obc(
     positions: Tensor,
     cutoff: float,
     batch: Tensor | None = None,
-    max_neighbors: int = 32,
+    max_neighbors: int | None = 32,
 ) -> Tensor:
     """Find the nearest incoming neighbors of each node in an open system.
 
@@ -48,12 +47,13 @@ def neighbor_list_obc(
             device; defaults to a single graph. Callers should pass consecutive
             IDs ``0 .. B - 1`` grouped by graph; large-graph spatial workspaces
             scale with ``max(batch) + 1`` and do not remap sparse or arbitrary IDs.
-        max_neighbors: Positive cap on incoming edges per target.
+        max_neighbors: Positive cap on incoming edges per target, or ``None`` for
+            uncapped radius search returning all neighbors within ``cutoff``.
 
     Returns:
         Int64 edge index of shape (2, E) on the positions device. Each edge is
-        (source, target). Self-edges are excluded. Edges are grouped by target
-        and ordered by squared distance, then source ID.
+        (source, target). Self-edges are excluded. When capped, edges are grouped
+        by target and ordered by squared distance, then source ID.
 
     Raises:
         ImportError: If warp-lang is missing.
@@ -61,8 +61,8 @@ def neighbor_list_obc(
     """
     if not positions.is_cuda:
         raise ValueError("The public neighbor API currently requires CUDA positions")
-    k = operator.index(max_neighbors)
-    if k < 1 or not math.isfinite(cutoff) or cutoff <= 0:
+    k = normalize_max_neighbors(max_neighbors, allow_none=True)
+    if not math.isfinite(cutoff) or cutoff <= 0:
         raise ValueError("Expected positive cutoff and neighbor cap")
     if positions.ndim != 2 or positions.shape[1] != 3 or not positions.is_floating_point():
         raise ValueError("Expected floating-point Cartesian positions of shape (N, 3)")
@@ -90,7 +90,6 @@ def neighbor_list_obc(
         if not all_finite:
             raise ValueError("Expected finite positions")
 
-    k = min(k, n - 1)
     can_use_grid = positions.dtype in (torch.float32, torch.float64) and first_id >= 0 and last_id < max(n, 65536)
     order = None
     sorted_pos, sorted_batch = positions, batch
@@ -100,6 +99,21 @@ def neighbor_list_obc(
         if needs_sort and order is None:
             order = batch.argsort(stable=True)
             sorted_pos, sorted_batch = positions[order], batch[order]
+
+    if k is None:
+        if can_use_grid:
+            from ._pbc_grid import grid_uncapped_neighbors
+
+            return grid_uncapped_neighbors(positions, None, False, batch, cutoff, return_offsets=False)
+        _ensure_sorted()
+        row_ptr, edge_src = _torch_csr_uncapped(sorted_pos, sorted_batch, cutoff, order=order)
+        dst = torch.repeat_interleave(
+            torch.arange(n, device=device, dtype=torch.long),
+            row_ptr[1:] - row_ptr[:-1],
+        )
+        return torch.stack((edge_src, dst))
+
+    k = min(k, n - 1)
 
     def _graph_counts():
         if first_id >= 0 and last_id < n:
@@ -217,12 +231,55 @@ def _torch_csr(pos, batch, cutoff, k, *, order=None):
     return row_ptr, edge_src
 
 
+def _torch_csr_uncapped(pos, batch, cutoff, *, order=None):
+    # CUDA uncapped CSR fallback for FP16/BF16 or sparse batch IDs without argsort.
+    device = pos.device
+    n = len(pos)
+    work_dtype = torch.float32 if pos.dtype in (torch.float16, torch.bfloat16) else pos.dtype
+    cutoff2 = cutoff_squared_scalar(cutoff, work_dtype)
+    sizes = torch.unique_consecutive(batch, return_counts=True)[1].tolist()
+    counts = torch.empty(n, dtype=torch.long, device=device)
+    src_parts = []
+    start = 0
+    for size in sizes:
+        points = pos[start : start + size]
+        if points.dtype in (torch.float16, torch.bfloat16):
+            points = points.float()
+        chunk = max(1, 262144 // size)
+        for first in range(0, size, chunk):
+            targets = points[first : first + chunk]
+            squared = (targets[:, None] - points).square().sum(-1)
+            squared[:, first : first + len(targets)].fill_diagonal_(torch.inf)
+            valid = squared < cutoff2
+            counts[start + first : start + first + len(targets)] = valid.sum(dim=1)
+            _, col = valid.nonzero(as_tuple=True)
+            src_parts.append(start + col)
+        start += size
+
+    sorted_row_ptr, total = checked_uncapped_row_ptr(counts, has_offsets=False)
+    sorted_edge_src = torch.cat(src_parts) if src_parts else torch.empty(0, dtype=torch.long, device=device)
+    if order is None:
+        return sorted_row_ptr, sorted_edge_src
+
+    orig_counts = torch.empty_like(counts)
+    orig_counts[order] = counts
+    row_ptr, total = checked_uncapped_row_ptr(orig_counts, has_offsets=False)
+    if total == 0:
+        return row_ptr, torch.empty(0, dtype=torch.long, device=device)
+    sorted_dst = torch.repeat_interleave(torch.arange(n, device=device, dtype=torch.long), counts)
+    ranks = torch.arange(total, device=device, dtype=torch.long) - sorted_row_ptr[sorted_dst]
+    dest = row_ptr[order[sorted_dst]] + ranks
+    edge_src = torch.empty(total, dtype=torch.long, device=device)
+    edge_src[dest] = order[sorted_edge_src]
+    return row_ptr, edge_src
+
+
 @torch.no_grad()
 def neighbor_csr_obc(
     positions: Tensor,
     cutoff: float,
     batch: Tensor | None = None,
-    max_neighbors: int = 32,
+    max_neighbors: int | None = 32,
 ) -> tuple[Tensor, Tensor]:
     """Find the nearest incoming neighbors in direct target-major CSR format.
 
@@ -231,12 +288,13 @@ def neighbor_csr_obc(
         cutoff: Strict upper bound on neighbor distance.
         batch: Optional nonnegative int64 graph IDs of shape (N,) on the
             positions device; defaults to a single graph.
-        max_neighbors: Positive cap on incoming edges per target.
+        max_neighbors: Positive cap on incoming edges per target, or ``None`` for
+            uncapped radius search returning all neighbors within ``cutoff``.
 
     Returns:
         Tuple of int64 ``(row_ptr, edge_src)`` with shapes ``(N + 1,)`` and
-        ``(E,)`` on ``positions.device``. Self-edges are excluded. Each row is
-        ordered by squared distance, then source ID.
+        ``(E,)`` on ``positions.device``. Self-edges are excluded. When capped,
+        each row is ordered by squared distance, then source ID.
 
     Raises:
         ImportError: If warp-lang is missing.
@@ -244,8 +302,8 @@ def neighbor_csr_obc(
     """
     if not positions.is_cuda:
         raise ValueError("The public neighbor API currently requires CUDA positions")
-    k = operator.index(max_neighbors)
-    if k < 1 or not math.isfinite(cutoff) or cutoff <= 0:
+    k = normalize_max_neighbors(max_neighbors, allow_none=True)
+    if not math.isfinite(cutoff) or cutoff <= 0:
         raise ValueError("Expected positive cutoff and neighbor cap")
     if positions.ndim != 2 or positions.shape[1] != 3 or not positions.is_floating_point():
         raise ValueError("Expected floating-point Cartesian positions of shape (N, 3)")
@@ -284,7 +342,6 @@ def neighbor_csr_obc(
         if first_id < 0:
             raise ValueError("Expected nonnegative batch IDs")
 
-    k = min(k, n - 1)
     can_use_grid = positions.dtype in (torch.float32, torch.float64) and last_id < max(n, 65536)
     order = None
     sorted_pos, sorted_batch = positions, batch
@@ -294,6 +351,24 @@ def neighbor_csr_obc(
         if needs_sort and order is None:
             order = batch.argsort(stable=True)
             sorted_pos, sorted_batch = positions[order], batch[order]
+
+    if k is None:
+        if can_use_grid:
+            from ._pbc_grid import grid_uncapped_csr
+
+            return grid_uncapped_csr(
+                positions,
+                None,
+                False,
+                batch,
+                cutoff,
+                return_offsets=False,
+                known_pbc_state=(last_id + 1, False, True),
+            )
+        _ensure_sorted()
+        return _torch_csr_uncapped(sorted_pos, sorted_batch, cutoff, order=order)
+
+    k = min(k, n - 1)
 
     def _graph_counts():
         if last_id < n:
@@ -395,8 +470,8 @@ def neighbor_matrix_obc(
     """
     if not positions.is_cuda:
         raise ValueError("The public neighbor API currently requires CUDA positions")
-    k = operator.index(max_neighbors)
-    if k < 1 or not math.isfinite(cutoff) or cutoff <= 0:
+    k = normalize_max_neighbors(max_neighbors, allow_none=False)
+    if not math.isfinite(cutoff) or cutoff <= 0:
         raise ValueError("Expected positive cutoff and neighbor cap")
     if positions.ndim != 2 or positions.shape[1] != 3 or not positions.is_floating_point():
         raise ValueError("Expected floating-point Cartesian positions of shape (N, 3)")

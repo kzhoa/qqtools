@@ -1,14 +1,14 @@
 """Public CUDA Triton periodic entry points."""
 
 import math
-import operator
 
 import torch
 from torch import Tensor
 
-from ..._boundary import validate_empty_pbc_cells
+from ..._boundary import normalize_max_neighbors, validate_empty_pbc_cells
 from ._periodic_bounded import search_bounded, search_bounded_csr
 from ._periodic_geometry import prepare_geometry
+from ._periodic_uncapped import search_uncapped, search_uncapped_csr
 from ._periodic_whole import search_whole, search_whole_csr
 from .obc import neighbor_csr_obc, neighbor_list_obc, neighbor_matrix_obc
 
@@ -18,7 +18,7 @@ def neighbor_list_pbc(
     positions: Tensor,
     cutoff: float,
     batch: Tensor | None = None,
-    max_neighbors: int = 32,
+    max_neighbors: int | None = 32,
     *,
     cell: Tensor | None = None,
     pbc: Tensor | bool = True,
@@ -33,7 +33,8 @@ def neighbor_list_pbc(
             within each batch and use them to index per-graph cell and pbc rows.
             Nodes may be interleaved. GPU workspaces scale with max(batch) + 1,
             so gaps can increase memory use and runtime.
-        max_neighbors: Positive incoming cap per target; defaults to 32.
+        max_neighbors: Positive incoming cap per target, or ``None`` for
+            uncapped radius search; defaults to 32.
         cell: Row-vector lattice (3, 3) or (B, 3, 3), required for periodic axes.
         pbc: True for full PBC (default), False for OBC, or axis flags (3,)/(B,3).
 
@@ -46,9 +47,7 @@ def neighbor_list_pbc(
         batch = torch.zeros(len(positions), device=positions.device, dtype=torch.long)
     if not math.isfinite(cutoff) or cutoff <= 0:
         raise ValueError("Expected positive cutoff and neighbor cap")
-    cap = operator.index(max_neighbors)
-    if cap <= 0:
-        raise ValueError("Expected positive cutoff and neighbor cap")
+    cap = normalize_max_neighbors(max_neighbors, allow_none=True)
     if not isinstance(pbc, (bool, Tensor)):
         raise ValueError("Expected a Boolean or tensor PBC mask")
     if isinstance(pbc, Tensor) and (pbc.ndim not in (1, 2) or pbc.shape[-1] != 3 or pbc.numel() == 0):
@@ -96,6 +95,8 @@ def neighbor_list_pbc(
         cell = torch.where(mask.any(1)[:, None, None], cell, torch.eye(3, device=pos.device, dtype=pos.dtype))
     pos, cell, batch = pos.contiguous(), cell.contiguous(), batch.contiguous()
     geometry = prepare_geometry(pos, cell, batch, cutoff, masks=mask)
+    if cap is None:
+        return search_uncapped(pos, cell, mask, batch, cutoff, geometry)
     search = search_whole if cap > 256 else search_bounded
     return search(pos, cell, mask, batch, cutoff, cap, geometry)
 
@@ -105,7 +106,7 @@ def neighbor_csr_pbc(
     positions: Tensor,
     cutoff: float,
     batch: Tensor | None = None,
-    max_neighbors: int = 32,
+    max_neighbors: int | None = 32,
     *,
     cell: Tensor | None = None,
     pbc: Tensor | bool = True,
@@ -117,7 +118,8 @@ def neighbor_csr_pbc(
         cutoff: Strict positive distance cutoff.
         batch: Optional nonnegative int64 graph IDs on positions.device;
             defaults to a single graph. Nodes may be interleaved.
-        max_neighbors: Positive incoming cap per target; defaults to 32.
+        max_neighbors: Positive incoming cap per target, or ``None`` for
+            uncapped radius search; defaults to 32.
         cell: Row-vector lattice (3, 3) or (B, 3, 3), required for periodic axes.
         pbc: True for full PBC (default), False for OBC, or axis flags (3,)/(B,3).
 
@@ -130,9 +132,7 @@ def neighbor_csr_pbc(
         batch = torch.zeros(len(positions), device=positions.device, dtype=torch.long)
     if not math.isfinite(cutoff) or cutoff <= 0:
         raise ValueError("Expected positive cutoff and neighbor cap")
-    cap = operator.index(max_neighbors)
-    if cap <= 0:
-        raise ValueError("Expected positive cutoff and neighbor cap")
+    cap = normalize_max_neighbors(max_neighbors, allow_none=True)
     if not isinstance(pbc, (bool, Tensor)):
         raise ValueError("Expected a Boolean or tensor PBC mask")
     if isinstance(pbc, Tensor) and (pbc.ndim not in (1, 2) or pbc.shape[-1] != 3 or pbc.numel() == 0):
@@ -198,6 +198,8 @@ def neighbor_csr_pbc(
         cell = torch.where(mask.any(1)[:, None, None], cell, torch.eye(3, device=pos.device, dtype=pos.dtype))
     pos, cell, batch = pos.contiguous(), cell.contiguous(), batch.contiguous()
     geometry = prepare_geometry(pos, cell, batch, cutoff, masks=mask)
+    if cap is None:
+        return search_uncapped_csr(pos, cell, mask, batch, cutoff, geometry)
     search = search_whole_csr if cap > 256 else search_bounded_csr
     return search(pos, cell, mask, batch, cutoff, cap, geometry)
 
@@ -218,7 +220,7 @@ def neighbor_matrix_pbc(
     """Build fixed-shape padded (N, max_neighbors) CUDA Triton periodic neighbor matrix."""
     from ..._boundary import validate_fill_value
 
-    k = operator.index(max_neighbors)
+    k = normalize_max_neighbors(max_neighbors, allow_none=False)
     fill_val = validate_fill_value(fill_value)
     if pbc is False:
         nbr_idx, counts = neighbor_matrix_obc(

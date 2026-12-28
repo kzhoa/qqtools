@@ -1,7 +1,6 @@
 """CPU dense/spatial queries and deterministic incoming-edge selection."""
 
 import math
-import operator
 from itertools import islice, product
 
 import numpy as np
@@ -9,6 +8,8 @@ import torch
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 from torch import Tensor
+
+from .._boundary import cutoff_squared_scalar, normalize_max_neighbors
 
 # Keep dense distance storage at 4096 float64 entries per graph.
 _DENSE_ATOM_LIMIT = 64
@@ -18,9 +19,11 @@ _NEAREST_CANDIDATE_FACTOR = 2
 _DISTANCE_TIE_TOLERANCE = 32 * np.finfo(float).eps
 
 
-def _inputs(positions: Tensor, batch: Tensor | None, cutoff: float, cap: int) -> tuple[np.ndarray, np.ndarray, int]:
-    cap = operator.index(cap)
-    if cap < 1 or not math.isfinite(cutoff) or cutoff <= 0:
+def _inputs(
+    positions: Tensor, batch: Tensor | None, cutoff: float, cap: int | None
+) -> tuple[np.ndarray, np.ndarray, int | None]:
+    cap = normalize_max_neighbors(cap, allow_none=True)
+    if not math.isfinite(cutoff) or cutoff <= 0:
         raise ValueError("Expected positive finite cutoff and neighbor cap")
     if positions.device.type != "cpu" or positions.ndim != 2 or positions.shape[1] != 3:
         raise ValueError("Expected CPU positions of shape (N, 3)")
@@ -57,7 +60,32 @@ def _select(source, target, shifts, squared, cutoff, cap):
     return np.stack((source[keep], target[keep])), shifts[keep]
 
 
+def _select_csr_uncapped(source, target, shifts, squared, cutoff, n_targets):
+    cutoff2 = cutoff_squared_scalar(cutoff, torch.float64)
+    valid = (squared < cutoff2) & ((source != target) | np.any(shifts != 0, axis=1))
+    source, target, shifts = source[valid], target[valid], shifts[valid]
+    if not len(source):
+        return (
+            np.zeros(n_targets + 1, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            np.empty((0, 3), dtype=np.int64),
+        )
+    order = np.argsort(target, kind="stable")
+    source, target, shifts = source[order], target[order], shifts[order]
+    counts = np.bincount(target, minlength=n_targets).astype(np.int64, copy=False)
+    row_ptr = np.empty(n_targets + 1, dtype=np.int64)
+    row_ptr[0] = 0
+    np.cumsum(counts, out=row_ptr[1:])
+    return (
+        row_ptr,
+        np.ascontiguousarray(source, dtype=np.int64),
+        np.ascontiguousarray(shifts, dtype=np.int64),
+    )
+
+
 def _select_csr(source, target, shifts, squared, cutoff, cap, n_targets):
+    if cap is None:
+        return _select_csr_uncapped(source, target, shifts, squared, cutoff, n_targets)
     valid = (squared < cutoff * cutoff) & ((source != target) | np.any(shifts != 0, axis=1))
     source, target, shifts, squared = source[valid], target[valid], shifts[valid], squared[valid]
     order = np.lexsort((shifts[:, 2], shifts[:, 1], shifts[:, 0], source, squared, target))
@@ -96,7 +124,41 @@ def _open(points, cutoff, cap):
     return np.stack((source[keep], target[keep]))
 
 
+def _open_csr_uncapped(points, cutoff):
+    cutoff2 = cutoff_squared_scalar(cutoff, torch.float64)
+    n = len(points)
+    if n <= _DENSE_ATOM_LIMIT:
+        squared = cdist(points, points, metric="sqeuclidean")
+        np.fill_diagonal(squared, np.inf)
+        mask = squared < cutoff2
+        row_ptr = np.empty(n + 1, dtype=np.int64)
+        row_ptr[0] = 0
+        np.cumsum(mask.sum(axis=1, dtype=np.int64), out=row_ptr[1:])
+        return row_ptr, np.ascontiguousarray(np.nonzero(mask)[1], dtype=np.int64)
+    pairs = cKDTree(points).query_pairs(cutoff, output_type="ndarray")
+    if not len(pairs):
+        return np.zeros(n + 1, dtype=np.int64), np.empty(0, dtype=np.int64)
+    u, v = pairs[:, 0], pairs[:, 1]
+    delta = points[u] - points[v]
+    sq = np.einsum("ij,ij->i", delta, delta)
+    valid = sq < cutoff2
+    u, v = u[valid], v[valid]
+    if not len(u):
+        return np.zeros(n + 1, dtype=np.int64), np.empty(0, dtype=np.int64)
+    target = np.concatenate((u, v))
+    source = np.concatenate((v, u))
+    order = np.argsort(target, kind="stable")
+    target, source = target[order], source[order]
+    counts = np.bincount(target, minlength=n).astype(np.int64, copy=False)
+    row_ptr = np.empty(n + 1, dtype=np.int64)
+    row_ptr[0] = 0
+    np.cumsum(counts, out=row_ptr[1:])
+    return row_ptr, np.ascontiguousarray(source, dtype=np.int64)
+
+
 def _open_csr(points, cutoff, cap):
+    if cap is None:
+        return _open_csr_uncapped(points, cutoff)
     n = len(points)
     if n <= _DENSE_ATOM_LIMIT:
         squared = cdist(points, points, metric="sqeuclidean")
@@ -132,9 +194,12 @@ def _open_csr(points, cutoff, cap):
 
 
 def _periodic_pairs(
-    points: np.ndarray, ghost_positions: np.ndarray, cutoff: float, cap: int
+    points: np.ndarray, ghost_positions: np.ndarray, cutoff: float, cap: int | None
 ) -> tuple[np.ndarray, np.ndarray]:
     tree = cKDTree(ghost_positions)
+    if cap is None:
+        pairs = cKDTree(points).sparse_distance_matrix(tree, cutoff, output_type="ndarray")
+        return pairs["i"], pairs["j"]
     # Sampling chooses a cost strategy only. Both query paths are exact;
     # sampling every target would duplicate much of a sparse query's cost.
     sample_targets = np.linspace(0, len(points) - 1, min(_DENSITY_SAMPLE_TARGETS, len(points)), dtype=np.int64)
@@ -275,6 +340,15 @@ def _assemble(points, batch_ids, cutoff, cap, cells=None, masks=None) -> tuple[T
     sorted_edges = torch.from_numpy(edge[:, order].copy())
     sorted_shifts = torch.from_numpy(np.concatenate(shifts)[order]) if shifts else None
     return sorted_edges, sorted_shifts
+
+
+def _csr_to_coo(row_ptr: Tensor, edge_src: Tensor) -> Tensor:
+    n = row_ptr.shape[0] - 1
+    dst = torch.repeat_interleave(
+        torch.arange(n, device=row_ptr.device, dtype=torch.long),
+        row_ptr[1:] - row_ptr[:-1],
+    )
+    return torch.stack((edge_src, dst))
 
 
 def _assemble_csr(points, batch_ids, cutoff, cap, cells=None, masks=None) -> tuple[Tensor, Tensor, Tensor | None]:

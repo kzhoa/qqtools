@@ -1,19 +1,18 @@
 """CPU periodic neighbor search using explicit images and SciPy KDTree."""
 
-import operator
-
 import numpy as np
 import torch
 from torch import Tensor
 
-from ._search import _assemble, _assemble_csr, _inputs
+from .._boundary import normalize_max_neighbors, validate_fill_value
+from ._search import _assemble, _assemble_csr, _csr_to_coo, _inputs
 
 
 def _validate_pbc_inputs(
     positions: Tensor,
     cutoff: float,
     batch: Tensor | None,
-    max_neighbors: int,
+    max_neighbors: int | None,
     cell: Tensor | None,
     pbc: Tensor | bool,
     *,
@@ -64,7 +63,7 @@ def neighbor_list_pbc(
     positions: Tensor,
     cutoff: float,
     batch: Tensor | None = None,
-    max_neighbors: int = 32,
+    max_neighbors: int | None = 32,
     *,
     cell: Tensor | None = None,
     pbc: Tensor | bool = True,
@@ -76,7 +75,8 @@ def neighbor_list_pbc(
         cutoff: Strict positive distance cutoff; may exceed cell dimensions.
         batch: Optional nonnegative CPU int64 graph IDs; defaults to a single
             graph and may be interleaved.
-        max_neighbors: Positive incoming cap per target; defaults to 32.
+        max_neighbors: Positive incoming cap per target (default 32), or
+            ``None`` for uncapped radius search.
         cell: CPU row-vector lattice (3, 3) or (B, 3, 3). Periodic
             graphs require finite nonsingular cells, including partial PBC.
         pbc: True for full PBC (default), False for OBC, or CPU axis flags
@@ -85,13 +85,14 @@ def neighbor_list_pbc(
     Returns:
         Int64 CPU (edge_index, offsets), shapes (2, E) and (E, 3).
         Displacement is pos[target] - pos[source] + offsets @ cell.
-        Results are sorted by target, float64 squared distance, source, offset.
-        Only the zero-image self edge is excluded. All-false PBC needs no cell.
-        Image storage grows with cutoff relative to cell dimensions. Dense
-        neighborhoods use bounded nearest queries with complete tie repair;
-        sparse neighborhoods use radius enumeration.
+        When ``max_neighbors`` is an integer, results are sorted by target,
+        float64 squared distance, source, offset. Only the zero-image self
+        edge is excluded. All-false PBC needs no cell.
     """
     points, ids, cap, cells, masks = _validate_pbc_inputs(positions, cutoff, batch, max_neighbors, cell, pbc)
+    if cap is None:
+        row_ptr, edge_src, offsets = _assemble_csr(points, ids, cutoff, None, cells, masks)
+        return _csr_to_coo(row_ptr, edge_src), offsets
     return _assemble(points, ids, cutoff, cap, cells, masks)
 
 
@@ -99,7 +100,7 @@ def neighbor_csr_pbc(
     positions: Tensor,
     cutoff: float,
     batch: Tensor | None = None,
-    max_neighbors: int = 32,
+    max_neighbors: int | None = 32,
     *,
     cell: Tensor | None = None,
     pbc: Tensor | bool = True,
@@ -111,7 +112,8 @@ def neighbor_csr_pbc(
         cutoff: Strict positive distance cutoff; may exceed cell dimensions.
         batch: Optional nonnegative CPU int64 graph IDs; defaults to a single
             graph and may be interleaved.
-        max_neighbors: Positive incoming cap per target; defaults to 32.
+        max_neighbors: Positive incoming cap per target (default 32), or
+            ``None`` for uncapped radius search.
         cell: CPU row-vector lattice (3, 3) or (B, 3, 3). Periodic
             graphs require finite nonsingular cells, including partial PBC.
         pbc: True for full PBC (default), False for OBC, or CPU axis flags
@@ -142,10 +144,8 @@ def neighbor_matrix_pbc(
     validate: bool = True,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Build fixed-shape padded (N, max_neighbors) CPU PBC neighbor matrix."""
-    from .._boundary import validate_fill_value
-
     del num_graphs, validate
-    k = operator.index(max_neighbors)
+    k = normalize_max_neighbors(max_neighbors, allow_none=False)
     fill_val = validate_fill_value(fill_value)
     edges, offsets = neighbor_list_pbc(positions, cutoff, batch, k, cell=cell, pbc=pbc)
     n = len(positions)

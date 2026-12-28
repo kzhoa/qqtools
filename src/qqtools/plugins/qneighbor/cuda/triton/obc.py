@@ -1,13 +1,12 @@
 """Exact CUDA top-k radius graph for open boundaries."""
 
 import math
-import operator
 
 import torch
 import triton
 import triton.language as tl
 
-from ..._boundary import cutoff_squared_scalar
+from ..._boundary import cutoff_squared_scalar, normalize_max_neighbors
 
 
 @triton.jit
@@ -86,7 +85,7 @@ def neighbor_list_obc(
     positions: torch.Tensor,
     cutoff: float,
     batch: torch.Tensor | None = None,
-    max_neighbors: int = 32,
+    max_neighbors: int | None = 32,
 ) -> torch.Tensor:
     """Return incoming CUDA FP32/FP64 edges sorted by distance and source ID.
 
@@ -98,25 +97,33 @@ def neighbor_list_obc(
             consecutive IDs ``0 .. B - 1`` grouped by graph; large-graph spatial
             workspaces scale with ``max(batch) + 1`` and do not remap sparse or
             arbitrary IDs.
-        max_neighbors: Positive incoming cap per target; defaults to 32.
+        max_neighbors: Positive incoming cap per target, or ``None`` for
+            uncapped radius search; defaults to 32.
     """
     pos = positions
-    k = operator.index(max_neighbors)
+    k = normalize_max_neighbors(max_neighbors, allow_none=True)
     if not pos.is_cuda or pos.ndim != 2 or pos.shape[1] != 3 or pos.dtype not in (torch.float32, torch.float64):
         raise ValueError("Expected FP32 or FP64 CUDA positions")
     if batch is None:
         batch = torch.zeros(len(pos), device=pos.device, dtype=torch.long)
     if batch.shape != (len(pos),) or batch.dtype != torch.long or batch.device != pos.device:
         raise ValueError("Invalid graph IDs")
-    if not math.isfinite(cutoff) or cutoff <= 0 or k < 1:
+    if not math.isfinite(cutoff) or cutoff <= 0:
         raise ValueError("Invalid cutoff or neighbor cap")
     if len(pos) < 2:
-        if len(pos) and not bool(pos.isfinite().all()):
-            raise ValueError("Expected finite positions")
+        if len(pos):
+            if not bool(pos.isfinite().all()):
+                raise ValueError("Expected finite positions")
+            if k is None and int(batch[0]) < 0:
+                raise ValueError("Expected nonnegative batch IDs")
         return batch.new_empty((2, 0))
     all_finite, needs_sort = torch.stack((pos.isfinite().all().long(), (batch[1:] < batch[:-1]).any().long())).tolist()
     if not all_finite:
         raise ValueError("Expected finite positions")
+    if k is None:
+        from ._obc_grid import open_grid_uncapped
+
+        return open_grid_uncapped(pos, cutoff, batch, return_csr=False)
     if needs_sort:
         groups, order = batch.sort(stable=True)
     else:
@@ -159,7 +166,7 @@ def neighbor_csr_obc(
     positions: torch.Tensor,
     cutoff: float,
     batch: torch.Tensor | None = None,
-    max_neighbors: int = 32,
+    max_neighbors: int | None = 32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return incoming CUDA FP32/FP64 neighbors directly in target-major CSR format.
 
@@ -168,14 +175,15 @@ def neighbor_csr_obc(
         cutoff: Strict positive distance cutoff.
         batch: Optional nonnegative int64 graph IDs of shape (N,) on
             positions.device; defaults to a single graph.
-        max_neighbors: Positive incoming cap per target; defaults to 32.
+        max_neighbors: Positive incoming cap per target, or ``None`` for
+            uncapped radius search; defaults to 32.
 
     Returns:
         Tuple of int64 ``(row_ptr, edge_src)`` with shapes ``(N + 1,)`` and
         ``(E,)`` on ``positions.device``.
     """
     pos = positions
-    k = operator.index(max_neighbors)
+    k = normalize_max_neighbors(max_neighbors, allow_none=True)
     if not pos.is_cuda or pos.ndim != 2 or pos.shape[1] != 3 or pos.dtype not in (torch.float32, torch.float64):
         raise ValueError("Expected FP32 or FP64 CUDA positions")
     n = len(pos)
@@ -184,7 +192,7 @@ def neighbor_csr_obc(
         batch = torch.zeros(n, device=pos.device, dtype=torch.long)
     if batch.shape != (n,) or batch.dtype != torch.long or batch.device != pos.device:
         raise ValueError("Invalid graph IDs")
-    if not math.isfinite(cutoff) or cutoff <= 0 or k < 1:
+    if not math.isfinite(cutoff) or cutoff <= 0:
         raise ValueError("Invalid cutoff or neighbor cap")
     if n < 2:
         if n:
@@ -211,6 +219,10 @@ def neighbor_csr_obc(
             raise ValueError("Expected finite positions")
         if first_id < 0:
             raise ValueError("Expected nonnegative batch IDs")
+    if k is None:
+        from ._obc_grid import open_grid_uncapped
+
+        return open_grid_uncapped(pos, cutoff, batch, return_csr=True, known_bounds=(first_id, last_id))
     if first_id == last_id:
         maximum = n
         starts = ends = order = None
@@ -288,7 +300,7 @@ def neighbor_matrix_obc(
 
     del num_graphs
     pos = positions
-    k = operator.index(max_neighbors)
+    k = normalize_max_neighbors(max_neighbors, allow_none=False)
     fill_val = validate_fill_value(fill_value)
     if not pos.is_cuda or pos.ndim != 2 or pos.shape[1] != 3 or pos.dtype not in (torch.float32, torch.float64):
         raise ValueError("Expected FP32 or FP64 CUDA positions")
@@ -296,7 +308,7 @@ def neighbor_matrix_obc(
         batch = torch.zeros(len(pos), device=pos.device, dtype=torch.long)
     if batch.shape != (len(pos),) or batch.dtype != torch.long or batch.device != pos.device:
         raise ValueError("Invalid graph IDs")
-    if not math.isfinite(cutoff) or cutoff <= 0 or k < 1:
+    if not math.isfinite(cutoff) or cutoff <= 0:
         raise ValueError("Invalid cutoff or neighbor cap")
     n = len(pos)
     if n < 2:

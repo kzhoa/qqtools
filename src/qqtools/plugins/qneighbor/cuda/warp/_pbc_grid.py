@@ -551,23 +551,195 @@ def _wp_descriptor(wp, tensor, warp_dtype=None):
     return wp.from_torch(tensor, dtype=warp_dtype, requires_grad=False, return_ctype=True)
 
 
-def _run_grid_query(
+@lru_cache(maxsize=32)
+def _uncapped_csr_kernel(
+    dtype,
+    periodic_images: bool,
+    full_pbc: bool = False,
+    is_fill: bool = False,
+    write_coo: bool = False,
+):
+    wp = require_warp()
+    scalar = wp.float64 if dtype == torch.float64 else wp.float32
+    vec = wp.types.vector(length=3, dtype=scalar)
+    mat = wp.types.matrix(shape=(3, 3), dtype=scalar)
+
+    @wp.kernel(enable_backward=False)
+    def uncapped_query(
+        s_pos: wp.array(dtype=vec),
+        s_frac: wp.array(dtype=vec),
+        s_wraps: wp.array(dtype=wp.vec3i),
+        s_batch: wp.array(dtype=wp.int32),
+        s_bin: wp.array(dtype=wp.vec3i),
+        order: wp.array(dtype=wp.int32),
+        cell: wp.array(dtype=mat),
+        periodic: wp.array(dtype=wp.vec3i),
+        origin: wp.array(dtype=vec),
+        width: wp.array(dtype=vec),
+        heights: wp.array(dtype=vec),
+        dims: wp.array(dtype=wp.vec3i),
+        grid_offset: wp.array(dtype=wp.int32),
+        starts: wp.array(dtype=wp.int32),
+        ends: wp.array(dtype=wp.int32),
+        cutoff: scalar,
+        cutoff2: scalar,
+        counts: wp.array(dtype=wp.int64),
+        row_ptr: wp.array(dtype=wp.int64),
+        edge_src: wp.array(dtype=wp.int64),
+        edge_dst: wp.array(dtype=wp.int64),
+        out_offsets: wp.array(dtype=wp.vec3l),
+        mismatch: wp.array(dtype=wp.int32),
+    ):
+        tid = wp.tid()
+        target = order[tid]
+        graph = s_batch[tid]
+        p_target = s_pos[tid]
+        f = wp.vec3d(
+            wp.float64((s_frac[tid] if wp.static(periodic_images) else p_target)[0]),
+            wp.float64((s_frac[tid] if wp.static(periodic_images) else p_target)[1]),
+            wp.float64((s_frac[tid] if wp.static(periodic_images) else p_target)[2]),
+        )
+        w_target = s_wraps[tid] if wp.static(periodic_images) else wp.vec3i(0)
+        c = cell[graph] if wp.static(periodic_images) else mat()
+        shape, center = dims[graph], s_bin[tid]
+        org = wp.vec3d(wp.float64(origin[graph][0]), wp.float64(origin[graph][1]), wp.float64(origin[graph][2]))
+        step = wp.vec3d(wp.float64(width[graph][0]), wp.float64(width[graph][1]), wp.float64(width[graph][2]))
+        height = wp.vec3d(wp.float64(heights[graph][0]), wp.float64(heights[graph][1]), wp.float64(heights[graph][2]))
+        g_offset = grid_offset[graph]
+        pbc = wp.vec3i(1) if wp.static(full_pbc) else (periodic[graph] if wp.static(periodic_images) else wp.vec3i(0))
+
+        geom_scale = wp.float64(cutoff)
+        if wp.static(periodic_images):
+            for a in range(3):
+                for b in range(3):
+                    geom_scale = wp.max(geom_scale, wp.abs(wp.float64(c[a, b])))
+        else:
+            for axis in range(3):
+                geom_scale = wp.max(geom_scale, wp.abs(f[axis]) + wp.abs(org[axis]))
+        margin = wp.float64(1.0e-5) * geom_scale
+        axis_margin = wp.vec3d(margin, margin, margin)
+        cart_margin = wp.vec3d(margin, margin, margin)
+        if wp.static(periodic_images and not full_pbc):
+            for a in range(3):
+                if pbc[a] == 0:
+                    fe = wp.float64(1.0e-6) * (wp.abs(f[a]) + wp.abs(org[a]))
+                    axis_margin[a] += fe * height[a]
+                    for b in range(3):
+                        cart_margin[b] += fe * wp.abs(wp.float64(c[a, b]))
+        half_extent = step * wp.float64(0.5)
+        if wp.static(periodic_images):
+            half_extent = wp.vec3d()
+            for axis in range(3):
+                for comp in range(3):
+                    half_extent[comp] += wp.abs(step[axis] * wp.float64(c[axis, comp])) * wp.float64(0.5)
+
+        cutoff_d = wp.float64(cutoff)
+        cutoff2_f64 = wp.float64(cutoff2)
+        max_int_d = wp.float64(1073741820.0)
+        lo_b = wp.vec3i()
+        hi_b = wp.vec3i()
+        for axis in range(3):
+            cap = wp.float64(shape[axis]) if pbc[axis] == 0 else max_int_d
+            span = (
+                int(
+                    wp.min(
+                        wp.ceil((cutoff_d + axis_margin[axis]) / wp.max(step[axis] * height[axis], wp.float64(1e-300))),
+                        cap,
+                    )
+                )
+                + 1
+            )
+            lo_b[axis] = wp.max(-span, -center[axis]) if pbc[axis] == 0 else -span
+            hi_b[axis] = wp.min(span, shape[axis] - 1 - center[axis]) if pbc[axis] == 0 else span
+
+        count = wp.int64(0)
+        write_cursor = row_ptr[target] if wp.static(is_fill) else wp.int64(0)
+        row_end = row_ptr[target + 1] if wp.static(is_fill) else wp.int64(0)
+        for dx in range(lo_b[0], hi_b[0] + 1):
+            for dy in range(lo_b[1], hi_b[1] + 1):
+                for dz in range(lo_b[2], hi_b[2] + 1):
+                    ijk = center + wp.vec3i(dx, dy, dz)
+                    image = wp.vec3i(0)
+                    wrapped = ijk
+                    bound = wp.float64(0.0)
+                    for axis in range(3):
+                        if wp.static(periodic_images):
+                            image[axis] = int(wp.floor(wp.float64(ijk[axis]) / wp.float64(shape[axis])))
+                            wrapped[axis] = ijk[axis] - image[axis] * shape[axis]
+                        lo = org[axis] + wp.float64(ijk[axis]) * step[axis]
+                        gap = wp.max(wp.float64(0.0), wp.max(lo - f[axis], f[axis] - (lo + step[axis])))
+                        bound = wp.max(bound, wp.max(wp.float64(0.0), gap * height[axis] - axis_margin[axis]))
+                    if bound * bound > cutoff2_f64:
+                        continue
+                    bx = org[0] + (wp.float64(ijk[0]) + wp.float64(0.5)) * step[0] - f[0]
+                    by = org[1] + (wp.float64(ijk[1]) + wp.float64(0.5)) * step[1] - f[1]
+                    bz = org[2] + (wp.float64(ijk[2]) + wp.float64(0.5)) * step[2] - f[2]
+                    if wp.static(periodic_images):
+                        dcx = bx * wp.float64(c[0, 0]) + by * wp.float64(c[1, 0]) + bz * wp.float64(c[2, 0])
+                        dcy = bx * wp.float64(c[0, 1]) + by * wp.float64(c[1, 1]) + bz * wp.float64(c[2, 1])
+                        dcz = bx * wp.float64(c[0, 2]) + by * wp.float64(c[1, 2]) + bz * wp.float64(c[2, 2])
+                        bx, by, bz = dcx, dcy, dcz
+                    gx = wp.max(wp.float64(0.0), wp.abs(bx) - half_extent[0] - cart_margin[0])
+                    gy = wp.max(wp.float64(0.0), wp.abs(by) - half_extent[1] - cart_margin[1])
+                    gz = wp.max(wp.float64(0.0), wp.abs(bz) - half_extent[2] - cart_margin[2])
+                    if gx * gx + gy * gy + gz * gz > cutoff2_f64:
+                        continue
+                    key = g_offset + (wrapped[0] * shape[1] + wrapped[1]) * shape[2] + wrapped[2]
+                    is_zero_img = image[0] == 0 and image[1] == 0 and image[2] == 0
+                    for cursor in range(starts[key], ends[key]):
+                        source = order[cursor]
+                        if source == target and is_zero_img:
+                            continue
+                        delta = p_target - s_pos[cursor]
+                        shift = wp.vec3l(wp.int64(0), wp.int64(0), wp.int64(0))
+                        if wp.static(periodic_images):
+                            ws = s_wraps[cursor]
+                            shift = wp.vec3l(
+                                wp.int64(ws[0]) - wp.int64(w_target[0]) - wp.int64(image[0]),
+                                wp.int64(ws[1]) - wp.int64(w_target[1]) - wp.int64(image[1]),
+                                wp.int64(ws[2]) - wp.int64(w_target[2]) - wp.int64(image[2]),
+                            )
+                            delta += vec(scalar(shift[0]), scalar(shift[1]), scalar(shift[2])) * c
+                        if wp.dot(delta, delta) >= cutoff2:
+                            continue
+                        if wp.static(is_fill):
+                            if write_cursor < row_end:
+                                edge_src[write_cursor] = wp.int64(source)
+                                if wp.static(write_coo):
+                                    edge_dst[write_cursor] = wp.int64(target)
+                                if wp.static(periodic_images):
+                                    out_offsets[write_cursor] = shift
+                                write_cursor += wp.int64(1)
+                            else:
+                                wp.atomic_or(mismatch, 0, 1)
+                        else:
+                            count += wp.int64(1)
+
+        if wp.static(is_fill):
+            if write_cursor != row_end:
+                wp.atomic_or(mismatch, 0, 2)
+        else:
+            counts[target] = count
+
+    return uncapped_query
+
+
+def _prepare_grid_state(
     wp,
     positions: Tensor,
     cell: Tensor | None,
-    pbc: Tensor | None,
+    pbc: Tensor | bool | None,
     batch: Tensor,
     cutoff: float,
-    k: int,
     *,
     bin_width: float | None,
     num_graphs: int | None,
     validate: bool,
-    sort_output: bool,
     zero_sync: bool,
+    uncapped: bool = False,
     known_pbc_state: tuple[int, bool, bool] | None = None,
 ):
-    """Prepare grid/hash bins and run the top-k spatial query on the current CUDA stream."""
+    """Prepare geometry, bins, stable/unstable sort order, and sorted atom buffers."""
     from ._grid_io import assign_kernel, gather_sorted_kernel, hash_assign_kernel
 
     n = positions.shape[0]
@@ -591,7 +763,7 @@ def _run_grid_query(
             periodic = periodic.expand(graphs, -1) if periodic.shape[0] == 1 else periodic[:graphs]
             if periodic.shape[0] != graphs:
                 raise ValueError("Missing PBC metadata for a batch graph")
-    elif pbc is False:
+    elif pbc is False or pbc is None:
         if num_graphs is not None and not validate:
             graphs = operator.index(num_graphs)
         else:
@@ -600,18 +772,8 @@ def _run_grid_query(
             if first < 0:
                 raise ValueError("Expected nonnegative batch IDs")
             graphs = last + 1 if num_graphs is None else max(operator.index(num_graphs), last + 1)
-        periodic_images, open_axes = False, True
-        periodic = None
-    elif pbc is None:
-        if num_graphs is not None and not validate:
-            graphs = operator.index(num_graphs)
-        else:
-            bmin, bmax = torch.aminmax(batch)
-            first, last = torch.stack((bmin, bmax)).tolist()
-            if first < 0:
-                raise ValueError("Expected nonnegative batch IDs")
-            graphs = last + 1 if num_graphs is None else max(operator.index(num_graphs), last + 1)
-        periodic_images, open_axes = True, False
+        periodic_images = pbc is None
+        open_axes = not periodic_images
         periodic = None
     else:
         periodic = pbc.to(device=device, dtype=torch.bool).reshape(-1, 3)
@@ -642,6 +804,7 @@ def _run_grid_query(
     mask = periodic.int().contiguous() if (periodic_images and open_axes) else None
     occupied = torch.zeros(graphs, device=device, dtype=torch.long)
     invalid = torch.zeros(1, device=device, dtype=torch.int32)
+    overflow = torch.zeros(1, device=device, dtype=torch.int32) if (uncapped and periodic_images) else None
     wraps = None
 
     if periodic_images:
@@ -654,34 +817,62 @@ def _run_grid_query(
         cell = cell.to(device=device, dtype=dtype).contiguous()
         if open_axes:
             cell = torch.where(periodic.any(dim=1)[:, None, None], cell, torch.eye(3, device=device, dtype=dtype))
-        from ._grid_geometry import cell_inverse_kernel, geometry_kernel
-
-        inv_t = torch.empty_like(cell)
         height = torch.empty((graphs, 3), device=device, dtype=dtype)
         frac = torch.empty_like(positions)
         wraps = torch.empty((n, 3), device=device, dtype=torch.int32)
-        wp.launch(
-            cell_inverse_kernel(dtype),
-            dim=graphs,
-            inputs=[desc(cell, mat), desc(inv_t, mat), desc(height, vec), desc(invalid)],
-            stream=stream,
-        )
-        wp.launch(
-            geometry_kernel(dtype),
-            dim=n,
-            inputs=[
-                desc(positions, vec),
-                desc(batch32),
-                desc(inv_t, mat),
-                desc(mask, wp.vec3i) if open_axes else None,
-                int(open_axes),
-                desc(frac, vec),
-                desc(wraps, wp.vec3i),
-                desc(occupied),
-                desc(invalid),
-            ],
-            stream=stream,
-        )
+        if uncapped:
+            from ._grid_geometry import cell_inverse_f64_kernel, uncapped_geometry_kernel
+
+            inv_t_f64 = torch.empty((graphs, 3, 3), device=device, dtype=torch.float64)
+            wp.launch(
+                cell_inverse_f64_kernel(dtype),
+                dim=graphs,
+                inputs=[desc(cell, mat), desc(inv_t_f64, wp.mat33d), desc(height, vec), desc(invalid)],
+                stream=stream,
+            )
+            wp.launch(
+                uncapped_geometry_kernel(dtype),
+                dim=n,
+                inputs=[
+                    desc(positions, vec),
+                    desc(batch32),
+                    desc(inv_t_f64, wp.mat33d),
+                    desc(mask, wp.vec3i) if open_axes else None,
+                    int(open_axes),
+                    desc(frac, vec),
+                    desc(wraps, wp.vec3i),
+                    desc(occupied),
+                    desc(invalid),
+                    desc(overflow),
+                ],
+                stream=stream,
+            )
+        else:
+            from ._grid_geometry import cell_inverse_kernel, geometry_kernel
+
+            inv_t = torch.empty_like(cell)
+            wp.launch(
+                cell_inverse_kernel(dtype),
+                dim=graphs,
+                inputs=[desc(cell, mat), desc(inv_t, mat), desc(height, vec), desc(invalid)],
+                stream=stream,
+            )
+            wp.launch(
+                geometry_kernel(dtype),
+                dim=n,
+                inputs=[
+                    desc(positions, vec),
+                    desc(batch32),
+                    desc(inv_t, mat),
+                    desc(mask, wp.vec3i) if open_axes else None,
+                    int(open_axes),
+                    desc(frac, vec),
+                    desc(wraps, wp.vec3i),
+                    desc(occupied),
+                    desc(invalid),
+                ],
+                stream=stream,
+            )
     else:
         if validate:
             invalid = (~torch.isfinite(positions)).any().to(torch.int32).view(1)
@@ -735,8 +926,6 @@ def _run_grid_query(
     keys = torch.empty(n, device=device, dtype=torch.int32)
 
     if zero_sync:
-        # Zero-sync path: fixed-size power-of-2 spatial hash table known purely on host.
-        # For PBC, use full vec3i shifts so large image offsets never overflow 10-bit packing.
         table_size = 1 << max(8, (4 * n).bit_length())
         table_mask = table_size - 1
         offsets32 = None
@@ -764,15 +953,39 @@ def _run_grid_query(
         offsets = grid_sizes.cumsum(0) - grid_sizes
         if periodic_images:
             h_check = torch.where(periodic, height, torch.full_like(height, float("inf"))) if open_axes else height
-            # 10-bit signed image offset safely encodes |image[a]| <= 511; require cutoff / min_h < 500.
             packed_ok_t = (h_check * 500.0 > cutoff).all().long()
+            if uncapped:
+                dx_bound = torch.ceil(float(cutoff) / h_check.double().clamp_min(1e-300))
+                p_mask = periodic if open_axes else torch.ones_like(dims, dtype=torch.bool)
+                ext_ovf_t = (
+                    (
+                        p_mask
+                        & (
+                            (~torch.isfinite(dx_bound))
+                            | (dx_bound > (1 << 29))
+                            | (dx_bound * dims.double() > (1 << 30) - 2)
+                        )
+                    )
+                    .any()
+                    .long()
+                )
+            else:
+                ext_ovf_t = torch.zeros((), device=device, dtype=torch.long)
         else:
             packed_ok_t = torch.ones((), device=device, dtype=torch.long)
-        is_invalid, total_cells, packed_ok = torch.stack((invalid[0].long(), grid_sizes.sum(), packed_ok_t)).tolist()
+            ext_ovf_t = torch.zeros((), device=device, dtype=torch.long)
+        ovf_t = overflow[0].long() if overflow is not None else torch.zeros((), device=device, dtype=torch.long)
+        is_invalid, is_overflow, is_ext_ovf, total_cells, packed_ok = torch.stack(
+            (invalid[0].long(), ovf_t, ext_ovf_t, grid_sizes.sum(), packed_ok_t)
+        ).tolist()
         if validate and is_invalid:
             if periodic_images:
                 raise ValueError("Warp top-k requires finite positions and nonsingular finite periodic cells")
             raise ValueError("Warp top-k requires finite positions")
+        if is_overflow:
+            raise OverflowError("Periodic coordinates exceed supported int32 winding range")
+        if is_ext_ovf:
+            raise OverflowError("Periodic cutoff search extent exceeds supported int32 range")
         if total_cells > torch.iinfo(torch.int32).max:
             raise ValueError("Periodic grid exceeds the supported int32 bin index range")
         use_packed = bool(packed_ok) or not periodic_images
@@ -797,7 +1010,7 @@ def _run_grid_query(
             stream=stream,
         )
 
-    order = torch.argsort(keys, stable=False).int()
+    order = torch.argsort(keys, stable=bool(uncapped)).int()
     ends = bin_counts.cumsum(0, dtype=torch.int32)
     starts = ends - bin_counts
 
@@ -826,14 +1039,6 @@ def _run_grid_query(
         ],
         stream=stream,
     )
-
-    indices = torch.empty((k, n), device=device, dtype=torch.int32)
-    img_codes = torch.empty((k, n), device=device, dtype=torch.int32) if (periodic_images and use_packed) else None
-    shifts_arr = (
-        torch.empty((k, n, 3), device=device, dtype=torch.int32) if (periodic_images and not use_packed) else None
-    )
-    distances = torch.empty((k, n), device=device, dtype=dtype)
-    counts = torch.empty(n, device=device, dtype=torch.int32)
     arrays = [
         (s_pos, vec),
         (s_frac, vec),
@@ -851,6 +1056,55 @@ def _run_grid_query(
         (starts, wp.int32),
         (ends, wp.int32),
     ]
+    return stream, periodic_images, open_axes, use_packed, use_hash, table_mask, inv_order, wraps, arrays
+
+
+def _run_grid_query(
+    wp,
+    positions: Tensor,
+    cell: Tensor | None,
+    pbc: Tensor | None,
+    batch: Tensor,
+    cutoff: float,
+    k: int,
+    *,
+    bin_width: float | None,
+    num_graphs: int | None,
+    validate: bool,
+    sort_output: bool,
+    zero_sync: bool,
+    known_pbc_state: tuple[int, bool, bool] | None = None,
+):
+    """Prepare grid/hash bins and run the top-k spatial query on the current CUDA stream."""
+    device, dtype = positions.device, positions.dtype
+    n = positions.shape[0]
+    stream, periodic_images, open_axes, use_packed, use_hash, table_mask, inv_order, wraps, arrays = (
+        _prepare_grid_state(
+            wp,
+            positions,
+            cell,
+            pbc,
+            batch,
+            cutoff,
+            bin_width=bin_width,
+            num_graphs=num_graphs,
+            validate=validate,
+            zero_sync=zero_sync,
+            uncapped=False,
+            known_pbc_state=known_pbc_state,
+        )
+    )
+
+    def desc(tensor, warp_dtype=None):
+        return _wp_descriptor(wp, tensor, warp_dtype)
+
+    indices = torch.empty((k, n), device=device, dtype=torch.int32)
+    img_codes = torch.empty((k, n), device=device, dtype=torch.int32) if (periodic_images and use_packed) else None
+    shifts_arr = (
+        torch.empty((k, n, 3), device=device, dtype=torch.int32) if (periodic_images and not use_packed) else None
+    )
+    distances = torch.empty((k, n), device=device, dtype=dtype)
+    counts = torch.empty(n, device=device, dtype=torch.int32)
     wp.launch(
         _query_kernel(dtype, periodic_images, periodic_images and not open_axes, sort_output, use_packed, use_hash),
         dim=n,
@@ -1241,3 +1495,159 @@ def grid_matrix(
         if not return_shifts:
             return out_idx, counts
         return out_idx, out_idx.new_zeros((n, k, 3)), counts
+
+
+def _empty_uncapped(device, write_coo: bool, return_offsets: bool, row_ptr: Tensor | None = None):
+    off = torch.empty((0, 3), dtype=torch.long, device=device) if return_offsets else None
+    if write_coo:
+        edges = torch.empty((2, 0), dtype=torch.long, device=device)
+        return (edges, off) if return_offsets else edges
+    ptr = torch.zeros(1, dtype=torch.long, device=device) if row_ptr is None else row_ptr
+    src = torch.empty(0, dtype=torch.long, device=device)
+    return (ptr, src, off) if return_offsets else (ptr, src)
+
+
+def _run_uncapped_fill_pass(
+    wp,
+    stream,
+    dtype,
+    device,
+    n,
+    periodic_images,
+    full_pbc,
+    arrays,
+    cutoff,
+    cutoff2,
+    row_ptr,
+    total_edges,
+    *,
+    write_coo: bool,
+    return_offsets: bool,
+):
+    """Execute Pass 2 of the uncapped radius kernel with overfill/underfill verification."""
+    desc = lambda t, w=None: _wp_descriptor(wp, t, w)  # noqa: E731
+    edges = torch.empty((2, total_edges), device=device, dtype=torch.long) if write_coo else None
+    edge_src = edges[0] if write_coo else torch.empty(total_edges, device=device, dtype=torch.long)
+    edge_dst = edges[1] if write_coo else None
+    out_offsets = torch.empty((total_edges, 3), device=device, dtype=torch.long) if periodic_images else None
+    mismatch = torch.zeros(1, device=device, dtype=torch.int32)
+    extra = [
+        cutoff,
+        cutoff2,
+        None,
+        desc(row_ptr),
+        desc(edge_src),
+        desc(edge_dst) if edge_dst is not None else None,
+        desc(out_offsets, wp.vec3l) if out_offsets is not None else None,
+        desc(mismatch),
+    ]
+    wp.launch(
+        _uncapped_csr_kernel(dtype, periodic_images, full_pbc, is_fill=True, write_coo=write_coo),
+        dim=n,
+        inputs=[desc(t, w) if t is not None else None for t, w in arrays] + extra,
+        stream=stream,
+        block_dim=128,
+    )
+    code = int(mismatch.item())
+    if code != 0:
+        kind = {1: "overfill", 2: "underfill", 3: "overfill+underfill"}.get(code, "unknown")
+        raise RuntimeError(f"Warp uncapped count/fill mismatch ({kind}, code={code})")
+    if periodic_images:
+        offsets = out_offsets
+    elif return_offsets:
+        offsets = torch.zeros((total_edges, 3), device=device, dtype=torch.long)
+    else:
+        return edges if write_coo else (row_ptr, edge_src)
+    return (edges, offsets) if write_coo else (row_ptr, edge_src, offsets)
+
+
+@torch.no_grad()
+def _grid_uncapped(
+    positions: Tensor,
+    cell: Tensor | None,
+    pbc: Tensor | bool | None,
+    batch: Tensor,
+    cutoff: float,
+    *,
+    bin_width: float | None = None,
+    return_offsets: bool = True,
+    write_coo: bool = False,
+    known_pbc_state: tuple[int, bool, bool] | None = None,
+):
+    from ..._boundary import checked_uncapped_row_ptr, cutoff_squared_scalar, validate_empty_pbc_cells
+
+    wp = require_warp()
+    if positions.device.type != "cuda" or positions.dtype not in (torch.float32, torch.float64):
+        raise ValueError("Warp top-k requires CUDA float32 or float64 positions")
+    if not math.isfinite(cutoff) or cutoff <= 0:
+        raise ValueError("Warp top-k requires a positive cutoff")
+    n, device, dtype = positions.shape[0], positions.device, positions.dtype
+    if n == 0:
+        if pbc is None or pbc is not False:
+            validate_empty_pbc_cells(cell, True if pbc is None else pbc)
+        return _empty_uncapped(device, write_coo, return_offsets)
+
+    desc = lambda t, w=None: _wp_descriptor(wp, t, w)  # noqa: E731
+    cutoff2 = cutoff_squared_scalar(cutoff, dtype)
+    with torch.cuda.device(device):
+        stream, periodic_images, open_axes, _, _, _, _, _, arrays = _prepare_grid_state(
+            wp,
+            positions,
+            cell,
+            pbc,
+            batch,
+            cutoff,
+            bin_width=bin_width,
+            num_graphs=None,
+            validate=True,
+            zero_sync=False,
+            uncapped=True,
+            known_pbc_state=known_pbc_state,
+        )
+        full_pbc = periodic_images and not open_axes
+        counts = torch.empty(n, device=device, dtype=torch.long)
+        extra = [cutoff, cutoff2, desc(counts), None, None, None, None, None]
+        wp.launch(
+            _uncapped_csr_kernel(dtype, periodic_images, full_pbc, is_fill=False, write_coo=False),
+            dim=n,
+            inputs=[desc(t, w) if t is not None else None for t, w in arrays] + extra,
+            stream=stream,
+            block_dim=128,
+        )
+        row_ptr, total_edges = checked_uncapped_row_ptr(
+            counts, has_offsets=periodic_images or return_offsets, max_edges=torch.iinfo(torch.int32).max
+        )
+        if total_edges == 0:
+            return _empty_uncapped(device, write_coo, return_offsets, row_ptr)
+        return _run_uncapped_fill_pass(
+            wp,
+            stream,
+            dtype,
+            device,
+            n,
+            periodic_images,
+            full_pbc,
+            arrays,
+            cutoff,
+            cutoff2,
+            row_ptr,
+            total_edges,
+            write_coo=write_coo,
+            return_offsets=return_offsets,
+        )
+
+
+@torch.no_grad()
+def grid_uncapped_neighbors(
+    positions: Tensor, cell: Tensor | None, pbc: Tensor | bool | None, batch: Tensor, cutoff: float, **kw
+):
+    """Return all incoming edges inside cutoff via two-pass uncapped Warp grid."""
+    return _grid_uncapped(positions, cell, pbc, batch, cutoff, write_coo=True, **kw)
+
+
+@torch.no_grad()
+def grid_uncapped_csr(
+    positions: Tensor, cell: Tensor | None, pbc: Tensor | bool | None, batch: Tensor, cutoff: float, **kw
+):
+    """Return all incoming neighbors in CSR format via two-pass uncapped Warp grid."""
+    return _grid_uncapped(positions, cell, pbc, batch, cutoff, write_coo=False, **kw)

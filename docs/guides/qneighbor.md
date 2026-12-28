@@ -33,14 +33,14 @@ edge_index, cell_offsets = neighbor_list(
 
 For known boundaries, dedicated entry points avoid the generic boundary check (which can synchronize CUDA for tensor flags):
 
-- **COO edge lists**:
+- **COO edge lists** (`max_neighbors: int | None = 32`):
   - `neighbor_list_obc(positions, cutoff, batch=None, max_neighbors=32)` returns only `edge_index` `(2, E)` and avoids allocating zero offsets.
   - `neighbor_list_pbc(positions, cutoff, batch=None, max_neighbors=32, *, cell=..., pbc=True)` returns `(edge_index, cell_offsets)`.
-- **Direct CSR**:
+- **Direct CSR** (`max_neighbors: int | None = 32`):
   - `neighbor_csr(positions, cutoff, batch=None, max_neighbors=32, *, cell=None, pbc=False)` returns `(row_ptr, edge_src, cell_offsets)`.
   - `neighbor_csr_obc(positions, cutoff, batch=None, max_neighbors=32)` returns `(row_ptr, edge_src)` and avoids allocating zero offsets.
   - `neighbor_csr_pbc(positions, cutoff, batch=None, max_neighbors=32, *, cell=..., pbc=True)` returns `(row_ptr, edge_src, cell_offsets)`.
-- **Fixed-shape padded matrices**: `neighbor_matrix`, `neighbor_matrix_obc`, `neighbor_matrix_pbc` return `int32` fixed-width `(N, max_neighbors)` tensors plus per-node `counts`.
+- **Fixed-shape padded matrices** (`max_neighbors: int = 32`): `neighbor_matrix`, `neighbor_matrix_obc`, `neighbor_matrix_pbc` return `int32` fixed-width `(N, max_neighbors)` tensors plus per-node `counts`. Passing `max_neighbors=None` raises `TypeError`.
 
 ## Backend Selection by Import Path
 
@@ -139,9 +139,19 @@ edges = torch.stack((ids[target, slot].long(), target))
 - **Batching**: OBC accepts optional `int64` graph labels on the `positions` device. PBC requires nonnegative `int64` batch IDs, row-vector cells `(3, 3)` or `(B, 3, 3)`, and PBC flags `(3,)`, `(B, 3)`, or a Python `bool`. Single metadata rows broadcast. Pass `cell=None` for all-open PBC input. CPU accepts arbitrary nonnegative `int64` batch IDs; CUDA workspaces scale with `max(batch) + 1`, so callers should pass contiguous `0 .. B - 1` IDs.
 - **COO (`neighbor_list*`)**: Returned `int64` edges `(2, E)` are `(source, target)`; `int64` offsets `(E, 3)` satisfy:
   `positions[target] - positions[source] + offset @ cell_for_target`.
-- **Direct CSR (`neighbor_csr*`)**: Returns `int64` `row_ptr` of shape `(N + 1,)` and `edge_src` of shape `(E,)` (plus `int64` `cell_offsets` of shape `(E, 3)` for `neighbor_csr` and `neighbor_csr_pbc`) on `positions.device`. Invariants: `row_ptr[0] == 0`, `row_ptr[-1] == E`, `0 <= row_ptr[i + 1] - row_ptr[i] <= max_neighbors`, and target `i`'s incoming neighbors occupy `edge_src[row_ptr[i] : row_ptr[i + 1]]` (with aligned `cell_offsets[row_ptr[i] : row_ptr[i + 1]]`). For `N == 0`, `row_ptr` is `[0]` and `edge_src` is empty `(0,)`; input validation runs before empty returns. Because `E` is data-dependent and requires host synchronization to allocate output buffers, `neighbor_csr*` is **not** CUDA Graph captureable (use `neighbor_matrix*` on Warp with `validate=False` for zero-sync capture).
+- **Direct CSR (`neighbor_csr*`)**: Returns `int64` `row_ptr` of shape `(N + 1,)` and `edge_src` of shape `(E,)` (plus `int64` `cell_offsets` of shape `(E, 3)` for `neighbor_csr` and `neighbor_csr_pbc`) on `positions.device`. Invariants: `row_ptr[0] == 0`, `row_ptr[-1] == E`, `0 <= row_ptr[i + 1] - row_ptr[i] <= max_neighbors` (unbounded when `max_neighbors=None`), and target `i`'s incoming neighbors occupy `edge_src[row_ptr[i] : row_ptr[i + 1]]` (with aligned `cell_offsets[row_ptr[i] : row_ptr[i + 1]]`). For `N == 0`, `row_ptr` is `[0]` and `edge_src` is empty `(0,)`; input validation runs before empty returns. Because `E` is data-dependent and requires host synchronization to allocate output buffers, `neighbor_csr*` is **not** CUDA Graph captureable (use `neighbor_matrix*` on Warp with `validate=False` for zero-sync capture).
 - **Neighbor selection and numerical boundary contract**: The default neighbor cap is `32` across these entries. Radius searches return nearest incoming neighbors whose squared distance is strictly less than the squared cutoff in the search working precision (`float64` on CPU and CUDA `float64`; `float32` on CUDA `float32` and Warp `float16`/`bfloat16` fallbacks); `cutoff` is converted to that working precision and squared in that precision (`cutoff_working * cutoff_working`), so points at exactly the representable cutoff are excluded. Self-edges with zero offset are excluded. Distance arithmetic may differ by a few ULPs across CPU/CUDA backends, layouts, and OBC/PBC routes due to FMA, summation order, spatial transforms, and periodic wrapping; membership within a few ULPs of the cutoff boundary and near distance ties is implementation-defined. Applications requiring a hard classification boundary should add their own geometric margin.
 - **Autograd and ordering**: Searches do not record autograd; per-row neighbor ordering is not part of the shared cross-backend contract.
+
+### Uncapped Radius Search (`max_neighbors=None`)
+
+Pass `max_neighbors=None` to `neighbor_list*` or `neighbor_csr*` to enumerate all eligible incoming neighbors within the strict cutoff without a top-`k` cap (`neighbor_matrix*` remains `max_neighbors: int = 32` and raises `TypeError` on `None`). Non-positive caps (`0`, `-1`, `False`) raise `ValueError`; non-indexable caps (e.g., `3.0`) raise `TypeError`.
+
+- **Ordering and determinism (3-layer contract)**:
+  1. *Outer target grouping (guaranteed)*: CSR rows follow `0 .. N - 1`, COO `edge_index[1]` is non-decreasing, offsets stay aligned, and same-backend COO matches expanded CSR identically.
+  2. *Within-row order (unspecified)*: Do not interpret within-row order under `max_neighbors=None` as distance or source ranking. Finite positive caps retain existing nearest-neighbor ordering.
+  3. *Same-backend reproducibility (required)*: Identical inputs, backend, device, software version, and configuration produce repeatable edge and offset sequences. Ordering may differ across backends, hardware, or layouts.
+- **Host synchronization and resource model**: Like all variable-length `neighbor_list*`/`neighbor_csr*` calls, uncapped search synchronizes with the host to read `E` (and to verify the GPU count/fill error flag) and is **not** CUDA Graph captureable. GPU backends eliminate the `O(N * k)` selection heap using a CSR-first two-pass count+fill design (~`2C` candidate evaluations; dense graphs can therefore do more work than a tight finite cap). Output buffers still scale with `E` (e.g., periodic `int64` COO needs 40 bytes/edge), guarded by exact `int64` overflow checks before allocation.
 
 ## Radius Search Backend Notes
 
@@ -156,11 +166,11 @@ CPU searches accept CPU tensors with the same argument and result conventions an
 
 ### Warp (CUDA)
 
-Warp PBC uses grid search with target bin width `2 Å`. Its optional `bin_width` control on `neighbor_list_pbc`, `neighbor_csr_pbc`, and `neighbor_matrix_pbc` is Warp-specific and is not part of the shared signature (generic `neighbor_list`, `neighbor_csr`, and `neighbor_matrix` omit `bin_width`). Import from `qqtools.plugins.qneighbor.cuda.warp` to use this option explicitly.
+Warp PBC uses grid search with target bin width `2 Å`. Its optional `bin_width` control on `neighbor_list_pbc`, `neighbor_csr_pbc`, and `neighbor_matrix_pbc` is Warp-specific and is not part of the shared signature (generic `neighbor_list`, `neighbor_csr`, and `neighbor_matrix` omit `bin_width`). Import from `qqtools.plugins.qneighbor.cuda.warp` to use this option explicitly. Periodic windings must stay strictly inside `(-2**29, 2**29)` so `int32` wrap differences cannot overflow, and uncapped Warp outputs are limited to at most `2**31 - 1` edges (matching Warp's `int32` array shape and indexing limits).
 
 ### Triton (CUDA)
 
-Triton PBC uses the optimized whole/stream/spatial query implementation. Periodic ghost expansion consumes memory and has explicit indexing/image-tile limits; exceeding them raises an error. Triton OBC currently supports at most `65536` atoms in an individual graph.
+Triton PBC uses the optimized whole/stream/spatial query implementation. Periodic ghost expansion consumes memory and enforces explicit limits (at most `65536` base images per atom plus total ghost budget); exceeding them raises an error. Uncapped Triton OBC supports both `float32` and `float64` via fixed-size source tiles without the `65536`-atom single-tile cap (capped Triton OBC still supports at most `65536` atoms per graph).
 
 Neither CUDA backend promises universal speed superiority; choose explicitly by import path when benchmarking a specific workload.
 

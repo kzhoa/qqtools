@@ -363,21 +363,115 @@ def test_radius_exact_cutoff_boundary_excluded(namespace, device, dtype, cutoff)
     # CPU always computes distances in float64 working precision, where float32(0.7) < 0.7 is strictly inside.
     if namespace == "cpu" and dtype == torch.float32:
         assert backend.neighbor_list_obc(pos, cutoff).shape == (2, 2)
+        assert backend.neighbor_list_obc(pos, cutoff, max_neighbors=None).shape == (2, 2)
         ptr_o, src_o = backend.neighbor_csr_obc(pos, cutoff)
         assert ptr_o.tolist() == [0, 1, 2] and src_o.shape == (2,)
+        ptr_u, src_u = backend.neighbor_csr_obc(pos, cutoff, max_neighbors=None)
+        assert ptr_u.tolist() == [0, 1, 2] and src_u.shape == (2,)
         return
 
     # OBC: list, csr, matrix all strictly exclude exact d == cutoff in working precision.
     assert backend.neighbor_list_obc(pos, cutoff).shape == (2, 0)
+    assert backend.neighbor_list_obc(pos, cutoff, max_neighbors=None).shape == (2, 0)
     ptr_o, src_o = backend.neighbor_csr_obc(pos, cutoff)
     assert ptr_o.tolist() == [0, 0, 0] and src_o.shape == (0,)
+    ptr_u, src_u = backend.neighbor_csr_obc(pos, cutoff, max_neighbors=None)
+    assert ptr_u.tolist() == [0, 0, 0] and src_u.shape == (0,)
     _, cnt_o = backend.neighbor_matrix_obc(pos, cutoff, max_neighbors=4)
     assert cnt_o.tolist() == [0, 0]
 
     # PBC: list, csr, matrix all strictly exclude exact d == cutoff in working precision.
     edges_p, off_p = backend.neighbor_list_pbc(pos, cutoff, cell=cell, pbc=True)
     assert edges_p.shape == (2, 0) and off_p.shape == (0, 3)
+    edges_pu, off_pu = backend.neighbor_list_pbc(pos, cutoff, max_neighbors=None, cell=cell, pbc=True)
+    assert edges_pu.shape == (2, 0) and off_pu.shape == (0, 3)
     ptr_p, src_p, off_cp = backend.neighbor_csr_pbc(pos, cutoff, cell=cell, pbc=True)
     assert ptr_p.tolist() == [0, 0, 0] and src_p.shape == (0,) and off_cp.shape == (0, 3)
+    ptr_pu, src_pu, off_cpu = backend.neighbor_csr_pbc(pos, cutoff, max_neighbors=None, cell=cell, pbc=True)
+    assert ptr_pu.tolist() == [0, 0, 0] and src_pu.shape == (0,) and off_cpu.shape == (0, 3)
     _, _, cnt_p = backend.neighbor_matrix_pbc(pos, cutoff, max_neighbors=4, cell=cell, pbc=True)
     assert cnt_p.tolist() == [0, 0]
+
+
+_MATRIX_NONE_ERROR = (
+    "neighbor_matrix requires a positive integer max_neighbors. "
+    "Use neighbor_csr or neighbor_list for uncapped radius search."
+)
+
+
+@pytest.mark.parametrize("namespace,device", _BACKENDS)
+def test_uncapped_public_contract_and_validation(namespace, device):
+    backend = importlib.import_module(f"qqtools.plugins.qneighbor.{namespace}")
+    for name in (
+        "neighbor_list",
+        "neighbor_list_obc",
+        "neighbor_list_pbc",
+        "neighbor_csr",
+        "neighbor_csr_obc",
+        "neighbor_csr_pbc",
+        "neighbor_matrix",
+        "neighbor_matrix_obc",
+        "neighbor_matrix_pbc",
+    ):
+        assert inspect.signature(getattr(backend, name)).parameters["max_neighbors"].default == 32
+
+    positions = torch.zeros((40, 3), device=device, dtype=torch.float32)
+    cell = torch.eye(3, device=device, dtype=torch.float32) * 10.0
+
+    # OBC: degree 39 > default cap 32; expanded CSR matches COO identically.
+    ptr, src = backend.neighbor_csr_obc(positions, 1.0, max_neighbors=None)
+    edges = backend.neighbor_list_obc(positions, 1.0, max_neighbors=None)
+    assert torch.equal(ptr[1:] - ptr[:-1], torch.full((40,), 39, device=device, dtype=torch.long))
+    dst = torch.repeat_interleave(torch.arange(40, device=device, dtype=torch.long), ptr[1:] - ptr[:-1])
+    assert torch.equal(torch.stack((src, dst)), edges)
+
+    # PBC & unified dispatch.
+    p_ptr, p_src, p_off = backend.neighbor_csr_pbc(positions, 1.0, max_neighbors=None, cell=cell, pbc=True)
+    p_edges, p_edge_off = backend.neighbor_list_pbc(positions, 1.0, max_neighbors=None, cell=cell, pbc=True)
+    assert torch.equal(p_ptr[1:] - p_ptr[:-1], torch.full((40,), 39, device=device, dtype=torch.long))
+    p_dst = torch.repeat_interleave(torch.arange(40, device=device, dtype=torch.long), p_ptr[1:] - p_ptr[:-1])
+    assert torch.equal(torch.stack((p_src, p_dst)), p_edges)
+    assert torch.equal(p_off, p_edge_off)
+
+    u_ptr, u_src, u_off = backend.neighbor_csr(positions, 1.0, max_neighbors=None, cell=cell, pbc=True)
+    assert torch.equal(u_ptr, p_ptr) and torch.equal(u_src, p_src) and torch.equal(u_off, p_off)
+
+    # Matrix family rejects None with consistent TypeError.
+    for fn, kwargs in (
+        (backend.neighbor_matrix, {"pbc": False}),
+        (backend.neighbor_matrix, {"cell": cell, "pbc": True}),
+        (backend.neighbor_matrix_obc, {}),
+        (backend.neighbor_matrix_pbc, {"cell": cell, "pbc": True}),
+    ):
+        with pytest.raises(TypeError) as exc:
+            fn(positions, 1.0, max_neighbors=None, **kwargs)
+        assert str(exc.value) == _MATRIX_NONE_ERROR
+
+    # Cap validation across variable-length entry points (0, -1, False, True, 3.0).
+    for fn, kwargs in (
+        (backend.neighbor_list_obc, {}),
+        (backend.neighbor_list_pbc, {"cell": cell, "pbc": True}),
+        (backend.neighbor_csr_obc, {}),
+        (backend.neighbor_csr_pbc, {"cell": cell, "pbc": True}),
+    ):
+        for bad in (0, -1, False):
+            with pytest.raises(ValueError, match="positive neighbor cap"):
+                fn(positions, 1.0, max_neighbors=bad, **kwargs)
+        with pytest.raises(TypeError):
+            fn(positions, 1.0, max_neighbors=3.0, **kwargs)
+        res_true = fn(positions, 1.0, max_neighbors=True, **kwargs)
+        res_one = fn(positions, 1.0, max_neighbors=1, **kwargs)
+        if isinstance(res_true, tuple):
+            for t_true, t_one in zip(res_true, res_one):
+                assert torch.equal(t_true, t_one)
+        else:
+            assert torch.equal(res_true, res_one)
+
+    # Empty-input periodic metadata validation still runs with max_neighbors=None.
+    empty = torch.zeros((0, 3), device=device, dtype=torch.float32)
+    with pytest.raises(ValueError, match="[Cc]ell"):
+        backend.neighbor_csr_pbc(empty, 1.0, max_neighbors=None, pbc=True)
+    with pytest.raises(ValueError, match="[Cc]ell"):
+        backend.neighbor_list_pbc(empty, 1.0, max_neighbors=None, pbc=True)
+    e_ptr, e_src, e_off = backend.neighbor_csr(empty, 1.0, max_neighbors=None, pbc=False)
+    assert e_ptr.tolist() == [0] and e_src.shape == (0,) and e_off.shape == (0, 3)
