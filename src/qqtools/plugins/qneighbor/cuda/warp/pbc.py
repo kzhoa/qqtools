@@ -6,9 +6,10 @@ import operator
 import torch
 from torch import Tensor
 
+from ..._boundary import validate_empty_pbc_cells
 from ._dependency import require_warp
-from ._pbc_grid import grid_matrix, grid_neighbors
-from .obc import neighbor_list_obc, neighbor_matrix_obc
+from ._pbc_grid import grid_csr, grid_matrix, grid_neighbors
+from .obc import neighbor_csr_obc, neighbor_list_obc, neighbor_matrix_obc
 
 
 def neighbor_list_pbc(
@@ -73,6 +74,132 @@ def neighbor_list_pbc(
         cutoff,
         max_neighbors,
         bin_width=bin_width,
+    )
+
+
+@torch.no_grad()
+def neighbor_csr_pbc(
+    positions: Tensor,
+    cutoff: float,
+    batch: Tensor | None = None,
+    max_neighbors: int = 32,
+    *,
+    cell: Tensor | None = None,
+    pbc: Tensor | bool = True,
+    bin_width: float | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Build CUDA periodic neighbors and integer offsets directly in CSR format.
+
+    Args:
+        positions: Cartesian CUDA coordinates (N, 3), float32 or float64.
+        cutoff: Strict positive distance cutoff.
+        batch: Optional nonnegative int64 graph IDs on positions.device;
+            defaults to a single graph. Assign consecutive IDs from 0 to B-1
+            within each batch and use them to index per-graph cell and pbc rows.
+            Nodes may be interleaved.
+        max_neighbors: Positive incoming cap per target; defaults to 32.
+        cell: Row-vector lattice (3, 3) or (B, 3, 3), required for periodic axes.
+        pbc: True for full PBC (default), False for OBC, or axis flags (3,)/(B,3).
+        bin_width: Optional positive grid-bin width for the Warp backend.
+
+    Returns:
+        Tuple of int64 ``(row_ptr, edge_src, cell_offsets)`` with shapes
+        ``(N + 1,)``, ``(E,)``, and ``(E, 3)`` on ``positions.device``.
+        Displacement is ``positions[target] - positions[source] + cell_offsets @ cell_for_target``.
+    """
+    is_implicit_single = batch is None
+    if is_implicit_single:
+        batch = torch.zeros(len(positions), device=positions.device, dtype=torch.long)
+    _validate_parameters(cutoff, max_neighbors, bin_width)
+    _validate_inputs(positions, cell, batch)
+    if pbc is True:
+        if cell is None:
+            raise ValueError("Periodic graphs require cell metadata")
+        if len(positions) == 0:
+            if not positions.is_cuda:
+                raise ValueError("The public neighbor API currently requires CUDA positions")
+            if positions.dtype not in (torch.float32, torch.float64):
+                raise ValueError("Warp top-k requires CUDA float32 or float64 positions")
+            validate_empty_pbc_cells(cell, pbc)
+            return (
+                torch.zeros(1, dtype=torch.long, device=positions.device),
+                torch.empty(0, dtype=torch.long, device=positions.device),
+                torch.empty((0, 3), dtype=torch.long, device=positions.device),
+            )
+        known_state = (1, True, False) if is_implicit_single else None
+        return grid_csr(
+            positions,
+            cell,
+            None,
+            batch,
+            cutoff,
+            max_neighbors,
+            bin_width=bin_width,
+            known_pbc_state=known_state,
+        )
+    if pbc is False:
+        if bin_width is None:
+            row_ptr, edge_src = neighbor_csr_obc(
+                positions, cutoff, None if is_implicit_single else batch, max_neighbors
+            )
+            return row_ptr, edge_src, edge_src.new_zeros((edge_src.shape[0], 3))
+        known_state = (1, False, True) if is_implicit_single else None
+        return grid_csr(
+            positions,
+            cell,
+            False,
+            batch,
+            cutoff,
+            max_neighbors,
+            bin_width=bin_width,
+            known_pbc_state=known_state,
+        )
+    if not isinstance(pbc, Tensor):
+        raise ValueError("Expected a Boolean or tensor PBC mask")
+    if pbc.ndim not in (1, 2) or pbc.shape[-1] != 3 or pbc.numel() == 0:
+        raise ValueError("Expected PBC metadata of shape (3,) or (B, 3)")
+    if len(positions) == 0:
+        if not positions.is_cuda:
+            raise ValueError("The public neighbor API currently requires CUDA positions")
+        has_any_pbc = bool(pbc.any())
+        if (has_any_pbc or bin_width is not None) and positions.dtype not in (torch.float32, torch.float64):
+            raise ValueError("Warp top-k requires CUDA float32 or float64 positions")
+        validate_empty_pbc_cells(cell, pbc)
+        return (
+            torch.zeros(1, dtype=torch.long, device=positions.device),
+            torch.empty(0, dtype=torch.long, device=positions.device),
+            torch.empty((0, 3), dtype=torch.long, device=positions.device),
+        )
+    periodic = pbc.to(device=positions.device, dtype=torch.bool).reshape(-1, 3)
+    if is_implicit_single:
+        first, last = 0, 0
+        active = periodic[:1]
+        has_any_p, has_p, has_o = torch.stack(
+            (periodic.any().long(), active.any().long(), (~active).any().long())
+        ).tolist()
+    else:
+        bmin, bmax = torch.aminmax(batch)
+        active = (torch.arange(len(periodic), device=positions.device) <= bmax)[:, None]
+        first, last, has_any_p, has_p, has_o = torch.stack(
+            (bmin, bmax, periodic.any().long(), (periodic & active).any().long(), (~periodic & active).any().long())
+        ).tolist()
+    if first < 0:
+        raise ValueError("Expected nonnegative batch IDs")
+    graphs = last + 1
+    if len(periodic) != 1 and len(periodic) < graphs:
+        raise ValueError("Missing PBC metadata for a batch graph")
+    if bin_width is None and not has_any_p:
+        row_ptr, edge_src = neighbor_csr_obc(positions, cutoff, None if is_implicit_single else batch, max_neighbors)
+        return row_ptr, edge_src, edge_src.new_zeros((edge_src.shape[0], 3))
+    return grid_csr(
+        positions,
+        cell,
+        periodic,
+        batch,
+        cutoff,
+        max_neighbors,
+        bin_width=bin_width,
+        known_pbc_state=(graphs, bool(has_p), bool(has_o)),
     )
 
 

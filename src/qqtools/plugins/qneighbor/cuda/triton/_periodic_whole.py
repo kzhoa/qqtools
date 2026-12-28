@@ -99,6 +99,63 @@ def _nearest(
     tl.store(output + target * K + tl.arange(0, K), selected)
 
 
+@triton.jit
+def _nearest_csr(
+    pos,
+    batch,
+    ends,
+    owners,
+    shifts,
+    translation,
+    winding,
+    cell,
+    radius_sq,
+    output,
+    degrees,
+    cap,
+    K: tl.constexpr,
+    B: tl.constexpr,
+    LOG: tl.constexpr,
+):
+    target = tl.program_id(0)
+    graph = tl.load(batch + target)
+    start = tl.load(ends + graph - 1, graph > 0, 0)
+    stop = tl.load(ends + graph)
+    ghost = start + tl.arange(0, B)
+    mask = ghost < stop
+    src = tl.load(owners + ghost, mask, 0)
+    identity = src == target
+    sx, sy, sz = _image_translation(translation, shifts, winding, cell, graph, target, src, ghost, mask)
+    dx = tl.load(pos + target * 3) - tl.load(pos + src * 3) + sx
+    dy = tl.load(pos + target * 3 + 1) - tl.load(pos + src * 3 + 1) + sy
+    dz = tl.load(pos + target * 3 + 2) - tl.load(pos + src * 3 + 2) + sz
+    for axis in tl.static_range(3):
+        identity = identity & (tl.load(shifts + ghost * 3 + axis, mask, 0) == 0)
+    d2 = tl.fma(dz, dz, tl.fma(dx, dx, dy * dy))
+    selected = _select(d2, ghost, mask & ~identity & (d2 < tl.load(radius_sq)), K, B, LOG)
+    lane = tl.arange(0, K)
+    tl.store(output + target.to(tl.int64) * K + lane, selected)
+    tl.store(degrees + target, tl.sum(((lane < cap) & (selected >= 0)).to(tl.int32), 0))
+
+
+@triton.jit
+def _pack_csr(selected, owners, shifts, row_ptr, edge_src, offset, n, cap, M: tl.constexpr, K: tl.constexpr):
+    pid = tl.program_id(0)
+    t = pid * M + tl.arange(0, M)
+    t_valid = t < n
+    lane = tl.arange(0, K)
+    idx = tl.load(selected + t[:, None].to(tl.int64) * K + lane[None, :], t_valid[:, None], -1)
+    valid = t_valid[:, None] & (lane[None, :] < cap) & (idx >= 0)
+    start = tl.load(row_ptr + t, t_valid, 0)
+    j = start[:, None] + lane[None, :].to(tl.int64)
+    idx64 = tl.where(valid, idx.to(tl.int64), 0)
+    src = tl.load(owners + idx64, valid, 0)
+    tl.store(edge_src + j, src.to(tl.int64), valid)
+    for a in tl.static_range(3):
+        v = tl.load(shifts + 3 * idx64 + a, valid, 0)
+        tl.store(offset + 3 * j + a, v.to(tl.int64), valid)
+
+
 def _ranked_images(selected, owners, shifts, cap):
     """Decode fixed-width ghost IDs directly, before any COO compaction."""
     slots = selected[:, :cap]
@@ -136,7 +193,7 @@ def _chunk_distances(pos, cell_g, atoms, t_start, s_loc, sx, sy, sz, out_d2, m, 
     tl.store(out_d2 + t_rel * m + j, tl.where(is_self, float("inf"), d2), valid)
 
 
-def _search_radius_chunked(
+def _collect_radius_chunked_per_target(
     pos: torch.Tensor,
     cell: torch.Tensor,
     batch: torch.Tensor,
@@ -145,8 +202,8 @@ def _search_radius_chunked(
     geometry: PeriodicGeometry,
     low: torch.Tensor,
     shape: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact chunked GPU radius fallback for large caps or heavily padded shift boxes."""
+) -> tuple[list[torch.Tensor | None], list[torch.Tensor | None]]:
+    """Collect exact per-target nearest neighbors and offsets via chunked GPU distances."""
     device = pos.device
     n = len(pos)
     r2 = pos.new_tensor(cutoff * cutoff)
@@ -234,6 +291,25 @@ def _search_radius_chunked(
             per_target_src[dst_id] = atoms[s_loc]
             per_target_off[dst_id] = torch.stack((sx, sy, sz), dim=1)
 
+    return per_target_src, per_target_off
+
+
+def _search_radius_chunked(
+    pos: torch.Tensor,
+    cell: torch.Tensor,
+    batch: torch.Tensor,
+    cutoff: float,
+    cap: int,
+    geometry: PeriodicGeometry,
+    low: torch.Tensor,
+    shape: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact chunked GPU radius fallback for large caps or heavily padded shift boxes."""
+    device = pos.device
+    n = len(pos)
+    per_target_src, per_target_off = _collect_radius_chunked_per_target(
+        pos, cell, batch, cutoff, cap, geometry, low, shape
+    )
     src_parts: list[torch.Tensor] = []
     dst_parts: list[torch.Tensor] = []
     off_parts: list[torch.Tensor] = []
@@ -246,6 +322,112 @@ def _search_radius_chunked(
     if not src_parts:
         return batch.new_empty((2, 0)), batch.new_empty((0, 3))
     return torch.stack((torch.cat(src_parts), torch.cat(dst_parts))), torch.cat(off_parts, dim=0)
+
+
+def _search_radius_chunked_csr(
+    pos: torch.Tensor,
+    cell: torch.Tensor,
+    batch: torch.Tensor,
+    cutoff: float,
+    cap: int,
+    geometry: PeriodicGeometry,
+    low: torch.Tensor,
+    shape: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact chunked GPU radius fallback returning direct target-major CSR."""
+    device = pos.device
+    n = len(pos)
+    per_target_src, per_target_off = _collect_radius_chunked_per_target(
+        pos, cell, batch, cutoff, cap, geometry, low, shape
+    )
+    counts = [0] * n
+    src_parts: list[torch.Tensor] = []
+    off_parts: list[torch.Tensor] = []
+    for dst_id in range(n):
+        src_t = per_target_src[dst_id]
+        if src_t is not None:
+            counts[dst_id] = len(src_t)
+            src_parts.append(src_t)
+            off_parts.append(per_target_off[dst_id])
+    row_ptr = torch.zeros(n + 1, device=device, dtype=torch.long)
+    if not src_parts:
+        return row_ptr, batch.new_empty(0), batch.new_empty((0, 3))
+    row_ptr[1:] = torch.tensor(counts, device=device, dtype=torch.long).cumsum(0)
+    return row_ptr, torch.cat(src_parts), torch.cat(off_parts, dim=0)
+
+
+def search_whole_csr(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeometry):
+    """Whole-graph Triton periodic search returning direct target-major CSR."""
+    image_bounds = prepare_image_bounds(geometry, mask, allow_chunked=True)
+    low, shape, starts, ends, total, atom_max, graph_max = image_bounds
+    K = triton.next_power_of_2(cap)
+    B = triton.next_power_of_2(max(graph_max, K))
+    if total >= 2**31 // 3 or atom_max > 1048576 or len(pos) * K >= 2**31:
+        return _search_radius_chunked_csr(pos, cell, batch, cutoff, cap, geometry, low, shape)
+    if B > 65536:
+        max_stream_b = 4096 if pos.dtype == torch.float32 else 1024
+        if max(256, 2 * K) <= max_stream_b:
+            from ._periodic_bounded import search_bounded_csr
+
+            return search_bounded_csr(pos, cell, mask, batch, cutoff, cap, geometry, image_bounds=image_bounds)
+        return _search_radius_chunked_csr(pos, cell, batch, cutoff, cap, geometry, low, shape)
+    owners = low.new_empty(total)
+    shifts = low.new_empty(total, 3)
+    translation = pos.new_empty(total, 3)
+    selected = low.new_empty(len(pos), K)
+    degrees = low.new_empty(len(pos))
+    with torch.cuda.device(pos.device):
+        _images[(len(pos),)](
+            cell,
+            batch,
+            geometry.order,
+            starts,
+            low,
+            shape,
+            owners,
+            shifts,
+            translation,
+            min(1024, triton.next_power_of_2(atom_max)),
+        )
+        _nearest_csr[(len(pos),)](
+            pos,
+            batch,
+            ends,
+            owners,
+            shifts,
+            translation,
+            None,
+            cell,
+            pos.new_tensor(cutoff * cutoff),
+            selected,
+            degrees,
+            cap,
+            K,
+            B,
+            B.bit_length() - 1,
+        )
+        row_ptr = torch.empty(len(pos) + 1, device=pos.device, dtype=torch.long)
+        row_ptr[0] = 0
+        torch.cumsum(degrees, dim=0, dtype=torch.long, out=row_ptr[1:])
+        edge_count = int(row_ptr[-1])
+        edge_src = batch.new_empty(edge_count)
+        offsets = batch.new_empty((edge_count, 3))
+        if edge_count:
+            pack_m = max(1, min(16, 256 // K))
+            _pack_csr[(triton.cdiv(len(pos), pack_m),)](
+                selected,
+                owners,
+                shifts,
+                row_ptr,
+                edge_src,
+                offsets,
+                len(pos),
+                cap,
+                pack_m,
+                K,
+                num_warps=4 if pack_m * K >= 256 else 2,
+            )
+    return row_ptr, edge_src, offsets
 
 
 def search_whole(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeometry, *, ranking=None):

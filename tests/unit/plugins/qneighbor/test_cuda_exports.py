@@ -32,8 +32,12 @@ def exports(monkeypatch):
 
 def test_cuda_and_top_level_share_one_concurrent_binding(exports, monkeypatch):
     obc, pbc = Mock(return_value="obc"), Mock(return_value="pbc")
+    csr_obc, csr_pbc = Mock(return_value="csr_obc"), Mock(return_value="csr_pbc")
     mat_obc, mat_pbc = Mock(return_value="mat_obc"), Mock(return_value="mat_pbc")
     backend = SimpleNamespace(
+        neighbor_csr=Mock(),
+        neighbor_csr_obc=csr_obc,
+        neighbor_csr_pbc=csr_pbc,
         neighbor_list=Mock(),
         neighbor_list_obc=obc,
         knn_list=Mock(),
@@ -56,7 +60,10 @@ def test_cuda_and_top_level_share_one_concurrent_binding(exports, monkeypatch):
     for name in qneighbor.__all__:
         assert getattr(cuda, name) is getattr(qneighbor, name)
     assert cuda.neighbor_list_obc is obc
+    assert cuda.neighbor_csr_obc is csr_obc
     monkeypatch.setattr(cuda, "_ensure_backend", Mock(side_effect=AssertionError("Repeated selection")))
     monkeypatch.setattr(cuda, "import_module", Mock(side_effect=AssertionError("Repeated import")))
     assert cuda.neighbor_list_obc() == "obc"
     assert cuda.neighbor_list_pbc() == "pbc"
+    assert cuda.neighbor_csr_obc() == "csr_obc"
+    assert cuda.neighbor_csr_pbc() == "csr_pbc"

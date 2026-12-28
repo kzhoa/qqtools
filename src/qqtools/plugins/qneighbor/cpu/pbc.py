@@ -6,7 +6,58 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from ._search import _assemble, _inputs
+from ._search import _assemble, _assemble_csr, _inputs
+
+
+def _validate_pbc_inputs(
+    positions: Tensor,
+    cutoff: float,
+    batch: Tensor | None,
+    max_neighbors: int,
+    cell: Tensor | None,
+    pbc: Tensor | bool,
+    *,
+    validate_all_masks_when_empty: bool = False,
+):
+    points, ids, cap = _inputs(positions, batch, cutoff, max_neighbors)
+    if isinstance(pbc, bool):
+        masks = np.full((1, 3), pbc, dtype=bool)
+    elif (
+        isinstance(pbc, Tensor)
+        and pbc.device.type == "cpu"
+        and pbc.ndim in (1, 2)
+        and pbc.shape[-1] == 3
+        and pbc.numel()
+    ):
+        masks = pbc.detach().bool().numpy().reshape(-1, 3)
+    else:
+        raise ValueError("Expected a Boolean or CPU PBC mask of shape (3,) or (B, 3)")
+    if len(ids) and len(masks) != 1 and ids.max() >= len(masks):
+        raise ValueError("Missing PBC metadata for a batch graph")
+    cells = None
+    if cell is not None:
+        if cell.device.type != "cpu" or cell.ndim not in (2, 3) or cell.shape[-2:] != (3, 3) or not cell.numel():
+            raise ValueError("Expected CPU cell metadata of shape (3, 3) or (B, 3, 3)")
+        cells = cell.detach().double().numpy().reshape(-1, 3, 3)
+        if len(ids) and len(cells) != 1 and ids.max() >= len(cells):
+            raise ValueError("Missing cell metadata for a batch graph")
+    if len(ids):
+        graphs = np.unique(ids)
+    elif validate_all_masks_when_empty:
+        n_graphs = len(masks) if len(masks) > 1 else (len(cells) if cells is not None else 1)
+        graphs = range(n_graphs)
+    else:
+        graphs = [0]
+    for graph in graphs:
+        if masks[0 if len(masks) == 1 else graph].any():
+            if cells is None:
+                raise ValueError("Periodic graphs require cell metadata")
+            if len(cells) != 1 and graph >= len(cells):
+                raise ValueError("Missing cell metadata for a batch graph")
+            lattice = cells[0 if len(cells) == 1 else graph]
+            if not np.isfinite(lattice).all() or np.linalg.matrix_rank(lattice) != 3:
+                raise ValueError("Periodic graphs require finite nonsingular cells")
+    return points, ids, cap, cells, masks
 
 
 def neighbor_list_pbc(
@@ -40,37 +91,42 @@ def neighbor_list_pbc(
         neighborhoods use bounded nearest queries with complete tie repair;
         sparse neighborhoods use radius enumeration.
     """
-    points, ids, cap = _inputs(positions, batch, cutoff, max_neighbors)
-    if isinstance(pbc, bool):
-        masks = np.full((1, 3), pbc, dtype=bool)
-    elif (
-        isinstance(pbc, Tensor)
-        and pbc.device.type == "cpu"
-        and pbc.ndim in (1, 2)
-        and pbc.shape[-1] == 3
-        and pbc.numel()
-    ):
-        masks = pbc.detach().bool().numpy().reshape(-1, 3)
-    else:
-        raise ValueError("Expected a Boolean or CPU PBC mask of shape (3,) or (B, 3)")
-    if len(ids) and len(masks) != 1 and ids.max() >= len(masks):
-        raise ValueError("Missing PBC metadata for a batch graph")
-    cells = None
-    if cell is not None:
-        if cell.device.type != "cpu" or cell.ndim not in (2, 3) or cell.shape[-2:] != (3, 3) or not cell.numel():
-            raise ValueError("Expected CPU cell metadata of shape (3, 3) or (B, 3, 3)")
-        cells = cell.detach().double().numpy().reshape(-1, 3, 3)
-        if len(ids) and len(cells) != 1 and ids.max() >= len(cells):
-            raise ValueError("Missing cell metadata for a batch graph")
-    graphs = np.unique(ids) if len(ids) else [0]
-    for graph in graphs:
-        if masks[0 if len(masks) == 1 else graph].any():
-            if cells is None:
-                raise ValueError("Periodic graphs require cell metadata")
-            lattice = cells[0 if len(cells) == 1 else graph]
-            if not np.isfinite(lattice).all() or np.linalg.matrix_rank(lattice) != 3:
-                raise ValueError("Periodic graphs require finite nonsingular cells")
+    points, ids, cap, cells, masks = _validate_pbc_inputs(positions, cutoff, batch, max_neighbors, cell, pbc)
     return _assemble(points, ids, cutoff, cap, cells, masks)
+
+
+def neighbor_csr_pbc(
+    positions: Tensor,
+    cutoff: float,
+    batch: Tensor | None = None,
+    max_neighbors: int = 32,
+    *,
+    cell: Tensor | None = None,
+    pbc: Tensor | bool = True,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Build incoming CPU periodic neighbors in direct target-major CSR format.
+
+    Args:
+        positions: Finite floating-point CPU coordinates (N, 3).
+        cutoff: Strict positive distance cutoff; may exceed cell dimensions.
+        batch: Optional nonnegative CPU int64 graph IDs; defaults to a single
+            graph and may be interleaved.
+        max_neighbors: Positive incoming cap per target; defaults to 32.
+        cell: CPU row-vector lattice (3, 3) or (B, 3, 3). Periodic
+            graphs require finite nonsingular cells, including partial PBC.
+        pbc: True for full PBC (default), False for OBC, or CPU axis flags
+            (3,) / (B, 3).
+
+    Returns:
+        Tuple of int64 CPU ``(row_ptr, edge_src, cell_offsets)`` with shapes
+        ``(N + 1,)``, ``(E,)``, and ``(E, 3)``. Displacement is
+        ``pos[target] - pos[source] + cell_offsets @ cell``.
+    """
+    points, ids, cap, cells, masks = _validate_pbc_inputs(
+        positions, cutoff, batch, max_neighbors, cell, pbc, validate_all_masks_when_empty=True
+    )
+    row_ptr, edge_src, offsets = _assemble_csr(points, ids, cutoff, cap, cells, masks)
+    return row_ptr, edge_src, offsets
 
 
 def neighbor_matrix_pbc(

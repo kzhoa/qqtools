@@ -8,7 +8,7 @@ import pytest
 
 from qqtools.plugins import qneighbor
 from qqtools.plugins.qneighbor import cuda
-from qqtools.plugins.qneighbor._boundary import make_neighbor_list, make_neighbor_matrix
+from qqtools.plugins.qneighbor._boundary import make_neighbor_csr, make_neighbor_list, make_neighbor_matrix
 
 
 @pytest.fixture
@@ -26,12 +26,17 @@ def binding(monkeypatch):
                 cuda.__dict__[name] = value
 
 
-def backend(obc=None, pbc=None, mat_obc=None, mat_pbc=None):
+def backend(obc=None, pbc=None, csr_obc=None, csr_pbc=None, mat_obc=None, mat_pbc=None):
     obc = obc or Mock(return_value=42)
     pbc = pbc or Mock(return_value=42)
+    csr_obc = csr_obc or Mock(return_value=42)
+    csr_pbc = csr_pbc or Mock(return_value=42)
     mat_obc = mat_obc or Mock(return_value=42)
     mat_pbc = mat_pbc or Mock(return_value=42)
     return SimpleNamespace(
+        neighbor_csr=make_neighbor_csr(csr_obc, csr_pbc),
+        neighbor_csr_obc=csr_obc,
+        neighbor_csr_pbc=csr_pbc,
         neighbor_list=make_neighbor_list(obc, pbc),
         neighbor_list_obc=obc,
         knn_list=Mock(),
@@ -134,5 +139,31 @@ def test_short_name_dispatches_without_reselecting_backend(binding, monkeypatch)
         assert pbc.call_args.args == (pos, 5.0, None, 32)
         assert pbc.call_args.kwargs["cell"] is cell
         assert pbc.call_args.kwargs["pbc"] is flags
+    with pytest.raises(ValueError, match="PBC metadata"):
+        search(pos, 5.0, pbc=torch.zeros(2))
+
+
+def test_csr_short_name_dispatches_without_reselecting_backend(binding, monkeypatch):
+    import torch
+
+    row_ptr = torch.tensor([0, 1, 2], dtype=torch.long)
+    edge_src = torch.tensor([1, 0], dtype=torch.long)
+    periodic_result = (row_ptr, edge_src, torch.ones((2, 3), dtype=torch.long))
+    csr_obc, csr_pbc = Mock(return_value=(row_ptr, edge_src)), Mock(return_value=periodic_result)
+    monkeypatch.setattr(binding, "_load_backend", Mock(return_value=backend(csr_obc=csr_obc, csr_pbc=csr_pbc)))
+    search = binding.neighbor_csr
+    monkeypatch.setattr(binding, "_ensure_backend", Mock(side_effect=AssertionError("Repeated init")))
+    pos = torch.zeros((2, 3))
+    for flags in (False, torch.tensor([False, False, False])):
+        out_ptr, out_src, offsets = search(pos, 5.0, pbc=flags)
+        assert out_ptr is row_ptr and out_src is edge_src
+        torch.testing.assert_close(offsets, torch.zeros((2, 3), dtype=torch.long))
+    csr_pbc.assert_not_called()
+    cell = torch.eye(3)
+    for flags in (True, torch.tensor([True, False, False])):
+        assert search(pos, 5.0, cell=cell, pbc=flags) is periodic_result
+        assert csr_pbc.call_args.args == (pos, 5.0, None, 32)
+        assert csr_pbc.call_args.kwargs["cell"] is cell
+        assert csr_pbc.call_args.kwargs["pbc"] is flags
     with pytest.raises(ValueError, match="PBC metadata"):
         search(pos, 5.0, pbc=torch.zeros(2))

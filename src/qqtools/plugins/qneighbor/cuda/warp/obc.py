@@ -119,6 +119,186 @@ def neighbor_list_obc(
     return edges
 
 
+def _torch_csr(pos, batch, cutoff, k, *, order=None):
+    # CUDA CSR fallback for dtypes/caps outside the Warp kernel's supported range.
+    device = pos.device
+    n = len(pos)
+    sizes = torch.unique_consecutive(batch, return_counts=True)[1].tolist()
+    counts = torch.empty(n, dtype=torch.long, device=device)
+    src_parts = []
+    start = 0
+    for size in sizes:
+        points = pos[start : start + size]
+        if points.dtype in (torch.float16, torch.bfloat16):
+            points = points.float()
+        chunk = max(1, 262144 // size)
+        for first in range(0, size, chunk):
+            targets = points[first : first + chunk]
+            squared = (targets[:, None] - points).square().sum(-1)
+            squared[:, first : first + len(targets)].fill_diagonal_(torch.inf)
+            indices = squared.argsort(dim=1, stable=True)[:, :k]
+            valid = squared.gather(1, indices) < cutoff**2
+            counts[start + first : start + first + len(targets)] = valid.sum(dim=1)
+            src_parts.append(start + indices[valid])
+        start += size
+
+    sorted_row_ptr = torch.empty(n + 1, dtype=torch.long, device=device)
+    sorted_row_ptr[0] = 0
+    torch.cumsum(counts, dim=0, out=sorted_row_ptr[1:])
+    sorted_edge_src = torch.cat(src_parts) if src_parts else torch.empty(0, dtype=torch.long, device=device)
+    if order is None:
+        return sorted_row_ptr, sorted_edge_src
+
+    orig_counts = torch.empty_like(counts)
+    orig_counts[order] = counts
+    row_ptr = torch.empty(n + 1, dtype=torch.long, device=device)
+    row_ptr[0] = 0
+    torch.cumsum(orig_counts, dim=0, out=row_ptr[1:])
+    total = int(row_ptr[-1])
+    if total == 0:
+        return row_ptr, torch.empty(0, dtype=torch.long, device=device)
+    sorted_dst = torch.repeat_interleave(torch.arange(n, device=device, dtype=torch.long), counts)
+    ranks = torch.arange(total, device=device, dtype=torch.long) - sorted_row_ptr[sorted_dst]
+    dest = row_ptr[order[sorted_dst]] + ranks
+    edge_src = torch.empty(total, dtype=torch.long, device=device)
+    edge_src[dest] = order[sorted_edge_src]
+    return row_ptr, edge_src
+
+
+@torch.no_grad()
+def neighbor_csr_obc(
+    positions: Tensor,
+    cutoff: float,
+    batch: Tensor | None = None,
+    max_neighbors: int = 32,
+) -> tuple[Tensor, Tensor]:
+    """Find the nearest incoming neighbors in direct target-major CSR format.
+
+    Args:
+        positions: Floating-point CUDA Cartesian coordinates of shape (N, 3).
+        cutoff: Strict upper bound on neighbor distance.
+        batch: Optional nonnegative int64 graph IDs of shape (N,) on the
+            positions device; defaults to a single graph.
+        max_neighbors: Positive cap on incoming edges per target.
+
+    Returns:
+        Tuple of int64 ``(row_ptr, edge_src)`` with shapes ``(N + 1,)`` and
+        ``(E,)`` on ``positions.device``. Self-edges are excluded. Each row is
+        ordered by squared distance, then source ID.
+
+    Raises:
+        ImportError: If warp-lang is missing.
+        ValueError: If positions, batch or search parameters are invalid.
+    """
+    if not positions.is_cuda:
+        raise ValueError("The public neighbor API currently requires CUDA positions")
+    k = operator.index(max_neighbors)
+    if k < 1 or not math.isfinite(cutoff) or cutoff <= 0:
+        raise ValueError("Expected positive cutoff and neighbor cap")
+    if positions.ndim != 2 or positions.shape[1] != 3 or not positions.is_floating_point():
+        raise ValueError("Expected floating-point Cartesian positions of shape (N, 3)")
+    n = len(positions)
+    device = positions.device
+    is_implicit_single = batch is None
+    if is_implicit_single:
+        batch = torch.zeros(n, device=device, dtype=torch.long)
+    if batch.shape != (n,) or batch.dtype != torch.long or batch.device != device:
+        raise ValueError("Expected one int64 batch ID per node on the positions device")
+    if n < 2:
+        if n:
+            if is_implicit_single:
+                if not bool(torch.isfinite(positions).all()):
+                    raise ValueError("Expected finite positions")
+            else:
+                all_finite, first_id = torch.stack((torch.isfinite(positions).all().long(), batch[0])).tolist()
+                if not all_finite:
+                    raise ValueError("Expected finite positions")
+                if first_id < 0:
+                    raise ValueError("Expected nonnegative batch IDs")
+        return torch.zeros(n + 1, dtype=torch.long, device=device), torch.empty(0, dtype=torch.long, device=device)
+
+    if is_implicit_single:
+        if not bool(torch.isfinite(positions).all()):
+            raise ValueError("Expected finite positions")
+        needs_sort = 0
+        first_id, last_id = 0, 0
+    else:
+        bmin, bmax = torch.aminmax(batch)
+        all_finite, needs_sort, first_id, last_id = torch.stack(
+            (torch.isfinite(positions).all().long(), (batch[1:] < batch[:-1]).any().long(), bmin, bmax)
+        ).tolist()
+        if not all_finite:
+            raise ValueError("Expected finite positions")
+        if first_id < 0:
+            raise ValueError("Expected nonnegative batch IDs")
+
+    k = min(k, n - 1)
+    can_use_grid = positions.dtype in (torch.float32, torch.float64) and last_id < max(n, 65536)
+
+    # Native Warp FP64 spatial hash/grid beats the Python-looped _torch_csr fallback by 10x-200x
+    # and compares squared distance against cutoff * cutoff in FP64. For FP32, keep the same
+    # routing threshold as neighbor_list_obc so k >= 256 small graphs match _torch_edges rounding.
+    if can_use_grid and (positions.dtype == torch.float64 or n * k > 2**31 - 1):
+        from ._pbc_grid import grid_csr
+
+        return grid_csr(
+            positions,
+            None,
+            False,
+            batch,
+            cutoff,
+            k,
+            num_graphs=last_id + 1,
+            validate=False,
+            sort_output=True,
+            return_offsets=False,
+        )
+
+    order = None
+    sorted_pos, sorted_batch = positions, batch
+    if needs_sort:
+        order = batch.argsort(stable=True)
+        sorted_pos, sorted_batch = positions[order], batch[order]
+
+    # Exact pairwise-work cost model for FP32: Direct O(sum N_g^2) beats Spatial Hash/Grid O(N)
+    # whenever sum(N_g^2) <= 25M (guaranteed when n <= 4096).
+    if n > 4096 and can_use_grid:
+        if first_id == last_id:
+            pairwise_work = n * n
+        elif last_id < n:
+            g_counts = torch.zeros(last_id + 1, dtype=torch.long, device=device)
+            g_counts.scatter_add_(
+                0, sorted_batch, torch.ones(1, dtype=torch.long, device=device).expand_as(sorted_batch)
+            )
+            pairwise_work = int((g_counts * g_counts).sum())
+        else:
+            counts = torch.unique_consecutive(sorted_batch, return_counts=True)[1]
+            pairwise_work = int((counts * counts).sum())
+        if pairwise_work > 25_000_000:
+            from ._pbc_grid import grid_csr
+
+            # Spatial hash/grid handles interleaved batch IDs natively via inv_order.
+            return grid_csr(
+                positions,
+                None,
+                False,
+                batch,
+                cutoff,
+                k,
+                num_graphs=last_id + 1,
+                validate=False,
+                sort_output=True,
+                return_offsets=False,
+            )
+
+    if positions.dtype == torch.float32 and k < 256 and n * k <= 2**31 - 1:
+        from ._obc_kernels import open_csr
+
+        block_size = max(64, 1 << k.bit_length())
+        return open_csr(sorted_pos, sorted_batch, cutoff, k, block_size, order=order)
+    return _torch_csr(sorted_pos, sorted_batch, cutoff, k, order=order)
+
+
 @torch.no_grad()
 def neighbor_matrix_obc(
     positions: Tensor,

@@ -50,12 +50,15 @@ class Block:
             raise ModuleNotFoundError(name, name=name)
 sys.meta_path.insert(0, Block())
 import torch
-from qqtools.plugins.qneighbor.cpu import neighbor_list,knn_list_obc
+from qqtools.plugins.qneighbor.cpu import neighbor_csr, neighbor_list, knn_list_obc
 assert knn_list_obc(torch.zeros((2,3)),1).tolist() == [[1,0],[0,1]]
 assert "qqtools.plugins.qneighbor.cuda" not in sys.modules
 edges, offsets = neighbor_list(torch.zeros((2, 3)), 1.)
 assert edges.shape == (2, 2) and offsets.shape == (2, 3) and not bool(offsets.any())
 assert neighbor_list(torch.zeros((1, 3)), 1.1, cell=torch.eye(3), pbc=True)[0].shape == (2, 6)
+row_ptr, edge_src, csr_offsets = neighbor_csr(torch.zeros((2, 3)), 1.)
+assert row_ptr.tolist() == [0, 1, 2] and edge_src.tolist() == [1, 0] and csr_offsets.shape == (2, 3)
+assert not bool(csr_offsets.any())
 """
     subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
 
@@ -144,10 +147,14 @@ from qqtools.plugins.qneighbor.cuda import *
 assert neighbor_list is search is explicit.neighbor_list
 assert neighbor_list_obc is explicit.neighbor_list_obc
 assert neighbor_list_pbc is explicit.neighbor_list_pbc
+assert neighbor_csr is explicit.neighbor_csr
+assert neighbor_csr_obc is explicit.neighbor_csr_obc
+assert neighbor_csr_pbc is explicit.neighbor_csr_pbc
 assert knn_list is explicit.knn_list
 assert cuda.knn_matrix is backend.knn_matrix
 assert qneighbor.knn_list_obc is backend.knn_list_obc
 assert qneighbor.neighbor_list_pbc is backend.neighbor_list_pbc
+assert qneighbor.neighbor_csr_pbc is backend.neighbor_csr_pbc
 search = qneighbor.neighbor_list
 # Subsequent calls must not access initialization or dependency-selection code.
 def fail(*args, **kwargs):
@@ -160,6 +167,12 @@ cell = torch.eye(3,device='cuda') * 4
 for _ in range(2):
     edges = qneighbor.neighbor_list_obc(positions=pos,cutoff=1.,batch=ids,max_neighbors=32)
     assert edges.tolist() == [[1,0],[0,1]]
+    row_ptr, edge_src = qneighbor.neighbor_csr_obc(positions=pos,cutoff=1.,batch=ids,max_neighbors=32)
+    assert row_ptr.tolist() == [0, 1, 2] and edge_src.tolist() == [1, 0]
+    c_ptr, c_src, c_shift = qneighbor.neighbor_csr(pos, 1., ids)
+    assert c_ptr.tolist() == [0, 1, 2] and c_src.tolist() == [1, 0] and c_shift.shape == (2, 3) and not bool(c_shift.any())
+    c_ptr, c_src, c_shift = qneighbor.neighbor_csr_pbc(pos, 1., ids, 32, cell=cell, pbc=True)
+    assert c_ptr.tolist() == [0, 1, 2] and c_src.tolist() == [1, 0] and not bool(c_shift.any())
     generic, generic_shift = search(pos,1.,ids)
     assert generic.tolist() == edges.tolist() and generic_shift.shape == (2,3)
     assert not bool(generic_shift.any())

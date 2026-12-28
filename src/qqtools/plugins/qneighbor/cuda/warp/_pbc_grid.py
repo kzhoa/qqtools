@@ -552,6 +552,7 @@ def _run_grid_query(
     validate: bool,
     sort_output: bool,
     zero_sync: bool,
+    known_pbc_state: tuple[int, bool, bool] | None = None,
 ):
     """Prepare grid/hash bins and run the top-k spatial query on the current CUDA stream."""
     from ._grid_io import assign_kernel, gather_sorted_kernel, hash_assign_kernel
@@ -568,6 +569,15 @@ def _run_grid_query(
         periodic_images = pbc is None
         open_axes = not periodic_images
         periodic = None
+    elif known_pbc_state is not None:
+        graphs, periodic_images, open_axes = known_pbc_state
+        if pbc is None or isinstance(pbc, bool):
+            periodic = None
+        else:
+            periodic = pbc.to(device=device, dtype=torch.bool).reshape(-1, 3)
+            periodic = periodic.expand(graphs, -1) if periodic.shape[0] == 1 else periodic[:graphs]
+            if periodic.shape[0] != graphs:
+                raise ValueError("Missing PBC metadata for a batch graph")
     elif pbc is False:
         if num_graphs is not None and not validate:
             graphs = operator.index(num_graphs)
@@ -968,6 +978,142 @@ def grid_neighbors(
         if not return_offsets:
             return edge_index
         return edge_index, edge_index.new_zeros((total, 3))
+
+
+@torch.no_grad()
+def grid_csr(
+    positions: Tensor,
+    cell: Tensor | None,
+    pbc: Tensor | bool | None,
+    batch: Tensor,
+    cutoff: float,
+    max_neighbors: int,
+    *,
+    bin_width: float | None = None,
+    num_graphs: int | None = None,
+    validate: bool = True,
+    sort_output: bool = False,
+    return_offsets: bool = True,
+    known_pbc_state: tuple[int, bool, bool] | None = None,
+) -> tuple[Tensor, Tensor, Tensor] | tuple[Tensor, Tensor]:
+    """Return incoming top-k neighbors directly in target-major CSR format."""
+    wp = require_warp()
+
+    if positions.device.type != "cuda" or positions.dtype not in (torch.float32, torch.float64):
+        raise ValueError("Warp top-k requires CUDA float32 or float64 positions")
+    k = operator.index(max_neighbors)
+    if k <= 0 or not math.isfinite(cutoff) or cutoff <= 0:
+        raise ValueError("Warp top-k requires a positive neighbor cap and cutoff")
+    n = positions.shape[0]
+    device = positions.device
+    if n == 0:
+        row_ptr = torch.zeros(1, dtype=torch.long, device=device)
+        edge_src = torch.empty(0, dtype=torch.long, device=device)
+        if not return_offsets:
+            return row_ptr, edge_src
+        return row_ptr, edge_src, torch.empty((0, 3), dtype=torch.long, device=device)
+
+    from ._grid_io import pack_csr_obc, pack_csr_pbc_img, pack_csr_pbc_vec3i
+
+    def desc(tensor, warp_dtype=None):
+        return _wp_descriptor(wp, tensor, warp_dtype)
+
+    # For already-validated OBC grid calls (pbc is False, validate=False, num_graphs known),
+    # use the power-of-2 spatial hash path to eliminate the dense grid_sizes.sum() D2H sync.
+    use_hash_zero_sync = pbc is False and not validate and num_graphs is not None
+    with torch.cuda.device(device):
+        stream, periodic_images, use_packed, counts, inv_order, wraps, indices, img_codes, shifts_arr = _run_grid_query(
+            wp,
+            positions,
+            cell,
+            pbc,
+            batch,
+            cutoff,
+            k,
+            bin_width=bin_width,
+            num_graphs=num_graphs,
+            validate=validate,
+            sort_output=sort_output,
+            zero_sync=use_hash_zero_sync,
+            known_pbc_state=known_pbc_state,
+        )
+        row_ptr = torch.empty(n + 1, device=device, dtype=torch.long)
+        row_ptr[0] = 0
+        torch.cumsum(counts, dim=0, dtype=torch.long, out=row_ptr[1:])
+        total = int(row_ptr[-1])
+        max_elem_bytes = 24 if periodic_images else 8
+        if total > torch.iinfo(torch.int32).max // max_elem_bytes:
+            row, slot = torch.nonzero(torch.arange(k, device=device)[None] < counts[:, None], as_tuple=True)
+            tids = inv_order[row].long()
+            edge_src = indices[slot, tids].long()
+            if not periodic_images:
+                if not return_offsets:
+                    return row_ptr, edge_src
+                return row_ptr, edge_src, edge_src.new_zeros((total, 3))
+            if use_packed:
+                code = img_codes[slot, tids]
+                ix = 512 - ((code >> 20) & 1023)
+                iy = 512 - ((code >> 10) & 1023)
+                iz = 512 - (code & 1023)
+                img = torch.stack((ix, iy, iz), dim=1)
+                cell_offsets = (wraps[edge_src] - wraps[row] - img).long()
+            else:
+                cell_offsets = shifts_arr[slot, tids].long()
+            return row_ptr, edge_src, cell_offsets
+
+        edge_src = torch.empty(total, device=device, dtype=torch.long)
+        if periodic_images:
+            cell_offsets = torch.empty((total, 3), device=device, dtype=torch.long)
+            if total:
+                if use_packed:
+                    wp.launch(
+                        pack_csr_pbc_img,
+                        dim=(n, k),
+                        inputs=[
+                            desc(row_ptr),
+                            desc(counts),
+                            desc(inv_order),
+                            desc(wraps, wp.vec3i),
+                            desc(indices),
+                            desc(img_codes),
+                            desc(edge_src),
+                            desc(cell_offsets, wp.vec3l),
+                        ],
+                        stream=stream,
+                    )
+                else:
+                    wp.launch(
+                        pack_csr_pbc_vec3i,
+                        dim=(n, k),
+                        inputs=[
+                            desc(row_ptr),
+                            desc(counts),
+                            desc(inv_order),
+                            desc(indices),
+                            desc(shifts_arr, wp.vec3i),
+                            desc(edge_src),
+                            desc(cell_offsets, wp.vec3l),
+                        ],
+                        stream=stream,
+                    )
+            return row_ptr, edge_src, cell_offsets
+
+        if total:
+            wp.launch(
+                pack_csr_obc,
+                dim=(n, k),
+                inputs=[
+                    desc(row_ptr),
+                    desc(counts),
+                    desc(inv_order),
+                    desc(indices),
+                    desc(edge_src),
+                ],
+                stream=stream,
+            )
+        if not return_offsets:
+            return row_ptr, edge_src
+        return row_ptr, edge_src, edge_src.new_zeros((total, 3))
 
 
 @torch.no_grad()

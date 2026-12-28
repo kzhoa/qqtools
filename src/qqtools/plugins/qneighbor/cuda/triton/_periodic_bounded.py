@@ -6,7 +6,16 @@ import triton.language as tl
 
 from ..._knn_pbc import _U64
 from ._periodic_geometry import PeriodicGeometry, prepare_image_bounds
-from ._periodic_whole import _image_translation, _images, _nearest, _ranked_images, _search_radius_chunked
+from ._periodic_whole import (
+    _image_translation,
+    _images,
+    _nearest,
+    _nearest_csr,
+    _pack_csr,
+    _ranked_images,
+    _search_radius_chunked,
+    _search_radius_chunked_csr,
+)
 
 
 @triton.jit
@@ -369,3 +378,135 @@ def search_bounded(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeomet
     target, slot = (selected >= 0).nonzero(as_tuple=True)
     chosen = selected[target, slot].long()
     return torch.stack((owners[chosen].long(), target)), shifts[chosen].long()
+
+
+def search_bounded_csr(pos, cell, mask, batch, cutoff, cap, geometry: PeriodicGeometry, *, image_bounds=None):
+    """Bounded periodic search returning direct target-major CSR."""
+    low, shape, starts, ends, total, atom_max, graph_max = (
+        prepare_image_bounds(geometry, mask, allow_chunked=True) if image_bounds is None else image_bounds
+    )
+    K = triton.next_power_of_2(cap)
+    if total >= 2**31 // 3 or atom_max > 1048576 or len(pos) * K >= 2**31:
+        return _search_radius_chunked_csr(pos, cell, batch, cutoff, cap, geometry, low, shape)
+    owners = low.new_empty(total)
+    shifts = low.new_empty(total, 3)
+    trans = pos.new_empty(total, 3)
+    selected = low.new_empty(len(pos), K)
+    degrees = low.new_empty(len(pos))
+    with torch.cuda.device(pos.device):
+        _images[(len(pos),)](
+            cell,
+            batch,
+            geometry.order,
+            starts,
+            low,
+            shape,
+            owners,
+            shifts,
+            trans,
+            min(1024, triton.next_power_of_2(atom_max)),
+        )
+        has_spatial_bins = graph_max > 2048
+        if graph_max <= 1024:
+            B = triton.next_power_of_2(max(graph_max, K))
+            _nearest_csr[(len(pos),)](
+                pos,
+                batch,
+                ends,
+                owners,
+                shifts,
+                trans,
+                None,
+                cell,
+                pos.new_tensor(cutoff**2),
+                selected,
+                degrees,
+                cap,
+                K,
+                B,
+                B.bit_length() - 1,
+            )
+        else:
+            perm = cell_ends = base = dims = target_bins = owners
+            if has_spatial_bins:
+                if len(cell) == 1:
+                    origins = pos.amin(dim=0, keepdim=True).double()
+                    hi = pos.amax(dim=0, keepdim=True).double()
+                else:
+                    origins = pos.new_full((len(cell), 3), torch.inf)
+                    hi = -origins
+                    idx = batch[:, None].expand_as(pos)
+                    origins.scatter_reduce_(0, idx, pos, reduce="amin")
+                    hi.scatter_reduce_(0, idx, pos, reduce="amax")
+                    origins = torch.where(origins.isfinite(), origins, 0).double()
+                    hi = torch.where(hi.isfinite(), hi, 0).double()
+                extent = (hi - origins).clamp_min(0)
+                pad = (extent + cutoff) * (16.0 * _U64)
+                width = cutoff + geometry.wrap_abs + geometry.cart_rel * cutoff + pad
+                axis_cap = (
+                    (batch.new_zeros(len(cell)).scatter_add_(0, batch, torch.ones_like(batch)) * 8 + 64)
+                    .double()
+                    .pow(1 / 3)
+                    .ceil()
+                )
+                width = torch.maximum(width, extent / axis_cap[:, None]).contiguous()
+                dims = (extent / width).floor().int() + 1
+                volumes = dims.prod(1)
+                base = (volumes.cumsum(0) - volumes).int()
+                count = int(volumes.sum())
+                if count >= 2**31:
+                    raise ValueError("Too many spatial bins")
+                target_bins = low.new_empty(len(pos), 3)
+                keys = low.new_empty(total)
+                counts = low.new_zeros(count)
+                for ghost, n in ((False, len(pos)), (True, total)):
+                    _bins[(triton.cdiv(n, 128),)](
+                        pos, owners, trans, batch, origins, dims, base, width, keys, counts, target_bins, n, 128, ghost
+                    )
+                perm = keys.argsort().int()
+                cell_ends = counts.cumsum(0, dtype=torch.int32)
+            B = max(256, 2 * K)
+            _query[(len(pos),)](
+                pos,
+                None,
+                cell,
+                batch,
+                ends,
+                owners,
+                trans,
+                shifts,
+                perm,
+                cell_ends,
+                base,
+                dims,
+                target_bins,
+                pos.new_tensor(cutoff**2),
+                selected,
+                degrees,
+                cap,
+                K,
+                B,
+                has_spatial_bins,
+            )
+        row_ptr = torch.empty(len(pos) + 1, device=pos.device, dtype=torch.long)
+        row_ptr[0] = 0
+        torch.cumsum(degrees, dim=0, dtype=torch.long, out=row_ptr[1:])
+        edge_count = int(row_ptr[-1])
+        edge_src = batch.new_empty(edge_count)
+        offsets = batch.new_empty((edge_count, 3))
+        if edge_count:
+            pack_m = max(1, min(16, 256 // K))
+            _pack_csr[(triton.cdiv(len(pos), pack_m),)](
+                selected,
+                owners,
+                shifts,
+                row_ptr,
+                edge_src,
+                offsets,
+                len(pos),
+                cap,
+                pack_m,
+                K,
+                num_warps=4 if pack_m * K >= 256 else 2,
+            )
+    return row_ptr, edge_src, offsets

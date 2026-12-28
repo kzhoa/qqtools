@@ -57,6 +57,22 @@ def _select(source, target, shifts, squared, cutoff, cap):
     return np.stack((source[keep], target[keep])), shifts[keep]
 
 
+def _select_csr(source, target, shifts, squared, cutoff, cap, n_targets):
+    valid = (squared < cutoff * cutoff) & ((source != target) | np.any(shifts != 0, axis=1))
+    source, target, shifts, squared = source[valid], target[valid], shifts[valid], squared[valid]
+    order = np.lexsort((shifts[:, 2], shifts[:, 1], shifts[:, 0], source, squared, target))
+    keep = _cap_incoming(target, order, cap)
+    counts = np.bincount(target[keep], minlength=n_targets).astype(np.int64, copy=False)
+    row_ptr = np.empty(n_targets + 1, dtype=np.int64)
+    row_ptr[0] = 0
+    np.cumsum(counts, out=row_ptr[1:])
+    return (
+        row_ptr,
+        np.ascontiguousarray(source[keep], dtype=np.int64),
+        np.ascontiguousarray(shifts[keep], dtype=np.int64),
+    )
+
+
 def _open(points, cutoff, cap):
     if len(points) <= _DENSE_ATOM_LIMIT:
         squared = cdist(points, points, metric="sqeuclidean")
@@ -78,6 +94,41 @@ def _open(points, cutoff, cap):
     order = np.lexsort((source, squared, target))
     keep = _cap_incoming(target, order, cap)
     return np.stack((source[keep], target[keep]))
+
+
+def _open_csr(points, cutoff, cap):
+    n = len(points)
+    if n <= _DENSE_ATOM_LIMIT:
+        squared = cdist(points, points, metric="sqeuclidean")
+        squared[squared >= cutoff * cutoff] = np.inf
+        np.fill_diagonal(squared, np.inf)
+        # Original source order plus stable sorting resolves equal distances.
+        nearest = np.argsort(squared, axis=1, kind="stable")[:, : min(cap, n)]
+        mask = np.take_along_axis(squared, nearest, axis=1) < cutoff * cutoff
+        row_ptr = np.empty(n + 1, dtype=np.int64)
+        row_ptr[0] = 0
+        np.cumsum(mask.sum(axis=1, dtype=np.int64), out=row_ptr[1:])
+        return row_ptr, np.ascontiguousarray(nearest[mask], dtype=np.int64)
+    pairs = cKDTree(points).query_pairs(cutoff, output_type="ndarray")
+    if not len(pairs):
+        return np.zeros(n + 1, dtype=np.int64), np.empty(0, dtype=np.int64)
+    u, v = pairs[:, 0], pairs[:, 1]
+    delta = points[u] - points[v]
+    sq = np.einsum("ij,ij->i", delta, delta)
+    valid = sq < cutoff * cutoff
+    u, v, sq = u[valid], v[valid], sq[valid]
+    if not len(sq):
+        return np.zeros(n + 1, dtype=np.int64), np.empty(0, dtype=np.int64)
+    target = np.concatenate((u, v))
+    source = np.concatenate((v, u))
+    squared = np.concatenate((sq, sq))
+    order = np.lexsort((source, squared, target))
+    keep = _cap_incoming(target, order, cap)
+    counts = np.bincount(target[keep], minlength=n).astype(np.int64, copy=False)
+    row_ptr = np.empty(n + 1, dtype=np.int64)
+    row_ptr[0] = 0
+    np.cumsum(counts, out=row_ptr[1:])
+    return row_ptr, np.ascontiguousarray(source[keep], dtype=np.int64)
 
 
 def _periodic_pairs(
@@ -127,10 +178,7 @@ def _nearest_pairs(tree: cKDTree, points: np.ndarray, cutoff: float, cap: int) -
     return target, ghost_indices
 
 
-def _periodic(points, cell, flags, cutoff, cap):
-    if not np.any(flags):
-        edge = _open(points, cutoff, cap)
-        return edge, np.zeros((edge.shape[1], 3), dtype=np.int64)
+def _periodic_candidates(points, cell, flags, cutoff, cap):
     inverse = np.linalg.inv(cell)
     winding_float = np.where(flags, np.floor(points @ inverse), 0)
     if np.any(np.abs(winding_float) >= 2**62):
@@ -167,7 +215,23 @@ def _periodic(points, cell, flags, cutoff, cap):
     source = sources[ghost_indices]
     shifts = images[ghost_indices] + winding[source] - winding[target]
     delta = wrapped[target] - ghost_positions[ghost_indices]
-    return _select(source, target, shifts, np.einsum("ij,ij->i", delta, delta), cutoff, cap)
+    return source, target, shifts, np.einsum("ij,ij->i", delta, delta)
+
+
+def _periodic(points, cell, flags, cutoff, cap):
+    if not np.any(flags):
+        edge = _open(points, cutoff, cap)
+        return edge, np.zeros((edge.shape[1], 3), dtype=np.int64)
+    source, target, shifts, squared = _periodic_candidates(points, cell, flags, cutoff, cap)
+    return _select(source, target, shifts, squared, cutoff, cap)
+
+
+def _periodic_csr(points, cell, flags, cutoff, cap):
+    if not np.any(flags):
+        row_ptr, edge_src = _open_csr(points, cutoff, cap)
+        return row_ptr, edge_src, np.zeros((len(edge_src), 3), dtype=np.int64)
+    source, target, shifts, squared = _periodic_candidates(points, cell, flags, cutoff, cap)
+    return _select_csr(source, target, shifts, squared, cutoff, cap, len(points))
 
 
 def _graph_neighbors(points, graph, cutoff, cap, cells, masks):
@@ -176,6 +240,15 @@ def _graph_neighbors(points, graph, cutoff, cap, cells, masks):
     flags = masks[0 if len(masks) == 1 else graph]
     cell = cells[0 if len(cells) == 1 else graph] if cells is not None else None
     return _periodic(points, cell, flags, cutoff, cap)
+
+
+def _graph_neighbors_csr(points, graph, cutoff, cap, cells, masks):
+    if masks is None:
+        row_ptr, edge_src = _open_csr(points, cutoff, cap)
+        return row_ptr, edge_src, None
+    flags = masks[0 if len(masks) == 1 else graph]
+    cell = cells[0 if len(cells) == 1 else graph] if cells is not None else None
+    return _periodic_csr(points, cell, flags, cutoff, cap)
 
 
 def _assemble(points, batch_ids, cutoff, cap, cells=None, masks=None) -> tuple[Tensor, Tensor | None]:
@@ -202,3 +275,73 @@ def _assemble(points, batch_ids, cutoff, cap, cells=None, masks=None) -> tuple[T
     sorted_edges = torch.from_numpy(edge[:, order].copy())
     sorted_shifts = torch.from_numpy(np.concatenate(shifts)[order]) if shifts else None
     return sorted_edges, sorted_shifts
+
+
+def _assemble_csr(points, batch_ids, cutoff, cap, cells=None, masks=None) -> tuple[Tensor, Tensor, Tensor | None]:
+    n = len(batch_ids)
+    if not n:
+        row_ptr = torch.zeros(1, dtype=torch.long, device="cpu")
+        edge_src = torch.empty(0, dtype=torch.long, device="cpu")
+        offsets = torch.empty((0, 3), dtype=torch.long, device="cpu") if masks is not None else None
+        return row_ptr, edge_src, offsets
+
+    if np.all(batch_ids == batch_ids[0]):
+        row_ptr, edge_src, shift = _graph_neighbors_csr(points, batch_ids[0], cutoff, cap, cells, masks)
+        return (
+            torch.from_numpy(row_ptr),
+            torch.from_numpy(edge_src),
+            torch.from_numpy(shift) if shift is not None else None,
+        )
+
+    # Fast path for grouped non-decreasing batch IDs (preserves non-contiguous IDs too).
+    if np.all(batch_ids[1:] >= batch_ids[:-1]):
+        boundaries = np.flatnonzero(batch_ids[1:] != batch_ids[:-1]) + 1
+        starts = np.concatenate(([0], boundaries))
+        ends = np.concatenate((boundaries, [n]))
+        row_ptr = np.empty(n + 1, dtype=np.int64)
+        row_ptr[0] = 0
+        src_parts, shift_parts = [], []
+        edge_offset = 0
+        for start, end in zip(starts, ends):
+            ptr_g, src_g, shift_g = _graph_neighbors_csr(points[start:end], batch_ids[start], cutoff, cap, cells, masks)
+            row_ptr[start + 1 : end + 1] = ptr_g[1:] + edge_offset
+            edge_offset += int(ptr_g[-1])
+            src_parts.append(src_g + start)
+            if shift_g is not None:
+                shift_parts.append(shift_g)
+        edge_src = np.concatenate(src_parts)
+        offsets = torch.from_numpy(np.concatenate(shift_parts)) if shift_parts else None
+        return torch.from_numpy(row_ptr), torch.from_numpy(edge_src), offsets
+
+    # Interleaved or decreasing batch IDs: scatter per-graph CSR rows directly into target order.
+    indices = np.argsort(batch_ids, kind="stable")
+    sorted_ids = batch_ids[indices]
+    boundaries = np.flatnonzero(sorted_ids[1:] != sorted_ids[:-1]) + 1
+    counts = np.empty(n, dtype=np.int64)
+    graph_results = []
+    for index in np.split(indices, boundaries):
+        ptr_g, src_g, shift_g = _graph_neighbors_csr(points[index], batch_ids[index[0]], cutoff, cap, cells, masks)
+        deg_g = np.diff(ptr_g)
+        counts[index] = deg_g
+        graph_results.append((index, ptr_g, deg_g, src_g, shift_g))
+
+    row_ptr = np.empty(n + 1, dtype=np.int64)
+    row_ptr[0] = 0
+    np.cumsum(counts, out=row_ptr[1:])
+    total = int(row_ptr[-1])
+    edge_src = np.empty(total, dtype=np.int64)
+    offsets = np.empty((total, 3), dtype=np.int64) if masks is not None else None
+    for index, ptr_g, deg_g, src_g, shift_g in graph_results:
+        if not len(src_g):
+            continue
+        t_global = np.repeat(index, deg_g)
+        ranks = np.arange(len(src_g), dtype=np.int64) - np.repeat(ptr_g[:-1], deg_g)
+        dest = row_ptr[t_global] + ranks
+        edge_src[dest] = index[src_g]
+        if offsets is not None:
+            offsets[dest] = shift_g
+    return (
+        torch.from_numpy(row_ptr),
+        torch.from_numpy(edge_src),
+        torch.from_numpy(offsets) if offsets is not None else None,
+    )

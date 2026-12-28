@@ -5,7 +5,7 @@ import operator
 import torch
 from torch import Tensor
 
-from ._search import _assemble, _inputs
+from ._search import _assemble, _assemble_csr, _inputs
 
 
 def neighbor_list_obc(positions: Tensor, cutoff: float, batch: Tensor | None = None, max_neighbors: int = 32) -> Tensor:
@@ -23,6 +23,30 @@ def neighbor_list_obc(positions: Tensor, cutoff: float, batch: Tensor | None = N
     """
     points, ids, cap = _inputs(positions, batch, cutoff, max_neighbors)
     return _assemble(points, ids, cutoff, cap)[0]
+
+
+def neighbor_csr_obc(
+    positions: Tensor,
+    cutoff: float,
+    batch: Tensor | None = None,
+    max_neighbors: int = 32,
+) -> tuple[Tensor, Tensor]:
+    """Build nearest incoming CPU neighbors in direct target-major CSR format.
+
+    Args:
+        positions: Finite floating-point CPU coordinates (N, 3).
+        cutoff: Strict positive distance cutoff.
+        batch: Optional nonnegative int64 CPU graph IDs; may be interleaved.
+        max_neighbors: Positive incoming neighbor cap per target.
+
+    Returns:
+        Tuple of CPU int64 ``(row_ptr, edge_src)`` with shapes ``(N + 1,)`` and
+        ``(E,)``. Each target's incoming neighbors ``edge_src[row_ptr[i]:row_ptr[i + 1]]``
+        are ordered by distance, then source.
+    """
+    points, ids, cap = _inputs(positions, batch, cutoff, max_neighbors)
+    row_ptr, edge_src, _ = _assemble_csr(points, ids, cutoff, cap)
+    return row_ptr, edge_src
 
 
 def neighbor_matrix_obc(

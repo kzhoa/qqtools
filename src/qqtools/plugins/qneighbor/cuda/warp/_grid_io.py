@@ -255,3 +255,70 @@ def pack_obc(
         dst = ends[target] - wp.int64(c) + wp.int64(slot)
         edges[0, dst] = wp.int64(indices[slot, tid])
         edges[1, dst] = wp.int64(target)
+
+
+@wp.kernel(enable_backward=False)
+def pack_csr_pbc_img(
+    row_ptr: wp.array(dtype=wp.int64),
+    counts: wp.array(dtype=wp.int32),
+    inv_order: wp.array(dtype=wp.int32),
+    wraps: wp.array(dtype=wp.vec3i),
+    indices: wp.array2d(dtype=wp.int32),
+    img_codes: wp.array2d(dtype=wp.int32),
+    edge_src: wp.array(dtype=wp.int64),
+    out_shifts: wp.array(dtype=wp.vec3l),
+):
+    target, slot = wp.tid()
+    c = counts[target]
+    if slot < c:
+        tid = inv_order[target]
+        dst = row_ptr[target] + wp.int64(slot)
+        src = indices[slot, tid]
+        edge_src[dst] = wp.int64(src)
+        code = img_codes[slot, tid]
+        ix = 512 - ((code >> 20) & 1023)
+        iy = 512 - ((code >> 10) & 1023)
+        iz = 512 - (code & 1023)
+        ws = wraps[src]
+        wt = wraps[target]
+        out_shifts[dst] = wp.vec3l(
+            wp.int64(ws[0] - wt[0] - ix),
+            wp.int64(ws[1] - wt[1] - iy),
+            wp.int64(ws[2] - wt[2] - iz),
+        )
+
+
+@wp.kernel(enable_backward=False)
+def pack_csr_pbc_vec3i(
+    row_ptr: wp.array(dtype=wp.int64),
+    counts: wp.array(dtype=wp.int32),
+    inv_order: wp.array(dtype=wp.int32),
+    indices: wp.array2d(dtype=wp.int32),
+    shifts: wp.array2d(dtype=wp.vec3i),
+    edge_src: wp.array(dtype=wp.int64),
+    out_shifts: wp.array(dtype=wp.vec3l),
+):
+    target, slot = wp.tid()
+    c = counts[target]
+    if slot < c:
+        tid = inv_order[target]
+        dst = row_ptr[target] + wp.int64(slot)
+        edge_src[dst] = wp.int64(indices[slot, tid])
+        s = shifts[slot, tid]
+        out_shifts[dst] = wp.vec3l(wp.int64(s[0]), wp.int64(s[1]), wp.int64(s[2]))
+
+
+@wp.kernel(enable_backward=False)
+def pack_csr_obc(
+    row_ptr: wp.array(dtype=wp.int64),
+    counts: wp.array(dtype=wp.int32),
+    inv_order: wp.array(dtype=wp.int32),
+    indices: wp.array2d(dtype=wp.int32),
+    edge_src: wp.array(dtype=wp.int64),
+):
+    target, slot = wp.tid()
+    c = counts[target]
+    if slot < c:
+        tid = inv_order[target]
+        dst = row_ptr[target] + wp.int64(slot)
+        edge_src[dst] = wp.int64(indices[slot, tid])

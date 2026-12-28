@@ -62,6 +62,64 @@ def make_neighbor_list(obc: Callable, periodic: Callable) -> Callable:
     return neighbor_list
 
 
+def make_neighbor_csr(obc: Callable, periodic: Callable) -> Callable:
+    def neighbor_csr(
+        positions: Tensor,
+        cutoff: float,
+        batch: Tensor | None = None,
+        max_neighbors: int = 32,
+        *,
+        cell: Tensor | None = None,
+        pbc: Tensor | bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Dispatch direct CSR neighbor search from the boundary flags.
+
+        When imported from qqtools.plugins.qneighbor, this function uses CUDA
+        and does not automatically switch to CPU. For CPU inputs, explicitly use
+        ``from qqtools.plugins.qneighbor.cpu import neighbor_csr``.
+
+        For known non-periodic systems, use ``neighbor_csr_obc`` to return only
+        ``(row_ptr, edge_src)`` and avoid allocating zero offsets on the GPU.
+        Tensor PBC flags require a reduction, potentially synchronizing CUDA;
+        dedicated ``neighbor_csr_obc/pbc`` entries bypass this boundary
+        dispatch.
+
+        Args:
+            positions: Cartesian positions (N, 3) on the selected backend device.
+            cutoff: Strict distance cutoff.
+            batch: Optional nonnegative int64 graph IDs; defaults to a single
+                graph. Callers should pass consecutive IDs ``0 .. B - 1``
+                grouped by graph (and use them to index per-graph cell and pbc
+                rows for periodic searches). CUDA workspaces scale with
+                ``max(batch) + 1`` and do not remap sparse or arbitrary IDs.
+            max_neighbors: Incoming nearest-neighbor cap.
+            cell: Row-vector lattice required for periodic axes.
+            pbc: False for OBC, True for full PBC, or axis flags (3,)/(B,3).
+
+        Returns:
+            Tuple of int64 ``(row_ptr, edge_src, cell_offsets)`` with shapes
+            ``(N + 1,)``, ``(E,)``, and ``(E, 3)`` on ``positions.device``.
+            OBC cell offsets are all zero.
+        """
+        if isinstance(pbc, bool):
+            is_periodic = pbc
+        elif isinstance(pbc, Tensor):
+            if pbc.ndim not in (1, 2) or pbc.shape[-1] != 3 or pbc.numel() == 0:
+                raise ValueError("Expected PBC metadata of shape (3,) or (B, 3)")
+            is_periodic = bool(pbc.any())
+        else:
+            raise ValueError("Expected a Boolean or tensor PBC mask")
+        if not is_periodic:
+            if isinstance(pbc, Tensor) and pbc.ndim == 2 and len(pbc) > 1:
+                if batch is not None and batch.numel() and int(batch.max()) >= len(pbc):
+                    raise ValueError("Missing PBC metadata for a batch graph")
+            row_ptr, edge_src = obc(positions, cutoff, batch, max_neighbors)
+            return row_ptr, edge_src, edge_src.new_zeros((edge_src.shape[0], 3))
+        return periodic(positions, cutoff, batch, max_neighbors, cell=cell, pbc=pbc)
+
+    return neighbor_csr
+
+
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
 
@@ -72,6 +130,32 @@ def validate_fill_value(fill_value: int) -> int:
     if val < _INT32_MIN or val > _INT32_MAX:
         raise OverflowError(f"fill_value={val} is outside the signed int32 range [{_INT32_MIN}, {_INT32_MAX}]")
     return val
+
+
+def validate_empty_pbc_cells(cell: Tensor | None, pbc: Tensor | bool) -> None:
+    """Validate periodic cell presence, coverage, finiteness, and nonsingularity on empty inputs."""
+    if isinstance(pbc, bool):
+        if not pbc:
+            return
+        row_periodic = torch.ones(1, dtype=torch.bool, device="cpu")
+    else:
+        row_periodic = pbc.detach().to(device="cpu", dtype=torch.bool).reshape(-1, 3).any(dim=1)
+    if not bool(row_periodic.any()):
+        return
+    if cell is None:
+        raise ValueError("Periodic graphs require cell metadata")
+    cells = cell.detach().to(device="cpu", dtype=torch.float64).reshape(-1, 3, 3)
+    if len(row_periodic) == 1 or len(cells) == 1:
+        active_cells = cells
+    else:
+        periodic_ids = torch.nonzero(row_periodic, as_tuple=False).squeeze(1)
+        if int(periodic_ids[-1]) >= len(cells):
+            raise ValueError("Missing cell metadata for a batch graph")
+        active_cells = cells[periodic_ids]
+    if not bool(torch.isfinite(active_cells).all()):
+        raise ValueError("Periodic graphs require finite nonsingular cells")
+    if bool((torch.linalg.matrix_rank(active_cells) != 3).any()):
+        raise ValueError("Periodic graphs require finite nonsingular cells")
 
 
 def make_neighbor_matrix(obc: Callable, periodic: Callable) -> Callable:

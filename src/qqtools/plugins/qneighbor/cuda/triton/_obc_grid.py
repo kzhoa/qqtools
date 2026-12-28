@@ -215,6 +215,18 @@ def _pack_obc_edges(out_src, edge_ends, edge, nedges, cap, K: tl.constexpr):
     tl.store(edge + nedges + j, target.to(tl.int64), valid)
 
 
+@triton.jit
+def _pack_obc_csr(out_src, row_ptr, edge_src, n, cap, M: tl.constexpr, K: tl.constexpr):
+    pid = tl.program_id(0)
+    t = pid * M + tl.arange(0, M)
+    t_valid = t < n
+    lane = tl.arange(0, K)
+    src = tl.load(out_src + t[:, None].to(tl.int64) * K + lane[None, :], t_valid[:, None], -1)
+    valid = t_valid[:, None] & (lane[None, :] < cap) & (src >= 0)
+    start = tl.load(row_ptr + t, t_valid, 0)
+    tl.store(edge_src + start[:, None] + lane[None, :].to(tl.int64), src.to(tl.int64), valid)
+
+
 @torch.no_grad()
 def open_grid_graph(pos: torch.Tensor, cutoff: float, batch: torch.Tensor, cap: int) -> torch.Tensor:
     """O(N) CUDA FP32 spatial-grid radius graph for large open-boundary graphs."""
@@ -418,3 +430,118 @@ def open_grid_matrix(
         out = torch.full((n, k_out), fill_value, device=device, dtype=torch.int32)
         out[:, :cap] = sliced
         return out, counts
+
+
+@torch.no_grad()
+def open_grid_csr(
+    pos: torch.Tensor,
+    cutoff: float,
+    batch: torch.Tensor,
+    cap: int,
+    *,
+    known_bounds: tuple[int, int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """O(N) CUDA FP32 spatial-grid radius search returning direct target-major CSR."""
+    device, dtype = pos.device, pos.dtype
+    n = len(pos)
+    if known_bounds is not None:
+        first, last = known_bounds
+    else:
+        bmin, bmax = torch.aminmax(batch)
+        first, last = torch.stack((bmin, bmax)).tolist()
+    if first < 0:
+        raise ValueError("Expected nonnegative batch IDs")
+    graphs = last + 1
+
+    pos = pos.contiguous()
+    batch32 = batch.int().contiguous()
+    occupied = torch.zeros(graphs, device=device, dtype=torch.int32)
+    if graphs == 1:
+        occupied.fill_(n)
+        lo = pos.amin(dim=0, keepdim=True)
+        hi = pos.amax(dim=0, keepdim=True)
+    else:
+        occupied.scatter_add_(0, batch, torch.ones(1, dtype=torch.int32, device=device).expand_as(batch))
+        idx = batch[:, None].expand(-1, 3)
+        lo = torch.full((graphs, 3), float("inf"), device=device, dtype=dtype)
+        hi = -lo
+        lo.scatter_reduce_(0, idx, pos, reduce="amin", include_self=True)
+        hi.scatter_reduce_(0, idx, pos, reduce="amax", include_self=True)
+        lo = torch.where(occupied[:, None] > 0, lo, 0)
+        hi = torch.where(occupied[:, None] > 0, hi, 0)
+
+    origin = (lo - 1e-5).contiguous()
+    extent = hi - lo + 2e-5
+    vol = extent.prod(dim=1).clamp_min(1e-12)
+    rho = occupied.to(dtype) / vol
+    ideal_w = (16.0 / rho.clamp_min(1e-12)).pow(1.0 / 3.0)
+    bw = ideal_w.clamp(min=cutoff / 3.0, max=cutoff)[:, None]
+
+    dims = (extent / bw).floor().clamp_min(1).long()
+    axis_cap = (occupied.long() * 8 + 64).double().pow(1 / 3).ceil().long()
+    dims = torch.minimum(dims, axis_cap[:, None])
+    width = (extent / dims).contiguous()
+
+    grid_sizes = dims.prod(dim=1)
+    offsets = (grid_sizes.cumsum(0) - grid_sizes).int()
+    total_cells = int(grid_sizes.sum())
+    if total_cells > torch.iinfo(torch.int32).max:
+        raise ValueError("Spatial grid exceeds int32 bin index range")
+
+    dims32 = dims.int().contiguous()
+    atom_bin = torch.empty((n, 3), device=device, dtype=torch.int32)
+    keys = torch.empty(n, device=device, dtype=torch.int32)
+    bin_counts = torch.zeros(total_cells, device=device, dtype=torch.int32)
+
+    with torch.cuda.device(device):
+        _assign_obc[(triton.cdiv(n, 256),)](
+            pos, batch32, origin, width, dims32, offsets, atom_bin, keys, bin_counts, n, 256
+        )
+        order = torch.argsort(keys, stable=False).int()
+        ends = bin_counts.cumsum(0, dtype=torch.int32)
+        starts = ends - bin_counts
+
+        s_pos = torch.empty_like(pos)
+        s_batch = torch.empty_like(batch32)
+        s_bin = torch.empty_like(atom_bin)
+        _gather_obc[(triton.cdiv(n, 256),)](order, pos, batch32, atom_bin, s_pos, s_batch, s_bin, n, 256)
+
+        K = triton.next_power_of_2(cap)
+        if n * K >= 2**31:
+            raise ValueError("Edge capacity exceeds Triton index limit")
+        B = max(64, 2 * K)
+        M = 8 if B <= 64 else (4 if B <= 128 else 2)
+        out_src = torch.empty((n, K), device=device, dtype=torch.int32)
+        counts = torch.empty(n, device=device, dtype=torch.int32)
+        _query_obc_2d[(triton.cdiv(n, M),)](
+            s_pos,
+            s_batch,
+            s_bin,
+            order,
+            width,
+            dims32,
+            offsets,
+            starts,
+            ends,
+            pos.new_tensor(cutoff),
+            pos.new_tensor(cutoff * cutoff),
+            cap,
+            n,
+            out_src,
+            counts,
+            M,
+            K,
+            B,
+            num_warps=4,
+        )
+        row_ptr = torch.empty(n + 1, device=device, dtype=torch.long)
+        row_ptr[0] = 0
+        torch.cumsum(counts, dim=0, dtype=torch.long, out=row_ptr[1:])
+        total = int(row_ptr[-1])
+        edge_src = batch.new_empty(total)
+        if total:
+            pack_m = max(1, min(16, 256 // K))
+            _pack_obc_csr[(triton.cdiv(n, pack_m),)](
+                out_src, row_ptr, edge_src, n, cap, pack_m, K, num_warps=4 if pack_m * K >= 256 else 2
+            )
+        return row_ptr, edge_src

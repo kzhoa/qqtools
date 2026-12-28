@@ -31,10 +31,16 @@ edge_index, cell_offsets = neighbor_list(
 
 ### Dedicated Boundary Calls
 
-For known boundaries, two dedicated entry points avoid the generic boundary check (which can synchronize CUDA for tensor flags):
+For known boundaries, dedicated entry points avoid the generic boundary check (which can synchronize CUDA for tensor flags):
 
-- `neighbor_list_obc(positions, cutoff, batch=None, max_neighbors=32)` returns only edges and avoids allocating zero offsets.
-- `neighbor_list_pbc(positions, cutoff, batch=None, max_neighbors=32, *, cell=..., pbc=True)` returns edges and offsets. Pass a `cell` for periodic axes.
+- **COO edge lists**:
+  - `neighbor_list_obc(positions, cutoff, batch=None, max_neighbors=32)` returns only `edge_index` `(2, E)` and avoids allocating zero offsets.
+  - `neighbor_list_pbc(positions, cutoff, batch=None, max_neighbors=32, *, cell=..., pbc=True)` returns `(edge_index, cell_offsets)`.
+- **Direct CSR**:
+  - `neighbor_csr(positions, cutoff, batch=None, max_neighbors=32, *, cell=None, pbc=False)` returns `(row_ptr, edge_src, cell_offsets)`.
+  - `neighbor_csr_obc(positions, cutoff, batch=None, max_neighbors=32)` returns `(row_ptr, edge_src)` and avoids allocating zero offsets.
+  - `neighbor_csr_pbc(positions, cutoff, batch=None, max_neighbors=32, *, cell=..., pbc=True)` returns `(row_ptr, edge_src, cell_offsets)`.
+- **Fixed-shape padded matrices**: `neighbor_matrix`, `neighbor_matrix_obc`, `neighbor_matrix_pbc` return `int32` fixed-width `(N, max_neighbors)` tensors plus per-node `counts`.
 
 ## Backend Selection by Import Path
 
@@ -130,11 +136,12 @@ edges = torch.stack((ids[target, slot].long(), target))
 
 ## Radius Search Input/Output Contract
 
-- **Batching**: OBC accepts optional `int64` graph labels on the `positions` device. PBC requires nonnegative `int64` batch IDs, row-vector cells `(3, 3)` or `(B, 3, 3)`, and PBC flags `(3,)`, `(B, 3)`, or a Python `bool`. Single metadata rows broadcast. Pass `cell=None` for all-open PBC input.
-- **Edges and offsets**: Returned `int64` edges `(2, E)` are `(source, target)`; `int64` offsets `(E, 3)` satisfy:
+- **Batching**: OBC accepts optional `int64` graph labels on the `positions` device. PBC requires nonnegative `int64` batch IDs, row-vector cells `(3, 3)` or `(B, 3, 3)`, and PBC flags `(3,)`, `(B, 3)`, or a Python `bool`. Single metadata rows broadcast. Pass `cell=None` for all-open PBC input. CPU accepts arbitrary nonnegative `int64` batch IDs; CUDA workspaces scale with `max(batch) + 1`, so callers should pass contiguous `0 .. B - 1` IDs.
+- **COO (`neighbor_list*`)**: Returned `int64` edges `(2, E)` are `(source, target)`; `int64` offsets `(E, 3)` satisfy:
   `positions[target] - positions[source] + offset @ cell_for_target`.
+- **Direct CSR (`neighbor_csr*`)**: Returns `int64` `row_ptr` of shape `(N + 1,)` and `edge_src` of shape `(E,)` (plus `int64` `cell_offsets` of shape `(E, 3)` for `neighbor_csr` and `neighbor_csr_pbc`) on `positions.device`. Invariants: `row_ptr[0] == 0`, `row_ptr[-1] == E`, `0 <= row_ptr[i + 1] - row_ptr[i] <= max_neighbors`, and target `i`'s incoming neighbors occupy `edge_src[row_ptr[i] : row_ptr[i + 1]]` (with aligned `cell_offsets[row_ptr[i] : row_ptr[i + 1]]`). For `N == 0`, `row_ptr` is `[0]` and `edge_src` is empty `(0,)`; input validation runs before empty returns. Because `E` is data-dependent and requires host synchronization to allocate output buffers, `neighbor_csr*` is **not** CUDA Graph captureable (use `neighbor_matrix*` on Warp with `validate=False` for zero-sync capture).
 - **Neighbor selection**: The default neighbor cap is `32` across these entries. Neighbors are nearest neighbors strictly inside the cutoff; self-edges with zero offset are excluded.
-- **Autograd and ordering**: Searches do not record autograd; edge order is not part of the shared contract. FP32 near-ties can differ between backends.
+- **Autograd and ordering**: Searches do not record autograd; per-row neighbor ordering is not part of the shared cross-backend contract. FP32 near-ties can differ between backends.
 
 ## Radius Search Backend Notes
 
@@ -149,7 +156,7 @@ CPU searches accept CPU tensors with the same argument and result conventions an
 
 ### Warp (CUDA)
 
-Warp PBC uses grid search with target bin width `2 Å`. Its optional `bin_width` control is Warp-specific and is not part of the shared signature. Import the function from `qqtools.plugins.qneighbor.cuda.warp` to use this option explicitly.
+Warp PBC uses grid search with target bin width `2 Å`. Its optional `bin_width` control on `neighbor_list_pbc`, `neighbor_csr_pbc`, and `neighbor_matrix_pbc` is Warp-specific and is not part of the shared signature (generic `neighbor_list`, `neighbor_csr`, and `neighbor_matrix` omit `bin_width`). Import from `qqtools.plugins.qneighbor.cuda.warp` to use this option explicitly.
 
 ### Triton (CUDA)
 

@@ -76,6 +76,32 @@ def _compact(slots: wp.array2d(dtype=wp.int32), ends: wp.array(dtype=wp.int32), 
         edges[1, start + rank] = wp.int64(dst)
 
 
+@wp.kernel(enable_backward=False)
+def _compact_csr(
+    slots: wp.array2d(dtype=wp.int32),
+    row_ptr: wp.array(dtype=wp.int64),
+    edge_src: wp.array(dtype=wp.int64),
+):
+    dst, rank = wp.tid()
+    src = slots[dst, rank]
+    if src >= 0:
+        edge_src[row_ptr[dst] + wp.int64(rank)] = wp.int64(src)
+
+
+@wp.kernel(enable_backward=False)
+def _compact_csr_permuted(
+    slots: wp.array2d(dtype=wp.int32),
+    order: wp.array(dtype=wp.int64),
+    row_ptr: wp.array(dtype=wp.int64),
+    edge_src: wp.array(dtype=wp.int64),
+):
+    sorted_dst, rank = wp.tid()
+    sorted_src = slots[sorted_dst, rank]
+    if sorted_src >= 0:
+        orig_dst = order[sorted_dst]
+        edge_src[row_ptr[orig_dst] + wp.int64(rank)] = order[sorted_src]
+
+
 @torch.no_grad()
 def open_edges(positions, batch, cutoff, k, block_size=64):
     """Build COO edges for finite positions grouped by sorted batch IDs.
@@ -131,6 +157,95 @@ def open_edges(positions, batch, cutoff, k, block_size=64):
                 stream=stream,
             )
         return edges
+
+
+@torch.no_grad()
+def open_csr(positions, batch, cutoff, k, block_size=64, *, order=None):
+    """Build direct CSR neighbors for finite positions grouped by sorted batch IDs.
+
+    When ``order`` is provided (from ``batch.argsort(stable=True)`` on an
+    interleaved input), ``row_ptr`` and ``edge_src`` are written directly in
+    original node order without materializing COO edges or sorting targets.
+    """
+    if not positions.is_cuda or positions.dtype != torch.float32 or positions.shape != (len(batch), 3):
+        raise ValueError("Expected one FP32 CUDA position of shape (3,) per node")
+    if batch.dtype != torch.long or batch.ndim != 1 or batch.device != positions.device:
+        raise ValueError("Expected int64 batch IDs on the same GPU as positions")
+    if block_size not in (32, 64, 128, 256) or not 0 < k < block_size:
+        raise ValueError("Expected 0 < k < block_size with 32, 64, 128 or 256 threads")
+    if not math.isfinite(cutoff) or cutoff <= 0:
+        raise ValueError("Expected a positive finite cutoff")
+    n = len(positions)
+    device = positions.device
+    if n == 0:
+        return torch.zeros(1, dtype=torch.long, device=device), torch.empty(0, dtype=torch.long, device=device)
+    if n * k > torch.iinfo(torch.int32).max:
+        raise ValueError("Edge capacity exceeds the int32 compact index range")
+    wp.init()
+    slots = torch.empty((n, k), dtype=torch.int32, device=device)
+    with torch.cuda.device(device):
+        stream = wp.stream_from_torch(torch.cuda.current_stream(device))
+        counts = torch.empty(n, dtype=torch.int32, device=device)
+        slot_array = wp.from_torch(slots, return_ctype=True)
+        wp.launch(
+            _select_neighbors,
+            dim=(n, block_size),
+            block_dim=block_size,
+            inputs=[
+                wp.from_torch(positions.contiguous(), dtype=wp.vec3, return_ctype=True),
+                wp.from_torch(batch.contiguous(), return_ctype=True),
+                cutoff**2,
+                k,
+                -1,
+                slot_array,
+                wp.from_torch(counts, return_ctype=True),
+            ],
+            stream=stream,
+        )
+        if order is None:
+            row_counts = counts
+        else:
+            row_counts = torch.empty_like(counts)
+            row_counts[order] = counts
+        row_ptr = torch.empty(n + 1, dtype=torch.long, device=device)
+        row_ptr[0] = 0
+        torch.cumsum(row_counts, dim=0, dtype=torch.long, out=row_ptr[1:])
+        total = int(row_ptr[-1])
+        if total == 0:
+            return row_ptr, torch.empty(0, dtype=torch.long, device=device)
+        if total > torch.iinfo(torch.int32).max // row_ptr.element_size():
+            if order is None:
+                return row_ptr, slots[slots >= 0].long()
+            sorted_dst, rank = (slots >= 0).nonzero(as_tuple=True)
+            sorted_src = slots[sorted_dst, rank].long()
+            edge_src = torch.empty(total, dtype=torch.long, device=device)
+            edge_src[row_ptr[order[sorted_dst]] + rank] = order[sorted_src]
+            return row_ptr, edge_src
+        edge_src = torch.empty(total, dtype=torch.long, device=device)
+        if order is None:
+            wp.launch(
+                _compact_csr,
+                dim=(n, k),
+                inputs=[
+                    slot_array,
+                    wp.from_torch(row_ptr, return_ctype=True),
+                    wp.from_torch(edge_src, return_ctype=True),
+                ],
+                stream=stream,
+            )
+        else:
+            wp.launch(
+                _compact_csr_permuted,
+                dim=(n, k),
+                inputs=[
+                    slot_array,
+                    wp.from_torch(order.contiguous(), return_ctype=True),
+                    wp.from_torch(row_ptr, return_ctype=True),
+                    wp.from_torch(edge_src, return_ctype=True),
+                ],
+                stream=stream,
+            )
+        return row_ptr, edge_src
 
 
 @torch.no_grad()
