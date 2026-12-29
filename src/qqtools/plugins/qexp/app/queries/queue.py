@@ -493,6 +493,7 @@ def build_queue_view(
             worker=machine_name,
             group=group,
             local_machine_name=local_ctx.machine_name,
+            lane=lane,
             include_gather_hints=include_gather_hints,
             allow_shared_summary_fallback=local_ctx.allow_shared_summary_fallback,
         )

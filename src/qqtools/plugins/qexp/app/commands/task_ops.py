@@ -59,6 +59,7 @@ ALLOWED_PHASE_HANDLES_BY_COMMAND: Mapping[str, frozenset[str]] = {
     "pause": frozenset({"@queued"}),
     "resume": frozenset({"@queued"}),
     "placement_set": frozenset({"@queued"}),
+    "expedite": frozenset(),
 }
 _DEFAULT_SCAN_LIMIT = 200
 
@@ -878,6 +879,8 @@ def _run_queue_control(
             details["queue_rank"] = entry.queue_rank
         if entry.paused is not None:
             details["paused"] = entry.paused
+        if entry.expedited is not None:
+            details["expedited"] = entry.expedited
         if entry.placement is not None:
             details["placement_mode"] = entry.placement.mode.value
             details["placement_machines"] = [m.value for m in entry.placement.machines]
@@ -903,6 +906,7 @@ def _dry_run_queue_control(
     *,
     opts: CommandStoreOptions,
     placement: kernel.TaskPlacement | None = None,
+    expedited: bool | None = None,
 ) -> BatchMutationResult:
     rt = None if opts.runtime_root is None else Path(opts.runtime_root)
     root = Path(shared_root)
@@ -930,6 +934,23 @@ def _dry_run_queue_control(
             if operation == "resume" and not task.scheduling.paused:
                 items.append(BatchMutationItem(tid.value, "skipped", message="Task is not paused (dry-run)."))
                 continue
+            if operation == "expedite" and expedited is not None:
+                if task.submission_op_id is not None:
+                    manifest = reader.read_submission_manifest(task.submission_op_id, ensure_durable=False)
+                    if manifest is None or manifest.state != "COMMITTED":
+                        items.append(
+                            BatchMutationItem(
+                                tid.value,
+                                "skipped",
+                                message="Submission is not committed (dry-run).",
+                                reason=kernel.ReasonRef("task", "submission_uncommitted"),
+                            )
+                        )
+                        continue
+                if task.scheduling.expedited is expedited:
+                    msg = "Task is already expedited (dry-run)." if expedited else "Task is not expedited (dry-run)."
+                    items.append(BatchMutationItem(tid.value, "skipped", message=msg))
+                    continue
             if operation == "placement_set" and placement is not None:
                 group = (
                     reader.read_group(task.group_name, ensure_durable=False) if task.group_name is not None else None
@@ -953,14 +974,12 @@ def _dry_run_queue_control(
                 if task.placement == placement:
                     items.append(BatchMutationItem(tid.value, "skipped", message="Placement unchanged (dry-run)."))
                     continue
-            items.append(
-                BatchMutationItem(
-                    tid.value,
-                    "dry_run",
-                    message=f"Would apply {operation} (dry-run).",
-                    details={"dry_run": True},
-                )
-            )
+            msg = f"Would apply {operation} (dry-run)."
+            details: dict[str, Any] = {"dry_run": True}
+            if operation == "expedite" and expedited is not None:
+                msg = f"Would {'set' if expedited else 'clear'} expedited flag (dry-run)."
+                details["expedited"] = expedited
+            items.append(BatchMutationItem(tid.value, "dry_run", message=msg, details=details))
     return _summarize_batch(operation, items)
 
 
@@ -1038,6 +1057,41 @@ def resume_tasks(
         lambda ps, tids, act, revs: ps.resume_tasks(tids, actor=act, expected_revs=revs or None),
         options=opts,
         activate=activate,
+        activate_cb=activate_cb,
+        allow_volatile_for_test=allow_volatile_for_test,
+    )
+
+
+def expedite_tasks(
+    shared_root: Path | str,
+    targets: Sequence[FrozenTaskTarget | kernel.TaskId | str],
+    *,
+    expedited: bool = True,
+    dry_run: bool = False,
+    activate: bool = True,
+    activate_cb: Callable[[Path], Any] | None = None,
+    allow_volatile_for_test: bool = False,
+    options: CommandStoreOptions | None = None,
+    actor: kernel.VerifiedActor | None = None,
+    runtime_root: Path | str | None = None,
+    store: project.ProjectStore | None = None,
+) -> BatchMutationResult:
+    """Set or clear the single-task ``expedited`` flag on queued committed tasks."""
+    _validate_phase_handle_allowlist(targets, "expedite")
+    try:
+        flag = kernel.require_strict_bool(expedited, "expedited")
+    except kernel.ValidationError as exc:
+        raise UsageError(exc.message, code=exc.code) from exc
+    opts = options or CommandStoreOptions(actor=actor, runtime_root=runtime_root, store=store)
+    if dry_run:
+        return _dry_run_queue_control("expedite", shared_root, targets, opts=opts, expedited=flag)
+    return _run_queue_control(
+        "expedite",
+        shared_root,
+        targets,
+        lambda ps, tids, act, revs: ps.expedite_tasks(tids, expedited=flag, actor=act, expected_revs=revs or None),
+        options=opts,
+        activate=activate and flag,
         activate_cb=activate_cb,
         allow_volatile_for_test=allow_volatile_for_test,
     )
@@ -1442,6 +1496,7 @@ __all__ = (
     "collect_frozen_targets",
     "default_cli_actor",
     "edit_task_dependencies",
+    "expedite_tasks",
     "gather_tasks",
     "invoke_post_mutation_activation",
     "move_tasks",

@@ -64,6 +64,14 @@ after tombstone publication and graph commit. Honor the stored retry deadline (u
 and verify retirement, retained tombstone, and observation, ready and reverse coverage
 without manual repair. Unrelated pending writes must survive.
 
+### Queue Priority acceptance and L2 upgrade qualification
+
+- **Scheduling & orthogonality:** Verify `(role_rank, priority_band, queue_rank, task_id)` order (`primary` always ahead of expedited `borrow`, including `kernel.first_fit_select`), `expedited > high > normal > low`, First-Fit allowing narrow `low` Tasks when wide `high`/`expedited` Tasks do not fit, and unchanged Gather surplus/barrier semantics.
+- **Continuation cutoff:** Single-page / single-hydration continuation stepping from `(primary, high, rank=100)` into `(primary, normal, rank=-500)` must not skip negative-rank `normal` Tasks; mid-continuation Group priority change invalidates continuation/proof cleanly without false `Exhausted`.
+- **Bounded inspection:** Low-priority `group.aaa` (100 tasks) + high-priority `group.zzz` (1 task) under `limit=64` surfaces `group.zzz` first while preserving `budget_exhausted=True` / `CoverageState.PARTIAL` and completing sibling machines + final `V_after` verification; 64 high-priority CPU tasks do not starve `--lane gpu`.
+- **Read-only dry-run:** `task expedite --dry-run` under `storage.read_only_guard()` performs 0 writes and creates 0 lock files; `task expedite @queued` is rejected.
+- **L2 upgrade qualification:** Verify cutover from released `1.5.3` and the `1.5.1` cleanup boundary covering a running detached Attempt + offline exit settlement, terminal `shared_proof_digest` stability and interrupted cleanup receipt convergence, pre-upgrade `COMMITTED` submission replay, explicit `PREPARED` draft continue/replay (while background `submission_finalize` still returns `await_disclosure`), and immediate post-cutover `group set --priority` / `task expedite` dispatch.
+
 ## Active work and indexed history
 
 *Historical reference qualification snapshot (pre-Format-7 baseline, `2026-09-20`, Linux, Python

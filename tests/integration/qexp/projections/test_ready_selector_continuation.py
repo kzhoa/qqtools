@@ -325,9 +325,9 @@ def test_continuation_with_hydration_budget_one_visits_every_ready_task_in_order
     assert final_outcome.candidate.task_id == t4.task_id
     assert visited == [t1.task_id, t2.task_id, t3.task_id, t4.task_id]
     assert cursors == [
-        (0, 1, t1.task_id.value),
-        (0, 2, t2.task_id.value),
-        (0, 3, t3.task_id.value),
+        (0, 2, 1, t1.task_id.value),
+        (0, 2, 2, t2.task_id.value),
+        (0, 2, 3, t3.task_id.value),
     ]
 
 
@@ -393,8 +393,8 @@ def test_fixed_max_page_reads_one_progresses_single_page_multipage_and_interleav
     assert isinstance(final_multi, kernel.Exhausted)
     assert visited_multi == [m1.task_id, m2.task_id, m3_wide.task_id]
     assert cursors == [
-        (0, 1, m1.task_id.value),
-        (0, 2, m2.task_id.value),
+        (0, 2, 1, m1.task_id.value),
+        (0, 2, 2, m2.task_id.value),
     ]
 
     # 3. Interleaved owners with multi-entry pages converge strictly with FIXED max_page_reads=1.
@@ -438,9 +438,9 @@ def test_fixed_max_page_reads_one_progresses_single_page_multipage_and_interleav
     assert isinstance(final_inter, kernel.Exhausted)
     assert visited_inter == [i1.task_id, i2.task_id, i3.task_id, i4.task_id]
     assert inter_cursors == [
-        (0, 1, i1.task_id.value),
-        (0, 2, i2.task_id.value),
-        (0, 3, i3.task_id.value),
+        (0, 2, 1, i1.task_id.value),
+        (0, 2, 2, i2.task_id.value),
+        (0, 2, 3, i3.task_id.value),
     ]
 
 
@@ -821,8 +821,8 @@ def test_active_gather_slot_does_not_starve_ready_scan_under_hydration_budget_on
         assert final_outcome.candidate.task_id == t_target.task_id
     else:
         assert cursors == [
-            (0, 0, t_target.task_id.value),
-            (0, 1, t1.task_id.value),
+            (0, 2, 0, t_target.task_id.value),
+            (0, 2, 1, t1.task_id.value),
         ]
 
 

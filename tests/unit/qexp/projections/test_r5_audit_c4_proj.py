@@ -574,7 +574,7 @@ def test_t2_p1_01_batch_merge_preserves_owner0_priority_and_cross_slice_witness(
         owner_offset=2,
         owner_batch_end=5,
         owner_vector_digest="d" * 64,
-        best_candidate=(0, 5, _task_id(10).value, "ready:group.g0"),
+        best_candidate=(0, 2, 5, _task_id(10).value, "ready:group.g0"),
         gather_blocked=True,
     )
     cont = state.continuation()
@@ -582,7 +582,7 @@ def test_t2_p1_01_batch_merge_preserves_owner0_priority_and_cross_slice_witness(
     assert cont["owner_offset"] == 2
     assert cont["owner_batch_end"] == 5
     assert cont["owner_vector_digest"] == "d" * 64
-    assert cont["best_candidate"] == [0, 5, _task_id(10).value, "ready:group.g0"]
+    assert cont["best_candidate"] == [0, 2, 5, _task_id(10).value, "ready:group.g0"]
     assert cont["min_aggregation_needed"] == 4
     assert cont["min_exceeded_visible_needed"] == 8
     assert cont["limit_blocked_group_usage"] == {"g0": 2}
@@ -591,7 +591,7 @@ def test_t2_p1_01_batch_merge_preserves_owner0_priority_and_cross_slice_witness(
     assert parsed[6] == 2
     assert parsed[7] == 5
     assert parsed[8] == "d" * 64
-    assert parsed[9] == (0, 5, _task_id(10).value, "ready:group.g0")
+    assert parsed[9] == (0, 2, 5, _task_id(10).value, "ready:group.g0")
     assert parsed[10] == 4
     assert parsed[11] == 8
     assert parsed[12] == {"g0": 2}

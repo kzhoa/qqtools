@@ -27,6 +27,7 @@ from ..kernel import (
     ExpectedRevision,
     FailClosedError,
     GroupName,
+    GroupPriority,
     Lane,
     MachineName,
     Nonce,
@@ -348,20 +349,19 @@ def _reason_text(reason: ReasonRef) -> str:
 def _task_item_input_digest(
     op_id: OperationId, item: SubmissionTaskPlanItem, queue_rank: int, group_seq: int | None
 ) -> Digest:
-    return Digest(
-        canonical_json_digest(
-            {
-                "op_id": op_id.value,
-                "task_id": item.task_id.value,
-                "name": item.name,
-                "queue_rank": queue_rank,
-                "group_seq": group_seq,
-                "spec_digest": item.spec_ref.spec_digest.value,
-                "depends_on_task_ids": [tid.value for tid in item.depends_on_task_ids],
-                "depends_on_blob_ref": item.depends_on_blob_ref,
-            }
-        )
-    )
+    payload: dict[str, Any] = {
+        "op_id": op_id.value,
+        "task_id": item.task_id.value,
+        "name": item.name,
+        "queue_rank": queue_rank,
+        "group_seq": group_seq,
+        "spec_digest": item.spec_ref.spec_digest.value,
+        "depends_on_task_ids": [tid.value for tid in item.depends_on_task_ids],
+        "depends_on_blob_ref": item.depends_on_blob_ref,
+    }
+    if item.expedited:
+        payload["expedited"] = True
+    return Digest(canonical_json_digest(payload))
 
 
 def _format_owner_keys_digest(owner_scopes: Sequence[ScopeKey]) -> Digest:
@@ -440,6 +440,7 @@ class SubmissionItemInput:
     manifest_key: str | None = None
     depends_on_keys: tuple[str, ...] = ()
     explicit_depends_on_task_ids: tuple[TaskId, ...] | None = None
+    expedited: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.command, (str, bytes, bytearray)) or not isinstance(self.command, Sequence):
@@ -507,6 +508,7 @@ class SubmissionItemInput:
 
         if self.live_progress is not None:
             require_strict_bool(self.live_progress, "live_progress")
+        require_strict_bool(self.expedited, "expedited")
 
         if not isinstance(self.extra_spec, Mapping):
             raise ValidationError("invalid_extra_spec", "extra_spec must be a Mapping.")
@@ -732,22 +734,23 @@ def _normalize_request(
                 if item.placement is None
                 else {"mode": item.placement.mode.value, "machines": [m.value for m in item.placement.machines]}
             )
-        raw_entries.append(
-            {
-                "command": list(item.command),
-                "working_directory": item.working_directory,
-                "lane": item.lane.value,
-                "requested_gpus": item.requested_gpus,
-                "requested_cpus": item.requested_cpus,
-                "name": norm_name_raw,
-                "task_id": None if item.task_id is None else item.task_id.value,
-                "env": env_raw,
-                "live_progress": item.live_progress,
-                "placement": raw_place,
-                "depends_on_task_ids": sorted({dep.value for dep in item.depends_on_task_ids}),
-                "extra_spec": _thaw_json(item.extra_spec),
-            }
-        )
+        raw_entry: dict[str, Any] = {
+            "command": list(item.command),
+            "working_directory": item.working_directory,
+            "lane": item.lane.value,
+            "requested_gpus": item.requested_gpus,
+            "requested_cpus": item.requested_cpus,
+            "name": norm_name_raw,
+            "task_id": None if item.task_id is None else item.task_id.value,
+            "env": env_raw,
+            "live_progress": item.live_progress,
+            "placement": raw_place,
+            "depends_on_task_ids": sorted({dep.value for dep in item.depends_on_task_ids}),
+            "extra_spec": _thaw_json(item.extra_spec),
+        }
+        if item.expedited:
+            raw_entry["expedited"] = True
+        raw_entries.append(raw_entry)
     raw_digest_payload: dict[str, Any] = {
         "target_group": None if req.target_group is None else req.target_group.value,
         "create_group": req.create_group,
@@ -843,21 +846,23 @@ def _normalize_request(
             spec_ref=raw_spec_input,
             depends_on_task_ids=sorted_deps,
             rank_offset=idx,
+            expedited=item.expedited,
             max_single_item_bytes=max_single_item_bytes,
         )
         blob_spill_count += spill_plan.spill_count
         plan_items.append(spill_plan.plan_item)
-        store_items.append(
-            {
-                "task_id": tid,
-                "name": norm_name,
-                "group_seq_offset": idx if req.target_group is not None else None,
-                "placement": placement,
-                "spec_ref": raw_spec_input,
-                "depends_on_task_ids": list(sorted_deps),
-                "rank_offset": idx,
-            }
-        )
+        store_entry: dict[str, Any] = {
+            "task_id": tid,
+            "name": norm_name,
+            "group_seq_offset": idx if req.target_group is not None else None,
+            "placement": placement,
+            "spec_ref": raw_spec_input,
+            "depends_on_task_ids": list(sorted_deps),
+            "rank_offset": idx,
+        }
+        if item.expedited:
+            store_entry["expedited"] = True
+        store_items.append(store_entry)
         owner_scopes.add(ready_owner_scope_key(placement, group_name=req.target_group))
 
     plan_tuple = tuple(plan_items)
@@ -1288,6 +1293,7 @@ class SubmissionService:
                     cancellation_barriers=() if current is None else current.cancellation_barriers,
                     completed_high_watermark=0 if current is None else current.completed_high_watermark,
                     observation_policy=None if current is None else current.observation_policy,
+                    priority=GroupPriority.NORMAL if current is None else current.priority,
                     updated_at=updated_at,
                     actor=actor,
                     mutation_fence=mutation_fence,
@@ -1395,6 +1401,7 @@ class SubmissionService:
                 base_dispatch_state = "active"
                 base_dispatch_epoch = 0
                 base_barriers: tuple[Any, ...] = ()
+                base_priority = GroupPriority.NORMAL
                 min_group_rev = 1
             else:
                 pending_ref = pre_group.pending_submission
@@ -1409,6 +1416,7 @@ class SubmissionService:
                 base_dispatch_state = pre_group.dispatch_state
                 base_dispatch_epoch = pre_group.dispatch_epoch
                 base_barriers = pre_group.cancellation_barriers
+                base_priority = pre_group.priority
                 min_group_rev = pre_group.rev.value + 1
 
             eff_mat_delta = (
@@ -1427,6 +1435,7 @@ class SubmissionService:
                 worker_set_epoch=projected_worker_epoch,
                 worker_set=projected_workers,
                 cancellation_barriers=base_barriers,
+                priority=base_priority,
             )
             tx_id = _hash_tx_id("sub-mat", op_id.value, str(attempt))
             scope_touches = (
@@ -1497,6 +1506,7 @@ class SubmissionService:
                     worker_set_epoch=next_worker_epoch,
                     worker_set=next_workers,
                     cancellation_barriers=() if current is None else current.cancellation_barriers,
+                    priority=GroupPriority.NORMAL if current is None else current.priority,
                 )
                 if cand_digest != _expected_digest:
                     retry_needed = True
@@ -1532,6 +1542,7 @@ class SubmissionService:
                     cancellation_barriers=() if current is None else current.cancellation_barriers,
                     completed_high_watermark=0 if current is None else current.completed_high_watermark,
                     observation_policy=None if current is None else current.observation_policy,
+                    priority=GroupPriority.NORMAL if current is None else current.priority,
                     updated_at=updated_at,
                     actor=actor,
                     mutation_fence=mutation_fence,
@@ -1743,6 +1754,7 @@ class SubmissionService:
                     cancellation_barriers=current.cancellation_barriers,
                     completed_high_watermark=current.completed_high_watermark,
                     observation_policy=current.observation_policy,
+                    priority=current.priority,
                     updated_at=updated_at,
                     actor=actor,
                     mutation_fence=mutation_fence,
@@ -1890,7 +1902,7 @@ class SubmissionService:
                 phase_changed_at=updated_at,
                 spec_ref=item.spec_ref,
                 placement=item.placement,
-                scheduling=TaskSchedulingState(queue_rank=queue_rank),
+                scheduling=TaskSchedulingState(queue_rank=queue_rank, expedited=item.expedited),
                 actor=TaskActor.from_verified(actor),
                 submission_op_id=op_id,
                 group_name=manifest.target_group,

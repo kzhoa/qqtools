@@ -500,10 +500,11 @@ Machine load is rarely balanced:
 In Format-7 ranked placement:
 
 1. Task **eligibility** (`placement: {mode: "group" | "machines", machines: [...]}`) is orthogonal to
-   **logical queue order** (`scheduling.queue_rank`, total order `(queue_rank, task_id)`).
-2. Candidate dispatch uses **First-Fit** across `(queue_rank, task_id)` (Invariant 1): a wide
-   head-of-line Task that does not fit currently unreserved GPUs does not block narrower fitting
-   Tasks behind it unless an explicit `Gather` overlay is active.
+   **logical queue order** (`scheduling.queue_rank` within the canonical scheduling order
+   `(role_rank, priority_band, queue_rank, task_id)`).
+2. Candidate dispatch uses **First-Fit** across `(role_rank, priority_band, queue_rank, task_id)`
+   (Invariant 1): a wide head-of-line Task that does not fit currently unreserved GPUs does not
+   block narrower fitting Tasks behind it unless an explicit `Gather` overlay is active.
 3. Unclaimed queued Tasks can be reordered, paused/resumed, or retargeted in place without changing
    Task ID, Attempt history, or dependency edges:
 
@@ -1031,11 +1032,40 @@ Effective dispatch eligibility (`effective_dispatch_eligibility(task, group, mac
 
 ### 9.2 Monotonic `queue_rank`, First-Fit, and Single-Task Pause
 
-Every live ranked Task carries `scheduling: {queue_rank: int, ready_generation: int, paused: bool, paused_at: str | null, gather: {gather_id: str, target_machine: str, generation: int} | null}`:
+Every live ranked Task carries `scheduling: {queue_rank: int, ready_generation: int, paused: bool, paused_at: str | null, gather: {gather_id: str, target_machine: str, generation: int} | null}` (plus sparse `expedited: bool`, omitted on disk when `False`; see §9.2.1):
 
-- **Logical queue order:** `scheduling/rank-authority/` allocates monotonic signed integer `queue_rank` blocks at submission commit (`max_rank + 1 .. max_rank + k` by default, or `min_rank - k .. min_rank - 1` with `--front` preserving intra-batch input order). Total candidate ordering is `(queue_rank, task_id)`.
-- **First-Fit candidate selection (Invariant 1):** Candidate selection traverses eligible `(owner_key, eligibility_key, lane, width)` buckets in `indexes/ready/` across populated widths `1 .. free_capacity` and picks the minimum `(queue_rank, task_id)` whose dependency gate is `ready`. Wide head-of-line Tasks (`width > free_capacity`) do not block narrower fitting Tasks behind them unless an explicit `Gather` overlay is active.
+- **Logical queue order:** `scheduling/rank-authority/` allocates monotonic signed integer `queue_rank` blocks at submission commit (`max_rank + 1 .. max_rank + k` by default, or `min_rank - k .. min_rank - 1` with `--front` preserving intra-batch input order). Within the same `(role_rank, priority_band)`, candidate ordering is `(queue_rank, task_id)`.
+- **First-Fit candidate selection (Invariant 1):** Candidate selection traverses eligible `(owner_key, eligibility_key, lane, width)` buckets in `indexes/ready/` across populated widths `1 .. free_capacity` and picks the minimum `(role_rank, priority_band, queue_rank, task_id)` whose dependency gate is `ready`. Wide head-of-line Tasks (`width > free_capacity`) do not block narrower fitting Tasks behind them unless an explicit `Gather` overlay is active.
 - **Single-Task pause:** `scheduling.paused = True` (with `paused_at` UTC timestamp) applies strictly to unclaimed `queued` Tasks—never to claimed, starting, running, or terminal Tasks. The Task cell linearizes the scheduling state update and advances `ready_generation`; projections are fenced before authoritative commit and published afterward so paused Tasks are retired from `indexes/ready/` while keeping their `queue_rank`. Resuming clears `paused`/`paused_at`, advances `ready_generation`, and re-publishes the Task at its original `queue_rank`.
+
+#### 9.2.1 Queue Priority (Group Priority and Single-Task Expedite)
+
+`qexp` expresses persistent scheduling urgency and one-shot overrides with two orthogonal fields while retaining `queue_rank`:
+
+| Level | Field | Values / Default | Semantics |
+| --- | --- | --- | --- |
+| Group | `priority` | `low` \| `normal` \| `high` (default `normal`) | Applies to existing and future non-expedited queued Tasks in the Group without rewriting member Tasks. |
+| Task | `scheduling.expedited` | `bool` (default `False`) | Single-Task cross-Group urgency flag; overrides Group priority until explicitly cleared. Preserved across `retry`, `move`, `pause`/`resume`, `placement set`, and `gather`/`ungather`; `clone` defaults to `False` unless `--expedite` is passed. |
+
+Canonical scheduling total order within each `(Project, Machine, lane)`:
+
+```text
+(role_rank, priority_band, queue_rank, task_id)
+```
+
+- `role_rank`: `0` (`primary`), `1` (`borrow`) — unchanged outermost boundary. An expedited `borrow` Task never preempts or creates `primary_demand` against any `primary` Task.
+- `priority_band`: `0` (`expedited`), `1` (`high`), `2` (`normal`, including ungrouped `standalone` / `machine.<M>` Tasks), `3` (`low`).
+- `queue_rank`: ascending signed integer (`--front` / `--back` / `task move` order within the same band).
+- `task_id`: ascending lexicographical tie-breaker.
+
+Product boundaries:
+
+- **Non-preemptive:** Affects only committed, unclaimed `queued` Tasks; running Attempts are untouched.
+- **Orthogonal to First-Fit and Gather:** High-priority or expedited wide Tasks still obey First-Fit and do not block narrower fitting Tasks; waiting for GPUs continues to use `qexp task gather`.
+- **Static and deterministic:** No dynamic aging, fair-share, or cross-Project priority. Starvation of lower bands under sustained higher-priority load is an accepted property of strict static priority.
+- **Selection-snapshot consistency:** Ordering is enforced on the verified `QueueEngine` snapshot; a concurrent Group priority change does not invalidate an already-selected Claim in flight.
+
+See [qexp_runtime_spec.md](qexp_runtime_spec.md#116-queue-priority-and-sparse-format-7-encoding) for Format-7 sparse encoding and locking, and [qexp_cli_design.md](qexp_cli_design.md#65-queue-priority-output-contracts) for CLI flags and output contracts.
 
 ### 9.3 In-Place Unclaimed Queue Controls
 
@@ -1045,7 +1075,8 @@ Post-submission queue controls mutate only committed, unclaimed `queued` Tasks i
 - `qexp task move <targets...> --back [--dry-run]` allocates a contiguous back rank block (`max_rank + 1 .. max_rank + k`), preserving explicit argument order for explicit targets and `(queue_rank, task_id)` order for `@queued`.
 - `qexp task pause <targets...> [--dry-run]` marks unclaimed queued Tasks paused, advances `ready_generation`, and triggers recoverable removal from `indexes/ready/`.
 - `qexp task resume <targets...> [--dry-run]` clears single-Task pause, advances `ready_generation`, and triggers recoverable re-publication into `indexes/ready/` at the unchanged `queue_rank`.
-- `qexp task placement set <targets...> (--group-pool | --worker MACHINE...) [--dry-run]` updates `placement` in place while preserving `queue_rank` and `paused`, advancing `ready_generation` on the Task cell and publishing updated `indexes/ready/` bucket membership afterward (not as a single cross-index atomic rename; `--group-pool` requires grouped Tasks).
+- `qexp task placement set <targets...> (--group-pool | --worker MACHINE...) [--dry-run]` updates `placement` in place while preserving `queue_rank`, `paused`, and `expedited`, advancing `ready_generation` on the Task cell and publishing updated `indexes/ready/` bucket membership afterward (not as a single cross-index atomic rename; `--group-pool` requires grouped Tasks).
+- `qexp task expedite <targets...> [--clear] [--dry-run]` sets or clears `scheduling.expedited` on committed, unclaimed `queued` Tasks while preserving `queue_rank`, `paused`, `placement`, and `gather`. Accepts explicit Task IDs, proven-unique prefixes, or `@last`; rejects phase handles (including `@queued`). `--dry-run` is strictly read-only.
 - `qexp task gather <TASK_ID> --worker <MACHINE> [--dry-run]` and `qexp task ungather <TASK_ID> [--dry-run]` attach or release a Project-scoped single-Machine Gather overlay without modifying durable `placement` or `queue_rank` (§9.3.1).
 
 All four queue-rank/placement controls support `@queued` bulk selection (filtered to unclaimed queued Tasks), `--dry-run` preview, and `--format json` (`OutputKind.TASK_QUEUE_CONTROL`). `task gather` and `task ungather` use single-target write resolution (`mode="write"`: exact ID, proven-unique prefix, or `@last`; no names, globs, or `@queued`). Gather and ungather receipts preserve durable Task placement details alongside `queue --worker`.
@@ -1434,9 +1465,12 @@ old process, which is why ambiguous automatic retry remains forbidden.
 qexp run --name qm9-seed-1 --group qm9-study -- python train.py --seed 1
 qexp run --worker gpu-b -- python train.py --seed 1
 qexp run --front --group qm9-study -- python urgent.py
+qexp run --expedite --group qm9-study -- python debug.py
 qexp run -f runs.yaml
 qexp run -f runs.yaml --group qm9-study --front
 ```
+
+Batch manifests support `expedited: bool` at `defaults.expedited` and `tasks[i].expedited`, with strict precedence `CLI --expedite > task.expedited > defaults.expedited > False`. `qexp clone` defaults to `expedited=False` unless `--expedite` is passed.
 
 Task dependencies are an explicit `all-of` list. Name every independent direct
 prerequisite, but do not repeat a transitive ancestor merely to preserve
@@ -1781,7 +1815,7 @@ qexp machine list
 `qexp queue` is an Everyday strictly zero-side-effect (`L0`) read-only spatial queue view over
 registered Project Machines and `indexes/ready/` ranked First-Fit buckets. It renders
 physical GPU slot states (always labeling available slots `unreserved`, never `free`), per-machine
-waiting candidates ordered by `(queue_rank, task_id)` with head-of-line obstruction reasons
+waiting candidates ordered by `(role_rank, priority_band, queue_rank, task_id)` with head-of-line obstruction reasons
 (including capacity, single-Task `paused`, Group pause, and `Gather` overlays), separated
 dependency-waiting and CPU-only sections, and copyable Task IDs / `Next:` hints without acquiring
 exclusive locks, requesting repairs, mutating `indexes/ready/`, or creating local runtime directories.

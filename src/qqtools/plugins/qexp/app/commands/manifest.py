@@ -20,7 +20,17 @@ import yaml
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode
 
-from ...kernel import GroupName, Lane, MachineName, PlacementMode, RuntimeId, TaskId, TaskPlacement, ValidationError
+from ...kernel import (
+    GroupName,
+    Lane,
+    MachineName,
+    PlacementMode,
+    RuntimeId,
+    TaskId,
+    TaskPlacement,
+    ValidationError,
+    require_strict_bool,
+)
 from ...project.layout import lexical_absolute_path
 from ...project.submission import SubmissionItemInput, SubmissionRequest
 from ...project.task_env import capture_submission_env, validate_task_env
@@ -40,7 +50,7 @@ MAX_MANIFEST_BYTES: Final[int] = 1_048_576
 _ROOT_KEYS = frozenset({"group", "defaults", "tasks"})
 _GROUP_KEYS = frozenset({"name", "workers"})
 _DEFAULTS_KEYS = frozenset(
-    {"requested_gpus", "requested_cpus", "working_directory", "placement", "live_progress", "env"}
+    {"requested_gpus", "requested_cpus", "working_directory", "placement", "live_progress", "env", "expedited"}
 )
 _TASK_KEYS = _DEFAULTS_KEYS | {"key", "depends_on_keys", "name", "command", "depends_on_task_ids"}
 _PLACEMENT_KEYS = frozenset({"mode", "machines"})
@@ -125,6 +135,12 @@ def _check_section(value: Any, allowed: frozenset[str], label: str) -> None:
     _reject_unknown(m := _require_map(value, label), allowed, label)
     if (p := m.get("placement")) is not None:
         _reject_unknown(_require_map(p, f"{label}.placement"), _PLACEMENT_KEYS, f"{label}.placement")
+
+
+def _parse_optional_bool(value: Any, label: str, code: str) -> bool | None:
+    if value is None:
+        return None
+    return _wrap(require_strict_bool, value, label, label=label, code=code)
 
 
 def _wrap(fn: Any, *args: Any, label: str, code: str | None = None) -> Any:
@@ -379,6 +395,7 @@ def parse_manifest_file(
     requested_cpus: int | None | object = UNSET,
     working_directory: str | Path | None | object = UNSET,
     live_progress: Any = UNSET,
+    expedited: bool | None | object = UNSET,
     env_override: Mapping[str, str] | None | object = UNSET,
     inherit_mode: Literal["auto", "none", "local"] = "auto",
     submission_env: Mapping[str, str] | None = None,
@@ -428,6 +445,8 @@ def parse_manifest_file(
     cli_lp = (
         None if live_progress is UNSET else _wrap(normalize_live_progress_option, live_progress, label="live_progress")
     )
+    def_exp = _parse_optional_bool(defs.get("expedited"), "defaults.expedited", "invalid_expedited")
+    cli_exp = None if expedited is UNSET else _parse_optional_bool(expedited, "expedited", "invalid_expedited")
     all_tasks = list(root["tasks"])
     eff_idempotency_key = idempotency_key if idempotency_key is not None else f"submit:{secrets.token_hex(16)}"
     def_standalone = _standalone_default(typed_grp, submitting_machine)
@@ -494,6 +513,15 @@ def parse_manifest_file(
                 lp_val, lp_mode = def_lp
             else:
                 lp_val, lp_mode = None, "auto"
+            task_exp = _parse_optional_bool(entry.get("expedited"), f"{label}.expedited", "invalid_expedited")
+            if cli_exp is not None:
+                eff_exp = cli_exp
+            elif task_exp is not None:
+                eff_exp = task_exp
+            elif def_exp is not None:
+                eff_exp = def_exp
+            else:
+                eff_exp = False
             manifest_key = str(entry["key"]) if isinstance(entry.get("key"), str) else None
             tid = kmap.get(manifest_key) if manifest_key is not None else None
             explicit_task_deps = _parse_explicit_task_deps(entry, label)
@@ -526,6 +554,7 @@ def parse_manifest_file(
                     placement=place,
                     depends_on_task_ids=(*explicit_task_deps, *(kmap[key] for key in dep_keys)),
                     live_progress=lp_val,
+                    expedited=eff_exp,
                     manifest_key=manifest_key,
                     depends_on_keys=dep_keys,
                     explicit_depends_on_task_ids=explicit_task_deps,
@@ -613,6 +642,7 @@ def build_cli_submission_request(
     placement: Mapping[str, Any] | TaskPlacement | None = None,
     depends_on_task_ids: Sequence[str | TaskId] = (),
     live_progress: Any = None,
+    expedited: bool = False,
     env: Mapping[str, str] | None = None,
     inherit_mode: Literal["auto", "none", "local"] = "auto",
     submission_env: Mapping[str, str] | None = None,
@@ -642,6 +672,7 @@ def build_cli_submission_request(
         place = _standalone_default(typed_group, submitting_machine)
         raw_place = None
     lp_val, lp_mode = _wrap(normalize_live_progress_option, live_progress, label="live_progress")
+    eff_exp = _wrap(require_strict_bool, expedited, "expedited", label="expedited", code="invalid_expedited")
     deps = tuple(
         d if type(d) is TaskId else _wrap(TaskId, str(d), label="depends_on_task_ids", code="invalid_depends_on")
         for d in depends_on_task_ids
@@ -658,6 +689,7 @@ def build_cli_submission_request(
         placement=place,
         depends_on_task_ids=deps,
         live_progress=lp_val,
+        expedited=eff_exp,
     )
     env_capture = (
         _wrap(

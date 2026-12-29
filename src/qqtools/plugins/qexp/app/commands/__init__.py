@@ -150,6 +150,7 @@ from .task_ops import (
     collect_frozen_targets,
     default_cli_actor,
     edit_task_dependencies,
+    expedite_tasks,
     gather_tasks,
     invoke_post_mutation_activation,
     move_tasks,

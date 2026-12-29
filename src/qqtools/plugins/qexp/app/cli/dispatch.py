@@ -430,7 +430,15 @@ def is_pure_read_only(spec: CommandSpec, args: argparse.Namespace) -> bool:
         return bool(getattr(args, "plan", False))
     if handler == "admin_clean":
         return bool(getattr(args, "dry_run", False))
-    if handler in {"task_gather", "task_ungather", "task_move", "task_pause", "task_resume", "task_placement_set"}:
+    if handler in {
+        "task_gather",
+        "task_ungather",
+        "task_move",
+        "task_pause",
+        "task_resume",
+        "task_expedite",
+        "task_placement_set",
+    }:
         return bool(getattr(args, "dry_run", False))
     return False
 

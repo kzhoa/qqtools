@@ -181,6 +181,22 @@ def inspect_current_task(
             cmd_val = raw_spec.get("command")
             if isinstance(cmd_val, (list, tuple)) and all(isinstance(x, str) for x in cmd_val) and cmd_val:
                 raw_cmd = tuple(cmd_val)
+        expedited = bool(task_1.scheduling.expedited)
+        if task_1.group_name is None:
+            group_priority: str | None = "normal"
+        else:
+            try:
+                grp_agg = reader.read_group(task_1.group_name, ensure_durable=False)
+                group_priority = grp_agg.priority.value if grp_agg is not None else None
+            except PASSTHROUGH_ERRORS:
+                raise
+            except READ_ERRORS:
+                group_priority = None
+        effective_priority = (
+            kernel.effective_priority_label(group_priority, expedited=expedited)
+            if group_priority is not None
+            else ("expedited" if expedited else None)
+        )
         return TaskShowView(
             tid.value,
             task_1.name,
@@ -203,6 +219,9 @@ def inspect_current_task(
             "available",
             raw_cmd,
             ownership,
+            group_priority=group_priority,
+            expedited=expedited,
+            effective_priority=effective_priority,
             coverage=cov,
             reason=reason_ref(task_1.phase_reason, "task") if task_1.phase_reason else None,
             warnings=wt,

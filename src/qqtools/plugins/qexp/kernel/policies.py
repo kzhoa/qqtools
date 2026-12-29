@@ -21,16 +21,20 @@ from .ids import (
     require_strict_int,
 )
 from .models import (
+    AdmissionRole,
     BucketAddress,
     Candidate,
     DependencyGate,
     DependencyGateState,
+    EffectivePriority,
     ExternalVramPolicy,
     GroupDispatchState,
+    GroupPriority,
     GroupRecord,
     Lane,
     MachineView,
     PlacementMode,
+    SelectionKey,
     TaskPhase,
     TaskRecord,
     WorkerMember,
@@ -865,11 +869,58 @@ def bucket_matches_machine(
 # ---------------------------------------------------------------------------
 
 
-def candidate_sort_key(candidate: Candidate) -> tuple[int, str]:
-    """Return the strict total-order sort key ``(queue_rank, task_id)`` for a ``Candidate``."""
+_GROUP_PRIORITY_BANDS: Final[dict[GroupPriority, int]] = {
+    GroupPriority.HIGH: 1,
+    GroupPriority.NORMAL: 2,
+    GroupPriority.LOW: 3,
+}
+_GROUP_PRIORITY_BY_VALUE: Final[dict[str, GroupPriority]] = {member.value: member for member in GroupPriority}
+
+
+def _normalize_group_priority(group_priority: GroupPriority | str) -> GroupPriority:
+    if type(group_priority) is GroupPriority:
+        return group_priority
+    if type(group_priority) is str and group_priority in _GROUP_PRIORITY_BY_VALUE:
+        return _GROUP_PRIORITY_BY_VALUE[group_priority]
+    raise ValidationError(
+        "invalid_group_priority",
+        f"group_priority must be GroupPriority or one of 'low'|'normal'|'high', got {group_priority!r}.",
+    )
+
+
+def admission_role_rank(role: AdmissionRole) -> int:
+    """Return the canonical admission-role sort rank (0=primary, 1=borrow)."""
+    if type(role) is not AdmissionRole:
+        raise ValidationError("invalid_admission_role", "role must be an AdmissionRole.")
+    return 0 if role is AdmissionRole.PRIMARY else 1
+
+
+def priority_band(group_priority: GroupPriority | str, *, expedited: bool = False) -> int:
+    """Return the canonical scheduling band (0=expedited, 1=high, 2=normal, 3=low)."""
+    is_expedited = require_strict_bool(expedited, "expedited")
+    normalized = _normalize_group_priority(group_priority)
+    return 0 if is_expedited else _GROUP_PRIORITY_BANDS[normalized]
+
+
+def effective_priority_label(group_priority: GroupPriority | str, *, expedited: bool = False) -> EffectivePriority:
+    """Return the canonical effective priority label for a task."""
+    is_expedited = require_strict_bool(expedited, "expedited")
+    normalized = _normalize_group_priority(group_priority)
+    if is_expedited:
+        return "expedited"
+    return normalized.value  # type: ignore[return-value]
+
+
+def candidate_sort_key(candidate: Candidate) -> SelectionKey:
+    """Return the strict total-order sort key ``(role_rank, priority_band, queue_rank, task_id)``."""
     if type(candidate) is not Candidate:
         raise ValidationError("invalid_candidate", "candidate must be a Candidate.")
-    return (candidate.queue_rank, candidate.task_id.value)
+    return (
+        admission_role_rank(candidate.admission_role),
+        candidate.priority_band,
+        candidate.queue_rank,
+        candidate.task_id.value,
+    )
 
 
 def allocate_rank_block(
@@ -904,7 +955,7 @@ def first_fit_select(
     machine_view: MachineView | None = None,
     gather_decision: GatherPolicyDecision | None = None,
 ) -> Candidate | None:
-    """Select the first fitting candidate in strict ``(queue_rank, task_id)`` order.
+    """Select the first fitting candidate in strict ``(role_rank, priority_band, queue_rank, task_id)`` order.
 
     A wide task that exceeds free capacity never blocks narrower subsequent candidates
     unless an active ``gather_decision`` barrier blocks competing GPU demand.
@@ -1200,12 +1251,14 @@ __all__ = (
     "PrerequisiteStatus",
     "PrimaryDemandState",
     "QuiescenceState",
+    "admission_role_rank",
     "allocate_rank_block",
     "bucket_address_for_task",
     "bucket_matches_machine",
     "candidate_sort_key",
     "compute_usable_gpus",
     "dispatch_blocker",
+    "effective_priority_label",
     "estimate_launch_intent_max_bytes",
     "evaluate_dependency_gate",
     "evaluate_gather_competitor_admission",
@@ -1217,6 +1270,7 @@ __all__ = (
     "order_free_gpus_by_external_vram",
     "parse_bucket_key",
     "post_transition_eligibility",
+    "priority_band",
     "ranked_worker_error",
     "reduce_dependency_gate_state",
     "task_gather_blocks_machine",

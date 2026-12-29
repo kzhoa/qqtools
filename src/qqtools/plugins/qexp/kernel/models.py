@@ -137,6 +137,18 @@ class AdmissionRole(StrEnum):
     BORROW = "borrow"
 
 
+class GroupPriority(StrEnum):
+    """Scheduling priority tier for a Group."""
+
+    LOW = "low"
+    NORMAL = "normal"
+    HIGH = "high"
+
+
+EffectivePriority = Literal["expedited", "high", "normal", "low"]
+SelectionKey = tuple[int, int, int, str]
+
+
 class IdleJobState(StrEnum):
     """Public seven-state status enum for machine-local Idle Job reporting."""
 
@@ -1092,6 +1104,7 @@ class Candidate:
     attempt_id: AttemptId | None = None
     fencing_token: FencingToken | None = None
     queue_rank: int = 0
+    priority_band: int = 2
 
     def __post_init__(self) -> None:
         if type(self.task_id) is not TaskId:
@@ -1130,6 +1143,7 @@ class Candidate:
         if self.fencing_token is not None and type(self.fencing_token) is not FencingToken:
             raise ValidationError("invalid_fencing_token", "fencing_token must be a FencingToken or None.")
         require_strict_int(self.queue_rank, "queue_rank")
+        require_strict_int(self.priority_band, "priority_band", min_value=0, max_value=3)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1360,10 +1374,12 @@ __all__ = (
     "Candidate",
     "DependencyGate",
     "DependencyGateState",
+    "EffectivePriority",
     "Exhausted",
     "ExternalVramPolicy",
     "GatherBinding",
     "GroupDispatchState",
+    "GroupPriority",
     "GroupRecord",
     "IdleJobState",
     "Lane",
@@ -1378,6 +1394,7 @@ __all__ = (
     "RepairScope",
     "Selected",
     "SelectionContext",
+    "SelectionKey",
     "SelectionOutcome",
     "TaskControl",
     "TaskEnvSpec",

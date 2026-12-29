@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
+from .... import kernel
 from ....projections.coverage.vector import CoverageState
 from .components import (
     ContextLine,
@@ -64,6 +65,11 @@ class _AggregatedCandidate:
     queue_rank: int | None
     group_name: str | None
     owner_key: str
+    any_primary: bool = False
+    group_priority: str = "normal"
+    expedited: bool = False
+    effective_priority: str = "normal"
+    priority_band: int = 2
     observations: list[tuple[str, str, str, str]] = field(default_factory=list)
 
 
@@ -156,8 +162,22 @@ def _parse_rank(cand: Any) -> int | None:
     return raw_rank if isinstance(raw_rank, int) and not isinstance(raw_rank, bool) else None
 
 
-def _rank_sort_key(rank: int | None, tid: str) -> tuple[int, int, str]:
-    return (0, rank, tid) if rank is not None else (1, 0, tid)
+def _candidate_priority(cand: Any) -> tuple[str, bool, str, int]:
+    gp = _unwrap_str(_get(cand, "group_priority")) or "normal"
+    exp = bool(_unwrap(_get(cand, "expedited")))
+    eff = _unwrap_str(_get(cand, "effective_priority")) or kernel.effective_priority_label(gp, expedited=exp)
+    band = kernel.priority_band(gp, expedited=exp)
+    return gp, exp, eff, band
+
+
+def _rank_sort_key(
+    rank: int | None,
+    tid: str,
+    *,
+    any_primary: bool = True,
+    priority_band: int = 2,
+) -> tuple[int, int, int, int, str]:
+    return (0 if any_primary else 1, priority_band, 0 if rank is not None else 1, rank or 0, tid)
 
 
 def _format_machine_list(
@@ -216,6 +236,8 @@ def _record_candidate(
     owner_key = _unwrap_str(_get(cand, "owner_key")) or ""
     status = _unwrap_str(_get(cand, "status")) or ""
     role = _unwrap_str(_get(cand, "role")) or ""
+    is_primary = role == "primary"
+    gp, exp, eff, band = _candidate_priority(cand)
 
     entry = target_map.get(map_key)
     if entry is None:
@@ -227,6 +249,11 @@ def _record_candidate(
             queue_rank=rank,
             group_name=group_name,
             owner_key=owner_key,
+            any_primary=is_primary,
+            group_priority=gp,
+            expedited=exp,
+            effective_priority=eff,
+            priority_band=band,
         )
         target_map[map_key] = entry
     else:
@@ -235,6 +262,12 @@ def _record_candidate(
             entry.queue_rank = rank
         entry.group_name = entry.group_name or group_name
         entry.owner_key = entry.owner_key or owner_key
+        entry.any_primary = entry.any_primary or is_primary
+        if band < entry.priority_band:
+            entry.group_priority = gp
+            entry.expedited = exp
+            entry.effective_priority = eff
+            entry.priority_band = band
 
     obs = (machine_name, role, status, reason_text)
     if obs not in entry.observations:
@@ -410,6 +443,8 @@ def _build_candidate_detail(
     sep = style.separator
     dash = "\u2013" if style.unicode else "-"
     parts: list[str] = []
+    if item.effective_priority and item.effective_priority != "normal":
+        parts.append(item.effective_priority)
     if item.group_name:
         parts.append(f"group {sanitize_text(item.group_name)}")
     if item.owner_key.startswith("machine."):
@@ -653,7 +688,7 @@ def render_queue(payload: Any, ctx: RenderContext) -> str:
     all_machine_names: set[str] = set()
     paused_set: set[str] = {t for item in paused_ids if (t := _unwrap_str(item))}
     all_task_ids: set[str] = set(paused_set)
-    best_ranked: tuple[int, str] | None = None
+    best_ranked: tuple[int, int, int, str] | None = None
     first_unranked_tid: str | None = None
 
     def _track_hint_candidate(cand: Any, rank: int | None) -> None:
@@ -662,8 +697,10 @@ def render_queue(payload: Any, ctx: RenderContext) -> str:
         if not tid:
             return
         all_task_ids.add(tid)
+        _, _, _, band = _candidate_priority(cand)
+        is_primary = (_unwrap_str(_get(cand, "role")) or "") == "primary"
         if rank is not None:
-            key = (rank, tid)
+            key = (0 if is_primary else 1, band, rank, tid)
             if best_ranked is None or key < best_ranked:
                 best_ranked = key
         elif first_unranked_tid is None:
@@ -683,7 +720,7 @@ def render_queue(payload: Any, ctx: RenderContext) -> str:
 
         m_gpu_count = 0
         m_gpu_seen_tids: set[str] = set()
-        m_head: tuple[tuple[int, int, str], str] | None = None
+        m_head: tuple[tuple[int, int, int, int, str], str] | None = None
         for cand in _seq(_get(m, "candidates")):
             rank = _parse_rank(cand)
             _track_hint_candidate(cand, rank)
@@ -699,7 +736,9 @@ def render_queue(payload: Any, ctx: RenderContext) -> str:
                         m_gpu_seen_tids.add(tid)
                     m_gpu_count += 1
                 if tid:
-                    head_key = _rank_sort_key(rank, tid)
+                    _, _, _, band = _candidate_priority(cand)
+                    role = _unwrap_str(_get(cand, "role")) or ""
+                    head_key = _rank_sort_key(rank, tid, any_primary=(role == "primary"), priority_band=band)
                     if m_head is None or head_key < m_head[0]:
                         m_head = (head_key, tid)
             _record_candidate(
@@ -740,7 +779,7 @@ def render_queue(payload: Any, ctx: RenderContext) -> str:
                         first_unranked_tid = tid
 
     first_paused_tid = next((t for item in paused_ids if (t := _unwrap_str(item))), None)
-    first_waiting_tid = best_ranked[1] if best_ranked is not None else (first_unranked_tid or first_paused_tid)
+    first_waiting_tid = best_ranked[3] if best_ranked is not None else (first_unranked_tid or first_paused_tid)
 
     shared_pools = _seq(_get(payload, "shared_pools"))
     pool_entries = sum(
@@ -826,7 +865,12 @@ def render_queue(payload: Any, ctx: RenderContext) -> str:
             blocks.append(style.dim(unavail_msg))
 
     if gpu_items:
-        sorted_gpu = sorted(gpu_items, key=lambda kv: _rank_sort_key(kv[1].queue_rank, kv[1].task_id))
+        sorted_gpu = sorted(
+            gpu_items,
+            key=lambda kv: _rank_sort_key(
+                kv[1].queue_rank, kv[1].task_id, any_primary=kv[1].any_primary, priority_band=kv[1].priority_band
+            ),
+        )
         if ctx.details:
             shown_gpu = [item for _, item in sorted_gpu]
         else:
@@ -835,7 +879,7 @@ def render_queue(payload: Any, ctx: RenderContext) -> str:
 
         if is_verified:
             base_hdr = f"GPU queue ({len(sorted_gpu)})"
-            hdr_suffix = "  rank order (first-fit)"
+            hdr_suffix = "  dispatch order (first-fit)"
             gpu_hdr = (
                 f"{style.bold(base_hdr)}{style.dim(hdr_suffix)}"
                 if display_width(base_hdr + hdr_suffix) <= eff_width
@@ -888,7 +932,12 @@ def render_queue(payload: Any, ctx: RenderContext) -> str:
             else:
                 cpu_lines.extend(_wrap_indented(m_name, "  ", eff_width))
                 cpu_lines.extend(_wrap_indented(cpu_info, "    ", eff_width, style_fn=style.dim))
-        sorted_cpu = sorted(cpu_items, key=lambda item: _rank_sort_key(item.queue_rank, item.task_id))
+        sorted_cpu = sorted(
+            cpu_items,
+            key=lambda item: _rank_sort_key(
+                item.queue_rank, item.task_id, any_primary=item.any_primary, priority_band=item.priority_band
+            ),
+        )
         max_cpu_rows = len(sorted_cpu) if ctx.details else 20
         cpu_rows = [
             _build_display_row(
@@ -909,7 +958,12 @@ def render_queue(payload: Any, ctx: RenderContext) -> str:
         blocks.append("\n".join(cpu_lines))
 
     if dep_items:
-        sorted_dep = sorted(dep_items, key=lambda item: _rank_sort_key(item.queue_rank, item.task_id))
+        sorted_dep = sorted(
+            dep_items,
+            key=lambda item: _rank_sort_key(
+                item.queue_rank, item.task_id, any_primary=item.any_primary, priority_band=item.priority_band
+            ),
+        )
         dep_rows = [
             _build_display_row(
                 item,
@@ -1050,6 +1104,7 @@ def render_group_list(payload: Any, ctx: RenderContext) -> str:
         (
             _unwrap(_get(g, "group_name", _get(g, "name"))),
             _unwrap(_get(g, "dispatch_state", _get(g, "state"))),
+            _unwrap(_get(g, "priority")) or "normal",
             _unwrap(_get(g, "active_worker_count", _get(g, "active_workers"))) if verified else None,
             _unwrap(_get(g, "worker_count")) if verified else None,
             _unwrap(_get(g, "running", _get(g, "task_count"))) if verified else None,
@@ -1066,6 +1121,7 @@ def render_group_list(payload: Any, ctx: RenderContext) -> str:
                 columns=(
                     TableColumn("Group", max_width=group_col_max),
                     TableColumn("State", max_width=14),
+                    TableColumn("Priority", max_width=9),
                     TableColumn("Active", max_width=7, align="right"),
                     TableColumn("Workers", max_width=8, align="right"),
                     TableColumn("Running", max_width=8, align="right"),
@@ -1144,7 +1200,13 @@ def render_group_show(payload: Any, ctx: RenderContext) -> str:
     state = sanitize_text(_unwrap(_get(payload, "dispatch_state", _get(payload, "state"))), empty="unknown")
     worker_count = _get(payload, "worker_count")
     scalar = f"{worker_count} worker" if worker_count == 1 else f"{worker_count} workers"
-    meta = (_coverage_tag(cov_state),) if _coverage_tag(cov_state) else ()
+    priority = _unwrap_str(_get(payload, "priority"))
+    meta_items = []
+    if priority and priority != "normal":
+        meta_items.append(f"priority {sanitize_text(priority)}")
+    if _coverage_tag(cov_state):
+        meta_items.append(_coverage_tag(cov_state))
+    meta = tuple(meta_items)
     head = [
         render_hero(
             Hero(
@@ -1201,7 +1263,11 @@ def render_group_show(payload: Any, ctx: RenderContext) -> str:
         blocks.append(
             _details_section(
                 payload,
-                (("Pending submission", _get(payload, "pending_submission")), ("Active barriers", barriers)),
+                (
+                    ("Priority", priority),
+                    ("Pending submission", _get(payload, "pending_submission")),
+                    ("Active barriers", barriers),
+                ),
                 style,
             )
         )
@@ -1217,6 +1283,11 @@ def render_group_state_change(payload: Any, ctx: RenderContext) -> str:
         _unwrap(_get(payload, "dispatch_state", _get(payload, "outcome", _get(payload, "status")))), empty="unknown"
     )
     lines = [render_hero(Hero(state, f"Group {name}", scalar=action), style)]
+    priority = _unwrap_str(_get(payload, "priority"))
+    applies_to = _unwrap_str(_get(payload, "applies_to"))
+    if priority:
+        scope_note = f" ({applies_to.replace('_', ' ')})" if applies_to else ""
+        lines.append(rail_indent(f"Priority: {sanitize_text(priority)}{scope_note}", style))
     if _get(payload, "message"):
         lines.append(rail_indent(sanitize_text(_get(payload, "message")), style))
     blocks: list[str | None] = ["\n".join(lines)]
@@ -1226,6 +1297,8 @@ def render_group_state_change(payload: Any, ctx: RenderContext) -> str:
                 payload,
                 (
                     ("Outcome", _get(payload, "outcome")),
+                    ("Priority", priority),
+                    ("Applies to", applies_to),
                     ("Revision", _get(payload, "revision")),
                     ("Operation ID", _get(payload, "operation_id")),
                 ),

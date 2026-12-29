@@ -133,18 +133,20 @@ def ready_owner_dir(layout: project.ProjectLayout, owner_key: str) -> Path:
 
 @dataclass(frozen=True, slots=True)
 class PersistedBucketAddress:
-    """Canonical persisted ``(owner_key, eligibility_key, lane, width)`` bucket address."""
+    """Canonical persisted ``(owner_key, eligibility_key, lane, width[, expedited])`` bucket address."""
 
     owner_key: str
     eligibility_key: str
     lane: BucketLane
     width: int
+    expedited: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "owner_key", _validate_owner_key(self.owner_key))
         object.__setattr__(self, "eligibility_key", _validate_eligibility_key(self.eligibility_key))
         object.__setattr__(self, "lane", _validate_lane(self.lane))
         kernel.require_strict_int(self.width, "width", min_value=0)
+        kernel.require_strict_bool(self.expedited, "expedited")
 
     @property
     def bucket_name(self) -> str:
@@ -153,35 +155,42 @@ class PersistedBucketAddress:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to canonical JSON-compatible mapping."""
-        return {
+        out: dict[str, Any] = {
             "owner_key": self.owner_key,
             "eligibility_key": self.eligibility_key,
             "lane": self.lane,
             "width": self.width,
         }
+        if self.expedited:
+            out["expedited"] = True
+        return out
 
     @classmethod
     def from_dict(cls, raw: object) -> PersistedBucketAddress:
         """Strictly deserialize a persisted ``PersistedBucketAddress``."""
         try:
-            parsed = _storage.require_mapping_exact_keys(raw, _ADDR_KEYS, record_type="ready_bucket_address")
+            parsed = _storage.require_mapping_exact_keys(
+                raw, _ADDR_KEYS, optional={"expedited"}, record_type="ready_bucket_address"
+            )
             return cls(
                 owner_key=parsed["owner_key"],
                 eligibility_key=parsed["eligibility_key"],
                 lane=parsed["lane"],
                 width=parsed["width"],
+                expedited=parsed.get("expedited", False),
             )
         except (_storage.StrictJsonError, kernel.ValidationError) as exc:
             raise _corrupt("corrupt_ready_bucket_address", str(exc), exc) from exc
 
 
 def bucket_name_for_address(addr: PersistedBucketAddress) -> str:
-    """Return deterministic filesystem-safe bucket prefix ``<elig>.<lane>.w<width>``."""
+    """Return deterministic filesystem-safe bucket prefix ``<elig>.<lane>.w<width>[.expedited]``."""
     if type(addr) is not PersistedBucketAddress:
         raise kernel.ValidationError(
             "invalid_bucket_address", f"Expected PersistedBucketAddress, got {type(addr).__name__}."
         )
-    return f"{addr.eligibility_key}.{addr.lane}.w{addr.width}"
+    base = f"{addr.eligibility_key}.{addr.lane}.w{addr.width}"
+    return f"{base}.expedited" if addr.expedited else base
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,6 +371,34 @@ def write_bucket_pages(
     return BucketMeta(addr.bucket_name, addr, brev, len(ordered), 0, tuple(refs))
 
 
+def bucket_priority_band(group_priority: kernel.GroupPriority | str, *, expedited: bool = False) -> int:
+    """Return canonical scheduling priority band for a bucket stream."""
+    return kernel.priority_band(group_priority, expedited=expedited)
+
+
+def stream_priority_prefix(
+    role_rank: int,
+    group_priority: kernel.GroupPriority | str,
+    *,
+    expedited: bool = False,
+) -> tuple[int, int]:
+    """Return the ``(role_rank, priority_band)`` prefix key for a bucket stream."""
+    return (
+        kernel.require_strict_int(role_rank, "role_rank", min_value=0, max_value=1),
+        bucket_priority_band(group_priority, expedited=expedited),
+    )
+
+
+def page_min_sort_key(ref: CowPageRef) -> tuple[int, str]:
+    """Extract the intra-bucket ``(queue_rank, task_id)`` lower bound from a ``CowPageRef``."""
+    return (int(ref.min_key[0]), str(ref.min_key[1]))
+
+
+def page_max_sort_key(ref: CowPageRef) -> tuple[int, str]:
+    """Extract the intra-bucket ``(queue_rank, task_id)`` upper bound from a ``CowPageRef``."""
+    return (int(ref.max_key[0]), str(ref.max_key[1]))
+
+
 __all__ = (
     "MAX_SUBSETS_PER_OWNER",
     "READY_PAGE_MAX_BYTES",
@@ -373,8 +410,12 @@ __all__ = (
     "EligibilityKind",
     "PersistedBucketAddress",
     "bucket_name_for_address",
+    "bucket_priority_band",
     "compute_task_relative_position",
     "eligibility_key_for_machines",
     "owner_key_from_scope_key",
+    "page_max_sort_key",
+    "page_min_sort_key",
     "ready_owner_dir",
+    "stream_priority_prefix",
 )

@@ -377,8 +377,8 @@ Rules:
 - **Purpose:** Resource-scoped setup, inspection, and batch/topology operations (5 resource nouns):
   - `project`: `init`, `register`, `list`, `status`, `config <show|set|reset>`, `enable`, `disable`, `drain`, `remove`
   - `agent`: `init`, `start`, `stop`, `restart`, `status`, `run`, `name`, `config <show|set|idle-job>`, `reservations`, `diagnostics <active|history|repair>`
-  - `task`: `list` (`--view {default,progress,placement,overall}`, `--fields` drawn from the canonical 25-field `TASK_LIST_FIELDS` in `app/cli/parser.py` with generated `--fields` help and directly re-executable pagination continuation preserving `--view`/`--fields`/filters/`--page-size` using `--flag=<value>` for leading-hyphen values while the cursor stays presentation-independent; JSON includes `stop_reason`), `move` (`--front|--back`), `pause`, `resume`, `placement set` (`--group-pool|--worker`), `gather <TASK_ID> --worker <MACHINE>` (`--dry-run`, `--format {human,json}`), `ungather <TASK_ID>` (`--dry-run`, `--format {human,json}`), `dependencies <show|replace|add|remove>` (there is no `qexp run --gather`)
-  - `group`: `create`, `list`, `show`, `set`, `pause`, `resume`, `retry`, `cancel`, `wake`, `worker <list|set|drain|resume|remove>` (no 7-day Group auto-eviction: all published Groups remain visible)
+  - `task`: `list` (`--view {default,progress,placement,overall}`, `--fields` drawn from the canonical 25-field `TASK_LIST_FIELDS` in `app/cli/parser.py` with generated `--fields` help and directly re-executable pagination continuation preserving `--view`/`--fields`/filters/`--page-size` using `--flag=<value>` for leading-hyphen values while the cursor stays presentation-independent; JSON includes `stop_reason`), `move` (`--front|--back`), `pause`, `resume`, `expedite` (`[--clear] [--dry-run]`), `placement set` (`--group-pool|--worker`), `gather <TASK_ID> --worker <MACHINE>` (`--dry-run`, `--format {human,json}`), `ungather <TASK_ID>` (`--dry-run`, `--format {human,json}`), `dependencies <show|replace|add|remove>` (there is no `qexp run --gather`)
+  - `group`: `create` (`[--priority {low,normal,high}]`), `list`, `show`, `set` (`[--live-progress|--no-live-progress] [--priority {low,normal,high}]`), `pause`, `resume`, `retry`, `cancel`, `wake`, `worker <list|set|drain|resume|remove>` (no 7-day Group auto-eviction: all published Groups remain visible)
   - `machine`: `list`, `show`
 - **Naming rule (retained from product spec §16):** Create work with `run`; operate an existing
   object with `<resource> <action>` (or an Everyday verb).
@@ -474,7 +474,9 @@ Rules:
 - Phase handles (`@queued`, `@running`, `@blocked`, `@failed`) are the canonical bulk phase selectors.
   Use `cancel @queued` / `cancel @blocked` / `cancel @running`, `wait @blocked`, `retry @failed` (`@blocked` is rejected on ordinary `retry`), and `task move` / `task pause` / `task resume` / `task placement set` on `@queued` (unclaimed queued Tasks, including single-Task paused Tasks; Task names are rejected).
 - `qexp task gather <TASK_ID> --worker <MACHINE> [-p PATH] [--dry-run] [--format {human,json} | --json]` and `qexp task ungather <TASK_ID> [-p PATH] [--dry-run] [--format {human,json} | --json]` use `resolve_target(..., mode="write")` for a single Task (accepting exact Task ID, proven-unique prefix, or `@last`; rejecting names, globs, `@queued`, multiple targets, duplicate `--worker`, and invalid Machine names). `--dry-run` is strictly side-effect free (zero directories, lock files, generations, or repair requests created). Both reuse `TASK_QUEUE_CONTROL` exit/JSON envelope conventions for `applied` / `skipped` / `conflict` / `not_found` / `failed` outcomes, with JSON receipts (real and `--dry-run`) carrying `preserved_placement_mode` / `preserved_placement_machines` (restored automatically on ungather) and human receipts disclosing Project scope, preserved durable placement, and a scoped `Next: qexp queue --worker <MACHINE>` hint on `gather`.
-- `qexp run` (single-Task and `-f manifest.yaml`) and `qexp clone` support `--front` for front-of-queue `queue_rank` allocation and repeatable `--worker MACHINE` for explicit machine-set Task placement eligibility (`placement.mode = "machines"`), while `--workers` retains its Group Worker Set meaning.
+- `qexp run` (single-Task and `-f manifest.yaml`) and `qexp clone` support `--front` for front-of-queue `queue_rank` allocation, `--expedite` for single-Task urgency (`expedited=True`), and repeatable `--worker MACHINE` for explicit machine-set Task placement eligibility (`placement.mode = "machines"`), while `--workers` retains its Group Worker Set meaning. Batch manifests follow `CLI --expedite > task.expedited > defaults.expedited > False`.
+- `qexp task expedite <targets...> [--clear] [--dry-run]` accepts explicit Task IDs, proven-unique prefixes, or `@last` and rejects all phase handles (including `@queued`); `--dry-run` is strictly read-only.
+- `qexp group set <name>` accepts `--live-progress|--no-live-progress` and `--priority {low,normal,high}` and requires at least one flag: live-progress-only preserves `OutputKind.GROUP_PROGRESS_POLICY`, while passing `--priority` emits `OutputKind.GROUP_STATE_CHANGE` (rendering `priority` and applying to existing and future tasks).
 - Proven-unique prefixes keep highest precedence across both read-only and mutating commands so
   `qexp show <prefix>` and `qexp cancel <prefix>` never resolve to different Tasks. In read-only
   mode only, if a prefix scan is ambiguous or incomplete, resolution tries an exact unique Task
@@ -639,6 +641,12 @@ families:
 When changing human output or adding user-facing fields to a Core command, check sibling commands
 in the same family for shared concepts and protect the rendered output with exact plain-text and
 targeted ANSI regression tests exercised through CLI dispatch (§9).
+
+### 6.5 Queue Priority Output Contracts
+
+- **`qexp queue`:** `--worker <M>` renders candidates in exact 4-tuple `(role_rank, priority_band, queue_rank, task_id)` order matching machine `M`'s scheduler. Cross-machine aggregate view (no `--worker`) aligns with upstream per-machine `role_rank`-first truncation via `(0 if any_primary_observation else 1, priority_band, queue_rank, task_id)`. Human rows keep `normal` unobtrusive and surface explicit `expedited`, `high`, and `low` indicators; `#<rank>` remains the rank identifier.
+- **`qexp why` and `qexp show`:** Expose `group_priority`, `expedited`, `effective_priority` (`expedited` | `high` | `normal` | `low`), and `queue_rank` (human labels and JSON fields).
+- **`qexp group list` / `qexp group show`:** Include Group `priority` (`low` | `normal` | `high`).
 
 ---
 

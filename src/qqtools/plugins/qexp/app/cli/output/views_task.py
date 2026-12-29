@@ -1514,6 +1514,9 @@ def _render_task_show_impl(payload: Any, ctx: RenderContext, *, kind: OutputKind
     meta = [_resource_label(payload, known=data_known, empty=style.dash)]
     if group:
         meta.append(f"group {sanitize_text(group)}")
+    eff_prio = _unwrap_str(_get(payload, "effective_priority"))
+    if eff_prio and eff_prio != "normal":
+        meta.append(sanitize_text(eff_prio))
     if _get(payload, "paused"):
         meta.append("paused")
     if _coverage_tag(cov_state):
@@ -1654,6 +1657,9 @@ def _render_task_show_impl(payload: Any, ctx: RenderContext, *, kind: OutputKind
         extra: list[tuple[str, Any]] = [
             ("Observation state", obs_state),
             ("Lane", _get(payload, "lane")),
+            ("Group priority", _get(payload, "group_priority")),
+            ("Task expedited", _get(payload, "expedited")),
+            ("Effective priority", _get(payload, "effective_priority")),
             ("Queue rank", _get(payload, "queue_rank")),
             ("Dependencies", ", ".join(sanitize_text(_unwrap(d)) for d in _seq(_get(payload, "dependencies"))) or None),
         ]
@@ -1697,11 +1703,13 @@ def render_task_why(payload: Any, ctx: RenderContext) -> str:
     ready = bool(_get(payload, "ready"))
     g_state = _unwrap_str(_get(payload, "group_dispatch_state"))
     cov_tag = _coverage_tag(cov_state)
+    eff_prio = _unwrap_str(_get(payload, "effective_priority"))
     meta = [
         p
         for p in (
             f"group {sanitize_text(_get(payload, 'group_name'))}" if _get(payload, "group_name") else "",
             f"group {sanitize_text(g_state)}" if g_state and g_state.lower() != "active" else "",
+            sanitize_text(eff_prio) if eff_prio and eff_prio != "normal" else "",
             cov_tag if cov_tag and phase != cov_state else "",
         )
         if p
@@ -1782,6 +1790,10 @@ def render_task_why(payload: Any, ctx: RenderContext) -> str:
                 payload,
                 (
                     ("Ready", ready),
+                    ("Group priority", _get(payload, "group_priority")),
+                    ("Task expedited", _get(payload, "expedited")),
+                    ("Effective priority", _get(payload, "effective_priority")),
+                    ("Queue rank", _get(payload, "queue_rank")),
                     ("Attempt ID", _get(last_attempt, "attempt_id") if last_attempt is not None else None),
                     (
                         "Attempt reason",

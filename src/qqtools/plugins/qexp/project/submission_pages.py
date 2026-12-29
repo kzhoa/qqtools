@@ -115,6 +115,7 @@ _PLAN_ITEM_KEYS: Final[frozenset[str]] = frozenset(
         "rank_offset",
     }
 )
+_PLAN_ITEM_OPTIONAL_KEYS: Final[frozenset[str]] = frozenset({"expedited"})
 _PAGE_REF_KEYS: Final[frozenset[str]] = frozenset({"page_index", "ref", "item_count", "digest"})
 _INDEX_SHARD_REF_KEYS: Final[frozenset[str]] = frozenset({"shard_index", "ref", "item_count", "digest"})
 _PAGE_ENVELOPE_KEYS: Final[frozenset[str]] = frozenset({"schema_format", "kind", "op_id", "page_index", "items"})
@@ -347,6 +348,7 @@ class SubmissionTaskPlanItem:
     depends_on_task_ids: tuple[TaskId, ...] = ()
     depends_on_blob_ref: str | None = None
     rank_offset: int = 0
+    expedited: bool = False
 
     def __post_init__(self) -> None:
         _req_type("task_id", self.task_id, TaskId)
@@ -370,9 +372,10 @@ class SubmissionTaskPlanItem:
             raise RecordSizeError("depends_on_task_ids.bytes", dep_bytes, TASK_DEPENDS_ON_MAX_BYTES)
         object.__setattr__(self, "depends_on_task_ids", deps)
         require_strict_int(self.rank_offset, "rank_offset", min_value=0)
+        require_strict_bool(self.expedited, "expedited")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "task_id": self.task_id.value,
             "name": self.name,
             "group_seq_offset": self.group_seq_offset,
@@ -382,10 +385,21 @@ class SubmissionTaskPlanItem:
             "depends_on_blob_ref": self.depends_on_blob_ref,
             "rank_offset": self.rank_offset,
         }
+        if self.expedited:
+            payload["expedited"] = True
+        return payload
 
     @classmethod
     def from_dict(cls, data: object) -> SubmissionTaskPlanItem:
-        mapping = _req_keys(data, _PLAN_ITEM_KEYS, "submission_plan_item")
+        try:
+            mapping = require_mapping_exact_keys(
+                data,
+                _PLAN_ITEM_KEYS,
+                optional=_PLAN_ITEM_OPTIONAL_KEYS,
+                record_type="submission_plan_item",
+            )
+        except StrictJsonError as exc:
+            _fail("corrupt_submission_record", str(exc))
         try:
             task_id = TaskId(mapping["task_id"])
             raw_deps = mapping["depends_on_task_ids"]
@@ -400,6 +414,7 @@ class SubmissionTaskPlanItem:
                 depends_on_task_ids=tuple(TaskId(item) for item in raw_deps),
                 depends_on_blob_ref=mapping["depends_on_blob_ref"],
                 rank_offset=mapping["rank_offset"],
+                expedited=mapping.get("expedited", False),
             )
         except FailClosedError:
             raise
@@ -984,10 +999,12 @@ def plan_item_spills(
     depends_on_task_ids: Sequence[TaskId | str] = (),
     depends_on_blob_ref: str | None = None,
     rank_offset: int = 0,
+    expedited: bool = False,
     max_single_item_bytes: int | None = None,
 ) -> ItemSpillPlan:
     """Compute the exact spill/layout decision for one plan item without touching disk."""
     checked_task_id = _coerce_task_id(task_id)
+    require_strict_bool(expedited, "expedited")
     checked_placement = placement if type(placement) is TaskPlacement else _decode_placement(placement)
     resolved_spec_ref, spec_blob_payload = _plan_spec_ref_spill(spec_ref)
     sorted_deps = _validate_depends_ids(depends_on_task_ids, checked_task_id, sort_unique=True)
@@ -1023,6 +1040,7 @@ def plan_item_spills(
         depends_on_task_ids=sorted_deps,
         depends_on_blob_ref=resolved_depends_blob_ref,
         rank_offset=rank_offset,
+        expedited=expedited,
     )
     if max_single_item_bytes is not None and encoded_json_size(plan_item.to_dict()) > max_single_item_bytes:
         if plan_item.spec_ref.inline_spec is not None:
@@ -1054,6 +1072,7 @@ def plan_item_spills(
             depends_on_task_ids=sorted_deps,
             depends_on_blob_ref=resolved_depends_blob_ref,
             rank_offset=rank_offset,
+            expedited=expedited,
         )
 
     return ItemSpillPlan(
@@ -1225,6 +1244,7 @@ class SubmissionPagesStore:
             depends_on_task_ids=raw_item.get("depends_on_task_ids", ()),
             depends_on_blob_ref=raw_item.get("depends_on_blob_ref"),
             rank_offset=raw_item.get("rank_offset", 0),
+            expedited=raw_item.get("expedited", False),
         )
         item = spill_plan.plan_item
         if spill_plan.spec_blob_payload is not None:
@@ -1249,6 +1269,7 @@ class SubmissionPagesStore:
             depends_on_task_ids=item.depends_on_task_ids,
             depends_on_blob_ref=item.depends_on_blob_ref,
             rank_offset=item.rank_offset,
+            expedited=item.expedited,
             max_single_item_bytes=0,
         )
         if spill_plan.spec_blob_payload is not None:

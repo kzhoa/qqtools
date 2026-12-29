@@ -159,7 +159,9 @@ def _encode_value(value: object) -> Any:
     if is_dataclass(value) and not isinstance(value, type):
         if type(value) is kernel.AttemptId or (hasattr(value, "value") and len(fields(value)) == 1):
             return value.value
-        if hasattr(value, "to_dict") and not isinstance(value, _DictMixin):
+        if hasattr(value, "to_dict") and (
+            not isinstance(value, _DictMixin) or type(value).to_dict is not _DictMixin.to_dict
+        ):
             return value.to_dict()
         return _encode_dc(value)
     raise kernel.ValidationError("invalid_task_field", f"Unsupported value: {type(value).__name__}.")
@@ -411,15 +413,40 @@ class TaskSchedulingState(_DictMixin):
     paused: bool = False
     paused_at: str | None = None
     gather: kernel.GatherBinding | None = None
+    expedited: bool = False
 
     def __post_init__(self) -> None:
         _validate_annotated_fields(self)
         kernel.require_strict_int(self.queue_rank, "queue_rank")
         kernel.require_strict_int(self.ready_generation, "ready_generation", min_value=1)
         kernel.require_strict_bool(self.paused, "paused")
+        kernel.require_strict_bool(self.expedited, "expedited")
         _req_utc("paused_at", self.paused_at, optional=True)
         if self.paused != (self.paused_at is not None):
             raise kernel.ValidationError("invalid_paused_state", "paused must be True iff paused_at is set.")
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = _encode_dc(self, exclude=frozenset({"expedited"}))
+        if self.expedited:
+            payload["expedited"] = True
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: object) -> TaskSchedulingState:
+        required = frozenset({"queue_rank", "ready_generation", "paused", "paused_at", "gather"})
+        try:
+            mapping = storage.require_mapping_exact_keys(
+                data, required, optional=frozenset({"expedited"}), record_type="TaskSchedulingState"
+            )
+        except storage.StrictJsonError as exc:
+            raise kernel.FailClosedError(
+                "corrupt_task_record", str(exc), reason=project_reason(ProjectReasonCode.INVARIANT_VIOLATION)
+            ) from exc
+        hints = _cached_hints(cls)
+        kwargs = {name: _decode_value(val, hints[name], name) for name, val in mapping.items()}
+        if "expedited" not in kwargs:
+            kwargs["expedited"] = False
+        return cls(**kwargs)
 
 
 @dataclass(frozen=True, slots=True)

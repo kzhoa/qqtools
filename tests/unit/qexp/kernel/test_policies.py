@@ -24,6 +24,7 @@ from qqtools.plugins.qexp.kernel import (
     Generation,
     GroupDispatchState,
     GroupName,
+    GroupPriority,
     GroupRecord,
     Lane,
     MachineName,
@@ -46,12 +47,14 @@ from qqtools.plugins.qexp.kernel import (
     ValidationError,
     WorkerMember,
     WorkerState,
+    admission_role_rank,
     allocate_rank_block,
     bucket_address_for_task,
     bucket_matches_machine,
     candidate_sort_key,
     compute_usable_gpus,
     dispatch_blocker,
+    effective_priority_label,
     evaluate_dependency_gate,
     evaluate_gather_competitor_admission,
     evaluate_gather_policy,
@@ -62,6 +65,7 @@ from qqtools.plugins.qexp.kernel import (
     order_free_gpus_by_external_vram,
     parse_bucket_key,
     post_transition_eligibility,
+    priority_band,
     ranked_worker_error,
     task_gather_blocks_machine,
     task_local_scheduling_block,
@@ -661,6 +665,92 @@ def test_first_fit_select_order_and_gather_barrier() -> None:
     assert chosen_under_gather == cpu_task
 
 
+def test_priority_helpers_and_validation() -> None:
+    assert admission_role_rank(AdmissionRole.PRIMARY) == 0
+    assert admission_role_rank(AdmissionRole.BORROW) == 1
+    with pytest.raises(ValidationError):
+        admission_role_rank("primary")  # type: ignore[arg-type]
+
+    assert priority_band(GroupPriority.HIGH) == 1
+    assert priority_band(GroupPriority.NORMAL) == 2
+    assert priority_band(GroupPriority.LOW) == 3
+    assert priority_band("high") == 1
+    assert priority_band("normal") == 2
+    assert priority_band("low") == 3
+    assert priority_band(GroupPriority.LOW, expedited=True) == 0
+
+    assert effective_priority_label(GroupPriority.HIGH) == "high"
+    assert effective_priority_label("normal") == "normal"
+    assert effective_priority_label(GroupPriority.LOW) == "low"
+    assert effective_priority_label("low", expedited=True) == "expedited"
+
+    # Invalid group_priority must fail even when expedited=True.
+    for bad_priority in ("urgent", "HIGH", "", 1, True, None):
+        with pytest.raises(ValidationError) as exc_info:
+            priority_band(bad_priority, expedited=True)  # type: ignore[arg-type]
+        assert exc_info.value.code == "invalid_group_priority"
+        with pytest.raises(ValidationError) as exc_info:
+            effective_priority_label(bad_priority, expedited=True)  # type: ignore[arg-type]
+        assert exc_info.value.code == "invalid_group_priority"
+
+    # Non-bool expedited must fail strictly.
+    for bad_exp in (1, 0, "true", None):
+        with pytest.raises(ValidationError):
+            priority_band(GroupPriority.NORMAL, expedited=bad_exp)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            effective_priority_label(GroupPriority.NORMAL, expedited=bad_exp)  # type: ignore[arg-type]
+
+
+def test_candidate_sort_key_and_first_fit_priority_order() -> None:
+    def _cand(
+        tid: TaskId,
+        *,
+        role: AdmissionRole,
+        band: int,
+        rank: int,
+        gpus: int = 1,
+    ) -> Candidate:
+        return Candidate(
+            task_id=tid,
+            task_revision=Revision(1),
+            ready_generation=Generation(1),
+            lane=Lane.GPU,
+            admission_role=role,
+            requested_gpus=gpus,
+            group_name=G_MAIN,
+            queue_rank=rank,
+            priority_band=band,
+        )
+
+    with pytest.raises(ValidationError):
+        _cand(TID_1, role=AdmissionRole.PRIMARY, band=-1, rank=0)
+    with pytest.raises(ValidationError):
+        _cand(TID_1, role=AdmissionRole.PRIMARY, band=4, rank=0)
+    with pytest.raises(ValidationError):
+        _cand(TID_1, role=AdmissionRole.PRIMARY, band=True, rank=0)  # type: ignore[arg-type]
+
+    borrow_exp = _cand(TID_1, role=AdmissionRole.BORROW, band=0, rank=0)
+    primary_low = _cand(TID_2, role=AdmissionRole.PRIMARY, band=3, rank=99)
+    primary_high_wide = _cand(TID_3, role=AdmissionRole.PRIMARY, band=1, rank=10, gpus=4)
+    primary_normal = _cand(TID_4, role=AdmissionRole.PRIMARY, band=2, rank=5, gpus=2)
+
+    assert candidate_sort_key(primary_low) == (0, 3, 99, TID_2.value)
+    assert candidate_sort_key(borrow_exp) == (1, 0, 0, TID_1.value)
+    assert candidate_sort_key(primary_low) < candidate_sort_key(borrow_exp)
+
+    # Primary always beats borrow, even when borrow is expedited and earlier in queue_rank.
+    assert first_fit_select([borrow_exp, primary_low], free_gpu_capacity=2, free_cpu_capacity=0) == primary_low
+    # First-fit still skips a wide high-priority task to run a fitting normal-priority task.
+    assert (
+        first_fit_select(
+            [borrow_exp, primary_low, primary_high_wide, primary_normal],
+            free_gpu_capacity=2,
+            free_cpu_capacity=0,
+        )
+        == primary_normal
+    )
+
+
 def test_first_fit_select_same_group_gather_protection() -> None:
     mv_six = MachineView(machine_name=M_A, visible_gpus=(0, 1, 2, 3, 4, 5), unreserved_gpu_capacity=6)
 
@@ -1083,7 +1173,7 @@ EXPECTED_KERNEL_EXPORTS: frozenset[str] = frozenset(
         "WorkBudget",
         "WorkBudgetPolicy",
         "WorkBudgetState",
-        # models.py (47)
+        # models.py (50)
         "ENV_KEY_RE",
         "RESERVED_ENV_KEYS",
         "RESERVED_ENV_PREFIXES",
@@ -1099,10 +1189,12 @@ EXPECTED_KERNEL_EXPORTS: frozenset[str] = frozenset(
         "Candidate",
         "DependencyGate",
         "DependencyGateState",
+        "EffectivePriority",
         "Exhausted",
         "ExternalVramPolicy",
         "GatherBinding",
         "GroupDispatchState",
+        "GroupPriority",
         "GroupRecord",
         "IdleJobState",
         "Lane",
@@ -1117,6 +1209,7 @@ EXPECTED_KERNEL_EXPORTS: frozenset[str] = frozenset(
         "RepairScope",
         "Selected",
         "SelectionContext",
+        "SelectionKey",
         "SelectionOutcome",
         "TaskControl",
         "TaskEnvSpec",
@@ -1131,7 +1224,7 @@ EXPECTED_KERNEL_EXPORTS: frozenset[str] = frozenset(
         "WorkerState",
         "is_reserved_env_key",
         "is_valid_env_key",
-        # policies.py (32)
+        # policies.py (35)
         "EVIDENCE_MAX_BYTES",
         "WINNER_PROOF_NONCE_MAX_BYTES",
         "GatherCompetitorDecision",
@@ -1141,12 +1234,14 @@ EXPECTED_KERNEL_EXPORTS: frozenset[str] = frozenset(
         "PrerequisiteStatus",
         "PrimaryDemandState",
         "QuiescenceState",
+        "admission_role_rank",
         "allocate_rank_block",
         "bucket_address_for_task",
         "bucket_matches_machine",
         "candidate_sort_key",
         "compute_usable_gpus",
         "dispatch_blocker",
+        "effective_priority_label",
         "estimate_launch_intent_max_bytes",
         "evaluate_dependency_gate",
         "evaluate_gather_competitor_admission",
@@ -1158,6 +1253,7 @@ EXPECTED_KERNEL_EXPORTS: frozenset[str] = frozenset(
         "order_free_gpus_by_external_vram",
         "parse_bucket_key",
         "post_transition_eligibility",
+        "priority_band",
         "ranked_worker_error",
         "reduce_dependency_gate_state",
         "task_gather_blocks_machine",
@@ -1174,7 +1270,7 @@ def test_t1_kernel_nine_file_facade_and_purity() -> None:
     assert py_files == sorted(["__init__.py", *(f"{m}.py" for m in _KERNEL_MODULES)])
 
     facade_all = tuple(kernel.__all__)
-    assert len(facade_all) == len(set(facade_all)) == len(EXPECTED_KERNEL_EXPORTS) == 183
+    assert len(facade_all) == len(set(facade_all)) == len(EXPECTED_KERNEL_EXPORTS) == 189
     assert not any(name.startswith("_") for name in facade_all)
     assert set(facade_all) == EXPECTED_KERNEL_EXPORTS
 

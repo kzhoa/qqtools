@@ -312,7 +312,9 @@ def _parse_upsert(
     owner: str, d: cov.MonotonicDelta
 ) -> tuple[_layout.PersistedBucketAddress, _layout.BucketEntry, object]:
     try:
-        p = _storage.require_mapping_exact_keys(d.payload, _UPSERT_KEYS, optional={"machines"}, record_type="ready")
+        p = _storage.require_mapping_exact_keys(
+            d.payload, _UPSERT_KEYS, optional={"machines", "expedited"}, record_type="ready"
+        )
     except _storage.StrictJsonError as exc:
         raise kernel.ValidationError("invalid_ready_delta_payload", str(exc)) from exc
     e = _layout.BucketEntry(
@@ -320,7 +322,9 @@ def _parse_upsert(
     )
     if p["task_id"] != d.entity_id or e.monotonic_key != d.monotonic_key:
         raise kernel.ValidationError("delta_target_mismatch", "Delta entity/monotonic key disagrees with payload.")
-    return _layout.PersistedBucketAddress(owner, p["eligibility_key"], p["lane"], p["width"]), e, p.get("machines")
+    expedited = kernel.require_strict_bool(p.get("expedited", False), "expedited")
+    addr = _layout.PersistedBucketAddress(owner, p["eligibility_key"], p["lane"], p["width"], expedited=expedited)
+    return addr, e, p.get("machines")
 
 
 def _chk_seq(seq: object, label: str, cls: type[Any]) -> None:
@@ -787,7 +791,7 @@ def _ready_task_bucket_row(
     elig, sid, ordered = _layout.eligibility_key_for_machines(machines)
     lane, spec = task.spec_ref.lane.value, task.spec_ref
     width = spec.requested_gpus if lane == "gpu" else (spec.requested_cpus or 0)
-    addr = _layout.PersistedBucketAddress(owner, elig, lane, width)
+    addr = _layout.PersistedBucketAddress(owner, elig, lane, width, expedited=task.scheduling.expedited)
     entry = _layout.BucketEntry(task.scheduling.queue_rank, task.task_id, task.scheduling.ready_generation, rev)
     return {
         "bucket_name": addr.bucket_name,

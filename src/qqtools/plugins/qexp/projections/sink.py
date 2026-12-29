@@ -80,6 +80,7 @@ def _ready_upsert(agg: project.TaskAggregate, tx: kernel.TxId, rev: int) -> _cov
         "eligibility_key": elig,
         "lane": lane,
         "width": sp.requested_gpus if lane == "gpu" else (sp.requested_cpus or 0),
+        "expedited": agg.scheduling.expedited,
         **({"machines": list(ordered)} if sid is not None else {}),
     }
     return _cov.MonotonicDelta(tx_id=tx, entity_id=agg.task_id.value, source_rev=(rev, 0), op="upsert", payload=pl)

@@ -432,6 +432,10 @@ class TaskReadinessExplanation:
     blocking_dependencies: tuple[str, ...]
     satisfied_dependencies: tuple[str, ...]
     coverage: _cov.CoverageEnvelope
+    group_priority: str | None = None
+    expedited: bool = False
+    effective_priority: str | None = None
+    queue_rank: int | None = None
 
     def __post_init__(self) -> None:
         _require_type("task_id", self.task_id, str)
@@ -448,6 +452,11 @@ class TaskReadinessExplanation:
         for attr in ("reasons", "blocking_dependencies", "satisfied_dependencies"):
             object.__setattr__(self, attr, _typed_tuple(attr, getattr(self, attr), str))
         _require_type("coverage", self.coverage, _cov.CoverageEnvelope)
+        _require_type("group_priority", self.group_priority, str, opt=True)
+        kernel.require_strict_bool(self.expedited, "expedited")
+        _require_type("effective_priority", self.effective_priority, str, opt=True)
+        if self.queue_rank is not None:
+            kernel.require_strict_int(self.queue_rank, "queue_rank")
 
 
 class _BudgetedIo:
@@ -2714,9 +2723,15 @@ class ObservationQueryStore:
         if task.scheduling.paused:
             reasons.append("task_paused")
         group_state: str | None = None
+        group_priority: str | None = "normal"
         if task.group_name is not None:
-            group_state, grp_reasons = self._check_group_state(task, task_scope, _record)
+            group_state, group_priority, grp_reasons = self._check_group_state(task, task_scope, _record)
             reasons.extend(grp_reasons)
+        expedited = task.scheduling.expedited
+        if group_priority is not None:
+            effective_priority: str | None = kernel.effective_priority_label(group_priority, expedited=expedited)
+        else:
+            effective_priority = "expedited" if expedited else None
         dep_reasons, blocking, satisfied = self._check_dependencies(task, task_scope, _record)
         reasons.extend(dep_reasons)
         degraded = next((e for e in verdicts if e.state is _cov.CoverageState.UNVERIFIED), None) or next(
@@ -2742,11 +2757,15 @@ class ObservationQueryStore:
             tuple(sorted(blocking)),
             tuple(sorted(satisfied)),
             env,
+            group_priority=group_priority,
+            expedited=expedited,
+            effective_priority=effective_priority,
+            queue_rank=task.scheduling.queue_rank,
         )
 
     def _check_group_state(
         self, task: project.TaskAggregate, task_scope: kernel.ScopeKey, record_env: Any
-    ) -> tuple[str | None, list[str]]:
+    ) -> tuple[str | None, str | None, list[str]]:
         assert task.group_name is not None
         try:
             group = self._reader.read_group(task.group_name, ensure_durable=False)
@@ -2754,9 +2773,9 @@ class ObservationQueryStore:
             raise
         except _READ_ERRORS as exc:
             record_env(_err_env(exc, (task_scope,)))
-            return None, ["group_unreadable"]
+            return None, None, ["group_unreadable"]
         if group is None:
-            return None, ["group_missing"]
+            return None, None, ["group_missing"]
         found: list[str] = []
         if group.dispatch_state != "active":
             found.append(f"group_{group.dispatch_state}")
@@ -2764,7 +2783,7 @@ class ObservationQueryStore:
             b.state == "active" and task.group_seq <= b.high_watermark for b in group.cancellation_barriers
         ):
             found.append("group_cancellation_barrier")
-        return group.dispatch_state, found
+        return group.dispatch_state, group.priority.value, found
 
 
 __all__ = (

@@ -356,6 +356,14 @@ _EXPECTED_99_LEAVES: tuple[
         CommandAudience.NORMAL,
     ),
     (
+        ("task", "expedite"),
+        ContextKind.PROJECT_WRITE,
+        frozenset({OutputMode.FINITE}),
+        "task_expedite",
+        frozenset({"task-queue-control"}),
+        CommandAudience.NORMAL,
+    ),
+    (
         ("task", "placement", "set"),
         ContextKind.PROJECT_WRITE,
         frozenset({OutputMode.FINITE}),
@@ -449,7 +457,7 @@ _EXPECTED_99_LEAVES: tuple[
         ContextKind.PROJECT_WRITE,
         frozenset({OutputMode.FINITE}),
         "group_set",
-        frozenset({"group-progress-policy"}),
+        frozenset({"group-progress-policy", "group-state-change"}),
         CommandAudience.NORMAL,
     ),
     (
@@ -896,7 +904,7 @@ _EXPECTED_61_OUTPUT_KINDS: frozenset[str] = frozenset(
 def test_exact_99_leaves_and_specs() -> None:
     parser = build_parser()
     leaves = iter_leaf_parsers(parser)
-    assert len(_EXPECTED_99_LEAVES) == 99
+    assert len(_EXPECTED_99_LEAVES) == 100
     expected_paths = {row[0] for row in _EXPECTED_99_LEAVES}
     assert set(leaves) == expected_paths, (
         f"missing={sorted(expected_paths - set(leaves))} extra={sorted(set(leaves) - expected_paths)}"

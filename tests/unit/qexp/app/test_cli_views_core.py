@@ -1095,7 +1095,7 @@ def test_r1_fixes_real_producer_dtos_and_edge_cases() -> None:
     )
     assert "Machines" in q_real
     assert "g3  [ □ 1/1 unreserved ]  1 waiting" in q_real
-    assert "GPU queue (1)  rank order (first-fit)" in q_real
+    assert "GPU queue (1)  dispatch order (first-fit)" in q_real
     assert "#1  t-q-1  train-a  1G" in q_real
     assert "group sweep · waiting for capacity · GPU busy" in q_real
     assert "Gather: g3: ARMING" in q_real
@@ -1422,7 +1422,7 @@ def test_visual_polish_queue_lanes_ps_hero_submission_and_why() -> None:
     assert "GPU 0" not in wide and "GPU 1" not in wide  # never fabricate per-device occupancy
     assert "Machines" in wide
     assert "gpu-01  [ ■□ 1/2 unreserved ]  2 waiting" in wide
-    assert "GPU queue (2)  rank order (first-fit)" in wide
+    assert "GPU queue (2)  dispatch order (first-fit)" in wide
     assert wide.index("t-front-0001") < wide.index("t-second-002")
     assert "waiting for GPUs" in wide
     assert "Waiting on dependencies" in wide
@@ -1501,7 +1501,7 @@ def test_visual_polish_queue_lanes_ps_hero_submission_and_why() -> None:
     # Strict ASCII mode emits ZERO non-ASCII characters across core views
     ascii_ctx = RenderContext(format="human", details=False, color=True, unicode=False, terminal_width=100, is_tty=True)
     ascii_q = strip_ansi(views_queue.render_queue(q_view, ascii_ctx))
-    assert "GPU queue (2)  rank order (first-fit)" in ascii_q and "◀═" not in ascii_q
+    assert "GPU queue (2)  dispatch order (first-fit)" in ascii_q and "◀═" not in ascii_q
     assert "[ #. 1/2 unreserved ]" in ascii_q
     assert all(ord(c) < 128 for c in ascii_q)
     assert all(

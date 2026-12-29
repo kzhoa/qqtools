@@ -16,6 +16,7 @@ from . import inspect as _inspect
 from . import layout
 from .index import ReadyIndex, ReadyOwnerManifest
 
+_BestCandidate = tuple[int, int, int, str, str]
 LaneLiteral = Literal["gpu", "cpu"]
 QuiescenceMode = Literal["binding_dormancy", "idle_job_probe", "scheduling_readiness", "normal"]
 QuiescenceVerdict = Literal["quiescent", "active", "unresolved"]
@@ -302,6 +303,10 @@ class _OwnerContext:
     manifest: ReadyOwnerManifest | None
 
 
+def _owner_group_priority(owner_ctx: _OwnerContext) -> kernel.GroupPriority:
+    return owner_ctx.group.priority if owner_ctx.group is not None else kernel.GroupPriority.NORMAL
+
+
 @dataclass(slots=True)
 class _BucketCursor:
     owner_ctx: _OwnerContext
@@ -315,7 +320,7 @@ class _BucketCursor:
 
 @dataclass(frozen=True, slots=True)
 class _PendingDep:
-    task_key: tuple[int, int, str]
+    task_key: kernel.SelectionKey
     bucket_key: str
     bucket_rev: int
     task_id: str
@@ -367,7 +372,7 @@ class _ScanState:
     min_aggregation_needed: int | None = None
     min_exceeded_visible_needed: int | None = None
     budget_hit: bool = False
-    last_key: tuple[int, int, str] | None = None
+    last_key: kernel.SelectionKey | None = None
     pending_dep: _PendingDep | None = None
     gather_pending_dep: _PendingDep | None = None
     page_hints: dict[str, tuple[int, int, str]] | None = None
@@ -375,7 +380,7 @@ class _ScanState:
     owner_offset: int | None = None
     owner_batch_end: int | None = None
     owner_vector_digest: str | None = None
-    best_candidate: tuple[int, int, str, str] | None = None
+    best_candidate: _BestCandidate | None = None
     gather_blocked: bool = False
 
     def note_waiting(self, task_id: kernel.TaskId, scope_keys: Sequence[kernel.ScopeKey]) -> None:
@@ -482,12 +487,13 @@ class _ScanOutcome:
     gather_blocked: bool
 
 
-def _parse_task_key(raw: object, label: str) -> tuple[int, int, str]:
-    if type(raw) not in (list, tuple) or len(raw) != 3:
-        raise kernel.ValidationError("invalid_continuation", f"{label} must be a 3-item sequence.")
+def _parse_task_key(raw: object, label: str) -> kernel.SelectionKey:
+    if type(raw) not in (list, tuple) or len(raw) != 4:
+        raise kernel.ValidationError("invalid_continuation", f"{label} must be a 4-item sequence.")
     role_rank = kernel.require_strict_int(raw[0], f"{label}[0]", min_value=0, max_value=1)
-    queue_rank = kernel.require_strict_int(raw[1], f"{label}[1]")
-    return (role_rank, queue_rank, kernel.TaskId(raw[2]).value)
+    priority_band = kernel.require_strict_int(raw[1], f"{label}[1]", min_value=0, max_value=3)
+    queue_rank = kernel.require_strict_int(raw[2], f"{label}[2]")
+    return (role_rank, priority_band, queue_rank, kernel.TaskId(raw[3]).value)
 
 
 def _parse_obs_versions(raw: object, label: str) -> dict[str, tuple[str, int]]:
@@ -586,6 +592,7 @@ def _scan_digest(
         for e in sorted(vector.all_entries(), key=lambda x: x.scope_key.value)
     ]
     inputs: dict[str, Any] = {
+        "order_v2": True,
         "owners": payload,
         "machine": machine.machine_name.value,
         "lanes": sorted(lanes),
@@ -610,7 +617,7 @@ def _scan_digest(
 def _parse_continuation(
     continuation: Mapping[str, Any] | None,
 ) -> tuple[
-    tuple[int, int, str] | None,
+    kernel.SelectionKey | None,
     dict[str, tuple[int, int, str]],
     _PendingDep | None,
     _PendingDep | None,
@@ -619,7 +626,7 @@ def _parse_continuation(
     int,
     int | None,
     str | None,
-    tuple[int, int, str, str] | None,
+    _BestCandidate | None,
     int | None,
     int | None,
     dict[str, int],
@@ -669,13 +676,13 @@ def _parse_continuation(
     if raw_ovd is not None and (type(raw_ovd) is not str or not raw_ovd):
         raise kernel.ValidationError("invalid_continuation", "owner_vector_digest must be a non-empty str.")
     raw_best = continuation.get("best_candidate")
-    best_candidate: tuple[int, int, str, str] | None = None
+    best_candidate: _BestCandidate | None = None
     if raw_best is not None:
-        if type(raw_best) not in (list, tuple) or len(raw_best) != 4:
-            raise kernel.ValidationError("invalid_continuation", "best_candidate must be a 4-item sequence.")
-        role_rank, queue_rank, tid_val = _parse_task_key(raw_best[:3], "best_candidate")
-        scope_val = kernel.ScopeKey(raw_best[3]).value
-        best_candidate = (role_rank, queue_rank, tid_val, scope_val)
+        if type(raw_best) not in (list, tuple) or len(raw_best) != 5:
+            raise kernel.ValidationError("invalid_continuation", "best_candidate must be a 5-item sequence.")
+        role_rank, priority_band, queue_rank, tid_val = _parse_task_key(raw_best[:4], "best_candidate")
+        scope_val = kernel.ScopeKey(raw_best[4]).value
+        best_candidate = (role_rank, priority_band, queue_rank, tid_val, scope_val)
     raw_min_agg = continuation.get("min_aggregation_needed")
     min_agg = (
         None if raw_min_agg is None else kernel.require_strict_int(raw_min_agg, "min_aggregation_needed", min_value=0)
@@ -968,7 +975,7 @@ class QueueEngine:
                     scope_key=scope_key,
                     owner_key=owner_key,
                     admission_role=role,
-                    role_rank=0 if role is kernel.AdmissionRole.PRIMARY else 1,
+                    role_rank=kernel.admission_role_rank(role),
                     group=group,
                     worker_entry=worker_entry,
                     manifest=manifest,
@@ -1077,13 +1084,22 @@ class QueueEngine:
         scan_state: _ScanState,
         max_hydrations: int | None,
         *,
-        task_key: tuple[int, int, str] | None = None,
+        task_key: kernel.SelectionKey | None = None,
         bucket_key: str = "",
         bucket_rev: int = 0,
         budget: kernel.WorkBudget | None = None,
     ) -> tuple[kernel.DependencyGateState | None, tuple[kernel.ScopeKey, ...]]:
         prereqs = _inspect.read_task_prereqs(task, self._reader)
-        resolved_key = task_key if task_key is not None else (0, task.scheduling.queue_rank, task.task_id.value)
+        resolved_key = (
+            task_key
+            if task_key is not None
+            else (
+                0,
+                layout.bucket_priority_band(kernel.GroupPriority.NORMAL, expedited=task.scheduling.expedited),
+                task.scheduling.queue_rank,
+                task.task_id.value,
+            )
+        )
         return self._hydrate_prereqs(
             resolved_key,
             bucket_key,
@@ -1118,7 +1134,7 @@ class QueueEngine:
         machine: kernel.MachineName,
         lanes: frozenset[str],
         scan_state: _ScanState,
-        after_key: tuple[int, int, str] | None,
+        after_key: kernel.SelectionKey | None,
         page_hints: Mapping[str, tuple[int, int, str]],
     ) -> list[tuple[Any, ...]] | None:
         heap: list[tuple[Any, ...]] = []
@@ -1126,9 +1142,15 @@ class QueueEngine:
         for owner_idx, owner_ctx in enumerate(owners):
             if after_key is not None and owner_ctx.role_rank < after_key[0]:
                 continue
+            group_priority = _owner_group_priority(owner_ctx)
             buckets = sorted(owner_ctx.manifest.buckets.items()) if owner_ctx.manifest else ()
             for bucket_name, meta in buckets:
                 if meta.address.lane not in lanes or not meta.page_refs:
+                    continue
+                prefix = layout.stream_priority_prefix(
+                    owner_ctx.role_rank, group_priority, expedited=meta.address.expedited
+                )
+                if after_key is not None and prefix < after_key[:2]:
                     continue
                 matched = _inspect.bucket_matches(
                     meta.address.eligibility_key,
@@ -1145,26 +1167,20 @@ class QueueEngine:
                 if not matched:
                     continue
                 after_sort_key = (
-                    (after_key[1], after_key[2])
-                    if (after_key is not None and owner_ctx.role_rank == after_key[0])
-                    else None
+                    (after_key[2], after_key[3]) if (after_key is not None and prefix == after_key[:2]) else None
                 )
                 page_idx = 0
                 if after_sort_key is not None:
                     while page_idx < len(meta.page_refs):
-                        ref_max = (
-                            int(meta.page_refs[page_idx].max_key[0]),
-                            str(meta.page_refs[page_idx].max_key[1]),
-                        )
-                        if ref_max > after_sort_key:
+                        if layout.page_max_sort_key(meta.page_refs[page_idx]) > after_sort_key:
                             break
                         page_idx += 1
                     if page_idx >= len(meta.page_refs):
                         continue
                 ref = meta.page_refs[page_idx]
-                sort_key = (int(ref.min_key[0]), str(ref.min_key[1]))
+                sort_key = layout.page_min_sort_key(ref)
                 if after_sort_key is not None and sort_key <= after_sort_key:
-                    ref_max = (int(ref.max_key[0]), str(ref.max_key[1]))
+                    ref_max = layout.page_max_sort_key(ref)
                     hint = page_hints.get(f"{owner_ctx.owner_key}/{bucket_name}")
                     if hint is not None and hint[0] == meta.revision:
                         hint_key = (hint[1], hint[2])
@@ -1174,7 +1190,7 @@ class QueueEngine:
                         sort_key = after_sort_key
                 cursor = _BucketCursor(owner_ctx, owner_idx, bucket_name, meta, page_idx)
                 heapq.heappush(
-                    heap, (owner_ctx.role_rank, sort_key[0], sort_key[1], _HEAP_PAGE, owner_idx, seq, cursor)
+                    heap, (prefix[0], prefix[1], sort_key[0], sort_key[1], _HEAP_PAGE, owner_idx, seq, cursor)
                 )
                 seq += 1
         return heap
@@ -1182,23 +1198,27 @@ class QueueEngine:
     def _collect_page_hints(
         self,
         heap: Sequence[tuple[Any, ...]],
-        last_key: tuple[int, int, str] | None,
+        last_key: kernel.SelectionKey | None,
         incoming_hints: Mapping[str, tuple[int, int, str]],
         pending_dep: _PendingDep | None = None,
     ) -> dict[str, tuple[int, int, str]]:
         if last_key is None:
             return {}
-        after_sort_key = (last_key[1], last_key[2])
+        after_sort_key = (last_key[2], last_key[3])
         hints: dict[str, tuple[int, int, str]] = {}
-        for role_rank, qrank, tid, kind, _owner_idx, _seq, cursor in heap:
-            if role_rank != last_key[0]:
+        for role_rank, band, qrank, tid, kind, _owner_idx, _seq, cursor in heap:
+            if (role_rank, band) != last_key[:2]:
                 continue
             bkey = f"{cursor.owner_ctx.owner_key}/{cursor.bucket_name}"
             ref = cursor.meta.page_refs[cursor.page_idx]
-            ref_min = (int(ref.min_key[0]), str(ref.min_key[1]))
-            ref_max = (int(ref.max_key[0]), str(ref.max_key[1]))
-            if pending_dep is not None and bkey == pending_dep.bucket_key and role_rank == pending_dep.task_key[0]:
-                pending_key = (pending_dep.task_key[1], pending_dep.task_key[2])
+            ref_min = layout.page_min_sort_key(ref)
+            ref_max = layout.page_max_sort_key(ref)
+            if (
+                pending_dep is not None
+                and bkey == pending_dep.bucket_key
+                and (role_rank, band) == pending_dep.task_key[:2]
+            ):
+                pending_key = (pending_dep.task_key[2], pending_dep.task_key[3])
                 if after_sort_key < pending_key:
                     hints[bkey] = (cursor.meta.revision, pending_key[0], pending_key[1])
                 continue
@@ -1209,8 +1229,8 @@ class QueueEngine:
                 inc = incoming_hints.get(bkey)
                 if inc is not None and inc[0] == cursor.meta.revision and after_sort_key < (inc[1], inc[2]) <= ref_max:
                     hints[bkey] = inc
-        if pending_dep is not None and pending_dep.bucket_key not in hints and pending_dep.task_key[0] == last_key[0]:
-            pending_key = (pending_dep.task_key[1], pending_dep.task_key[2])
+        if pending_dep is not None and pending_dep.bucket_key not in hints and pending_dep.task_key[:2] == last_key[:2]:
+            pending_key = (pending_dep.task_key[2], pending_dep.task_key[3])
             if after_sort_key < pending_key:
                 hints[pending_dep.bucket_key] = (pending_dep.bucket_rev, pending_key[0], pending_key[1])
         return hints
@@ -1221,6 +1241,8 @@ class QueueEngine:
         owner_ctx: _OwnerContext,
         machine: kernel.MachineName,
         scan_state: _ScanState,
+        *,
+        entry_expedited: bool = False,
     ) -> tuple[project.TaskAggregate | None, bool]:
         task = self._reader.read_task(entry.task_id, ensure_durable=False)
         if task is None:
@@ -1232,8 +1254,8 @@ class QueueEngine:
         bad_placement = task.placement.mode is kernel.PlacementMode.MACHINES and machine not in task.placement.machines
         if (
             _inspect.task_control_ineligible(task)
-            or (task.scheduling.ready_generation, task.scheduling.queue_rank)
-            != (entry.ready_generation, entry.queue_rank)
+            or (task.scheduling.ready_generation, task.scheduling.queue_rank, task.scheduling.expedited)
+            != (entry.ready_generation, entry.queue_rank, entry_expedited)
             or bad_gather
             or bad_placement
         ):
@@ -1283,6 +1305,9 @@ class QueueEngine:
             worker_scheduling_role=owner_ctx.admission_role if worker else None,
             gpu_limit_gpus=worker.gpu_limit_gpus if worker else None,
             queue_rank=task.scheduling.queue_rank,
+            priority_band=layout.bucket_priority_band(
+                _owner_group_priority(owner_ctx), expedited=task.scheduling.expedited
+            ),
         )
 
     def _check_gather_admission(
@@ -1403,7 +1428,10 @@ class QueueEngine:
                     observed_prereq_entries=scan_state.observed_prereq_entries,
                     limit_blocked_group_usage={},
                 )
-                target_key = (0, target.scheduling.queue_rank, target.task_id.value)
+                target_band = layout.bucket_priority_band(
+                    kernel.GroupPriority.NORMAL, expedited=target.scheduling.expedited
+                )
+                target_key = (0, target_band, target.scheduling.queue_rank, target.task_id.value)
                 target_rev = 0 if target.rev is None else target.rev.value
                 live_prereqs = _inspect.read_task_prereqs(target, self._reader)
                 gather_max_hydrations = (
@@ -1597,7 +1625,7 @@ class QueueEngine:
                 if options.max_task_hydrations is not None and scan_state.hydrations >= options.max_task_hydrations:
                     scan_state.budget_hit = True
                     break
-                top_kind = heap[0][3]
+                top_kind = heap[0][4]
                 if top_kind == _HEAP_PAGE:
                     if options.max_page_reads is not None and scan_state.page_reads >= options.max_page_reads:
                         scan_state.pending_dep = resume_pending_dep
@@ -1610,7 +1638,7 @@ class QueueEngine:
                             scan_state.pending_dep = resume_pending_dep
                             scan_state.budget_hit = True
                             break
-                    role_rank, _qk, _tk, _kind, owner_idx, _seq, cursor = heapq.heappop(heap)
+                    role_rank, band, _qk, _tk, _kind, owner_idx, _seq, cursor = heapq.heappop(heap)
                     scan_state.page_reads += 1
                     try:
                         raw_entries = self._read_bucket_page(cursor.owner_ctx, cursor.meta.page_refs[cursor.page_idx])
@@ -1618,7 +1646,9 @@ class QueueEngine:
                         if page_res is not None:
                             page_res.commit(actual_operations=1)
                     after_sort_key = (
-                        (after_key[1], after_key[2]) if (after_key is not None and role_rank == after_key[0]) else None
+                        (after_key[2], after_key[3])
+                        if (after_key is not None and (role_rank, band) == after_key[:2])
+                        else None
                     )
                     filtered = (
                         tuple(item for item in raw_entries if item.sort_key > after_sort_key)
@@ -1640,6 +1670,7 @@ class QueueEngine:
                             heap,
                             (
                                 role_rank,
+                                band,
                                 first.queue_rank,
                                 first.task_id.value,
                                 _HEAP_ENTRY,
@@ -1651,7 +1682,7 @@ class QueueEngine:
                         seq += 1
                     elif cursor.page_idx + 1 < len(cursor.meta.page_refs):
                         next_idx = cursor.page_idx + 1
-                        next_ref = cursor.meta.page_refs[next_idx]
+                        nq, nt = layout.page_min_sort_key(cursor.meta.page_refs[next_idx])
                         next_cursor = _BucketCursor(
                             cursor.owner_ctx, owner_idx, cursor.bucket_name, cursor.meta, next_idx
                         )
@@ -1659,8 +1690,9 @@ class QueueEngine:
                             heap,
                             (
                                 role_rank,
-                                int(next_ref.min_key[0]),
-                                str(next_ref.min_key[1]),
+                                band,
+                                nq,
+                                nt,
                                 _HEAP_PAGE,
                                 owner_idx,
                                 seq,
@@ -1670,11 +1702,11 @@ class QueueEngine:
                         seq += 1
                     continue
 
-                role_rank, queue_rank, task_str, _kind, owner_idx, _seq, cursor = heapq.heappop(heap)
+                role_rank, band, queue_rank, task_str, _kind, owner_idx, _seq, cursor = heapq.heappop(heap)
                 assert cursor.entries is not None
                 entry = cursor.entries[cursor.entry_idx]
                 owner_ctx = cursor.owner_ctx
-                current_key = (role_rank, queue_rank, task_str)
+                current_key = (role_rank, band, queue_rank, task_str)
                 # Enqueue the next in-memory entry (0 I/O) or next unloaded page descriptor (0 I/O) immediately.
                 if cursor.entry_idx + 1 < len(cursor.entries):
                     next_eidx = cursor.entry_idx + 1
@@ -1692,6 +1724,7 @@ class QueueEngine:
                         heap,
                         (
                             role_rank,
+                            band,
                             next_entry.queue_rank,
                             next_entry.task_id.value,
                             _HEAP_ENTRY,
@@ -1703,14 +1736,15 @@ class QueueEngine:
                     seq += 1
                 elif cursor.page_idx + 1 < len(cursor.meta.page_refs):
                     next_pidx = cursor.page_idx + 1
-                    next_ref = cursor.meta.page_refs[next_pidx]
+                    nq, nt = layout.page_min_sort_key(cursor.meta.page_refs[next_pidx])
                     next_cursor = _BucketCursor(owner_ctx, owner_idx, cursor.bucket_name, cursor.meta, next_pidx)
                     heapq.heappush(
                         heap,
                         (
                             role_rank,
-                            int(next_ref.min_key[0]),
-                            str(next_ref.min_key[1]),
+                            band,
+                            nq,
+                            nt,
                             _HEAP_PAGE,
                             owner_idx,
                             seq,
@@ -1740,7 +1774,13 @@ class QueueEngine:
                     if charged_resume_read:
                         scan_state.hydrations += 1
                     try:
-                        task, live_ok = self._hydrate_live_task(entry, owner_ctx, machine, scan_state)
+                        task, live_ok = self._hydrate_live_task(
+                            entry,
+                            owner_ctx,
+                            machine,
+                            scan_state,
+                            entry_expedited=cursor.meta.address.expedited,
+                        )
                     finally:
                         # Target revalidation on continuation resume charges 1 read op without consuming
                         # an item so 1-item WorkBudget slices can advance pending_dep.next_index.
@@ -1803,7 +1843,13 @@ class QueueEngine:
                         break
                     scan_state.hydrations += 1
                     try:
-                        task, live_ok = self._hydrate_live_task(entry, owner_ctx, machine, scan_state)
+                        task, live_ok = self._hydrate_live_task(
+                            entry,
+                            owner_ctx,
+                            machine,
+                            scan_state,
+                            entry_expedited=cursor.meta.address.expedited,
+                        )
                     finally:
                         _finish_hydration_budget(options.budget, task_res)
                     if not live_ok:
@@ -1880,9 +1926,8 @@ class QueueEngine:
                         break
 
             if selected_candidate is not None and selected_candidate_scope is not None:
-                cur_role_rank = 0 if selected_candidate.admission_role is kernel.AdmissionRole.PRIMARY else 1
-                cur_key = (cur_role_rank, selected_candidate.queue_rank, selected_candidate.task_id.value)
-                if scan_state.best_candidate is None or cur_key < scan_state.best_candidate[:3]:
+                cur_key = kernel.candidate_sort_key(selected_candidate)
+                if scan_state.best_candidate is None or cur_key < scan_state.best_candidate[:4]:
                     scan_state.best_candidate = (*cur_key, selected_candidate_scope)
             scan_state.gather_blocked = gather_blocked_any
 
@@ -1930,12 +1975,11 @@ class QueueEngine:
             if scan_state.best_candidate is not None and not (
                 options.stop_on_primary_demand and demand_task_id is not None
             ):
-                best_role_rank, _best_qrank, best_tid_str, best_scope_str = scan_state.best_candidate
+                best_role_rank, _best_band, _best_qrank, best_tid_str, best_scope_str = scan_state.best_candidate
                 cur_wins = False
                 if selected_candidate is not None:
-                    cur_role_rank = 0 if selected_candidate.admission_role is kernel.AdmissionRole.PRIMARY else 1
-                    cur_key = (cur_role_rank, selected_candidate.queue_rank, selected_candidate.task_id.value)
-                    cur_wins = cur_key <= scan_state.best_candidate[:3]
+                    cur_key = kernel.candidate_sort_key(selected_candidate)
+                    cur_wins = cur_key <= scan_state.best_candidate[:4]
                 if not cur_wins:
                     admitted_b, b_res = _admit_hydration_budget(options.budget, scan_state)
                     if not admitted_b:
@@ -2367,7 +2411,13 @@ class QueueEngine:
                 machines = None if task.placement.mode is kernel.PlacementMode.GROUP else task.placement.machines
                 elig = layout.eligibility_key_for_machines(machines)[0]
                 lane, width = _inspect.task_lane_width(task)
-                addr = layout.PersistedBucketAddress(layout.owner_key_from_scope_key(scope_key), elig, lane, width)
+                addr = layout.PersistedBucketAddress(
+                    layout.owner_key_from_scope_key(scope_key),
+                    elig,
+                    lane,
+                    width,
+                    expedited=task.scheduling.expedited,
+                )
                 bucket_name = layout.bucket_name_for_address(addr)
             position = self._ready_index.compute_task_relative_position(
                 scope_key,

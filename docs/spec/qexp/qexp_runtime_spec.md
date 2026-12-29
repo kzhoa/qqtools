@@ -770,6 +770,7 @@ group:
   dispatch_epoch: int
   worker_set_epoch: int
   group_epoch_digest: str
+  priority: low | normal | high   # sparse: omitted on disk iff "normal"
   next_seq: int
   pending_submission: null | object
   member_intervals_hot: list[object]
@@ -850,6 +851,7 @@ task:
     paused: bool
     paused_at: str | null
     ready_generation: int             # positive, monotonic (starts at 1)
+    expedited: bool                   # sparse: omitted on disk iff False
     gather: {gather_id: str, target_machine: str, generation: int} | null
   phase: queued | running | succeeded | failed | cancelled | blocked
   phase_changed_at: str
@@ -1652,6 +1654,54 @@ queue-control transactions (`project/queue_controls.py`), not `operations/availa
   after releasing locks
 - reject changes when a Task is no longer `queued` or has active execution authority
 
+### 11.6 Queue Priority and Sparse Format-7 Encoding
+
+Queue Priority ([qexp_product_spec.md §9.2.1](qexp_product_spec.md#921-queue-priority-group-priority-and-single-task-expedite))
+uses a **permanent Format-7 sparse additive-default encoding** (not a temporary compatibility shim)
+across all four persisted structures:
+
+| Structure | Field | Write rule | Read default |
+| --- | --- | --- | --- |
+| `GroupAggregate` (`project/group_cell.py`) | `"priority"` | Emitted iff `!= "normal"` | `GroupPriority.NORMAL` |
+| `TaskSchedulingState` (`project/task_cell.py`) | `"expedited"` | Emitted iff `True` | `False` |
+| `SubmissionTaskPlanItem` (`project/submission_pages.py`) | `"expedited"` | Emitted iff `True` | `False` |
+| `PersistedBucketAddress` (`projections/ready/layout.py`) | `"expedited"` | Emitted iff `True` (`.expedited` bucket suffix only when `True`) | `False` |
+
+Unknown keys remain rejected and present values are strictly validated (`GroupPriority` or strict
+`bool`). Default records (`priority="normal"`, `expedited=False`) produce **byte-identical**
+`group_epoch_digest`, `canonical_json_digest(task.to_payload())` (and retained `shared_proof_digest`),
+and Submission raw/semantic/task-tx canonical digests.
+
+Locking, fences, and projection mechanics (0 new lock ranks, 0 new `ScopeFence` kinds, 0
+`ObservationIndex` changes):
+
+- **Group priority update (`update_group_config`):** Runs under
+  `SCHEMA(10, SH) -> GROUP(40, EX) -> SCOPE_SHARD(81, EX)`, updates `group_epoch_digest`, marks
+  `ready:group.<name>` dirty pre-write, and emits `GroupUpdatedEvent`. Does **not** bump
+  `dispatch_epoch` or `worker_set_epoch` and rewrites **0** member Task cells. Unspecified fields
+  merge inside the `GROUP(40, EX)` lock so concurrent `--priority` and `--live-progress` updates do
+  not overwrite each other.
+- **Task expedite (`expedite_tasks`):** Reuses `_run_batch_queued_task_mutation` under
+  `SCHEMA(10, SH) -> sorted GROUP(40, EX) -> sorted TASK(50, EX) -> sorted SCOPE_SHARD(81, EX)`
+  with no `RANK_AUTHORITY(65)` lock. Checks committed `SubmissionManifest` status for any
+  `submission_op_id` draft **before** the `unchanged` no-op check. Advances `ready_generation` and
+  migrates the Task within its owner between regular and `.expedited` buckets.
+- **`QueueEngine` selection & continuation (`projections/ready/selector.py`):** Orders candidates by
+  4-tuple `SelectionKey = (role_rank, priority_band, queue_rank, task_id)` (module-internal
+  `_BestCandidate` 5-tuple carries `scope_key`; `_scan_digest` ordering tag bumped to `v2`).
+  Continuation cutoff applies intra-bucket `(after_key[2], after_key[3])` **only** when
+  `(role_rank, priority_band) == (after_key[0], after_key[1])`; streams with a smaller
+  `(role_rank, priority_band)` are skipped and larger bands are scanned from their beginning.
+- **Bounded inspection (`projections/ready/inspect.py`):** `QueueInspectQuery` pushes optional
+  `lane` filtering down before lazy k-way min-heap merge over `CowPageRef.min_key` bounds.
+  `route_truncated` is tracked separately from `_Meter.exhausted` so one capped machine route does
+  not abort sibling machines or final `V_after` verification; final snapshot assembly merges
+  `exhausted = meter.exhausted or route_truncated` (preserving `budget_exhausted=True` /
+  `CoverageState.PARTIAL`).
+
+See [qexp_upgrade_guide.md](qexp_upgrade_guide.md#queue-priority-update-format-7-owner-approved-l2)
+for the Owner-approved L2 cutover and rollback boundary.
+
 ## 12. Offer Protocol (Retired in Format-7)
 
 Format-7 retires the pre-cutover `home`/`spillover` offer-deadline protocol and
@@ -1667,7 +1717,7 @@ The machine agent selects work from its resident binding working set (`agent/wor
 `agent/dispatch.py`) using bounded candidate discovery (`ObserveCandidates`,
 `projections/ready/selector.py`) governed by `WorkBudget` (`kernel/budget.py`):
 
-- selection scans CoW `indexes/ready/` scopes in numeric signed `(queue_rank, task_id)` order
+- selection scans CoW `indexes/ready/` scopes in canonical `(role_rank, priority_band, queue_rank, task_id)` order
   with First-Fit eligibility over `(lane, width)` buckets
 - budget exhaustion yields `incomplete` (never emptiness); borrow admission requires a verified
   `PrimaryEmptinessProof` for the binding

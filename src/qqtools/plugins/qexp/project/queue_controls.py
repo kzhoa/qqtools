@@ -47,6 +47,7 @@ from .locks import LockSpec, ProjectLockManager
 from .rank_authority import RankAuthorityStore
 from .registration import RegistrationRecord, RegistrationStore
 from .scope_fence import ScopeFenceStore, ScopeTouch
+from .submission_pages import SubmissionPagesStore
 from .task_cell import TaskActor, TaskAggregate, TaskCellStore, TxDecisionRecord
 from .tx import ProjectTx, TxCommitResult
 
@@ -341,6 +342,8 @@ class QueueControlItemResult:
     reason: kernel.ReasonRef | None = None
     detail: str | None = None
     tx_id: kernel.TxId | None = None
+    previous_expedited: bool | None = None
+    expedited: bool | None = None
 
     def __post_init__(self) -> None:
         if type(self.task_id) is not kernel.TaskId:
@@ -353,7 +356,7 @@ class QueueControlItemResult:
             val = getattr(self, name)
             if val is not None:
                 kernel.require_strict_int(val, name)
-        for name in ("previous_paused", "paused"):
+        for name in ("previous_paused", "paused", "previous_expedited", "expedited"):
             val = getattr(self, name)
             if val is not None:
                 kernel.require_strict_bool(val, name)
@@ -437,6 +440,7 @@ class QueueControlService:
         group_store: GroupCellStore | None = None,
         rank_authority: RankAuthorityStore | None = None,
         scope_fences: ScopeFenceStore | None = None,
+        pages_store: SubmissionPagesStore | None = None,
         project_tx: ProjectTx | None = None,
         projection_sink: ProjectionSink = NULL_PROJECTION_SINK,
         staging: storage_mod.StagingArea | None = None,
@@ -471,6 +475,11 @@ class QueueControlService:
             else ScopeFenceStore(self._layout, project_id=self._project_id, storage=self._storage, locks=self._locks)
         )
         self._registrations = RegistrationStore(self._layout, storage=self._storage, locks=self._locks)
+        self._pages = (
+            pages_store
+            if pages_store is not None
+            else SubmissionPagesStore(self._layout, storage=self._storage, locks=self._locks)
+        )
         self._tx = (
             project_tx
             if project_tx is not None
@@ -1016,6 +1025,82 @@ class QueueControlService:
                         mutation_fence=fence,
                     )
         return env
+
+    def expedite_tasks(
+        self,
+        task_ids: Sequence[kernel.TaskId],
+        *,
+        expedited: bool,
+        actor: kernel.VerifiedActor,
+        expected_revs: Mapping[kernel.TaskId, kernel.ExpectedRevision | int] | None = None,
+        tx_id: kernel.TxId | None = None,
+        updated_at: datetime | str | None = None,
+        fence: storage_mod.MutationFence | None = None,
+    ) -> QueueControlEnvelope:
+        """Set or clear ``expedited`` on eligible queued, unclaimed, committed Tasks."""
+        _require_actor(actor, operation="expedite_tasks")
+        kernel.require_strict_bool(expedited, "expedited")
+        ordered_ids = _validate_task_ids(task_ids)
+        _validate_fence(fence)
+        resolved_updated_at = _normalize_utc(updated_at)
+        base_tx_id = _resolve_tx_id(tx_id, "expedite")
+
+        def _locked_filter(current: TaskAggregate) -> QueueControlItemResult | None:
+            if current.submission_op_id is not None:
+                manifest = self._pages.read_manifest(current.submission_op_id, ensure_durable=True)
+                if manifest is None or manifest.state != "COMMITTED":
+                    return _rejected_item(
+                        current.task_id,
+                        reason_code=ProjectReasonCode.VALIDATION_FAILED,
+                        detail="submission_uncommitted",
+                        task_rev=current.rev,
+                    )
+            if current.scheduling.expedited is expedited:
+                return QueueControlItemResult(
+                    task_id=current.task_id,
+                    status="unchanged",
+                    task_rev=current.rev,
+                    previous_expedited=current.scheduling.expedited,
+                    expedited=current.scheduling.expedited,
+                )
+            return None
+
+        def _build_expedite(
+            current: TaskAggregate, task_tx_id: kernel.TxId
+        ) -> tuple[Any, dict[str, Any], Callable[[TaskAggregate], QueueControlItemResult]]:
+            prev_expedited = current.scheduling.expedited
+            new_scheduling = replace(
+                current.scheduling,
+                expedited=expedited,
+                ready_generation=current.scheduling.ready_generation + 1,
+            )
+            summary = {"previous_expedited": prev_expedited, "expedited": expedited}
+            return (
+                new_scheduling,
+                summary,
+                lambda updated: QueueControlItemResult(
+                    task_id=current.task_id,
+                    status="updated",
+                    task_rev=updated.rev,
+                    previous_expedited=prev_expedited,
+                    expedited=expedited,
+                    tx_id=task_tx_id,
+                ),
+            )
+
+        self._locks.assert_stack_empty()
+        return self._run_batch_queued_task_mutation(
+            ordered_ids=ordered_ids,
+            op_kind="expedite",
+            base_tx_id=base_tx_id,
+            actor=actor,
+            expected_revs=expected_revs,
+            resolved_updated_at=resolved_updated_at,
+            fence=fence,
+            locked_filter=_locked_filter,
+            build_update=_build_expedite,
+            metadata={"expedited": expedited},
+        )
 
     def pause_tasks(
         self,

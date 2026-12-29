@@ -1171,6 +1171,7 @@ def _add_submission_options(parser: argparse.ArgumentParser, *, is_clone: bool) 
         help="Restrict placement to MACHINE.",
     )
     basic.add_argument("--front", action="store_true", help="Place Task(s) at the front of the Project logical queue.")
+    basic.add_argument("--expedite", action="store_true", help="Mark submitted Task(s) as expedited.")
     basic.add_argument("--gpus", type=int, default=None, help="Number of GPUs requested per Task.")
     basic.add_argument("--cpus", type=int, default=None, help="Number of CPU slots requested.")
     basic.add_argument("--cpu", action="store_true", help="Run on the CPU lane with 1 CPU slot and 0 GPUs.")
@@ -1525,6 +1526,18 @@ def _add_task_parser(commands: argparse._SubParsersAction[Any]) -> None:
         p.add_argument("targets", nargs="+", metavar="TASK", help="Unclaimed queued Task ID(s) or @queued.")
         _add_dry_run(p)
 
+    exp = _leaf(
+        sub,
+        "expedite",
+        "Set or clear the expedited flag on unclaimed queued Tasks.",
+        handler="task_expedite",
+        context=ContextKind.PROJECT_WRITE,
+        output_kinds="task-queue-control",
+    )
+    exp.add_argument("targets", nargs="+", metavar="TASK", help="Unclaimed queued Task ID(s) or @last.")
+    exp.add_argument("--clear", action="store_true", help="Clear the expedited flag instead of setting it.")
+    _add_dry_run(exp)
+
     placement = sub.add_parser("placement", help="Update placement eligibility for unclaimed queued Tasks.")
     psub = placement.add_subparsers(dest="placement_action", required=True)
     pset = _leaf(
@@ -1636,6 +1649,12 @@ def _add_group_parser(commands: argparse._SubParsersAction[Any]) -> None:
     )
     create.add_argument("name", help="Group name.")
     create.add_argument("--workers", nargs="*", default=None, help="Initial worker machine names.")
+    create.add_argument(
+        "--priority",
+        choices=("low", "normal", "high"),
+        default="normal",
+        help="Scheduling priority (applies to existing and future Tasks).",
+    )
 
     glist = _leaf(
         sub,
@@ -1671,21 +1690,30 @@ def _add_group_parser(commands: argparse._SubParsersAction[Any]) -> None:
     gset = _leaf(
         sub,
         "set",
-        "Set Group defaults for new submissions.",
+        "Set Group scheduling priority or live-progress defaults.",
         handler="group_set",
         context=ContextKind.PROJECT_WRITE,
-        output_kinds="group-progress-policy",
+        output_kinds=("group-progress-policy", "group-state-change"),
     )
     gset.add_argument("name", help="Group name.")
-    ggrp = gset.add_mutually_exclusive_group(required=True)
+    ggrp = gset.add_mutually_exclusive_group(required=False)
     ggrp.add_argument(
-        "--live-progress", dest="live_progress_choice", action="store_true", help="Enable live progress by default."
+        "--live-progress",
+        dest="live_progress_choice",
+        action="store_true",
+        help="Enable live progress by default (applies to new submissions).",
     )
     ggrp.add_argument(
         "--no-live-progress",
         dest="live_progress_choice",
         action="store_false",
-        help="Disable live progress by default.",
+        help="Disable live progress by default (applies to new submissions).",
+    )
+    gset.add_argument(
+        "--priority",
+        choices=("low", "normal", "high"),
+        default=None,
+        help="Scheduling priority (applies to existing and future Tasks).",
     )
     gset.set_defaults(live_progress_choice=None)
 

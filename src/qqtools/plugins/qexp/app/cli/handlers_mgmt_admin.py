@@ -97,6 +97,7 @@ from ..commands.task_ops import (
     _summarize_batch,
     collect_frozen_targets,
     edit_task_dependencies,
+    expedite_tasks,
     gather_tasks,
     move_tasks,
     pause_tasks,
@@ -673,6 +674,28 @@ def _task_resume(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     )
 
 
+def _task_expedite(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    proj = resolve_project_ctx(ctx, require_local_binding=True)
+    frozen = _freeze_write(
+        ctx, proj, list(args.targets), allowed_phase_handles=ALLOWED_PHASE_HANDLES_BY_COMMAND["expedite"]
+    )
+    res = expedite_tasks(
+        proj.shared_root,
+        frozen,
+        expedited=not bool(getattr(args, "clear", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        actor=_bound_actor(ctx, proj),
+        runtime_root=resolve_runtime_root(ctx),
+    )
+    return CliOutput(
+        OutputKind.TASK_QUEUE_CONTROL,
+        res,
+        exit_code=_batch_exit(res),
+        project_header=_project_root_label(proj),
+        project_source=proj.source,
+    )
+
+
 def _task_placement_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
     proj = resolve_project_ctx(ctx, require_local_binding=True)
     actor = _bound_actor(ctx, proj)
@@ -972,7 +995,11 @@ def _group_create(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput
         if args.workers is None
         else {w: {"scheduling_role": "primary", "gpu_limit_gpus": None} for w in args.workers}
     )
-    agg = create_group(proj.shared_root, args.name, workers=workers, actor=_bound_actor(ctx, proj))
+    prio = getattr(args, "priority", None)
+    create_kwargs: dict[str, Any] = {"workers": workers, "actor": _bound_actor(ctx, proj)}
+    if prio is not None and prio != "normal":
+        create_kwargs["priority"] = prio
+    agg = create_group(proj.shared_root, args.name, **create_kwargs)
     return CliOutput(
         OutputKind.GROUP_STATE_CHANGE, agg, project_header=_project_root_label(proj), project_source=proj.source
     )
@@ -1062,13 +1089,45 @@ def _group_show(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
 
 
 def _group_set(args: argparse.Namespace, ctx: CliRuntimeContext) -> CliOutput:
+    live_choice = getattr(args, "live_progress_choice", None)
+    priority = getattr(args, "priority", None)
+    if live_choice is None and priority is None:
+        raise UsageError(
+            "Specify at least one of --priority, --live-progress, or --no-live-progress.",
+            code="empty_group_config_update",
+        )
     proj = resolve_project_ctx(ctx, require_local_binding=True)
-    mode = "on" if args.live_progress_choice else "off"
-    agg = set_group_config(proj.shared_root, args.name, live_progress_mode=mode, actor=_bound_actor(ctx, proj))
-    payload = _group_progress_payload(agg.name.value, agg.observation_policy, revision=agg.rev.value)
+    mode = None if live_choice is None else ("on" if live_choice else "off")
+    agg = set_group_config(
+        proj.shared_root,
+        args.name,
+        live_progress_mode=mode,
+        priority=priority,
+        actor=_bound_actor(ctx, proj),
+    )
+    if priority is None:
+        payload = _group_progress_payload(agg.name.value, agg.observation_policy, revision=agg.rev.value)
+        return CliOutput(
+            OutputKind.GROUP_PROGRESS_POLICY,
+            payload,
+            project_header=_project_root_label(proj),
+            project_source=proj.source,
+        )
+    state_payload: dict[str, Any] = {
+        "group_name": agg.name.value,
+        "action": "set",
+        "dispatch_state": agg.dispatch_state,
+        "priority": agg.priority.value,
+        "applies_to": "existing_and_new_tasks",
+        "revision": agg.rev.value,
+    }
+    if mode is not None:
+        prog = _group_progress_payload(agg.name.value, agg.observation_policy, revision=agg.rev.value)
+        state_payload.update({k: prog[k] for k in ("live_progress", "source", "progress_policy")})
+        state_payload["progress_applies_to"] = prog["applies_to"]
     return CliOutput(
-        OutputKind.GROUP_PROGRESS_POLICY,
-        payload,
+        OutputKind.GROUP_STATE_CHANGE,
+        state_payload,
         project_header=_project_root_label(proj),
         project_source=proj.source,
     )
@@ -2204,6 +2263,7 @@ HANDLERS: Mapping[str, HandlerFn] = {
     "task_move": _task_move,
     "task_pause": _task_pause,
     "task_resume": _task_resume,
+    "task_expedite": _task_expedite,
     "task_placement_set": _task_placement_set,
     "task_gather": _task_gather,
     "task_ungather": _task_ungather,

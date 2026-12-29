@@ -236,24 +236,45 @@ def _list_group_failed_targets(
     return tuple(collected)
 
 
+def _coerce_group_priority(value: kernel.GroupPriority | str) -> kernel.GroupPriority:
+    if type(value) is kernel.GroupPriority:
+        return value
+    if type(value) is str:
+        try:
+            return kernel.GroupPriority(value)
+        except ValueError as exc:
+            raise UsageError(
+                f"Invalid group priority {value!r}; expected low, normal, or high.",
+                code="invalid_priority",
+            ) from exc
+    raise UsageError(
+        f"priority must be GroupPriority or str, got {type(value).__name__}.",
+        code="invalid_priority",
+    )
+
+
 def create_group(
     shared_root: Path | str,
     group_name: kernel.GroupName | str,
     *,
     workers: Mapping[str, Mapping[str, Any] | GroupWorkerEntry] | None = None,
     live_progress_mode: str = "off",
+    priority: kernel.GroupPriority | str = kernel.GroupPriority.NORMAL,
     options: CommandStoreOptions | None = None,
     actor: kernel.VerifiedActor | None = None,
     store: project.ProjectStore | None = None,
 ) -> GroupAggregate:
     """Create a new Format-7 group cell via public ``ProjectStore.create_group``."""
     grp = _coerce_group_name(group_name)
+    norm_priority = _coerce_group_priority(priority)
     worker_map = None if workers is None else _normalize_initial_workers(workers)
     source = "configured" if live_progress_mode == "on" else "default"
     policy = GroupObservationPolicy(live_progress_mode=live_progress_mode, source=source)  # type: ignore[arg-type]
     opts = options or CommandStoreOptions(actor=actor, store=store)
     pstore, eff_actor, _ = resolve_project_store(shared_root, opts)
-    return pstore.create_group(grp, worker_set=worker_map, observation_policy=policy, actor=eff_actor)
+    return pstore.create_group(
+        grp, worker_set=worker_map, observation_policy=policy, priority=norm_priority, actor=eff_actor
+    )
 
 
 def set_group_config(
@@ -261,23 +282,32 @@ def set_group_config(
     group_name: kernel.GroupName | str,
     *,
     live_progress_mode: str | None = None,
+    priority: kernel.GroupPriority | str | None = None,
     options: CommandStoreOptions | None = None,
     actor: kernel.VerifiedActor | None = None,
     store: project.ProjectStore | None = None,
 ) -> GroupAggregate:
-    """Update group observation configuration via public ``ProjectStore.update_group_config``."""
+    """Update group observation configuration and/or priority atomically via ``ProjectStore.update_group_config``."""
     grp = _coerce_group_name(group_name)
+    if live_progress_mode is None and priority is None:
+        raise UsageError(
+            "set_group_config requires live_progress_mode or priority.",
+            code="empty_group_config_update",
+        )
+    norm_priority = None if priority is None else _coerce_group_priority(priority)
     opts = options or CommandStoreOptions(actor=actor, store=store)
     pstore, eff_actor, _ = resolve_project_store(shared_root, opts)
-    current = pstore.reader.read_group(grp, ensure_durable=True)
-    if current is None:
-        raise OperationalError(f"Group {grp.value!r} does not exist.", code="group_not_found")
     next_policy = (
-        current.observation_policy
+        None
         if live_progress_mode is None
         else GroupObservationPolicy(live_progress_mode=live_progress_mode, source="configured")  # type: ignore[arg-type]
     )
-    return pstore.update_group_config(grp, observation_policy=next_policy, actor=eff_actor)
+    try:
+        return pstore.update_group_config(grp, observation_policy=next_policy, priority=norm_priority, actor=eff_actor)
+    except kernel.ConflictError as exc:
+        if exc.code == "group_not_found":
+            raise OperationalError(f"Group {grp.value!r} does not exist.", code="group_not_found") from exc
+        raise
 
 
 def pause_group(

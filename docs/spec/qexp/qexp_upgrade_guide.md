@@ -31,6 +31,17 @@ Obsolete versions can accumulate again. No project migration or training drain
 is required. Qualify each interruption within one lease TTL with no lost
 supervision or terminal updates before rollout.
 
+## Queue Priority Update (Format 7, Owner-Approved L2)
+
+- **Declared operational level:** **L2 (Coordinated agent stop)**, approved by repository owner `kzhoa` (no mixed-version active window).
+- **Supported source versions:** Existing Format-7 installations (`1.5.0`–`1.5.3`) in place with **zero offline project migration** and **zero training drain** (`workload_continuity = true`). Source versions `1.5.0`–`1.5.1` also cross the existing [L2 cleanup cutover](qexp_acceptance.md#format-7-cleanup-upgrade-from-151).
+- **Cutover procedure:**
+  1. Pause new submissions and administrative writes.
+  2. Stop all agents (`qexp agent stop`) on every host sharing the Project root (detached `runner` workloads continue uninterrupted).
+  3. Install the identical new `qqtools` wheel on every host (`python -m pip install --no-index --no-deps --force-reinstall "$WHEEL"`).
+  4. Start all agents (`qexp agent start`). Existing Format-7 records load with byte-identical default digests under [permanent sparse additive-default encoding](qexp_runtime_spec.md#116-queue-priority-and-sparse-format-7-encoding).
+- **Rollback boundary:** Before any non-default `priority` (`high`/`low`) or `expedited=True` record is written, sparse encoding keeps written records readable by `1.5.3` (rollback via the same all-stopped L2 barrier; for `<= 1.5.1`, the existing `1.5.1` cleanup rollback barrier applies). Once any non-default `priority` or `expedited=True` record is written, rollback to pre-priority builds is unsupported (forward recovery only).
+
 ## Format-7 Clean-Break Cutover (Owner-Approved L3)
 
 The clean-break Format-7 architecture replaces the legacy nested `schema/version.json`

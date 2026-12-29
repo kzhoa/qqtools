@@ -22,6 +22,7 @@ from ..kernel import (
     Digest,
     FailClosedError,
     GroupName,
+    GroupPriority,
     MachineName,
     OperationId,
     PrincipalCapabilities,
@@ -61,7 +62,13 @@ from .events import (
     project_reason,
 )
 from .execution_lifecycle import ExecutionLifecycleService
-from .group_cell import GroupAggregate, GroupCellStore, GroupDispatchStateLiteral, GroupWorkerEntry
+from .group_cell import (
+    GroupAggregate,
+    GroupCellStore,
+    GroupDispatchStateLiteral,
+    GroupWorkerEntry,
+    _normalize_group_priority,
+)
 from .layout import ProjectLayout
 from .locks import LockSpec, ProjectLockManager
 from .obligations import ObligationBusinessStepResult, ObligationStore
@@ -474,6 +481,7 @@ class GroupControlService:
         *,
         worker_set: Mapping[str, GroupWorkerEntry] | None = None,
         observation_policy: Any | None = None,
+        priority: GroupPriority | str = GroupPriority.NORMAL,
         actor: VerifiedActor,
         tx_id: TxId | None = None,
         updated_at: datetime | str | None = None,
@@ -481,6 +489,7 @@ class GroupControlService:
     ) -> GroupAggregate:
         """Create a new Format-7 group cell atomically under ``ProjectTx`` CAS."""
         _require_type("group_name", group_name, GroupName)
+        norm_priority = _normalize_group_priority(priority)
         _require_type("actor", actor, VerifiedActor)
         _require_type("tx_id", tx_id, TxId, optional=True)
         _require_type("fence", fence, storage_mod.MutationFence, optional=True)
@@ -518,6 +527,7 @@ class GroupControlService:
                 next_seq=1,
                 worker_set=initial_workers,
                 observation_policy=observation_policy,
+                priority=norm_priority,
                 updated_at=now_str,
                 actor=actor,
                 mutation_fence=fence,
@@ -583,25 +593,35 @@ class GroupControlService:
         self,
         group_name: GroupName,
         *,
-        observation_policy: Any,
+        observation_policy: Any | None = None,
+        priority: GroupPriority | str | None = None,
         actor: VerifiedActor,
         tx_id: TxId | None = None,
         updated_at: datetime | str | None = None,
         fence: storage_mod.MutationFence | None = None,
     ) -> GroupAggregate:
-        """Update group observation policy atomically under ``ProjectTx`` CAS."""
+        """Update group observation policy and/or priority atomically under ``ProjectTx`` CAS."""
         _require_type("group_name", group_name, GroupName)
         _require_type("actor", actor, VerifiedActor)
         _require_type("tx_id", tx_id, TxId, optional=True)
         _require_type("fence", fence, storage_mod.MutationFence, optional=True)
+        if observation_policy is None and priority is None:
+            raise ValidationError(
+                "empty_group_config_update",
+                "update_group_config requires observation_policy or priority.",
+            )
+        norm_priority = None if priority is None else _normalize_group_priority(priority)
         actor.require(PrincipalCapabilities.MUTATE_QUEUE_CONTROL, operation="update_group_config")
         resolved_tx_id = tx_id if tx_id is not None else _generate_tx_id("update_group_config")
         now_str = _normalize_utc(updated_at)
 
         def _plan(current: GroupAggregate) -> Mapping[str, Any] | None:
-            if current.observation_policy == observation_policy:
-                return None
-            return {"observation_policy": observation_policy}
+            updates: dict[str, Any] = {}
+            if observation_policy is not None and current.observation_policy != observation_policy:
+                updates["observation_policy"] = observation_policy
+            if norm_priority is not None and current.priority is not norm_priority:
+                updates["priority"] = norm_priority
+            return updates or None
 
         return self._rt.run_group_mutation(
             group_name,

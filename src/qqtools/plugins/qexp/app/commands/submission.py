@@ -29,6 +29,7 @@ from ...kernel import (
     TaskPlacement,
     ValidationError,
     VerifiedActor,
+    require_strict_bool,
 )
 from ...machine import MachineIdentity, MachinePaths
 from ...project import (
@@ -126,15 +127,16 @@ def _build_submitted_tasks_meta(
             parts.append(f"{gpus} GPU" if gpus == 1 else f"{gpus} GPUs")
         if cpus is not None:
             parts.append(f"{cpus} CPU" if cpus == 1 else f"{cpus} CPUs")
-        rows.append(
-            {
-                "key": None if req_item is None else getattr(req_item, "manifest_key", None),
-                "task_id": tid,
-                "name": name,
-                "resources": ", ".join(parts),
-                "placement": place_obj,
-            }
-        )
+        row = {
+            "key": None if req_item is None else getattr(req_item, "manifest_key", None),
+            "task_id": tid,
+            "name": name,
+            "resources": ", ".join(parts),
+            "placement": place_obj,
+        }
+        if bool(getattr(res_src, "expedited", False)):
+            row["expedited"] = True
+        rows.append(row)
     return tuple(rows)
 
 
@@ -1189,6 +1191,7 @@ def clone_task(
     live_progress: bool | None | object = UNSET,
     depends_on_task_ids: Sequence[str | TaskId] | object = UNSET,
     priority: Literal["back", "front", "normal", "high"] | object = UNSET,
+    expedited: bool = False,
     placement: Mapping[str, Any] | TaskPlacement | object = UNSET,
     create_group: bool = False,
     worker_delta: Mapping[str, Mapping[str, Any]] | None = None,
@@ -1326,6 +1329,7 @@ def clone_task(
         eff_live_progress: bool | None = (
             bool(source["live_progress"]) if live_progress is UNSET else live_progress  # type: ignore[assignment]
         )
+        eff_expedited = require_strict_bool(expedited, "expedited")
 
         item = SubmissionItemInput(
             command=eff_cmd,
@@ -1339,6 +1343,7 @@ def clone_task(
             placement=eff_placement,
             depends_on_task_ids=eff_deps,
             live_progress=eff_live_progress,
+            expedited=eff_expedited,
             extra_spec=source["extra_spec"],
         )
         eff_key = idempotency_key if idempotency_key is not None else f"clone:{secrets.token_hex(12)}"

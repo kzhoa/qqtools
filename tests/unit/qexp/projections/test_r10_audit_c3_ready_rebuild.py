@@ -679,7 +679,7 @@ def test_t2_p0_2_tasks_dir_eof_tombstone_resume_no_duplicate_rows(tmp_path: Path
         phase="queued",
         group_name=None,
         placement=kernel.models.TaskPlacement(mode=kernel.PlacementMode.MACHINES, machines=(kernel.MachineName("m1"),)),
-        scheduling=SimpleNamespace(paused=False, queue_rank=1, ready_generation=1),
+        scheduling=SimpleNamespace(paused=False, queue_rank=1, ready_generation=1, expedited=False),
         control=SimpleNamespace(cancellation_requested_at=None, terminate_running=False),
         spec_ref=SimpleNamespace(lane=SimpleNamespace(value="gpu"), requested_gpus=1, requested_cpus=0),
     )

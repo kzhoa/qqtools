@@ -832,14 +832,14 @@ def test_a1_13_continuation_cursor_bounded_under_4096_bytes() -> None:
         observed_prereq_entries={scope: entry},
         limit_blocked_group_usage={},
         budget_hit=True,
-        last_key=(0, 10, "task00000349"),
+        last_key=(0, 2, 10, "task00000349"),
         page_hints={"proj-1/gpu": (1, 10, "task00000349")},
     )
     cont = state.continuation()
     assert cont is not None
     raw_bytes = canonical_json_bytes(cont, record_type="candidates_cursor")
     assert len(raw_bytes) <= MAX_CONTINUATION_BYTES
-    assert cont["after_key"] == [0, 10, "task00000349"]
+    assert cont["after_key"] == [0, 2, 10, "task00000349"]
     assert "pinned_prereq_versions" in cont
 
     encoded = worker_entry._encode_candidates_cursor(cont)
@@ -847,12 +847,12 @@ def test_a1_13_continuation_cursor_bounded_under_4096_bytes() -> None:
     decoded = worker_entry._decode_candidates_cursor(encoded)
     assert decoded is not None
     parsed = _parse_continuation(decoded)
-    assert parsed[0] == (0, 10, "task00000349")
+    assert parsed[0] == (0, 2, 10, "task00000349")
     assert scope in parsed[5]
 
     # Oversized continuation must be rejected at both parse and encode/decode.
     oversized = {
-        "after_key": [0, 10, "task00000349"],
+        "after_key": [0, 2, 10, "task00000349"],
         "waiting_task_ids": sorted(tid.value for tid in waiting),
         "pinned_prereq_versions": {"obs:00": ["inc-1", 1]},
     }

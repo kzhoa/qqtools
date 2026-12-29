@@ -22,6 +22,7 @@ _TASK_HANDLE_SETS: dict[str, tuple[str, ...]] = {
     "task_move": ("@last", "@queued"),
     "task_pause": ("@last", "@queued"),
     "task_resume": ("@last", "@queued"),
+    "task_expedite": ("@last",),
     "task_placement_set": ("@last", "@queued"),
     "task_gather": ("@last",),
     "task_ungather": ("@last",),

@@ -33,6 +33,7 @@ from ..kernel import (
     FencingToken,
     Generation,
     GroupName,
+    GroupPriority,
     LaunchClaimant,
     LeasePolicy,
     MachineName,
@@ -991,6 +992,7 @@ class ProjectStore:
             group_store=self._group_store,
             rank_authority=self._rank_authority,
             scope_fences=scope_fences,
+            pages_store=self._submission_pages,
             project_tx=project_tx,
             projection_sink=self._projection_sink,
             staging=self._staging,
@@ -1448,6 +1450,27 @@ class ProjectStore:
             fence=fence,
         )
 
+    def expedite_tasks(
+        self,
+        task_ids: Sequence[TaskId],
+        *,
+        expedited: bool,
+        actor: VerifiedActor,
+        expected_revs: Mapping[TaskId, ExpectedRevision | int] | None = None,
+        tx_id: TxId | None = None,
+        updated_at: datetime | str | None = None,
+        fence: MutationFence | None = None,
+    ) -> QueueControlEnvelope:
+        return self._services().queue_control_service.expedite_tasks(
+            task_ids,
+            expedited=expedited,
+            actor=actor,
+            expected_revs=expected_revs,
+            tx_id=tx_id,
+            updated_at=updated_at,
+            fence=fence,
+        )
+
     def pause_tasks(
         self,
         task_ids: Sequence[TaskId],
@@ -1513,6 +1536,7 @@ class ProjectStore:
         *,
         worker_set: Mapping[str, Any] | None = None,
         observation_policy: Any | None = None,
+        priority: GroupPriority | str = GroupPriority.NORMAL,
         actor: VerifiedActor,
         tx_id: TxId | None = None,
         updated_at: datetime | str | None = None,
@@ -1522,6 +1546,7 @@ class ProjectStore:
             group_name,
             worker_set=worker_set,
             observation_policy=observation_policy,
+            priority=priority,
             actor=actor,
             tx_id=tx_id,
             updated_at=updated_at,
@@ -1532,7 +1557,8 @@ class ProjectStore:
         self,
         group_name: GroupName,
         *,
-        observation_policy: Any,
+        observation_policy: Any | None = None,
+        priority: GroupPriority | str | None = None,
         actor: VerifiedActor,
         tx_id: TxId | None = None,
         updated_at: datetime | str | None = None,
@@ -1541,6 +1567,7 @@ class ProjectStore:
         return self._services().group_control_service.update_group_config(
             group_name,
             observation_policy=observation_policy,
+            priority=priority,
             actor=actor,
             tx_id=tx_id,
             updated_at=updated_at,

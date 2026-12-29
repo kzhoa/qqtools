@@ -187,7 +187,7 @@ def test_b9_inspect_current_task_skips_mismatched_prior_archive_for_cancelled_re
             blob_ref=None,
             inline_spec=None,
         ),
-        scheduling=SimpleNamespace(paused=False, queue_rank=0),
+        scheduling=SimpleNamespace(paused=False, queue_rank=0, expedited=False),
         placement=SimpleNamespace(mode=SimpleNamespace(value="any"), machines=()),
         control=SimpleNamespace(cleanup_pending=False),
         rev=kernel.Revision(4),

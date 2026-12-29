@@ -62,6 +62,7 @@ _PAYLOAD_KEYS: Final = frozenset(
     "pending_submission member_intervals worker_set cancellation_barriers completed_high_watermark "
     "observation_policy updated_at actor".split()
 )
+_OPTIONAL_PAYLOAD_KEYS: Final = frozenset({"priority"})
 _T = TypeVar("_T")
 
 
@@ -188,6 +189,17 @@ def compact_cancellation_barriers(
     return tuple(sorted(active, key=_bkey)), wm
 
 
+def _normalize_group_priority(raw: object) -> kernel.GroupPriority:
+    if type(raw) is kernel.GroupPriority:
+        return raw
+    if type(raw) is str:
+        try:
+            return kernel.GroupPriority(raw)
+        except ValueError:
+            pass
+    raise kernel.ValidationError("invalid_group_priority", f"Invalid group priority: {raw!r}.")
+
+
 def compute_group_epoch_digest(
     *,
     group_name: kernel.GroupName,
@@ -196,12 +208,14 @@ def compute_group_epoch_digest(
     worker_set_epoch: int,
     worker_set: Mapping[str, GroupWorkerEntry],
     cancellation_barriers: Sequence[CancellationBarrier] = (),
+    priority: kernel.GroupPriority | str = kernel.GroupPriority.NORMAL,
 ) -> kernel.Digest:
     """Compute the deterministic 64-hex ``group_epoch_digest``."""
     _req("group_name", group_name, kernel.GroupName)
     _lit("dispatch_state", dispatch_state, _DISPATCH_STATES)
     d_ep = kernel.require_strict_int(dispatch_epoch, "dispatch_epoch", min_value=0)
     w_ep = kernel.require_strict_int(worker_set_epoch, "worker_set_epoch", min_value=0)
+    norm_priority = _normalize_group_priority(priority)
     wk = ("state", "scheduling_role", "gpu_limit_gpus", "state_epoch")
     workers = {m: {k: getattr(w, k) for k in wk} for m, w in _workers(worker_set).items()}
     active = (
@@ -217,6 +231,8 @@ def compute_group_epoch_digest(
         workers=workers,
         active_cancellation_barriers=bs,
     )
+    if norm_priority is not kernel.GroupPriority.NORMAL:
+        doc["priority"] = norm_priority.value
     return kernel.Digest(storage_mod.canonical_json_digest(doc))
 
 
@@ -457,6 +473,7 @@ class GroupAggregate:
     observation_policy: GroupObservationPolicy
     updated_at: str
     actor: Mapping[str, Any] | None
+    priority: kernel.GroupPriority = kernel.GroupPriority.NORMAL
 
     def __post_init__(self) -> None:
         for k, v, c, opt in (
@@ -467,6 +484,7 @@ class GroupAggregate:
             ("pending_submission", self.pending_submission, PendingSubmissionRef, True),
             ("intervals_root", self.intervals_root, GroupIntervalPageRoot, True),
             ("observation_policy", self.observation_policy, GroupObservationPolicy, False),
+            ("priority", self.priority, kernel.GroupPriority, False),
         ):
             _req(k, v, c, opt=opt)
         if self.rev.value < 1:
@@ -498,6 +516,7 @@ class GroupAggregate:
             worker_set_epoch=self.worker_set_epoch,
             worker_set=ws,
             cancellation_barriers=bs,
+            priority=self.priority,
         )
         if self.group_epoch_digest != exp:
             raise kernel.ValidationError(
@@ -508,6 +527,10 @@ class GroupAggregate:
         raw = _plain(self)
         for k in ("rev", "cell_incarnation", "member_intervals_hot", "intervals_root"):
             raw.pop(k)
+        if self.priority is kernel.GroupPriority.NORMAL:
+            raw.pop("priority", None)
+        else:
+            raw["priority"] = self.priority.value
         iv = {"hot": _plain(self.member_intervals_hot), "intervals_root": _plain(self.intervals_root)}
         raw.update(
             schema_format=GROUP_SCHEMA_FORMAT,
@@ -519,7 +542,12 @@ class GroupAggregate:
 
     @classmethod
     def from_cell_snapshot(cls, snap: storage_mod.CellSnapshot) -> GroupAggregate:
-        p = _keys(snap.payload, _PAYLOAD_KEYS, "group.payload")
+        try:
+            p = storage_mod.require_mapping_exact_keys(
+                snap.payload, _PAYLOAD_KEYS, optional=_OPTIONAL_PAYLOAD_KEYS, record_type="group.payload"
+            )
+        except storage_mod.StrictJsonError as exc:
+            _fail(str(exc), cause=exc)
         if p["schema_format"] != GROUP_SCHEMA_FORMAT or p["kind"] != GROUP_KIND:
             _fail(f"Unsupported group header: format={p['schema_format']!r}, kind={p['kind']!r}.")
         iv = _keys(p["member_intervals"], _IV_KEYS, "group.member_intervals")
@@ -528,6 +556,13 @@ class GroupAggregate:
             _fail("Invalid group member_intervals, cancellation_barriers, or worker_set type.")
         try:
             ps, rt = p["pending_submission"], iv["intervals_root"]
+            if "priority" in p:
+                raw_priority = p["priority"]
+                if type(raw_priority) is not str:
+                    raise kernel.ValidationError("invalid_group_priority", f"Invalid group priority: {raw_priority!r}.")
+                priority = _normalize_group_priority(raw_priority)
+            else:
+                priority = kernel.GroupPriority.NORMAL
             kw: dict[str, Any] = {
                 k: p[k]
                 for k in (
@@ -554,6 +589,7 @@ class GroupAggregate:
                     for r in bs_raw
                 ),
                 observation_policy=GroupObservationPolicy.from_dict(p["observation_policy"]),
+                priority=priority,
             )
             return cls(**kw)
         except kernel.FailClosedError:
@@ -708,6 +744,7 @@ class GroupCellStore:
         cancellation_barriers: Sequence[CancellationBarrier] = (),
         completed_high_watermark: int = 0,
         observation_policy: GroupObservationPolicy | None = None,
+        priority: kernel.GroupPriority | str = kernel.GroupPriority.NORMAL,
         updated_at: datetime | str | None = None,
         actor: kernel.VerifiedActor | Mapping[str, Any] | None = None,
         mutation_fence: storage_mod.MutationFence | None = None,
@@ -716,6 +753,7 @@ class GroupCellStore:
         name = _gname(group_name)
         _req("tx_id", tx_id, kernel.TxId)
         _req("mutation_fence", mutation_fence, storage_mod.MutationFence, opt=True)
+        norm_priority = _normalize_group_priority(priority)
         ws = _workers({} if worker_set is None else worker_set)
         pol = observation_policy if observation_policy is not None else GroupObservationPolicy()
         bs, wm = compact_cancellation_barriers(cancellation_barriers, completed_high_watermark)
@@ -738,6 +776,7 @@ class GroupCellStore:
             worker_set_epoch=worker_set_epoch,
             worker_set=ws,
             cancellation_barriers=bs,
+            priority=norm_priority,
         )
         agg = GroupAggregate(
             rev=kernel.Revision(1),
@@ -757,6 +796,7 @@ class GroupCellStore:
             observation_policy=pol,
             updated_at=_utc(updated_at),
             actor=_actor(actor),
+            priority=norm_priority,
         )
         payload = agg.to_payload()
         size = storage_mod.encoded_json_size({"cell": {**_CELL_STUB, "tx_id": tx_id.value}, "payload": payload})

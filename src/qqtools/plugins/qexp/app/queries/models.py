@@ -288,6 +288,9 @@ class TaskShowView(_HintedEnvelopeView):
     observation_state: str = "available"
     command: tuple[str, ...] | None = None
     ownership_observation: OwnershipObservationView | None = None
+    group_priority: str | None = None
+    expedited: bool = False
+    effective_priority: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,6 +375,10 @@ class TaskReadinessView(_HintedEnvelopeView):
     reasons: tuple[str, ...] = ()
     blocking_dependencies: tuple[str, ...] = ()
     satisfied_dependencies: tuple[str, ...] = ()
+    group_priority: str | None = None
+    expedited: bool = False
+    effective_priority: str | None = None
+    queue_rank: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -477,6 +484,7 @@ class GroupShowView(_HintedEnvelopeView):
     active_barriers: int = 0
     phase_counts: Mapping[str, int] = field(default_factory=lambda: _EMPTY_MAP)
     pending_submission: bool = False
+    priority: str = "normal"
 
 
 @dataclass(frozen=True, slots=True)

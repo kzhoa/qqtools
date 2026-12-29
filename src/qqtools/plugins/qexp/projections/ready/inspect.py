@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import os
 import sys
 import time
@@ -77,6 +78,7 @@ class QueueInspectQuery:
     local_machine_name: str | None = None
     include_gather_hints: bool = True
     allow_shared_summary_fallback: bool = True
+    lane: Literal["gpu", "cpu"] | None = None
 
     def __post_init__(self) -> None:
         if self.worker is not None:
@@ -85,6 +87,8 @@ class QueueInspectQuery:
             kernel.GroupName(self.group)
         if self.local_machine_name is not None:
             kernel.MachineName(self.local_machine_name)
+        if self.lane is not None and (type(self.lane) is not str or self.lane not in {"gpu", "cpu"}):
+            raise kernel.ValidationError("invalid_lane", f"lane must be 'gpu', 'cpu', or None, got {self.lane!r}.")
         kernel.require_strict_bool(self.include_gather_hints, "include_gather_hints")
         kernel.require_strict_bool(self.allow_shared_summary_fallback, "allow_shared_summary_fallback")
 
@@ -122,6 +126,9 @@ class QueueCandidateView:
     status: CandidateStatus
     reasons: tuple[str, ...] = ()
     blocking_dependencies: tuple[str, ...] = ()
+    group_priority: str = "normal"
+    expedited: bool = False
+    effective_priority: str = "normal"
 
 
 @dataclass(frozen=True, slots=True)
@@ -516,6 +523,8 @@ def _classify(
         reasons: tuple[str, ...] = (),
         blocking_dependencies: tuple[str, ...] = (),
     ) -> QueueCandidateView:
+        group_priority = owner_meta.group.priority.value if owner_meta.group is not None else "normal"
+        expedited = task.scheduling.expedited
         return QueueCandidateView(
             task_id=task.task_id.value,
             name=task.name,
@@ -528,6 +537,9 @@ def _classify(
             status=status,
             reasons=reasons,
             blocking_dependencies=blocking_dependencies,
+            group_priority=group_priority,
+            expedited=expedited,
+            effective_priority=kernel.effective_priority_label(group_priority, expedited=expedited),
         )
 
     if task.scheduling.paused:
@@ -598,6 +610,21 @@ def _classify(
 
 
 @dataclass(slots=True)
+class _InspectCursor:
+    owner_meta: _CandidateOwnerMeta
+    owner_dir: Any
+    cow: coverage.CowPageStore
+    meta: layout.BucketMeta
+    page_idx: int
+    entries: tuple[layout.BucketEntry, ...] | None = None
+    entry_idx: int = 0
+
+
+_HEAP_ENTRY: Final[int] = 0
+_HEAP_PAGE: Final[int] = 1
+
+
+@dataclass(slots=True)
 class _InspectContext:
     ready_index: ReadyIndex
     reader: project.ProjectTruthReader
@@ -605,6 +632,8 @@ class _InspectContext:
     budget: QueueInspectBudget
     envelopes: list[coverage.CoverageEnvelope]
     project_id: kernel.ProjectId | None = None
+    lane: Literal["gpu", "cpu"] | None = None
+    route_truncated: bool = False
     manifests: Mapping[kernel.ScopeKey, ReadyOwnerManifest] = MappingProxyType({})
     groups: Mapping[str, project.GroupAggregate | None] = MappingProxyType({})
 
@@ -827,6 +856,8 @@ class _InspectContext:
         reader = self.reader
         meter = self.meter
         limit = self.budget.max_candidates_per_route
+        heap: list[tuple[int, int, int, str, int, int, _InspectCursor]] = []
+        seq = 0
         try:
             for scope_key, manifest in sorted(self.manifests.items()):
                 owner_key = manifest.owner_key
@@ -847,40 +878,102 @@ class _InspectContext:
                     role=role,
                     owner_key=owner_key,
                 )
+                role_rank = kernel.admission_role_rank(
+                    kernel.AdmissionRole.PRIMARY if role == "primary" else kernel.AdmissionRole.BORROW
+                )
+                group_priority = group.priority if group is not None else kernel.GroupPriority.NORMAL
                 owner_dir = layout.ready_owner_dir(ready_index.layout, owner_key)
                 cow = coverage.CowPageStore(owner_dir, project_id=self.project_id, domain="ready", scope_key=scope_key)
                 for _bucket_name, meta in sorted(manifest.buckets.items()):
-                    if not bucket_matches(meta.address.eligibility_key, machine.value, manifest.subsets):
+                    if self.lane is not None and meta.address.lane != self.lane:
                         continue
-                    for page_ref in meta.page_refs:
-                        if len(candidates) >= limit:
-                            meter._trip(True)
-                        page_path = owner_dir / page_ref.page_path
-                        page = meter.read(
-                            page_path,
-                            cow.read_page,
-                            page_ref.page_path,
-                            expected_digest=page_ref.content_digest,
+                    if not meta.page_refs or not bucket_matches(
+                        meta.address.eligibility_key, machine.value, manifest.subsets
+                    ):
+                        continue
+                    _, band = layout.stream_priority_prefix(role_rank, group_priority, expedited=meta.address.expedited)
+                    qrank, tid = layout.page_min_sort_key(meta.page_refs[0])
+                    cursor = _InspectCursor(owner_meta, owner_dir, cow, meta, 0)
+                    heapq.heappush(heap, (role_rank, band, qrank, tid, _HEAP_PAGE, seq, cursor))
+                    seq += 1
+
+            while heap:
+                if len(candidates) >= limit:
+                    self.route_truncated = True
+                    machine_warnings.append("candidate_limit_reached")
+                    break
+                role_rank, band, _qrank, _tid, kind, _seq, cursor = heapq.heappop(heap)
+                if kind == _HEAP_PAGE:
+                    page_ref = cursor.meta.page_refs[cursor.page_idx]
+                    page = meter.read(
+                        cursor.owner_dir / page_ref.page_path,
+                        cursor.cow.read_page,
+                        page_ref.page_path,
+                        expected_digest=page_ref.content_digest,
+                    )
+                    entries = tuple(layout.BucketEntry.from_dict(item) for item in page.entries)
+                    if entries:
+                        first = entries[0]
+                        next_cursor = _InspectCursor(
+                            cursor.owner_meta, cursor.owner_dir, cursor.cow, cursor.meta, cursor.page_idx, entries, 0
                         )
-                        for item in page.entries:
-                            if len(candidates) >= limit:
-                                meter._trip(True)
-                            task_id = layout.BucketEntry.from_dict(item).task_id
-                            meter.task()
-                            task = meter.read(
-                                reader.layout.task_dir(task_id),
-                                reader.read_task,
-                                task_id,
-                                ensure_durable=False,
-                            )
-                            if task is not None:
-                                candidates.append(
-                                    _classify(self, task, machine_view, owner_meta, gather_decision, usable_gpus)
-                                )
+                        heapq.heappush(
+                            heap,
+                            (role_rank, band, first.queue_rank, first.task_id.value, _HEAP_ENTRY, seq, next_cursor),
+                        )
+                        seq += 1
+                    elif cursor.page_idx + 1 < len(cursor.meta.page_refs):
+                        next_pidx = cursor.page_idx + 1
+                        nq, nt = layout.page_min_sort_key(cursor.meta.page_refs[next_pidx])
+                        next_cursor = _InspectCursor(
+                            cursor.owner_meta, cursor.owner_dir, cursor.cow, cursor.meta, next_pidx
+                        )
+                        heapq.heappush(heap, (role_rank, band, nq, nt, _HEAP_PAGE, seq, next_cursor))
+                        seq += 1
+                    continue
+
+                assert cursor.entries is not None
+                entry = cursor.entries[cursor.entry_idx]
+                if cursor.entry_idx + 1 < len(cursor.entries):
+                    next_eidx = cursor.entry_idx + 1
+                    nxt = cursor.entries[next_eidx]
+                    next_cursor = _InspectCursor(
+                        cursor.owner_meta,
+                        cursor.owner_dir,
+                        cursor.cow,
+                        cursor.meta,
+                        cursor.page_idx,
+                        cursor.entries,
+                        next_eidx,
+                    )
+                    heapq.heappush(
+                        heap, (role_rank, band, nxt.queue_rank, nxt.task_id.value, _HEAP_ENTRY, seq, next_cursor)
+                    )
+                    seq += 1
+                elif cursor.page_idx + 1 < len(cursor.meta.page_refs):
+                    next_pidx = cursor.page_idx + 1
+                    nq, nt = layout.page_min_sort_key(cursor.meta.page_refs[next_pidx])
+                    next_cursor = _InspectCursor(
+                        cursor.owner_meta, cursor.owner_dir, cursor.cow, cursor.meta, next_pidx
+                    )
+                    heapq.heappush(heap, (role_rank, band, nq, nt, _HEAP_PAGE, seq, next_cursor))
+                    seq += 1
+
+                meter.task()
+                task = meter.read(
+                    reader.layout.task_dir(entry.task_id),
+                    reader.read_task,
+                    entry.task_id,
+                    ensure_durable=False,
+                )
+                if task is not None and task.scheduling.expedited == cursor.meta.address.expedited:
+                    candidates.append(
+                        _classify(self, task, machine_view, cursor.owner_meta, gather_decision, usable_gpus)
+                    )
         except PASS_ERR:
             raise
         except _BudgetExhausted:
-            machine_warnings.append("candidate_limit_reached" if len(candidates) >= limit else "budget_exhausted")
+            machine_warnings.append("budget_exhausted")
         except RERR as exc:
             self.envelopes.append(err_env(exc, tuple(self.manifests)))
             machine_warnings.append(f"scan_error:{type(exc).__name__}")
@@ -976,6 +1069,7 @@ def build_queue_snapshot(
             budget=resolved_budget,
             envelopes=envelopes,
             project_id=project_id,
+            lane=resolved_query.lane,
         )
         if resolved_query.worker:
             machine_names = [kernel.MachineName(resolved_query.worker)]
@@ -1132,7 +1226,8 @@ def build_queue_snapshot(
         gather_blocked=tuple(sorted(waiting_map["gather_blocked"])),
         group_limit_blocked=tuple(sorted(waiting_map["group_limit_blocked"])),
     )
-    merged_env = _merge_envs(envelopes, exhausted=meter.exhausted)
+    exhausted = meter.exhausted or ctx.route_truncated
+    merged_env = _merge_envs(envelopes, exhausted=exhausted)
     return QueueSnapshot(
         coverage=merged_env,
         machines=tuple(machine_outputs),
@@ -1143,7 +1238,7 @@ def build_queue_snapshot(
         waiting_breakdown=waiting_breakdown,
         gather_statuses=tuple(gather_outputs),
         gather_recommendations=tuple(gather_recommendations),
-        budget_exhausted=meter.exhausted,
+        budget_exhausted=exhausted,
         warnings=tuple(warnings),
         file_reads=meter.files,
         task_hydrations=meter.tasks,

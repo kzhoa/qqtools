@@ -204,10 +204,10 @@ def summary_renderer_cleanup() -> Iterator[None]:
 
 def test_handler_registry_covers_all_99_exact_leaves() -> None:
     leaves = iter_leaf_parsers(build_parser())
-    assert len(leaves) == 99
+    assert len(leaves) == 100
     expected = {get_command_spec(leaf).handler for leaf in leaves.values()}  # type: ignore[union-attr]
     actual = set(dispatch.HANDLER_REGISTRY)
-    assert len(expected) == 99
+    assert len(expected) == 100
     assert sorted(expected - actual) == []
     assert sorted(actual - expected) == []
 

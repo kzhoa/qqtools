@@ -285,6 +285,7 @@ _FROZEN_99_LEAVES: frozenset[tuple[str, ...]] = frozenset(
         ("task", "dependencies", "remove"),
         ("task", "dependencies", "replace"),
         ("task", "dependencies", "show"),
+        ("task", "expedite"),
         ("task", "gather"),
         ("task", "list"),
         ("task", "move"),
@@ -1815,13 +1816,13 @@ def _build_all_61_sample_payloads() -> dict[OutputKind, Any]:
 
 
 def test_all_99_leaves_examples_and_handlers_parse_without_rich() -> None:
-    """All 99 frozen CLI leaves, ``Example:`` lines (matching exact ``CommandSpec``), and handlers pass without ``rich``."""
+    """All 100 frozen CLI leaves, ``Example:`` lines (matching exact ``CommandSpec``), and handlers pass without ``rich``."""
     with _block_rich_imports():
         with pytest.raises(ModuleNotFoundError):
             __import__("rich")
         parser = build_parser()
         leaves = iter_leaf_parsers(parser)
-        assert len(leaves) == 99
+        assert len(leaves) == 100
         assert set(leaves.keys()) == _FROZEN_99_LEAVES
         expected_handlers: set[str] = set()
         for path, leaf in leaves.items():
@@ -1839,7 +1840,7 @@ def test_all_99_leaves_examples_and_handlers_parse_without_rich() -> None:
                 pytest.fail(f"{' '.join(path)} example {example_lines[0]!r} failed to parse (exit {exc.code})")
             assert get_command_spec(parsed) == leaf_spec, f"{' '.join(path)} example resolved to wrong CommandSpec"
             expected_handlers.add(leaf_spec.handler)
-        assert len(expected_handlers) == 99
+        assert len(expected_handlers) == 100
         assert expected_handlers == set(dispatch.HANDLER_REGISTRY)
         assert "rich" not in sys.modules
 
@@ -1968,7 +1969,7 @@ from {PKG_NAME}.storage.codec import canonical_json_bytes
 
 parser = build_parser()
 leaves = iter_leaf_parsers(parser)
-assert len(leaves) == 99
+assert len(leaves) == 100
 for path, leaf in leaves.items():
     spec = get_command_spec(leaf)
     lines = [ln.strip() for ln in leaf.format_help().splitlines() if ln.strip().startswith("Example: qexp ")]
@@ -1976,7 +1977,7 @@ for path, leaf in leaves.items():
     parsed = parser.parse_args(shlex.split(lines[0].removeprefix("Example: qexp ")))
     assert get_command_spec(parsed) == spec, path
 
-assert len(dispatch.HANDLER_REGISTRY) == 99
+assert len(dispatch.HANDLER_REGISTRY) == 100
 assert len(OutputKind) == 61
 assert set(OUTPUT_CONTRACTS) == set(OutputKind)
 assert cli.main(["--help"]) == 0
@@ -1986,7 +1987,7 @@ print(canonical_json_bytes({{"leaves": len(leaves), "handlers": len(dispatch.HAN
     proc = _run_fresh_python_i(script, pythonpath=SRC_ROOT)
     assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
     result = _decode_json(proc.stdout.strip().splitlines()[-1])
-    assert result == {"leaves": 99, "handlers": 99, "output_kinds": 61}
+    assert result == {"leaves": 100, "handlers": 100, "output_kinds": 61}
 
 
 def test_watch_ps_queue_show_append_and_ansi_tty_no_rich(
@@ -2232,6 +2233,7 @@ def test_full_chmod_readonly_cli_gate_all_32_handlers_and_conditionals(
             ["task", "gather", "-p", proj_arg, tid2_str, "--worker", "host-p0", "--dry-run", "--json"],
             (1,),
         ),
+        ("task_expedite_dry", ["task", "expedite", "-p", proj_arg, tid2_str, "--dry-run", "--json"], (0,)),
         ("task_ungather_dry", ["task", "ungather", "-p", proj_arg, tid2_str, "--dry-run", "--json"], (1,)),
     )
 
