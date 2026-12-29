@@ -108,7 +108,7 @@ The following fields are automatically set by the framework based on the runtime
 ---
 
 - **Relation**: Mutually exclusive with `init_file`; Priority: `ckp_file` > `init_file`
-- **Note**: File must exist, otherwise error will occur
+- **Note**: When omitted or `null`, training starts fresh (except under `runner.resume_mode: fork`, which requires an existing file). When explicitly set to a non-null value, `ckp_file` must resolve to an existing regular file; empty strings, missing paths, and directories raise `FileNotFoundError` (settled across ranks as `BoundaryDispatchError` under DDP) before log directory or recovery YAML writes.
 
 ### init_file (Model Initialization)
 

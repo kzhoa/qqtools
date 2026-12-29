@@ -591,3 +591,37 @@ def test_qpipeline_fit_forwards_accum_grad_and_ema_auto_offload(
     assert captured_kwargs["save_interval"] == "1epoch"
     assert captured_kwargs["use_profiler"] is True
     assert captured_kwargs["auto_offload"] is expected_auto_offload
+
+
+@pytest.mark.parametrize("mode", ["train", "test"])
+@pytest.mark.parametrize("bad_kind", ["missing", "empty", "dir"])
+def test_qpipeline_fails_fast_on_invalid_ckp_file_before_logdir_or_init_fallback(
+    tmp_path, base_args, tiny_task, tiny_model, mode, bad_kind
+):
+    log_dir = tmp_path / f"run_{mode}_{bad_kind}"
+    init_file = tmp_path / "init.pt"
+    torch.save(tiny_model.state_dict(), init_file)
+
+    args = base_args.copy()
+    args.log_dir = str(log_dir)
+    args.init_file = str(init_file)
+    if bad_kind == "missing":
+        args.ckp_file = str(tmp_path / "missing.pt")
+    elif bad_kind == "empty":
+        args.ckp_file = ""
+    else:
+        args.ckp_file = str(tmp_path)
+
+    class DummyPipeline(qPipeline):
+        @staticmethod
+        def prepare_task(a):
+            return tiny_task
+
+        @staticmethod
+        def prepare_model(a):
+            return tiny_model
+
+    with pytest.raises(FileNotFoundError, match="Checkpoint file not found"):
+        DummyPipeline(args, mode=mode, task=tiny_task, model=tiny_model)
+
+    assert not log_dir.exists()

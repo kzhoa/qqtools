@@ -10,12 +10,14 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from qqtools.utils.atomic_file import atomic_output_file
+
 from ...entry_utils.phased_optim import OptimPhaseController, OptimPhasePlan
 from ...entry_utils.qema import qEMA
 from ...task.qtask import qTaskBase
 from ..hooks import RunnerBoundaryContext, RunnerHooks, ValidationHookContext
 from .common import _is_periodic_trigger
-from .optim_setup import StandardOptimRuntime, validate_fork_isolation
+from .optim_setup import StandardOptimRuntime, validate_checkpoint_restore
 from .types import RunningState
 
 
@@ -156,12 +158,14 @@ class CheckpointManager:
                 )
                 save_path = self.save_dir / filename
                 save_path.parent.mkdir(parents=True, exist_ok=True)
-                torch.save(checkpoint, str(save_path))
+                with atomic_output_file(save_path) as staged, staged.open("wb") as fh:
+                    torch.save(checkpoint, fh)
                 if is_best:
                     self._rotate_checkpoint(previous_best_ckp_file, save_path)
                 elif self.keep_only_latest_regular:
-                    self._rotate_checkpoint(self.latest_regular_ckp_file, save_path)
+                    previous_regular_ckp_file = self.latest_regular_ckp_file
                     self.latest_regular_ckp_file = filename
+                    self._rotate_checkpoint(previous_regular_ckp_file, save_path)
                 outcome["path"] = str(save_path)
             except Exception as error:
                 owner_error = error
@@ -185,27 +189,26 @@ class CheckpointManager:
         return checkpoint_path
 
     def _rotate_checkpoint(self, old_ckp_file_or_path: Optional[str], new_ckp_path: Path):
-        """Delete the old checkpoint file."""
-        if not old_ckp_file_or_path:
-            return
+        """Delete the old checkpoint file as best-effort post-publication cleanup."""
+        try:
+            if not isinstance(old_ckp_file_or_path, (str, Path)) or not old_ckp_file_or_path:
+                return
+            # Handle both absolute and relative paths for the old checkpoint
+            old_ckp_path = Path(old_ckp_file_or_path)
+            if not old_ckp_path.is_absolute():
+                old_ckp_path = self.save_dir / old_ckp_path
 
-        # Handle both absolute and relative paths for the old checkpoint
-        old_ckp_path = Path(old_ckp_file_or_path)
-        if not old_ckp_path.is_absolute():
-            old_ckp_path = self.save_dir / old_ckp_path
-
-        # Avoid deleting the file we just saved if names happen to collide
-        resolved = old_ckp_path.resolve()
-        if resolved.parent != self.save_dir.resolve() or old_ckp_path.is_symlink():
-            return
-        if not re.fullmatch(r"(?:best_)?epoch[0-9]+_step[0-9]+\.pt", resolved.name):
-            return
-        if resolved.is_file() and resolved != new_ckp_path.resolve():
-            try:
+            # Avoid deleting the file we just saved if names happen to collide
+            resolved = old_ckp_path.resolve()
+            if resolved.parent != self.save_dir.resolve() or old_ckp_path.is_symlink():
+                return
+            if not re.fullmatch(r"(?:best_)?epoch[0-9]+_step[0-9]+\.pt", resolved.name):
+                return
+            if resolved.is_file() and resolved != new_ckp_path.resolve():
                 old_ckp_path.unlink()
-            except Exception:
-                # Silently fail deletion (e.g., file locked on Windows)
-                pass
+        except Exception:
+            # Silently fail cleanup after the new checkpoint is already published
+            pass
 
     def load(
         self,
@@ -225,7 +228,9 @@ class CheckpointManager:
     ):
         """Load checkpoint"""
         _validate_resume_mode(resume_mode)
-        validate_fork_isolation(checkpoint_path, self.save_dir, resume_mode)
+        validate_checkpoint_restore(checkpoint_path, self.save_dir, resume_mode)
+        if checkpoint_path is None:
+            raise FileNotFoundError("Checkpoint file not found: None")
         checkpoint = self.read_checkpoint(checkpoint_path, map_location=device)
         if "optim_phase_state" in checkpoint:
             raise ValueError("Cannot restore a phased optimization checkpoint in standard mode.")
@@ -449,11 +454,10 @@ class CheckpointPlugin:
         )
 
     def restore_if_requested(self, device: torch.device) -> bool:
-        """Restore the composed checkpoint when its configured file is available."""
+        """Restore the composed checkpoint when a checkpoint path is configured."""
         checkpoint_file = self.policy.restore_path
-        if self.policy.resume_mode == "fork":
-            validate_fork_isolation(checkpoint_file, self.checkpoint_manager.save_dir, self.policy.resume_mode)
-        elif not checkpoint_file or not Path(checkpoint_file).exists():
+        validate_checkpoint_restore(checkpoint_file, self.checkpoint_manager.save_dir, self.policy.resume_mode)
+        if checkpoint_file is None:
             return False
 
         self.checkpoint_manager.load(

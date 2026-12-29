@@ -455,7 +455,7 @@ def _rank_startup(rank, root):
         args.log_dir = str(root if rank else child)
         with (
             patch.object(qt.qdist, "init_distributed_mode"),
-            pytest.raises(BoundaryDispatchError, match="fork directory isolation failed on rank 1: ValueError"),
+            pytest.raises(BoundaryDispatchError, match="checkpoint restore validation failed on rank 1: ValueError"),
         ):
             qPipeline.prepare_env(args)
         with pytest.raises(BoundaryDispatchError, match="rank 1: ValueError"):

@@ -309,3 +309,71 @@ class TestCheckpointManager:
             assert torch.equal(self.model.fc1.weight, model2.fc1.weight)
             assert torch.equal(ema_model.module.fc1.weight, ema_model2.module.fc1.weight)
             assert torch.equal(ema_model.n_averaged, ema_model2.n_averaged)
+
+    def test_atomic_save_preserves_existing_file_and_cleans_staging_on_failure(self, monkeypatch):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            manager = CheckpointManager(save_dir=tmpdir, keep_only_latest_regular=True)
+            first_path = Path(
+                manager.save(
+                    self.state,
+                    self.model,
+                    self.task,
+                    self.optimizer,
+                    is_best=False,
+                )
+            )
+            original_bytes = first_path.read_bytes()
+
+            # 1. Partial serialization failure overwrites same target without corrupting it.
+            def partial_save(obj, f, *args, **kwargs):
+                f.write(b"corrupted-partial")
+                raise OSError("disk full")
+
+            monkeypatch.setattr(torch, "save", partial_save)
+            with pytest.raises(OSError, match="disk full"):
+                manager.save(self.state, self.model, self.task, self.optimizer, is_best=False)
+            assert first_path.read_bytes() == original_bytes
+            assert manager.latest_regular_ckp_file == first_path.name
+            assert list(tmp_path.iterdir()) == [first_path]
+
+            # 2. Failed replacement on next step keeps previous regular checkpoint unrotated.
+            monkeypatch.undo()
+            real_replace = Path.replace
+
+            def fail_replace(self_path, target):
+                if self_path.name == "payload":
+                    raise OSError("replace failed")
+                return real_replace(self_path, target)
+
+            monkeypatch.setattr(Path, "replace", fail_replace)
+            next_state = RunningState(epoch=6, global_step=120)
+            with pytest.raises(OSError, match="replace failed"):
+                manager.save(next_state, self.model, self.task, self.optimizer, is_best=False)
+            assert first_path.exists()
+            assert manager.latest_regular_ckp_file == first_path.name
+            assert list(tmp_path.iterdir()) == [first_path]
+
+    def test_post_publish_rotation_error_does_not_fail_save_or_leave_stale_ref(self, monkeypatch):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = CheckpointManager(save_dir=tmpdir, keep_only_latest_regular=True)
+            first_path = Path(manager.save(self.state, self.model, self.task, self.optimizer, is_best=False))
+            real_resolve = Path.resolve
+
+            def fail_old_resolve(self_path, *args, **kwargs):
+                if self_path.name == first_path.name:
+                    raise OSError("resolve failed")
+                return real_resolve(self_path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "resolve", fail_old_resolve)
+            next_state = RunningState(epoch=6, global_step=120)
+            second_path = Path(manager.save(next_state, self.model, self.task, self.optimizer, is_best=False))
+            assert second_path.is_file()
+            assert manager.latest_regular_ckp_file == second_path.name
+
+    @pytest.mark.parametrize("bad_input", ["", "missing.pt", "."])
+    def test_load_rejects_missing_empty_or_directory_path(self, tmp_path, bad_input):
+        manager = CheckpointManager(save_dir=str(tmp_path))
+        target = str(tmp_path) if bad_input == "." else (str(tmp_path / bad_input) if bad_input else "")
+        with pytest.raises(FileNotFoundError, match="Checkpoint file not found"):
+            manager.load(target, self.device, self.model, self.task)

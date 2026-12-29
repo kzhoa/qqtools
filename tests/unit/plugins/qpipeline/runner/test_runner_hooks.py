@@ -178,6 +178,31 @@ def test_checkpoint_plugin_owns_configured_restore(tmp_path):
     logger.info.assert_called_once_with(f"Loaded checkpoint from {checkpoint_file}")
 
 
+def test_checkpoint_plugin_restore_if_requested_handles_omitted_and_missing(tmp_path):
+    checkpoint_manager = Mock(save_dir=tmp_path)
+    plugin_none = CheckpointPlugin(
+        checkpoint_manager=checkpoint_manager,
+        model=Mock(),
+        task=Mock(),
+        state=Mock(),
+        policy=CheckpointPolicy(1, None, False, False),
+    )
+    assert plugin_none.restore_if_requested(torch.device("cpu")) is False
+    checkpoint_manager.load.assert_not_called()
+
+    for bad_path in ("", str(tmp_path / "missing.pt"), str(tmp_path)):
+        plugin_bad = CheckpointPlugin(
+            checkpoint_manager=checkpoint_manager,
+            model=Mock(),
+            task=Mock(),
+            state=Mock(),
+            policy=CheckpointPolicy(1, bad_path, False, False),
+        )
+        with pytest.raises(FileNotFoundError, match="Checkpoint file not found"):
+            plugin_bad.restore_if_requested(torch.device("cpu"))
+    checkpoint_manager.load.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "policy_args",
     [

@@ -6,7 +6,7 @@ except ImportError:
 from pathlib import Path
 from typing import Any, Callable, Union
 
-from ._atomic_file import atomic_output_file
+from ..utils.atomic_file import atomic_output_file
 
 
 def save_json(

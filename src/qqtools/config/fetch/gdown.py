@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ...qimport import LazyImport
-from .._atomic_file import atomic_output_file
+from ...utils.atomic_file import atomic_output_file
 
 if TYPE_CHECKING:
     import requests

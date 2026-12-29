@@ -185,7 +185,13 @@ they do not run after interruption, NaN detection, or an exception.
 ## Checkpoint progress and training resume
 
 Set `args.ckp_file` (CLI `--ckp` / `--ckp-file`) and call `qPipeline.fit()` to
-resume training. The runner restores model, optimizer, scheduler, EMA, runner,
+resume training. Leaving `ckp_file` omitted or `None` starts fresh (except in
+`runner.resume_mode: fork`, which always requires an existing file); passing an
+empty string, missing path, or directory fails fast with `FileNotFoundError`
+(settled as `BoundaryDispatchError` across DDP ranks) before log/recovery files
+are written. Checkpoints are published atomically via a same-filesystem staging
+file and `os.replace()` before rotating any superseded regular or best file.
+The runner restores model, optimizer, scheduler, EMA, runner,
 best-tracker, early-stop, and task state when present. The standalone
 `qqtools.recover()` utility loads component state; it does not start the
 qpipeline training loop or normalize its progress cursor.

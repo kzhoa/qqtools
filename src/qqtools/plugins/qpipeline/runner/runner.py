@@ -48,7 +48,7 @@ from .runner_utils.optim_setup import (
     StandardOptimRuntime,
     build_validation_scheduler_step,
     leftover_root_warning,
-    validate_fork_isolation,
+    validate_checkpoint_restore,
     validate_phased_restore,
     verify_ddp_restore_agreement,
     verify_ddp_standard_restore_agreement,
@@ -280,7 +280,7 @@ def _prepare_training_session(
         plan, groups = optim_setup.plan, optim_setup.groups
         if plan is None:
             optimizer, scheduler = optim_setup.build_standard(model, logger)
-            if optim_setup.restore_effective or fork:
+            if optim_setup.restore_requested or fork:
                 checkpoint_manager.load(
                     path,
                     device,
@@ -299,7 +299,7 @@ def _prepare_training_session(
                 plan, groups, set_ema_decay=None if ema_model is None else ema_model.set_decay
             )
         else:
-            if not optim_setup.restore_effective or not Path(path).exists():
+            if not path or not Path(path).is_file():
                 raise FileNotFoundError(f"Checkpoint file not found: {path}")
             checkpoint = checkpoint_manager.read_checkpoint(path, map_location="cpu")
             step = validate_phased_restore(
@@ -341,7 +341,7 @@ def _prepare_training_session(
                 resume_mode=resume_mode,
             )
             del checkpoint
-        if optim_setup.restore_effective:
+        if optim_setup.restore_requested:
             _normalize_training_cursor(state, total_batches)
             if fork:
                 if state.batch_idx_in_epoch % (config.accum_grad or 1):
@@ -359,7 +359,7 @@ def _prepare_training_session(
         boundary_name="training checkpoint restore",
     )
 
-    if config.distributed and optim_setup.plan is None and optim_setup.restore_effective:
+    if config.distributed and optim_setup.plan is None and optim_setup.restore_requested:
         verify_ddp_standard_restore_agreement(resume_mode, state, best_model_tracker.state_dict(), config.distributed)
     elif config.distributed and isinstance(runtime, OptimPhaseController):
         verify_ddp_restore_agreement(
@@ -654,7 +654,7 @@ def train_runner(
             keep_only_latest_regular=checkpoint_keep_only_latest_regular,
             resume_mode=_qconfig_get(runner_config, "resume_mode", "resume"),
         )
-        validate_fork_isolation(ckp_file, save_dir, checkpoint_policy.resume_mode)
+        validate_checkpoint_restore(ckp_file, save_dir, checkpoint_policy.resume_mode)
         node_aligned_output_keys = tuple(_qconfig_get(task_config, "node_aligned_output_keys", ()) or ())
         ddp_eval_dedup = _qconfig_get(runner_config, "ddp_eval_dedup", True)
         if not isinstance(ddp_eval_dedup, bool):

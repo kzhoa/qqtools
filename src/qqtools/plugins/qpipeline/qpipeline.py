@@ -16,7 +16,7 @@ from .runner.contracts import dispatch_protected_boundary
 from .runner.eval_runner import evaluate_runner, infer_runner
 from .runner.runner import train_runner
 from .runner.runner_utils.ckp_manager import _validate_resume_mode
-from .runner.runner_utils.optim_setup import validate_fork_isolation, verify_ddp_fork_env_agreement
+from .runner.runner_utils.optim_setup import validate_checkpoint_restore, verify_ddp_fork_env_agreement
 from .task.qtask import qTaskBase
 from .types import Stage
 
@@ -213,16 +213,16 @@ class qPipeline:
 
         qt.freeze_rand(args.seed)
 
-        def check_directory():
+        def check_restore():
             mode = (args.get("runner") or {}).get("resume_mode", "resume")
             _validate_resume_mode(mode)
-            validate_fork_isolation(args.get("ckp_file"), args.get("log_dir"), mode)
+            validate_checkpoint_restore(args.get("ckp_file"), args.get("log_dir"), mode)
 
         dispatch_protected_boundary(
-            check_directory,
+            check_restore,
             distributed=bool(args.distributed),
             requires_settlement=bool(args.distributed),
-            boundary_name="fork directory isolation",
+            boundary_name="checkpoint restore validation",
         )
         verify_ddp_fork_env_agreement(args, bool(args.distributed))
         prepare_logdir(args)

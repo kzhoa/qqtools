@@ -65,15 +65,21 @@ def _field(obj: Any, key: str) -> Any:
     return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
 
 
-def validate_fork_isolation(ckp_file: str | None, save_dir: str, resume_mode: str) -> None:
-    if resume_mode != "fork":
+def validate_checkpoint_restore(ckp_file: str | Path | None, save_dir: str | Path | None, resume_mode: str) -> None:
+    if ckp_file is None:
+        if resume_mode == "fork":
+            raise FileNotFoundError("Fork requires an existing ckp_file: None")
         return
-    if not ckp_file or not Path(ckp_file).is_file():
-        raise FileNotFoundError(f"Fork requires an existing ckp_file: {ckp_file}")
-    if not save_dir or not isinstance(save_dir, (str, Path)):
-        raise ValueError("Fork requires a valid save_dir")
-    if Path(ckp_file).resolve().parent == Path(save_dir).resolve():
-        raise ValueError("Fork requires a different save directory from the parent checkpoint")
+    is_valid_file = isinstance(ckp_file, (str, Path)) and bool(str(ckp_file)) and Path(ckp_file).is_file()
+    if not is_valid_file:
+        if resume_mode == "fork":
+            raise FileNotFoundError(f"Fork requires an existing ckp_file: {ckp_file}")
+        raise FileNotFoundError(f"Checkpoint file not found: {ckp_file!r}")
+    if resume_mode == "fork":
+        if not save_dir or not isinstance(save_dir, (str, Path)):
+            raise ValueError("Fork requires a valid save_dir")
+        if Path(ckp_file).resolve().parent == Path(save_dir).resolve():
+            raise ValueError("Fork requires a different save directory from the parent checkpoint")
 
 
 def _has_phase_epoch_suffix(optim: Mapping[str, Any]) -> bool:
@@ -177,8 +183,8 @@ class OptimSetup:
         resume_mode: str = "resume",
         early_stop_enabled: bool = True,
     ) -> tuple[Any, ...]:
-        self.restore_requested = bool(restore_path)
-        self.restore_effective = bool(restore_path and Path(restore_path).exists())
+        self.restore_requested = restore_path is not None
+        self.restore_effective = self.restore_requested
         phased = self.phased
         length = len(task.train_loader) if phased or uses_epoch_suffix or inferred_steps else None
         accumulation = config.accum_grad or 1
@@ -285,7 +291,7 @@ def verify_ddp_restore_agreement(
     if plan is None or groups is None:
         raise ValueError("Phased restore requires a plan and parameter groups")
     descriptor = (
-        resume_mode if setup.restore_effective else "fresh",
+        resume_mode if setup.restore_requested else "fresh",
         saved_plan_digest,
         plan.plan_digest,
         state.epoch,

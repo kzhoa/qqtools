@@ -21,6 +21,11 @@ import qqtools
 assert 'yaml' not in sys.modules
 assert 'qqtools.config' not in sys.modules
 assert 'qqtools.config.fetch.gdown' not in sys.modules
+import qqtools.utils.atomic_file
+assert 'yaml' not in sys.modules
+assert 'qqtools.config' not in sys.modules
+assert 'torch' not in sys.modules
+assert 'filelock' not in sys.modules
 from qqtools import download_from_gdrive_sharelink
 from qqtools.config.fetch.gdown import download_from_gdrive_sharelink as implementation
 assert download_from_gdrive_sharelink is implementation

@@ -135,9 +135,7 @@ def test_standard_trajectory_and_direct_agent(tmp_path, warmup):
     assert agent._after_update == (scheduler.step_after_optimizer_update if scheduler else None)
     with pytest.raises(AttributeError):
         agent.optimizer = optimizer
-    task, _, _ = _run(
-        tmp_path, _args(False, tmp_path / "missing"), model=model, optimizer=optimizer, scheduler=scheduler
-    )
+    task, _, _ = _run(tmp_path, _args(False), model=model, optimizer=optimizer, scheduler=scheduler)
     expected, schedule = build(reference)
     if schedule is None:
         expected.param_groups[0]["initial_lr"] = 0.02
@@ -255,8 +253,32 @@ def test_restore_modes_and_task_device(tmp_path):
     standard, phased = tmp_path / "standard", tmp_path / "phased"
     _run(standard, _args(False))
     _run(phased, _args())
+    for is_phased in (False, True):
+        for bad_path in (str(tmp_path / "missing.pt"), "", str(tmp_path)):
+            bad_args = _args(is_phased)
+            bad_args.ckp_file = bad_path
+            with pytest.raises(FileNotFoundError, match="Checkpoint file not found"):
+                _run(tmp_path / f"bad_{is_phased}", bad_args)
+    # Disappearing checkpoint after startup validation (before startup_descriptor) must never start fresh.
+    vanishing = tmp_path / "vanishing.pt"
+    vanishing.write_bytes((standard / "epoch2_step6.pt").read_bytes())
+    import qqtools.plugins.qpipeline.runner.runner as runner_module
+
+    original_validate = runner_module.validate_checkpoint_restore
+
+    def delete_after_validate(ckp_file, save_dir, resume_mode):
+        original_validate(ckp_file, save_dir, resume_mode)
+        if ckp_file == str(vanishing):
+            Path(ckp_file).unlink(missing_ok=True)
+
+    vanish_model = nn.Linear(6, 1)
+    before_weights = copy.deepcopy(vanish_model.state_dict())
     with pytest.raises(FileNotFoundError, match="Checkpoint file not found"):
-        _run(tmp_path, _args(restore=tmp_path / "missing"))
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(runner_module, "validate_checkpoint_restore", delete_after_validate)
+            _run(tmp_path / "vanish_run", _args(False, restore=vanishing), model=vanish_model)
+    torch.testing.assert_close(vanish_model.state_dict(), before_weights, rtol=0, atol=0)
+    assert not list((tmp_path / "vanish_run").glob("*.pt"))
     with pytest.raises(ValueError, match="standard checkpoint"):
         _run(tmp_path, _args(restore=standard / "epoch2_step6.pt"))
     manager, model, task = CheckpointManager(str(tmp_path)), nn.Linear(6, 1), RecordingTask()

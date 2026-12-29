@@ -91,15 +91,22 @@ def _check_failures(rank, root, model):
         "length",
         "accum",
         "groups",
+        "restore_requested",
         "effective",
         "missing",
+        "standard_one_missing",
+        "standard_missing",
         "best_metric",
         "progress",
         "parent",
     ):
-        phased = case not in ("scheduler_suffix", "runner_suffix", "standard_progress") and not (
-            case == "mode" and rank == 0
-        )
+        phased = case not in (
+            "scheduler_suffix",
+            "runner_suffix",
+            "standard_progress",
+            "standard_one_missing",
+            "standard_missing",
+        ) and not (case == "mode" and rank == 0)
         args = _args(rank, phased)
         task = _Task(50 if case == "length" and rank else 32)
         options = {"max_steps": 4}
@@ -142,10 +149,13 @@ def _check_failures(rank, root, model):
             options["accum_grad"] = rank + 1
         if case == "groups" and rank:
             local_model = nn.Sequential(nn.Linear(6, 1))
-        if case in ("effective", "missing"):
-            args.ckp_file = str(root / ("missing.pt" if rank or case == "missing" else "epoch0_step2.pt"))
-            if case == "missing":
-                error, match = BoundaryDispatchError, "FileNotFoundError"
+        if case == "restore_requested":
+            args.ckp_file = None if rank else str(root / "epoch0_step2.pt")
+        if case in ("effective", "missing", "standard_one_missing", "standard_missing"):
+            existing = root / ("standard/epoch0_step2.pt" if "standard" in case else "epoch0_step2.pt")
+            both_missing = case in ("missing", "standard_missing")
+            args.ckp_file = str(root / "missing.pt" if (rank or both_missing) else existing)
+            error, match = BoundaryDispatchError, "FileNotFoundError"
         if case == "best_metric":
             args.ckp_file = str(root / ("metric.pt" if rank else "epoch0_step2.pt"))
             match = "restore_descriptor.*best_metric"
@@ -196,6 +206,26 @@ def _check_save_failure(rank, root, model):
         ):
             _run(root, _args(rank), model, _Task(32), max_steps=4)
     assert not list(root.glob("*.pt"))
+
+    # Rank-0 atomic write failure broadcasts cleanly to all ranks and leaves no temp dirs or partial files.
+    atomic_dir = root / "atomic_fail"
+    atomic_dir.mkdir(parents=True, exist_ok=True)
+    existing = atomic_dir / "epoch0_step2.pt"
+    if rank == 0:
+        existing.write_bytes(b"existing-good")
+    dist.barrier()
+
+    def failing_save(obj, f, *a, **kw):
+        f.write(b"partial-bytes")
+        raise OSError("simulated disk full")
+
+    with patch.object(torch, "save", side_effect=failing_save):
+        expected_exc = OSError if rank == 0 else RuntimeError
+        with pytest.raises(expected_exc, match="simulated disk full"):
+            _run(atomic_dir, _args(rank, phased=False), model, _Task(32), max_steps=4)
+    dist.barrier()
+    assert existing.read_bytes() == b"existing-good"
+    assert [p.name for p in atomic_dir.iterdir() if p.is_dir()] == []
 
 
 def _trajectory(rank, root, phased, restore=None):
