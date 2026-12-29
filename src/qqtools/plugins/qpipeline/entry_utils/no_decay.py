@@ -37,11 +37,13 @@ def _collect_no_decay(module: nn.Module, prefix: str) -> set:
     return no_decay_names
 
 
-def build_param_groups(model: nn.Module, optimizer_params: dict, no_decay_names: set = None) -> list:
+def build_param_groups(
+    model: nn.Module, optimizer_params: dict, no_decay_names: set = None, *, force_split_no_decay: bool = False
+) -> list:
     """Build optimizer param groups with no-weight-decay splitting.
 
-    Returns a list of param group dicts. If weight_decay is 0 or no
-    no-decay parameters are discovered, returns a single group.
+    Returns a list of param group dicts. Split only for trainable exemptions.
+    At zero weight decay, force_split_no_decay preserves the split for later updates.
 
     If no_decay_names is provided, skips internal collection.
     """
@@ -49,7 +51,7 @@ def build_param_groups(model: nn.Module, optimizer_params: dict, no_decay_names:
 
     trainable = {name: p for name, p in model.named_parameters() if p.requires_grad}
 
-    if weight_decay == 0.0 or not trainable:
+    if not trainable or (not force_split_no_decay and weight_decay == 0.0):
         return [{"params": list(trainable.values()), **optimizer_params}]
 
     if no_decay_names is None:

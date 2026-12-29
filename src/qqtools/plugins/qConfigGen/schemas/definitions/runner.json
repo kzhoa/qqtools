@@ -3,6 +3,12 @@
     "$id": "runner.json",
     "type": "object",
     "properties": {
+        "resume_mode": {
+            "type": "string",
+            "enum": ["resume", "fork"],
+            "default": "resume",
+            "description": "Fork training from an existing ckp_file in a separate log directory with fresh experiment metrics."
+        },
         "run_mode": {
             "type": "string",
             "enum": [
@@ -117,7 +123,7 @@
                 }
             },
             "additionalProperties": false,
-            "description": "Configuration for saving the best checkpoint. If omitted, falls back to early_stop configuration."
+            "description": "Configuration for saving the best checkpoint. If omitted, uses enabled early_stop settings or defaults to minimizing val_metric."
         }
     },
     "oneOf": [

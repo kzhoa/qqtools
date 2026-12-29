@@ -1,0 +1,782 @@
+"""Compile ordered optimization patches into immutable completed-update intervals."""
+
+import copy
+import hashlib
+import json
+import math
+import re
+import sys
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, fields, replace
+from decimal import Decimal
+from types import MappingProxyType
+from typing import Any, Literal, Self
+
+from torch import Tensor, nn, optim
+
+from .no_decay import build_param_groups
+
+OptimizerName = Literal["adamw", "adam", "sgd"]
+CurveName = Literal["constant", "linear", "cosine"]
+
+_ADAM = {"weight_decay": 0.0, "betas": (0.9, 0.999), "eps": 1e-8, "amsgrad": False}
+_SGD = {"weight_decay": 0.0, "momentum": 0.0, "dampening": 0.0, "nesterov": False}
+_DEFAULTS = {"adamw": _ADAM, "adam": _ADAM, "sgd": _SGD}
+_CURVES = {"constant": set(), "linear": {"start_factor", "end_factor", "eta_min"}, "cosine": {"eta_min"}}
+_PHASE_KEYS = {
+    "scheduler",
+    "scheduler_params",
+    "steps",
+    "until",
+    "optimizer",
+    "optimizer_params",
+    "reset_optimizer",
+    "ema_decay",
+}
+_NUMBER = r"([0-9]+(?:\.[0-9]+)?)"
+
+
+def _mapping(value: Any, path: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{path} must be a mapping")
+    return value
+
+
+def _patch(config: Mapping, key: str, path: str) -> Mapping:
+    value = config.get(key)
+    return {} if value is None else _mapping(value, f"{path}.{key}")
+
+
+def _keys(data: Mapping, allowed: set[str], path: str, *, exact: bool = False) -> None:
+    for key in data:
+        if key not in allowed:
+            raise ValueError(f"{path}.{key} is unsupported")
+    if exact:
+        for key in allowed - data.keys():
+            raise ValueError(f"{path}.{key} is required")
+
+
+def _positive(value: Any, path: str) -> int:
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{path} must be a positive integer")
+    return value
+
+
+def _bool(value: Any, path: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{path} must be boolean")
+    return value
+
+
+def _float(value: Any, path: str) -> float:
+    if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
+        raise ValueError(f"{path} must be finite and non-negative")
+    result = float(value)
+    return 0.0 if result == 0.0 else result
+
+
+def _decay(value: Any, path: str) -> float:
+    decay = _float(value, path)
+    if not 0 < decay < 1:
+        raise ValueError(f"{path} must be in (0, 1)")
+    return decay
+
+
+def _optimizer(value: Any, path: str) -> OptimizerName:
+    if not isinstance(value, str) or value.lower() not in _DEFAULTS:
+        raise ValueError(f"{path} must be adamw, adam or sgd")
+    return value.lower()
+
+
+def _params(optimizer: OptimizerName, data: Mapping, path: str) -> dict[str, Any]:
+    _keys(data, set(_DEFAULTS[optimizer]) | {"lr"}, path, exact=True)
+    params = {}
+    for key, value in data.items():
+        field = f"{path}.{key}"
+        if key in ("amsgrad", "nesterov"):
+            params[key] = _bool(value, field)
+        elif key == "betas":
+            if not isinstance(value, (list, tuple)) or len(value) != 2:
+                raise ValueError(f"{field} requires two coefficients")
+            betas = tuple(_float(b, field) for b in value)
+            if max(betas) >= 1:
+                raise ValueError(f"{field} must be in [0, 1)")
+            params[key] = betas
+        else:
+            params[key] = _float(value, field)
+    if params.get("nesterov") and (params["momentum"] <= 0 or params["dampening"] != 0):
+        raise ValueError(f"{path}.nesterov requires positive momentum and zero dampening")
+    return params
+
+
+def _phase_path(name: str) -> str:
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        raise ValueError(f"Invalid phase name at optim.phases.{name}")
+    return f"optim.phases.{name}"
+
+
+def _curve(value: Any, path: str) -> CurveName:
+    if not isinstance(value, str) or value not in _CURVES:
+        raise ValueError(f"{path} must be constant, linear or cosine")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class OptimPhase:
+    name: str
+    end_step: int
+    optimizer: OptimizerName
+    optimizer_params: Mapping[str, Any]
+    reset_optimizer: bool
+    ema_decay: float | None
+    curve: CurveName
+    start_lr: float
+    end_lr: float
+
+    def __post_init__(self) -> None:
+        path = _phase_path(self.name)
+        _positive(self.end_step, f"{path}.end_step")
+        if _optimizer(self.optimizer, f"{path}.optimizer") != self.optimizer:
+            raise ValueError(f"{path}.optimizer must be lowercase")
+        param_path = f"{path}.optimizer_params"
+        params = _params(self.optimizer, _mapping(self.optimizer_params, param_path), param_path)
+        object.__setattr__(self, "optimizer_params", MappingProxyType(params))
+        _bool(self.reset_optimizer, f"{path}.reset_optimizer")
+        if self.ema_decay is not None:
+            object.__setattr__(self, "ema_decay", _decay(self.ema_decay, f"{path}.ema_decay"))
+        _curve(self.curve, f"{path}.curve")
+        object.__setattr__(self, "start_lr", _float(self.start_lr, f"{path}.start_lr"))
+        object.__setattr__(self, "end_lr", _float(self.end_lr, f"{path}.end_lr"))
+        if self.curve != "linear" and self.start_lr != params["lr"]:
+            raise ValueError(f"{path}.start_lr must match optimizer_params.lr")
+        if self.curve == "linear" and self.start_lr != 0.0:
+            if params["lr"] == 0.0 or not 0 < self.start_lr / params["lr"] < math.inf:
+                raise ValueError(f"{path}.start_lr requires a finite start_factor")
+        if self.curve == "constant" and self.start_lr != self.end_lr:
+            raise ValueError(f"{path}.end_lr must equal start_lr")
+        if self.curve == "cosine" and self.end_lr > self.start_lr:
+            raise ValueError(f"{path}.scheduler_params.eta_min exceeds start_lr")
+
+
+def _validate_in_place(previous: OptimPhase, phase: OptimPhase) -> None:
+    path = _phase_path(phase.name)
+    if previous.optimizer != phase.optimizer:
+        raise ValueError(f"{path} cannot reuse state across optimizer types")
+    before, after = previous.optimizer_params, phase.optimizer_params
+    # PyTorch 2.8 retains bias correction history, AMSGrad maxima and dormant momentum buffers.
+    for key in ("betas", "amsgrad"):
+        if before.get(key) != after.get(key):
+            raise ValueError(f"{path}.optimizer_params.{key} change requires reset_optimizer: true")
+    if before.get("momentum", 0) > 0 and after["momentum"] == 0:
+        raise ValueError(f"{path}.optimizer_params.momentum removal requires reset_optimizer: true")
+
+
+def _transition(previous: OptimPhase | None, phase: OptimPhase) -> None:
+    switched = previous is not None and phase.optimizer != previous.optimizer
+    path = _phase_path(phase.name)
+    if phase.reset_optimizer and (previous is None or switched):
+        raise ValueError(f"{path}.reset_optimizer requires a preceding phase of the same optimizer type")
+    if previous and not switched and not phase.reset_optimizer:
+        _validate_in_place(previous, phase)
+
+
+@dataclass(frozen=True, slots=True)
+class OptimPhasePlan:
+    phases: tuple[OptimPhase, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.phases, tuple) or not self.phases:
+            raise ValueError("Expected a non-empty tuple of phases")
+        previous = None
+        names = set()
+        for phase in self.phases:
+            if not isinstance(phase, OptimPhase) or phase.name in names:
+                raise ValueError("Expected uniquely named phases")
+            names.add(phase.name)
+            if previous:
+                if phase.end_step <= previous.end_step:
+                    raise ValueError(f"optim.phases.{phase.name}.end_step must increase")
+                if (phase.ema_decay is None) != (previous.ema_decay is None):
+                    raise ValueError(f"optim.phases.{phase.name}.ema_decay cannot toggle EMA")
+            _transition(previous, phase)
+            previous = phase
+
+    @property
+    def budget(self) -> int:
+        return self.phases[-1].end_step
+
+    @property
+    def plan_digest(self) -> str:
+        data = self.to_dict()
+        for phase in data["phases"]:
+            del phase["name"]
+        return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def phase_index_at(self, completed_steps: int) -> int:
+        if type(completed_steps) is not int or not 0 <= completed_steps <= self.budget:
+            raise ValueError(f"completed_steps must be an integer in [0, {self.budget}]")
+        for i, phase in enumerate(self.phases):
+            if completed_steps < phase.end_step:
+                return i
+        return len(self.phases) - 1
+
+    def action_at(self, completed_steps: int) -> str:
+        """Return the optimizer action committed at this completed-update boundary."""
+        i = self.phase_index_at(completed_steps)
+        if not i or completed_steps != self.phases[i - 1].end_step:
+            return "keep"
+        previous, phase = self.phases[i - 1], self.phases[i]
+        if previous.optimizer != phase.optimizer:
+            return f"switch:{previous.optimizer}->{phase.optimizer}"
+        return f"reset:{phase.optimizer}" if phase.reset_optimizer else "keep"
+
+    def lr_at(self, completed_steps: int) -> float:
+        i = self.phase_index_at(completed_steps)
+        phase = self.phases[i]
+        if completed_steps == self.budget:
+            return phase.end_lr
+        start = self.phases[i - 1].end_step if i else 0
+        t, duration = completed_steps - start, phase.end_step - start
+        if not t or phase.curve == "constant":
+            return phase.start_lr
+        if phase.curve == "linear":
+            return phase.start_lr + (phase.end_lr - phase.start_lr) * (t / duration)
+        return phase.end_lr + 0.5 * (phase.start_lr - phase.end_lr) * (1 + math.cos(math.pi * t / duration))
+
+    def to_dict(self) -> dict[str, Any]:
+        phases = []
+        for phase in self.phases:
+            item = {field.name: getattr(phase, field.name) for field in fields(phase)}
+            params = dict(phase.optimizer_params)
+            if "betas" in params:
+                params["betas"] = list(params["betas"])
+            item["optimizer_params"] = params
+            phases.append(item)
+        return {"phases": phases}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        _keys(_mapping(data, "plan"), {"phases"}, "plan", exact=True)
+        if not isinstance(data["phases"], list):
+            raise ValueError("plan.phases must be a list")
+        phases = []
+        required = {field.name for field in fields(OptimPhase)}
+        for i, item in enumerate(data["phases"]):
+            path = f"plan.phases[{i}]"
+            _keys(_mapping(item, path), required, path, exact=True)
+            phases.append(OptimPhase(**item))
+        return cls(tuple(phases))
+
+
+@dataclass(frozen=True, slots=True)
+class ParamGroupLayout:
+    groups: tuple[tuple[nn.Parameter, ...], ...]
+    group_names: tuple[tuple[str, ...], ...]
+    decay_group_indices: tuple[int, ...]
+    no_decay_group_indices: tuple[int, ...]
+    param_group_names_hash: str
+
+    @classmethod
+    def from_model(cls, logical_model: nn.Module, *, optim_model: nn.Module | None = None) -> Self:
+        """Bind logical names to the exact ordered parameters used for optimization."""
+        optim_model = logical_model if optim_model is None else optim_model
+        names = {id(p): name for name, p in logical_model.named_parameters() if p.requires_grad}
+        if not names:
+            raise ValueError("Expected at least one trainable parameter")
+        if list(names) != [id(p) for p in optim_model.parameters() if p.requires_grad]:
+            raise ValueError("optim_model trainable parameter identity or order mismatch")
+        raw = build_param_groups(logical_model, {"weight_decay": 0.0}, force_split_no_decay=True)
+        groups = tuple(tuple(group["params"]) for group in raw)
+        group_names = tuple(tuple(names[id(p)] for p in group) for group in groups)
+        digest = hashlib.sha256(json.dumps(group_names, separators=(",", ":")).encode()).hexdigest()
+        return cls(groups, group_names, (0,), (1,) if len(groups) == 2 else (), digest)
+
+
+def parse_step_literal(value: int | str) -> int:
+    """Parse a positive update count without rounding fractional updates."""
+    if isinstance(value, str) and (match := re.fullmatch(_NUMBER + "([kKmM])", value)):
+        numerator, denominator = Decimal(match[1]).as_integer_ratio()
+        scale = 1000 if match[2].lower() == "k" else 1_000_000
+        steps, remainder = divmod(numerator * scale, denominator)
+        if not remainder:
+            return _positive(steps, "steps")
+    return _positive(value, "steps")
+
+
+def _duration(value: Any, epoch: int | None, path: str) -> int:
+    if isinstance(value, str) and (match := re.fullmatch(_NUMBER + "epoch", value, re.I)):
+        coeff = float(match[1])
+        if not math.isfinite(coeff) or coeff <= 0 or epoch is None:
+            raise ValueError(f"{path} requires a positive epoch coefficient and steps_per_epoch")
+        try:
+            return max(1, int(coeff * epoch))
+        except OverflowError as exc:
+            raise ValueError(f"{path} epoch duration overflow") from exc
+    try:
+        return parse_step_literal(value)
+    except ValueError as exc:
+        raise ValueError(f"{path} must be a positive whole step count") from exc
+
+
+def _timeline(phases: Mapping, budget: int, epoch: int | None) -> list[int]:
+    ends = []
+    wildcard = None
+    end = 0
+    for name, config in phases.items():
+        path = _phase_path(name)
+        _keys(_mapping(config, path), _PHASE_KEYS, path)
+        if "until" in config:
+            if "steps" in config or wildcard is not None:
+                raise ValueError(f"{path}.until cannot accompany steps or follow a wildcard")
+            until = _duration(config["until"], epoch, f"{path}.until")
+            if until <= end:
+                raise ValueError(f"{path}.until must exceed {end}")
+            end = until
+        elif "steps" in config:
+            end += _duration(config["steps"], epoch, f"{path}.steps")
+        elif wildcard is None:
+            wildcard = len(ends)
+        else:
+            raise ValueError(f"{path} is a second wildcard")
+        ends.append(end)
+    if wildcard is not None:
+        if end >= budget:
+            raise ValueError("optim.phases wildcard requires at least one update")
+        for i in range(wildcard, len(ends)):
+            ends[i] += budget - end
+    elif end != budget:
+        raise ValueError(f"optim.phases covers {end} steps, expected {budget}")
+    return ends
+
+
+def _endpoints(curve: CurveName, anchor: float, params: Mapping, path: str) -> tuple[float, float]:
+    _keys(params, _CURVES[curve], path)
+    if "eta_min" in params and "end_factor" in params:
+        raise ValueError(f"{path}.eta_min and end_factor are mutually exclusive")
+
+    def scaled(key: str) -> float:
+        field = f"{path}.{key}"
+        return _float(anchor * _float(params.get(key, 1), field), field)
+
+    start = scaled("start_factor")
+    if "eta_min" in params or curve == "cosine":
+        return start, _float(params.get("eta_min", 0), f"{path}.eta_min")
+    return start, scaled("end_factor")
+
+
+def _scheduler_phases(scheduler: str) -> dict[str, dict[str, Any]]:
+    """Translate a pipeline into ordinary phase patches before timeline validation."""
+    functions = {"warmup": ("linear", "start_factor"), "stable": ("constant", None), "cosine": ("cosine", "eta_min")}
+    phases = {}
+    for i, stage in enumerate(scheduler.split("->")):
+        path = f"optim.scheduler stage {i + 1}"
+        match = re.fullmatch(r"([a-zA-Z_][a-zA-Z_0-9]*)\(([^()]*)\)", stage.strip())
+        if not match:
+            raise ValueError(f"{path} expected a function call, got {stage!r}")
+        name, args = match.groups()
+        if name not in functions:
+            raise ValueError(f"{path} unknown function {name!r}")
+        curve, keyword = functions[name]
+        phase: dict[str, Any] = {"scheduler": curve}
+        duration, *options = (arg.strip() for arg in args.split(","))
+        if "=" in duration:
+            raise ValueError(f"{path} {name} expected a positional duration, got {duration!r}")
+        if duration:
+            phase["steps"] = int(duration) if re.fullmatch("[0-9]+", duration) else duration
+        elif keyword or options:
+            raise ValueError(f"{path} {name} requires a duration")
+        if keyword is None:
+            if options:
+                raise ValueError(f"{path} stable accepts only an optional duration")
+        else:
+            value = 0.0
+            if options:
+                key, sep, raw = options[0].partition("=")
+                if len(options) != 1 or not sep or key.strip() != keyword:
+                    raise ValueError(f"{path} {name} accepts only {keyword}=number after duration")
+                raw = raw.strip()
+                if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", raw):
+                    raise ValueError(f"{path} {keyword} must be a number")
+                value = float(raw)
+            phase["scheduler_params"] = {keyword: value}
+        phases[f"phase_{i}_{name}"] = phase
+    return phases
+
+
+def compile_optim_phase_plan(
+    optim: Mapping[str, Any], *, effective_budget: int, steps_per_epoch: int | None = None
+) -> OptimPhasePlan:
+    """Resolve ordered phase patches against a caller-supplied optimizer update budget.
+
+    An arrow-separated scheduler may combine warmup(duration, start_factor=0.0),
+    stable(duration) and cosine(duration, eta_min=0.0). Only stable() can fill
+    the remaining budget. Warmup ramps to the anchor learning rate.
+    """
+    _positive(effective_budget, "effective_budget")
+    if steps_per_epoch is not None:
+        _positive(steps_per_epoch, "steps_per_epoch")
+    _mapping(optim, "optim")
+    configs = optim.get("phases")
+    scheduler = optim.get("scheduler")
+    if isinstance(scheduler, str) and "->" in scheduler:
+        if configs is not None:
+            raise ValueError("optim.scheduler with -> cannot be combined with optim.phases")
+        configs = _scheduler_phases(scheduler)
+    elif configs is None and isinstance(scheduler, str):
+        raise ValueError("Expected optim.phases or at least two optim.scheduler stages separated by ->")
+    configs = _mapping(configs, "optim.phases")
+    if not configs:
+        raise ValueError("optim.phases must be non-empty")
+    ends = _timeline(configs, effective_budget, steps_per_epoch)
+    optimizer = _optimizer(optim.get("optimizer"), "optim.optimizer")
+    root = _mapping(optim.get("optimizer_params"), "optim.optimizer_params")
+    params = _params(optimizer, {**_DEFAULTS[optimizer], **root}, "optim.optimizer_params")
+    ema = _patch(optim, "ema_params", "optim")
+    _keys(ema, {"ema", "ema_decay", "auto_offload"}, "optim.ema_params")
+    _bool(ema.get("auto_offload", True), "optim.ema_params.auto_offload")
+    decay = _decay(ema.get("ema_decay", 0.99), "optim.ema_params.ema_decay")
+    if not _bool(ema.get("ema", False), "optim.ema_params.ema"):
+        decay = None
+
+    phases = []
+    for (name, config), end in zip(configs.items(), ends, strict=True):
+        path = _phase_path(name)
+        current = _optimizer(config.get("optimizer", optimizer), f"{path}.optimizer")
+        switched = current != optimizer
+        patch = _patch(config, "optimizer_params", path)
+        if switched:
+            params = dict(_DEFAULTS[current])
+        elif phases:
+            params = dict(phases[-1].optimizer_params, lr=phases[-1].end_lr)
+        params.update(patch)
+        if "lr" not in params:
+            raise ValueError(f"{path}.optimizer_params.lr is required on an optimizer switch")
+        anchor = _float(params["lr"], f"{path}.optimizer_params.lr")
+        curve = _curve(config.get("scheduler"), f"{path}.scheduler")
+        schedule = _patch(config, "scheduler_params", path)
+        start_lr, end_lr = _endpoints(curve, anchor, schedule, f"{path}.scheduler_params")
+        if "ema_decay" in config:
+            if decay is not None:
+                decay = _decay(config["ema_decay"], f"{path}.ema_decay")
+            elif config["ema_decay"] is not None:
+                raise ValueError(f"{path}.ema_decay requires optim.ema_params.ema")
+        phase = OptimPhase(
+            name, end, current, params, config.get("reset_optimizer", False), decay, curve, start_lr, end_lr
+        )
+        phases.append(phase)
+        optimizer = current
+    return OptimPhasePlan(tuple(phases))
+
+
+def format_plan_summary(plan: OptimPhasePlan) -> str:
+    lines = ["phase | steps | optimizer | curve | start LR | end LR | EMA"]
+    start = 0
+    for phase in plan.phases:
+        lines.append(
+            f"{phase.name} | [{start}, {phase.end_step}) | {phase.optimizer} | {phase.curve} | "
+            f"{phase.start_lr:g} | {phase.end_lr:g} | {phase.ema_decay if phase.ema_decay is not None else '-'}"
+        )
+        start = phase.end_step
+    return "\n".join(lines)
+
+
+def validate_phase_checkpoint_state(
+    *,
+    requested_plan: OptimPhasePlan,
+    param_group_names_hash: str,
+    phase_state: Mapping[str, Any],
+    global_step: int,
+    allow_future_edit: bool = False,
+) -> OptimPhasePlan:
+    """Validate the saved plan and executed history before applying any checkpoint state."""
+    _bool(allow_future_edit, "allow_future_edit")
+    required = {"version", "completed_steps", "param_group_names_hash", "plan"}
+    _keys(_mapping(phase_state, "phase_state"), required, "phase_state", exact=True)
+    if type(phase_state["version"]) is not int or phase_state["version"] != 1:
+        raise ValueError("Unsupported phase_state.version")
+    if type(global_step) is not int or global_step < 0:
+        raise ValueError("global_step must be a non-negative integer")
+    if type(phase_state["completed_steps"]) is not int or phase_state["completed_steps"] != global_step:
+        raise ValueError("phase_state.completed_steps must equal global_step")
+    if not isinstance(param_group_names_hash, str) or not param_group_names_hash:
+        raise ValueError("Expected a non-empty param_group_names_hash")
+    if phase_state["param_group_names_hash"] != param_group_names_hash:
+        raise ValueError("phase_state.param_group_names_hash mismatch")
+    saved = OptimPhasePlan.from_dict(phase_state["plan"])
+    if global_step > min(saved.budget, requested_plan.budget):
+        raise ValueError("global_step exceeds plan budget")
+    if not allow_future_edit:
+        if saved.plan_digest != requested_plan.plan_digest:
+            raise ValueError("Resume requires a matching optimization plan")
+        return saved
+
+    # Matching every consumed end also fixes the start of the next phase.
+    for i, phase in enumerate(saved.phases):
+        if global_step == 0 or (i and saved.phases[i - 1].end_step >= global_step):
+            break
+        child = requested_plan.phases[i]
+        end = phase.end_step
+        if phase.curve == "constant" and end > global_step and child.end_step >= global_step:
+            end = child.end_step
+        if replace(phase, name=child.name, end_step=end) != child:
+            raise ValueError(f"Fork changes executed history in phase {i}")
+    return saved
+
+
+_OPTIMIZERS = {"adamw": optim.AdamW, "adam": optim.Adam, "sgd": optim.SGD}
+_FACTORY = object()
+
+
+def _weight_decay(phase: OptimPhase, groups: ParamGroupLayout, index: int) -> float:
+    return phase.optimizer_params["weight_decay"] if index in groups.decay_group_indices else 0.0
+
+
+def _validate_groups(
+    param_groups, groups: ParamGroupLayout, phase: OptimPhase, lr: float, *, require_decoupled_key: bool = False
+) -> None:
+    if not isinstance(param_groups, list) or len(param_groups) != len(groups.groups):
+        raise ValueError("Optimizer param_groups count mismatch")
+    for i, group in enumerate(param_groups):
+        path = f"param_groups[{i}]"
+        params = _mapping(group, path).get("params")
+        if not isinstance(params, list) or len(params) != len(groups.groups[i]):
+            raise ValueError(f"{path} parameter count mismatch")
+        actual = _params(phase.optimizer, {k: group.get(k) for k in phase.optimizer_params}, path)
+        for key, expected in phase.optimizer_params.items():
+            if key == "weight_decay":
+                expected = _weight_decay(phase, groups, i)
+            if key != "lr" and actual[key] != expected:
+                raise ValueError(f"{path}.{key} mismatch")
+        if not math.isclose(actual["lr"], lr, rel_tol=1e-12, abs_tol=1e-15):
+            raise ValueError(f"{path}.lr mismatch")
+        if (
+            (
+                (require_decoupled_key or "decoupled_weight_decay" in group)
+                and group.get("decoupled_weight_decay") is not (phase.optimizer == "adamw")
+            )
+            or any(group.get(key, False) is not False for key in ("maximize", "capturable", "differentiable"))
+            or group.get("foreach") is not None
+            or (group.get("fused") is not None and group["fused"] is not False)
+        ):
+            raise ValueError(f"{path} optimizer mode mismatch")
+
+
+def _validate_optimizer_state(payload, groups, phase, lr, *, fresh_expected=False) -> None:
+    _mapping(payload, "optimizer_state")
+    state = _mapping(payload.get("state"), "optimizer_state.state")
+    _validate_groups(payload.get("param_groups"), groups, phase, lr)
+    ids = [pid for group in payload["param_groups"] for pid in group["params"]]
+    if any(type(pid) is not int or pid != i for i, pid in enumerate(ids)):
+        raise ValueError("Expected sequential integer parameter IDs starting at zero")
+    flat_params = [p for group in groups.groups for p in group]
+    for pid, entry in state.items():
+        if type(pid) is not int or not 0 <= pid < len(ids):
+            raise ValueError("Unknown optimizer state parameter ID")
+        _mapping(entry, "optimizer_state.state entry")
+        if phase.optimizer_params.get("momentum") == 0 and entry.get("momentum_buffer") is not None:
+            raise ValueError("Unexpected momentum_buffer for SGD without momentum")
+        if not entry:
+            continue
+        if fresh_expected:
+            raise ValueError("Expected empty optimizer state at initialization or rebuild")
+        if phase.optimizer == "sgd":
+            keys = ("momentum_buffer",) if phase.optimizer_params["momentum"] > 0 else ()
+        else:
+            step = entry.get("step")
+            if isinstance(step, Tensor) and step.ndim == 0:
+                step = step.item()
+            if isinstance(step, bool) or not isinstance(step, (int, float)) or step < 0:
+                raise ValueError("Invalid Adam optimizer step")
+            if isinstance(step, float) and (not math.isfinite(step) or step != int(step)):
+                raise ValueError("Invalid Adam optimizer step")
+            keys = ("exp_avg", "exp_avg_sq")
+            if phase.optimizer_params["amsgrad"]:
+                keys += ("max_exp_avg_sq",)
+        for key in keys:
+            tensor = entry.get(key)
+            if not isinstance(tensor, Tensor) or tensor.shape != flat_params[pid].shape:
+                raise ValueError(f"Invalid optimizer state tensor {key} for parameter {pid}")
+
+
+class OptimPhaseController:
+    """Run optimizer updates and advance the plan after each completed update (including EMA)."""
+
+    def __init__(self, token=None, *, plan=None, groups=None, step=0, set_ema_decay=None, state=None):
+        if token is not _FACTORY:
+            raise TypeError("Use from_fresh() or from_checkpoint()")
+        self._plan = plan
+        self._groups = groups
+        self._completed_steps = step
+        self._phase_index = plan.phase_index_at(step)
+        self._set_ema_decay = set_ema_decay
+        phase = plan.phases[self._phase_index]
+        lr = plan.lr_at(step)
+        self._optimizer = self._build_optimizer(phase, lr)
+        if state is not None:
+            self.optimizer.load_state_dict(copy.deepcopy(dict(state)))
+            self._apply_phase(phase, lr)
+        if set_ema_decay is not None:
+            set_ema_decay(phase.ema_decay)
+
+    @staticmethod
+    def _validate_inputs(plan, groups, set_ema_decay) -> None:
+        if not isinstance(plan, OptimPhasePlan) or not isinstance(groups, ParamGroupLayout) or not any(groups.groups):
+            raise ValueError("Expected an OptimPhasePlan and non-empty ParamGroupLayout")
+        if plan.phases[0].ema_decay is None:
+            if set_ema_decay is not None:
+                raise ValueError("set_ema_decay requires EMA")
+        elif not callable(set_ema_decay):
+            raise ValueError("EMA requires a callable set_ema_decay")
+
+    @classmethod
+    def from_fresh(
+        cls, plan: OptimPhasePlan, groups: ParamGroupLayout, *, set_ema_decay: Callable[[float], None] | None = None
+    ) -> Self:
+        cls._validate_inputs(plan, groups, set_ema_decay)
+        return cls(_FACTORY, plan=plan, groups=groups, set_ema_decay=set_ema_decay)
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        plan: OptimPhasePlan,
+        groups: ParamGroupLayout,
+        *,
+        optimizer_state: Mapping[str, Any],
+        phase_state: Mapping[str, Any],
+        global_step: int,
+        allow_future_edit: bool = False,
+        set_ema_decay: Callable[[float], None] | None = None,
+    ) -> Self:
+        _bool(allow_future_edit, "allow_future_edit")
+        cls._validate_inputs(plan, groups, set_ema_decay)
+        saved = validate_phase_checkpoint_state(
+            requested_plan=plan,
+            param_group_names_hash=groups.param_group_names_hash,
+            phase_state=phase_state,
+            global_step=global_step,
+            allow_future_edit=allow_future_edit,
+        )
+        parent = saved.phases[saved.phase_index_at(global_step)]
+        parent_action = saved.action_at(global_step)
+        fresh = global_step == 0 or parent_action != "keep"
+        _validate_optimizer_state(optimizer_state, groups, parent, saved.lr_at(global_step), fresh_expected=fresh)
+        # At zero steps a fork has no optimizer history to carry across structural edits.
+        child = plan.phases[plan.phase_index_at(global_step)]
+        if allow_future_edit and global_step == 0:
+            keys = _DEFAULTS[parent.optimizer].keys() - {"weight_decay"}
+            if parent.optimizer != child.optimizer or any(
+                parent.optimizer_params[k] != child.optimizer_params[k] for k in keys
+            ):
+                return cls.from_fresh(plan, groups, set_ema_decay=set_ema_decay)
+        state = optimizer_state
+        if allow_future_edit and global_step > 0:
+            child_action = plan.action_at(global_step)
+            if parent_action != "keep" and child_action != parent_action:
+                raise ValueError(f"Fork cannot change committed optimizer action {parent_action}")
+            if parent_action == "keep" and child_action != "keep":
+                # Discard validated CPU state before it can be copied to the training device.
+                state = None
+            else:
+                _validate_in_place(parent, child)
+        return cls(_FACTORY, plan=plan, groups=groups, step=global_step, set_ema_decay=set_ema_decay, state=state)
+
+    def _drop_optimizer(self) -> None:
+        old = self.optimizer
+        old.zero_grad(set_to_none=True)
+        self._optimizer = None
+        old.state.clear()
+
+    def _rebuild_optimizer(self, phase: OptimPhase) -> None:
+        self._drop_optimizer()
+        self._optimizer = self._build_optimizer(phase)
+
+    def _build_optimizer(self, phase: OptimPhase, lr: float | None = None) -> optim.Optimizer:
+        lr = phase.start_lr if lr is None else lr
+        groups = [
+            dict(
+                params=list(params),
+                lr=lr,
+                initial_lr=lr,
+                weight_decay=_weight_decay(phase, self._groups, i),
+            )
+            for i, params in enumerate(self._groups.groups)
+        ]
+        return _OPTIMIZERS[phase.optimizer](groups, **dict(phase.optimizer_params, lr=lr))
+
+    def _apply_phase(self, phase: OptimPhase, lr: float) -> None:
+        keys = ("momentum", "dampening", "nesterov") if phase.optimizer == "sgd" else ("eps",)
+        options = {key: phase.optimizer_params[key] for key in keys}
+        for i, group in enumerate(self.optimizer.param_groups):
+            group.update(options)
+            group.update(lr=lr, initial_lr=lr, weight_decay=_weight_decay(phase, self._groups, i))
+
+    @property
+    def optimizer(self) -> optim.Optimizer:
+        if self._optimizer is None:
+            raise RuntimeError("Optimizer is unavailable after a failed rebuild")
+        return self._optimizer
+
+    @property
+    def completed_steps(self) -> int:
+        return self._completed_steps
+
+    @property
+    def phase_index(self) -> int:
+        return self._phase_index
+
+    def zero_grad(self) -> None:
+        self.optimizer.zero_grad()
+
+    def step(self) -> Any:
+        return self.optimizer.step()
+
+    def current_lr(self) -> float:
+        return self.optimizer.param_groups[0]["lr"]
+
+    def after_update(self) -> None:
+        self.optimizer  # Check availability before advancing, without retaining the old optimizer.
+        if self._completed_steps >= self._plan.budget:
+            raise RuntimeError("Optimization budget exhausted")
+        self._completed_steps += 1
+        index = self._plan.phase_index_at(self._completed_steps)
+        lr = self._plan.lr_at(self._completed_steps)
+        if index == self._phase_index:
+            for group in self.optimizer.param_groups:
+                group["lr"] = lr
+            return
+        previous = self._plan.phases[self._phase_index]
+        phase = self._plan.phases[index]
+        self._phase_index = index
+        if phase.optimizer != previous.optimizer or phase.reset_optimizer:
+            self._rebuild_optimizer(phase)
+        else:
+            self._apply_phase(phase, lr)
+        if self._set_ema_decay is not None and phase.ema_decay != previous.ema_decay:
+            self._set_ema_decay(phase.ema_decay)
+
+    def phase_state_dict(self) -> dict[str, Any]:
+        phase = self._plan.phases[self._phase_index]
+        if type(self.optimizer) is not _OPTIMIZERS[phase.optimizer]:
+            raise RuntimeError("Optimizer class mismatch")
+        live = self.optimizer.param_groups
+        try:
+            _validate_groups(
+                live,
+                self._groups,
+                phase,
+                self._plan.lr_at(self._completed_steps),
+                require_decoupled_key=(
+                    phase.optimizer == "adamw" and "decoupled_weight_decay" in self.optimizer.defaults
+                ),
+            )
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        for group, expected in zip(live, self._groups.groups, strict=True):
+            if any(a is not b for a, b in zip(group["params"], expected, strict=True)):
+                raise RuntimeError("Optimizer parameter identity or order mismatch")
+        return {
+            "version": 1,
+            "completed_steps": self._completed_steps,
+            "param_group_names_hash": self._groups.param_group_names_hash,
+            "plan": self._plan.to_dict(),
+        }

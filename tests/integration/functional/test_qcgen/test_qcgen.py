@@ -477,3 +477,20 @@ def test_prompt_lr_scheduler_params_plateau_forces_valid_end():
     assert result["scheduler"] == "plateau"
     assert result["scheduler_params"]["mode"] == "min"
     assert result["scheduler_params"]["step_on"] == "valid_end"
+
+
+def test_runner_resume_mode_schema():
+    mode = _load_runner_schema()["properties"]["resume_mode"]
+    assert mode["type"] == "string"
+    assert mode["enum"] == ["resume", "fork"]
+    assert mode["default"] == "resume"
+
+
+def test_early_stop_enabled_schema():
+    definitions = Path(__file__).resolve().parents[4] / "src/qqtools/plugins/qConfigGen/schemas/definitions"
+    schema = json.loads((definitions / "earlystopper.json").read_text())
+    assert schema["properties"]["enabled"] == {"type": "boolean", "default": True}
+    assert "required" not in schema
+    assert schema["if"] == {"properties": {"enabled": {"const": False}}, "required": ["enabled"]}
+    assert schema["then"] == {}
+    assert schema["else"]["required"] == ["target", "patience"]

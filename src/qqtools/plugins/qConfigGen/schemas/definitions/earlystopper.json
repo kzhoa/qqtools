@@ -4,6 +4,10 @@
     "type": "object",
     "description": "Early stopping configuration to monitor a metric and stop training when it stops improving",
     "properties": {
+        "enabled": {
+            "type": "boolean",
+            "default": true
+        },
         "target": {
             "type": "string",
             "description": "The name of the metric to monitor (e.g., 'val_mae', 'val_loss')"
@@ -45,9 +49,11 @@
             "description": "If provided, training stops if metric goes above this value"
         }
     },
-    "required": [
-        "target",
-        "patience"
-    ],
+    "if": {
+        "properties": { "enabled": { "const": false } },
+        "required": ["enabled"]
+    },
+    "then": {},
+    "else": { "required": ["target", "patience"] },
     "additionalProperties": false
 }

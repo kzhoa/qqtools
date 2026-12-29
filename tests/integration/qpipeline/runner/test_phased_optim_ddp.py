@@ -1,0 +1,298 @@
+"""Real CPU/Gloo startup failures, checkpoint resumption and training collectives."""
+
+import copy
+import sys
+import time
+from contextlib import ExitStack
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch import nn
+from torch.nn.parallel import DistributedDataParallel
+
+import qqtools as qt
+from qqtools.plugins.qpipeline.entry_utils.phased_optim import OptimPhaseController
+from qqtools.plugins.qpipeline.runner.agent import RunningAgent
+from qqtools.plugins.qpipeline.runner.contracts import BoundaryDispatchError
+from qqtools.plugins.qpipeline.runner.runner import train_runner
+from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import unwrap_logical_model
+from tests.helpers.qpipeline import TinyTask
+
+pytestmark = pytest.mark.integration
+
+
+class _Task(TinyTask):
+    def __init__(self, samples):
+        super().__init__(num_samples=samples)
+        self.steps = []
+
+    def on_train_batch_end(self, context):
+        if context.did_optimizer_step:
+            self.steps.append((context.global_step, context.lr))
+
+
+def _args(rank, phased=True, restore=None):
+    args = qt.qDict(
+        {
+            "device": "cpu",
+            "rank": rank,
+            "ckp_file": str(restore) if restore else None,
+            "render_type": "plain",
+            "runner": {"checkpoint": {"regular_latest_only": False}},
+            "optim": {"optimizer": "adamw", "optimizer_params": {"lr": 0.01}, "scheduler": ""},
+        }
+    )
+    if phased:
+        args.optim.phases = qt.qDict(
+            {
+                "first": {"scheduler": "constant", "steps": 2},
+                "second": {"scheduler": "cosine"},
+            }
+        )
+    return args
+
+
+def _run(root, args, model, task, **options):
+    return train_runner(
+        model,
+        task,
+        options.pop("loss_fn", nn.MSELoss()),
+        args=args,
+        logger=Mock(),
+        save_dir=str(root),
+        distributed=True,
+        run_mode="step",
+        eval_interval=options.pop("eval_interval", 99),
+        save_interval=2,
+        log_granularity=None,
+        observation_plugins=options.pop("observation_plugins", ()),
+        **options,
+    )
+
+
+def _check_failures(rank, root, model):
+    for case in (
+        "mode",
+        "plan",
+        "runner_suffix",
+        "scheduler_suffix",
+        "phase_suffix",
+        "profiler",
+        "standard_progress",
+        "observation",
+        "agent",
+        "loss",
+        "compile",
+        "length",
+        "accum",
+        "groups",
+        "effective",
+        "missing",
+        "best_metric",
+        "progress",
+        "parent",
+    ):
+        phased = case not in ("scheduler_suffix", "runner_suffix", "standard_progress") and not (
+            case == "mode" and rank == 0
+        )
+        args = _args(rank, phased)
+        task = _Task(50 if case == "length" and rank else 32)
+        options = {"max_steps": 4}
+        local_model = model
+        error, match = RuntimeError, "startup_descriptor"
+        if case == "mode" and not rank:
+            args.optim.warmup_params = qt.qDict({"warmup_steps": "1epoch"})
+        if case == "plan" and rank:
+            args.optim.optimizer_params.lr = 0.2
+        if case == "runner_suffix":
+            options["eval_interval"] = "1epoch" if rank else 3
+        if case == "scheduler_suffix":
+            options = {"max_epochs": 2}
+            args.optim.scheduler_params = qt.qDict({"T_max": "1epoch" if rank else 3})
+        if case == "phase_suffix":
+            assert len(task.train_loader) == 3
+            args.optim.phases.first.steps = 3 if rank else "1epoch"
+        if case == "profiler" and rank:
+            options["use_profiler"] = True
+        if case == "standard_progress":
+            args.ckp_file = str(root / "standard" / ("epoch1_step4.pt" if rank else "epoch0_step2.pt"))
+            match = "standard_restore"
+        if case == "observation":
+            error, match = BoundaryDispatchError, "training observation setup failed on rank 1"
+            if rank:
+                options["observation_plugins"] = (None,)
+        if case == "agent":
+            error, match = BoundaryDispatchError, "training agent setup failed on rank 1: ValueError: Unsupported qTask"
+            if rank:
+                task.post_metrics_to_value = lambda unknown: None
+        if case == "loss":
+            error, match = BoundaryDispatchError, "startup preparation failed on rank 1: ValueError: .*non-null loss_fn"
+            if rank:
+                options["loss_fn"] = None
+        if case == "compile":
+            error, match = BoundaryDispatchError, "startup preparation failed on rank 1"
+            if rank:
+                args.optim.phases.first.steps = -1
+        if case == "accum":
+            options["accum_grad"] = rank + 1
+        if case == "groups" and rank:
+            local_model = nn.Sequential(nn.Linear(6, 1))
+        if case in ("effective", "missing"):
+            args.ckp_file = str(root / ("missing.pt" if rank or case == "missing" else "epoch0_step2.pt"))
+            if case == "missing":
+                error, match = BoundaryDispatchError, "FileNotFoundError"
+        if case == "best_metric":
+            args.ckp_file = str(root / ("metric.pt" if rank else "epoch0_step2.pt"))
+            match = "restore_descriptor.*best_metric"
+        if case == "progress":
+            args.ckp_file = str(root / ("epoch1_step4.pt" if rank else "epoch0_step2.pt"))
+            match = "restore_descriptor"
+        if case == "parent":
+            args.ckp_file = str(root / ("different.pt" if rank else "epoch0_step2.pt"))
+            error, match = BoundaryDispatchError, "matching optimization plan"
+        before = copy.deepcopy(args)
+        with pytest.raises(error, match=match):
+            _run(root, args, local_model, task, **options)
+        assert args == before, case
+        assert not task.steps, case
+
+
+def _check_profiler_failure(rank, root, model):
+    failure = RuntimeError("profiler start failed") if rank == 1 else None
+    with (
+        patch.object(torch.profiler.profile, "start", side_effect=failure) as start,
+        patch.object(torch.profiler.profile, "stop"),
+        patch.object(torch.profiler.profile, "key_averages"),
+        patch.object(RunningAgent, "run") as run,
+        pytest.raises(
+            BoundaryDispatchError,
+            match="training profiler startup failed on rank 1: RuntimeError: profiler start failed",
+        ),
+    ):
+        _run(root, _args(rank), model, _Task(32), max_steps=4, use_profiler=True)
+    start.assert_called_once()
+    run.assert_not_called()
+
+
+def _check_save_failure(rank, root, model):
+    original = OptimPhaseController.phase_state_dict
+
+    def mismatched_groups(controller):
+        if rank == 1:
+            controller.optimizer.param_groups.pop()
+        return original(controller)
+
+    with (
+        patch.object(OptimPhaseController, "phase_state_dict", mismatched_groups),
+        patch.object(dist, "broadcast_object_list", side_effect=AssertionError("unexpected save broadcast")),
+    ):
+        with pytest.raises(
+            RuntimeError, match="phase validation failed on rank 1: RuntimeError: Optimizer param_groups count mismatch"
+        ):
+            _run(root, _args(rank), model, _Task(32), max_steps=4)
+    assert not list(root.glob("*.pt"))
+
+
+def _trajectory(rank, root, phased, restore=None):
+    torch.manual_seed(99 + rank)
+    model = DistributedDataParallel(nn.Linear(6, 1))
+    task = _Task(32)
+    args = _args(rank, phased, restore)
+    calls = []
+    descriptors = []
+    original_loop = RunningAgent._training_loop
+    original_gather = dist.all_gather_object
+
+    def gather(output, value, *a, **kw):
+        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], tuple) and len(value[0]) == 11:
+            assert "best_metric" in value[1]
+            descriptors.append(value[0])
+        elif isinstance(value, tuple) and len(value) in (18, 11):
+            descriptors.append(value)
+        return original_gather(output, value, *a, **kw)
+
+    def traced_loop(agent):
+        def trace(name, method):
+            def record(*a, **kw):
+                calls.append(name)
+                return method(*a, **kw)
+
+            return record
+
+        with ExitStack() as stack:
+            for name in ("all_reduce", "all_gather", "all_gather_object", "broadcast_object_list"):
+                stack.enter_context(patch.object(dist, name, trace(name, getattr(dist, name))))
+            return original_loop(agent)
+
+    with patch.object(RunningAgent, "_training_loop", traced_loop), patch.object(dist, "all_gather_object", gather):
+        result = _run(root, args, model, task, max_steps=4)
+    assert result["final_step"] == 4
+    assert [len(d) for d in descriptors] == ([18, 11] if phased else [18])
+    if phased:
+        assert descriptors[1][0] == ("resume" if restore else "fresh")
+        if restore:
+            assert descriptors[1][3:7] == (0, 2, 2, 1)
+    return model, task.steps, calls
+
+
+def _worker(rank, directory):
+    root = Path(directory)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{root / 'rendezvous'}", rank=rank, world_size=2, timeout=timedelta(seconds=40)
+    )
+    try:
+        _, _, standard = _trajectory(rank, root / "standard", False)
+        model, steps, phased = _trajectory(rank, root, True)
+        save = ["all_gather_object", "broadcast_object_list", "all_gather_object"]
+        suffix = ["all_reduce"] * 6 + ["all_gather_object"] + ["all_reduce"] * 3 + save
+        assert standard == ["all_reduce"] * 6 + save + suffix
+        assert phased == standard
+        assert unwrap_logical_model(torch.compile(model, backend="eager")) is model.module
+        assert (
+            unwrap_logical_model(DistributedDataParallel(torch.compile(model.module, backend="eager"))) is model.module
+        )
+        boundary = root / "epoch0_step2.pt"
+        resumed, tail, resumed_calls = _trajectory(rank, root / "resumed", True, boundary)
+        assert resumed_calls == suffix
+        assert tail == steps[2:] and len(tail) == 2
+        torch.testing.assert_close(resumed.state_dict(), model.state_dict(), rtol=0, atol=0)
+        if rank == 0:
+
+            def read(path):
+                return torch.load(path, map_location="cpu", weights_only=True)
+
+            final = read(root / "epoch1_step4.pt")
+            restored = read(root / "resumed" / "epoch1_step4.pt")
+            torch.testing.assert_close(final["optimizer_state_dict"], restored["optimizer_state_dict"], rtol=0, atol=0)
+            assert final["optim_phase_state"] == restored["optim_phase_state"]
+            metric = read(boundary)
+            metric["best_model_state_dict"]["best_metric"] = 0.125
+            torch.save(metric, root / "metric.pt")
+            parent = read(boundary)
+            parent["optim_phase_state"]["plan"]["phases"][1]["end_lr"] = 0.001
+            torch.save(parent, root / "different.pt")
+        dist.barrier()
+        _check_failures(rank, root, model)
+        _check_profiler_failure(rank, root, model)
+        _check_save_failure(rank, root / "failed", model)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux CPU/Gloo integration")
+def test_two_rank_agreement_resume_and_collective_trace(tmp_path):
+    processes = mp.spawn(_worker, args=(str(tmp_path),), nprocs=2, join=False)
+    deadline = time.monotonic() + 120
+    try:
+        while not processes.join(timeout=1):
+            assert time.monotonic() < deadline, "Two-rank optimization exceeded its deadline"
+    finally:
+        for process in processes.processes:
+            if process.is_alive():
+                process.kill()
+            process.join(timeout=5)

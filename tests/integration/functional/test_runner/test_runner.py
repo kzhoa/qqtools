@@ -925,7 +925,7 @@ class TestTrainRunner:
         class _FakeAgent:
             def __init__(self, *args, auto_offload=True, **kwargs):  # noqa: ARG002
                 captured["auto_offload"] = auto_offload
-                self.state = RunningState()
+                self.state = kwargs.get("state") or RunningState()
                 self.best_model_tracker = Mock()
                 self.train_loader = kwargs["task"].train_loader
 
@@ -957,7 +957,7 @@ class TestTrainRunner:
         class _FakeAgent:
             def __init__(self, *args, auto_offload=True, **kwargs):  # noqa: ARG002
                 captured["auto_offload"] = auto_offload
-                self.state = RunningState()
+                self.state = kwargs.get("state") or RunningState()
                 self.best_model_tracker = Mock()
                 self.train_loader = kwargs["task"].train_loader
 

@@ -9,6 +9,7 @@ Special Features
 
 import logging
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 
@@ -18,17 +19,16 @@ from torch.profiler import ProfilerActivity, profile
 from torch.utils.data import DataLoader
 
 import qqtools as qt
-from qqtools.torch.nn import DoNothing
 
-from ..entry_utils.optimizer import prepare_optimizer
+from ..entry_utils.phased_optim import OptimPhaseController, format_plan_summary, validate_phase_checkpoint_state
 from ..entry_utils.qema import qEMA
-from ..entry_utils.scheduler import SCHEDULER_STEP_ON_VALID_END, prepare_scheduler, qWarmupScheduler
+from ..entry_utils.scheduler import qWarmupScheduler
 from ..entry_utils.type_qconfig import CheckpointConfig, EarlyStopConfig, qConfig
 from ..qlogger import ConsoleLogger, qLogger
 from ..task.qtask import TASK_LIFECYCLE_HOOKS, qTaskBase
 from ..types import Stage
 from .agent import NaNDetectedError, RunningAgent
-from .contracts import EventListenerBindings, ObserverBindings, TaskValidationContext, dispatch_protected_boundary
+from .contracts import EventListenerBindings, ObserverBindings, dispatch_protected_boundary
 from .hooks import RunnerHooks
 from .observation_plugins import (
     ObservationContext,
@@ -40,10 +40,20 @@ from .runner_utils.best_model import BestModelTracker
 from .runner_utils.ckp_manager import CheckpointManager, CheckpointPlugin, CheckpointPolicy
 from .runner_utils.common import _getattr_or_default, _is_periodic_trigger, move_batch_to_device
 from .runner_utils.earlystop import EarlyStopController, EarlyStopper
-from .runner_utils.epoch_suffix import standardize_epoch_suffixes
 from .runner_utils.eval_formatter import EvalSummaryObserver
 from .runner_utils.evaluation import EvaluationResult
 from .runner_utils.metrics_jsonl import MetricsJsonlLogger, MetricsJsonlObserver
+from .runner_utils.optim_setup import (
+    OptimSetup,
+    StandardOptimRuntime,
+    build_validation_scheduler_step,
+    leftover_root_warning,
+    validate_fork_isolation,
+    validate_phased_restore,
+    verify_ddp_restore_agreement,
+    verify_ddp_standard_restore_agreement,
+    verify_ddp_startup_agreement,
+)
 from .runner_utils.progress import ProgressTracker
 from .runner_utils.types import RunConfig, RunMode, RunningState, TerminalEvent, TerminalReason, TrainRunnerResult
 
@@ -188,37 +198,15 @@ def _emit_terminal_event(
     log_method(terminal_event["text"], **log_kwargs)
 
 
-def _build_and_emit_terminal_event(
-    *,
-    logger: qLogger,
-    terminal_cause: TerminalCause,
-    state: RunningState,
-    run_config: RunConfig,
-    exception: Optional[BaseException] = None,
-) -> TerminalEvent:
-    terminal_event = _build_terminal_event_for_cause(
-        terminal_cause=terminal_cause,
-        state=state,
-        run_config=run_config,
-        exception=exception,
-    )
-    _emit_terminal_event(logger, terminal_event)
-    return terminal_event
-
-
-def _finalize_train_runner(
-    *,
-    logger: qLogger,
-    progress_tracker: Optional[ProgressTracker],
-    profiler: Optional[profile],
-    owns_logger: bool = True,
-) -> None:
+def _finalize_profiler(logger, profiler) -> None:
     if profiler is not None:
         profiler.stop()
         if isinstance(profiler, profile):
             logger.info("Profiler results:")
             logger.info(profiler.key_averages().table(sort_by="cuda_time_total", row_limit=10))
 
+
+def _finalize_progress(logger, progress_tracker) -> None:
     try:
         if progress_tracker is not None:
             progress_tracker.on_run_end()
@@ -248,25 +236,121 @@ def _normalize_training_cursor(state: RunningState, total_batches: int) -> None:
         state.batch_idx_in_epoch = 0
 
 
+@dataclass
+class _TrainingStartup:
+    config: RunConfig
+    state: RunningState
+    checkpoint_manager: CheckpointManager
+    checkpoint_policy: CheckpointPolicy
+    early_stopper: EarlyStopper | None
+    best_model_tracker: BestModelTracker
+    early_stop_target: str
+    node_aligned_output_keys: tuple[str, ...]
+    descriptor: tuple[Any, ...]
+    logs: list[str]
+    warnings: list[str]
+
+
 def _prepare_training_session(
     *,
     config: RunConfig,
-    save_dir: str,
     logger: qLogger,
-    checkpoint_plugin: CheckpointPlugin,
-    agent: RunningAgent,
+    state: RunningState,
+    task: qTaskBase,
+    model: nn.Module,
     device: torch.device,
-    progress_tracker: Optional[ProgressTracker],
-) -> Tuple[Optional[ProgressTracker], Optional[profile]]:
-    profiler: Optional[profile] = None
+    checkpoint_manager: CheckpointManager,
+    checkpoint_policy: CheckpointPolicy,
+    optim_setup: OptimSetup,
+    ema_model: Optional[qEMA],
+    early_stopper: EarlyStopper | None,
+    best_model_tracker: BestModelTracker,
+) -> StandardOptimRuntime | OptimPhaseController:
+    runtime: StandardOptimRuntime | OptimPhaseController
+    saved_digest = None
+    resume_mode = checkpoint_policy.resume_mode
+    fork = resume_mode == "fork"
 
     def restore_training_progress() -> None:
-        is_restored = checkpoint_plugin.restore_if_requested(device)
-        total_batches = len(agent.train_loader)
+        nonlocal runtime, saved_digest
+        total_batches = len(task.train_loader)
         if total_batches <= 0:
             raise ValueError(f"Training requires a non-empty train_loader; len(train_loader)={total_batches}.")
-        if is_restored:
-            _normalize_training_cursor(agent.state, total_batches)
+        path = checkpoint_policy.restore_path
+        plan, groups = optim_setup.plan, optim_setup.groups
+        if plan is None:
+            optimizer, scheduler = optim_setup.build_standard(model, logger)
+            if optim_setup.restore_effective or fork:
+                checkpoint_manager.load(
+                    path,
+                    device,
+                    model,
+                    task,
+                    optimizer,
+                    scheduler,
+                    ema_model,
+                    state,
+                    early_stopper,
+                    best_model_tracker,
+                    **({"resume_mode": "fork"} if fork else {}),
+                )
+        elif not optim_setup.restore_requested:
+            runtime = OptimPhaseController.from_fresh(
+                plan, groups, set_ema_decay=None if ema_model is None else ema_model.set_decay
+            )
+        else:
+            if not optim_setup.restore_effective or not Path(path).exists():
+                raise FileNotFoundError(f"Checkpoint file not found: {path}")
+            checkpoint = checkpoint_manager.read_checkpoint(path, map_location="cpu")
+            step = validate_phased_restore(
+                checkpoint,
+                total_batches=total_batches,
+                accum_grad=config.accum_grad or 1,
+                ema_enabled=ema_model is not None,
+                max_epochs=config.max_epochs,
+                max_steps=config.max_steps,
+                plan_budget=plan.budget,
+            )
+            checkpoint_manager.preflight_training_state(checkpoint, model=model, ema_model=ema_model)
+            if config.distributed:
+                saved_digest = validate_phase_checkpoint_state(
+                    requested_plan=plan,
+                    param_group_names_hash=groups.param_group_names_hash,
+                    phase_state=checkpoint["optim_phase_state"],
+                    global_step=step,
+                    allow_future_edit=fork,
+                ).plan_digest
+            runtime = OptimPhaseController.from_checkpoint(
+                plan,
+                groups,
+                optimizer_state=checkpoint["optimizer_state_dict"],
+                phase_state=checkpoint["optim_phase_state"],
+                global_step=step,
+                allow_future_edit=fork,
+                set_ema_decay=None if ema_model is None else ema_model.set_decay,
+            )
+            checkpoint_manager.restore_training_state(
+                checkpoint,
+                model=model,
+                task=task,
+                state=state,
+                ema_model=ema_model,
+                device=device,
+                early_stopper=early_stopper,
+                best_model_tracker=best_model_tracker,
+                resume_mode=resume_mode,
+            )
+            del checkpoint
+        if optim_setup.restore_effective:
+            _normalize_training_cursor(state, total_batches)
+            if fork:
+                if state.batch_idx_in_epoch % (config.accum_grad or 1):
+                    raise ValueError("Fork batch_idx_in_epoch is not on an accumulation boundary")
+                logger.info(f"Forked from parent checkpoint {path} at step {state.global_step}")
+            else:
+                logger.info(f"Loaded checkpoint from {path}")
+        if plan is None:
+            runtime = StandardOptimRuntime(optimizer, scheduler)
 
     dispatch_protected_boundary(
         restore_training_progress,
@@ -275,16 +359,13 @@ def _prepare_training_session(
         boundary_name="training checkpoint restore",
     )
 
-    if config.use_profiler:
-        profiler = profile(
-            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-            schedule=torch.profiler.schedule(wait=1, warmup=1, active=3, repeat=2),
-            on_trace_ready=torch.profiler.tensorboard_trace_handler(str(Path(save_dir) / "profiler")),
-            record_shapes=True,
+    if config.distributed and optim_setup.plan is None and optim_setup.restore_effective:
+        verify_ddp_standard_restore_agreement(resume_mode, state, best_model_tracker.state_dict(), config.distributed)
+    elif config.distributed and isinstance(runtime, OptimPhaseController):
+        verify_ddp_restore_agreement(
+            optim_setup, state, runtime, saved_digest, config.distributed, best_model_tracker.state_dict(), resume_mode
         )
-        profiler.start()
-
-    return progress_tracker, profiler
+    return runtime
 
 
 def _resolve_train_runner_policy(
@@ -468,221 +549,241 @@ def train_runner(
     Returns:
         Structured training result with terminal contract fields
     """
-    if observation_plugins is None:
-        from ..integrations.observation import default_observation_plugins
+    optim_setup = OptimSetup(args, optimizer, scheduler)
+    startup: _TrainingStartup
 
-        observation_factories = default_observation_plugins()
-    else:
-        observation_factories = validate_observation_plugin_factories(observation_plugins)
+    def prepare_startup() -> None:
+        nonlocal startup
+        if loss_fn is None:
+            raise ValueError("RunningAgent.run() requires a non-null loss_fn for training mode")
+        # Handle compatibility parameters
+        if args is None:
+            raise ValueError("The 'args' parameter is required to configure the runner.")
+        if accum_grad is not None:
+            if isinstance(accum_grad, bool) or not isinstance(accum_grad, int):
+                raise ValueError("accum_grad must be an integer when specified")
+            if accum_grad < 1:
+                raise ValueError("accum_grad must be a positive integer when specified")
 
-    # Handle compatibility parameters
-    if args is None:
-        raise ValueError("The 'args' parameter is required to configure the runner.")
-    if scheduler is not None and optimizer is None:
-        raise ValueError(
-            "Cannot pass scheduler without optimizer. A scheduler must be bound to the optimizer it was created with."
+        # Extract configuration from args
+        device = _getattr_or_default(
+            args, "device", lambda: torch.device("cuda" if torch.cuda.is_available() else "cpu")
         )
-    if accum_grad is not None:
-        if isinstance(accum_grad, bool) or not isinstance(accum_grad, int):
-            raise ValueError("accum_grad must be an integer when specified")
-        if accum_grad < 1:
-            raise ValueError("accum_grad must be a positive integer when specified")
+        rank = _getattr_or_default(args, "rank", 0)
+        runner_config = _getattr_or_default(args, "runner")
+        if runner_config is None:
+            raise AttributeError("args.runner is required")
 
-    # Extract configuration from args
-    device = _getattr_or_default(args, "device", lambda: torch.device("cuda" if torch.cuda.is_available() else "cpu"))
-    rank = _getattr_or_default(args, "rank", 0)
-    runner_config = _getattr_or_default(args, "runner")
-    if runner_config is None:
-        raise AttributeError("args.runner is required")
+        checkpoint_config: CheckpointConfig = _getattr_or_default(runner_config, "checkpoint", dict)
+        early_stop_config: EarlyStopConfig = _getattr_or_default(runner_config, "early_stop", dict)
+        completion_config = _getattr_or_default(runner_config, "completion", dict)
+        task_config = _getattr_or_default(args, "task", dict)
+        ckp_file = _getattr_or_default(args, "ckp_file")
+        render_type = _getattr_or_default(args, "render_type", "auto")
 
-    checkpoint_config: CheckpointConfig = _getattr_or_default(runner_config, "checkpoint", dict)
-    early_stop_config: EarlyStopConfig = _getattr_or_default(runner_config, "early_stop", dict)
-    completion_config = _getattr_or_default(runner_config, "completion", dict)
-    task_config = _getattr_or_default(args, "task", dict)
-    ckp_file = _getattr_or_default(args, "ckp_file")
-    render_type = _getattr_or_default(args, "render_type", "auto")
+        if checkpoint_config is None:
+            checkpoint_config = {}
+        early_stop_enabled = _qconfig_get(early_stop_config, "enabled", True)
+        if not isinstance(early_stop_enabled, bool):
+            raise ValueError("runner.early_stop.enabled must be a boolean")
+        if isinstance(early_stop_config, EarlyStopConfig):
+            early_stop_config = vars(early_stop_config)
+        early_stop_config = dict(early_stop_config) if early_stop_enabled else {}
+        if completion_config is None:
+            completion_config = {}
 
-    if checkpoint_config is None:
-        checkpoint_config = {}
-    if early_stop_config is None:
-        early_stop_config = {}
-    if completion_config is None:
-        completion_config = {}
+        resolved_eval, resolved_save, epoch_suffix_logs = optim_setup.resolve_intervals(
+            task, run_mode, eval_interval, save_interval, accum_grad
+        )
 
-    eval_interval, save_interval, epoch_suffix_logs = standardize_epoch_suffixes(
-        args=args,
-        task=task,
-        run_mode=run_mode,
-        eval_interval=eval_interval,
-        save_interval=save_interval,
-        accum_grad=accum_grad,
+        effective_input_max_steps, effective_input_max_epochs, inferred_max_step_warnings = (
+            _resolve_step_mode_max_steps(
+                run_mode=run_mode,
+                task=task,
+                max_epochs=max_epochs,
+                max_steps=max_steps,
+                accum_grad=accum_grad,
+            )
+        )
+
+        (
+            resolved_run_mode,
+            effective_eval_interval,
+            effective_save_interval,
+            effective_max_epochs,
+            effective_max_steps,
+            boundary_policy_warnings,
+        ) = _resolve_train_runner_policy(
+            run_mode=run_mode,
+            max_epochs=effective_input_max_epochs,
+            max_steps=effective_input_max_steps,
+            eval_interval=1 if resolved_eval is None else resolved_eval,
+            save_interval=resolved_save,
+        )
+        boundary_policy_warnings = [*inferred_max_step_warnings, *boundary_policy_warnings]
+        # Configuration fallback logic
+        if not checkpoint_config:
+            checkpoint_config = {
+                "target": _qconfig_get(early_stop_config, "target", "val_metric"),
+                "mode": _qconfig_get(early_stop_config, "mode", "min"),
+                "min_delta": _qconfig_get(early_stop_config, "min_delta", 0.0),
+                "regular_latest_only": True,
+            }
+
+        if _qconfig_get(early_stop_config, "target") is None:
+            early_stop_config["target"] = "val_metric"
+        if _qconfig_get(early_stop_config, "mode") is None:
+            early_stop_config["mode"] = "min"
+
+        # Create run configuration
+        completion_eval = _qconfig_get(completion_config, "eval", False)
+        completion_save = _qconfig_get(completion_config, "save", False)
+        if not isinstance(completion_eval, bool) or not isinstance(completion_save, bool):
+            raise ValueError("runner.completion.eval and runner.completion.save must be booleans")
+
+        checkpoint_target = _qconfig_get(checkpoint_config, "target", "val_metric")
+        checkpoint_mode = _qconfig_get(checkpoint_config, "mode", "min")
+        checkpoint_min_delta = _qconfig_get(checkpoint_config, "min_delta", 0.0)
+        checkpoint_keep_only_latest_regular = _qconfig_get(checkpoint_config, "regular_latest_only", True)
+        if not isinstance(checkpoint_keep_only_latest_regular, bool):
+            raise ValueError("runner.checkpoint.regular_latest_only must be a boolean")
+        checkpoint_policy = CheckpointPolicy(
+            save_interval=effective_save_interval,
+            restore_path=ckp_file,
+            completion_save=completion_save,
+            keep_only_latest_regular=checkpoint_keep_only_latest_regular,
+            resume_mode=_qconfig_get(runner_config, "resume_mode", "resume"),
+        )
+        validate_fork_isolation(ckp_file, save_dir, checkpoint_policy.resume_mode)
+        node_aligned_output_keys = tuple(_qconfig_get(task_config, "node_aligned_output_keys", ()) or ())
+        ddp_eval_dedup = _qconfig_get(runner_config, "ddp_eval_dedup", True)
+        if not isinstance(ddp_eval_dedup, bool):
+            raise ValueError("runner.ddp_eval_dedup must be a boolean")
+
+        config = RunConfig(
+            run_mode=resolved_run_mode,
+            eval_interval=effective_eval_interval,
+            completion_eval=completion_eval,
+            max_epochs=effective_max_epochs,
+            max_steps=effective_max_steps,
+            clip_grad=clip_grad,
+            accum_grad=accum_grad,
+            distributed=distributed,
+            rank=rank,
+            save_dir=save_dir,
+            print_freq=print_freq,
+            use_profiler=use_profiler,
+            use_ema=ema_model is not None,
+            render_type=render_type,
+            device=device,
+            ddp_eval_dedup=ddp_eval_dedup,
+        )
+        descriptor = optim_setup.startup_descriptor(
+            config=config,
+            task=task,
+            model=model,
+            restore_path=ckp_file,
+            save_interval=effective_save_interval,
+            completion_save=completion_save,
+            uses_epoch_suffix=bool(epoch_suffix_logs),
+            inferred_steps=bool(inferred_max_step_warnings),
+            resume_mode=checkpoint_policy.resume_mode,
+            early_stop_enabled=early_stop_enabled,
+        )
+        early_stop_target = _qconfig_get(early_stop_config, "target", "val_metric")
+        EvaluationResult.validate_target(checkpoint_target)
+        if early_stop_enabled:
+            EvaluationResult.validate_target(early_stop_target)
+        if optim_setup.plan is None:
+            EvaluationResult.validate_target(optim_setup.scheduler_target)
+        else:
+            warning = leftover_root_warning(args.optim)
+            if warning:
+                boundary_policy_warnings.append(warning)
+            epoch_suffix_logs.append(format_plan_summary(optim_setup.plan))
+        checkpoint_manager = CheckpointManager(
+            config.save_dir,
+            config.rank if config.distributed else 0,
+            keep_only_latest_regular=checkpoint_policy.keep_only_latest_regular,
+        )
+        startup = _TrainingStartup(
+            config,
+            RunningState(),
+            checkpoint_manager,
+            checkpoint_policy,
+            EarlyStopper.from_config(early_stop_config) if early_stop_enabled else None,
+            BestModelTracker(target=checkpoint_target, mode=checkpoint_mode, min_delta=checkpoint_min_delta),
+            early_stop_target,
+            node_aligned_output_keys,
+            descriptor,
+            epoch_suffix_logs,
+            boundary_policy_warnings,
+        )
+
+    dispatch_protected_boundary(
+        prepare_startup,
         distributed=distributed,
+        requires_settlement=distributed,
+        boundary_name="training startup preparation",
     )
-
-    effective_input_max_steps, effective_input_max_epochs, inferred_max_step_warnings = _resolve_step_mode_max_steps(
-        run_mode=run_mode,
-        task=task,
-        max_epochs=max_epochs,
-        max_steps=max_steps,
-        accum_grad=accum_grad,
+    config, state = startup.config, startup.state
+    checkpoint_manager, checkpoint_policy = startup.checkpoint_manager, startup.checkpoint_policy
+    parent = str(Path(checkpoint_policy.restore_path).resolve()) if checkpoint_policy.resume_mode == "fork" else None
+    verify_ddp_startup_agreement(
+        startup.descriptor, distributed, fork_parent_path=parent, use_profiler=config.use_profiler
     )
+    early_stopper, best_model_tracker = startup.early_stopper, startup.best_model_tracker
+    device = config.device
 
-    (
-        resolved_run_mode,
-        effective_eval_interval,
-        effective_save_interval,
-        effective_max_epochs,
-        effective_max_steps,
-        boundary_policy_warnings,
-    ) = _resolve_train_runner_policy(
-        run_mode=run_mode,
-        max_epochs=effective_input_max_epochs,
-        max_steps=effective_input_max_steps,
-        eval_interval=1 if eval_interval is None else eval_interval,
-        save_interval=save_interval,
-    )
-    boundary_policy_warnings = [*inferred_max_step_warnings, *boundary_policy_warnings]
-    # Configuration fallback logic
-    if not checkpoint_config:
-        checkpoint_config = {
-            "target": _qconfig_get(early_stop_config, "target", "val_metric"),
-            "mode": _qconfig_get(early_stop_config, "mode", "min"),
-            "min_delta": _qconfig_get(early_stop_config, "min_delta", 0.0),
-            "regular_latest_only": True,
-        }
-
-    if _qconfig_get(early_stop_config, "target") is None:
-        early_stop_config["target"] = "val_metric"
-    if _qconfig_get(early_stop_config, "mode") is None:
-        early_stop_config["mode"] = "min"
-
-    # Create run configuration
-    completion_eval = _qconfig_get(completion_config, "eval", False)
-    completion_save = _qconfig_get(completion_config, "save", False)
-    if not isinstance(completion_eval, bool) or not isinstance(completion_save, bool):
-        raise ValueError("runner.completion.eval and runner.completion.save must be booleans")
-
-    checkpoint_target = _qconfig_get(checkpoint_config, "target", "val_metric")
-    checkpoint_mode = _qconfig_get(checkpoint_config, "mode", "min")
-    checkpoint_min_delta = _qconfig_get(checkpoint_config, "min_delta", 0.0)
-    checkpoint_keep_only_latest_regular = _qconfig_get(checkpoint_config, "regular_latest_only", True)
-    if not isinstance(checkpoint_keep_only_latest_regular, bool):
-        raise ValueError("runner.checkpoint.regular_latest_only must be a boolean")
-    checkpoint_policy = CheckpointPolicy(
-        save_interval=effective_save_interval,
-        restore_path=ckp_file,
-        completion_save=completion_save,
-        keep_only_latest_regular=checkpoint_keep_only_latest_regular,
-    )
-    node_aligned_output_keys = tuple(_qconfig_get(task_config, "node_aligned_output_keys", ()) or ())
-    ddp_eval_dedup = _qconfig_get(runner_config, "ddp_eval_dedup", True)
-    if not isinstance(ddp_eval_dedup, bool):
-        raise ValueError("runner.ddp_eval_dedup must be a boolean")
-
-    config = RunConfig(
-        run_mode=resolved_run_mode,
-        eval_interval=effective_eval_interval,
-        completion_eval=completion_eval,
-        max_epochs=effective_max_epochs,
-        max_steps=effective_max_steps,
-        clip_grad=clip_grad,
-        accum_grad=accum_grad,
-        distributed=distributed,
-        rank=rank,
-        save_dir=save_dir,
-        print_freq=print_freq,
-        use_profiler=use_profiler,
-        use_ema=ema_model is not None,
-        render_type=render_type,
-        device=device,
-        ddp_eval_dedup=ddp_eval_dedup,
-    )
-    scheduler_target = (
-        _qconfig_get(_qconfig_get(getattr(args, "optim", None), "scheduler_params", None), "target", "val_metric")
-        or "val_metric"
-    )
-    targets = (
-        checkpoint_target,
-        _qconfig_get(early_stop_config, "target", "val_metric"),
-        scheduler_target,
-    )
-    for target in targets:
-        EvaluationResult.validate_target(target)
-
-    # --- Logger ---
     owns_logger = logger is None
-    if logger is None:
-        logger = qLogger(save_dir, console=True)
+    metrics_logger = observation_lifecycle = progress_tracker = profiler = None
+    hooks = event_listeners = observers = early_stop_controller = agent = None
+    primary_exception: BaseException | None = None
+    terminal_cause: TerminalCause = "exception"
 
-    for log_line in epoch_suffix_logs:
-        logger.info(log_line)
+    def setup_observation() -> None:
+        nonlocal logger, metrics_logger, observation_lifecycle, progress_tracker
+        nonlocal hooks, event_listeners, observers, early_stop_controller
+        optim_setup.commit_suffixes()
+        if observation_plugins is None:
+            from ..integrations.observation import default_observation_plugins
 
-    metrics_logger = None
-    if log_granularity and config.rank == 0:
-        metrics_file = Path(save_dir) / "metrics.jsonl"
-        metrics_logger = MetricsJsonlLogger(metrics_file)
-    for warning_msg in boundary_policy_warnings:
-        logger.warning(warning_msg)
-
-    # --- Optimizer creation ---
-    if optimizer is None:
-        optimizer = prepare_optimizer(args, model, logger=logger)
-
-    # --- Scheduler creation ---
-    effective_scheduler = None
-    if scheduler is not None:
-        if isinstance(scheduler, qWarmupScheduler):
-            effective_scheduler = scheduler
+            observation_factories = default_observation_plugins()
         else:
-            effective_scheduler = qWarmupScheduler(
-                optimizer=optimizer, warmup_steps=0, warmup_factor=1.0, main_scheduler=scheduler
-            )
-    else:
-        optim_cfg = getattr(args, "optim", None)
-        scheduler_name = getattr(optim_cfg, "scheduler", None) if optim_cfg else None
-        if not scheduler_name:
-            logger.info("[Scheduler] Learning rate scheduler is disabled")
-            effective_scheduler = qWarmupScheduler(
-                optimizer=optimizer, warmup_steps=0, warmup_factor=1.0, main_scheduler=DoNothing()
-            )
-        else:
-            effective_scheduler = prepare_scheduler(args, optimizer)
+            observation_factories = validate_observation_plugin_factories(observation_plugins)
 
-    # Create managers and callback listeners
-    checkpoint_manager = CheckpointManager(
-        config.save_dir,
-        config.rank if config.distributed else 0,
-        keep_only_latest_regular=checkpoint_policy.keep_only_latest_regular,
-    )
-    early_stopper = EarlyStopper.from_config(early_stop_config)
+        if logger is None:
+            logger = qLogger(save_dir, console=True)
 
-    hooks = RunnerHooks()
-    event_listeners = EventListenerBindings()
-    observers = ObserverBindings(logger=logger)
-    best_model_tracker = BestModelTracker(
-        target=checkpoint_target,
-        mode=checkpoint_mode,
-        min_delta=checkpoint_min_delta,
-    )
+        for log_line in startup.logs:
+            logger.info(log_line)
 
-    for hook_name, binding_name in (
-        ("on_epoch_start", "epoch_start"),
-        ("on_train_batch_end", "train_boundary"),
-        ("on_validation_end", "validation"),
-        ("on_epoch_end", "epoch_end"),
-    ):
-        if task.has_implemented(hook_name):
-            event_listeners.bind(binding_name, getattr(task, hook_name))
+        if log_granularity and config.rank == 0:
+            metrics_file = Path(save_dir) / "metrics.jsonl"
+            metrics_logger = MetricsJsonlLogger(metrics_file)
+        for warning_msg in startup.warnings:
+            logger.warning(warning_msg)
 
-    if task.has_implemented("on_early_stop"):
-        observers.bind("early_stop", task.on_early_stop, policy="settled_fatal")
+        hooks = RunnerHooks()
+        event_listeners = EventListenerBindings()
+        observers = ObserverBindings(logger=logger)
+        for hook_name, binding_name in (
+            ("on_epoch_start", "epoch_start"),
+            ("on_train_batch_end", "train_boundary"),
+            ("on_validation_end", "validation"),
+            ("on_epoch_end", "epoch_end"),
+        ):
+            if task.has_implemented(hook_name):
+                event_listeners.bind(binding_name, getattr(task, hook_name))
 
-    observation_lifecycle = install_observation_plugins(
-        observation_factories,
-        ObservationContext(rank=config.rank, max_steps=config.max_steps, max_epochs=config.max_epochs),
-        observers,
-    )
-    try:
+        if task.has_implemented("on_early_stop"):
+            observers.bind("early_stop", task.on_early_stop, policy="settled_fatal")
+
+        observation_lifecycle = install_observation_plugins(
+            observation_factories,
+            ObservationContext(rank=config.rank, max_steps=config.max_steps, max_epochs=config.max_epochs),
+            observers,
+        )
         progress_tracker = ProgressTracker(logger, config.print_freq, render_type=config.render_type, rank=config.rank)
         observers.bind("epoch_started", progress_tracker.on_epoch_start)
         observers.bind("progress_tick", progress_tracker.on_progress_tick)
@@ -693,7 +794,7 @@ def train_runner(
 
         eval_summary_observer = EvalSummaryObserver(
             logger=logger,
-            target_key=checkpoint_target,
+            target_key=best_model_tracker.target,
         )
         observers.bind("evaluation_committed", eval_summary_observer.on_evaluation_committed)
         if log_granularity and metrics_logger is not None:
@@ -707,35 +808,23 @@ def train_runner(
             if "batch" in log_granularity:
                 observers.bind("train_boundary", metrics_observer.on_train_boundary)
 
-        def _step_validation_scheduler(context: TaskValidationContext) -> None:
-            if effective_scheduler is None or effective_scheduler.step_on != SCHEDULER_STEP_ON_VALID_END:
-                return
-            metric = context.evaluation.target_value(scheduler_target)
-            if metric is None:
-                logger.debug(
-                    "Plateau scheduler skipped: target=%r default=skip_metric_step epoch=%s step=%s.",
-                    scheduler_target,
-                    context.epoch,
-                    context.global_step,
-                )
-                return
-            effective_scheduler.step_main(metrics=metric)
-
-        early_stop_controller = EarlyStopController(
-            early_stopper=early_stopper,
-            target=_qconfig_get(early_stop_config, "target", "val_metric"),
-            logger=logger,
-        )
+        if early_stopper is not None:
+            early_stop_controller = EarlyStopController(
+                early_stopper=early_stopper,
+                target=startup.early_stop_target,
+                logger=logger,
+            )
         event_listeners.freeze()
         observers.freeze()
 
-        # Create training agent
+    def setup_agent() -> None:
+        nonlocal agent
         agent = RunningAgent(
             model=model,
             task=task,
             loss_fn=loss_fn,
-            optimizer=optimizer,
-            scheduler=effective_scheduler,
+            state=state,
+            optim_updates=runtime,
             config=config,
             device=device,
             ema_model=ema_model,
@@ -746,46 +835,81 @@ def train_runner(
             event_listeners=event_listeners,
             observers=observers,
             early_stop_controller=early_stop_controller,
-            validation_scheduler_step=_step_validation_scheduler,
-            node_aligned_output_keys=node_aligned_output_keys,
+            validation_scheduler_step=build_validation_scheduler_step(runtime, optim_setup.scheduler_target, logger),
+            node_aligned_output_keys=startup.node_aligned_output_keys,
         )
 
-        checkpoint_plugin = CheckpointPlugin(
+        checkpoint_plugin = CheckpointPlugin.from_runtime(
             checkpoint_manager=checkpoint_manager,
             model=model,
             task=task,
-            state=agent.state,
+            state=state,
             policy=checkpoint_policy,
-            optimizer=optimizer,
-            scheduler=effective_scheduler,
+            optim_runtime=runtime,
             ema_model=ema_model,
             early_stopper=early_stopper,
-            best_model_tracker=agent.best_model_tracker,
+            best_model_tracker=best_model_tracker,
             logger=logger,
             event_logger=metrics_logger,
         )
         checkpoint_plugin.register(hooks)
         hooks.freeze()
-        hooks.validate_distributed_plan(config.distributed)
-        profiler = None
-        terminal_event: Optional[TerminalEvent] = None
-        terminal_cause: Optional[TerminalCause] = None
-        primary_exception: Optional[BaseException] = None
-        primary_traceback = None
-    except BaseException:
-        observation_lifecycle.close()
-        raise
+
+    def start_profiler():
+        nonlocal profiler
+        profiler = profile(
+            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+            schedule=torch.profiler.schedule(wait=1, warmup=1, active=3, repeat=2),
+            on_trace_ready=torch.profiler.tensorboard_trace_handler(str(Path(save_dir) / "profiler")),
+            record_shapes=True,
+        )
+        profiler.start()
+
+    def finalize(action, *args, cause: TerminalCause = "exception", **kwargs):
+        nonlocal primary_exception, terminal_cause
+        try:
+            return action(*args, **kwargs)
+        except BaseException as error:
+            if primary_exception is None:
+                primary_exception, terminal_cause = error, cause
+            else:
+                primary_exception.add_note(f"Runner cleanup failed: {error!r}")
 
     try:
-        progress_tracker, profiler = _prepare_training_session(
-            config=config,
-            save_dir=save_dir,
-            logger=logger,
-            checkpoint_plugin=checkpoint_plugin,
-            agent=agent,
-            device=device,
-            progress_tracker=progress_tracker,
+        dispatch_protected_boundary(
+            setup_observation,
+            distributed=config.distributed,
+            requires_settlement=config.distributed,
+            boundary_name="training observation setup",
         )
+        runtime = _prepare_training_session(
+            config=config,
+            logger=logger,
+            state=state,
+            task=task,
+            model=model,
+            device=device,
+            checkpoint_manager=checkpoint_manager,
+            checkpoint_policy=checkpoint_policy,
+            optim_setup=optim_setup,
+            ema_model=ema_model,
+            early_stopper=early_stopper,
+            best_model_tracker=best_model_tracker,
+        )
+        dispatch_protected_boundary(
+            setup_agent,
+            distributed=config.distributed,
+            requires_settlement=config.distributed,
+            boundary_name="training agent setup",
+        )
+        hooks.validate_distributed_plan(config.distributed)
+        if config.use_profiler:
+            dispatch_protected_boundary(
+                start_profiler,
+                distributed=config.distributed,
+                requires_settlement=config.distributed,
+                boundary_name="training profiler startup",
+            )
         agent_stop = agent.run()
         terminal_cause = "early_stop" if agent_stop == "early_stop" else "normal_finish"
 
@@ -795,75 +919,40 @@ def train_runner(
     except NaNDetectedError:
         terminal_cause = "nan_detected"
 
-    except Exception as error:
-        terminal_cause = "exception"
+    except BaseException as error:
         primary_exception = error
-        primary_traceback = error.__traceback__
-
     finally:
-        try:
-            _finalize_train_runner(
-                logger=logger,
-                progress_tracker=progress_tracker,
-                profiler=profiler,
-                owns_logger=owns_logger,
-            )
-        finally:
-            observation_lifecycle.close()
-
-    logger_error: Optional[BaseException] = None
-    if metrics_logger is not None:
-        try:
-            if terminal_cause in {"normal_finish", "early_stop"}:
-                metrics_logger.close()
-            else:
-                metrics_logger.abort()
-        except BaseException as error:
-            logger_error = error
-            logger.error("Metrics JSONL finalization failed: %s", error, exc_info=True)
-
-    if primary_exception is not None:
-        if logger_error is not None:
-            primary_exception.add_note(f"Metrics JSONL finalization failed: {logger_error!r}")
-        terminal_event = _build_and_emit_terminal_event(
-            logger=logger,
-            terminal_cause="exception",
-            state=agent.state,
+        finalize(_finalize_profiler, logger, profiler)
+        finalize(_finalize_progress, logger, progress_tracker)
+        if observation_lifecycle is not None:
+            finalize(observation_lifecycle.close)
+        if metrics_logger is not None:
+            success = terminal_cause in {"normal_finish", "early_stop"}
+            finalize(metrics_logger.close if success else metrics_logger.abort, cause="logger_failure")
+        terminal_event = finalize(
+            _build_terminal_event_for_cause,
+            terminal_cause=terminal_cause,
+            state=state,
             run_config=config,
             exception=primary_exception,
         )
-        _close_runner_logger(logger, owns_logger)
-        raise primary_exception.with_traceback(primary_traceback)
+        if logger is not None:
+            if terminal_event is not None:
+                finalize(_emit_terminal_event, logger, terminal_event)
+            finalize(_close_runner_logger, logger, owns_logger)
 
-    if logger_error is not None:
-        terminal_cause = "logger_failure"
-    if terminal_cause is None:
-        _close_runner_logger(logger, owns_logger)
-        raise RuntimeError("train_runner completed without terminal cause")
-    terminal_event = _build_and_emit_terminal_event(
-        logger=logger,
-        terminal_cause=terminal_cause,
-        state=agent.state,
-        run_config=config,
-        exception=logger_error,
-    )
-    _close_runner_logger(logger, owns_logger)
-    if logger_error is not None:
-        raise logger_error
-
-    # Return final results
-    if terminal_event is None:
-        raise RuntimeError("train_runner completed without terminal_event classification")
+    if primary_exception is not None:
+        raise primary_exception
 
     return {
-        "best_epoch": agent.state.best_epoch,
-        "best_step": agent.state.best_step,
-        "best_monitored_key": agent.state.best_monitored_key,
-        "best_monitored_metric": agent.state.best_monitored_metric,
-        "best_model_metrics_snapshot": agent.state.best_model_metrics_snapshot,
-        "final_epoch": agent.state.epoch,
-        "final_step": agent.state.global_step,
-        "total_train_time": agent.state.total_train_time,
+        "best_epoch": state.best_epoch,
+        "best_step": state.best_step,
+        "best_monitored_key": state.best_monitored_key,
+        "best_monitored_metric": state.best_monitored_metric,
+        "best_model_metrics_snapshot": state.best_model_metrics_snapshot,
+        "final_epoch": state.epoch,
+        "final_step": state.global_step,
+        "total_train_time": state.total_train_time,
         "early_stopped": terminal_event["reason"] == "early_stop",
         "terminal_event": terminal_event,
     }

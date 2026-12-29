@@ -59,6 +59,7 @@ from .runner_utils.evaluation import (
     resolve_loader_group,
 )
 from .runner_utils.hook_binding import bind_post_metrics_to_value
+from .runner_utils.optim_setup import OptimUpdates, StandardOptimRuntime
 from .runner_utils.tensorbank import TensorBank
 from .runner_utils.types import RunConfig, RunMode, RunningState
 
@@ -85,7 +86,7 @@ class RunningAgent:
         model: nn.Module,
         task: qTaskBase,
         loss_fn: Optional[Callable],
-        optimizer: Optional[torch.optim.Optimizer],
+        optimizer: Optional[torch.optim.Optimizer] = None,
         scheduler: Optional[qWarmupScheduler] = None,
         config: RunConfig = None,
         device: torch.device = None,
@@ -101,13 +102,30 @@ class RunningAgent:
         early_stop_controller: Optional[EarlyStopController] = None,
         validation_scheduler_step: Optional[Callable[[TaskValidationContext], None]] = None,
         node_aligned_output_keys: Optional[Tuple[str, ...]] = None,
+        *,
+        optim_updates: Optional[OptimUpdates] = None,
     ):
         self.model = model
         self.task = task
         self._post_metrics_to_value = bind_post_metrics_to_value(task)
         self.loss_fn = loss_fn
-        self.optimizer = optimizer
-        self.scheduler = scheduler
+        if optim_updates is not None and (optimizer is not None or scheduler is not None):
+            raise ValueError("optim_updates cannot be combined with optimizer or scheduler")
+        if optimizer is not None:
+            optim_updates = StandardOptimRuntime(optimizer, scheduler)
+        self._optim_updates = optim_updates
+        if optim_updates is None:
+            self.scheduler = scheduler
+            self._zero_grad = None
+            self._optimizer_step = None
+            self._get_current_lr = self._return_no_lr
+            self._after_update = None
+        else:
+            self.scheduler = optim_updates.scheduler if isinstance(optim_updates, StandardOptimRuntime) else None
+            self._zero_grad = optim_updates.zero_grad
+            self._optimizer_step = optim_updates.step
+            self._get_current_lr = optim_updates.current_lr
+            self._after_update = optim_updates.after_update
 
         self.config = config if config is not None else RunConfig()
 
@@ -774,14 +792,17 @@ class RunningAgent:
 
         return is_reached
 
-    def _get_current_lr(self) -> Optional[float]:
-        if self.optimizer is None:
-            return None
-        return self.optimizer.param_groups[0]["lr"]
+    @property
+    def optimizer(self) -> Optional[torch.optim.Optimizer]:
+        return None if self._optim_updates is None else self._optim_updates.optimizer
+
+    @staticmethod
+    def _return_no_lr() -> None:
+        return None
 
     def _handle_post_optimizer_step(self) -> None:
-        if self.scheduler is not None:
-            self.scheduler.step_after_optimizer_update()
+        if self._after_update is not None:
+            self._after_update()
 
         gc_freq = self.config.gc_freq
         if gc_freq is None or gc_freq <= 0:
@@ -821,13 +842,13 @@ class RunningAgent:
         batch_metrics: Dict[str, float],
         total_batches: int,
     ) -> bool:
-        self.optimizer.zero_grad()
+        self._zero_grad()
         loss_tensor.backward()
 
         if self.config.clip_grad is not None:
             clip_grad_norm_(self.model.parameters(), self.config.clip_grad)
 
-        self.optimizer.step()
+        self._optimizer_step()
         did_optimizer_step = self._finalize_optimizer_step()
 
         batch_metrics["loss"] = float(loss_tensor.item())
@@ -842,7 +863,7 @@ class RunningAgent:
     ) -> bool:
         did_optimizer_step = False
         if self._is_accum_window_start():
-            self.optimizer.zero_grad()
+            self._zero_grad()
             self._current_accum_loss_count = 0.0
 
         self._current_accum_loss_count += loss_count
@@ -863,7 +884,7 @@ class RunningAgent:
             if self.config.clip_grad is not None:
                 clip_grad_norm_(self.model.parameters(), self.config.clip_grad)
 
-            self.optimizer.step()
+            self._optimizer_step()
             self._current_accum_loss_count = 0.0
             did_optimizer_step = self._finalize_optimizer_step()
 
@@ -1031,7 +1052,7 @@ class RunningAgent:
     def run(self) -> Optional[BoundaryStop]:
         if self.loss_fn is None:
             raise ValueError("RunningAgent.run() requires a non-null loss_fn for training mode")
-        if self.optimizer is None:
+        if self._optim_updates is None:
             raise ValueError("RunningAgent.run() requires a non-null optimizer for training mode")
 
         max_epochs_limit = self.config.max_epochs if self.config.max_epochs is not None else float("inf")

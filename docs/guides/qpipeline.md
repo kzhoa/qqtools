@@ -113,6 +113,61 @@ python entry.py \
 
 Configuration follows a standard YAML structure. See [qConfig Reference](../spec/qconfig.md) for details.
 
+## Phased Optimization & Checkpoint Forking
+
+For a 10,000-update run, warm up for 1,000 updates, hold the learning rate for 7,000, then decay to zero over 2,000. Add these settings to your training config.
+
+```yaml
+log_dir: ./logs/parent
+runner:
+  run_mode: step
+  max_steps: 10000
+  save_interval: 6000
+optim:
+  optimizer: adamw
+  optimizer_params: {lr: 0.001}
+  scheduler: "warmup(1k) -> stable() -> cosine(2k)"
+```
+
+To start cooldown at step 6,000, fork from that checkpoint. Apply these changes to the parent config, using the actual checkpoint filename. The new budget includes the completed updates, leaving 5,000 stable updates after warmup and 2,000 for cooldown.
+
+```yaml
+log_dir: ./logs/cooldown
+ckp_file: ./logs/parent/epoch0_step6000.pt
+runner:
+  resume_mode: fork
+  max_steps: 8000
+```
+
+For a separate run with an AdamW → SGD switch and a new EMA decay during cooldown, replace the parent's `optim.scheduler` with these settings under `optim`. Enable EMA from the start.
+
+```yaml
+optim:
+  ema_params: {ema: true, ema_decay: 0.99}
+  phases:
+    warmup: {scheduler: linear, steps: 1k, scheduler_params: {start_factor: 0.0}}
+    stable: {scheduler: constant}
+    cooldown:
+      scheduler: cosine
+      steps: 2k
+      optimizer: sgd
+      optimizer_params: {lr: 0.01, momentum: 0.9}
+      ema_decay: 0.999
+```
+
+For a standalone loop with the first schedule, use the public controller API.
+
+```python
+from qqtools.plugins.qpipeline import OptimPhaseController, ParamGroupLayout, compile_optim_phase_plan
+
+plan = compile_optim_phase_plan(optim, effective_budget=10000)
+controller = OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(model))
+```
+
+Call `controller.zero_grad()` before accumulation, then `controller.step()` after backpropagation and `controller.after_update()` after each completed update (including EMA). With EMA, pass a `set_ema_decay` callback to `from_fresh`.
+
+In the runner, read `RunningAgent.optimizer` when needed. This read-only property follows optimizer replacements. **Checkpoint compatibility is L0.** Older releases cannot reliably restore phased checkpoints. See the [phase rules](../spec/qconfig.md#phased-optimization) and [fork constraints](../spec/qconfig.md#resume_mode-checkpoint-restore).
+
 ## How qEMA copies a model
 
 Models without a reconstruction hook use Python's `copy.deepcopy`. This preserves

@@ -1,18 +1,75 @@
 import copy
 import math
+import re
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Self, Tuple, Union
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from ...entry_utils.phased_optim import OptimPhaseController, OptimPhasePlan
 from ...entry_utils.qema import qEMA
 from ...task.qtask import qTaskBase
 from ..hooks import RunnerBoundaryContext, RunnerHooks, ValidationHookContext
 from .common import _is_periodic_trigger
+from .optim_setup import StandardOptimRuntime, validate_fork_isolation
 from .types import RunningState
+
+
+def _move_to_device(value: Any, device: torch.device) -> Any:
+    memo: dict[int, Any] = {}
+
+    def move(item):
+        if id(item) in memo:
+            return memo[id(item)]
+        if isinstance(item, torch.Tensor):
+            memo[id(item)] = item.to(device)
+            return memo[id(item)]
+        if isinstance(item, list):
+            memo[id(item)] = result = type(item)()
+            result.extend(map(move, item))
+            return result
+        if isinstance(item, MutableMapping):
+            memo[id(item)] = result = copy.copy(item)
+            result.clear()
+            for key, value in item.items():
+                result[move(key)] = move(value)
+            return result
+        if isinstance(item, Mapping):
+            return type(item)({move(key): move(value) for key, value in item.items()})
+        if isinstance(item, tuple) and hasattr(item, "_fields"):
+            return type(item)(*map(move, item))
+        if isinstance(item, tuple):
+            return type(item)(map(move, item))
+        return item
+
+    return move(value)
+
+
+def _preflight_state_dict(module, state_dict, label):
+    expected = module.state_dict()
+    if not isinstance(state_dict, Mapping):
+        raise ValueError(f"{label} must be a mapping")
+    if expected.keys() != state_dict.keys():
+        raise ValueError(f"{label} key mismatch: {expected.keys() ^ state_dict.keys()}")
+    for key, target in expected.items():
+        value = state_dict[key]
+        if isinstance(target, torch.Tensor):
+            if not isinstance(value, torch.Tensor):
+                raise ValueError(f"{label}.{key} tensor type mismatch")
+            for attr in ("shape", "layout", "is_meta", "is_quantized"):
+                if getattr(value, attr) != getattr(target, attr):
+                    raise ValueError(f"{label}.{key} tensor {attr} mismatch")
+        elif type(value) is not type(target):
+            raise ValueError(f"{label}.{key} type mismatch")
+
+
+def _validate_resume_mode(mode: str) -> None:
+    if type(mode) is not str or mode not in ("resume", "fork"):
+        raise ValueError("runner.resume_mode must be 'resume' or 'fork'")
 
 
 @dataclass(frozen=True)
@@ -23,8 +80,10 @@ class CheckpointPolicy:
     restore_path: Optional[str]
     completion_save: bool
     keep_only_latest_regular: bool
+    resume_mode: Literal["resume", "fork"] = "resume"
 
     def __post_init__(self) -> None:
+        _validate_resume_mode(self.resume_mode)
         if isinstance(self.save_interval, bool) or not isinstance(self.save_interval, int):
             raise ValueError("checkpoint save_interval must be an integer")
         if self.save_interval < 1:
@@ -38,20 +97,8 @@ class CheckpointPolicy:
 
 
 def generate_checkpoint_filename(epoch: int, global_step: int, is_best: bool = False) -> str:
-    """Generate checkpoint filename.
-
-    Args:
-        epoch: Current epoch
-        global_step: Current global step
-        is_best: Whether this is the best checkpoint
-
-    Returns:
-        Filename string
-    """
-    if is_best:
-        return f"best_epoch{epoch}_step{global_step}.pt"
-    else:
-        return f"epoch{epoch}_step{global_step}.pt"
+    prefix = "best_" if is_best else ""
+    return f"{prefix}epoch{epoch}_step{global_step}.pt"
 
 
 class CheckpointManager:
@@ -73,6 +120,8 @@ class CheckpointManager:
         best_model_tracker: Optional[Any] = None,
         best_model_manager: Optional[Any] = None,
         is_best: bool = False,
+        *,
+        optim_phase_state: Optional[Mapping[str, Any]] = None,
     ) -> str:
         """Save on the owner and return its path on every participating rank."""
         is_distributed = dist.is_available() and dist.is_initialized()
@@ -103,6 +152,7 @@ class CheckpointManager:
                     best_model_tracker,
                     filename=filename,
                     is_best=is_best,
+                    optim_phase_state=optim_phase_state,
                 )
                 save_path = self.save_dir / filename
                 save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -145,7 +195,12 @@ class CheckpointManager:
             old_ckp_path = self.save_dir / old_ckp_path
 
         # Avoid deleting the file we just saved if names happen to collide
-        if old_ckp_path.exists() and old_ckp_path.resolve() != new_ckp_path.resolve():
+        resolved = old_ckp_path.resolve()
+        if resolved.parent != self.save_dir.resolve() or old_ckp_path.is_symlink():
+            return
+        if not re.fullmatch(r"(?:best_)?epoch[0-9]+_step[0-9]+\.pt", resolved.name):
+            return
+        if resolved.is_file() and resolved != new_ckp_path.resolve():
             try:
                 old_ckp_path.unlink()
             except Exception:
@@ -165,9 +220,15 @@ class CheckpointManager:
         early_stopper: Optional[Any] = None,
         best_model_tracker: Optional[Any] = None,
         best_model_manager: Optional[Any] = None,
+        *,
+        resume_mode: Literal["resume", "fork"] = "resume",
     ):
         """Load checkpoint"""
-        checkpoint = torch.load(checkpoint_path, map_location=device)
+        _validate_resume_mode(resume_mode)
+        validate_fork_isolation(checkpoint_path, self.save_dir, resume_mode)
+        checkpoint = self.read_checkpoint(checkpoint_path, map_location=device)
+        if "optim_phase_state" in checkpoint:
+            raise ValueError("Cannot restore a phased optimization checkpoint in standard mode.")
 
         if best_model_tracker is None:
             best_model_tracker = best_model_manager
@@ -178,6 +239,11 @@ class CheckpointManager:
                 "does not contain 'ema_state_dict'. Disable EMA to resume this checkpoint, "
                 "or use 'init_file' to start a new EMA run from its model weights."
             )
+
+        if resume_mode == "fork":
+            for component, key in ((optimizer, "optimizer_state_dict"), (scheduler, "scheduler_state_dict")):
+                if component is not None and checkpoint.get(key) is None:
+                    raise ValueError(f"Fork requires {key}")
 
         # Load model state
         model.load_state_dict(checkpoint["model_state_dict"])
@@ -190,29 +256,76 @@ class CheckpointManager:
         if checkpoint["scheduler_state_dict"] is not None and scheduler is not None:
             scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
 
+        self._restore_progress(checkpoint, task, state, ema_model, early_stopper, best_model_tracker, resume_mode)
+        return checkpoint
+
+    def read_checkpoint(self, path: str, *, map_location: torch.device | str) -> dict[str, Any]:
+        return torch.load(path, map_location=map_location)
+
+    def preflight_training_state(self, checkpoint, *, model, ema_model) -> None:
+        _preflight_state_dict(model, checkpoint["model_state_dict"], "model_state_dict")
+        if ema_model is not None:
+            _preflight_state_dict(ema_model, checkpoint["ema_state_dict"], "ema_state_dict")
+
+    def restore_training_state(
+        self,
+        checkpoint: Mapping[str, Any],
+        *,
+        model: nn.Module,
+        task: qTaskBase,
+        state: RunningState,
+        ema_model: Optional[qEMA],
+        device: torch.device,
+        early_stopper: Optional[Any] = None,
+        best_model_tracker: Optional[Any] = None,
+        resume_mode: Literal["resume", "fork"] = "resume",
+    ) -> None:
+        """Apply CPU-staged state after module preflight and optimization validation."""
+        _validate_resume_mode(resume_mode)
+        model.load_state_dict(checkpoint["model_state_dict"])
+        self._restore_progress(
+            checkpoint, task, state, ema_model, early_stopper, best_model_tracker, resume_mode, device
+        )
+
+    def _restore_progress(
+        self, checkpoint, task, state, ema_model, early_stopper, best_model_tracker, resume_mode, device=None
+    ) -> None:
         # Load EMA state
         if ema_model is not None:
             ema_model.load_state_dict(checkpoint["ema_state_dict"])
 
-        # Load training state
-        if "state" in checkpoint and state is not None:
-            state.from_dict(checkpoint["state"])
+        if resume_mode == "fork":
+            progress = checkpoint.get("state")
+            if not isinstance(progress, Mapping):
+                raise ValueError("Fork requires checkpoint state")
+            cursor = {}
+            for key in ("epoch", "global_step", "batch_idx_in_epoch"):
+                value = progress.get(key)
+                if type(value) is not int or value < 0:
+                    raise ValueError(f"Checkpoint state.{key} must be a non-negative integer")
+                cursor[key] = value
+            if state is not None:
+                state.from_dict(vars(RunningState(**cursor)))
+            self.latest_regular_ckp_file = None
+        else:
+            # Load training state
+            if "state" in checkpoint and state is not None:
+                state.from_dict(checkpoint["state"])
 
-        # Load early stopper state
-        if "earlystop_state_dict" in checkpoint and early_stopper is not None:
-            early_stopper.load_state_dict(checkpoint["earlystop_state_dict"])
+            # Load early stopper state
+            if "earlystop_state_dict" in checkpoint and early_stopper is not None:
+                early_stopper.load_state_dict(checkpoint["earlystop_state_dict"])
 
-        if "best_model_state_dict" in checkpoint and best_model_tracker is not None:
-            best_model_tracker.load_state_dict(checkpoint["best_model_state_dict"])
+            if "best_model_state_dict" in checkpoint and best_model_tracker is not None:
+                best_model_tracker.load_state_dict(checkpoint["best_model_state_dict"])
 
-        if "latest_regular_ckp_file" in checkpoint and self.keep_only_latest_regular:
-            self.latest_regular_ckp_file = checkpoint["latest_regular_ckp_file"]
+            if "latest_regular_ckp_file" in checkpoint and self.keep_only_latest_regular:
+                self.latest_regular_ckp_file = checkpoint["latest_regular_ckp_file"]
 
         # Load task state
         if "task_state_dict" in checkpoint and task.has_implemented("load_state_dict"):
-            task.load_state_dict(checkpoint["task_state_dict"])
-
-        return checkpoint
+            payload = checkpoint["task_state_dict"]
+            task.load_state_dict(payload if device is None else _move_to_device(payload, device))
 
     def _create_checkpoint_dict(
         self,
@@ -226,6 +339,8 @@ class CheckpointManager:
         best_model_tracker: Optional[Any],
         filename: str,
         is_best: bool,
+        *,
+        optim_phase_state: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Create checkpoint dictionary with current model state."""
         checkpoint = {
@@ -233,9 +348,30 @@ class CheckpointManager:
             "global_step": state.global_step,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict() if optimizer else None,
-            "scheduler_state_dict": scheduler.state_dict() if scheduler else None,
+            "scheduler_state_dict": scheduler.state_dict() if scheduler and optim_phase_state is None else None,
             "state": state.to_dict(),
         }
+
+        if optim_phase_state is not None:
+            if optimizer is None:
+                raise ValueError("Phased checkpoints require an optimizer")
+            if not isinstance(optim_phase_state, Mapping):
+                raise ValueError("optim_phase_state must be a mapping")
+            steps = optim_phase_state.get("completed_steps")
+            if type(steps) is not int or steps < 0 or type(state.global_step) is not int or steps != state.global_step:
+                raise ValueError("optim_phase_state.completed_steps must equal global_step")
+            if set(optim_phase_state) != {"version", "completed_steps", "param_group_names_hash", "plan"}:
+                raise ValueError("Invalid optim_phase_state keys")
+            version = optim_phase_state["version"]
+            if type(version) is not int or version != 1:
+                raise ValueError("Unsupported optim_phase_state.version")
+            names_hash = optim_phase_state["param_group_names_hash"]
+            if not isinstance(names_hash, str) or not names_hash:
+                raise ValueError("Expected a non-empty param_group_names_hash")
+            saved_plan = OptimPhasePlan.from_dict(optim_phase_state["plan"])
+            if steps > saved_plan.budget:
+                raise ValueError("completed_steps exceeds plan budget")
+            checkpoint["optim_phase_state"] = dict(optim_phase_state)
 
         if early_stopper is not None:
             checkpoint["earlystop_state_dict"] = early_stopper.state_dict()
@@ -295,6 +431,13 @@ class CheckpointPlugin:
         self.best_model_tracker = best_model_tracker
         self.logger = logger
         self.event_logger = event_logger
+        self._optim_runtime: StandardOptimRuntime | OptimPhaseController | None = None
+
+    @classmethod
+    def from_runtime(cls, *, optim_runtime: StandardOptimRuntime | OptimPhaseController, **kwargs) -> Self:
+        plugin = cls(**kwargs)
+        plugin._optim_runtime = optim_runtime
+        return plugin
 
     def register(self, hooks: RunnerHooks) -> None:
         hooks.set_hook_bundle(
@@ -308,7 +451,9 @@ class CheckpointPlugin:
     def restore_if_requested(self, device: torch.device) -> bool:
         """Restore the composed checkpoint when its configured file is available."""
         checkpoint_file = self.policy.restore_path
-        if not checkpoint_file or not Path(checkpoint_file).exists():
+        if self.policy.resume_mode == "fork":
+            validate_fork_isolation(checkpoint_file, self.checkpoint_manager.save_dir, self.policy.resume_mode)
+        elif not checkpoint_file or not Path(checkpoint_file).exists():
             return False
 
         self.checkpoint_manager.load(
@@ -322,6 +467,7 @@ class CheckpointPlugin:
             self.state,
             self.early_stopper,
             self.best_model_tracker,
+            **({"resume_mode": "fork"} if self.policy.resume_mode == "fork" else {}),
         )
         if self.logger is not None:
             self.logger.info(f"Loaded checkpoint from {checkpoint_file}")
@@ -329,8 +475,7 @@ class CheckpointPlugin:
 
     def after_validation(self, context: ValidationHookContext) -> None:
         if context.is_best:
-            self._guard_save_nan(self.state.current_train_loss)
-            self._save("best")
+            self._save("best", self.state.current_train_loss)
 
     def at_boundary_cursor(self, context: RunnerBoundaryContext) -> None:
         is_due = _is_periodic_trigger(
@@ -343,32 +488,46 @@ class CheckpointPlugin:
         completion_save = context.terminal_candidate and self.policy.completion_save
         if not (is_due or completion_save):
             return
-        self._guard_save_nan(context.latest_train_loss)
-        self._save("regular")
+        self._save("regular", context.latest_train_loss)
 
-    def _guard_save_nan(self, latest_train_loss: Optional[float]) -> None:
-        """Fail every rank before checkpoint persistence when the boundary has a NaN loss."""
+    def _guard_save_nan(self, latest_train_loss: Optional[float]):
         local_nan = latest_train_loss is not None and math.isnan(latest_train_loss)
-        if dist.is_available() and dist.is_initialized():
-            gathered = [None for _ in range(dist.get_world_size())]
-            dist.all_gather_object(gathered, local_nan)
-            source_ranks = [rank for rank, value in enumerate(gathered) if value]
-        else:
-            source_ranks = [0] if local_nan else []
+        phase_state = error = None
+        if isinstance(self._optim_runtime, OptimPhaseController):
+            try:
+                phase_state = self._optim_runtime.phase_state_dict()
+            except Exception as exc:
+                error = (type(exc).__name__, str(exc))
+        reports = _gather_reports((local_nan, error))
+        source_ranks = [rank for rank, (nan, _) in enumerate(reports) if nan]
         if source_ranks:
             raise RuntimeError(f"NaN detected before checkpoint persistence on ranks={source_ranks}.")
+        for rank, (_, error) in enumerate(reports):
+            if error is not None:
+                raise RuntimeError(f"Checkpoint phase validation failed on rank {rank}: {error[0]}: {error[1]}")
+        return phase_state
 
-    def _save(self, checkpoint_type: str) -> None:
+    def _save(self, checkpoint_type: str, latest_train_loss: Optional[float]) -> None:
+        phase_state = self._guard_save_nan(latest_train_loss)
+        runtime = self._optim_runtime
+        optimizer, scheduler = self.optimizer, self.scheduler
+        extra = {}
+        if isinstance(runtime, OptimPhaseController):
+            optimizer, scheduler = runtime.optimizer, None
+            extra["optim_phase_state"] = phase_state
+        elif runtime is not None:
+            optimizer, scheduler = runtime.optimizer, runtime.scheduler
         checkpoint_path = self.checkpoint_manager.save(
             self.state,
             self.model,
             self.task,
-            self.optimizer,
-            self.scheduler,
+            optimizer,
+            scheduler,
             self.ema_model,
             self.early_stopper,
             self.best_model_tracker,
             is_best=(checkpoint_type == "best"),
+            **extra,
         )
         if checkpoint_type == "best":
             self.state.best_ckp_file = Path(checkpoint_path).name
@@ -393,11 +552,14 @@ class CheckpointPlugin:
                     )
             except Exception as error:
                 local_error = (type(error).__name__, str(error))
-        if dist.is_available() and dist.is_initialized():
-            gathered = [None for _ in range(dist.get_world_size())]
-            dist.all_gather_object(gathered, local_error)
-        else:
-            gathered = [local_error]
-        for rank, error in enumerate(gathered):
+        for rank, error in enumerate(_gather_reports(local_error)):
             if error is not None:
                 raise RuntimeError(f"Checkpoint logging failed on rank {rank}: {error[0]}: {error[1]}")
+
+
+def _gather_reports(local):
+    if not (dist.is_available() and dist.is_initialized()):
+        return [local]
+    gathered = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, local)
+    return gathered

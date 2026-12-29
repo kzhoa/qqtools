@@ -162,3 +162,28 @@ def test_legacy_reconstruction_warns_only_when_selected():
         warnings.simplefilter("error", FutureWarning)
         qEMA(model)
     assert model.get_init_args.call_count == 2
+
+
+def test_set_decay_preserves_shadow_and_update_count():
+    model = ContextModel()
+    ema = qEMA(model, decay=0.9)
+    ema.update()
+    shadow = ema.module
+    before = {key: value.clone() for key, value in ema.state_dict().items()}
+    ema.set_decay(0.25)
+    assert ema.module is shadow
+    torch.testing.assert_close(ema.state_dict(), before, rtol=0, atol=0)
+    with torch.no_grad():
+        model.weight.fill_(5)
+    ema.update()
+    assert ema.module.weight.item() == 4
+    assert ema.n_averaged.item() == 2
+
+
+@pytest.mark.parametrize("decay", [True, False, "0.5", None, 0, -0.1, 1, 2, float("nan"), float("inf"), -float("inf")])
+def test_set_decay_rejects_invalid_values(decay):
+    ema = qEMA(ContextModel())
+    original = ema.avg_fn
+    with pytest.raises(ValueError, match="decay"):
+        ema.set_decay(decay)
+    assert ema.avg_fn is original

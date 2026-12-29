@@ -393,3 +393,21 @@ class TestPrepareOptimizerIntegration:
         loss.backward()
         optimizer.step()
         optimizer.zero_grad()
+
+
+@pytest.mark.parametrize(
+    "factory, counts", [(ModelWithNoDecayNorm, [2, 2]), (PlainModel, [2]), (NormWithNoDecay, [0, 2])]
+)
+def test_force_split_at_zero_weight_decay(factory, counts):
+    model = NormWithNoDecay(4) if factory is NormWithNoDecay else factory()
+    options = {"weight_decay": 0.0}
+    assert len(build_param_groups(model, options)) == 1
+    groups = build_param_groups(model, options, force_split_no_decay=True)
+    assert [len(g["params"]) for g in groups] == counts
+    assert all(g["weight_decay"] == 0 for g in groups)
+    assert [id(p) for g in groups for p in g["params"]] == [id(p) for p in model.parameters()]
+
+
+def test_force_split_without_trainable_parameters():
+    groups = build_param_groups(NormWithNoDecay(4).requires_grad_(False), {}, force_split_no_decay=True)
+    assert groups == [{"params": []}]

@@ -25,6 +25,14 @@ prepare_loss = LazyImport("qqtools.plugins.qpipeline.entry_utils.loss", "prepare
 prepare_scheduler = LazyImport("qqtools.plugins.qpipeline.entry_utils.scheduler", "prepare_scheduler")
 middleware_extra_ckp_caches = LazyImport("qqtools.plugins.qpipeline.middleware.ef", "middleware_extra_ckp_caches")
 
+_lazy_export(
+    ".entry_utils.phased_optim",
+    "OptimPhase",
+    "OptimPhasePlan",
+    "ParamGroupLayout",
+    "compile_optim_phase_plan",
+    "OptimPhaseController",
+)
 _lazy_export(".qpipeline", "qPipeline")
 _lazy_export(".task.qtask", "PotentialTaskBase", "qTaskBase")
 _lazy_export(".types", "Stage")

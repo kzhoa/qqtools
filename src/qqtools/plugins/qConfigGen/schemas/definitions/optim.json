@@ -2,6 +2,10 @@
     "$schema": "http://json-schema.org/draft-07/schema#",
     "$id": "optim.json",
     "type": "object",
+    "not": {"allOf": [
+        {"required": ["phases"], "properties": {"phases": {"type": "object"}}},
+        {"required": ["scheduler"], "properties": {"scheduler": {"pattern": "->"}}}
+    ]},
     "properties": {
         "loss": {
             "type": [
@@ -75,12 +79,78 @@
             ],
             "additionalProperties": false
         },
+        "phases": {
+            "type": ["object", "null"],
+            "minProperties": 1,
+            "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+            "additionalProperties": {
+                "type": "object",
+                "required": ["scheduler"],
+                "not": {"required": ["steps", "until"]},
+                "additionalProperties": false,
+                "properties": {
+                    "steps": {
+                        "oneOf": [
+                            {"type": "integer", "minimum": 1},
+                            {"type": "string", "pattern": "^(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)([kKmM]|[eE][pP][oO][cC][hH])$"}
+                        ]
+                    },
+                    "until": {
+                        "$ref": "#/properties/phases/additionalProperties/properties/steps"
+                    },
+                    "optimizer": {
+                        "type": "string",
+                        "enum": ["adamw", "adam", "sgd"]
+                    },
+                    "optimizer_params": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "lr": {"type": "number", "minimum": 0},
+                            "weight_decay": {"type": "number", "minimum": 0},
+                            "eps": {"type": "number", "minimum": 0},
+                            "betas": {
+                                "type": "array",
+                                "items": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+                                "minItems": 2,
+                                "maxItems": 2
+                            },
+                            "amsgrad": {"type": "boolean"},
+                            "momentum": {"type": "number", "minimum": 0},
+                            "dampening": {"type": "number", "minimum": 0},
+                            "nesterov": {"type": "boolean"}
+                        }
+                    },
+                    "scheduler": {
+                        "type": "string",
+                        "enum": ["constant", "linear", "cosine"]
+                    },
+                    "scheduler_params": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "not": {"required": ["end_factor", "eta_min"]},
+                        "properties": {
+                            "start_factor": {"type": "number", "minimum": 0},
+                            "end_factor": {"type": "number", "minimum": 0},
+                            "eta_min": {"type": "number", "minimum": 0}
+                        }
+                    },
+                    "reset_optimizer": {"type": "boolean"},
+                    "ema_decay": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "exclusiveMaximum": 1
+                    }
+                }
+            }
+        },
         "scheduler": {
             "type": "string",
-            "enum": [
-                "step",
-                "cosine",
-                "plateau"
+            "oneOf": [
+                {"enum": ["step", "cosine", "plateau"]},
+                {
+                    "pattern": "^(?=[^>]*->)(?:\\s*(?:warmup\\(\\s*(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)(?:\\s*,\\s*start_factor\\s*=\\s*[+]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?)?|stable\\(\\s*(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)?|cosine\\(\\s*(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)(?:\\s*,\\s*eta_min\\s*=\\s*[+]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?)?)\\s*\\)\\s*(?:->(?=\\s*[a-z])|$))+$"
+                }
             ],
             "description": "Learning rate scheduler"
         },

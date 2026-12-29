@@ -158,6 +158,7 @@ The optimizer configuration includes loss function, optimizer, learning rate sch
 | `optimizer`        | ✅        | String           | Optimizer type                        |
 | `optimizer_params` | ✅        | Object           | Optimizer parameters                  |
 | `scheduler`        | ❌        | String           | Learning rate scheduler               |
+| `phases`           | ❌        | Ordered mapping  | Named optimization phases             |
 | `scheduler_params` | ❌        | Object           | Scheduler parameters                  |
 | `warmup_params`    | ❌        | Object           | Warmup parameters                     |
 | `ema_params`       | ❌        | Object           | Exponential Moving Average parameters |
@@ -282,6 +283,21 @@ optim:
 | Parameter  | Type  | Range | Description                      |
 | ---------- | ----- | ----- | -------------------------------- |
 | `momentum` | Float | ≥ 0   | Momentum coefficient (default 0) |
+
+### Phased optimization
+
+Use a non-empty ordered `optim.phases` mapping or an arrow-separated `optim.scheduler` string. The two forms are mutually exclusive. Both ignore root `optim.scheduler_params` and `optim.warmup_params`, warning on non-empty scheduler settings or nonzero warmup steps/epochs.
+
+- **Timeline** — Phase names match `[A-Za-z_][A-Za-z0-9_]*`. Specify either relative `steps` or an increasing absolute end `until`. Use positive integers, `k`/`m` counts resolving to whole updates (e.g. `1.5k`), or [epoch durations](#epoch-suffix-syntax). One phase may omit both fields to fill the positive remainder. Only `steps` may follow this wildcard. Phases must exactly cover the smallest active limit in optimizer updates (`max_steps` or `max_epochs × steps_per_epoch`).
+- **Curves** — Each phase requires `scheduler`. `constant` holds the anchor LR. `linear` scales it by `start_factor` and `end_factor` (both default to 1), with absolute `eta_min` allowed instead of `end_factor`. `cosine` decays to `eta_min` (default 0, at most the anchor). Put curve options in the phase's `scheduler_params`.
+- **Inheritance** — Start with root `optimizer` (`adamw`, `adam`, `sgd`) and `optimizer_params` including `lr`. Each phase inherits the previous type and parameters, using the previous end LR as its anchor before applying overrides. Switching types starts fresh with the new type's defaults and requires explicit phase `optimizer_params.lr`.
+- **State** — Same-type phases can update LR, `weight_decay`, Adam/AdamW `eps`, and SGD `momentum`, `dampening`, or `nesterov` in place. Nesterov requires positive momentum and zero dampening. Changing `betas` or `amsgrad`, or dropping positive momentum to zero, requires `reset_optimizer: true`. This discards optimizer state and is valid only after a phase of the same type.
+- **EMA** — With `optim.ema_params.ema: true`, phase `ema_decay` in (0, 1) overrides the inherited decay and carries forward. Phases cannot toggle EMA.
+- **Overrides** — `$BASE` merges phases by name, preserving existing positions and appending new names. Dotted CLI overrides apply last (e.g. `--optim.phases.cooldown.steps 2000`). They create missing paths or update scalar leaves using the existing type (an integer rejects `2k`). Paths allow up to eight identifier segments, with no duplicate paths, list indexing, deletion or reordering.
+
+The warmup–stable–decay (WSD) DSL accepts two or more calls joined by `->`, for example
+`warmup(dur[, start_factor=0.0]) -> stable([dur]) -> cosine(dur[, eta_min=0.0])`.
+Durations follow `steps` syntax. Warmup ramps linearly to the anchor, `stable()` fills the remainder, and cosine uses the same curve as above. Equivalent resolved plans share a `plan_digest` regardless of syntax or phase names.
 
 ### scheduler (Learning Rate Scheduler)
 
@@ -591,6 +607,7 @@ In `run_mode: step`, the following values are measured in completed optimizer st
 
 | Field             | Required | Type    | Range      | Default | Description                   |
 | ----------------- | -------- | ------- | ---------- | ------- | ----------------------------- |
+| `resume_mode`     | ❌        | String  | resume/fork | resume | Checkpoint restore policy |
 | `run_mode`        | ✅        | String  | epoch/step | epoch   | Training mode                 |
 | `max_epochs`      | ⚠️        | Integer | ≥ 1        | None    | Required in epoch mode; in step mode, at least one of `max_epochs` or `max_steps` must be provided |
 | `max_steps`       | ⚠️        | Integer | ≥ 1        | null    | Effective in step mode; in step mode, at least one of `max_steps` or `max_epochs` must be provided; ignored in epoch mode |
@@ -603,6 +620,15 @@ In `run_mode: step`, the following values are measured in completed optimizer st
 | `accum_grad`      | ❌        | Integer | ≥ 1        | null    | Gradient accumulation factor  |
 | `early_stop`      | ✅        | Object  | -          | -       | Early stopping configuration  |
 | `checkpoint`      | ❌        | Object  | -          | -       | Best checkpoint configuration |
+
+### resume_mode (Checkpoint Restore)
+
+- `resume` (default) restores saved progress and applicable trackers. Phased resume requires a matching `plan_digest`.
+- `fork` requires an explicit existing top-level `ckp_file` and a `log_dir` resolving to a different directory from the checkpoint's parent. It restores model, applicable EMA and task state, but copies only `epoch`, `global_step` and `batch_idx_in_epoch` from runner state. Best-model and early-stop trackers and checkpoint rotation start fresh.
+
+Both phased modes require matching parameter-group names and order. At saved step `S`, a fork must preserve the executed prefix `[0, S)`, ignoring phase names. A constant phase spanning `S` may move its end to any step ≥ `S`. Started linear and cosine phases retain their original endpoints.
+
+For `S > 0`, compare `action_at(plan, S)` for parent and child. A committed reset or switch must match exactly. Parent `keep` permits a new reset or switch, which discards saved optimizer state. Matching actions reuse state subject to the in-place rules above. At `S = 0` there is no executed history to preserve.
 
 ### max_epochs / max_steps (Training Boundaries)
 
@@ -762,6 +788,8 @@ runner:
 
 ### early_stop (Early Stopping Configuration)
 
+`runner.early_stop.enabled` defaults to `true`. With `false`, `target` and `patience` are optional and ignored. The runner skips early-stop collectives and neither loads nor saves `earlystop_state_dict`. Best checkpointing remains active.
+
 ```yaml
 runner:
   early_stop:
@@ -809,7 +837,7 @@ runner:
 
 - **Effect**:
   - Automatically saves the best model checkpoint based on the specified `target` metric.
-  - If `checkpoint` is not explicitly set, the framework will fall back to using the same `target`, `mode`, and `min_delta` as configured in `early_stop`.
+  - An absent or empty `checkpoint` inherits `target`, `mode`, and `min_delta` from enabled early stopping. With early stopping disabled, it defaults to `val_metric`, `min`, and `0.0`.
 
 ### Epoch-Suffix Syntax
 
@@ -1303,12 +1331,7 @@ runner:
 #   mode: min
 ```
 
-**Key Points**:
-
-- `early_stop.target` and `early_stop.mode` also control the criterion for best model evaluation
-- Framework automatically transfers `early_stop` configuration to `checkpoint` configuration
-- Best model is saved based on the same metric and optimization direction
-- If `early_stop.target` shows no improvement, early stopping is triggered and new best models are no longer saved
+Set a separate [checkpoint criterion](#checkpoint-best-checkpoint-configuration) to track a different metric or direction.
 
 ### 3.1 Default Monitored Target Contract
 

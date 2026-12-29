@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 
 @dataclass
@@ -65,6 +65,20 @@ class EmaParamsConfig:
 
 
 @dataclass
+class OptimPhaseConfig:
+    """Phase overrides preserve the distinction between omitted parameters and zero."""
+
+    scheduler: str
+    steps: Optional[Union[int, str]] = None
+    until: Optional[Union[int, str]] = None
+    optimizer: Optional[str] = None
+    optimizer_params: Optional[Dict[str, Any]] = None
+    scheduler_params: Optional[Dict[str, Any]] = None
+    reset_optimizer: Optional[bool] = None
+    ema_decay: Optional[float] = None
+
+
+@dataclass
 class OptimConfig:
     """Optimizer, loss function, and learning rate schedule configuration."""
 
@@ -76,18 +90,26 @@ class OptimConfig:
     scheduler_params: Optional[SchedulerParamsConfig] = None
     warmup_params: Optional[WarmupParamsConfig] = None
     ema_params: Optional[EmaParamsConfig] = None
+    phases: Optional[Dict[str, OptimPhaseConfig]] = None
 
 
 @dataclass
 class EarlyStopConfig:
     """Early stopping configuration."""
 
-    patience: int
+    patience: Optional[int] = None
     target: str = "val_metric"
     mode: str = "min"
     min_delta: float = 0.0
     lower_bound: Optional[float] = None
     upper_bound: Optional[float] = None
+    enabled: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("runner.early_stop.enabled must be a boolean")
+        if self.enabled and (type(self.patience) is not int or self.patience < 1):
+            raise ValueError("runner.early_stop.patience must be a positive integer")
 
 
 @dataclass
@@ -127,6 +149,7 @@ class RunnerConfig:
     accum_grad: Optional[int] = None
     checkpoint: Optional[CheckpointConfig] = None
     ddp_eval_dedup: bool = True
+    resume_mode: Literal["resume", "fork"] = "resume"
 
     def __post_init__(self) -> None:
         if self.accum_grad is not None:

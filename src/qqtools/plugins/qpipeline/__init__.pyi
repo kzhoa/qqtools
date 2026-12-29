@@ -9,6 +9,11 @@ from .entry_utils.loss import parse_comboloss_params as parse_comboloss_params
 from .entry_utils.loss import parse_loss_name as parse_loss_name
 from .entry_utils.loss import prepare_loss as prepare_loss
 from .entry_utils.optimizer import prepare_optimizer as prepare_optimizer
+from .entry_utils.phased_optim import OptimPhase as OptimPhase
+from .entry_utils.phased_optim import OptimPhaseController as OptimPhaseController
+from .entry_utils.phased_optim import OptimPhasePlan as OptimPhasePlan
+from .entry_utils.phased_optim import ParamGroupLayout as ParamGroupLayout
+from .entry_utils.phased_optim import compile_optim_phase_plan as compile_optim_phase_plan
 from .entry_utils.scheduler import prepare_scheduler as prepare_scheduler
 from .middleware.ef import middleware_extra_ckp_caches as middleware_extra_ckp_caches
 from .qpipeline import qPipeline as qPipeline

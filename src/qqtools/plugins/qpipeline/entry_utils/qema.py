@@ -1,5 +1,6 @@
 import copy
 import functools
+import math
 import warnings
 from itertools import zip_longest
 from typing import Optional, Union
@@ -51,6 +52,12 @@ class qEMA(AveragedModel):
         self.use_buffers = use_buffers
 
         print(f"[qEMA] initialized with decay: {decay} on device: {self.device}")
+
+    def set_decay(self, decay: float) -> None:
+        """Change the averaging coefficient for subsequent updates."""
+        if type(decay) not in (int, float) or not 0 < decay < 1 or not math.isfinite(decay):
+            raise ValueError("EMA decay must be finite and in (0, 1)")
+        self.avg_fn = functools.partial(_avg_fn, decay=float(decay))
 
     def _create_safe_model_copy(self, model):
         clone_structure = getattr(model, "clone_structure", None)

@@ -1,5 +1,6 @@
 import warnings
 from abc import abstractmethod
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -11,8 +12,11 @@ import qqtools as qt
 from . import entry_utils
 from .entry_utils.qema import qEMA
 from .qlogger import ConsoleLogger, qLogger
+from .runner.contracts import dispatch_protected_boundary
 from .runner.eval_runner import evaluate_runner, infer_runner
 from .runner.runner import train_runner
+from .runner.runner_utils.ckp_manager import _validate_resume_mode
+from .runner.runner_utils.optim_setup import validate_fork_isolation, verify_ddp_fork_env_agreement
 from .task.qtask import qTaskBase
 from .types import Stage
 
@@ -23,18 +27,20 @@ def prepare_logdir(args):
     if args["log_dir"]:
         Path(args["log_dir"]).mkdir(parents=True, exist_ok=True)
 
-    # i/o
+    optim = args.get("optim")
+    is_phased_mapping = isinstance(optim, Mapping) and isinstance(optim.get("phases"), Mapping)
+    dump_options = {"sort_keys": False} if is_phased_mapping else {}
     if args.config_file is None and args.ckp_file is None:
         assert args.log_dir is not None
         args.config_file = str(Path(args["log_dir"], "config.yaml"))
         with open(args.config_file, "w") as f:
-            yaml.dump(args.to_dict(), f)
+            yaml.dump(args.to_dict(), f, **dump_options)
 
     elif args.ckp_file is not None:
         assert args.log_dir is not None
         args.config_file = str(Path(args["log_dir"], "config_ckprecover.yaml"))
         with open(args.config_file, "w") as f:
-            yaml.dump(args.to_dict(), f)
+            yaml.dump(args.to_dict(), f, **dump_options)
 
 
 class qPipeline:
@@ -207,7 +213,18 @@ class qPipeline:
 
         qt.freeze_rand(args.seed)
 
-        # after distributed init
+        def check_directory():
+            mode = (args.get("runner") or {}).get("resume_mode", "resume")
+            _validate_resume_mode(mode)
+            validate_fork_isolation(args.get("ckp_file"), args.get("log_dir"), mode)
+
+        dispatch_protected_boundary(
+            check_directory,
+            distributed=bool(args.distributed),
+            requires_settlement=bool(args.distributed),
+            boundary_name="fork directory isolation",
+        )
+        verify_ddp_fork_env_agreement(args, bool(args.distributed))
         prepare_logdir(args)
 
         args.device = qt.parse_device(args.local_rank)

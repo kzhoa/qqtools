@@ -64,33 +64,36 @@ def test_task_lifecycle_hooks_match_optional_methods_contract():
     assert lifecycle_hooks_in_optional_methods == set(TASK_LIFECYCLE_HOOKS)
 
 
-def test_prepare_training_session_delegates_restore_to_checkpoint_plugin(tmp_path):
-    config = qt.qDict(
-        {
-            "ckp_file": None,
-            "print_freq": 1,
-            "render_type": None,
-            "rank": 0,
-            "use_profiler": False,
-            "distributed": False,
-        }
-    )
-
-    checkpoint_plugin = Mock()
-    checkpoint_plugin.restore_if_requested.return_value = False
-    progress_tracker, profiler = runner_module._prepare_training_session(
-        config=config,
-        save_dir=str(tmp_path),
+def test_prepare_training_session_restores_before_binding_runtime(tmp_path):
+    model = torch.nn.Linear(1, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    manager = Mock()
+    state = runner_module.RunningState(batch_idx_in_epoch=1)
+    path = str(tmp_path / "checkpoint.pt")
+    policy = runner_module.CheckpointPolicy(1, path, False, False)
+    setup = runner_module.OptimSetup(qt.qDict(), optimizer, restore_requested=True, restore_effective=True)
+    task, stopper, tracker = Mock(train_loader=[object()]), Mock(), Mock()
+    device = torch.device("cpu")
+    manager.load.side_effect = lambda *args: setattr(optimizer, "step", Mock())
+    runtime = runner_module._prepare_training_session(
+        config=runner_module.RunConfig(),
         logger=Mock(),
-        checkpoint_plugin=checkpoint_plugin,
-        agent=Mock(train_loader=[object()]),
-        device=torch.device("cpu"),
-        progress_tracker=Mock(),
+        state=state,
+        task=task,
+        model=model,
+        device=device,
+        checkpoint_manager=manager,
+        checkpoint_policy=policy,
+        optim_setup=setup,
+        ema_model=None,
+        early_stopper=stopper,
+        best_model_tracker=tracker,
     )
-
-    assert progress_tracker is not None
-    assert profiler is None
-    checkpoint_plugin.restore_if_requested.assert_called_once_with(torch.device("cpu"))
+    manager.load.assert_called_once_with(
+        path, device, model, task, optimizer, runtime.scheduler, None, state, stopper, tracker
+    )
+    assert runtime.step is optimizer.step
+    assert (state.epoch, state.batch_idx_in_epoch) == (1, 0)
 
 
 def test_infer_runner_without_checkpoint(base_args, tiny_task, tiny_model):
