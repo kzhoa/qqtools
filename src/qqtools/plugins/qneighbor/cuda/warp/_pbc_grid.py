@@ -15,8 +15,12 @@ from torch import Tensor
 
 from ._dependency import require_warp
 
+_MAX_RANKED_CAP = (1 << 30) - 1
+_ADAPTIVE_MIN_CAP = 256
+_ADAPTIVE_MIN_HEAP_BYTES = 16 * 1024 * 1024
 
-@lru_cache(maxsize=128)
+
+@lru_cache(maxsize=256)
 def _query_kernel(
     dtype,
     periodic_images: bool,
@@ -24,6 +28,7 @@ def _query_kernel(
     sort_output: bool = False,
     packed_img: bool = True,
     use_hash: bool = False,
+    count_only: bool = False,
 ):
     wp = require_warp()
     from ._grid_io import hash_cell
@@ -122,7 +127,7 @@ def _query_kernel(
         b_start = starts[key]
         b_end = ends[key]
         img_code = int(0)
-        if wp.static(periodic_images and packed_img):
+        if wp.static(not count_only and periodic_images and packed_img):
             img_code = ((512 - image[0]) << 20) | ((512 - image[1]) << 10) | (512 - image[2])
         is_zero_img = image[0] == 0 and image[1] == 0 and image[2] == 0
 
@@ -142,110 +147,115 @@ def _query_kernel(
             d2 = wp.dot(delta, delta)
             if d2 >= cutoff2:
                 continue
-            if count == k and d2 > limit2:
-                continue
-            if wp.static(packed_img):
-                if count < k:
-                    at = count
-                    count += 1
-                    while at > 0:
-                        parent = (at - 1) // 2
-                        p_d = distances[parent, tid]
-                        p_i = indices[parent, tid]
-                        p_m = img_codes[parent, tid] if wp.static(periodic_images) else int(0)
-                        if not worse(d2, source, img_code, p_d, p_i, p_m):
-                            break
-                        distances[at, tid] = p_d
-                        indices[at, tid] = p_i
-                        if wp.static(periodic_images):
-                            img_codes[at, tid] = p_m
-                        at = parent
-                    distances[at, tid] = d2
-                    indices[at, tid] = source
-                    if wp.static(periodic_images):
-                        img_codes[at, tid] = img_code
-                else:
-                    r_d = distances[0, tid]
-                    r_i = indices[0, tid]
-                    r_m = img_codes[0, tid] if wp.static(periodic_images) else int(0)
-                    if worse(r_d, r_i, r_m, d2, source, img_code):
-                        at = int(0)
-                        while 2 * at + 1 < k:
-                            child = 2 * at + 1
-                            right = child + 1
-                            c_d = distances[child, tid]
-                            c_i = indices[child, tid]
-                            c_m = img_codes[child, tid] if wp.static(periodic_images) else int(0)
-                            if right < k:
-                                rt_d = distances[right, tid]
-                                rt_i = indices[right, tid]
-                                rt_m = img_codes[right, tid] if wp.static(periodic_images) else int(0)
-                                if worse(rt_d, rt_i, rt_m, c_d, c_i, c_m):
-                                    child = right
-                                    c_d = rt_d
-                                    c_i = rt_i
-                                    c_m = rt_m
-                            if not worse(c_d, c_i, c_m, d2, source, img_code):
+            if wp.static(count_only):
+                count += 1
+                if count >= k:
+                    return count, limit2
+            else:
+                if count == k and d2 > limit2:
+                    continue
+                if wp.static(packed_img):
+                    if count < k:
+                        at = count
+                        count += 1
+                        while at > 0:
+                            parent = (at - 1) // 2
+                            p_d = distances[parent, tid]
+                            p_i = indices[parent, tid]
+                            p_m = img_codes[parent, tid] if wp.static(periodic_images) else int(0)
+                            if not worse(d2, source, img_code, p_d, p_i, p_m):
                                 break
-                            distances[at, tid] = c_d
-                            indices[at, tid] = c_i
+                            distances[at, tid] = p_d
+                            indices[at, tid] = p_i
                             if wp.static(periodic_images):
-                                img_codes[at, tid] = c_m
-                            at = child
+                                img_codes[at, tid] = p_m
+                            at = parent
                         distances[at, tid] = d2
                         indices[at, tid] = source
                         if wp.static(periodic_images):
                             img_codes[at, tid] = img_code
-            else:
-                if count < k:
-                    at = count
-                    count += 1
-                    while at > 0:
-                        parent = (at - 1) // 2
-                        p_d = distances[parent, tid]
-                        p_i = indices[parent, tid]
-                        p_s = shifts_arr[parent, tid]
-                        if not worse_vec3(d2, source, shift, p_d, p_i, p_s):
-                            break
-                        distances[at, tid] = p_d
-                        indices[at, tid] = p_i
-                        shifts_arr[at, tid] = p_s
-                        at = parent
-                    distances[at, tid] = d2
-                    indices[at, tid] = source
-                    shifts_arr[at, tid] = shift
+                    else:
+                        r_d = distances[0, tid]
+                        r_i = indices[0, tid]
+                        r_m = img_codes[0, tid] if wp.static(periodic_images) else int(0)
+                        if worse(r_d, r_i, r_m, d2, source, img_code):
+                            at = int(0)
+                            while 2 * at + 1 < k:
+                                child = 2 * at + 1
+                                right = child + 1
+                                c_d = distances[child, tid]
+                                c_i = indices[child, tid]
+                                c_m = img_codes[child, tid] if wp.static(periodic_images) else int(0)
+                                if right < k:
+                                    rt_d = distances[right, tid]
+                                    rt_i = indices[right, tid]
+                                    rt_m = img_codes[right, tid] if wp.static(periodic_images) else int(0)
+                                    if worse(rt_d, rt_i, rt_m, c_d, c_i, c_m):
+                                        child = right
+                                        c_d = rt_d
+                                        c_i = rt_i
+                                        c_m = rt_m
+                                if not worse(c_d, c_i, c_m, d2, source, img_code):
+                                    break
+                                distances[at, tid] = c_d
+                                indices[at, tid] = c_i
+                                if wp.static(periodic_images):
+                                    img_codes[at, tid] = c_m
+                                at = child
+                            distances[at, tid] = d2
+                            indices[at, tid] = source
+                            if wp.static(periodic_images):
+                                img_codes[at, tid] = img_code
                 else:
-                    r_d = distances[0, tid]
-                    r_i = indices[0, tid]
-                    r_s = shifts_arr[0, tid]
-                    if worse_vec3(r_d, r_i, r_s, d2, source, shift):
-                        at = int(0)
-                        while 2 * at + 1 < k:
-                            child = 2 * at + 1
-                            right = child + 1
-                            c_d = distances[child, tid]
-                            c_i = indices[child, tid]
-                            c_s = shifts_arr[child, tid]
-                            if right < k:
-                                rt_d = distances[right, tid]
-                                rt_i = indices[right, tid]
-                                rt_s = shifts_arr[right, tid]
-                                if worse_vec3(rt_d, rt_i, rt_s, c_d, c_i, c_s):
-                                    child = right
-                                    c_d = rt_d
-                                    c_i = rt_i
-                                    c_s = rt_s
-                            if not worse_vec3(c_d, c_i, c_s, d2, source, shift):
+                    if count < k:
+                        at = count
+                        count += 1
+                        while at > 0:
+                            parent = (at - 1) // 2
+                            p_d = distances[parent, tid]
+                            p_i = indices[parent, tid]
+                            p_s = shifts_arr[parent, tid]
+                            if not worse_vec3(d2, source, shift, p_d, p_i, p_s):
                                 break
-                            distances[at, tid] = c_d
-                            indices[at, tid] = c_i
-                            shifts_arr[at, tid] = c_s
-                            at = child
+                            distances[at, tid] = p_d
+                            indices[at, tid] = p_i
+                            shifts_arr[at, tid] = p_s
+                            at = parent
                         distances[at, tid] = d2
                         indices[at, tid] = source
                         shifts_arr[at, tid] = shift
-            if count == k:
-                limit2 = distances[0, tid]
+                    else:
+                        r_d = distances[0, tid]
+                        r_i = indices[0, tid]
+                        r_s = shifts_arr[0, tid]
+                        if worse_vec3(r_d, r_i, r_s, d2, source, shift):
+                            at = int(0)
+                            while 2 * at + 1 < k:
+                                child = 2 * at + 1
+                                right = child + 1
+                                c_d = distances[child, tid]
+                                c_i = indices[child, tid]
+                                c_s = shifts_arr[child, tid]
+                                if right < k:
+                                    rt_d = distances[right, tid]
+                                    rt_i = indices[right, tid]
+                                    rt_s = shifts_arr[right, tid]
+                                    if worse_vec3(rt_d, rt_i, rt_s, c_d, c_i, c_s):
+                                        child = right
+                                        c_d = rt_d
+                                        c_i = rt_i
+                                        c_s = rt_s
+                                if not worse_vec3(c_d, c_i, c_s, d2, source, shift):
+                                    break
+                                distances[at, tid] = c_d
+                                indices[at, tid] = c_i
+                                shifts_arr[at, tid] = c_s
+                                at = child
+                            distances[at, tid] = d2
+                            indices[at, tid] = source
+                            shifts_arr[at, tid] = shift
+                if count == k:
+                    limit2 = distances[0, tid]
         return count, limit2
 
     @wp.kernel(enable_backward=False)
@@ -358,6 +368,10 @@ def _query_kernel(
                     shifts_arr,
                     distances,
                 )
+                if wp.static(count_only):
+                    if count >= k:
+                        counts[target] = count
+                        return
             else:
                 x_lo = wp.max(-ring, -max_dx)
                 x_hi = wp.min(ring, max_dx)
@@ -412,6 +426,10 @@ def _query_kernel(
                                     shifts_arr,
                                     distances,
                                 )
+                                if wp.static(count_only):
+                                    if count >= k:
+                                        counts[target] = count
+                                        return
                         else:
                             if -ring >= z_lo and -ring <= z_hi:
                                 count, limit2 = visit_bin(
@@ -448,6 +466,10 @@ def _query_kernel(
                                     shifts_arr,
                                     distances,
                                 )
+                                if wp.static(count_only):
+                                    if count >= k:
+                                        counts[target] = count
+                                        return
                             if ring >= z_lo and ring <= z_hi:
                                 count, limit2 = visit_bin(
                                     tid,
@@ -483,6 +505,10 @@ def _query_kernel(
                                     shifts_arr,
                                     distances,
                                 )
+                                if wp.static(count_only):
+                                    if count >= k:
+                                        counts[target] = count
+                                        return
 
             has_more = int(0)
             remaining = scalar(0)
@@ -504,7 +530,7 @@ def _query_kernel(
                 break
             ring += 1
 
-        if wp.static(sort_output):
+        if wp.static(sort_output and not count_only):
             # In-place heapsort to yield ascending (d2, source, img_code) order.
             for end_idx in range(count - 1, 0, -1):
                 d_last = distances[end_idx, tid]
@@ -1234,6 +1260,7 @@ def _run_grid_query(
     validate: bool,
     sort_output: bool,
     zero_sync: bool,
+    adaptive_cap: bool = False,
     known_pbc_state: tuple[int, bool, bool] | None = None,
 ):
     """Prepare grid/hash bins and run the top-k spatial query on the current CUDA stream."""
@@ -1259,13 +1286,36 @@ def _run_grid_query(
     def desc(tensor, warp_dtype=None):
         return _wp_descriptor(wp, tensor, warp_dtype)
 
+    bytes_per_slot = 4 + positions.element_size() + ((4 if use_packed else 12) if periodic_images else 0)
+    counts = None
+    if adaptive_cap and k > _ADAPTIVE_MIN_CAP and n * k * bytes_per_slot >= _ADAPTIVE_MIN_HEAP_BYTES:
+        sat_limit = min(k, _MAX_RANKED_CAP)
+        counts = torch.empty(n, device=device, dtype=torch.int32)
+        wp.launch(
+            _query_kernel(dtype, periodic_images, periodic_images and not open_axes, False, use_packed, use_hash, True),
+            dim=n,
+            inputs=[desc(t, w) if t is not None else None for t, w in arrays] + [cutoff, sat_limit, table_mask],
+            outputs=[None, None, None, None, desc(counts)],
+            stream=stream,
+            block_dim=128,
+        )
+        d_max = int(counts.max().item())
+        if k > _MAX_RANKED_CAP and d_max == _MAX_RANKED_CAP:
+            raise OverflowError("Neighbor degree exceeds supported Warp ranked heap capacity")
+        if d_max == 0:
+            return stream, periodic_images, use_packed, counts, inv_order, wraps, None, None, None
+        k = min(k, d_max)
+    if adaptive_cap and k > _MAX_RANKED_CAP:
+        raise OverflowError("Neighbor cap exceeds supported Warp ranked heap capacity")
+
     indices = torch.empty((k, n), device=device, dtype=torch.int32)
     img_codes = torch.empty((k, n), device=device, dtype=torch.int32) if (periodic_images and use_packed) else None
     shifts_arr = (
         torch.empty((k, n, 3), device=device, dtype=torch.int32) if (periodic_images and not use_packed) else None
     )
     distances = torch.empty((k, n), device=device, dtype=dtype)
-    counts = torch.empty(n, device=device, dtype=torch.int32)
+    if counts is None:
+        counts = torch.empty(n, device=device, dtype=torch.int32)
     wp.launch(
         _query_kernel(dtype, periodic_images, periodic_images and not open_axes, sort_output, use_packed, use_hash),
         dim=n,
@@ -1331,11 +1381,18 @@ def grid_neighbors(
             validate=True,
             sort_output=sort_output,
             zero_sync=False,
+            adaptive_cap=True,
         )
+        if indices is None:
+            edges = torch.empty((2, 0), dtype=torch.long, device=device)
+            if periodic_images or return_offsets:
+                return edges, torch.empty((0, 3), dtype=torch.long, device=device)
+            return edges
+        k_eff = indices.shape[0]
         edge_ends = counts.cumsum(0)
         total = int(edge_ends[-1])
         if total > torch.iinfo(torch.int32).max // edge_ends.element_size():
-            row, slot = torch.nonzero(torch.arange(k, device=device)[None] < counts[:, None], as_tuple=True)
+            row, slot = torch.nonzero(torch.arange(k_eff, device=device)[None] < counts[:, None], as_tuple=True)
             tids = inv_order[row].long()
             src = indices[slot, tids].long()
             edge_index = torch.stack((src, row))
@@ -1359,7 +1416,7 @@ def grid_neighbors(
                 if use_packed:
                     wp.launch(
                         pack_pbc_img,
-                        dim=(n, k),
+                        dim=(n, k_eff),
                         inputs=[
                             desc(edge_ends),
                             desc(counts),
@@ -1375,7 +1432,7 @@ def grid_neighbors(
                 else:
                     wp.launch(
                         pack_pbc_vec3i,
-                        dim=(n, k),
+                        dim=(n, k_eff),
                         inputs=[
                             desc(edge_ends),
                             desc(counts),
@@ -1392,7 +1449,7 @@ def grid_neighbors(
         if total:
             wp.launch(
                 pack_obc,
-                dim=(n, k),
+                dim=(n, k_eff),
                 inputs=[
                     desc(edge_ends),
                     desc(counts),
@@ -1462,15 +1519,23 @@ def grid_csr(
             validate=validate,
             sort_output=sort_output,
             zero_sync=use_hash_zero_sync,
+            adaptive_cap=True,
             known_pbc_state=known_pbc_state,
         )
+        if indices is None:
+            row_ptr = torch.zeros(n + 1, dtype=torch.long, device=device)
+            edge_src = torch.empty(0, dtype=torch.long, device=device)
+            if periodic_images or return_offsets:
+                return row_ptr, edge_src, torch.empty((0, 3), dtype=torch.long, device=device)
+            return row_ptr, edge_src
+        k_eff = indices.shape[0]
         row_ptr = torch.empty(n + 1, device=device, dtype=torch.long)
         row_ptr[0] = 0
         torch.cumsum(counts, dim=0, dtype=torch.long, out=row_ptr[1:])
         total = int(row_ptr[-1])
         max_elem_bytes = 24 if periodic_images else 8
         if total > torch.iinfo(torch.int32).max // max_elem_bytes:
-            row, slot = torch.nonzero(torch.arange(k, device=device)[None] < counts[:, None], as_tuple=True)
+            row, slot = torch.nonzero(torch.arange(k_eff, device=device)[None] < counts[:, None], as_tuple=True)
             tids = inv_order[row].long()
             edge_src = indices[slot, tids].long()
             if not periodic_images:
@@ -1495,7 +1560,7 @@ def grid_csr(
                 if use_packed:
                     wp.launch(
                         pack_csr_pbc_img,
-                        dim=(n, k),
+                        dim=(n, k_eff),
                         inputs=[
                             desc(row_ptr),
                             desc(counts),
@@ -1511,7 +1576,7 @@ def grid_csr(
                 else:
                     wp.launch(
                         pack_csr_pbc_vec3i,
-                        dim=(n, k),
+                        dim=(n, k_eff),
                         inputs=[
                             desc(row_ptr),
                             desc(counts),
@@ -1528,7 +1593,7 @@ def grid_csr(
         if total:
             wp.launch(
                 pack_csr_obc,
-                dim=(n, k),
+                dim=(n, k_eff),
                 inputs=[
                     desc(row_ptr),
                     desc(counts),
@@ -1604,6 +1669,7 @@ def grid_matrix(
             validate=validate,
             sort_output=sort_output,
             zero_sync=zero_sync,
+            adaptive_cap=False,
         )
         out_idx = torch.empty((n, k), device=device, dtype=torch.int32)
         if periodic_images:
