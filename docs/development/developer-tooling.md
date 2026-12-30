@@ -35,6 +35,6 @@ TMPDIR=/dev/shm/qqtools-pytest ./scripts/dev preflight
 
 ## Validation runner & Action runtimes
 
-- Local `preflight` and CI `preflight-ci` share [run_preflight.py](../../scripts/ci/run_preflight.py) (enforces Python 3.13 + Linux; no skip/filter flags). Ruff checks extensionless `scripts/dev` too.
+- Local `./scripts/dev preflight` (which invokes the shared `unit` Python directly with `--lane all`), `tox -e preflight`, and GitHub Actions parallel lanes (`preflight-static`, `preflight-qexp-unit`, `preflight-qexp-rep`, `preflight-core` via `--lane`) share [run_preflight.py](../../scripts/ci/run_preflight.py) (enforces Python 3.13 + Linux; public `./scripts/dev preflight` keeps `--lane` internal). Ruff checks extensionless `scripts/dev` too.
 - Python minor bump requires updating `scripts/dev`, runner guard, IDE validation, and CI together (workflow edits need owner approval).
 - GitHub Actions run on Ubuntu with Node 24 JS actions (`checkout@v7`, `setup-python@v7`, `upload-artifact@v7`, `github-script@v9`, `softprops/action-gh-release@v3`; requires runner `>=2.327.1`) and PyPI `release/v1`. Preserve owner credential boundary and read-only PR inspection on upgrades.

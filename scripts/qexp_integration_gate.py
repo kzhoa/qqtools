@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import importlib.util
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -27,6 +29,21 @@ REPORT_ENV = "QEXP_GATE_REPORT_DIR"
 FAILURE_LOG_TAIL_BYTES = 40_000
 
 
+FORBIDDEN_MINIMAL_MODULES = (
+    "rich",
+    "torch",
+    "scipy",
+    "numpy",
+    "sklearn",
+    "lmdb",
+    "prompt_toolkit",
+    "tqdm",
+    "triton",
+)
+FORBIDDEN_MINIMAL_DIST_NAMES = frozenset({"qqtools", "rich", "torch", "triton"})
+FORBIDDEN_MINIMAL_DIST_PREFIXES = ("nvidia-", "cuda-")
+
+
 def ensure_minimal_qexp_environment() -> None:
     """Fail closed if optional rich is importable in a minimal qexp environment."""
     if importlib.util.find_spec("rich") is not None:
@@ -38,13 +55,56 @@ def ensure_minimal_qexp_environment() -> None:
         raise SystemExit(1)
 
 
-_GATE_FLAG_OPTIONS = frozenset({"--check-minimal-env", "-h", "--help"})
+def ensure_minimal_qexp_unit_environment() -> None:
+    """Fail closed if forbidden non-minimal modules are importable in the qexp-unit environment."""
+    present = [name for name in FORBIDDEN_MINIMAL_MODULES if importlib.util.find_spec(name) is not None]
+    if present:
+        formatted = ", ".join(repr(name) for name in present)
+        print(
+            f"qexp minimal unit environment forbids non-minimal dependencies ({formatted}); "
+            "run inside the isolated qexp-unit tox environment.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+
+def _normalize_dist_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def ensure_minimal_qexp_distributions() -> None:
+    """Fail closed if forbidden distributions (including installed qqtools metadata) exist outside repo src."""
+    source_paths = {
+        os.path.realpath(REPO_ROOT),
+        os.path.realpath(REPO_ROOT / "src"),
+    }
+    search_paths = [entry for entry in sys.path if entry and os.path.realpath(entry) not in source_paths]
+    forbidden: list[str] = []
+    for dist in importlib.metadata.distributions(path=search_paths):
+        raw_name = dist.metadata.get("Name") if dist.metadata is not None else None
+        if not raw_name:
+            continue
+        normalized = _normalize_dist_name(raw_name)
+        if normalized in FORBIDDEN_MINIMAL_DIST_NAMES or normalized.startswith(FORBIDDEN_MINIMAL_DIST_PREFIXES):
+            forbidden.append(normalized)
+    if forbidden:
+        formatted = ", ".join(repr(name) for name in sorted(set(forbidden)))
+        print(
+            f"qexp minimal environment forbids installed distributions ({formatted}); "
+            "source imports must come from PYTHONPATH=src without installed package metadata.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+
+_GATE_FLAG_OPTIONS = frozenset({"--check-minimal-env", "--check-minimal-unit-env", "-h", "--help"})
 _GATE_VALUE_OPTIONS = frozenset({"--budget-seconds", "--hard-timeout-seconds", "--report-dir"})
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-minimal-env", action="store_true")
+    parser.add_argument("--check-minimal-unit-env", action="store_true")
     parser.add_argument("--budget-seconds", type=float, default=DEFAULT_BUDGET_SECONDS)
     parser.add_argument("--hard-timeout-seconds", type=float, default=DEFAULT_HARD_TIMEOUT_SECONDS)
     parser.add_argument("--report-dir", type=Path, default=None)
@@ -404,6 +464,12 @@ def main(argv: list[str] | None = None) -> int:
         if raw_argv != ["--check-minimal-env"]:
             raise SystemExit("--check-minimal-env must be invoked alone without other arguments")
         ensure_minimal_qexp_environment()
+        return 0
+    if args.check_minimal_unit_env:
+        if raw_argv != ["--check-minimal-unit-env"]:
+            raise SystemExit("--check-minimal-unit-env must be invoked alone without other arguments")
+        ensure_minimal_qexp_unit_environment()
+        ensure_minimal_qexp_distributions()
         return 0
     if not math.isfinite(args.budget_seconds) or args.budget_seconds <= 0:
         raise SystemExit("--budget-seconds must be finite and positive")

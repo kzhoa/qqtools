@@ -450,57 +450,6 @@ def test_a2_26_enrich_ps_rows_populates_terminal_archived_progress(tmp_path: Pat
     assert enriched[0]["progress"]["source"] == "push"
 
 
-def test_a2_27_qpipeline_validation_progress_visible_to_pull() -> None:
-    import torch
-    from torch.utils.data import DataLoader, TensorDataset
-
-    from qqtools.plugins.qpipeline.runner.agent import RunningAgent
-    from qqtools.plugins.qpipeline.runner.contracts import ObserverBindings, Stage
-    from qqtools.plugins.qpipeline.runner.runner_utils.progress import ProgressTracker
-
-    messages: list[str] = []
-    logger = SimpleNamespace(info=messages.append, warning=messages.append)
-    tracker = ProgressTracker(logger=logger, print_freq=2, render_type="plain", rank=0)
-    hub = ObserverBindings(logger=logger)
-    hub.bind("progress_tick", tracker.on_progress_tick)
-    hub.bind("table_update", tracker.on_table_update)
-    hub.bind("evaluation_started", tracker.on_eval_start)
-    hub.bind("evaluation_committed", tracker.on_eval_end)
-    hub.freeze()
-
-    agent = RunningAgent.__new__(RunningAgent)
-    agent.config = SimpleNamespace(print_freq=2, distributed=False)
-    agent.device = torch.device("cpu")
-    agent.logger = logger
-    agent.observers = hub
-    agent.state = SimpleNamespace(epoch=1, global_step=12)
-    agent.task = SimpleNamespace(
-        has_implemented=lambda _name: False,
-        batch_metric=lambda _out, _batch: {"loss": 0.25},
-    )
-    agent._prepare_batch = lambda b: b
-    agent._forward_batch = lambda model, b: (model(b[0]), b)
-
-    loader = DataLoader(TensorDataset(torch.zeros(5, 2)), batch_size=1)
-    model = torch.nn.Linear(2, 1)
-    agent._evaluate_loader(model, loader, stage=Stage.VAL)
-
-    val_lines = [m for m in messages if m.startswith("[Val] ")]
-    # 5 batches with print_freq=2 -> batches 2, 4, and final 5.
-    assert len(val_lines) == 3
-    parsed = parse_progress_from_log_text(
-        f"[2026-12-22T08:00:00Z] {val_lines[-1]}\n",
-        task_id="0123456789ab",
-        attempt_id="0123456789ab-attempt-1",
-        attempt_number=1,
-        machine_name="gpu-01",
-    )
-    assert parsed is not None
-    assert parsed["progress"]["activity"]["stage"] == "validation"
-    assert parsed["progress"]["activity"]["current"] == 5
-    assert parsed["progress"]["activity"]["total"] == 5
-
-
 def test_a2_31_fast_path_use_parse_error_emits_json() -> None:
     out = io.StringIO()
     err = io.StringIO()

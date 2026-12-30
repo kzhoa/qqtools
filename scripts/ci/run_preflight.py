@@ -2,13 +2,16 @@
 """Run the shared qqtools preflight validation commands.
 
 Environment setup is intentionally outside this script:
-- local developers use ``./scripts/dev preflight`` with ``.[full]``;
-- GitHub-hosted CI installs an explicit CPU-only PyTorch environment.
+- local developers use ``./scripts/dev preflight`` (which invokes the shared
+  ``unit`` environment's Python directly with ``.[full]``) or ``tox -e preflight``;
+- GitHub-hosted CI executes parallel lanes via ``--lane`` across minimal
+  no-torch environments (``static``, ``qexp-unit``, ``qexp-rep``) and one
+  CPU-only PyTorch environment (``core-ml``).
 
-Both paths execute this exact command list so validation semantics cannot drift.
-The torch unit subtree runs in its own pytest process because it exercises
-PyTorch/DataLoader multiprocessing behavior that should not inherit process and
-thread state from the rest of the unit suite.
+Both paths execute this exact command manifest so validation semantics cannot
+drift. The torch unit subtree runs in its own pytest process because it
+exercises PyTorch/DataLoader multiprocessing behavior that should not inherit
+process and thread state from the rest of the unit suite.
 """
 
 from __future__ import annotations
@@ -52,15 +55,99 @@ RELEASE_SLOW_INTEGRATION_NODES = (
 )
 
 
-def _common_commands() -> tuple[tuple[str, ...], ...]:
-    unit_workers = resolve_worker_count(cap=4)
-    integration_workers = resolve_worker_count(cap=6)
+VALID_LANES = ("all", "static", "qexp-unit", "qexp-rep", "core-ml")
+
+
+def _static_commands() -> tuple[tuple[str, ...], ...]:
     return (
         (PYTHON, "-m", "ruff", "check", "src", "tests", "scripts"),
         (PYTHON, "-m", "ruff", "format", "--check", "src", "tests", "scripts"),
         (PYTHON, "scripts/checks/check_repository_governance.py"),
         (PYTHON, "scripts/checks/check_test_lanes.py"),
         (PYTHON, "scripts/checks/check_contract_matrix.py"),
+    )
+
+
+def _release_validate_command(
+    release_base: str,
+    release_head: str,
+    release_actor: str,
+) -> tuple[str, ...]:
+    return (
+        PYTHON,
+        "scripts/checks/check_release_commit.py",
+        "validate",
+        "--base-ref",
+        release_base,
+        "--head-ref",
+        release_head,
+        "--actor",
+        release_actor,
+    )
+
+
+def _qexp_unit_commands() -> tuple[tuple[str, ...], ...]:
+    unit_workers = resolve_worker_count(cap=4)
+    return (
+        (
+            PYTHON,
+            "-m",
+            "pytest",
+            "tests/unit/qexp",
+            *xdist_args(unit_workers, dist="loadscope"),
+            "-q",
+        ),
+    )
+
+
+def _core_ml_commands() -> tuple[tuple[str, ...], ...]:
+    unit_workers = resolve_worker_count(cap=4)
+    integration_workers = resolve_worker_count(cap=6)
+    return (
+        (
+            PYTHON,
+            "-m",
+            "pytest",
+            "tests/unit",
+            "--ignore=tests/unit/torch",
+            "--ignore=tests/unit/qexp",
+            *xdist_args(unit_workers, dist="loadscope"),
+            "-q",
+        ),
+        (PYTHON, "-m", "pytest", "tests/unit/torch", "-q"),
+        (
+            PYTHON,
+            "-m",
+            "pytest",
+            "tests/integration",
+            "--ignore=tests/integration/qexp",
+            "-m",
+            "not slow and not gpu and not ddp",
+            *xdist_args(integration_workers, dist="loadfile"),
+            "-q",
+            "--durations=20",
+        ),
+    )
+
+
+def _release_slow_integration_command() -> tuple[str, ...]:
+    slow_workers = resolve_worker_count(cap=6)
+    return (
+        PYTHON,
+        "-m",
+        "pytest",
+        *RELEASE_SLOW_INTEGRATION_NODES,
+        *xdist_args(slow_workers, dist="load"),
+        "-q",
+        "--durations=20",
+    )
+
+
+def _common_commands() -> tuple[tuple[str, ...], ...]:
+    unit_workers = resolve_worker_count(cap=4)
+    integration_workers = resolve_worker_count(cap=6)
+    return (
+        *_static_commands(),
         (
             PYTHON,
             "-m",
@@ -86,28 +173,36 @@ def _common_commands() -> tuple[tuple[str, ...], ...]:
     )
 
 
+def _representative_p0_command() -> tuple[str, ...]:
+    return (
+        PYTHON,
+        "-m",
+        "pytest",
+        "tests/integration/qexp/test_entrypoint_isolation.py",
+        "tests/integration/qexp/p0/test_storage_cas_and_mount.py",
+        "tests/integration/qexp/p0/test_project_truth_and_protocols.py",
+        "tests/integration/qexp/p0/test_agent_protocols.py",
+        "-q",
+    )
+
+
+def _representative_lifecycle_command() -> tuple[str, ...]:
+    return (
+        PYTHON,
+        "-m",
+        "pytest",
+        "--lifecycle-gate=representative",
+        "tests/integration/qexp/test_agent_lifecycle_independence.py",
+        "-k",
+        "li01 or li02 or li04",
+        "-q",
+    )
+
+
 def _feature_tail_commands() -> tuple[tuple[str, ...], ...]:
     return (
-        (
-            PYTHON,
-            "-m",
-            "pytest",
-            "tests/integration/qexp/test_entrypoint_isolation.py",
-            "tests/integration/qexp/p0/test_storage_cas_and_mount.py",
-            "tests/integration/qexp/p0/test_project_truth_and_protocols.py",
-            "tests/integration/qexp/p0/test_agent_protocols.py",
-            "-q",
-        ),
-        (
-            PYTHON,
-            "-m",
-            "pytest",
-            "--lifecycle-gate=representative",
-            "tests/integration/qexp/test_agent_lifecycle_independence.py",
-            "-k",
-            "li01 or li02 or li04",
-            "-q",
-        ),
+        _representative_p0_command(),
+        _representative_lifecycle_command(),
     )
 
 
@@ -148,6 +243,12 @@ def _parser() -> argparse.ArgumentParser:
             "for full local release preflight run ./scripts/dev preflight --profile release"
         ),
     )
+    parser.add_argument(
+        "--lane",
+        choices=VALID_LANES,
+        default="all",
+        help="Execution lane subset for parallel CI orchestration (default: all)",
+    )
     parser.add_argument("--release-base")
     parser.add_argument("--release-head")
     parser.add_argument("--release-actor")
@@ -161,6 +262,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Execute RELEASE_SLOW_INTEGRATION_NODES instead of the representative qexp subset under --profile feature",
     )
+    parser.add_argument(
+        "--include-lifecycle-representative",
+        action="store_true",
+        help="Also execute the 90s-budget representative qexp lifecycle gate under --profile feature --lane qexp-unit",
+    )
     return parser
 
 
@@ -171,30 +277,43 @@ def _commands(
     release_actor: str | None,
     include_live_progress_slow: bool = False,
     include_slow_integration: bool = False,
+    lane: str = "all",
+    include_lifecycle_representative: bool = False,
 ) -> tuple[tuple[str, ...], ...]:
+    if lane not in VALID_LANES:
+        _parser().error(f"invalid --lane choice: {lane!r}")
     if profile == "feature":
         if any(value is not None for value in (release_base, release_head, release_actor)):
             _parser().error("--release-base, --release-head, and --release-actor require --profile release-source")
-        if include_slow_integration and include_live_progress_slow:
-            _parser().error("--include-slow-integration already includes --include-live-progress-slow")
-        if include_slow_integration:
-            slow_workers = resolve_worker_count(cap=6)
-            return (
-                *_common_commands(),
-                (
-                    PYTHON,
-                    "-m",
-                    "pytest",
-                    *RELEASE_SLOW_INTEGRATION_NODES,
-                    *xdist_args(slow_workers, dist="load"),
-                    "-q",
-                    "--durations=20",
-                ),
+        if include_lifecycle_representative and lane != "qexp-unit":
+            _parser().error(
+                "--include-lifecycle-representative is only supported with --profile feature --lane qexp-unit"
             )
-        commands = (*_common_commands(), *_feature_tail_commands())
-        if include_live_progress_slow:
-            return (*commands, (PYTHON, "-m", "pytest", QPIPELINE_LIVE_PROGRESS_SLOW_NODE, "-q"))
-        return commands
+        if lane == "all":
+            if include_slow_integration and include_live_progress_slow:
+                _parser().error("--include-slow-integration already includes --include-live-progress-slow")
+            if include_slow_integration:
+                return (*_common_commands(), _release_slow_integration_command())
+            commands = (*_common_commands(), *_feature_tail_commands())
+            if include_live_progress_slow:
+                return (*commands, (PYTHON, "-m", "pytest", QPIPELINE_LIVE_PROGRESS_SLOW_NODE, "-q"))
+            return commands
+        if include_slow_integration:
+            _parser().error("--include-slow-integration is only supported with --lane all")
+        if include_live_progress_slow and lane != "core-ml":
+            _parser().error("--include-live-progress-slow is only supported with --lane all or --lane core-ml")
+        if lane == "static":
+            return _static_commands()
+        if lane == "qexp-unit":
+            if include_lifecycle_representative:
+                return (*_qexp_unit_commands(), _representative_lifecycle_command())
+            return _qexp_unit_commands()
+        if lane == "qexp-rep":
+            return _feature_tail_commands()
+        if lane == "core-ml":
+            if include_live_progress_slow:
+                return (*_core_ml_commands(), (PYTHON, "-m", "pytest", QPIPELINE_LIVE_PROGRESS_SLOW_NODE, "-q"))
+            return _core_ml_commands()
     if profile == "release":
         _parser().error(LEGACY_RELEASE_PROFILE_ERROR)
     if profile != "release-source":
@@ -203,32 +322,25 @@ def _commands(
         _parser().error("--include-live-progress-slow is only supported with --profile feature")
     if include_slow_integration:
         _parser().error("--include-slow-integration is only supported with --profile feature")
-    if not all((release_base, release_head, release_actor)):
-        _parser().error("--profile release-source requires --release-base, --release-head, and --release-actor")
-    slow_workers = resolve_worker_count(cap=6)
-    return (
-        (
-            PYTHON,
-            "scripts/checks/check_release_commit.py",
-            "validate",
-            "--base-ref",
-            release_base,
-            "--head-ref",
-            release_head,
-            "--actor",
-            release_actor,
-        ),
-        *_common_commands(),
-        (
-            PYTHON,
-            "-m",
-            "pytest",
-            *RELEASE_SLOW_INTEGRATION_NODES,
-            *xdist_args(slow_workers, dist="load"),
-            "-q",
-            "--durations=20",
-        ),
-    )
+    if include_lifecycle_representative:
+        _parser().error("--include-lifecycle-representative is only supported with --profile feature")
+    if lane == "qexp-rep":
+        _parser().error("--lane qexp-rep is only supported with --profile feature")
+    if lane in ("all", "static"):
+        if not all((release_base, release_head, release_actor)):
+            _parser().error("--profile release-source requires --release-base, --release-head, and --release-actor")
+        assert release_base is not None and release_head is not None and release_actor is not None
+        validate_cmd = _release_validate_command(release_base, release_head, release_actor)
+        if lane == "static":
+            return (validate_cmd, *_static_commands())
+        return (validate_cmd, *_common_commands(), _release_slow_integration_command())
+    if any(value is not None for value in (release_base, release_head, release_actor)):
+        _parser().error(
+            "--release-base, --release-head, and --release-actor are only valid with --lane all or --lane static"
+        )
+    if lane == "qexp-unit":
+        return _qexp_unit_commands()
+    return (*_core_ml_commands(), _release_slow_integration_command())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -240,6 +352,8 @@ def main(argv: list[str] | None = None) -> int:
         args.release_actor,
         args.include_live_progress_slow,
         args.include_slow_integration,
+        args.lane,
+        args.include_lifecycle_representative,
     )
     error = check_prerequisites()
     if error:

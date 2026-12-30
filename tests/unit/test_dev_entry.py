@@ -1335,3 +1335,98 @@ def test_run_mutating_subprocess_delegates_to_graceful_interrupt_when_unpatched(
         ["uv", "venv", "/tmp/example"],
         ["uv", "pip", "install", "pytest"],
     ]
+
+
+def test_run_preflight_lane_matrix_and_flag_validation(monkeypatch):
+    monkeypatch.setenv("QQTOOLS_TEST_WORKERS", "4")
+
+    # Feature static lane
+    static_feat = run_preflight._commands("feature", None, None, None, lane="static")
+    assert len(static_feat) == 5
+    assert any("ruff" in cmd for cmd in static_feat)
+    assert not any("pytest" in cmd for cmd in static_feat)
+
+    # Release static lane requires release identity and validates before static checks
+    static_rel = run_preflight._commands("release-source", "base", "head", "kzhoa", lane="static")
+    assert static_rel[0][1] == "scripts/checks/check_release_commit.py"
+    assert static_rel[1:] == static_feat
+
+    # Feature qexp-unit lane with and without representative lifecycle 90s budget gate
+    qexp_unit = run_preflight._commands("feature", None, None, None, lane="qexp-unit")
+    assert len(qexp_unit) == 1
+    assert "tests/unit/qexp" in qexp_unit[0]
+
+    qexp_unit_with_lc = run_preflight._commands(
+        "feature", None, None, None, lane="qexp-unit", include_lifecycle_representative=True
+    )
+    assert len(qexp_unit_with_lc) == 2
+    assert "--lifecycle-gate=representative" in qexp_unit_with_lc[1]
+
+    # Feature qexp-rep lane runs both P0 and representative lifecycle commands
+    qexp_rep = run_preflight._commands("feature", None, None, None, lane="qexp-rep")
+    assert len(qexp_rep) == 2
+    assert any("test_entrypoint_isolation.py" in arg for arg in qexp_rep[0])
+    assert "--lifecycle-gate=representative" in qexp_rep[1]
+
+    # Feature core-ml lane (with and without live_progress_slow)
+    core_feat = run_preflight._commands("feature", None, None, None, lane="core-ml")
+    assert len(core_feat) == 3
+    assert "--ignore=tests/unit/qexp" in core_feat[0]
+    core_feat_live = run_preflight._commands(
+        "feature", None, None, None, include_live_progress_slow=True, lane="core-ml"
+    )
+    assert len(core_feat_live) == 4
+    assert run_preflight.QPIPELINE_LIVE_PROGRESS_SLOW_NODE in core_feat_live[3]
+
+    # Release qexp-unit and core-ml lanes
+    assert run_preflight._commands("release-source", None, None, None, lane="qexp-unit") == qexp_unit
+    core_rel = run_preflight._commands("release-source", None, None, None, lane="core-ml")
+    assert len(core_rel) == 4
+    assert all(node in core_rel[3] for node in run_preflight.RELEASE_SLOW_INTEGRATION_NODES)
+
+    # Invalid combinations fail closed with exit code 2
+    invalid_argvs = (
+        ["--profile", "feature", "--lane", "static", "--include-live-progress-slow"],
+        ["--profile", "feature", "--lane", "qexp-unit", "--include-live-progress-slow"],
+        ["--profile", "feature", "--lane", "qexp-rep", "--include-lifecycle-representative"],
+        ["--profile", "feature", "--lane", "core-ml", "--include-lifecycle-representative"],
+        ["--profile", "feature", "--lane", "all", "--include-lifecycle-representative"],
+        ["--profile", "feature", "--lane", "core-ml", "--include-slow-integration"],
+        ["--profile", "release-source", "--lane", "qexp-rep"],
+        ["--profile", "release-source", "--lane", "static"],
+        [
+            "--profile",
+            "release-source",
+            "--lane",
+            "qexp-unit",
+            "--release-base",
+            "b",
+            "--release-head",
+            "h",
+            "--release-actor",
+            "kzhoa",
+        ],
+        [
+            "--profile",
+            "release-source",
+            "--lane",
+            "core-ml",
+            "--release-base",
+            "b",
+            "--release-head",
+            "h",
+            "--release-actor",
+            "kzhoa",
+        ],
+        ["--profile", "release-source", "--lane", "qexp-unit", "--include-lifecycle-representative"],
+    )
+    for argv in invalid_argvs:
+        with pytest.raises(SystemExit) as exc_info:
+            run_preflight.main(argv)
+        assert exc_info.value.code == 2, f"expected exit 2 for {argv!r}"
+
+
+def test_dev_preflight_rejects_internal_lane_flag(entry):
+    with pytest.raises(SystemExit) as exc_info:
+        entry.main(["preflight", "--lane", "static"])
+    assert exc_info.value.code == 2

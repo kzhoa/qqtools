@@ -183,6 +183,22 @@ def test_run_preflight_commands_adapt_dynamically_and_keep_torch_serial(monkeypa
     assert integration[-6:-2] == ("-n", "4", "--dist", "loadfile")
     assert slow[-6:-2] == ("-n", "4", "--dist", "load")
 
+    # Parallel CI lane manifests preserve identical worker policies and serial torch isolation.
+    qexp_unit_cmds = run_preflight._commands("feature", None, None, None, lane="qexp-unit")
+    assert len(qexp_unit_cmds) == 1
+    assert qexp_unit_cmds[0][-5:-1] == ("-n", "4", "--dist", "loadscope")
+
+    core_ml_cmds = run_preflight._commands("release-source", None, None, None, lane="core-ml")
+    core_unit = next(cmd for cmd in core_ml_cmds if "tests/unit" in cmd)
+    core_torch = next(cmd for cmd in core_ml_cmds if "tests/unit/torch" in cmd)
+    core_int = next(cmd for cmd in core_ml_cmds if "tests/integration" in cmd)
+    core_slow = next(cmd for cmd in core_ml_cmds if any("test_local_responsibility_storage.py" in a for a in cmd))
+    assert "--ignore=tests/unit/qexp" in core_unit
+    assert core_unit[-5:-1] == ("-n", "4", "--dist", "loadscope")
+    assert "-n" not in core_torch
+    assert core_int[-6:-2] == ("-n", "4", "--dist", "loadfile")
+    assert core_slow[-6:-2] == ("-n", "4", "--dist", "load")
+
 
 def test_run_preflight_sets_bounded_thread_env(monkeypatch: pytest.MonkeyPatch) -> None:
     envs: list[dict[str, str]] = []

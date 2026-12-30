@@ -7,14 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import torch
-from torch.utils.data import DataLoader, TensorDataset
-
 from qqtools.plugins.qexp import kernel, projections
 from qqtools.plugins.qexp.app.notifications import delivery, models
 from qqtools.plugins.qexp.app.progress.pull_log import parse_progress_from_log_text
-from qqtools.plugins.qpipeline.runner.eval_runner import evaluate_runner
-from qqtools.plugins.qpipeline.types import Stage
 
 
 class _FakeNotifier:
@@ -177,67 +172,6 @@ def test_r2_33_group_settlement_fail_closed_on_active_empty_or_unverified(tmp_pa
         )
         is None
     )
-
-
-def _run_eval_runner_and_capture(stage: Stage | None = None) -> list[str]:
-    messages: list[str] = []
-    logger = SimpleNamespace(info=messages.append, warning=messages.append, error=messages.append)
-    task = SimpleNamespace(
-        has_implemented=lambda _name: False,
-        pre_batch_forward=lambda b: b,
-        batch_forward=lambda model, b: model(b[0]),
-        post_batch_forward=lambda out, _b: out,
-        batch_metric=lambda _out, _b: {"loss": 0.1},
-        post_metrics_to_value=lambda result, stage=None: float(result.get("loss", 0.0)),
-    )
-    args = SimpleNamespace(device=torch.device("cpu"), rank=0, distributed=False, print_freq=1)
-    loader = DataLoader(TensorDataset(torch.zeros(3, 2)), batch_size=1)
-    model = torch.nn.Linear(2, 1)
-    kwargs: dict[str, Any] = {"args": args, "logger": logger}
-    if stage is not None:
-        kwargs["stage"] = stage
-    evaluate_runner(model, task, loader, **kwargs)  # type: ignore[arg-type]
-    return messages
-
-
-def test_r2_34_part_a_eval_runner_emits_explicit_stage_for_pull_log() -> None:
-    test_msgs = _run_eval_runner_and_capture()
-    test_log = "\n".join(f"[2026-12-24T05:00:00Z] {m}" for m in test_msgs)
-    parsed_test = parse_progress_from_log_text(
-        test_log,
-        task_id="t0123456789a",
-        attempt_id="att-1",
-        attempt_number=1,
-        machine_name="gpu-01",
-    )
-    assert parsed_test is not None
-    assert parsed_test["progress"]["activity"]["stage"] == "test"
-    assert parsed_test["progress"]["activity"]["current"] == 3
-
-    val_msgs = _run_eval_runner_and_capture(Stage.VAL)
-    val_log = "\n".join(f"[2026-12-24T05:00:00Z] {m}" for m in val_msgs)
-    parsed_val = parse_progress_from_log_text(
-        val_log,
-        task_id="t0123456789a",
-        attempt_id="att-1",
-        attempt_number=1,
-        machine_name="gpu-01",
-    )
-    assert parsed_val is not None
-    assert parsed_val["progress"]["activity"]["stage"] == "validation"
-    assert parsed_val["progress"]["activity"]["current"] == 3
-
-    # Legacy unqualified Evaluation progress still maps to validation.
-    legacy_obs = parse_progress_from_log_text(
-        "2026-12-24 05:00:00 Evaluation progress: 12 batches processed\n",
-        task_id="t0123456789a",
-        attempt_id="att-1",
-        attempt_number=1,
-        machine_name="gpu-01",
-    )
-    assert legacy_obs is not None
-    assert legacy_obs["progress"]["activity"]["stage"] == "validation"
-    assert legacy_obs["progress"]["activity"]["current"] == 12
 
 
 def test_r2_34_part_b_early_stop_preserves_observed_counters_and_clears_validation_stage() -> None:

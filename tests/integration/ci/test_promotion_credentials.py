@@ -553,38 +553,92 @@ def _run_preflight_job_shell(job_name: str, env_updates: dict[str, str]) -> subp
 @pytest.mark.parametrize(
     ("scenario_name", "env_vars"),
     [
-        # 1. Lightweight feature promote / standalone feature dispatch (Acceptance #20)
+        # 1a. Lightweight feature promote / standalone feature dispatch (live_progress=false)
         (
             "lightweight_feature_promote",
             {
                 "CLASSIFICATION_RESULT": "success",
                 "PROVENANCE_RESULT": "success",
                 "EVIDENCE_RESULT": "skipped",
-                "SOURCE_RESULT": "success",
+                "STATIC_RESULT": "success",
+                "QEXP_UNIT_RESULT": "success",
+                "QEXP_REP_RESULT": "success",
+                "CORE_ML_RESULT": "success",
                 "AGGREGATE_RESULT": "skipped",
                 "FEATURE_RESULT": "success",
                 "RELEASE_RESULT": "skipped",
                 "PROFILE": "feature",
                 "RUN_QEXP_SHARDS": "false",
+                "RUN_LIVE_PROGRESS_SLOW": "false",
                 "ATTESTED": "false",
                 "REUSE_EXISTING": "false",
                 "REUSED": "",
                 "IS_DEV_PUSH": "false",
             },
         ),
-        # 2. Qexp feature promote (Acceptance #14)
+        # 1b. Lightweight feature promote with live_progress=true (e.g. qpipeline)
+        (
+            "lightweight_feature_promote_live_progress",
+            {
+                "CLASSIFICATION_RESULT": "success",
+                "PROVENANCE_RESULT": "success",
+                "EVIDENCE_RESULT": "skipped",
+                "STATIC_RESULT": "success",
+                "QEXP_UNIT_RESULT": "success",
+                "QEXP_REP_RESULT": "success",
+                "CORE_ML_RESULT": "success",
+                "AGGREGATE_RESULT": "skipped",
+                "FEATURE_RESULT": "success",
+                "RELEASE_RESULT": "skipped",
+                "PROFILE": "feature",
+                "RUN_QEXP_SHARDS": "false",
+                "RUN_LIVE_PROGRESS_SLOW": "true",
+                "ATTESTED": "false",
+                "REUSE_EXISTING": "false",
+                "REUSED": "",
+                "IS_DEV_PUSH": "false",
+            },
+        ),
+        # 2a. Qexp feature promote (live_progress=false)
         (
             "qexp_feature_promote",
             {
                 "CLASSIFICATION_RESULT": "success",
                 "PROVENANCE_RESULT": "success",
                 "EVIDENCE_RESULT": "skipped",
-                "SOURCE_RESULT": "success",
+                "STATIC_RESULT": "success",
+                "QEXP_UNIT_RESULT": "success",
+                "QEXP_REP_RESULT": "skipped",
+                "CORE_ML_RESULT": "success",
                 "AGGREGATE_RESULT": "success",
                 "FEATURE_RESULT": "success",
                 "RELEASE_RESULT": "skipped",
                 "PROFILE": "feature",
                 "RUN_QEXP_SHARDS": "true",
+                "RUN_LIVE_PROGRESS_SLOW": "false",
+                "ATTESTED": "false",
+                "REUSE_EXISTING": "false",
+                "REUSED": "",
+                "IS_DEV_PUSH": "false",
+            },
+        ),
+        # 2b. Qexp feature promote with live_progress=true
+        (
+            "qexp_feature_promote_live_progress",
+            {
+                "CLASSIFICATION_RESULT": "success",
+                "PROVENANCE_RESULT": "success",
+                "EVIDENCE_RESULT": "skipped",
+                "STATIC_RESULT": "success",
+                "QEXP_UNIT_RESULT": "success",
+                "QEXP_REP_RESULT": "skipped",
+                "CORE_ML_RESULT": "success",
+                "AGGREGATE_RESULT": "success",
+                "FEATURE_RESULT": "success",
+                "RELEASE_RESULT": "skipped",
+                "PROFILE": "feature",
+                "RUN_QEXP_SHARDS": "true",
+                "RUN_LIVE_PROGRESS_SLOW": "true",
                 "ATTESTED": "false",
                 "REUSE_EXISTING": "false",
                 "REUSED": "",
@@ -598,12 +652,16 @@ def _run_preflight_job_shell(job_name: str, env_updates: dict[str, str]) -> subp
                 "CLASSIFICATION_RESULT": "success",
                 "PROVENANCE_RESULT": "success",
                 "EVIDENCE_RESULT": "skipped",
-                "SOURCE_RESULT": "success",
+                "STATIC_RESULT": "success",
+                "QEXP_UNIT_RESULT": "success",
+                "QEXP_REP_RESULT": "success",
+                "CORE_ML_RESULT": "success",
                 "AGGREGATE_RESULT": "skipped",
                 "FEATURE_RESULT": "success",
                 "RELEASE_RESULT": "skipped",
                 "PROFILE": "feature",
                 "RUN_QEXP_SHARDS": "false",
+                "RUN_LIVE_PROGRESS_SLOW": "false",
                 "ATTESTED": "false",
                 "REUSE_EXISTING": "false",
                 "REUSED": "",
@@ -617,74 +675,54 @@ def _run_preflight_job_shell(job_name: str, env_updates: dict[str, str]) -> subp
                 "CLASSIFICATION_RESULT": "success",
                 "PROVENANCE_RESULT": "success",
                 "EVIDENCE_RESULT": "skipped",
-                "SOURCE_RESULT": "skipped",
+                "STATIC_RESULT": "skipped",
+                "QEXP_UNIT_RESULT": "skipped",
+                "QEXP_REP_RESULT": "skipped",
+                "CORE_ML_RESULT": "skipped",
                 "AGGREGATE_RESULT": "skipped",
                 "FEATURE_RESULT": "skipped",
                 "RELEASE_RESULT": "skipped",
                 "PROFILE": "feature",
                 "RUN_QEXP_SHARDS": "false",
+                "RUN_LIVE_PROGRESS_SLOW": "false",
                 "ATTESTED": "true",
                 "REUSE_EXISTING": "false",
                 "REUSED": "",
                 "IS_DEV_PUSH": "true",
             },
         ),
-        # 5a. Fresh release via direct dev metadata push
-        (
-            "fresh_release_dev_push",
-            {
-                "CLASSIFICATION_RESULT": "success",
-                "PROVENANCE_RESULT": "success",
-                "EVIDENCE_RESULT": "skipped",
-                "SOURCE_RESULT": "success",
-                "AGGREGATE_RESULT": "success",
-                "FEATURE_RESULT": "skipped",
-                "RELEASE_RESULT": "success",
-                "PROFILE": "release",
-                "RUN_QEXP_SHARDS": "true",
-                "ATTESTED": "false",
-                "REUSE_EXISTING": "false",
-                "REUSED": "",
-                "IS_DEV_PUSH": "true",
-            },
-        ),
-        # 5b. Fresh release via workflow_call when no reusable evidence exists
-        (
-            "fresh_release_workflow_call",
-            {
-                "CLASSIFICATION_RESULT": "success",
-                "PROVENANCE_RESULT": "success",
-                "EVIDENCE_RESULT": "success",
-                "SOURCE_RESULT": "success",
-                "AGGREGATE_RESULT": "success",
-                "FEATURE_RESULT": "skipped",
-                "RELEASE_RESULT": "success",
-                "PROFILE": "release",
-                "RUN_QEXP_SHARDS": "true",
-                "ATTESTED": "false",
-                "REUSE_EXISTING": "true",
-                "REUSED": "false",
-                "IS_DEV_PUSH": "false",
-            },
-        ),
-        # 5c. Fresh release even when feature attestation is present (Acceptance #15)
-        (
-            "fresh_release_with_attestation",
-            {
-                "CLASSIFICATION_RESULT": "success",
-                "PROVENANCE_RESULT": "success",
-                "EVIDENCE_RESULT": "skipped",
-                "SOURCE_RESULT": "success",
-                "AGGREGATE_RESULT": "success",
-                "FEATURE_RESULT": "skipped",
-                "RELEASE_RESULT": "success",
-                "PROFILE": "release",
-                "RUN_QEXP_SHARDS": "true",
-                "ATTESTED": "true",
-                "REUSE_EXISTING": "false",
-                "REUSED": "",
-                "IS_DEV_PUSH": "true",
-            },
+        # 5a-5f. All 6 fresh release variants
+        *(
+            (
+                f"fresh_release_dev={is_dev}_reuse={reuse}_att={att}",
+                {
+                    "CLASSIFICATION_RESULT": "success",
+                    "PROVENANCE_RESULT": "success",
+                    "EVIDENCE_RESULT": "success" if reuse == "true" else "skipped",
+                    "STATIC_RESULT": "success",
+                    "QEXP_UNIT_RESULT": "success",
+                    "QEXP_REP_RESULT": "skipped",
+                    "CORE_ML_RESULT": "success",
+                    "AGGREGATE_RESULT": "success",
+                    "FEATURE_RESULT": "skipped",
+                    "RELEASE_RESULT": "success",
+                    "PROFILE": "release",
+                    "RUN_QEXP_SHARDS": "true",
+                    "RUN_LIVE_PROGRESS_SLOW": "false",
+                    "ATTESTED": att,
+                    "REUSE_EXISTING": reuse,
+                    "REUSED": "false" if reuse == "true" else "",
+                    "IS_DEV_PUSH": is_dev,
+                },
+            )
+            for is_dev, reuse, att in (
+                ("true", "false", "false"),
+                ("true", "false", "true"),
+                ("false", "false", "false"),
+                ("false", "false", "true"),
+                ("false", "true", "false"),
+                ("false", "true", "true"),
+            )
         ),
         # 6. Reused release (Acceptance #21)
         (
@@ -693,12 +731,16 @@ def _run_preflight_job_shell(job_name: str, env_updates: dict[str, str]) -> subp
                 "CLASSIFICATION_RESULT": "success",
                 "PROVENANCE_RESULT": "success",
                 "EVIDENCE_RESULT": "success",
-                "SOURCE_RESULT": "skipped",
+                "STATIC_RESULT": "skipped",
+                "QEXP_UNIT_RESULT": "skipped",
+                "QEXP_REP_RESULT": "skipped",
+                "CORE_ML_RESULT": "skipped",
                 "AGGREGATE_RESULT": "skipped",
                 "FEATURE_RESULT": "skipped",
                 "RELEASE_RESULT": "skipped",
                 "PROFILE": "release",
                 "RUN_QEXP_SHARDS": "true",
+                "RUN_LIVE_PROGRESS_SLOW": "false",
                 "ATTESTED": "false",
                 "REUSE_EXISTING": "true",
                 "REUSED": "true",
@@ -719,11 +761,16 @@ def test_feature_qexp_shard_failure_or_unexpected_skip_fails_closed(bad_aggregat
         "feature-preflight",
         {
             "PROFILE": "feature",
+            "PROVENANCE_RESULT": "success",
             "RUN_QEXP_SHARDS": "true",
+            "RUN_LIVE_PROGRESS_SLOW": "false",
             "ATTESTED": "false",
             "REUSE_EXISTING": "false",
             "EVIDENCE_RESULT": "skipped",
-            "SOURCE_RESULT": "success",
+            "STATIC_RESULT": "success",
+            "QEXP_UNIT_RESULT": "success",
+            "QEXP_REP_RESULT": "skipped",
+            "CORE_ML_RESULT": "success",
             "AGGREGATE_RESULT": bad_aggregate_result,
         },
     )
@@ -736,12 +783,16 @@ def test_feature_qexp_shard_failure_or_unexpected_skip_fails_closed(bad_aggregat
                 "CLASSIFICATION_RESULT": "success",
                 "PROVENANCE_RESULT": "success",
                 "EVIDENCE_RESULT": "skipped",
-                "SOURCE_RESULT": "success",
+                "STATIC_RESULT": "success",
+                "QEXP_UNIT_RESULT": "success",
+                "QEXP_REP_RESULT": "skipped",
+                "CORE_ML_RESULT": "success",
                 "AGGREGATE_RESULT": bad_aggregate_result,
                 "FEATURE_RESULT": feature_job_result,
                 "RELEASE_RESULT": "skipped",
                 "PROFILE": "feature",
                 "RUN_QEXP_SHARDS": "true",
+                "RUN_LIVE_PROGRESS_SLOW": "false",
                 "ATTESTED": "false",
                 "REUSE_EXISTING": "false",
                 "REUSED": "",
@@ -753,16 +804,21 @@ def test_feature_qexp_shard_failure_or_unexpected_skip_fails_closed(bad_aggregat
 
 def test_feature_six_shard_run_passes_feature_terminal_job_and_never_runs_release_preflight() -> None:
     """Acceptance Matrix #14 & #20: Feature 6-shard and lightweight runs pass feature-preflight only."""
-    for run_shards, agg_result in (("true", "success"), ("false", "skipped")):
+    for run_shards, rep_result, agg_result in (("true", "skipped", "success"), ("false", "success", "skipped")):
         feature_res = _run_preflight_job_shell(
             "feature-preflight",
             {
                 "PROFILE": "feature",
+                "PROVENANCE_RESULT": "success",
                 "RUN_QEXP_SHARDS": run_shards,
+                "RUN_LIVE_PROGRESS_SLOW": "false",
                 "ATTESTED": "false",
                 "REUSE_EXISTING": "false",
                 "EVIDENCE_RESULT": "skipped",
-                "SOURCE_RESULT": "success",
+                "STATIC_RESULT": "success",
+                "QEXP_UNIT_RESULT": "success",
+                "QEXP_REP_RESULT": rep_result,
+                "CORE_ML_RESULT": "success",
                 "AGGREGATE_RESULT": agg_result,
             },
         )
@@ -773,28 +829,41 @@ def test_feature_six_shard_run_passes_feature_terminal_job_and_never_runs_releas
         "release-preflight",
         {
             "PROFILE": "feature",
+            "PROVENANCE_RESULT": "success",
+            "ATTESTED": "false",
             "RUN_QEXP_SHARDS": "true",
+            "RUN_LIVE_PROGRESS_SLOW": "false",
             "REUSE_EXISTING": "false",
             "EVIDENCE_RESULT": "skipped",
-            "SOURCE_RESULT": "success",
+            "STATIC_RESULT": "success",
+            "QEXP_UNIT_RESULT": "success",
+            "QEXP_REP_RESULT": "skipped",
+            "CORE_ML_RESULT": "success",
             "AGGREGATE_RESULT": "success",
         },
     )
     assert release_on_feature.returncode != 0
 
-    # Release terminal job passes on a genuine release run.
-    release_ok = _run_preflight_job_shell(
-        "release-preflight",
-        {
-            "PROFILE": "release",
-            "RUN_QEXP_SHARDS": "true",
-            "REUSE_EXISTING": "true",
-            "EVIDENCE_RESULT": "success",
-            "SOURCE_RESULT": "success",
-            "AGGREGATE_RESULT": "success",
-        },
-    )
-    assert release_ok.returncode == 0, release_ok.stdout + release_ok.stderr
+    # Release terminal job passes on a genuine release run (regardless of feature attestation).
+    for attested in ("false", "true"):
+        release_ok = _run_preflight_job_shell(
+            "release-preflight",
+            {
+                "PROFILE": "release",
+                "PROVENANCE_RESULT": "success",
+                "ATTESTED": attested,
+                "RUN_QEXP_SHARDS": "true",
+                "RUN_LIVE_PROGRESS_SLOW": "false",
+                "REUSE_EXISTING": "true",
+                "EVIDENCE_RESULT": "success",
+                "STATIC_RESULT": "success",
+                "QEXP_UNIT_RESULT": "success",
+                "QEXP_REP_RESULT": "skipped",
+                "CORE_ML_RESULT": "success",
+                "AGGREGATE_RESULT": "success",
+            },
+        )
+        assert release_ok.returncode == 0, release_ok.stdout + release_ok.stderr
 
     # gate-result rejects any feature run where RELEASE_RESULT is success instead of skipped.
     masquerade = _run_preflight_job_shell(
@@ -803,12 +872,16 @@ def test_feature_six_shard_run_passes_feature_terminal_job_and_never_runs_releas
             "CLASSIFICATION_RESULT": "success",
             "PROVENANCE_RESULT": "success",
             "EVIDENCE_RESULT": "skipped",
-            "SOURCE_RESULT": "success",
+            "STATIC_RESULT": "success",
+            "QEXP_UNIT_RESULT": "success",
+            "QEXP_REP_RESULT": "skipped",
+            "CORE_ML_RESULT": "success",
             "AGGREGATE_RESULT": "success",
             "FEATURE_RESULT": "success",
             "RELEASE_RESULT": "success",
             "PROFILE": "feature",
             "RUN_QEXP_SHARDS": "true",
+            "RUN_LIVE_PROGRESS_SLOW": "false",
             "ATTESTED": "false",
             "REUSE_EXISTING": "false",
             "REUSED": "",
@@ -830,7 +903,10 @@ def test_feature_six_shard_run_passes_feature_terminal_job_and_never_runs_releas
             "REUSE_EXISTING": "false",
             "EVIDENCE_RESULT": "skipped",
             "REUSED": "",
-            "SOURCE_RESULT": "skipped",
+            "STATIC_RESULT": "skipped",
+            "QEXP_UNIT_RESULT": "skipped",
+            "QEXP_REP_RESULT": "skipped",
+            "CORE_ML_RESULT": "skipped",
             "AGGREGATE_RESULT": "skipped",
             "FEATURE_RESULT": "skipped",
             "RELEASE_RESULT": "skipped",
@@ -844,23 +920,43 @@ def test_feature_six_shard_run_passes_feature_terminal_job_and_never_runs_releas
             "REUSE_EXISTING": "true",
             "EVIDENCE_RESULT": "success",
             "REUSED": "true",
-            "SOURCE_RESULT": "skipped",
+            "STATIC_RESULT": "skipped",
+            "QEXP_UNIT_RESULT": "skipped",
+            "QEXP_REP_RESULT": "skipped",
+            "CORE_ML_RESULT": "skipped",
             "AGGREGATE_RESULT": "skipped",
             "FEATURE_RESULT": "skipped",
             "RELEASE_RESULT": "skipped",
         },
-        # Acceptance #22: Unexpectedly skipped source checks on lightweight feature promote
-        {"SOURCE_RESULT": "skipped"},
-        # Acceptance #22: Empty/missing source result
-        {"SOURCE_RESULT": ""},
+        # Acceptance #22: Unexpectedly skipped or missing source lane on lightweight feature promote
+        {"STATIC_RESULT": "skipped"},
+        {"STATIC_RESULT": ""},
+        {"QEXP_UNIT_RESULT": "skipped"},
+        {"QEXP_UNIT_RESULT": "failure"},
+        {"QEXP_REP_RESULT": "skipped"},
+        {"QEXP_REP_RESULT": "failure"},
+        {"CORE_ML_RESULT": "skipped"},
+        {"CORE_ML_RESULT": "cancelled"},
         # Acceptance #22: Unexpectedly skipped feature-preflight terminal job
         {"FEATURE_RESULT": "skipped"},
-        # Acceptance #22: Empty/malformed PROFILE
+        # Acceptance #22: Empty/malformed PROFILE, RUN_QEXP_SHARDS, RUN_LIVE_PROGRESS_SLOW
         {"PROFILE": ""},
         {"PROFILE": "auto"},
-        # Acceptance #22: Empty/malformed RUN_QEXP_SHARDS
         {"RUN_QEXP_SHARDS": ""},
         {"RUN_QEXP_SHARDS": "maybe"},
+        {"RUN_LIVE_PROGRESS_SLOW": ""},
+        {"RUN_LIVE_PROGRESS_SLOW": "maybe"},
+        # Acceptance #22: RUN_LIVE_PROGRESS_SLOW=true forbidden on dev push or release
+        {"IS_DEV_PUSH": "true", "RUN_LIVE_PROGRESS_SLOW": "true"},
+        {
+            "PROFILE": "release",
+            "RUN_QEXP_SHARDS": "true",
+            "RUN_LIVE_PROGRESS_SLOW": "true",
+            "QEXP_REP_RESULT": "skipped",
+            "AGGREGATE_RESULT": "success",
+            "FEATURE_RESULT": "skipped",
+            "RELEASE_RESULT": "success",
+        },
         # Acceptance #22: Empty/malformed ATTESTED, REUSE_EXISTING, IS_DEV_PUSH
         {"ATTESTED": ""},
         {"REUSE_EXISTING": ""},
@@ -879,16 +975,26 @@ def test_feature_six_shard_run_passes_feature_terminal_job_and_never_runs_releas
         {
             "IS_DEV_PUSH": "false",
             "ATTESTED": "true",
-            "SOURCE_RESULT": "skipped",
+            "STATIC_RESULT": "skipped",
+            "QEXP_UNIT_RESULT": "skipped",
+            "QEXP_REP_RESULT": "skipped",
+            "CORE_ML_RESULT": "skipped",
             "AGGREGATE_RESULT": "skipped",
             "FEATURE_RESULT": "skipped",
             "RELEASE_RESULT": "skipped",
         },
-        # Acceptance #22: Release run missing aggregate or release-preflight
+        # Acceptance #22: Shards unexpectedly enabled on dev feature push
+        {
+            "IS_DEV_PUSH": "true",
+            "RUN_QEXP_SHARDS": "true",
+            "QEXP_REP_RESULT": "skipped",
+            "AGGREGATE_RESULT": "success",
+        },
+        # Acceptance #22: Release run missing aggregate, release-preflight, or unexpectedly running qexp-rep
         {
             "PROFILE": "release",
             "RUN_QEXP_SHARDS": "true",
-            "SOURCE_RESULT": "success",
+            "QEXP_REP_RESULT": "skipped",
             "AGGREGATE_RESULT": "skipped",
             "FEATURE_RESULT": "skipped",
             "RELEASE_RESULT": "success",
@@ -896,10 +1002,18 @@ def test_feature_six_shard_run_passes_feature_terminal_job_and_never_runs_releas
         {
             "PROFILE": "release",
             "RUN_QEXP_SHARDS": "true",
-            "SOURCE_RESULT": "success",
+            "QEXP_REP_RESULT": "skipped",
             "AGGREGATE_RESULT": "success",
             "FEATURE_RESULT": "skipped",
             "RELEASE_RESULT": "skipped",
+        },
+        {
+            "PROFILE": "release",
+            "RUN_QEXP_SHARDS": "true",
+            "QEXP_REP_RESULT": "success",
+            "AGGREGATE_RESULT": "success",
+            "FEATURE_RESULT": "skipped",
+            "RELEASE_RESULT": "success",
         },
     ],
 )
@@ -911,12 +1025,16 @@ def test_gate_result_rejects_unexpected_skips_attestation_bypass_and_malformed_o
         "CLASSIFICATION_RESULT": "success",
         "PROVENANCE_RESULT": "success",
         "EVIDENCE_RESULT": "skipped",
-        "SOURCE_RESULT": "success",
+        "STATIC_RESULT": "success",
+        "QEXP_UNIT_RESULT": "success",
+        "QEXP_REP_RESULT": "success",
+        "CORE_ML_RESULT": "success",
         "AGGREGATE_RESULT": "skipped",
         "FEATURE_RESULT": "success",
         "RELEASE_RESULT": "skipped",
         "PROFILE": "feature",
         "RUN_QEXP_SHARDS": "false",
+        "RUN_LIVE_PROGRESS_SLOW": "false",
         "ATTESTED": "false",
         "REUSE_EXISTING": "false",
         "REUSED": "",
@@ -931,9 +1049,13 @@ def test_preflight_shell_fails_closed_on_invalid_run_live_progress_slow(
     tmp_path: Path,
     invalid_flag: str,
 ) -> None:
-    """Feature preflight shell must fail closed on empty or malformed RUN_LIVE_PROGRESS_SLOW."""
+    """Feature core-ml preflight shell must fail closed on empty or malformed RUN_LIVE_PROGRESS_SLOW."""
     jobs = yaml.safe_load((ROOT / ".github/workflows/preflight.yml").read_text(encoding="utf-8"))["jobs"]
-    step = next(s for s in jobs["preflight"]["steps"] if s.get("name") == "Run shared preflight gates in CI tox shell")
+    step = next(
+        s
+        for s in jobs["preflight-core"]["steps"]
+        if s.get("name") == "Run shared preflight core-ml lane in CI tox shell"
+    )
     marker = tmp_path / "python-invoked"
     python_stub = tmp_path / "python"
     python_stub.write_text(f'#!/bin/bash\ntouch "{marker}"\nprintf "%s\\n" "$*"\n', encoding="utf-8")
@@ -947,9 +1069,6 @@ def test_preflight_shell_fails_closed_on_invalid_run_live_progress_slow(
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "PROFILE": "feature",
             "RUN_LIVE_PROGRESS_SLOW": invalid_flag,
-            "RELEASE_BASE": "",
-            "RELEASE_HEAD": "",
-            "RELEASE_ACTOR": "",
         },
         capture_output=True,
         text=True,
@@ -970,7 +1089,11 @@ def test_preflight_shell_passes_live_progress_flag_only_when_true(
     expect_include: bool,
 ) -> None:
     jobs = yaml.safe_load((ROOT / ".github/workflows/preflight.yml").read_text(encoding="utf-8"))["jobs"]
-    step = next(s for s in jobs["preflight"]["steps"] if s.get("name") == "Run shared preflight gates in CI tox shell")
+    step = next(
+        s
+        for s in jobs["preflight-core"]["steps"]
+        if s.get("name") == "Run shared preflight core-ml lane in CI tox shell"
+    )
     python_stub = tmp_path / "python"
     python_stub.write_text('#!/bin/bash\nprintf "%s\\n" "$*"\n', encoding="utf-8")
     python_stub.chmod(0o755)
@@ -983,13 +1106,72 @@ def test_preflight_shell_passes_live_progress_flag_only_when_true(
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "PROFILE": "feature",
             "RUN_LIVE_PROGRESS_SLOW": flag_value,
-            "RELEASE_BASE": "",
-            "RELEASE_HEAD": "",
-            "RELEASE_ACTOR": "",
         },
         capture_output=True,
         text=True,
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "--lane core-ml" in result.stdout
     assert ("--include-live-progress-slow" in result.stdout) is expect_include
+
+
+@pytest.mark.parametrize(
+    ("run_shards", "expect_lifecycle_flag"),
+    [("true", True), ("false", False)],
+)
+def test_preflight_qexp_unit_shell_preserves_90s_lifecycle_gate_on_sharded_features(
+    tmp_path: Path,
+    run_shards: str,
+    expect_lifecycle_flag: bool,
+) -> None:
+    jobs = yaml.safe_load((ROOT / ".github/workflows/preflight.yml").read_text(encoding="utf-8"))["jobs"]
+    step = next(s for s in jobs["preflight-qexp-unit"]["steps"] if s.get("name") == "Run minimal-env qexp unit lane")
+    python_stub = tmp_path / "python"
+    python_stub.write_text('#!/bin/bash\nprintf "%s\\n" "$*"\n', encoding="utf-8")
+    python_stub.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "PROFILE": "feature",
+            "RUN_QEXP_SHARDS": run_shards,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "--lane qexp-unit" in result.stdout
+    assert ("--include-lifecycle-representative" in result.stdout) is expect_lifecycle_flag
+
+
+@pytest.mark.parametrize("invalid_shards", ["", "maybe", "TRUE"])
+def test_preflight_qexp_unit_shell_fails_closed_on_invalid_run_qexp_shards(
+    tmp_path: Path,
+    invalid_shards: str,
+) -> None:
+    jobs = yaml.safe_load((ROOT / ".github/workflows/preflight.yml").read_text(encoding="utf-8"))["jobs"]
+    step = next(s for s in jobs["preflight-qexp-unit"]["steps"] if s.get("name") == "Run minimal-env qexp unit lane")
+    python_stub = tmp_path / "python"
+    python_stub.write_text('#!/bin/bash\nprintf "%s\\n" "$*"\n', encoding="utf-8")
+    python_stub.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "PROFILE": "feature",
+            "RUN_QEXP_SHARDS": invalid_shards,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "RUN_QEXP_SHARDS" in result.stderr

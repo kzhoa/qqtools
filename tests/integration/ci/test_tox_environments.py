@@ -93,12 +93,13 @@ def test_resolved_qexp_minimal_tox_gates_enforce_no_rich_and_release_source_over
             "--workdir",
             str(tox_workdir),
             "-e",
-            "qexp-integration,qexp-shard",
+            "qexp-integration,qexp-shard,qexp-unit",
             "-k",
             "env_dir",
             "commands",
             "deps",
             "package",
+            "pass_env",
             "set_env",
         ],
         cwd=ROOT,
@@ -111,14 +112,20 @@ def test_resolved_qexp_minimal_tox_gates_enforce_no_rich_and_release_source_over
 
     qexp_integration = minimal_cfg["testenv:qexp-integration"]
     qexp_shard = minimal_cfg["testenv:qexp-shard"]
-    for section in (qexp_integration, qexp_shard):
+    qexp_unit = minimal_cfg["testenv:qexp-unit"]
+    for section in (qexp_integration, qexp_shard, qexp_unit):
         assert section["package"] == "skip"
         assert "rich" not in section["deps"].lower()
         assert "torch" not in section["deps"].lower()
         assert "PyYAML" in section["deps"]
         assert "pytest-xdist" in section["deps"]
+        assert "QQTOOLS_TEST_WORKERS" in section["pass_env"]
+    for section in (qexp_integration, qexp_shard):
         command_lines = [line.strip() for line in section["commands"].splitlines() if line.strip()]
         assert command_lines[0] == "python scripts/qexp_integration_gate.py --check-minimal-env"
+    qexp_unit_commands = [line.strip() for line in qexp_unit["commands"].splitlines() if line.strip()]
+    assert qexp_unit_commands[0] == "python scripts/qexp_integration_gate.py --check-minimal-unit-env"
+    assert qexp_unit_commands[1].startswith("python scripts/ci/run_preflight.py")
     assert "python scripts/qexp_integration_gate.py --budget-seconds 600" in qexp_integration["commands"]
     assert "python -m scripts.ci.qexp_shards run" in qexp_shard["commands"]
 
@@ -225,6 +232,66 @@ def test_qexp_minimal_entrypoints_fail_closed_with_fake_rich_under_optimized_pyt
         check=False,
     )
     assert clean_stdlib_only.returncode == 0, clean_stdlib_only.stderr
+
+    # Strict qexp-unit minimal precheck accepts PYTHONPATH=src without installed dist metadata
+    # and rejects every forbidden non-minimal module plus installed qqtools/CUDA dist-info.
+    clean_unit_check = subprocess.run(
+        [sys.executable, "-O", "-S", str(ROOT / "scripts/qexp_integration_gate.py"), "--check-minimal-unit-env"],
+        cwd=ROOT,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": base_pythonpath},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert clean_unit_check.returncode == 0, clean_unit_check.stderr
+
+    for forbidden_mod in ("rich", "torch", "scipy", "numpy", "sklearn", "lmdb", "prompt_toolkit", "tqdm", "triton"):
+        mod_site = tmp_path / f"fake_{forbidden_mod}"
+        mod_site.mkdir()
+        (mod_site / f"{forbidden_mod}.py").write_text("INSTALLED = True\n", encoding="utf-8")
+        res = subprocess.run(
+            [sys.executable, "-O", "-S", str(ROOT / "scripts/qexp_integration_gate.py"), "--check-minimal-unit-env"],
+            cwd=ROOT,
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": os.pathsep.join((str(mod_site), base_pythonpath)),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0, f"expected fail-closed for forbidden module {forbidden_mod}"
+        assert forbidden_mod in res.stderr
+
+    for idx, (raw_name, expected_norm) in enumerate(
+        (
+            ("qqtools", "qqtools"),
+            ("nvidia-cublas-cu12", "nvidia-cublas-cu12"),
+            ("NVIDIA.CUBLAS.CU12", "nvidia-cublas-cu12"),
+            ("cuda-bindings", "cuda-bindings"),
+            ("cuda.bindings", "cuda-bindings"),
+        )
+    ):
+        safe_slug = raw_name.lower().replace("-", "_").replace(".", "_")
+        dist_site = tmp_path / f"fake_dist_{idx}_{safe_slug}"
+        dist_info = dist_site / f"{safe_slug}-0.0.1.dist-info"
+        dist_info.mkdir(parents=True)
+        (dist_info / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: {raw_name}\nVersion: 0.0.1\n", encoding="utf-8"
+        )
+        res = subprocess.run(
+            [sys.executable, "-O", "-S", str(ROOT / "scripts/qexp_integration_gate.py"), "--check-minimal-unit-env"],
+            cwd=ROOT,
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": os.pathsep.join((str(dist_site), base_pythonpath)),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0, f"expected fail-closed for forbidden dist {raw_name}"
+        assert expected_norm in res.stderr
 
 
 def test_legacy_in_process_run_preflight_release_cli_fails_closed():

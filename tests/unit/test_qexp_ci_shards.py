@@ -855,7 +855,10 @@ def test_reusable_release_evidence_requires_source_shards_and_aggregation() -> N
         "classify_profile",
         "promotion-provenance",
         "select-evidence",
-        "preflight",
+        "preflight-static",
+        "preflight-qexp-unit",
+        "preflight-qexp-rep",
+        "preflight-core",
         "qexp-aggregate",
     }
     assert "always()" in feature_gate["if"]
@@ -863,15 +866,33 @@ def test_reusable_release_evidence_requires_source_shards_and_aggregation() -> N
 
     release_gate = jobs["release-preflight"]
     assert release_gate["name"] == "Release preflight (Python 3.13)"
-    assert set(release_gate["needs"]) >= {"classify_profile", "select-evidence", "preflight", "qexp-aggregate"}
+    assert set(release_gate["needs"]) >= {
+        "classify_profile",
+        "promotion-provenance",
+        "select-evidence",
+        "preflight-static",
+        "preflight-qexp-unit",
+        "preflight-qexp-rep",
+        "preflight-core",
+        "qexp-aggregate",
+    }
     assert "always()" in release_gate["if"]
     assert "needs.classify_profile.outputs.profile == 'release'" in release_gate["if"]
     assert "feature" not in release_gate["if"]
     release_commands = "\n".join(step.get("run", "") for step in release_gate["steps"])
-    for result in ("SOURCE_RESULT", "AGGREGATE_RESULT"):
+    for result in ("STATIC_RESULT", "QEXP_UNIT_RESULT", "CORE_ML_RESULT", "AGGREGATE_RESULT"):
         assert f'[[ "${result}" == "success" ]]' in release_commands
+    assert '[[ "$QEXP_REP_RESULT" == "skipped" ]]' in release_commands
 
-    assert {"feature-preflight", "release-preflight", "qexp-aggregate"} <= set(jobs["gate-result"]["needs"])
+    assert {
+        "preflight-static",
+        "preflight-qexp-unit",
+        "preflight-qexp-rep",
+        "preflight-core",
+        "feature-preflight",
+        "release-preflight",
+        "qexp-aggregate",
+    } <= set(jobs["gate-result"]["needs"])
 
     shards = jobs["qexp-shards"]
     assert shards["strategy"]["fail-fast"] is False

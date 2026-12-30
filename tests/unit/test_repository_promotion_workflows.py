@@ -164,7 +164,7 @@ def test_feature_promotion_wires_closed_loop_classification_outputs_and_tree_ver
     )
 
     preflight_jobs = preflight_doc["jobs"]
-    for job_name in ("preflight", "qexp-shards"):
+    for job_name in ("preflight-static", "preflight-qexp-unit", "preflight-qexp-rep", "preflight-core", "qexp-shards"):
         steps = preflight_jobs[job_name]["steps"]
         strip_index = next(
             idx
@@ -179,10 +179,16 @@ def test_feature_promotion_wires_closed_loop_classification_outputs_and_tree_ver
         )
         assert strip_index < verify_index
 
+    static_checkout = preflight_jobs["preflight-static"]["steps"][0]
+    assert static_checkout.get("uses", "").startswith("actions/checkout@")
+    assert static_checkout.get("with", {}).get("fetch-depth") == 0
+
+    assert "promotion-provenance" in preflight_jobs["release-preflight"]["needs"]
+
     run_preflight_step = next(
         step
-        for step in preflight_jobs["preflight"]["steps"]
-        if step.get("name") == "Run shared preflight gates in CI tox shell"
+        for step in preflight_jobs["preflight-core"]["steps"]
+        if step.get("name") == "Run shared preflight core-ml lane in CI tox shell"
     )
     assert (
         run_preflight_step["env"]["RUN_LIVE_PROGRESS_SLOW"]
@@ -220,7 +226,10 @@ def test_select_evidence_skips_when_reuse_disabled_without_cascade_skipping_down
         if "select-evidence" in ([job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs", []))
     ]
     assert set(downstream_of_evidence) == {
-        "preflight",
+        "preflight-static",
+        "preflight-qexp-unit",
+        "preflight-qexp-rep",
+        "preflight-core",
         "qexp-shards",
         "qexp-aggregate",
         "feature-preflight",
