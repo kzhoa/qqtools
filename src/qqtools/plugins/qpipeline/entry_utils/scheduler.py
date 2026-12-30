@@ -1,3 +1,5 @@
+import math
+import warnings
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Union
 
@@ -7,6 +9,14 @@ from torch.optim.lr_scheduler import LambdaLR, LinearLR, LRScheduler, ReduceLROn
 
 import qqtools as qt
 from qqtools.torch.nn import DoNothing
+
+from ._curve_expr import (
+    EXPR_CANONICAL_MAX,
+    check_non_negative_finite,
+    compile_cached_expr,
+    eval_expr_factor,
+    parse_and_canonicalize_expr,
+)
 
 __all__ = [
     "prepare_scheduler",
@@ -66,7 +76,7 @@ class SchedulerConfig:
     """Configuration for scheduler with optional warmup.
 
     Attributes:
-        name: Scheduler name. Supported values: 'cosine', 'step', 'multi_step', 'plateau', 'lambda'.
+        name: Scheduler name. Supported values: 'cosine', 'step', 'multi_step', 'plateau', 'lambda', 'expr'.
 
         params: Dictionary of scheduler-specific parameters. Structure depends on the scheduler:
             - 'cosine' (CosineAnnealingLR):
@@ -89,6 +99,10 @@ class SchedulerConfig:
 
             - 'lambda' (LambdaLR):
                 lr_lambda: Function or list of functions computing multiplicative factor given epoch.
+
+            - 'expr' (qSafeExprLR):
+                expr: Safe normalized curve expression in u in [0, 1].
+                T_max: Positive integer number of steps mapping u from 0 to 1.
 
         warmup: Optional WarmupConfig. If None, no warmup is applied.
         step_on: Scheduler stepping trigger. `None` means resolve by scheduler type.
@@ -161,7 +175,111 @@ CANONICAL_SCHEDULER_NAMES: Dict[str, str] = {
     "plateau": "ReduceLROnPlateau",
     "lambda": "LambdaLR",
     "multi_step": "MultiStepLR",
+    "expr": "qSafeExprLR",
 }
+
+
+class qSafeExprLR(LRScheduler):
+    """Learning rate scheduler driven by a safe normalized curve expression (u in [0, 1])."""
+
+    _ALLOWED_STATE_KEYS = frozenset(
+        {
+            "curve_expr",
+            "T_max",
+            "base_lrs",
+            "last_epoch",
+            "_step_count",
+            "_is_initial",
+            "_last_lr",
+            "_get_lr_called_within_step",
+            "verbose",
+        }
+    )
+
+    def _validate_base_lrs(self, base_lrs, f_max: float, path: str) -> List[float]:
+        if not isinstance(base_lrs, (list, tuple)) or len(base_lrs) != len(self.optimizer.param_groups):
+            raise ValueError(f"{path} length must match optimizer param_groups")
+        validated: List[float] = []
+        for lr in base_lrs:
+            base_lr = check_non_negative_finite(lr, path)
+            check_non_negative_finite(base_lr * f_max, path)
+            validated.append(base_lr)
+        return validated
+
+    def __init__(self, optimizer: Optimizer, expr: str, T_max: int, last_epoch: int = -1) -> None:
+        if type(T_max) is not int or T_max <= 0:
+            raise ValueError("optim.scheduler_params.T_max must be a positive integer")
+        canonical, _ = parse_and_canonicalize_expr(expr, "optim.scheduler_params.expr")
+        _, _, _, f_max = compile_cached_expr(canonical)
+        self.optimizer = optimizer
+        self._validate_base_lrs(
+            [group.get("initial_lr", group["lr"]) for group in optimizer.param_groups],
+            f_max,
+            "optim.scheduler_params.expr",
+        )
+        self.curve_expr = canonical
+        self.T_max = T_max
+        super().__init__(optimizer, last_epoch)
+
+    def get_lr(self) -> List[float]:
+        step = max(self.last_epoch, 0)
+        u = 1.0 if step >= self.T_max else step / self.T_max
+        tree, _, _, _ = compile_cached_expr(self.curve_expr)
+        context = f"optim.scheduler expr={self.curve_expr!r} step={step} T_max={self.T_max} u={u!r}"
+        factor = eval_expr_factor(tree, u, context)
+        return [check_non_negative_finite(base_lr * factor, context) for base_lr in self.base_lrs]
+
+    def _validate_state_dict(self, state_dict: Dict) -> None:
+        if not isinstance(state_dict, dict):
+            raise ValueError("qSafeExprLR state_dict must be a dict")
+        unexpected = sorted(set(state_dict) - self._ALLOWED_STATE_KEYS)
+        if unexpected:
+            raise ValueError(f"qSafeExprLR state_dict contains unexpected keys: {unexpected}")
+        curve_expr = state_dict.get("curve_expr")
+        if not isinstance(curve_expr, str):
+            raise ValueError("scheduler_state.curve_expr must be a string")
+        if len(curve_expr) > EXPR_CANONICAL_MAX:
+            raise ValueError(f"scheduler_state.curve_expr exceeds maximum length of {EXPR_CANONICAL_MAX} characters")
+        tree, _, _, f_max = compile_cached_expr(curve_expr)
+        T_max = state_dict.get("T_max")
+        if type(T_max) is not int or T_max <= 0:
+            raise ValueError("scheduler_state.T_max must be a positive integer")
+        last_epoch = state_dict.get("last_epoch")
+        if type(last_epoch) is not int or last_epoch < -1:
+            raise ValueError("scheduler_state.last_epoch must be an integer >= -1")
+        validated_base_lrs = self._validate_base_lrs(state_dict.get("base_lrs"), f_max, "scheduler_state.base_lrs")
+        step = max(last_epoch, 0)
+        u = 1.0 if step >= T_max else step / T_max
+        context = f"scheduler_state expr={curve_expr!r} step={step} T_max={T_max} u={u!r}"
+        factor = eval_expr_factor(tree, u, context)
+        expected_lrs = [check_non_negative_finite(base_lr * factor, context) for base_lr in validated_base_lrs]
+        if "_step_count" in state_dict:
+            step_count = state_dict["_step_count"]
+            if type(step_count) is not int or step_count < 0:
+                raise ValueError("scheduler_state._step_count must be a non-negative integer")
+        if "_last_lr" not in state_dict:
+            raise ValueError("scheduler_state._last_lr is required")
+        last_lr = state_dict["_last_lr"]
+        if not isinstance(last_lr, list) or len(last_lr) != len(self.optimizer.param_groups):
+            raise ValueError("scheduler_state._last_lr must be a list matching optimizer param_groups")
+        checked_last_lr = [check_non_negative_finite(lr, "scheduler_state._last_lr") for lr in last_lr]
+        if not all(
+            math.isclose(lr, exp, rel_tol=1e-12, abs_tol=1e-15) for lr, exp in zip(checked_last_lr, expected_lrs)
+        ):
+            raise ValueError(f"scheduler_state._last_lr {checked_last_lr} does not match expected LRs {expected_lrs}")
+        if "_is_initial" in state_dict:
+            if not isinstance(state_dict["_is_initial"], bool):
+                raise ValueError("scheduler_state._is_initial must be a bool")
+        if "_get_lr_called_within_step" in state_dict:
+            if not isinstance(state_dict["_get_lr_called_within_step"], bool):
+                raise ValueError("scheduler_state._get_lr_called_within_step must be a bool")
+        if "verbose" in state_dict:
+            if not isinstance(state_dict["verbose"], (bool, str)):
+                raise ValueError("scheduler_state.verbose must be a bool or str")
+
+    def load_state_dict(self, state_dict: Dict) -> None:
+        self._validate_state_dict(state_dict)
+        super().load_state_dict(state_dict)
 
 
 # ============================================================================
@@ -253,6 +371,10 @@ def get_lambda_lr(scheduler_params: dict, optimizer: Optimizer) -> LambdaLR:
     """
     Create a LambdaLR scheduler with specified parameters.
 
+    Deprecated: scheduled for removal in 1.6.0. Use ``optim.phases`` with
+    ``scheduler: 'expr'`` for fixed-budget curves, or pass a pre-built PyTorch
+    ``LambdaLR`` via ``qWarmupScheduler`` to ``train_runner()``.
+
     Args:
         scheduler_params: Configuration dict with required keys:
             - lr_lambda: Function or list of functions which computes a multiplicative factor
@@ -262,15 +384,38 @@ def get_lambda_lr(scheduler_params: dict, optimizer: Optimizer) -> LambdaLR:
     Returns:
         A configured LambdaLR scheduler instance.
     """
-    lr_lambda = scheduler_params["lr_lambda"]
-
-    if isinstance(lr_lambda, str):
+    missing = object()
+    lr_lambda = scheduler_params.get("lr_lambda", missing)
+    is_str = isinstance(lr_lambda, str)
+    message = (
+        "scheduler: 'lambda' (get_lambda_lr) is deprecated and will be removed in 1.6.0; "
+        "use standard-mode scheduler 'expr' (with T_max), optim.phases scheduler 'expr' "
+        "for fixed-budget curves, or pass a pre-built PyTorch LambdaLR via qWarmupScheduler to train_runner()."
+    )
+    if is_str:
+        message += " String lr_lambda executes arbitrary Python via eval() and must only be used with trusted inputs."
+    warnings.warn(message, FutureWarning, stacklevel=2)  # QQTOOLS-COMPAT-0043
+    if lr_lambda is missing:
+        raise KeyError("lr_lambda")
+    if is_str:
         try:
             lr_lambda = eval(lr_lambda)
         except Exception as e:
             raise ValueError(f"Failed to evaluate lr_lambda string '{lr_lambda}': {e}")
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+
+
+def get_expr_lr(scheduler_params: dict, optimizer: Optimizer) -> qSafeExprLR:
+    """Create a qSafeExprLR scheduler for normalized curve expressions."""
+    allowed = {"expr", "T_max"}
+    for key in scheduler_params:
+        if key not in allowed:
+            raise ValueError(f"optim.scheduler_params.{key} is unsupported")
+    for key in allowed:
+        if key not in scheduler_params:
+            raise ValueError(f"optim.scheduler_params.{key} is required")
+    return qSafeExprLR(optimizer, expr=scheduler_params["expr"], T_max=scheduler_params["T_max"])
 
 
 # Scheduler getter registry mapping scheduler names to their corresponding get functions
@@ -280,6 +425,7 @@ SCHEDULER_GETTERS: Dict[str, callable] = {
     "multi_step": get_multi_step_lr,
     "plateau": get_reduce_lr_on_plateau,
     "lambda": get_lambda_lr,
+    "expr": get_expr_lr,
 }
 
 
@@ -492,6 +638,9 @@ class qWarmupScheduler(LRScheduler):
 
         # Initialize warmup scheduler
         if warmup_steps > 0:
+            if isinstance(main_scheduler, qSafeExprLR):
+                for group, base_lr in zip(optimizer.param_groups, main_scheduler.base_lrs):
+                    group["lr"] = base_lr
             self.warmup_scheduler = LinearLR(
                 optimizer,
                 start_factor=warmup_factor,
@@ -615,6 +764,12 @@ class qWarmupScheduler(LRScheduler):
         else:
             if self._is_donothing(self.main_scheduler):
                 return self.base_lrs
+            if (
+                self.warmup_steps > 0
+                and isinstance(self.main_scheduler, qSafeExprLR)
+                and self.main_scheduler.last_epoch <= 0
+            ):
+                return [group["lr"] for group in self.optimizer.param_groups]
             main_lr = self.main_scheduler.get_last_lr()
             return main_lr if main_lr is not None else self.base_lrs
 
@@ -645,6 +800,85 @@ class qWarmupScheduler(LRScheduler):
         Args:
             state_dict: Dictionary containing saved scheduler states (from state_dict()).
         """
+        if isinstance(self.main_scheduler, qSafeExprLR):
+            expected_keys = {"warmup", "main", "current_step", "_is_plateau", "step_on"}
+            if not isinstance(state_dict, dict) or set(state_dict) != expected_keys:
+                raise ValueError(f"qSafeExprLR checkpoint state must have exact keys {sorted(expected_keys)}")
+            if state_dict["main"] is None:
+                raise ValueError("qSafeExprLR checkpoint state requires non-null 'main' scheduler state")
+            self.main_scheduler._validate_state_dict(state_dict["main"])
+            current_step = state_dict["current_step"]
+            if type(current_step) is not int or current_step < 0:
+                raise ValueError("qSafeExprLR checkpoint state 'current_step' must be a non-negative integer")
+            is_plateau = state_dict["_is_plateau"]
+            if type(is_plateau) is not bool or is_plateau:
+                raise ValueError("qSafeExprLR checkpoint state '_is_plateau' must be False")
+            raw_step_on = state_dict["step_on"]
+            if not isinstance(raw_step_on, str):
+                raise ValueError("qSafeExprLR checkpoint state 'step_on' must be a string")
+            resolved_step_on = resolve_scheduler_step_on("expr", raw_step_on)
+            warmup_state = state_dict["warmup"]
+            if self._is_donothing(self.warmup_scheduler):
+                if warmup_state is not None or current_step != 0:
+                    raise ValueError(
+                        "qSafeExprLR checkpoint state requires warmup=None and current_step=0 when warmup is disabled"
+                    )
+            else:
+                if not isinstance(warmup_state, dict):
+                    raise ValueError("qSafeExprLR checkpoint state 'warmup' must be a dict when warmup is active")
+                allowed_warmup_keys = (qSafeExprLR._ALLOWED_STATE_KEYS - {"curve_expr", "T_max"}) | {
+                    "start_factor",
+                    "end_factor",
+                    "total_iters",
+                }
+                unexpected_warmup = sorted(set(warmup_state) - allowed_warmup_keys)
+                if unexpected_warmup:
+                    raise ValueError(f"qSafeExprLR warmup state_dict contains unexpected keys: {unexpected_warmup}")
+                total_iters = warmup_state.get("total_iters")
+                if type(total_iters) is not int or total_iters != self.warmup_steps:
+                    raise ValueError("qSafeExprLR warmup state 'total_iters' must match warmup_steps")
+                warmup_last_epoch = warmup_state.get("last_epoch")
+                if type(warmup_last_epoch) is not int or not (0 <= warmup_last_epoch <= self.warmup_steps):
+                    raise ValueError("qSafeExprLR warmup state 'last_epoch' must be an int in [0, warmup_steps]")
+                if current_step != warmup_last_epoch:
+                    raise ValueError("qSafeExprLR checkpoint state 'current_step' must match warmup 'last_epoch'")
+                start_factor = check_non_negative_finite(
+                    warmup_state.get("start_factor"), "scheduler_state.warmup.start_factor"
+                )
+                if not (0.0 < start_factor <= 1.0):
+                    raise ValueError("scheduler_state.warmup.start_factor must be in (0, 1]")
+                end_factor = check_non_negative_finite(
+                    warmup_state.get("end_factor"), "scheduler_state.warmup.end_factor"
+                )
+                if end_factor != 1.0:
+                    raise ValueError("scheduler_state.warmup.end_factor must be 1.0")
+                if current_step < self.warmup_steps and state_dict["main"]["last_epoch"] != 0:
+                    raise ValueError("qSafeExprLR checkpoint 'main.last_epoch' must be 0 while warmup is incomplete")
+                warmup_base_lrs = warmup_state.get("base_lrs")
+                if not isinstance(warmup_base_lrs, list) or len(warmup_base_lrs) != len(self.optimizer.param_groups):
+                    raise ValueError("scheduler_state.warmup.base_lrs must be a list matching optimizer param_groups")
+                for lr in warmup_base_lrs:
+                    check_non_negative_finite(lr, "scheduler_state.warmup.base_lrs")
+                if "_step_count" in warmup_state:
+                    warmup_step_count = warmup_state["_step_count"]
+                    if type(warmup_step_count) is not int or warmup_step_count < 0:
+                        raise ValueError("scheduler_state.warmup._step_count must be a non-negative integer")
+                if "_last_lr" in warmup_state:
+                    warmup_last_lr = warmup_state["_last_lr"]
+                    if not isinstance(warmup_last_lr, list) or len(warmup_last_lr) != len(self.optimizer.param_groups):
+                        raise ValueError(
+                            "scheduler_state.warmup._last_lr must be a list matching optimizer param_groups"
+                        )
+                    for lr in warmup_last_lr:
+                        check_non_negative_finite(lr, "scheduler_state.warmup._last_lr")
+        else:
+            current_step = state_dict.get("current_step", 0)
+            is_plateau = state_dict.get("_is_plateau", isinstance(self.main_scheduler, ReduceLROnPlateau))
+            resolved_step_on = state_dict.get(
+                "step_on",
+                resolve_scheduler_step_on("plateau" if is_plateau else type(self.main_scheduler).__name__, None),
+            )
+
         if "warmup" in state_dict and state_dict["warmup"] is not None:
             if not self._is_donothing(self.warmup_scheduler):
                 self.warmup_scheduler.load_state_dict(state_dict["warmup"])
@@ -653,12 +887,9 @@ class qWarmupScheduler(LRScheduler):
             if not self._is_donothing(self.main_scheduler):
                 self.main_scheduler.load_state_dict(state_dict["main"])
 
-        self.current_step = state_dict.get("current_step", 0)
-        self._is_plateau = state_dict.get("_is_plateau", isinstance(self.main_scheduler, ReduceLROnPlateau))
-        self.step_on = state_dict.get(
-            "step_on",
-            resolve_scheduler_step_on("plateau" if self._is_plateau else type(self.main_scheduler).__name__, None),
-        )
+        self.current_step = current_step
+        self._is_plateau = is_plateau
+        self.step_on = resolved_step_on
 
     def re_init(self, lr: float) -> None:
         """
@@ -668,6 +899,10 @@ class qWarmupScheduler(LRScheduler):
             lr: The new base learning rate.
         """
         base_lrs: List[float] = self.main_scheduler.base_lrs
-        self.main_scheduler.base_lrs = [lr] * len(base_lrs)
+        new_base_lrs = [lr] * len(base_lrs)
+        if isinstance(self.main_scheduler, qSafeExprLR):
+            _, _, _, f_max = compile_cached_expr(self.main_scheduler.curve_expr)
+            new_base_lrs = self.main_scheduler._validate_base_lrs(new_base_lrs, f_max, "optim.scheduler_params.expr")
+        self.main_scheduler.base_lrs = new_base_lrs
         self.main_scheduler.last_epoch = -1
         self.main_scheduler._initial_step()

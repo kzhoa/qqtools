@@ -1,18 +1,30 @@
 """Optimization runtime, checkpoint and public pipeline integration."""
 
 import copy
+import json
+import math
+import os
 import subprocess
 import sys
+import tarfile
 from collections import OrderedDict, namedtuple
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
+import yaml
 from torch import nn
 
 import qqtools as qt
 from qqtools.config.yaml.qyaml import load_yaml
+from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
+    OptimPhaseController,
+    OptimPhasePlan,
+    ParamGroupLayout,
+    compile_optim_phase_plan,
+)
 from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
 from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
 from qqtools.plugins.qpipeline.qpipeline import prepare_logdir, qPipeline
@@ -522,3 +534,585 @@ def test_interrupt_during_logger_creation_returns_terminal_event(tmp_path):
         )
     assert result["terminal_event"]["reason"] == "user_interrupt"
     assert result["final_step"] == 0
+
+
+def _curve_args(restore=None, *, scheduler="", phases=None, resume_mode=None):
+    args = _args(phased=False, restore=restore)
+    if scheduler:
+        args.optim.scheduler = scheduler
+    if phases is not None:
+        args.optim.phases = qt.qDict(phases)
+    if resume_mode is not None:
+        args.runner.resume_mode = resume_mode
+    return args
+
+
+def _run_curve(dest, args, *, task=None, max_steps=8, save_interval=4):
+    return train_runner(
+        nn.Linear(6, 1),
+        RecordingTask() if task is None else task,
+        nn.MSELoss(),
+        args=args,
+        run_mode="step",
+        max_steps=max_steps,
+        eval_interval=99,
+        save_interval=save_interval,
+        accum_grad=1,
+        save_dir=str(dest),
+        observation_plugins=(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "scheduler", "phases", "expected_lrs"),
+    [
+        (
+            "dsl_one_minus_sqrt",
+            "warmup(2, start_factor=0.1) -> stable(2) -> one_minus_sqrt(4, eta_min=1e-4)",
+            None,
+            [
+                0.011,
+                0.02,
+                0.02,
+                0.02,
+                1e-4 + (0.02 - 1e-4) * (1.0 - math.sqrt(0.25)),
+                1e-4 + (0.02 - 1e-4) * (1.0 - math.sqrt(0.5)),
+                1e-4 + (0.02 - 1e-4) * (1.0 - math.sqrt(0.75)),
+                1e-4,
+            ],
+        ),
+        (
+            "dsl_linear",
+            "warmup(2, start_factor=0.1) -> stable(2) -> linear(4, eta_min=1e-4)",
+            None,
+            [
+                0.011,
+                0.02,
+                0.02,
+                0.02,
+                0.02 + (1e-4 - 0.02) * 0.25,
+                0.02 + (1e-4 - 0.02) * 0.5,
+                0.02 + (1e-4 - 0.02) * 0.75,
+                1e-4,
+            ],
+        ),
+        (
+            "expr_inv_sqrt",
+            "",
+            {
+                "warmup": {"scheduler": "linear", "steps": 2, "scheduler_params": {"start_factor": 0.1}},
+                "stable": {"scheduler": "constant", "steps": 2},
+                "cooldown": {"scheduler": "expr", "steps": 4, "scheduler_params": {"expr": "1 / sqrt(1 + 9 * u)"}},
+            },
+            [
+                0.011,
+                0.02,
+                0.02,
+                0.02,
+                0.02 / math.sqrt(1.0 + 9.0 * 0.25),
+                0.02 / math.sqrt(1.0 + 9.0 * 0.5),
+                0.02 / math.sqrt(1.0 + 9.0 * 0.75),
+                0.02 / math.sqrt(10.0),
+            ],
+        ),
+        (
+            "expr_exp",
+            "",
+            {
+                "warmup": {"scheduler": "linear", "steps": 2, "scheduler_params": {"start_factor": 0.1}},
+                "stable": {"scheduler": "constant", "steps": 2},
+                "cooldown": {"scheduler": "expr", "steps": 4, "scheduler_params": {"expr": "exp(-5 * u)"}},
+            },
+            [
+                0.011,
+                0.02,
+                0.02,
+                0.02,
+                0.02 * math.exp(-5.0 * 0.25),
+                0.02 * math.exp(-5.0 * 0.5),
+                0.02 * math.exp(-5.0 * 0.75),
+                0.02 * math.exp(-5.0),
+            ],
+        ),
+    ],
+)
+def test_phased_curves_dsl_and_expr_runner_resume(tmp_path, label, scheduler, phases, expected_lrs):
+    def run_case(dest, restore=None):
+        torch.manual_seed(202)
+        model = nn.Linear(6, 1)
+        task = RecordingTask()
+        args = _curve_args(restore=restore, scheduler=scheduler, phases=phases)
+        result = train_runner(
+            model,
+            task,
+            nn.MSELoss(),
+            args=args,
+            run_mode="step",
+            max_steps=8,
+            eval_interval=99,
+            save_interval=4,
+            accum_grad=1,
+            save_dir=str(dest),
+            observation_plugins=(),
+        )
+        assert result["final_step"] == 8
+        return task, model
+
+    full_dir = tmp_path / label
+    task, model = run_case(full_dir)
+    assert [step for step, _, _ in task.steps] == list(range(1, 9))
+    assert [lr for _, _, lr in task.steps] == pytest.approx(expected_lrs, rel=1e-12, abs=1e-15)
+
+    midpoint = next(full_dir.glob("epoch*_step4.pt"))
+    complete = next(full_dir.glob("epoch*_step8.pt"))
+    resume_dir = tmp_path / f"{label}_resume"
+    resumed_task, resumed_model = run_case(resume_dir, restore=midpoint)
+    assert resumed_task.steps == task.steps[4:]
+    torch.testing.assert_close(resumed_model.state_dict(), model.state_dict(), rtol=0, atol=0)
+    expected_ckpt = _read(complete)
+    resumed_ckpt = _read(resume_dir / complete.name)
+    assert resumed_ckpt["optim_phase_state"] == expected_ckpt["optim_phase_state"]
+    torch.testing.assert_close(
+        resumed_ckpt["optimizer_state_dict"], expected_ckpt["optimizer_state_dict"], rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize(
+    ("curve_name", "phase_spec", "expected_tail"),
+    [
+        (
+            "one_minus_sqrt",
+            {"scheduler": "one_minus_sqrt", "steps": 3, "scheduler_params": {"eta_min": 0.002}},
+            [
+                0.002 + (0.02 - 0.002) * (1.0 - math.sqrt(1.0 / 3.0)),
+                0.002 + (0.02 - 0.002) * (1.0 - math.sqrt(2.0 / 3.0)),
+                0.002,
+            ],
+        ),
+        (
+            "expr",
+            {"scheduler": "expr", "steps": 3, "scheduler_params": {"expr": "1 / sqrt(1 + 9 * u)"}},
+            [
+                0.02 / math.sqrt(1.0 + 9.0 * (1.0 / 3.0)),
+                0.02 / math.sqrt(1.0 + 9.0 * (2.0 / 3.0)),
+                0.02 / math.sqrt(10.0),
+            ],
+        ),
+    ],
+)
+def test_fork_truncating_stable_into_new_curve_or_expr(tmp_path, curve_name, phase_spec, expected_tail):
+    source_dir = tmp_path / f"src_{curve_name}"
+    torch.manual_seed(303)
+    src_args = _curve_args(
+        phases={
+            "warmup": {"scheduler": "linear", "steps": 1, "scheduler_params": {"start_factor": 0.5}},
+            "stable": {"scheduler": "constant", "steps": 5},
+        }
+    )
+    _run_curve(source_dir, src_args, max_steps=6, save_interval=3)
+    boundary = next(source_dir.glob("epoch*_step3.pt"))
+
+    fork_dir = tmp_path / f"fork_{curve_name}"
+    torch.manual_seed(303)
+    fork_task = RecordingTask()
+    fork_args = _curve_args(
+        restore=boundary,
+        resume_mode="fork",
+        phases={
+            "warmup": {"scheduler": "linear", "steps": 1, "scheduler_params": {"start_factor": 0.5}},
+            "stable": {"scheduler": "constant", "steps": 2},
+            "cooldown": phase_spec,
+        },
+    )
+    result = _run_curve(fork_dir, fork_args, task=fork_task, max_steps=6, save_interval=6)
+    assert result["final_step"] == 6
+    assert [step for step, _, _ in fork_task.steps] == [4, 5, 6]
+    assert [lr for _, _, lr in fork_task.steps] == pytest.approx(expected_tail, rel=1e-12, abs=1e-15)
+
+
+def test_recovery_yaml_round_trip_preserves_expr_and_parenthesized_multiplier(tmp_path):
+    args = qt.qDict(
+        {
+            "log_dir": str(tmp_path),
+            "config_file": None,
+            "ckp_file": None,
+            "optim": {
+                "optimizer": "adamw",
+                "optimizer_params": {"lr": 0.01},
+                "scheduler": "",
+                "phases": {
+                    "inv_sqrt": {"scheduler": "expr", "steps": 4, "scheduler_params": {"expr": "1 / sqrt(1 + 9 * u)"}},
+                    "const_mul": {"scheduler": "expr", "steps": 4, "scheduler_params": {"expr": "(1e-3)"}},
+                },
+            },
+        }
+    )
+    original_plan = compile_optim_phase_plan(args.optim, effective_budget=8)
+    for filename in ("config.yaml", "config_ckprecover.yaml"):
+        prepare_logdir(args)
+        assert Path(args.config_file).name == filename
+        reloaded = load_yaml(args.config_file)
+        assert reloaded.optim.phases.inv_sqrt.scheduler_params.expr == "1 / sqrt(1 + 9 * u)"
+        assert reloaded.optim.phases.const_mul.scheduler_params.expr == "(1e-3)"
+        assert type(reloaded.optim.phases.const_mul.scheduler_params.expr) is str
+        reloaded_plan = compile_optim_phase_plan(reloaded.optim, effective_budget=8)
+        assert reloaded_plan.plan_digest == original_plan.plan_digest
+        args.ckp_file = "checkpoint.pt"
+
+
+def test_runtime_unsampled_expr_failure_and_recovery_contract(tmp_path):
+    phases = {
+        "hold": {"scheduler": "constant", "steps": 1},
+        "fail_expr": {"scheduler": "expr", "steps": 3, "scheduler_params": {"expr": "1 / abs(2 / 3 - u)"}},
+    }
+    fail_dir = tmp_path / "initial_fail"
+    torch.manual_seed(404)
+    with pytest.raises(ValueError) as caught:
+        _run_curve(fail_dir, _curve_args(phases=phases), max_steps=4, save_interval=1)
+    for token in ("fail_expr", "3", str(2 / 3)):
+        assert token in str(caught.value), str(caught.value)
+    assert not getattr(caught.value, "__notes__", None)
+
+    step1_ckp = next(fail_dir.glob("epoch*_step1.pt"))
+    step2_ckp = next(fail_dir.glob("epoch*_step2.pt"))
+
+    # Cold-start resume from step 2 reproduces the deterministic failure at step 3.
+    with pytest.raises(ValueError) as resumed_caught:
+        _run_curve(tmp_path / "resume_step2", _curve_args(restore=step2_ckp, phases=phases), max_steps=4)
+    for token in ("fail_expr", "3", str(2 / 3)):
+        assert token in str(resumed_caught.value)
+
+    # In-phase fork from step 2 cannot mutate an already-started expr phase.
+    fixed_phases = {
+        "hold": {"scheduler": "constant", "steps": 1},
+        "fail_expr": {"scheduler": "expr", "steps": 3, "scheduler_params": {"expr": "1 / (1 + u)"}},
+    }
+    with pytest.raises(ValueError, match="Fork changes executed history"):
+        _run_curve(
+            tmp_path / "in_phase_fork",
+            _curve_args(restore=step2_ckp, resume_mode="fork", phases=fixed_phases),
+            max_steps=4,
+        )
+
+    # Fork from boundary checkpoint at step 1 (before fail_expr starts) succeeds cleanly.
+    recovered_phases = {
+        "hold": {"scheduler": "constant", "steps": 1},
+        "recovered": {"scheduler": "expr", "steps": 4, "scheduler_params": {"expr": "1 / (1 + u)"}},
+    }
+    result = _run_curve(
+        tmp_path / "fork_from_step1",
+        _curve_args(restore=step1_ckp, resume_mode="fork", phases=recovered_phases),
+        max_steps=5,
+        save_interval=4,
+    )
+    assert result["final_step"] == 5
+
+
+def _frozen_v154_phase_state(param_group_names_hash: str) -> dict:
+    """Literal frozen v1.5.4 9-key optim_phase_state independent of HEAD's to_dict()."""
+    return {
+        "version": 1,
+        "completed_steps": 2,
+        "param_group_names_hash": param_group_names_hash,
+        "plan": {
+            "phases": [
+                {
+                    "name": "warmup",
+                    "end_step": 2,
+                    "optimizer": "adamw",
+                    "optimizer_params": {
+                        "weight_decay": 0.0,
+                        "betas": [0.9, 0.999],
+                        "eps": 1e-8,
+                        "amsgrad": False,
+                        "lr": 0.02,
+                    },
+                    "reset_optimizer": False,
+                    "ema_decay": None,
+                    "curve": "linear",
+                    "start_lr": 0.002,
+                    "end_lr": 0.02,
+                },
+                {
+                    "name": "stable",
+                    "end_step": 4,
+                    "optimizer": "adamw",
+                    "optimizer_params": {
+                        "weight_decay": 0.0,
+                        "betas": [0.9, 0.999],
+                        "eps": 1e-8,
+                        "amsgrad": False,
+                        "lr": 0.02,
+                    },
+                    "reset_optimizer": False,
+                    "ema_decay": None,
+                    "curve": "constant",
+                    "start_lr": 0.02,
+                    "end_lr": 0.02,
+                },
+                {
+                    "name": "decay",
+                    "end_step": 6,
+                    "optimizer": "adamw",
+                    "optimizer_params": {
+                        "weight_decay": 0.0,
+                        "betas": [0.9, 0.999],
+                        "eps": 1e-8,
+                        "amsgrad": False,
+                        "lr": 0.02,
+                    },
+                    "reset_optimizer": False,
+                    "ema_decay": None,
+                    "curve": "cosine",
+                    "start_lr": 0.02,
+                    "end_lr": 0.0,
+                },
+            ]
+        },
+    }
+
+
+def _legacy_optim_config() -> dict:
+    return {
+        "optimizer": "adamw",
+        "optimizer_params": {"lr": 0.02},
+        "scheduler": "",
+        "phases": {
+            "warmup": {"scheduler": "linear", "steps": 2, "scheduler_params": {"start_factor": 0.1}},
+            "stable": {"scheduler": "constant", "steps": 2},
+            "decay": {"scheduler": "cosine", "steps": 2},
+        },
+    }
+
+
+def test_frozen_v154_nine_key_checkpoint_restore(tmp_path):
+    model = nn.Linear(6, 1)
+    groups = ParamGroupLayout.from_model(model)
+    plan = compile_optim_phase_plan(_legacy_optim_config(), effective_budget=6)
+    expected_v154_digest = "4b6d84eb0ebd41898bc71b4dd344d8191e37cadc1f1be0fe726a13d1b90a9781"
+    assert plan.plan_digest == expected_v154_digest
+    phase_state = _frozen_v154_phase_state(groups.param_group_names_hash)
+    assert OptimPhasePlan.from_dict(phase_state["plan"]).plan_digest == expected_v154_digest
+    assert all("curve_expr" not in phase and len(phase) == 9 for phase in phase_state["plan"]["phases"])
+
+    optimizer = torch.optim.AdamW(
+        [{"params": list(params), "lr": 0.02, "initial_lr": 0.02, "weight_decay": 0.0} for params in groups.groups],
+        lr=0.02,
+    )
+    manager = CheckpointManager(str(tmp_path))
+    state = RunningState(global_step=2)
+    manager.save(state, model, RecordingTask(), optimizer, optim_phase_state=phase_state)
+    ckp_path = next(tmp_path.glob("*.pt"))
+
+    payload = manager.read_checkpoint(str(ckp_path), map_location="cpu")
+    controller = OptimPhaseController.from_checkpoint(
+        plan,
+        groups,
+        optimizer_state=payload["optimizer_state_dict"],
+        phase_state=payload["optim_phase_state"],
+        global_step=payload["global_step"],
+    )
+    assert controller.phase_state_dict()["plan"] == phase_state["plan"]
+    assert controller.current_lr() == pytest.approx(0.02)
+    controller.after_update()
+    assert controller.completed_steps == 3
+    assert controller.current_lr() == pytest.approx(0.02)
+
+
+def _extract_v154_src(repo_root: Path, dest: Path) -> Path | None:
+    check = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "v1.5.4"],
+        capture_output=True,
+        text=True,
+    )
+    if check.returncode != 0:
+        return None
+    archive = subprocess.run(
+        ["git", "-C", str(repo_root), "archive", "v1.5.4", "src/qqtools"],
+        capture_output=True,
+        check=True,
+    )
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=BytesIO(archive.stdout)) as tar:
+        tar.extractall(dest, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+    return dest / "src"
+
+
+def _run_v154_subprocess(v154_src: Path, repo_root: Path, cwd: Path, code: str) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(v154_src)
+    blocked = {str(repo_root.resolve()), str((repo_root / "src").resolve())}
+    # Strip the repo checkout and its src/ before importing qqtools so PYTHONPATH wins.
+    bootstrap = (
+        f"import sys\n"
+        f"from pathlib import Path\n"
+        f"_blocked = {blocked!r}\n"
+        f"sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) not in _blocked]\n"
+        f"import qqtools\n"
+        f"assert qqtools.__version__ == '1.5.4', f'Expected 1.5.4, got {{qqtools.__version__}}'\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", bootstrap + code],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def test_cross_version_v154_checkpoint_interop(tmp_path):
+    repo_root = Path(__file__).resolve().parents[4]
+    v154_src = _extract_v154_src(repo_root, tmp_path / "v154")
+    assert v154_src is not None, "Expected git tag v1.5.4 to be available for live cross-version interoperability test"
+
+    # (a) v1.5.4 writes a real CheckpointManager + OptimPhaseController checkpoint -> HEAD restores it.
+    v154_ckp_dir = tmp_path / "v154_saved"
+    v154_ckp_dir.mkdir()
+    save_code = f"""
+import json, torch
+from torch import nn
+from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
+    OptimPhaseController, ParamGroupLayout, compile_optim_phase_plan,
+)
+from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
+from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
+
+class _DummyTask:
+    def has_implemented(self, name): return False
+    def state_dict(self): return {{}}
+    def load_state_dict(self, s): pass
+
+torch.manual_seed(505)
+model = nn.Linear(6, 1)
+groups = ParamGroupLayout.from_model(model)
+plan = compile_optim_phase_plan({json.dumps(_legacy_optim_config())}, effective_budget=6)
+ctrl = OptimPhaseController.from_fresh(plan, groups)
+for _ in range(2):
+    ctrl.zero_grad()
+    model(torch.randn(2, 6)).sum().backward()
+    ctrl.step()
+    ctrl.after_update()
+mgr = CheckpointManager({str(v154_ckp_dir)!r})
+mgr.save(RunningState(global_step=2), model, _DummyTask(), ctrl.optimizer, optim_phase_state=ctrl.phase_state_dict())
+print("DIGEST=" + plan.plan_digest)
+print("LR=" + repr(ctrl.current_lr()))
+"""
+    save_proc = _run_v154_subprocess(v154_src, repo_root, tmp_path, save_code)
+    assert save_proc.returncode == 0, save_proc.stderr
+    v154_digest = next(line.split("=", 1)[1] for line in save_proc.stdout.splitlines() if line.startswith("DIGEST="))
+    v154_lr = float(next(line.split("=", 1)[1] for line in save_proc.stdout.splitlines() if line.startswith("LR=")))
+
+    head_model = nn.Linear(6, 1)
+    head_groups = ParamGroupLayout.from_model(head_model)
+    head_plan = compile_optim_phase_plan(_legacy_optim_config(), effective_budget=6)
+    head_mgr = CheckpointManager(str(v154_ckp_dir))
+    v154_payload = head_mgr.read_checkpoint(str(next(v154_ckp_dir.glob("*.pt"))), map_location="cpu")
+    head_ctrl = OptimPhaseController.from_checkpoint(
+        head_plan,
+        head_groups,
+        optimizer_state=v154_payload["optimizer_state_dict"],
+        phase_state=v154_payload["optim_phase_state"],
+        global_step=v154_payload["global_step"],
+    )
+    assert head_plan.plan_digest == v154_digest
+    assert head_ctrl.current_lr() == pytest.approx(v154_lr)
+
+    # (b) HEAD writes a checkpoint from new arrow DSL linear(...) -> v1.5.4 restores via structured optim.phases.
+    dsl_dir = tmp_path / "head_dsl_linear"
+    dsl_plan = compile_optim_phase_plan(
+        {
+            "optimizer": "adamw",
+            "optimizer_params": {"lr": 0.02},
+            "scheduler": "warmup(2, start_factor=0.1) -> stable(2) -> linear(2, eta_min=0.01)",
+        },
+        effective_budget=6,
+    )
+    dsl_model = nn.Linear(6, 1)
+    dsl_groups = ParamGroupLayout.from_model(dsl_model)
+    dsl_ctrl = OptimPhaseController.from_fresh(dsl_plan, dsl_groups)
+    for _ in range(2):
+        dsl_ctrl.zero_grad()
+        dsl_model(torch.randn(2, 6)).sum().backward()
+        dsl_ctrl.step()
+        dsl_ctrl.after_update()
+    dsl_mgr = CheckpointManager(str(dsl_dir))
+    dsl_mgr.save(
+        RunningState(global_step=2),
+        dsl_model,
+        RecordingTask(),
+        dsl_ctrl.optimizer,
+        optim_phase_state=dsl_ctrl.phase_state_dict(),
+    )
+    dsl_ckp = next(dsl_dir.glob("*.pt"))
+    equiv_structured = {
+        "optimizer": "adamw",
+        "optimizer_params": {"lr": 0.02},
+        "scheduler": "",
+        "phases": {
+            "warmup": {"scheduler": "linear", "steps": 2, "scheduler_params": {"start_factor": 0.1}},
+            "stable": {"scheduler": "constant", "steps": 2},
+            "linear": {"scheduler": "linear", "steps": 2, "scheduler_params": {"eta_min": 0.01}},
+        },
+    }
+    # (b) HEAD writes DSL linear(...), one_minus_sqrt, and expr checkpoints -> verify all three in one v1.5.4 process.
+    bad_checks = []
+    for tag, spec in [
+        ("one_minus_sqrt", {"scheduler": "one_minus_sqrt", "steps": 4, "scheduler_params": {"eta_min": 0.001}}),
+        ("expr", {"scheduler": "expr", "steps": 4, "scheduler_params": {"expr": "1 / sqrt(1 + 9 * u)"}}),
+    ]:
+        bad_dir = tmp_path / f"head_{tag}"
+        bad_plan = compile_optim_phase_plan(
+            {"optimizer": "adamw", "optimizer_params": {"lr": 0.02}, "scheduler": "", "phases": {tag: spec}},
+            effective_budget=4,
+        )
+        bad_model = nn.Linear(6, 1)
+        bad_groups = ParamGroupLayout.from_model(bad_model)
+        bad_ctrl = OptimPhaseController.from_fresh(bad_plan, bad_groups)
+        CheckpointManager(str(bad_dir)).save(
+            RunningState(global_step=0),
+            bad_model,
+            RecordingTask(),
+            bad_ctrl.optimizer,
+            optim_phase_state=bad_ctrl.phase_state_dict(),
+        )
+        bad_checks.append((tag, str(bad_dir), str(next(bad_dir.glob("*.pt")))))
+
+    verify_code = f"""
+import json
+from torch import nn
+from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
+    OptimPhaseController, OptimPhasePlan, ParamGroupLayout, compile_optim_phase_plan,
+)
+from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
+
+model = nn.Linear(6, 1)
+groups = ParamGroupLayout.from_model(model)
+plan = compile_optim_phase_plan({json.dumps(equiv_structured)}, effective_budget=6)
+mgr = CheckpointManager({str(dsl_dir)!r})
+payload = mgr.read_checkpoint({str(dsl_ckp)!r}, map_location="cpu")
+ctrl = OptimPhaseController.from_checkpoint(
+    plan,
+    groups,
+    optimizer_state=payload["optimizer_state_dict"],
+    phase_state=payload["optim_phase_state"],
+    global_step=payload["global_step"],
+)
+assert plan.plan_digest == {dsl_plan.plan_digest!r}
+assert ctrl.current_lr() == {dsl_ctrl.current_lr()!r}
+print("ROLLBACK_OK")
+
+for tag, bad_dir, bad_ckp in {bad_checks!r}:
+    bad_payload = CheckpointManager(bad_dir).read_checkpoint(bad_ckp, map_location="cpu")
+    try:
+        OptimPhasePlan.from_dict(bad_payload["optim_phase_state"]["plan"])
+    except ValueError as exc:
+        print(f"REJECTED_{{tag}}:" + str(exc))
+    else:
+        raise AssertionError(f"Expected v1.5.4 to reject {{tag}} checkpoint")
+"""
+    verify_proc = _run_v154_subprocess(v154_src, repo_root, tmp_path, verify_code)
+    assert verify_proc.returncode == 0, verify_proc.stdout + verify_proc.stderr
+    assert "ROLLBACK_OK" in verify_proc.stdout, verify_proc.stdout
+    for tag, _, _ in bad_checks:
+        assert f"REJECTED_{tag}:" in verify_proc.stdout, verify_proc.stdout

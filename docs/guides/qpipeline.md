@@ -166,7 +166,11 @@ controller = OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(m
 
 Call `controller.zero_grad()` before accumulation, then `controller.step()` after backpropagation and `controller.after_update()` after each completed update (including EMA). With EMA, pass a `set_ema_decay` callback to `from_fresh`.
 
-In the runner, read `RunningAgent.optimizer` when needed. This read-only property follows optimizer replacements. **Checkpoint compatibility is L0.** Older releases cannot reliably restore phased checkpoints. See the [phase rules](../spec/qconfig.md#phased-optimization) and [fork constraints](../spec/qconfig.md#resume_mode-checkpoint-restore).
+In the runner, read `RunningAgent.optimizer` when needed. This read-only property follows optimizer replacements.
+
+**Operational compatibility (L0, `v1.5.4` → next `1.5.x`)**: upgrade is package-only (`pip install --upgrade qqtools`), with zero migration command and no required interruption for existing runs. Plans compiled to `constant`, `linear`, or `cosine` keep bidirectional checkpoint compatibility (identical 9-key serialization and `plan_digest`). New arrow-DSL `linear(...)` produces a `v1.5.4`-compatible checkpoint, but `v1.5.4`'s DSL parser does not recognize `linear(...)`; rolling back to `v1.5.4` requires rewriting the config to equivalent structured `optim.phases` with explicit `eta_min` (including `eta_min: 0.0` when omitted in the DSL). `v1.5.4` rejects checkpoints containing `one_minus_sqrt` or `expr` fail-fast. Homogeneous package versions are required within each DDP process group.
+
+The WSD arrow DSL supports five flat verbs (`warmup`, `stable`, `linear`, `cosine`, `one_minus_sqrt`). For custom fixed-budget curves, use structured `optim.phases` with `scheduler: expr` (e.g. `expr: "1 / sqrt(1 + 9 * u)"`, zero `eval()`), and inspect the `entry` column in the startup `format_plan_summary()` table for boundary jumps. Standalone standard-mode `scheduler: expr` (`expr` + `T_max`) shares the same safe AST `u in [0, 1]` curve syntax as `optim.phases` `expr`. Legacy `scheduler: lambda` is deprecated (scheduled for removal in `1.6.0`); see the [phase rules](../spec/qconfig.md#phased-optimization), [fork constraints](../spec/qconfig.md#resume_mode-checkpoint-restore), and [Lambda LR migration paths](../spec/qconfig.md#lambda-lr-deprecated).
 
 ## How qEMA copies a model
 

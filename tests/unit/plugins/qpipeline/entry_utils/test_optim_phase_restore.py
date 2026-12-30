@@ -22,7 +22,12 @@ class Model(nn.Linear):
         return ["bias"]
 
 
-def schedule(optimizer="adamw", curve="linear", end=4, lr=0.01, wd=0.2, decay=0.8):
+def schedule(optimizer="adamw", curve="linear", end=4, lr=0.01, wd=0.2, decay=0.8, expr="1 - u"):
+    params = {}
+    if curve == "linear":
+        params = {"start_factor": 0.1}
+    elif curve == "expr":
+        params = {"expr": expr}
     return compile_optim_phase_plan(
         {
             "optimizer": optimizer,
@@ -32,7 +37,7 @@ def schedule(optimizer="adamw", curve="linear", end=4, lr=0.01, wd=0.2, decay=0.
                 "first": {
                     "steps": end,
                     "scheduler": curve,
-                    "scheduler_params": {"start_factor": 0.1} if curve == "linear" else {},
+                    "scheduler_params": params,
                 },
                 "last": {"scheduler": "cosine", "optimizer_params": {"lr": lr, "weight_decay": wd}, "ema_decay": decay},
             },
@@ -360,7 +365,7 @@ def test_resume_requires_exact_normalized_plan():
             validate(plan, plan, 2, digest=digest)
 
 
-@pytest.mark.parametrize("curve", ["constant", "linear", "cosine"])
+@pytest.mark.parametrize("curve", ["constant", "linear", "cosine", "one_minus_sqrt", "expr"])
 def test_completed_phase_including_exact_end_is_immutable(curve):
     parent = schedule(curve=curve)
     for end in (3, 5):
@@ -369,10 +374,46 @@ def test_completed_phase_including_exact_end_is_immutable(curve):
     assert validate(parent, schedule(curve=curve, lr=0.3), 4) == parent
 
 
-@pytest.mark.parametrize("curve", ["linear", "cosine"])
+@pytest.mark.parametrize("curve", ["linear", "cosine", "one_minus_sqrt", "expr"])
 def test_partial_ramp_cannot_change_duration(curve):
     with pytest.raises(ValueError, match="history"):
         validate(schedule(curve=curve), schedule(curve=curve, end=5), 2)
+
+
+def test_expr_same_endpoint_substitution_rejected_on_resume_and_fork():
+    parent = schedule(curve="expr", expr="1 - u")
+    child = schedule(curve="expr", expr="(1 - u) ** 2")
+    assert parent.phases[0].start_lr == child.phases[0].start_lr
+    assert parent.phases[0].end_lr == child.phases[0].end_lr
+    assert parent.plan_digest != child.plan_digest
+    with pytest.raises(ValueError, match="matching"):
+        validate(parent, child, 2, fork=False)
+    with pytest.raises(ValueError, match="history"):
+        validate(parent, child, 2, fork=True)
+
+
+@pytest.mark.parametrize(("tail_curve", "tail_params"), [("one_minus_sqrt", {}), ("expr", {"expr": "1 - u"})])
+def test_fork_truncates_constant_into_new_curves(tail_curve, tail_params):
+    parent = compile_optim_phase_plan(
+        {
+            "optimizer": "adamw",
+            "optimizer_params": {"lr": 0.05},
+            "phases": {"hold": {"scheduler": "constant", "steps": 8}},
+        },
+        effective_budget=8,
+    )
+    child = compile_optim_phase_plan(
+        {
+            "optimizer": "adamw",
+            "optimizer_params": {"lr": 0.05},
+            "phases": {
+                "hold": {"scheduler": "constant", "steps": 4},
+                "cool": {"scheduler": tail_curve, "steps": 4, "scheduler_params": tail_params},
+            },
+        },
+        effective_budget=8,
+    )
+    assert validate(parent, child, 4, fork=True) == parent
 
 
 def test_partial_constant_may_change_only_unexecuted_duration():

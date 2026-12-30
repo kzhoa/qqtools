@@ -271,3 +271,100 @@ def test_live_adamw_requires_decoupled_key_when_supported():
             c.phase_state_dict()
     else:
         c.phase_state_dict()
+
+
+@pytest.mark.parametrize(
+    ("expr", "anchor_lr"),
+    [
+        ("1 / abs(0.501 - u)", 0.1),
+        ("(u - 0.501) ** 2 - 1e-7", 0.1),
+        ("1e305 / (abs(u - 0.501) + 0.001)", 2.0),
+    ],
+)
+def test_expr_unsampled_runtime_failure_detaches_optimizer(expr, anchor_lr):
+    model = SplitLinear(2, 1)
+    plan = compile_optim_phase_plan(
+        {
+            "optimizer": "adamw",
+            "optimizer_params": {"lr": anchor_lr},
+            "phases": {"cool": {"steps": 1000, "scheduler": "expr", "scheduler_params": {"expr": expr}}},
+        },
+        effective_budget=1000,
+    )
+    c = OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(model))
+    c._completed_steps = 500
+    with pytest.raises(ValueError) as exc_info:
+        c.after_update()
+    msg = str(exc_info.value)
+    assert "cool" in msg and "501" in msg and "1000" in msg and "0.501" in msg
+    assert c._optimizer is None
+    assert c.completed_steps == 501
+    for op in (lambda: c.optimizer, c.zero_grad, c.step, c.current_lr, c.after_update, c.phase_state_dict):
+        with pytest.raises(RuntimeError, match="Optimizer is unavailable"):
+            op()
+
+
+@pytest.mark.parametrize(("fail_zero", "fail_clear"), [(True, False), (False, True), (True, True)])
+def test_drop_optimizer_detach_first_preserves_primary_error(monkeypatch, fail_zero, fail_clear):
+    model = SplitLinear(2, 1)
+    plan = compile_optim_phase_plan(
+        {
+            "optimizer": "adamw",
+            "optimizer_params": {"lr": 0.1},
+            "phases": {
+                "cool": {"steps": 1000, "scheduler": "expr", "scheduler_params": {"expr": "1 / abs(0.501 - u)"}}
+            },
+        },
+        effective_budget=1000,
+    )
+    c = OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(model))
+    old = c.optimizer
+    c._completed_steps = 500
+    if fail_zero:
+        monkeypatch.setattr(old, "zero_grad", lambda **_: (_ for _ in ()).throw(RuntimeError("zero_grad boom")))
+    if fail_clear:
+
+        class BrokenState(dict):
+            def clear(self):
+                raise RuntimeError("clear boom")
+
+        old.state = BrokenState()
+    with pytest.raises(ValueError, match="cool") as exc_info:
+        c.after_update()
+    notes = "\n".join(getattr(exc_info.value, "__notes__", []))
+    assert c._optimizer is None
+    assert c.completed_steps == 501
+    if fail_zero:
+        assert "zero_grad boom" in notes
+    if fail_clear:
+        assert "clear boom" in notes
+    # Idempotent when called again.
+    c._drop_optimizer()
+
+
+def test_drop_optimizer_without_primary_error_raises_first_cleanup_error(monkeypatch):
+    model, c = _controller()
+    old = c.optimizer
+    monkeypatch.setattr(old, "zero_grad", lambda **_: (_ for _ in ()).throw(RuntimeError("zero boom")))
+
+    class BrokenState(dict):
+        def clear(self):
+            raise RuntimeError("clear boom")
+
+    old.state = BrokenState()
+    with pytest.raises(RuntimeError, match="zero boom") as exc_info:
+        c._drop_optimizer()
+    assert c._optimizer is None
+    assert "clear boom" in "\n".join(getattr(exc_info.value, "__notes__", []))
+
+
+def test_exhausted_budget_precondition_is_non_destructive():
+    model, c = _controller()
+    _update(model, c)
+    c.after_update()
+    assert c.completed_steps == 1
+    with pytest.raises(RuntimeError, match="budget"):
+        c.after_update()
+    assert c._optimizer is not None
+    assert c.completed_steps == 1
+    assert c.current_lr() == 0.1

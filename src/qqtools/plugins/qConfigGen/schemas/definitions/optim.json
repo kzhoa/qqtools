@@ -92,7 +92,7 @@
                     "steps": {
                         "oneOf": [
                             {"type": "integer", "minimum": 1},
-                            {"type": "string", "pattern": "^(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)([kKmM]|[eE][pP][oO][cC][hH])$"}
+                            {"type": "string", "pattern": "^(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.]0*[1-9][0-9]*)([kKmM]|[eE][pP][oO][cC][hH])$"}
                         ]
                     },
                     "until": {
@@ -123,17 +123,10 @@
                     },
                     "scheduler": {
                         "type": "string",
-                        "enum": ["constant", "linear", "cosine"]
+                        "enum": ["constant", "linear", "cosine", "one_minus_sqrt", "expr"]
                     },
                     "scheduler_params": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "not": {"required": ["end_factor", "eta_min"]},
-                        "properties": {
-                            "start_factor": {"type": "number", "minimum": 0},
-                            "end_factor": {"type": "number", "minimum": 0},
-                            "eta_min": {"type": "number", "minimum": 0}
-                        }
+                        "type": "object"
                     },
                     "reset_optimizer": {"type": "boolean"},
                     "ema_decay": {
@@ -141,15 +134,81 @@
                         "exclusiveMinimum": 0,
                         "exclusiveMaximum": 1
                     }
-                }
+                },
+                "allOf": [
+                    {
+                        "if": {"properties": {"scheduler": {"const": "constant"}}},
+                        "then": {
+                            "properties": {
+                                "scheduler_params": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "maxProperties": 0
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "if": {"properties": {"scheduler": {"const": "linear"}}},
+                        "then": {
+                            "properties": {
+                                "scheduler_params": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "not": {"required": ["end_factor", "eta_min"]},
+                                    "properties": {
+                                        "start_factor": {"type": "number", "minimum": 0},
+                                        "end_factor": {"type": "number", "minimum": 0},
+                                        "eta_min": {"type": "number", "minimum": 0}
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "if": {"properties": {"scheduler": {"enum": ["cosine", "one_minus_sqrt"]}}},
+                        "then": {
+                            "properties": {
+                                "scheduler_params": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "eta_min": {"type": "number", "minimum": 0}
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "if": {"properties": {"scheduler": {"const": "expr"}}},
+                        "then": {
+                            "required": ["scheduler", "scheduler_params"],
+                            "properties": {
+                                "scheduler_params": {
+                                    "type": "object",
+                                    "required": ["expr"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "expr": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "maxLength": 128,
+                                            "pattern": "\\S"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ]
             }
         },
         "scheduler": {
             "type": "string",
             "oneOf": [
-                {"enum": ["step", "cosine", "plateau"]},
+                {"enum": ["step", "cosine", "plateau", "expr"]},
                 {
-                    "pattern": "^(?=[^>]*->)(?:\\s*(?:warmup\\(\\s*(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)(?:\\s*,\\s*start_factor\\s*=\\s*[+]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?)?|stable\\(\\s*(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)?|cosine\\(\\s*(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)(?:\\s*,\\s*eta_min\\s*=\\s*[+]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?)?)\\s*\\)\\s*(?:->(?=\\s*[a-z])|$))+$"
+                    "pattern": "^(?=[^>]*->)(?:\\s*(?:warmup\\(\\s*(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.]0*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)(?:\\s*,\\s*start_factor\\s*=\\s*[+]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?)?\\s*\\)|stable\\(\\s*(?:(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.]0*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)\\s*)?\\)|(?:linear|cosine|one_minus_sqrt)\\(\\s*(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.]0*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)(?:\\s*,\\s*eta_min\\s*=\\s*[+]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?)?\\s*\\))\\s*(?:->(?=\\s*[a-z])|$))+$"
                 }
             ],
             "description": "Learning rate scheduler"

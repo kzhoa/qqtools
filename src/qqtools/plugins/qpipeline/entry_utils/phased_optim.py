@@ -5,7 +5,6 @@ import hashlib
 import json
 import math
 import re
-import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, replace
 from decimal import Decimal
@@ -14,15 +13,23 @@ from typing import Any, Literal, Self
 
 from torch import Tensor, nn, optim
 
+from ._curve_expr import EXPR_CANONICAL_MAX, compile_cached_expr, eval_expr_factor, parse_and_canonicalize_expr
+from ._curve_expr import check_non_negative_finite as _float
 from .no_decay import build_param_groups
 
 OptimizerName = Literal["adamw", "adam", "sgd"]
-CurveName = Literal["constant", "linear", "cosine"]
+CurveName = Literal["constant", "linear", "cosine", "one_minus_sqrt", "expr"]
 
 _ADAM = {"weight_decay": 0.0, "betas": (0.9, 0.999), "eps": 1e-8, "amsgrad": False}
 _SGD = {"weight_decay": 0.0, "momentum": 0.0, "dampening": 0.0, "nesterov": False}
 _DEFAULTS = {"adamw": _ADAM, "adam": _ADAM, "sgd": _SGD}
-_CURVES = {"constant": set(), "linear": {"start_factor", "end_factor", "eta_min"}, "cosine": {"eta_min"}}
+_CURVES = {
+    "constant": set(),
+    "linear": {"start_factor", "end_factor", "eta_min"},
+    "cosine": {"eta_min"},
+    "one_minus_sqrt": {"eta_min"},
+    "expr": {"expr"},
+}
 _PHASE_KEYS = {
     "scheduler",
     "scheduler_params",
@@ -68,13 +75,6 @@ def _bool(value: Any, path: str) -> bool:
     return value
 
 
-def _float(value: Any, path: str) -> float:
-    if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
-        raise ValueError(f"{path} must be finite and non-negative")
-    result = float(value)
-    return 0.0 if result == 0.0 else result
-
-
 def _decay(value: Any, path: str) -> float:
     decay = _float(value, path)
     if not 0 < decay < 1:
@@ -117,7 +117,7 @@ def _phase_path(name: str) -> str:
 
 def _curve(value: Any, path: str) -> CurveName:
     if not isinstance(value, str) or value not in _CURVES:
-        raise ValueError(f"{path} must be constant, linear or cosine")
+        raise ValueError(f"{path} must be constant, linear, cosine, one_minus_sqrt or expr")
     return value
 
 
@@ -132,6 +132,7 @@ class OptimPhase:
     curve: CurveName
     start_lr: float
     end_lr: float
+    curve_expr: str | None = None
 
     def __post_init__(self) -> None:
         path = _phase_path(self.name)
@@ -147,6 +148,20 @@ class OptimPhase:
         _curve(self.curve, f"{path}.curve")
         object.__setattr__(self, "start_lr", _float(self.start_lr, f"{path}.start_lr"))
         object.__setattr__(self, "end_lr", _float(self.end_lr, f"{path}.end_lr"))
+        if self.curve == "expr":
+            if not isinstance(self.curve_expr, str):
+                raise ValueError(f"{path}.curve_expr must be a string")
+            if len(self.curve_expr) > EXPR_CANONICAL_MAX:
+                raise ValueError(f"{path}.curve_expr exceeds maximum length of {EXPR_CANONICAL_MAX} characters")
+            _, f0, f1, f_max = compile_cached_expr(self.curve_expr)
+            _float(params["lr"] * f_max, f"{path}.curve_expr")
+            if self.start_lr != _float(params["lr"] * f0, f"{path}.start_lr"):
+                raise ValueError(f"{path}.start_lr does not match curve_expr at u=0")
+            if self.end_lr != _float(params["lr"] * f1, f"{path}.end_lr"):
+                raise ValueError(f"{path}.end_lr does not match curve_expr at u=1")
+            return
+        if self.curve_expr is not None:
+            raise ValueError(f"{path}.curve_expr is only allowed when curve is expr")
         if self.curve != "linear" and self.start_lr != params["lr"]:
             raise ValueError(f"{path}.start_lr must match optimizer_params.lr")
         if self.curve == "linear" and self.start_lr != 0.0:
@@ -154,7 +169,7 @@ class OptimPhase:
                 raise ValueError(f"{path}.start_lr requires a finite start_factor")
         if self.curve == "constant" and self.start_lr != self.end_lr:
             raise ValueError(f"{path}.end_lr must equal start_lr")
-        if self.curve == "cosine" and self.end_lr > self.start_lr:
+        if self.curve in ("cosine", "one_minus_sqrt") and self.end_lr > self.start_lr:
             raise ValueError(f"{path}.scheduler_params.eta_min exceeds start_lr")
 
 
@@ -230,23 +245,37 @@ class OptimPhasePlan:
             return f"switch:{previous.optimizer}->{phase.optimizer}"
         return f"reset:{phase.optimizer}" if phase.reset_optimizer else "keep"
 
-    def lr_at(self, completed_steps: int) -> float:
-        i = self.phase_index_at(completed_steps)
-        phase = self.phases[i]
+    def _lr_at_index(self, index: int, completed_steps: int) -> float:
+        phase = self.phases[index]
         if completed_steps == self.budget:
             return phase.end_lr
-        start = self.phases[i - 1].end_step if i else 0
+        start = self.phases[index - 1].end_step if index else 0
         t, duration = completed_steps - start, phase.end_step - start
         if not t or phase.curve == "constant":
             return phase.start_lr
         if phase.curve == "linear":
             return phase.start_lr + (phase.end_lr - phase.start_lr) * (t / duration)
+        if phase.curve == "one_minus_sqrt":
+            return phase.end_lr + (phase.start_lr - phase.end_lr) * (1.0 - math.sqrt(t / duration))
+        if phase.curve == "expr":
+            u = t / duration
+            tree, _, _, _ = compile_cached_expr(phase.curve_expr)
+            context = f"optim.phases.{phase.name} completed_steps={completed_steps} duration={duration} u={u!r}"
+            factor = eval_expr_factor(tree, u, context)
+            return _float(phase.optimizer_params["lr"] * factor, context)
         return phase.end_lr + 0.5 * (phase.start_lr - phase.end_lr) * (1 + math.cos(math.pi * t / duration))
+
+    def lr_at(self, completed_steps: int) -> float:
+        return self._lr_at_index(self.phase_index_at(completed_steps), completed_steps)
 
     def to_dict(self) -> dict[str, Any]:
         phases = []
         for phase in self.phases:
-            item = {field.name: getattr(phase, field.name) for field in fields(phase)}
+            item = {
+                field.name: getattr(phase, field.name)
+                for field in fields(phase)
+                if field.name != "curve_expr" or phase.curve_expr is not None
+            }
             params = dict(phase.optimizer_params)
             if "betas" in params:
                 params["betas"] = list(params["betas"])
@@ -260,10 +289,12 @@ class OptimPhasePlan:
         if not isinstance(data["phases"], list):
             raise ValueError("plan.phases must be a list")
         phases = []
-        required = {field.name for field in fields(OptimPhase)}
+        base = {field.name for field in fields(OptimPhase) if field.name != "curve_expr"}
         for i, item in enumerate(data["phases"]):
             path = f"plan.phases[{i}]"
-            _keys(_mapping(item, path), required, path, exact=True)
+            mapping = _mapping(item, path)
+            required = base | {"curve_expr"} if mapping.get("curve") == "expr" else base
+            _keys(mapping, required, path, exact=True)
             phases.append(OptimPhase(**item))
         return cls(tuple(phases))
 
@@ -349,8 +380,13 @@ def _timeline(phases: Mapping, budget: int, epoch: int | None) -> list[int]:
     return ends
 
 
-def _endpoints(curve: CurveName, anchor: float, params: Mapping, path: str) -> tuple[float, float]:
-    _keys(params, _CURVES[curve], path)
+def _resolve_curve(curve: CurveName, anchor: float, params: Mapping, path: str) -> tuple[float, float, str | None]:
+    _keys(params, _CURVES[curve], path, exact=curve == "expr")
+    if curve == "expr":
+        expr_path = f"{path}.expr"
+        curve_expr, _ = parse_and_canonicalize_expr(params["expr"], expr_path)
+        _, f0, f1, _ = compile_cached_expr(curve_expr)
+        return _float(anchor * f0, expr_path), _float(anchor * f1, expr_path), curve_expr
     if "eta_min" in params and "end_factor" in params:
         raise ValueError(f"{path}.eta_min and end_factor are mutually exclusive")
 
@@ -359,14 +395,20 @@ def _endpoints(curve: CurveName, anchor: float, params: Mapping, path: str) -> t
         return _float(anchor * _float(params.get(key, 1), field), field)
 
     start = scaled("start_factor")
-    if "eta_min" in params or curve == "cosine":
-        return start, _float(params.get("eta_min", 0), f"{path}.eta_min")
-    return start, scaled("end_factor")
+    if "eta_min" in params or curve in ("cosine", "one_minus_sqrt"):
+        return start, _float(params.get("eta_min", 0), f"{path}.eta_min"), None
+    return start, scaled("end_factor"), None
 
 
 def _scheduler_phases(scheduler: str) -> dict[str, dict[str, Any]]:
     """Translate a pipeline into ordinary phase patches before timeline validation."""
-    functions = {"warmup": ("linear", "start_factor"), "stable": ("constant", None), "cosine": ("cosine", "eta_min")}
+    functions = {
+        "warmup": ("linear", "start_factor"),
+        "stable": ("constant", None),
+        "linear": ("linear", "eta_min"),
+        "cosine": ("cosine", "eta_min"),
+        "one_minus_sqrt": ("one_minus_sqrt", "eta_min"),
+    }
     phases = {}
     for i, stage in enumerate(scheduler.split("->")):
         path = f"optim.scheduler stage {i + 1}"
@@ -409,7 +451,8 @@ def compile_optim_phase_plan(
     """Resolve ordered phase patches against a caller-supplied optimizer update budget.
 
     An arrow-separated scheduler may combine warmup(duration, start_factor=0.0),
-    stable(duration) and cosine(duration, eta_min=0.0). Only stable() can fill
+    stable(duration), linear(duration, eta_min=0.0), cosine(duration, eta_min=0.0)
+    and one_minus_sqrt(duration, eta_min=0.0). Only stable() can fill
     the remaining budget. Warmup ramps to the anchor learning rate.
     """
     _positive(effective_budget, "effective_budget")
@@ -454,29 +497,55 @@ def compile_optim_phase_plan(
         anchor = _float(params["lr"], f"{path}.optimizer_params.lr")
         curve = _curve(config.get("scheduler"), f"{path}.scheduler")
         schedule = _patch(config, "scheduler_params", path)
-        start_lr, end_lr = _endpoints(curve, anchor, schedule, f"{path}.scheduler_params")
+        start_lr, end_lr, curve_expr = _resolve_curve(curve, anchor, schedule, f"{path}.scheduler_params")
         if "ema_decay" in config:
             if decay is not None:
                 decay = _decay(config["ema_decay"], f"{path}.ema_decay")
             elif config["ema_decay"] is not None:
                 raise ValueError(f"{path}.ema_decay requires optim.ema_params.ema")
         phase = OptimPhase(
-            name, end, current, params, config.get("reset_optimizer", False), decay, curve, start_lr, end_lr
+            name,
+            end,
+            current,
+            params,
+            config.get("reset_optimizer", False),
+            decay,
+            curve,
+            start_lr,
+            end_lr,
+            curve_expr=curve_expr,
         )
         phases.append(phase)
         optimizer = current
     return OptimPhasePlan(tuple(phases))
 
 
+def _format_entry(prev_end: float | None, curr_start: float) -> str:
+    if prev_end is None or prev_end == curr_start:
+        return "—"
+    if prev_end > 0.0:
+        pct = (curr_start - prev_end) / prev_end * 100.0
+        if math.isfinite(pct):
+            if abs(pct) < 0.01:
+                return "≠ (<0.01%)"
+            return f"{'↑' if pct > 0 else '↓'} {abs(pct):.2f}%"
+    delta = curr_start - prev_end
+    return f"{'↑' if delta > 0 else '↓'} {delta:+g}"
+
+
 def format_plan_summary(plan: OptimPhasePlan) -> str:
-    lines = ["phase | steps | optimizer | curve | start LR | end LR | EMA"]
+    lines = ["phase | steps | optimizer | curve | start LR | end LR | entry | EMA"]
     start = 0
+    prev_end: float | None = None
     for phase in plan.phases:
+        curve_label = f"expr({phase.curve_expr})" if phase.curve == "expr" else phase.curve
+        entry = _format_entry(prev_end, phase.start_lr)
         lines.append(
-            f"{phase.name} | [{start}, {phase.end_step}) | {phase.optimizer} | {phase.curve} | "
-            f"{phase.start_lr:g} | {phase.end_lr:g} | {phase.ema_decay if phase.ema_decay is not None else '-'}"
+            f"{phase.name} | [{start}, {phase.end_step}) | {phase.optimizer} | {curve_label} | "
+            f"{phase.start_lr:g} | {phase.end_lr:g} | {entry} | {phase.ema_decay if phase.ema_decay is not None else '-'}"
         )
         start = phase.end_step
+        prev_end = phase.end_lr
     return "\n".join(lines)
 
 
@@ -610,7 +679,7 @@ class OptimPhaseController:
         self._phase_index = plan.phase_index_at(step)
         self._set_ema_decay = set_ema_decay
         phase = plan.phases[self._phase_index]
-        lr = plan.lr_at(step)
+        lr = plan._lr_at_index(self._phase_index, step)
         self._optimizer = self._build_optimizer(phase, lr)
         if state is not None:
             self.optimizer.load_state_dict(copy.deepcopy(dict(state)))
@@ -680,11 +749,27 @@ class OptimPhaseController:
                 _validate_in_place(parent, child)
         return cls(_FACTORY, plan=plan, groups=groups, step=global_step, set_ema_decay=set_ema_decay, state=state)
 
-    def _drop_optimizer(self) -> None:
-        old = self.optimizer
-        old.zero_grad(set_to_none=True)
+    def _drop_optimizer(self, *, primary_error: BaseException | None = None) -> None:
+        old = self._optimizer
+        if old is None:
+            return
         self._optimizer = None
-        old.state.clear()
+        cleanup_errors: list[BaseException] = []
+        for step_name, action in (
+            ("zero_grad", lambda: old.zero_grad(set_to_none=True)),
+            ("state.clear", old.state.clear),
+        ):
+            try:
+                action()
+            except Exception as exc:
+                cleanup_errors.append(exc)
+                if primary_error is not None:
+                    primary_error.add_note(f"Optimizer cleanup {step_name} failed: {exc!r}")
+        if primary_error is None and cleanup_errors:
+            err = cleanup_errors[0]
+            for extra in cleanup_errors[1:]:
+                err.add_note(f"Additional optimizer cleanup failure: {extra!r}")
+            raise err
 
     def _rebuild_optimizer(self, phase: OptimPhase) -> None:
         self._drop_optimizer()
@@ -738,21 +823,25 @@ class OptimPhaseController:
         if self._completed_steps >= self._plan.budget:
             raise RuntimeError("Optimization budget exhausted")
         self._completed_steps += 1
-        index = self._plan.phase_index_at(self._completed_steps)
-        lr = self._plan.lr_at(self._completed_steps)
-        if index == self._phase_index:
-            for group in self.optimizer.param_groups:
-                group["lr"] = lr
-            return
-        previous = self._plan.phases[self._phase_index]
-        phase = self._plan.phases[index]
-        self._phase_index = index
-        if phase.optimizer != previous.optimizer or phase.reset_optimizer:
-            self._rebuild_optimizer(phase)
-        else:
-            self._apply_phase(phase, lr)
-        if self._set_ema_decay is not None and phase.ema_decay != previous.ema_decay:
-            self._set_ema_decay(phase.ema_decay)
+        try:
+            index = self._plan.phase_index_at(self._completed_steps)
+            lr = self._plan._lr_at_index(index, self._completed_steps)
+            if index == self._phase_index:
+                for group in self.optimizer.param_groups:
+                    group["lr"] = lr
+                return
+            previous = self._plan.phases[self._phase_index]
+            phase = self._plan.phases[index]
+            self._phase_index = index
+            if phase.optimizer != previous.optimizer or phase.reset_optimizer:
+                self._rebuild_optimizer(phase)
+            else:
+                self._apply_phase(phase, lr)
+            if self._set_ema_decay is not None and phase.ema_decay != previous.ema_decay:
+                self._set_ema_decay(phase.ema_decay)
+        except Exception as exc:
+            self._drop_optimizer(primary_error=exc)
+            raise
 
     def phase_state_dict(self) -> dict[str, Any]:
         phase = self._plan.phases[self._phase_index]

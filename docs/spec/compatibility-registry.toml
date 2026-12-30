@@ -1,4 +1,4 @@
-next_id = 43
+next_id = 44
 
 [[items]]
 id = "QQTOOLS-COMPAT-0033"
@@ -54,4 +54,21 @@ transition_purged_in = "1.6.0"
 marker = "QQTOOLS-COMPAT-0042"
 owner = "qpipeline"
 verification = ["tests/unit/torch/test_qema.py", "tests/integration/functional/test_runner/test_ema.py"]
+extensions = []
+
+[[items]]
+id = "QQTOOLS-COMPAT-0043"
+component = "qpipeline.scheduler.lambda"
+kind = "public_api"
+status = "compatibility_active"
+summary = "Standard-mode scheduler 'lambda' (get_lambda_lr) emits FutureWarning (with a trusted-input warning before evaluating top-level string lr_lambda) and will be removed in 1.6.0; use standard-mode scheduler 'expr' (with T_max), optim.phases scheduler 'expr', or pass a pre-built PyTorch scheduler to train_runner()."
+introduced_in = "1.5.5"
+legacy_removed_in = "1.6.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0043"
+owner = "qpipeline"
+verification = [
+  "tests/unit/plugins/qpipeline/test_scheduler_config.py",
+  "tests/integration/functional/test_qpipeline/test_entry_utils_config_flow.py",
+]
 extensions = []

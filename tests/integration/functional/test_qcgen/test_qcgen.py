@@ -494,3 +494,226 @@ def test_early_stop_enabled_schema():
     assert schema["if"] == {"properties": {"enabled": {"const": False}}, "required": ["enabled"]}
     assert schema["then"] == {}
     assert schema["else"]["required"] == ["target", "patience"]
+
+
+def test_lr_scheduler_pt_removes_lambda():
+    from qqtools.plugins.qConfigGen.pts.lrSchedulerPt import (
+        LR_SCHEDULER_DEFAULTS,
+        LR_SCHEDULER_PARAMS,
+        SCHEDULER_DESCRIPTIONS,
+        prompt_lr_scheduler_params,
+    )
+
+    assert "lambda" not in LR_SCHEDULER_PARAMS
+    assert "lambda" not in LR_SCHEDULER_DEFAULTS
+    assert "lambda" not in SCHEDULER_DESCRIPTIONS
+
+    prompt_values = [
+        "yes",
+        "lambda",
+        "step",
+        "",
+        "",
+        "",
+        "no",
+    ]
+    with (
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt", side_effect=prompt_values),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text") as mock_print,
+    ):
+        result = prompt_lr_scheduler_params()
+
+    assert result["scheduler"] == "step"
+    printed = " ".join(" ".join(str(a) for a in call.args) for call in mock_print.call_args_list)
+    assert "'lambda' is not supported" in printed
+
+
+def test_scheduler_json_marks_lambda_deprecated():
+    definitions = Path(__file__).resolve().parents[4] / "src/qqtools/plugins/qConfigGen/schemas/definitions"
+    schema = json.loads((definitions / "scheduler.json").read_text())
+    lambda_branch = next(branch for branch in schema["oneOf"] if "lr_lambda" in branch.get("properties", {}))
+
+    assert "deprecated" in lambda_branch["description"].lower()
+    assert "1.6.0" in lambda_branch["description"]
+    lr_lambda_desc = lambda_branch["properties"]["lr_lambda"]["description"]
+    assert "deprecated" in lr_lambda_desc.lower()
+    assert "1.6.0" in lr_lambda_desc
+    assert "eval()" in lr_lambda_desc
+
+
+def test_lr_scheduler_pt_supports_expr():
+    from qqtools.plugins.qConfigGen.pts.lrSchedulerPt import (
+        LR_SCHEDULER_DEFAULTS,
+        LR_SCHEDULER_PARAMS,
+        SCHEDULER_DESCRIPTIONS,
+        parse_scheduler_input,
+        prompt_lr_scheduler_params,
+    )
+
+    assert LR_SCHEDULER_PARAMS["expr"] == ["expr", "T_max"]
+    assert LR_SCHEDULER_DEFAULTS["expr"] == {"expr": "1 / sqrt(1 + 9 * u)", "T_max": 100}
+    assert "Safe AST" in SCHEDULER_DESCRIPTIONS["expr"]
+    assert parse_scheduler_input("1 - sqrt(u)", "1 / sqrt(1 + 9 * u)") == "1 - sqrt(u)"
+
+    # Default values
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
+            side_effect=["yes", "expr", "", "", "", "no"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
+    ):
+        result = prompt_lr_scheduler_params()
+
+    assert result == {
+        "scheduler": "expr",
+        "scheduler_params": {
+            "expr": "1 / sqrt(1 + 9 * u)",
+            "T_max": 100,
+            "step_on": "optimizer_step",
+        },
+    }
+
+    # Custom expression and T_max
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
+            side_effect=["yes", "expr", "1 - sqrt(u)", "25", "valid_end", "no"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
+    ):
+        custom = prompt_lr_scheduler_params()
+
+    assert custom == {
+        "scheduler": "expr",
+        "scheduler_params": {
+            "expr": "1 - sqrt(u)",
+            "T_max": 25,
+            "step_on": "valid_end",
+        },
+    }
+
+
+def _validate_safe_expr_schema(payload: dict, branch: dict) -> bool:
+    """Deterministic Draft-07 subset evaluator for the qSafeExprLR branch."""
+    import re
+
+    def _matches(value, subschema: dict) -> bool:
+        expected_type = subschema.get("type")
+        if expected_type == "integer":
+            if type(value) is not int:
+                return False
+            if "minimum" in subschema and value < subschema["minimum"]:
+                return False
+        elif expected_type == "string":
+            if not isinstance(value, str):
+                return False
+            if "minLength" in subschema and len(value) < subschema["minLength"]:
+                return False
+            if "maxLength" in subschema and len(value) > subschema["maxLength"]:
+                return False
+            if "pattern" in subschema and re.search(subschema["pattern"], value) is None:
+                return False
+            if "enum" in subschema and value not in subschema["enum"]:
+                return False
+        if "const" in subschema and value != subschema["const"]:
+            return False
+        if "oneOf" in subschema:
+            return sum(_matches(value, option) for option in subschema["oneOf"]) == 1
+        return True
+
+    if not isinstance(payload, dict):
+        return False
+    if any(key not in payload for key in branch["required"]):
+        return False
+    if branch.get("additionalProperties") is False and set(payload) - set(branch["properties"]):
+        return False
+    for key, value in payload.items():
+        if not _matches(value, branch["properties"][key]):
+            return False
+    if_schema = branch.get("if")
+    if if_schema is not None:
+        if_req = if_schema.get("required", [])
+        if_match = all(k in payload for k in if_req) and all(
+            _matches(payload[k], prop_schema)
+            for k, prop_schema in if_schema.get("properties", {}).items()
+            if k in payload
+        )
+        if if_match:
+            for k, prop_schema in branch.get("then", {}).get("properties", {}).items():
+                if k in payload and not _matches(payload[k], prop_schema):
+                    return False
+    return True
+
+
+def test_scheduler_json_supports_safe_expr_lr():
+    from qqtools.plugins.qConfigGen.pts.lrSchedulerPt import prompt_lr_scheduler_params
+
+    definitions = Path(__file__).resolve().parents[4] / "src/qqtools/plugins/qConfigGen/schemas/definitions"
+    schema = json.loads((definitions / "scheduler.json").read_text())
+    expr_branch = next(branch for branch in schema["oneOf"] if "expr" in branch.get("properties", {}))
+
+    assert expr_branch["required"] == ["expr", "T_max"]
+    assert expr_branch["additionalProperties"] is False
+    assert expr_branch["description"] == "qSafeExprLR scheduler parameters"
+    assert expr_branch["properties"]["expr"]["type"] == "string"
+    assert expr_branch["properties"]["expr"]["minLength"] == 1
+    assert expr_branch["properties"]["expr"]["maxLength"] == 128
+    assert expr_branch["properties"]["expr"]["pattern"] == r"\S"
+    assert expr_branch["properties"]["expr"]["default"] == "1 / sqrt(1 + 9 * u)"
+    assert expr_branch["properties"]["step_on"] == {
+        "type": "string",
+        "enum": ["optimizer_step", "valid_end"],
+        "default": "optimizer_step",
+    }
+    assert expr_branch["properties"]["T_max"]["oneOf"][0] == {"type": "integer", "minimum": 1, "default": 100}
+
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
+            side_effect=["yes", "expr", "", "", "", "no"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
+    ):
+        default_payload = prompt_lr_scheduler_params()["scheduler_params"]
+
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
+            side_effect=["yes", "expr", "1 - sqrt(u)", "25", "valid_end", "no"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
+    ):
+        valid_end_payload = prompt_lr_scheduler_params()["scheduler_params"]
+
+    valid_payloads = [
+        default_payload,
+        valid_end_payload,
+        {"expr": "1 - sqrt(u)", "T_max": "2epoch"},
+        {"expr": "1 - sqrt(u)", "T_max": "0.5epoch", "step_on": "optimizer_step"},
+    ]
+    invalid_payloads = [
+        {"expr": "1 - sqrt(u)", "T_max": "2epoch", "step_on": "valid_end"},
+        {"expr": "1 - sqrt(u)", "T_max": "0.5EPOCH", "step_on": "optimizer_step"},
+        {"expr": "1 - sqrt(u)", "T_max": "0epoch"},
+        {"expr": "1 - sqrt(u)", "T_max": 0},
+        {"expr": "   ", "T_max": 10},
+        {"expr": "1 - sqrt(u)", "T_max": 10, "step_on": "batch_end"},
+        {"expr": "1 - sqrt(u)", "T_max": 10, "extra": 1},
+    ]
+
+    for payload in valid_payloads:
+        assert _validate_safe_expr_schema(payload, expr_branch) is True, payload
+    for payload in invalid_payloads:
+        assert _validate_safe_expr_schema(payload, expr_branch) is False, payload
+
+    try:
+        import jsonschema
+    except ImportError:
+        return
+
+    validator = jsonschema.Draft7Validator(expr_branch)
+    for payload in valid_payloads:
+        assert validator.is_valid(payload), (payload, list(validator.iter_errors(payload)))
+    for payload in invalid_payloads:
+        assert not validator.is_valid(payload), payload

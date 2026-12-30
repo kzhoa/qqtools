@@ -1,6 +1,19 @@
-import pytest
+import json
+import math
 
-from qqtools.plugins.qpipeline.entry_utils.scheduler import SchedulerConfig, WarmupConfig, get_lambda_lr
+import pytest
+import torch
+
+from qqtools.plugins.qpipeline.entry_utils.scheduler import (
+    CANONICAL_SCHEDULER_NAMES,
+    SCHEDULER_GETTERS,
+    SchedulerConfig,
+    WarmupConfig,
+    get_expr_lr,
+    get_lambda_lr,
+    qSafeExprLR,
+    qWarmupScheduler,
+)
 
 
 def test_warmup_config_rejects_invalid_factor() -> None:
@@ -14,5 +27,399 @@ def test_scheduler_config_rejects_unknown_name() -> None:
 
 
 def test_get_lambda_lr_rejects_expression_that_cannot_be_evaluated() -> None:
-    with pytest.raises(ValueError, match="Failed to evaluate lr_lambda string"):
-        get_lambda_lr({"lr_lambda": "lambda epoch: ("}, object())
+    with pytest.warns(FutureWarning, match=r"1\.6\.0") as record:
+        with pytest.raises(ValueError, match="Failed to evaluate lr_lambda string"):
+            get_lambda_lr({"lr_lambda": "lambda epoch: ("}, object())
+
+    assert len(record) == 1
+    message = str(record[0].message)
+    assert "eval()" in message
+    assert "trusted inputs" in message
+
+
+def test_get_lambda_lr_warns_for_string_callable_and_callable_list() -> None:
+    model = torch.nn.Linear(2, 1)
+
+    opt_str = torch.optim.SGD(model.parameters(), lr=1.0e-3)
+    with pytest.warns(FutureWarning, match=r"1\.6\.0") as rec_str:
+        sched_str = get_lambda_lr({"lr_lambda": "lambda epoch: 0.95 ** epoch"}, opt_str)
+    assert isinstance(sched_str, torch.optim.lr_scheduler.LambdaLR)
+    assert len(rec_str) == 1
+    assert "eval()" in str(rec_str[0].message)
+    assert "trusted inputs" in str(rec_str[0].message)
+
+    opt_fn = torch.optim.SGD(model.parameters(), lr=1.0e-3)
+    with pytest.warns(FutureWarning, match=r"1\.6\.0") as rec_fn:
+        sched_fn = get_lambda_lr({"lr_lambda": lambda epoch: 0.95**epoch}, opt_fn)
+    assert isinstance(sched_fn, torch.optim.lr_scheduler.LambdaLR)
+    assert len(rec_fn) == 1
+    assert "eval()" not in str(rec_fn[0].message)
+    assert "trusted inputs" not in str(rec_fn[0].message)
+
+    opt_list = torch.optim.SGD(model.parameters(), lr=1.0e-3)
+    with pytest.warns(FutureWarning, match=r"1\.6\.0") as rec_list:
+        sched_list = get_lambda_lr({"lr_lambda": [lambda epoch: 0.95**epoch]}, opt_list)
+    assert isinstance(sched_list, torch.optim.lr_scheduler.LambdaLR)
+    assert len(rec_list) == 1
+    assert "eval()" not in str(rec_list[0].message)
+    assert "trusted inputs" not in str(rec_list[0].message)
+
+
+def test_get_lambda_lr_does_not_eval_list_of_strings() -> None:
+    model = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-3)
+
+    with pytest.warns(FutureWarning, match=r"1\.6\.0") as record:
+        with pytest.raises((TypeError, ValueError)):
+            get_lambda_lr({"lr_lambda": ["lambda epoch: 0.95 ** epoch"]}, optimizer)
+
+    assert len(record) == 1
+    message = str(record[0].message)
+    assert "eval()" not in message
+    assert "trusted inputs" not in message
+
+
+def test_get_lambda_lr_warns_before_missing_key_error() -> None:
+    model = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-3)
+
+    with pytest.warns(FutureWarning, match=r"1\.6\.0") as record:
+        with pytest.raises(KeyError, match="lr_lambda"):
+            get_lambda_lr({}, optimizer)
+
+    assert len(record) == 1
+    message = str(record[0].message)
+    assert "eval()" not in message
+    assert "trusted inputs" not in message
+
+
+def test_get_lambda_lr_warning_mentions_standard_expr() -> None:
+    model = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-3)
+
+    with pytest.warns(FutureWarning, match=r"1\.6\.0") as record:
+        with pytest.raises(KeyError, match="lr_lambda"):
+            get_lambda_lr({}, optimizer)
+
+    message = str(record[0].message)
+    assert "scheduler 'expr'" in message
+    assert "T_max" in message
+
+
+def _make_sgd(lrs=(1.0,)):
+    params = [{"params": [torch.nn.Parameter(torch.zeros(1))], "lr": lr} for lr in lrs]
+    return torch.optim.SGD(params)
+
+
+@pytest.mark.parametrize(
+    ("expr", "fn"),
+    [
+        ("1 - sqrt(u)", lambda u: 1.0 - math.sqrt(u)),
+        ("1 / sqrt(1 + 9 * u)", lambda u: 1.0 / math.sqrt(1.0 + 9.0 * u)),
+        ("exp(-5 * u)", lambda u: math.exp(-5.0 * u)),
+    ],
+)
+def test_safe_expr_lr_exact_steps_and_clamp(expr: str, fn) -> None:
+    assert CANONICAL_SCHEDULER_NAMES["expr"] == "qSafeExprLR"
+    assert SCHEDULER_GETTERS["expr"] is get_expr_lr
+
+    optimizer = _make_sgd((2.0, 0.5))
+    scheduler = get_expr_lr({"expr": expr, "T_max": 4}, optimizer)
+    assert isinstance(scheduler, qSafeExprLR)
+
+    for step in range(4):
+        u = step / 4.0
+        expected = [2.0 * fn(u), 0.5 * fn(u)]
+        assert scheduler.get_last_lr() == pytest.approx(expected)
+        assert [g["lr"] for g in optimizer.param_groups] == pytest.approx(expected)
+        optimizer.step()
+        scheduler.step()
+
+    # Step == T_max and step > T_max clamp u = 1.0
+    expected_end = [2.0 * fn(1.0), 0.5 * fn(1.0)]
+    for _ in range(3):
+        assert scheduler.get_last_lr() == pytest.approx(expected_end)
+        optimizer.step()
+        scheduler.step()
+
+
+def test_safe_expr_lr_zero_base_lr() -> None:
+    optimizer = _make_sgd((0.0,))
+    scheduler = get_expr_lr({"expr": "1 - sqrt(u)", "T_max": 3}, optimizer)
+    for _ in range(4):
+        assert scheduler.get_last_lr() == [0.0]
+        optimizer.step()
+        scheduler.step()
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"expr": "1 - u"},
+        {"T_max": 4},
+        {"expr": "1 - u", "T_max": 4, "eta_min": 0.0},
+        {"expr": "1 - u", "T_max": 0},
+        {"expr": "1 - u", "T_max": -2},
+        {"expr": "1 - u", "T_max": True},
+        {"expr": "1 - u", "T_max": 4.0},
+        {"expr": 123, "T_max": 4},
+        {"expr": "", "T_max": 4},
+        {"expr": "a" * 129, "T_max": 4},
+        {"expr": "__import__('os')", "T_max": 4},
+        {"expr": "u - 1", "T_max": 4},
+        {"expr": "1 / (u - 0.5)", "T_max": 4},
+    ],
+)
+def test_get_expr_lr_rejects_invalid_params_without_mutating_optimizer(params) -> None:
+    optimizer = _make_sgd((1.0e-3,))
+    before = [dict(g) for g in optimizer.param_groups]
+    with pytest.raises(ValueError):
+        get_expr_lr(params, optimizer)
+    after = [dict(g) for g in optimizer.param_groups]
+    assert after == before
+
+
+def test_safe_expr_lr_rejects_scaled_overflow_without_mutating_optimizer() -> None:
+    optimizer = _make_sgd((1e308,))
+    before = [dict(g) for g in optimizer.param_groups]
+    with pytest.raises(ValueError, match="optim.scheduler_params.expr"):
+        qSafeExprLR(optimizer, expr="100", T_max=2)
+    after = [dict(g) for g in optimizer.param_groups]
+    assert after == before
+
+
+def test_safe_expr_lr_runtime_unsampled_singularity_reports_context() -> None:
+    optimizer = _make_sgd((1.0,))
+    scheduler = qSafeExprLR(optimizer, expr="1 / abs(2 / 3 - u)", T_max=3)
+    # step 0 -> 1 -> 2 hits u = 2/3
+    optimizer.step()
+    scheduler.step()
+    optimizer.step()
+    with pytest.raises(ValueError, match=r"expr=.*step=2.*T_max=3.*u="):
+        scheduler.step()
+
+
+def test_safe_expr_lr_state_dict_plain_primitives_and_fail_closed_load() -> None:
+    optimizer = _make_sgd((2.0, 0.5))
+    scheduler = qSafeExprLR(optimizer, expr="1  -  sqrt( u )", T_max=4)
+    optimizer.step()
+    scheduler.step()
+    saved = scheduler.state_dict()
+    assert json.loads(json.dumps(saved)) == saved
+    assert saved["curve_expr"] == "1.0 - sqrt(u)"
+    assert saved["T_max"] == 4
+    assert saved["last_epoch"] == 1
+
+    # Round-trip into a fresh scheduler
+    opt2 = _make_sgd((2.0, 0.5))
+    sched2 = qSafeExprLR(opt2, expr="1.0", T_max=10)
+    sched2.load_state_dict(saved)
+    assert sched2.curve_expr == saved["curve_expr"]
+    assert sched2.T_max == 4
+    assert sched2.last_epoch == 1
+    assert sched2.get_lr() == pytest.approx(scheduler.get_lr())
+
+    # Fail-closed rejection leaves sched2 untouched
+    before = sched2.state_dict()
+    bad_states = [
+        "not-a-dict",
+        {**saved, "curve_expr": "1 - sqrt(u)"},  # non-canonical
+        {**saved, "curve_expr": "__import__('os')"},  # unsafe
+        {**saved, "curve_expr": "1.0" + " " * 300},  # too long
+        {**saved, "T_max": 0},
+        {**saved, "T_max": True},
+        {**saved, "last_epoch": -2},
+        {**saved, "last_epoch": 1.0},
+        {**saved, "base_lrs": [1.0]},  # mismatched count
+        {**saved, "base_lrs": [-1.0, 0.5]},  # negative
+        {**saved, "curve_expr": "100.0", "base_lrs": [1e308, 0.5]},  # scaled overflow
+    ]
+    for bad in bad_states:
+        with pytest.raises(ValueError):
+            sched2.load_state_dict(bad)
+        assert sched2.state_dict() == before
+
+    # Single-group scheduler checks exact allowlist & internal PyTorch field validation
+    opt1 = _make_sgd((1.0,))
+    sched1 = qSafeExprLR(opt1, expr="1.0 - sqrt(u)", T_max=4)
+    opt1.step()
+    sched1.step()
+    saved1 = sched1.state_dict()
+    before1 = sched1.state_dict()
+    bad_single_states = [
+        {**saved1, "optimizer": None},
+        {**saved1, "get_lr": 1},
+        {**saved1, "_step_count": None},
+        {k: v for k, v in saved1.items() if k != "_last_lr"},
+        {**saved1, "_last_lr": [0.999]},
+        {**saved1, "_last_lr": [float("nan")]},
+        {**saved1, "_last_lr": [-0.1]},
+        {**saved1, "_last_lr": [0.1, 0.2]},
+        {
+            **saved1,
+            "curve_expr": "1.0 / abs(2.0 / 3.0 - u)",
+            "T_max": 3,
+            "last_epoch": 2,
+            "_last_lr": [1.0],
+        },
+    ]
+    for bad in bad_single_states:
+        with pytest.raises(ValueError):
+            sched1.load_state_dict(bad)
+        assert sched1.state_dict() == before1
+
+
+@pytest.mark.parametrize("step_on", ["optimizer_step", "valid_end"])
+def test_qwarmup_scheduler_wraps_safe_expr_lr(step_on: str) -> None:
+    optimizer = _make_sgd((1.0,))
+    main = get_expr_lr({"expr": "1 - sqrt(u)", "T_max": 4}, optimizer)
+    wrapped = qWarmupScheduler(optimizer, warmup_steps=2, warmup_factor=0.5, main_scheduler=main, step_on=step_on)
+    assert wrapped.step_on == step_on
+
+    # Warmup steps
+    optimizer.step()
+    wrapped.step_after_optimizer_update()
+    optimizer.step()
+    wrapped.step_after_optimizer_update()
+    assert wrapped.current_step == 2
+
+    # Main step
+    if step_on == "optimizer_step":
+        optimizer.step()
+        wrapped.step_after_optimizer_update()
+        assert main.last_epoch == 1
+    else:
+        optimizer.step()
+        wrapped.step_after_optimizer_update()
+        assert main.last_epoch == 0
+        wrapped.step_main()
+        assert main.last_epoch == 1
+
+    saved = wrapped.state_dict()
+    assert json.loads(json.dumps(saved)) == saved
+
+    opt2 = _make_sgd((1.0,))
+    main2 = get_expr_lr({"expr": "1 - sqrt(u)", "T_max": 4}, opt2)
+    wrapped2 = qWarmupScheduler(opt2, warmup_steps=2, warmup_factor=0.5, main_scheduler=main2, step_on=step_on)
+    wrapped2.load_state_dict(saved)
+    assert wrapped2.current_step == wrapped.current_step
+    assert main2.last_epoch == main.last_epoch
+
+    # Fail-closed rejection when 'main' or wrapper fields are invalid leaves wrapper untouched
+    before_step = wrapped2.current_step
+    before_step_on = wrapped2.step_on
+    before_warmup = wrapped2.warmup_scheduler.state_dict()
+    before_main = wrapped2.main_scheduler.state_dict()
+    bad_wrapped_states = [
+        {k: v for k, v in saved.items() if k != "main"},
+        {"main": saved["main"]},
+        {**saved, "main": None},
+        {**saved, "main": {**saved["main"], "optimizer": None}},
+        {**saved, "main": {**saved["main"], "T_max": 0}},
+        {**saved, "main": {**saved["main"], "T_max": 20}, "warmup": 42},
+        {**saved, "warmup": None},
+        {**saved, "warmup": {**saved["warmup"], "optimizer": None}},
+        {**saved, "step_on": "batch_end"},
+        {**saved, "step_on": None},
+        {**saved, "current_step": -1},
+        {**saved, "current_step": 99},
+        {**saved, "_is_plateau": True},
+    ]
+    for bad in bad_wrapped_states:
+        with pytest.raises(ValueError):
+            wrapped2.load_state_dict(bad)
+        assert wrapped2.current_step == before_step
+        assert wrapped2.step_on == before_step_on
+        assert wrapped2.warmup_scheduler.state_dict() == before_warmup
+        assert wrapped2.main_scheduler.state_dict() == before_main
+        assert wrapped2.main_scheduler.T_max == 4
+
+    # re_init resets base_lr and last_epoch
+    wrapped2.re_init(0.25)
+    assert main2.base_lrs == [0.25]
+    assert main2.last_epoch == 0
+    assert opt2.param_groups[0]["lr"] == pytest.approx(0.25)
+
+
+def test_qwarmup_re_init_safe_expr_lr_rejects_scaled_overflow() -> None:
+    optimizer = _make_sgd((0.5,))
+    main = qSafeExprLR(optimizer, expr="1 + u", T_max=4)
+    wrapped = qWarmupScheduler(optimizer, warmup_steps=1, warmup_factor=0.5, main_scheduler=main)
+    before_base_lrs = list(main.base_lrs)
+    before_last_epoch = main.last_epoch
+    with pytest.raises(ValueError, match="optim.scheduler_params.expr"):
+        wrapped.re_init(1e308)
+    assert main.base_lrs == before_base_lrs
+    assert main.last_epoch == before_last_epoch
+
+
+@pytest.mark.parametrize(("expr", "post_warmup_lr"), [("u", 0.25), ("2 - u", 1.75)])
+def test_qwarmup_safe_expr_lr_preserves_base_lr_and_resumes_mid_warmup(expr: str, post_warmup_lr: float) -> None:
+    optimizer = _make_sgd((1.0,))
+    main = qSafeExprLR(optimizer, expr=expr, T_max=4)
+    wrapped = qWarmupScheduler(optimizer, warmup_steps=2, warmup_factor=0.5, main_scheduler=main)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.5)
+
+    optimizer.step()
+    wrapped.step_after_optimizer_update()
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.75)
+    assert wrapped.current_step == 1
+    mid_opt_state = optimizer.state_dict()
+    mid_state = wrapped.state_dict()
+
+    optimizer.step()
+    wrapped.step_after_optimizer_update()
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(1.0)
+    assert wrapped.get_lr() == pytest.approx([1.0])
+    optimizer.step()
+    wrapped.step_after_optimizer_update()
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(post_warmup_lr)
+    assert wrapped.get_lr() == pytest.approx([post_warmup_lr])
+
+    wrapped.re_init(0.25)
+    assert wrapped.get_lr() == pytest.approx([optimizer.param_groups[0]["lr"]])
+
+    opt2 = _make_sgd((1.0,))
+    main2 = qSafeExprLR(opt2, expr=expr, T_max=4)
+    wrapped2 = qWarmupScheduler(opt2, warmup_steps=2, warmup_factor=0.5, main_scheduler=main2)
+    opt2.load_state_dict(mid_opt_state)
+    wrapped2.load_state_dict(mid_state)
+    assert wrapped2.current_step == 1
+    assert wrapped2.get_lr()[0] == pytest.approx(0.75)
+
+    # Reject invalid warmup factors and advanced main state while warmup is incomplete
+    before_mid_warmup = wrapped2.warmup_scheduler.state_dict()
+    before_mid_main = wrapped2.main_scheduler.state_dict()
+    for bad in (
+        {**mid_state, "warmup": {**mid_state["warmup"], "start_factor": 0.0}},
+        {**mid_state, "warmup": {**mid_state["warmup"], "end_factor": 0.0}},
+        {**mid_state, "warmup": {**mid_state["warmup"], "start_factor": 2.0}},
+        {**mid_state, "main": {**mid_state["main"], "last_epoch": 2}},
+    ):
+        with pytest.raises(ValueError):
+            wrapped2.load_state_dict(bad)
+        assert wrapped2.current_step == 1
+        assert wrapped2.warmup_scheduler.state_dict() == before_mid_warmup
+        assert wrapped2.main_scheduler.state_dict() == before_mid_main
+
+    opt2.step()
+    wrapped2.step_after_optimizer_update()
+    assert opt2.param_groups[0]["lr"] == pytest.approx(1.0)
+    assert wrapped2.get_lr() == pytest.approx([1.0])
+    opt2.step()
+    wrapped2.step_after_optimizer_update()
+    assert opt2.param_groups[0]["lr"] == pytest.approx(post_warmup_lr)
+    assert wrapped2.get_lr() == pytest.approx([post_warmup_lr])
+
+    # valid_end handoff matches optimizer LR before and after first step_main()
+    opt3 = _make_sgd((1.0,))
+    main3 = qSafeExprLR(opt3, expr=expr, T_max=4)
+    wrapped3 = qWarmupScheduler(opt3, warmup_steps=2, warmup_factor=0.5, main_scheduler=main3, step_on="valid_end")
+    opt3.step()
+    wrapped3.step_after_optimizer_update()
+    opt3.step()
+    wrapped3.step_after_optimizer_update()
+    assert wrapped3.get_lr() == pytest.approx([1.0])
+    wrapped3.step_main()
+    assert wrapped3.get_lr() == pytest.approx([post_warmup_lr])

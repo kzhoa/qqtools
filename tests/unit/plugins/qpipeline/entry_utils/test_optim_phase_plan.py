@@ -11,7 +11,14 @@ from pathlib import Path
 import pytest
 import torch
 
+from qqtools.config.yaml.qyaml import load_yaml
+from qqtools.plugins.qpipeline.entry_utils._curve_expr import (
+    compile_cached_expr,
+    eval_expr_factor,
+    parse_and_canonicalize_expr,
+)
 from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
+    OptimPhase,
     OptimPhasePlan,
     compile_optim_phase_plan,
     format_plan_summary,
@@ -537,7 +544,7 @@ def test_real_config_schema():
         "optimizer_params",
         "ema_decay",
     }
-    assert props["scheduler"]["enum"] == ["constant", "linear", "cosine"]
+    assert props["scheduler"]["enum"] == ["constant", "linear", "cosine", "one_minus_sqrt", "expr"]
     patch = props["optimizer_params"]
     assert "required" not in patch and patch["additionalProperties"] is False
     assert patch["properties"]["lr"]["minimum"] == 0
@@ -546,8 +553,8 @@ def test_real_config_schema():
     assert set(root["properties"]) == {"lr", "weight_decay", "eps", "betas", "amsgrad", "momentum"}
     assert root["properties"]["lr"]["minimum"] == 1e-8
     assert set(patch["properties"]) == set(root["properties"]) | {"dampening", "nesterov"}
-    assert props["scheduler_params"]["additionalProperties"] is False
-    assert set(props["scheduler_params"]["properties"]) == {"start_factor", "end_factor", "eta_min"}
+    assert props["scheduler_params"] == {"type": "object"}
+    assert "allOf" in phase and len(phase["allOf"]) == 4
     assert props["ema_decay"] == {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
     assert props["reset_optimizer"] == {"type": "boolean"}
     assert props["until"] == {"$ref": "#/properties/phases/additionalProperties/properties/steps"}
@@ -555,6 +562,104 @@ def test_real_config_schema():
     assert integer == {"type": "integer", "minimum": 1} and literal["type"] == "string"
     assert all(re.fullmatch(literal["pattern"], v) for v in ("1k", "1.5M", "0.29epoch"))
     assert not any(re.fullmatch(literal["pattern"], v) for v in ("0k", "0epoch", "0.0k"))
+
+
+def _eval_draft07_phase_rule(rule: dict, instance: dict) -> bool:
+    if "required" in rule and any(k not in instance for k in rule["required"]):
+        return False
+    if "const" in rule and instance != rule["const"]:
+        return False
+    if "enum" in rule and instance not in rule["enum"]:
+        return False
+    if "type" in rule:
+        expected = rule["type"]
+        if expected == "object" and not isinstance(instance, dict):
+            return False
+        if expected == "string" and not isinstance(instance, str):
+            return False
+        if expected == "number" and (isinstance(instance, bool) or not isinstance(instance, (int, float))):
+            return False
+    if isinstance(instance, str):
+        if "minLength" in rule and len(instance) < rule["minLength"]:
+            return False
+        if "maxLength" in rule and len(instance) > rule["maxLength"]:
+            return False
+        if "pattern" in rule and re.search(rule["pattern"], instance) is None:
+            return False
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if "minimum" in rule and instance < rule["minimum"]:
+            return False
+    if isinstance(instance, dict):
+        if "maxProperties" in rule and len(instance) > rule["maxProperties"]:
+            return False
+        props = rule.get("properties", {})
+        if rule.get("additionalProperties") is False and any(k not in props for k in instance):
+            return False
+        for key, subrule in props.items():
+            if key in instance and not _eval_draft07_phase_rule(subrule, instance[key]):
+                return False
+    if "not" in rule and _eval_draft07_phase_rule(rule["not"], instance):
+        return False
+    if "if" in rule and _eval_draft07_phase_rule(rule["if"], instance):
+        return _eval_draft07_phase_rule(rule["then"], instance)
+    return True
+
+
+def _validate_phase_schema_conditionals(optim_schema: dict, phase_obj: dict) -> bool:
+    phase_schema = optim_schema["properties"]["phases"]["additionalProperties"]
+    if not all(k in phase_obj for k in phase_schema["required"]):
+        return False
+    if "scheduler_params" in phase_obj and not isinstance(phase_obj["scheduler_params"], dict):
+        return False
+    return all(_eval_draft07_phase_rule(branch, phase_obj) for branch in phase_schema["allOf"])
+
+
+def test_optim_schema_per_curve_conditionals():
+    directory = Path(__file__).resolve().parents[5] / "src/qqtools/plugins/qConfigGen/schemas"
+    optim_schema = json.loads((directory / "definitions/optim.json").read_text())
+
+    valid = [
+        {"scheduler": "constant"},
+        {"scheduler": "constant", "scheduler_params": {}},
+        {"scheduler": "linear", "scheduler_params": {"start_factor": 0.1, "end_factor": 0.5}},
+        {"scheduler": "linear", "scheduler_params": {"start_factor": 0.1, "eta_min": 1e-4}},
+        {"scheduler": "cosine", "scheduler_params": {"eta_min": 1e-6}},
+        {"scheduler": "one_minus_sqrt", "scheduler_params": {"eta_min": 0.0}},
+        {"scheduler": "one_minus_sqrt"},
+        {"scheduler": "expr", "scheduler_params": {"expr": "1 / sqrt(1 + 9 * u)"}},
+        {"scheduler": "expr", "scheduler_params": {"expr": "u" * 1 + " " + "1" * 126}},
+    ]
+    invalid = [
+        {"scheduler": "constant", "scheduler_params": {"eta_min": 0.0}},
+        {"scheduler": "constant", "scheduler_params": {"expr": "1.0"}},
+        {"scheduler": "linear", "scheduler_params": {"end_factor": 0.1, "eta_min": 0.0}},
+        {"scheduler": "linear", "scheduler_params": {"expr": "1 - u"}},
+        {"scheduler": "cosine", "scheduler_params": {"start_factor": 0.1}},
+        {"scheduler": "cosine", "scheduler_params": {"expr": "1 - u"}},
+        {"scheduler": "one_minus_sqrt", "scheduler_params": {"start_factor": 0.1}},
+        {"scheduler": "one_minus_sqrt", "scheduler_params": {"expr": "1 - u"}},
+        {"scheduler": "expr"},
+        {"scheduler": "expr", "scheduler_params": {}},
+        {"scheduler": "expr", "scheduler_params": {"expr": ""}},
+        {"scheduler": "expr", "scheduler_params": {"expr": "   "}},
+        {"scheduler": "expr", "scheduler_params": {"expr": "1" * 129}},
+        {"scheduler": "expr", "scheduler_params": {"expr": "1 - u", "eta_min": 0.0}},
+    ]
+    for obj in valid:
+        assert _validate_phase_schema_conditionals(optim_schema, obj), f"expected valid: {obj}"
+    for obj in invalid:
+        assert not _validate_phase_schema_conditionals(optim_schema, obj), f"expected invalid: {obj}"
+
+    try:
+        import jsonschema  # type: ignore[import-not-found]
+    except ImportError:
+        return
+    phase_schema = optim_schema["properties"]["phases"]["additionalProperties"]
+    validator = jsonschema.Draft7Validator(phase_schema)
+    for obj in valid:
+        assert validator.is_valid(obj), f"jsonschema rejected valid: {obj}"
+    for obj in invalid:
+        assert not validator.is_valid(obj), f"jsonschema accepted invalid: {obj}"
 
 
 def test_epoch_product_overflow_has_phase_path():
@@ -590,3 +695,380 @@ def test_boundary_actions_and_in_place_patches():
     restored = OptimPhasePlan.from_dict(plan.to_dict())
     for step in range(plan.budget + 1):
         assert plan.action_at(step) == restored.action_at(step) == actions.get(step, "keep")
+
+
+def test_one_minus_sqrt_curve_and_bounds():
+    plan_default = compile_phases(
+        {"cool": {"scheduler": "one_minus_sqrt", "steps": 4}}, budget=4, optimizer_params={"lr": 2.0}
+    )
+    assert [plan_default.lr_at(t) for t in range(5)] == pytest.approx(
+        [2.0, 1.0, 2.0 * (1.0 - math.sqrt(0.5)), 2.0 * (1.0 - math.sqrt(0.75)), 0.0]
+    )
+
+    plan_floor = compile_phases(
+        {"cool": {"scheduler": "one_minus_sqrt", "steps": 4, "scheduler_params": {"eta_min": 1e-6}}},
+        budget=4,
+        optimizer_params={"lr": 1.0},
+    )
+    assert plan_floor.lr_at(0) == 1.0
+    assert plan_floor.lr_at(1) == pytest.approx(1e-6 + (1.0 - 1e-6) * 0.5)
+    assert plan_floor.lr_at(2) == pytest.approx(1e-6 + (1.0 - 1e-6) * (1.0 - math.sqrt(0.5)))
+    assert plan_floor.lr_at(4) == 1e-6
+
+    with pytest.raises(ValueError, match="eta_min exceeds start_lr"):
+        compile_phases({"cool": {"scheduler": "one_minus_sqrt", "scheduler_params": {"eta_min": 1.1}}})
+    with pytest.raises(ValueError, match="eta_min"):
+        compile_phases({"cool": {"scheduler": "one_minus_sqrt", "scheduler_params": {"eta_min": -0.1}}})
+    with pytest.raises(ValueError, match="start_factor"):
+        compile_phases({"cool": {"scheduler": "one_minus_sqrt", "scheduler_params": {"start_factor": 0.1}}})
+
+
+@pytest.mark.parametrize(
+    ("expr", "fn"),
+    [
+        ("1 - sqrt(u)", lambda u: 1.0 - math.sqrt(u)),
+        ("1 / sqrt(1 + 9 * u)", lambda u: 1.0 / math.sqrt(1.0 + 9.0 * u)),
+        ("exp(-5 * u)", lambda u: math.exp(-5.0 * u)),
+        ("(1 - u) ** 2", lambda u: math.pow(1.0 - u, 2.0)),
+        ("0.5 * (1 + cos(pi * u))", lambda u: 0.5 * (1.0 + math.cos(math.pi * u))),
+        ("max(0.01, 1 - u)", lambda u: max(0.01, 1.0 - u)),
+        ("min(1, 0.01 + 0.99 * u ** 2)", lambda u: min(1.0, 0.01 + 0.99 * math.pow(u, 2.0))),
+    ],
+)
+def test_expr_curves_values_and_roundtrip(expr, fn):
+    plan = compile_phases(
+        {"cool": {"scheduler": "expr", "steps": 4, "scheduler_params": {"expr": expr}}},
+        budget=4,
+        optimizer_params={"lr": 2.0},
+    )
+    for t in range(5):
+        assert plan.lr_at(t) == pytest.approx(2.0 * fn(t / 4.0))
+    data = plan.to_dict()
+    assert len(data["phases"][0]) == 10
+    assert data["phases"][0]["curve_expr"] == plan.phases[0].curve_expr
+    assert OptimPhasePlan.from_dict(data) == plan
+
+
+def test_expr_non_unit_entry_zero_anchor_switch_and_one_step():
+    plan = compile_phases(
+        {
+            "a": {"scheduler": "constant", "steps": 1},
+            "b": {
+                "scheduler": "expr",
+                "steps": 1,
+                "optimizer": "sgd",
+                "optimizer_params": {"lr": 0.5},
+                "scheduler_params": {"expr": "0.5 + 0.5 * u"},
+            },
+            "c": {
+                "scheduler": "expr",
+                "steps": 2,
+                "optimizer_params": {"lr": 0.0},
+                "scheduler_params": {"expr": "1 / sqrt(1 + 9 * u)"},
+            },
+        },
+        budget=4,
+        optimizer_params={"lr": 1.0},
+    )
+    assert plan.phases[1].start_lr == 0.25 and plan.phases[1].end_lr == 0.5
+    assert plan.phases[2].start_lr == 0.0 and plan.phases[2].end_lr == 0.0
+    assert plan.lr_at(1) == 0.25 and plan.lr_at(2) == 0.0 and plan.lr_at(4) == 0.0
+
+
+def test_format_plan_summary_entry_column():
+    plan = compile_phases(
+        {
+            "hold": constant(steps=2),
+            "jump_expr": {"scheduler": "expr", "steps": 2, "scheduler_params": {"expr": "1 / sqrt(2 + 8 * u)"}},
+            "tiny": {
+                "scheduler": "constant",
+                "steps": 2,
+                "optimizer_params": {"lr": 0.001000001},
+            },
+            "zero": {"scheduler": "constant", "steps": 2, "optimizer_params": {"lr": 0.0}},
+            "from_zero": {"scheduler": "constant", "steps": 2, "optimizer_params": {"lr": 0.001}},
+        },
+        budget=10,
+        optimizer_params={"lr": 0.001},
+    )
+    lines = format_plan_summary(plan).splitlines()
+    assert lines[0] == "phase | steps | optimizer | curve | start LR | end LR | entry | EMA"
+    assert " | — | " in lines[1]
+    assert "expr(1.0 / sqrt(2.0 + 8.0 * u))" in lines[2]
+    assert " | ↓ 29.29% | " in lines[2]
+    assert " | ↑ +0.001 | " in lines[5]
+
+    tiny_plan = compile_phases(
+        {
+            "a": constant(steps=1, optimizer_params={"lr": 0.001}),
+            "b": constant(steps=1, optimizer_params={"lr": 0.001000001}),
+            "sub": constant(steps=1, optimizer_params={"lr": 1e-320}),
+            "after_sub": constant(steps=1, optimizer_params={"lr": 0.001}),
+        },
+        budget=4,
+    )
+    tiny_lines = format_plan_summary(tiny_plan).splitlines()
+    assert " | ≠ (<0.01%) | " in tiny_lines[2]
+    assert " | ↑ +0.001 | " in tiny_lines[4]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("1+(1e16-1e16)", "1.0 + (1e+16 - 1e+16)"),
+        ("1e308*(2/1e308)", "1e+308 * (2.0 / 1e+308)"),
+        ("2*+(u+1)", "2.0 * (u + 1.0)"),
+        ("-+u", "-u"),
+        ("-0.0", "0.0"),
+        ("-(0.0)", "0.0"),
+        ("-2 ** 2", "-(2.0 ** 2.0)"),
+        ("(-u) ** 2", "(-u) ** 2.0"),
+        ("2 ** (-u)", "2.0 ** (-u)"),
+        ("(u ** 2) ** 3", "(u ** 2.0) ** 3.0"),
+        ("u ** 2 ** 3", "u ** 2.0 ** 3.0"),
+        ("0x2 * u", "2.0 * u"),
+        ("(1e-3)", "0.001"),
+    ],
+)
+def test_expr_canonicalization_idempotence_and_semantics(raw, expected):
+    canonical, tree = parse_and_canonicalize_expr(raw, "test.expr")
+    assert canonical == expected
+    recanonical, retree = parse_and_canonicalize_expr(canonical, "test.expr")
+    assert recanonical == canonical
+    for u in (0.0, 0.25, 0.5, 0.75, 1.0):
+        try:
+            a = eval_expr_factor(tree, u, "orig")
+        except ValueError:
+            with pytest.raises(ValueError):
+                eval_expr_factor(retree, u, "canon")
+        else:
+            assert eval_expr_factor(retree, u, "canon") == a
+
+
+def test_expr_whitespace_normalized_digest_and_raw_vs_canonical_cap():
+    p1 = compile_phases({"a": {"scheduler": "expr", "scheduler_params": {"expr": "1/sqrt(1+9*u)"}}})
+    p2 = compile_phases({"a": {"scheduler": "expr", "scheduler_params": {"expr": "  1 / sqrt( 1 + 9 * u )  "}}})
+    assert p1.plan_digest == p2.plan_digest
+
+    # 127 raw chars expanding to 189 canonical chars (<= 256) succeeds.
+    long_valid = "+".join(["1234567"] * 16)
+    assert len(long_valid) == 127
+    canonical, _ = parse_and_canonicalize_expr(long_valid, "test.expr")
+    assert 128 < len(canonical) <= 256
+    assert (
+        compile_phases({"a": {"scheduler": "expr", "scheduler_params": {"expr": long_valid}}}).phases[0].curve_expr
+        == canonical
+    )
+
+    # 129 raw chars rejected at raw cap.
+    with pytest.raises(ValueError, match="128"):
+        compile_phases({"a": {"scheduler": "expr", "scheduler_params": {"expr": "1+" * 64 + "1"}}})
+
+    # Compact scientific notation expanding past 256 canonical chars rejected.
+    with pytest.raises(ValueError, match="256"):
+        compile_phases({"a": {"scheduler": "expr", "scheduler_params": {"expr": "1e15+" * 12 + "1e15"}}})
+
+
+@pytest.mark.parametrize(
+    "bad_expr",
+    [
+        "",
+        "   ",
+        1e-3,
+        None,
+        True,
+        "__import__('os')",
+        "(lambda x: x)(u)",
+        "u.__class__",
+        "[u for u in [1]]",
+        "sqrt(u=1)",
+        "sqrt(*[1])",
+        "10 ** 10 ** 10",
+        "(-1) ** 0.5",
+        "True + u",
+        "log(0)",
+        "sqrt(-u)",
+        "min(1, 1e308 * 2)",
+        "1 / (0.5 - u)",
+        "1 - 2 * u",
+        "x + 1",
+        "e ** (-u)",
+        "N * u",
+        "min(1)",
+        "sqrt(1, 2)",
+        "+".join(["u"] * 30),
+    ],
+)
+def test_expr_security_overflow_and_probe_rejection(bad_expr):
+    with pytest.raises(ValueError):
+        compile_phases({"cool": {"scheduler": "expr", "scheduler_params": {"expr": bad_expr}}})
+
+
+def test_expr_scaled_overflow_caught_by_f_max_probe():
+    with pytest.raises(ValueError, match="finite"):
+        compile_phases(
+            {"cool": {"scheduler": "expr", "scheduler_params": {"expr": "1e308 * u * (1 - u)"}}},
+            optimizer_params={"lr": 10.0},
+        )
+
+
+def test_expr_missing_or_extra_scheduler_params():
+    with pytest.raises(ValueError, match="expr"):
+        compile_phases({"cool": {"scheduler": "expr"}})
+    with pytest.raises(ValueError, match="eta_min"):
+        compile_phases({"cool": {"scheduler": "expr", "scheduler_params": {"expr": "1 - u", "eta_min": 0.0}}})
+    with pytest.raises(ValueError, match="start_factor"):
+        compile_phases({"cool": {"scheduler": "expr", "scheduler_params": {"expr": "1 - u", "start_factor": 0.1}}})
+
+
+def test_expr_from_dict_strict_validation_and_nine_key_v154_compat():
+    # Golden v1.5.4 9-key plan must deserialize cleanly and serialize identically (omitting curve_expr).
+    golden_v154 = {
+        "phases": [
+            {
+                "name": "warm",
+                "end_step": 2,
+                "optimizer": "adamw",
+                "optimizer_params": {
+                    "lr": 0.1,
+                    "weight_decay": 0.0,
+                    "betas": [0.9, 0.999],
+                    "eps": 1e-8,
+                    "amsgrad": False,
+                },
+                "reset_optimizer": False,
+                "ema_decay": None,
+                "curve": "linear",
+                "start_lr": 0.0,
+                "end_lr": 0.1,
+            },
+            {
+                "name": "hold",
+                "end_step": 5,
+                "optimizer": "adamw",
+                "optimizer_params": {
+                    "lr": 0.1,
+                    "weight_decay": 0.0,
+                    "betas": [0.9, 0.999],
+                    "eps": 1e-8,
+                    "amsgrad": False,
+                },
+                "reset_optimizer": False,
+                "ema_decay": None,
+                "curve": "constant",
+                "start_lr": 0.1,
+                "end_lr": 0.1,
+            },
+            {
+                "name": "cool",
+                "end_step": 10,
+                "optimizer": "adamw",
+                "optimizer_params": {
+                    "lr": 0.1,
+                    "weight_decay": 0.0,
+                    "betas": [0.9, 0.999],
+                    "eps": 1e-8,
+                    "amsgrad": False,
+                },
+                "reset_optimizer": False,
+                "ema_decay": None,
+                "curve": "cosine",
+                "start_lr": 0.1,
+                "end_lr": 0.0,
+            },
+        ]
+    }
+    restored = OptimPhasePlan.from_dict(golden_v154)
+    assert restored.to_dict() == golden_v154
+    assert restored.plan_digest == "1076bf5f7e5325fa609b26afae509f1ac0b07f43565536bd07925602b35b9e76"
+    for phase in restored.to_dict()["phases"]:
+        assert len(phase) == 9 and "curve_expr" not in phase
+
+    # Reject unexpected curve_expr on non-expr phase (even if None).
+    bad_non_expr = json.loads(json.dumps(golden_v154))
+    bad_non_expr["phases"][0]["curve_expr"] = None
+    with pytest.raises(ValueError, match="curve_expr"):
+        OptimPhasePlan.from_dict(bad_non_expr)
+
+    # Reject missing, non-canonical, unsafe, or endpoint-mismatched curve_expr.
+    expr_data = compile_phases({"cool": {"scheduler": "expr", "scheduler_params": {"expr": "1 - u"}}}).to_dict()
+    for mutate in (
+        lambda d: d["phases"][0].pop("curve_expr"),
+        lambda d: d["phases"][0].update(curve_expr=None),
+        lambda d: d["phases"][0].update(curve_expr="1-u"),
+        lambda d: d["phases"][0].update(curve_expr="__import__('os')"),
+        lambda d: d["phases"][0].update(start_lr=0.5),
+        lambda d: d["phases"][0].update(end_lr=0.5),
+    ):
+        corrupted = json.loads(json.dumps(expr_data))
+        mutate(corrupted)
+        with pytest.raises(ValueError):
+            OptimPhasePlan.from_dict(corrupted)
+
+    # Direct OptimPhase construction also checks non-str curve_expr before cache lookup.
+    with pytest.raises(ValueError, match="curve_expr"):
+        OptimPhase(
+            name="cool",
+            end_step=10,
+            optimizer="adamw",
+            optimizer_params=expr_data["phases"][0]["optimizer_params"],
+            reset_optimizer=False,
+            ema_decay=None,
+            curve="expr",
+            start_lr=1.0,
+            end_lr=0.0,
+            curve_expr=123,  # type: ignore[arg-type]
+        )
+    assert compile_cached_expr.cache_info().maxsize == 64
+
+
+def test_expr_yaml_round_trip_and_bare_scientific_guard(tmp_path):
+    yaml_file = tmp_path / "expr_cfg.yaml"
+    yaml_file.write_text(
+        "\n".join(
+            [
+                "optim:",
+                "  optimizer: adamw",
+                "  optimizer_params:",
+                "    lr: 1.0e-3",
+                "  phases:",
+                "    rsqrt:",
+                "      steps: 10",
+                "      scheduler: expr",
+                "      scheduler_params:",
+                '        expr: "1 / sqrt(1 + 9 * u)"',
+                "    const_mult:",
+                "      steps: 10",
+                "      scheduler: expr",
+                "      scheduler_params:",
+                '        expr: "(1e-3)"',
+            ]
+        )
+    )
+    loaded = load_yaml(yaml_file)
+    plan = compile_optim_phase_plan(loaded["optim"], effective_budget=20)
+    assert plan.phases[0].curve_expr == "1.0 / sqrt(1.0 + 9.0 * u)"
+    assert plan.phases[1].curve_expr == "0.001"
+    assert plan.phases[1].start_lr == pytest.approx(1e-3 / math.sqrt(10.0) * 1e-3)
+
+    bare_yaml = tmp_path / "bare_sci.yaml"
+    bare_yaml.write_text(
+        "\n".join(
+            [
+                "optim:",
+                "  optimizer: adamw",
+                "  optimizer_params:",
+                "    lr: 1.0e-3",
+                "  phases:",
+                "    bad:",
+                "      steps: 10",
+                "      scheduler: expr",
+                "      scheduler_params:",
+                '        expr: "1e-3"',
+            ]
+        )
+    )
+    bare_loaded = load_yaml(bare_yaml)
+    assert isinstance(bare_loaded["optim"]["phases"]["bad"]["scheduler_params"]["expr"], float)
+    with pytest.raises(ValueError, match="must be a string"):
+        compile_optim_phase_plan(bare_loaded["optim"], effective_budget=10)

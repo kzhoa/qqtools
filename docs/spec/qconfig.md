@@ -289,15 +289,21 @@ optim:
 Use a non-empty ordered `optim.phases` mapping or an arrow-separated `optim.scheduler` string. The two forms are mutually exclusive. Both ignore root `optim.scheduler_params` and `optim.warmup_params`, warning on non-empty scheduler settings or nonzero warmup steps/epochs.
 
 - **Timeline** — Phase names match `[A-Za-z_][A-Za-z0-9_]*`. Specify either relative `steps` or an increasing absolute end `until`. Use positive integers, `k`/`m` counts resolving to whole updates (e.g. `1.5k`), or [epoch durations](#epoch-suffix-syntax). One phase may omit both fields to fill the positive remainder. Only `steps` may follow this wildcard. Phases must exactly cover the smallest active limit in optimizer updates (`max_steps` or `max_epochs × steps_per_epoch`).
-- **Curves** — Each phase requires `scheduler`. `constant` holds the anchor LR. `linear` scales it by `start_factor` and `end_factor` (both default to 1), with absolute `eta_min` allowed instead of `end_factor`. `cosine` decays to `eta_min` (default 0, at most the anchor). Put curve options in the phase's `scheduler_params`.
+- **Curves** — Each phase requires `scheduler`. Built-in named curves are capped at four: `constant` holds the anchor LR; `linear` scales it by `start_factor` and `end_factor` (both default to 1), with absolute `eta_min` allowed instead of `end_factor`; `cosine` and `one_minus_sqrt` ($1 - \sqrt{t/D}$) decay from the anchor LR to `eta_min` (default 0, at most the anchor). Put curve options in the phase's `scheduler_params`. Structured `optim.phases` also supports `scheduler: expr` for custom curves.
+- **Custom expressions (`scheduler: expr`)** — Structured `optim.phases` only (excluded from the arrow DSL). Set `scheduler_params.expr` to a pure dimensionless multiplier $f(u)$ over normalized phase progress $u = t / D \in [0, 1]$, yielding $\text{lr}(u) = \text{anchor\_lr} \cdot f(u)$ with zero `eval()`. Allowed tokens: `+`, `-`, `*`, `/`, `**`, unary `+`/`-`, `u`, `pi`, unary `sqrt`/`cos`/`sin`/`exp`/`log`/`abs`, and variadic `min`/`max` (arity ≥ 2). Limits: ≤ 128 raw characters, ≤ 256 canonical characters, ≤ 64 AST nodes. All intermediate values must be finite real floats (negative intermediates are allowed); final $f(u)$ and scaled LR must be finite and non-negative. Exact endpoint identity (`start_lr == anchor_lr * f(0.0)`, `end_lr == anchor_lr * f(1.0)`) is enforced on compatible numerical environments and homogeneous DDP workers. If an expression fails at an unsampled discrete step during training, recovery requires starting fresh or forking from a checkpoint saved at or before the affected phase starts.
+  - **Pitfall — relative floor scaling under LR sweeps**: Because `expr` multiplies `anchor_lr * f(u)`, any hardcoded relative floor scales proportionally when sweeping `--optim.optimizer_params.lr`. Prefer built-in `linear`, `cosine`, or `one_minus_sqrt` with `eta_min` when an absolute terminal LR floor is required.
+  - **Pitfall — boundary discontinuities**: Phase transitions hand off `anchor_lr`, not forced continuity (for example, `stable -> expr` with `f(0) != 1` such as `1 / sqrt(2 + 8 * u)` introduces a step jump). Inspect the `entry` column in the startup `format_plan_summary()` table.
+  - **Pitfall — bare scientific-notation literals in YAML / CLI**: `load_yaml()` and dotted CLI leaf creation auto-cast bare numbers such as `"1e-3"` or `"1.0"` to `float`. Use `scheduler: constant` for a unit hold (`1.0`), or parenthesize non-unit constant multipliers (e.g. `"(1e-3)"`) in YAML/CLI so they remain strings.
 - **Inheritance** — Start with root `optimizer` (`adamw`, `adam`, `sgd`) and `optimizer_params` including `lr`. Each phase inherits the previous type and parameters, using the previous end LR as its anchor before applying overrides. Switching types starts fresh with the new type's defaults and requires explicit phase `optimizer_params.lr`.
 - **State** — Same-type phases can update LR, `weight_decay`, Adam/AdamW `eps`, and SGD `momentum`, `dampening`, or `nesterov` in place. Nesterov requires positive momentum and zero dampening. Changing `betas` or `amsgrad`, or dropping positive momentum to zero, requires `reset_optimizer: true`. This discards optimizer state and is valid only after a phase of the same type.
 - **EMA** — With `optim.ema_params.ema: true`, phase `ema_decay` in (0, 1) overrides the inherited decay and carries forward. Phases cannot toggle EMA.
 - **Overrides** — `$BASE` merges phases by name, preserving existing positions and appending new names. Dotted CLI overrides apply last (e.g. `--optim.phases.cooldown.steps 2000`). They create missing paths or update scalar leaves using the existing type (an integer rejects `2k`). Paths allow up to eight identifier segments, with no duplicate paths, list indexing, deletion or reordering.
 
-The warmup–stable–decay (WSD) DSL accepts two or more calls joined by `->`, for example
-`warmup(dur[, start_factor=0.0]) -> stable([dur]) -> cosine(dur[, eta_min=0.0])`.
-Durations follow `steps` syntax. Warmup ramps linearly to the anchor, `stable()` fills the remainder, and cosine uses the same curve as above. Equivalent resolved plans share a `plan_digest` regardless of syntax or phase names.
+The warmup–stable–decay (WSD) arrow DSL accepts two or more calls joined by `->` using five flat verbs (no `expr` or `constant` verb):
+`warmup(dur[, start_factor=0.0]) -> stable([dur]) -> linear(dur[, eta_min=0.0]) | cosine(dur[, eta_min=0.0]) | one_minus_sqrt(dur[, eta_min=0.0])`.
+Durations follow `steps` syntax. Warmup ramps linearly to the anchor, `stable()` fills the remainder, `linear(dur[, eta_min=num])` translates directly to structured `linear` (including `eta_min > anchor_lr`), and `cosine` / `one_minus_sqrt` use the same curves as above. Equivalent resolved plans share a `plan_digest` regardless of syntax or phase names.
+
+- **Operational compatibility (L0, `v1.5.4` → next `1.5.x`)** — Standard package-only upgrade (`pip install --upgrade qqtools`) with no migration command or required workload interruption. Plans compiled to `constant`, `linear`, or `cosine` are bidirectionally checkpoint-compatible (identical 9-key serialization and `plan_digest`). Rolling back a new arrow-DSL `linear(...)` run to `v1.5.4` requires rewriting the config to equivalent structured `optim.phases` with explicit `eta_min` (e.g. `eta_min: 0.0` when omitted in the DSL). `v1.5.4` rejects `one_minus_sqrt` and `expr` checkpoints fail-fast, and homogeneous package versions are required within each DDP process group. See the [qPipeline guide](../guides/qpipeline.md#phased-optimization--checkpoint-forking).
 
 ### scheduler (Learning Rate Scheduler)
 
@@ -317,7 +323,8 @@ optim:
   - `step`: Step Decay
   - `plateau`: Reduce on Plateau (Recommended for val_metric)
   - `multi_step`: Multi-step Decay
-  - `lambda`: Custom Lambda Function Decay
+  - `expr`: Safe AST Expression Decay
+  - `lambda`: Custom Lambda Function Decay (**deprecated; scheduled for removal in 1.6.0**)
 
 #### scheduler_params (Scheduler Parameters)
 
@@ -439,7 +446,59 @@ optim:
 - **Applicable For**: Adaptive learning rate adjustment based on validation metrics (Recommended)
 - **Relation**: Works best with `runner.early_stop.target`
 
-##### Lambda LR
+##### qSafeExprLR (`expr`)
+
+```yaml
+optim:
+  scheduler: expr
+  scheduler_params:
+    expr: "1 / sqrt(1 + 9 * u)"
+    T_max: 10000 # Horizon in scheduler-step units; supports epoch-suffix when step_on=optimizer_step
+    step_on: optimizer_step # or valid_end
+```
+
+| Parameter | Type              | Range | Default | Description                                                                                         |
+| --------- | ----------------- | ----- | ------- | --------------------------------------------------------------------------------------------------- |
+| `expr`    | String            | 1–128 chars | None | Safe normalized multiplier $f(u)$ for $u \in [0, 1]$ (zero `eval()`)                                |
+| `T_max`   | Integer or string | ≥ 1   | None    | Horizon in scheduler-step units. Supports epoch-suffix when `step_on=optimizer_step`                |
+
+- **Effect**: Computes $u = \min(\text{step}, T_{\max}) / T_{\max}$ (clamped at $1.0$ for $\text{step} \ge T_{\max}$) and sets $\text{lr} = \text{base\_lr} \cdot f(u)$.
+- **Stepping Policy**: Supports `step_on: optimizer_step` (default) and `step_on: valid_end`, plus `warmup_params`.
+- **Shared Syntax & Caveats**: Uses the exact same safe AST token allowlist, length/node limits, finite non-negative checks, and caveats (relative floor scaling under LR sweeps, bare scientific-notation auto-casting in YAML/CLI) as [`optim.phases` `scheduler: expr`](#phased-optimization).
+
+##### Lambda LR (Deprecated)
+
+> **Deprecated (scheduled for removal in `1.6.0`)**: `scheduler: lambda` (`get_lambda_lr`) emits a `FutureWarning` on every invocation and is no longer generated by `qConfigGen`. Top-level string `lr_lambda` executes arbitrary Python via `eval()` and must only be used with trusted inputs (list/tuple elements are not evaluated and pass directly to PyTorch `LambdaLR`).
+
+`optim.phases` with `scheduler: expr` (normalized `u = t / D ∈ [0, 1]`, `optimizer_step`-only, fresh runs) is **not** a drop-in checkpoint-compatible replacement for unbounded tick-based or `valid_end` `LambdaLR`.
+
+Supported migration paths:
+
+1. **Finite-horizon standard-mode curves**: use standalone standard-mode `scheduler: expr` with `T_max` (supports `step_on: optimizer_step` / `valid_end` and `warmup_params`).
+2. **Multi-phase fixed-budget schedules**: use `optim.phases` with `scheduler: expr` (e.g., `"1 / sqrt(1 + 9 * u)"`, `"exp(-5 * u)"`).
+3. **Unbounded / per-parameter-group Python callables**: pass a bound `optimizer` and explicit `qWarmupScheduler` directly to `train_runner(optimizer=..., scheduler=..., ...)` (`qPipeline.fit()` does not expose optimizer/scheduler injection):
+   - Update-driven (`step_on="optimizer_step"`, [ADR-QPIPELINE-0003](../adr/qpipeline/0003-scheduler-step-trigger-semantics.md)):
+     ```python
+     scheduler = qWarmupScheduler(
+         optimizer,
+         warmup_steps=warmup_steps,
+         warmup_factor=warmup_factor,
+         main_scheduler=torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda),
+         step_on="optimizer_step",
+     )
+     train_runner(..., optimizer=optimizer, scheduler=scheduler, ...)
+     ```
+   - Validation-driven (`step_on="valid_end"`):
+     ```python
+     scheduler = qWarmupScheduler(
+         optimizer,
+         warmup_steps=warmup_steps,
+         warmup_factor=warmup_factor,
+         main_scheduler=torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda),
+         step_on="valid_end",
+     )
+     train_runner(..., optimizer=optimizer, scheduler=scheduler, ...)
+     ```
 
 ```yaml
 optim:
@@ -450,7 +509,7 @@ optim:
 
 | Parameter   | Type   | Description                                                              |
 | ----------- | ------ | ------------------------------------------------------------------------ |
-| `lr_lambda` | String | Python lambda function; parameter is epoch or step; returns decay factor |
+| `lr_lambda` | String | Python lambda function (trusted inputs only; `eval()` on top-level `str`) |
 
 - **Effect**: Learning rate multiplied by function return value
 - **Example**: `lambda epoch: 0.95 ** epoch` means multiply by 0.95 each epoch
@@ -626,7 +685,7 @@ In `run_mode: step`, the following values are measured in completed optimizer st
 - `resume` (default) restores saved progress and applicable trackers. Phased resume requires a matching `plan_digest`.
 - `fork` requires an explicit existing top-level `ckp_file` and a `log_dir` resolving to a different directory from the checkpoint's parent. It restores model, applicable EMA and task state, but copies only `epoch`, `global_step` and `batch_idx_in_epoch` from runner state. Best-model and early-stop trackers and checkpoint rotation start fresh.
 
-Both phased modes require matching parameter-group names and order. At saved step `S`, a fork must preserve the executed prefix `[0, S)`, ignoring phase names. A constant phase spanning `S` may move its end to any step ≥ `S`. Started linear and cosine phases retain their original endpoints.
+Both phased modes require matching parameter-group names and order. At saved step `S`, a fork must preserve the executed prefix `[0, S)`, ignoring phase names. A constant phase spanning `S` may move its end to any step ≥ `S`. Started non-constant phases (`linear`, `cosine`, `one_minus_sqrt`, `expr`) retain their original endpoints and curve definition.
 
 For `S > 0`, compare `action_at(plan, S)` for parent and child. A committed reset or switch must match exactly. Parent `keep` permits a new reset or switch, which discards saved optimizer state. Matching actions reuse state subject to the in-place rules above. At `S = 0` there is no executed history to preserve.
 

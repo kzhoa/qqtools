@@ -3,7 +3,7 @@
 import copy
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -68,7 +68,7 @@ def _run(root, args, model, task, **options):
         distributed=True,
         run_mode="step",
         eval_interval=options.pop("eval_interval", 99),
-        save_interval=2,
+        save_interval=options.pop("save_interval", 2),
         log_granularity=None,
         observation_plugins=options.pop("observation_plugins", ()),
         **options,
@@ -228,11 +228,28 @@ def _check_save_failure(rank, root, model):
     assert [p.name for p in atomic_dir.iterdir() if p.is_dir()] == []
 
 
-def _trajectory(rank, root, phased, restore=None):
+@contextmanager
+def _trace_collectives(calls):
+    def trace(name, method):
+        def record(*a, **kw):
+            calls.append(name)
+            return method(*a, **kw)
+
+        return record
+
+    with ExitStack() as stack:
+        for name in ("all_reduce", "all_gather", "all_gather_object", "broadcast_object_list"):
+            stack.enter_context(patch.object(dist, name, trace(name, getattr(dist, name))))
+        yield
+
+
+def _trajectory(rank, root, phased, restore=None, phases=None):
     torch.manual_seed(99 + rank)
     model = DistributedDataParallel(nn.Linear(6, 1))
     task = _Task(32)
     args = _args(rank, phased, restore)
+    if phases is not None:
+        args.optim.phases = qt.qDict(phases)
     calls = []
     descriptors = []
     original_loop = RunningAgent._training_loop
@@ -247,16 +264,7 @@ def _trajectory(rank, root, phased, restore=None):
         return original_gather(output, value, *a, **kw)
 
     def traced_loop(agent):
-        def trace(name, method):
-            def record(*a, **kw):
-                calls.append(name)
-                return method(*a, **kw)
-
-            return record
-
-        with ExitStack() as stack:
-            for name in ("all_reduce", "all_gather", "all_gather_object", "broadcast_object_list"):
-                stack.enter_context(patch.object(dist, name, trace(name, getattr(dist, name))))
+        with _trace_collectives(calls):
             return original_loop(agent)
 
     with patch.object(RunningAgent, "_training_loop", traced_loop), patch.object(dist, "all_gather_object", gather):
@@ -321,6 +329,96 @@ def test_two_rank_agreement_resume_and_collective_trace(tmp_path):
     try:
         while not processes.join(timeout=1):
             assert time.monotonic() < deadline, "Two-rank optimization exceeded its deadline"
+    finally:
+        for process in processes.processes:
+            if process.is_alive():
+                process.kill()
+            process.join(timeout=5)
+
+
+def _curve_and_expr_worker(rank, directory):
+    root = Path(directory)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{root / 'rendezvous_curves'}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=40),
+    )
+    try:
+        _, _, standard = _trajectory(rank, root / "standard", False)
+        save = ["all_gather_object", "broadcast_object_list", "all_gather_object"]
+        suffix = ["all_reduce"] * 6 + ["all_gather_object"] + ["all_reduce"] * 3 + save
+        assert standard == ["all_reduce"] * 6 + save + suffix
+
+        for label, phases in [
+            (
+                "one_minus_sqrt",
+                {
+                    "first": {"scheduler": "constant", "steps": 2},
+                    "second": {"scheduler": "one_minus_sqrt", "steps": 2, "scheduler_params": {"eta_min": 0.001}},
+                },
+            ),
+            (
+                "expr",
+                {
+                    "first": {"scheduler": "constant", "steps": 2},
+                    "second": {"scheduler": "expr", "steps": 2, "scheduler_params": {"expr": "1 / sqrt(1 + 9 * u)"}},
+                },
+            ),
+        ]:
+            run_dir = root / label
+            model, steps, calls = _trajectory(rank, run_dir, True, phases=phases)
+            assert calls == standard
+            gathered = [None, None]
+            dist.all_gather_object(gathered, steps)
+            assert gathered[0] == gathered[1]
+            boundary = run_dir / "epoch0_step2.pt"
+            resumed, tail, resumed_calls = _trajectory(rank, root / f"{label}_resumed", True, boundary, phases=phases)
+            assert resumed_calls == suffix
+            assert tail == steps[2:] and len(tail) == 2
+            torch.testing.assert_close(resumed.state_dict(), model.state_dict(), rtol=0, atol=0)
+
+        # Runtime unsampled expr failure occurs identically on both ranks with zero extra collectives.
+        fail_dir = root / "runtime_fail"
+        torch.manual_seed(777)
+        fail_model = DistributedDataParallel(nn.Linear(6, 1))
+        fail_task = _Task(2)
+        fail_args = _args(rank, phased=True)
+        fail_args.optim.phases = qt.qDict(
+            {
+                "hold": {"scheduler": "constant", "steps": 1},
+                "fail_expr": {"scheduler": "expr", "steps": 3, "scheduler_params": {"expr": "1 / abs(2 / 3 - u)"}},
+            }
+        )
+        fail_calls = []
+        original_loop = RunningAgent._training_loop
+
+        def traced_fail_loop(agent):
+            with _trace_collectives(fail_calls):
+                return original_loop(agent)
+
+        with patch.object(RunningAgent, "_training_loop", traced_fail_loop):
+            with pytest.raises(ValueError) as caught:
+                _run(fail_dir, fail_args, fail_model, fail_task, max_steps=4, eval_interval=9999, save_interval=9999)
+        message = str(caught.value)
+        for token in ("fail_expr", "3", str(2 / 3)):
+            assert token in message, message
+        # Verify zero extra collectives (same per-epoch pattern as standard mode) up to step 3 failure.
+        assert fail_calls == (["all_reduce"] * 6 + ["all_gather_object"]) * 2, (
+            len(fail_calls),
+            fail_calls,
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_one_minus_sqrt_expr_and_runtime_failure(tmp_path):
+    processes = mp.spawn(_curve_and_expr_worker, args=(str(tmp_path),), nprocs=2, join=False)
+    deadline = time.monotonic() + 120
+    try:
+        while not processes.join(timeout=1):
+            assert time.monotonic() < deadline, "Two-rank curve/expr DDP test exceeded its deadline"
     finally:
         for process in processes.processes:
             if process.is_alive():

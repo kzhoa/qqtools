@@ -490,7 +490,12 @@ def test_prepare_scheduler_lambda_scheduler_success(base_args, tiny_model):
         }
     )
 
-    scheduler = prepare_scheduler(args, optimizer)
+    with pytest.warns(FutureWarning, match=r"1\.6\.0") as record:
+        scheduler = prepare_scheduler(args, optimizer)
+
+    assert len(record) == 1
+    assert "eval()" in str(record[0].message)
+    assert "trusted inputs" in str(record[0].message)
 
     for _ in range(2):
         optimizer.zero_grad()
@@ -501,6 +506,255 @@ def test_prepare_scheduler_lambda_scheduler_success(base_args, tiny_model):
     scheduler.step_main(metrics=1.0)
     assert scheduler is not None
     assert hasattr(scheduler, "main_scheduler")
+
+
+@pytest.mark.parametrize("step_on", ["optimizer_step", "valid_end"])
+def test_train_runner_programmatic_lambda_matches_legacy_config_trajectory(base_args, tmp_path, step_on):
+    from conftest import TinyModel, TinyTask
+
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
+    from qqtools.plugins.qpipeline.runner.runner import train_runner
+
+    def _run_case(name: str, *, use_programmatic: bool) -> list[float]:
+        torch.manual_seed(123)
+        model = TinyModel()
+        task = TinyTask(num_samples=32, num_features=6)
+        loss_fn = torch.nn.MSELoss()
+        args = base_args.copy()
+        args.log_dir = str(tmp_path / name)
+        args.runner = qt.qDict(
+            {
+                "run_mode": "epoch",
+                "max_epochs": 4,
+                "eval_interval": 1,
+                "early_stop": {"enabled": False},
+            }
+        )
+        args.optim = qt.qDict(
+            {
+                "optimizer": "sgd",
+                "optimizer_params": qt.qDict({"lr": 1.0e-2}),
+                "scheduler": "lambda",
+                "scheduler_params": qt.qDict({"lr_lambda": "lambda step: 0.5 ** step", "step_on": step_on}),
+                "warmup_params": qt.qDict({"warmup_steps": 2, "warmup_factor": 0.2}),
+            }
+        )
+
+        lrs: list[float] = []
+        orig_step = torch.optim.SGD.step
+
+        def _recording_step(self, *s_args, **s_kwargs):
+            result = orig_step(self, *s_args, **s_kwargs)
+            lrs.append(float(self.param_groups[0]["lr"]))
+            return result
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(torch.optim.SGD, "step", _recording_step)
+            if use_programmatic:
+                optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-2)
+                main_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda step: 0.5**step)
+                scheduler = qWarmupScheduler(
+                    optimizer,
+                    warmup_steps=2,
+                    warmup_factor=0.2,
+                    main_scheduler=main_scheduler,
+                    step_on=step_on,
+                )
+                train_runner(
+                    model=model,
+                    task=task,
+                    loss_fn=loss_fn,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    args=args,
+                    max_epochs=4,
+                    run_mode="epoch",
+                    eval_interval=1,
+                    save_dir=str(tmp_path / name),
+                )
+            else:
+                with pytest.warns(FutureWarning, match=r"1\.6\.0"):
+                    train_runner(
+                        model=model,
+                        task=task,
+                        loss_fn=loss_fn,
+                        args=args,
+                        max_epochs=4,
+                        run_mode="epoch",
+                        eval_interval=1,
+                        save_dir=str(tmp_path / name),
+                    )
+        return lrs
+
+    legacy_lrs = _run_case(f"legacy_{step_on}", use_programmatic=False)
+    programmatic_lrs = _run_case(f"prog_{step_on}", use_programmatic=True)
+
+    assert len(legacy_lrs) > 2
+    assert programmatic_lrs == pytest.approx(legacy_lrs, rel=0.0, abs=1e-12)
+    # Confirm warmup started below base lr and schedule actually decayed afterward
+    assert legacy_lrs[0] == pytest.approx(2.0e-3)
+    assert legacy_lrs[-1] < 1.0e-2
+
+
+def test_train_runner_standard_expr_optimizer_step_epoch_suffix_and_resume(base_args, tmp_path):
+    import math
+
+    from conftest import TinyModel, TinyTask
+    from torch.utils.data import DataLoader
+
+    from qqtools.plugins.qpipeline.runner.runner import train_runner
+
+    base_lr = 1.0e-2
+    expr = "1 / sqrt(1 + 9 * u)"
+
+    def _make_task():
+        torch.manual_seed(123)
+        task = TinyTask(num_samples=32, num_features=6)
+        task.train_loader = DataLoader(task.train_loader.dataset, batch_size=8, shuffle=False)
+        return task
+
+    def _make_args(log_dir, ckp_file=None):
+        args = base_args.copy()
+        args.log_dir = str(log_dir)
+        args.ckp_file = str(ckp_file) if ckp_file is not None else None
+        args.runner = qt.qDict(
+            {
+                "run_mode": "epoch",
+                "max_epochs": 5,
+                "eval_interval": 1,
+                "save_interval": 1,
+                "checkpoint": {"regular_latest_only": False},
+                "early_stop": {"enabled": False},
+            }
+        )
+        args.optim = qt.qDict(
+            {
+                "optimizer": "sgd",
+                "optimizer_params": qt.qDict({"lr": base_lr}),
+                "scheduler": "expr",
+                "scheduler_params": qt.qDict({"expr": expr, "T_max": "2epoch", "step_on": "optimizer_step"}),
+                "warmup_params": qt.qDict({"warmup_steps": 2, "warmup_factor": 0.2}),
+            }
+        )
+        return args
+
+    def _run(log_dir, ckp_file=None):
+        torch.manual_seed(999)
+        model = TinyModel()
+        task = _make_task()
+        loss_fn = torch.nn.MSELoss()
+        args = _make_args(log_dir, ckp_file=ckp_file)
+        lrs: list[float] = []
+        orig_step = torch.optim.SGD.step
+
+        def _recording_step(self, *s_args, **s_kwargs):
+            result = orig_step(self, *s_args, **s_kwargs)
+            lrs.append(float(self.param_groups[0]["lr"]))
+            return result
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(torch.optim.SGD, "step", _recording_step)
+            train_runner(
+                model=model,
+                task=task,
+                loss_fn=loss_fn,
+                args=args,
+                max_epochs=5,
+                run_mode="epoch",
+                eval_interval=1,
+                save_dir=str(log_dir),
+            )
+        return lrs, {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+    full_dir = tmp_path / "full"
+    full_lrs, full_state = _run(full_dir)
+
+    # TinyTask(32) -> train_size=19, batch_size=8 -> 3 steps/epoch, 5 epochs = 15 steps
+    assert len(full_lrs) == 15
+    # T_max="2epoch" resolves to 6 optimizer steps
+    expected_floor = base_lr / math.sqrt(10.0)
+    # Warmup step 0 starts at base_lr * 0.2
+    assert full_lrs[0] == pytest.approx(base_lr * 0.2)
+    # After warmup (2 steps) + T_max (6 steps), LR clamps at u=1.0
+    assert full_lrs[-1] == pytest.approx(expected_floor)
+    assert full_lrs[-2] == pytest.approx(expected_floor)
+    assert full_lrs[-3] == pytest.approx(expected_floor)
+
+    # Cold-start resume from the 0-indexed epoch 1 checkpoint (6 completed steps, mid-decay)
+    ckp_candidates = sorted(p for p in full_dir.glob("*epoch1*.pt") if "best" not in p.name)
+    assert ckp_candidates, f"Expected epoch 1 checkpoint in {list(full_dir.iterdir())}"
+    resumed_dir = tmp_path / "resumed"
+    resumed_lrs, resumed_state = _run(resumed_dir, ckp_file=ckp_candidates[0])
+
+    assert len(resumed_lrs) == 9
+    assert resumed_lrs == pytest.approx(full_lrs[6:], rel=0.0, abs=1e-12)
+    for key in full_state:
+        torch.testing.assert_close(resumed_state[key], full_state[key], rtol=0.0, atol=1e-6)
+
+
+def test_train_runner_standard_expr_valid_end_clamps_past_t_max(base_args, tmp_path):
+    import math
+
+    from conftest import TinyModel, TinyTask
+    from torch.utils.data import DataLoader
+
+    from qqtools.plugins.qpipeline.runner.runner import train_runner
+
+    base_lr = 1.0e-2
+    torch.manual_seed(123)
+    model = TinyModel()
+    task = TinyTask(num_samples=32, num_features=6)
+    task.train_loader = DataLoader(task.train_loader.dataset, batch_size=8, shuffle=False)
+    loss_fn = torch.nn.MSELoss()
+    args = base_args.copy()
+    log_dir = tmp_path / "valid_end_expr"
+    args.log_dir = str(log_dir)
+    args.runner = qt.qDict(
+        {
+            "run_mode": "epoch",
+            "max_epochs": 5,
+            "eval_interval": 1,
+            "early_stop": {"enabled": False},
+        }
+    )
+    args.optim = qt.qDict(
+        {
+            "optimizer": "sgd",
+            "optimizer_params": qt.qDict({"lr": base_lr}),
+            "scheduler": "expr",
+            "scheduler_params": qt.qDict({"expr": "exp(-2 * u)", "T_max": 2, "step_on": "valid_end"}),
+            "warmup_params": qt.qDict({"warmup_steps": 0, "warmup_factor": 0.1}),
+        }
+    )
+
+    lrs: list[float] = []
+    orig_step = torch.optim.SGD.step
+
+    def _recording_step(self, *s_args, **s_kwargs):
+        result = orig_step(self, *s_args, **s_kwargs)
+        lrs.append(float(self.param_groups[0]["lr"]))
+        return result
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(torch.optim.SGD, "step", _recording_step)
+        train_runner(
+            model=model,
+            task=task,
+            loss_fn=loss_fn,
+            args=args,
+            max_epochs=5,
+            run_mode="epoch",
+            eval_interval=1,
+            save_dir=str(log_dir),
+        )
+
+    # 3 optimizer steps per epoch for 5 epochs
+    assert len(lrs) == 15
+    for epoch in range(5):
+        u = min(epoch, 2) / 2.0
+        expected_lr = base_lr * math.exp(-2.0 * u)
+        epoch_lrs = lrs[epoch * 3 : (epoch + 1) * 3]
+        assert epoch_lrs == pytest.approx([expected_lr] * 3, rel=0.0, abs=1e-12)
 
 
 def test_prepare_scheduler_applies_warmup_params(base_args, tiny_model):

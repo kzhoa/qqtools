@@ -92,7 +92,8 @@ def test_cli_preserves_embedded_equals(monkeypatch):
     [
         "step(10)",
         "plateau(10)",
-        "linear(10)",
+        "expr(10)",
+        "constant(10)",
         "cosin(10)",
         "warmup()",
         "cosine()",
@@ -157,21 +158,102 @@ def test_scheduler_schema():
     scheduler = schema["properties"]["scheduler"]
     assert scheduler["type"] == "string"
     standard, pipeline_schema = scheduler["oneOf"]
-    assert standard["enum"] == ["step", "cosine", "plateau"]
+    assert standard["enum"] == ["step", "cosine", "plateau", "expr"]
     pattern = pipeline_schema["pattern"]
     assert re.fullmatch(pattern, PIPELINE)
     assert re.fullmatch(pattern, " stable()->cosine(5) ")
     assert re.fullmatch(pattern, "warmup(0.5EPOCH) -> stable(1.5m) -> cosine(200k, eta_min = 1.5e-4)")
+    assert re.fullmatch(pattern, "warmup(5) -> stable() -> linear(10)")
+    assert re.fullmatch(pattern, "warmup(5) -> stable() -> linear(10, eta_min=1e-5)")
+    assert re.fullmatch(pattern, "warmup(5) -> stable() -> one_minus_sqrt(10)")
+    assert re.fullmatch(pattern, "warmup(5) -> stable() -> one_minus_sqrt(10, eta_min=1e-6)")
     for invalid in (
         "step",
         "warmup(10)",
         "cosin(5)->stable()",
+        "expr(5)->stable()",
+        "constant(5)->stable()",
         "stable()->",
         "stable()->cosine((5))",
         "warmup(2, optimizer=sgd)->stable()",
         "stable()->cosine()",
         "stable(1,)->cosine(2)",
         "cosine(2, start_factor=0.1)->stable()",
+        "linear(2, start_factor=0.1)->stable()",
+        "one_minus_sqrt(2, start_factor=0.1)->stable()",
         "stable() cosine(2)->stable()",
     ):
         assert not re.fullmatch(pattern, invalid)
+    for verb_stage in (
+        "stable(  )->",
+        "linear(0.11k)->",
+        "cosine(0.11k)->",
+        "one_minus_sqrt(0.11k)->",
+        "warmup(0.11k)->",
+    ):
+        assert not re.fullmatch(pattern, verb_stage * 25 + "bogus(1)")
+
+
+@pytest.mark.parametrize(
+    ("dsl_tail", "curve", "eta_min"),
+    [
+        ("linear(10)", "linear", 0.0),
+        ("linear(10, eta_min=0.2)", "linear", 0.2),
+        ("one_minus_sqrt(10)", "one_minus_sqrt", 0.0),
+        ("one_minus_sqrt(10, eta_min=1e-6)", "one_minus_sqrt", 1e-6),
+    ],
+)
+def test_linear_and_one_minus_sqrt_dsl_match_named_phases(dsl_tail, curve, eta_min):
+    dsl = pipeline(f"warmup(5, start_factor=0.1) -> stable() -> {dsl_tail}", budget=20)
+    named = compile_optim_phase_plan(
+        dict(
+            ROOT,
+            phases={
+                "rise": dict(scheduler="linear", steps=5, scheduler_params={"start_factor": 0.1}),
+                "hold": dict(scheduler="constant", steps=5),
+                "cool": dict(scheduler=curve, steps=10, scheduler_params={"eta_min": eta_min}),
+            },
+        ),
+        effective_budget=20,
+    )
+    assert dsl.plan_digest == named.plan_digest
+    assert dsl.to_dict()["phases"][-1]["curve"] == curve
+    assert dsl.lr_at(20) == pytest.approx(eta_min)
+
+
+def test_cli_expr_round_trip_and_bare_scientific_guard(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train",
+            "--optim.phases.rsqrt.steps=10",
+            "--optim.phases.rsqrt.scheduler=expr",
+            "--optim.phases.rsqrt.scheduler_params.expr=1 / sqrt(1 + 9 * u)",
+            "--optim.phases.const_mult.steps=10",
+            "--optim.phases.const_mult.scheduler=expr",
+            "--optim.phases.const_mult.scheduler_params.expr=(1e-3)",
+        ],
+    )
+    with pytest.warns(UserWarning, match="config file will be ignored"):
+        args = prepare_cmd_args()
+    plan = compile_optim_phase_plan({**ROOT, **args.optim}, effective_budget=20)
+    assert plan.phases[0].curve_expr == "1.0 / sqrt(1.0 + 9.0 * u)"
+    assert plan.phases[1].curve_expr == "0.001"
+    assert plan.phases[1].start_lr == pytest.approx(0.1 / (10.0**0.5) * 1e-3)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train",
+            "--optim.phases.bad.steps=10",
+            "--optim.phases.bad.scheduler=expr",
+            "--optim.phases.bad.scheduler_params.expr=1e-3",
+        ],
+    )
+    with pytest.warns(UserWarning, match="config file will be ignored"):
+        bad_args = prepare_cmd_args()
+    assert isinstance(bad_args.optim["phases"]["bad"]["scheduler_params"]["expr"], float)
+    with pytest.raises(ValueError, match="must be a string"):
+        compile_optim_phase_plan({**ROOT, **bad_args.optim}, effective_budget=10)

@@ -47,8 +47,9 @@ runner: # required
 | `exponential`    | `gamma`                                                                   |
 | `cosine`         | `T_max`, `eta_min`                                                        |
 | `cosine_restart` | `T_0`, `T_mult`, `eta_min`                                                |
-| `lambda`         | `lr_lambda` (need be supplied as a function)                              |
+| `lambda`         | Deprecated (removed from generator; scheduled for runtime removal in `1.6.0`) |
 | `plateau`        | `mode`, `factor`, `patience`, `threshold`, `min_lr`                       |
 | `cyclic`         | `base_lr`, `max_lr`, `step_size_up`, `step_size_down`, `mode`             |
 | `onecycle`       | `max_lr`, `total_steps`, `pct_start`, `anneal_strategy`, `cycle_momentum` |
 | `linear`         | `start_factor`, `end_factor`, `total_iters`                               |
+| `expr`           | `expr`, `T_max`                                                           |

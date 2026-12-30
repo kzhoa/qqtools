@@ -16,7 +16,7 @@ LR_SCHEDULER_PARAMS = {
     "step": ["step_size", "gamma"],
     "plateau": ["mode", "factor", "patience", "threshold", "min_lr"],
     "multi_step": ["milestones", "gamma"],
-    "lambda": ["lr_lambda"],
+    "expr": ["expr", "T_max"],
 }
 
 LR_SCHEDULER_DEFAULTS = {
@@ -40,8 +40,9 @@ LR_SCHEDULER_DEFAULTS = {
     "multi_step": {
         "milestones": [30, 60, 90],
     },
-    "lambda": {
-        "lr_lambda": "lambda epoch: 0.95 ** epoch",
+    "expr": {
+        "expr": "1 / sqrt(1 + 9 * u)",
+        "T_max": 100,
     },
 }
 
@@ -51,7 +52,7 @@ SCHEDULER_DESCRIPTIONS = {
     "step": "Step decay: lr multiplies by gamma every step_size steps",
     "plateau": "Reduce LR on plateau: lr multiplies by factor when metric plateaus for patience steps",
     "multi_step": "Multi-step decay: adjust lr at specified milestone steps",
-    "lambda": "Custom decay: lr multiplies by lambda function return value",
+    "expr": "Safe AST expression decay: lr multiplies by f(u) over u = min(step, T_max) / T_max in [0, 1]",
 }
 
 WARMUP_DEFAULTS = {
@@ -65,7 +66,6 @@ STEP_ON_CHOICES = ["optimizer_step", "valid_end"]
 def parse_scheduler_input(value: str, default_value) -> any:
     """Parse scheduler parameter input"""
     if default_value is None:
-        # lambda function as string
         return value.strip()
 
     if isinstance(default_value, bool):
