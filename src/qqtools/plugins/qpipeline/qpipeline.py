@@ -10,7 +10,7 @@ import yaml
 import qqtools as qt
 
 from . import entry_utils
-from .entry_utils.qema import qEMA
+from .entry_utils.qema import qEMA, resolve_ema_params
 from .qlogger import ConsoleLogger, qLogger
 from .runner.contracts import dispatch_protected_boundary
 from .runner.eval_runner import evaluate_runner, infer_runner
@@ -159,11 +159,29 @@ class qPipeline:
                 "Checkpoint resume in runner will override the init weights."
             )
 
-        ema_params = args.optim.get("ema_params") or qt.qData(ema=False, ema_decay=0.99, auto_offload=True)
         ema_source_model = (
             self.model.module if isinstance(self.model, torch.nn.parallel.DistributedDataParallel) else self.model
         )
-        self.ema_model = qEMA(ema_source_model, ema_params.ema_decay, torch.device("cpu")) if ema_params.ema else None
+
+        def init_ema() -> None:
+            ema_params = resolve_ema_params((args.get("optim") or {}).get("ema_params"), default_auto_offload=True)
+            self.ema_model = (
+                qEMA(
+                    ema_source_model,
+                    ema_params.ema_decay,
+                    torch.device("cpu"),
+                    accum_dtype=ema_params.accum_dtype,
+                )
+                if ema_params.ema
+                else None
+            )
+
+        dispatch_protected_boundary(
+            init_ema,
+            distributed=bool(args.distributed),
+            requires_settlement=bool(args.distributed),
+            boundary_name="EMA initialization",
+        )
 
         self.loss_fn = self.prepare_loss(args)
 
@@ -247,8 +265,19 @@ class qPipeline:
         run_mode = args.runner.get("run_mode", "epoch")
         eval_interval = args.runner.get("eval_interval", 1)
         save_interval = args.runner.get("save_interval", None)
-        ema_params = args.optim.get("ema_params") or qt.qData(auto_offload=True)
-        auto_offload = ema_params.get("auto_offload", True)
+        auto_offload = True
+
+        def resolve_auto_offload() -> None:
+            nonlocal auto_offload
+            ema_params = resolve_ema_params((args.get("optim") or {}).get("ema_params"), default_auto_offload=True)
+            auto_offload = ema_params.auto_offload
+
+        dispatch_protected_boundary(
+            resolve_auto_offload,
+            distributed=bool(distributed),
+            requires_settlement=bool(distributed),
+            boundary_name="EMA configuration",
+        )
 
         return train_runner(
             model=self.model,

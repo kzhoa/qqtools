@@ -15,6 +15,7 @@ from torch import nn
 from ...entry_utils.no_decay import unwrap_logical_model
 from ...entry_utils.optimizer import prepare_optimizer
 from ...entry_utils.phased_optim import OptimPhaseController, OptimPhasePlan, ParamGroupLayout, compile_optim_phase_plan
+from ...entry_utils.qema import accum_dtype_to_name, qEMA, resolve_ema_params
 from ...entry_utils.scheduler import (
     SCHEDULER_STEP_ON_VALID_END,
     NullOptimizer,
@@ -251,9 +252,24 @@ class OptimSetup:
         inferred_steps: bool,
         resume_mode: str = "resume",
         early_stop_enabled: bool = True,
+        ema_model: qEMA | None = None,
     ) -> tuple[Any, ...]:
         self.restore_requested = restore_path is not None
         self.restore_effective = self.restore_requested
+        raw_optim = _field(self.args, "optim")
+        raw_ema_params = _field(raw_optim, "ema_params") if raw_optim is not None else None
+        resolved_ema = resolve_ema_params(raw_ema_params, default_auto_offload=False)
+        effective_accum_dtype = None if ema_model is None else getattr(ema_model, "accum_dtype", None)
+        effective_accum_dtype_name = accum_dtype_to_name(effective_accum_dtype)
+        if (
+            ema_model is not None
+            and resolved_ema.accum_dtype is not None
+            and resolved_ema.accum_dtype != effective_accum_dtype
+        ):
+            raise ValueError(
+                f"Configured optim.ema_params.accum_dtype={accum_dtype_to_name(resolved_ema.accum_dtype)!r} "
+                f"does not match injected ema_model.accum_dtype={effective_accum_dtype_name!r}."
+            )
         phased = self.phased
         length = (
             len(task.train_loader)
@@ -299,7 +315,7 @@ class OptimSetup:
             save_interval,
             config.completion_eval,
             completion_save,
-            config.use_ema,
+            (config.use_ema, effective_accum_dtype_name),
             early_stop_enabled,
             self.plan.plan_digest if self.plan else None,
             self.groups.param_group_names_hash if self.groups else None,
@@ -457,7 +473,6 @@ def validate_phased_restore(
     *,
     total_batches: int,
     accum_grad: int,
-    ema_enabled: bool,
     max_epochs: int | None = None,
     max_steps: int | None = None,
     plan_budget: int | None = None,
@@ -468,8 +483,6 @@ def validate_phased_restore(
         raise ValueError("Phased checkpoints require scheduler_state_dict=None")
     if checkpoint.get("optimizer_state_dict") is None:
         raise ValueError("Missing optimizer_state_dict in phased checkpoint")
-    if ema_enabled and checkpoint.get("ema_state_dict") is None:
-        raise ValueError("EMA is enabled but checkpoint does not contain ema_state_dict")
     for key in ("model_state_dict", "state", "optim_phase_state"):
         if not isinstance(checkpoint.get(key), Mapping):
             raise ValueError(f"Checkpoint {key} must be a mapping")

@@ -14,7 +14,7 @@ from qqtools.utils.atomic_file import atomic_output_file
 
 from ...entry_utils.no_decay import compute_optimizer_param_group_names_hash
 from ...entry_utils.phased_optim import OptimPhaseController, OptimPhasePlan
-from ...entry_utils.qema import qEMA
+from ...entry_utils.qema import qEMA, validate_ema_state_dict
 from ...entry_utils.scheduler import qSafeExprLR, qWarmupScheduler
 from ...task.qtask import qTaskBase
 from ..hooks import RunnerBoundaryContext, RunnerHooks, ValidationHookContext
@@ -51,6 +51,16 @@ def _move_to_device(value: Any, device: torch.device) -> Any:
         return item
 
     return move(value)
+
+
+def _move_extra_state(state_dict: Mapping[str, Any], device: torch.device) -> Mapping[str, Any]:
+    extra_keys = [k for k in state_dict if isinstance(k, str) and (k == "_extra_state" or k.endswith("._extra_state"))]
+    if not extra_keys:
+        return state_dict
+    copied = copy.copy(state_dict)
+    for key in extra_keys:
+        copied[key] = _move_to_device(copied[key], device)
+    return copied
 
 
 def _preflight_state_dict(module, state_dict, label):
@@ -246,40 +256,93 @@ class CheckpointManager:
         validate_checkpoint_restore(checkpoint_path, self.save_dir, resume_mode)
         if checkpoint_path is None:
             raise FileNotFoundError("Checkpoint file not found: None")
-        checkpoint = self.read_checkpoint(checkpoint_path, map_location=device)
-        if not isinstance(checkpoint, Mapping):
-            raise ValueError("Checkpoint payload must be a mapping.")
-        if "optim_phase_state" in checkpoint:
-            raise ValueError("Cannot restore a phased optimization checkpoint in standard mode.")
-
         if best_model_tracker is None:
             best_model_tracker = best_model_manager
+        checkpoint = self.read_checkpoint(checkpoint_path, map_location="cpu")
+        self.preflight_training_state(
+            checkpoint, model=model, ema_model=ema_model, phased=False, checkpoint_path=checkpoint_path
+        )
+        self.restore_training_state(
+            checkpoint,
+            model=model,
+            task=task,
+            state=state,
+            ema_model=ema_model,
+            device=device,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            early_stopper=early_stopper,
+            best_model_tracker=best_model_tracker,
+            resume_mode=resume_mode,
+        )
+        return checkpoint
 
+    def read_checkpoint(self, path: str, *, map_location: torch.device | str = "cpu") -> dict[str, Any]:
+        if not isinstance(path, (str, Path)) or not str(path) or not Path(path).is_file():
+            raise FileNotFoundError(f"Checkpoint file not found: {path}")
+        payload = torch.load(path, map_location=map_location)
+        if not isinstance(payload, Mapping):
+            raise ValueError("Checkpoint payload must be a mapping.")
+        return payload
+
+    def preflight_training_state(
+        self,
+        checkpoint: Any,
+        *,
+        model: nn.Module,
+        ema_model: Optional[qEMA],
+        phased: bool = False,
+        checkpoint_path: Optional[str] = None,
+    ) -> None:
+        if not phased and "optim_phase_state" in checkpoint:
+            raise ValueError("Cannot restore a phased optimization checkpoint in standard mode.")
         if ema_model is not None and checkpoint.get("ema_state_dict") is None:
+            location = f"checkpoint '{checkpoint_path}'" if checkpoint_path is not None else "checkpoint"
             raise ValueError(
-                f"EMA is enabled for checkpoint resume, but checkpoint '{checkpoint_path}' "
+                f"EMA is enabled for checkpoint resume, but {location} "
                 "does not contain 'ema_state_dict'. Disable EMA to resume this checkpoint, "
                 "or use 'init_file' to start a new EMA run from its model weights."
             )
+        if not phased:
+            location = f"Checkpoint '{checkpoint_path}'" if checkpoint_path is not None else "Checkpoint"
+            for required_key in ("model_state_dict", "optimizer_state_dict", "scheduler_state_dict"):
+                if required_key not in checkpoint:
+                    raise ValueError(f"{location} is missing required key: {required_key!r}")
+        else:
+            _preflight_state_dict(model, checkpoint["model_state_dict"], "model_state_dict")
+        if ema_model is not None:
+            validate_ema_state_dict(ema_model, checkpoint["ema_state_dict"], require_complete=True)
 
-        for required_key in ("model_state_dict", "optimizer_state_dict", "scheduler_state_dict"):
-            if required_key not in checkpoint:
-                raise ValueError(f"Checkpoint '{checkpoint_path}' is missing required key: {required_key!r}")
-
+    def restore_training_state(
+        self,
+        checkpoint: Mapping[str, Any],
+        *,
+        model: nn.Module,
+        task: qTaskBase,
+        state: Optional[RunningState],
+        ema_model: Optional[qEMA],
+        device: torch.device,
+        optimizer: Optional[torch.optim.Optimizer] = None,
+        scheduler: Optional[Any] = None,
+        early_stopper: Optional[Any] = None,
+        best_model_tracker: Optional[Any] = None,
+        resume_mode: Literal["resume", "fork"] = "resume",
+    ) -> None:
+        """Apply CPU-staged state after module preflight and optimization validation."""
+        _validate_resume_mode(resume_mode)
+        fork_cursor = None
         if resume_mode == "fork":
             for component, key in ((optimizer, "optimizer_state_dict"), (scheduler, "scheduler_state_dict")):
                 if component is not None and checkpoint.get(key) is None:
                     raise ValueError(f"Fork requires {key}")
-            _extract_fork_cursor(checkpoint)
+            fork_cursor = _extract_fork_cursor(checkpoint)
 
-        if checkpoint["scheduler_state_dict"] is not None and isinstance(scheduler, (qWarmupScheduler, qSafeExprLR)):
-            scheduler._validate_state_dict(checkpoint["scheduler_state_dict"])
+        scheduler_state = checkpoint.get("scheduler_state_dict")
+        if scheduler_state is not None and isinstance(scheduler, (qWarmupScheduler, qSafeExprLR)):
+            scheduler._validate_state_dict(scheduler_state)
 
-        if (
-            "optimizer_param_group_names_hash" in checkpoint
-            and checkpoint["optimizer_state_dict"] is not None
-            and optimizer is not None
-        ):
+        optimizer_state = checkpoint.get("optimizer_state_dict")
+        if "optimizer_param_group_names_hash" in checkpoint and optimizer_state is not None and optimizer is not None:
             saved_hash = checkpoint["optimizer_param_group_names_hash"]
             if not isinstance(saved_hash, str) or not saved_hash:
                 raise ValueError("Checkpoint 'optimizer_param_group_names_hash' must be a non-empty string.")
@@ -295,79 +358,30 @@ class CheckpointManager:
                     "parameter names, grouping, or order differ from the checkpoint."
                 )
 
-        # Load model state
-        model.load_state_dict(checkpoint["model_state_dict"])
-
-        # Load optimizer state
-        if checkpoint["optimizer_state_dict"] is not None and optimizer is not None:
-            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-
-        # Load scheduler state
-        if checkpoint["scheduler_state_dict"] is not None and scheduler is not None:
-            scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
-
-        self._restore_progress(checkpoint, task, state, ema_model, early_stopper, best_model_tracker, resume_mode)
-        return checkpoint
-
-    def read_checkpoint(self, path: str, *, map_location: torch.device | str) -> dict[str, Any]:
-        return torch.load(path, map_location=map_location)
-
-    def preflight_training_state(self, checkpoint, *, model, ema_model) -> None:
-        _preflight_state_dict(model, checkpoint["model_state_dict"], "model_state_dict")
+        model.load_state_dict(_move_extra_state(checkpoint["model_state_dict"], device))
+        if optimizer_state is not None and optimizer is not None:
+            optimizer.load_state_dict(optimizer_state)
+        if scheduler_state is not None and scheduler is not None:
+            scheduler.load_state_dict(_move_to_device(scheduler_state, device))
         if ema_model is not None:
-            _preflight_state_dict(ema_model, checkpoint["ema_state_dict"], "ema_state_dict")
-
-    def restore_training_state(
-        self,
-        checkpoint: Mapping[str, Any],
-        *,
-        model: nn.Module,
-        task: qTaskBase,
-        state: RunningState,
-        ema_model: Optional[qEMA],
-        device: torch.device,
-        early_stopper: Optional[Any] = None,
-        best_model_tracker: Optional[Any] = None,
-        resume_mode: Literal["resume", "fork"] = "resume",
-    ) -> None:
-        """Apply CPU-staged state after module preflight and optimization validation."""
-        _validate_resume_mode(resume_mode)
-        model.load_state_dict(checkpoint["model_state_dict"])
-        self._restore_progress(
-            checkpoint, task, state, ema_model, early_stopper, best_model_tracker, resume_mode, device
-        )
-
-    def _restore_progress(
-        self, checkpoint, task, state, ema_model, early_stopper, best_model_tracker, resume_mode, device=None
-    ) -> None:
-        # Load EMA state
-        if ema_model is not None:
-            ema_model.load_state_dict(checkpoint["ema_state_dict"])
+            ema_model.load_state_dict(_move_extra_state(checkpoint["ema_state_dict"], device))
 
         if resume_mode == "fork":
-            cursor = _extract_fork_cursor(checkpoint)
             if state is not None:
-                state.from_dict(vars(RunningState(**cursor)))
+                state.from_dict(vars(RunningState(**fork_cursor)))
             self.latest_regular_ckp_file = None
         else:
-            # Load training state
             if "state" in checkpoint and state is not None:
                 state.from_dict(checkpoint["state"])
-
-            # Load early stopper state
             if "earlystop_state_dict" in checkpoint and early_stopper is not None:
                 early_stopper.load_state_dict(checkpoint["earlystop_state_dict"])
-
             if "best_model_state_dict" in checkpoint and best_model_tracker is not None:
                 best_model_tracker.load_state_dict(checkpoint["best_model_state_dict"])
-
             if "latest_regular_ckp_file" in checkpoint and self.keep_only_latest_regular:
                 self.latest_regular_ckp_file = checkpoint["latest_regular_ckp_file"]
 
-        # Load task state
         if "task_state_dict" in checkpoint and task.has_implemented("load_state_dict"):
-            payload = checkpoint["task_state_dict"]
-            task.load_state_dict(payload if device is None else _move_to_device(payload, device))
+            task.load_state_dict(_move_to_device(checkpoint["task_state_dict"], device))
 
     def _create_checkpoint_dict(
         self,

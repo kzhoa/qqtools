@@ -1,0 +1,700 @@
+"""End-to-end trajectories and restore guarantees for qEMA accum_dtype."""
+
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+from torch import nn
+
+import qqtools as qt
+from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
+from qqtools.plugins.qpipeline.runner.runner import train_runner
+from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
+from qqtools.plugins.qpipeline.runner.runner_utils.ema_context import EMAOffloadContext
+from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
+from tests.helpers.qpipeline import TinyTask
+from tests.integration.functional.test_runner.test_phased_optim_runner import _extract_v154_src, _run_v154_subprocess
+
+pytestmark = pytest.mark.integration
+
+
+def _make_model(seed: int = 123, dtype: torch.dtype = torch.float32) -> nn.Module:
+    torch.manual_seed(seed)
+    return nn.Sequential(nn.Linear(6, 8), nn.GELU(), nn.Linear(8, 1)).to(dtype=dtype)
+
+
+def _make_args(
+    *,
+    device: str = "cpu",
+    ckp_file: str | Path | None = None,
+    resume_mode: str = "resume",
+    phases: dict | None = None,
+    ema_params: dict | None = None,
+) -> qt.qDict:
+    optim: dict = {
+        "optimizer": "adamw",
+        "optimizer_params": {"lr": 0.01, "weight_decay": 0.01},
+        "scheduler": "",
+    }
+    if phases is not None:
+        optim["phases"] = phases
+    if ema_params is not None:
+        optim["ema_params"] = ema_params
+    return qt.qDict(
+        {
+            "device": device,
+            "rank": 0,
+            "ckp_file": str(ckp_file) if ckp_file is not None else None,
+            "render_type": "plain",
+            "runner": {
+                "resume_mode": resume_mode,
+                "checkpoint": {"regular_latest_only": False},
+                "early_stop": {"enabled": False},
+            },
+            "optim": optim,
+        }
+    )
+
+
+class _CastTinyTask(TinyTask):
+    def __init__(self, num_samples: int = 32, *, seed: int = 0, dtype: torch.dtype = torch.float32):
+        torch.manual_seed(seed)
+        super().__init__(num_samples=num_samples)
+        self._dtype = dtype
+
+    def batch_forward(self, model, batch_data):
+        return {
+            "pred": model(batch_data["x"].to(self._dtype)),
+            "target": batch_data["y"].to(self._dtype),
+        }
+
+
+def _run(
+    save_dir: Path,
+    args: qt.qDict,
+    model: nn.Module,
+    ema_model: qEMA | None,
+    *,
+    max_steps: int,
+    save_interval: int = 2,
+    optimizer=None,
+    scheduler=None,
+    task: TinyTask | None = None,
+    dtype: torch.dtype = torch.float32,
+):
+    return train_runner(
+        model=model,
+        task=task if task is not None else _CastTinyTask(num_samples=32, seed=0, dtype=dtype),
+        loss_fn=nn.MSELoss(),
+        optimizer=optimizer,
+        scheduler=scheduler,
+        args=args,
+        logger=Mock(),
+        save_dir=str(save_dir),
+        max_steps=max_steps,
+        run_mode="step",
+        eval_interval=99,
+        save_interval=save_interval,
+        ema_model=ema_model,
+        log_granularity=None,
+        observation_plugins=(),
+    )
+
+
+def _assert_ema_exact(actual: qEMA, expected: qEMA) -> None:
+    assert actual.accum_dtype == expected.accum_dtype
+    torch.testing.assert_close(actual.n_averaged, expected.n_averaged, rtol=0, atol=0)
+    torch.testing.assert_close(actual.state_dict(), expected.state_dict(), rtol=0, atol=0)
+    for (k1, p1), (k2, p2) in zip(actual.module.named_parameters(), expected.module.named_parameters()):
+        assert k1 == k2
+        assert p1.dtype == p2.dtype == torch.float32
+        torch.testing.assert_close(p1, p2, rtol=0, atol=0)
+
+
+def _phase_checkpoint(save_dir: Path, step: int) -> Path:
+    matches = sorted(save_dir.glob(f"epoch*_step{step}.pt"))
+    assert len(matches) == 1, f"Expected single step-{step} checkpoint in {save_dir}, got {matches}"
+    return matches[0]
+
+
+def test_standard_resume_fp64_trajectory_exact_equality(tmp_path):
+    ema_cfg = {"ema": True, "ema_decay": 0.999, "accum_dtype": "float64"}
+
+    ref_model = _make_model()
+    ref_ema = qEMA(ref_model, decay=0.999, device="cpu", accum_dtype=torch.float64)
+    _run(tmp_path / "ref", _make_args(ema_params=ema_cfg), ref_model, ref_ema, max_steps=6, save_interval=3)
+
+    ckpt = _phase_checkpoint(tmp_path / "ref", 3)
+    res_model = _make_model(seed=999)
+    res_ema = qEMA(res_model, decay=0.999, device="cpu", accum_dtype=torch.float64)
+    _run(
+        tmp_path / "resumed",
+        _make_args(ckp_file=ckpt, ema_params=ema_cfg),
+        res_model,
+        res_ema,
+        max_steps=6,
+        save_interval=6,
+    )
+
+    assert all(t.dtype == torch.float64 for t in res_ema._precision.accum.values())
+    assert int(res_ema.n_averaged.item()) == 6
+    _assert_ema_exact(res_ema, ref_ema)
+
+
+def test_phased_resume_fp64_across_transition_exact_equality(tmp_path):
+    phases = {
+        "p1": {"scheduler": "constant", "steps": 3, "ema_decay": 0.99},
+        "p2": {
+            "scheduler": "cosine",
+            "steps": 3,
+            "ema_decay": 0.999,
+            "optimizer": "sgd",
+            "optimizer_params": {"lr": 0.005, "momentum": 0.0},
+        },
+    }
+    ema_cfg = {"ema": True, "ema_decay": 0.99, "accum_dtype": "float64"}
+
+    ref_model = _make_model()
+    ref_ema = qEMA(ref_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    _run(
+        tmp_path / "ref",
+        _make_args(phases=phases, ema_params=ema_cfg),
+        ref_model,
+        ref_ema,
+        max_steps=6,
+        save_interval=3,
+    )
+
+    ckpt = _phase_checkpoint(tmp_path / "ref", 3)
+    res_model = _make_model(seed=999)
+    res_ema = qEMA(res_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    _run(
+        tmp_path / "resumed",
+        _make_args(ckp_file=ckpt, phases=phases, ema_params=ema_cfg),
+        res_model,
+        res_ema,
+        max_steps=6,
+        save_interval=6,
+    )
+
+    assert res_ema.avg_fn.keywords["decay"] == 0.999
+    assert int(res_ema.n_averaged.item()) == 6
+    _assert_ema_exact(res_ema, ref_ema)
+
+
+def test_phased_fork_fp64_matches_child_reference_and_lerp(tmp_path):
+    parent_phases = {
+        "p1": {"scheduler": "constant", "steps": 3, "ema_decay": 0.99},
+        "p2": {"scheduler": "constant", "steps": 3, "ema_decay": 0.995},
+    }
+    child_phases = {
+        "p1": {"scheduler": "constant", "steps": 3, "ema_decay": 0.99},
+        "p2": {
+            "scheduler": "cosine",
+            "steps": 3,
+            "ema_decay": 0.9,
+            "optimizer": "sgd",
+            "optimizer_params": {"lr": 0.02, "momentum": 0.0},
+        },
+    }
+    ema_cfg = {"ema": True, "ema_decay": 0.99, "accum_dtype": "float64"}
+
+    parent_model = _make_model()
+    parent_ema = qEMA(parent_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    _run(
+        tmp_path / "parent",
+        _make_args(phases=parent_phases, ema_params=ema_cfg),
+        parent_model,
+        parent_ema,
+        max_steps=6,
+        save_interval=3,
+    )
+
+    ref_model = _make_model()
+    ref_ema = qEMA(ref_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    _run(
+        tmp_path / "child_ref",
+        _make_args(phases=child_phases, ema_params=ema_cfg),
+        ref_model,
+        ref_ema,
+        max_steps=6,
+        save_interval=3,
+    )
+
+    ckpt = _phase_checkpoint(tmp_path / "parent", 3)
+    fork_model = _make_model(seed=999)
+    fork_ema = qEMA(fork_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    _run(
+        tmp_path / "child_fork",
+        _make_args(ckp_file=ckpt, resume_mode="fork", phases=child_phases, ema_params=ema_cfg),
+        fork_model,
+        fork_ema,
+        max_steps=6,
+        save_interval=6,
+    )
+
+    _assert_ema_exact(fork_ema, ref_ema)
+
+    # Verify the ACTUAL first child update after loading the fork checkpoint matches
+    # prev_accum.lerp(src_after_step.to(torch.float64), 1 - child_decay).
+    loaded_ckpt = torch.load(ckpt, map_location="cpu")
+    prev_accum = {
+        k.removeprefix("module."): v.detach().clone().to(torch.float64)
+        for k, v in loaded_ckpt["ema_state_dict"].items()
+        if k.startswith("module.")
+    }
+    one_step_phases = {
+        "p1": child_phases["p1"],
+        "p2": {**child_phases["p2"], "steps": 1},
+    }
+    step_model = _make_model(seed=999)
+    step_ema = qEMA(step_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    _run(
+        tmp_path / "child_fork_one_step",
+        _make_args(ckp_file=ckpt, resume_mode="fork", phases=one_step_phases, ema_params=ema_cfg),
+        step_model,
+        step_ema,
+        max_steps=4,
+        save_interval=4,
+    )
+    assert step_ema.avg_fn.keywords["decay"] == 0.9
+    for name, param in step_model.named_parameters():
+        expected = prev_accum[name].lerp(param.detach().to(torch.float64), 1 - 0.9)
+        torch.testing.assert_close(step_ema._precision.accum[name], expected, rtol=0, atol=0)
+
+
+def test_lossless_widening_and_narrowing_rejection_before_mutation(tmp_path):
+    # 1. FP32 EMA checkpoint widens losslessly into FP64 accum_dtype
+    src_model = _make_model()
+    src_ema_fp32 = qEMA(src_model, decay=0.99, device="cpu")
+    _run(
+        tmp_path / "src_fp32",
+        _make_args(ema_params={"ema": True, "ema_decay": 0.99}),
+        src_model,
+        src_ema_fp32,
+        max_steps=2,
+        save_interval=2,
+    )
+    fp32_ckpt = _phase_checkpoint(tmp_path / "src_fp32", 2)
+
+    wide_model = _make_model(seed=777)
+    wide_ema = qEMA(wide_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    _run(
+        tmp_path / "widened",
+        _make_args(ckp_file=fp32_ckpt, ema_params={"ema": True, "ema_decay": 0.99, "accum_dtype": "float64"}),
+        wide_model,
+        wide_ema,
+        max_steps=4,
+        save_interval=4,
+    )
+    assert wide_ema.accum_dtype == torch.float64
+    assert int(wide_ema.n_averaged.item()) == 4
+
+    # 2. FP64 EMA checkpoint rejected in standard mode BEFORE mutating model or injected optimizer LR
+    fp64_model = _make_model()
+    fp64_ema = qEMA(fp64_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    _run(
+        tmp_path / "src_fp64",
+        _make_args(ema_params={"ema": True, "ema_decay": 0.99, "accum_dtype": "float64"}),
+        fp64_model,
+        fp64_ema,
+        max_steps=2,
+        save_interval=2,
+    )
+    fp64_ckpt = _phase_checkpoint(tmp_path / "src_fp64", 2)
+
+    bad_model = _make_model(seed=555)
+    before_weights = {k: v.detach().clone() for k, v in bad_model.state_dict().items()}
+    bad_opt = torch.optim.SGD(bad_model.parameters(), lr=0.123)
+    bad_ema = qEMA(bad_model, decay=0.99, device="cpu")
+    std_args = _make_args(ckp_file=fp64_ckpt, ema_params={"ema": True, "ema_decay": 0.99})
+    std_args.optim.scheduler = "cosine"
+    std_args.optim.scheduler_params = {"T_max": 10}
+    std_args.optim.warmup_params = {"warmup_steps": 5, "warmup_factor": 0.1}
+    with pytest.raises(ValueError, match="Cannot losslessly load EMA parameter"):
+        _run(tmp_path / "reject_std", std_args, bad_model, bad_ema, max_steps=4, optimizer=bad_opt)
+    assert bad_opt.param_groups[0]["lr"] == 0.123
+    for k, v in bad_model.state_dict().items():
+        torch.testing.assert_close(v, before_weights[k], rtol=0, atol=0)
+
+    # 3 & 4. FP64 EMA checkpoint rejected in phased resume and fork modes BEFORE mutating model or phase controller
+    phases = {"p1": {"scheduler": "constant", "steps": 4, "ema_decay": 0.99}}
+    p_src_model = _make_model()
+    p_src_ema = qEMA(p_src_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    _run(
+        tmp_path / "phased_fp64",
+        _make_args(phases=phases, ema_params={"ema": True, "ema_decay": 0.99, "accum_dtype": "float64"}),
+        p_src_model,
+        p_src_ema,
+        max_steps=4,
+        save_interval=2,
+    )
+    p_fp64_ckpt = _phase_checkpoint(tmp_path / "phased_fp64", 2)
+
+    for mode, seed in (("resume", 444), ("fork", 333)):
+        rej_model = _make_model(seed=seed)
+        rej_before = {k: v.detach().clone() for k, v in rej_model.state_dict().items()}
+        rej_ema = qEMA(rej_model, decay=0.99, device="cpu")
+        with (
+            patch("qqtools.plugins.qpipeline.runner.runner.OptimPhaseController.from_checkpoint") as from_ckpt_spy,
+            pytest.raises(ValueError, match="Cannot losslessly load EMA parameter"),
+        ):
+            _run(
+                tmp_path / f"reject_{mode}",
+                _make_args(
+                    ckp_file=p_fp64_ckpt,
+                    resume_mode=mode,
+                    phases=phases,
+                    ema_params={"ema": True, "ema_decay": 0.99},
+                ),
+                rej_model,
+                rej_ema,
+                max_steps=4,
+            )
+        from_ckpt_spy.assert_not_called()
+        for k, v in rej_model.state_dict().items():
+            torch.testing.assert_close(v, rej_before[k], rtol=0, atol=0)
+
+
+def test_standard_restore_reads_checkpoint_exactly_once(tmp_path):
+    ema_cfg = {"ema": True, "ema_decay": 0.99, "accum_dtype": "float64"}
+    src_model = _make_model()
+    src_ema = qEMA(src_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    _run(tmp_path / "src", _make_args(ema_params=ema_cfg), src_model, src_ema, max_steps=2, save_interval=2)
+    ckpt = _phase_checkpoint(tmp_path / "src", 2)
+
+    real_load = torch.load
+    with patch("qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager.torch.load", wraps=real_load) as load_spy:
+        res_model = _make_model(seed=321)
+        res_ema = qEMA(res_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+        _run(
+            tmp_path / "dst",
+            _make_args(ckp_file=ckpt, ema_params=ema_cfg),
+            res_model,
+            res_ema,
+            max_steps=4,
+            save_interval=4,
+        )
+    assert load_spy.call_count == 1
+    assert load_spy.call_args.kwargs.get("map_location") == "cpu"
+
+
+def test_standard_restore_preserves_extra_state_and_batchnorm(tmp_path):
+    class _ExtraStateModule(nn.Module):
+        def __init__(self, extra_vals=()):
+            super().__init__()
+            self.linear = nn.Linear(6, 4)
+            self.bn = nn.BatchNorm1d(4)
+            self.head = nn.Linear(4, 1)
+            self.meta = {"tag": "init"}
+            self.extra_tensor = torch.tensor(extra_vals, dtype=torch.float32)
+
+        def get_extra_state(self):
+            return {"meta": dict(self.meta), "extra_tensor": self.extra_tensor.clone()}
+
+        def set_extra_state(self, state):
+            self.meta = dict(state["meta"])
+            self.extra_tensor = state["extra_tensor"].clone()
+
+        def forward(self, x):
+            return self.head(self.bn(self.linear(x)))
+
+    model = _ExtraStateModule([3.0, 4.0])
+    model.meta = {"tag": "saved"}
+    opt = torch.optim.SGD(model.parameters(), lr=0.01)
+    ema = qEMA(model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    manager = CheckpointManager(str(tmp_path / "ckp"))
+    ckpt_path = manager.save(
+        RunningState(epoch=1, global_step=2), model, TinyTask(num_samples=8), optimizer=opt, ema_model=ema
+    )
+
+    # Drop num_batches_tracked and mark bn metadata version=1 to simulate a legacy BatchNorm state dict.
+    legacy_payload = torch.load(ckpt_path, map_location="cpu")
+    legacy_payload["model_state_dict"].pop("bn.num_batches_tracked")
+    legacy_payload["model_state_dict"]._metadata["bn"] = {"version": 1}
+    legacy_ckpt = tmp_path / "ckp" / "legacy_bn.pt"
+    torch.save(legacy_payload, legacy_ckpt)
+
+    restored = _ExtraStateModule([])
+    assert restored.extra_tensor.shape == (0,)
+    restored_opt = torch.optim.SGD(restored.parameters(), lr=0.01)
+    restored_ema = qEMA(restored, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    state = RunningState()
+    manager.load(
+        str(legacy_ckpt),
+        torch.device("cpu"),
+        restored,
+        TinyTask(num_samples=8),
+        optimizer=restored_opt,
+        ema_model=restored_ema,
+        state=state,
+    )
+    assert restored.meta == {"tag": "saved"}
+    assert restored.extra_tensor.shape == (2,)
+    torch.testing.assert_close(restored.extra_tensor, torch.tensor([3.0, 4.0]), rtol=0, atol=0)
+    assert restored_ema.module.extra_tensor.shape == (2,)
+    torch.testing.assert_close(restored_ema.module.extra_tensor, torch.tensor([3.0, 4.0]), rtol=0, atol=0)
+    assert state.global_step == 2
+
+
+@pytest.mark.parametrize(
+    ("configured", "injected", "should_pass"),
+    [
+        (None, None, True),
+        (None, torch.float32, True),
+        (None, torch.float64, True),
+        ("float32", None, False),
+        ("float32", torch.float32, True),
+        ("float32", torch.float64, False),
+        ("float64", None, False),
+        ("float64", torch.float32, False),
+        ("float64", torch.float64, True),
+    ],
+)
+def test_direct_runner_ema_accum_dtype_injection_matrix(tmp_path, configured, injected, should_pass):
+    dtype = torch.float16 if injected == torch.float32 else torch.float32
+    model = _make_model(dtype=dtype)
+    ema_model = qEMA(model, decay=0.99, device="cpu", accum_dtype=injected)
+    ema_cfg: dict = {"ema": True, "ema_decay": 0.99}
+    if configured is not None:
+        ema_cfg["accum_dtype"] = configured
+    args = _make_args(ema_params=ema_cfg)
+    if should_pass:
+        result = _run(tmp_path, args, model, ema_model, max_steps=1, save_interval=1, dtype=dtype)
+        assert result["final_step"] == 1
+    else:
+        with pytest.raises(ValueError, match="does not match"):
+            _run(tmp_path, args, model, ema_model, max_steps=1, save_interval=1, dtype=dtype)
+
+
+@pytest.mark.parametrize("phased", [False, True])
+def test_null_checkpoint_payload_rejected_without_fresh_fallback(tmp_path, phased):
+    null_ckpt = tmp_path / "null_payload.pt"
+    torch.save(None, null_ckpt)
+    phases = {"p1": {"scheduler": "constant", "steps": 4}} if phased else None
+    model = _make_model()
+    with pytest.raises(ValueError, match="Checkpoint payload must be a mapping"):
+        _run(
+            tmp_path / f"run_{'phased' if phased else 'std'}",
+            _make_args(ckp_file=null_ckpt, phases=phases),
+            model,
+            ema_model=None,
+            max_steps=4,
+            save_interval=4,
+        )
+
+
+def test_cross_version_v154_ema_checkpoint_interop(tmp_path):
+    repo_root = Path(__file__).resolve().parents[4]
+    v154_src = _extract_v154_src(repo_root, tmp_path / "v154")
+    assert v154_src is not None, (
+        "Expected git tag v1.5.4 to be available for live cross-version EMA interoperability test"
+    )
+
+    # (i) Real v1.5.4 CheckpointManager + qEMA writes a standard checkpoint.
+    v154_ckp_dir = tmp_path / "v154_saved"
+    v154_ckp_dir.mkdir()
+    save_code = f"""
+import json, torch
+from torch import nn
+from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
+from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
+from qqtools.plugins.qpipeline.runner.runner_utils.ema_context import EMAOffloadContext
+from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
+
+class _DummyTask:
+    def has_implemented(self, name): return False
+    def state_dict(self): return {{}}
+    def load_state_dict(self, sd): pass
+
+torch.manual_seed(123)
+model = nn.Sequential(nn.Linear(6, 8), nn.GELU(), nn.Linear(8, 1))
+ema = qEMA(model, decay=0.99, device="cpu")
+ema.update()
+with torch.no_grad():
+    for p in model.parameters():
+        p.add_(0.1)
+ema.update()
+opt = torch.optim.AdamW(model.parameters(), lr=0.01)
+sched = torch.optim.lr_scheduler.StepLR(opt, step_size=10)
+path = CheckpointManager({str(v154_ckp_dir)!r}).save(
+    RunningState(epoch=1, global_step=2), model, _DummyTask(), optimizer=opt, scheduler=sched, ema_model=ema
+)
+print("PATH:" + path)
+"""
+    save_proc = _run_v154_subprocess(v154_src, repo_root, tmp_path, save_code)
+    assert save_proc.returncode == 0, save_proc.stdout + save_proc.stderr
+    v154_ckpt = next(line.removeprefix("PATH:") for line in save_proc.stdout.splitlines() if line.startswith("PATH:"))
+
+    # HEAD restores v1.5.4 checkpoint into native qEMA and into accum_dtype=float64.
+    for accum_dtype in (None, torch.float64):
+        dst_model = _make_model(seed=999)
+        dst_ema = qEMA(dst_model, decay=0.99, device="cpu", accum_dtype=accum_dtype)
+        dst_opt = torch.optim.AdamW(dst_model.parameters(), lr=0.01)
+        dst_sched = torch.optim.lr_scheduler.StepLR(dst_opt, step_size=10)
+        CheckpointManager(str(tmp_path / "head_restore")).load(
+            v154_ckpt,
+            torch.device("cpu"),
+            dst_model,
+            TinyTask(num_samples=8),
+            optimizer=dst_opt,
+            scheduler=dst_sched,
+            ema_model=dst_ema,
+            state=RunningState(),
+        )
+        assert int(dst_ema.n_averaged.item()) == 2
+        expected_dtype = torch.float64 if accum_dtype is torch.float64 else torch.float32
+        assert dst_ema.state_dict()["module.0.weight"].dtype == expected_dtype
+
+    # (ii) HEAD writes a native (accum_dtype=None) EMA checkpoint -> v1.5.4 restores it cleanly.
+    head_model = _make_model(seed=321)
+    head_ema = qEMA(head_model, decay=0.99, device="cpu", accum_dtype=None)
+    head_ema.update()
+    head_opt = torch.optim.AdamW(head_model.parameters(), lr=0.01)
+    head_sched = torch.optim.lr_scheduler.StepLR(head_opt, step_size=10)
+    head_ckpt = CheckpointManager(str(tmp_path / "head_saved")).save(
+        RunningState(epoch=1, global_step=1),
+        head_model,
+        TinyTask(num_samples=8),
+        optimizer=head_opt,
+        scheduler=head_sched,
+        ema_model=head_ema,
+    )
+    verify_code = f"""
+import torch
+from torch import nn
+from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
+from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
+from qqtools.plugins.qpipeline.runner.runner_utils.ema_context import EMAOffloadContext
+from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
+
+class _DummyTask:
+    def has_implemented(self, name): return False
+    def state_dict(self): return {{}}
+    def load_state_dict(self, sd): pass
+
+torch.manual_seed(999)
+model = nn.Sequential(nn.Linear(6, 8), nn.GELU(), nn.Linear(8, 1))
+ema = qEMA(model, decay=0.99, device="cpu")
+opt = torch.optim.AdamW(model.parameters(), lr=0.01)
+sched = torch.optim.lr_scheduler.StepLR(opt, step_size=10)
+st = RunningState()
+CheckpointManager({str(tmp_path / "v154_restore")!r}).load(
+    {head_ckpt!r}, torch.device("cpu"), model, _DummyTask(), optimizer=opt, scheduler=sched, ema_model=ema, state=st
+)
+assert int(ema.n_averaged.item()) == 1
+assert st.global_step == 1
+print("V154_RESTORE_OK")
+"""
+    verify_proc = _run_v154_subprocess(v154_src, repo_root, tmp_path, verify_code)
+    assert verify_proc.returncode == 0, verify_proc.stdout + verify_proc.stderr
+    assert "V154_RESTORE_OK" in verify_proc.stdout
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CPU-staged VRAM check")
+def test_cuda_restore_keeps_fp64_ema_state_off_cuda(tmp_path):
+    class _ScalarTask(TinyTask):
+        def __init__(self, marker_value: float = 0.0):
+            super().__init__(num_samples=16)
+            self.marker = torch.tensor([marker_value], device="cuda")
+
+        def state_dict(self):
+            return {"marker": self.marker}
+
+        def load_state_dict(self, state_dict):
+            self.marker = state_dict["marker"]
+
+    ema_cfg = {"ema": True, "ema_decay": 0.99, "accum_dtype": "float64"}
+    src_model = _make_model().cuda()
+    src_ema = qEMA(src_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    _run(
+        tmp_path / "src_cuda",
+        _make_args(device="cuda", ema_params=ema_cfg),
+        src_model,
+        src_ema,
+        max_steps=2,
+        save_interval=2,
+        task=_ScalarTask(42.0),
+    )
+    ckpt = _phase_checkpoint(tmp_path / "src_cuda", 2)
+
+    dst_model = _make_model(seed=101).cuda()
+    dst_ema = qEMA(dst_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    dst_task = _ScalarTask(0.0)
+    _run(
+        tmp_path / "dst_cuda",
+        _make_args(device="cuda", ckp_file=ckpt, ema_params=ema_cfg),
+        dst_model,
+        dst_ema,
+        max_steps=3,
+        save_interval=3,
+        task=dst_task,
+    )
+    assert all(p.device.type == "cuda" for p in dst_model.parameters())
+    assert dst_task.marker.device.type == "cuda"
+    assert dst_task.marker.item() == 42.0
+    assert all(t.device.type == "cpu" and t.dtype == torch.float64 for t in dst_ema._precision.accum.values())
+    assert all(p.device.type == "cpu" for p in dst_ema.module.parameters())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_restore_moves_model_extra_state_to_cuda_and_keeps_ema_on_cpu(tmp_path):
+    class _CudaExtraStateModel(nn.Module):
+        def __init__(self, scale: float):
+            super().__init__()
+            self.linear = nn.Linear(6, 1)
+            self.extra_scale = torch.tensor([scale], dtype=torch.float32)
+
+        def get_extra_state(self):
+            return self.extra_scale.detach().clone()
+
+        def set_extra_state(self, state):
+            self.extra_scale = state
+
+        def forward(self, x):
+            return self.linear(x) * self.extra_scale
+
+    src_model = _CudaExtraStateModel(3.5).cuda()
+    src_model.extra_scale = src_model.extra_scale.cuda()
+    src_opt = torch.optim.SGD(src_model.parameters(), lr=0.01)
+    src_ema = qEMA(src_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    manager = CheckpointManager(str(tmp_path / "ckp"))
+    ckpt_path = manager.save(
+        RunningState(epoch=1, global_step=2),
+        src_model,
+        TinyTask(num_samples=8),
+        optimizer=src_opt,
+        ema_model=src_ema,
+    )
+
+    dst_model = _CudaExtraStateModel(0.0).cuda()
+    dst_opt = torch.optim.SGD(dst_model.parameters(), lr=0.01)
+    dst_ema = qEMA(dst_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    manager.load(
+        ckpt_path,
+        torch.device("cuda"),
+        dst_model,
+        TinyTask(num_samples=8),
+        optimizer=dst_opt,
+        ema_model=dst_ema,
+        state=RunningState(),
+    )
+    assert dst_model.extra_scale.device.type == "cuda"
+    torch.testing.assert_close(dst_model.extra_scale.cpu(), torch.tensor([3.5]), rtol=0, atol=0)
+    x = torch.randn(2, 6, device="cuda")
+    out = dst_model(x)
+    assert out.device.type == "cuda"
+    assert all(p.device.type == "cpu" for p in dst_ema.module.parameters())
+    assert all(t.device.type == "cpu" and t.dtype == torch.float64 for t in dst_ema._precision.accum.values())
+
+    ctx = EMAOffloadContext(
+        main_model=dst_model, ema_model=dst_ema, device=torch.device("cuda"), logger=Mock(), auto_offload=True
+    )
+    with ctx(dst_model, use_ema=True) as active:
+        ema_out = active(x)
+        expected_ema_out = active.module.linear(x) * torch.tensor([3.5], device="cuda")
+        torch.testing.assert_close(ema_out, expected_ema_out, rtol=0, atol=0)
+        assert all(t.device.type == "cpu" and t.dtype == torch.float64 for t in dst_ema._precision.accum.values())
+    assert all(p.device.type == "cpu" for p in dst_ema.module.parameters())
+    assert all(t.device.type == "cpu" and t.dtype == torch.float64 for t in dst_ema._precision.accum.values())

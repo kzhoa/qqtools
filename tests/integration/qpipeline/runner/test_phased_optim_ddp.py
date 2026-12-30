@@ -692,3 +692,45 @@ def test_two_rank_train_batch_context_ddp_agreement(tmp_path):
             if process.is_alive():
                 process.kill()
             process.join(timeout=5)
+
+
+def _ema_accum_dtype_ddp_worker(rank, directory):
+    from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
+
+    root = Path(directory)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{root / 'rendezvous_ema'}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=40),
+    )
+    try:
+        torch.manual_seed(7 + rank)
+        model = DistributedDataParallel(nn.Linear(6, 1))
+        ema_model = qEMA(
+            model.module,
+            decay=0.99,
+            device=torch.device("cpu"),
+            accum_dtype=torch.float64 if rank == 0 else None,
+        )
+        args = _args(rank, phased=False)
+        args.optim.ema_params = qt.qDict({"ema": True, "ema_decay": 0.99})
+        with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
+            _run(root / "ema_mismatch", args, model, _Task(32), max_steps=2, ema_model=ema_model)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux CPU/Gloo integration")
+def test_two_rank_ema_accum_dtype_ddp_mismatch(tmp_path):
+    processes = mp.spawn(_ema_accum_dtype_ddp_worker, args=(str(tmp_path),), nprocs=2, join=False)
+    deadline = time.monotonic() + 60
+    try:
+        while not processes.join(timeout=1):
+            assert time.monotonic() < deadline, "Two-rank EMA accum_dtype DDP test exceeded its deadline"
+    finally:
+        for process in processes.processes:
+            if process.is_alive():
+                process.kill()
+            process.join(timeout=5)

@@ -74,7 +74,14 @@ def test_prepare_training_session_restores_before_binding_runtime(tmp_path):
     setup = runner_module.OptimSetup(qt.qDict(), optimizer, restore_requested=True, restore_effective=True)
     task, stopper, tracker = Mock(train_loader=[object()]), Mock(), Mock()
     device = torch.device("cpu")
-    manager.load.side_effect = lambda *args: setattr(optimizer, "step", Mock())
+    payload = {"model_state_dict": {}, "optimizer_state_dict": {}, "scheduler_state_dict": None}
+    events = []
+    manager.read_checkpoint.side_effect = lambda *a, **kw: (events.append("read"), payload)[1]
+    manager.preflight_training_state.side_effect = lambda *a, **kw: events.append("preflight")
+    manager.restore_training_state.side_effect = lambda *a, **kw: (
+        events.append("restore"),
+        setattr(optimizer, "step", Mock()),
+    )
     runtime = runner_module._prepare_training_session(
         config=runner_module.RunConfig(),
         logger=Mock(),
@@ -89,8 +96,23 @@ def test_prepare_training_session_restores_before_binding_runtime(tmp_path):
         early_stopper=stopper,
         best_model_tracker=tracker,
     )
-    manager.load.assert_called_once_with(
-        path, device, model, task, optimizer, runtime.scheduler, None, state, stopper, tracker
+    assert events == ["read", "preflight", "restore"]
+    manager.read_checkpoint.assert_called_once_with(path, map_location="cpu")
+    manager.preflight_training_state.assert_called_once_with(
+        payload, model=model, ema_model=None, phased=False, checkpoint_path=path
+    )
+    manager.restore_training_state.assert_called_once_with(
+        payload,
+        model=model,
+        task=task,
+        state=state,
+        ema_model=None,
+        device=device,
+        optimizer=optimizer,
+        scheduler=runtime.scheduler,
+        early_stopper=stopper,
+        best_model_tracker=tracker,
+        resume_mode="resume",
     )
     assert runtime.step is optimizer.step
     assert (state.epoch, state.batch_idx_in_epoch) == (1, 0)

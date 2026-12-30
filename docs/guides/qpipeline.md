@@ -228,6 +228,48 @@ Migrate to `clone_structure()` or remove the legacy method if deepcopy is safe
 and no other caller needs it. Starting in 1.6.0 qEMA will ignore `get_init_args()`.
 Errors on the selected path stop initialization.
 
+## Higher-Precision EMA Accumulation (`accum_dtype`)
+
+When `ema_decay` is close to `1` (for example `0.999` or `0.9999`) or model
+parameters use FP16/BF16, native-dtype EMA updates can stall because
+`(1 - decay) * (w - a)` rounds below half an ULP. Opt in to a persistent
+higher-precision accumulator without changing evaluation dtypes:
+
+```yaml
+optim:
+  ema_params:
+    ema: true
+    ema_decay: 0.999
+    accum_dtype: float64   # null (default) | "float32" | "float64"
+    auto_offload: true
+```
+
+`optim.ema_params` validates strictly: unknown keys are rejected, `ema_decay`
+must be a finite number strictly in `(0, 1)` (default `0.99`), and
+`accum_dtype` is global to the EMA run (not per-phase). Direct callers can pass
+`qEMA(model, decay=..., accum_dtype=torch.float64)`.
+
+- **Eval & checkpoints**: `ema.module` stays in the source model's parameter
+  dtypes and receives eager blocking projections (`copy_()`) after init and each
+  update. Checkpoint keys stay unchanged (`module.*` + `n_averaged`).
+- **Cross-precision loading**: Lossless widening is allowed (FP16/BF16 →
+  FP32/FP64, FP32 → FP64). Narrowing and FP16 ↔ BF16 are rejected before
+  mutating state.
+- **Compatibility**: Pre-feature readers cannot safely load promoted checkpoints
+  (they silently downcast on load).
+- **Resource cost** ($N$ FP32 params on CPU with `accum_dtype: float64`): `12N`
+  persistent CPU RAM (`4N` native), `8N` checkpoint payload (`4N` native), and
+  `0` bytes persistent extra GPU accumulator storage.
+- **Unsupported in precision mode**: direct external mutation of `ema.module`
+  parameters, `ema.half()`/`float()`/`double()`/`bfloat16()`/`type()`/
+  `to_empty()`/`to(dtype=...)`/`to("meta")`, `assign=True`, `use_buffers=True`
+  with `accum_dtype`, `ema._apply(fn)`, `share_memory()`,
+  `set_overwrite_module_params_on_conversion(True)`, and destructive ancestor
+  conversions (`parent.to_empty()`, `parent.half()`).
+- **Restore scope**: Standard CPU-staged checkpoint restoration does not cover
+  out-of-contract custom optimizers holding unassociated GPU tensors or
+  storage-shared tensor views across `_move_to_device`.
+
 ## Enabling EMA from a non-EMA checkpoint
 
 ### Start a new EMA stage from model weights

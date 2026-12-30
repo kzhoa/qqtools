@@ -4,6 +4,8 @@ Optimizer and loss function configuration interactive module
 Key point: Support single loss function, comboloss multi-target, and complete EMA configuration
 """
 
+import math
+
 from prompt_toolkit import print_formatted_text, prompt
 from prompt_toolkit.completion import WordCompleter
 
@@ -229,14 +231,14 @@ def prompt_ema_params():
     # Only ask for ema_decay when EMA is enabled
     while True:
         default_val = EMA_DEFAULTS["ema_decay"]
-        value = prompt(f"  EMA Decay (default: {default_val}, range: 0-1): ").strip()
+        value = prompt(f"  EMA Decay (default: {default_val}, range: (0, 1)): ").strip()
         if not value:
             ema_decay = default_val
         else:
             try:
                 ema_decay = float(value)
-                if not (0 <= ema_decay <= 1):
-                    print_formatted_text("  ❌ EMA decay must be between 0 and 1.")
+                if not (math.isfinite(ema_decay) and 0 < ema_decay < 1):
+                    print_formatted_text("  ❌ EMA decay must be a finite number in (0, 1).")
                     continue
             except ValueError:
                 print_formatted_text("  ❌ Must be a float.")

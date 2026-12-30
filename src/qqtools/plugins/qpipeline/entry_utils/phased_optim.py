@@ -16,6 +16,7 @@ from torch import Tensor, nn, optim
 from ._curve_expr import EXPR_CANONICAL_MAX, compile_cached_expr, eval_expr_factor, parse_and_canonicalize_expr
 from ._curve_expr import check_non_negative_finite as _float
 from .no_decay import build_param_groups, hash_param_group_names
+from .qema import resolve_ema_params
 
 OptimizerName = Literal["adamw", "adam", "sgd"]
 CurveName = Literal["constant", "linear", "cosine", "one_minus_sqrt", "expr"]
@@ -474,12 +475,8 @@ def compile_optim_phase_plan(
     optimizer = _optimizer(optim.get("optimizer"), "optim.optimizer")
     root = _mapping(optim.get("optimizer_params"), "optim.optimizer_params")
     params = _params(optimizer, {**_DEFAULTS[optimizer], **root}, "optim.optimizer_params")
-    ema = _patch(optim, "ema_params", "optim")
-    _keys(ema, {"ema", "ema_decay", "auto_offload"}, "optim.ema_params")
-    _bool(ema.get("auto_offload", True), "optim.ema_params.auto_offload")
-    decay = _decay(ema.get("ema_decay", 0.99), "optim.ema_params.ema_decay")
-    if not _bool(ema.get("ema", False), "optim.ema_params.ema"):
-        decay = None
+    resolved_ema = resolve_ema_params(optim.get("ema_params"), default_auto_offload=True, path="optim.ema_params")
+    decay = resolved_ema.ema_decay if resolved_ema.ema else None
 
     phases = []
     for (name, config), end in zip(configs.items(), ends, strict=True):

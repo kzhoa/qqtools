@@ -218,13 +218,14 @@
         },
         "ema_params": {
             "type": "object",
+            "additionalProperties": false,
             "properties": {
                 "ema_decay": {
                     "type": "number",
-                    "minimum": 0,
-                    "maximum": 1,
+                    "exclusiveMinimum": 0,
+                    "exclusiveMaximum": 1,
                     "default": 0.99,
-                    "description": "Decay rate for exponential moving average (EMA)"
+                    "description": "Decay rate for exponential moving average (EMA), strictly in (0, 1)"
                 },
                 "ema": {
                     "type": "boolean",
@@ -234,6 +235,12 @@
                     "type": "boolean",
                     "default": true,
                     "description": "Offload the main model during EMA evaluation"
+                },
+                "accum_dtype": {
+                    "type": ["string", "null"],
+                    "enum": ["float32", "float64", null],
+                    "default": null,
+                    "description": "Optional higher-precision accumulator dtype for EMA updates (null, 'float32', or 'float64')"
                 }
             },
             "description": "controls for exponential moving average (EMA) of model parameters"

@@ -283,57 +283,52 @@ def _prepare_training_session(
             raise ValueError(f"Training requires a non-empty train_loader; len(train_loader)={total_batches}.")
         path = checkpoint_policy.restore_path
         plan, groups = optim_setup.plan, optim_setup.groups
-        if plan is None:
-            optimizer, scheduler = optim_setup.build_standard(model, logger)
-            if optim_setup.restore_requested or fork:
-                checkpoint_manager.load(
-                    path,
-                    device,
-                    model,
-                    task,
-                    optimizer,
-                    scheduler,
-                    ema_model,
-                    state,
-                    early_stopper,
-                    best_model_tracker,
-                    **({"resume_mode": "fork"} if fork else {}),
+        phased = plan is not None
+        is_restoring = optim_setup.restore_requested or fork
+        checkpoint = checkpoint_manager.read_checkpoint(path, map_location="cpu") if is_restoring else None
+        optimizer = scheduler = None
+
+        if is_restoring:
+            if phased:
+                step = validate_phased_restore(
+                    checkpoint,
+                    total_batches=total_batches,
+                    accum_grad=config.accum_grad or 1,
+                    max_epochs=config.max_epochs,
+                    max_steps=config.max_steps,
+                    plan_budget=plan.budget,
                 )
-        elif not optim_setup.restore_requested:
-            runtime = OptimPhaseController.from_fresh(
-                plan, groups, set_ema_decay=None if ema_model is None else ema_model.set_decay
+            checkpoint_manager.preflight_training_state(
+                checkpoint, model=model, ema_model=ema_model, phased=phased, checkpoint_path=path
             )
-        else:
-            if not path or not Path(path).is_file():
-                raise FileNotFoundError(f"Checkpoint file not found: {path}")
-            checkpoint = checkpoint_manager.read_checkpoint(path, map_location="cpu")
-            step = validate_phased_restore(
-                checkpoint,
-                total_batches=total_batches,
-                accum_grad=config.accum_grad or 1,
-                ema_enabled=ema_model is not None,
-                max_epochs=config.max_epochs,
-                max_steps=config.max_steps,
-                plan_budget=plan.budget,
-            )
-            checkpoint_manager.preflight_training_state(checkpoint, model=model, ema_model=ema_model)
-            if config.distributed:
-                saved_digest = validate_phase_checkpoint_state(
-                    requested_plan=plan,
-                    param_group_names_hash=groups.param_group_names_hash,
+
+        if phased:
+            if not is_restoring:
+                runtime = OptimPhaseController.from_fresh(
+                    plan, groups, set_ema_decay=None if ema_model is None else ema_model.set_decay
+                )
+            else:
+                if config.distributed:
+                    saved_digest = validate_phase_checkpoint_state(
+                        requested_plan=plan,
+                        param_group_names_hash=groups.param_group_names_hash,
+                        phase_state=checkpoint["optim_phase_state"],
+                        global_step=step,
+                        allow_future_edit=fork,
+                    ).plan_digest
+                runtime = OptimPhaseController.from_checkpoint(
+                    plan,
+                    groups,
+                    optimizer_state=checkpoint["optimizer_state_dict"],
                     phase_state=checkpoint["optim_phase_state"],
                     global_step=step,
                     allow_future_edit=fork,
-                ).plan_digest
-            runtime = OptimPhaseController.from_checkpoint(
-                plan,
-                groups,
-                optimizer_state=checkpoint["optimizer_state_dict"],
-                phase_state=checkpoint["optim_phase_state"],
-                global_step=step,
-                allow_future_edit=fork,
-                set_ema_decay=None if ema_model is None else ema_model.set_decay,
-            )
+                    set_ema_decay=None if ema_model is None else ema_model.set_decay,
+                )
+        else:
+            optimizer, scheduler = optim_setup.build_standard(model, logger)
+
+        if is_restoring:
             checkpoint_manager.restore_training_state(
                 checkpoint,
                 model=model,
@@ -341,12 +336,12 @@ def _prepare_training_session(
                 state=state,
                 ema_model=ema_model,
                 device=device,
+                optimizer=optimizer,
+                scheduler=scheduler,
                 early_stopper=early_stopper,
                 best_model_tracker=best_model_tracker,
                 resume_mode=resume_mode,
             )
-            del checkpoint
-        if optim_setup.restore_requested:
             _normalize_training_cursor(state, total_batches)
             if fork:
                 if state.batch_idx_in_epoch % (config.accum_grad or 1):
@@ -354,7 +349,9 @@ def _prepare_training_session(
                 logger.info(f"Forked from parent checkpoint {path} at step {state.global_step}")
             else:
                 logger.info(f"Loaded checkpoint from {path}")
-        if plan is None:
+            del checkpoint
+
+        if not phased:
             runtime = StandardOptimRuntime(optimizer, scheduler)
             if config.distributed and optim_setup.restore_requested:
                 standard_scheduler_descriptor = build_standard_restore_scheduler_descriptor(scheduler)
@@ -704,6 +701,7 @@ def train_runner(
             inferred_steps=bool(inferred_max_step_warnings),
             resume_mode=checkpoint_policy.resume_mode,
             early_stop_enabled=early_stop_enabled,
+            ema_model=ema_model,
         )
         early_stop_target = _qconfig_get(early_stop_config, "target", "val_metric")
         EvaluationResult.validate_target(checkpoint_target)

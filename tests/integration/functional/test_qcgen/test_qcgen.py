@@ -600,6 +600,12 @@ def _validate_draft7_subset(value, schema: dict) -> bool:
     import re
 
     expected_type = schema.get("type")
+    if isinstance(expected_type, list):
+        if not any(_validate_draft7_subset(value, {**schema, "type": t}) for t in expected_type):
+            return False
+        expected_type = None
+    if expected_type == "null" and value is not None:
+        return False
     if expected_type == "object" and not isinstance(value, dict):
         return False
     if expected_type == "integer":
@@ -625,6 +631,8 @@ def _validate_draft7_subset(value, schema: dict) -> bool:
     if "exclusiveMinimum" in schema and (not is_num or value <= schema["exclusiveMinimum"]):
         return False
     if "maximum" in schema and (not is_num or value > schema["maximum"]):
+        return False
+    if "exclusiveMaximum" in schema and (not is_num or value >= schema["exclusiveMaximum"]):
         return False
     if "minLength" in schema and (not isinstance(value, str) or len(value) < schema["minLength"]):
         return False
@@ -847,3 +855,69 @@ def test_lr_scheduler_pt_validates_warmup_factor_bounds():
         res_inactive = prompt_lr_scheduler_params()
 
     assert res_inactive["warmup_params"] == {"warmup_steps": 0, "warmup_epochs": 0, "warmup_factor": 0.0}
+
+
+def test_optim_schema_validates_ema_params_strictly():
+    from qqtools.plugins.qpipeline.entry_utils.qema import ACCUM_DTYPE_NAME_TO_TORCH
+
+    ema_schema = _load_optim_schema()["properties"]["ema_params"]
+    assert ema_schema["additionalProperties"] is False
+    assert ema_schema["properties"]["ema_decay"]["exclusiveMinimum"] == 0
+    assert ema_schema["properties"]["ema_decay"]["exclusiveMaximum"] == 1
+    assert ema_schema["properties"]["ema_decay"]["default"] == 0.99
+    assert "minimum" not in ema_schema["properties"]["ema_decay"]
+    assert "maximum" not in ema_schema["properties"]["ema_decay"]
+
+    accum_schema = ema_schema["properties"]["accum_dtype"]
+    assert accum_schema["type"] == ["string", "null"]
+    assert accum_schema["default"] is None
+    assert set(accum_schema["enum"]) == set(ACCUM_DTYPE_NAME_TO_TORCH) | {None}
+
+    valid_payloads = [
+        {},
+        {"ema": True},
+        {"ema": True, "ema_decay": 0.99, "accum_dtype": None},
+        {"ema": True, "ema_decay": 0.999, "accum_dtype": "float32"},
+        {"ema": True, "ema_decay": 1e-6, "accum_dtype": "float64", "auto_offload": False},
+    ]
+    invalid_payloads = [
+        {"ema": True, "ema_decay": 0},
+        {"ema": True, "ema_decay": 1},
+        {"ema": True, "ema_decay": 0.99, "accum_dtype": "fp64"},
+        {"ema": True, "ema_decay": 0.99, "accum_dtype": "double"},
+        {"ema": True, "ema_decay": 0.99, "accum_dtype": "float16"},
+        {"ema": True, "ema_decay": 0.99, "accum_dtype": True},
+        {"ema": True, "ema_decay": 0.99, "decay": 0.99},
+    ]
+
+    for payload in valid_payloads:
+        assert _validate_draft7_subset(payload, ema_schema) is True, payload
+    for payload in invalid_payloads:
+        assert _validate_draft7_subset(payload, ema_schema) is False, payload
+
+    try:
+        import jsonschema
+    except ImportError:
+        return
+
+    validator = jsonschema.Draft7Validator(ema_schema)
+    for payload in valid_payloads:
+        assert validator.is_valid(payload), (payload, list(validator.iter_errors(payload)))
+    for payload in invalid_payloads:
+        assert not validator.is_valid(payload), payload
+
+
+def test_prompt_ema_params_validates_open_interval_decay():
+    from qqtools.plugins.qConfigGen.pts.optimizerPt import prompt_ema_params
+
+    prompt_values = ["yes", "0", "1", "nan", "inf", "0.999", ""]
+    with (
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.prompt", side_effect=prompt_values) as mock_prompt,
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.print_formatted_text") as mock_print,
+    ):
+        params = prompt_ema_params()
+
+    assert params == {"ema": True, "ema_decay": 0.999, "auto_offload": True}
+    assert mock_prompt.call_count == len(prompt_values)
+    printed = " ".join(" ".join(str(a) for a in call.args) for call in mock_print.call_args_list)
+    assert "(0, 1)" in printed

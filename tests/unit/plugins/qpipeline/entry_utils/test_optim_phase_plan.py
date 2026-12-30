@@ -812,6 +812,22 @@ def test_format_plan_summary_entry_column():
     assert " | ↑ +0.001 | " in tiny_lines[4]
 
 
+@pytest.mark.parametrize("accum_dtype", [None, "float32", "float64"])
+def test_ema_accum_dtype_accepted_without_affecting_plan_digest(accum_dtype):
+    baseline = compile_phases({"a": constant()}, ema_params={"ema": True, "ema_decay": 0.9})
+    with_accum = compile_phases(
+        {"a": constant()}, ema_params={"ema": True, "ema_decay": 0.9, "accum_dtype": accum_dtype}
+    )
+    assert with_accum.plan_digest == baseline.plan_digest
+    assert with_accum == baseline
+
+
+@pytest.mark.parametrize("bad", ["fp64", "double", True, "float16", "bfloat16"])
+def test_ema_accum_dtype_rejected_even_when_ema_disabled(bad):
+    with pytest.raises(ValueError, match=r"optim\.ema_params\.accum_dtype"):
+        compile_phases({"a": constant()}, ema_params={"ema": False, "accum_dtype": bad})
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [

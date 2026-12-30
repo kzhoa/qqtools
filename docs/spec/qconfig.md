@@ -579,14 +579,25 @@ optim:
   ema_params:
     ema: true
     ema_decay: 0.99
+    accum_dtype: null # null (default) | "float32" | "float64"
     auto_offload: true
 ```
 
-| Parameter      | Type    | Range | Default | Description                                           |
-| -------------- | ------- | ----- | ------- | ----------------------------------------------------- |
-| `ema`          | Boolean | -     | false   | Enable EMA                                            |
-| `ema_decay`    | Float   | 0-1   | 0.99    | EMA decay coefficient (closer to 1 = slower change) |
-| `auto_offload` | Boolean | -     | true    | Offload the main model during EMA evaluation         |
+| Parameter      | Type           | Range                             | Default | Description                                                                            |
+| -------------- | -------------- | --------------------------------- | ------- | -------------------------------------------------------------------------------------- |
+| `ema`          | Boolean        | -                                 | false   | Enable EMA (strict `bool`)                                                             |
+| `ema_decay`    | Float          | `(0, 1)` (finite, open interval)  | 0.99    | EMA decay coefficient (closer to 1 = slower change); defaults to `0.99` when omitted   |
+| `accum_dtype`  | String or null | `null`, `"float32"`, `"float64"`  | null    | Optional higher-precision accumulator dtype for EMA updates; global to the EMA run     |
+| `auto_offload` | Boolean        | -                                 | true    | Offload the main model during EMA evaluation (`qPipeline` default; `false` in direct `train_runner()`) |
+
+- **Strict validation**: Unknown keys in `optim.ema_params` are rejected (`additionalProperties: false` in `optim.json`, `ValueError` at runtime). `accum_dtype` rejects booleans, aliases (e.g., `"fp64"`, `"double"`), and unsupported dtypes (e.g., `"float16"`, `"bfloat16"`) even when `ema: false`. `accum_dtype` is global to the EMA run and is not a per-phase field in `OptimPhaseConfig`.
+- **Precision mode (`qEMA(..., accum_dtype=...)`)**:
+  - `ema.accum_dtype` is a read-only property returning `None`, `torch.float32`, or `torch.float64`. `ema.module` stays in the source model's original parameter dtypes; accumulators are eagerly projected into `ema.module` via blocking in-place `copy_()` after initialization and every update.
+  - Checkpoint layout is unchanged (`module.*` + scalar `torch.long` `n_averaged`).
+  - **Lossless cross-precision loading**: Effective target dtype is `ema.accum_dtype or param.dtype`. Widening is allowed (FP16/BF16 → FP32/FP64, FP32 → FP64). Narrowing (FP64 → FP32, FP32 → FP16/BF16) and FP16 ↔ BF16 are rejected before mutating EMA state.
+  - **Operational compatibility (L0)**: Standard `accum_dtype: null` checkpoints remain compatible with pre-feature readers. Promoted checkpoints written with `accum_dtype: "float64"` (or `"float32"` over FP16/BF16) are **not** safely readable by pre-feature readers, which silently downcast on load; use a release supporting `accum_dtype` when reading promoted checkpoints.
+  - **Resource disclosure** ($N$ FP32 params on CPU with `accum_dtype: "float64"`): `12N` persistent CPU RAM (`4N` native), `8N` checkpoint payload (`4N` native), and `0` bytes persistent extra GPU accumulator storage.
+  - **Unsupported operations in precision mode**: direct external mutation of `ema.module` parameters, `ema.half()`, `ema.float()`, `ema.double()`, `ema.bfloat16()`, `ema.type()`, `ema.to_empty()`, `ema.to(dtype=...)`, `ema.to("meta")`, `assign=True` in `load_state_dict`, `use_buffers=True` combined with `accum_dtype`, `ema._apply(fn)`, `share_memory()`, `set_overwrite_module_params_on_conversion(True)`, and destructive ancestor conversions (`parent.to_empty()`, `parent.half()`).
 
 - **Effect**:
   - During training: Update both main and EMA model
