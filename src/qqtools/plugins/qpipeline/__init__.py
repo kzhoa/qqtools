@@ -35,7 +35,7 @@ _lazy_export(
 )
 _lazy_export(".qpipeline", "qPipeline")
 _lazy_export(".task.qtask", "PotentialTaskBase", "qTaskBase")
-_lazy_export(".types", "Stage")
+_lazy_export(".types", "Stage", "OptimPhaseInfo", "TrainBatchContext")
 
 
 def __getattr__(name: str):

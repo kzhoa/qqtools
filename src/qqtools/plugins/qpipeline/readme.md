@@ -296,7 +296,7 @@ class MyTask(qTaskBase):
         # Return {metric_name: (metric_value, sample_count)}.
         raise NotImplementedError
 
-    def batch_loss(self, out, batch_data):
+    def batch_loss(self, out, batch_data, loss_fn):
         # Return {"loss": (loss_value, sample_count)}.
         raise NotImplementedError
 
@@ -333,6 +333,45 @@ the stage score while retaining raw test metrics.
 evaluation. For example, `pipeline.evaluate_once(stage=Stage.VAL)` selects
 validation semantics. These are single-loader actions: pass a selected loader
 explicitly when the task's test loaders are a mapping.
+
+### Training loss batch context
+
+`batch_loss(self, out, batch_data, loss_fn)` may optionally opt into read-only
+training loop coordinates by declaring an explicit `ctx` parameter (keyword-only
+or positional-or-keyword after the three core positional arguments):
+
+```python
+from qqtools.plugins.qpipeline import TrainBatchContext
+
+
+def batch_loss(self, out, batch_data, loss_fn, *, ctx: TrainBatchContext): ...
+```
+
+`TrainBatchContext` is a frozen value object exposing `epoch`, `global_step`
+(pre-step completed optimizer updates), `batch_index` (0-based), `total_batches`,
+and `optim_phase: OptimPhaseInfo | None` (`index`, `name`; `None` in standard
+mode). The runner inspects `batch_loss` during initialization (never on the
+training hot path) without matching `**kwargs` / `**meta`, rejecting pre-bound
+`functools.partial(..., ctx=...)` and conflicting 3-argument
+`(out, batch_data, ctx)` signatures. Tasks that omit `ctx` keep the legacy
+3-argument call path with zero context allocation.
+
+`TrainBatchContext` carries immutable loop coordinates only—never `RunningState`,
+`model`, `optimizer`, or mutable handles—and is intentionally scoped to
+`batch_loss` rather than `batch_metric` or `post_metrics_to_value`. Tasks that
+switch training losses across phases should drive checkpoint selection and early
+stopping with a phase-invariant metric (such as validation MAE) rather than
+mixed-objective training `loss`. See
+[ADR-QPIPELINE-0007](../../../../docs/adr/qpipeline/0007-train-batch-context-and-phase-boundary.md).
+
+Under DDP, opting into `ctx` extends startup agreement to verify identical
+opt-in status and ordered `phase_names` across ranks without adding training
+collectives. Because `optim_phase.name` reflects the currently requested
+effective plan while `plan_digest` remains name-agnostic across resume, fork,
+and WSD DSL/mapping forms, tasks whose loss depends on phase names should use
+structured `optim.phases`, map names explicitly (failing fast on unknown names),
+and persist any task-owned policy fingerprint in `task.state_dict()` if strict
+policy identity checks on resume are required.
 
 ### Batch and task lifecycle
 

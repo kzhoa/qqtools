@@ -42,6 +42,7 @@ from .runner_utils.common import _getattr_or_default, _is_periodic_trigger, move
 from .runner_utils.earlystop import EarlyStopController, EarlyStopper
 from .runner_utils.eval_formatter import EvalSummaryObserver
 from .runner_utils.evaluation import EvaluationResult
+from .runner_utils.hook_binding import resolve_batch_loss_accepts_ctx
 from .runner_utils.metrics_jsonl import MetricsJsonlLogger, MetricsJsonlObserver
 from .runner_utils.optim_setup import (
     OptimSetup,
@@ -250,6 +251,7 @@ class _TrainingStartup:
     descriptor: tuple[Any, ...]
     logs: list[str]
     warnings: list[str]
+    loss_accepts_ctx: bool = False
 
 
 def _prepare_training_session(
@@ -688,6 +690,7 @@ def train_runner(
             device=device,
             ddp_eval_dedup=ddp_eval_dedup,
         )
+        loss_accepts_ctx = resolve_batch_loss_accepts_ctx(task) if distributed else False
         descriptor = optim_setup.startup_descriptor(
             config=config,
             task=task,
@@ -728,6 +731,7 @@ def train_runner(
             descriptor,
             epoch_suffix_logs,
             boundary_policy_warnings,
+            loss_accepts_ctx,
         )
 
     dispatch_protected_boundary(
@@ -739,8 +743,17 @@ def train_runner(
     config, state = startup.config, startup.state
     checkpoint_manager, checkpoint_policy = startup.checkpoint_manager, startup.checkpoint_policy
     parent = str(Path(checkpoint_policy.restore_path).resolve()) if checkpoint_policy.resume_mode == "fork" else None
+    loss_ctx_phase_names = None
+    if startup.loss_accepts_ctx:
+        loss_ctx_phase_names = (
+            tuple(phase.name for phase in optim_setup.plan.phases) if optim_setup.plan is not None else ()
+        )
     verify_ddp_startup_agreement(
-        startup.descriptor, distributed, fork_parent_path=parent, use_profiler=config.use_profiler
+        startup.descriptor,
+        distributed,
+        fork_parent_path=parent,
+        use_profiler=config.use_profiler,
+        loss_ctx_phase_names=loss_ctx_phase_names,
     )
     early_stopper, best_model_tracker = startup.early_stopper, startup.best_model_tracker
     device = config.device
@@ -848,6 +861,11 @@ def train_runner(
             validation_scheduler_step=build_validation_scheduler_step(runtime, optim_setup.scheduler_target, logger),
             node_aligned_output_keys=startup.node_aligned_output_keys,
         )
+        if config.distributed and agent._loss_accepts_ctx != startup.loss_accepts_ctx:
+            raise RuntimeError(
+                "task.batch_loss ctx opt-in contract changed between startup validation and agent setup "
+                f"(startup={startup.loss_accepts_ctx}, agent={agent._loss_accepts_ctx})."
+            )
 
         checkpoint_plugin = CheckpointPlugin.from_runtime(
             checkpoint_manager=checkpoint_manager,

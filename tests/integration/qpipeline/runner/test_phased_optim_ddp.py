@@ -16,6 +16,7 @@ from torch import nn
 from torch.nn.parallel import DistributedDataParallel
 
 import qqtools as qt
+from qqtools.plugins.qpipeline import TrainBatchContext
 from qqtools.plugins.qpipeline.entry_utils.phased_optim import OptimPhaseController
 from qqtools.plugins.qpipeline.runner.agent import RunningAgent
 from qqtools.plugins.qpipeline.runner.contracts import BoundaryDispatchError
@@ -543,6 +544,136 @@ def test_two_rank_standard_warmup_epochs_and_restore_agreement(tmp_path):
     try:
         while not processes.join(timeout=1):
             assert time.monotonic() < deadline, "Two-rank standard scheduler DDP test exceeded its deadline"
+    finally:
+        for process in processes.processes:
+            if process.is_alive():
+                process.kill()
+            process.join(timeout=5)
+
+
+class _CtxTask(_Task):
+    def __init__(self, samples: int = 32):
+        super().__init__(samples)
+        self.phases: list[tuple[int, str | None]] = []
+
+    def batch_loss(self, out, batch_data, loss_fn, *, ctx: TrainBatchContext):
+        self.phases.append((ctx.global_step, None if ctx.optim_phase is None else ctx.optim_phase.name))
+        loss = (
+            torch.nn.functional.l1_loss(out["pred"], out["target"])
+            if ctx.optim_phase is not None and ctx.optim_phase.name == "decay"
+            else torch.nn.functional.smooth_l1_loss(out["pred"], out["target"])
+        )
+        return {"loss": (loss, out["pred"].shape[0])}
+
+
+def _ctx_ddp_worker(rank, directory):
+    root = Path(directory)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{root / 'rendezvous'}", rank=rank, world_size=2, timeout=timedelta(seconds=40)
+    )
+    try:
+        # 1. Both ranks opt into ctx with matching phase names: succeeds with zero added training collectives.
+        torch.manual_seed(99 + rank)
+        model = DistributedDataParallel(nn.Linear(6, 1))
+        task = _CtxTask(32)
+        args = _args(rank, True)
+        args.optim.phases = qt.qDict(
+            {
+                "warmup": {"scheduler": "constant", "steps": 2},
+                "decay": {"scheduler": "cosine", "steps": 2, "scheduler_params": {"eta_min": 0.01}},
+            }
+        )
+        calls = []
+        original_loop = RunningAgent._training_loop
+
+        def traced_loop(agent):
+            with _trace_collectives(calls):
+                return original_loop(agent)
+
+        with patch.object(RunningAgent, "_training_loop", traced_loop):
+            result = _run(root / "ctx_ok", args, model, task, max_steps=4)
+        assert result["final_step"] == 4
+        assert task.phases == [(0, "warmup"), (1, "warmup"), (2, "decay"), (3, "decay")]
+        save = ["all_gather_object", "broadcast_object_list", "all_gather_object"]
+        suffix = ["all_reduce"] * 6 + ["all_gather_object"] + ["all_reduce"] * 3 + save
+        assert calls == ["all_reduce"] * 6 + save + suffix
+
+        def _renamed_args():
+            cfg = _args(rank, True)
+            cfg.optim.phases = qt.qDict(
+                {
+                    "warmup": {"scheduler": "constant", "steps": 2},
+                    ("decay" if rank == 0 else "cooldown"): {
+                        "scheduler": "cosine",
+                        "steps": 2,
+                        "scheduler_params": {"eta_min": 0.01},
+                    },
+                }
+            )
+            return cfg
+
+        # 2. Non-opt-in tasks keep name-agnostic startup agreement for identical plan_digest.
+        torch.manual_seed(99 + rank)
+        plain_model = DistributedDataParallel(nn.Linear(6, 1))
+        assert _run(root / "plain_rename_ok", _renamed_args(), plain_model, _Task(32), max_steps=4)["final_step"] == 4
+
+        # 3. Opt-in tasks reject mismatched phase names across ranks even when plan_digest matches.
+        with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
+            _run(
+                root / "ctx_rename_fail",
+                _renamed_args(),
+                DistributedDataParallel(nn.Linear(6, 1)),
+                _CtxTask(32),
+                max_steps=4,
+            )
+
+        # 4. Divergent opt-in status across ranks (rank 0 opts in, rank 1 does not) fails fast.
+        with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
+            _run(
+                root / "ctx_optin_mismatch",
+                _args(rank, True),
+                DistributedDataParallel(nn.Linear(6, 1)),
+                _CtxTask(32) if rank == 0 else _Task(32),
+                max_steps=4,
+            )
+
+        # 5. Post-restore load_state_dict flipping batch_loss ctx opt-in on one rank settles cleanly across ranks.
+        class _MutatingCtxTask(_CtxTask):
+            def state_dict(self):
+                return {"v": 1}
+
+            def load_state_dict(self, state):
+                if rank == 1:
+                    self.batch_loss = lambda out, batch_data, loss_fn: {
+                        "loss": (torch.nn.functional.l1_loss(out["pred"], out["target"]), out["pred"].shape[0])
+                    }
+
+        flip_args = _args(rank, True, root / "ctx_ok" / "epoch0_step2.pt")
+        flip_args.optim.phases = qt.qDict(
+            {
+                "warmup": {"scheduler": "constant", "steps": 2},
+                "decay": {"scheduler": "cosine", "steps": 2, "scheduler_params": {"eta_min": 0.01}},
+            }
+        )
+        with pytest.raises(BoundaryDispatchError, match="ctx opt-in contract changed"):
+            _run(
+                root / "ctx_post_restore_flip",
+                flip_args,
+                DistributedDataParallel(nn.Linear(6, 1)),
+                _MutatingCtxTask(32),
+                max_steps=4,
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux CPU/Gloo integration")
+def test_two_rank_train_batch_context_ddp_agreement(tmp_path):
+    processes = mp.spawn(_ctx_ddp_worker, args=(str(tmp_path),), nprocs=2, join=False)
+    deadline = time.monotonic() + 120
+    try:
+        while not processes.join(timeout=1):
+            assert time.monotonic() < deadline, "Two-rank TrainBatchContext DDP test exceeded its deadline"
     finally:
         for process in processes.processes:
             if process.is_alive():

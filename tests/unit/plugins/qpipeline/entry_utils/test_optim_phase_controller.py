@@ -128,6 +128,7 @@ def test_real_updates_rebind_ema_only_after_boundary_update():
     for s, lr in enumerate([0.05, 0.075, 0.1, 0.1, 0.04, 0.025, 0.01]):
         assert controller.completed_steps == s
         assert controller.phase_index == min(2, s // 2)
+        assert controller.phase_name == ("warm", "stable", "cool")[controller.phase_index]
         assert controller.current_lr() == pytest.approx(lr)
         groups = controller.optimizer.param_groups
         assert [g["lr"] for g in groups] == pytest.approx([lr, lr])

@@ -18,8 +18,8 @@ class MyTask:
     def batch_forward(self, model, batch):
         return {"pred": model(batch.x)}
 
-    def batch_loss(self, out, batch):
-        loss = torch.nn.functional.mse_loss(out["pred"], batch.y)
+    def batch_loss(self, out, batch, loss_fn):
+        loss = loss_fn(out["pred"], batch.y)
         return {"loss": (loss, len(batch.y))}
 
     def batch_metric(self, out, batch):
@@ -164,7 +164,29 @@ plan = compile_optim_phase_plan(optim, effective_budget=10000)
 controller = OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(model))
 ```
 
-Call `controller.zero_grad()` before accumulation, then `controller.step()` after backpropagation and `controller.after_update()` after each completed update (including EMA). With EMA, pass a `set_ema_decay` callback to `from_fresh`.
+Call `controller.zero_grad()` before accumulation, then `controller.step()` after backpropagation and `controller.after_update()` after each completed update (including EMA). With EMA, pass a `set_ema_decay` callback to `from_fresh`. Read `controller.phase_index` or `controller.phase_name` when tracking the active phase in a standalone loop.
+
+In `qpipeline`, tasks that switch training objectives across phases (for example, `SmoothL1` during warmup/stable and `L1` during `cooldown`) should keep loss definitions in the task/pipeline and opt into the read-only `TrainBatchContext` on `batch_loss`:
+
+```python
+import torch.nn as nn
+from qqtools.plugins.qpipeline import TrainBatchContext, qPipeline, qTaskBase
+
+class PhasedLossTask(qTaskBase):
+    LOSS_BY_PHASE = {"warmup": "smooth_l1", "stable": "smooth_l1", "cooldown": "l1"}
+
+    def batch_loss(self, out, batch_data, loss_fn, *, ctx: TrainBatchContext):
+        phase_name = ctx.optim_phase.name
+        loss = loss_fn[self.LOSS_BY_PHASE[phase_name]](out["pred"], batch_data["y"])
+        return {"loss": (loss, len(batch_data["y"]))}
+
+class PhasedLossPipeline(qPipeline):
+    @staticmethod
+    def prepare_loss(args):
+        return {"smooth_l1": nn.SmoothL1Loss(), "l1": nn.L1Loss()}
+```
+
+Use structured `optim.phases` when matching by explicit phase name (the arrow DSL generates `phase_{i}_{verb}` names), and score checkpoints/early stopping with a phase-invariant metric (such as MAE) rather than mixed-objective training loss. Because `TrainBatchContext` reports the pre-step coordinates directly on each microbatch, phase-aware losses stay aligned across gradient accumulation, mid-epoch resume, and checkpoint fork without task-side hook relays.
 
 In the runner, read `RunningAgent.optimizer` when needed. This read-only property follows optimizer replacements.
 

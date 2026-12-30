@@ -1,5 +1,6 @@
 """Initialization-time binding for evolvable qTask hooks."""
 
+import functools
 import inspect
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol, cast
@@ -84,3 +85,51 @@ def bind_task_hook(task: Any, contract: HookCallContract) -> Callable[..., Any]:
 def bind_post_metrics_to_value(task: Any) -> PostMetricsValueResolver:
     """Bind qTask.post_metrics_to_value to qpipeline's metric contract."""
     return cast(PostMetricsValueResolver, bind_task_hook(task, POST_METRICS_TO_VALUE_CONTRACT))
+
+
+def _has_prebound_ctx(method: Any) -> bool:
+    current = method
+    while isinstance(current, functools.partial):
+        if "ctx" in (current.keywords or {}):
+            return True
+        current = current.func
+    return False
+
+
+def resolve_batch_loss_accepts_ctx(task: Any) -> bool:
+    """Inspect task.batch_loss and return whether it explicitly opts into ``ctx``."""
+    method = getattr(task, "batch_loss", None)
+    if not callable(method):
+        raise ValueError("qTask hook 'batch_loss' must be callable.")
+    if _has_prebound_ctx(method):
+        raise ValueError(
+            "Unsupported qTask hook signature for 'batch_loss': parameter 'ctx' is already pre-bound via functools.partial."
+        )
+
+    try:
+        signature = inspect.signature(method)
+    except (TypeError, ValueError):
+        return False
+
+    parameters = signature.parameters
+    ctx_param = parameters.get("ctx")
+    accepts_ctx = False
+    if ctx_param is not None:
+        if ctx_param.kind is inspect.Parameter.POSITIONAL_ONLY:
+            if list(parameters).index("ctx") >= 3:
+                raise ValueError(
+                    f"Unsupported qTask hook signature for 'batch_loss{signature}': "
+                    "positional-only parameter 'ctx' cannot receive keyword injection."
+                )
+        elif ctx_param.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            accepts_ctx = True
+
+    kwargs = {"ctx": None} if accepts_ctx else {}
+    try:
+        signature.bind(None, None, None, **kwargs)
+    except TypeError as error:
+        raise ValueError(
+            f"Unsupported qTask hook signature for 'batch_loss{signature}': {error}. "
+            "Expected 3 positional arguments (out, batch_data, loss_fn) plus optional keyword 'ctx'."
+        ) from error
+    return accepts_ctx

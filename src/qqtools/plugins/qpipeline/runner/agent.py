@@ -23,7 +23,7 @@ from ..entry_utils.qema import qEMA
 from ..entry_utils.scheduler import qWarmupScheduler
 from ..qlogger import ConsoleLogger, qLogger
 from ..task.qtask import qTaskBase
-from ..types import Stage
+from ..types import Stage, TrainBatchContext
 from .contracts import (
     EarlyStopDecision,
     EpochCommittedFact,
@@ -58,8 +58,13 @@ from .runner_utils.evaluation import (
     TrainingResult,
     resolve_loader_group,
 )
-from .runner_utils.hook_binding import bind_post_metrics_to_value
-from .runner_utils.optim_setup import OptimUpdates, StandardOptimRuntime
+from .runner_utils.hook_binding import bind_post_metrics_to_value, resolve_batch_loss_accepts_ctx
+from .runner_utils.optim_setup import (
+    OptimUpdates,
+    StandardOptimRuntime,
+    current_optim_phase_info,
+    validate_optim_runtime_step,
+)
 from .runner_utils.tensorbank import TensorBank
 from .runner_utils.types import RunConfig, RunMode, RunningState
 
@@ -109,6 +114,7 @@ class RunningAgent:
         self.task = task
         self._post_metrics_to_value = bind_post_metrics_to_value(task)
         self.loss_fn = loss_fn
+        self._loss_accepts_ctx = resolve_batch_loss_accepts_ctx(task) if loss_fn is not None else False
         if optim_updates is not None and (optimizer is not None or scheduler is not None):
             raise ValueError("optim_updates cannot be combined with optimizer or scheduler")
         if optimizer is not None:
@@ -134,6 +140,7 @@ class RunningAgent:
         self.logger = logger or ConsoleLogger()
 
         self.state = state or RunningState()
+        validate_optim_runtime_step(self._optim_updates, state=self.state)
         self.best_model_tracker = best_model_tracker or BestModelTracker()
         self.hooks = hooks or RunnerHooks()
         if hooks is None:
@@ -925,7 +932,17 @@ class RunningAgent:
         if self.train_tensor_bank:
             self.train_tensor_bank.add(self.task.batch_cache(out, batch_data))
 
-        losses = self.task.batch_loss(out, batch_data, self.loss_fn)
+        if self._loss_accepts_ctx:
+            batch_ctx = TrainBatchContext(
+                epoch=state.epoch,
+                global_step=state.global_step,
+                batch_index=batch_idx,
+                total_batches=total_batches,
+                optim_phase=current_optim_phase_info(self._optim_updates),
+            )
+            losses = self.task.batch_loss(out, batch_data, self.loss_fn, ctx=batch_ctx)
+        else:
+            losses = self.task.batch_loss(out, batch_data, self.loss_fn)
         loss_tensor, loss_count = self._extract_training_loss(losses)
         did_optimizer_step = self._apply_train_step_impl(loss_tensor, loss_count, batch_metrics, total_batches)
         self._latest_train_loss = batch_metrics["loss"]

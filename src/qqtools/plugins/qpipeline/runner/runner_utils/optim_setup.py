@@ -24,6 +24,7 @@ from ...entry_utils.scheduler import (
 )
 from ...qlogger import qLogger
 from ...task.qtask import qTaskBase
+from ...types import OptimPhaseInfo
 from ..contracts import TaskValidationContext
 from .epoch_suffix import compute_steps_per_epoch, is_epoch_suffix, standardize_epoch_suffixes
 from .types import RunConfig, RunMode, RunningState
@@ -359,10 +360,18 @@ def verify_ddp_fork_env_agreement(args, distributed: bool) -> None:
 
 
 def verify_ddp_startup_agreement(
-    descriptor: tuple[Any, ...], distributed: bool, *, fork_parent_path=None, use_profiler=False
+    descriptor: tuple[Any, ...],
+    distributed: bool,
+    *,
+    fork_parent_path=None,
+    use_profiler=False,
+    loss_ctx_phase_names: tuple[str, ...] | None = None,
 ) -> None:
-    if fork_parent_path is not None or use_profiler:
-        descriptor = (descriptor, fork_parent_path, use_profiler)
+    if fork_parent_path is not None or use_profiler or loss_ctx_phase_names is not None:
+        parts: list[Any] = [descriptor, fork_parent_path, use_profiler]
+        if loss_ctx_phase_names is not None:
+            parts.append(loss_ctx_phase_names)
+        descriptor = tuple(parts)
     _verify_agreement("startup_descriptor", descriptor, distributed)
 
 
@@ -410,6 +419,20 @@ def verify_ddp_restore_agreement(
         groups.param_group_names_hash,
     )
     _verify_agreement("restore_descriptor", (descriptor, best_model_state), distributed)
+
+
+def validate_optim_runtime_step(runtime: OptimUpdates | None, *, state: RunningState) -> None:
+    if isinstance(runtime, OptimPhaseController) and runtime.completed_steps != state.global_step:
+        raise ValueError(
+            "OptimPhaseController.completed_steps must match RunningState.global_step at initialization "
+            f"(completed_steps={runtime.completed_steps}, global_step={state.global_step})."
+        )
+
+
+def current_optim_phase_info(runtime: OptimUpdates | None) -> OptimPhaseInfo | None:
+    if isinstance(runtime, OptimPhaseController):
+        return OptimPhaseInfo(index=runtime.phase_index, name=runtime.phase_name)
+    return None
 
 
 def build_validation_scheduler_step(

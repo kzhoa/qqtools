@@ -102,10 +102,15 @@ class qTaskBase(ABC):
         pass
 
     @abstractmethod
-    def batch_loss(self, out, batch_data) -> Dict[str, Tuple[Tensor, int]]:
-        """
+    def batch_loss(self, out, batch_data, loss_fn) -> Dict[str, Tuple[Tensor, int]]:
+        """Compute training loss for one batch.
+
+        Subclasses may optionally opt into read-only loop coordinates by declaring
+        an explicit keyword parameter ``ctx: TrainBatchContext`` (e.g.
+        ``def batch_loss(self, out, batch_data, loss_fn, *, ctx):``).
+
         Returns:
-            dict:  `{ 'loss': (loss_value, sample_count) }`
+            dict: ``{ 'loss': (loss_value, sample_count) }``
         """
         pass
 

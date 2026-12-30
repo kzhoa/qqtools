@@ -809,6 +809,10 @@ class OptimPhaseController:
     def phase_index(self) -> int:
         return self._phase_index
 
+    @property
+    def phase_name(self) -> str:
+        return self._plan.phases[self._phase_index].name
+
     def zero_grad(self) -> None:
         self.optimizer.zero_grad()
 
