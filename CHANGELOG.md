@@ -1,5 +1,16 @@
 # History
 
+## v1.5.5
+
+- `qpipeline` and `qConfig` (compatibility level L0):
+  - Add the `one_minus_sqrt` phased decay curve, shared safe AST expression evaluator, and `qSafeExprLR` (`optim.scheduler: expr` with `T_max` and phased `expr` curves), and deprecate standard-mode `lambda` (`get_lambda_lr`), `qWarmupScheduler.re_init()`, `build_null_scheduler()`, and `NullOptimizer` with `FutureWarning` until removal in `1.6.0` (`QQTOOLS-COMPAT-0043`–`0045`).
+  - Add unified read-only `BatchContext` and `Stage` (`TRAIN`, `VAL`, `TEST`, `INFER`) opt-in `ctx` injection for `batch_forward` and `batch_loss` (masking training-only fields during evaluation and inference), align `infer_runner` distributed/mode handling, and remove dead eval/hook state.
+  - Add opt-in higher-precision `qEMA` accumulation (`optim.ema_params.accum_dtype`) and consolidate EMA restore/offload context handling.
+  - Clean up standard scheduler setup, `warmup_epochs`, and checkpoint preflight; default omitted `weight_decay` to `0.0` across optimizers and guard standard checkpoint param-group layouts on restore. See the [qpipeline guide](docs/guides/qpipeline.md#higher-precision-ema-accumulation-accum_dtype) and [qConfig reference](docs/spec/qconfig.md#qsafeexprlr-expr).
+- `qexp` (compatibility level L0 from v1.5.4) decouples queue observation query budgets from scheduling budgets, adds converging maintenance-only `ScopeFence` compaction (bounded nonblocking background rotation with lock-separated local cursor at `MAINTENANCE_SCOPE_COMPACTION(81)` plus resumable full-scope `qexp admin repair` compaction), and guards unit tests against accidental daemon spawns.
+- `qneighbor` (compatibility level L0) adds adaptive count-first cap tightening for Warp periodic/OBC neighbor searches.
+- CI splits CPU-only preflight into parallel coverage-preserving lanes.
+
 ## v1.5.4
 
 - **qexp upgrade from v1.5.3 requires a coordinated Agent stop (L2, owner-approved).** Pause submissions and administrative writes, run `qexp agent stop` on every host sharing the Project root (running training workloads continue uninterrupted), install the same `1.5.4` wheel everywhere, then run `qexp agent start` on all hosts. Existing Format-7 projects (`1.5.0`–`1.5.3`) upgrade in place without offline migration; once any non-default `priority` or `expedited` record is written, rollback to pre-priority builds is unsupported. See the [upgrade guide](docs/spec/qexp/qexp_upgrade_guide.md#queue-priority-update-format-7-owner-approved-l2).
