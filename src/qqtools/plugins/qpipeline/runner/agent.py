@@ -23,7 +23,7 @@ from ..entry_utils.qema import qEMA
 from ..entry_utils.scheduler import qWarmupScheduler
 from ..qlogger import ConsoleLogger, qLogger
 from ..task.qtask import qTaskBase
-from ..types import Stage, TrainBatchContext
+from ..types import BatchContext, Stage
 from .contracts import (
     EarlyStopDecision,
     EpochCommittedFact,
@@ -46,7 +46,7 @@ from .contracts import (
 from .hooks import OptimizerStepEndContext, RunnerBoundaryContext, RunnerHooks, ValidationHookContext
 from .runner_utils.avgbank import AvgBank
 from .runner_utils.best_model import BestMetricSnapshot, BestModelTracker
-from .runner_utils.common import _is_periodic_trigger, move_batch_to_device
+from .runner_utils.common import _is_periodic_trigger, forward_batch, move_batch_to_device
 from .runner_utils.ddpdeduper import EvalDedupRuntime, prepare_eval_loader_for_ddp, unwrap_eval_batch
 from .runner_utils.earlystop import EarlyStopController
 from .runner_utils.ema_context import EMAOffloadContext
@@ -57,8 +57,9 @@ from .runner_utils.evaluation import (
     StageEvaluation,
     TrainingResult,
     resolve_loader_group,
+    validate_eval_stage,
 )
-from .runner_utils.hook_binding import bind_post_metrics_to_value, resolve_batch_loss_accepts_ctx
+from .runner_utils.hook_binding import BatchContextUsage, bind_post_metrics_to_value, resolve_batch_context_usage
 from .runner_utils.optim_setup import (
     OptimUpdates,
     StandardOptimRuntime,
@@ -109,12 +110,17 @@ class RunningAgent:
         node_aligned_output_keys: Optional[Tuple[str, ...]] = None,
         *,
         optim_updates: Optional[OptimUpdates] = None,
+        batch_context_usage: Optional[BatchContextUsage] = None,
     ):
         self.model = model
         self.task = task
         self._post_metrics_to_value = bind_post_metrics_to_value(task)
         self.loss_fn = loss_fn
-        self._loss_accepts_ctx = resolve_batch_loss_accepts_ctx(task) if loss_fn is not None else False
+        self._batch_ctx_usage = (
+            batch_context_usage
+            if batch_context_usage is not None
+            else resolve_batch_context_usage(task, include_loss=loss_fn is not None)
+        )
         if optim_updates is not None and (optimizer is not None or scheduler is not None):
             raise ValueError("optim_updates cannot be combined with optimizer or scheduler")
         if optimizer is not None:
@@ -211,12 +217,6 @@ class RunningAgent:
     def _prepare_batch(self, batch_data):
         batch_data = move_batch_to_device(batch_data, self.device)
         return batch_data
-
-    def _forward_batch(self, model: nn.Module, batch_data):
-        batch_data = self.task.pre_batch_forward(batch_data)
-        out = self.task.batch_forward(model, batch_data)
-        out = self.task.post_batch_forward(out, batch_data)
-        return out, batch_data
 
     def _start_new_epoch(self):
         if self.train_tensor_bank:
@@ -358,19 +358,25 @@ class RunningAgent:
         loader_results: list[LoaderEvaluation] = []
         grouped_metrics: Dict[str, Dict[str, Any]] = {}
         for loader_index, (loader_name, data_loader) in enumerate(loaders):
+            total_batches = len(data_loader)
             self.observers.dispatch(
                 "evaluation_started",
                 EvaluationStartedFact(
                     epoch=self.state.epoch,
                     global_step=self.state.global_step,
-                    total_batches=len(data_loader),
+                    total_batches=total_batches,
                     evaluation_stage=stage.value,
                     loader_name=loader_name,
                     loader_index=(None if len(loaders) == 1 and loader_name is None else loader_index),
                     model_variant=model_variant,
                 ),
             )
-            metrics = self._evaluate_loader(model=model, data_loader=data_loader, stage=stage)
+            metrics = self._evaluate_loader(
+                model=model,
+                data_loader=data_loader,
+                stage=stage,
+                total_batches=total_batches,
+            )
             loader_results.append(LoaderEvaluation(name=loader_name, metrics=metrics))
             if loader_name is not None:
                 grouped_metrics[loader_name] = metrics
@@ -433,11 +439,12 @@ class RunningAgent:
     def evaluate_loader(
         self,
         data_loader: DataLoader,
-        stage: Stage = Stage.VAL,
+        stage: Stage | str = Stage.VAL,
         model: Optional[nn.Module] = None,
         use_ema: bool = False,
         loader_name: Optional[str] = None,
     ) -> EvaluationResult:
+        stage = validate_eval_stage(stage)
         base_model = model or self.model
         prepared_loader = prepare_eval_loader_for_ddp(
             data_loader,
@@ -465,11 +472,14 @@ class RunningAgent:
         self,
         model: nn.Module,
         data_loader: DataLoader,
-        stage: Stage = Stage.VAL,
+        stage: Stage | str = Stage.VAL,
+        *,
+        total_batches: Optional[int] = None,
     ) -> Dict[str, Any]:
+        stage = validate_eval_stage(stage)
         was_training = model.training
         model.eval()
-        total_batches = len(data_loader)
+        total_batches = len(data_loader) if total_batches is None else total_batches
 
         eval_avg_bank = AvgBank()
         has_batch_cache = self.task.has_implemented("batch_cache")
@@ -489,7 +499,12 @@ class RunningAgent:
                 for batch_idx, batch_data in enumerate(data_loader):
                     batch_data, control = unwrap_eval_batch(batch_data)
                     batch_data = self._prepare_batch(batch_data)
-                    out, batch_data = self._forward_batch(model, batch_data)
+                    eval_ctx = (
+                        BatchContext(stage=stage, batch_index=batch_idx, total_batches=total_batches)
+                        if self._batch_ctx_usage.forward
+                        else None
+                    )
+                    out, batch_data = forward_batch(self.task, model, batch_data, eval_ctx)
 
                     raw_batch_metrics = {} if control.all_duplicate else self.task.batch_metric(out, batch_data)
                     if not control.all_duplicate:
@@ -501,7 +516,7 @@ class RunningAgent:
                         self.observers.dispatch(
                             "evaluation_batch_committed",
                             EvaluationBatchCommittedFact(
-                                stage=stage if isinstance(stage, Stage) else Stage(stage),
+                                stage=stage,
                                 epoch=self.state.epoch,
                                 global_step=self.state.global_step,
                                 batch_index=batch_idx,
@@ -524,7 +539,7 @@ class RunningAgent:
                     )
                     if has_progress_tick or is_eval_update_tick:
                         tick_fact = ProgressTickFact(
-                            stage=stage if isinstance(stage, Stage) else Stage(stage),
+                            stage=stage,
                             epoch=self.state.epoch,
                             global_step=self.state.global_step,
                             batch_index=batch_idx,
@@ -918,28 +933,33 @@ class RunningAgent:
 
         return loss_tensor, loss_count
 
-    def _train_one_batch(self, batch_data: Any, emit_events: bool = True) -> Tuple[Dict[str, float], bool]:
-        total_batches = len(self.train_loader)
+    def _train_one_batch(
+        self, batch_data: Any, total_batches: int, emit_events: bool = True
+    ) -> Tuple[Dict[str, float], bool]:
         state = self.state
         batch_idx = state.batch_idx_in_epoch - 1
         batch_start_time = time.time()
 
-        batch_data = self._prepare_batch(batch_data)
-        out, batch_data = self._forward_batch(self.model, batch_data)
-
-        raw_batch_metrics = self.task.batch_metric(out, batch_data)
-        batch_metrics = _get_scalar_metrics(raw_batch_metrics)
-        if self.train_tensor_bank:
-            self.train_tensor_bank.add(self.task.batch_cache(out, batch_data))
-
-        if self._loss_accepts_ctx:
-            batch_ctx = TrainBatchContext(
+        usage = self._batch_ctx_usage
+        batch_ctx = None
+        if usage.forward or usage.loss:
+            batch_ctx = BatchContext(
+                stage=Stage.TRAIN,
                 epoch=state.epoch,
                 global_step=state.global_step,
                 batch_index=batch_idx,
                 total_batches=total_batches,
                 optim_phase=current_optim_phase_info(self._optim_updates),
             )
+        batch_data = self._prepare_batch(batch_data)
+        out, batch_data = forward_batch(self.task, self.model, batch_data, batch_ctx if usage.forward else None)
+
+        raw_batch_metrics = self.task.batch_metric(out, batch_data)
+        batch_metrics = _get_scalar_metrics(raw_batch_metrics)
+        if self.train_tensor_bank:
+            self.train_tensor_bank.add(self.task.batch_cache(out, batch_data))
+
+        if usage.loss:
             losses = self.task.batch_loss(out, batch_data, self.loss_fn, ctx=batch_ctx)
         else:
             losses = self.task.batch_loss(out, batch_data, self.loss_fn)
@@ -1044,7 +1064,7 @@ class RunningAgent:
                     continue
 
                 self.state.batch_idx_in_epoch = batch_idx + 1
-                _, did_optimizer_step = self._train_one_batch(batch_data, emit_events=True)
+                _, did_optimizer_step = self._train_one_batch(batch_data, total_batches, emit_events=True)
 
                 is_natural_epoch_end = self.state.batch_idx_in_epoch >= total_batches
                 end_epoch_requested = False

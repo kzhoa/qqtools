@@ -19,6 +19,6 @@ from .middleware.ef import middleware_extra_ckp_caches as middleware_extra_ckp_c
 from .qpipeline import qPipeline as qPipeline
 from .task.qtask import PotentialTaskBase as PotentialTaskBase
 from .task.qtask import qTaskBase as qTaskBase
+from .types import BatchContext as BatchContext
 from .types import OptimPhaseInfo as OptimPhaseInfo
 from .types import Stage as Stage
-from .types import TrainBatchContext as TrainBatchContext

@@ -166,19 +166,26 @@ controller = OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(m
 
 Call `controller.zero_grad()` before accumulation, then `controller.step()` after backpropagation and `controller.after_update()` after each completed update (including EMA). With EMA, pass a `set_ema_decay` callback to `from_fresh`. Read `controller.phase_index` or `controller.phase_name` when tracking the active phase in a standalone loop.
 
-In `qpipeline`, tasks that switch training objectives across phases (for example, `SmoothL1` during warmup/stable and `L1` during `cooldown`) should keep loss definitions in the task/pipeline and opt into the read-only `TrainBatchContext` on `batch_loss`:
+In `qpipeline`, tasks that need stage- or phase-aware forward logic or loss switching (for example, `create_graph` toggles during forward or `SmoothL1` during warmup/stable and `L1` during `cooldown`) should opt into the unified read-only `BatchContext` on `batch_forward` and/or `batch_loss`:
 
 ```python
 import torch.nn as nn
-from qqtools.plugins.qpipeline import TrainBatchContext, qPipeline, qTaskBase
+from qqtools.plugins.qpipeline import BatchContext, Stage, qPipeline, qTaskBase
+
 
 class PhasedLossTask(qTaskBase):
     LOSS_BY_PHASE = {"warmup": "smooth_l1", "stable": "smooth_l1", "cooldown": "l1"}
 
-    def batch_loss(self, out, batch_data, loss_fn, *, ctx: TrainBatchContext):
+    def batch_forward(self, model, batch_data, *, ctx: BatchContext):
+        # Under eval/infer torch.no_grad(), enter torch.enable_grad() locally if
+        # computing input gradients (e.g. forces) with create_graph=(ctx.stage is Stage.TRAIN).
+        return {"pred": model(batch_data["x"])}
+
+    def batch_loss(self, out, batch_data, loss_fn, *, ctx: BatchContext):
         phase_name = ctx.optim_phase.name
         loss = loss_fn[self.LOSS_BY_PHASE[phase_name]](out["pred"], batch_data["y"])
         return {"loss": (loss, len(batch_data["y"]))}
+
 
 class PhasedLossPipeline(qPipeline):
     @staticmethod
@@ -186,7 +193,17 @@ class PhasedLossPipeline(qPipeline):
         return {"smooth_l1": nn.SmoothL1Loss(), "l1": nn.L1Loss()}
 ```
 
-Use structured `optim.phases` when matching by explicit phase name (the arrow DSL generates `phase_{i}_{verb}` names), and score checkpoints/early stopping with a phase-invariant metric (such as MAE) rather than mixed-objective training loss. Because `TrainBatchContext` reports the pre-step coordinates directly on each microbatch, phase-aware losses stay aligned across gradient accumulation, mid-epoch resume, and checkpoint fork without task-side hook relays.
+`Stage` includes `TRAIN`, `VAL`, `TEST`, and `INFER` (`infer_runner`). Evaluation entry points (`evaluate_runner`, `qPipeline.evaluate_once`, and `RunningAgent.evaluate_loader`) accept only `Stage.VAL` and `Stage.TEST` (normalizing `"val"`/`"test"` strings and rejecting `Stage.TRAIN` and `Stage.INFER` with `ValueError`). Across all evaluation and inference stages (including in-loop `RunningAgent._evaluate_loader`), `BatchContext` masks `epoch`, `global_step`, and `optim_phase` to `None`, while `batch_index` and `total_batches` reflect the rank-local prepared loader (including DDP padded eval forwards, or `None` for unsized standalone loaders).
+
+`BatchContext(*, stage, batch_index, total_batches, epoch=None, global_step=None, optim_phase=None)` is keyword-only and frozen. The keyword parameter `ctx` is reserved for injection on `batch_forward` and `batch_loss`:
+
+- **Opt-in**: explicit `ctx` after the core positional arguments (e.g. `def batch_forward(self, model, batch_data, ctx=None):` or `*, ctx`) opts in and replaces any custom default value with the injected `BatchContext`.
+- **Rejected (`ValueError` at initialization)**: conflicting positional-or-keyword `ctx` in a core slot (e.g. `def batch_forward(self, model, ctx):` or `def batch_loss(self, out, batch_data, ctx):`) and keyword-prebound `functools.partial(..., ctx=...)` (including wrapped in `staticmethod`/`classmethod`).
+- **Non-opt-in legacy signatures**: positional-only core parameters (e.g. `def batch_forward(self, model, ctx, /):`) and variadic keyword parameters (`**kwargs`, `**meta`, `**ctx`).
+
+Under DDP with `find_unused_parameters=False`, keep `batch_forward(..., *, ctx)` parameter-graph-preserving across ranks (conditional skipping of parameterized branches requires downstream DDP/model handling).
+
+Use structured `optim.phases` when matching by explicit phase name (the arrow DSL generates `phase_{i}_{verb}` names). Because `batch_metric` and `post_metrics_to_value` remain phase-independent, tasks using phase-dependent `batch_forward` or `batch_loss` remain responsible for keeping forward outputs and checkpoint/early-stop metrics (such as MAE) comparable across phases. Because `BatchContext` reports the pre-step coordinates directly on each training microbatch (shared by identity when both hooks opt in), phase-aware logic stays aligned across gradient accumulation, mid-epoch resume, and checkpoint fork without task-side hook relays. See [ADR-QPIPELINE-0007](../adr/qpipeline/0007-train-batch-context-and-phase-boundary.md).
 
 In the runner, read `RunningAgent.optimizer` when needed. This read-only property follows optimizer replacements.
 

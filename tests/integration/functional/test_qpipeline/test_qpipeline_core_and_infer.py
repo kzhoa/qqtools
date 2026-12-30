@@ -1,6 +1,8 @@
+import warnings
 from pathlib import Path
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -647,3 +649,338 @@ def test_qpipeline_fails_fast_on_invalid_ckp_file_before_logdir_or_init_fallback
         DummyPipeline(args, mode=mode, task=tiny_task, model=tiny_model)
 
     assert not log_dir.exists()
+
+
+class _CountingSizedLoader:
+    def __init__(self, inner_loader):
+        self._inner = inner_loader
+        self.len_calls = 0
+
+    def __len__(self):
+        self.len_calls += 1
+        return len(self._inner)
+
+    def __iter__(self):
+        return iter(self._inner)
+
+
+class _CountingUnsizedLoader:
+    def __init__(self, inner_loader):
+        self._inner = inner_loader
+        self.len_calls = 0
+
+    def __len__(self):
+        self.len_calls += 1
+        raise TypeError("unsized loader")
+
+    def __iter__(self):
+        return iter(self._inner)
+
+
+@pytest.mark.parametrize(
+    ("stage_input", "expected_stage"),
+    [
+        (Stage.VAL, Stage.VAL),
+        (Stage.TEST, Stage.TEST),
+        ("val", Stage.VAL),
+        ("test", Stage.TEST),
+    ],
+)
+def test_evaluate_runner_injects_masked_batch_context_for_opt_in_task(
+    base_args, tiny_task, tiny_model, stage_input, expected_stage
+):
+    seen_contexts = []
+
+    def batch_forward(model, batch_data, *, ctx):
+        seen_contexts.append(ctx)
+        pred = model(batch_data["x"])
+        return {"pred": pred, "target": batch_data["y"]}
+
+    tiny_task.batch_forward = batch_forward
+    loader = _CountingSizedLoader(tiny_task.test_loader)
+    expected_total = len(tiny_task.test_loader)
+
+    results = evaluate_runner(
+        model=tiny_model,
+        task=tiny_task,
+        dataloader=loader,
+        args=base_args,
+        stage=stage_input,
+    )
+
+    assert results is not None
+    assert results.models[0].stages[0].stage is expected_stage
+    assert loader.len_calls == 1
+    assert len(seen_contexts) == expected_total
+    for idx, ctx in enumerate(seen_contexts):
+        assert ctx.stage is expected_stage
+        assert ctx.batch_index == idx
+        assert ctx.total_batches == expected_total
+        assert ctx.epoch is None
+        assert ctx.global_step is None
+        assert ctx.optim_phase is None
+
+
+def test_evaluate_runner_non_opt_in_skips_context_and_len_probe(monkeypatch, base_args, tiny_task, tiny_model):
+    def forbid_ctx(*_args, **_kwargs):
+        raise AssertionError("BatchContext must not be constructed for non-opt-in tasks")
+
+    monkeypatch.setattr(eval_runner_module, "BatchContext", forbid_ctx)
+    loader = _CountingSizedLoader(tiny_task.test_loader)
+
+    results = evaluate_runner(
+        model=tiny_model,
+        task=tiny_task,
+        dataloader=loader,
+        args=base_args,
+        stage=Stage.VAL,
+    )
+
+    assert results is not None
+    assert loader.len_calls == 0
+
+
+def test_infer_runner_opt_in_minimal_task_without_metrics_or_loss(base_args, tiny_model):
+    seen_contexts = []
+    batches = [
+        (torch.randn(3, 6), torch.randn(3, 1)),
+        (torch.randn(2, 6), torch.randn(2, 1)),
+    ]
+
+    class MinimalInferTask:
+        @staticmethod
+        def pre_batch_forward(batch_data):
+            x, y = batch_data
+            return {"x": x, "y": y}
+
+        @staticmethod
+        def batch_forward(model, batch_data, *, ctx):
+            seen_contexts.append(ctx)
+            return {"pred": model(batch_data["x"])}
+
+        @staticmethod
+        def post_batch_forward(out, batch_data):
+            return out
+
+    loader = _CountingSizedLoader(batches)
+    results = infer_runner(
+        model=tiny_model,
+        task=MinimalInferTask(),
+        dataloader=loader,
+        args=base_args,
+        distributed=False,
+    )
+
+    assert results is not None
+    assert results["pred"].shape == (5, 1)
+    assert results["labels"].shape == (5, 1)
+    assert loader.len_calls == 1
+    assert len(seen_contexts) == 2
+    for idx, ctx in enumerate(seen_contexts):
+        assert ctx.stage is Stage.INFER
+        assert ctx.batch_index == idx
+        assert ctx.total_batches == 2
+        assert ctx.epoch is None
+        assert ctx.global_step is None
+        assert ctx.optim_phase is None
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_evaluate_runner_unsized_loader_len_probes(base_args, tiny_task, tiny_model, opt_in):
+    seen_contexts = []
+    if opt_in:
+
+        def batch_forward(model, batch_data, *, ctx):
+            seen_contexts.append(ctx)
+            return {"pred": model(batch_data["x"]), "target": batch_data["y"]}
+
+        tiny_task.batch_forward = batch_forward
+
+    loader = _CountingUnsizedLoader(tiny_task.test_loader)
+    results = evaluate_runner(
+        model=tiny_model,
+        task=tiny_task,
+        dataloader=loader,
+        args=base_args,
+        stage=Stage.TEST,
+    )
+
+    assert results is not None
+    assert loader.len_calls == (1 if opt_in else 0)
+    if opt_in:
+        assert len(seen_contexts) > 0
+        assert all(ctx.total_batches is None and ctx.stage is Stage.TEST for ctx in seen_contexts)
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_infer_runner_plain_unsized_loader_len_probes(base_args, tiny_task, tiny_model, opt_in):
+    seen_contexts = []
+    if opt_in:
+
+        def batch_forward(model, batch_data, *, ctx):
+            seen_contexts.append(ctx)
+            return {"pred": model(batch_data["x"]), "target": batch_data["y"]}
+
+        tiny_task.batch_forward = batch_forward
+
+    args = base_args.copy()
+    args.render_type = "plain"
+    loader = _CountingUnsizedLoader(tiny_task.test_loader)
+
+    results = infer_runner(
+        model=tiny_model,
+        task=tiny_task,
+        dataloader=loader,
+        args=args,
+        distributed=False,
+    )
+
+    assert results is not None
+    assert loader.len_calls == (1 if opt_in else 0)
+    if opt_in:
+        assert len(seen_contexts) > 0
+        assert all(ctx.total_batches is None and ctx.stage is Stage.INFER for ctx in seen_contexts)
+
+
+def test_infer_runner_auto_tqdm_unsized_and_single_len_probe_for_sized(base_args, tiny_task, tiny_model):
+    seen_contexts = []
+
+    def batch_forward(model, batch_data, *, ctx):
+        seen_contexts.append(ctx)
+        return {"pred": model(batch_data["x"]), "target": batch_data["y"]}
+
+    tiny_task.batch_forward = batch_forward
+    args = base_args.copy()
+    args.render_type = "auto"
+
+    class _SingleProbeUnsizedLoader(_CountingUnsizedLoader):
+        def __len__(self):
+            self.len_calls += 1
+            if self.len_calls > 1:
+                raise RuntimeError("unsized loader __len__ must not be called twice")
+            raise TypeError("unsized loader")
+
+    unsized_loader = _SingleProbeUnsizedLoader(tiny_task.test_loader)
+    unsized_results = infer_runner(
+        model=tiny_model,
+        task=tiny_task,
+        dataloader=unsized_loader,
+        args=args,
+        distributed=False,
+    )
+    assert unsized_results is not None
+    assert unsized_loader.len_calls == 1
+    assert all(ctx.total_batches is None for ctx in seen_contexts)
+
+    seen_contexts.clear()
+    sized_loader = _CountingSizedLoader(tiny_task.test_loader)
+    sized_results = infer_runner(
+        model=tiny_model,
+        task=tiny_task,
+        dataloader=sized_loader,
+        args=args,
+        distributed=False,
+    )
+    assert sized_results is not None
+    assert sized_loader.len_calls == 1
+    assert all(ctx.total_batches == len(tiny_task.test_loader) for ctx in seen_contexts)
+
+
+def test_pre_and_post_batch_forward_preserved_with_opt_in_ctx(base_args, tiny_task, tiny_model):
+    replaced_batches = []
+    seen_contexts = []
+
+    def pre_batch_forward(batch_data):
+        x, y = batch_data
+        replaced = {"x": x, "y": y + 1.0, "tag": "replaced"}
+        replaced_batches.append(replaced)
+        return replaced
+
+    def batch_forward(model, batch_data, *, ctx):
+        assert batch_data["tag"] == "replaced"
+        seen_contexts.append(ctx)
+        return {"pred": model(batch_data["x"]), "target": batch_data["y"]}
+
+    def post_batch_forward(out, batch_data):
+        assert batch_data["tag"] == "replaced"
+        return {**out, "pred": out["pred"] * 0.0 + 7.0}
+
+    tiny_task.pre_batch_forward = pre_batch_forward
+    tiny_task.batch_forward = batch_forward
+    tiny_task.post_batch_forward = post_batch_forward
+
+    eval_result = evaluate_runner(
+        model=tiny_model,
+        task=tiny_task,
+        dataloader=tiny_task.test_loader,
+        args=base_args,
+        return_outputs=True,
+        stage=Stage.TEST,
+    )
+    assert eval_result is not None
+    eval_outputs = eval_result.models[0].stages[0].loaders[0].outputs
+    assert torch.allclose(eval_outputs["pred"], torch.full_like(eval_outputs["pred"], 7.0))
+    assert len(replaced_batches) == len(tiny_task.test_loader)
+    assert all(ctx.stage is Stage.TEST for ctx in seen_contexts)
+
+    seen_contexts.clear()
+    infer_result = infer_runner(
+        model=tiny_model,
+        task=tiny_task,
+        dataloader=tiny_task.test_loader,
+        args=base_args,
+        distributed=False,
+    )
+    assert infer_result is not None
+    assert torch.allclose(infer_result["pred"], torch.full_like(infer_result["pred"], 7.0))
+    assert all(ctx.stage is Stage.INFER for ctx in seen_contexts)
+
+
+@pytest.mark.parametrize(
+    "bad_stage", [Stage.TRAIN, Stage.INFER, "train", "infer", "unknown", np.array(["test"]), ["val"]]
+)
+def test_evaluate_runner_rejects_invalid_stage_before_model_eval(
+    monkeypatch, base_args, tiny_task, tiny_model, bad_stage
+):
+    tiny_model.train()
+    monkeypatch.setattr(tiny_model, "eval", Mock(side_effect=AssertionError("model.eval must not be called")))
+    monkeypatch.setattr(
+        eval_runner_module,
+        "_prepare_eval_loader",
+        Mock(side_effect=AssertionError("_prepare_eval_loader must not be called")),
+    )
+    with pytest.raises(ValueError, match="Unsupported evaluation stage"):
+        evaluate_runner(
+            model=tiny_model,
+            task=tiny_task,
+            dataloader=tiny_task.test_loader,
+            args=base_args,
+            stage=bad_stage,
+        )
+    assert tiny_model.training is True
+
+
+@pytest.mark.parametrize("loader_kind", ["single", "dict"])
+@pytest.mark.parametrize("bad_stage", [Stage.TRAIN, Stage.INFER, "train", "infer", "unknown", np.array(["test"])])
+def test_qpipeline_evaluate_once_rejects_invalid_stage_before_loader_resolution(
+    monkeypatch, base_args, tiny_task, tiny_model, loader_kind, bad_stage
+):
+    tiny_task.test_loader = (
+        {"a": tiny_task.val_loader, "b": tiny_task.val_loader} if loader_kind == "dict" else tiny_task.val_loader
+    )
+    args = base_args.copy()
+    args.test = True
+    pipeline_cls = create_pipeline_class(lambda _args: tiny_model, lambda _args: tiny_task)
+    pipeline = pipeline_cls(args)
+
+    monkeypatch.setattr(tiny_model, "eval", Mock(side_effect=AssertionError("model.eval must not be called")))
+    monkeypatch.setattr(
+        qpipeline_module,
+        "evaluate_runner",
+        Mock(side_effect=AssertionError("evaluate_runner must not be called")),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="Unsupported evaluation stage"):
+            pipeline.evaluate_once(stage=bad_stage)
+    assert not [w for w in caught if "[qPipeline]No dataloader provided" in str(w.message)]

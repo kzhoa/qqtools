@@ -2,6 +2,7 @@
 
 import functools
 import inspect
+import types
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol, cast
 
@@ -89,21 +90,34 @@ def bind_post_metrics_to_value(task: Any) -> PostMetricsValueResolver:
 
 def _has_prebound_ctx(method: Any) -> bool:
     current = method
-    while isinstance(current, functools.partial):
-        if "ctx" in (current.keywords or {}):
-            return True
-        current = current.func
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        actual_type = type(current)
+        if issubclass(actual_type, functools.partial):
+            if "ctx" in (current.keywords or {}):
+                return True
+            current = current.func
+        elif issubclass(actual_type, (staticmethod, classmethod, types.MethodType)):
+            current = current.__func__
+        else:
+            try:
+                current = object.__getattribute__(current, "__wrapped__")
+            except AttributeError:
+                return False
     return False
 
 
-def resolve_batch_loss_accepts_ctx(task: Any) -> bool:
-    """Inspect task.batch_loss and return whether it explicitly opts into ``ctx``."""
-    method = getattr(task, "batch_loss", None)
+def _resolve_optional_ctx_hook(task: Any, *, hook_name: str, core_parameters: tuple[str, ...]) -> bool:
+    """Inspect a qTask hook and return whether it explicitly opts into ``ctx``."""
+    core_arity = len(core_parameters)
+    core_hint = "(" + ", ".join(core_parameters) + ")"
+    method = getattr(task, hook_name, None)
     if not callable(method):
-        raise ValueError("qTask hook 'batch_loss' must be callable.")
+        raise ValueError(f"qTask hook '{hook_name}' must be callable.")
     if _has_prebound_ctx(method):
         raise ValueError(
-            "Unsupported qTask hook signature for 'batch_loss': parameter 'ctx' is already pre-bound via functools.partial."
+            f"Unsupported qTask hook signature for '{hook_name}': parameter 'ctx' is already pre-bound via functools.partial."
         )
 
     try:
@@ -116,9 +130,9 @@ def resolve_batch_loss_accepts_ctx(task: Any) -> bool:
     accepts_ctx = False
     if ctx_param is not None:
         if ctx_param.kind is inspect.Parameter.POSITIONAL_ONLY:
-            if list(parameters).index("ctx") >= 3:
+            if list(parameters).index("ctx") >= core_arity:
                 raise ValueError(
-                    f"Unsupported qTask hook signature for 'batch_loss{signature}': "
+                    f"Unsupported qTask hook signature for '{hook_name}{signature}': "
                     "positional-only parameter 'ctx' cannot receive keyword injection."
                 )
         elif ctx_param.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
@@ -126,10 +140,36 @@ def resolve_batch_loss_accepts_ctx(task: Any) -> bool:
 
     kwargs = {"ctx": None} if accepts_ctx else {}
     try:
-        signature.bind(None, None, None, **kwargs)
+        signature.bind(*([None] * core_arity), **kwargs)
     except TypeError as error:
         raise ValueError(
-            f"Unsupported qTask hook signature for 'batch_loss{signature}': {error}. "
-            "Expected 3 positional arguments (out, batch_data, loss_fn) plus optional keyword 'ctx'."
+            f"Unsupported qTask hook signature for '{hook_name}{signature}': {error}. "
+            f"Expected {core_arity} positional arguments {core_hint} plus optional keyword 'ctx'."
         ) from error
     return accepts_ctx
+
+
+def resolve_batch_forward_accepts_ctx(task: Any) -> bool:
+    """Inspect task.batch_forward and return whether it explicitly opts into ``ctx``."""
+    return _resolve_optional_ctx_hook(task, hook_name="batch_forward", core_parameters=("model", "batch_data"))
+
+
+def resolve_batch_loss_accepts_ctx(task: Any) -> bool:
+    """Inspect task.batch_loss and return whether it explicitly opts into ``ctx``."""
+    return _resolve_optional_ctx_hook(task, hook_name="batch_loss", core_parameters=("out", "batch_data", "loss_fn"))
+
+
+@dataclass(frozen=True, slots=True)
+class BatchContextUsage:
+    """Cached per-run opt-in flags for BatchContext injection."""
+
+    forward: bool
+    loss: bool
+
+
+def resolve_batch_context_usage(task: Any, *, include_loss: bool = True) -> BatchContextUsage:
+    """Resolve BatchContext opt-in flags for task.batch_forward and optionally task.batch_loss."""
+    return BatchContextUsage(
+        forward=resolve_batch_forward_accepts_ctx(task),
+        loss=resolve_batch_loss_accepts_ctx(task) if include_loss else False,
+    )

@@ -367,12 +367,12 @@ def verify_ddp_startup_agreement(
     *,
     fork_parent_path=None,
     use_profiler=False,
-    loss_ctx_phase_names: tuple[str, ...] | None = None,
+    batch_ctx_agreement: tuple[tuple[bool, bool], tuple[str, ...]] | None = None,
 ) -> None:
-    if fork_parent_path is not None or use_profiler or loss_ctx_phase_names is not None:
+    if fork_parent_path is not None or use_profiler or batch_ctx_agreement is not None:
         parts: list[Any] = [descriptor, fork_parent_path, use_profiler]
-        if loss_ctx_phase_names is not None:
-            parts.append(loss_ctx_phase_names)
+        if batch_ctx_agreement is not None:
+            parts.append(batch_ctx_agreement)
         descriptor = tuple(parts)
     _verify_agreement("startup_descriptor", descriptor, distributed)
 

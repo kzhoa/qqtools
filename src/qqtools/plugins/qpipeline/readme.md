@@ -309,9 +309,9 @@ class MyTask(qTaskBase):
 
 ### Metric hook signature
 
-`Stage` is the shared enum with `TRAIN`, `VAL`, and `TEST` values. The hook receives
-the stage's metric mapping and returns its task-derived score, separately from
-raw loader metrics. Named loaders supply nested mappings; see
+`Stage` is the shared enum with `TRAIN`, `VAL`, `TEST`, and `INFER` values. The
+hook receives the stage's metric mapping and returns its task-derived score,
+separately from raw loader metrics. Named loaders supply nested mappings; see
 [Structured multi-loader evaluation](#structured-multi-loader-evaluation) above.
 
 The framework binds `post_metrics_to_value` by parameter name once during runner
@@ -328,50 +328,88 @@ without inspecting the signature again.
 The public hook contract is `-> float`. For `Stage.TEST`, returning `None` omits
 the stage score while retaining raw test metrics.
 
-`evaluate_runner(...)` and `qPipeline.evaluate_once(...)` accept keyword-only
-`stage: Stage = Stage.TEST` and return an `EvaluationResult` for successful
-evaluation. For example, `pipeline.evaluate_once(stage=Stage.VAL)` selects
-validation semantics. These are single-loader actions: pass a selected loader
-explicitly when the task's test loaders are a mapping.
+`evaluate_runner(...)`, `qPipeline.evaluate_once(...)`, and
+`RunningAgent.evaluate_loader(...)` accept only `Stage.VAL` and `Stage.TEST`
+(default `stage: Stage = Stage.TEST` on `evaluate_runner` and `evaluate_once`).
+String values `"val"` and `"test"` are normalized to `Stage` enum members;
+`Stage.TRAIN`, `Stage.INFER`, and unknown values raise `ValueError`.
+`infer_runner` runs internally with `Stage.INFER`. For example,
+`pipeline.evaluate_once(stage=Stage.VAL)` selects validation semantics. These
+are single-loader actions: pass a selected loader explicitly when the task's
+test loaders are a mapping.
 
-### Training loss batch context
+### Read-only batch context
 
-`batch_loss(self, out, batch_data, loss_fn)` may optionally opt into read-only
-training loop coordinates by declaring an explicit `ctx` parameter (keyword-only
-or positional-or-keyword after the three core positional arguments):
+`batch_forward(self, model, batch_data)` and `batch_loss(self, out, batch_data, loss_fn)`
+may optionally opt into one unified read-only `BatchContext` by declaring an explicit
+`ctx` parameter (keyword-only or positional-or-keyword after the core positional
+arguments):
 
 ```python
-from qqtools.plugins.qpipeline import TrainBatchContext
+from qqtools.plugins.qpipeline import BatchContext
 
 
-def batch_loss(self, out, batch_data, loss_fn, *, ctx: TrainBatchContext): ...
+def batch_forward(self, model, batch_data, *, ctx: BatchContext): ...
+def batch_loss(self, out, batch_data, loss_fn, *, ctx: BatchContext): ...
 ```
 
-`TrainBatchContext` is a frozen value object exposing `epoch`, `global_step`
-(pre-step completed optimizer updates), `batch_index` (0-based), `total_batches`,
-and `optim_phase: OptimPhaseInfo | None` (`index`, `name`; `None` in standard
-mode). The runner inspects `batch_loss` during initialization (never on the
-training hot path) without matching `**kwargs` / `**meta`, rejecting pre-bound
-`functools.partial(..., ctx=...)` and conflicting 3-argument
-`(out, batch_data, ctx)` signatures. Tasks that omit `ctx` keep the legacy
-3-argument call path with zero context allocation.
+`BatchContext(*, stage, batch_index, total_batches, epoch=None, global_step=None, optim_phase=None)`
+is a frozen value object shared by identity between `batch_forward` and `batch_loss`
+during a training microbatch when both opt in. Training clock and phase fields are
+strictly masked to `None` across all evaluation and inference stages (including
+in-loop `RunningAgent._evaluate_loader`):
 
-`TrainBatchContext` carries immutable loop coordinates only—never `RunningState`,
-`model`, `optimizer`, or mutable handles—and is intentionally scoped to
-`batch_loss` rather than `batch_metric` or `post_metrics_to_value`. Tasks that
-switch training losses across phases should drive checkpoint selection and early
-stopping with a phase-invariant metric (such as validation MAE) rather than
-mixed-objective training `loss`. See
+| Field | `Stage.TRAIN` | `Stage.VAL` / `Stage.TEST` | `Stage.INFER` |
+| --- | --- | --- | --- |
+| `stage` | `Stage.TRAIN` | `Stage.VAL` / `Stage.TEST` | `Stage.INFER` |
+| `batch_index` | 0-based index in epoch | 0-based rank-local prepared loader index (includes DDP padded forwards) | Same as eval |
+| `total_batches` | Rank-local epoch `len(train_loader)` | Rank-local prepared loader `len`, or `None` if unsized standalone loader | Same as eval |
+| `epoch` | 0-based current epoch (`int`) | `None` | `None` |
+| `global_step` | Pre-step completed optimizer updates (`int`) | `None` | `None` |
+| `optim_phase` | `OptimPhaseInfo(index, name)` in phased mode, else `None` | `None` | `None` |
+
+The keyword parameter name `ctx` is reserved for framework injection on `batch_forward`
+and `batch_loss`. The runner inspects signatures during initialization (never on the
+training hot path):
+
+- **Opt-in**: declaring an explicit `ctx` after the core positional arguments (e.g.
+  `def batch_forward(self, model, batch_data, ctx=None):` or `*, ctx`) opts into
+  framework injection; any custom default value is replaced by the injected
+  `BatchContext`.
+- **Rejected (`ValueError` at initialization)**: conflicting positional-or-keyword `ctx`
+  in a core slot (e.g. `def batch_forward(self, model, ctx):` or
+  `def batch_loss(self, out, batch_data, ctx):`), as well as keyword-prebound
+  `functools.partial(..., ctx=...)` (including wrapped in `staticmethod`/`classmethod`).
+- **Non-opt-in legacy signatures**: positional-only core parameters (e.g.
+  `def batch_forward(self, model, ctx, /):`) and variadic keyword parameters
+  (`**kwargs`, `**meta`, `**ctx`).
+
+Tasks that omit `ctx` keep the legacy positional call path with zero context allocation.
+
+- **Input/force gradients**: Evaluation and inference execute under `torch.no_grad()`.
+  Tasks that compute input gradients with `create_graph=(ctx.stage is Stage.TRAIN)`
+  must locally enter `torch.enable_grad()`.
+- **DDP caveat (`find_unused_parameters=False`)**: `batch_forward(..., *, ctx)` is
+  intended for parameter-graph-preserving control (noise/masking, teacher-forcing,
+  `create_graph` toggles, conditioning). Conditional skipping of parameterized branches
+  under DDP requires downstream DDP/model handling.
+
+`BatchContext` carries immutable loop coordinates only—never `RunningState`, `model`,
+`optimizer`, or mutable handles—and is intentionally scoped to `batch_forward` and
+`batch_loss`. `batch_metric` and `post_metrics_to_value` hook signatures stay
+phase-independent, though tasks using phase-dependent `batch_forward` or `batch_loss`
+remain responsible for keeping forward outputs and checkpoint/early-stop metrics
+comparable across phases. See
 [ADR-QPIPELINE-0007](../../../../docs/adr/qpipeline/0007-train-batch-context-and-phase-boundary.md).
 
-Under DDP, opting into `ctx` extends startup agreement to verify identical
-opt-in status and ordered `phase_names` across ranks without adding training
-collectives. Because `optim_phase.name` reflects the currently requested
-effective plan while `plan_digest` remains name-agnostic across resume, fork,
-and WSD DSL/mapping forms, tasks whose loss depends on phase names should use
-structured `optim.phases`, map names explicitly (failing fast on unknown names),
-and persist any task-owned policy fingerprint in `task.state_dict()` if strict
-policy identity checks on resume are required.
+Under DDP, opting into `ctx` extends startup agreement to verify identical opt-in
+status across `(batch_forward, batch_loss)` and ordered `phase_names` across ranks
+without adding training collectives. Because `optim_phase.name` reflects the currently
+requested effective plan while `plan_digest` remains name-agnostic across resume,
+fork, and WSD DSL/mapping forms, tasks whose behavior depends on phase names should
+use structured `optim.phases`, map names explicitly (failing fast on unknown names),
+and persist any task-owned policy fingerprint in `task.state_dict()` if strict policy
+identity checks on resume are required.
 
 ### Batch and task lifecycle
 

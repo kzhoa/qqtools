@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from enum import Enum
 
-__all__ = ["Stage", "OptimPhaseInfo", "TrainBatchContext"]
+__all__ = ["Stage", "OptimPhaseInfo", "BatchContext"]
 
 
 class Stage(str, Enum):
@@ -10,6 +10,7 @@ class Stage(str, Enum):
     TRAIN = "train"
     VAL = "val"
     TEST = "test"
+    INFER = "infer"
 
 
 @dataclass(kw_only=True, frozen=True, slots=True)
@@ -21,11 +22,12 @@ class OptimPhaseInfo:
 
 
 @dataclass(kw_only=True, frozen=True, slots=True)
-class TrainBatchContext:
-    """Read-only loop coordinates optionally injected into qTask.batch_loss."""
+class BatchContext:
+    """Read-only execution context optionally injected into batch_forward and batch_loss."""
 
-    epoch: int
-    global_step: int
+    stage: Stage
     batch_index: int
-    total_batches: int
+    total_batches: int | None
+    epoch: int | None = None
+    global_step: int | None = None
     optim_phase: OptimPhaseInfo | None = None

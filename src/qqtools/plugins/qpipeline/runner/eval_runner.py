@@ -11,17 +11,23 @@ import qqtools as qt
 from ..entry_utils.type_qconfig import qConfig
 from ..qlogger import ConsoleLogger
 from ..task.qtask import qTaskBase
-from ..types import Stage
+from ..types import BatchContext, Stage
 from .runner_utils.avgbank import AvgBank
-from .runner_utils.common import _getattr_or_default, move_batch_to_device
+from .runner_utils.common import _getattr_or_default, forward_batch, move_batch_to_device
 from .runner_utils.ddpdeduper import (
     EvalDedupRuntime,
     prepare_eval_loader_for_ddp,
     resolve_loader_is_graph,
     unwrap_eval_batch,
 )
-from .runner_utils.evaluation import EvaluationResult, LoaderEvaluation, ModelEvaluation, StageEvaluation
-from .runner_utils.hook_binding import bind_post_metrics_to_value
+from .runner_utils.evaluation import (
+    EvaluationResult,
+    LoaderEvaluation,
+    ModelEvaluation,
+    StageEvaluation,
+    validate_eval_stage,
+)
+from .runner_utils.hook_binding import bind_post_metrics_to_value, resolve_batch_forward_accepts_ctx
 from .runner_utils.tensorbank import TensorBank
 
 __all__ = ["evaluate_runner", "infer_runner"]
@@ -91,6 +97,13 @@ def _build_logger(rank: int, logger):
     return ConsoleLogger(rank=rank) if rank == 0 else None
 
 
+def _try_len(dataloader: DataLoader) -> Optional[int]:
+    try:
+        return len(dataloader)
+    except TypeError:
+        return None
+
+
 def evaluate_runner(
     model: nn.Module,
     task: qTaskBase,
@@ -99,13 +112,16 @@ def evaluate_runner(
     return_outputs: bool = False,
     logger=None,
     *,
-    stage: Stage = Stage.TEST,
+    stage: Stage | str = Stage.TEST,
 ) -> Optional[EvaluationResult]:
     if args is None:
         raise ValueError("The 'args' parameter is required to configure the runner.")
+    stage = validate_eval_stage(stage)
     post_metrics_to_value = bind_post_metrics_to_value(task)
+    forward_accepts_ctx = resolve_batch_forward_accepts_ctx(task)
 
     dataloader = _prepare_eval_loader(dataloader, args)
+    total_batches = _try_len(dataloader) if forward_accepts_ctx else None
     runtime = _get_runtime(dataloader)
     device = _getattr_or_default(args, "device", lambda: torch.device("cuda" if torch.cuda.is_available() else "cpu"))
     rank = _getattr_or_default(args, "rank", 0)
@@ -128,9 +144,12 @@ def evaluate_runner(
             for batch_idx, raw_batch in enumerate(dataloader):
                 batch_data, control = unwrap_eval_batch(raw_batch)
                 batch_data = move_batch_to_device(batch_data, device)
-                batch_data = task.pre_batch_forward(batch_data)
-                out = task.batch_forward(model, batch_data)
-                out = task.post_batch_forward(out, batch_data)
+                eval_ctx = (
+                    BatchContext(stage=stage, batch_index=batch_idx, total_batches=total_batches)
+                    if forward_accepts_ctx
+                    else None
+                )
+                out, batch_data = forward_batch(task, model, batch_data, eval_ctx)
 
                 if control.all_duplicate:
                     continue
@@ -145,8 +164,7 @@ def evaluate_runner(
                     eval_output_bank.add(batch_outputs)
 
                 if logger and (batch_idx + 1) % max(_getattr_or_default(args, "print_freq", 10), 1) == 0:
-                    stage_label = stage.value if isinstance(stage, Stage) else str(stage)
-                    logger.info(f"Evaluation progress ({stage_label}): {batch_idx + 1} batches processed")
+                    logger.info(f"Evaluation progress ({stage.value}): {batch_idx + 1} batches processed")
 
         if runtime is not None:
             avg_metrics = runtime.gather_avg_bank(eval_avg_bank, distributed, device)
@@ -190,8 +208,10 @@ def infer_runner(
 ) -> Optional[Dict[str, Any]]:
     if args is None:
         raise ValueError("The 'args' parameter is required to configure the runner.")
+    forward_accepts_ctx = resolve_batch_forward_accepts_ctx(task)
 
     dataloader = _prepare_eval_loader(dataloader, args)
+    total_batches = _try_len(dataloader) if forward_accepts_ctx else None
     runtime = _get_runtime(dataloader)
     device = _getattr_or_default(args, "device", lambda: torch.device("cuda" if torch.cuda.is_available() else "cpu"))
     rank = _getattr_or_default(args, "rank", 0)
@@ -212,16 +232,20 @@ def infer_runner(
 
     use_tqdm = has_tqdm and render_type != "plain"
     use_simple_logging = render_type != "plain" and not use_tqdm
-    progress_iter = tqdm(dataloader, desc="Inference", dynamic_ncols=True) if use_tqdm else dataloader
+    tqdm_total = float("inf") if (forward_accepts_ctx and total_batches is None) else total_batches
+    progress_iter = tqdm(dataloader, desc="Inference", dynamic_ncols=True, total=tqdm_total) if use_tqdm else dataloader
 
     try:
         with torch.no_grad():
             for batch_idx, raw_batch in enumerate(progress_iter):
                 batch_data, control = unwrap_eval_batch(raw_batch)
                 batch_data = move_batch_to_device(batch_data, device)
-                batch_data = task.pre_batch_forward(batch_data)
-                out = task.batch_forward(model, batch_data)
-                out = task.post_batch_forward(out, batch_data)
+                infer_ctx = (
+                    BatchContext(stage=Stage.INFER, batch_index=batch_idx, total_batches=total_batches)
+                    if forward_accepts_ctx
+                    else None
+                )
+                out, batch_data = forward_batch(task, model, batch_data, infer_ctx)
 
                 if control.all_duplicate:
                     continue

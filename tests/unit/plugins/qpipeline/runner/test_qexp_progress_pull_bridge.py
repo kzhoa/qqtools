@@ -13,6 +13,7 @@ from qqtools.plugins.qpipeline.runner.agent import RunningAgent
 from qqtools.plugins.qpipeline.runner.contracts import ObserverBindings
 from qqtools.plugins.qpipeline.runner.eval_runner import evaluate_runner
 from qqtools.plugins.qpipeline.runner.runner_utils.progress import ProgressTracker
+from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, RunningState
 from qqtools.plugins.qpipeline.types import Stage
 
 
@@ -48,21 +49,27 @@ def test_a2_27_qpipeline_validation_progress_visible_to_pull() -> None:
     hub.bind("evaluation_committed", tracker.on_eval_end)
     hub.freeze()
 
-    agent = RunningAgent.__new__(RunningAgent)
-    agent.config = SimpleNamespace(print_freq=2, distributed=False)
-    agent.device = torch.device("cpu")
-    agent.logger = logger
-    agent.observers = hub
-    agent.state = SimpleNamespace(epoch=1, global_step=12)
-    agent.task = SimpleNamespace(
-        has_implemented=lambda _name: False,
-        batch_metric=lambda _out, _batch: {"loss": 0.25},
-    )
-    agent._prepare_batch = lambda b: b
-    agent._forward_batch = lambda model, b: (model(b[0]), b)
-
     loader = DataLoader(TensorDataset(torch.zeros(5, 2)), batch_size=1)
     model = torch.nn.Linear(2, 1)
+    task = SimpleNamespace(
+        train_loader=loader,
+        has_implemented=lambda _name: False,
+        pre_batch_forward=lambda b: b,
+        batch_forward=lambda m, b: m(b[0]),
+        post_batch_forward=lambda out, _b: out,
+        batch_metric=lambda _out, _batch: {"loss": 0.25},
+        post_metrics_to_value=lambda result, stage=None: float(result.get("loss", 0.0)),
+    )
+    agent = RunningAgent(
+        model=model,
+        task=task,
+        loss_fn=None,
+        config=RunConfig(print_freq=2, distributed=False),
+        device=torch.device("cpu"),
+        logger=logger,
+        state=RunningState(epoch=1, global_step=12),
+        observers=hub,
+    )
     agent._evaluate_loader(model, loader, stage=Stage.VAL)
 
     val_lines = [m for m in messages if m.startswith("[Val] ")]

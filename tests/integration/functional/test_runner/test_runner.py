@@ -279,7 +279,8 @@ class TestTrainingAgent:
 
         batch_data, batch_target = next(iter(self.task.train_loader))
         batch = (batch_data, batch_target)
-        metrics, did_optimizer_step = agent._train_one_batch(batch, emit_events=False)
+        agent.state.batch_idx_in_epoch = 1
+        metrics, did_optimizer_step = agent._train_one_batch(batch, len(self.task.train_loader), emit_events=False)
 
         assert "loss" in metrics
         assert metrics["loss"] > 0

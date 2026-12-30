@@ -16,7 +16,7 @@ from torch import nn
 from torch.nn.parallel import DistributedDataParallel
 
 import qqtools as qt
-from qqtools.plugins.qpipeline import TrainBatchContext
+from qqtools.plugins.qpipeline import BatchContext
 from qqtools.plugins.qpipeline.entry_utils.phased_optim import OptimPhaseController
 from qqtools.plugins.qpipeline.runner.agent import RunningAgent
 from qqtools.plugins.qpipeline.runner.contracts import BoundaryDispatchError
@@ -569,7 +569,7 @@ class _CtxTask(_Task):
         super().__init__(samples)
         self.phases: list[tuple[int, str | None]] = []
 
-    def batch_loss(self, out, batch_data, loss_fn, *, ctx: TrainBatchContext):
+    def batch_loss(self, out, batch_data, loss_fn, *, ctx: BatchContext):
         self.phases.append((ctx.global_step, None if ctx.optim_phase is None else ctx.optim_phase.name))
         loss = (
             torch.nn.functional.l1_loss(out["pred"], out["target"])
@@ -579,7 +579,23 @@ class _CtxTask(_Task):
         return {"loss": (loss, out["pred"].shape[0])}
 
 
+class _FwdCtxTask(_Task):
+    def __init__(self, samples: int = 32):
+        super().__init__(samples)
+        self.eval_ctxs: list[BatchContext] = []
+
+    def batch_forward(self, model, batch_data, *, ctx: BatchContext):
+        if ctx.stage.value != "train":
+            self.eval_ctxs.append(ctx)
+        return {"pred": model(batch_data["x"]), "target": batch_data["y"]}
+
+
 def _ctx_ddp_worker(rank, directory):
+    from torch.utils.data import DataLoader, TensorDataset
+
+    from qqtools.plugins.qpipeline.runner.eval_runner import evaluate_runner
+    from qqtools.plugins.qpipeline.types import Stage
+
     root = Path(directory)
     dist.init_process_group(
         "gloo", init_method=f"file://{root / 'rendezvous'}", rank=rank, world_size=2, timeout=timedelta(seconds=40)
@@ -625,10 +641,23 @@ def _ctx_ddp_worker(rank, directory):
             )
             return cfg
 
-        # 2. Non-opt-in tasks keep name-agnostic startup agreement for identical plan_digest.
+        # 2. Non-opt-in tasks keep name-agnostic startup agreement and exact 19-element base descriptor.
+        captured_descriptors = []
+        original_all_gather_object = dist.all_gather_object
+
+        def capture_descriptor(output, obj, *a, **kw):
+            if isinstance(obj, tuple) and obj and obj[0] in ("phased", "standard"):
+                captured_descriptors.append(obj)
+            return original_all_gather_object(output, obj, *a, **kw)
+
         torch.manual_seed(99 + rank)
         plain_model = DistributedDataParallel(nn.Linear(6, 1))
-        assert _run(root / "plain_rename_ok", _renamed_args(), plain_model, _Task(32), max_steps=4)["final_step"] == 4
+        with patch.object(dist, "all_gather_object", side_effect=capture_descriptor):
+            assert (
+                _run(root / "plain_rename_ok", _renamed_args(), plain_model, _Task(32), max_steps=4)["final_step"] == 4
+            )
+        assert len(captured_descriptors) == 1
+        assert len(captured_descriptors[0]) == 19
 
         # 3. Opt-in tasks reject mismatched phase names across ranks even when plan_digest matches.
         with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
@@ -640,6 +669,16 @@ def _ctx_ddp_worker(rank, directory):
                 max_steps=4,
             )
 
+        # 3b. Opted-in forward-only ranks disagreeing on phase_names also raise RuntimeError.
+        with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
+            _run(
+                root / "ctx_fwd_rename_fail",
+                _renamed_args(),
+                DistributedDataParallel(nn.Linear(6, 1)),
+                _FwdCtxTask(32),
+                max_steps=4,
+            )
+
         # 4. Divergent opt-in status across ranks (rank 0 opts in, rank 1 does not) fails fast.
         with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
             _run(
@@ -647,6 +686,30 @@ def _ctx_ddp_worker(rank, directory):
                 _args(rank, True),
                 DistributedDataParallel(nn.Linear(6, 1)),
                 _CtxTask(32) if rank == 0 else _Task(32),
+                max_steps=4,
+            )
+
+        # 4b. Asymmetric opt-in mismatch (rank 0 forward-only vs rank 1 loss-only) fails in phased AND standard mode.
+        for phased in (True, False):
+            with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
+                _run(
+                    root / f"ctx_asym_{'phased' if phased else 'standard'}",
+                    _args(rank, phased),
+                    DistributedDataParallel(nn.Linear(6, 1)),
+                    _FwdCtxTask(32) if rank == 0 else _CtxTask(32),
+                    max_steps=4,
+                )
+
+        # 4c. Rank-local invalid batch_forward signature during startup preparation settles as BoundaryDispatchError.
+        bad_fwd_task = _Task(32)
+        if rank == 1:
+            bad_fwd_task.batch_forward = lambda model, batch_data, extra_required: None
+        with pytest.raises(BoundaryDispatchError, match="startup preparation failed on rank 1"):
+            _run(
+                root / "ctx_bad_fwd_sig",
+                _args(rank, True),
+                DistributedDataParallel(nn.Linear(6, 1)),
+                bad_fwd_task,
                 max_steps=4,
             )
 
@@ -668,7 +731,7 @@ def _ctx_ddp_worker(rank, directory):
                 "decay": {"scheduler": "cosine", "steps": 2, "scheduler_params": {"eta_min": 0.01}},
             }
         )
-        with pytest.raises(BoundaryDispatchError, match="ctx opt-in contract changed"):
+        with pytest.raises(BoundaryDispatchError, match="BatchContext opt-in contract changed"):
             _run(
                 root / "ctx_post_restore_flip",
                 flip_args,
@@ -676,6 +739,123 @@ def _ctx_ddp_worker(rank, directory):
                 _MutatingCtxTask(32),
                 max_steps=4,
             )
+
+        # 5b. Post-restore load_state_dict flipping (False, False) -> (True, False) settles as BoundaryDispatchError.
+        class _MutatingPlainToFwdTask(_Task):
+            def state_dict(self):
+                return {"v": 1}
+
+            def load_state_dict(self, state):
+                if rank == 1:
+
+                    def new_fwd(model, batch_data, *, ctx: BatchContext):
+                        return {"pred": model(batch_data["x"]), "target": batch_data["y"]}
+
+                    self.batch_forward = new_fwd
+
+        with pytest.raises(BoundaryDispatchError, match="opt-in contract changed"):
+            _run(
+                root / "ctx_post_restore_ff_to_tf",
+                flip_args,
+                DistributedDataParallel(nn.Linear(6, 1)),
+                _MutatingPlainToFwdTask(32),
+                max_steps=4,
+            )
+
+        # 6. Real DDP eval dedup with unequal per-rank sampler batch counts (rank 0: 2 batches, rank 1: 1 batch):
+        #    both agent.evaluate_loader and standalone evaluate_runner pad the shorter rank to 2 forwards,
+        #    mask BatchContext coordinates to the prepared loader's total_batches, and exclude duplicates from
+        #    metrics and rank-0 returned outputs.
+        class _ManualBatchSampler:
+            def __init__(self, batches):
+                self._batches = batches
+
+            def __iter__(self):
+                return iter(self._batches)
+
+            def __len__(self):
+                return len(self._batches)
+
+        all_x = torch.arange(30, dtype=torch.float32).reshape(5, 6) / 10.0
+        all_y = torch.tensor([[1.0], [2.0], [3.0], [4.0], [5.0]])
+        base_dedup_model = nn.Linear(6, 1)
+        with torch.no_grad():
+            base_dedup_model.weight.fill_(0.5)
+            base_dedup_model.bias.fill_(0.25)
+            ref_pred = base_dedup_model(all_x)
+            ref_mse = torch.nn.functional.mse_loss(ref_pred, all_y).item()
+        dedup_model = DistributedDataParallel(base_dedup_model)
+
+        rank_batches = [[0, 1], [4]] if rank == 0 else [[2, 3]]
+        raw_loader = DataLoader(TensorDataset(all_x, all_y), batch_sampler=_ManualBatchSampler(rank_batches))
+        expected_raw_len = 2 if rank == 0 else 1
+        assert len(raw_loader) == expected_raw_len
+
+        dedup_task = _FwdCtxTask(32)
+        dedup_agent = RunningAgent(
+            model=dedup_model,
+            task=dedup_task,
+            loss_fn=None,
+            config=qt.qDict(
+                {
+                    "device": torch.device("cpu"),
+                    "distributed": True,
+                    "ddp_eval_dedup": True,
+                    "print_freq": 10,
+                }
+            ),
+            device=torch.device("cpu"),
+        )
+        agent_eval_result = dedup_agent.evaluate_loader(raw_loader, stage=Stage.VAL)
+        assert [
+            (c.stage, c.batch_index, c.total_batches, c.epoch, c.global_step, c.optim_phase)
+            for c in dedup_task.eval_ctxs
+        ] == [
+            (Stage.VAL, 0, 2, None, None, None),
+            (Stage.VAL, 1, 2, None, None, None),
+        ]
+        if rank == 1:
+            assert len(raw_loader) != dedup_task.eval_ctxs[0].total_batches
+        assert agent_eval_result.models[0].stages[0].loaders[0].metrics["mse"] == pytest.approx(ref_mse, rel=1e-5)
+
+        runner_task = _FwdCtxTask(32)
+        runner_args = qt.qDict(
+            {
+                "device": torch.device("cpu"),
+                "rank": rank,
+                "distributed": True,
+                "print_freq": 10,
+                "runner": {"ddp_eval_dedup": True},
+            }
+        )
+        runner_eval_result = evaluate_runner(
+            model=dedup_model,
+            task=runner_task,
+            dataloader=raw_loader,
+            args=runner_args,
+            return_outputs=True,
+            stage=Stage.TEST,
+        )
+        assert [
+            (c.stage, c.batch_index, c.total_batches, c.epoch, c.global_step, c.optim_phase)
+            for c in runner_task.eval_ctxs
+        ] == [
+            (Stage.TEST, 0, 2, None, None, None),
+            (Stage.TEST, 1, 2, None, None, None),
+        ]
+        if rank == 0:
+            assert runner_eval_result is not None
+            loader_eval = runner_eval_result.models[0].stages[0].loaders[0]
+            assert loader_eval.metrics["mse"] == pytest.approx(ref_mse, rel=1e-5)
+            outputs = loader_eval.outputs
+            assert outputs is not None
+            assert outputs["pred"].shape == (5, 1)
+            assert outputs["labels"].shape == (5, 1)
+            order = torch.argsort(outputs["labels"].squeeze(-1))
+            assert torch.allclose(outputs["pred"][order], ref_pred, atol=1e-5)
+            assert torch.allclose(outputs["labels"][order], all_y, atol=1e-5)
+        else:
+            assert runner_eval_result is None
     finally:
         dist.destroy_process_group()
 
@@ -686,7 +866,7 @@ def test_two_rank_train_batch_context_ddp_agreement(tmp_path):
     deadline = time.monotonic() + 120
     try:
         while not processes.join(timeout=1):
-            assert time.monotonic() < deadline, "Two-rank TrainBatchContext DDP test exceeded its deadline"
+            assert time.monotonic() < deadline, "Two-rank BatchContext DDP test exceeded its deadline"
     finally:
         for process in processes.processes:
             if process.is_alive():

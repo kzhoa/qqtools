@@ -1,10 +1,17 @@
-from typing import Any, Optional
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
 import qqtools as qt
 
 from .types import RunMode
+
+if TYPE_CHECKING:
+    import torch.nn as nn
+
+    from ...types import BatchContext
 
 
 def move_batch_to_device(batch_data, device: torch.device):
@@ -44,3 +51,10 @@ def _is_periodic_trigger(
         return global_step > 0 and global_step % interval == 0
 
     return is_epoch_end and (epoch + 1) % interval == 0
+
+
+def forward_batch(task: Any, model: nn.Module, batch_data: Any, ctx: BatchContext | None = None) -> tuple[Any, Any]:
+    """Run task pre_batch_forward, batch_forward (with optional ctx), and post_batch_forward."""
+    batch_data = task.pre_batch_forward(batch_data)
+    out = task.batch_forward(model, batch_data) if ctx is None else task.batch_forward(model, batch_data, ctx=ctx)
+    return task.post_batch_forward(out, batch_data), batch_data

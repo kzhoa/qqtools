@@ -11,6 +11,21 @@ from torch.utils.data import DataLoader
 
 from ...types import Stage
 
+VALID_EVAL_STAGES = (Stage.VAL, Stage.TEST)
+
+
+def validate_eval_stage(stage: Stage | str) -> Stage:
+    """Normalize and validate an evaluation stage to Stage.VAL or Stage.TEST."""
+    if isinstance(stage, str):
+        try:
+            resolved = stage if isinstance(stage, Stage) else Stage(stage)
+        except ValueError:
+            resolved = None
+        if resolved in VALID_EVAL_STAGES:
+            return resolved
+    raise ValueError(f"Unsupported evaluation stage {stage!r}. Allowed stages: 'val', 'test'.")
+
+
 LoaderGroup = Optional[Union[DataLoader, Dict[str, DataLoader]]]
 
 

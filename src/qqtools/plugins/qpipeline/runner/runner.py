@@ -43,7 +43,7 @@ from .runner_utils.common import _getattr_or_default, _is_periodic_trigger, move
 from .runner_utils.earlystop import EarlyStopController, EarlyStopper
 from .runner_utils.eval_formatter import EvalSummaryObserver
 from .runner_utils.evaluation import EvaluationResult
-from .runner_utils.hook_binding import resolve_batch_loss_accepts_ctx
+from .runner_utils.hook_binding import BatchContextUsage, resolve_batch_context_usage
 from .runner_utils.metrics_jsonl import MetricsJsonlLogger, MetricsJsonlObserver
 from .runner_utils.optim_setup import (
     OptimSetup,
@@ -252,7 +252,7 @@ class _TrainingStartup:
     descriptor: tuple[Any, ...]
     logs: list[str]
     warnings: list[str]
-    loss_accepts_ctx: bool = False
+    batch_ctx_usage: BatchContextUsage | None = None
 
 
 def _prepare_training_session(
@@ -689,7 +689,7 @@ def train_runner(
             device=device,
             ddp_eval_dedup=ddp_eval_dedup,
         )
-        loss_accepts_ctx = resolve_batch_loss_accepts_ctx(task) if distributed else False
+        batch_ctx_usage = resolve_batch_context_usage(task, include_loss=True) if distributed else None
         descriptor = optim_setup.startup_descriptor(
             config=config,
             task=task,
@@ -731,7 +731,7 @@ def train_runner(
             descriptor,
             epoch_suffix_logs,
             boundary_policy_warnings,
-            loss_accepts_ctx,
+            batch_ctx_usage,
         )
 
     dispatch_protected_boundary(
@@ -743,17 +743,16 @@ def train_runner(
     config, state = startup.config, startup.state
     checkpoint_manager, checkpoint_policy = startup.checkpoint_manager, startup.checkpoint_policy
     parent = str(Path(checkpoint_policy.restore_path).resolve()) if checkpoint_policy.resume_mode == "fork" else None
-    loss_ctx_phase_names = None
-    if startup.loss_accepts_ctx:
-        loss_ctx_phase_names = (
-            tuple(phase.name for phase in optim_setup.plan.phases) if optim_setup.plan is not None else ()
-        )
+    batch_ctx_agreement = None
+    if startup.batch_ctx_usage is not None and (startup.batch_ctx_usage.forward or startup.batch_ctx_usage.loss):
+        phase_names = tuple(phase.name for phase in optim_setup.plan.phases) if optim_setup.plan is not None else ()
+        batch_ctx_agreement = ((startup.batch_ctx_usage.forward, startup.batch_ctx_usage.loss), phase_names)
     verify_ddp_startup_agreement(
         startup.descriptor,
         distributed,
         fork_parent_path=parent,
         use_profiler=config.use_profiler,
-        loss_ctx_phase_names=loss_ctx_phase_names,
+        batch_ctx_agreement=batch_ctx_agreement,
     )
     early_stopper, best_model_tracker = startup.early_stopper, startup.best_model_tracker
     device = config.device
@@ -842,6 +841,12 @@ def train_runner(
 
     def setup_agent() -> None:
         nonlocal agent
+        batch_ctx_usage = resolve_batch_context_usage(task, include_loss=True)
+        if config.distributed and batch_ctx_usage != startup.batch_ctx_usage:
+            raise RuntimeError(
+                "task BatchContext opt-in contract changed between startup validation and agent setup "
+                f"(startup={startup.batch_ctx_usage}, agent={batch_ctx_usage})."
+            )
         agent = RunningAgent(
             model=model,
             task=task,
@@ -860,12 +865,8 @@ def train_runner(
             early_stop_controller=early_stop_controller,
             validation_scheduler_step=build_validation_scheduler_step(runtime, optim_setup.scheduler_target, logger),
             node_aligned_output_keys=startup.node_aligned_output_keys,
+            batch_context_usage=batch_ctx_usage,
         )
-        if config.distributed and agent._loss_accepts_ctx != startup.loss_accepts_ctx:
-            raise RuntimeError(
-                "task.batch_loss ctx opt-in contract changed between startup validation and agent setup "
-                f"(startup={startup.loss_accepts_ctx}, agent={agent._loss_accepts_ctx})."
-            )
 
         checkpoint_plugin = CheckpointPlugin.from_runtime(
             checkpoint_manager=checkpoint_manager,

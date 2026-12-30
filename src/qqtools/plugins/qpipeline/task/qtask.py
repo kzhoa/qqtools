@@ -96,6 +96,10 @@ class qTaskBase(ABC):
     def batch_forward(self, model, batch_data) -> Dict[str, Tensor]:
         """data format & model interface
 
+        Subclasses may optionally opt into read-only execution context by declaring
+        an explicit keyword parameter ``ctx: BatchContext`` (e.g.
+        ``def batch_forward(self, model, batch_data, *, ctx):``).
+
         Returns:
             out (dict): dict-like
         """
@@ -106,7 +110,7 @@ class qTaskBase(ABC):
         """Compute training loss for one batch.
 
         Subclasses may optionally opt into read-only loop coordinates by declaring
-        an explicit keyword parameter ``ctx: TrainBatchContext`` (e.g.
+        an explicit keyword parameter ``ctx: BatchContext`` (e.g.
         ``def batch_loss(self, out, batch_data, loss_fn, *, ctx):``).
 
         Returns:

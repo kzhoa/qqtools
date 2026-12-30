@@ -16,6 +16,7 @@ from .runner.contracts import dispatch_protected_boundary
 from .runner.eval_runner import evaluate_runner, infer_runner
 from .runner.runner import train_runner
 from .runner.runner_utils.ckp_manager import _validate_resume_mode
+from .runner.runner_utils.evaluation import validate_eval_stage
 from .runner.runner_utils.optim_setup import validate_checkpoint_restore, verify_ddp_fork_env_agreement
 from .task.qtask import qTaskBase
 from .types import Stage
@@ -333,8 +334,9 @@ class qPipeline:
         dataloader=None,
         return_outputs: bool = False,
         *,
-        stage: Stage = Stage.TEST,
+        stage: Stage | str = Stage.TEST,
     ):
+        stage = validate_eval_stage(stage)
         if dataloader is None:
             warnings.warn(Warning("[qPipeline]No dataloader provided, use task.test_loader"))
             dataloader = self.task.test_loader
