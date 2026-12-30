@@ -2232,14 +2232,25 @@ def handle_closed_gc(
             return False, 0
 
         if stage == "compact_cells":
+            comp_out: list[project.CompactionOutcome] = []
+            expected_pid = ctx.project_id if spec["cell_kind"] == "scope" else None
             compacted = ctx.store.compact_authority_cell(
                 spec["cell_kind"],
                 spec["entity_id"],
                 budget=budget,
                 actor=actor,
                 fence=ctx.mutation_fence,
+                result_out=comp_out,
+                expected_scope_project_id=expected_pid,
             )
-            return budget.can_admit(max_operations=1), compacted
+            if not comp_out:
+                raise kernel.InvariantViolationError(
+                    "compact_outcome_missing",
+                    f"compact_authority_cell did not record CompactionOutcome for {spec['entity_id']}.",
+                )
+            outcome = comp_out[-1]
+            done = not outcome.budget_exhausted and outcome.remaining_eligible == 0
+            return done, compacted
 
         if stage == "closed_tmp_generations":
             removed = ctx.store.gc_closed_tmp_generation(

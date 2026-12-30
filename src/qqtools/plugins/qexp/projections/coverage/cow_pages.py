@@ -1055,6 +1055,7 @@ class CowPageStore:
         *,
         verify_dir_digests: bool = True,
         budget: kernel.WorkBudget | None = None,
+        admit_read: Callable[[int], bool] | None = None,
     ) -> tuple[CowPageRef, ...]:
         """Return ordered ``CowPageRef`` entries from either an inline or 2-level manifest."""
         mode = manifest.get("page_index_mode")
@@ -1073,6 +1074,12 @@ class CowPageStore:
                 dir_digest = kernel.Digest(parsed["content_digest"]) if verify_dir_digests else None
             except (_storage.StrictJsonError, kernel.ValidationError) as exc:
                 raise _corrupt("corrupt_cow_manifest", str(exc), exc) from exc
+            if admit_read is not None and not admit_read(COW_PAGE_MAX_BYTES):
+                raise ProjectionUnavailableError(
+                    ProjectionReasonCode.BUDGET_EXHAUSTED.value,
+                    f"Budget exhausted reading {dir_path}.",
+                    reason=ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref(),
+                )
             res = _reserve_budget(budget, max_operations=1, context=f"reading {dir_path}")
             try:
                 page_refs = self.read_dir_node(dir_path, expected_digest=dir_digest).page_refs

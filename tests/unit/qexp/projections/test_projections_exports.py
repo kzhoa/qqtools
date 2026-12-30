@@ -253,7 +253,7 @@ def test_projections_init_only_imports_allowed_submodules() -> None:
 
 def test_projections_ast_zero_forbidden_imports_and_hygiene() -> None:
     py_files = sorted(PROJECTIONS_ROOT.rglob("*.py"))
-    assert len(py_files) == 25, f"Expected 25 projections files, found {len(py_files)}"
+    assert len(py_files) == 26, f"Expected 26 projections files, found {len(py_files)}"
     violations: list[str] = []
 
     for path in py_files:

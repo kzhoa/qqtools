@@ -545,7 +545,7 @@ lock solely from wall-clock age.
 
 ### 5.2 Lock Order
 
-Format-7 enforces two strictly disjoint lock domains (**15 shared Project ranks** and **10
+Format-7 enforces two strictly disjoint lock domains (**15 shared Project ranks** and **11
 machine-local ranks** including `INVENTORY(25)` owned by `machine/registry.py`). Acquire
 locks strictly in ascending rank order within one domain; never acquire a shared lock while holding
 a machine-local lock across unbounded I/O:
@@ -570,7 +570,7 @@ a machine-local lock across unbounded I/O:
 90  PROJECTION_LEAF     (locks/projections/{dependency/<00..0f>,observation/<00..0f>,ready/<owner_key>}.lock)
 ```
 
-**Machine-local lock ranks (`10`; Local Rank `90 LOCAL_CACHE` deleted with `LocalObservationCache`):**
+**Machine-local lock ranks (`11`; Local Rank `90 LOCAL_CACHE` deleted with `LocalObservationCache`):**
 
 ```text
 10  SCHEDULER_AUTHORITY           (locks/scheduler.lock)
@@ -583,6 +583,7 @@ a machine-local lock across unbounded I/O:
 60  ATTEMPT_CONTROL               (locks/attempt-control-<project_id>-<attempt_id>.lock)
 70  NOTIFICATION_POLICY           (notifications/policy.lock)
 80  MAINTENANCE_LOCAL_ELIGIBILITY (locks/maintenance-local-eligibility.lock)
+81  MAINTENANCE_SCOPE_COMPACTION  (locks/maintenance-scope-compaction.lock)
 ```
 
 Rules:
@@ -612,6 +613,10 @@ Rules:
 - `MAINTENANCE_LOCAL_ELIGIBILITY(80)` (`LocalMaintenanceEligibilityLockRank`, owned by
   `projections/runner/local_eligibility.py` `LocalEligibilityStore`) serializes machine-local
   maintenance deferral state (`PEER_LOCAL` / `LOCAL_BLOCKER`)
+- `MAINTENANCE_SCOPE_COMPACTION(81)` (`LocalScopeCompactionLockRank`, owned by
+  `projections/runner/scope_compaction.py`) serializes machine-local scope-compaction cursor
+  reads/commits nonblockingly with an empty lock stack; it never nests with shared project locks
+  or Rank `80`
 
 ## 6. Shared Directory Layout
 
@@ -676,7 +681,7 @@ Local `MachineRuntime` (`machine/paths.py`, default `~/.qqtools/qexp-machine`, `
   diagnostics/{instance.json,telemetry.json}
   notifications/{policy-global.json,policy-project-<id>.json,credentials/}
   cli/saved-context.json
-  locks/                              # local lock ranks (10..80, plus projects-inventory.lock at rank 25)
+  locks/                              # local lock ranks (10..81, plus projects-inventory.lock at rank 25)
   archives/
 ```
 
@@ -2253,10 +2258,13 @@ Every shard `obs:<00..0f>` packs six strictly non-overlapping key-prefixed CoW v
   coalesced `entity_kind="gather"` intents), and prunes unrelated historical floors.
   `check_health_readonly` verifies exact key-and-payload equality of Views `"1".."4"` against View `"0"`.
 - **Maintenance-only fence compaction:** `ScopeFenceStore._publish` never calls `cell.compact()`.
-  Fence compaction runs exclusively on maintenance paths (`compact_cells` GC and `qexp admin repair`),
-  triggering when `head_rev > 128` (independent of retained version count) with bounded deletion
-  per slice (temporary excess is possible between maintenance turns; see
-  [qexp_maintenance.md](qexp_maintenance.md)).
+  Fence compaction runs exclusively on maintenance paths (automatic bounded nonblocking background
+  compaction during `ADVANCE_OBLIGATION_STEP` turns, `qexp admin repair` full-scope audit
+  compaction, and `closed_gc` `compact_cells`), triggering when `head_rev > 128` (independent of
+  retained version count) with bounded batched deletion per slice (temporary excess is possible
+  between maintenance turns; cross-worker background sweep convergence requires a writable
+  `runtime_root` local cursor directory, falling back to per-worker in-memory rotation otherwise;
+  see [qexp_maintenance.md](qexp_maintenance.md)).
 - **Paginated Group wait (`#3 ObserveScopeState`):** Timed isolated `qexp wait --group G` uses
   single-page-per-RPC paginated `#3 ObserveScopeState` (up to 512 `ObservedTaskState` entries per
   reply, well inside the 128 KiB payload / 256 KiB frame cap), pinning exact

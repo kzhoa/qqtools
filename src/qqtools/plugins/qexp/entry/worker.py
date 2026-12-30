@@ -30,6 +30,7 @@ from .. import projections as _pj
 from .. import storage as _s
 from ..isolation.worker import BindingAuthorityFenced, WorkerMutationFence
 from ..projections.ready import inspect as _ready_inspect
+from ..projections.runner.scope_compaction import run_background_scope_compaction_step
 
 REGISTRY_FILENAME: Final[str] = "projects-registry.json"
 REGISTRY_SCHEMA_VERSION: Final[int] = 2
@@ -2658,6 +2659,61 @@ def _decode_outbox_continuation(
         return None, None
 
 
+def _can_run_background_scope_compaction(
+    ctx: _CallCtx,
+    payload: _iso.AdvanceObligationStepRequestPayload,
+    report: _pj.ObligationStepReport,
+    budget: _k.WorkBudget,
+    *,
+    draining: bool,
+    conflict: bool,
+) -> bool:
+    if (
+        draining
+        or _k.PrincipalCapabilities.ADVANCE_OBLIGATION not in ctx.actor.capabilities
+        or payload.obligation_id is not None
+        or conflict
+        or report.shared_write_effect is _k.EffectStatus.UNKNOWN
+        or report.local_cleanup_intent is not None
+        or report.select_continuation is not None
+        or report.tail_continuation is not None
+    ):
+        return False
+    tail_proof = getattr(report, "tail_proof", None)
+    if tail_proof is None or tail_proof.more or tail_proof.idle_blocking:
+        return False
+    rem_items, rem_ops = budget.remaining_items_and_operations()
+    return rem_items >= 1 and rem_ops >= 4 and not budget.deadline_exceeded()
+
+
+def _run_worker_scope_compaction(
+    ctx: _CallCtx,
+    budget: _k.WorkBudget,
+) -> tuple[int, bool, bool]:
+    """Run one bounded background scope compaction step; returns ``(swept_count, has_more_backlog, uncertain_error)``."""
+    try:
+        # Outer worker dispatch already installed ctx.mutation_fence; pass fence=None to avoid duplicate fencing.
+        comp_res = run_background_scope_compaction_step(
+            store=ctx.store,
+            project_id=ctx.binding_key.project_id,
+            budget=budget,
+            actor=ctx.actor,
+            fence=None,
+            runtime_root=ctx.runtime_root,
+        )
+    except (
+        BindingAuthorityFenced,
+        _s.MutationFenceError,
+        _s.IoBoundaryViolationError,
+        _s.ReadOnlyViolationError,
+        _s.LockOrderViolationError,
+    ):
+        raise
+    except (_s.StorageError, _k.FailClosedError, OSError):
+        return 0, False, True
+    return comp_res.swept_count, comp_res.has_more_backlog, False
+
+
 def _handle_advance_obligation(
     ctx: _CallCtx,
     envelope: _iso.RequestEnvelope[_iso.AdvanceObligationStepRequestPayload],
@@ -2857,6 +2913,7 @@ def _handle_advance_obligation(
                     outbox_revision=outbox_rev_val,
                 ),
             )
+    progress_scope = report.progress_scope
     if acks:
         assert payload.obligation_id is not None and expected_key is not None
         all_persisted = _acks_durably_persisted(
@@ -2873,6 +2930,24 @@ def _handle_advance_obligation(
             effect_status = _k.EffectStatus.PROVEN_NO_EFFECT
     else:
         effect_status = report.shared_write_effect
+        if _can_run_background_scope_compaction(
+            ctx,
+            payload,
+            report,
+            budget,
+            draining=draining,
+            conflict=conflict,
+        ):
+            swept_n, has_more_backlog, partial_err = _run_worker_scope_compaction(ctx, budget)
+            if partial_err:
+                effect_status = _k.EffectStatus.UNKNOWN
+            elif swept_n > 0:
+                effect_status = _k.EffectStatus.COMMITTED
+            elif has_more_backlog and progress_scope in {
+                _k.ProgressScope.NONE,
+                _k.ProgressScope.OUTBOX_DRAINED,
+            }:
+                progress_scope = _k.ProgressScope.LOCAL
 
     intent = report.local_cleanup_intent
     wire_intent = (
@@ -2894,7 +2969,7 @@ def _handle_advance_obligation(
         reason=report.reason,
         payload=_iso.AdvanceObligationStepResponsePayload(
             obligation_id=report.obligation_id,
-            progress_scope=report.progress_scope,
+            progress_scope=progress_scope,
             wait_scope=report.wait_scope,
             next_cursor=report.next_cursor,
             more=report.tail_proof.more,

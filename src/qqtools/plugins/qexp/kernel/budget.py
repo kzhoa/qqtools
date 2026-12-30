@@ -388,6 +388,21 @@ class WorkBudget:
             )
         return True
 
+    def remaining_items_and_operations(self) -> tuple[int, int]:
+        """Return ``(remaining_items, remaining_operations)`` across the full budget ancestry."""
+        cur: WorkBudget | None = self
+        rem_items: int | None = None
+        rem_ops: int | None = None
+        while cur is not None:
+            s = cur._state
+            p = cur._policy
+            cur_items = max(0, p.items_limit - s.items_consumed)
+            cur_ops = max(0, p.operations_limit - s.operations_consumed - s.operations_reserved)
+            rem_items = cur_items if rem_items is None else min(rem_items, cur_items)
+            rem_ops = cur_ops if rem_ops is None else min(rem_ops, cur_ops)
+            cur = cur._parent
+        return (0 if rem_items is None else rem_items, 0 if rem_ops is None else rem_ops)
+
     def sub_budget(
         self,
         *,

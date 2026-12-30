@@ -462,15 +462,28 @@ class TaskReadinessExplanation:
 class _BudgetedIo:
     """Unified ``WorkBudget`` admission adapter for ScopeFence CAS and CoW measured reads."""
 
-    __slots__ = ("budget", "phase2_time_reserve_ms", "exhausted", "_pending_items")
+    __slots__ = ("budget", "phase2_time_reserve_ms", "exhausted", "_pending_items", "_admit_read")
 
-    def __init__(self, budget: kernel.WorkBudget | None) -> None:
+    def __init__(
+        self,
+        budget: kernel.WorkBudget | None,
+        *,
+        admit_read: Callable[[int], bool] | None = None,
+    ) -> None:
         self.budget = budget
         self.phase2_time_reserve_ms = 0
         self.exhausted = False
         self._pending_items = 0
+        self._admit_read = admit_read
+
+    @property
+    def has_read_gate(self) -> bool:
+        return self._admit_read is not None
 
     def admit_attempt(self, max_bytes: int) -> Callable[[int], None] | None:
+        if self._admit_read is not None and not self._admit_read(max_bytes):
+            self.exhausted = True
+            return None
         if self.budget is None:
             return lambda _actual_bytes: None
         res = self.budget.reserve(max_operations=1, max_bytes=max_bytes, allow_first_overrun=False)
@@ -525,6 +538,9 @@ class _BudgetedIo:
         self, cow: _cov.CowPageStore, rel_path: str, *, expected_digest: kernel.Digest | None
     ) -> dict[str, Any]:
         self.check_time_reserve()
+        if self._admit_read is not None and not self._admit_read(_cov.COW_MANIFEST_MAX_BYTES):
+            self.exhausted = True
+            raise _IoBudgetStopped
         if self.budget is None:
             return cow.read_manifest(rel_path, expected_digest=expected_digest)
         res = self.budget.reserve(max_operations=1, max_bytes=_cov.COW_MANIFEST_MAX_BYTES, allow_first_overrun=False)
@@ -545,6 +561,9 @@ class _BudgetedIo:
 
     def read_dir_node(self, cow: _cov.CowPageStore, dref: _cov.CowDirRef) -> _cov.CowPageDirNode:
         self.check_time_reserve()
+        if self._admit_read is not None and not self._admit_read(_cov.COW_PAGE_MAX_BYTES):
+            self.exhausted = True
+            raise _IoBudgetStopped
         if self.budget is None:
             return cow.read_dir_node(dref.dir_path, expected_digest=dref.content_digest)
         res = self.budget.reserve(max_operations=1, max_bytes=_cov.COW_PAGE_MAX_BYTES, allow_first_overrun=False)
@@ -565,6 +584,9 @@ class _BudgetedIo:
 
     def read_page(self, cow: _cov.CowPageStore, ref: _cov.CowPageRef) -> _cov.CowPageEnvelope:
         self.check_time_reserve()
+        if self._admit_read is not None and not self._admit_read(OBSERVATION_PAGE_MAX_BYTES):
+            self.exhausted = True
+            raise _IoBudgetStopped
         if self.budget is None:
             return cow.read_page(
                 ref.page_path, expected_digest=ref.content_digest, max_bytes=OBSERVATION_PAGE_MAX_BYTES
@@ -801,7 +823,8 @@ class ObservationQueryStore:
 
     def _pid(self) -> kernel.ProjectId:
         if self._project_id is None:
-            self._project_id = self._reader.read_project_identity().project_id
+            cached = self._reader.cached_project_id
+            self._project_id = cached if cached is not None else self._reader.read_project_identity().project_id
         return self._project_id
 
     def _get_verifier(self) -> _cov.CoverageVerifier:
@@ -822,23 +845,38 @@ class ObservationQueryStore:
         budget: kernel.WorkBudget | None = None,
         expected_vector_digest: kernel.Digest | None = None,
         load_manifests: bool = True,
+        admit_read: Callable[[int], bool] | None = None,
     ) -> tuple[_SessionState | None, _cov.CoverageEnvelope | None]:
         """Run Phase-1 capture, reserve untouched ``phase2_hold``, and load validated observation manifests."""
         if budget is not None and type(budget) is not kernel.WorkBudget:
             raise kernel.ValidationError("invalid_budget", "budget must be a WorkBudget or None.")
         _require_type("expected_vector_digest", expected_vector_digest, kernel.Digest, opt=True)
-        io = _BudgetedIo(budget)
+        io = _BudgetedIo(budget, admit_read=admit_read)
         phase2_hold: kernel.BudgetReservation | None = None
         handed_off = False
         try:
+            if (
+                admit_read is not None
+                and self._verifier is None
+                and self._project_id is None
+                and self._reader.cached_project_id is None
+            ):
+                if not admit_read(project.IDENTITY_MAX_BYTES):
+                    io.exhausted = True
+                    return None, _budget_exhausted_env(scopes)
             verifier = self._get_verifier()
+            if admit_read is not None and verifier._reader.cached_project_id is None:
+                if not admit_read(project.IDENTITY_MAX_BYTES):
+                    io.exhausted = True
+                    return None, _budget_exhausted_env(scopes)
+                verifier._reader.read_project_identity()
             before_snap = budget.snapshot() if budget is not None else None
             t0_ms = budget.elapsed_ms() if budget is not None else 0
             check1, vector = verifier.capture_vector_checked(
                 "observation",
                 scopes,
                 include_catalog=False,
-                admit_attempt=io.admit_attempt if budget is not None else None,
+                admit_attempt=io.admit_attempt if (budget is not None or io.has_read_gate) else None,
                 admit_meta_batch=io.admit_meta_batch if budget is not None else None,
             )
             if check1.verdict is not kernel.ProofVerdict.VERIFIED or vector is None:
@@ -875,7 +913,7 @@ class ObservationQueryStore:
                     if entry.view_root is None:
                         continue
                     hx = entry.scope_key.value.removeprefix("obs:")
-                    cow = self._obs_index.cow_store_for_shard(hx)
+                    cow = self._obs_index.cow_store_for_shard(hx, project_id=verifier.project_id)
                     try:
                         manifest = io.read_manifest(cow, entry.view_root, expected_digest=entry.view_root_digest)
                         entry_count, phase_counts, paused, view_counts = validate_observation_manifest_meta(manifest)
@@ -931,7 +969,7 @@ class ObservationQueryStore:
         try:
             check2 = self._get_verifier().finalize_proof(
                 session.vector,
-                admit_attempt=session.io.admit_attempt if budget is not None else None,
+                admit_attempt=session.io.admit_attempt if (budget is not None or session.io.has_read_gate) else None,
                 admit_meta_batch=session.io.admit_meta_batch if budget is not None else None,
             )
         except _PASSTHROUGH:
@@ -2541,13 +2579,16 @@ class ObservationQueryStore:
         limit: int = 256,
         budget: kernel.WorkBudget | None = None,
         inspect_active: Callable[[Iterator[ActiveIndexRow]], None] | None = None,
+        admit_read: Callable[[int], bool] | None = None,
     ) -> tuple[tuple[str, ...], _cov.CoverageEnvelope]:
         """Collect paused IDs and optionally inspect active rows before the same vector recheck."""
         if group is not None:
             kernel.GroupName(group)
         kernel.require_strict_int(limit, "limit", min_value=1)
 
-        session, open_err = self._open_session(scopes=_ALL_SCOPES, budget=budget, load_manifests=True)
+        session, open_err = self._open_session(
+            scopes=_ALL_SCOPES, budget=budget, load_manifests=True, admit_read=admit_read
+        )
         if open_err is not None or session is None:
             return (), open_err or _budget_exhausted_env(_ALL_SCOPES)
 

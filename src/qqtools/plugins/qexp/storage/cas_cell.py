@@ -17,7 +17,7 @@ import stat
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -376,6 +376,7 @@ class CellReadPresent:
     """Cell read result containing a validated version snapshot."""
 
     snapshot: CellSnapshot
+    version_file_count: int = field(default=0, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -400,6 +401,7 @@ class CompactionResult:
     head_rev: int
     swept_revs: tuple[int, ...]
     remaining_eligible: int
+    budget_exhausted: bool = False
 
 
 class VersionedCasCell:
@@ -443,7 +445,11 @@ class VersionedCasCell:
         return self._lock_key
 
     def _verify_predecessor_continuity(
-        self, dir_fd: int, snapshot: CellSnapshot
+        self,
+        dir_fd: int,
+        snapshot: CellSnapshot,
+        *,
+        bytes_out: list[int] | None = None,
     ) -> tuple[str | None, CellSnapshot | None]:
         """Verify immediate predecessor digest, envelope validity, and ``cell_incarnation`` continuity.
 
@@ -462,11 +468,17 @@ class VersionedCasCell:
                 max_bytes=self._max_bytes,
                 record_type="cas_cell_envelope",
             )
+            if bytes_out is not None:
+                bytes_out.append(len(prev_raw))
         except OSError as exc:
+            if bytes_out is not None:
+                bytes_out.append(self._max_bytes)
             if exc.errno in _TRANSIENT_ERRNOS:
                 return "estale_or_vanished_prev", None
             return f"prev_read_failed:{exc.errno}", None
         except (SymlinkRejectedError, InvalidFileTypeError, RecordSizeError):
+            if bytes_out is not None:
+                bytes_out.append(self._max_bytes)
             return "corrupt_prev_version", None
 
         if sha256_bytes(prev_raw) != snapshot.prev_digest:
@@ -511,13 +523,14 @@ class VersionedCasCell:
         last_reason = "estale_or_vanished_head"
 
         for _attempt in range(retries + 1):
+            attempt_cap = (3 * self._max_bytes) if ensure_durable else self._max_bytes
             commit_attempt: Callable[[int], None] | None = None
             if admit_attempt is not None:
-                commit_attempt = admit_attempt(self._max_bytes)
+                commit_attempt = admit_attempt(attempt_cap)
                 if commit_attempt is None:
                     return CellReadIndeterminate("budget_exhausted")
             settled = False
-            payload_started = False
+            attempt_bytes = 0
             head_name: str | None = None
             snapshot: CellSnapshot | None = None
             retry = False
@@ -552,10 +565,10 @@ class VersionedCasCell:
                                     return CellReadIndeterminate(f"version_stat_failed:{exc.errno}")
                                 if not stat.S_ISREG(st.st_mode):
                                     return CellReadIndeterminate("corrupt_version_entry")
+                                count += 1
                                 if rev > max_rev:
                                     max_rev, head_name = rev, entry.name
                                 if _oldest is not None:
-                                    count += 1
                                     # Negative revisions keep the newest of the 64 oldest at the root.
                                     item = (-rev, entry.name, st.st_dev, st.st_ino)
                                     if len(_oldest) < 64:
@@ -577,7 +590,7 @@ class VersionedCasCell:
                             last_reason = "head_regressed_or_vanished"
                             continue
 
-                        payload_started = True
+                        head_read_ok = False
                         try:
                             raw = read_bytes_limited_at(
                                 dir_fd,
@@ -585,17 +598,20 @@ class VersionedCasCell:
                                 max_bytes=self._max_bytes,
                                 record_type="cas_cell_envelope",
                             )
+                            attempt_bytes += len(raw)
+                            head_read_ok = True
                         except OSError as exc:
+                            attempt_bytes += self._max_bytes
                             if exc.errno in _TRANSIENT_ERRNOS:
                                 last_reason = "estale_or_vanished_head"
                                 continue
                             return CellReadIndeterminate(f"head_read_failed:{exc.errno}")
                         except (SymlinkRejectedError, InvalidFileTypeError, RecordSizeError):
+                            attempt_bytes += self._max_bytes
                             return CellReadIndeterminate("corrupt_head")
-
-                        if commit_attempt is not None:
-                            commit_attempt(len(raw))
-                            settled = True
+                        finally:
+                            if not head_read_ok and attempt_bytes == 0:
+                                attempt_bytes += self._max_bytes
 
                         try:
                             snapshot = _parse_and_validate_envelope(
@@ -607,7 +623,9 @@ class VersionedCasCell:
                             return CellReadIndeterminate("corrupt_head")
 
                         if ensure_durable:
-                            prev_err, _ = self._verify_predecessor_continuity(dir_fd, snapshot)
+                            prev_bytes: list[int] = []
+                            prev_err, _ = self._verify_predecessor_continuity(dir_fd, snapshot, bytes_out=prev_bytes)
+                            attempt_bytes += sum(prev_bytes)
                             if prev_err is not None:
                                 if prev_err == "estale_or_vanished_prev":
                                     last_reason = prev_err
@@ -635,12 +653,17 @@ class VersionedCasCell:
                             max_bytes=self._max_bytes,
                             link_is_server_durable=self._link_is_server_durable,
                         )
+                        attempt_bytes += len(raw)
                     except (CellDurabilityError, OSError):
+                        attempt_bytes += self._max_bytes
                         return CellReadIndeterminate("dir_fsync_failed")
-                return CellReadPresent(snapshot=snapshot)
+                if commit_attempt is not None:
+                    commit_attempt(min(attempt_cap, attempt_bytes))
+                    settled = True
+                return CellReadPresent(snapshot=snapshot, version_file_count=count)
             finally:
                 if commit_attempt is not None and not settled:
-                    commit_attempt(self._max_bytes if payload_started else 0)
+                    commit_attempt(min(attempt_cap, attempt_bytes))
 
         return CellReadIndeterminate(last_reason)
 
@@ -1219,20 +1242,33 @@ class VersionedCasCell:
 
         return Unknown("post_link_head_behind_target", stage="verify_unknown")
 
-    def compact(self, *, max_unlink: int = 64, verify_head_durable: bool = True) -> CompactionResult:
+    def compact(
+        self,
+        *,
+        max_unlink: int = 64,
+        verify_head_durable: bool = True,
+        on_unlink: Callable[[int], None] | None = None,
+        validate_head: Callable[[CellSnapshot], None] | None = None,
+        admit_head_read: Callable[[int], Callable[[int], None] | None] | None = None,
+        admit_unlink: Callable[[], bool] | None = None,
+    ) -> CompactionResult:
         """Sweep obsolete versions ``<= head_rev - 2`` once ``head_rev > no_compact_depth``."""
         check_io_boundary(self._cell_dir)
         assert_writable(self._cell_dir)
         check_mutation_fence(self._cell_dir)
         budget = _validate_strict_int(max_unlink, "max_unlink", min_value=0)
 
-        head_res = self.read_latest(ensure_durable=verify_head_durable)
+        head_res = self.read_latest(ensure_durable=verify_head_durable, admit_attempt=admit_head_read)
         if isinstance(head_res, CellReadEmpty):
             return CompactionResult(head_rev=0, swept_revs=(), remaining_eligible=0)
         if isinstance(head_res, CellReadIndeterminate):
+            if head_res.reason == "budget_exhausted":
+                return CompactionResult(head_rev=0, swept_revs=(), remaining_eligible=0, budget_exhausted=True)
             raise StorageError(f"cannot compact cell with indeterminate head: {head_res.reason}")
 
         head = head_res.snapshot
+        if validate_head is not None:
+            validate_head(head)
         if head.rev <= self._no_compact_depth:
             return CompactionResult(head_rev=head.rev, swept_revs=(), remaining_eligible=0)
 
@@ -1262,14 +1298,18 @@ class VersionedCasCell:
 
         eligible.sort(key=lambda item: item[0])
         batch = eligible[:budget]
+        swept = self._sweep(batch, admit=admit_unlink, on_unlink=on_unlink)
         return CompactionResult(
             head_rev=head.rev,
-            swept_revs=self._sweep(batch),
-            remaining_eligible=len(eligible) - len(batch),
+            swept_revs=swept,
+            remaining_eligible=len(eligible) - len(swept),
         )
 
     def _sweep(
-        self, batch: list[tuple[int, str, int, int]], admit: Callable[[], bool] | None = None
+        self,
+        batch: list[tuple[int, str, int, int]],
+        admit: Callable[[], bool] | None = None,
+        on_unlink: Callable[[int], None] | None = None,
     ) -> tuple[int, ...]:
         swept: list[int] = []
         try:
@@ -1278,6 +1318,8 @@ class VersionedCasCell:
                     break
                 if unlink_if_same_inode(self._cell_dir / name, dev, ino, sync_parent=False):
                     swept.append(rev)
+                    if on_unlink is not None:
+                        on_unlink(rev)
         finally:
             if swept:
                 fsync_directory(self._cell_dir, before_fsync=lambda: check_mutation_fence(self._cell_dir))

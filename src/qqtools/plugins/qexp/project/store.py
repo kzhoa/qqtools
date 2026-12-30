@@ -63,6 +63,7 @@ from .cleanup import (
     CleanupPrepareRequest,
     CleanupService,
     CompactCellKind,
+    CompactionOutcome,
     FinalizeTaskCleanupStepRequest,
 )
 from .config import LaunchHandoffPolicy, MountQualificationRecord, ProgressPolicy, ProjectConfigStore
@@ -271,7 +272,7 @@ class ProjectTruthReader:
         obligation_store: ObligationStore | None = None,
         submission_pages: SubmissionPagesStore | None = None,
         project_id_resolver: Callable[[], ProjectId] | None = None,
-        scope_fences_resolver: Callable[[], ScopeFenceStore] | None = None,
+        scope_fences_resolver: Callable[[bool], ScopeFenceStore] | None = None,
         dependency_graph_resolver: Callable[[], DependencyGraphStore] | None = None,
         gather_store_resolver: Callable[[], GatherStore] | None = None,
     ) -> None:
@@ -341,6 +342,7 @@ class ProjectTruthReader:
         self._dependency_graph_resolver = dependency_graph_resolver
         self._gather_store_resolver = gather_store_resolver
         self._init_lock = threading.RLock()
+        self._cached_project_id: ProjectId | None = None
         self._cached_scope_fences: ScopeFenceStore | None = None
         self._cached_dependency_graph: DependencyGraphStore | None = None
         self._cached_gather_store: GatherStore | None = None
@@ -353,28 +355,42 @@ class ProjectTruthReader:
     def shared_root(self) -> Path:
         return self._layout.shared_root
 
-    def _resolve_project_id(self) -> ProjectId:
-        if self._project_id_resolver is not None:
-            return self._project_id_resolver()
-        return read_project_identity(
-            self._layout.shared_root,
-            storage=self._storage,
-            locks=self._locks.hierarchy,
-        ).project_id
+    @property
+    def cached_project_id(self) -> ProjectId | None:
+        return self._cached_project_id
 
-    def _scope_fences(self) -> ScopeFenceStore:
+    def _resolve_project_id(self, *, blocking: bool = True) -> ProjectId:
+        if self._cached_project_id is not None:
+            return self._cached_project_id
+        if blocking and self._project_id_resolver is not None:
+            pid = self._project_id_resolver()
+            self._cached_project_id = pid
+            return pid
+        return self.read_project_identity(blocking=blocking).project_id
+
+    def _scope_fences(self, *, blocking: bool = True) -> ScopeFenceStore:
         if self._scope_fences_resolver is not None:
-            return self._scope_fences_resolver()
-        with self._init_lock:
+            return self._scope_fences_resolver(blocking)
+        if self._cached_scope_fences is not None:
+            return self._cached_scope_fences
+        if not self._init_lock.acquire(blocking=blocking):
+            raise FailClosedError(
+                "schema_lock_unavailable",
+                "Scope fence initialization lock contended.",
+                reason=project_reason(ProjectReasonCode.LOCK_CONTENDED),
+            )
+        try:
             if self._cached_scope_fences is None:
                 self._cached_scope_fences = ScopeFenceStore(
                     self._layout,
-                    project_id=self._resolve_project_id(),
+                    project_id=self._resolve_project_id(blocking=blocking),
                     storage=self._storage,
                     locks=self._locks,
                     staging=self._staging,
                 )
             return self._cached_scope_fences
+        finally:
+            self._init_lock.release()
 
     def _dependency_graph(self) -> DependencyGraphStore:
         if self._dependency_graph_resolver is not None:
@@ -418,12 +434,15 @@ class ProjectTruthReader:
             locks=self._locks.hierarchy,
         )
 
-    def read_project_identity(self) -> ProjectIdentity:
-        return read_project_identity(
+    def read_project_identity(self, *, blocking: bool = True) -> ProjectIdentity:
+        identity = read_project_identity(
             self._layout.shared_root,
             storage=self._storage,
             locks=self._locks.hierarchy,
+            blocking=blocking,
         )
+        self._cached_project_id = identity.project_id
+        return identity
 
     def read_mount_qualification(self) -> MountQualificationRecord | None:
         return self._config_store.read_mount_qualification()
@@ -459,12 +478,14 @@ class ProjectTruthReader:
         ensure_durable: bool = False,
         admit_attempt: Callable[[int], Callable[[int], None] | None] | None = None,
         admit_meta_batch: Callable[[], bool] | None = None,
+        blocking: bool = True,
     ) -> ScopeFenceSnapshot | None:
-        return self._scope_fences().read_scope_fence(
+        return self._scope_fences(blocking=blocking).read_scope_fence(
             scope_key,
             ensure_durable=ensure_durable,
             admit_attempt=admit_attempt,
             admit_meta_batch=admit_meta_batch,
+            blocking=blocking,
         )
 
     def read_scope_vector(
@@ -474,12 +495,14 @@ class ProjectTruthReader:
         ensure_durable: bool = False,
         admit_attempt: Callable[[int], Callable[[int], None] | None] | None = None,
         admit_meta_batch: Callable[[], bool] | None = None,
+        blocking: bool = True,
     ) -> ScopeVectorSnapshot:
-        return self._scope_fences().read_scope_vector(
+        return self._scope_fences(blocking=blocking).read_scope_vector(
             scope_keys,
             ensure_durable=ensure_durable,
             admit_attempt=admit_attempt,
             admit_meta_batch=admit_meta_batch,
+            blocking=blocking,
         )
 
     # --- Tasks, leases, decisions, detached attempts, releases & tombstones ---
@@ -876,7 +899,7 @@ class ProjectStore:
             obligation_store=self._obligation_store,
             submission_pages=self._submission_pages,
             project_id_resolver=lambda: self._services().project_id,
-            scope_fences_resolver=lambda: self._services().scope_fences,
+            scope_fences_resolver=lambda blocking=True: self._services(blocking=blocking).scope_fences,
             dependency_graph_resolver=lambda: self._services().dependency_graph,
             gather_store_resolver=lambda: self._services().gather_store,
         )
@@ -1042,16 +1065,28 @@ class ProjectStore:
             group_control_service=group_control_service,
         )
 
-    def _services(self) -> _ProjectServices:
-        with self._services_lock:
+    def _services(self, *, blocking: bool = True) -> _ProjectServices:
+        cached = self._cached_services
+        if cached is not None:
+            return cached
+        if not self._services_lock.acquire(blocking=blocking):
+            raise FailClosedError(
+                "schema_lock_unavailable",
+                "Project services initialization lock contended.",
+                reason=project_reason(ProjectReasonCode.LOCK_CONTENDED),
+            )
+        try:
             if self._cached_services is None:
-                identity = read_project_identity(
-                    self._layout.shared_root,
-                    storage=self._storage,
-                    locks=self._locks.hierarchy,
+                cached_pid = self._reader.cached_project_id
+                pid = (
+                    cached_pid
+                    if cached_pid is not None
+                    else self._reader.read_project_identity(blocking=blocking).project_id
                 )
-                self._cached_services = self._build_services(identity.project_id)
+                self._cached_services = self._build_services(pid)
             return self._cached_services
+        finally:
+            self._services_lock.release()
 
     def _scan_observed_queue_ranks(self) -> tuple[int, ...]:
         tasks_dir = self._layout.tasks_dir
@@ -2159,13 +2194,25 @@ class ProjectStore:
         budget: WorkBudget,
         actor: VerifiedActor,
         fence: MutationFence | None = None,
+        blocking: bool = True,
+        result_out: list[CompactionOutcome] | None = None,
+        expected_scope_project_id: ProjectId | None = None,
     ) -> int:
-        return self._services().cleanup_service.compact_authority_cell(
+        try:
+            services = self._services(blocking=blocking)
+        except FailClosedError as exc:
+            if result_out is not None and exc.reason == project_reason(ProjectReasonCode.LOCK_CONTENDED):
+                result_out.append(CompactionOutcome(0, 0, False, True))
+            raise
+        return services.cleanup_service.compact_authority_cell(
             cell_kind,
             entity_id,
             budget=budget,
             actor=actor,
             fence=fence,
+            blocking=blocking,
+            result_out=result_out,
+            expected_scope_project_id=expected_scope_project_id,
         )
 
     def gc_closed_tmp_generation(

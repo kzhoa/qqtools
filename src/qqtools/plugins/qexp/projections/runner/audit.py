@@ -66,6 +66,7 @@ _PASSTHROUGH_ERRORS = (
     _storage.IoBoundaryViolationError,
     _storage.ReadOnlyViolationError,
     _storage.LockOrderViolationError,
+    _storage.MutationFenceError,
 )
 _READ_ERRORS = (kernel.FailClosedError, kernel.ValidationError, _storage.StorageError, OSError)
 _UNVERIFIED_FINDING_CODES: Final[frozenset[str]] = frozenset(
@@ -642,7 +643,12 @@ class _PhaseEnv:
     options: _AuditRunOptions | None = None
 
     def admit_ops(
-        self, max_ops: int, fn: Callable[[list[int]], Any] | Callable[[], Any], *, counted: bool = False
+        self,
+        max_ops: int,
+        fn: Callable[[list[int]], Any] | Callable[[], Any],
+        *,
+        counted: bool = False,
+        consume_item: bool = True,
     ) -> bool:
         ops = max(1, max_ops)
         used = [ops]
@@ -664,11 +670,12 @@ class _PhaseEnv:
         finally:
             actual = min(ops, max(1, used[0])) if counted else ops
             reservation.commit(actual_operations=actual)
-        self.budget.consume_item()
+        if consume_item:
+            self.budget.consume_item()
         return True
 
-    def admit(self, fn: Callable[[], Any]) -> bool:
-        return self.admit_ops(1, fn)
+    def admit(self, fn: Callable[[], Any], *, consume_item: bool = True) -> bool:
+        return self.admit_ops(1, fn, consume_item=consume_item)
 
     def safe(
         self,
@@ -1001,6 +1008,85 @@ def _phase_format(env: _PhaseEnv) -> bool:
     return True
 
 
+def _compact_scope_cell(
+    env: _PhaseEnv,
+    scope_key: kernel.ScopeKey,
+    *,
+    fence: Any = None,
+    fence_rev: int | None = None,
+    probe_fence: bool = True,
+    consume_if_zero: bool = False,
+    error_phase: str = "projections",
+    error_code: str = "scope_compaction_failed",
+) -> bool:
+    write_store = None if env.options is None else env.options.ctx.store
+    if env.options is None or not env.options.repair_projections or write_store is None or env.budget is None:
+        if consume_if_zero and env.budget is not None:
+            env.budget.consume_item()
+        return True
+    if probe_fence:
+        fence_holder: list[Any] = [None]
+        probe_failed = [False]
+
+        def _probe() -> None:
+            try:
+                fence_holder[0] = env.reader.read_scope_fence(scope_key, ensure_durable=False)
+            except _PASSTHROUGH_ERRORS:
+                raise
+            except _READ_ERRORS as exc:
+                probe_failed[0] = True
+                reason = exc.reason if isinstance(exc, kernel.QexpError) else None
+                env.state.add_dirty(scope_key)
+                env.state.add(error_phase, "error", error_code, str(exc), scope_key.value, reason)
+
+        if not env.admit(_probe, consume_item=False):
+            return False
+        if probe_failed[0]:
+            if consume_if_zero:
+                env.budget.consume_item()
+            return True
+        fence = fence_holder[0]
+    rev_val = fence_rev if fence_rev is not None else (None if fence is None else fence.rev.value)
+    if rev_val is None or rev_val <= kernel.ProtocolBounds.CAS_NO_REUSE_DEPTH_THRESHOLD:
+        if consume_if_zero:
+            env.budget.consume_item()
+        return True
+    compact_budget = env.budget.sub_budget()
+    out: list[project.CompactionOutcome] = []
+    try:
+        write_store.compact_authority_cell(
+            "scope",
+            scope_key.value,
+            budget=compact_budget,
+            actor=env.options.actor,
+            fence=env.options.ctx.mutation_fence,
+            result_out=out,
+            expected_scope_project_id=env.project_id,
+        )
+    except _PASSTHROUGH_ERRORS:
+        raise
+    except _READ_ERRORS as exc:
+        reason = exc.reason if isinstance(exc, kernel.QexpError) else None
+        env.state.add_dirty(scope_key)
+        env.state.add(error_phase, "error", error_code, str(exc), scope_key.value, reason)
+        if consume_if_zero and (not out or out[-1].swept_count == 0):
+            rem_items, _ = env.budget.remaining_items_and_operations()
+            if rem_items > 0:
+                env.budget.consume_item()
+        return True
+    if not out:
+        raise kernel.InvariantViolationError(
+            "compact_outcome_missing",
+            f"compact_authority_cell did not record CompactionOutcome for {scope_key.value}.",
+        )
+    outcome = out[-1]
+    if outcome.budget_exhausted or (outcome.remaining_eligible is not None and outcome.remaining_eligible > 0):
+        return False
+    if outcome.swept_count == 0 and consume_if_zero:
+        env.budget.consume_item()
+    return True
+
+
 def _phase_dependencies(env: _PhaseEnv) -> bool:
     data = env.state.d
     reader = env.reader
@@ -1009,22 +1095,51 @@ def _phase_dependencies(env: _PhaseEnv) -> bool:
     meta = data["inner_meta"]
 
     if data["inner_key"] is None:
+        dep_scope = kernel.ScopeKey("dep:graph")
+        dep_fence_holder: list[Any] = [None]
+        can_repair = env.options is not None and env.options.repair_projections and env.budget is not None
+
+        def _has_dep_finding(code: str, target_id: str) -> bool:
+            return any(f.phase == phase and f.code == code and f.target_id == target_id for f in env.state.findings)
 
         def _check_dep_header() -> None:
-            dep_scope = kernel.ScopeKey("dep:graph")
             if env.check_lock(phase, env.layout.scope_lock_file(dep_scope), dep_scope):
-                env.safe(
-                    phase,
-                    "dependency_fence_corrupt",
-                    "error",
-                    lambda: reader.read_scope_fence(dep_scope),
-                    dep_scope.value,
-                )
-            graph = reader.read_dependency_graph()
-            data["dep_dig"] = _payload_digest(graph)
-            pending_keys[:] = sorted(graph.edge_shards)
+                try:
+                    dep_fence_holder[0] = reader.read_scope_fence(dep_scope)
+                except _PASSTHROUGH_ERRORS:
+                    raise
+                except _READ_ERRORS as exc:
+                    if not _has_dep_finding("dependency_fence_corrupt", dep_scope.value):
+                        reason = exc.reason if isinstance(exc, kernel.QexpError) else None
+                        env.state.add(phase, "error", "dependency_fence_corrupt", str(exc), dep_scope.value, reason)
 
-        if not env.admit_safe(phase, "dependency_graph_corrupt", _check_dep_header, "dependency-graph", ops=3):
+            try:
+                graph = reader.read_dependency_graph()
+                dig = _payload_digest(graph)
+                if data["dep_dig"] is None:
+                    data["dep_dig"] = dig
+                    pending_keys[:] = sorted(graph.edge_shards)
+                elif data["dep_dig"] != dig and not _has_dep_finding("snapshot_changed_during_audit", "dep_dig"):
+                    if not env.pin_check("dep_dig", dig, phase):
+                        pending_keys.clear()
+            except _PASSTHROUGH_ERRORS:
+                raise
+            except _READ_ERRORS as exc:
+                if not _has_dep_finding("dependency_graph_corrupt", "dependency-graph"):
+                    reason = exc.reason if isinstance(exc, kernel.QexpError) else None
+                    env.state.add(phase, "error", "dependency_graph_corrupt", str(exc), "dependency-graph", reason)
+
+        if not env.admit_ops(3, _check_dep_header, consume_item=not can_repair):
+            return False
+        if can_repair and not _compact_scope_cell(
+            env,
+            dep_scope,
+            fence=dep_fence_holder[0],
+            probe_fence=False,
+            consume_if_zero=True,
+            error_phase=phase,
+            error_code="dependency_fence_corrupt",
+        ):
             return False
         data["inner_key"] = "shards"
 
@@ -1390,26 +1505,8 @@ def _phase_projections(env: _PhaseEnv) -> bool:
             return obs_index.check_health_readonly(target)[0]
         return dep_index.check_health_readonly(target)[0]
 
-    def _compact_obs_scope(shard_hex: str, *, fence: Any = None, probe_fence: bool = True) -> bool:
-        if env.options is None or not env.options.repair_projections or write_store is None or env.budget is None:
-            return True
-        scope_key = kernel.ScopeKey(f"obs:{shard_hex}")
-        if probe_fence:
-            fence_holder: list[Any] = []
-            if not env.admit(lambda: fence_holder.append(env.reader.read_scope_fence(scope_key, ensure_durable=False))):
-                return False
-            fence = fence_holder[0]
-        if fence is None or fence.rev.value <= kernel.ProtocolBounds.CAS_NO_REUSE_DEPTH_THRESHOLD:
-            return True
-        compact_budget = env.budget.sub_budget()
-        write_store.compact_authority_cell(
-            "scope",
-            scope_key.value,
-            budget=compact_budget,
-            actor=env.options.actor,
-            fence=env.options.ctx.mutation_fence,
-        )
-        return True
+    def _scope_key_for(kind: str, target: str) -> kernel.ScopeKey:
+        return kernel.ScopeKey(target) if kind == "ready" else kernel.ScopeKey(f"{kind}:{target}")
 
     def _save_rb(kind: str, target: str, cur_obj: Any) -> None:
         data["inner_meta"]["rb"] = {"kind": kind, "target": target, "cur": cur_obj.to_dict()}
@@ -1481,7 +1578,14 @@ def _phase_projections(env: _PhaseEnv) -> bool:
         cur: Any = None if saved_cur is None else cur_cls.from_dict(saved_cur)
         while True:
             prev = cur
-            res = step_fn(cur)
+            try:
+                res = step_fn(cur)
+            except _PASSTHROUGH_ERRORS:
+                raise
+            except _READ_ERRORS:
+                data["inner_meta"].pop("rb", None)
+                data["inner_meta"].pop("rb_pending", None)
+                return False
             if res.status in done_statuses:
                 data["inner_meta"].pop("rb", None)
                 data["inner_meta"].pop("rb_pending", None)
@@ -1512,8 +1616,8 @@ def _phase_projections(env: _PhaseEnv) -> bool:
             if exhausted or cur is None or cur == prev:
                 return None
 
-    def _finish_after_rebuild(kind: str, target: str, rebuilt: bool) -> bool:
-        if kind == "obs" and rebuilt and not _compact_obs_scope(target):
+    def _finish_after_rebuild(kind: str, target: str, rebuilt: bool, *, compact: bool = True) -> bool:
+        if rebuilt and compact and not _compact_scope_cell(env, _scope_key_for(kind, target), probe_fence=True):
             return False
         holder: list[Any] = []
         if not env.admit(lambda: holder.append(_probe_health(kind, target))):
@@ -1534,10 +1638,30 @@ def _phase_projections(env: _PhaseEnv) -> bool:
             health.coverage.reason,
         )
 
-    def _check_catalog() -> None:
+    def _check_catalog_step() -> bool:
         scope_key = kernel.ScopeKey("ready:catalog")
-        if env.check_lock("projections", layout.scope_lock_file(scope_key), scope_key):
-            status, _vector, dirty = verifier.capture_vector("ready", (), include_catalog=True)
+        can_repair = env.options is not None and env.options.repair_projections and env.budget is not None
+        cat_status: list[tuple[Any, Any, Any]] = []
+
+        def _probe_catalog() -> None:
+            if env.check_lock("projections", layout.scope_lock_file(scope_key), scope_key):
+                cat_status.append(verifier.capture_vector("ready", (), include_catalog=True))
+
+        if not env.admit_ops(2, _probe_catalog, consume_item=not can_repair):
+            return False
+        cat_rev: int | None = None
+        if cat_status:
+            status, vector, dirty = cat_status[0]
+            if vector is not None and vector.catalog_entry is not None:
+                cat_rev = vector.catalog_entry.rev
+            if can_repair and not _compact_scope_cell(
+                env,
+                scope_key,
+                fence_rev=cat_rev,
+                probe_fence=False,
+                consume_if_zero=True,
+            ):
+                return False
             if status is not _cov.CoverageStatus.VERIFIED:
                 for dirty_scope in dirty or (scope_key,):
                     state.add_dirty(dirty_scope)
@@ -1554,8 +1678,11 @@ def _phase_projections(env: _PhaseEnv) -> bool:
                     "ready:catalog",
                     reason,
                 )
+        elif can_repair and env.budget is not None:
+            env.budget.consume_item()
+        return True
 
-    def _process_projection(kind: str, target: str) -> bool:
+    def _process_projection(kind: str, target: str, *, compact: bool = True) -> bool:
         """Check, optionally resumably rebuild, and compact one projection scope.
 
         Returns ``False`` when budget is exhausted and the audit must yield its cursor.
@@ -1563,35 +1690,51 @@ def _phase_projections(env: _PhaseEnv) -> bool:
         saved_rb = _load_rb(kind, target)
         pending_rb = _is_rb_pending(kind, target)
         can_repair = env.options is not None and env.options.repair_projections and env.budget is not None
+        should_compact = can_repair and compact
+        scope_key = _scope_key_for(kind, target)
         if (saved_rb is not None or pending_rb) and can_repair:
             rebuilt = _run_rebuild_resumable(kind, target, saved_rb)
             if rebuilt is None:
                 return False
-            return _finish_after_rebuild(kind, target, rebuilt)
+            return _finish_after_rebuild(kind, target, rebuilt, compact=compact)
 
         holder: list[Any] = []
         fence_holder: list[Any] = [None]
-        if kind == "obs" and can_repair:
+        if should_compact:
 
-            def _probe_obs_and_fence(used: list[int]) -> None:
+            def _probe_and_fence(used: list[int]) -> None:
                 used[0] = 1
                 h = _probe_health(kind, target)
                 holder.append(h)
                 if h.healthy:
                     used[0] = 2
-                    fence_holder[0] = env.reader.read_scope_fence(
-                        kernel.ScopeKey(f"obs:{target}"), ensure_durable=False
-                    )
+                    try:
+                        fence_holder[0] = env.reader.read_scope_fence(scope_key, ensure_durable=False)
+                    except _PASSTHROUGH_ERRORS:
+                        raise
+                    except _READ_ERRORS as exc:
+                        reason = exc.reason if isinstance(exc, kernel.QexpError) else None
+                        state.add_dirty(scope_key)
+                        state.add("projections", "error", "scope_compaction_failed", str(exc), scope_key.value, reason)
+                        fence_holder[0] = None
 
-            if not env.admit_ops(2, _probe_obs_and_fence, counted=True):
+            if not env.admit_ops(2, _probe_and_fence, counted=True, consume_item=False):
                 return False
         elif not env.admit(lambda: holder.append(_probe_health(kind, target))):
             return False
         health = holder[0]
         if health.healthy:
-            if kind == "obs" and can_repair:
-                return _compact_obs_scope(target, fence=fence_holder[0], probe_fence=False)
+            if should_compact:
+                return _compact_scope_cell(
+                    env,
+                    scope_key,
+                    fence=fence_holder[0],
+                    probe_fence=False,
+                    consume_if_zero=True,
+                )
             return True
+        if should_compact and env.budget is not None:
+            env.budget.consume_item()
         if can_repair:
             rebuilt = _run_rebuild_resumable(kind, target, None)
             if rebuilt is None:
@@ -1601,35 +1744,61 @@ def _phase_projections(env: _PhaseEnv) -> bool:
             if rebuilt is False:
                 _record_unhealthy(health, "projection_repair_incomplete")
                 return True
-            return _finish_after_rebuild(kind, target, rebuilt)
+            return _finish_after_rebuild(kind, target, rebuilt, compact=compact)
         _record_unhealthy(health, "projection_unverified")
         return True
 
-    def _check_ready_owner(name: str) -> bool:
-        if name == "catalog" or name.startswith("gather."):
-            return True
-        try:
-            scope_key = kernel.ScopeKey(f"ready:{name}")
-        except kernel.ValidationError:
-            return env.admit(
-                lambda: state.add("projections", "warning", "invalid_ready_owner_dir", f"Bad owner {name!r}.", name)
-            )
-        return _process_projection("ready", scope_key.value)
+    def _make_ready_owner_checker(*, compact: bool) -> Callable[[str], bool]:
+        can_repair = env.options is not None and env.options.repair_projections and env.budget is not None
+
+        def _check_ready_owner(name: str) -> bool:
+            if name == "catalog":
+                return True
+            if name.startswith("gather."):
+                if not (compact and can_repair):
+                    return True
+                try:
+                    scope_key = kernel.ScopeKey(f"ready:{name}")
+                except kernel.ValidationError:
+                    return env.admit(
+                        lambda: state.add(
+                            "projections", "warning", "invalid_ready_owner_dir", f"Bad owner {name!r}.", name
+                        )
+                    )
+                return _compact_scope_cell(
+                    env,
+                    scope_key,
+                    probe_fence=True,
+                    consume_if_zero=True,
+                    error_phase="projections",
+                    error_code="gather_fence_corrupt",
+                )
+            try:
+                scope_key = kernel.ScopeKey(f"ready:{name}")
+            except kernel.ValidationError:
+                return env.admit(
+                    lambda: state.add("projections", "warning", "invalid_ready_owner_dir", f"Bad owner {name!r}.", name)
+                )
+            return _process_projection("ready", scope_key.value, compact=compact)
+
+        return _check_ready_owner
 
     stage_index = {"cat": 0, "o0": 1, "o1": 2, "obs": 3, "dep": 4}.get(data["inner_key"] or "cat", 0)
     if stage_index == 0:
-        if not env.admit_ops(2, _check_catalog):
+        if not _check_catalog_step():
             return False
         data["inner_key"] = "o0"
         stage_index = 1
 
     owner_stages = (
-        (1, layout.ready_indexes_dir / "owners", "o1"),
-        (2, layout.scheduling_scopes_dir, "obs"),
+        (1, layout.ready_indexes_dir / "owners", "o1", False),
+        (2, layout.scheduling_scopes_dir, "obs", True),
     )
-    for expected_stage, scan_path, next_key in owner_stages:
+    for expected_stage, scan_path, next_key, compact_owners in owner_stages:
         if stage_index == expected_stage:
-            if not env.scan_dir("projections", scan_path, _check_ready_owner, reset=False):
+            if not env.scan_dir(
+                "projections", scan_path, _make_ready_owner_checker(compact=compact_owners), reset=False
+            ):
                 return False
             data["inner_key"] = next_key
             stage_index = expected_stage + 1

@@ -23,6 +23,7 @@ from ..kernel import (
     ValidationError,
     format_utc_seconds,
     is_valid_utc_timestamp,
+    require_strict_bool,
     require_strict_int,
 )
 from ..storage import (
@@ -34,6 +35,7 @@ from ..storage import (
     ensure_lock_file,
     require_mapping_exact_keys,
 )
+from .events import ProjectReasonCode, project_reason
 from .layout import (
     IDENTITY_MAX_BYTES,
     INITIALIZING_SENTINEL_MAX_BYTES,
@@ -254,16 +256,25 @@ def _read_identity_unlocked(layout: ProjectLayout, storage: DurableStore) -> Pro
     return ProjectIdentity.from_dict(raw)
 
 
-def _with_schema_read_lock(layout: ProjectLayout, locks: LockHierarchy | None, reader: Callable[[], _T]) -> _T:
+def _with_schema_read_lock(
+    layout: ProjectLayout,
+    locks: LockHierarchy | None,
+    reader: Callable[[], _T],
+    *,
+    blocking: bool = True,
+) -> _T:
+    require_strict_bool(blocking, "blocking")
     hierarchy = locks if locks is not None else LockHierarchy()
     key = _schema_lock_key(layout)
     if _is_schema_lock_held(hierarchy, key):
         return reader()
-    with hierarchy.shared(key, create=False) as acq:
+    with hierarchy.shared(key, blocking=blocking, create=False) as acq:
         if not acq.acquired:
+            reason = project_reason(ProjectReasonCode.LOCK_CONTENDED) if (not blocking and not acq.is_missing) else None
             raise FailClosedError(
                 "schema_lock_unavailable",
                 f"Cannot acquire shared schema lock ({acq.reason}): {layout.schema_lock_file}",
+                reason=reason,
             )
         return reader()
 
@@ -284,10 +295,11 @@ def read_project_identity(
     *,
     storage: DurableStore,
     locks: LockHierarchy | None = None,
+    blocking: bool = True,
 ) -> ProjectIdentity:
     """Read ``project/identity.json`` under ``SCHEMA(10, SH, create=False)`` (fail-closed if missing)."""
     layout = ProjectLayout(lexical_absolute_path(shared_root))
-    return _with_schema_read_lock(layout, locks, lambda: _read_identity_unlocked(layout, storage))
+    return _with_schema_read_lock(layout, locks, lambda: _read_identity_unlocked(layout, storage), blocking=blocking)
 
 
 def _check_identity_match(

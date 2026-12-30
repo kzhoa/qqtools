@@ -168,13 +168,25 @@ enabled Projects and due obligations within each Project:
 - **Maintenance-only `ScopeFence` compaction and CoW GC:** Normal `ScopeFenceStore._publish` writes
   never run `VersionedCasCell.compact()`. Compaction uses a depth trigger threshold
   (`CAS_NO_REUSE_DEPTH_THRESHOLD = 128`, not a hard retention cap): once `head_rev > 128`,
-  `VersionedCasCell.compact()` sweeps eligible versions `<= head_rev - 2` with bounded deletions
-  (`max_unlink = 64` by default per call). Version count may temporarily exceed `128` between
-  maintenance turns before converging over subsequent turns. Full-audit Observation scope compaction
-  in `FullAuditCoordinator` targets `obs:<shard>` scopes separately from the `closed_gc`
-  obligation's `compact_cells` stage and unreachable CoW page traversal
-  (`_collect_live_cow_paths_resumable` traversing Views `0..5`), which are implemented by
-  lifecycle handlers (`projections/runner/handlers_lifecycle.py`).
+  `VersionedCasCell.compact()` sweeps eligible versions `<= head_rev - 2` with bounded batched
+  deletions (`max_unlink = 64` per batch). Version count may temporarily exceed `128` between
+  maintenance turns before converging over subsequent turns. Compaction runs across three
+  maintenance paths:
+  1. **Automatic background scope compaction:** `ADVANCE_OBLIGATION_STEP` workers run bounded,
+     nonblocking (`blocking=False`) scope probes and at most one compaction batch per scope per
+     rotation pass (preventing hot-scope starvation) once the outbox tail is settled, persisting a
+     lock-separated local cursor under `<runtime_root>/maintenance-cursors/scope-compaction-<project_id>.json`.
+     In always-running (`daemon`) mode, `AgentReactor` schedules fair maintenance turns across both
+     resident and dormant enabled bindings using a two-tier cadence (`10 s` backlog continuation
+     after shared progress, relaxing to `300 s` idle cadence); in `on_demand` mode, compaction runs
+     boundedly during pre-quiescence obligation settlement without recurring during idle-proof exit.
+  2. **Resumable full-scope `FullAuditCoordinator` compaction (`qexp admin repair`):** Compacts all
+     writable scope kinds (`ready:catalog`, `dep:graph`, deduplicated `ready:<owner>`,
+     `ready:gather.<machine>`, `obs:00..0f`, and `dep:00..0f`) within the caller's `WorkBudget`
+     without adding serialized keys to `full_audit_cursor.json`.
+  3. **`closed_gc` lifecycle handler:** Implements `compact_cells` and unreachable CoW page
+     traversal (`_collect_live_cow_paths_resumable` traversing Views `0..5`) in
+     `projections/runner/handlers_lifecycle.py`.
 - **Full-audit 11-phase coverage:** `FullAuditCoordinator` walks `format_identity` →
   `registrations` → `submissions` → `groups` → `tasks` → `dependencies` → `gathers` →
   `obligations` → `rank_authority` → `projections` → `final_verification`. Any dirty or corrupt

@@ -3283,6 +3283,7 @@ def test_gate_g1_manifest_and_lock_rank_completeness() -> None:
         "ATTEMPT_CONTROL": 60,
         "NOTIFICATION_POLICY": 70,
         "MAINTENANCE_LOCAL_ELIGIBILITY": 80,
+        "MAINTENANCE_SCOPE_COMPACTION": 81,
     }
 
     # Verify ACTUAL production project.locks.SHARED_LOCK_RANKS directly (no reliance on manifest alone).

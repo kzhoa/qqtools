@@ -69,7 +69,7 @@ from .obligations import (
     ObligationStore,
 )
 from .registration import RegistrationRecord, RegistrationStore, find_first_owned_task
-from .scope_fence import ScopeFenceStore, ScopeTouch
+from .scope_fence import ScopeFenceSnapshot, ScopeFenceStore, ScopeTouch
 from .task_cell import PageChainRoot, TaskActor, TaskAggregate, TaskCellStore, TaskTombstone, TxDecisionRecord
 from .tx import ProjectTx
 
@@ -86,6 +86,27 @@ CompactCellKind = Literal[
     "registration",
     "scope",
 ]
+
+_COMPACT_MAX_BATCH_SIZE: Final = 64
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionOutcome:
+    """Structured outcome recorded by ``compact_authority_cell`` when requested."""
+
+    swept_count: int
+    remaining_eligible: int | None
+    budget_exhausted: bool
+    contended: bool = False
+
+
+def _charge_completed_items(budget: kernel.WorkBudget, count: int) -> None:
+    if count <= 0:
+        return
+    rem_items, _ = budget.remaining_items_and_operations()
+    for _ in range(min(count, rem_items)):
+        budget.consume_item()
+
 
 _VALID_PROOF_KINDS: Final[frozenset[str]] = frozenset({"cleanup_receipt", "verified_no_local_residue"})
 _EXEMPT_REGISTRATION_STATUSES: Final[frozenset[str]] = frozenset({"retired", "superseded"})
@@ -3396,6 +3417,9 @@ class CleanupService:
         budget: kernel.WorkBudget,
         actor: kernel.VerifiedActor,
         fence: storage.MutationFence | None = None,
+        blocking: bool = True,
+        result_out: list[CompactionOutcome] | None = None,
+        expected_scope_project_id: kernel.ProjectId | None = None,
     ) -> int:
         """Compact obsolete versions of one authority ``VersionedCasCell`` within ``budget``."""
         _require_actor(actor).require(
@@ -3403,19 +3427,38 @@ class CleanupService:
         )
         _require_type("budget", budget, kernel.WorkBudget)
         _require_type("fence", fence, storage.MutationFence, optional=True)
+        kernel.require_strict_bool(blocking, "blocking")
+        _require_type("expected_scope_project_id", expected_scope_project_id, kernel.ProjectId, optional=True)
+        if result_out is not None and type(result_out) is not list:
+            raise kernel.ValidationError("invalid_result_out", "result_out must be a list or None.")
         if type(cell_kind) is not str or type(entity_id) is not str:
             raise kernel.ValidationError("invalid_compact_args", "cell_kind and entity_id must be strings.")
         entity_lock_key, cell_dir, max_bytes = self._resolve_compact_target(cell_kind, entity_id)
-        lock_specs = (
-            LockSpec(self._locks.schema_key(), mode="shared", create=False),
-            LockSpec(entity_lock_key, mode="exclusive", create=False),
+        schema_key = self._locks.schema_key()
+        schema_held = any(
+            held.domain == "shared" and held.canonical_path == schema_key.canonical_path
+            for held, _ in self._locks.held_locks()
+        )
+        lock_specs: tuple[LockSpec, ...] = (
+            (LockSpec(entity_lock_key, mode="exclusive", blocking=blocking, create=False),)
+            if schema_held
+            else (
+                LockSpec(schema_key, mode="shared", blocking=blocking, create=False),
+                LockSpec(entity_lock_key, mode="exclusive", blocking=blocking, create=False),
+            )
         )
         swept_total = 0
+        remaining_eligible: int | None = 0
+        budget_exhausted = False
         with storage.fenced_mutations(fence), self._locks.acquire_specs(lock_specs) as acqs:
             if any(acq.is_missing for acq in acqs):
+                if result_out is not None:
+                    result_out.append(CompactionOutcome(0, 0, False, False))
                 return 0
             failed = next((item for item in acqs if not item.acquired), None)
             if failed is not None:
+                if result_out is not None:
+                    result_out.append(CompactionOutcome(0, 0, False, True))
                 _fail(
                     "lock_unavailable",
                     f"Failed acquiring {failed.key.canonical_path}: {failed.reason}",
@@ -3427,21 +3470,107 @@ class CleanupService:
                 max_bytes=max_bytes,
                 lock_key=entity_lock_key,
             )
+            validate_head: Callable[[storage.CellSnapshot], None] | None = None
+            if cell_kind == "scope" and expected_scope_project_id is not None:
+                expected_scope = kernel.ScopeKey(entity_id)
+                if self._project_id != expected_scope_project_id:
+                    if result_out is not None:
+                        result_out.append(CompactionOutcome(0, None, False, False))
+                    _fail(
+                        "scope_fence_invalid_for_compact",
+                        f"Store project_id ({self._project_id.value}) does not match expected "
+                        f"{expected_scope_project_id.value} for {expected_scope.value}.",
+                        ProjectReasonCode.INVARIANT_VIOLATION,
+                    )
+
+                def _validate_scope_head(snap: storage.CellSnapshot) -> None:
+                    try:
+                        parsed = ScopeFenceSnapshot.from_cell_snapshot(snap)
+                    except (kernel.FailClosedError, kernel.ValidationError, storage.StorageError, TypeError) as exc:
+                        raise kernel.FailClosedError(
+                            "scope_fence_invalid_for_compact",
+                            f"Invalid ScopeFence head during compact for {expected_scope.value}: {exc}",
+                            reason=project_reason(ProjectReasonCode.INVARIANT_VIOLATION),
+                        ) from exc
+                    if parsed.project_id != expected_scope_project_id or parsed.scope_key != expected_scope:
+                        _fail(
+                            "scope_fence_invalid_for_compact",
+                            f"ScopeFence identity mismatch during compact for {expected_scope.value}.",
+                            ProjectReasonCode.INVARIANT_VIOLATION,
+                        )
+
+                validate_head = _validate_scope_head
+
             first = True
             while True:
-                res = budget.reserve(max_operations=1)
-                if res is None:
+                if budget.deadline_exceeded():
+                    budget_exhausted = True
                     break
-                comp = cell.compact(max_unlink=1, verify_head_durable=first)
-                first = False
-                if not comp.swept_revs:
-                    budget.commit(res, actual_operations=1)
+                rem_items, rem_ops = budget.remaining_items_and_operations()
+                batch_size = min(_COMPACT_MAX_BATCH_SIZE, rem_items, rem_ops)
+                if batch_size <= 0:
+                    budget_exhausted = True
                     break
-                swept_total += len(comp.swept_revs)
-                budget.consume_item()
-                budget.commit(res, actual_operations=1)
-                if comp.remaining_eligible == 0:
+                swept_in_batch = 0
+                unlink_budget_exhausted = False
+
+                def _admit_head_read(cap: int) -> Callable[[int], None] | None:
+                    head_res = budget.reserve(max_operations=1, max_bytes=cap, allow_first_overrun=False)
+                    if head_res is None:
+                        return None
+
+                    def _commit_head(actual_bytes: int) -> None:
+                        budget.commit(head_res, actual_operations=1, actual_bytes=actual_bytes)
+
+                    return _commit_head
+
+                def _admit_unlink() -> bool:
+                    nonlocal unlink_budget_exhausted
+                    if budget.deadline_exceeded():
+                        unlink_budget_exhausted = True
+                        return False
+                    u_res = budget.reserve(max_operations=1, max_bytes=0, allow_first_overrun=False)
+                    if u_res is None:
+                        unlink_budget_exhausted = True
+                        return False
+                    budget.commit(u_res, actual_operations=1, actual_bytes=0)
+                    return True
+
+                def _on_unlink(_rev: int) -> None:
+                    nonlocal swept_in_batch
+                    swept_in_batch += 1
+
+                failed_batch = False
+                try:
+                    comp = cell.compact(
+                        max_unlink=batch_size,
+                        verify_head_durable=first,
+                        on_unlink=_on_unlink,
+                        validate_head=validate_head if first else None,
+                        admit_head_read=_admit_head_read,
+                        admit_unlink=_admit_unlink,
+                    )
+                    if comp.budget_exhausted:
+                        budget_exhausted = True
+                        remaining_eligible = None
+                        break
+                    first = False
+                    remaining_eligible = comp.remaining_eligible
+                except BaseException:
+                    failed_batch = True
+                    raise
+                finally:
+                    _charge_completed_items(budget, swept_in_batch)
+                    swept_total += swept_in_batch
+                    if failed_batch and result_out is not None:
+                        result_out.append(CompactionOutcome(swept_total, None, False, False))
+                if (unlink_budget_exhausted or budget.deadline_exceeded()) and remaining_eligible > 0:
+                    budget_exhausted = True
                     break
+                if swept_in_batch == 0 or remaining_eligible == 0:
+                    break
+        if result_out is not None:
+            result_out.append(CompactionOutcome(swept_total, remaining_eligible, budget_exhausted, False))
         return swept_total
 
     def gc_closed_tmp_generation(
@@ -3572,5 +3701,6 @@ __all__ = (
     "CleanupProofKind",
     "CleanupService",
     "CompactCellKind",
+    "CompactionOutcome",
     "FinalizeTaskCleanupStepRequest",
 )

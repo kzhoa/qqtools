@@ -381,6 +381,7 @@ LANDED_FILES: frozenset[str] = frozenset(
         "projections/runner/handlers_lifecycle.py",
         "projections/runner/handlers_workloads.py",
         "projections/runner/local_eligibility.py",
+        "projections/runner/scope_compaction.py",
         "projections/sink.py",
         "storage/__init__.py",
         "storage/blobs.py",
@@ -418,6 +419,7 @@ LANDED_LOCK_RANK_OWNERS: frozenset[str] = frozenset(
         "execution/termination.py",
         "projections/coverage/locks.py",
         "projections/runner/local_eligibility.py",
+        "projections/runner/scope_compaction.py",
     }
 )
 
@@ -453,7 +455,7 @@ RUNNER_NO_MACHINE_RELPATHS: frozenset[str] = frozenset(
 )
 
 # ---------------------------------------------------------------------------
-# Authoritative dual-domain lock-rank tables (15 shared + 10 local = 25)
+# Authoritative dual-domain lock-rank tables (15 shared + 11 local = 26)
 # ---------------------------------------------------------------------------
 
 
@@ -644,6 +646,14 @@ EXPECTED_LOCAL_LOCK_RANKS: tuple[LockRankSpec, ...] = (
         "projections/runner/local_eligibility.py",
         "projections/runner/local_eligibility.py",
         "locks/maintenance-local-eligibility.lock",
+    ),
+    LockRankSpec(
+        "local",
+        81,
+        "MAINTENANCE_SCOPE_COMPACTION",
+        "projections/runner/scope_compaction.py",
+        "projections/runner/scope_compaction.py",
+        "locks/maintenance-scope-compaction.lock",
     ),
 )
 

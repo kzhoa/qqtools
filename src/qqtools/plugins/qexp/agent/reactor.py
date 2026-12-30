@@ -66,6 +66,8 @@ _OB_OBS: Final = _iso.OperationKind.OBSERVE_SCOPE_STATE
 _OB_CAND: Final = _iso.OperationKind.OBSERVE_CANDIDATES
 _MAX_CONSECUTIVE_YIELD_ADV: Final[int] = 4
 _ADV_WAIT_BACKOFF_SECONDS: Final[float] = 1.0
+_SCOPE_MAINT_BACKLOG_INTERVAL_S: Final[float] = 10.0
+_SCOPE_MAINT_IDLE_INTERVAL_S: Final[float] = 300.0
 
 
 def _format_utc(wall_s: float) -> str:
@@ -377,6 +379,7 @@ class AgentReactor:
         self._obs_backoff_until: dict[_iso.BindingKey, float] = {}
         self._obs_fail_count: dict[_iso.BindingKey, int] = {}
         self._prev_free_cap: tuple[tuple[int, ...], int] | None = None
+        self._scope_maint_next_mono: dict[_iso.BindingKey, float] = {}
 
         self._lane_deg = self._dispatch.take_degraded_latch_ownership(self._latch_degraded_from_dispatch)
         self._dispatch.set_primary_demand_predicate(self._has_primary_demand_for_lane)
@@ -504,6 +507,10 @@ class AgentReactor:
         for adv_until in self._adv_wait_backoff_until.values():
             if adv_until > now:
                 due = min(due, adv_until)
+        if st.agent_mode == "daemon":
+            for maint_due in self._scope_maint_next_mono.values():
+                if maint_due > now:
+                    due = min(due, maint_due)
         if self._deferred_telemetry_at is not None and self._deferred_telemetry_at > now:
             due = min(due, self._deferred_telemetry_at)
         if self._has_live_attempts:
@@ -758,6 +765,12 @@ class AgentReactor:
                 _k.WaitScope.LOCK_CONTENDED,
                 _k.WaitScope.RETRY_BACKOFF,
             )
+            if adv_settled and payload.obligation_id is None and payload.local_cleanup_intent is None:
+                keep_fast = (
+                    ev.effect_status is _k.EffectStatus.COMMITTED or payload.progress_scope is _k.ProgressScope.LOCAL
+                )
+                maint_delay = _SCOPE_MAINT_BACKLOG_INTERVAL_S if keep_fast else _SCOPE_MAINT_IDLE_INTERVAL_S
+                self._scope_maint_next_mono[binding_key] = now + maint_delay
             if adv_settled:
                 self._cand_yield_for_adv.discard(binding_key)
                 self._adv_priority_pending.discard(binding_key)
@@ -930,9 +943,14 @@ class AgentReactor:
         self._cand_unverified_backoff.pop((binding_key, "cpu"), None)
         digest = payload.scope_vector_digest
         if entry.scope_vector_digest != digest:
+            prev_digest = entry.scope_vector_digest
             self._clear_binding_scan_state(binding_key)
             self._confirmed_primary_demand.pop(binding_key, None)
             entry.primary_emptiness_proof = None
+            if self._state.agent_mode == "daemon" and prev_digest is not None and digest is not None:
+                hint_due = now + _SCOPE_MAINT_BACKLOG_INTERVAL_S
+                if self._scope_maint_next_mono.get(binding_key, 0.0) > hint_due:
+                    self._scope_maint_next_mono[binding_key] = hint_due
         is_quiescent = (
             payload.scope_kind != "primary_demand" and payload.quiescent is True and payload.has_demand is not True
         )
@@ -1224,6 +1242,7 @@ class AgentReactor:
         self._adv_consecutive_yields.pop(binding_key, None)
         self._cand_consecutive_when_adv_needed.pop(binding_key, None)
         self._adv_wait_backoff_until.pop(binding_key, None)
+        self._scope_maint_next_mono.pop(binding_key, None)
         self._clear_binding_scan_state(binding_key)
         self._pending_cold_probes.pop(binding_key, None)
         ws = self._working_set
@@ -1306,6 +1325,8 @@ class AgentReactor:
                     self._cand_consecutive_when_adv_needed.pop(stale_key, None)
                 for stale_key in set(self._adv_wait_backoff_until) - set(st.bindings):
                     self._adv_wait_backoff_until.pop(stale_key, None)
+                for stale_key in set(self._scope_maint_next_mono) - set(st.bindings):
+                    self._scope_maint_next_mono.pop(stale_key, None)
             except Exception as exc:  # noqa: BLE001 — registry failure isolated.
                 hb_ok = False
                 errs.append(f"phase1_registry:{type(exc).__name__}")
@@ -1447,8 +1468,8 @@ class AgentReactor:
             if hasattr(dispatch, "queued_observe_binding_keys")
             else queued_obs
         )
-        queued_adv = dispatch.queued_binding_keys_for_op(_OB_ADV)
-        queued_cand = dispatch.queued_binding_keys_for_op(_OB_CAND)
+        queued_adv = set(dispatch.queued_binding_keys_for_op(_OB_ADV))
+        queued_cand = set(dispatch.queued_binding_keys_for_op(_OB_CAND))
         active_claims = dispatch.active_claim_binding_keys()
         can_select = dispatch.can_observe_candidates() and not st.admission_degraded.active
         free_gpus, free_cpus = dispatch.free_local_capacity() if can_select else ((), 0)
@@ -1732,6 +1753,7 @@ class AgentReactor:
                 )
                 req = _enqueue("res_cand_enqueue", binding_key, _OB_CAND, cand_payload)
                 if req is not None:
+                    queued_cand.add(binding_key)
                     self._cand_req_lanes[req.request_id] = lane_choice
                     self._cand_req_roles[req.request_id] = cand_role
                     self._cand_req_caps[req.request_id] = (free_gpus, free_cpus)
@@ -1766,6 +1788,51 @@ class AgentReactor:
                         self._cand_yield_for_adv.add(binding_key)
             elif need_adv and not has_scope_cont:
                 _enqueue_adv()
+        if st.agent_mode == "daemon" and not st.admission_degraded.active:
+            maint_candidates: list[_iso.BindingKey] = []
+            for b_key, b_entry in st.bindings.items():
+                if (
+                    not b_entry.binding.enabled
+                    or not b_entry.outbox_tail_confirmed
+                    or b_key in busy
+                    or b_key in queued_adv
+                    or b_key in queued_scheduler_obs
+                    or b_key in queued_cand
+                    or b_key in active_claims
+                    or b_key in deferred_bindings
+                    or b_key in primary_demand_targets
+                    or now < self._adv_wait_backoff_until.get(b_key, 0.0)
+                ):
+                    continue
+                pub_ok = b_entry.snapshot_instance_id == st.instance_id and not b_entry.snapshot_overdue
+                renewal = dispatch.renewal_health(b_key)
+                if not (pub_ok and renewal is not None and renewal.status == "renewed"):
+                    continue
+                due_at = self._scope_maint_next_mono.get(b_key)
+                if due_at is None:
+                    self._scope_maint_next_mono[b_key] = now + _SCOPE_MAINT_BACKLOG_INTERVAL_S
+                    continue
+                if now >= due_at:
+                    maint_candidates.append(b_key)
+            if maint_candidates:
+                chosen = min(
+                    maint_candidates,
+                    key=lambda bk: (self._scope_maint_next_mono[bk], bk.project_id.value),
+                )
+                req = _enqueue(
+                    "scope_maint_adv_enqueue",
+                    chosen,
+                    _OB_ADV,
+                    _iso.AdvanceObligationStepRequestPayload(
+                        None,
+                        None,
+                        None,
+                        None,
+                        outbox_continuation=dispatch.get_outbox_continuation(chosen),
+                    ),
+                )
+                if req is not None:
+                    self._scope_maint_next_mono[chosen] = now + _SCOPE_MAINT_IDLE_INTERVAL_S
         if primary_demand_lane is not None and st.registry_revision is not None:
             target_lane_enum = _k.Lane(primary_demand_lane)
             for b_key, b_entry in st.bindings.items():

@@ -20,6 +20,7 @@ from .cleanup import (
     CleanupProofKind,
     CleanupService,
     CompactCellKind,
+    CompactionOutcome,
     FinalizeTaskCleanupStepRequest,
 )
 from .config import (
@@ -420,6 +421,7 @@ __all__ = (
     "CommitTerminationOutcome",
     "CommitTerminationRequest",
     "CompactCellKind",
+    "CompactionOutcome",
     "ConsumeLaunchOutcome",
     "DECISION_COLD_MAX_BYTES",
     "DEPENDENCY_EDGE_PAGE_KIND",

@@ -103,6 +103,7 @@ class QueueInspectBudget:
     max_task_hydrations: int = 256
     max_total_bytes: int = 8 * 1024 * 1024
     deadline_mono: float | None = None
+    max_obs_operations: int = 2048
 
     def __post_init__(self) -> None:
         for field in fields(self):
@@ -236,6 +237,28 @@ class _Meter:
             self.files += 1
             self.nbytes += amount
             self.exhausted |= self.files > self.budget.max_file_reads or self.nbytes > self.budget.max_total_bytes
+
+    def admit_read(self, max_bytes: int) -> bool:
+        if (
+            self.exhausted
+            or time.monotonic() > self.deadline
+            or self.files + 1 > self.budget.max_file_reads
+            or self.nbytes + max_bytes > self.budget.max_total_bytes
+        ):
+            self.exhausted = True
+            return False
+        return True
+
+    def admit_cas_attempt(self, max_bytes: int) -> Callable[[int], None] | None:
+        if not self.admit_read(max_bytes):
+            return None
+        return lambda _actual_bytes: None
+
+    def admit_deadline(self) -> bool:
+        if self.exhausted or time.monotonic() > self.deadline:
+            self.exhausted = True
+            return False
+        return True
 
     def path_size(self, path: Any) -> int:
         self._trip(False)
@@ -637,32 +660,48 @@ class _InspectContext:
     manifests: Mapping[kernel.ScopeKey, ReadyOwnerManifest] = MappingProxyType({})
     groups: Mapping[str, project.GroupAggregate | None] = MappingProxyType({})
 
-    def load_manifests(self, scopes: Sequence[kernel.ScopeKey], warnings: list[str]) -> list[QueueSharedPoolView]:
+    def load_manifests(
+        self,
+        scopes: Sequence[kernel.ScopeKey],
+        warnings: list[str],
+        *,
+        captured_vector: coverage.CoverageVector | None = None,
+    ) -> list[QueueSharedPoolView]:
         manifests: dict[kernel.ScopeKey, ReadyOwnerManifest] = {}
         groups: dict[str, project.GroupAggregate | None] = {}
         pools: list[QueueSharedPoolView] = []
         ready_index = self.ready_index
         reader = self.reader
         meter = self.meter
+        captured_by_scope = (
+            {} if captured_vector is None else {entry.scope_key: entry for entry in captured_vector.entries}
+        )
         try:
+            if scopes and meter.exhausted:
+                raise _BudgetExhausted
             for scope_key in scopes:
                 manifest: ReadyOwnerManifest | None = None
                 try:
-                    fence = meter.read(
-                        ready_index.layout.scope_dir(scope_key),
-                        reader.read_scope_fence,
-                        scope_key,
-                        ensure_durable=False,
-                    )
-                    if not fence or not fence.view_root:
+                    if (captured := captured_by_scope.get(scope_key)) is not None:
+                        view_root, view_root_digest = captured.view_root, captured.view_root_digest
+                    else:
+                        fence = reader.read_scope_fence(
+                            scope_key,
+                            ensure_durable=False,
+                            admit_attempt=meter.admit_cas_attempt,
+                            admit_meta_batch=meter.admit_deadline,
+                        )
+                        if not fence:
+                            continue
+                        view_root, view_root_digest = fence.view_root, fence.view_root_digest
+                    if not view_root:
                         continue
-                    owner_dir = layout.ready_owner_dir(ready_index.layout, layout.owner_key_from_scope_key(scope_key))
-                    manifest = meter.read(
-                        owner_dir / fence.view_root,
-                        ready_index.read_owner_manifest,
+                    manifest = ready_index.read_owner_manifest(
                         scope_key,
-                        view_root=fence.view_root,
-                        view_root_digest=fence.view_root_digest,
+                        view_root=view_root,
+                        view_root_digest=view_root_digest,
+                        admit_read=meter.admit_read,
+                        project_id=self.project_id,
                     )
                     assert manifest is not None
                     manifests[scope_key] = manifest
@@ -688,6 +727,20 @@ class _InspectContext:
                 except (*PASS_ERR, _BudgetExhausted):
                     raise
                 except RERR as exc:
+                    if (isinstance(exc, kernel.FailClosedError) and exc.code == "budget_exhausted") or (
+                        isinstance(exc, coverage.ProjectionUnavailableError)
+                        and exc.reason == coverage.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref()
+                    ):
+                        meter.exhausted = True
+                        self.envelopes.append(
+                            coverage.CoverageEnvelope(
+                                coverage.CoverageState.INCOMPLETE,
+                                kernel.ProofVerdict.INCOMPLETE,
+                                coverage.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref(),
+                                (scope_key,),
+                            )
+                        )
+                        raise _BudgetExhausted from exc
                     self.envelopes.append(err_env(exc, (scope_key,)))
                     if scope_key not in manifests:
                         warnings.append(f"{scope_key.value}: manifest_unreadable")
@@ -986,16 +1039,63 @@ class _InspectContext:
         vector_before: coverage.CoverageVector | None = None,
     ) -> coverage.CoverageVector | None:
         finalize_only = vector_before is not None
-        if verifier is None:
+        if verifier is None or self.meter.exhausted:
             return None
-        fence_paths = tuple(self.ready_index.layout.scope_dir(s) for s in (*scopes, _CATALOG_SCOPE_KEY))
         try:
+            if hasattr(verifier, "_reader") and verifier._reader.cached_project_id is None:
+                if not self.meter.admit_read(project.IDENTITY_MAX_BYTES):
+                    self.envelopes.append(
+                        coverage.CoverageEnvelope(
+                            coverage.CoverageState.INCOMPLETE,
+                            kernel.ProofVerdict.INCOMPLETE,
+                            coverage.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref(),
+                            tuple(scopes) or (_CATALOG_SCOPE_KEY,),
+                        )
+                    )
+                    return None
+                verifier._reader.read_project_identity()
             if finalize_only:
-                self.envelopes.append(self.meter.read(fence_paths, verifier.finalize_proof, vector_before).envelope)
+                check = verifier.finalize_proof(
+                    vector_before,
+                    admit_attempt=self.meter.admit_cas_attempt,
+                    admit_meta_batch=self.meter.admit_deadline,
+                )
+                if time.monotonic() > self.meter.deadline:
+                    self.meter.exhausted = True
+                    self.envelopes.append(
+                        coverage.CoverageEnvelope(
+                            coverage.CoverageState.INCOMPLETE,
+                            kernel.ProofVerdict.INCOMPLETE,
+                            coverage.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref(),
+                            tuple(scopes) or (_CATALOG_SCOPE_KEY,),
+                        )
+                    )
+                    return None
+                self.envelopes.append(check.envelope)
+                if check.reason == coverage.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref():
+                    self.meter.exhausted = True
                 return None
-            check, vector = self.meter.read(fence_paths, verifier.capture_vector_checked, "ready", tuple(scopes))
+            check, vector = verifier.capture_vector_checked(
+                "ready",
+                tuple(scopes),
+                admit_attempt=self.meter.admit_cas_attempt,
+                admit_meta_batch=self.meter.admit_deadline,
+            )
+            if time.monotonic() > self.meter.deadline:
+                self.meter.exhausted = True
+                self.envelopes.append(
+                    coverage.CoverageEnvelope(
+                        coverage.CoverageState.INCOMPLETE,
+                        kernel.ProofVerdict.INCOMPLETE,
+                        coverage.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref(),
+                        tuple(scopes) or (_CATALOG_SCOPE_KEY,),
+                    )
+                )
+                return None
             if check.verdict is not kernel.ProofVerdict.VERIFIED:
                 self.envelopes.append(check.envelope)
+                if check.reason == coverage.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref():
+                    self.meter.exhausted = True
                 return None
             return vector
         except PASS_ERR:
@@ -1029,12 +1129,6 @@ def build_queue_snapshot(
     envelopes: list[coverage.CoverageEnvelope] = []
     resolved_verifier = verifier
     project_id: kernel.ProjectId | None = None
-    resolved_obs_qs = obs_query_store or observation.ObservationQueryStore(
-        observation.ObservationIndex(project_layout, storage=durable, locks=locks, reader=resolved_reader),
-        reader=resolved_reader,
-        storage=durable,
-        locks=locks,
-    )
     scopes: list[kernel.ScopeKey] = []
     paused_ids: tuple[str, ...] = ()
     machine_outputs: list[QueueMachineView] = []
@@ -1061,6 +1155,20 @@ def build_queue_snapshot(
         except RERR as exc:
             if resolved_verifier is None:
                 envelopes.append(err_env(exc, (_CATALOG_SCOPE_KEY,)))
+
+        resolved_obs_qs = obs_query_store or observation.ObservationQueryStore(
+            observation.ObservationIndex(
+                project_layout,
+                project_id=project_id,
+                storage=durable,
+                locks=locks,
+                reader=resolved_reader,
+            ),
+            verifier=resolved_verifier,
+            reader=resolved_reader,
+            storage=durable,
+            locks=locks,
+        )
 
         ctx = _InspectContext(
             ready_index=ready_index,
@@ -1138,7 +1246,7 @@ def build_queue_snapshot(
             obs_budget = kernel.WorkBudget(
                 kernel.WorkBudgetPolicy(
                     items_limit=resolved_budget.max_candidates_per_route,
-                    operations_limit=remaining_files,
+                    operations_limit=resolved_budget.max_obs_operations,
                     bytes_limit=remaining_bytes,
                     soft_deadline_ms=remaining_ms,
                     minimum_batch_size=1,
@@ -1152,6 +1260,7 @@ def build_queue_snapshot(
                     limit=resolved_budget.max_candidates_per_route,
                     budget=obs_budget,
                     inspect_active=capture_active,
+                    admit_read=meter.admit_read,
                 )
                 envelopes.append(paused_env)
                 if paused_env.reason == coverage.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref():
@@ -1161,7 +1270,7 @@ def build_queue_snapshot(
             if meter.exhausted:
                 warnings.append("budget_exhausted_during_queue_query")
 
-        pools = ctx.load_manifests(scopes, warnings)
+        pools = ctx.load_manifests(scopes, warnings, captured_vector=vector_before)
         if ungrouped and not resolved_query.worker and not meter.exhausted:
             # An unregistered target may be absent from the machine list.
             if sum(p.entry_count for p in pools if not p.owner_key.startswith("group.")) != ungrouped:

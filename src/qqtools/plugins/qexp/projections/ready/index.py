@@ -178,7 +178,19 @@ def _spill_map(
     return out
 
 
-def _charge_cow_read(budget: kernel.WorkBudget | None, fn: Callable[[], Any]) -> Any:
+def _charge_cow_read(
+    budget: kernel.WorkBudget | None,
+    fn: Callable[[], Any],
+    *,
+    admit_read: Callable[[int], bool] | None = None,
+    max_bytes: int = 0,
+) -> Any:
+    if admit_read is not None and not admit_read(max_bytes):
+        raise cov.ProjectionUnavailableError(
+            cov.ProjectionReasonCode.BUDGET_EXHAUSTED.value,
+            "Budget exhausted reading ready manifest artifact.",
+            reason=cov.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref(),
+        )
     if budget is None:
         return fn()
     res = budget.reserve(max_operations=1)
@@ -195,14 +207,23 @@ def _charge_cow_read(budget: kernel.WorkBudget | None, fn: Callable[[], Any]) ->
 
 
 def _load_spilled(
-    cow: cov.CowPageStore, raw_refs: object, *, budget: kernel.WorkBudget | None = None
+    cow: cov.CowPageStore,
+    raw_refs: object,
+    *,
+    budget: kernel.WorkBudget | None = None,
+    admit_read: Callable[[int], bool] | None = None,
 ) -> dict[str, Any]:
     if type(raw_refs) not in (list, tuple):
         raise _err("corrupt_ready_manifest", "catalog refs must be a JSON array.")
     out: dict[str, Any] = {}
     for item in raw_refs:
         ref = cov.CowPageRef.from_dict(item)
-        env = _charge_cow_read(budget, lambda r=ref: _read_page(cow, r, cov.COW_PAGE_MAX_BYTES))
+        env = _charge_cow_read(
+            budget,
+            lambda r=ref: _read_page(cow, r, cov.COW_PAGE_MAX_BYTES),
+            admit_read=admit_read,
+            max_bytes=cov.COW_PAGE_MAX_BYTES,
+        )
         out.update((str(row["key"]), row["value"]) for row in env.entries)
     return out
 
@@ -214,28 +235,29 @@ def _decode_manifest(
     owner: str,
     *,
     budget: kernel.WorkBudget | None = None,
+    admit_read: Callable[[int], bool] | None = None,
 ) -> ReadyOwnerManifest:
     r_sub, r_bkt, r_flr = raw.get("subsets"), raw.get("buckets"), raw.get("deletion_floors")
     if raw.get("owner_key") != owner or not all(isinstance(x, Mapping) for x in (r_sub, r_bkt, r_flr)):
         raise _err("corrupt_ready_manifest", f"Invalid manifest header for {owner!r}.")
     r_bkt = (
-        {**_load_spilled(cow, raw["bucket_catalog_refs"], budget=budget), **r_bkt}
+        {**_load_spilled(cow, raw["bucket_catalog_refs"], budget=budget, admit_read=admit_read), **r_bkt}
         if "bucket_catalog_refs" in raw
         else r_bkt
     )
     r_sub = (
-        {**_load_spilled(cow, raw["subset_catalog_refs"], budget=budget), **r_sub}
+        {**_load_spilled(cow, raw["subset_catalog_refs"], budget=budget, admit_read=admit_read), **r_sub}
         if "subset_catalog_refs" in raw
         else r_sub
     )
     r_flr = (
-        {**_load_spilled(cow, raw["deletion_floor_refs"], budget=budget), **r_flr}
+        {**_load_spilled(cow, raw["deletion_floor_refs"], budget=budget, admit_read=admit_read), **r_flr}
         if "deletion_floor_refs" in raw
         else r_flr
     )
     if len(r_sub) > _layout.MAX_SUBSETS_PER_OWNER:
         raise _subset_err(owner)
-    all_refs = cow.iter_manifest_page_refs(raw, budget=budget)
+    all_refs = cow.iter_manifest_page_refs(raw, budget=budget, admit_read=admit_read)
     subsets, buckets = {}, {}
     try:
         for sid, machines in sorted(r_sub.items()):
@@ -909,7 +931,8 @@ class ReadyIndex:
 
     def _pid(self) -> kernel.ProjectId:
         if self._project_id is None:
-            self._project_id = self._reader.read_project_identity().project_id
+            cached = self._reader.cached_project_id
+            self._project_id = cached if cached is not None else self._reader.read_project_identity().project_id
         return self._project_id
 
     def _verifier_obj(self) -> cov.CoverageVerifier:
@@ -935,9 +958,10 @@ class ReadyIndex:
             )
         return self._publisher
 
-    def _cow(self, scope: kernel.ScopeKey) -> cov.CowPageStore:
+    def _cow(self, scope: kernel.ScopeKey, *, project_id: kernel.ProjectId | None = None) -> cov.CowPageStore:
         d = _layout.ready_owner_dir(self._layout, _layout.owner_key_from_scope_key(scope))
-        return cov.CowPageStore(d, project_id=self._pid(), domain="ready", scope_key=scope, storage=self._storage)
+        pid = self._pid() if project_id is None else project_id
+        return cov.CowPageStore(d, project_id=pid, domain="ready", scope_key=scope, storage=self._storage)
 
     def _iter_tasks(self) -> Iterator[project.TaskAggregate]:
         for name in sorted(os.listdir(self._layout.tasks_dir)) if self._layout.tasks_dir.is_dir() else ():
@@ -989,17 +1013,42 @@ class ReadyIndex:
         view_root: str | None = None,
         view_root_digest: kernel.Digest | None = None,
         budget: kernel.WorkBudget | None = None,
+        admit_read: Callable[[int], bool] | None = None,
+        project_id: kernel.ProjectId | None = None,
     ) -> ReadyOwnerManifest | None:
         """Zero-write read of an owner's immutable manifest (``read_only_guard()`` safe)."""
         owner = _layout.owner_key_from_scope_key(owner_scope_key)
+        need_identity_read = (
+            admit_read is not None
+            and self._reader.cached_project_id is None
+            and ((project_id is None and self._project_id is None) or view_root is None)
+        )
+        if need_identity_read:
+            if not admit_read(project.IDENTITY_MAX_BYTES):
+                raise cov.ProjectionUnavailableError(
+                    cov.ProjectionReasonCode.BUDGET_EXHAUSTED.value,
+                    "Budget exhausted reading project identity.",
+                    reason=cov.ProjectionReasonCode.BUDGET_EXHAUSTED.to_ref(),
+                )
+            self._reader.read_project_identity()
         if view_root is None:
-            fence = self._reader.read_scope_fence(owner_scope_key, ensure_durable=False)
+            admit_attempt = None if admit_read is None else (lambda cap: (lambda _b: None) if admit_read(cap) else None)
+            fence = self._reader.read_scope_fence(
+                owner_scope_key,
+                ensure_durable=False,
+                admit_attempt=admit_attempt,
+            )
             if fence is None or fence.view_root is None:
                 return None
             view_root, view_root_digest = fence.view_root, (view_root_digest or fence.view_root_digest)
-        cow = self._cow(owner_scope_key)
-        raw = _charge_cow_read(budget, lambda: cow.read_manifest(view_root, expected_digest=view_root_digest))
-        return _decode_manifest(cow, raw, owner_scope_key, owner, budget=budget)
+        cow = self._cow(owner_scope_key, project_id=project_id)
+        raw = _charge_cow_read(
+            budget,
+            lambda: cow.read_manifest(view_root, expected_digest=view_root_digest),
+            admit_read=admit_read,
+            max_bytes=cov.COW_MANIFEST_MAX_BYTES,
+        )
+        return _decode_manifest(cow, raw, owner_scope_key, owner, budget=budget, admit_read=admit_read)
 
     def iter_bucket_entries(
         self,

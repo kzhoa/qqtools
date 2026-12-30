@@ -1301,12 +1301,13 @@ class ObservationIndex:
         status, vector, dirty = self._get_verifier().capture_vector("observation", (scope,), include_catalog=False)
         return scope, status, vector, dirty
 
-    def cow_store_for_shard(self, shard_hex: str) -> _cov.CowPageStore:
+    def cow_store_for_shard(self, shard_hex: str, *, project_id: kernel.ProjectId | None = None) -> _cov.CowPageStore:
         hx = _req_shard(shard_hex)
         scope = kernel.ScopeKey(f"obs:{hx}")
+        pid = self._pid() if project_id is None else project_id
         return _cov.CowPageStore(
             self._layout.observation_shards_dir / hx,
-            project_id=self._pid(),
+            project_id=pid,
             domain="observation",
             scope_key=scope,
             storage=self._storage,

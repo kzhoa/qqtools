@@ -215,7 +215,9 @@ def test_r2_worker_handler_retains_per_binding_continuations_across_calls() -> N
         actor=_worker_actor(),
         mutation_fence=None,
         store=SimpleNamespace(
-            layout=_p.ProjectLayout(Path("/tmp/r2w")), reader=MagicMock(), locks=SimpleNamespace(hierarchy=None)
+            layout=_p.ProjectLayout(Path("/tmp/r2w")),
+            reader=MagicMock(read_scope_fence=MagicMock(return_value=None)),
+            locks=SimpleNamespace(hierarchy=None),
         ),
         runtime_root=None,
         outbox_continuations=cont_store,

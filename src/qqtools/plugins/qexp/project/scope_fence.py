@@ -10,7 +10,7 @@ import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import IntEnum
 from pathlib import Path
@@ -136,9 +136,13 @@ class SharedScopeFenceLockRank(IntEnum):
 
 
 def _raise_fail_closed(
-    message: str, *, code: str = "corrupt_scope_fence", cause: BaseException | None = None
+    message: str,
+    *,
+    code: str = "corrupt_scope_fence",
+    cause: BaseException | None = None,
+    reason: Any = None,
 ) -> NoReturn:
-    raise FailClosedError(code, message) from cause
+    raise FailClosedError(code, message, reason=reason) from cause
 
 
 def _require_type(
@@ -432,6 +436,7 @@ class ScopeFenceSnapshot:
     overflow_root_ref: ScopeOverflowRoot | None
     overflow_count: int
     updated_at: str
+    retained_version_count: int | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _require_type("rev", self.rev, Revision)
@@ -495,7 +500,12 @@ class ScopeFenceSnapshot:
         return payload
 
     @classmethod
-    def from_cell_snapshot(cls, cell_snapshot: CellSnapshot) -> ScopeFenceSnapshot:
+    def from_cell_snapshot(
+        cls,
+        cell_snapshot: CellSnapshot,
+        *,
+        retained_version_count: int | None = None,
+    ) -> ScopeFenceSnapshot:
         parsed = _require_exact_keys(cell_snapshot.payload, _PAYLOAD_KEYS, record_type="scope_fence.payload")
         if not isinstance(parsed["pending"], Mapping):
             _raise_fail_closed("pending must be a JSON object.")
@@ -516,6 +526,7 @@ class ScopeFenceSnapshot:
             kwargs["overflow_root_ref"] = (
                 None if overflow_root_raw is None else ScopeOverflowRoot.from_dict(overflow_root_raw)
             )
+            kwargs["retained_version_count"] = retained_version_count
             return cls(**kwargs)
         except FailClosedError:
             raise
@@ -868,7 +879,10 @@ class ScopeFenceStore:
             if result.reason == "budget_exhausted":
                 _raise_fail_closed(result.reason, code="budget_exhausted")
             _raise_fail_closed(result.reason, code="scope_fence_indeterminate")
-        snapshot = ScopeFenceSnapshot.from_cell_snapshot(result.snapshot)
+        snapshot = ScopeFenceSnapshot.from_cell_snapshot(
+            result.snapshot,
+            retained_version_count=result.version_file_count,
+        )
         if snapshot.project_id != self._project_id or snapshot.scope_key != scope_key:
             _raise_fail_closed(f"Identity mismatch for scope {scope_key.value}.")
         return snapshot
@@ -1205,6 +1219,7 @@ class ScopeFenceStore:
         ensure_durable: bool = False,
         admit_attempt: Callable[[int], Callable[[int], None] | None] | None = None,
         admit_meta_batch: Callable[[], bool] | None = None,
+        blocking: bool = True,
     ) -> ScopeFenceSnapshot | None:
         """Read a single ``ScopeFence`` without creating files or lock files."""
         _require_type("scope_key", scope_key, ScopeKey)
@@ -1213,6 +1228,7 @@ class ScopeFenceStore:
             ensure_durable=ensure_durable,
             admit_attempt=admit_attempt,
             admit_meta_batch=admit_meta_batch,
+            blocking=blocking,
         ).get(scope_key)
 
     def read_scope_vector(
@@ -1222,6 +1238,7 @@ class ScopeFenceStore:
         ensure_durable: bool = False,
         admit_attempt: Callable[[int], Callable[[int], None] | None] | None = None,
         admit_meta_batch: Callable[[], bool] | None = None,
+        blocking: bool = True,
     ) -> ScopeVectorSnapshot:
         """Read multiple ``ScopeFence`` cells in strict lock order without writes.
 
@@ -1230,6 +1247,7 @@ class ScopeFenceStore:
         lock by ``(rank, canonical_path)``. Any inversion raises ``LockOrderViolationError``
         before any cell is read.
         """
+        require_strict_bool(blocking, "blocking")
         unique_keys = list(dict.fromkeys(_validate_sequence("scope_keys", scope_keys, ScopeKey)))
         if not unique_keys:
             return ScopeVectorSnapshot({})
@@ -1247,21 +1265,22 @@ class ScopeFenceStore:
             else:
                 by_path[lock_key.canonical_path] = scope_key
                 keys_to_acquire.append(lock_key)
-                unheld_specs.append(LockSpec(lock_key, "shared", create=False))
+                unheld_specs.append(LockSpec(lock_key, "shared", blocking=blocking, create=False))
         self._validate_pre_held_order(keys_to_acquire)
 
         results: dict[ScopeKey, ScopeFenceSnapshot | None] = {}
+        contended_reason = project_reason(ProjectReasonCode.LOCK_CONTENDED) if not blocking else None
         with ExitStack() as stack:
             if not self._is_shared_lock_held(schema_key.path):
-                schema_acq = stack.enter_context(self._locks.shared(schema_key, create=False))
+                schema_acq = stack.enter_context(self._locks.shared(schema_key, blocking=blocking, create=False))
                 if schema_acq.is_missing:
                     return ScopeVectorSnapshot({scope_key: None for scope_key in unique_keys})
                 if not schema_acq.acquired:
-                    _raise_fail_closed(schema_acq.reason, code="schema_lock_unavailable")
+                    _raise_fail_closed(schema_acq.reason, code="schema_lock_unavailable", reason=contended_reason)
             for spec in sort_lock_specs(unheld_specs):
-                scope_acq = stack.enter_context(self._locks.shared(spec.key, create=False))
+                scope_acq = stack.enter_context(self._locks.shared(spec.key, blocking=blocking, create=False))
                 if not scope_acq.acquired and not scope_acq.is_missing:
-                    _raise_fail_closed(scope_acq.reason, code="scope_lock_unavailable")
+                    _raise_fail_closed(scope_acq.reason, code="scope_lock_unavailable", reason=contended_reason)
                 scope_key = by_path[spec.key.canonical_path]
                 results[scope_key] = (
                     None
