@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import io
 import json
-import tempfile
+import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +16,12 @@ from qqtools.plugins.qexp.app.cli.output import views_queue, views_task
 from qqtools.plugins.qexp.app.cli.output.registry import OutputKind, RenderContext
 from qqtools.plugins.qexp.app.cli.parser import build_parser
 from qqtools.plugins.qexp.app.cli.spec import get_command_spec
-from qqtools.plugins.qexp.app.commands import task_ops as cmd_task_ops
+from qqtools.plugins.qexp.app.commands import activation as cmd_activation
+from qqtools.plugins.qexp.app.commands import submission as cmd_submission
 from qqtools.plugins.qexp.app.commands.setup_lifecycle import init_agent_runtime, init_project, register_project
 from qqtools.plugins.qexp.entry import cli as entry_cli
 from qqtools.plugins.qexp.kernel import MachineName
+from qqtools.plugins.qexp.machine.paths import MachinePaths
 
 
 def _run_cli(
@@ -43,19 +46,60 @@ def _run_cli(
 
 
 @pytest.fixture()
-def cli_project(monkeypatch: pytest.MonkeyPatch) -> Any:
-    # Prevent unit tests from spawning real detached background agent daemons into the temp runtime_root.
-    monkeypatch.setattr(cmd_task_ops, "invoke_post_mutation_activation", lambda *a, **kw: (False, None))
-    with tempfile.TemporaryDirectory(prefix="qexp-prio-cli-", dir="/tmp") as raw_dir:
-        base = Path(raw_dir)
-        proj_root = base / "proj"
-        rt_root = base / "rt"
-        proj_root.mkdir()
-        rt_root.mkdir()
-        init_agent_runtime(rt_root, machine_name=MachineName("m1"), agent_mode="daemon", allow_volatile_for_test=True)
-        res = init_project(proj_root, machine_name=MachineName("m1"))
-        register_project(rt_root, res.shared_root, enabled=True, machine_name=MachineName("m1"))
-        yield proj_root, rt_root
+def cli_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    proj_root = tmp_path / "proj"
+    rt_root = tmp_path / "rt"
+    proj_root.mkdir()
+    rt_root.mkdir()
+    resolved_rt_root = Path(os.path.realpath(rt_root))
+
+    orig_resolve = MachinePaths.resolve
+
+    def _resolve_for_cli_project(
+        cls: type[MachinePaths],
+        root: Path | str | None = None,
+        *,
+        env: Mapping[str, str] | None = None,
+        allow_volatile_for_test: bool = False,
+        mountinfo_text: str | None = None,
+    ) -> MachinePaths:
+        effective_allow = allow_volatile_for_test
+        if not effective_allow:
+            env_map = os.environ if env is None else env
+            raw_target: Path | str | None = root
+            if raw_target is None:
+                env_val = env_map.get("QEXP_MACHINE_RUNTIME_ROOT")
+                raw_target = env_val if isinstance(env_val, str) and env_val.strip() else None
+            if raw_target is not None:
+                try:
+                    if Path(os.path.realpath(os.fspath(raw_target))) == resolved_rt_root:
+                        effective_allow = True
+                except OSError:
+                    pass
+        return orig_resolve(
+            root,
+            env=env,
+            allow_volatile_for_test=effective_allow,
+            mountinfo_text=mountinfo_text,
+        )
+
+    def _stub_ensure_local_agent_active(*args: Any, **kwargs: Any) -> cmd_activation.ActivationResult:
+        return cmd_activation.ActivationResult(
+            outcome="already_running",
+            instance_id="0" * 32,
+            pid=1,
+            detail="unit_test_stub",
+        )
+
+    monkeypatch.setattr(MachinePaths, "resolve", classmethod(_resolve_for_cli_project))
+    # Prevent unit tests from spawning real detached background agent daemons into rt_root.
+    monkeypatch.setattr(cmd_activation, "ensure_local_agent_active", _stub_ensure_local_agent_active)
+    monkeypatch.setattr(cmd_submission, "ensure_local_agent_active", _stub_ensure_local_agent_active)
+
+    init_agent_runtime(rt_root, machine_name=MachineName("m1"), agent_mode="daemon", allow_volatile_for_test=True)
+    res = init_project(proj_root, machine_name=MachineName("m1"))
+    register_project(rt_root, res.shared_root, enabled=True, machine_name=MachineName("m1"))
+    yield proj_root, rt_root
 
 
 def test_parser_and_completion_priority_and_expedite() -> None:

@@ -206,7 +206,7 @@ def _matches_runtime_scope(
     target_runtime_str: str | None,
     resolved_target_runtime: Path | None,
 ) -> bool:
-    if not env_root:
+    if not env_root or not os.path.isabs(env_root):
         return False
     if target_runtime_str is not None and env_root == target_runtime_str:
         return True
