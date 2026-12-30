@@ -6,7 +6,6 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from qqtools.plugins.qpipeline import Stage
-from qqtools.plugins.qpipeline.runner import agent as agent_module
 from qqtools.plugins.qpipeline.runner.agent import RunningAgent
 from qqtools.plugins.qpipeline.runner.contracts import EvaluationCommittedFact, ObserverBindings
 from qqtools.plugins.qpipeline.runner.runner_utils.best_model import BestMetricSnapshot
@@ -25,14 +24,14 @@ from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, Runni
 from .conftest import SimpleModel, SimpleTask
 
 
-def _make_agent(task, *, distributed=False, observers=None):
+def _make_agent(task, *, distributed=False, ddp_eval_dedup=True, observers=None):
     model = SimpleModel(input_dim=10)
     return RunningAgent(
         model=model,
         task=task,
         loss_fn=nn.MSELoss(),
         optimizer=torch.optim.Adam(model.parameters(), lr=1.0e-3),
-        config=RunConfig(device=torch.device("cpu"), distributed=distributed),
+        config=RunConfig(device=torch.device("cpu"), distributed=distributed, ddp_eval_dedup=ddp_eval_dedup),
         device=torch.device("cpu"),
         observers=observers,
     )
@@ -148,26 +147,35 @@ def test_loader_groups_are_reread_between_evaluation_boundaries():
     assert evaluation.models[0].stages[0].loaders[0].name == "later"
 
 
-def test_training_eval_checks_batch_counts_only_for_first_nonempty_snapshot(monkeypatch):
+def test_training_eval_validates_batch_counts_on_every_snapshot_when_dedup_disabled(monkeypatch):
     task = SimpleTask(num_samples=8)
-    agent = _make_agent(task, distributed=True)
-    validate_flags = []
+    task.test_loader = None
+    agent = _make_agent(task, distributed=True, ddp_eval_dedup=False)
 
-    def prepare(loader, **kwargs):
-        validate_flags.append(kwargs["should_validate_batch_counts"])
-        return loader
+    forward_calls = 0
+    original_forward = task.batch_forward
 
-    monkeypatch.setattr(agent_module, "prepare_eval_loader_for_ddp", prepare)
+    def counting_forward(model, batch_data):
+        nonlocal forward_calls
+        forward_calls += 1
+        return original_forward(model, batch_data)
 
-    agent._prepare_evaluation_loader_snapshot([], [])
-    assert agent._eval_counts_pending is True
+    task.batch_forward = counting_forward
+    gather_results = iter([[len(task.val_loader), len(task.val_loader)], [2, 1]])
+    monkeypatch.setattr(
+        "qqtools.plugins.qpipeline.runner.runner_utils.ddpdeduper.output_deduper._all_gather_object",
+        lambda _value: next(gather_results),
+    )
 
-    val_loaders = [(None, task.val_loader)]
-    agent._prepare_evaluation_loader_snapshot(val_loaders, [])
-    agent._prepare_evaluation_loader_snapshot(val_loaders, [])
+    first = agent.evaluate()
+    assert first is not None
+    assert forward_calls > 0
 
-    assert validate_flags == [True, False]
-    assert agent._eval_counts_pending is False
+    forward_calls = 0
+    task.val_loader = DataLoader(TensorDataset(torch.randn(8, 10), torch.randn(8, 1)), batch_size=4)
+    with pytest.raises(RuntimeError, match="DDP evaluation loader batch-count mismatch"):
+        agent.evaluate()
+    assert forward_calls == 0
 
 
 @pytest.mark.parametrize(

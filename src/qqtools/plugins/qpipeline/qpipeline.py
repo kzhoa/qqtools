@@ -99,9 +99,6 @@ class qPipeline:
         if self.task is None:
             self.task = self.prepare_task(args)
 
-        if self.task.has_implemented("pipe_middle_ware"):
-            self.task.pipe_middle_ware(self)
-
         if self.model is None:
             self.model = self.prepare_model(args)
 

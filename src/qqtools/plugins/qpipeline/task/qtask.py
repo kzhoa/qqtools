@@ -34,7 +34,6 @@ OPTIONAL_METHODS = [
     "get_loss_fn",
     "batch_cache",
     "epoch_metric",
-    "pipe_middle_ware",
     "init_train_model",
     "to",
     # === lifetime hook ===

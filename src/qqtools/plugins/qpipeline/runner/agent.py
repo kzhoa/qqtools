@@ -160,7 +160,6 @@ class RunningAgent:
         self.early_stop_controller = early_stop_controller
         self._validation_scheduler_step = validation_scheduler_step
         self._node_aligned_output_key_names = node_aligned_output_keys
-        self._eval_counts_pending = self.config.distributed
 
         self.train_loader = task.train_loader
         self.train_avg_bank = avg_bank or AvgBank()
@@ -325,7 +324,6 @@ class RunningAgent:
                 )
 
         node_aligned_keys = self._node_aligned_output_keys()
-        should_validate_batch_counts = self._eval_counts_pending
         prepared_groups = []
         for stage, loaders in groups:
             prepared = [
@@ -337,15 +335,12 @@ class RunningAgent:
                         stage=stage.value,
                         loader_name=loader_name,
                         distributed=self.config.distributed,
-                        should_validate_batch_counts=should_validate_batch_counts,
                         node_aligned_output_keys=node_aligned_keys,
                     ),
                 )
                 for loader_name, data_loader in loaders
             ]
             prepared_groups.append(prepared)
-        if should_validate_batch_counts and any(loaders for _, loaders in groups):
-            self._eval_counts_pending = False
         return prepared_groups[0], prepared_groups[1]
 
     def _evaluate_loader_group(
@@ -452,7 +447,6 @@ class RunningAgent:
             stage=stage.value,
             loader_name=loader_name,
             distributed=self.config.distributed,
-            should_validate_batch_counts=True,
             node_aligned_output_keys=self._node_aligned_output_keys(),
         )
 

@@ -914,3 +914,119 @@ def test_two_rank_ema_accum_dtype_ddp_mismatch(tmp_path):
             if process.is_alive():
                 process.kill()
             process.join(timeout=5)
+
+
+def _eval_cleanup_ddp_worker(rank, directory):
+    from torch.utils.data import DataLoader, TensorDataset
+
+    from qqtools.plugins.qpipeline.runner.eval_runner import infer_runner
+    from qqtools.plugins.qpipeline.types import Stage
+
+    root = Path(directory)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{root / 'rendezvous_eval_cleanup'}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=40),
+    )
+    try:
+        # 1. infer_runner(..., distributed=True) with args.distributed=False and ddp_eval_dedup=True
+        all_x = torch.arange(30, dtype=torch.float32).reshape(5, 6) / 10.0
+        all_y = torch.tensor([[1.0], [2.0], [3.0], [4.0], [5.0]])
+        base_model = nn.Linear(6, 1)
+        with torch.no_grad():
+            base_model.weight.fill_(0.5)
+            base_model.bias.fill_(0.25)
+            ref_pred = base_model(all_x)
+        ddp_model = DistributedDataParallel(base_model)
+        ddp_model.train(True)
+
+        rank_batches = [[0, 1], [4]] if rank == 0 else [[2, 3]]
+        raw_loader = DataLoader(TensorDataset(all_x, all_y), batch_sampler=rank_batches)
+        infer_args = qt.qDict(
+            {
+                "device": torch.device("cpu"),
+                "rank": rank,
+                "distributed": False,
+                "render_type": "plain",
+                "runner": {"ddp_eval_dedup": True},
+            }
+        )
+        infer_task = _FwdCtxTask(samples=8)
+        infer_result = infer_runner(
+            model=ddp_model,
+            task=infer_task,
+            dataloader=raw_loader,
+            args=infer_args,
+            distributed=True,
+        )
+        assert [
+            (c.stage, c.batch_index, c.total_batches, c.epoch, c.global_step, c.optim_phase)
+            for c in infer_task.eval_ctxs
+        ] == [
+            (Stage.INFER, 0, 2, None, None, None),
+            (Stage.INFER, 1, 2, None, None, None),
+        ]
+        assert ddp_model.training is True
+        if rank == 0:
+            assert infer_result is not None
+            assert infer_result["pred"].shape == (5, 1)
+            assert infer_result["labels"].shape == (5, 1)
+            order = torch.argsort(infer_result["labels"].squeeze(-1))
+            assert torch.allclose(infer_result["pred"][order], ref_pred, atol=1e-5)
+            assert torch.allclose(infer_result["labels"][order], all_y, atol=1e-5)
+        else:
+            assert infer_result is None
+
+        # 2. RunningAgent validates batch counts on every eval pass when ddp_eval_dedup=False
+        task = TinyTask(num_samples=8)
+        equal_loader = DataLoader(TensorDataset(all_x[:4], all_y[:4]), batch_size=2, shuffle=False)
+        task.val_loader = equal_loader
+        task.test_loader = None
+        agent = RunningAgent(
+            model=ddp_model,
+            task=task,
+            loss_fn=nn.MSELoss(),
+            config=qt.qDict(
+                {
+                    "device": torch.device("cpu"),
+                    "distributed": True,
+                    "ddp_eval_dedup": False,
+                    "print_freq": 10,
+                }
+            ),
+            device=torch.device("cpu"),
+        )
+        first_eval = agent.evaluate()
+        assert first_eval is not None
+
+        forward_calls = 0
+        original_forward = task.batch_forward
+
+        def counting_forward(model, batch_data):
+            nonlocal forward_calls
+            forward_calls += 1
+            return original_forward(model, batch_data)
+
+        task.batch_forward = counting_forward
+        task.val_loader = raw_loader
+        with pytest.raises(RuntimeError, match="DDP evaluation loader batch-count mismatch"):
+            agent.evaluate()
+        assert forward_calls == 0
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux CPU/Gloo integration")
+def test_two_rank_eval_cleanup_ddp_behaviors(tmp_path):
+    processes = mp.spawn(_eval_cleanup_ddp_worker, args=(str(tmp_path),), nprocs=2, join=False)
+    deadline = time.monotonic() + 60
+    try:
+        while not processes.join(timeout=1):
+            assert time.monotonic() < deadline, "Two-rank eval cleanup DDP test exceeded its deadline"
+    finally:
+        for process in processes.processes:
+            if process.is_alive():
+                process.kill()
+            process.join(timeout=5)

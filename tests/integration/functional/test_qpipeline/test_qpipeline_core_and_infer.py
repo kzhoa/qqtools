@@ -16,7 +16,7 @@ from qqtools.plugins.qpipeline import Stage
 from qqtools.plugins.qpipeline.entry import create_pipeline_class
 from qqtools.plugins.qpipeline.qpipeline import prepare_logdir, qPipeline
 from qqtools.plugins.qpipeline.runner.eval_runner import evaluate_runner, infer_runner
-from qqtools.plugins.qpipeline.task.qtask import OPTIONAL_METHODS, TASK_LIFECYCLE_HOOKS
+from qqtools.plugins.qpipeline.task.qtask import OPTIONAL_METHODS, TASK_LIFECYCLE_HOOKS, qTaskBase
 
 
 def test_prepare_logdir_writes_config_yaml(tmp_path):
@@ -136,8 +136,14 @@ def test_infer_runner_without_checkpoint(base_args, tiny_task, tiny_model):
 
 def test_infer_runner_distributed_non_zero_rank_returns_none(monkeypatch, base_args, tiny_task, tiny_model):
     args = base_args.copy()
+    args.distributed = False
     args.rank = 1
+    args.runner.ddp_eval_dedup = False
     monkeypatch.setattr(runner_module.qt.qdist, "get_rank", lambda: 1)
+    monkeypatch.setattr(
+        "qqtools.plugins.qpipeline.runner.runner_utils.ddpdeduper.output_deduper._all_gather_object",
+        lambda value: [value, value],
+    )
     results = infer_runner(
         model=tiny_model,
         task=tiny_task,
@@ -146,6 +152,139 @@ def test_infer_runner_distributed_non_zero_rank_returns_none(monkeypatch, base_a
         distributed=True,
     )
     assert results is None
+
+
+def test_infer_runner_explicit_distributed_prepares_eval_loader_when_args_false(
+    monkeypatch, base_args, tiny_task, tiny_model
+):
+    args = base_args.copy()
+    args.distributed = False
+    args.runner.ddp_eval_dedup = False
+    forward_calls = 0
+    original_forward = tiny_task.batch_forward
+
+    def counting_forward(model, batch_data):
+        nonlocal forward_calls
+        forward_calls += 1
+        return original_forward(model, batch_data)
+
+    tiny_task.batch_forward = counting_forward
+    monkeypatch.setattr(
+        "qqtools.plugins.qpipeline.runner.runner_utils.ddpdeduper.output_deduper._all_gather_object",
+        lambda _value: [2, 1],
+    )
+    with pytest.raises(RuntimeError, match="DDP evaluation loader batch-count mismatch"):
+        infer_runner(
+            model=tiny_model,
+            task=tiny_task,
+            dataloader=tiny_task.test_loader,
+            args=args,
+            distributed=True,
+        )
+    assert forward_calls == 0
+
+
+@pytest.mark.parametrize("initial_training", [True, False])
+def test_infer_runner_restores_model_training_mode_on_success(base_args, tiny_task, tiny_model, initial_training):
+    tiny_model.train(initial_training)
+    training_flags_in_forward = []
+    original_forward = tiny_task.batch_forward
+
+    def recording_forward(model, batch_data):
+        training_flags_in_forward.append(model.training)
+        return original_forward(model, batch_data)
+
+    tiny_task.batch_forward = recording_forward
+    results = infer_runner(
+        model=tiny_model,
+        task=tiny_task,
+        dataloader=tiny_task.test_loader,
+        args=base_args,
+        distributed=False,
+    )
+    assert results is not None
+    assert training_flags_in_forward
+    assert all(flag is False for flag in training_flags_in_forward)
+    assert tiny_model.training is initial_training
+
+
+def test_infer_runner_restores_model_training_mode_on_forward_exception(base_args, tiny_task, tiny_model):
+    tiny_model.train(True)
+    logger = Mock()
+
+    def failing_forward(_model, _batch_data):
+        raise RuntimeError("forward boom")
+
+    tiny_task.batch_forward = failing_forward
+    with pytest.raises(RuntimeError, match="forward boom"):
+        infer_runner(
+            model=tiny_model,
+            task=tiny_task,
+            dataloader=tiny_task.test_loader,
+            args=base_args,
+            distributed=False,
+            logger=logger,
+        )
+    assert tiny_model.training is True
+    logger.error.assert_called_once()
+
+
+def test_infer_runner_restores_model_training_mode_on_gather_exception(monkeypatch, base_args, tiny_task, tiny_model):
+    tiny_model.train(True)
+
+    def failing_gather(**_kwargs):
+        raise RuntimeError("gather boom")
+
+    monkeypatch.setattr(eval_runner_module, "_build_output_bank_result", failing_gather)
+    with pytest.raises(RuntimeError, match="gather boom"):
+        infer_runner(
+            model=tiny_model,
+            task=tiny_task,
+            dataloader=tiny_task.test_loader,
+            args=base_args,
+            distributed=False,
+        )
+    assert tiny_model.training is True
+
+
+def test_infer_runner_restores_model_training_mode_on_eval_transition_exception(base_args, tiny_task):
+    class FailingEvalChild(torch.nn.Module):
+        def train(self, mode: bool = True):
+            if not mode:
+                raise RuntimeError("eval transition boom")
+            return super().train(mode)
+
+    dropout = torch.nn.Dropout()
+    child = FailingEvalChild()
+    model = torch.nn.Sequential(dropout, child)
+    model.train(True)
+
+    with pytest.raises(RuntimeError, match="eval transition boom"):
+        infer_runner(
+            model=model,
+            task=tiny_task,
+            dataloader=tiny_task.test_loader,
+            args=base_args,
+            distributed=False,
+        )
+
+    assert model.training is True
+    assert dropout.training is True
+    assert child.training is True
+
+
+def test_optional_methods_exist_on_qtaskbase_and_regist_middleware_runs(base_args, tiny_task, tiny_model):
+    for name in OPTIONAL_METHODS:
+        assert hasattr(qTaskBase, name), f"OPTIONAL_METHODS entry {name!r} missing from qTaskBase"
+
+    args = base_args.copy()
+    args.test = True
+    pipeline_cls = create_pipeline_class(lambda _args: tiny_model, lambda _args: tiny_task)
+    pipeline = pipeline_cls(args)
+
+    registered = []
+    pipeline.regist_middleware(lambda pipe: registered.append(pipe))
+    assert registered == [pipeline]
 
 
 def test_infer_runner_args_required(tiny_task, tiny_model):

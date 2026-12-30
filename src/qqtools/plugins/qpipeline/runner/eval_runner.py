@@ -58,8 +58,11 @@ def _resolve_eval_dedup_meta(args: Any, dataloader: DataLoader) -> tuple[bool, b
     return enabled, is_graph, node_aligned_output_keys
 
 
-def _prepare_eval_loader(dataloader: DataLoader, args: Any):
-    distributed = bool(_getattr_or_default(args, "distributed", False))
+def _prepare_eval_loader(dataloader: DataLoader, args: Any, *, distributed: Optional[bool] = None):
+    if distributed is None:
+        distributed = bool(_getattr_or_default(args, "distributed", False))
+    else:
+        distributed = bool(distributed)
     enabled, _, node_aligned_output_keys = _resolve_eval_dedup_meta(args, dataloader)
     return prepare_eval_loader_for_ddp(
         dataloader,
@@ -210,17 +213,16 @@ def infer_runner(
         raise ValueError("The 'args' parameter is required to configure the runner.")
     forward_accepts_ctx = resolve_batch_forward_accepts_ctx(task)
 
-    dataloader = _prepare_eval_loader(dataloader, args)
+    distributed = bool(distributed or _getattr_or_default(args, "distributed", False))
+    dataloader = _prepare_eval_loader(dataloader, args, distributed=distributed)
     total_batches = _try_len(dataloader) if forward_accepts_ctx else None
     runtime = _get_runtime(dataloader)
     device = _getattr_or_default(args, "device", lambda: torch.device("cuda" if torch.cuda.is_available() else "cpu"))
     rank = _getattr_or_default(args, "rank", 0)
-    distributed = bool(distributed or _getattr_or_default(args, "distributed", False))
     render_type = _getattr_or_default(args, "render_type", "auto")
     logger = _build_logger(rank, logger)
 
     model.to(device)
-    model.eval()
     output_bank = TensorBank(logger=logger)
 
     try:
@@ -235,35 +237,40 @@ def infer_runner(
     tqdm_total = float("inf") if (forward_accepts_ctx and total_batches is None) else total_batches
     progress_iter = tqdm(dataloader, desc="Inference", dynamic_ncols=True, total=tqdm_total) if use_tqdm else dataloader
 
+    was_training = model.training
     try:
-        with torch.no_grad():
-            for batch_idx, raw_batch in enumerate(progress_iter):
-                batch_data, control = unwrap_eval_batch(raw_batch)
-                batch_data = move_batch_to_device(batch_data, device)
-                infer_ctx = (
-                    BatchContext(stage=Stage.INFER, batch_index=batch_idx, total_batches=total_batches)
-                    if forward_accepts_ctx
-                    else None
-                )
-                out, batch_data = forward_batch(task, model, batch_data, infer_ctx)
+        model.eval()
+        try:
+            with torch.no_grad():
+                for batch_idx, raw_batch in enumerate(progress_iter):
+                    batch_data, control = unwrap_eval_batch(raw_batch)
+                    batch_data = move_batch_to_device(batch_data, device)
+                    infer_ctx = (
+                        BatchContext(stage=Stage.INFER, batch_index=batch_idx, total_batches=total_batches)
+                        if forward_accepts_ctx
+                        else None
+                    )
+                    out, batch_data = forward_batch(task, model, batch_data, infer_ctx)
 
-                if control.all_duplicate:
-                    continue
+                    if control.all_duplicate:
+                        continue
 
-                batch_results = normalize_output_dict(out)
-                batch_results.update(extract_auxiliary_output_fields(batch_data))
-                output_bank.add(batch_results)
+                    batch_results = normalize_output_dict(out)
+                    batch_results.update(extract_auxiliary_output_fields(batch_data))
+                    output_bank.add(batch_results)
 
-                if use_simple_logging and (batch_idx + 1) % 10 == 0 and logger:
-                    logger.info(f"Inference progress: {batch_idx + 1} batches processed")
-    except Exception as e:
-        if logger:
-            logger.error(f"Error during inference: {e}")
-        raise
+                    if use_simple_logging and (batch_idx + 1) % 10 == 0 and logger:
+                        logger.info(f"Inference progress: {batch_idx + 1} batches processed")
+        except Exception as e:
+            if logger:
+                logger.error(f"Error during inference: {e}")
+            raise
 
-    return _build_output_bank_result(
-        output_bank=output_bank,
-        distributed=distributed,
-        device=device,
-        runtime=runtime,
-    )
+        return _build_output_bank_result(
+            output_bank=output_bank,
+            distributed=distributed,
+            device=device,
+            runtime=runtime,
+        )
+    finally:
+        model.train(was_training)

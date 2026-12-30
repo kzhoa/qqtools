@@ -338,7 +338,6 @@ def prepare_eval_loader_for_ddp(
     stage: str,
     loader_name: Optional[str],
     distributed: bool,
-    should_validate_batch_counts: bool = True,
     node_aligned_output_keys: Optional[Sequence[str]] = None,
 ) -> DataLoader:
     """Validate and optionally wrap one pass-local DDP evaluation loader."""
